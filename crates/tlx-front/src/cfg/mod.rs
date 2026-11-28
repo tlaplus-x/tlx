@@ -77,6 +77,9 @@ pub struct Config {
     pub view: Option<String>,
     pub alias: Option<String>,
     pub postconditions: Vec<String>,
+    /// CLI `-postCondition mod!oper` entries: `(module, operator)` pairs
+    /// appended after `.cfg` `POSTCONDITION`s.
+    pub cli_postconditions: Vec<(String, String)>,
     /// `_POSSIBLE`: predicates that must hold in some state (state level) or
     /// step (action level) of the model.
     pub possible: Vec<String>,

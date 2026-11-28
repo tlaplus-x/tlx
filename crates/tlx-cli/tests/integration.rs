@@ -22,6 +22,7 @@ mod cfg_value_reductions;
 mod checkpoint;
 mod choose_soundness;
 mod classpath;
+mod cli_formulas;
 mod compile_point_bugs;
 mod config;
 mod constrained_reductions;
@@ -86,6 +87,7 @@ fn all_test_files_registered() {
         "checkpoint",
         "choose_soundness",
         "classpath",
+        "cli_formulas",
         "compile_point_bugs",
         "config",
         "constrained_reductions",

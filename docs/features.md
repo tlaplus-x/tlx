@@ -44,7 +44,7 @@ temporal operators) is not listed here: see [design.md](design.md) and the diffe
 
 ## 1. TLC command-line options
 
-tlx usage: `tlx check Spec.tla [-config X.cfg] [-workers N|auto] [-deadlock] [-I dir]... [-progress] [-tool] [-nowarning] [-compile|-interp] [-tlc] [-optimize] [-proofdir DIR] [-noautosymmetry] [-checksymmetry [-suggest]] [-symmetrystates N] [-symmetrydepth D] [-symmetryperms N] [-symmetryedges N] [-maxmem X] [-spill auto|off|always] [-metadir DIR] [-maxdisk X] [-checkpoint MIN] [-recover DIR] [-fpmem X] [-fpbits N] [-simulate|-generate [num=N]] [-depth N] [-seed N] [-dump [dot[,actionlabels][,colorize]] file] [-dumpTrace json|tla file]... [-view] [-difftrace] [-coverage N] [-stats [json[=FILE]]]` (`-h`/`-help`/`--help` print the full help). An unrecognized option prints the usage and exits with 2.
+tlx usage: `tlx check Spec.tla [-config X.cfg] [-workers N|auto] [-deadlock] [-I dir]... [-inv EXPR]... [-invlevel N]... [-postCondition MOD!OPER]... [-progress] [-tool] [-nowarning] [-compile|-interp] [-tlc] [-optimize] [-proofdir DIR] [-noautosymmetry] [-checksymmetry [-suggest]] [-symmetrystates N] [-symmetrydepth D] [-symmetryperms N] [-symmetryedges N] [-maxmem X] [-spill auto|off|always] [-metadir DIR] [-maxdisk X] [-checkpoint MIN] [-recover DIR] [-fpmem X] [-fpbits N] [-simulate|-generate [num=N]] [-depth N] [-seed N] [-dump [dot[,actionlabels][,colorize]] file] [-dumpTrace json|tla file]... [-view] [-difftrace] [-coverage N] [-stats [json[=FILE]]]` (`-h`/`-help`/`--help` print the full help). An unrecognized option prints the usage and exits with 2.
 
 Each row is the support matrix: what TLC's option means, and whether (and how far) tlx accepts it. An
 option's spelling, default and effect are specified once in [configuration.md](configuration.md); the
@@ -80,9 +80,9 @@ behavior behind them is in [usage.md](usage.md), [scale.md](scale.md) and [desig
 | `-fp N` | choose the N-th irreducible polynomial | unsupported | rejected; tlx's fingerprint does not use FP64 polynomials (the start-up line prints `fp 0`) |
 | `-fpbits num` | MultiFPSet shard bits | supported | 2^N shards by high bits ([scale.md](scale.md) section 4.1) |
 | `-maxSetSize num` | upper bound for enumerable sets (default 10^6) | supported | a materialized `[S -> T]`, `S \X T`, record set, set former, or set filter over an enumerable set (and a quantifier bound over one) reports TLC's "too many elements" error; `x' \in S`, `{x \in S : P}`, `SUBSET S` and `kSubset(k, S)` bounds, set literals, intervals, printing and `Cardinality` are not limited, and a grown set keeps TLC's initial ten slots, as in TLC (compat.md section 5) |
-| `-inv expr` | add an invariant expression on the command line | unsupported | |
-| `-invlevel n` | same as invariant `TLCGet("level") < n` | unsupported | |
-| `-postCondition mod!oper` | POSTCONDITION on the command line | unsupported | |
+| `-inv expr` | add an invariant expression on the command line | supported | repeatable; matches existing root operator names directly or resolves arbitrary state expressions in a synthetic extension module without perturbing user string intern order |
+| `-invlevel n` | same as invariant `TLCGet("level") < n` | supported | repeatable; works even when the spec does not `EXTENDS TLC` or `Naturals` |
+| `-postCondition mod!oper` | POSTCONDITION on the command line | supported | repeatable; case-insensitive flag spelling (`-postcondition`); loads `mod` as an `EXTENDS` of the root module and checks 0-ary `oper` from `mod` |
 | `-difftrace` | print only the changed variables in traces | supported | State 1 prints in full (compat.md D-36); with `-view` the diffed fields are the VIEW's; in `-dump dot` the label is the diff and the `tooltip` the full state |
 | `-terse` | `Print` does not expand values | unsupported | |
 | `-view` | apply VIEW when printing states | supported | counterexamples and `-dump`, unless an `ALIAS` is configured |

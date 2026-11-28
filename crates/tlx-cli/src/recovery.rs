@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tlx_eval::InterpModel;
 
-use crate::args::{bad_args, Args};
+use crate::args::{bad_args, Args, CliInvariant};
 use crate::out::code;
 use crate::report::EXIT_GENERAL_ERROR;
 use crate::{autosym, load, out};
@@ -65,9 +65,42 @@ pub(crate) fn run_identity(
         spec = checksum(spec, f.src.as_bytes());
     }
     let cfg = std::fs::read(load::cfg_path(a)).map_or(0, |b| checksum(0, &b));
+    let cli_invs = if a.cli_invariants.is_empty() {
+        "none".to_string()
+    } else {
+        let mut h = 0u64;
+        for inv in &a.cli_invariants {
+            match inv {
+                CliInvariant::Expr(e) => {
+                    h = checksum(h, b"E");
+                    h = checksum(h, &(e.len() as u64).to_le_bytes());
+                    h = checksum(h, e.as_bytes());
+                }
+                CliInvariant::Level(n) => {
+                    h = checksum(h, b"L");
+                    h = checksum(h, &n.to_le_bytes());
+                }
+            }
+        }
+        format!("{} entries, {h:016x}", a.cli_invariants.len())
+    };
+    let cli_posts = if a.postconditions.is_empty() {
+        "none".to_string()
+    } else {
+        let mut h = 0u64;
+        for (m, o) in &a.postconditions {
+            h = checksum(h, &(m.len() as u64).to_le_bytes());
+            h = checksum(h, m.as_bytes());
+            h = checksum(h, &(o.len() as u64).to_le_bytes());
+            h = checksum(h, o.as_bytes());
+        }
+        format!("{} entries, {h:016x}", a.postconditions.len())
+    };
     vec![
         ("tier".into(), tier.into()),
         ("results".into(), if a.tlc { "TLC-compatible (-tlc)" } else { "the default mode" }.into()),
+        ("cli_invariants".into(), cli_invs),
+        ("cli_postconditions".into(), cli_posts),
         ("modules".into(), format!("{} files, {spec:016x}", model.ip.prog.files.len())),
         ("configuration".into(), format!("{cfg:016x}")),
         ("deadlock".into(), if check_deadlock { "checked" } else { "not checked" }.into()),
@@ -89,6 +122,8 @@ pub(crate) fn identity_mismatch(ck: &[(String, String)], now: &[(String, String)
             "tier" => format!("the checkpoint was taken with {}, this run uses {v}", old.unwrap_or("another tier")),
             "modules" => "the specification (one of its modules) changed since the checkpoint".to_string(),
             "configuration" => "the configuration changed since the checkpoint".to_string(),
+            "cli_invariants" => "the command-line invariants (-inv/-invlevel) changed since the checkpoint".to_string(),
+            "cli_postconditions" => "the command-line postconditions (-postCondition) changed since the checkpoint".to_string(),
             "results" => format!("the checkpoint was taken with {} results, this run asks for {v}", old.unwrap_or("other")),
             "deadlock" => format!("deadlock was {} in the checkpointed run, {v} in this one", old.unwrap_or("?")),
             _ => format!("the {k} differs (checkpoint: {}, this run: {v})", old.unwrap_or("none")),

@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use tlx_eval::{Interp, InterpModel};
 use tlx_sema::Program;
 
-use crate::args::Args;
+use crate::args::{Args, CliInvariant};
 use crate::out;
 use crate::out::code;
 use crate::report::{EXIT_CONFIG_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
@@ -50,7 +50,13 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
     let includes = a.includes.clone();
     let classpath = a.classpath.clone();
     let cfg_path = cfg_path(a);
-    let mut prog = Program::load_with_late(&a.spec, &includes, &classpath).map_err(|es| {
+    let mut extra_extends: Vec<String> = Vec::new();
+    for (module, _) in &a.postconditions {
+        if !extra_extends.contains(module) {
+            extra_extends.push(module.clone());
+        }
+    }
+    let mut prog = Program::load_with_extends(&a.spec, &includes, &classpath, &extra_extends).map_err(|es| {
         for e in es {
             eprintln!("{e}");
         }
@@ -61,7 +67,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         out::error(code::GENERAL, &format!("cannot read {}: {e}", cfg_path.display()));
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;
-    let cfg = tlx_front::cfg::parse_cfg(&cfg_text).map_err(|es| {
+    let mut cfg = tlx_front::cfg::parse_cfg(&cfg_text).map_err(|es| {
         for e in es {
             eprintln!("{}: {e}", cfg_path.display());
         }
@@ -86,6 +92,42 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         out::error(c, &text);
         return Err(ExitCode::from(EXIT_CONFIG_ERROR));
     }
+    // Attach CLI `-inv` / `-invlevel` invariants in CLI order after `.cfg`
+    // invariants, and CLI `-postCondition` entries after `.cfg` postconditions.
+    let mut synth_idx = 1usize;
+    for inv in &a.cli_invariants {
+        match inv {
+            CliInvariant::Expr(expr) if matches!(prog.lookup_root(expr), Some(tlx_sema::hir::RootSymbol::Def(_))) => {
+                cfg.invariants.push(expr.clone());
+            }
+            CliInvariant::Expr(expr) => {
+                let op = prog.add_cli_invariant_expr(expr, synth_idx).map_err(|es| {
+                    for e in es {
+                        eprintln!("{e}");
+                    }
+                    out::error(code::GENERAL, "Parsing or semantic analysis failed.");
+                    ExitCode::from(EXIT_SETUP_ERROR)
+                })?;
+                synth_idx += 1;
+                cfg.invariants.push(op);
+            }
+            CliInvariant::Level(n) => {
+                let t = prog.fresh_root_name("_T");
+                let nat = prog.fresh_root_name("_N");
+                let expr = format!("LET {t} == INSTANCE TLC {nat} == INSTANCE Naturals IN {nat}!<({t}!TLCGet(\"level\"), {n})");
+                let op = prog.add_cli_invariant_expr(&expr, synth_idx).map_err(|es| {
+                    for e in es {
+                        eprintln!("{e}");
+                    }
+                    out::error(code::GENERAL, "Parsing or semantic analysis failed.");
+                    ExitCode::from(EXIT_SETUP_ERROR)
+                })?;
+                synth_idx += 1;
+                cfg.invariants.push(op);
+            }
+        }
+    }
+    cfg.cli_postconditions = a.postconditions.clone();
     // Then the names the sections refer to (SpecProcessor.processConfig)...
     if let Some(e) = prog.check_cfg_defs(&cfg) {
         let (c, text) = cfg_name_error(&e);

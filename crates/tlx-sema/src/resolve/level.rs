@@ -736,13 +736,17 @@ impl Program {
     /// (constants by constant-level expressions, variables by state-level
     /// ones). Errors go to `self.errors`; definition levels are recorded.
     pub(super) fn check_levels(&mut self) {
+        self.check_levels_from(0, 0);
+    }
+
+    pub(super) fn check_levels_from(&mut self, start_ctx: usize, start_def: usize) {
         // The substitution for each declaration of each instance context.
         // (context, substitution, declaration is a VARIABLE, its name, the
         // module, the INSTANCE, whether its level is checked)
         let mut substs: Vec<(usize, Expr, bool, Arc<str>, Arc<str>, Span, bool)> = Vec::new();
         // ASSUMEs of instantiated modules, with their substitutions applied.
         let mut inst_assumes: Vec<(usize, Expr)> = Vec::new();
-        for ctx in 0..self.ctxs.len() {
+        for ctx in start_ctx..self.ctxs.len() {
             // (A context's copy for ENABLED has the same substitutions.)
             if self.ctxs[ctx].copy_of.is_some() {
                 continue;
@@ -792,9 +796,11 @@ impl Program {
         self.drain_worklist();
 
         let n = self.defs.len();
+        let mut memo = std::mem::take(&mut self.level_memo);
+        memo.resize(n, None);
         let mut c = Checker {
             p: self,
-            memo: vec![None; n],
+            memo,
             in_progress: vec![false; n],
             errors: Vec::new(),
             at: Vec::new(),
@@ -825,7 +831,7 @@ impl Program {
                 c.muted[*ctx] = true;
             }
         }
-        for d in 0..n {
+        for d in start_def..n {
             c.summary(DefId(d as u32));
         }
         for (ctx, e) in &inst_assumes {
@@ -835,7 +841,7 @@ impl Program {
         }
         // SANY: a parameter of a (module-level) RECURSIVE operator cannot be
         // primed.
-        for d in 0..n {
+        for d in start_def..n {
             let src = &c.p.def_src[d];
             let super::DefUnit::Op(od) = &src.unit else { continue };
             if src.state == super::DefState::Local || !c.p.recursive_decl(src.module, &od.name.name) {
@@ -849,11 +855,13 @@ impl Program {
                 }
             }
         }
-        for a in &self.assumes {
-            let info = c.expr(a);
-            if info.level > CONSTANT && !info.bad {
-                let l = info.level;
-                c.error(a.span, format!("Level error: assumptions must be level 0 (Constant),\nbut this one has level {l}."));
+        if start_def == 0 {
+            for a in &self.assumes {
+                let info = c.expr(a);
+                if info.level > CONSTANT && !info.bad {
+                    let l = info.level;
+                    c.error(a.span, format!("Level error: assumptions must be level 0 (Constant),\nbut this one has level {l}."));
+                }
             }
         }
         let memo = std::mem::take(&mut c.memo);

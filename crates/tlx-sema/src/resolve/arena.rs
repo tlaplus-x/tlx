@@ -17,8 +17,17 @@ impl Program {
     }
 
     pub(super) fn index_exprs(&mut self) {
+        self.exprs.clear();
+        self.index_defs_from(0);
         let mut indexed = HashMap::new();
-        for def in &mut self.defs {
+        for assume in &mut self.assumes {
+            index(assume, &mut self.exprs, &mut indexed);
+        }
+    }
+
+    pub(super) fn index_defs_from(&mut self, start_def: usize) {
+        let mut indexed = HashMap::new();
+        for def in &mut self.defs[start_def..] {
             match &mut def.kind {
                 DefKind::Op(body) => index(body, &mut self.exprs, &mut indexed),
                 DefKind::Fn { bounds, body } => {
@@ -29,9 +38,6 @@ impl Program {
                 }
                 DefKind::Pending => {}
             }
-        }
-        for assume in &mut self.assumes {
-            index(assume, &mut self.exprs, &mut indexed);
         }
     }
 }
