@@ -249,8 +249,11 @@ scripts/bench.py scale --models bench/MCLamportMutex_clock14 --workers 1,16 --no
 scripts/bench.py scale-report bench/history/scale-<commit>.json                       # Markdown tables
 ```
 
-- Models: `SCALE_DEFAULT` (large configurations already in the manifest) plus `bench/scaling/*.cfg`
-  (corpus specs with larger constants, ids `bench/<name>`).
+- Models: `SCALE_DEFAULT` (large configurations already in the manifest), `bench/scaling/*.cfg`
+  (corpus specs with larger constants, ids `bench/<name>`), and any exhaustive model of the
+  corpus manifests, including external `ext/<repo>/<name>` models from `corpus/external.json`
+  (`disk --models` resolves the same ids). A simulation model (`-simulate`/`-generate`) has no
+  exhaustively reachable state graph for a worker scaling curve and is refused.
 - Each model gets one warm-up run at the largest worker count (its counts are checked too), then
   timed runs from small to large worker counts (`--repeat`, default 2, minimum taken; 1 worker
   uses `--repeat-1w`, default 1), then TLC once per `--tlc-workers` count, one JVM at a time. TLC

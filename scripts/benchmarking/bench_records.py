@@ -102,6 +102,9 @@ def optimizations(r):
     raw = r.get('raw_result') or {}
     named = []
     for sample in [*(raw.get('samples') or []), *(raw.get('warmups') or [])]:
+        # (The disk lane stores `samples` as telemetry vectors, not dicts.)
+        if not isinstance(sample, dict):
+            continue
         for name in sample.get('optimizations') or []:
             if name not in named:
                 named.append(name)
@@ -121,7 +124,7 @@ def reduction_note(r):
         return '; '.join(named)
     raw = r.get('raw_result') or {}
     samples = [*(raw.get('samples') or []), *(raw.get('warmups') or [])]
-    return 'none' if samples and all('optimizations' in s for s in samples) else 'unknown'
+    return 'none' if samples and all(isinstance(s, dict) and 'optimizations' in s for s in samples) else 'unknown'
 
 
 def eligible(r):

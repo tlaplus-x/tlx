@@ -455,6 +455,51 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('-Xmx479m', tc['configuration']['args'])
         self.assertIn('-XX:MaxDirectMemorySize=239m', tc['configuration']['args'])
 
+    def test_disk_runs_carry_telemetry_and_cap_based_categories(self):
+        h = {'machine': 'x86_64, tencent SA5.4XLARGE32', 'kind': 'disk', 'date': '2026-11-29 10:27:02'}
+        mem = {'wall_s': 8.0, 'result': 'success', 'distinct': 10, 'diagnostic': True,
+               'samples': [[1, 64, 0, 0, 0, 5, 0]], 'disk_peak_bytes': 0, 'io': {'write_bytes': 0}}
+        r = normalize(h, mem, 'bench/history/disk-x.json', '/models/M/runs/new mem', model='M', mode='-compile')
+        # The P calibration run is diagnostic and has no cap, so it is neither a
+        # headline timing nor a beyond-memory row.
+        self.assertIn('diagnostic', r['category'])
+        self.assertNotIn('beyond-memory', r['category'])
+        self.assertEqual(r['raw_result']['samples'], mem['samples'])
+        self.assertIsNone(r['configuration']['cgroup_mib'])
+        # A control-group cap keeps the row in the beyond-memory lane without -maxmem.
+        cg = {'wall_s': 30.0, 'result': 'error', 'cgroup_mib': 512, 'cgroup_peak_mib': 511.5,
+              'cgroup_events': {'oom_kill': 1}, 'error': 'killed', 'exit': -9,
+              'disk_peak_bytes': 7, 'samples': [[1, 64, 0, 0, 0, 5, 512]], 'tail': ['x'],
+              'stats': {'s': 1, 'sections': {'a': 'layout text'}, 'adaptive_tiers_1_t_0': {'n': 2}}}
+        row = normalize(h, cg, 'bench/history/disk-x.json', '/models/M/runs/new cg 0.25', model='M', mode='-compile')
+        self.assertIn('beyond-memory', row['category'])
+        self.assertEqual(row['configuration']['cgroup_mib'], 512)
+        for field in ('cgroup_peak_mib', 'cgroup_events', 'disk_peak_bytes', 'exit', 'error', 'tail', 'stats'):
+            self.assertIn(field, row['raw_result'])
+        # The -stats layout dump is JIT tuning text, not measurement evidence.
+        self.assertEqual(row['raw_result']['stats'], {'s': 1})
+        # Disk telemetry vectors are not sample dicts: the report reads them without raising.
+        self.assertEqual(br.optimizations(row), ())
+        self.assertEqual(br.reduction_note(row), 'unknown')
+        capped = {'wall_s': 1.0, 'result': 'success', 'cmd': '-compile -workers 4 -maxmem 100M'}
+        self.assertIn('beyond-memory', normalize(h, capped, 'bench/history/disk-x.json',
+                                                '/models/M/runs/new max 0.25', model='M', mode='-compile')['category'])
+
+    def test_disk_annotate_marks_mem_calibration_and_input_identity(self):
+        from benchmarking import bench_disk
+        mem = {}
+        bench_disk.annotate(mem, 'new mem', 'digest', 'tlcver')
+        self.assertTrue(mem['diagnostic'])
+        self.assertEqual((mem['content_digest'], mem['tlc_version']), ('digest', 'tlcver'))
+        capped = {}
+        bench_disk.annotate(capped, 'new max 0.25', 'digest', 'tlcver')
+        self.assertNotIn('diagnostic', capped)
+        self.assertEqual(capped['content_digest'], 'digest')
+        tlc_mem = {}
+        bench_disk.annotate(tlc_mem, 'TLC mem', None, None)
+        self.assertNotIn('diagnostic', tlc_mem)
+        self.assertNotIn('content_digest', tlc_mem)
+
     def test_corpus_series_migration_and_unknown_layout_refusal(self):
         h = {'machine': 'SA5.4XLARGE32', 'series': {
             'abcdef0 corpus-compile-w8 TLX_SPILL=always': {'M': [2, 4, 3]}}}
