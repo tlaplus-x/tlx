@@ -1,0 +1,155 @@
+{
+  "key": {
+    "args": [
+      "-Xmx256m",
+      "-XX:MaxDirectMemorySize=128m"
+    ],
+    "cgroup_mib": 302,
+    "content_digest": "e5f871606eff8a03a6f86bfa162c02f803b8f4a22bcd756e66a9215539728e6d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [
+        "-Xmx256m",
+        "-XX:MaxDirectMemorySize=128m"
+      ],
+      "cgroup_mib": 302,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "e5f871606eff8a03a6f86bfa162c02f803b8f4a22bcd756e66a9215539728e6d",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "oom-killed"
+    },
+    "date": "2026-11-29 10:27:25",
+    "id": "e1e32d227039ab7c3c2b4207",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 53.88,
+      "instructions": null,
+      "rss_mib": 322.3,
+      "wall_s": 4.405
+    },
+    "mode": "-tlc",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new",
+    "provenance": {
+      "legacy": false,
+      "pointer": "/measurement",
+      "source": "bench/tlc-baselines/576de4ac949f93a474796bb4959cddfa8abda993719a95955412eeb1bddce0c3.json"
+    },
+    "raw_result": {
+      "cgroup_events": {
+        "high": 0,
+        "low": 0,
+        "max": 357,
+        "oom": 13,
+        "oom_group_kill": 0,
+        "oom_kill": 1
+      },
+      "cgroup_mib": 302,
+      "cgroup_peak_mib": 302.0,
+      "cmd": "-Xmx256m -XX:MaxDirectMemorySize=128m -workers 16",
+      "cpu_s": 53.88,
+      "disk_peak_bytes": 4923392,
+      "error": "g of module FiniteSets\nSemantic processing of module TLC\nSemantic processing of module Zab_new\nSemantic processing of module MC_tlx_Zab_new\nLinting of module Zab_new\nLinting of module MC_tlx_Zab_new\nStarting... (2026-11-29 10:27:21)\nComputing initial states...\nFinished computing initial states: 1 distinct state generated at 2026-11-29 10:27:21.\nProgress(27) at 2026-11-29 10:27:24: 66,423 states generated (398,538 s/min), 32,660 distinct states found (195,960 ds/min), 8,247 states left on queue.\n",
+      "exit": -9,
+      "init": 1,
+      "io": {
+        "rchar": 9475590,
+        "read_bytes": 0,
+        "wchar": 4960061,
+        "write_bytes": 5013504
+      },
+      "maxrss_mib": 322.3,
+      "result": "oom-killed",
+      "samples": [
+        [
+          1.0,
+          183.5,
+          0,
+          90112,
+          0,
+          null,
+          163.6
+        ],
+        [
+          2.0,
+          200.1,
+          0,
+          98304,
+          8192,
+          null,
+          180.5
+        ],
+        [
+          3.0,
+          229.2,
+          0,
+          344064,
+          253952,
+          null,
+          209.6
+        ],
+        [
+          4.0,
+          278.7,
+          0,
+          5013504,
+          4923392,
+          32660,
+          263.7
+        ]
+      ],
+      "tail": [
+        "Linting of module Zab_new",
+        "Linting of module MC_tlx_Zab_new",
+        "Starting... (2026-11-29 10:27:21)",
+        "Computing initial states...",
+        "Finished computing initial states: 1 distinct state generated at 2026-11-29 10:27:21.",
+        "Progress(27) at 2026-11-29 10:27:24: 66,423 states generated (398,538 s/min), 32,660 distinct states found (195,960 ds/min), 8,247 states left on queue."
+      ],
+      "tlc_memory": "228MB heap and 128MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+      "wall_s": 4.405
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        53.88
+      ],
+      "wall_s": [
+        4.405
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

@@ -1,0 +1,598 @@
+{
+  "key": {
+    "args": [
+      "-compile",
+      "-tlc"
+    ],
+    "cgroup_mib": null,
+    "content_digest": "a17f28069248a00e743d89be5c8a2c9c3f30f2b71604fab7740c1bbc612f8d53",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-compile",
+    "model": "ext/mongo/MCMongoReplReconfig",
+    "revision": "e5dffafd5419e069ccd854d7aa674d18631eea15",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "new",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": "28ea5005f96bee9c3ab4361a",
+    "category": [
+      "diagnostic",
+      "external",
+      "compiled",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [
+        "-compile",
+        "-tlc"
+      ],
+      "cgroup_mib": null,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": "new"
+    },
+    "content_digest": "a17f28069248a00e743d89be5c8a2c9c3f30f2b71604fab7740c1bbc612f8d53",
+    "counts": {
+      "depth": 30,
+      "distinct": 2413165,
+      "generated": 41496087,
+      "result": "success"
+    },
+    "date": "2026-11-29 10:27:02",
+    "id": "625a63f7456063d2859babe1",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-shanghai-5, spot 0.1584 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 83.84,
+      "instructions": null,
+      "rss_mib": 801.5,
+      "wall_s": 6.013
+    },
+    "mode": "-compile",
+    "model": "ext/mongo/MCMongoReplReconfig",
+    "provenance": {
+      "legacy": false,
+      "pointer": "/measurement",
+      "revision_source": "cloud receipt 20261128-181927-364d7c7-tencent-x86_64",
+      "source": "bench/records/3b4e4a4308d2eaa729bbbf9d442c48c84718e978e9275bd5793560a265993c9d.json"
+    },
+    "raw_result": {
+      "cmd": "/home/ubuntu/tlx/third_party/external/mongo/Replication/MongoReplReconfig/MCMongoReplReconfig.tla -config /home/ubuntu/tlx/third_party/external/mongo/Replication/MongoReplReconfig/MCMongoReplReconfig.cfg -compile -tlc -workers 16 -progress -metadir /tmp/tlx-disk-t36b1403/states -stats json=/tmp/tlx-disk-t36b1403/stats.json",
+      "compatibility": true,
+      "content_digest": "a17f28069248a00e743d89be5c8a2c9c3f30f2b71604fab7740c1bbc612f8d53",
+      "cpu_s": 83.84,
+      "depth": 30,
+      "diagnostic": true,
+      "disk_peak_bytes": 0,
+      "distinct": 2413165,
+      "exit": 0,
+      "generated": 41496087,
+      "io": {
+        "rchar": 838693,
+        "read_bytes": 1404928,
+        "wchar": 170742,
+        "write_bytes": 184320
+      },
+      "left": 0,
+      "maxrss_mib": 801.5,
+      "result": "success",
+      "samples": [
+        [
+          1.0,
+          378.9,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          2.0,
+          466.3,
+          0,
+          114688,
+          0,
+          null,
+          null
+        ],
+        [
+          3.0,
+          530.9,
+          0,
+          114688,
+          0,
+          null,
+          null
+        ],
+        [
+          4.0,
+          675.9,
+          1404928,
+          184320,
+          0,
+          1597385,
+          null
+        ],
+        [
+          5.0,
+          745.9,
+          1404928,
+          184320,
+          0,
+          1597385,
+          null
+        ]
+      ],
+      "stats": {
+        "action_properties": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 41496080
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 8.532865
+            },
+            "fully_native": 41496080,
+            "name": "NeverRollbackCommitted",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          }
+        ],
+        "actions": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 2.108933
+            },
+            "fully_native": 2413165,
+            "name": "BecomeLeaderAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1759092
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.054611
+            },
+            "fully_native": 2413165,
+            "name": "ClientRequestAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2442924
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.395659
+            },
+            "fully_native": 2413165,
+            "name": "GetEntryAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2168699
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.879177
+            },
+            "fully_native": 2413165,
+            "name": "RollbackEntriesAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 774144
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 3.952887
+            },
+            "fully_native": 2413165,
+            "name": "ReconfigAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 9497508
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 2.411269
+            },
+            "fully_native": 2413165,
+            "name": "SendConfigAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 4957636
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.952227
+            },
+            "fully_native": 2413165,
+            "name": "CommitEntryAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 912089
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.832257
+            },
+            "fully_native": 2413165,
+            "name": "ShutDownAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 629263
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 2413165
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 5.222591
+            },
+            "fully_native": 2413165,
+            "name": "UpdateTermsAction",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 18354725
+          }
+        ],
+        "counters": {
+          "decodes": 0,
+          "def_evals": 175,
+          "def_evals_primed": 0,
+          "encodes": 0,
+          "fingerprints": 41496087,
+          "fp_inserts": 2894063,
+          "fp_new": 2413162,
+          "fp_probes": 4850733,
+          "generated": 41496080,
+          "sampled_units": 301652,
+          "traces": 0,
+          "units": 2413165
+        },
+        "interrupted": false,
+        "invariants": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 9948830
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.717909
+            },
+            "fully_native": 9948830,
+            "name": "ElectionSafety",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 41496080
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 6.145149
+            },
+            "fully_native": 41496080,
+            "name": "constraint_0",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          }
+        ],
+        "memory": {
+          "accounted at search end": 431726968,
+          "accounted peak (sampled)": 445069312,
+          "archive memory limit (-maxmem / 4)": 4090110464,
+          "archive peak (for resuming)": 187224064,
+          "archived states (for resuming)": 2413165,
+          "budget (-maxmem)": 16360441856,
+          "budget pressure stage": "0 (within the budget)",
+          "fingerprint set peak (growing: both tables)": 40383296,
+          "fingerprint set table": 26877952,
+          "fingerprint set touched (est.)": 26877952,
+          "frontier peak (blocks)": 72331264,
+          "frontier peak tasks (est.)": 620447,
+          "peak RSS": 840462336,
+          "representative candidates (VIEW/SYMMETRY, peak)": 63877200,
+          "trace log": 204472320,
+          "trace log entries": 12361995
+        },
+        "phases": {
+          "C build -O2": 1.731731,
+          "C build -O2 cache": "miss",
+          "C generation": 0.000975,
+          "C source bytes": 102462,
+          "IR lowering": 0.001814,
+          "IR verification": 9.2e-05,
+          "JIT code bytes": 34722,
+          "JIT compile": 0.010858,
+          "action runs fell back to the interpreter": 0,
+          "archive retention": "kept: action BecomeLeaderAction (#0): a value of currentTerm can fall outside its layout shape",
+          "auto symmetry analysis": 2.7e-05,
+          "fpset entries": 2413165,
+          "fpset growing": 0.0289,
+          "fpset grows": 2,
+          "fpset limit (slots)": 2556314944,
+          "fpset load": "57.53%",
+          "fpset slots": 4194304,
+          "front end (parse, sema, cfg)": 0.041103,
+          "initial states": 0.000211,
+          "model build (lowering, C generation)": 0.014553,
+          "model builds": 1,
+          "native -O2 load": 0.000129,
+          "native -O2 ready at (since start)": 3.30725,
+          "native JIT ready at (since start)": 0.072319,
+          "pre-run": 0.010964,
+          "pre-run states": 1095,
+          "search": 5.920405,
+          "search runs": 1,
+          "state words": 32,
+          "total": 5.996196
+        },
+        "sample_every": 8,
+        "time_est_s": {
+          "constraint": 4.716072,
+          "decode": 0.0,
+          "encode": 0.0,
+          "fingerprint": 46.668282,
+          "fpset": 0.277237,
+          "invariants": 1.032276,
+          "successor": 11.504189,
+          "transition": 3.994484,
+          "unit": 1.655397
+        },
+        "units_time_est_s": 105.053473,
+        "workers": [
+          {
+            "barrier_s": 0.329159,
+            "idle_s": 0.0,
+            "life_s": 5.917821,
+            "units": 158072
+          },
+          {
+            "barrier_s": 0.354995,
+            "idle_s": 0.0,
+            "life_s": 5.917858,
+            "units": 135750
+          },
+          {
+            "barrier_s": 0.25646,
+            "idle_s": 0.0,
+            "life_s": 5.917669,
+            "units": 168984
+          },
+          {
+            "barrier_s": 0.314532,
+            "idle_s": 0.0,
+            "life_s": 5.917735,
+            "units": 184611
+          },
+          {
+            "barrier_s": 0.144226,
+            "idle_s": 0.0,
+            "life_s": 5.917453,
+            "units": 150060
+          },
+          {
+            "barrier_s": 0.346281,
+            "idle_s": 0.0,
+            "life_s": 5.917407,
+            "units": 113905
+          },
+          {
+            "barrier_s": 0.39559,
+            "idle_s": 0.0,
+            "life_s": 5.917245,
+            "units": 132948
+          },
+          {
+            "barrier_s": 0.331584,
+            "idle_s": 0.0,
+            "life_s": 5.917774,
+            "units": 155241
+          },
+          {
+            "barrier_s": 0.351145,
+            "idle_s": 0.0,
+            "life_s": 5.917327,
+            "units": 151639
+          },
+          {
+            "barrier_s": 0.309646,
+            "idle_s": 0.0,
+            "life_s": 5.917488,
+            "units": 170185
+          },
+          {
+            "barrier_s": 0.321899,
+            "idle_s": 0.0,
+            "life_s": 5.917586,
+            "units": 131064
+          },
+          {
+            "barrier_s": 0.336152,
+            "idle_s": 0.0,
+            "life_s": 5.91772,
+            "units": 134531
+          },
+          {
+            "barrier_s": 0.317351,
+            "idle_s": 0.0,
+            "life_s": 5.917382,
+            "units": 146144
+          },
+          {
+            "barrier_s": 0.298956,
+            "idle_s": 0.0,
+            "life_s": 5.917556,
+            "units": 156079
+          },
+          {
+            "barrier_s": 0.329116,
+            "idle_s": 0.0,
+            "life_s": 5.917633,
+            "units": 169337
+          },
+          {
+            "barrier_s": 0.338434,
+            "idle_s": 0.0,
+            "life_s": 5.917478,
+            "units": 154615
+          }
+        ]
+      },
+      "tail": [
+        "  because two distinct states had the same fingerprint:",
+        "  calculated (optimistic):  val = 5.1E-6",
+        "41496087 states generated, 2413165 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 30.",
+        "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 13 and the 95th percentile is 4).",
+        "Finished in 05s at (2026-11-29 10:27:31)"
+      ],
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "wall_s": 6.013
+    },
+    "revision": "e5dffafd5419e069ccd854d7aa674d18631eea15",
+    "samples": {
+      "cpu_s": [
+        83.84
+      ],
+      "wall_s": [
+        6.013
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

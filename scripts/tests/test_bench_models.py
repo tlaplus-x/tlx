@@ -48,6 +48,24 @@ class ModelContracts(unittest.TestCase):
         with patch('corpus.models', return_value=[]), self.assertRaisesRegex(SystemExit, 'unknown scaling model'):
             models.scale_models(['unknown'])
 
+    def test_scale_models_resolves_exhaustive_external_models(self):
+        fixture = {'ext/alpha-zk/MC_tlx_Zab_new': {
+            'id': 'ext/alpha-zk/MC_tlx_Zab_new', 'tla': 'ext/MC_tlx_Zab_new.tla',
+            'cfg': 'ext/MC_tlx_Zab_new.cfg', 'cwd': 'ext/alpha-zk', 'features': [],
+            'tlc_args': ['-fp', '0'], 'tlc': {}}}
+        with patch('corpus.models', return_value=[]), \
+                patch.object(models, 'oracle', return_value=dict(fixture)) as oracle:
+            self.assertEqual(models.scale_models(['ext/alpha-zk/MC_tlx_Zab_new']), fixture)
+        oracle.assert_called_once_with(['ext/alpha-zk/MC_tlx_Zab_new'], stage=False)
+
+    def test_scale_models_rejects_external_simulation_and_unknown_models(self):
+        simulation = {'ext/r/Sim': {'id': 'ext/r/Sim', 'flags': ['-simulate'], 'tlc': {}}}
+        for resolved in (simulation, {}):
+            with self.subTest(resolved=resolved), patch('corpus.models', return_value=[]), \
+                    patch.object(models, 'oracle', return_value=dict(resolved)), \
+                    self.assertRaisesRegex(SystemExit, 'unknown scaling model'):
+                models.scale_models(['ext/r/Sim'])
+
     def test_external_selection_preserves_manifest_order(self):
         fixture = [{'id': 'ext/r/z'}, {'id': 'ext/r/a'}]
         with patch('corpus.external_models', return_value=fixture):

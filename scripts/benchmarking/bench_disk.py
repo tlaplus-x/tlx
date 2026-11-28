@@ -430,6 +430,10 @@ def run_tlx(m, binary, args, timeout, env, cg_mib=None):
         try:
             with open(stats) as stream:
                 r["stats"] = json.load(stream)
+            # The layout dump and its per-tier counters are JIT tuning text
+            # (megabytes on a long bounded run), not measurement evidence.
+            for key in [k for k in r["stats"] if k == "sections" or k.startswith("adaptive_tiers")]:
+                r["stats"].pop(key)
             r["stats"].pop("levels", None)
         except (OSError, ValueError):
             pass
@@ -528,9 +532,29 @@ def run(a):
         run_bins(a, bins)
 
 
+def annotate(r, label, digest, version):
+    """Record the disk lane's per-run metadata in `r` and return it.
+
+    The `mem` item calibrates `P`: one sample, no warm-up, and the `-stats`
+    hook on. It is diagnostic evidence, never a headline timing, and it has no
+    memory cap, so it is not `beyond-memory` either. Every run states the input
+    identity and TLC version the report's baselines and cross-release pairing
+    check."""
+    if not isinstance(r, dict):
+        return r
+    if label.endswith(" mem") and not label.startswith("TLC"):
+        r["diagnostic"] = True
+    if digest is not None and r.get("content_digest") is None:
+        r["content_digest"] = digest
+    if version and r.get("tlc_version") is None:
+        r["tlc_version"] = version
+    return r
+
+
 def run_bins(a, bins):
     from benchmarking.models import scale_models
-    from benchmarking.machine import machine_desc, git_commit, mem_bytes
+    from benchmarking.machine import machine_desc, git_commit, mem_bytes, tla2tools_info
+    from benchmarking.baselines import content_digest
     from bench import HISTORY
     w = a.workers or os.cpu_count() or 1
     paths = {n: os.path.join(ROOT, p) for n, p in bins}
@@ -562,9 +586,11 @@ def run_bins(a, bins):
           f"{os.path.relpath(out, ROOT)}", flush=True)
     base = a.args.split() + ["-workers", str(w)]
     tlc_timeout = a.tlc_timeout or a.timeout
+    version = tla2tools_info().get("revision")
     for k, m in ms.items():
         rec = models.setdefault(k, {})
         runs = rec.setdefault("runs", {})
+        digest = content_digest(m) if m.get("tla") and m.get("cfg") else None
 
         def do(label, f):
             if label in runs and not a.force and not label.startswith("TLC"):
@@ -574,6 +600,8 @@ def run_bins(a, bins):
             except (OSError, subprocess.SubprocessError) as e:
                 # (E.g. no control groups here: the other runs go on.)
                 r = {"result": "bench-error", "error": str(e)}
+            if isinstance(r, dict):
+                annotate(r, label, digest, version)
             runs[label] = r
             print(f"  {k:<50} {label:<16} {describe(r)}", flush=True)
             save()

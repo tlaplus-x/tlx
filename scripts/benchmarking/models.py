@@ -306,11 +306,14 @@ SCALE_DEFAULT = [
 
 
 def scale_models(ids):
-    """{id: model} of `scale`: bench/<name> (SCALE_CFGS) or an exhaustive
-    model of the Examples manifests (any runtime)."""
+    """{id: model} of `scale`: bench/<name> (SCALE_CFGS), an exhaustive model
+    of the Examples manifests, or an exhaustive external model
+    (`ext/<repo>/<name>`, corpus/external.json)."""
     import corpus
     known = ({m["id"]: m for m in corpus.models(float("inf"))}
              if any(mid not in SCALE_CFGS for mid in ids) else {})
+    ext = (oracle([k for k in ids if k.startswith(EXTERNAL_PREFIX)], stage=False)
+           if any(k.startswith(EXTERNAL_PREFIX) for k in ids) else {})
     out = {}
     for k in ids:
         if k in SCALE_CFGS:
@@ -318,8 +321,13 @@ def scale_models(ids):
                       "cfg": os.path.join(ROOT, "bench", "scaling", k.split("/", 1)[1] + ".cfg"), "features": [], "flags": []}
         elif k in known and not known[k]["flags"]:
             out[k] = known[k]
+        elif k in ext and not ext[k].get("flags"):
+            # (The oracle entry carries the manifest's declared run layout, so
+            # an external model keeps its cwd, inputs and TLC arguments.)
+            out[k] = ext[k]
         else:
-            sys.exit(f"unknown scaling model {k} (bench/<name> of {', '.join(SCALE_CFGS)}, or an exhaustive manifest model)")
+            sys.exit(f"unknown scaling model {k} (bench/<name> of {', '.join(SCALE_CFGS)}, "
+                     "an exhaustive manifest model, or an exhaustive external model)")
     return out
 
 

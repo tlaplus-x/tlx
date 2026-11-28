@@ -1,0 +1,136 @@
+{
+  "key": {
+    "args": [
+      "-Xmx256m",
+      "-XX:MaxDirectMemorySize=128m"
+    ],
+    "cgroup_mib": 200,
+    "content_digest": "53622c185e2c6ee016c3ee9c1d1727a7eb02ee349c590cce18775e759b84f915",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/mongo/MCMongoReplReconfig",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [
+        "-Xmx256m",
+        "-XX:MaxDirectMemorySize=128m"
+      ],
+      "cgroup_mib": 200,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "53622c185e2c6ee016c3ee9c1d1727a7eb02ee349c590cce18775e759b84f915",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "oom-killed"
+    },
+    "date": "2026-11-29 10:27:41",
+    "id": "f8979a2d057ca3d4b23dc58d",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 37.43,
+      "instructions": null,
+      "rss_mib": 219.5,
+      "wall_s": 3.004
+    },
+    "mode": "-tlc",
+    "model": "ext/mongo/MCMongoReplReconfig",
+    "provenance": {
+      "legacy": false,
+      "pointer": "/measurement",
+      "source": "bench/tlc-baselines/5b1ea646d4330c7354c099129889e0cc61c18f4e7732e1077bde9b4b8c13755c.json"
+    },
+    "raw_result": {
+      "cgroup_events": {
+        "high": 0,
+        "low": 0,
+        "max": 280,
+        "oom": 13,
+        "oom_group_kill": 0,
+        "oom_kill": 1
+      },
+      "cgroup_mib": 200,
+      "cgroup_peak_mib": 200.0,
+      "cmd": "-Xmx256m -XX:MaxDirectMemorySize=128m -workers 16",
+      "cpu_s": 37.43,
+      "disk_peak_bytes": 2260992,
+      "error": "rocessing of module Sequences\nSemantic processing of module FiniteSets\nSemantic processing of module TLC\nSemantic processing of module MongoReplReconfig\nSemantic processing of module MCMongoReplReconfig\nLinting of module MongoReplReconfig\nLinting of module MCMongoReplReconfig\nStarting... (2026-11-29 10:27:38)\nComputing initial states...\nComputed 2 initial states...\nComputed 4 initial states...\nFinished computing initial states: 7 states generated, with 3 of them distinct at 2026-11-29 10:27:38.\n",
+      "exit": -9,
+      "io": {
+        "rchar": 6185219,
+        "read_bytes": 0,
+        "wchar": 171330,
+        "write_bytes": 221184
+      },
+      "maxrss_mib": 219.5,
+      "result": "oom-killed",
+      "samples": [
+        [
+          1.0,
+          159.5,
+          0,
+          90112,
+          0,
+          null,
+          139.8
+        ],
+        [
+          2.0,
+          203.9,
+          0,
+          221184,
+          131072,
+          null,
+          183.7
+        ]
+      ],
+      "tail": [
+        "Linting of module MCMongoReplReconfig",
+        "Starting... (2026-11-29 10:27:38)",
+        "Computing initial states...",
+        "Computed 2 initial states...",
+        "Computed 4 initial states...",
+        "Finished computing initial states: 7 states generated, with 3 of them distinct at 2026-11-29 10:27:38."
+      ],
+      "tlc_memory": "228MB heap and 128MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+      "wall_s": 3.004
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        37.43
+      ],
+      "wall_s": [
+        3.004
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

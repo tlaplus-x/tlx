@@ -296,7 +296,13 @@ def mode_of(args):
     return '-compile' if '-compile' in args else '-interp' if '-interp' in args else '-tlc' if '-tlc' in args else 'default'
 
 
-def category_of(model, source, mode, workers, args=()):
+def category_of(model, source, mode, workers, args=(), cgroup_mib=None):
+    """The report categories of one row.
+
+    `beyond-memory` requires a memory cap that was actually in force: a
+    `-maxmem` argument, a control-group limit, or a source that names one. The
+    lane (`disk`) is not a category by itself - its unconstrained `mem` run is
+    the `P` calibration, not a run under memory pressure."""
     cats = ['external' if model.startswith('ext/') else 'corpus']
     if mode == '-compile':
         cats.append('compiled')
@@ -306,7 +312,7 @@ def category_of(model, source, mode, workers, args=()):
         cats.append('liveness')
     if workers > 1 or 'scal' in source or 'profile-' in source:
         cats.append('scaling')
-    if 'disk' in source or '-maxmem' in args or 'maxmem' in source:
+    if '-maxmem' in args or 'maxmem' in source or cgroup_mib is not None:
         cats.append('beyond-memory')
     if 'trace' in (source + model).lower():
         cats.append('trace-validation')
@@ -490,10 +496,10 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         wall = [s.get('wall_s') for s in raw['tlc_samples']]
         cpu = [s.get('cpu_s') for s in raw['tlc_samples']]
     diagnostic = (header.get('diagnostic') or header.get('kind') == 'profile'
-                  or raw.get('raw_stats') or '-stats' in args)
+                  or raw.get('diagnostic') or raw.get('raw_stats') or '-stats' in args)
     r = {'schema_version': VERSION, 'tool': raw.get('tool', 'tlc' if mode == '-tlc' else 'tlx'), 'model': model, 'mode': mode, 'workers': workers,
          'category': list(dict.fromkeys([*(raw.get('category') or []), *(['diagnostic'] if diagnostic else []),
-                                        *category_of(model or '', source, mode, workers, args)])),
+                                        *category_of(model or '', source, mode, workers, args, raw.get('cgroup_mib'))])),
          'revision': revision if revision is not None else header.get('commit'),
          'instance': instance_info(header.get('machine'), header.get('instance_type')),
          'date': raw.get('date') or header.get('date'),
@@ -561,6 +567,20 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         r['raw_result'] = {**sample_lists, **raw['raw_result']}
     elif 'tlc_samples' in raw:
         r['raw_result'] = {k: v for k, v in raw.items() if k != 'raw_result'}
+    elif header.get('kind') == 'disk':
+        # The disk lane's evidence is the run's own telemetry: `samples` are
+        # vectors (elapsed, RSS, I/O, spill bytes, states, cgroup MiB), plus
+        # `io`, `disk_peak_bytes`, `stats`, `cgroup_peak_mib`, `cgroup_events`,
+        # `tail` and `error`. Keep the whole run so retiring the raw history
+        # loses nothing a reader needs to verify spill, OOM and timeout rows;
+        # the `-stats` layout dump (`sections`) and its per-tier counters
+        # describe JIT tiering, not the measurement, and are megabytes on a
+        # long bounded run.
+        run = dict(raw)
+        if isinstance(run.get('stats'), dict):
+            run['stats'] = {k: v for k, v in run['stats'].items()
+                            if k != 'sections' and not k.startswith('adaptive_tiers')}
+        r['raw_result'] = {**sample_lists, **run}
     elif sample_lists or isinstance(raw.get('violated'), str):
         r['raw_result'] = dict(sample_lists)
     if 'raw_result' in r and 'violated' not in r['raw_result'] and isinstance(raw.get('violated'), str):

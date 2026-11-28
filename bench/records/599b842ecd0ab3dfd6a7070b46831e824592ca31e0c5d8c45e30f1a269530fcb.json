@@ -1,0 +1,6082 @@
+{
+  "key": {
+    "args": [
+      "-compile",
+      "-tlc",
+      "-maxmem",
+      "302M"
+    ],
+    "cgroup_mib": null,
+    "content_digest": "c11afebba09329de45e9603c22bb50d4b65ef965ebe32a725f7000d6e33599db",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-compile",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new",
+    "revision": "e5dffafd5419e069ccd854d7aa674d18631eea15",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "new",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": "d6a777653e7e90673154b679",
+    "category": [
+      "external",
+      "compiled",
+      "scaling",
+      "beyond-memory"
+    ],
+    "configuration": {
+      "args": [
+        "-compile",
+        "-tlc",
+        "-maxmem",
+        "302M"
+      ],
+      "cgroup_mib": null,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": "new"
+    },
+    "content_digest": "c11afebba09329de45e9603c22bb50d4b65ef965ebe32a725f7000d6e33599db",
+    "counts": {
+      "depth": 54,
+      "distinct": 1057386,
+      "generated": 2475698,
+      "result": "success"
+    },
+    "date": "2026-11-29 10:27:02",
+    "id": "a2186a138aef49fd9d13b29d",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-shanghai-5, spot 0.1584 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 88.79,
+      "instructions": null,
+      "rss_mib": 343.7,
+      "wall_s": 8.413
+    },
+    "mode": "-compile",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new",
+    "provenance": {
+      "legacy": false,
+      "pointer": "/measurement",
+      "revision_source": "cloud receipt 20261128-181927-364d7c7-tencent-x86_64",
+      "source": "bench/records/599b842ecd0ab3dfd6a7070b46831e824592ca31e0c5d8c45e30f1a269530fcb.json"
+    },
+    "raw_result": {
+      "cmd": "/home/ubuntu/tlx/third_party/external/alpha-zk/MC_tlx_Zab_new.tla -config /home/ubuntu/tlx/third_party/external/alpha-zk/MC_tlx_Zab_new.cfg -compile -tlc -workers 16 -maxmem 302M -progress -metadir /tmp/tlx-disk-pry8x5jv/states -stats json=/tmp/tlx-disk-pry8x5jv/stats.json",
+      "compatibility": true,
+      "content_digest": "c11afebba09329de45e9603c22bb50d4b65ef965ebe32a725f7000d6e33599db",
+      "cpu_s": 88.79,
+      "depth": 54,
+      "disk_peak_bytes": 299565056,
+      "distinct": 1057386,
+      "exit": 0,
+      "generated": 2475698,
+      "init": 1,
+      "io": {
+        "rchar": 94477,
+        "read_bytes": 0,
+        "wchar": 299562162,
+        "write_bytes": 299565056
+      },
+      "left": 0,
+      "maxrss_mib": 343.7,
+      "result": "success",
+      "samples": [
+        [
+          1.0,
+          39.1,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          2.0,
+          272.3,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          3.0,
+          313.4,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          4.0,
+          299.3,
+          0,
+          77717504,
+          77717504,
+          null,
+          null
+        ],
+        [
+          5.0,
+          240.0,
+          0,
+          122417152,
+          122417152,
+          437211,
+          null
+        ],
+        [
+          6.0,
+          244.0,
+          0,
+          171200512,
+          171200512,
+          437211,
+          null
+        ],
+        [
+          7.0,
+          236.4,
+          0,
+          227827712,
+          227827712,
+          437211,
+          null
+        ],
+        [
+          8.0,
+          282.2,
+          0,
+          299565056,
+          299565056,
+          437211,
+          null
+        ]
+      ],
+      "stats": {
+        "action_properties": [],
+        "actions": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.253991
+            },
+            "fully_native": 1057386,
+            "name": "UpdateLeader #0",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 15643
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.188323
+            },
+            "fully_native": 1057386,
+            "name": "UpdateLeader #1",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 15504
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.195345
+            },
+            "fully_native": 1057386,
+            "name": "UpdateLeader #2",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 15839
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.179377
+            },
+            "fully_native": 1057386,
+            "name": "FollowLeader #3",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 18530
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.200905
+            },
+            "fully_native": 1057386,
+            "name": "FollowLeader #4",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 15581
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.206838
+            },
+            "fully_native": 1057386,
+            "name": "FollowLeader #5",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 15920
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.512962,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #6",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.541435,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #7",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.522845,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #8",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.514505,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #9",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.51813,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #10",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.507954,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #11",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.481892,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #12",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.452758,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #13",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.465719,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Timeout #14",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.507188,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "Restart #15",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 4020
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.524416,
+              "native": 0.0
+            },
+            "fully_native": 1051622,
+            "name": "Restart #16",
+            "region_errors": 0,
+            "region_evals": 3716,
+            "successors": 4020
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.506838,
+              "native": 0.0
+            },
+            "fully_native": 1051622,
+            "name": "Restart #17",
+            "region_errors": 0,
+            "region_evals": 3716,
+            "successors": 4020
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.170552
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #18",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.187579
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #19",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13708
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.231527
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #20",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13016
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.211791
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #21",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 12281
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.161743
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #22",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.203574
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #23",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13139
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.202042
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #24",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 11397
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.203847
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #25",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13391
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.160009
+            },
+            "fully_native": 1057386,
+            "name": "ConnectAndFollowerSendCEPOCH #26",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.607547,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #27",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.592181,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #28",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13734
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.552938,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #29",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 12990
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.557926,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #30",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 11448
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.557134,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #31",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.610067,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #32",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 12550
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.561793,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #33",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 11126
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.55877,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #34",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 12846
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.515037,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessCEPOCH #35",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.571663,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #36",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.572106,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #37",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 11845
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.549229,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #38",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 11862
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.569026,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #39",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 14393
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.5258,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #40",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.618362,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #41",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13366
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.556644,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #42",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 13576
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.602825,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #43",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 12999
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.541399,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWEPOCH #44",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.46751,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKEPOCH #45",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 13528,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1041810,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.357913,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.523524,
+              "native": 0.0
+            },
+            "fully_native": 1040910,
+            "name": "LeaderProcessACKEPOCH #46",
+            "region_errors": 13528,
+            "region_evals": 42336,
+            "successors": 14459
+          },
+          {
+            "calls": {
+              "fallback": 12839,
+              "interp": 3168,
+              "ir": 0,
+              "mixed": 1041379,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.321822,
+              "interp": 0.004345,
+              "ir": 0.0,
+              "mixed": 0.559265,
+              "native": 0.0
+            },
+            "fully_native": 1040659,
+            "name": "LeaderProcessACKEPOCH #47",
+            "region_errors": 12839,
+            "region_evals": 40036,
+            "successors": 13609
+          },
+          {
+            "calls": {
+              "fallback": 11648,
+              "interp": 3104,
+              "ir": 0,
+              "mixed": 1042634,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.170245,
+              "interp": 0.004265,
+              "ir": 0.0,
+              "mixed": 0.527731,
+              "native": 0.0
+            },
+            "fully_native": 1042425,
+            "name": "LeaderProcessACKEPOCH #48",
+            "region_errors": 11648,
+            "region_evals": 33856,
+            "successors": 11898
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.531478,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKEPOCH #49",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 12307,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1043031,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.252086,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.551564,
+              "native": 0.0
+            },
+            "fully_native": 1042347,
+            "name": "LeaderProcessACKEPOCH #50",
+            "region_errors": 12307,
+            "region_evals": 38112,
+            "successors": 13032
+          },
+          {
+            "calls": {
+              "fallback": 11535,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1043803,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.137662,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.529061,
+              "native": 0.0
+            },
+            "fully_native": 1043562,
+            "name": "LeaderProcessACKEPOCH #51",
+            "region_errors": 11535,
+            "region_evals": 33320,
+            "successors": 11809
+          },
+          {
+            "calls": {
+              "fallback": 12520,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1042818,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 1.303086,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.561857,
+              "native": 0.0
+            },
+            "fully_native": 1041930,
+            "name": "LeaderProcessACKEPOCH #52",
+            "region_errors": 12520,
+            "region_evals": 39580,
+            "successors": 13432
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.516764,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKEPOCH #53",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.60619,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #54",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.611962,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #55",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 34452
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.591271,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #56",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 39207
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.71605,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #57",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 50450
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.529445,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #58",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.629146,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #59",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 44470
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.607249,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #60",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 44897
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.588238,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #61",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 41542
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.536468,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessNEWLEADER #62",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.214996
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #63",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.206038
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #64",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 18952
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.215545
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #65",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 22016
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.247031
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #66",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 28517
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.184119
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #67",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.215804
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #68",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 24991
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.229108
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #69",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 25243
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.199927
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #70",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 23292
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.203693
+            },
+            "fully_native": 1057386,
+            "name": "FollowerProcessNEWLEADERAfterUpdatingHistory #71",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.550973,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKLD #72",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.248634,
+              "native": 0.0
+            },
+            "fully_native": 1019576,
+            "name": "LeaderProcessACKLD #73",
+            "region_errors": 0,
+            "region_evals": 35762,
+            "successors": 35854
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.079432,
+              "native": 0.0
+            },
+            "fully_native": 1024333,
+            "name": "LeaderProcessACKLD #74",
+            "region_errors": 0,
+            "region_evals": 31005,
+            "successors": 31028
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4256,
+              "ir": 0,
+              "mixed": 1053130,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.011268,
+              "ir": 0.0,
+              "mixed": 1.004751,
+              "native": 0.0
+            },
+            "fully_native": 1030931,
+            "name": "LeaderProcessACKLD #75",
+            "region_errors": 0,
+            "region_evals": 22199,
+            "successors": 22342
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.544411,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKLD #76",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.11277,
+              "native": 0.0
+            },
+            "fully_native": 1026998,
+            "name": "LeaderProcessACKLD #77",
+            "region_errors": 0,
+            "region_evals": 28340,
+            "successors": 28363
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 3168,
+              "ir": 0,
+              "mixed": 1054218,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.004171,
+              "ir": 0.0,
+              "mixed": 1.06154,
+              "native": 0.0
+            },
+            "fully_native": 1026844,
+            "name": "LeaderProcessACKLD #78",
+            "region_errors": 0,
+            "region_evals": 27374,
+            "successors": 27444
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.180437,
+              "native": 0.0
+            },
+            "fully_native": 1024214,
+            "name": "LeaderProcessACKLD #79",
+            "region_errors": 0,
+            "region_evals": 31124,
+            "successors": 31178
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.524437,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACKLD #80",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.52668,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #81",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.559467,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #82",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 36385
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.613163,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #83",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 43820
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 3200,
+              "ir": 0,
+              "mixed": 1054186,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.005987,
+              "ir": 0.0,
+              "mixed": 0.6013,
+              "native": 0.0
+            },
+            "fully_native": 1054186,
+            "name": "FollowerProcessCOMMITLD #84",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 58886
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.559924,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #85",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.668621,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #86",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 54717
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.629294,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #87",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 52225
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 3136,
+              "ir": 0,
+              "mixed": 1054250,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.004754,
+              "ir": 0.0,
+              "mixed": 0.621864,
+              "native": 0.0
+            },
+            "fully_native": 1054250,
+            "name": "FollowerProcessCOMMITLD #88",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 50578
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.523667,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMITLD #89",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 2048,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.619242,
+              "native": 0.0
+            },
+            "fully_native": 1039157,
+            "name": "LeaderProcessRequest #90",
+            "region_errors": 0,
+            "region_evals": 16181,
+            "successors": 16260
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 9600,
+              "mixed": 1047786,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.007536,
+              "mixed": 0.715491,
+              "native": 0.0
+            },
+            "fully_native": 1016478,
+            "name": "LeaderProcessRequest #91",
+            "region_errors": 0,
+            "region_evals": 31308,
+            "successors": 31816
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 3168,
+              "mixed": 1054218,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.001487,
+              "mixed": 0.633866,
+              "native": 0.0
+            },
+            "fully_native": 1028654,
+            "name": "LeaderProcessRequest #92",
+            "region_errors": 0,
+            "region_evals": 25564,
+            "successors": 25718
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.232851
+            },
+            "fully_native": 1057386,
+            "name": "LeaderBroadcastPROPOSE #93",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 32306
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.32909
+            },
+            "fully_native": 1057386,
+            "name": "LeaderBroadcastPROPOSE #94",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 56051
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.278263
+            },
+            "fully_native": 1057386,
+            "name": "LeaderBroadcastPROPOSE #95",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 44868
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.579105,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #96",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.579049,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #97",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 36595
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.655934,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #98",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 43033
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.660968,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #99",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 76367
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.574509,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #100",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.688757,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #101",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 74895
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.651161,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #102",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 60008
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.59336,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #103",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 58144
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.57369,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessPROPOSE #104",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.532723,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #105",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 3200,
+              "ir": 0,
+              "mixed": 1054186,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.003595,
+              "ir": 0.0,
+              "mixed": 0.682581,
+              "native": 0.0
+            },
+            "fully_native": 1054186,
+            "name": "LeaderProcessACK #106",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 76189
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.599393,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #107",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 59566
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.589267,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #108",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 35225
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.519778,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #109",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.681346,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #110",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 65590
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.56137,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #111",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 33154
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 3200,
+              "ir": 0,
+              "mixed": 1054186,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.003566,
+              "ir": 0.0,
+              "mixed": 0.65674,
+              "native": 0.0
+            },
+            "fully_native": 1054186,
+            "name": "LeaderProcessACK #112",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 83681
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.546083,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "LeaderProcessACK #113",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.560665,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #114",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.590351,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #115",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 31354
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.571912,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #116",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 22101
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.711571,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #117",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 58991
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.511449,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #118",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.686144,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #119",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 67738
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.602826,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #120",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 45913
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.589346,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #121",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 52302
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 2048,
+              "ir": 0,
+              "mixed": 1055338,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.65171,
+              "native": 0.0
+            },
+            "fully_native": 1055338,
+            "name": "FollowerProcessCOMMIT #122",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.282201
+            },
+            "fully_native": 1057386,
+            "name": "FilterNonexistentMessage #123",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.267551
+            },
+            "fully_native": 1057386,
+            "name": "FilterNonexistentMessage #124",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 1057386
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.260704
+            },
+            "fully_native": 1057386,
+            "name": "FilterNonexistentMessage #125",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          }
+        ],
+        "counters": {
+          "decodes": 82265,
+          "def_evals": 225242,
+          "def_evals_primed": 0,
+          "encodes": 78123,
+          "fingerprints": 2475698,
+          "fp_inserts": 1065736,
+          "fp_new": 1057385,
+          "fp_probes": 1494603,
+          "generated": 2475697,
+          "sampled_units": 132179,
+          "traces": 0,
+          "units": 1057386
+        },
+        "interrupted": false,
+        "invariants": [],
+        "memory": {
+          "accounted at search end": 46975828,
+          "accounted peak (sampled)": 192225998,
+          "archive memory limit (-maxmem / 4)": 79167488,
+          "archive peak (for resuming)": 72671118,
+          "archived states (for resuming)": 1057386,
+          "budget (-maxmem)": 316669952,
+          "budget pressure stage": "1 (archive to disk, or dropped with -spill off; memo tables shrunk)",
+          "evaluation caches: allowance per thread (-maxmem / 8 / workers)": 2473984,
+          "fingerprint set peak (growing: both tables)": 21869376,
+          "fingerprint set table": 13456192,
+          "fingerprint set touched (est.)": 13456192,
+          "frontier peak (blocks)": 88641792,
+          "frontier peak tasks (est.)": 129665,
+          "memo tables (all threads; peak)": 26324832,
+          "peak RSS": 360386560,
+          "representative candidates (VIEW/SYMMETRY, peak)": 42384760,
+          "trace log": 25165824,
+          "trace log entries": 1057386
+        },
+        "native_regions_1": [
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 0,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 1,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 2,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 3,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 4,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 5,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 6,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 7,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Timeout",
+            "id": 8,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 9,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 3716,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 10,
+            "operation": "Interp Except",
+            "time_s": 0.01072677
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 3716,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 11,
+            "operation": "Interp Except",
+            "time_s": 0.005845686
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 12,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 13,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 14,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 15,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 16,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 17,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 18,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 19,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessCEPOCH",
+            "id": 20,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 21,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 22,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 23,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 24,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 25,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 26,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 27,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 28,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 29,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 30,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 31,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 32,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 33,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 34,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 35,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 36,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 37,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWEPOCH",
+            "id": 38,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 39,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 40,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 41,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 42,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 43,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 44,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 45,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 46,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 47,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 48,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 49,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 7688,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 50,
+            "operation": "Interp Except",
+            "time_s": 0.14134473
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 7688,
+            "context": "Action",
+            "errors": 7039,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 51,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.034865938
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6740,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 52,
+            "operation": "Interp Except",
+            "time_s": 0.120959187
+          },
+          {
+            "arguments": [],
+            "calls": 6740,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 53,
+            "operation": "Interp Except",
+            "time_s": 0.083945771
+          },
+          {
+            "arguments": [],
+            "calls": 6740,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 54,
+            "operation": "Interp Except",
+            "time_s": 0.136455102
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6740,
+            "context": "Action",
+            "errors": 6489,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 55,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.026327251
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 56,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 57,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 58,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 59,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 60,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 7100,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 61,
+            "operation": "Interp Except",
+            "time_s": 0.137583019
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 7100,
+            "context": "Action",
+            "errors": 6570,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 62,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.027120688
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6459,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 63,
+            "operation": "Interp Except",
+            "time_s": 0.119129444
+          },
+          {
+            "arguments": [],
+            "calls": 6459,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 64,
+            "operation": "Interp Except",
+            "time_s": 0.090416151
+          },
+          {
+            "arguments": [],
+            "calls": 6459,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 65,
+            "operation": "Interp Except",
+            "time_s": 0.129073194
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6459,
+            "context": "Action",
+            "errors": 6269,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 66,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.024906717
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 67,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 68,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 69,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 70,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 71,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6786,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 72,
+            "operation": "Interp Except",
+            "time_s": 0.125377323
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6786,
+            "context": "Action",
+            "errors": 6691,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 73,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.027104362
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 5071,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 74,
+            "operation": "Interp Except",
+            "time_s": 0.096314755
+          },
+          {
+            "arguments": [],
+            "calls": 5071,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 75,
+            "operation": "Interp Except",
+            "time_s": 0.062144797
+          },
+          {
+            "arguments": [],
+            "calls": 5071,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 76,
+            "operation": "Interp Except",
+            "time_s": 0.099071983
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 5071,
+            "context": "Action",
+            "errors": 4957,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 77,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.019805291
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 78,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 79,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 80,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 81,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 82,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 83,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 84,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 85,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 86,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 87,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 88,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 89,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 90,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 91,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 92,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 93,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6926,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 94,
+            "operation": "Interp Except",
+            "time_s": 0.136902925
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6926,
+            "context": "Action",
+            "errors": 6766,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 95,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.026546886
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6065,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 96,
+            "operation": "Interp Except",
+            "time_s": 0.086427755
+          },
+          {
+            "arguments": [],
+            "calls": 6065,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 97,
+            "operation": "Interp Except",
+            "time_s": 0.077872134
+          },
+          {
+            "arguments": [],
+            "calls": 6065,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 98,
+            "operation": "Interp Except",
+            "time_s": 0.113780522
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6065,
+            "context": "Action",
+            "errors": 5541,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 99,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.02070995
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 100,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 101,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 102,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 103,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 104,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6892,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 105,
+            "operation": "Interp Except",
+            "time_s": 0.127790999
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6892,
+            "context": "Action",
+            "errors": 6730,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 106,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.026555888
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 4884,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 107,
+            "operation": "Interp Except",
+            "time_s": 0.082143887
+          },
+          {
+            "arguments": [],
+            "calls": 4884,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 108,
+            "operation": "Interp Except",
+            "time_s": 0.059650081
+          },
+          {
+            "arguments": [],
+            "calls": 4884,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 109,
+            "operation": "Interp Except",
+            "time_s": 0.090679302
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 4884,
+            "context": "Action",
+            "errors": 4805,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 110,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.018423477
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 111,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 112,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 113,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 114,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 115,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 7026,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 116,
+            "operation": "Interp Except",
+            "time_s": 0.12842155
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 7026,
+            "context": "Action",
+            "errors": 6797,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 117,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.030573689
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 6382,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 118,
+            "operation": "Interp Except",
+            "time_s": 0.101300481
+          },
+          {
+            "arguments": [],
+            "calls": 6382,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 119,
+            "operation": "Interp Except",
+            "time_s": 0.091888114
+          },
+          {
+            "arguments": [],
+            "calls": 6382,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 120,
+            "operation": "Interp Except",
+            "time_s": 0.121908971
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 6382,
+            "context": "Action",
+            "errors": 5723,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 121,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.021560459
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 122,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 123,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 124,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 125,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 126,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 127,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 128,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 129,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 130,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 131,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 132,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 133,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 134,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 135,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 136,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Set bitset(0) of Never",
+              "Atom(24)",
+              "Int 0..4",
+              "Seq(max 4) of Record(4 fields)",
+              "Int",
+              "Int"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKEPOCH",
+            "id": 137,
+            "operation": "Call SetPacketsForChecking",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 138,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 139,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 140,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 141,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 142,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 143,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 144,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 145,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 146,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 147,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 148,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 149,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 150,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 151,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 152,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 153,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Atom(24)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 154,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessNEWLEADER",
+            "id": 155,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 156,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 157,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 158,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 159,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 160,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 161,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 10939,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 162,
+            "operation": "Interp Except",
+            "time_s": 0.161637751
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 163,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 164,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 24823,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 165,
+            "operation": "Interp Except",
+            "time_s": 0.467144767
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 166,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 167,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 10474,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 168,
+            "operation": "Interp Except",
+            "time_s": 0.132459827
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 169,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 170,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 20531,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 171,
+            "operation": "Interp Except",
+            "time_s": 0.377809282
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 172,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 173,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 7648,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 174,
+            "operation": "Interp Except",
+            "time_s": 0.118343656
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 175,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 176,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 14551,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 177,
+            "operation": "Interp Except",
+            "time_s": 0.282777252
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 178,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 179,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 180,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 181,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 182,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 183,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 184,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 185,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 10067,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 186,
+            "operation": "Interp Except",
+            "time_s": 0.148357165
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 187,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 188,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 18273,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 189,
+            "operation": "Interp Except",
+            "time_s": 0.32671317
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 190,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 191,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 7329,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 192,
+            "operation": "Interp Except",
+            "time_s": 0.087639108
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 193,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 194,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 20045,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 195,
+            "operation": "Interp Except",
+            "time_s": 0.39500789
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 196,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 197,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 10591,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 198,
+            "operation": "Interp Except",
+            "time_s": 0.144024957
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 199,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 200,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 20533,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 201,
+            "operation": "Interp Except",
+            "time_s": 0.381114309
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 202,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 203,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 204,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 205,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 206,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 207,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 208,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACKLD",
+            "id": 209,
+            "operation": "Interp Except",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 210,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 211,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 212,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 213,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 214,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 215,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 216,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 217,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMITLD",
+            "id": 218,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val"
+            ],
+            "calls": 16181,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessRequest",
+            "id": 219,
+            "operation": "ValOp \\in",
+            "time_s": 0.091468257
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val"
+            ],
+            "calls": 31308,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessRequest",
+            "id": 220,
+            "operation": "ValOp \\in",
+            "time_s": 0.149231802
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val"
+            ],
+            "calls": 25564,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessRequest",
+            "id": 221,
+            "operation": "ValOp \\in",
+            "time_s": 0.131073077
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 222,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 223,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 224,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 225,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 226,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 227,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 228,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 229,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessPROPOSE",
+            "id": 230,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 231,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 232,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 233,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 234,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 235,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 236,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 237,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 238,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 239,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 240,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 241,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 242,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 243,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 244,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 245,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 246,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Union(4 arms)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 247,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "LeaderProcessACK",
+            "id": 248,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 249,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 250,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 251,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 252,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 253,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 254,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 255,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 256,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 257,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 258,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 259,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 260,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 261,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 262,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 263,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 264,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 265,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "FollowerProcessCOMMIT",
+            "id": 266,
+            "operation": "Interp builtin PrintT",
+            "time_s": 0.0
+          }
+        ],
+        "phases": {
+          "C generation": 0.039966,
+          "C source bytes": 4511610,
+          "IR lowering": 0.101735,
+          "IR verification": 0.013063,
+          "JIT code bytes": 2810748,
+          "JIT compile": 0.237254,
+          "action runs fell back to the interpreter": 74377,
+          "archive retention": "kept: a value of recorder can fall outside its layout shape",
+          "auto symmetry analysis": 7e-05,
+          "disk: archive segments spilled": 947,
+          "disk: spill files peak": 312131603,
+          "disk: spilled blocks": 947,
+          "disk: spilled bytes read back": 0,
+          "disk: spilled bytes written": 312527897,
+          "disk: trace-log blocks on disk": 0,
+          "fpset entries": 1057386,
+          "fpset growing": 0.013023,
+          "fpset grows": 1,
+          "fpset limit (slots)": 49475584,
+          "fpset load": "50.42%",
+          "fpset slots": 2097152,
+          "front end (parse, sema, cfg)": 0.06683,
+          "host regions": 267,
+          "initial states": 0.00019,
+          "model build (lowering, C generation)": 0.421074,
+          "model builds": 1,
+          "native JIT ready at (since start)": 1.516809,
+          "pre-run": 1.004035,
+          "pre-run states": 6669,
+          "search": 6.693409,
+          "search runs": 1,
+          "state words": 1182,
+          "total": 8.236404
+        },
+        "sample_every": 8,
+        "time_est_s": {
+          "constraint": 0.178603,
+          "decode": 0.778864,
+          "encode": 0.935443,
+          "fingerprint": 18.550212,
+          "fpset": 0.117039,
+          "invariants": 0.0,
+          "successor": 3.8886,
+          "transition": 0.150197,
+          "unit": 7.687972
+        },
+        "units_time_est_s": 104.848691,
+        "workers": [
+          {
+            "barrier_s": 0.184695,
+            "idle_s": 0.0,
+            "life_s": 6.646844,
+            "units": 77913
+          },
+          {
+            "barrier_s": 0.204079,
+            "idle_s": 0.0,
+            "life_s": 6.64605,
+            "units": 65734
+          },
+          {
+            "barrier_s": 0.214143,
+            "idle_s": 0.0,
+            "life_s": 6.646859,
+            "units": 63855
+          },
+          {
+            "barrier_s": 0.196532,
+            "idle_s": 0.0,
+            "life_s": 6.646174,
+            "units": 66144
+          },
+          {
+            "barrier_s": 0.222986,
+            "idle_s": 0.0,
+            "life_s": 6.646823,
+            "units": 60164
+          },
+          {
+            "barrier_s": 0.235835,
+            "idle_s": 0.0,
+            "life_s": 6.646128,
+            "units": 59501
+          },
+          {
+            "barrier_s": 0.228176,
+            "idle_s": 0.0,
+            "life_s": 6.64661,
+            "units": 60086
+          },
+          {
+            "barrier_s": 0.20403,
+            "idle_s": 0.0,
+            "life_s": 6.646253,
+            "units": 63061
+          },
+          {
+            "barrier_s": 0.209308,
+            "idle_s": 0.0,
+            "life_s": 6.64688,
+            "units": 64952
+          },
+          {
+            "barrier_s": 0.191309,
+            "idle_s": 0.0,
+            "life_s": 6.646742,
+            "units": 68875
+          },
+          {
+            "barrier_s": 0.207203,
+            "idle_s": 0.0,
+            "life_s": 6.64686,
+            "units": 66681
+          },
+          {
+            "barrier_s": 0.226173,
+            "idle_s": 0.0,
+            "life_s": 6.647312,
+            "units": 64244
+          },
+          {
+            "barrier_s": 0.226467,
+            "idle_s": 0.0,
+            "life_s": 6.647711,
+            "units": 63933
+          },
+          {
+            "barrier_s": 0.190692,
+            "idle_s": 0.0,
+            "life_s": 6.647828,
+            "units": 72374
+          },
+          {
+            "barrier_s": 0.189399,
+            "idle_s": 0.0,
+            "life_s": 6.647998,
+            "units": 67512
+          },
+          {
+            "barrier_s": 0.166926,
+            "idle_s": 0.0,
+            "life_s": 6.648127,
+            "units": 72357
+          }
+        ]
+      },
+      "tail": [
+        "  because two distinct states had the same fingerprint:",
+        "  calculated (optimistic):  val = 8.1E-8",
+        "2475698 states generated, 1057386 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 54.",
+        "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).",
+        "Finished in 08s at (2026-11-29 10:27:19)"
+      ],
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "wall_s": 8.413
+    },
+    "revision": "e5dffafd5419e069ccd854d7aa674d18631eea15",
+    "samples": {
+      "cpu_s": [
+        88.79
+      ],
+      "wall_s": [
+        8.413
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}
