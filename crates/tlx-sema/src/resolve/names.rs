@@ -180,18 +180,33 @@ impl Program {
     /// Check SANY's scoping rules on every loaded module (loading the modules
     /// they depend on). Errors go to `self.errors`.
     pub(super) fn check_names(&mut self) {
+        self.check_names_from(0);
+    }
+
+    /// Check SANY's scoping rules on modules added at or after `start_mod`
+    /// (and any modules they transitively load).
+    pub(super) fn check_names_from(&mut self, start_mod: usize) {
         let mut c =
             Checker { p: self, exports: HashMap::new(), cur_mod: 0, label_mark: 0, label_levels: Vec::new(), label_ban: Some(NOT_IN_DEF) };
-        c.check_cycles();
+        if start_mod == 0 {
+            c.check_cycles();
+        } else {
+            c.check_cycles_from(start_mod);
+        }
         if !c.p.errors.is_empty() {
             return;
         }
-        let mut m = 0;
+        let mut m = start_mod;
         while m < c.p.mods.len() {
             if c.p.mods[m].parent.is_none() {
                 c.module(m, NameScope::default());
             }
             m += 1;
+        }
+        // Any top-level modules newly loaded via `LET I == INSTANCE M` while
+        // checking `start_mod..` must also be cycle-checked.
+        if start_mod > 0 && c.p.errors.is_empty() && c.p.mods.len() > start_mod {
+            c.check_cycles_from(start_mod);
         }
     }
 }
@@ -266,6 +281,18 @@ impl Checker<'_> {
         let mut stack = Vec::new();
         let root = self.p.root_mod;
         self.dfs(root, &mut state, &mut stack);
+    }
+
+    fn check_cycles_from(&mut self, start_mod: usize) {
+        let mut state: HashMap<ModIdx, u8> = HashMap::new();
+        let mut stack = Vec::new();
+        let mut m = start_mod;
+        while m < self.p.mods.len() {
+            if self.p.mods[m].parent.is_none() && self.p.errors.is_empty() {
+                self.dfs(m, &mut state, &mut stack);
+            }
+            m += 1;
+        }
     }
 
     fn dfs(&mut self, m: ModIdx, state: &mut HashMap<ModIdx, u8>, stack: &mut Vec<ModIdx>) {

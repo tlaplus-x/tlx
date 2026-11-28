@@ -245,7 +245,9 @@ This is the single source for known limitations ([design.md](design.md) and
 - **Command line** (outside the contract, section 2): TLC's `-continue`,
   `-fp`, `-lncheck`, `-terse` and others are not implemented and give a usage error
   (exit code 2); `-cleanup` and `-noGenerateSpecTE` are accepted without effect; no `*_TTrace_*`
-  files are written. Implemented with limits: `-coverage` is action-level only (D-12), `-checkpoint`
+  files are written. `-inv` / `-invlevel` synthetic expressions report deterministic
+  `__DebuggerExpr__N` names (rather than TLC's wall-clock millisecond suffix) and enforce the same
+  0-arity, state-level, and startup constant-`FALSE` checks as `.cfg` invariants. Implemented with limits: `-coverage` is action-level only (D-12), `-checkpoint`
   works only at BFS level boundaries and `-recover` accepts only checkpoints written by the same tlx
   binary (D-16). Item by item in [features.md](features.md) section 1.
 - **Memory**: liveness is checked offline after the search and needs extra memory for the

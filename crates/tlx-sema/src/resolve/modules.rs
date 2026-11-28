@@ -34,7 +34,7 @@ impl Program {
         Ok(first.expect("parse_modules returns at least one module"))
     }
 
-    fn register_module(&mut self, m: ast::Module, std: bool, parent: Option<ModIdx>) -> ModIdx {
+    pub(super) fn register_module(&mut self, m: ast::Module, std: bool, parent: Option<ModIdx>) -> ModIdx {
         let idx = self.mods.len();
         let name: Arc<str> = m.name.name.clone();
         let ast = Arc::new(m);

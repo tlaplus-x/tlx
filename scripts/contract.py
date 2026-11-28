@@ -7,9 +7,21 @@ drivers (matrix, sanydiff, autosym_mutants, verify_compare) count their cases
 with, so that a run which observed nothing can never read as a success.
 """
 from dataclasses import dataclass, field
+import re
 
 NAMED_VIOLATIONS = ("safety failure", "property failure", "init property failure", "postcondition failure")
 SAFETY = (*NAMED_VIOLATIONS[:3], "deadlock")
+_DEBUGGER_EXPR_RE = re.compile(r"^__DebuggerExpr__\d+$")
+
+
+def _norm_violated(name):
+    """Normalize TLC's timestamped synthetic `-inv` / `-invlevel` invariant name
+    (`__DebuggerExpr__<millis>`) and tlx's deterministic `__DebuggerExpr__<idx>`
+    so both match as synthetic CLI invariants without loosening real operator
+    name comparisons."""
+    if isinstance(name, str) and _DEBUGGER_EXPR_RE.match(name):
+        return "__DebuggerExpr__"
+    return name
 
 # The fields each optimization of tlx's default mode keeps equal to TLC's
 # (the `preserved` guarantees of `-stats json`, docs/reductions.md §1.1);
@@ -88,7 +100,7 @@ def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
         else:
             check("violated", bool(got.get("violated")))
     elif kind in NAMED_VIOLATIONS or want.get("violated") or got.get("violated"):
-        check("violated", got.get("violated") == want.get("violated") if want.get("violated") else
+        check("violated", _norm_violated(got.get("violated")) == _norm_violated(want.get("violated")) if want.get("violated") else
               bool(got.get("violated")) if kind in NAMED_VIOLATIONS else not got.get("violated"))
 
     reason = None

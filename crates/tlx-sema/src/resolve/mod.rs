@@ -362,6 +362,9 @@ pub struct Program {
     def_subst_bounds: Vec<Vec<(Expr, u8)>>,
     /// Level summaries of the definitions, computed by `check_levels`.
     level_memo: Vec<Option<Arc<level::Summary>>>,
+    /// Files introduced by synthetic CLI `-inv` / `-invlevel` overlays (and
+    /// any modules loaded solely by them), interned after all user modules.
+    cli_overlay_files: Vec<FileId>,
 }
 
 fn err(span: Span, msg: impl Into<String>) -> SemaError {
@@ -378,6 +381,18 @@ impl Program {
     /// `load`, with `late_paths` searched after the bundled standard and
     /// community modules (`TLX_CLASSPATH`; TLC's classpath).
     pub fn load_with_late(path: &Path, search_paths: &[PathBuf], late_paths: &[PathBuf]) -> Result<Program, Vec<SemaError>> {
+        Program::load_with_extends(path, search_paths, late_paths, &[])
+    }
+
+    /// `load_with_late`, appending `extra_extends` (e.g. modules referenced by
+    /// CLI `-postCondition mod!oper`) to the root module's `EXTENDS` list
+    /// before dependency and name checking.
+    pub fn load_with_extends(
+        path: &Path,
+        search_paths: &[PathBuf],
+        late_paths: &[PathBuf],
+        extra_extends: &[String],
+    ) -> Result<Program, Vec<SemaError>> {
         let mut sp = Vec::new();
         if let Some(dir) = path.parent() {
             sp.push(if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() });
@@ -414,6 +429,7 @@ impl Program {
             resolving_def: Vec::new(),
             def_subst_bounds: Vec::new(),
             level_memo: Vec::new(),
+            cli_overlay_files: Vec::new(),
         };
         let src = std::fs::read_to_string(path).map_err(|e| vec![err(Span::default(), format!("cannot read {}: {e}", path.display()))])?;
         let root = match p.add_module_source(path.to_path_buf(), src.into(), ModuleOrigin::User) {
@@ -421,6 +437,15 @@ impl Program {
             Err(es) => return Err(p.annotate_files(es)),
         };
         p.root_mod = root;
+        if !extra_extends.is_empty() {
+            let ast = Arc::make_mut(&mut p.mods[root].ast);
+            let span = ast.name.span;
+            for name in extra_extends {
+                if !ast.extends.iter().any(|e| &*e.name == name.as_str()) {
+                    ast.extends.push(ast::Ident { name: Arc::from(name.as_str()), span });
+                }
+            }
+        }
         p.check_names();
         if !p.errors.is_empty() {
             return Err(p.take_load_errors());
@@ -440,6 +465,106 @@ impl Program {
             Ok(p)
         } else {
             Err(p.take_load_errors())
+        }
+    }
+
+    /// Whether `file` was added by a synthetic CLI `-inv` / `-invlevel`
+    /// overlay (or loaded solely for one).
+    pub fn is_cli_overlay_file(&self, file: FileId) -> bool {
+        self.cli_overlay_files.contains(&file)
+    }
+
+    /// Return `prefix` if unused in the root module's scope and loaded module
+    /// table, otherwise `prefix1`, `prefix2`, ...
+    pub fn fresh_root_name(&self, prefix: &str) -> String {
+        let root_sc = self.scope_of.get(&(ROOT_CTX, self.root_mod));
+        let used = |cand: &str| self.mod_by_name.contains_key(cand) || root_sc.is_some_and(|&sc| self.scopes[sc].names.contains_key(cand));
+        if !used(prefix) {
+            return prefix.to_string();
+        }
+        for i in 1usize.. {
+            let cand = format!("{prefix}{i}");
+            if !used(&cand) {
+                return cand;
+            }
+        }
+        unreachable!()
+    }
+
+    /// Parse, name-check, resolve, and level-check a CLI `-inv` / `-invlevel`
+    /// expression inside a synthetic module that `EXTENDS` the root module,
+    /// registering its 0-ary definition in the root scope without perturbing
+    /// the intern order of the user's modules.
+    pub fn add_cli_invariant_expr(&mut self, expr: &str, idx: usize) -> Result<String, Vec<SemaError>> {
+        let mod_name = self.fresh_root_name(&format!("__DebuggerModule__{idx}"));
+        let op_name = self.fresh_root_name(&format!("__DebuggerExpr__{idx}"));
+        let root_name = self.mods[self.root_mod].name.clone();
+        let src: Arc<str> = format!("---- MODULE {mod_name} ----\nEXTENDS {root_name}\n{op_name} ==\n{expr}\n====\n").into();
+
+        let start_file = self.files.len();
+        let start_mod = self.mods.len();
+        let start_ctx = self.ctxs.len();
+        let start_def = self.defs.len();
+
+        let file = FileId(self.files.len() as u32);
+        let path = PathBuf::from(format!("<cli>/{mod_name}.tla"));
+        self.files.push(SourceFile::with_origin(path, src.clone(), ModuleOrigin::User));
+        self.cli_overlay_files.push(file);
+
+        let ms = match tlx_front::parse::parse_modules(&src, file) {
+            Ok(ms) => ms,
+            Err(ds) => {
+                let es = ds.into_iter().map(|d| err(d.span, d.message)).collect();
+                return Err(self.annotate_files(es));
+            }
+        };
+        let valid_single_expr = ms.len() == 1
+            && ms[0].proofs.is_empty()
+            && ms[0].units.len() == 1
+            && matches!(
+                &ms[0].units[0],
+                ast::Unit::OpDef(od) if &*od.name.name == op_name.as_str() && od.params.is_empty()
+            );
+        if !valid_single_expr {
+            let span = ms.first().map_or_else(Span::default, |m| m.span);
+            return Err(self.annotate_files(vec![err(span, "expected a single TLA+ expression for -inv")]));
+        }
+        let syn_mod = self.register_module(ms.into_iter().next().unwrap(), false, None);
+
+        self.check_names_from(start_mod);
+        if self.errors.is_empty() {
+            let syn_sc = self.scope(ROOT_CTX, syn_mod);
+            self.resolve_everything();
+            if self.errors.is_empty() {
+                self.check_levels_from(start_ctx, start_def);
+            }
+            for fid in (start_file + 1)..self.files.len() {
+                self.cli_overlay_files.push(FileId(fid as u32));
+            }
+            if !self.errors.is_empty() {
+                return Err(self.take_load_errors());
+            }
+            self.index_defs_from(start_def);
+            let sym = *self.scopes[syn_sc].names.get(op_name.as_str()).expect("synthetic CLI invariant definition");
+            let root_sc = self.scope(ROOT_CTX, self.root_mod);
+            self.scopes[root_sc].names.insert(Arc::from(op_name.as_str()), sym);
+            Ok(op_name)
+        } else {
+            for fid in (start_file + 1)..self.files.len() {
+                self.cli_overlay_files.push(FileId(fid as u32));
+            }
+            Err(self.take_load_errors())
+        }
+    }
+
+    /// Look up an already-resolved definition named `name` in the root-context
+    /// scope of module `module` (used for CLI `-postCondition mod!oper`).
+    pub fn lookup_module_def(&self, module: &str, name: &str) -> Option<DefId> {
+        let &m = self.mod_by_name.get(module)?;
+        let &sc = self.scope_of.get(&(ROOT_CTX, m))?;
+        match self.scopes[sc].names.get(name)? {
+            Sym::Def(d) => (!matches!(self.defs[d.idx()].kind, DefKind::Pending)).then_some(*d),
+            _ => None,
         }
     }
 

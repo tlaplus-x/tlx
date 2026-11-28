@@ -102,7 +102,13 @@ pub fn spec_info(m: &InterpModel) -> SpecInfo {
     let parts = m.spec_parts();
     let named_parts = |ps: &[(String, Expr)]| -> Vec<Value> { ps.iter().map(|(n, e)| named(m, n, body_span(m, e))).collect() };
     let actions: Vec<Value> = (0..m.actions().len()).map(|i| action(m, i)).collect();
-    let mut invariants: Vec<Value> = cfg.invariants.iter().zip(m.invariant_exprs()).map(|(n, e)| named(m, n, body_span(m, e))).collect();
+    let mut invariants: Vec<Value> = cfg
+        .invariants
+        .iter()
+        .filter(|n| !super::cfg_true_const(&m.ip, n))
+        .zip(m.invariant_exprs())
+        .map(|(n, e)| named(m, n, body_span(m, e)))
+        .collect();
     invariants.extend(named_parts(&parts.implied_invariants));
     let constraints = cfg.constraints.iter().zip(m.constraint_exprs()).map(|(n, e)| named(m, n, def_span(m, e))).collect();
     let action_constraints =

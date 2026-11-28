@@ -340,6 +340,9 @@ impl Interp {
     /// cannot be resolved further here; everything the cfg names was
     /// resolved in `new`.
     pub fn root_def(&self, name: &str) -> Option<DefId> {
+        if let Some(RootSymbol::Def(d)) = self.prog.lookup_resolved_root(name) {
+            return Some(d);
+        }
         (0..self.prog.defs.len()).map(|i| DefId(i as u32)).find(|d| {
             let def = &self.prog.defs[d.idx()];
             &*def.name == name && !self.prog.def_is_let(*d) && !matches!(def.kind, DefKind::Pending)

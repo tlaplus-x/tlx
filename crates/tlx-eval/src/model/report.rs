@@ -283,7 +283,8 @@ impl InterpModel {
         use std::sync::atomic::Ordering;
         // (TLC has the value of a constant-level definition instead, and
         // checks that before evaluating any: Spec.getPostConditionSpecs.)
-        if let Some((n, _)) = self.postconditions.iter().find(|(_, d)| spec::tlc_has_value(&self.ip, *d)) {
+        if let Some((i, (n, _))) = self.postconditions.iter().enumerate().find(|(_, (_, d))| spec::tlc_has_value(&self.ip, *d)) {
+            self.post_at.store(i, Ordering::Relaxed);
             return Err(ModelError::new(format!("The post condition {n} cannot be a constant.")));
         }
         for p in self.possible.iter() {

@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// A command-line invariant (`-inv EXPR` or `-invlevel N`), kept in CLI order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CliInvariant {
+    Expr(String),
+    Level(i32),
+}
+
 pub(crate) struct Args {
     pub(crate) spec: PathBuf,
     pub(crate) config: Option<PathBuf>,
@@ -13,6 +20,10 @@ pub(crate) struct Args {
     /// `TLX_CLASSPATH`: module directories searched after the built-in
     /// standard and community modules (TLC's classpath).
     pub(crate) classpath: Vec<PathBuf>,
+    /// `-inv EXPR` and `-invlevel N` invariants in CLI order.
+    pub(crate) cli_invariants: Vec<CliInvariant>,
+    /// `-postCondition MOD!OPER` postconditions in CLI order.
+    pub(crate) postconditions: Vec<(String, String)>,
     /// Report progress every 10 seconds instead of every minute.
     pub(crate) progress: bool,
     /// `-tool`: messages wrapped for tools (as TLC's `-tool`).
@@ -125,6 +136,19 @@ pub(crate) fn opt_value<T>(opt: &str, v: Option<String>, parse: impl FnOnce(&str
 /// Whole minutes converted into the interval representation before use.
 fn minutes_duration(minutes: u64) -> Option<Duration> {
     Some(Duration::from_secs(minutes.checked_mul(60)?))
+}
+
+/// `-postCondition MOD!OPER`: exactly two non-empty parts around `!`,
+/// neither containing `.` (matching TLC's `TLC.handleParameters`).
+fn parse_postcondition(v: &str) -> Option<(String, String)> {
+    let mut parts = v.split('!');
+    let (Some(module), Some(oper), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if module.is_empty() || oper.is_empty() || module.contains('.') || oper.contains('.') {
+        return None;
+    }
+    Some((module.to_string(), oper.to_string()))
 }
 
 /// `-fpmem X`: X MiB, or (as TLC) the fraction X in (0,1) of the physical
@@ -274,6 +298,8 @@ pub(crate) fn parse_args() -> Args {
         no_deadlock: false,
         includes: Vec::new(),
         classpath: Vec::new(),
+        cli_invariants: Vec::new(),
+        postconditions: Vec::new(),
         progress: false,
         tool: false,
         nowarning: false,
@@ -433,6 +459,18 @@ pub(crate) fn parse_args() -> Args {
             }
             "-coverage" => a.coverage = Some(opt_value(&x, it.next(), |n| minutes_duration(n.parse().ok()?))),
             "-seed" => a.seed = Some(opt_value(&x, it.next(), |d| d.parse::<i64>().ok()) as u64),
+            "-inv" => {
+                let expr = opt_value(&x, it.next(), |v| (!v.trim().is_empty()).then(|| v.to_string()));
+                a.cli_invariants.push(CliInvariant::Expr(expr));
+            }
+            "-invlevel" => {
+                let n = opt_value(&x, it.next(), |v| v.parse::<i32>().ok());
+                a.cli_invariants.push(CliInvariant::Level(n));
+            }
+            _ if x.eq_ignore_ascii_case("-postcondition") => {
+                let pc = opt_value(&x, it.next(), parse_postcondition);
+                a.postconditions.push(pc);
+            }
             _ if x.starts_with('-') => bad_args(&format!("unknown option {x}")),
             _ if x.is_empty() || x == ".tla" => bad_args("empty spec name"),
             _ if spec.is_some() => bad_args(&format!("more than one spec: {x}")),

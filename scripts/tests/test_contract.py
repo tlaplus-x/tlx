@@ -110,6 +110,14 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(c.checked, ['result'])
         self.assertIn('depth', c.skipped)
 
+    def test_synthetic_debugger_invariant_names_match_without_loosening_real_names(self):
+        want = dict(result='safety failure', violated='__DebuggerExpr__1795906647473', distinct=2, generated=2, depth=2, trace_length=2)
+        got = {**want, 'violated': '__DebuggerExpr__1'}
+        self.assertFalse(contract.compare(want, got).differs)
+        self.assertIn('violated', contract.compare(want, {**want, 'violated': 'RealInv'}).differs)
+        self.assertIn('violated', contract.compare({**want, 'violated': 'RealInv'}, got).differs)
+        self.assertIn('violated', contract.compare(want, {**want, 'violated': '__DebuggerExpr__abc'}).differs)
+
 
 class VocabularyTests(unittest.TestCase):
     """The shared acceptance vocabulary (HARNESS-05/21): golden counts and the

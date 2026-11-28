@@ -21,6 +21,7 @@ pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagno
         || cfg.view.is_some()
         || cfg.alias.is_some()
         || !cfg.postconditions.is_empty()
+        || !cfg.cli_postconditions.is_empty()
         || !cfg.possible.is_empty()
     {
         return Err(Diagnostic::new(

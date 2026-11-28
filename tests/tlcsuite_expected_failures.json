@@ -54,11 +54,6 @@
    "flaky": true
   },
   {
-   "id": "InvParameterizedATest",
-   "result": "unknown",
-   "reason": "TLC command-line option -invlevel (outside the contract)"
-  },
-  {
    "id": "JsonTest",
    "result": "error",
    "reason": "documented difference docs/compat.md D-21 (ToJsonObject of a sequence built by a function constructor: TLC answers by representation)"

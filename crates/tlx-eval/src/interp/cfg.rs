@@ -61,18 +61,37 @@ pub(super) fn intern_cfg(cfg: &Config) {
 }
 
 /// Intern source tokens in parse order, then string literals in dependency
-/// order (standard modules first, root last), approximating TLC.
+/// order (standard modules first, root last), approximating TLC. Synthetic CLI
+/// `-inv` / `-invlevel` overlay modules (and any modules loaded solely by
+/// them) are interned strictly after all user modules so they never perturb
+/// the intern order of the user's `.cfg` and `.tla` tokens.
 pub(super) fn intern_sources(prog: &mut Program) {
     let (parse, semantic) = prog.sany_file_orders();
     let texts: Vec<_> = prog.files.iter().map(|f| tlx_front::parse::token_texts(&f.src)).collect();
-    // Files loaded otherwise (not reached from the root) come last.
-    let rest = |order: &[FileId]| (0..texts.len() as u32).map(FileId).filter(|f| !order.contains(f)).collect::<Vec<_>>();
-    for f in parse.iter().chain(&rest(&parse)) {
+    // Files loaded otherwise (not reached from the root) come last; CLI
+    // overlay files come strictly after all user tokens and string literals.
+    let user_rest = |order: &[FileId]| {
+        (0..texts.len() as u32).map(FileId).filter(|f| !order.contains(f) && !prog.is_cli_overlay_file(*f)).collect::<Vec<_>>()
+    };
+    let overlay_rest = |order: &[FileId]| {
+        (0..texts.len() as u32).map(FileId).filter(|f| !order.contains(f) && prog.is_cli_overlay_file(*f)).collect::<Vec<_>>()
+    };
+    for f in parse.iter().chain(&user_rest(&parse)) {
         for t in &texts[f.0 as usize].0 {
             Sym::new(t);
         }
     }
-    for f in semantic.iter().chain(&rest(&semantic)) {
+    for f in semantic.iter().chain(&user_rest(&semantic)) {
+        for t in &texts[f.0 as usize].1 {
+            Sym::new(t);
+        }
+    }
+    for f in overlay_rest(&parse) {
+        for t in &texts[f.0 as usize].0 {
+            Sym::new(t);
+        }
+    }
+    for f in overlay_rest(&semantic) {
         for t in &texts[f.0 as usize].1 {
             Sym::new(t);
         }

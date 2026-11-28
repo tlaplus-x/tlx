@@ -483,7 +483,7 @@ impl InterpModel {
             live.label_actions(&ip, &actions);
         }
         let alias = cfg.alias.as_ref().map(|n| def_ref(&ip, n)).transpose()?;
-        let postconditions = cfg
+        let mut postconditions = cfg
             .postconditions
             .iter()
             .map(|n| {
@@ -498,6 +498,17 @@ impl InterpModel {
                 Ok((n.clone(), d))
             })
             .collect::<EResult<Vec<_>>>()?;
+        for (module, oper) in &cfg.cli_postconditions {
+            let d = ip
+                .prog
+                .lookup_module_def(module, oper)
+                .ok_or_else(|| EvalError::new(format!("The postcondition {oper} in module {module} is not defined.")))?;
+            let def = &ip.prog.defs[ip.redirect_def(d).idx()];
+            if !def.params.is_empty() {
+                return Err(EvalError::new(format!("The postcondition {oper} in module {module} requires arguments.")));
+            }
+            postconditions.push((oper.clone(), d));
+        }
         let possible = Arc::new(possible_preds(&ip, cfg)?);
         let model = InterpModel {
             coverage: false,
