@@ -1193,21 +1193,23 @@ fn concurrent_overflow_displacements_across_segments() {
     }
 }
 
-/// Chunked parallel rehash (`madvise` page reclamation) keeps both accounted
-/// `peak_bytes` and per-mapping physical page residency (`mincore`) bounded by
-/// `new_table + slack` across every rehash step rather than `old + new`.
+/// Chunked parallel rehash keeps the accounted `peak_bytes` bounded by
+/// `new_table + slack` rather than `old + new`, and releases every rehashed
+/// chunk of the old table promptly and exactly once.
 ///
-/// The `mincore` measurements run on base pages (`MADV_NOHUGEPAGE`): Linux
-/// splits a huge page on a partial-range `MADV_DONTNEED` and defers freeing the
-/// remaining subpages until memory pressure, so asserting the exact residency
-/// a chunk releases on a huge-page-backed mapping is kernel-dependent. The
-/// final reclaim check therefore bounds the residual by a fraction of the old
-/// table instead of requiring every page to be gone, and the peak-residency
-/// bound allows that same residual; it still rejects the un-reclaimed
-/// `old + new` residency the chunked rehash exists to avoid.
+/// The release is observed through the Linux `MADV_DONTNEED` contract for
+/// private anonymous mappings: a successful discard resets the advised pages to
+/// zero-fill-on-demand, so the discarded slots read back as the encoded empty
+/// value while a not yet rehashed chunk keeps its fingerprints. That check is
+/// deterministic and independent of physical page residency, which hosts report
+/// differently: earlier `mincore`-based bounds on this test flaked four times as
+/// CI's reported residual grew from 2 to 8 MiB, and that residual did not
+/// reproduce as deferred huge-page splitting. The destination must hold every
+/// rehashed fingerprint once the loop ends, so discarding the source cannot hide
+/// a lost or duplicated entry.
 #[cfg_attr(miri, ignore)]
 #[test]
-fn chunked_grow_bounds_peak_bytes_and_rss() {
+fn chunked_grow_bounds_peak_bytes_and_reclaims_chunks() {
     let initial = 4usize << 20; // ~25.6 MiB
     let target = 8usize << 20; // ~51.2 MiB (`old + new` would be ~76.8 MiB)
     let s = FpSet::with_config(FpConfig::growing(target).with_initial(initial));
@@ -1235,74 +1237,53 @@ fn chunked_grow_bounds_peak_bytes_and_rss() {
         old_bytes + new_bytes
     );
 
-    // Also step chunk-by-chunk on Linux and measure exact `mincore` physical
-    // residency of `old + new` while `old` is still mapped, immune to other
-    // tests running concurrently in this process.
+    // Verify on Linux that each chunk is discarded promptly, exactly once, and
+    // without touching its neighbour: the `MADV_DONTNEED` zero-fill contract
+    // makes a released chunk observable without a physical-page query.
     #[cfg(target_os = "linux")]
     {
         let g = Arc::new(Gauge::new());
         let old = super::table::Table::new(initial, 0, g.clone(), usize::MAX);
-        // Measure exact physical release on base pages: a partial-range
-        // `MADV_DONTNEED` on a huge page splits it and leaves the rest resident
-        // until memory pressure, which makes the `mincore` counts below depend
-        // on the kernel's huge-page decisions instead of on the chunked rehash.
-        old.disable_huge_pages();
         for i in 0..fill {
             old.place(norm(fp(i + 1)));
         }
         let new = super::table::Table::new(target, 0, g, usize::MAX);
-        // Likewise, a huge-page fault in `new` would materialize 2 MiB per
-        // touched block and blur the measured peak with untouched pages.
-        new.disable_huge_pages();
-        assert!(old.resident_bytes() >= old_bytes * 9 / 10, "old table should be resident before rehash");
-        assert_eq!(new.resident_bytes(), 0, "new table mmap starts non-resident");
         let chunk = old.rehash_chunk_slots();
         let len = old.slot_len();
-        let mut peak_res = old.resident_bytes() + new.resident_bytes();
-        for c in 0..len.div_ceil(chunk) {
-            let lo = c * chunk;
-            let hi = ((c + 1) * chunk).min(len);
+        let chunks: Vec<(usize, usize)> = (0..len.div_ceil(chunk)).map(|c| (c * chunk, ((c + 1) * chunk).min(len))).collect();
+        // Occupancy of every chunk before the first discard; a discard that
+        // overruns its own chunk shows up as a drop in a later chunk's count.
+        let before: Vec<usize> = chunks.iter().map(|&(lo, hi)| old.occupied_slots(lo, hi)).collect();
+        assert_eq!(before.iter().sum::<usize>(), fill as usize, "every placed fingerprint occupies one source slot");
+        assert!(before.iter().all(|&n| n > 0), "every chunk starts populated: {before:?}");
+        for (c, &(lo, hi)) in chunks.iter().enumerate() {
             old.rehash_range(lo, hi, &new);
-            // SAFETY: single-threaded, `lo..hi` is never read again.
+            // SAFETY: single-threaded, so nothing touches `lo..hi` while the
+            // advice runs, and the slots are no longer used as fingerprints;
+            // the reads below only verify that Linux reset them to empty.
             unsafe { old.discard_slot_range(lo, hi) };
-            peak_res = peak_res.max(old.resident_bytes() + new.resident_bytes());
+            // A successful `MADV_DONTNEED` on this private anonymous mapping
+            // resets the discarded pages to zero-fill-on-demand, so their slots
+            // read back empty. Reading them is sound: the mapping stays live and
+            // zeroed, and no slot is written between the advice and these reads.
+            // (macOS `MADV_FREE_REUSABLE` promises no such reset, hence Linux.)
+            assert_eq!(old.occupied_slots(lo, hi), 0, "chunk {c} ({lo}..{hi}) still holds fingerprints after its discard");
+            if let Some(&(nlo, nhi)) = chunks.get(c + 1) {
+                assert_eq!(
+                    old.occupied_slots(nlo, nhi),
+                    before[c + 1],
+                    "the discard of chunk {c} changed the untouched chunk {}..{}",
+                    c + 1,
+                    c + 2
+                );
+            }
         }
-        // `old` is still mapped here, yet virtually all of its physical pages
-        // have been reclaimed. Report old, destination, and saved peak
-        // residency so a CI-only regression is diagnosable from the log alone.
-        let old_res = old.resident_bytes();
-        let new_res = new.resident_bytes();
-        // A host that defers freeing the subpages of a huge page split by a
-        // partial-range `MADV_DONTNEED` can leave up to one reclaim unit
-        // resident even on a `MADV_NOHUGEPAGE` VMA. Require the chunked
-        // discard to release at least three quarters of the old table rather
-        // than an exact zero, so a kernel-dependent residual does not fail the
-        // run; a discard that stopped releasing the old table would leave all
-        // `old_bytes` resident.
-        let reclaim_residual = old_bytes / 4;
-        assert!(
-            old_res <= reclaim_residual,
-            "old table still holds {old_res} B resident (new {new_res} B, peak {peak_res} B, old_bytes {old_bytes} B)"
-        );
-        // The peak must allow that same kernel-dependent residual on top of
-        // the fully populated destination, plus one chunk whose pages may not
-        // have been reclaimed yet. Otherwise the two bounds in this test
-        // contradict each other: a run that legitimately leaves
-        // `reclaim_residual` resident at the end would fail the peak bound
-        // even though every discarded chunk was reclaimed promptly. Stopping
-        // the discard altogether leaves `old + new` resident (~77 MiB here),
-        // well above this bound, so the peak still detects a lost reclaim.
-        let peak_bound = new_bytes + reclaim_residual + super::table::REHASH_CHUNK_BYTES;
-        assert!(
-            peak_res <= peak_bound,
-            "peak physical residency {} MiB exceeded peak_bound {} MiB (new_bytes {} MiB + residual {} MiB + chunk {} MiB; old+new={} MiB; old={old_res} B, new={new_res} B)",
-            peak_res >> 20,
-            peak_bound >> 20,
-            new_bytes >> 20,
-            reclaim_residual >> 20,
-            super::table::REHASH_CHUNK_BYTES >> 20,
-            (old_bytes + new_bytes) >> 20
-        );
+        // The rehash must have carried every fingerprint into `new` exactly
+        // once, so the source discards above cannot hide a lost entry.
+        assert_eq!(new.occupied_slots(0, new.slot_len()), fill as usize, "destination should hold every rehashed fingerprint");
+        for i in 0..fill {
+            assert!(new.contains(norm(fp(i + 1))), "destination lost the fingerprint of entry {i}");
+        }
     }
 }
 

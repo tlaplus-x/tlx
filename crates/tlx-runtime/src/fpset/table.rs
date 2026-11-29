@@ -222,11 +222,17 @@ impl MappedBuf {
     }
 
     /// Advise the OS kernel that physical pages wholly inside `byte_lo..byte_hi`
-    /// will not be read again and may be reclaimed immediately.
+    /// may be reclaimed.
+    ///
+    /// The range stays mapped with zero-valid atomic slots. Linux
+    /// `MADV_DONTNEED` resets it to zero-fill-on-demand, so later reads observe
+    /// the encoded empty value; macOS `MADV_FREE_REUSABLE` leaves the contents
+    /// unspecified (old or zero) until the pages are reclaimed. Either way the
+    /// values the range held before the advice must not be relied on.
     ///
     /// # Safety
-    /// No thread may read or write `byte_lo..byte_hi` concurrently or after
-    /// this call, and `byte_lo <= byte_hi <= self.layout.size()`.
+    /// No thread may read or write `byte_lo..byte_hi` concurrently with this
+    /// call, and `byte_lo <= byte_hi <= self.layout.size()`.
     unsafe fn discard_bytes(&self, byte_lo: usize, byte_hi: usize) {
         debug_assert!(byte_lo <= byte_hi && byte_hi <= self.layout.size());
         #[cfg(unix)]
@@ -242,9 +248,14 @@ impl MappedBuf {
                 // SAFETY: `self.mapped` came from `mmap` (hence page-aligned);
                 // `lo` and `hi - lo` are page-aligned within `0..layout.size()`,
                 // and the caller guarantees no further accesses to this range.
-                unsafe {
-                    libc::madvise(self.ptr.as_ptr().add(lo).cast(), hi - lo, ADVICE);
-                }
+                let rc = unsafe { libc::madvise(self.ptr.as_ptr().add(lo).cast(), hi - lo, ADVICE) };
+                // Tests rely on the discarded range being released, so surface
+                // a transient `madvise` failure (and its errno) instead of
+                // letting it look like a compliance or reclamation bug.
+                #[cfg(test)]
+                assert_eq!(rc, 0, "madvise({lo}..{hi}) failed: {}", std::io::Error::last_os_error());
+                #[cfg(not(test))]
+                let _ = rc;
             }
         }
     }
@@ -958,8 +969,10 @@ impl Compact {
     }
 
     /// # Safety
-    /// No thread accesses slots `lo..hi` concurrently or afterwards, and `lo`
-    /// (and `hi`, unless `hi >= self.len`) is a multiple of `SLOTS_48`.
+    /// No thread reads or writes slots `lo..hi` concurrently with this call,
+    /// `lo` (and `hi`, unless `hi >= self.len`) is a multiple of `SLOTS_48`,
+    /// and callers must not rely on the values those slots held before it: the
+    /// pages are reset in place (zero on Linux, unspecified on macOS).
     unsafe fn discard_slot_range(&self, lo: usize, hi: usize) {
         debug_assert_eq!(lo % SLOTS_48, 0);
         let byte_lo = (lo / SLOTS_48) * 64;
@@ -1092,7 +1105,9 @@ impl Raw64 {
     }
 
     /// # Safety
-    /// No thread accesses slots `lo..hi` concurrently or afterwards.
+    /// No thread reads or writes slots `lo..hi` concurrently with this call,
+    /// and callers must not rely on the values those slots held before it: the
+    /// pages are reset in place (zero on Linux, unspecified on macOS).
     unsafe fn discard_slot_range(&self, lo: usize, hi: usize) {
         let byte_lo = lo * 8;
         let byte_hi = hi.min(self.len) * 8;
@@ -1386,12 +1401,14 @@ impl Table {
         }
     }
 
-    /// Release physical pages of completed rehash unit `lo..hi`.
+    /// Release the pages of a completed rehash unit `lo..hi`.
     ///
     /// # Safety
-    /// No thread reads or writes slots `lo..hi` concurrently or afterwards,
-    /// and `lo` / `hi` (unless `hi >= slot_len()`) are aligned to
-    /// `rehash_unit_slots()`.
+    /// No thread reads or writes slots `lo..hi` concurrently with this call,
+    /// `lo` / `hi` (unless `hi >= slot_len()`) are aligned to
+    /// `rehash_unit_slots()`, and callers must not rely on the values those
+    /// slots held before it: the pages are reset in place (zero on Linux,
+    /// unspecified on macOS) while the mapping stays live.
     pub(super) unsafe fn discard_slot_range(&self, lo: usize, hi: usize) {
         // SAFETY: caller upholds exclusive deadness and alignment of `lo..hi`.
         unsafe {
@@ -1439,43 +1456,14 @@ impl Table {
         }
     }
 
-    /// Keep this table's mapping out of transparent huge pages.
+    /// Count the slots of `lo..hi` that hold a fingerprint.
     ///
-    /// `MADV_DONTNEED` over a range that only partially covers a huge page
-    /// splits the huge page and defers freeing the remaining subpages until
-    /// memory pressure, so the exact residency a completed rehash unit releases
-    /// is not observable from `mincore` on a huge-page-backed mapping. Tests
-    /// that assert that release measure a base-page mapping instead; production
-    /// keeps the `MADV_HUGEPAGE` hint.
+    /// Test-only. After a successful `MADV_DONTNEED` on this private anonymous
+    /// mapping every discarded slot reads back as the encoded empty value
+    /// (`0`), which is what makes the chunked reclaim observable without any
+    /// physical-page query.
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn disable_huge_pages(&self) {
-        let buf = self.buf();
-        if !buf.mapped {
-            return;
-        }
-        // SAFETY: `buf.ptr` and `buf.layout.size()` name the live mapping owned
-        // by this table, and the advice neither reads nor writes it.
-        let rc = unsafe { libc::madvise(buf.ptr.as_ptr().cast(), buf.layout.size(), libc::MADV_NOHUGEPAGE) };
-        assert_eq!(rc, 0, "madvise(MADV_NOHUGEPAGE) failed");
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn resident_bytes(&self) -> usize {
-        let buf = self.buf();
-        if !buf.mapped {
-            return buf.layout.size();
-        }
-        let page = page_size();
-        let len = buf.layout.size() & !(page - 1);
-        if len == 0 {
-            return 0;
-        }
-        let pages = len / page;
-        let mut vec = vec![0u8; pages];
-        // SAFETY: `buf.mapped` is a page-aligned `mmap` of at least `len`
-        // page-aligned bytes, and `vec` holds `pages = len / page` bytes.
-        let rc = unsafe { libc::mincore(buf.ptr.as_ptr().cast(), len, vec.as_mut_ptr()) };
-        assert_eq!(rc, 0, "mincore failed");
-        vec.iter().filter(|&&b| b & 1 != 0).count() * page + self.overflow_bytes()
+    pub(super) fn occupied_slots(&self, lo: usize, hi: usize) -> usize {
+        (lo..hi.min(self.len)).filter(|&i| self.is_occupied_exclusive(i)).count()
     }
 }
