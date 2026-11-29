@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use tlx_layout::layout::{bitset_universe, decode, encode, rank, unrank, words};
-use tlx_layout::layout_tree::transcode;
+use tlx_layout::layout_tree::{transcode, LayoutTranscoder};
 use tlx_layout::shape::{map_shape, set_shape, FcnWitness};
 use tlx_layout::{Layout, LayoutNode, Shape};
 use tlx_value::{Sym, Value};
@@ -446,6 +446,8 @@ fn transcode_states_match_fresh_encoding() {
         }
         for (old, new) in pairs {
             let (lo, ln) = (Layout::new(old.clone()), Layout::new(new.clone()));
+            let plan = LayoutTranscoder::new(&lo, &ln);
+            let mut plan_got = vec![0xdead_beef_u64; ln.words];
             for _ in 0..200 {
                 let vals: Vec<Value> = old.iter().map(|s| value(&mut rng, s, 1)).collect();
                 let mut src = vec![0u64; lo.words];
@@ -454,12 +456,17 @@ fn transcode_states_match_fresh_encoding() {
                 }
                 let mut got = vec![0u64; ln.words];
                 let ok = (0..new.len()).all(|i| transcode(lo.node(i), ln.node(i), &src[lo.offsets[i]..], &mut got[ln.offsets[i]..]));
+                // Reusing a dirty destination buffer must produce identical words.
+                plan_got.fill(0xdead_beef_u64);
+                let plan_ok = plan.transcode(&src, &mut plan_got);
                 let decoded = lo.decode_state(&src);
                 let mut want = vec![0u64; ln.words];
                 let fits = ln.encode_state(&decoded, &mut want).is_ok();
                 assert_eq!(ok, fits, "transcode of {decoded:?} from {old:?} to {new:?}");
+                assert_eq!(plan_ok, fits, "LayoutTranscoder of {decoded:?} from {old:?} to {new:?}");
                 if ok {
                     assert_eq!(got, want, "transcode of {decoded:?} from {old:?} to {new:?}");
+                    assert_eq!(plan_got, want, "LayoutTranscoder of {decoded:?} from {old:?} to {new:?}");
                     copied += 1;
                 }
             }
@@ -488,6 +495,47 @@ fn transcode_checks_bitset_cardinality() {
         if fits {
             assert_eq!(got, want);
         }
+    }
+}
+
+/// Widening a sorted `Set` of `Union` records (including reordered union arms,
+/// widened atom universes, and shifted integer bounds) alongside coalesced
+/// unchanged variables matches fresh state encoding bit-for-bit.
+#[test]
+fn layout_transcoder_handles_sorted_union_sets_and_reordered_arms() {
+    let rec_a = |hi, u: &[&str]| Shape::Record(Arc::from(vec![(Sym::new("a"), atoms(u)), (Sym::new("n"), Shape::Int { lo: 0, hi })]));
+    let rec_b = |max_len| {
+        Shape::Record(Arc::from(vec![
+            (Sym::new("b"), Shape::Bool),
+            (Sym::new("s"), Shape::Seq { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_len }),
+        ]))
+    };
+    let rec_c = Shape::Record(Arc::from(vec![(Sym::new("c"), Shape::Int { lo: 0, hi: 10 })]));
+    let old_union = Shape::Union(Arc::from(vec![rec_a(10, &["b", "d"]), rec_b(2)]));
+    // Reorder arms and add a third arm + widen atoms and seq length so sorting order changes.
+    let new_union = Shape::Union(Arc::from(vec![rec_c, rec_b(4), rec_a(5000, &["a", "b", "c", "d"])]));
+
+    let old_layout = Layout::new(vec![set_of(old_union, 4), Shape::Int { lo: 0, hi: 10 }, atoms(&["x", "y"]), Shape::Bool]);
+    let new_layout = Layout::new(vec![set_of(new_union, 8), Shape::Int { lo: 0, hi: 10 }, atoms(&["x", "y"]), Shape::Bool]);
+    let plan = LayoutTranscoder::new(&old_layout, &new_layout);
+
+    let r_a1 = Value::Record(Arc::from(vec![(Sym::new("a"), Value::str("d")), (Sym::new("n"), Value::Int(7))]));
+    let r_a2 = Value::Record(Arc::from(vec![(Sym::new("a"), Value::str("b")), (Sym::new("n"), Value::Int(2))]));
+    let r_b1 =
+        Value::Record(Arc::from(vec![(Sym::new("b"), Value::Bool(true)), (Sym::new("s"), Value::Tuple(Arc::from(vec![Value::Int(42)])))]));
+    let states = vec![
+        vec![Value::Set(Arc::from(vec![])), Value::Int(3), Value::str("x"), Value::Bool(false)],
+        vec![Value::Set(Arc::from(vec![r_a1.clone(), r_b1.clone()])), Value::Int(9), Value::str("y"), Value::Bool(true)],
+        vec![Value::Set(Arc::from(vec![r_a2, r_a1, r_b1])), Value::Int(0), Value::str("x"), Value::Bool(true)],
+    ];
+    let mut got = vec![0xaaaa_bbbb_cccc_dddd_u64; new_layout.words];
+    for vals in &states {
+        let mut src = vec![0u64; old_layout.words];
+        old_layout.encode_state(vals, &mut src).unwrap();
+        let mut want = vec![0u64; new_layout.words];
+        new_layout.encode_state(vals, &mut want).unwrap();
+        assert!(plan.transcode(&src, &mut got));
+        assert_eq!(got, want);
     }
 }
 

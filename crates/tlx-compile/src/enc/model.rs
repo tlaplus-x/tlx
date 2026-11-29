@@ -428,7 +428,7 @@ impl EncModel {
         let sem = SemFp::of(
             &layout,
             match &fp {
-                Fingerprint::View(v) | Fingerprint::SymView { view: v, .. } => v.typing.layout.vars.last(),
+                Fingerprint::View(v) | Fingerprint::SymView { view: v, .. } => v.shape(),
                 _ => None,
             },
         );
@@ -777,7 +777,7 @@ fn collect_pinned_handles(
     for f in &typing.funcs {
         walk_expr(&f.body, typing, &mut offs, &mut enc_buf, &mut handles);
     }
-    if let Some(v) = view {
+    if let Some(v) = view.and_then(View::compiled_view) {
         walk_stmt(&v.action.body, &v.typing, &mut offs, &mut enc_buf, &mut handles);
         for f in &v.typing.funcs {
             walk_expr(&f.body, &v.typing, &mut offs, &mut enc_buf, &mut handles);

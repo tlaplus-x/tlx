@@ -158,7 +158,8 @@ pub fn materialize_candidates(base: &InterpModel) -> Vec<DefId> {
     // action-level only because its operators take operator arguments (by
     // name) qualifies too, if nothing it applies reads the next state.
     if let Some(d) = view_def(base) {
-        if !seen.contains(&d) && (ip.is_state_cacheable(d) || state_level_def(base, d)) {
+        let projected = base.ordered_projection().is_none() && !base.has_projected_symmetry() && base.tuple_view_vars().is_some();
+        if !projected && !seen.contains(&d) && (ip.is_state_cacheable(d) || state_level_def(base, d)) {
             out.push(d);
         }
     }

@@ -226,7 +226,7 @@ impl CGen<'_> {
                 let n = self.fresh();
                 let (flag, label) = (format!("en{n}"), format!("en{n}_done"));
                 let saved_en = std::mem::replace(&mut self.in_enabled, true);
-                let saved_target = self.emit_target.replace((flag.clone(), label.clone()));
+                let saved_target = self.emit_target.replace(super::EmitTarget::Flag { flag: flag.clone(), label: label.clone() });
                 let assigned = std::mem::replace(&mut self.assigned, vec![false; self.ty.layout.vars.len()]);
                 let mut body = String::new();
                 let r = self.stmt(s, 2, &mut body);

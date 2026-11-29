@@ -6,12 +6,13 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use tlx_eval::model::State as VState;
+use tlx_layout::layout_tree::LayoutTranscoder;
 use tlx_layout::Layout;
 use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::{ErrorKind, ModelError};
 use tlx_value::Value;
 
-use super::{EState, EncModel, Fingerprint, DYN_FILE, MISS_MSG, SPECULATION_FILE, STORE_FILE};
+use super::{EState, EncModel, Fingerprint, View, DYN_FILE, MISS_MSG, SPECULATION_FILE, STORE_FILE};
 use crate::paranoid::{mismatch, state_list};
 
 impl EncModel {
@@ -141,59 +142,50 @@ impl EncModel {
         }
     }
 
-    /// Whether `migrate` evaluates nothing in the interpreter (no VIEW, no
-    /// fingerprints by value): it can run on any number of threads, with no
-    /// side effects.
+    /// Whether `migrate_words` evaluates nothing in the interpreter (no compiled
+    /// VIEW, no fingerprints by value): it can run on any number of threads, with
+    /// no side effects.
     pub(in crate::enc) fn migrate_is_pure(&self) -> bool {
-        matches!(self.fp, Fingerprint::Words | Fingerprint::Symmetry { .. })
+        matches!(self.fp, Fingerprint::Words | Fingerprint::Symmetry { .. } | Fingerprint::View(View::Projected(_)))
     }
 
     /// Re-encode a state of an earlier model with layout `old` (whose shapes
-    /// this layout's contain) in this model's layout and fingerprints.
-    pub(in crate::enc) fn migrate(&self, old: &Layout, s: &EState) -> Result<EState, ModelError> {
+    /// this layout's contain) directly into `out` using precomputed `transcoder`,
+    /// returning its new fingerprint without per-state heap allocation.
+    pub(in crate::enc) fn migrate_words(
+        &self,
+        transcoder: &LayoutTranscoder,
+        old: &Layout,
+        old_words: &[u64],
+        depth: u32,
+        out: &mut [u64],
+    ) -> Result<u64, ModelError> {
         let new = &self.layout;
-        let mut words = vec![0u64; new.words].into_boxed_slice();
-        for i in 0..new.vars.len() {
-            // SAFETY: the matching encoder/program produced these words.
-            // Active Dyn handles were published before this call.
-            if !unsafe {
-                tlx_layout::layout_tree::transcode_unchecked(
-                    old.node(i),
-                    new.node(i),
-                    &s.words[old.offsets[i]..],
-                    &mut words[new.offsets[i]..],
-                )
-            } {
-                return Err(ModelError::of_kind(ErrorKind::LayoutMiss, MISS_MSG));
-            }
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        if !unsafe { transcoder.transcode_unchecked(old_words, out) } {
+            return Err(ModelError::of_kind(ErrorKind::LayoutMiss, MISS_MSG));
         }
         if self.paranoid {
             let mut want = vec![0u64; new.words];
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
-            let vals = unsafe { old.decode_state_unchecked(&s.words) };
-            if new.encode_state(&vals, &mut want).is_err() || *words != *want {
+            let vals = unsafe { old.decode_state_unchecked(old_words) };
+            if new.encode_state(&vals, &mut want).is_err() || *out != *want {
                 mismatch(format_args!(
                     "re-encoding a state in a widened layout: the transcoded encoding of\n{}\ndiffers from its encoding",
                     state_list(&self.base, &[vals])
                 ));
             }
         }
-        let fp = if matches!(self.fp, Fingerprint::Values) {
+        if matches!(self.fp, Fingerprint::Values) {
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
-            let vals: Vec<Option<Value>> = unsafe { new.decode_state_unchecked(&words) }.into_iter().map(Some).collect();
-            self.base.make_state(&vals, s.level, "state").map_err(|e| self.base.error(e))?.fp
+            let vals: Vec<Option<Value>> = unsafe { new.decode_state_unchecked(out) }.into_iter().map(Some).collect();
+            self.base.make_state(&vals, depth, "state").map_err(|e| self.base.error(e)).map(|s| s.fp)
         } else {
-            self.words_fp(&words, s.level)?
-        };
-        Ok(EState {
-            words,
-            level: s.level,
-            fp,
-            #[cfg(debug_assertions)]
-            model: self.id,
-        })
+            self.words_fp(out, depth)
+        }
     }
 
     /// A state produced by compiled code (already encoded).

@@ -134,8 +134,13 @@ Inv == r \in [mode: {"idle", "busy"}, data: {0, 1}]
             let model =
                 EncModel::new(Arc::new(base), Arc::new(Layout::new(vec![shape.clone(), Shape::Int { lo: 0, hi: 1 }])), vec![], &settings);
             let Fingerprint::View(view) = &model.fp else { panic!("anonymous VIEW was not compiled") };
-            assert!(view.def.is_none());
-            assert!(view.fast.is_some() || view.native.is_some());
+            match view {
+                View::Projected(p) => assert_eq!(p.vars.as_ref(), &[0]),
+                View::Compiled(c) => {
+                    assert!(c.def.is_none());
+                    assert!(c.fast.is_some() || c.native.is_some());
+                }
+            }
             let fingerprint =
                 |mode, data, tag| model.encode(&VState::new(vec![value(mode, data), Value::Int(tag)].into(), 1, 0)).unwrap().fp;
             assert_eq!(fingerprint("idle", 0, 0), fingerprint("idle", 0, 1));
@@ -346,4 +351,176 @@ Next == UNCHANGED <<x, y>>
         assert_eq!(model_v.words_fp(&forced, 1).unwrap(), vfp_inline);
         assert_eq!(model_v.words_fp(&outlier, 1).unwrap(), vfp_outlier);
     }
+}
+
+#[test]
+fn projected_nested_variable_tuple_view_skips_view_action_and_matches_interp() {
+    let src = r#"---- MODULE NestedTupleView ----
+EXTENDS Integers
+VARIABLES x, y, z, omitted
+AVars == <<x, y>>
+BVars == <<z>>
+V == <<AVars, <<BVars>>>>
+Init == x = 0 /\ y = 0 /\ z = 0 /\ omitted = 0
+Next ==
+    /\ omitted' = (omitted + 1) % 7
+    /\ \/ /\ x < 2 /\ x' = x + 1 /\ UNCHANGED <<y, z>>
+       \/ /\ y < 2 /\ y' = y + 1 /\ UNCHANGED <<x, z>>
+       \/ /\ z < 1 /\ z' = z + 1 /\ UNCHANGED <<x, y>>
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+    let base = Arc::new(load(src, cfg));
+    let opts = tlx_runtime::Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let interp = tlx_runtime::explore(&*base, &opts);
+    assert!(matches!(interp.outcome, tlx_runtime::Outcome::Ok));
+
+    let layout = Arc::new(Layout::new(vec![
+        Shape::Int { lo: 0, hi: 2 },
+        Shape::Int { lo: 0, hi: 2 },
+        Shape::Int { lo: 0, hi: 1 },
+        Shape::Int { lo: 0, hi: 6 },
+    ]));
+    for no_native in [true, false] {
+        let settings = Settings::from_lookup(|k| match k {
+            "TLX_PARANOID" | "TLX_NATIVE_SYNC" => Some("1".into()),
+            "TLX_NO_NATIVE" if no_native => Some("1".into()),
+            "TLX_JIT" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        // No VIEW def_shape is required for projected variable-tuple VIEWs.
+        let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+        let Fingerprint::View(View::Projected(ref proj)) = model.fp else {
+            panic!("nested variable-tuple VIEW should use zero-copy ProjectedView");
+        };
+        assert_eq!(proj.vars.as_ref(), &[0, 1, 2]);
+        assert!(model.notes.iter().any(|n| n.contains("projected variable-tuple")));
+        let got = tlx_runtime::explore(&model, &opts);
+        assert!(matches!(got.outcome, tlx_runtime::Outcome::Ok), "{:?}", got.outcome);
+        assert_eq!(
+            (got.stats.generated, got.stats.distinct, got.stats.depth),
+            (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
+        );
+    }
+}
+
+#[test]
+fn projected_view_handles_witnesses_dyn_escape_sym_and_value_store() {
+    // 1. Dynamic function witness + Shape::Dyn + omitted variable in nested tuple VIEW.
+    let src = r#"---- MODULE ProjectedCanon ----
+EXTENDS Integers
+VARIABLES f, d, omit
+FVars == <<f>>
+V == <<FVars, <<d>>>>
+Init == f = <<1, 2>> /\ d = {1, 2} /\ omit = 0
+Next ==
+    /\ omit' = (omit + 1) % 3
+    /\ f' \in {<<1, 2>>, [i \in {1, 2} |-> i]}
+    /\ d' \in {{1, 2}, 1..2}
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+    let base = Arc::new(load(src, cfg));
+    let f_shape = Shape::Fcn {
+        dom: Arc::from([Value::Int(1), Value::Int(2)]),
+        range: Box::new(Shape::Int { lo: 1, hi: 2 }),
+        witness: tlx_layout::FcnWitness::Dynamic,
+        key_variants: Arc::from([]),
+    };
+    let layout = Arc::new(Layout::new(vec![f_shape, Shape::Dyn, Shape::Int { lo: 0, hi: 2 }]));
+    let settings = Settings::from_lookup(|k| match k {
+        "TLX_PARANOID" | "TLX_NO_NATIVE" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let model = EncModel::new(base.clone(), layout, vec![], &settings);
+    assert!(matches!(model.fp, Fingerprint::View(View::Projected(_))));
+    let opts = tlx_runtime::Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let interp = tlx_runtime::explore(&*base, &opts);
+    let got = tlx_runtime::explore(&model, &opts);
+    assert_eq!(
+        (got.stats.generated, got.stats.distinct, got.stats.depth),
+        (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
+    );
+    assert_eq!(got.stats.distinct, 1);
+
+    // 2. Escape mode: inline vs forced escape vs outlier in omitted var vs outlier in retained var.
+    let esc_src = r#"---- MODULE ProjectedEscape ----
+EXTENDS Integers
+VARIABLES x, y, omit
+XY == <<x>>
+V == <<XY, <<y>>>>
+Init == x = 0 /\ y = 1 /\ omit = 0
+Next == UNCHANGED <<x, y, omit>>
+===="#;
+    let esc_base = Arc::new(load(esc_src, "INIT Init\nNEXT Next\nVIEW V\n"));
+    let esc_settings = Settings::from_lookup(|k| match k {
+        "TLX_ESCAPE" | "TLX_NO_NATIVE" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let esc_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }, Shape::Int { lo: 0, hi: 1 }, Shape::Int { lo: 0, hi: 1 }]));
+    let esc_model = EncModel::new(esc_base, esc_layout, vec![], &esc_settings);
+    assert!(matches!(esc_model.fp, Fingerprint::View(View::Projected(_))));
+    let codec = &esc_model.escape.as_ref().unwrap().codec;
+    let inline = codec.encode(&[Value::Int(0), Value::Int(1), Value::Int(0)]).unwrap();
+    let forced = codec.force_escape(&[Value::Int(0), Value::Int(1), Value::Int(0)]).unwrap();
+    let omit_outlier = codec.encode(&[Value::Int(0), Value::Int(1), Value::Int(999)]).unwrap();
+    let ret_outlier_a = codec.encode(&[Value::Int(999), Value::Int(1), Value::Int(0)]).unwrap();
+    let ret_outlier_b = codec.encode(&[Value::Int(999), Value::Int(1), Value::Int(555)]).unwrap();
+    let fp_inline = esc_model.words_fp(&inline, 1).unwrap();
+    assert_eq!(fp_inline, esc_model.words_fp(&forced, 1).unwrap());
+    assert_eq!(fp_inline, esc_model.words_fp(&omit_outlier, 1).unwrap());
+    let fp_out = esc_model.words_fp(&ret_outlier_a, 1).unwrap();
+    assert_ne!(fp_inline, fp_out);
+    assert_eq!(fp_out, esc_model.words_fp(&ret_outlier_b, 1).unwrap());
+
+    // 3. SymView with nested variable-tuple VIEW + SYMMETRY.
+    let sym_src = r#"---- MODULE ProjectedSymView ----
+EXTENDS Integers, TLC
+CONSTANT N
+VARIABLES a, b, omit
+AVars == <<a>>
+V == <<AVars, <<b>>>>
+Sym == Permutations(N)
+Init == a \in N /\ b \in N /\ omit = 0
+Next == omit' = (omit + 1) % 3 /\ a' \in N /\ b' = a
+===="#;
+    let sym_cfg = "CONSTANT N = {n1, n2, n3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+    let sym_base = Arc::new(load(sym_src, sym_cfg));
+    let mut n_vals: Vec<Value> = ["n1", "n2", "n3"].iter().map(|s| Value::ModelValue(tlx_value::Sym::new(s))).collect();
+    n_vals.sort();
+    let atom = Shape::Atom(n_vals.into());
+    let sym_layout = Arc::new(Layout::new(vec![atom.clone(), atom, Shape::Int { lo: 0, hi: 2 }]));
+    let sym_model = EncModel::new(sym_base.clone(), sym_layout, vec![], &settings);
+    assert!(matches!(sym_model.fp, Fingerprint::SymView { view: View::Projected(_), .. }));
+    let sym_interp = tlx_runtime::explore(&*sym_base, &opts);
+    let sym_got = tlx_runtime::explore(&sym_model, &opts);
+    assert_eq!(
+        (sym_got.stats.generated, sym_got.stats.distinct, sym_got.stats.depth),
+        (sym_interp.stats.generated, sym_interp.stats.distinct, sym_interp.stats.depth)
+    );
+
+    // 4. Value store (`Shape::Ref`) in a retained variable of a projected variable-tuple VIEW.
+    let ref_src = r#"---- MODULE ProjectedRefView ----
+EXTENDS Integers, Sequences
+VARIABLES s, omit
+V == <<s>>
+Init == s = <<1>> /\ omit = 0
+Next == omit' = (omit + 1) % 3 /\ s' = IF Len(s) < 3 THEN Append(s, Len(s) + 1) ELSE s
+===="#;
+    let ref_cfg = "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+    let ref_base = Arc::new(load(ref_src, ref_cfg));
+    let store = tlx_layout::store::StoreRef::new(1 << 20);
+    let ref_layout = Arc::new(Layout::new(vec![Shape::Ref(store), Shape::Int { lo: 0, hi: 2 }]));
+    let ref_model = EncModel::new(ref_base.clone(), ref_layout, vec![], &settings);
+    let Fingerprint::View(View::Projected(ref proj)) = ref_model.fp else {
+        panic!("Ref variable VIEW should use ProjectedView");
+    };
+    assert_eq!(proj.ref_offsets.as_ref(), &[0]);
+    let ref_interp = tlx_runtime::explore(&*ref_base, &opts);
+    let ref_got = tlx_runtime::explore(&ref_model, &opts);
+    assert_eq!(
+        (ref_got.stats.generated, ref_got.stats.distinct, ref_got.stats.depth),
+        (ref_interp.stats.generated, ref_interp.stats.distinct, ref_interp.stats.depth)
+    );
 }

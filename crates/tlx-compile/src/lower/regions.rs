@@ -818,13 +818,15 @@ impl TableCx<'_, '_, '_> {
                 self.stmt(body, assigned);
                 assigned[*var as usize] = was;
             }
-            Stmt::Then { first, assigned: join_assigned, rest } => {
+            Stmt::Then { first, paths } => {
                 self.stmt(first, assigned);
-                let mut merged = assigned.clone();
-                for (a, b) in merged.iter_mut().zip(join_assigned) {
-                    *a |= *b;
+                for path in paths {
+                    let mut merged = assigned.clone();
+                    for (a, b) in merged.iter_mut().zip(&path.assigned) {
+                        *a |= *b;
+                    }
+                    self.stmt(&path.rest, &mut merged);
                 }
-                self.stmt(rest, &mut merged);
             }
             Stmt::Compose { first, second, paths, .. } => {
                 let saved = std::mem::replace(&mut self.enabled, true);

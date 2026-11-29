@@ -172,6 +172,15 @@ pub(super) fn host_signature(cx: &Cx, abi: tlx_native::native::HostSignature) ->
 /// block it starts with and the handles made before it.
 pub(super) struct Scope(Option<(Block, usize)>);
 
+/// Where `Stmt::Emit` transfers control when redirected away from `self.emit()`.
+pub(super) enum EmitTarget {
+    /// Inside `ENABLED`: jump to `block` passing `1` as its block argument.
+    Enabled(Block),
+    /// Inside `Stmt::Then::first`: jump directly to the join block matching
+    /// the current static `assigned` mask.
+    Then(Vec<(Vec<bool>, Block)>),
+}
+
 pub(crate) struct Gen<'c, 't, 'f> {
     pub(super) cx: &'c mut Cx<'t>,
     pub(super) b: FunctionBuilder<'f>,
@@ -192,9 +201,10 @@ pub(crate) struct Gen<'c, 't, 'f> {
     pub(super) vals: Vec<Option<Value>>,
     /// Inside `ENABLED`: mixed-mode regions run in `RegionCtx::Action`.
     pub(super) in_enabled: bool,
-    /// Redirect `Stmt::Emit` to `block`; when the flag is true (`ENABLED`),
-    /// pass `1` as the block argument.
-    pub(super) emit_target: Option<(Block, bool)>,
+    /// Redirect `Stmt::Emit` inside `ENABLED` or `Stmt::Then::first`.
+    pub(super) emit_target: Option<EmitTarget>,
+    /// Next-state variables statically assigned at the current point.
+    pub(super) assigned: Vec<bool>,
     /// Path counters of `Repeat`s.
     pub(super) counts: HashMap<u32, Variable>,
     sigs: HashMap<usize, SigRef>,
@@ -235,6 +245,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         let p = b.block_params(entry).to_vec();
         let zero = b.ins().iconst(I64, 0);
         let words = cx.ty.layout.words;
+        let nvars = cx.ty.layout.vars.len();
         let local_state = |b: &mut FunctionBuilder| {
             let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
             b.ins().stack_addr(I64, ss, 0)
@@ -277,6 +288,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             vals: Vec::new(),
             in_enabled: false,
             emit_target: None,
+            assigned: vec![matches!(kind, Kind::ActionProperty); nvars],
             counts: HashMap::new(),
             sigs: HashMap::new(),
             fn_refs: HashMap::new(),

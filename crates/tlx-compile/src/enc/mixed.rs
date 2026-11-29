@@ -681,10 +681,13 @@ fn hash_stmt(h: &mut Hashing, s: &Stmt) {
     std::hash::Hash::hash(&std::mem::discriminant(s), h);
     match s {
         Stmt::Stop | Stmt::Emit | Stmt::Guard { .. } | Stmt::If { .. } => {}
-        Stmt::Then { assigned, .. } => {
-            h.u64(assigned.len() as u64);
-            for a in assigned {
-                h.u64(*a as u64);
+        Stmt::Then { paths, .. } => {
+            h.u64(paths.len() as u64);
+            for path in paths {
+                h.u64(path.assigned.len() as u64);
+                for a in &path.assigned {
+                    h.u64(*a as u64);
+                }
             }
         }
         Stmt::Branches(bs) => h.u64(bs.len() as u64),
