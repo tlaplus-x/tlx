@@ -331,3 +331,171 @@ fn overridden_sequence_builtins_stay_on_the_general_path() {
     assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
     assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
 }
+
+// ---------------------------------------------------------------------------
+// Extensional set propagation through RECURSIVE calls, LET bindings, and \cup
+
+/// `TransClose(R)` computes the transitive closure of a wait-for relation over
+/// `Tasks \X Tasks` (`1..3 \X 1..3`), with `clock` widening the layout's
+/// integer shape to `0..6` and `Edge` using both a guarded nonempty `CHOOSE`
+/// minimum and function indexing over `1..3`. `NoCycle` must compile 100%
+/// natively with `TransClose(...)` hoisted out of `\A t \in Tasks` so it runs
+/// once per state, and every tier must agree on acyclic and cyclic states.
+const TRANS_CLOSE: &str = r#"EXTENDS Naturals, FiniteSets
+Tasks == 1..3
+VARIABLES adj, prio, clock
+Init == adj = [t \in Tasks |-> {}] /\ prio = [t \in Tasks |-> t] /\ clock = 0
+AddEdge == \E a \in Tasks, b \in Tasks :
+               /\ a # b
+               /\ b \notin adj[a]
+               /\ adj' = [adj EXCEPT ![a] = @ \cup {b}]
+               /\ prio' = prio
+               /\ clock' = (clock + 1) % 7
+BumpPrio == \E t \in Tasks :
+                /\ prio[t] < 4
+                /\ prio' = [prio EXCEPT ![t] = @ + 1]
+                /\ adj' = adj
+                /\ clock' = (clock + 1) % 7
+Next == AddEdge \/ BumpPrio
+
+BestTarget(a) ==
+    LET s == {t \in Tasks : t \in adj[a]}
+    IN IF s # {} THEN {CHOOSE u \in s : \A v \in s : prio[u] <= prio[v]} ELSE {}
+
+Edge(a, b) ==
+    /\ a # b
+    /\ (b \in adj[a] \/ b \in BestTarget(a))
+
+RECURSIVE TransClose(_)
+TransClose(R) ==
+    LET nxt == R \cup {<<a, c>> \in Tasks \X Tasks :
+                          \E b \in Tasks : <<a, b>> \in R /\ <<b, c>> \in R}
+    IN IF nxt = R THEN R ELSE TransClose(nxt)
+
+NoCycle == \A t \in Tasks :
+               <<t, t>> \notin TransClose({<<a, b>> \in Tasks \X Tasks : Edge(a, b)})
+InvCard == Cardinality(TransClose({<<a, b>> \in Tasks \X Tasks : Edge(a, b)})) <= 9
+InvCap == (TransClose({<<a, b>> \in Tasks \X Tasks : Edge(a, b)}) \cap {<<1, 1>>}) = {}
+"#;
+const TRANS_CLOSE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT NoCycle InvCard InvCap\n";
+
+#[test]
+fn recursive_trans_close_over_product_filter_is_native_and_hoisted() {
+    let h = Harness::new(&module("TransClose", TRANS_CLOSE), TRANS_CLOSE_CFG);
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    assert!(h.not_native().is_empty(), "not native: {:?} (notes: {:?})", h.not_native(), h.notes);
+    for p in &h.invariants {
+        let mut c = tlx_compile::coverage::Coverage::default();
+        c.expr(&p.body);
+        assert!(c.fully_typed(), "invariant {} has boxed/interpreted nodes: {c:?}", p.name);
+    }
+    // `hoist_typed` must hoist `TransClose(...)` out of `\A t \in Tasks` so it
+    // runs once per state rather than once per task.
+    let no_cycle = h.invariants.iter().find(|p| &*p.name == "NoCycle").expect("NoCycle invariant");
+    assert!(
+        matches!(
+            &*no_cycle.body.kind,
+            tlx_compile::ir::ExprKind::Let { value, body, .. }
+                if matches!(&*value.kind, tlx_compile::ir::ExprKind::Call { .. })
+                    && matches!(&*body.kind, tlx_compile::ir::ExprKind::Forall { .. })
+        ),
+        "expected hoisted Call outside Forall in NoCycle, got: {:?}",
+        no_cycle.body.kind
+    );
+    let callbacks = tlx_testkit::diff::host_callbacks(&h.c_src);
+    let delegated: Vec<&String> = callbacks.iter().filter(|c| tlx_testkit::diff::HOST_OPERATION_CALLBACKS.contains(&c.as_str())).collect();
+    assert!(delegated.is_empty(), "TransClose delegates to host interpreter: {delegated:?}");
+    let mut rep: DiffReport = h.run_reachable(400);
+    h.run_random(&mut Rng::new(seed(0x0f09)), 300, &mut rep);
+    rep.assert_ok("recursive TransClose over product filter");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(native.unsupported, 0, "{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
+}
+
+/// Negative soundness test: `SetMode::Exact` must be preserved whenever
+/// `TransClose(...)` or a `LET`-bound `\cup` over a lazy product filter is
+/// stored into a state variable (`x' = ...`), passed to `IsFiniteSet`, or
+/// formatted with `ToString`. Here the product filter predicate divides by
+/// zero at `a = 0`, so eagerly materializing under `IsFiniteSet` would turn
+/// `TRUE` into a runtime error.
+const SET_EXT_EXACT_PRESERVED: &str = r#"EXTENDS Naturals, FiniteSets, TLC
+S == 0..2
+VARIABLES x, n
+RECURSIVE KeepOrStep(_, _)
+KeepOrStep(R, k) ==
+    LET nxt == R \cup {<<a, b>> \in S \X S : 1 \div a = 1}
+    IN IF k = 0 THEN R ELSE KeepOrStep(nxt, k - 1)
+
+Init == x = {} /\ n = 0
+StoreRec == n = 0 /\ x' = KeepOrStep({<<1, 1>>}, 0) /\ n' = 1
+StoreCup == n = 1 /\ x' = (LET u == {<<1, 1>>} \cup {<<a, b>> \in S \X S : a = b} IN IF u = u THEN u ELSE u) /\ n' = 2
+Next == StoreRec \/ StoreCup
+
+InvFiniteRec == IsFiniteSet(KeepOrStep({<<a, b>> \in S \X S : 1 \div a = 1}, 0))
+InvFiniteLet ==
+    LET u == {<<1, 1>>} \cup {<<a, b>> \in S \X S : 1 \div a = 1}
+    IN IsFiniteSet(u) /\ <<1, 1>> \in u
+InvStr ==
+    LET u == {<<1, 1>>} \cup {<<a, b>> \in S \X S : a = 1 /\ b = 1}
+    IN (u = {<<1, 1>>}) /\ (ToString(u) # "")
+"#;
+const SET_EXT_EXACT_PRESERVED_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT InvFiniteRec InvFiniteLet InvStr\n";
+
+#[test]
+fn set_ext_preserves_exact_when_stored_or_observed_non_extensionally() {
+    let h = Harness::new(&module("SetExtExactPreserved", SET_EXT_EXACT_PRESERVED), SET_EXT_EXACT_PRESERVED_CFG);
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(50);
+    h.run_random(&mut Rng::new(seed(0x0f0a)), 50, &mut rep);
+    rep.assert_ok("SetMode::Exact preserved");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}
+
+/// Negative soundness test: partial predicates over a lazy constant product
+/// `S \X S` (division by zero, out-of-domain function application, or an
+/// unguarded `CHOOSE` over a possibly-empty set on unqueried pairs) must NOT
+/// be materialized even under `SetMode::SetExt`, so lazy filter error deferral
+/// is preserved.
+const PARTIAL_PRODUCT_FILTERS: &str = r#"EXTENDS Naturals, FiniteSets
+S == 0..2
+f == [i \in 1..2 |-> i]
+VARIABLES q
+Init == q = 1
+Step == q' = (q + 1) % 3
+Next == Step
+
+RECURSIVE IdSet(_)
+IdSet(R) ==
+    LET nxt == R \cup {<<a, b>> \in S \X S : 1 \div a = 1}
+    IN IF q = 1 THEN R ELSE nxt
+
+InvDivDefer ==
+    /\ <<1, 1>> \in {<<a, b>> \in S \X S : 1 \div a = 1}
+    /\ <<1, 1>> \in ({<<2, 2>>} \cup {<<a, b>> \in S \X S : 1 \div a = 1})
+    /\ <<1, 1>> \in IdSet({<<a, b>> \in S \X S : 1 \div a = 1})
+InvOobDefer ==
+    /\ <<1, 1>> \in {<<a, b>> \in S \X S : f[a] = b}
+    /\ <<1, 1>> \in ({<<2, 2>>} \cup {<<a, b>> \in S \X S : f[a] = b})
+InvChooseDefer ==
+    <<1, 1>> \in {<<a, b>> \in S \X S : (CHOOSE x \in (IF a = 0 THEN {} ELSE {1}) : TRUE) = 1}
+InvQueriedErr ==
+    <<q, 1>> \in {<<a, b>> \in S \X S : f[a] = b}
+"#;
+const PARTIAL_PRODUCT_FILTERS_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT InvDivDefer InvOobDefer InvChooseDefer InvQueriedErr\n";
+
+#[test]
+fn partial_product_filter_predicates_preserve_lazy_error_deferral() {
+    let h = Harness::new(&module("PartialProductFilters", PARTIAL_PRODUCT_FILTERS), PARTIAL_PRODUCT_FILTERS_CFG);
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(50);
+    h.run_random(&mut Rng::new(seed(0x0f0b)), 50, &mut rep);
+    rep.assert_ok("partial product filter error deferral");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert!(exec.both_fail > 0 || native.both_fail > 0, "queried error path was not reached\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}

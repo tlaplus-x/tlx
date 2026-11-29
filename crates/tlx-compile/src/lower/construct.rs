@@ -18,6 +18,12 @@ const MAX_SEQ_COERCED: usize = 16;
 impl Lowerer<'_> {
     /// Lower `e` directly into the encoding of shape `sid`.
     pub(super) fn expr_into(&mut self, e: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Expr {
+        self.expr_into_mode(e, env, st, sid, expr::SetMode::Exact)
+    }
+
+    /// Lower `e` directly into the encoding of shape `sid`, preserving `mode`
+    /// across control flow, `LET` bindings, and operator calls.
+    pub(super) fn expr_into_mode(&mut self, e: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId, mode: expr::SetMode) -> Expr {
         let shape = self.typing.shape(sid).clone();
         if let Some(v) = self.const_value(e, env) {
             return self.coerce_enc(const_expr(v), sid);
@@ -85,15 +91,15 @@ impl Lowerer<'_> {
             }
             (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => self.def_into(e, *d, env, st, sid),
             (H::Apply { op, args }, _) if !args.is_empty() && !matches!(op, OpRef::Builtin(_)) => {
-                self.inline_with(*op, args, env, st, Some(sid))
+                self.inline_with_mode(*op, args, env, st, Some(sid), mode)
             }
             (H::If { cond, then, els }, _) => {
                 if let Some(b) = self.const_bool(cond, env) {
-                    return self.expr_into(if b { then } else { els }, env, st, sid);
+                    return self.expr_into_mode(if b { then } else { els }, env, st, sid, mode);
                 }
                 let c = self.bool_expr(cond, env, st);
-                let t = self.expr_into(then, env, st, sid);
-                let f = self.expr_into(els, env, st, sid);
+                let t = self.expr_into_mode(then, env, st, sid, mode);
+                let f = self.expr_into_mode(els, env, st, sid, mode);
                 Some(Expr::new(Ty::Enc(sid), ExprKind::If(c, t, f)))
             }
             (H::Except { base, updates }, _) => {
@@ -119,23 +125,24 @@ impl Lowerer<'_> {
             (H::Case { arms, other }, _) => {
                 let (arms, other) = self.live_case_arms(arms, other.as_ref(), env);
                 let mut acc = match other {
-                    Some(o) => self.expr_into(o, env, st, sid),
+                    Some(o) => self.expr_into_mode(o, env, st, sid, mode),
                     None => Expr::new(Ty::Enc(sid), ExprKind::Fail("No CASE arm is true.".into())),
                 };
                 for (g, v) in arms.iter().rev() {
                     let c = self.bool_expr(g, env, st);
-                    let t = self.expr_into(v, env, st, sid);
+                    let t = self.expr_into_mode(v, env, st, sid, mode);
                     acc = Expr::new(Ty::Enc(sid), ExprKind::If(c, t, acc));
                 }
                 Some(acc)
             }
             (H::Let { defs, body }, _) => {
-                let (env2, lets) = self.let_temps(defs, body, env, st);
-                let out = self.expr_into(body, &env2, st, sid);
+                let let_mode = (mode == expr::SetMode::SetExt).then_some(mode);
+                let (env2, lets) = self.let_temps(defs, body, env, st, let_mode);
+                let out = self.expr_into_mode(body, &env2, st, sid, mode);
                 Some(let_in(lets.into_iter().rev(), out))
             }
             (H::Local(l), _) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Thunk(te, tenv)) => Some(self.expr_into(&te, &tenv, st, sid)),
+                Some(LBind::Thunk(te, tenv)) => Some(self.expr_into_mode(&te, &tenv, st, sid, mode)),
                 _ => None,
             },
             // A field of a record literal (e.g. behind an operator call).
@@ -157,7 +164,7 @@ impl Lowerer<'_> {
         match built {
             Some(x) => self.regions_post(e, env, x),
             None => {
-                let x = self.expr(e, env, st);
+                let x = self.expr_with_mode(e, env, st, mode);
                 self.coerce_enc(x, sid)
             }
         }

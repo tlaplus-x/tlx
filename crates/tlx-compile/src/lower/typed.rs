@@ -159,9 +159,11 @@ impl Lowerer<'_> {
                 Some(if *op == NotIn { not(to_bool(m)) } else { m })
             }
             H::Builtin { op: SubsetEq, args } if !overridden(SubsetEq) => Some(self.typed_subseteq(&args[0], &args[1], env, st)),
-            H::Builtin { op: Cup, args } => Some(self.typed_union(&args[0], &args[1], env, st)),
+            H::Builtin { op: Cup, args } if !overridden(Cup) => Some(self.typed_union(&args[0], &args[1], env, st, mode)),
             H::Builtin { op: Times, args } if mode.is_extensional() && !overridden(Times) => self.typed_times(args, env, st, mode),
-            H::Builtin { op: op @ (Cap | SetMinus), args } => Some(self.typed_set_op(*op, &args[0], &args[1], env, st)),
+            H::Builtin { op: op @ (Cap | SetMinus), args } if !overridden(*op) => {
+                Some(self.typed_set_op(*op, &args[0], &args[1], env, st, mode))
+            }
             H::Builtin { op: Cardinality, args } if !overridden(Cardinality) => Some(self.typed_cardinality(&args[0], env, st)),
             H::Builtin { op: Union, args } if !overridden(Union) => self.typed_big_union(&args[0], env, st, mode),
             _ => None,
@@ -251,7 +253,7 @@ impl Lowerer<'_> {
                             && self.const_words(&v, sid).is_some()
                     }) =>
             {
-                self.expr_into(e, env, st, sid)
+                self.expr_into_mode(e, env, st, sid, mode)
             }
             _ => self.expr_with_mode(e, env, st, mode),
         }

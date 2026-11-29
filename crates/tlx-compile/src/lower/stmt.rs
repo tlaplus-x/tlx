@@ -196,7 +196,7 @@ impl Lowerer<'_> {
                 self.go_case(arms, other.as_ref(), env, k, st)
             }
             H::Let { defs, body } => {
-                let (env2, lets) = self.let_temps(defs, body, env, st);
+                let (env2, lets) = self.let_temps(defs, body, env, st, None);
                 let mut s = self.go(body, &env2, k, st)?;
                 for (t, v) in lets.into_iter().rev() {
                     s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
@@ -570,7 +570,7 @@ impl Lowerer<'_> {
                 }
             },
             H::Let { defs, body } => {
-                let (env2, lets) = self.let_temps(defs, body, env, st);
+                let (env2, lets) = self.let_temps(defs, body, env, st, None);
                 let mut s = self.go_unchanged(body, &env2, k, st)?;
                 for (t, v) in lets.into_iter().rev() {
                     s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
