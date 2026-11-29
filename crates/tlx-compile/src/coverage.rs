@@ -66,6 +66,7 @@ pub(crate) fn node_class(e: &Expr) -> &'static str {
                     | ExprKind::IntRange(..)
                     | ExprKind::Subsets(_)
                     | ExprKind::OrderedSet { .. }
+                    | ExprKind::SortedMapKeys { .. }
             ) =>
         {
             "boxed"

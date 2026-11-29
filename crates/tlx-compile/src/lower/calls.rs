@@ -891,6 +891,7 @@ fn expr_has_loop(e: &Expr) -> bool {
             | ExprKind::UnionFold { .. }
             | ExprKind::Collect { .. }
             | ExprKind::MapBuild { .. }
+            | ExprKind::SortedMapBuild { .. }
             | ExprKind::MapSet { .. }
     );
     let mut found = here;

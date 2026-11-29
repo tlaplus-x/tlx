@@ -68,6 +68,7 @@ fn shape(r: &mut Rng, depth: u32) -> Shape {
         2 => Shape::Map {
             key: Box::new(shape(r, d)),
             range: Box::new(shape(r, d)),
+            max_card: r.below(1 << 10) as usize,
             witness: match r.below(3) {
                 0 => FcnWitness::Enumerated,
                 1 => FcnWitness::Interval,

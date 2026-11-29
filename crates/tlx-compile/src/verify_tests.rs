@@ -167,8 +167,63 @@ fn ranks_and_maps() {
     let x = enc(&mut t, Shape::Tuple(vec![Shape::Bool; 2].into()));
     reject(&t, Expr::new(Ty::Int, ExprKind::RankFlat { x, radices: vec![2, 3].into() }), "radices");
     let scalar = Expr::new(Ty::Enc(0), ExprKind::Var(0));
-    reject(&t, Expr::new(Ty::Enc(0), ExprKind::MapGet { base: scalar, rank: int() }), "non-map");
+    reject(&t, Expr::new(Ty::Enc(0), ExprKind::MapGet { base: scalar, rank: int() }), "non-dense map");
     reject(&t, Expr::new(Ty::Bool, ExprKind::BitMember { set: int(), rank: int() }), "encoded");
+}
+#[test]
+fn sorted_map_ops_verify() {
+    use tlx_layout::FcnWitness;
+    use tlx_value::plan::Absent;
+
+    let mut t = typing();
+    let big_key = Shape::Int { lo: 0, hi: 10_000 };
+    let val_shape = Shape::Int { lo: 0, hi: 5 };
+    let smap_shape =
+        Shape::Map { key: Box::new(big_key.clone()), range: Box::new(val_shape.clone()), max_card: 4, witness: FcnWitness::Enumerated };
+    let dense_shape =
+        Shape::Map { key: Box::new(Shape::Bool), range: Box::new(val_shape.clone()), max_card: 2, witness: FcnWitness::Enumerated };
+    let smap = enc(&mut t, smap_shape.clone());
+    let dense = enc(&mut t, dense_shape);
+    let k = enc(&mut t, big_key.clone());
+    let v = enc(&mut t, val_shape.clone());
+    let dom_ty = Ty::Enc(t.id(&Shape::Set { elem: Box::new(big_key.clone()), max_card: 4 }));
+
+    // Valid sorted-map expressions.
+    expression(&t, &[], &[], &Expr::new(v.ty, ExprKind::SortedMapGet { base: smap.clone(), key: k.clone() })).unwrap();
+    expression(&t, &[], &[], &Expr::new(Ty::Bool, ExprKind::SortedMapMember { base: smap.clone(), key: k.clone() })).unwrap();
+    let plan = t.sorted_map_put_plan(smap.ty, Absent::Insert, true, None).unwrap();
+    expression(&t, &[], &[], &Expr::new(smap.ty, ExprKind::SortedMapPut { base: smap.clone(), key: k.clone(), value: v.clone(), plan }))
+        .unwrap();
+    expression(&t, &[], &[], &Expr::new(smap.ty, ExprKind::SortedMapMerge(smap.clone(), smap.clone()))).unwrap();
+    expression(&t, &[], &[], &Expr::new(dom_ty, ExprKind::SortedMapDom(smap.clone()))).unwrap();
+    let keys_src = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: smap.clone(), plan: None });
+    expression(&t, &[k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: keys_src.clone(), body: boolean() })).unwrap();
+
+    // Rejections: dense map in SortedMapGet, SortedMapKeys used as value, malformed plan.
+    reject(&t, Expr::new(v.ty, ExprKind::SortedMapGet { base: dense, key: k.clone() }), "non-sorted map");
+    reject(&t, keys_src, "iteration source used as a value");
+    let bad_keys = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: smap, plan: Some(vec![0, 1].into()) });
+    assert!(expression(&t, &[k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: bad_keys, body: boolean() }))
+        .unwrap_err()
+        .contains("too short"));
+
+    // SortedMapKeys with a bitset-universe key (e.g. Record holding a small Set):
+    // accepts a tree-only plan and rejects a plan with trailing rank keys.
+    let small_set_key =
+        Shape::Record(vec![(tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 })].into());
+    let small_u = tlx_layout::layout::bitset_universe(&small_set_key).unwrap();
+    let small_smap_shape =
+        Shape::Map { key: Box::new(small_set_key.clone()), range: Box::new(val_shape), max_card: 4, witness: FcnWitness::Enumerated };
+    let small_smap = enc(&mut t, small_smap_shape);
+    let small_k = enc(&mut t, small_set_key.clone());
+    let tree_plan = crate::encoded_order::plan(&small_set_key).unwrap();
+    let ranked_plan = crate::encoded_order::with_rank_keys(tree_plan.clone(), &small_set_key, small_u);
+    let ok_keys = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: small_smap.clone(), plan: Some(tree_plan) });
+    expression(&t, &[small_k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: ok_keys, body: boolean() })).unwrap();
+    let trailing_keys = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: small_smap, plan: Some(ranked_plan) });
+    assert!(expression(&t, &[small_k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: trailing_keys, body: boolean() }))
+        .unwrap_err()
+        .contains("trailing words"));
 }
 #[test]
 fn temps_definition_type_and_scope() {

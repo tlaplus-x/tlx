@@ -134,7 +134,7 @@ fn check_compound_orbits(atom: fn(Sym) -> SymAtom) {
     };
 
     // 2: Map keyed by DirectFactor(0) with packed Atom range
-    let map_direct = Shape::Map { key: Box::new(s_a.clone()), range: Box::new(s_b.clone()), witness: FcnWitness::Enumerated };
+    let map_direct = Shape::Map { key: Box::new(s_a.clone()), range: Box::new(s_b.clone()), max_card: 3, witness: FcnWitness::Enumerated };
 
     // 3: Bitset over compound Tuple(Atom, Bool) (BitsetRank -> Case B)
     let pair_shape = Shape::Tuple(vec![s_a.clone(), Shape::Bool].into());
@@ -524,4 +524,68 @@ fn string_symmetry_least_words_agree_with_interpreter() {
             assert_eq!(orbit_fp_explicit(&explicit, &[0], &layout, &words, None, None).unwrap(), fp_words(&canonical));
         }
     }
+}
+
+#[test]
+fn sorted_map_and_bool_atom_union_symmetry_words_agree_with_explicit() {
+    let mut keys = ["s1", "s2", "s3"].map(Sym::new);
+    keys.sort();
+    let atoms = model_atoms(&keys);
+    let fg = FactorGroupSpec::new(&[&atoms]);
+    let s_atom = Shape::Atom(keys.iter().copied().map(Value::ModelValue).collect());
+    // Key with Seq field -> SortedMap; second var with Union([Bool, Atom]) -> tests all_orbit_cmp_safe.
+    let mut fields = vec![(Sym::new("src"), s_atom.clone()), (Sym::new("seq"), Shape::Seq { elem: Box::new(s_atom.clone()), max_len: 2 })];
+    fields.sort_by_key(|f| f.0);
+    let smap = Shape::Map {
+        key: Box::new(Shape::Record(fields.into())),
+        range: Box::new(Shape::Int { lo: 0, hi: 3 }),
+        max_card: 4,
+        witness: FcnWitness::Enumerated,
+    };
+    let bool_or_atom = Shape::Union(vec![Shape::Bool, s_atom.clone()].into());
+    let layout = Layout::new(vec![smap, bool_or_atom]);
+    let plans: Vec<FactorPlan> = layout.vars.iter().map(|s| FactorPlan::compile(s, &fg).unwrap()).collect();
+    let fsym = FactorSymmetry::new(fg.clone(), plans, &layout);
+    assert!(fsym.all_orbit_cmp_safe, "SortedMap + Union([Bool, Atom]) must be orbit_cmp_safe");
+    let explicit = build_explicit_group(&fg, &layout);
+
+    let mk_rec = |a: Sym, xs: &[Sym]| {
+        Value::record(vec![
+            (Sym::new("src"), Value::ModelValue(a)),
+            (Sym::new("seq"), Value::tuple(xs.iter().copied().map(Value::ModelValue).collect())),
+        ])
+    };
+    let m1 = Value::fcn_from_pairs(vec![(mk_rec(keys[2], &[keys[1]]), Value::Int(1)), (mk_rec(keys[0], &[]), Value::Int(2))]).unwrap();
+    let m2 = Value::fcn_from_pairs(vec![(mk_rec(keys[1], &[keys[0]]), Value::Int(1)), (mk_rec(keys[2], &[]), Value::Int(2))]).unwrap();
+    let state1 = vec![m1, Value::ModelValue(keys[2])];
+    let state2 = vec![m2, Value::ModelValue(keys[1])];
+    let mut w1 = vec![0u64; layout.words];
+    let mut w2 = vec![0u64; layout.words];
+    layout.encode_state(&state1, &mut w1).unwrap();
+    layout.encode_state(&state2, &mut w2).unwrap();
+
+    let fp1 = orbit_fp_factorized(&fsym, &layout, &w1, None);
+    let fp2 = orbit_fp_factorized(&fsym, &layout, &w2, None);
+    assert_eq!(fp1, fp2, "orbit-equivalent sorted map states must share fingerprint");
+    assert_eq!(fp1, orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &w1, None, None).unwrap());
+    let mut best1 = Vec::new();
+    let mut best2 = Vec::new();
+    let mv1 = least_perm_words_factorized(&fsym, &[0, 1], &layout, &w1, &mut best1).unwrap();
+    let mv2 = least_perm_words_factorized(&fsym, &[0, 1], &layout, &w2, &mut best2).unwrap();
+    let canon1 = if mv1 { &best1[..] } else { &w1[..] };
+    let canon2 = if mv2 { &best2[..] } else { &w2[..] };
+    assert_eq!(canon1, canon2);
+    // Also verify `least_perm_words_factorized` picks the exact TLC-order minimum
+    // across all permutations of S_3 (including the Bool/Atom Union var).
+    let expected = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+        .into_iter()
+        .map(|p| {
+            let m =
+                Value::fcn_from_pairs(vec![(mk_rec(keys[p[2]], &[keys[p[1]]]), Value::Int(1)), (mk_rec(keys[p[0]], &[]), Value::Int(2))])
+                    .unwrap();
+            vec![m, Value::ModelValue(keys[p[2]])]
+        })
+        .min_by(|a, b| a[0].cmp(&b[0]).then_with(|| a[1].cmp(&b[1])))
+        .unwrap();
+    assert_eq!(layout.decode_state(canon1), expected);
 }

@@ -35,6 +35,19 @@ fn pairs() -> Vec<(&'static str, Expr, Expr)> {
         int(K::MapPut { base: var(0), rank: var(0), value: var(0), plan })
     };
     let map_build = |witness: Option<u64>| int(K::MapBuild { bind: 0, set: var(0), rank: var(0), value: var(0), witness });
+    let smap_put = |insert: bool, overwrite: bool, insert_witness: Option<u64>, reject_canon: bool, reject_empty: bool| {
+        let absent = if insert { tlx_value::plan::Absent::Insert } else { tlx_value::plan::Absent::Unchanged };
+        let plan = crate::ir::SortedMapPutPlan {
+            absent,
+            overwrite,
+            insert_witness,
+            reject_when_empty: reject_empty,
+            reject_when_canonical: reject_canon,
+        };
+        int(K::SortedMapPut { base: var(0), key: var(0), value: var(0), plan })
+    };
+    let smap_build = |witness: Option<u64>| int(K::SortedMapBuild { bind: 0, set: var(0), key: var(0), value: var(0), witness });
+    let smap_keys = |plan: Option<Arc<[u64]>>| int(K::SortedMapKeys { map: var(0), plan });
     let seq_sub = |elem_words: usize| int(K::SeqSub { base: var(0), lo: var(0), hi: var(0), slot: SlotLayout::Words(elem_words) });
     let map_set = |cond: Option<Expr>| int(K::MapSet { bind: 0, set: var(0), elem: var(0), cond });
     let enabled = |v: u32| Expr::new(Ty::Bool, K::Enabled(Box::new(Stmt::Assign { var: v, value: var(0), body: Box::new(Stmt::Emit) })));
@@ -50,6 +63,13 @@ fn pairs() -> Vec<(&'static str, Expr, Expr)> {
         ("MapPut insert", map_put(false, None), map_put(true, None)),
         ("MapPut insert_witness", map_put(true, Some(0)), map_put(true, Some(1))),
         ("MapBuild witness", map_build(Some(0)), map_build(Some(1))),
+        ("SortedMapPut insert", smap_put(false, true, None, false, false), smap_put(true, true, None, false, false)),
+        ("SortedMapPut overwrite", smap_put(true, false, None, false, false), smap_put(true, true, None, false, false)),
+        ("SortedMapPut witness", smap_put(true, true, Some(0), false, false), smap_put(true, true, Some(1), false, false)),
+        ("SortedMapPut reject_canon", smap_put(false, true, None, false, false), smap_put(false, true, None, true, false)),
+        ("SortedMapPut reject_empty", smap_put(false, true, None, false, false), smap_put(false, true, None, false, true)),
+        ("SortedMapBuild witness", smap_build(Some(0)), smap_build(Some(1))),
+        ("SortedMapKeys plan", smap_keys(None), smap_keys(Some(Arc::from([0, 1, 4, 0])))),
         ("SeqSub elem_words", seq_sub(1), seq_sub(2)),
         ("MapSet cond", map_set(Some(var(0))), int(K::MapSet { bind: 0, set: var(0), elem: var(0), cond: None })),
         ("ENABLED statement payload", enabled(0), enabled(1)),

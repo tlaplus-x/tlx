@@ -38,13 +38,18 @@ fn int_shape(rng: &mut Rng) -> Shape {
     Shape::Int { lo, hi }
 }
 
-/// A key shape for maps (integers, atoms, records/tuples of those).
+/// A key shape for maps (integers, atoms, records/tuples of those, plus wide/seq keys for sorted maps).
 fn key_shape(rng: &mut Rng) -> Shape {
-    match rng.below_or_zero(4) {
+    match rng.below_or_zero(6) {
         0 => Shape::Int { lo: rng.range(-1, 2), hi: rng.range(2, 6) },
         1 => atom_shape(rng),
         2 => Shape::Tuple(Arc::from(vec![Shape::Bool, atom_shape(rng)])),
-        _ => record_shape(rng, 0, true),
+        3 => record_shape(rng, 0, true),
+        4 => Shape::Int { lo: -200, hi: 200 },
+        _ => Shape::Record(Arc::from(vec![
+            (Sym::new("f"), atom_shape(rng)),
+            (Sym::new("g"), Shape::Seq { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_len: 2 }),
+        ])),
     }
 }
 
@@ -122,7 +127,11 @@ fn shape(rng: &mut Rng, depth: u32) -> Shape {
             } else {
                 FcnWitness::Dynamic
             };
-            map_shape(key, shape(rng, depth + 1), witness)
+            let max_card = match key.cardinality() {
+                Some(u) if u <= 64 => u as usize,
+                _ => 1 + rng.below_or_zero(4) as usize,
+            };
+            map_shape(key, shape(rng, depth + 1), max_card, witness)
         }
         3 => record_shape(rng, depth, false),
         4 => Shape::Tuple((0..rng.below_or_zero(4)).map(|_| shape(rng, depth + 1)).collect()),
@@ -180,8 +189,8 @@ fn value(rng: &mut Rng, s: &Shape, depth: u32) -> Value {
                 .collect();
             witness.decode_fcn(pairs, || u64::from(!rng.chance_inclusive(0.5)))
         }
-        Shape::Map { key, range, witness } => {
-            let n = rng.below_or_zero(4);
+        Shape::Map { key, range, max_card, witness } => {
+            let n = rng.below_or_zero((*max_card as u64).min(4) + 2);
             let mut pairs: Vec<(Value, Value)> = (0..n).map(|_| (value(rng, key, depth + 1), value(rng, range, depth + 1))).collect();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.dedup_by(|a, b| a.0 == b.0);
@@ -697,6 +706,7 @@ fn cmp_tlc_words_edge_cases() {
     let dyn_map = Shape::Map {
         key: Box::new(Shape::Int { lo: 1, hi: 3 }),
         range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+        max_card: 3,
         witness: FcnWitness::Dynamic,
     };
     let map_vals = vec![
@@ -768,6 +778,7 @@ fn cmp_tlc_words_edge_cases() {
     let mixed_key_map = Shape::Map {
         key: Box::new(Shape::Tuple(Arc::from(vec![Shape::Atom(Arc::from(procs)), Shape::Atom(Arc::from(mixed_tag))]))),
         range: Box::new(Shape::Bool),
+        max_card: 4,
         witness: FcnWitness::Enumerated,
     };
     let mixed_map_node = LayoutNode::new(&mixed_key_map);

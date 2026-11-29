@@ -18,7 +18,9 @@ mod transcode;
 pub use transcode::{transcode, transcode_unchecked, LayoutTranscoder, NodeTranscoder};
 
 use crate::dynval;
-use crate::layout::{same_domain, sorted_set, FieldLayout, FieldLoc, MapDims, Miss, SlotLayout};
+use crate::layout::{
+    dense_map_dims, same_domain, sort_word_entries, sorted_set, FieldLayout, FieldLoc, MapDims, Miss, SlotLayout, SortedMapDims,
+};
 use crate::shape::{
     binom, fcn_dom_exact_eq, fcn_dom_matches_exact, fcn_dom_matches_record, fcn_dom_matches_tuple, fcn_key_at, fit_repr, force,
     match_fcn_keys_exact, set_elems, set_len, FcnWitness, Shape, MAX_BITSET_UNIVERSE,
@@ -51,6 +53,12 @@ impl PartialEq for LayoutNode {
 
 impl Eq for LayoutNode {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MapLayout {
+    Dense { universe: u64, dims: MapDims },
+    Sorted { dims: SortedMapDims },
+}
+
 #[derive(Clone, Debug)]
 enum Kind {
     Never,
@@ -77,9 +85,8 @@ enum Kind {
     Map {
         key: Box<LayoutNode>,
         range: Box<LayoutNode>,
-        /// Key universe size.
-        universe: u64,
-        dims: MapDims,
+        max_card: usize,
+        layout: MapLayout,
         witness: FcnWitness,
     },
     /// Fields with the storage location of each, plus bitmasks for packed words.
@@ -124,9 +131,9 @@ impl PartialEq for Kind {
                 Kind::Fcn { dom: d2, range: r2, witness: w2, key_variants: kv2, .. },
             ) => w1 == w2 && r1 == r2 && fcn_dom_exact_eq(d1, kv1, d2, kv2),
             (
-                Kind::Map { key: k1, range: r1, universe: u1, dims: d1, witness: w1 },
-                Kind::Map { key: k2, range: r2, universe: u2, dims: d2, witness: w2 },
-            ) => u1 == u2 && d1 == d2 && w1 == w2 && k1 == k2 && r1 == r2,
+                Kind::Map { key: k1, range: r1, max_card: m1, layout: l1, witness: w1 },
+                Kind::Map { key: k2, range: r2, max_card: m2, layout: l2, witness: w2 },
+            ) => m1 == m2 && l1 == l2 && w1 == w2 && k1 == k2 && r1 == r2,
             (Kind::Record { fields: a, .. }, Kind::Record { fields: b, .. }) => a == b,
             (Kind::Tuple { elems: a, .. }, Kind::Tuple { elems: b, .. }) => a == b,
             (Kind::Seq { elem: e1, max_len: m1, shorter: s1, .. }, Kind::Seq { elem: e2, max_len: m2, shorter: s2, .. }) => {
@@ -195,13 +202,25 @@ impl LayoutNode {
                     Kind::Fcn { dom: dom.clone(), range, slot, witness: *witness, key_variants: key_variants.clone() },
                 )
             }
-            Shape::Map { key, range: range_shape, witness } => {
-                let slot = SlotLayout::of(range_shape);
-                let key = Box::new(LayoutNode::new(key));
+            Shape::Map { key: key_shape, range: range_shape, max_card, witness } => {
+                let key = Box::new(LayoutNode::new(key_shape));
                 let range = Box::new(LayoutNode::new(range_shape));
-                let universe = key.bitset_universe().expect("map key universe");
-                let dims = MapDims::new(universe as usize, slot);
-                (dims.words() + witness.extra_words(), Kind::Map { key, range, universe, dims, witness: *witness })
+                match dense_map_dims(key_shape, range_shape, *witness) {
+                    Some(dims) => {
+                        let universe = dims.universe as u64;
+                        (
+                            dims.words() + witness.extra_words(),
+                            Kind::Map { key, range, max_card: *max_card, layout: MapLayout::Dense { universe, dims }, witness: *witness },
+                        )
+                    }
+                    None => {
+                        let dims = SortedMapDims::new(*max_card, key.words, range.words);
+                        (
+                            dims.words() + witness.extra_words(),
+                            Kind::Map { key, range, max_card: *max_card, layout: MapLayout::Sorted { dims }, witness: *witness },
+                        )
+                    }
+                }
             }
             Shape::Record(fs) => {
                 let fl = FieldLayout::of_shapes(fs.iter().map(|(_, f)| f));
@@ -289,20 +308,45 @@ impl LayoutNode {
                 let extra = witness.extra_words() + key_variants.len();
                 words[base..base + extra].fill(0);
             }
-            Kind::Map { range, universe, dims, witness, .. } => {
-                if range.has_dynamic_witness {
-                    if let SlotLayout::Words(rw) = dims.slot {
-                        for r in 0..*universe as usize {
-                            if words[r / 64] >> (r % 64) & 1 != 0 {
-                                range.canonicalize_words_impl::<CANON_DYN>(&mut words[dims.bitset_words + r * rw..]);
+            Kind::Map { key, range, layout, witness, .. } => match layout {
+                MapLayout::Dense { universe, dims } => {
+                    if range.has_dynamic_witness {
+                        if let SlotLayout::Words(rw) = dims.slot {
+                            for r in 0..*universe as usize {
+                                if words[r / 64] >> (r % 64) & 1 != 0 {
+                                    range.canonicalize_words_impl::<CANON_DYN>(&mut words[dims.bitset_words + r * rw..]);
+                                }
                             }
                         }
                     }
+                    if *witness == FcnWitness::Dynamic {
+                        words[dims.words()] = 0;
+                    }
                 }
-                if *witness == FcnWitness::Dynamic {
-                    words[dims.words()] = 0;
+                MapLayout::Sorted { dims } => {
+                    let len = words[0] as usize;
+                    let ew = dims.entry_words();
+                    let kw = dims.key_words;
+                    if key.has_dynamic_witness || range.has_dynamic_witness {
+                        for i in 0..len {
+                            if key.has_dynamic_witness {
+                                key.canonicalize_words_impl::<CANON_DYN>(&mut words[dims.key_offset(i)..]);
+                            }
+                            if range.has_dynamic_witness {
+                                range.canonicalize_words_impl::<CANON_DYN>(&mut words[dims.val_offset(i)..]);
+                            }
+                        }
+                        if key.has_dynamic_witness && len > 1 && kw > 0 {
+                            let slice = &mut words[1..1 + len * ew];
+                            let snap = slice.to_vec();
+                            sort_word_entries(&snap, ew, kw, slice);
+                        }
+                    }
+                    if *witness == FcnWitness::Dynamic {
+                        words[dims.words()] = 0;
+                    }
                 }
-            }
+            },
             Kind::Record { fields: fs, .. } => {
                 for (_, n, loc) in fs {
                     if n.has_dynamic_witness {
@@ -413,6 +457,34 @@ impl LayoutNode {
         match &self.kind {
             Kind::Fcn { range, .. } | Kind::Map { range, .. } => Some(range),
             _ => None,
+        }
+    }
+
+    /// The key node of a map shape.
+    pub fn map_key_node(&self) -> Option<&LayoutNode> {
+        match &self.kind {
+            Kind::Map { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Whether some value of this node's shape is TLA+-equal to `v`.
+    fn contains_semantic(&self, v: &Value) -> bool {
+        if self.words == 0 {
+            return match (&self.kind, v) {
+                (Kind::Record { fields, .. }, Value::Record(vs)) => fields.is_empty() && vs.is_empty(),
+                (Kind::Tuple { elems, .. }, Value::Tuple(vs)) => elems.is_empty() && vs.is_empty(),
+                _ => false,
+            };
+        }
+        match (&self.kind, v) {
+            (Kind::Int { lo, hi }, Value::Int(n)) => lo <= n && n <= hi,
+            (Kind::Atom(u), Value::Str(_) | Value::ModelValue(_)) => u.binary_search(v).is_ok(),
+            (Kind::Bool, Value::Bool(_)) => true,
+            _ => {
+                let mut buf = vec![0u64; self.words];
+                self.enc_impl::<true, false>(v, &mut buf).is_ok()
+            }
         }
     }
 
@@ -565,17 +637,51 @@ impl LayoutNode {
                 }
                 out[payload_words] = 0;
             }
-            (Kind::Map { key, range, dims, witness, .. }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
+            (Kind::Map { key, range, max_card, layout, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
                 if !(SEMANTIC || witness.accepts_map_value(v)) {
                     return Err(Miss::new(v));
                 }
-                for_each_pair(v, |k, x| {
-                    let r = key.rank_finite_impl::<SEMANTIC>(k).map_err(|m| m.under("DOMAIN"))?;
-                    out[(r / 64) as usize] |= 1u64 << (r % 64);
-                    range.enc_loc::<SEMANTIC, DIGEST_REF>(x, out, dims.slot_loc(r as usize)).map_err(|m| m.under(format_args!("[{k}]")))
-                })?;
-                if *witness == FcnWitness::Dynamic {
-                    out[dims.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+                let len = pair_count(v);
+                if len > *max_card {
+                    return Err(Miss::new(v));
+                }
+                match layout {
+                    MapLayout::Dense { dims, .. } => {
+                        for_each_pair(v, |k, x| {
+                            let r = key.rank_finite_impl::<SEMANTIC>(k).map_err(|m| m.under("DOMAIN"))?;
+                            out[(r / 64) as usize] |= 1u64 << (r % 64);
+                            range
+                                .enc_loc::<SEMANTIC, DIGEST_REF>(x, out, dims.slot_loc(r as usize))
+                                .map_err(|m| m.under(format_args!("[{k}]")))
+                        })?;
+                        if *witness == FcnWitness::Dynamic {
+                            out[dims.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+                        }
+                    }
+                    MapLayout::Sorted { dims } => {
+                        out[0] = len as u64;
+                        let ew = dims.entry_words();
+                        let kw = dims.key_words;
+                        if len > 0 {
+                            if kw == 0 {
+                                return Err(Miss::new(v).under("DOMAIN"));
+                            }
+                            let mut buf = vec![0u64; len * ew];
+                            let mut i = 0usize;
+                            for_each_pair(v, |k, x| {
+                                key.enc_impl::<SEMANTIC, DIGEST_REF>(k, &mut buf[i * ew..i * ew + kw]).map_err(|m| m.under("DOMAIN"))?;
+                                range
+                                    .enc_impl::<SEMANTIC, DIGEST_REF>(x, &mut buf[i * ew + kw..(i + 1) * ew])
+                                    .map_err(|m| m.under(format_args!("[{k}]")))?;
+                                i += 1;
+                                Ok(())
+                            })?;
+                            sort_word_entries(&buf, ew, kw, &mut out[1..]);
+                        }
+                        if *witness == FcnWitness::Dynamic {
+                            out[dims.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+                        }
+                    }
                 }
             }
             (Kind::Record { fields: fs, .. }, Value::Record(vs)) => {
@@ -761,43 +867,73 @@ impl LayoutNode {
                     }
                 }
             }
-            Kind::Map { range, universe, dims, witness, .. } => {
-                let rem = (*universe % 64) as u32;
-                if rem != 0 && dims.bitset_words > 0 && (words[dims.bitset_words - 1] >> rem) != 0 {
-                    return Err("non-zero padding bits in map domain".into());
-                }
-                match dims.slot {
-                    SlotLayout::Words(rw) => {
-                        for r in 0..*universe as usize {
-                            let start = dims.bitset_words + r * rw;
-                            if words[r / 64] >> (r % 64) & 1 != 0 {
-                                range.validate_words_impl::<STRICT>(&words[start..])?;
-                            } else if STRICT && words[start..start + rw].iter().any(|&w| w != 0) {
-                                return Err("non-zero absent map slot words".into());
+            Kind::Map { key, range, max_card, layout, witness } => match layout {
+                MapLayout::Dense { universe, dims } => {
+                    let rem = (*universe % 64) as u32;
+                    if rem != 0 && dims.bitset_words > 0 && (words[dims.bitset_words - 1] >> rem) != 0 {
+                        return Err("non-zero padding bits in map domain".into());
+                    }
+                    let ones: usize = words[..dims.bitset_words].iter().map(|w| w.count_ones() as usize).sum();
+                    if ones > *max_card {
+                        return Err("map cardinality exceeds max_card".into());
+                    }
+                    match dims.slot {
+                        SlotLayout::Words(rw) => {
+                            for r in 0..*universe as usize {
+                                let start = dims.bitset_words + r * rw;
+                                if words[r / 64] >> (r % 64) & 1 != 0 {
+                                    range.validate_words_impl::<STRICT>(&words[start..])?;
+                                } else if STRICT && words[start..start + rw].iter().any(|&w| w != 0) {
+                                    return Err("non-zero absent map slot words".into());
+                                }
+                            }
+                        }
+                        SlotLayout::Bits(b) => {
+                            let data = &words[dims.bitset_words..dims.words()];
+                            let mut active_masks = vec![0u64; data.len()];
+                            for r in 0..*universe as usize {
+                                if words[r / 64] >> (r % 64) & 1 != 0 {
+                                    let (w, shift) = SlotLayout::bit_pos(b, r);
+                                    active_masks[w] |= crate::layout::bit_mask(b) << shift;
+                                    range.validate_scalar_raw(SlotLayout::extract(b, data, r))?;
+                                }
+                            }
+                            for (&word, &mask) in data.iter().zip(active_masks.iter()) {
+                                if (word & !mask) != 0 {
+                                    return Err("non-zero padding or absent-slot bits in packed map".into());
+                                }
                             }
                         }
                     }
-                    SlotLayout::Bits(b) => {
-                        let data = &words[dims.bitset_words..dims.words()];
-                        let mut active_masks = vec![0u64; data.len()];
-                        for r in 0..*universe as usize {
-                            if words[r / 64] >> (r % 64) & 1 != 0 {
-                                let (w, shift) = SlotLayout::bit_pos(b, r);
-                                active_masks[w] |= crate::layout::bit_mask(b) << shift;
-                                range.validate_scalar_raw(SlotLayout::extract(b, data, r))?;
-                            }
-                        }
-                        for (&word, &mask) in data.iter().zip(active_masks.iter()) {
-                            if (word & !mask) != 0 {
-                                return Err("non-zero padding or absent-slot bits in packed map".into());
-                            }
-                        }
+                    if *witness == FcnWitness::Dynamic && words[dims.words()] > 1 {
+                        return Err("invalid function witness".into());
                     }
                 }
-                if *witness == FcnWitness::Dynamic && words[dims.words()] > 1 {
-                    return Err("invalid function witness".into());
+                MapLayout::Sorted { dims } => {
+                    let n = usize::try_from(words[0]).map_err(|_| "invalid map length")?;
+                    if n > *max_card {
+                        return Err("invalid map length".into());
+                    }
+                    let kw = dims.key_words;
+                    for i in 0..n {
+                        let ko = dims.key_offset(i);
+                        key.validate_words_impl::<STRICT>(&words[ko..])?;
+                        if i > 0 {
+                            let prev = dims.key_offset(i - 1);
+                            if words[prev..prev + kw] >= words[ko..ko + kw] {
+                                return Err("unsorted or duplicate sorted-map keys".into());
+                            }
+                        }
+                        range.validate_words_impl::<STRICT>(&words[dims.val_offset(i)..])?;
+                    }
+                    if STRICT && words[1 + n * dims.entry_words()..dims.words()].iter().any(|&w| w != 0) {
+                        return Err("non-zero inactive map tail words".into());
+                    }
+                    if *witness == FcnWitness::Dynamic && words[dims.words()] > 1 {
+                        return Err("invalid function witness".into());
+                    }
                 }
-            }
+            },
             Kind::Record { fields, bit_words } => {
                 for &(w, mask) in bit_words.iter() {
                     if (words[w] & !mask) != 0 {
@@ -894,21 +1030,35 @@ impl LayoutNode {
                         .collect();
                     witness.decode_fcn(pairs, || words[payload_words])
                 }
-                Kind::Map { key, range, universe, dims, witness } => {
-                    let bw = dims.bitset_words;
-                    let mut pairs = Vec::new();
-                    for (wi, &word) in words[..bw].iter().enumerate() {
-                        let mut m = word;
-                        while m != 0 {
-                            let r = wi as u64 * 64 + m.trailing_zeros() as u64;
-                            m &= m - 1;
-                            if r < *universe {
-                                pairs.push((key.universe_value(r), range.decode_loc_unchecked(words, dims.slot_loc(r as usize))));
+                Kind::Map { key, range, layout, witness, .. } => match layout {
+                    MapLayout::Dense { universe, dims } => {
+                        let bw = dims.bitset_words;
+                        let mut pairs = Vec::new();
+                        for (wi, &word) in words[..bw].iter().enumerate() {
+                            let mut m = word;
+                            while m != 0 {
+                                let r = wi as u64 * 64 + m.trailing_zeros() as u64;
+                                m &= m - 1;
+                                if r < *universe {
+                                    pairs.push((key.universe_value(r), range.decode_loc_unchecked(words, dims.slot_loc(r as usize))));
+                                }
                             }
                         }
+                        witness.decode_map(pairs, || words[dims.words()])
                     }
-                    witness.decode_map(pairs, || words[dims.words()])
-                }
+                    MapLayout::Sorted { dims } => {
+                        let len = words[0] as usize;
+                        let mut pairs: Vec<(Value, Value)> = (0..len)
+                            .map(|i| {
+                                (key.decode_unchecked(&words[dims.key_offset(i)..]), range.decode_unchecked(&words[dims.val_offset(i)..]))
+                            })
+                            .collect();
+                        if !pairs.windows(2).all(|w| w[0].0 < w[1].0) {
+                            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                        }
+                        witness.decode_map(pairs, || words[dims.words()])
+                    }
+                },
                 Kind::Record { fields: fs, .. } => Value::Record(fs.iter().map(|f| (f.0, f.1.decode_loc_unchecked(words, f.2))).collect()),
                 Kind::Tuple { elems: ss, .. } => Value::Tuple(ss.iter().map(|s| s.0.decode_loc_unchecked(words, s.1)).collect()),
                 Kind::Seq { elem, slot, .. } => {
@@ -1000,9 +1150,12 @@ impl LayoutNode {
                 }
                 r
             }
-            (Kind::Map { key, range, universe, witness, .. }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
+            (
+                Kind::Map { key, range, max_card, layout: MapLayout::Dense { universe, .. }, witness },
+                Value::Fcn(..) | Value::Tuple(_) | Value::Record(_),
+            ) => {
                 let witness_ok = SEMANTIC || witness.accepts_map_value(v);
-                if !witness_ok {
+                if !witness_ok || pair_count(v) > *max_card {
                     return Err(Miss::new(v));
                 }
                 // Mixed radix over the universe: digit 0 = absent, 1 + rank otherwise.
@@ -1133,7 +1286,7 @@ impl LayoutNode {
                 let i = base.partition_point(|&b| b <= r) - 1;
                 arms[i].unrank_finite(r - base[i])
             }
-            Kind::Map { key, range, universe, witness, .. } => {
+            Kind::Map { key, range, layout: MapLayout::Dense { universe, .. }, witness, .. } => {
                 let c = range.card.unwrap() + 1;
                 let mut digits = vec![0u64; *universe as usize];
                 for d in digits.iter_mut().rev() {
@@ -1152,8 +1305,20 @@ impl LayoutNode {
                     FcnWitness::Dynamic => unreachable!("unrank: dynamic witness has no finite universe"),
                 }
             }
-            Kind::Never | Kind::Dyn | Kind::Ref(_) => unreachable!("unrank: shape without finite universe"),
+            Kind::Map { layout: MapLayout::Sorted { .. }, .. } | Kind::Never | Kind::Dyn | Kind::Ref(_) => {
+                unreachable!("unrank: shape without finite universe")
+            }
         }
+    }
+}
+
+#[inline]
+fn pair_count(v: &Value) -> usize {
+    match v {
+        Value::Fcn(ps, _) => ps.len(),
+        Value::Tuple(es) => es.len(),
+        Value::Record(fs) => fs.len(),
+        _ => panic!("function value expected"),
     }
 }
 
@@ -1197,8 +1362,8 @@ fn arm_for(arms: &[LayoutNode], v: &Value) -> Option<usize> {
             key_variants.is_empty() && fcn_dom_matches_record(dom, fs)
         }
         (Kind::Map { key, witness, .. }, _) if witness.accepts_map_value(v) => match v {
-            Value::Tuple(vs) => (1..=vs.len() as i64).all(|i| key.rank_finite_impl::<true>(&Value::Int(i)).is_ok()),
-            Value::Record(fs) => fs.iter().all(|(k, _)| key.rank_finite_impl::<true>(&Value::Str(*k)).is_ok()),
+            Value::Tuple(vs) => (1..=vs.len() as i64).all(|i| key.contains_semantic(&Value::Int(i))),
+            Value::Record(fs) => fs.iter().all(|(k, _)| key.contains_semantic(&Value::Str(*k))),
             Value::Fcn(..) => true,
             _ => unreachable!(),
         },
@@ -1218,17 +1383,17 @@ fn arm_for_semantic(arms: &[LayoutNode], v: &Value) -> Option<usize> {
         (Kind::Tuple { elems: ss, .. }, Value::Tuple(vs)) => ss.len() == vs.len(),
         (Kind::Record { fields: fs, .. }, Value::Record(vs)) => fs.len() == vs.len() && fs.iter().zip(vs.iter()).all(|(f, x)| f.0 == x.0),
         (Kind::Fcn { dom, .. }, Value::Fcn(ps, _)) => same_domain(ps, dom),
-        (Kind::Map { key, .. }, Value::Fcn(ps, _)) => ps.iter().all(|(k, _)| key.rank_finite_impl::<true>(k).is_ok()),
+        (Kind::Map { key, .. }, Value::Fcn(ps, _)) => ps.iter().all(|(k, _)| key.contains_semantic(k)),
         _ => false,
     });
     direct.or_else(|| match v {
         Value::Tuple(vs) => arms.iter().position(|a| match &a.kind {
-            Kind::Map { key, .. } => (1..=vs.len() as i64).all(|i| key.rank_finite_impl::<true>(&Value::Int(i)).is_ok()),
+            Kind::Map { key, .. } => (1..=vs.len() as i64).all(|i| key.contains_semantic(&Value::Int(i))),
             Kind::Fcn { dom, .. } => fcn_dom_matches_tuple(dom, vs.len()),
             _ => false,
         }),
         Value::Record(fs) => arms.iter().position(|a| match &a.kind {
-            Kind::Map { key, .. } => fs.iter().all(|(k, _)| key.rank_finite_impl::<true>(&Value::Str(*k)).is_ok()),
+            Kind::Map { key, .. } => fs.iter().all(|(k, _)| key.contains_semantic(&Value::Str(*k))),
             Kind::Fcn { dom, .. } => fcn_dom_matches_record(dom, fs),
             _ => false,
         }),

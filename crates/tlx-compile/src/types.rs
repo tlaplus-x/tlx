@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use tlx_layout::layout::{words, MapDims};
+use tlx_layout::layout::{words, MapDims, SortedMapDims};
 use tlx_layout::{Layout, LayoutNode, Shape};
 
 use tlx_value::plan::{Absent, Witness};
 
-use crate::ir::{MapPutPlan, ShapeId, Ty};
+use crate::ir::{MapPutPlan, ShapeId, SortedMapPutPlan, Ty};
 
 /// Canonical non-empty witness for a `Shape::Map` whose key universe is `key`
 /// (`Record` when string keys exist, else `Tuple`).
@@ -144,8 +144,12 @@ impl Typing {
     fn register_nested(&mut self, s: &Shape) {
         self.id(s);
         s.for_each_child(|c| self.register_nested(c));
-        if let Shape::Map { key, .. } = s {
-            self.id(&map_domain_shape(key));
+        if let Shape::Map { key, max_card, .. } = s {
+            if map_dims(s).is_some() {
+                self.id(&map_domain_shape(key));
+            } else if sorted_map_dims(s).is_some() && tlx_layout::layout::bitset_universe(key).is_none() {
+                self.id(&sorted_map_domain_shape(key, *max_card));
+            }
         }
     }
 
@@ -187,15 +191,18 @@ impl Typing {
         let mut reject_when_empty = Vec::new();
         let mut reject_when_canonical = Vec::new();
         if let (Absent::Unchanged, Ty::Enc(sid)) = (absent, ty) {
-            if let Shape::Map { key, witness, .. } = self.shape(sid) {
-                match witness {
-                    tlx_layout::FcnWitness::Enumerated => {}
-                    tlx_layout::FcnWitness::Interval => {
-                        collect(key, Witness::Tuple, 0, &mut reject_when_canonical);
-                    }
-                    tlx_layout::FcnWitness::Dynamic => {
-                        collect(key, Witness::Tuple, 0, &mut reject_when_empty);
-                        collect(key, map_canonical_witness(key), 0, &mut reject_when_canonical);
+            let s = self.shape(sid);
+            if map_dims(s).is_some() {
+                if let Shape::Map { key, witness, .. } = s {
+                    match witness {
+                        tlx_layout::FcnWitness::Enumerated => {}
+                        tlx_layout::FcnWitness::Interval => {
+                            collect(key, Witness::Tuple, 0, &mut reject_when_canonical);
+                        }
+                        tlx_layout::FcnWitness::Dynamic => {
+                            collect(key, Witness::Tuple, 0, &mut reject_when_empty);
+                            collect(key, map_canonical_witness(key), 0, &mut reject_when_canonical);
+                        }
                     }
                 }
             }
@@ -206,6 +213,41 @@ impl Typing {
             reject_when_empty: reject_when_empty.into(),
             reject_when_canonical: reject_when_canonical.into(),
         }
+    }
+
+    /// The plan of an update of a sorted map (`ExprKind::SortedMapPut`), or
+    /// `None` if a dynamic-witness EXCEPT cannot be decided uniformly by key shape.
+    pub(crate) fn sorted_map_put_plan(
+        &self,
+        ty: Ty,
+        absent: Absent,
+        overwrite: bool,
+        insert_witness: Option<u64>,
+    ) -> Option<SortedMapPutPlan> {
+        let Ty::Enc(sid) = ty else { return None };
+        let s = self.shape(sid);
+        sorted_map_dims(s)?;
+        let Shape::Map { key, witness, .. } = s else { return None };
+        if absent == Absent::Insert {
+            return Some(SortedMapPutPlan { absent, overwrite, insert_witness, reject_when_empty: false, reject_when_canonical: false });
+        }
+        let (reject_when_empty, reject_when_canonical) = match witness {
+            tlx_layout::FcnWitness::Enumerated => (false, false),
+            tlx_layout::FcnWitness::Interval => match &**key {
+                Shape::Int { .. } => (false, false),
+                _ => return None,
+            },
+            tlx_layout::FcnWitness::Dynamic => match &**key {
+                Shape::Int { .. } => (false, false),
+                Shape::Atom(vs) if vs.iter().all(|v| matches!(v, tlx_value::Value::Str(_))) => (true, false),
+                Shape::Atom(vs) if vs.iter().all(|v| !matches!(v, tlx_value::Value::Str(_))) => (true, false),
+                Shape::Atom(_) => return None,
+                // Non-scalar keys (`Record`, `Tuple`, `Seq`, `Set`, `Union(Record|Tuple)`, ...):
+                // `w == 0` only occurs on canonical empty `<<>>`, never on non-empty functions.
+                _ => (true, false),
+            },
+        };
+        Some(SortedMapPutPlan { absent, overwrite: false, insert_witness: None, reject_when_empty, reject_when_canonical })
     }
 
     pub fn id(&mut self, s: &Shape) -> ShapeId {
@@ -258,9 +300,14 @@ impl Typing {
     }
 }
 
-/// The encoding of map shape `s` (None: not a map shape).
+/// The encoding of dense map shape `s` (None: not a dense map shape).
 pub fn map_dims(s: &Shape) -> Option<MapDims> {
     MapDims::of(s)
+}
+
+/// The encoding of sorted-array map shape `s` (None: not a sorted map shape).
+pub fn sorted_map_dims(s: &Shape) -> Option<SortedMapDims> {
+    SortedMapDims::of(s)
 }
 
 pub(crate) fn scalar_arm(arms: &[Shape], ty: Ty) -> Option<(usize, i64, i64)> {
@@ -271,9 +318,15 @@ pub(crate) fn scalar_arm(arms: &[Shape], ty: Ty) -> Option<(usize, i64, i64)> {
     })
 }
 
-/// The shape of `DOMAIN m` for maps with keys of shape `key`: a bitset over
-/// the key universe (the prefix of the map's encoding).
+/// The shape of `DOMAIN m` for dense maps with keys of shape `key`: a bitset
+/// over the key universe (the prefix of the map's encoding).
 pub fn map_domain_shape(key: &Shape) -> Shape {
     let u = key.cardinality().expect("map key universe") as usize;
     Shape::Set { elem: Box::new(key.clone()), max_card: u }
+}
+
+/// The shape of `DOMAIN m` for sorted maps with keys of shape `key` and
+/// bounded cardinality `max_card`.
+pub fn sorted_map_domain_shape(key: &Shape, max_card: usize) -> Shape {
+    Shape::Set { elem: Box::new(key.clone()), max_card }
 }

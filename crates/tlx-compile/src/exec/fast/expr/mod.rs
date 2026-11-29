@@ -13,7 +13,7 @@ pub(crate) use self::refs::elems_store as refs_store;
 use std::sync::Arc;
 
 use tlx_eval::EvalError;
-use tlx_layout::layout::MapDims;
+use tlx_layout::layout::{MapDims, SortedMapDims};
 use tlx_layout::Shape;
 use tlx_value::{arith, ops, Value};
 
@@ -728,7 +728,7 @@ impl<'c> Compiler<'c> {
                 }))
             }
             ExprKind::RefOp { op, args } => self.ref_op(op, args, ty)?,
-            ExprKind::RefElems(_) => return Err("iteration source used as a value".into()),
+            ExprKind::RefElems(_) | ExprKind::SortedMapKeys { .. } => return Err("iteration source used as a value".into()),
             ExprKind::ValOp { op, args } => {
                 let args = args.iter().map(|x| self.val(x)).collect::<C<Vec<_>>>()?;
                 let op = *op;
@@ -815,6 +815,12 @@ impl<'c> Compiler<'c> {
             | ExprKind::MapPut { .. }
             | ExprKind::MapBuild { .. }
             | ExprKind::MapMerge { .. }
+            | ExprKind::SortedMapGet { .. }
+            | ExprKind::SortedMapMember { .. }
+            | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapBuild { .. }
+            | ExprKind::SortedMapMerge { .. }
+            | ExprKind::SortedMapDom(_)
             | ExprKind::BitMember { .. }
             | ExprKind::BitSetOp { .. }
             | ExprKind::BitCard { .. }
@@ -847,6 +853,10 @@ impl<'c> Compiler<'c> {
 
     fn map_dims(&self, ty: Ty) -> C<MapDims> {
         crate::types::map_dims(self.shape(ty)?).ok_or_else(|| "not a map shape".to_string())
+    }
+
+    fn sorted_map_dims(&self, ty: Ty) -> C<SortedMapDims> {
+        crate::types::sorted_map_dims(self.shape(ty)?).ok_or_else(|| "not a sorted map shape".to_string())
     }
 
     /// Slot selected by a function argument (None: outside the domain).

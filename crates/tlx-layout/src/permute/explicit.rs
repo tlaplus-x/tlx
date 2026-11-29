@@ -13,7 +13,9 @@ use std::sync::Arc;
 use tlx_value::Value;
 
 use crate::dynval;
-use crate::layout::{bitset_universe, rank, unrank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, MapDims, SlotLayout};
+use crate::layout::{
+    bitset_universe, dense_map_dims, rank, unrank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout, SortedMapDims,
+};
 use crate::Shape;
 
 /// Numbers of the `PermPlan::Dyn` plans (from 1: 0 marks an empty memo
@@ -65,6 +67,8 @@ pub enum PermPlan {
     /// A map with sub-word packed values (`bits`-wide, mapped through `map` if atoms),
     /// plus an optional trailing witness word.
     MapBits { keys: Box<[u32]>, bitset_words: usize, bits: u8, map: Option<Arc<[u64]>>, words: usize, dynamic_witness: bool },
+    /// A sorted-entries map: permute keys and values, then re-sort entries by key words.
+    SortedMap { key: Box<PermPlan>, range: Box<PermPlan>, dims: SortedMapDims, words: usize, dynamic_witness: bool },
     /// A `Dyn` handle: permute the interned value and re-intern it (memoized
     /// per thread by handle; the number identifies the plan, see
     /// `DYN_MEMO`).
@@ -103,6 +107,7 @@ impl std::fmt::Debug for PermPlan {
             PermPlan::Union { arms, .. } => write!(f, "Union({arms:?})"),
             PermPlan::Map { keys, range, .. } => write!(f, "Map({keys:?}, {range:?})"),
             PermPlan::MapBits { keys, bits, map, .. } => write!(f, "MapBits({keys:?}, {bits}, {map:?})"),
+            PermPlan::SortedMap { key, range, .. } => write!(f, "SortedMap({key:?}, {range:?})"),
             PermPlan::Dyn(..) => write!(f, "Dyn"),
             PermPlan::Ref(..) => write!(f, "Ref"),
         }
@@ -184,31 +189,41 @@ impl PermPlan {
                 }
                 fcn_slots(range, dom.len(), &moved, extra, perm, n)?
             }
-            Shape::Map { key, range, witness } => {
-                let keys = rank_map(key, &permute_value)?;
-                let d = MapDims::new(keys.len(), SlotLayout::of(range));
-                let range_plan = PermPlan::compile(range, perm)?;
+            Shape::Map { key, range, max_card, witness } => {
                 let dynamic_witness = *witness == crate::FcnWitness::Dynamic;
-                if is_identity(keys.iter().map(|k| *k as usize)) && matches!(range_plan, PermPlan::Copy(_)) {
-                    PermPlan::Copy(n)
-                } else {
-                    match d.slot {
-                        SlotLayout::Words(rw) => PermPlan::Map {
-                            keys: keys.into(),
-                            bitset_words: d.bitset_words,
-                            range: Box::new(range_plan),
-                            range_words: rw,
-                            words: n,
-                            dynamic_witness,
-                        },
-                        SlotLayout::Bits(bits) => {
-                            let map = match range_plan {
-                                PermPlan::Copy(_) => None,
-                                PermPlan::Atom(m) => Some(m),
-                                _ => unreachable!("packed scalar plan must be Copy or Atom"),
-                            };
-                            PermPlan::MapBits { keys: keys.into(), bitset_words: d.bitset_words, bits, map, words: n, dynamic_witness }
+                if let Some(d) = dense_map_dims(key, range, *witness) {
+                    let keys = rank_map(key, &permute_value)?;
+                    let range_plan = PermPlan::compile(range, perm)?;
+                    if is_identity(keys.iter().map(|k| *k as usize)) && matches!(range_plan, PermPlan::Copy(_)) {
+                        PermPlan::Copy(n)
+                    } else {
+                        match d.slot {
+                            SlotLayout::Words(rw) => PermPlan::Map {
+                                keys: keys.into(),
+                                bitset_words: d.bitset_words,
+                                range: Box::new(range_plan),
+                                range_words: rw,
+                                words: n,
+                                dynamic_witness,
+                            },
+                            SlotLayout::Bits(bits) => {
+                                let map = match range_plan {
+                                    PermPlan::Copy(_) => None,
+                                    PermPlan::Atom(m) => Some(m),
+                                    _ => unreachable!("packed scalar plan must be Copy or Atom"),
+                                };
+                                PermPlan::MapBits { keys: keys.into(), bitset_words: d.bitset_words, bits, map, words: n, dynamic_witness }
+                            }
                         }
+                    }
+                } else {
+                    let key_plan = PermPlan::compile(key, perm)?;
+                    let range_plan = PermPlan::compile(range, perm)?;
+                    if key_plan.is_identity() && range_plan.is_identity() {
+                        PermPlan::Copy(n)
+                    } else {
+                        let dims = SortedMapDims::new(*max_card, words(key), words(range));
+                        PermPlan::SortedMap { key: Box::new(key_plan), range: Box::new(range_plan), dims, words: n, dynamic_witness }
                     }
                 }
             }
@@ -337,6 +352,26 @@ impl PermPlan {
                             let mapped = map.as_ref().map_or(raw, |m| m[raw as usize]);
                             SlotLayout::set_zeroed(*bits, &mut dst[bw..], t, mapped);
                         }
+                    }
+                    if *dynamic_witness {
+                        dst[*words - 1] = src[*words - 1];
+                    }
+                }
+                PermPlan::SortedMap { key, range, dims, words, dynamic_witness } => {
+                    let len = src[0] as usize;
+                    let (kw, rw, ew) = (dims.key_words, dims.range_words, dims.entry_words());
+                    dst[0] = src[0];
+                    for i in 0..len {
+                        let ko = 1 + i * ew;
+                        let vo = ko + kw;
+                        key.apply_impl::<TRUSTED>(&src[ko..ko + kw], &mut dst[ko..ko + kw]);
+                        if rw > 0 {
+                            range.apply_impl::<TRUSTED>(&src[vo..vo + rw], &mut dst[vo..vo + rw]);
+                        }
+                    }
+                    dst[1 + len * ew..dims.words()].fill(0);
+                    if !key.is_identity() && len > 1 {
+                        sort_entries(&mut dst[1..1 + len * ew], ew, kw);
                     }
                     if *dynamic_witness {
                         dst[*words - 1] = src[*words - 1];
@@ -608,12 +643,18 @@ fn merge_flat_ops(ops: Vec<FlatOp>) -> Vec<FlatOp> {
 
 /// Sort `n`-word elements lexicographically (insertion sort: sets are small).
 pub(super) fn sort_elems(w: &mut [u64], n: usize) {
-    let len = w.len() / n;
+    sort_entries(w, n, n);
+}
+
+/// Sort `ew`-word entries lexicographically by their leading `kw`-word keys
+/// (insertion sort: sorted sets and sparse maps are small).
+pub(super) fn sort_entries(w: &mut [u64], ew: usize, kw: usize) {
+    let len = w.len() / ew;
     for i in 1..len {
         let mut j = i;
-        while j > 0 && w[(j - 1) * n..j * n] > w[j * n..(j + 1) * n] {
-            for k in 0..n {
-                w.swap((j - 1) * n + k, j * n + k);
+        while j > 0 && w[(j - 1) * ew..(j - 1) * ew + kw] > w[j * ew..j * ew + kw] {
+            for k in 0..ew {
+                w.swap((j - 1) * ew + k, j * ew + k);
             }
             j -= 1;
         }

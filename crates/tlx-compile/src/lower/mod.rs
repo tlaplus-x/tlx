@@ -224,7 +224,10 @@ pub struct Lowerer<'a> {
     /// Which expressions may create strings (not folded at compile time).
     strings: tlx_eval::strings::StringMakers<'a>,
     /// TLC ordering plans, including finite rank tables, shared by shape.
-    order_plans: std::collections::HashMap<Shape, Option<Arc<[u64]>>>,
+    /// Cached TLC-order plans keyed by `(shape, with_rank_keys)`: `false` for
+    /// tree-only plans (`SortedMapKeys`), `true` for `OrderedSet` plans that
+    /// append bitset rank keys when `bitset_universe(&shape).is_some()`.
+    order_plans: std::collections::HashMap<(Shape, bool), Option<Arc<[u64]>>>,
     /// Values of closed constant expressions that do not depend on the
     /// environment, by expression identity (see `const_value`; the
     /// expression is kept alive so that its address is not reused).

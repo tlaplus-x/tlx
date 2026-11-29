@@ -52,6 +52,7 @@ pub(crate) fn label(e: &Expr) -> String {
         Fold { product, bind, .. } => format!("{} t{bind}", if *product { "product" } else { "sum" }),
         UnionFold { bind, .. } => format!("union t{bind}"),
         MapBuild { bind, .. } => format!("mapbuild t{bind}"),
+        SortedMapBuild { bind, .. } => format!("smapbuild t{bind}"),
         SeqFilter { bind, .. } => format!("seqfilter t{bind}"),
         IntBin(op, ..) => format!("{op:?}"),
         IntCmp(op, ..) => format!("{op:?}"),

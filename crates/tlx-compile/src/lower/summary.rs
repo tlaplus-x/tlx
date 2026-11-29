@@ -172,6 +172,13 @@ fn scan(e: &Expr, external: bool, out: &mut Summary, edges: &mut Vec<Edge>, leaf
         | ExprKind::MapPut { .. }
         | ExprKind::MapBuild { .. }
         | ExprKind::MapMerge { .. }
+        | ExprKind::SortedMapGet { .. }
+        | ExprKind::SortedMapMember { .. }
+        | ExprKind::SortedMapPut { .. }
+        | ExprKind::SortedMapBuild { .. }
+        | ExprKind::SortedMapMerge { .. }
+        | ExprKind::SortedMapDom(_)
+        | ExprKind::SortedMapKeys { .. }
         | ExprKind::Tuple(_)
         | ExprKind::ValOp { .. }
         | ExprKind::RefOp { .. }

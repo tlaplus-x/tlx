@@ -10,8 +10,8 @@
 
 use std::cell::RefCell;
 
-use super::{Kind, LayoutNode};
-use crate::layout::{FieldLoc, Layout, MapDims, SlotLayout};
+use super::{Kind, LayoutNode, MapLayout};
+use crate::layout::{FieldLoc, Layout, MapDims, SlotLayout, SortedMapDims};
 use crate::shape::{values_exact_eq, FcnWitness};
 
 thread_local! {
@@ -132,7 +132,9 @@ enum NodeOp {
     Record { fields: Box<[(FieldLoc, FieldLoc, NodeTranscoder)]> },
     Tuple { elems: Box<[(FieldLoc, FieldLoc, NodeTranscoder)]> },
     Seq { max_len: usize, s0: SlotLayout, s1: SlotLayout, elem: Box<NodeTranscoder> },
-    Map { u0: u64, u1: u64, shift: i64, d0: MapDims, d1: MapDims, range: Box<NodeTranscoder>, witness: WitnessOut },
+    Map { u0: u64, u1: u64, shift: i64, d0: MapDims, d1: MapDims, max_card: usize, range: Box<NodeTranscoder>, witness: WitnessOut },
+    SortedMapCopy { entry_words: usize, max_card: usize, witness: WitnessOut },
+    SortedMap { d0: SortedMapDims, d1: SortedMapDims, key: Box<NodeTranscoder>, range: Box<NodeTranscoder>, witness: WitnessOut },
     SetBitset { words: usize, max_card: usize },
     SortedSetCopy { elem_words: usize, max_card: usize },
     SortedSet { old_elem_words: usize, new_elem_words: usize, max_card: usize, elem: Box<NodeTranscoder> },
@@ -202,7 +204,8 @@ impl NodeTranscoder {
                     dst[0] = src[0];
                     n <= *max_len && (0..n).all(|i| exec_field::<TRUSTED>(elem, src, s0.loc(1, i), dst, s1.loc(1, i)))
                 }
-                NodeOp::Map { u0, u1, shift, d0, d1, range, witness } => {
+                NodeOp::Map { u0, u1, shift, d0, d1, max_card, range, witness } => {
+                    let mut count = 0usize;
                     for (wi, &word) in src[..d0.bitset_words].iter().enumerate() {
                         let mut bits = word;
                         while bits != 0 {
@@ -211,6 +214,10 @@ impl NodeTranscoder {
                             if (r as u64) >= *u0 {
                                 continue;
                             }
+                            count += 1;
+                            if count > *max_card {
+                                return false;
+                            }
                             let Some(q) = usize::try_from(r as i64 + *shift).ok().filter(|&q| (q as u64) < *u1) else {
                                 return false;
                             };
@@ -218,6 +225,45 @@ impl NodeTranscoder {
                             if !exec_field::<TRUSTED>(range, src, d0.slot_loc(r), dst, d1.slot_loc(q)) {
                                 return false;
                             }
+                        }
+                    }
+                    apply_witness(*witness, src, dst);
+                    true
+                }
+                NodeOp::SortedMapCopy { entry_words, max_card, witness } => {
+                    let n = src[0] as usize;
+                    if n > *max_card {
+                        return false;
+                    }
+                    let w = 1 + n * *entry_words;
+                    dst[..w].copy_from_slice(&src[..w]);
+                    apply_witness(*witness, src, dst);
+                    true
+                }
+                NodeOp::SortedMap { d0, d1, key, range, witness } => {
+                    let n = src[0] as usize;
+                    if n > d1.max_card {
+                        return false;
+                    }
+                    dst[0] = src[0];
+                    if n > 0 {
+                        if d1.key_words == 0 {
+                            return false;
+                        }
+                        for i in 0..n {
+                            let sk = d0.key_offset(i);
+                            let dk = d1.key_offset(i);
+                            if !key.exec::<TRUSTED>(&src[sk..], &mut dst[dk..dk + d1.key_words]) {
+                                return false;
+                            }
+                            let sv = d0.val_offset(i);
+                            let dv = d1.val_offset(i);
+                            if !range.exec::<TRUSTED>(&src[sv..], &mut dst[dv..dv + d1.range_words]) {
+                                return false;
+                            }
+                        }
+                        if n > 1 {
+                            sort_transcoded_entries(&mut dst[1..1 + n * d1.entry_words()], d1.entry_words(), d1.key_words);
                         }
                     }
                     apply_witness(*witness, src, dst);
@@ -352,6 +398,27 @@ fn sort_transcoded_set(elems: &mut [u64], elem_words: usize) {
     }
 }
 
+fn sort_transcoded_entries(entries: &mut [u64], entry_words: usize, key_words: usize) {
+    let n = entries.len() / entry_words;
+    let mut sorted = true;
+    for i in 1..n {
+        let a = (i - 1) * entry_words;
+        let b = i * entry_words;
+        if entries[a..a + key_words] > entries[b..b + key_words] {
+            sorted = false;
+            break;
+        }
+    }
+    if !sorted {
+        SORT_BUF.with(|b| {
+            let mut snap = b.borrow_mut();
+            snap.clear();
+            snap.extend_from_slice(entries);
+            crate::layout::sort_word_entries(&snap, entry_words, key_words, entries);
+        });
+    }
+}
+
 fn compile_witness(w0: FcnWitness, src_word: usize, w1: FcnWitness, dst_word: usize) -> WitnessOut {
     if w1 != FcnWitness::Dynamic {
         return WitnessOut::None;
@@ -397,8 +464,8 @@ fn compile_node(old: &LayoutNode, new: &LayoutNode) -> NodeOp {
             NodeOp::Seq { max_len: *max_len, s0: *s0, s1: *s1, elem: Box::new(NodeTranscoder::new(e0, e1)) }
         }
         (
-            Kind::Map { key: k0, range: r0, universe: u0, dims: d0, witness: w0 },
-            Kind::Map { key: k1, range: r1, universe: u1, dims: d1, witness: w1 },
+            Kind::Map { key: k0, range: r0, layout: MapLayout::Dense { universe: u0, dims: d0 }, witness: w0, .. },
+            Kind::Map { key: k1, range: r1, max_card, layout: MapLayout::Dense { universe: u1, dims: d1 }, witness: w1 },
         ) if (w0 == w1 || *w1 == FcnWitness::Dynamic)
             && (k0 == k1 || matches!((&k0.kind, &k1.kind), (Kind::Int { .. }, Kind::Int { .. }))) =>
         {
@@ -412,8 +479,26 @@ fn compile_node(old: &LayoutNode, new: &LayoutNode) -> NodeOp {
                 shift,
                 d0: *d0,
                 d1: *d1,
+                max_card: *max_card,
                 range: Box::new(NodeTranscoder::new(r0, r1)),
                 witness: compile_witness(*w0, d0.words(), *w1, d1.words()),
+            }
+        }
+        (
+            Kind::Map { key: k0, range: r0, layout: MapLayout::Sorted { dims: d0 }, witness: w0, .. },
+            Kind::Map { key: k1, range: r1, max_card, layout: MapLayout::Sorted { dims: d1 }, witness: w1 },
+        ) if w0 == w1 || *w1 == FcnWitness::Dynamic => {
+            let witness = compile_witness(*w0, d0.words(), *w1, d1.words());
+            if k0 == k1 && r0 == r1 {
+                NodeOp::SortedMapCopy { entry_words: d0.entry_words(), max_card: *max_card, witness }
+            } else {
+                NodeOp::SortedMap {
+                    d0: *d0,
+                    d1: *d1,
+                    key: Box::new(NodeTranscoder::new(k0, k1)),
+                    range: Box::new(NodeTranscoder::new(r0, r1)),
+                    witness,
+                }
             }
         }
         (Kind::Set { elem: e0, bitset: b0, .. }, Kind::Set { elem: e1, max_card, bitset: b1, .. }) => match (b0, b1) {

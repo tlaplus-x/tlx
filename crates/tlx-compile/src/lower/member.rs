@@ -160,6 +160,37 @@ impl Lowerer<'_> {
         if let Some(rank) = self.bit_rank(&set, &x, true) {
             return Expr::new(Ty::Bool, ExprKind::BitMember { set, rank });
         }
+        if let Some(m) = self.peel_sorted_map_domain(&set) {
+            if let Some((key, _, _, _, _)) = self.sorted_map_info(m.ty) {
+                let xs = match x.ty {
+                    Ty::Enc(_) => self.shape_of(x.ty).cloned(),
+                    Ty::Int => Some(Shape::Int { lo: 0, hi: 0 }),
+                    Ty::Bool => Some(Shape::Bool),
+                    _ => None,
+                };
+                if xs.is_some_and(|xs| !typed::shapes_comparable(&xs, &key)) {
+                    return self.val_op(B::In, vec![x, set]);
+                }
+                let ksid = self.sid(&key);
+                if let ExprKind::Const(v) = &*x.kind {
+                    match self.const_words_semantic(v, ksid) {
+                        Some(cw) => return Expr::new(Ty::Bool, ExprKind::SortedMapMember { base: m, key: cw }),
+                        None => {
+                            if v.normalize().is_ok_and(|n| typed::comparable(&key, &n)) {
+                                let (_, bind_m) = self.share(m);
+                                return let_in(bind_m, bool_lit(false));
+                            }
+                            return self.val_op(B::In, vec![x, set]);
+                        }
+                    }
+                }
+                let key = match src {
+                    Some(e) if x.ty != Ty::Enc(ksid) && self.constructs(e, env) => self.expr_into(e, env, st, ksid),
+                    _ => self.sorted_map_coerce_key(&key, x),
+                };
+                return Expr::new(Ty::Bool, ExprKind::SortedMapMember { base: m, key });
+            }
+        }
         match self.sorted_elem(set.ty) {
             Some((esid, ew, _)) => {
                 let elem = match src {

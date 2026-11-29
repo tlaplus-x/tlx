@@ -13,7 +13,7 @@
 //! | 3 | `Atom` | uvar n, n values |
 //! | 4 | `Set` | elem, uvar max_card |
 //! | 5 | `Fcn` | uvar n, n domain values, range |
-//! | 6 | `Map` | key, range |
+//! | 6 | `Map` | key, range, uvar max_card, witness |
 //! | 7 | `Record` | uvar n, n × (symbol reference, shape) |
 //! | 8 | `Tuple` | uvar n, n shapes |
 //! | 9 | `Seq` | elem, uvar max_len |
@@ -101,10 +101,11 @@ pub fn write_shape(w: &mut Writer, s: &Shape) {
                 write_values(w, vs);
             }
         }
-        Shape::Map { key, range, witness } => {
+        Shape::Map { key, range, max_card, witness } => {
             w.u8(S_MAP);
             write_shape(w, key);
             write_shape(w, range);
+            w.usize(*max_card);
             write_witness(w, *witness);
         }
         Shape::Record(fs) => {
@@ -202,8 +203,9 @@ fn read_shape_at(r: &mut Reader<'_>, depth: u32) -> DecodeResult<Shape> {
         S_MAP => {
             let key = Box::new(read_shape_at(r, d)?);
             let range = Box::new(read_shape_at(r, d)?);
+            let max_card = r.usize()?;
             let witness = read_witness(r)?;
-            Shape::Map { key, range, witness }
+            Shape::Map { key, range, max_card, witness }
         }
         S_RECORD => {
             let n = r.count(2)?;

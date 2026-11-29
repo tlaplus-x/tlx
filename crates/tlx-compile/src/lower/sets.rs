@@ -336,6 +336,12 @@ impl Lowerer<'_> {
 
     /// `s /= {}` for an encoded set.
     pub(super) fn nonempty(&mut self, s: Expr) -> Option<Expr> {
+        if let Some(m) = self.peel_sorted_map_domain(&s) {
+            if let Some((_, _, max_card, _, _)) = self.sorted_map_info(m.ty) {
+                let card = self.int_word(m, 0, max_card as i64);
+                return Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, card, int_lit(0))));
+            }
+        }
         let Some(Shape::Set { elem, max_card }) = self.shape_of(s.ty).cloned() else { return None };
         let card = if bitset_universe(&elem).is_some() {
             Expr::new(Ty::Int, ExprKind::BitCard(s))
@@ -363,6 +369,19 @@ impl Lowerer<'_> {
             return (Expr::new(Ty::Val, ExprKind::RefElems(set)), h);
         }
         let set = self.set_operand(set);
+        if let Some(m) = self.peel_sorted_map_domain(&set) {
+            if let Some((key, _, _, _, _)) = self.sorted_map_info(m.ty) {
+                let ksid = self.sid(&key);
+                if order_safe(&key) || pure {
+                    return (Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: None }), Ty::Enc(ksid));
+                }
+                let plan = self.order_plans.entry((key.clone(), false)).or_insert_with(|| crate::encoded_order::plan(&key)).clone();
+                if let Some(plan) = plan {
+                    return (Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: Some(plan) }), Ty::Enc(ksid));
+                }
+                return (to_val(set), Ty::Val);
+            }
+        }
         if let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() {
             if order_safe(&elem) || (pure && !is_composite_bitset_elem(&elem)) {
                 let esid = self.sid(&elem);
@@ -371,7 +390,7 @@ impl Lowerer<'_> {
             if !is_composite_bitset_elem(&elem) {
                 let plan = self
                     .order_plans
-                    .entry((*elem).clone())
+                    .entry(((*elem).clone(), true))
                     .or_insert_with(|| {
                         crate::encoded_order::plan(&elem).map(|p| match bitset_universe(&elem) {
                             Some(n) => crate::encoded_order::with_rank_keys(p, &elem, n),
@@ -1513,6 +1532,11 @@ impl Lowerer<'_> {
         if self.is_bitset(s.ty) {
             return Expr::new(Ty::Int, ExprKind::BitCard(s));
         }
+        if let Some(m) = self.peel_sorted_map_domain(&s) {
+            if let Some((_, _, max_card, _, _)) = self.sorted_map_info(m.ty) {
+                return self.int_word(m, 0, max_card as i64);
+            }
+        }
         if let Some(Shape::Set { max_card, .. }) = self.shape_of(s.ty).cloned() {
             // Sorted-array sets start with their length.
             return self.int_word(s, 0, max_card as i64);
@@ -1619,6 +1643,10 @@ impl Lowerer<'_> {
         match &*src.kind {
             ExprKind::ConstElems { count, .. } => Some(*count as usize),
             ExprKind::OrderedSet { set, .. } => self.iter_bound(set),
+            ExprKind::SortedMapKeys { map, .. } => match self.shape_of(map.ty) {
+                Some(Shape::Map { max_card, .. }) => Some(*max_card),
+                _ => None,
+            },
             ExprKind::IntRange(lo, hi) => match (&*lo.kind, &*hi.kind) {
                 (ExprKind::Const(Value::Int(a)), ExprKind::Const(Value::Int(b))) => Some((b - a + 1).max(0) as usize),
                 (ExprKind::Const(Value::Int(1)), ExprKind::SeqLen(s)) => match self.shape_of(s.ty) {

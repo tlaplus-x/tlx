@@ -129,6 +129,150 @@ pub fn sorted_op(op: SetOp, a: &[u64], b: &[u64], k: usize, max_card: u64, out: 
     true
 }
 
+/// Binary search a sorted-array map (`[len, k_0, v_0, ...]`, entry width `ew = kw + rw`)
+/// for `key` (`kw` words): `Ok(pos)` if present, `Err(pos)` with insertion index if absent.
+#[inline]
+fn map_search(m: &[u64], key: &[u64], kw: usize, ew: usize) -> Result<usize, usize> {
+    let (mut lo, mut hi) = (0usize, m[0] as usize);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let at = 1 + mid * ew;
+        match m[at..at + kw].cmp(key) {
+            Ordering::Equal => return Ok(mid),
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+        }
+    }
+    Err(lo)
+}
+
+/// Entry index of `key` in sorted-array map `m` (`None` if absent; `tlx_smap_find`).
+pub fn sorted_map_find(m: &[u64], key: &[u64], kw: usize, rw: usize) -> Option<usize> {
+    map_search(m, key, kw, kw + rw).ok()
+}
+
+/// Insert `(key, val)` into sorted-array map `m` writing into `out` (`m.len()` words;
+/// `tlx_smap_insert`). When `key` is already present, overwrites its value iff `overwrite`.
+/// Returns `false` if inserting a new key would exceed `max_card`.
+#[allow(clippy::too_many_arguments)]
+pub fn sorted_map_insert(
+    out: &mut [u64],
+    m: &[u64],
+    key: &[u64],
+    val: &[u64],
+    kw: usize,
+    rw: usize,
+    max_card: u64,
+    overwrite: bool,
+) -> bool {
+    let ew = kw + rw;
+    let len = m[0] as usize;
+    match map_search(m, key, kw, ew) {
+        Ok(pos) => {
+            let copy_len = m.len().min(out.len());
+            out[..copy_len].copy_from_slice(&m[..copy_len]);
+            out[copy_len..].fill(0);
+            if overwrite && rw > 0 {
+                let off = 1 + pos * ew + kw;
+                out[off..off + rw].copy_from_slice(val);
+            }
+            true
+        }
+        Err(pos) => {
+            if len as u64 + 1 > max_card {
+                return false;
+            }
+            out.fill(0);
+            out[0] = len as u64 + 1;
+            out[1..1 + pos * ew].copy_from_slice(&m[1..1 + pos * ew]);
+            let dst = 1 + pos * ew;
+            out[dst..dst + kw].copy_from_slice(key);
+            if rw > 0 {
+                out[dst + kw..dst + ew].copy_from_slice(val);
+            }
+            out[dst + ew..1 + (len + 1) * ew].copy_from_slice(&m[dst..1 + len * ew]);
+            true
+        }
+    }
+}
+
+/// Insert/overwrite `(key, val)` into sorted-array map `m` in place (`tlx_smap_add`).
+/// Returns `false` if inserting a new key would exceed `max_card`.
+pub fn sorted_map_add(m: &mut [u64], key: &[u64], val: &[u64], kw: usize, rw: usize, max_card: u64) -> bool {
+    let ew = kw + rw;
+    let len = m[0] as usize;
+    match map_search(m, key, kw, ew) {
+        Ok(pos) => {
+            if rw > 0 {
+                let off = 1 + pos * ew + kw;
+                m[off..off + rw].copy_from_slice(val);
+            }
+            true
+        }
+        Err(pos) => {
+            if len as u64 + 1 > max_card {
+                return false;
+            }
+            let dst = 1 + pos * ew;
+            m.copy_within(dst..1 + len * ew, dst + ew);
+            m[dst..dst + kw].copy_from_slice(key);
+            if rw > 0 {
+                m[dst + kw..dst + ew].copy_from_slice(val);
+            }
+            m[0] = len as u64 + 1;
+            true
+        }
+    }
+}
+
+/// Merge sorted-array maps `a @@ b` (`a` takes precedence on equal keys) into `out`
+/// (zero-filled first; `tlx_smap_merge`). Returns `false` if the result exceeds `max_card`.
+pub fn sorted_map_merge(out: &mut [u64], a: &[u64], b: &[u64], kw: usize, rw: usize, max_card: u64) -> bool {
+    let ew = kw + rw;
+    let (la, lb) = (a[0] as usize, b[0] as usize);
+    let (mut i, mut j, mut len) = (0usize, 0usize, 0usize);
+    out.fill(0);
+    while i < la || j < lb {
+        if len as u64 == max_card {
+            return false;
+        }
+        let (entry, fa, fb) = if i < la && j < lb {
+            let (oa, ob) = (1 + i * ew, 1 + j * ew);
+            match a[oa..oa + kw].cmp(&b[ob..ob + kw]) {
+                Ordering::Equal => (&a[oa..oa + ew], 1, 1),
+                Ordering::Less => (&a[oa..oa + ew], 1, 0),
+                Ordering::Greater => (&b[ob..ob + ew], 0, 1),
+            }
+        } else if i < la {
+            let oa = 1 + i * ew;
+            (&a[oa..oa + ew], 1, 0)
+        } else {
+            let ob = 1 + j * ew;
+            (&b[ob..ob + ew], 0, 1)
+        };
+        let dst = 1 + len * ew;
+        out[dst..dst + ew].copy_from_slice(entry);
+        len += 1;
+        i += fa;
+        j += fb;
+    }
+    out[0] = len as u64;
+    true
+}
+
+/// Extract the keys of sorted-array map `m` into sorted-array set `out` (`tlx_smap_dom`).
+pub fn sorted_map_dom(out: &mut [u64], m: &[u64], kw: usize, rw: usize) {
+    let ew = kw + rw;
+    let len = m[0] as usize;
+    out.fill(0);
+    out[0] = len as u64;
+    for i in 0..len {
+        let src = 1 + i * ew;
+        let dst = 1 + i * kw;
+        out[dst..dst + kw].copy_from_slice(&m[src..src + kw]);
+    }
+}
+
 /// Advance `idx` (a strictly increasing k-combination of `0..n`) to the
 /// next one in lexicographic order; false (and `idx` unchanged) after the
 /// last one.

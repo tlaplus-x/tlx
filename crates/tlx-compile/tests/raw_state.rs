@@ -80,6 +80,7 @@ fn safe_state_codec_rejects_corrupted_packed_scalars_and_padding() {
     let map_shape = Shape::Map {
         key: Box::new(Shape::Int { lo: 1, hi: 4 }),
         range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+        max_card: 4,
         witness: tlx_layout::FcnWitness::Interval,
     };
     let map_m = model(map_shape.clone());
@@ -110,8 +111,12 @@ fn safe_state_codec_rejects_corrupted_packed_scalars_and_padding() {
     assert!(pair_seq.validate(&[0, 1]).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| StateCodec::decode(&pair_seq, &[0, 1], 1, 0))).is_err());
 
-    let pair_map =
-        model(Shape::Map { key: Box::new(Shape::Bool), range: Box::new(pair_bool), witness: tlx_layout::FcnWitness::Enumerated });
+    let pair_map = model(Shape::Map {
+        key: Box::new(Shape::Bool),
+        range: Box::new(pair_bool),
+        max_card: 2,
+        witness: tlx_layout::FcnWitness::Enumerated,
+    });
     assert!(pair_map.validate(&[0, 0, 0]).is_ok());
     assert!(pair_map.validate(&[0, 1, 0]).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| StateCodec::decode(&pair_map, &[0, 1, 0], 1, 0))).is_err());

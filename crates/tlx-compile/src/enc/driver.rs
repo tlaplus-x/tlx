@@ -1070,7 +1070,7 @@ Next == \E s \in Server : msg' = [dest |-> s, sent |-> TRUE]",
         let orbits = AtomOrbits::from_factors(&[&servers.map(tlx_value::SymAtom::Model)]);
         let atoms = Shape::Atom(servers[..3].iter().copied().map(Value::ModelValue).collect());
         let key = Shape::Tuple(vec![atoms, Shape::Int { lo: 1, hi: 1200 }].into());
-        let map = map_shape(key, Shape::Bool, FcnWitness::Enumerated);
+        let map = map_shape(key, Shape::Bool, 3600, FcnWitness::Enumerated);
         assert!(matches!(map, Shape::Map { .. }));
         assert_eq!(orbits.close(&map), Shape::Dyn);
         let candidate = |def| Prerun {

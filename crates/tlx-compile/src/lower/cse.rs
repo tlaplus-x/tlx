@@ -170,6 +170,7 @@ fn binder(e: &Expr) -> Option<Temp> {
         | K::SeqFilter { bind, .. }
         | K::MapSet { bind, .. }
         | K::MapBuild { bind, .. }
+        | K::SortedMapBuild { bind, .. }
         | K::Collect { bind, .. }
         | K::Fold { bind, .. } => Some(*bind),
         _ => None,

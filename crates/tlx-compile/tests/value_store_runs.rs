@@ -10,12 +10,12 @@ use std::sync::{Arc, Once};
 use tlx_runtime::{Options, Outcome};
 use tlx_testkit::spec::{load, run_mode, Mode};
 
-/// A bag keyed by records with a sequence field (key universe too large
-/// for a fixed layout: a value store slot).
+/// A bag keyed by records containing an interval field (a `Dyn` shape, so a
+/// value store slot).
 const BAG: &str = r#"---- MODULE Bag ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n
-K(i) == [id |-> i % 3, log |-> <<i, 100 * i>>]
+K(i) == [id |-> i % 3, log |-> <<i, 100 * i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0
 Next == n < 8 /\ \E k \in DOMAIN bag :
           /\ bag' = [bag EXCEPT ![k] = @ + 1] @@ (K(n + 1) :> n)
@@ -23,12 +23,12 @@ Next == n < 8 /\ \E k \in DOMAIN bag :
 ====
 "#;
 
-/// Messages in flight as a function of records with logs to counts, with a
-/// different shape of keys from `BAG`'s.
+/// Messages in flight as a function of records with logs and an interval tag
+/// to counts, with a different shape of keys from `BAG`'s.
 const MSGS: &str = r#"---- MODULE Msgs ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES msgs, t
-M(s, l) == [src |-> s, entries |-> l]
+M(s, l) == [src |-> s, entries |-> l, tag |-> 0..0]
 Init == msgs = (M(1, <<>>) :> 1) /\ t = 0
 Send(m) == msgs' = IF m \in DOMAIN msgs THEN [msgs EXCEPT ![m] = @ + 1] ELSE msgs @@ (m :> 1)
 Next == t < 4 /\ t' = t + 1 /\ \E m \in DOMAIN msgs, s \in 1..2 :

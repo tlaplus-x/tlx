@@ -124,6 +124,7 @@ impl Renaming<'_> {
         }
         match (&*a.kind, &*b.kind) {
             (OrderedSet { set: x, plan: a }, OrderedSet { set: y, plan: b }) => a == b && self.expr(x, y),
+            (SortedMapKeys { map: x, plan: a }, SortedMapKeys { map: y, plan: b }) => a == b && self.expr(x, y),
             (Const(x), Const(y)) => same_constant(x, y),
             (ConstWords(x), ConstWords(y)) => x == y,
             (Var(x), Var(y)) | (NextVar(x), NextVar(y)) => x == y,
@@ -134,7 +135,8 @@ impl Renaming<'_> {
             | (BitCard(x), BitCard(y))
             | (Rank(x), Rank(y))
             | (SeqLen(x), SeqLen(y))
-            | (Subsets(x), Subsets(y)) => self.expr(x, y),
+            | (Subsets(x), Subsets(y))
+            | (SortedMapDom(x), SortedMapDom(y)) => self.expr(x, y),
             (And(xs), And(ys)) | (Or(xs), Or(ys)) | (Concat(xs), Concat(ys)) | (BitSet(xs), BitSet(ys)) | (Tuple(xs), Tuple(ys)) => {
                 self.all(xs, ys)
             }
@@ -146,7 +148,8 @@ impl Renaming<'_> {
             (Eq(x1, x2), Eq(y1, y2))
             | (Apply(x1, x2), Apply(y1, y2))
             | (IntRange(x1, x2), IntRange(y1, y2))
-            | (MapMerge(x1, x2), MapMerge(y1, y2)) => self.expr(x1, y1) && self.expr(x2, y2),
+            | (MapMerge(x1, x2), MapMerge(y1, y2))
+            | (SortedMapMerge(x1, x2), SortedMapMerge(y1, y2)) => self.expr(x1, y1) && self.expr(x2, y2),
             (Exists { bind: t, set: x1, body: x2 }, Exists { bind: u, set: y1, body: y2 })
             | (Forall { bind: t, set: x1, body: x2 }, Forall { bind: u, set: y1, body: y2 })
             | (Choose { bind: t, set: x1, body: x2 }, Choose { bind: u, set: y1, body: y2 })
@@ -177,6 +180,10 @@ impl Renaming<'_> {
             (
                 MapBuild { bind: t, set: x1, rank: x2, value: x3, witness: w1 },
                 MapBuild { bind: u, set: y1, rank: y2, value: y3, witness: w2 },
+            )
+            | (
+                SortedMapBuild { bind: t, set: x1, key: x2, value: x3, witness: w1 },
+                SortedMapBuild { bind: u, set: y1, key: y2, value: y3, witness: w2 },
             ) => w1 == w2 && self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3),
             (ValField(x, f), ValField(y, g)) => f == g && self.expr(x, y),
             (Slice { base: x, loc: o }, Slice { base: y, loc: p }) => o == p && self.expr(x, y),
@@ -191,7 +198,9 @@ impl Renaming<'_> {
                 ExceptIndex { base: y1, arg: y2, map: n, slot: v, value: y3 },
             ) => w == v && m == n && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3),
             (BitMember { set: x1, rank: x2 }, BitMember { set: y1, rank: y2 })
-            | (MapGet { base: x1, rank: x2 }, MapGet { base: y1, rank: y2 }) => self.expr(x1, y1) && self.expr(x2, y2),
+            | (MapGet { base: x1, rank: x2 }, MapGet { base: y1, rank: y2 })
+            | (SortedMapGet { base: x1, key: x2 }, SortedMapGet { base: y1, key: y2 })
+            | (SortedMapMember { base: x1, key: x2 }, SortedMapMember { base: y1, key: y2 }) => self.expr(x1, y1) && self.expr(x2, y2),
             (SeqIndex { base: x1, arg: x2, slot: w }, SeqIndex { base: y1, arg: y2, slot: v }) => {
                 w == v && self.expr(x1, y1) && self.expr(x2, y2)
             }
@@ -225,6 +234,9 @@ impl Renaming<'_> {
             (RankUnion { x, arms: r }, RankUnion { x: y, arms: s }) => r == s && self.expr(x, y),
             (Lookup { x, table: r }, Lookup { x: y, table: s }) => r == s && self.expr(x, y),
             (MapPut { base: x1, rank: x2, value: x3, plan: i }, MapPut { base: y1, rank: y2, value: y3, plan: j }) => {
+                i == j && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
+            }
+            (SortedMapPut { base: x1, key: x2, value: x3, plan: i }, SortedMapPut { base: y1, key: y2, value: y3, plan: j }) => {
                 i == j && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
             }
             (Call { func: f, args: xs }, Call { func: g, args: ys }) => f == g && self.all(xs, ys),
@@ -304,6 +316,13 @@ impl Renaming<'_> {
                 | MapPut { .. }
                 | MapBuild { .. }
                 | MapMerge(..)
+                | SortedMapGet { .. }
+                | SortedMapMember { .. }
+                | SortedMapPut { .. }
+                | SortedMapBuild { .. }
+                | SortedMapMerge(..)
+                | SortedMapDom(_)
+                | SortedMapKeys { .. }
                 | Enabled(_)
                 | Tuple(_)
                 | Call { .. }

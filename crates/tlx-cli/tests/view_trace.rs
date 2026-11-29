@@ -221,7 +221,7 @@ CONSTANTS p1, p2, p3, p4, p5, p6
 VARIABLE msgs
 Procs == {p1, p2, p3, p4, p5, p6}
 Ids == <<p1, p2, p3, p4, p5, p6>>
-Init == \E b \in BOOLEAN : msgs = <<Ids, ([i \in 1..512 |-> Ids[1 + ((i + (IF b THEN 0 ELSE 1)) % 6)]] :> TRUE)>>
+Init == \E b \in BOOLEAN : msgs = <<Ids, ([i \in 1..512 |-> Ids[1 + ((i + (IF b THEN 0 ELSE 1)) % 6)]] :> (0..1))>>
 Next == UNCHANGED msgs
 View == <<msgs>>
 Sym == Permutations(Procs)

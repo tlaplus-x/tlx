@@ -64,7 +64,7 @@ pub fn is_boxed(e: &Expr) -> bool {
         K::Interp { .. } | K::ValOp { .. } | K::Apply(..) | K::ValField(..) | K::Tuple(_) => true,
         K::Convert(x) => x.ty == Ty::Val || e.ty == Ty::Val,
         K::Eq(a, _) => a.ty == Ty::Val,
-        K::ConstElems { .. } | K::IntRange(..) | K::Subsets(_) | K::OrderedSet { .. } | K::RefElems(_) => false,
+        K::ConstElems { .. } | K::IntRange(..) | K::Subsets(_) | K::OrderedSet { .. } | K::SortedMapKeys { .. } | K::RefElems(_) => false,
         _ => e.ty == Ty::Val && !is_leaf(e),
     }
 }
@@ -84,6 +84,7 @@ fn loop_parts(e: &Expr) -> Option<(Temp, &Expr, Vec<&Expr>)> {
         K::Collect { bind, set, elem } => (*bind, set, vec![elem]),
         K::MapSet { bind, set, elem, cond } => (*bind, set, cond.iter().chain([elem]).collect()),
         K::MapBuild { bind, set, rank, value, .. } => (*bind, set, vec![rank, value]),
+        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, set, vec![key, value]),
         _ => return None,
     })
 }
@@ -106,6 +107,7 @@ fn loop_parts_mut(e: &mut Expr) -> Option<(Temp, &mut Expr, Vec<&mut Expr>)> {
             None => (*bind, set, vec![elem]),
         },
         K::MapBuild { bind, set, rank, value, .. } => (*bind, set, vec![rank, value]),
+        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, set, vec![key, value]),
         _ => return None,
     })
 }
@@ -603,6 +605,10 @@ impl Lowerer<'_> {
                 self.extract_typed(base, bound, out, false);
                 self.extract_typed(rank, bound, out, false);
             }
+            K::SortedMapPut { base, key, .. } => {
+                self.extract_typed(base, bound, out, false);
+                self.extract_typed(key, bound, out, false);
+            }
             K::Enabled(_) | K::Interp { .. } => {}
             _ => e.for_each_child_mut(&mut |c| self.extract_typed(c, bound, out, false)),
         }
@@ -675,7 +681,7 @@ impl Lowerer<'_> {
                 // a temp. Share their value operand, retaining the source
                 // wrapper for both the nonempty guard and the loop.
                 let value = match &mut *src.kind {
-                    ExprKind::Subsets(base) | ExprKind::OrderedSet { set: base, .. } => base,
+                    ExprKind::Subsets(base) | ExprKind::OrderedSet { set: base, .. } | ExprKind::SortedMapKeys { map: base, .. } => base,
                     _ => src,
                 };
                 if !is_trivial(value) {
@@ -765,6 +771,10 @@ impl Lowerer<'_> {
             K::MapPut { base, rank, .. } => {
                 self.extract_invariant(base, bound, out);
                 self.extract_invariant(rank, bound, out);
+            }
+            K::SortedMapPut { base, key, .. } => {
+                self.extract_invariant(base, bound, out);
+                self.extract_invariant(key, bound, out);
             }
             K::Enabled(_) => {}
             _ => e.for_each_child_mut(&mut |c| self.extract_invariant(c, bound, out)),

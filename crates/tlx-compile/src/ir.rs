@@ -97,6 +97,33 @@ impl MapPutPlan {
     }
 }
 
+/// The value plan of a sorted-map update (`ExprKind::SortedMapPut`),
+/// computed once by lowering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortedMapPutPlan {
+    /// `Absent::Unchanged` (`EXCEPT`) or `Absent::Insert` (`:>`, `@@`).
+    pub absent: Absent,
+    /// When `absent == Absent::Insert` and the key is already present:
+    /// `true` overwrites the existing entry (`(k :> v) @@ g`),
+    /// `false` keeps the existing entry (`f @@ (k :> v)`).
+    pub overwrite: bool,
+    /// For `Absent::Insert` on a map with `FcnWitness::Dynamic`, the trailing
+    /// witness word to write (`0` = canonical, `1` = enumerated). `None` for
+    /// static witnesses or `Absent::Unchanged`.
+    pub insert_witness: Option<u64>,
+    /// Whether an EXCEPT on a canonical empty map rejects absent keys
+    /// (`<<>>` admits only integer keys).
+    pub reject_when_empty: bool,
+    /// Whether an EXCEPT on a canonical non-empty map rejects absent keys.
+    pub reject_when_canonical: bool,
+}
+
+impl SortedMapPutPlan {
+    pub fn inserts(&self) -> bool {
+        self.absent == Absent::Insert
+    }
+}
+
 /// An operation on value store handles (`ExprKind::RefOp`): what the
 /// method of `tlx_layout::store::Store` of the same name computes, which
 /// mirrors the interpreter's operation (a different result is never
@@ -502,6 +529,46 @@ pub enum ExprKind {
     },
     /// `f @@ g` on two maps of `ty`'s shape (`f`'s entries take precedence).
     MapMerge(Expr, Expr),
+    /// `m[k]` on a sorted-array encoded map (`SortedMapDims`): binary search
+    /// over canonical key words (`key` has the map's key encoding; absent =
+    /// runtime error). `ty` is the range's encoding.
+    SortedMapGet {
+        base: Expr,
+        key: Expr,
+    },
+    /// `k \in DOMAIN m` on a sorted-array encoded map (binary search without
+    /// materializing the domain set). `ty` is `Ty::Bool`.
+    SortedMapMember {
+        base: Expr,
+        key: Expr,
+    },
+    /// Sorted-array map update (`EXCEPT`, `k :> v`, `(k :> v) @@ g`, or
+    /// `f @@ (k :> v)`), following `plan`.
+    SortedMapPut {
+        base: Expr,
+        key: Expr,
+        value: Expr,
+        plan: SortedMapPutPlan,
+    },
+    /// `[bind \in set |-> value]` built into the sorted-array map shape of `ty`.
+    SortedMapBuild {
+        bind: Temp,
+        set: Expr,
+        key: Expr,
+        value: Expr,
+        witness: Option<u64>,
+    },
+    /// `f @@ g` on two sorted-array maps of `ty`'s shape (`f` takes precedence).
+    SortedMapMerge(Expr, Expr),
+    /// `DOMAIN m` of a sorted-array map (`Enumerated` witness) materialized as
+    /// a sorted-array `Shape::Set` of its keys.
+    SortedMapDom(Expr),
+    /// The keys of a sorted-array map `map` as a zero-copy iteration source
+    /// (`plan` orders keys in TLC order when encoded key order differs).
+    SortedMapKeys {
+        map: Expr,
+        plan: Option<Arc<[u64]>>,
+    },
     /// `ENABLED A`: whether running the statement tree of `A` (over the
     /// current state and a fresh next state; the end of any path emits,
     /// assigned or not, as in TLC) emits a state. Stops at the first one.
@@ -699,6 +766,7 @@ impl Expr {
                     | ExprKind::IntRange(..)
                     | ExprKind::Subsets(_)
                     | ExprKind::OrderedSet { .. }
+                    | ExprKind::SortedMapKeys { .. }
                     | ExprKind::RefElems(_)
             )
     }
@@ -708,7 +776,16 @@ impl Expr {
         use ExprKind::*;
         match &*self.kind {
             Const(_) | ConstWords(_) | ConstElems { .. } | Fail(_) | Var(_) | NextVar(_) | Temp(_) => {}
-            Not(x) | Neg(x) | Convert(x) | Subsets(x) | BitCard(x) | Rank(x) | SeqLen(x) | ValField(x, _) | RefElems(x) => f(x),
+            Not(x)
+            | Neg(x)
+            | Convert(x)
+            | Subsets(x)
+            | BitCard(x)
+            | Rank(x)
+            | SeqLen(x)
+            | ValField(x, _)
+            | RefElems(x)
+            | SortedMapDom(x) => f(x),
             Slice { base, .. }
             | SeqTail { base, .. }
             | UnionField { base, .. }
@@ -717,7 +794,8 @@ impl Expr {
             | Lookup { x: base, .. }
             | Recode { x: base, .. }
             | RankUnion { x: base, .. }
-            | OrderedSet { set: base, .. } => f(base),
+            | OrderedSet { set: base, .. }
+            | SortedMapKeys { map: base, .. } => f(base),
             And(xs)
             | Or(xs)
             | Tuple(xs)
@@ -750,7 +828,10 @@ impl Expr {
             | Filter { set: a, pred: b, .. }
             | Let { value: a, body: b, .. }
             | MapGet { base: a, rank: b }
-            | MapMerge(a, b) => {
+            | MapMerge(a, b)
+            | SortedMapGet { base: a, key: b }
+            | SortedMapMember { base: a, key: b }
+            | SortedMapMerge(a, b) => {
                 f(a);
                 f(b);
             }
@@ -759,9 +840,19 @@ impl Expr {
                 f(rank);
                 f(value);
             }
+            SortedMapPut { base, key, value, .. } => {
+                f(base);
+                f(key);
+                f(value);
+            }
             MapBuild { set, rank, value, .. } => {
                 f(set);
                 f(rank);
+                f(value);
+            }
+            SortedMapBuild { set, key, value, .. } => {
+                f(set);
+                f(key);
                 f(value);
             }
             SeqSub { base, lo, hi, .. } => {
@@ -808,7 +899,16 @@ impl Expr {
         use ExprKind::*;
         match &mut *self.kind {
             Const(_) | ConstWords(_) | ConstElems { .. } | Fail(_) | Var(_) | NextVar(_) | Temp(_) => {}
-            Not(x) | Neg(x) | Convert(x) | Subsets(x) | BitCard(x) | Rank(x) | SeqLen(x) | ValField(x, _) | RefElems(x) => f(x),
+            Not(x)
+            | Neg(x)
+            | Convert(x)
+            | Subsets(x)
+            | BitCard(x)
+            | Rank(x)
+            | SeqLen(x)
+            | ValField(x, _)
+            | RefElems(x)
+            | SortedMapDom(x) => f(x),
             Slice { base, .. }
             | SeqTail { base, .. }
             | UnionField { base, .. }
@@ -817,7 +917,8 @@ impl Expr {
             | Lookup { x: base, .. }
             | Recode { x: base, .. }
             | RankUnion { x: base, .. }
-            | OrderedSet { set: base, .. } => f(base),
+            | OrderedSet { set: base, .. }
+            | SortedMapKeys { map: base, .. } => f(base),
             And(xs)
             | Or(xs)
             | Tuple(xs)
@@ -851,6 +952,9 @@ impl Expr {
             | Let { value: a, body: b, .. }
             | MapGet { base: a, rank: b }
             | MapMerge(a, b)
+            | SortedMapGet { base: a, key: b }
+            | SortedMapMember { base: a, key: b }
+            | SortedMapMerge(a, b)
             | SortedOp { a, b, .. }
             | SeqFilter { seq: a, pred: b, .. }
             | Fold { set: a, body: b, .. }
@@ -860,7 +964,9 @@ impl Expr {
                 f(b);
             }
             MapPut { base: a, rank: b, value: c, .. }
+            | SortedMapPut { base: a, key: b, value: c, .. }
             | MapBuild { set: a, rank: b, value: c, .. }
+            | SortedMapBuild { set: a, key: b, value: c, .. }
             | SeqSub { base: a, lo: b, hi: c, .. }
             | ExceptIndex { base: a, arg: b, value: c, .. } => {
                 f(a);

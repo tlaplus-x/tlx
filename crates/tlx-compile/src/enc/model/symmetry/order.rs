@@ -80,6 +80,33 @@ fn cmp_orbit_wide(plan: &FactorPlan, a: &[u64], b: &[u64]) -> Ordering {
             }
             Ordering::Equal
         }
+        FactorPlan::SortedMap { dims, key, range, .. } => {
+            let c = a[0].cmp(&b[0]);
+            if c != Ordering::Equal {
+                return c;
+            }
+            let len = a[0] as usize;
+            let (kw, rw, ew) = (dims.key_words, dims.range_words, dims.entry_words());
+            let (k_wide, r_wide) = (key.has_wide_bitset(), range.has_wide_bitset());
+            for i in 0..len {
+                let o = 1 + i * ew;
+                let ck = if k_wide { cmp_orbit_wide(key, &a[o..o + kw], &b[o..o + kw]) } else { a[o..o + kw].cmp(&b[o..o + kw]) };
+                if ck != Ordering::Equal {
+                    return ck;
+                }
+                if rw > 0 {
+                    let cr = if r_wide {
+                        cmp_orbit_wide(range, &a[o + kw..o + ew], &b[o + kw..o + ew])
+                    } else {
+                        a[o + kw..o + ew].cmp(&b[o + kw..o + ew])
+                    };
+                    if cr != Ordering::Equal {
+                        return cr;
+                    }
+                }
+            }
+            Ordering::Equal
+        }
         FactorPlan::Product { fields, .. } => {
             for (loc, p) in fields.iter() {
                 let c = match *loc {
@@ -323,6 +350,19 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                             }
                         }
                     }
+                }
+            }
+        }
+        FactorPlan::SortedMap { key, range, dims, .. } => {
+            let len = raw[0] as usize;
+            let (kw, rw, ew) = (dims.key_words, dims.range_words, dims.entry_words());
+            for i in 0..len {
+                let o = 1 + i * ew;
+                if !key.is_identity() {
+                    for_each_moved_words(fg, key, &raw[o..o + kw], f);
+                }
+                if rw > 0 && !range.is_identity() {
+                    for_each_moved_words(fg, range, &raw[o + kw..o + ew], f);
                 }
             }
         }

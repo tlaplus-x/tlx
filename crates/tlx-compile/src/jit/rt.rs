@@ -215,6 +215,139 @@ pub extern "C" fn sorted_op(op: i64, out: i64, nwords: i64, a: i64, b: i64, n: i
     encops::sorted_op(op, av, bv, n, max_card as u64, o) as i64
 }
 
+/// A sorted map at `m` (entries of `kw + rw` words), up to its last entry.
+///
+/// # Safety
+/// `m` has a readable header and `1 + header * (kw + rw)` initialized words
+/// in one live allocation.
+unsafe fn sorted_map<'a>(m: i64, kw: usize, rw: usize) -> &'a [u64] {
+    // SAFETY: the caller supplies the header and complete initialized entry
+    // span it describes; verified shapes bound the multiplication.
+    unsafe { words(m, 1 + words(m, 1)[0] as usize * (kw + rw)) }
+}
+
+/// `tlx_smap_find(m, key, kw, rw)`: entry index or `-1`.
+pub extern "C" fn sorted_map_find(m: i64, key: i64, kw: i64, rw: i64) -> i64 {
+    let (kw, rw) = (kw as usize, rw as usize);
+    // SAFETY: m is an initialized sorted map and key spans kw initialized words.
+    let (m, key) = unsafe { (sorted_map(m, kw, rw), words(key, kw)) };
+    encops::sorted_map_find(m, key, kw, rw).map_or(-1, |i| i as i64)
+}
+
+/// `tlx_smap_insert(out, nwords, m, key, val, kw, rw, max_card, overwrite)`.
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn sorted_map_insert(
+    out: i64,
+    nwords: i64,
+    m: i64,
+    key: i64,
+    val: i64,
+    kw: i64,
+    rw: i64,
+    max_card: i64,
+    overwrite: i64,
+) -> i64 {
+    let (nw, kw, rw) = (nwords as usize, kw as usize, rw as usize);
+    let copy;
+    // SAFETY: m spans its initialized entries, key spans kw words, and val spans
+    // rw words (empty slice when rw == 0). Copy all inputs if out overlaps any.
+    let (src, k, v) = unsafe {
+        let mv = sorted_map(m, kw, rw);
+        let kv = words(key, kw);
+        let vv = if rw == 0 { &[] } else { words(val, rw) };
+        if overlap(out, nw, m, mv.len()) || overlap(out, nw, key, kw) || (rw > 0 && overlap(out, nw, val, rw)) {
+            copy = (mv.to_vec(), kv.to_vec(), vv.to_vec());
+            (&copy.0[..], &copy.1[..], &copy.2[..])
+        } else {
+            (mv, kv, vv)
+        }
+    };
+    // SAFETY: out spans nw exclusive writable words; overlapping inputs were
+    // copied above. Initialize before creating the mutable output slice.
+    let o = unsafe { output_words(out, nw) };
+    encops::sorted_map_insert(o, src, k, v, kw, rw, max_card as u64, overwrite != 0) as i64
+}
+
+/// `tlx_smap_add(m, key, val, kw, rw, max_card)`: insert or overwrite in place.
+pub extern "C" fn sorted_map_add(m: i64, key: i64, val: i64, kw: i64, rw: i64, max_card: i64) -> i64 {
+    let (kw, rw) = (kw as usize, rw as usize);
+    let ew = kw + rw;
+    // SAFETY: m has an initialized one-word header, read before mutable access.
+    let len = unsafe { words(m, 1)[0] } as usize;
+    let cap = 1 + (len + 1).min(max_card.max(0) as usize).max(len) * ew;
+    let mut klocal = [0u64; 16];
+    let kheap;
+    let k: &[u64] = if kw <= klocal.len() {
+        // SAFETY: key spans kw initialized words, copied before borrowing m mutably.
+        klocal[..kw].copy_from_slice(unsafe { words(key, kw) });
+        &klocal[..kw]
+    } else {
+        // SAFETY: same initialized key span copied into owned storage.
+        kheap = unsafe { words(key, kw) }.to_vec();
+        &kheap
+    };
+    let mut vlocal = [0u64; 16];
+    let vheap;
+    let v: &[u64] = if rw == 0 {
+        &[]
+    } else if rw <= vlocal.len() {
+        // SAFETY: val spans rw initialized words, copied before borrowing m mutably.
+        vlocal[..rw].copy_from_slice(unsafe { words(val, rw) });
+        &vlocal[..rw]
+    } else {
+        // SAFETY: same initialized val span copied into owned storage.
+        vheap = unsafe { words(val, rw) }.to_vec();
+        &vheap
+    };
+    let live = 1 + len * ew;
+    // SAFETY: m owns cap writable words; initialize only the newly exposed tail
+    // after copying possibly overlapping key/val inputs.
+    unsafe { (m as *mut u64).add(live).write_bytes(0, cap - live) };
+    // SAFETY: the complete cap-word span is now initialized and exclusive;
+    // k and v reference only local/owned copies.
+    let mw = unsafe { words_mut(m, cap) };
+    encops::sorted_map_add(mw, k, v, kw, rw, max_card as u64) as i64
+}
+
+/// `tlx_smap_merge(out, nwords, a, b, kw, rw, max_card)`: left-biased `a @@ b`.
+pub extern "C" fn sorted_map_merge(out: i64, nwords: i64, a: i64, b: i64, kw: i64, rw: i64, max_card: i64) -> i64 {
+    let (nw, kw, rw) = (nwords as usize, kw as usize, rw as usize);
+    let copy;
+    // SAFETY: a and b contain initialized sorted maps; copy both if out overlaps either.
+    let (av, bv) = unsafe {
+        let (av, bv) = (sorted_map(a, kw, rw), sorted_map(b, kw, rw));
+        if overlap(out, nw, a, av.len()) || overlap(out, nw, b, bv.len()) {
+            copy = (av.to_vec(), bv.to_vec());
+            (&copy.0[..], &copy.1[..])
+        } else {
+            (av, bv)
+        }
+    };
+    // SAFETY: out spans nw exclusive writable words; retained inputs are disjoint.
+    let o = unsafe { output_words(out, nw) };
+    encops::sorted_map_merge(o, av, bv, kw, rw, max_card as u64) as i64
+}
+
+/// `tlx_smap_dom(out, out_words, m, kw, rw)`: extract keys into a sorted-array set.
+pub extern "C" fn sorted_map_dom(out: i64, out_words: i64, m: i64, kw: i64, rw: i64) -> i64 {
+    let (ow, kw, rw) = (out_words as usize, kw as usize, rw as usize);
+    let copy;
+    // SAFETY: m is an initialized sorted map; copy if out overlaps m.
+    let mv = unsafe {
+        let mv = sorted_map(m, kw, rw);
+        if overlap(out, ow, m, mv.len()) {
+            copy = mv.to_vec();
+            &copy[..]
+        } else {
+            mv
+        }
+    };
+    // SAFETY: out spans ow exclusive writable words, disjoint from mv.
+    let o = unsafe { output_words(out, ow) };
+    encops::sorted_map_dom(o, mv, kw, rw);
+    1
+}
+
 /// Iterator over the subsets of a bitset (by size, then lexicographically
 /// by rank: TLC's `SUBSET` order), as the C `Subsets` loop.
 #[repr(C)]
@@ -308,6 +441,28 @@ pub(super) unsafe extern "C" fn order_indices(p: i64, s: i64, out: i64) -> i64 {
     // MaybeUninit permits fresh storage; sorting initializes before reading.
     let out = unsafe { std::slice::from_raw_parts_mut(out as *mut std::mem::MaybeUninit<u64>, n) };
     crate::encoded_order::indices_uninit(plan, set, out);
+    0
+}
+
+/// Sort indices of strided encoded elements (e.g., sorted-map keys at stride
+/// `key_words + range_words`) using the same plan as generated C.
+/// # Safety
+/// `p` is a validated complete order plan, `data` has header `n` followed by
+/// `n * stride` initialized words (`stride >= p[1]`), and `out` has exclusive
+/// room for `n` indices, disjoint from `p`/`data`.
+pub(super) unsafe extern "C" fn order_strided_indices(p: i64, data: i64, stride: i64, out: i64) -> i64 {
+    // SAFETY: the verified plan has its four initialized header words.
+    let head = unsafe { words(p, 4) };
+    // SAFETY: the plan header span was validated against its backing array.
+    let plan = unsafe { words(p, head[2] as usize) };
+    // SAFETY: data contains the initialized cardinality header.
+    let n = unsafe { words(data, 1) }[0] as usize;
+    let stride = stride as usize;
+    // SAFETY: verified encoding contains n strided entries of `stride` words.
+    let buf = unsafe { words(data, 1 + n * stride) };
+    // SAFETY: the generated frame owns n output slots disjoint from inputs.
+    let out = unsafe { std::slice::from_raw_parts_mut(out as *mut std::mem::MaybeUninit<u64>, n) };
+    crate::encoded_order::indices_strided_uninit(plan, buf, stride, out);
     0
 }
 
@@ -428,5 +583,91 @@ mod tests {
         let mut untouched = u64::MAX;
         assert_eq!(subsets_next(ip, std::ptr::addr_of_mut!(untouched) as i64, 1), 0);
         assert_eq!(untouched, u64::MAX);
+    }
+
+    #[test]
+    fn sorted_map_helpers_handle_uninit_overlap_and_strided_order() {
+        use std::mem::MaybeUninit;
+        // Map with kw=1, rw=1, max_card=3 (7 words): {1 -> 10, 5 -> 50}
+        let m = [2u64, 1, 10, 5, 50, 0, 0];
+        let k3 = [3u64];
+        let v30 = [30u64];
+        let k5 = [5u64];
+        let v99 = [99u64];
+
+        assert_eq!(sorted_map_find(m.as_ptr() as i64, k5.as_ptr() as i64, 1, 1), 1);
+        assert_eq!(sorted_map_find(m.as_ptr() as i64, k3.as_ptr() as i64, 1, 1), -1);
+
+        // Fresh uninit output: insert new key, overwrite=0 vs overwrite=1, and overflow.
+        let mut out = MaybeUninit::<[u64; 7]>::uninit();
+        assert_eq!(
+            sorted_map_insert(out.as_mut_ptr() as i64, 7, m.as_ptr() as i64, k3.as_ptr() as i64, v30.as_ptr() as i64, 1, 1, 3, 0),
+            1
+        );
+        // SAFETY: successful sorted_map_insert initialized all 7 result words.
+        let inserted = unsafe { out.assume_init() };
+        assert_eq!(inserted, [3, 1, 10, 3, 30, 5, 50]);
+        // Overflow when inserting 4th distinct key into max_card=3.
+        let k7 = [7u64];
+        assert_eq!(
+            sorted_map_insert(out.as_mut_ptr() as i64, 7, inserted.as_ptr() as i64, k7.as_ptr() as i64, v30.as_ptr() as i64, 1, 1, 3, 1),
+            0
+        );
+        // Aliased overwrite=0 keeps existing value; overwrite=1 updates it.
+        let mut aliased = m;
+        let ap = aliased.as_mut_ptr() as i64;
+        assert_eq!(sorted_map_insert(ap, 7, ap, k5.as_ptr() as i64, v99.as_ptr() as i64, 1, 1, 3, 0), 1);
+        assert_eq!(aliased, m);
+        assert_eq!(sorted_map_insert(ap, 7, ap, k5.as_ptr() as i64, v99.as_ptr() as i64, 1, 1, 3, 1), 1);
+        assert_eq!(aliased, [2, 1, 10, 5, 99, 0, 0]);
+
+        // sorted_map_add with uninit spare tail and aliased key/val.
+        let mut growing = [
+            MaybeUninit::new(2u64),
+            MaybeUninit::new(1),
+            MaybeUninit::new(10),
+            MaybeUninit::new(5),
+            MaybeUninit::new(50),
+            MaybeUninit::uninit(),
+            MaybeUninit::uninit(),
+        ];
+        assert_eq!(sorted_map_add(growing.as_mut_ptr() as i64, k3.as_ptr() as i64, v30.as_ptr() as i64, 1, 1, 3), 1);
+        // SAFETY: sorted_map_add initialized the newly exposed entry tail.
+        let grown = growing.map(|w| unsafe { w.assume_init() });
+        assert_eq!(grown, [3, 1, 10, 3, 30, 5, 50]);
+        let mut aliased_add = [2u64, 1, 10, 5, 50, 0, 0];
+        let aap = aliased_add.as_mut_ptr() as i64;
+        assert_eq!(sorted_map_add(aap, aap + 8, aap + 32, 1, 1, 3), 1);
+        assert_eq!(aliased_add, [2, 1, 50, 5, 50, 0, 0]);
+
+        // sorted_map_merge (left-biased) + overflow + overlap.
+        let b = [2u64, 3, 30, 5, 99, 0, 0];
+        let mut merged = MaybeUninit::<[u64; 7]>::uninit();
+        assert_eq!(sorted_map_merge(merged.as_mut_ptr() as i64, 7, m.as_ptr() as i64, b.as_ptr() as i64, 1, 1, 3), 1);
+        // SAFETY: successful sorted_map_merge initialized all 7 result words.
+        assert_eq!(unsafe { merged.assume_init() }, [3, 1, 10, 3, 30, 5, 50]);
+        let mut aliased_m = m;
+        let mp = aliased_m.as_mut_ptr() as i64;
+        assert_eq!(sorted_map_merge(mp, 7, mp, b.as_ptr() as i64, 1, 1, 3), 1);
+        assert_eq!(aliased_m, [3, 1, 10, 3, 30, 5, 50]);
+
+        // sorted_map_dom (fresh + aliased).
+        let mut dom = MaybeUninit::<[u64; 4]>::uninit();
+        assert_eq!(sorted_map_dom(dom.as_mut_ptr() as i64, 4, aliased_m.as_ptr() as i64, 1, 1), 1);
+        // SAFETY: sorted_map_dom initialized all 4 output words.
+        assert_eq!(unsafe { dom.assume_init() }, [3, 1, 3, 5]);
+        let mut aliased_dom = aliased_m;
+        let dp = aliased_dom.as_mut_ptr() as i64;
+        assert_eq!(sorted_map_dom(dp, 4, dp, 1, 1), 1);
+        assert_eq!(&aliased_dom[..4], &[3, 1, 3, 5]);
+
+        // order_strided_indices over unsorted keys at stride 2.
+        let plan = [crate::encoded_order::schema::WORDS, 1, 4, 0];
+        let strided = [3u64, 9, 100, 2, 200, 5, 300];
+        let mut idx = MaybeUninit::<[u64; 3]>::uninit();
+        // SAFETY: valid plan, 3 entries of stride 2, exclusive 3-slot output.
+        unsafe { order_strided_indices(plan.as_ptr() as i64, strided.as_ptr() as i64, 2, idx.as_mut_ptr() as i64) };
+        // SAFETY: order_strided_indices initialized all 3 indices.
+        assert_eq!(unsafe { idx.assume_init() }, [1, 2, 0]);
     }
 }

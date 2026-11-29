@@ -104,6 +104,85 @@ static inline int tlx_sorted_op(int op, uint64_t *out, uint32_t words, const uin
   out[0] = len;
   return 1;
 }
+/* Sorted-map helpers: `[len, k_0, v_0, k_1, v_1, ...]` with stride `ew = kw + rw`. */
+static inline uint64_t tlx_smap_search(const uint64_t *m, const uint64_t *k, uint32_t kw, uint32_t ew, int *found) {
+  uint64_t lo = 0, hi = m[0];
+  while (lo < hi) {
+    uint64_t mid = lo + ((hi - lo) >> 1);
+    int c = tlx_cmpw(m + 1 + mid * ew, k, kw);
+    if (c == 0) { *found = 1; return mid; }
+    if (c < 0) lo = mid + 1; else hi = mid;
+  }
+  *found = 0;
+  return lo;
+}
+static inline int64_t tlx_smap_find(const uint64_t *m, const uint64_t *k, uint32_t kw, uint32_t rw) {
+  int found = 0;
+  uint64_t pos = tlx_smap_search(m, k, kw, kw + rw, &found);
+  return found ? (int64_t)pos : -1;
+}
+static inline int tlx_smap_insert(uint64_t *out, uint32_t words, const uint64_t *m, const uint64_t *k, const uint64_t *v, uint32_t kw, uint32_t rw, uint64_t max_card, int overwrite) {
+  uint32_t ew = kw + rw;
+  uint64_t len = m[0];
+  int found = 0;
+  uint64_t pos = tlx_smap_search(m, k, kw, ew, &found);
+  if (found) {
+    memcpy(out, m, words * 8);
+    if (overwrite && rw > 0) memcpy(out + 1 + pos * ew + kw, v, rw * 8);
+    return 1;
+  }
+  if (len + 1 > max_card) return 0;
+  memset(out, 0, words * 8);
+  out[0] = len + 1;
+  memcpy(out + 1, m + 1, pos * ew * 8);
+  memcpy(out + 1 + pos * ew, k, kw * 8);
+  if (rw > 0) memcpy(out + 1 + pos * ew + kw, v, rw * 8);
+  memcpy(out + 1 + (pos + 1) * ew, m + 1 + pos * ew, (len - pos) * ew * 8);
+  return 1;
+}
+static inline int tlx_smap_add(uint64_t *m, const uint64_t *k, const uint64_t *v, uint32_t kw, uint32_t rw, uint64_t max_card) {
+  uint32_t ew = kw + rw;
+  uint64_t len = m[0];
+  int found = 0;
+  uint64_t pos = tlx_smap_search(m, k, kw, ew, &found);
+  if (found) {
+    if (rw > 0) memcpy(m + 1 + pos * ew + kw, v, rw * 8);
+    return 1;
+  }
+  if (len + 1 > max_card) return 0;
+  memmove(m + 1 + (pos + 1) * ew, m + 1 + pos * ew, (len - pos) * ew * 8);
+  memcpy(m + 1 + pos * ew, k, kw * 8);
+  if (rw > 0) memcpy(m + 1 + pos * ew + kw, v, rw * 8);
+  m[0] = len + 1;
+  return 1;
+}
+static inline int tlx_smap_merge(uint64_t *out, uint32_t words, const uint64_t *a, const uint64_t *b, uint32_t kw, uint32_t rw, uint64_t max_card) {
+  uint32_t ew = kw + rw;
+  uint64_t la = a[0], lb = b[0], i = 0, j = 0, len = 0;
+  memset(out, 0, words * 8);
+  while (i < la || j < lb) {
+    const uint64_t *e; int fa = 0, fb = 0;
+    if (i < la && j < lb) {
+      int c = tlx_cmpw(a + 1 + i * ew, b + 1 + j * ew, kw);
+      if (c == 0) { e = a + 1 + i * ew; fa = fb = 1; }
+      else if (c < 0) { e = a + 1 + i * ew; fa = 1; }
+      else { e = b + 1 + j * ew; fb = 1; }
+    } else if (i < la) { e = a + 1 + i * ew; fa = 1; }
+    else { e = b + 1 + j * ew; fb = 1; }
+    if (len == max_card) return 0;
+    memcpy(out + 1 + len * ew, e, ew * 8);
+    len++; i += fa; j += fb;
+  }
+  out[0] = len;
+  return 1;
+}
+static inline void tlx_smap_dom(uint64_t *out, uint32_t out_words, const uint64_t *m, uint32_t kw, uint32_t rw) {
+  uint32_t ew = kw + rw;
+  uint64_t len = m[0];
+  memset(out, 0, out_words * 8);
+  out[0] = len;
+  for (uint64_t i = 0; i < len; i++) memcpy(out + 1 + i * kw, m + 1 + i * ew, kw * 8);
+}
 static inline int64_t tlx_card(const uint64_t *s, int64_t n) {
   int64_t c = 0; for (int64_t i = 0; i < n; i++) c += __builtin_popcountll(s[i]); return c;
 }
@@ -140,15 +219,17 @@ static int tlx_order_compare(const uint64_t *p, const uint64_t *a, const uint64_
   for (uint64_t i = 0; i < a[0]; i++) c += c[TLXC_ORDER_SPAN];
   return tlx_order_compare(c, a + 1, b + 1);
 }
-static void tlx_order_indices(const uint64_t *p, const uint64_t *s, uint64_t *out) {
-  uint64_t k = p[TLXC_ORDER_WIDTH];
+static void tlx_order_strided_indices(const uint64_t *p, const uint64_t *s, uint64_t stride, uint64_t *out) {
   for (uint64_t i = 0; i < s[0]; i++) {
     uint64_t j = i;
-    while (j && tlx_order_compare(p, s + 1 + i * k, s + 1 + out[j-1] * k) < 0) {
+    while (j && tlx_order_compare(p, s + 1 + i * stride, s + 1 + out[j-1] * stride) < 0) {
       out[j] = out[j-1]; j--;
     }
     out[j] = i;
   }
+}
+static void tlx_order_indices(const uint64_t *p, const uint64_t *s, uint64_t *out) {
+  tlx_order_strided_indices(p, s, p[TLXC_ORDER_WIDTH], out);
 }
 
 static uint64_t tlx_order_bit_indices(const uint64_t *keys, const uint64_t *s, uint64_t nw, uint64_t *out) {

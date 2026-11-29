@@ -889,7 +889,12 @@ Next == Bad \/ Missing
     let h = Harness::with_shapes(
         &src,
         CFG,
-        vec![Shape::Map { key: Box::new(key), range: Box::new(Shape::Int { lo: 0, hi: 2 }), witness: tlx_layout::FcnWitness::Dynamic }],
+        vec![Shape::Map {
+            key: Box::new(key),
+            range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+            max_card: 2,
+            witness: tlx_layout::FcnWitness::Dynamic,
+        }],
     );
     assert!(h.not_native().is_empty(), "{:?}", h.not_native());
     assert!(h.node_kinds().contains("MapPut"));
@@ -914,9 +919,222 @@ Next == rec' = [rec EXCEPT ![1] = 1 \div 0]
         vec![Shape::Map {
             key: Box::new(Shape::Int { lo: 1, hi: 2 }),
             range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+            max_card: 2,
             witness: tlx_layout::FcnWitness::Interval,
         }],
     );
     assert!(h.not_native().is_empty(), "{:?}", h.not_native());
     h.run_reachable(10).assert_ok("integer EXCEPT key on an empty map");
+}
+
+#[test]
+fn sorted_map_ops_merge_bias_and_except_semantics() {
+    let src = module(
+        "SortedMapSemantics",
+        r#"EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLES m, n
+K(i) == [id |-> i * 1000, log |-> IF i = 0 THEN <<>> ELSE <<i>>]
+Init == m = [k \in {} |-> 0] /\ n = 0
+\* Right-side singleton merge must NOT overwrite existing key, and must still evaluate RHS on hit.
+MergeRight == n < 3 /\ m' = m @@ (K(n) :> 1) /\ n' = n + 1
+MergeRightHit == K(0) \in DOMAIN m /\ m' = m @@ (K(0) :> 9) /\ n' = n
+MergeRightErr == K(0) \in DOMAIN m /\ m' = m @@ (K(0) :> (1 \div 0)) /\ n' = n
+\* Left-side singleton merge DOES overwrite existing key.
+MergeLeftHit == K(0) \in DOMAIN m /\ m' = (K(0) :> 2) @@ m /\ n' = n
+\* Absent key on EXCEPT skips value evaluation (1 \div 0 must not fire).
+ExceptAbsent == m' = [m EXCEPT ![K(4)] = 1 \div 0] /\ n' = n
+ExceptPresent == \E k \in DOMAIN m : m[k] < 3 /\ m' = [m EXCEPT ![k] = @ + 1] /\ n' = n
+MergeGeneral == n < 3 /\ m' = m @@ [k \in {K(n), K(0)} |-> 3] /\ n' = n + 1
+Rebuild == \E k \in DOMAIN m : m' = [j \in DOMAIN m \ {k} |-> m[j]] /\ n' = n
+Next == MergeRight \/ MergeRightHit \/ MergeRightErr \/ MergeLeftHit \/ ExceptAbsent \/ ExceptPresent \/ MergeGeneral \/ Rebuild
+Inv == Cardinality(DOMAIN m) <= 4 /\ (DOMAIN m # {} => \E k \in DOMAIN m : m[k] \in 0..3)
+"#,
+    );
+    let h = Harness::new(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    assert!(h.not_native().is_empty(), "{:?}", h.not_native());
+    assert!(h.node_kinds().contains("SortedMapPut"));
+    assert!(h.node_kinds().contains("SortedMapMerge"));
+    assert!(h.node_kinds().contains("SortedMapBuild"));
+    assert!(h.node_kinds().contains("SortedMapDom"));
+    assert!(h.node_kinds().contains("SortedMapKeys"));
+    let mut rep = h.run_reachable(100);
+    h.run_random(&mut Rng::new(77), 150, &mut rep);
+    rep.assert_ok("sorted map semantics");
+}
+
+#[test]
+fn sorted_map_empty_dynamic_witness_except() {
+    let src = module(
+        "SortedMapDynWitness",
+        r#"EXTENDS Naturals, Sequences, TLC
+VARIABLE m
+K(i) == [id |-> i * 1000, log |-> IF i = 0 THEN <<>> ELSE <<i>>]
+Init == m = <<>>
+Bad == m' = [m EXCEPT ![K(0)] = 1]
+Missing == m' = [m EXCEPT ![K(1)] = 1 \div 0]
+Fill == m' = (K(0) :> 1)
+Next == Bad \/ Missing \/ Fill
+"#,
+    );
+    let key = Shape::Record(
+        vec![
+            (tlx_value::Sym::new("id"), Shape::Int { lo: 0, hi: 5000 }),
+            (tlx_value::Sym::new("log"), Shape::Seq { elem: Box::new(Shape::Int { lo: 0, hi: 5 }), max_len: 2 }),
+        ]
+        .into(),
+    );
+    let h = Harness::with_shapes(
+        &src,
+        CFG,
+        vec![Shape::Map {
+            key: Box::new(key),
+            range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+            max_card: 3,
+            witness: tlx_layout::FcnWitness::Dynamic,
+        }],
+    );
+    assert!(h.not_native().is_empty(), "{:?}", h.not_native());
+    assert!(h.node_kinds().contains("SortedMapPut"));
+    let mut rep = h.run_reachable(20);
+    h.run_random(&mut Rng::new(321), 100, &mut rep);
+    rep.assert_ok("sorted map dynamic witness EXCEPT");
+}
+
+#[test]
+fn sorted_map_non_order_safe_key_choose_order() {
+    let src = module(
+        "SortedMapOrderedKeys",
+        r#"EXTENDS Naturals, TLC
+VARIABLES m, chosen
+\* Key contains a bitset (not order_safe) + large Int (>4096 universe -> sorted map).
+K(s, i) == [s |-> s, id |-> i * 1000]
+Init == m = (K({2}, 1) :> 1) @@ (K({1, 2}, 0) :> 2) @@ (K({1}, 2) :> 3) /\ chosen = 0
+Pick == chosen' = m[CHOOSE k \in DOMAIN m : TRUE] /\ UNCHANGED m
+Drop == \E k \in DOMAIN m : m' = [j \in DOMAIN m \ {k} |-> m[j]] /\ chosen' = chosen
+Next == Pick \/ Drop
+"#,
+    );
+    let mut fields = vec![
+        (tlx_value::Sym::new("id"), Shape::Int { lo: 0, hi: 5000 }),
+        (tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }),
+    ];
+    fields.sort_by_key(|f| f.0);
+    let map_shape = Shape::Map {
+        key: Box::new(Shape::Record(fields.into())),
+        range: Box::new(Shape::Int { lo: 0, hi: 3 }),
+        max_card: 4,
+        witness: tlx_layout::FcnWitness::Enumerated,
+    };
+    let h = Harness::with_shapes(&src, CFG, vec![map_shape, Shape::Int { lo: 0, hi: 3 }]);
+    assert!(h.not_native().is_empty(), "{:?}", h.not_native());
+    assert!(h.node_kinds().contains("SortedMapKeys"));
+    h.run_reachable(30).assert_ok("sorted map ordered CHOOSE iteration");
+}
+
+#[test]
+fn sorted_map_witness_distinct_const_keys() {
+    let src = module(
+        "SortedMapWitnessKeys",
+        r#"EXTENDS Naturals, Sequences, TLC
+VARIABLE m
+K1 == CHOOSE f \in {1 :> 1} : TRUE
+Init == m = [k \in {} |-> 0]
+Next == \/ m' = (<<1>> :> 10) @@ (<<1, 2>> :> 20)
+        \/ m' = [m EXCEPT ![K1] = 99]
+        \/ m' = [m EXCEPT ![[i \in {1} |-> 1]] = 77]
+Inv == (DOMAIN m = {}) \/ (([i \in {1} |-> 1] \in DOMAIN m) /\ (K1 \in DOMAIN m) /\ m[K1] >= 10 /\ m[[i \in {1} |-> 1]] >= 10)
+"#,
+    );
+    let map_shape = Shape::Map {
+        key: Box::new(Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_len: 2 }),
+        range: Box::new(Shape::Int { lo: 0, hi: 100 }),
+        max_card: 3,
+        witness: tlx_layout::FcnWitness::Enumerated,
+    };
+    let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\n", vec![map_shape]);
+    assert!(h.not_native().is_empty(), "{:?}", h.not_native());
+    assert!(h.node_kinds().contains("SortedMapMember"));
+    assert!(h.node_kinds().contains("SortedMapGet"));
+    assert!(h.node_kinds().contains("SortedMapPut"));
+    h.run_reachable(20).assert_ok("sorted map witness-distinct constant keys");
+}
+
+#[test]
+fn sorted_map_keys_with_bitset_universe_and_ordered_set() {
+    // Key has bitset_universe(&key) == Some(4) while failing dense_map_dims
+    // (!map_key_ok due to Set field). Exercise SortedMapKeys and OrderedSet on
+    // the exact same key shape in both lowering orders so shared order_plans
+    // caching cannot poison either consumer.
+    for (name, actions) in [
+        (
+            "SortedMapFirst",
+            r#"PickMap == DOMAIN m # {} /\ chosen' = (CHOOSE k \in DOMAIN m : TRUE) /\ UNCHANGED <<m, s>>
+PickSet == s # {} /\ chosen' = (CHOOSE k \in s : TRUE) /\ UNCHANGED <<m, s>>
+Next == Fill \/ PickMap \/ PickSet"#,
+        ),
+        (
+            "OrderedSetFirst",
+            r#"PickSet == s # {} /\ chosen' = (CHOOSE k \in s : TRUE) /\ UNCHANGED <<m, s>>
+PickMap == DOMAIN m # {} /\ chosen' = (CHOOSE k \in DOMAIN m : TRUE) /\ UNCHANGED <<m, s>>
+Next == Fill \/ PickSet \/ PickMap"#,
+        ),
+    ] {
+        let src = module(
+            name,
+            &format!(
+                r#"EXTENDS Naturals, TLC
+VARIABLES m, s, chosen
+K(x) == [s |-> x]
+Init == m = [k \in {{}} |-> 0] /\ s = {{K({{1}}), K({{2}}), K({{1, 2}})}} /\ chosen = K({{1}})
+Fill == m' = (K({{2}}) :> 1) @@ (K({{1, 2}}) :> 2) @@ (K({{1}}) :> 3) /\ UNCHANGED <<s, chosen>>
+{actions}
+"#
+            ),
+        );
+        let key =
+            Shape::Record(vec![(tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 })].into());
+        assert!(tlx_layout::layout::bitset_universe(&key).is_some());
+        let map_shape = Shape::Map {
+            key: Box::new(key.clone()),
+            range: Box::new(Shape::Int { lo: 0, hi: 3 }),
+            max_card: 4,
+            witness: tlx_layout::FcnWitness::Enumerated,
+        };
+        let set_shape = Shape::Set { elem: Box::new(key.clone()), max_card: 4 };
+        let h = Harness::with_shapes(&src, CFG, vec![map_shape, set_shape, key]);
+        assert!(h.not_native().is_empty(), "{name}: {:?}", h.not_native());
+        assert!(h.node_kinds().contains("SortedMapKeys"), "{name}");
+        assert!(h.node_kinds().contains("OrderedSet"), "{name}");
+        h.run_reachable(20).assert_ok(name);
+    }
+}
+
+#[test]
+fn sorted_map_dynamic_witness_boundary_typed_eq() {
+    // At dims.words() == MAX_MAP_WORDS (4096 = 32 bitset + 2032 * 2 tuple words),
+    // FcnWitness::Dynamic adds 1 word (4097 > 4096 -> SortedMap), whereas
+    // stripping witness to Enumerated (4096 <= 4096) flips to DenseMap.
+    let src = module(
+        "SortedMapBoundaryEq",
+        r#"EXTENDS Naturals, TLC
+VARIABLES m, n
+T(x) == <<x, x + 1, x + 2>>
+Init == m = <<>> /\ n = [k \in {} |-> T(0)]
+Next == \/ m' = (1 :> T(0)) /\ n' = [k \in 1..1 |-> T(0)]
+        \/ m' = (1 :> T(0)) @@ (2 :> T(1)) /\ n' = (1 :> T(0)) @@ (2 :> T(1))
+Inv == (m = n) \/ (m # n)
+"#,
+    );
+    let big_int = Shape::Int { lo: 0, hi: 1_000_000_000 };
+    let range = Shape::Tuple(vec![big_int.clone(), big_int.clone(), big_int].into());
+    assert_eq!(tlx_layout::layout::words(&range), 2);
+    let dyn_map = Shape::Map {
+        key: Box::new(Shape::Int { lo: 1, hi: 2032 }),
+        range: Box::new(range),
+        max_card: 2,
+        witness: tlx_layout::FcnWitness::Dynamic,
+    };
+    assert!(matches!(tlx_layout::layout::MapRepr::of(&dyn_map), Some(tlx_layout::layout::MapRepr::Sorted(_))));
+    let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\n", vec![dyn_map.clone(), dyn_map]);
+    h.run_reachable(10).assert_ok("sorted map dynamic witness boundary typed_eq");
 }

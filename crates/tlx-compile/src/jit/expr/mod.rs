@@ -8,7 +8,7 @@ mod sets;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
-use tlx_layout::layout::{bitset_universe, MapDims};
+use tlx_layout::layout::{bitset_universe, MapDims, SortedMapDims};
 use tlx_layout::Shape;
 
 use super::gen::{Buf, Gen, Known, MAX_SSA_WORDS};
@@ -163,9 +163,11 @@ impl Gen<'_, '_, '_> {
                 _ => return no("boxed constant"),
             },
             ExprKind::ConstWords(w) => self.const_words(w),
-            ExprKind::ConstElems { .. } | ExprKind::IntRange(..) | ExprKind::Subsets(_) | ExprKind::OrderedSet { .. } => {
-                return no("iteration source outside iteration")
-            }
+            ExprKind::ConstElems { .. }
+            | ExprKind::IntRange(..)
+            | ExprKind::Subsets(_)
+            | ExprKind::OrderedSet { .. }
+            | ExprKind::SortedMapKeys { .. } => return no("iteration source outside iteration"),
             ExprKind::Call { func, args } => {
                 if !self.cx.fn_native.get(*func as usize).copied().unwrap_or(false) {
                     return no("call of a function that is not native");
@@ -475,6 +477,12 @@ impl Gen<'_, '_, '_> {
             | ExprKind::MapPut { .. }
             | ExprKind::MapBuild { .. }
             | ExprKind::MapMerge { .. }
+            | ExprKind::SortedMapGet { .. }
+            | ExprKind::SortedMapMember { .. }
+            | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapBuild { .. }
+            | ExprKind::SortedMapMerge { .. }
+            | ExprKind::SortedMapDom(_)
             | ExprKind::SortedMember { .. }
             | ExprKind::Recode { .. }
             | ExprKind::RankUnion { .. }
@@ -684,6 +692,11 @@ impl Gen<'_, '_, '_> {
     fn map_dims(&self, ty: Ty) -> R<MapDims> {
         let Ty::Enc(sid) = ty else { return no("boxed map") };
         crate::types::map_dims(self.cx.ty.shape(sid)).ok_or(Unsupported("not a map shape".into()))
+    }
+
+    fn sorted_map_dims(&self, ty: Ty) -> R<SortedMapDims> {
+        let Ty::Enc(sid) = ty else { return no("boxed map") };
+        crate::types::sorted_map_dims(self.cx.ty.shape(sid)).ok_or(Unsupported("not a sorted map shape".into()))
     }
 
     /// Slot index of a function argument: out of domain is a runtime error
