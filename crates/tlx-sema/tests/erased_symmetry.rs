@@ -1,7 +1,12 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
     hir::{Expr, ExprKind, OpRef, RootSymbol, VarId},
-    optimize::symmetry_projection_certificate,
+    optimize::{
+        phase_projection_with_spec_avoiding, symmetry_projection_certificate, symmetry_projection_certificate_with_typed_groups,
+        threshold_counter_projection_with_spec, CheckSpec, SymGroup,
+    },
     Program,
 };
 fn certificate(source: &str, kept: &[u32]) -> Option<String> {
@@ -134,4 +139,163 @@ fn erased_equiv_symmetry_refuses_observed_partial_overflow_primed_and_wrong_view
     // Unused second group must refuse.
     let extra_group = [vec!["n1".into(), "n2".into(), "n3".into()], vec!["x1".into(), "x2".into()]];
     assert!(multi_key_certificate(source, &[0, 1], &extra_group).is_none());
+}
+
+#[test]
+fn opaque_string_scalarsets_certify_all_composed_projection_families_and_refuse_collisions() {
+    // 1. ErasedKeyedCertificate on Str scalarset.
+    {
+        let dir = tlx_testkit::TempDir::new("erased-keyed-str");
+        let path = dir.write("Erased.tla", include_str!("../../../proofs/symmetry/Erased.tla"));
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let roots = ["Init", "Next", "Inv"].map(|name| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        });
+        let view = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(2)), p.vars[2].span)]), roots[0].span);
+        let cfg = parse_cfg("CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let groups = [SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])];
+        let proof = symmetry_projection_certificate_with_typed_groups(
+            &p,
+            &cfg,
+            &roots[0],
+            &roots[1],
+            CheckSpec::invariants_only(&roots[2..]),
+            &groups,
+            &view,
+        )
+        .expect("Erased.tla with Str scalarset should certify");
+        assert!(proof.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+        assert!(proof.contains("theorem erasure_certificate"));
+    }
+
+    // 2. ErasedEquivCertificate on Str scalarset.
+    {
+        let dir = tlx_testkit::TempDir::new("erased-equiv-str");
+        let path = dir.write("ErasedMultiKey.tla", include_str!("../../../proofs/symmetry/ErasedMultiKey.tla"));
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let roots = ["Init", "Next", "Inv"].map(|name| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        });
+        let view = Expr::new(
+            ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), p.vars[0].span), Expr::new(ExprKind::Var(VarId(1)), p.vars[1].span)]),
+            roots[0].span,
+        );
+        let cfg = parse_cfg("CONSTANT Node = {\"n1\", \"n2\", \"n3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let groups = [SymGroup::str(vec!["n1".into(), "n2".into(), "n3".into()])];
+        let proof = symmetry_projection_certificate_with_typed_groups(
+            &p,
+            &cfg,
+            &roots[0],
+            &roots[1],
+            CheckSpec::invariants_only(&roots[2..]),
+            &groups,
+            &view,
+        )
+        .expect("ErasedMultiKey.tla with Str scalarset should certify");
+        assert!(proof.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
+        assert!(proof.contains("theorem erasure_certificate"));
+    }
+
+    // 3. FieldSymCertificate on Str scalarset, including a dead field whose domain IS the moved Str
+    //    group (so sentinel avoidance must skip moved Str keys and fall back to FALSE).
+    {
+        let field_str_spec = r#"---- MODULE FieldSymStr ----
+EXTENDS Naturals
+CONSTANT Actors
+VARIABLE r
+Init == r = [a \in Actors |-> [mode |-> "idle", peer |-> a]]
+Start == \E a, b \in Actors :
+           /\ r[a].mode = "idle"
+           /\ r' = [r EXCEPT ![a].mode = "busy", ![a].peer = b]
+Finish == \E a \in Actors :
+            /\ r[a].mode = "busy"
+            /\ r[a].peer \in Actors
+            /\ r' = [r EXCEPT ![a].mode = "idle"]
+Next == Start \/ Finish
+Inv == \A a \in Actors : r[a].mode \in {"idle", "busy"}
+====
+"#;
+        let dir = tlx_testkit::TempDir::new("field-sym-str");
+        let path = dir.write("FieldSymStr.tla", field_str_spec);
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let roots = ["Init", "Next", "Inv"].map(|name| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        });
+        let cfg = parse_cfg("CONSTANT Actors = {\"a1\", \"a2\", \"a3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let groups = [SymGroup::str(vec!["a1".into(), "a2".into(), "a3".into()])];
+        let avoid: BTreeSet<Arc<str>> = ["a1", "a2", "a3"].into_iter().map(Arc::from).collect();
+        let check = CheckSpec::invariants_only(&roots[2..]);
+
+        // Avoiding moved Str keys produces an equivariant sentinel (FALSE) that FieldSym certifies!
+        let proj = phase_projection_with_spec_avoiding(&p, &cfg, &roots[0], &roots[1], check, &avoid)
+            .expect("phase projection with Str avoid_keys should succeed");
+        let proof = symmetry_projection_certificate_with_typed_groups(&p, &cfg, &roots[0], &roots[1], check, &groups, &proj.view)
+            .expect("FieldSymCertificate should certify Str scalarset with avoided dead-field sentinel");
+        assert!(proof.contains("namespace TlxOptimization.GeneratedFieldSymmetry"));
+        assert!(proof.contains("theorem field_certificate"));
+
+        // Without avoiding moved Str keys, the dead-field sentinel picks `"a1"` (a moved Str key),
+        // which FieldSymCertificate MUST refuse!
+        let unvoided_proj = phase_projection_with_spec_avoiding(&p, &cfg, &roots[0], &roots[1], check, &BTreeSet::new())
+            .expect("unavoided phase projection should succeed");
+        assert!(
+            symmetry_projection_certificate_with_typed_groups(&p, &cfg, &roots[0], &roots[1], check, &groups, &unvoided_proj.view)
+                .is_none(),
+            "non-equivariant moved-Str dead-field sentinel must refuse FieldSymCertificate"
+        );
+
+        // Record control field or data field colliding with a moved Str key (`a1`) MUST refuse!
+        for (label, bad_spec) in
+            [("FieldSymCtrlCollide", field_str_spec.replace("mode", "a1")), ("FieldSymDataCollide", field_str_spec.replace("peer", "a1"))]
+        {
+            let bdir = tlx_testkit::TempDir::new(label);
+            let bpath = bdir.write("FieldSymStr.tla", &bad_spec);
+            let mut bp = Program::load(&bpath, &[]).unwrap();
+            bp.resolve_all_root();
+            let broots = ["Init", "Next", "Inv"].map(|name| {
+                let Some(RootSymbol::Def(id)) = bp.lookup_root(name) else { panic!("missing {name}") };
+                Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, bp.defs[id.idx()].span)
+            });
+            let bcheck = CheckSpec::invariants_only(&broots[2..]);
+            if let Some(bproj) = phase_projection_with_spec_avoiding(&bp, &cfg, &broots[0], &broots[1], bcheck, &avoid) {
+                assert!(
+                    symmetry_projection_certificate_with_typed_groups(&bp, &cfg, &broots[0], &broots[1], bcheck, &groups, &bproj.view)
+                        .is_none(),
+                    "{label} must fail closed on colliding record field name"
+                );
+            }
+        }
+    }
+
+    // 4. ThresholdSymCertificate on Str scalarset (including constrained).
+    {
+        let dir = tlx_testkit::TempDir::new("threshold-sym-str");
+        let path = dir.write("ThresholdProtocol.tla", include_str!("../../../proofs/counter/ThresholdProtocol.tla"));
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let mut resolve = |name: &str| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        };
+        let init = resolve("Init");
+        let next = resolve("Next");
+        let invs = [resolve("TypeOK"), resolve("EscalatedImpliesRetries"), resolve("DegradedImpliesFailure")];
+        let cons = [resolve("TypeOK")];
+        let cfg = parse_cfg("CONSTANT Actor = {\"a1\", \"a2\", \"a3\"}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK EscalatedImpliesRetries DegradedImpliesFailure\nCONSTRAINT TypeOK\n").unwrap();
+        let groups = [SymGroup::str(vec!["a1".into(), "a2".into(), "a3".into()])];
+        let check = CheckSpec { invariants: &invs, constraints: &cons, ..CheckSpec::default() };
+        let proj = threshold_counter_projection_with_spec(&p, &cfg, &init, &next, check)
+            .expect("threshold counter projection should succeed on Str Actor");
+        let proof = symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &groups, &proj.view)
+            .expect("ThresholdSymCertificate should certify Str scalarset");
+        assert!(proof.contains("namespace TlxOptimization.GeneratedThresholdSymmetry"));
+        assert!(proof.contains("theorem threshold_constrained_certificate"));
+        assert!(proof.contains("theorem constrained_certificate"));
+    }
 }

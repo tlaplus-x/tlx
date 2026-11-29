@@ -57,11 +57,14 @@ identities in many specs, yet users either forget to declare `SYMMETRY` or canno
 `.cfg` file (TLC's `.cfg` `SYMMETRY` permits model values only; see [compat.md](compat.md)). tlx
 looks for those sets, screens candidates statically, and applies disjoint products of full groups
 only when a connected Lean certificate (`KeyedCertificate`, `EquivSymCertificate`, or
-`ChooseSymCertificate`) proves the reduction. Opaque `String` scalarsets are certified via
-`EquivSymCertificate` in default mode, while `-tlc` preserves verbatim `.cfg` `ModelValue`-only
-`SYMMETRY` compatibility and suggests `run without -tlc` without emitting an invalid `.cfg`
-`SYMMETRY` declaration. The reduction itself explores one representative per orbit, and the counts
-of a reduced run are the counts of the quotient.
+`ChooseSymCertificate`) proves the reduction. Opaque `String` scalarsets are certified across the
+full symmetry certificate suite (`KeyedCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`,
+and composed projection+symmetry certificates `ErasedKeyedCertificate`, `ErasedEquivCertificate`,
+`FieldSymCertificate`, and `ThresholdSymCertificate`) in default mode, enforcing strict
+disjointness from unmoved string literals and record field names; `-tlc` preserves verbatim `.cfg`
+`ModelValue`-only `SYMMETRY` compatibility and suggests `run without -tlc` without emitting an
+invalid `.cfg` `SYMMETRY` declaration. The reduction itself explores one representative per orbit,
+and the counts of a reduced run are the counts of the quotient.
 
 ### 2.1 Candidates
 
@@ -136,7 +139,7 @@ equivariance cross-check still runs over raw edges so constraint mismatches rema
 movement probe is bounded evidence, not a proof; not applying a proven symmetry is always sound, and
 when every factor appears inert the largest product is kept.
 
-A product larger than 5,040 elements (or with a factor above seven model values) is not applied:
+A product larger than 5,040 elements (or with a factor above seven model values or opaque strings) is not applied:
 the certificate emitters bound their parametric Lean obligations there, and the candidate search
 enumerates disjoint products up to that order. The runtime canonicalizes an applied disjoint
 product by partition refinement without enumerating `|G|` permutations

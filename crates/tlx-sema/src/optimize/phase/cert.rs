@@ -221,7 +221,6 @@ pub fn symmetry_certificate_with_spec(
 
 /// Generate a connected Lean symmetry certificate covering invariants, init properties,
 /// constraints, action constraints, and action properties for typed `Model` / `Str` groups.
-/// Non-`EquivSym` emitters decline `SymGroupKind::Str` groups.
 pub fn symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -268,8 +267,8 @@ pub fn symmetry_projection_certificate_with_spec(
     symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, view)
 }
 
-/// Typed-group counterpart of [`symmetry_projection_certificate_with_spec`].
-/// Currently all composed projection+symmetry emitters decline `SymGroupKind::Str` groups.
+/// Typed-group counterpart of [`symmetry_projection_certificate_with_spec`] supporting
+/// both `Model` and opaque `Str` scalarset groups across all composed emitters.
 pub fn symmetry_projection_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -288,23 +287,22 @@ pub fn symmetry_projection_certificate_with_typed_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hir::{ExprKind, OpRef, RootSymbol};
+    use crate::hir::{ExprKind, OpRef, RootSymbol, VarId};
     use tlx_front::cfg::parse_cfg;
 
     #[test]
-    fn non_equiv_sym_emitters_explicitly_decline_str_groups() {
-        let spec = r#"---- MODULE StrDecline ----
+    fn str_groups_certified_across_sym_and_composed_emitters() {
+        let spec = r#"---- MODULE StrCerts ----
 CONSTANTS K
 VARIABLES x, dead
 Init == x \in K /\ dead = 0
 Next == x' \in K /\ dead' = dead
 Inv == x \in K
-View == <<x>>
 ====
 "#;
         let cfg = parse_cfg("CONSTANTS K = {\"k1\", \"k2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-        let dir = tlx_testkit::TempDir::new("str-decline");
-        let path = dir.write("StrDecline.tla", spec);
+        let dir = tlx_testkit::TempDir::new("str-certs");
+        let path = dir.write("StrCerts.tla", spec);
         let mut p = Program::load(&path, &[]).unwrap();
         p.resolve_all_root();
         let mut resolve = |name: &str| {
@@ -314,24 +312,34 @@ View == <<x>>
         let init = resolve("Init");
         let next = resolve("Next");
         let inv = [resolve("Inv")];
-        let view = resolve("View");
+        let view = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), p.vars[0].span)]), init.span);
         let check = CheckSpec::invariants_only(&inv);
         let str_groups = [SymGroup::str(vec!["k1".into(), "k2".into()])];
 
-        assert!(keyed::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups).is_none());
-        assert!(keyed::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view).is_none());
-        assert!(choose_sym::choose_symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups).is_none());
-        assert!(equiv_sym::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view).is_none());
-        assert!(
-            liveness::sym::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view).is_none()
-        );
-        assert!(
-            threshold::sym::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view).is_none()
-        );
-        // Meanwhile, EquivSym DOES certify the exact same Str group directly and via top-level dispatch.
-        assert!(equiv_sym::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups).is_some());
+        let keyed_cert = keyed::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
+            .expect("Keyed should certify Str groups");
+        assert!(keyed_cert.contains("namespace TlxOptimization.GeneratedSymmetry"));
+
+        let erased_keyed_cert = keyed::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
+            .expect("ErasedKeyed should certify Str groups");
+        assert!(erased_keyed_cert.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+
+        let equiv_cert = equiv_sym::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
+            .expect("EquivSym should certify Str groups");
+        assert!(equiv_cert.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+
+        let erased_equiv_cert =
+            equiv_sym::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
+                .expect("ErasedEquiv should certify Str groups");
+        assert!(erased_equiv_cert.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
+
+        // Top-level dispatch prefers Keyed over EquivSym for simple keyed Str models.
         let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
-            .expect("top-level typed dispatch should route Str groups to EquivSym");
-        assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+            .expect("top-level typed dispatch should certify Str groups");
+        assert!(dispatched.contains("namespace TlxOptimization.GeneratedSymmetry"));
+
+        let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
+            .expect("top-level typed projection dispatch should certify Str groups");
+        assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
     }
 }

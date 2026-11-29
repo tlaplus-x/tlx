@@ -11,7 +11,9 @@ mod step;
 
 use super::{
     domain::{self, Atom, Domain, Domains, Locals},
-    sym_groups::{comparable, group_mask_exact, independent, subst_local, validate_groups, ActionKeyRef, GroupInfo, GroupMask, KeyRef},
+    sym_groups::{
+        comparable, group_mask_exact, independent, subst_local, validate_typed_groups, ActionKeyRef, GroupInfo, GroupMask, KeyRef,
+    },
     sym_norm::SymNormalizer,
     unchanged, variable, Branch,
 };
@@ -69,7 +71,7 @@ struct Case {
 }
 
 /// Generate a connected keyed symmetry certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties. Declines `SymGroupKind::Str`.
+/// constraints, action constraints, and action properties for typed `Model` and opaque `Str` groups.
 pub fn symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -78,15 +80,11 @@ pub fn symmetry_certificate_with_typed_groups(
     spec: super::CheckSpec<'_>,
     groups: &[super::SymGroup],
 ) -> Option<String> {
-    if super::has_str_group(groups) {
-        return None;
-    }
-    let raw: Vec<Vec<String>> = groups.iter().map(|g| g.keys.clone()).collect();
-    emit(program, cfg, init, next, spec, &raw, vec![])
+    emit(program, cfg, init, next, spec, groups, vec![])
 }
 
 /// Certify erasure followed by symmetry covering invariants, init properties,
-/// constraints, action constraints, and action properties. Declines `SymGroupKind::Str`.
+/// constraints, action constraints, and action properties for typed `Model` and opaque `Str` groups.
 pub fn symmetry_projection_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -96,12 +94,8 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     groups: &[super::SymGroup],
     view: &Expr,
 ) -> Option<String> {
-    if super::has_str_group(groups) {
-        return None;
-    }
     let (_, omitted) = super::parse_retained_view(program, view)?;
-    let raw: Vec<Vec<String>> = groups.iter().map(|g| g.keys.clone()).collect();
-    emit(program, cfg, init, next, spec, &raw, omitted)
+    emit(program, cfg, init, next, spec, groups, omitted)
 }
 
 fn emit(
@@ -110,11 +104,11 @@ fn emit(
     init: &Expr,
     next: &Expr,
     spec: super::CheckSpec<'_>,
-    raw_groups: &[Vec<String>],
+    typed_groups: &[super::SymGroup],
     omitted: Vec<VarId>,
 ) -> Option<String> {
-    let (groups, all_keys) = validate_groups(raw_groups)?;
-    if !super::sym_totality::check_model_totality_with_spec(program, cfg, init, next, spec, raw_groups, &omitted) {
+    let (groups, all_keys) = validate_typed_groups(typed_groups)?;
+    if !super::sym_totality::check_model_totality_with_typed_groups(program, cfg, init, next, spec, typed_groups, &omitted) {
         return None;
     }
     let mut normalize = SymNormalizer::with_config(program, cfg);
@@ -240,6 +234,9 @@ fn classify_var(
                 let mut keyed = Vec::new();
                 let mut has_free = false;
                 for fs in records {
+                    if fs.keys().any(|name| all_keys.contains(&Atom::Str(name.clone()))) {
+                        return None;
+                    }
                     let dep: Vec<(&Arc<str>, &Domain)> = fs.iter().filter(|(_, fd)| !independent(fd, all_keys)).collect();
                     match dep.as_slice() {
                         [] => has_free = true,
@@ -264,6 +261,9 @@ fn classify_var(
             None
         }
         Domain::Record(fs) => {
+            if fs.keys().any(|name| all_keys.contains(&Atom::Str(name.clone()))) {
+                return None;
+            }
             let mut fields = BTreeMap::new();
             let mut any_keyed = false;
             for (name, fdom) in fs {

@@ -15,7 +15,7 @@ use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
 
 use super::domain::Atom;
 use super::sym_norm::SymNormalizer;
-use super::{has_str_group, model_groups, CheckSpec, SymGroup, SymGroupKind};
+use super::{model_groups, CheckSpec, SymGroup, SymGroupKind};
 use crate::{hir::*, Program};
 
 pub(in crate::optimize::phase) type GroupMask = u16;
@@ -42,6 +42,10 @@ impl MovedKeys {
 
     pub(in crate::optimize::phase) fn contains_str(&self, s: &str) -> bool {
         self.str.contains(s)
+    }
+
+    pub(in crate::optimize::phase) fn all_names(&self) -> BTreeSet<Arc<str>> {
+        self.model.union(&self.str).cloned().collect()
     }
 }
 
@@ -183,7 +187,6 @@ pub fn symmetry_certificate_with_typed_groups(
 
 /// Generate a connected `ErasedEquivRule` certificate composing unobserved-variable
 /// erasure with recursive equivariant symmetry over the exact retained-variable tuple.
-/// Declines `SymGroupKind::Str` groups.
 pub fn symmetry_projection_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -193,9 +196,6 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     groups: &[SymGroup],
     view: &Expr,
 ) -> Option<String> {
-    if has_str_group(groups) {
-        return None;
-    }
     let (retained, omitted) = super::parse_retained_view(program, view)?;
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
@@ -322,11 +322,6 @@ fn extract_hidden_transfers(
         out.push(term);
     }
     Some(out)
-}
-
-pub(in crate::optimize::phase) fn validate_groups(raw: &[Vec<String>]) -> Option<(Vec<GroupInfo>, MovedKeys)> {
-    let typed = model_groups(raw);
-    validate_typed_groups(&typed)
 }
 
 pub(in crate::optimize::phase) fn validate_typed_groups(raw: &[SymGroup]) -> Option<(Vec<GroupInfo>, MovedKeys)> {

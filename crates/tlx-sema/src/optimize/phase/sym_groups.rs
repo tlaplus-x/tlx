@@ -2,8 +2,10 @@
 //! helpers used by both `keyed` and `choose_sym`.
 
 use super::domain::{self, Atom, Domain};
+use super::{SymGroup, SymGroupKind};
 use crate::{hir::*, visit};
 use std::collections::BTreeSet;
+use tlx_front::cfg::CfgValue;
 
 pub(super) type GroupMask = u16;
 
@@ -55,7 +57,7 @@ impl ActionKeyRef {
     }
 }
 
-pub(super) fn validate_groups(raw: &[Vec<String>]) -> Option<(Vec<GroupInfo>, BTreeSet<Atom>)> {
+pub(super) fn validate_typed_groups(raw: &[SymGroup]) -> Option<(Vec<GroupInfo>, BTreeSet<Atom>)> {
     if raw.is_empty() || raw.len() > super::AUTOSYM_MAX_GROUPS {
         return None;
     }
@@ -63,14 +65,21 @@ pub(super) fn validate_groups(raw: &[Vec<String>]) -> Option<(Vec<GroupInfo>, BT
     let mut all_keys = BTreeSet::new();
     let mut order: u128 = 1;
     for g in raw {
-        if !(2..=super::AUTOSYM_MAX_KEYS).contains(&g.len()) {
+        if !(2..=super::AUTOSYM_MAX_KEYS).contains(&g.keys.len()) {
             return None;
         }
-        let keys: BTreeSet<Atom> = g.iter().map(|k| Atom::Model(k.as_str().into())).collect();
-        if keys.len() != g.len() || !domain::compatible(&keys) || !all_keys.is_disjoint(&keys) {
+        let keys: BTreeSet<Atom> = g
+            .keys
+            .iter()
+            .map(|k| match g.kind {
+                SymGroupKind::Model => Atom::Model(k.as_str().into()),
+                SymGroupKind::Str => Atom::Str(k.as_str().into()),
+            })
+            .collect();
+        if keys.len() != g.keys.len() || !domain::compatible(&keys) || !all_keys.is_disjoint(&keys) {
             return None;
         }
-        let fact = (1..=g.len() as u128).product::<u128>();
+        let fact = (1..=g.keys.len() as u128).product::<u128>();
         order = order.checked_mul(fact)?;
         if order > super::AUTOSYM_MAX_ORDER {
             return None;
@@ -114,10 +123,53 @@ pub(super) fn independent(d: &Domain, keys: &BTreeSet<Atom>) -> bool {
         Domain::Top | Domain::Mapping(_) => false,
         Domain::Atoms(a) => a.is_disjoint(keys),
         Domain::Set(d) | Domain::Seq(d) => independent(d, keys),
-        Domain::Record(fs) => fs.values().all(|d| independent(d, keys)),
-        Domain::Records(rs) => rs.iter().all(|fs| fs.values().all(|d| independent(d, keys))),
+        Domain::Record(fs) => fs.iter().all(|(name, d)| !keys.contains(&Atom::Str(name.clone())) && independent(d, keys)),
+        Domain::Records(rs) => {
+            rs.iter().all(|fs| fs.iter().all(|(name, d)| !keys.contains(&Atom::Str(name.clone())) && independent(d, keys)))
+        }
         Domain::Function(ks, d) => ks.is_disjoint(keys) && independent(d, keys),
     }
+}
+
+fn cfg_value_mentions_moved_atom(v: &CfgValue, all_keys: &BTreeSet<Atom>) -> bool {
+    match v {
+        CfgValue::ModelValue(m) => all_keys.contains(&Atom::Model(m.as_str().into())),
+        CfgValue::Str(s) => all_keys.contains(&Atom::Str(s.as_str().into())),
+        CfgValue::Set(es) | CfgValue::Tuple(es) => es.iter().any(|e| cfg_value_mentions_moved_atom(e, all_keys)),
+        CfgValue::Int(_) | CfgValue::Bool(_) => false,
+    }
+}
+
+/// True when the single HIR node `e` directly names a moved `Atom::Str` literal,
+/// a record field colliding with a moved `Atom::Str` key, or a `.cfg` literal
+/// containing a moved key. Used to keep semantic leaves key-free when `Str`
+/// scalarset groups are active.
+pub(super) fn expr_node_mentions_moved_str_or_field(e: &Expr, all_keys: &BTreeSet<Atom>) -> bool {
+    match &*e.kind {
+        ExprKind::Str(s) => all_keys.contains(&Atom::Str(s.clone())),
+        ExprKind::Field { field, .. } => all_keys.contains(&Atom::Str(field.clone())),
+        ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().any(|(name, _)| all_keys.contains(&Atom::Str(name.clone()))),
+        ExprKind::Except { updates, .. } => updates
+            .iter()
+            .any(|(path, _)| path.iter().any(|seg| matches!(seg, ExceptKey::Field(f) if all_keys.contains(&Atom::Str(f.clone()))))),
+        ExprKind::CfgLiteral(val) => cfg_value_mentions_moved_atom(val, all_keys),
+        _ => false,
+    }
+}
+
+/// Recursive counterpart of [`expr_node_mentions_moved_str_or_field`] for
+/// subexpressions validated without traversing `mask`.
+pub(super) fn expr_mentions_moved_str_or_field(e: &Expr, all_keys: &BTreeSet<Atom>) -> bool {
+    if expr_node_mentions_moved_str_or_field(e, all_keys) {
+        return true;
+    }
+    let mut found = false;
+    visit::children(e, &mut |child| {
+        if !found {
+            found = expr_mentions_moved_str_or_field(child, all_keys);
+        }
+    });
+    found
 }
 
 /// Runtime symmetry uses TLC's partial comparison (`cmp_tlc`) to select a canonical

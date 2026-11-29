@@ -787,16 +787,16 @@ fn check_observations_total_inner(
 }
 
 /// Top-level shared totality gate called before `keyed`, `erased`, and `equiv_sym`.
-pub(crate) fn check_model_totality_with_spec(
+pub(crate) fn check_model_totality_with_typed_groups(
     program: &Program,
     cfg: &Config,
     init: &Expr,
     next: &Expr,
     spec: super::CheckSpec<'_>,
-    raw_groups: &[Vec<String>],
+    typed_groups: &[super::SymGroup],
     omitted: &[VarId],
 ) -> bool {
-    let Some((groups, all_keys)) = super::equiv_sym::validate_groups(raw_groups) else {
+    let Some((groups, all_keys)) = super::equiv_sym::validate_typed_groups(typed_groups) else {
         return false;
     };
     let Some((init_norm, next_norm, spec_norm, consts, rec_ops)) = normalize_for_totality(program, cfg, init, next, spec) else {

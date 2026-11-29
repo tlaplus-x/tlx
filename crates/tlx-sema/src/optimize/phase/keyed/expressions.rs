@@ -1,4 +1,5 @@
 //! Explicit equality/quantifier/membership/cardinality IR and payload-only semantic leaves.
+use super::super::sym_groups::{expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field};
 use super::super::{max_local, variable};
 use super::{group_mask_exact, independent, subst_local, Emitter, FieldShape, GroupMask, KeyRef, Locals, VarShape};
 use crate::{builtins::Builtin as B, hir::*, visit};
@@ -299,7 +300,11 @@ impl Emitter<'_> {
                         }
                         return Some(key_branch);
                     }
-                    if independent(&self.domains.value(elem, &Locals::new()), self.all_keys) {
+                    if independent(&self.domains.value(elem, &Locals::new()), self.all_keys)
+                        && !expr_mentions_moved_str_or_field(elem, self.all_keys)
+                        && !self.mentions_non_core(elem)
+                        && !self.mentions_keys(elem, keys)
+                    {
                         if has_fixed {
                             let leaf = self.leaf(elem, keys, "Test")?;
                             let id = self.atoms.len() - 1;
@@ -391,7 +396,12 @@ impl Emitter<'_> {
                 for item in es {
                     if let Some((iref, _, _)) = self.key_ref(item, keys) {
                         out = bounded(format!("(Test.disj {out} (Test.equal {} {}))", kref.lean(), iref.lean()))?;
-                    } else if matches!(kref, KeyRef::Bound(_)) && independent(&self.domains.value(item, &Locals::new()), self.all_keys) {
+                    } else if matches!(kref, KeyRef::Bound(_))
+                        && independent(&self.domains.value(item, &Locals::new()), self.all_keys)
+                        && !expr_mentions_moved_str_or_field(item, self.all_keys)
+                        && !self.mentions_non_core(item)
+                        && !self.mentions_keys(item, keys)
+                    {
                         // A moved bound key can never equal a key-free item.
                     } else {
                         return None;
@@ -709,10 +719,15 @@ impl Emitter<'_> {
                 }
             }
         }
+        if expr_node_mentions_moved_str_or_field(e, self.all_keys) {
+            return None;
+        }
         match &*e.kind {
             ExprKind::Var(v) if self.is_non_core(*v) || self.omitted.contains(v) => return None,
             ExprKind::Local(id) if keys.iter().any(|(k, _)| k == id) => return None,
-            ExprKind::Const(_) if !independent(&self.domains.value(e, &Locals::new()), self.all_keys) => return None,
+            ExprKind::Const(_) | ExprKind::CfgLiteral(_) if !independent(&self.domains.value(e, &Locals::new()), self.all_keys) => {
+                return None;
+            }
             ExprKind::Builtin { op: B::Prime, .. } if self.mentions_non_core(e) => return None,
             // Never move a binder-dependent read outside its scope.
             ExprKind::Quant { .. }
@@ -1113,10 +1128,15 @@ impl Emitter<'_> {
                 return Some(Expr::new(ExprKind::Local(hole), e.span));
             }
         }
+        if expr_node_mentions_moved_str_or_field(e, self.all_keys) {
+            return None;
+        }
         match &*e.kind {
             ExprKind::Var(v) if self.is_non_core(*v) || self.omitted.contains(v) => return None,
             ExprKind::Local(id) if keys.iter().any(|(k, _)| k == id) => return None,
-            ExprKind::Const(_) if !independent(&self.domains.value(e, &Locals::new()), self.all_keys) => return None,
+            ExprKind::Const(_) | ExprKind::CfgLiteral(_) if !independent(&self.domains.value(e, &Locals::new()), self.all_keys) => {
+                return None;
+            }
             ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => return None,
             ExprKind::Builtin { op: B::Unchanged, .. } => return None,
             ExprKind::Quant { .. }

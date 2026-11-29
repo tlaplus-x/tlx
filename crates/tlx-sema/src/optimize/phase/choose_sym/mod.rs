@@ -19,14 +19,14 @@ mod pure_expr;
 mod step;
 
 use super::domain::{Atom, Domain, Domains, Locals};
-use super::sym_groups::{subst_local, ActionKeyRef, GroupInfo, GroupMask, KeyRef};
+use super::sym_groups::{expr_mentions_moved_str_or_field, subst_local, ActionKeyRef, GroupInfo, GroupMask, KeyRef};
 use super::sym_norm::SymNormalizer;
 use super::{max_local, mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use bounds::{infer_model_bounds, LocalBounds, ModelBounds};
 use domain_infer::{
     classify_var, collect_projected_fields, exact_k_subset_family, expr_has_choose, group_mask_exact, independent, mask_atoms_domain,
-    max_local_in_branches, split_branches, validate_groups, VarShape,
+    max_local_in_branches, split_branches, validate_typed_groups, VarShape,
 };
 use expressions::ast_equiv;
 use invariant::{FlagInitKind, InvPlan, MsgInitKind};
@@ -97,8 +97,8 @@ pub fn choose_symmetry_certificate_with_spec(
     choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed)
 }
 
-/// Typed-group counterpart of [`choose_symmetry_certificate_with_spec`].
-/// Declines `SymGroupKind::Str` groups.
+/// Typed-group counterpart of [`choose_symmetry_certificate_with_spec`] supporting
+/// both `Model` and opaque `Str` scalarset groups.
 pub fn choose_symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -107,15 +107,10 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     spec: super::CheckSpec<'_>,
     typed_groups: &[super::SymGroup],
 ) -> Option<String> {
-    if super::has_str_group(typed_groups) {
-        return None;
-    }
-    let raw_groups: Vec<Vec<String>> = typed_groups.iter().map(|g| g.keys.clone()).collect();
-    let raw_groups = raw_groups.as_slice();
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let (groups, all_keys) = validate_groups(raw_groups)?;
+    let (groups, all_keys) = validate_typed_groups(typed_groups)?;
     let mut norm = SymNormalizer::for_choose_with_config(program, cfg);
     let initial = norm.normalize(init)?;
     let init_branches = split_branches(&initial)?;
@@ -174,7 +169,7 @@ pub fn choose_symmetry_certificate_with_typed_groups(
         return None;
     }
 
-    let (equiv_groups, equiv_all_keys) = super::equiv_sym::validate_groups(raw_groups)?;
+    let (equiv_groups, equiv_all_keys) = super::equiv_sym::validate_typed_groups(typed_groups)?;
     let model_bounds = infer_model_bounds(program, cfg, &domains, &shapes, &norm.fold_vars, &groups, &init_branches, &steps);
     let bound_hints: Vec<Option<super::sym_totality::IntBoundHint>> = model_bounds.vars.iter().map(val_bound_to_hint).collect();
     let totality = super::sym_totality::build_choose_totality_checker(
@@ -612,6 +607,7 @@ impl Emitter<'_> {
             if mentions_free_local(fexpr, &no_bound)
                 || self.mentions_non_core(fexpr)
                 || self.contains_any_choose(fexpr)
+                || expr_mentions_moved_str_or_field(fexpr, self.all_keys)
                 || !independent(&self.eval_expr_domain(fexpr, &Locals::new()), self.all_keys)
             {
                 return None;

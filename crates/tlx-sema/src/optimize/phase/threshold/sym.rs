@@ -25,7 +25,7 @@ use super::super::{
     equiv_sym::{
         classify_key_set, collect_const_bindings, lower::LowerCtx, validate_typed_groups, AtomKey, GroupInfo, GroupMask, MovedKeys,
     },
-    expr_alpha_eq, has_str_group,
+    expr_alpha_eq,
     sym_norm::{desugar_except_at, SymNormalizer},
     sym_totality, CheckSpec, SymGroup,
 };
@@ -149,7 +149,7 @@ fn build_slots_and_templates(
 /// Certify in-place threshold-counter saturation followed by generic equivariant
 /// symmetry for the exact installed `VIEW` expression. Fails closed (`None`)
 /// whenever any counter cap, key set, transfer, test, or observation falls
-/// outside the certified composed IR. Declines `SymGroupKind::Str` groups.
+/// outside the certified composed IR.
 pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -159,9 +159,6 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
     groups: &[SymGroup],
     installed_view: &Expr,
 ) -> Option<String> {
-    if has_str_group(groups) {
-        return None;
-    }
     if !super::super::cfg_constants_supported(program, cfg) {
         return None;
     }

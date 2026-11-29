@@ -83,7 +83,14 @@ impl Emitter<'_> {
                         break;
                     }
                 }
-                parts.push(found?);
+                let part = match found {
+                    Some(e) => e,
+                    None => {
+                        let elems: Option<Vec<Expr>> = g.keys.iter().map(|a| self.domains.atom_expr(a, span)).collect();
+                        Expr::new(ExprKind::SetEnum(elems?), span)
+                    }
+                };
+                parts.push(part);
             }
         }
         let mut it = parts.into_iter();
