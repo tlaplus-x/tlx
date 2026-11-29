@@ -20,11 +20,15 @@ use crate::apply::{apply_tail, field_tail, Cow};
 use crate::builtins::{builtin1, compare2, is_compare2, is_plain1, is_plain2};
 use crate::env::{Binding, Env};
 use crate::error::EResult;
-use crate::eval::{as_bool, fn_domain, BoundElems, Ctx, Elems, AT};
+use crate::eval::{as_bool, fn_domain, Ctx, Elems, AT};
 use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
 use crate::lazy::LambdaFcn;
+
+mod quant;
+
+use quant::QuantGuards;
 
 /// An expression of the program, resolved for evaluation.
 pub(crate) struct Code {
@@ -82,12 +86,17 @@ enum Node {
     /// A strict unary built-in (`is_plain1`) without a cfg override.
     Un(B, Box<Code>),
     Not(Box<Code>),
+    /// `a => b` (short-circuiting, like `builtin`'s `B::Implies`).
+    Implies(Box<[Code; 2]>),
+    /// `a <=> b`.
+    Equiv(Box<[Code; 2]>),
     /// Any other built-in (`Interp::builtin`).
     Builtin(B, Vec<Expr>),
     And(Box<[Code]>),
     Or(Box<[Code]>),
-    /// `\E` (true) or `\A` over the bindings of the bounds.
-    Quant(bool, Vec<Bound>, Box<Code>),
+    /// `\E` (true) or `\A` over the bindings of the bounds, with the plan
+    /// for its outer-binder guard conjuncts (`code::quant`).
+    Quant(bool, Vec<Bound>, Box<Code>, Option<Box<QuantGuards>>),
     /// Condition, then, else.
     If(Box<[Code; 3]>),
     Case(Box<[(Code, Code)]>, Option<Box<Code>>),
@@ -239,6 +248,16 @@ impl Interp {
             ExprKind::Builtin { op, args } if args.len() == 2 && is_plain2(*op) && unchanged(*op) => {
                 Node::Bin(*op, Box::new([self.compile_in(&args[0], hoist, inline), self.compile_in(&args[1], hoist, inline)]))
             }
+            // (`B::Implies` is not `is_plain2`: it short-circuits. Compiling it
+            // keeps that order while avoiding the builtin round trip.)
+            ExprKind::Builtin { op: op @ (B::Implies | B::Equiv), args } if args.len() == 2 && unchanged(*op) => {
+                let ab = Box::new([self.compile_in(&args[0], hoist, inline), self.compile_in(&args[1], hoist, inline)]);
+                if *op == B::Implies {
+                    Node::Implies(ab)
+                } else {
+                    Node::Equiv(ab)
+                }
+            }
             ExprKind::Builtin { op, args } if args.len() == 1 && is_plain1(*op) && unchanged(*op) => {
                 Node::Un(*op, Box::new(self.compile_in(&args[0], hoist, inline)))
             }
@@ -246,7 +265,9 @@ impl Interp {
             ExprKind::And(es) => Node::And(codes(es)),
             ExprKind::Or(es) => Node::Or(codes(es)),
             ExprKind::Quant { kind, bounds, body } => {
-                Node::Quant(*kind == QuantKind::Exists, bounds.clone(), Box::new(self.compile_in(body, hoist, inline)))
+                let code = self.compile_in(body, hoist, inline);
+                let guards = self.quant_guards(bounds, body);
+                Node::Quant(*kind == QuantKind::Exists, bounds.clone(), Box::new(code), guards)
             }
             ExprKind::If { cond, then, els } => Node::If(Box::new([
                 self.compile_in(cond, hoist, inline),
@@ -603,7 +624,7 @@ impl Interp {
             Node::Bin(op, ab) => self.exec_bin(*op, ab, env, cx),
             Node::FnApp(f, args) => Ok(self.exec_fn_app(f, args, env, cx)?.into_owned()),
             Node::Field(r, field) => Ok(self.exec_field(r, *field, env, cx)?.into_owned()),
-            Node::Not(..) | Node::And(..) | Node::Or(..) | Node::Quant(..) | Node::InEnum(..) => {
+            Node::Not(..) | Node::And(..) | Node::Or(..) | Node::Implies(..) | Node::Equiv(..) | Node::Quant(..) | Node::InEnum(..) => {
                 Ok(Value::Bool(self.exec_bool_inner(c, env, cx)?))
             }
             Node::If(t) => {
@@ -646,7 +667,7 @@ impl Interp {
             Node::Bin(op, ab) => self.exec_bin(*op, ab, env, cx)?,
             Node::Un(op, a) => builtin1(*op, &*self.exec_cow(a, env, cx)?)?,
             Node::Builtin(op, args) => self.builtin(*op, args, env, cx, c.span)?,
-            Node::Not(..) | Node::And(..) | Node::Or(..) | Node::Quant(..) | Node::InEnum(..) => {
+            Node::Not(..) | Node::And(..) | Node::Or(..) | Node::Implies(..) | Node::Equiv(..) | Node::Quant(..) | Node::InEnum(..) => {
                 Value::Bool(self.exec_bool_inner(c, env, cx)?)
             }
             Node::If(t) => {
@@ -921,7 +942,21 @@ impl Interp {
                 }
                 Ok(false)
             }
-            Node::Quant(exists, bounds, body) => self.exec_quant(*exists, bounds, body, env, cx),
+            Node::Implies(ab) => {
+                if self.exec_bool(&ab[0], env, cx)? {
+                    self.exec_bool(&ab[1], env, cx)
+                } else {
+                    Ok(true)
+                }
+            }
+            // (Both operands are values first, and a non-Boolean one is
+            // reported with the operator's span, as `builtin_values` does.)
+            Node::Equiv(ab) => {
+                let a = self.exec(&ab[0], env, cx)?;
+                let b = self.exec(&ab[1], env, cx)?;
+                Ok(as_bool(&a, c.span)? == as_bool(&b, c.span)?)
+            }
+            Node::Quant(exists, bounds, body, guards) => self.exec_quant(*exists, bounds, body, guards.as_deref(), env, cx),
             Node::InlineCall(ic) => {
                 if ic.locals.iter().all(|l| matches!(env.lookup(*l), Some(Binding::Val(_)))) {
                     self.exec_bool(&ic.inlined, env, cx)
@@ -967,70 +1002,6 @@ impl Interp {
             }
         }
         compare2(op, &a, &b)
-    }
-
-    /// `\E` / `\A` (`eval_inner`'s `Quant`; `for_each_binding`'s order).
-    #[inline(never)]
-    fn exec_quant(self: &Arc<Self>, exists: bool, bounds: &[Bound], body: &Code, env: &Env, cx: &Ctx) -> EResult<bool> {
-        // One variable over one set: the binding is updated in place
-        // (`for_each_binding`'s common case).
-        if let [Bound { vars: BoundVars::Many(ls), set }] = bounds {
-            if let [l] = ls.as_slice() {
-                let mut elems = match self.bound_elems(set, env, cx)? {
-                    BoundElems::Elems(elems) => elems,
-                    // The domain cannot be materialized: stream it
-                    // (`for_each_enumerated`; see `BoundElems` on how this
-                    // relates to TLC's materializing bound) and stop at the
-                    // first witness.
-                    BoundElems::Stream(v) => {
-                        let mut found = !exists;
-                        let mut err = None;
-                        ops::for_each_enumerated(&v, &mut |x| {
-                            let r = self.exec_bool(body, &env.bind_val(*l, x), cx);
-                            match r {
-                                Ok(want) if want == exists => {
-                                    found = exists;
-                                    Ok(false)
-                                }
-                                Ok(_) => Ok(true),
-                                Err(e) => {
-                                    err = Some(e);
-                                    Ok(false)
-                                }
-                            }
-                        })?;
-                        return match err {
-                            Some(e) => Err(e),
-                            None => Ok(found),
-                        };
-                    }
-                };
-                let Some(first) = elems.next() else {
-                    return Ok(!exists);
-                };
-                let mut env2 = env.bind_val(*l, first);
-                loop {
-                    if self.exec_bool(body, &env2, cx)? == exists {
-                        return Ok(exists);
-                    }
-                    let Some(x) = elems.next() else {
-                        return Ok(!exists);
-                    };
-                    if let Err(x) = env2.rebind_head(x) {
-                        env2 = env.bind_val(*l, x);
-                    }
-                }
-            }
-        }
-        let mut found = !exists;
-        self.for_each_binding(bounds, env, cx, &mut |env2| {
-            if self.exec_bool(body, env2, cx)? == exists {
-                found = exists;
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(found)
     }
 
     /// `exec`, borrowing the value where it is stored (`eval_cow`).
