@@ -10,8 +10,29 @@ use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
 use tlx_value::Value;
 
+use super::expr::SetMode;
 use super::{temp_ref, LBind, LEnv, Lowerer, St};
 use crate::ir::{Expr, ExprKind, Temp};
+
+/// Target of a syntactic `SetMode::SetExt` demand check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtTarget {
+    Local(LocalId),
+    LetDef(hir::DefId),
+}
+
+/// Coinductive context for the operator currently being analyzed by
+/// [`Lowerer::operator_param_ext`].
+#[derive(Clone, Copy)]
+struct ExtSelf<'a> {
+    def: hir::DefId,
+    ret_mode: SetMode,
+    param_ext: &'a [bool],
+}
+
+/// Traversal budget for nested `LET` / cross-operator `SetMode::SetExt`
+/// demand analysis.
+const SET_EXT_DEPTH: usize = 6;
 
 impl Lowerer<'_> {
     /// Body of the 0-ary user operator `d` (after redirection), if it is one.
@@ -109,14 +130,25 @@ impl Lowerer<'_> {
 
     /// LET definitions that are used more than once and whose value cannot
     /// depend on the next state, computed once at the LET: the extended
-    /// environment and the temp bindings (in order).
-    pub(super) fn let_temps(&mut self, defs: &[hir::DefId], body: &hir::Expr, env: &LEnv, st: &St) -> (LEnv, Vec<(Temp, Expr)>) {
+    /// environment and the temp bindings (in order). When `expr_mode` is
+    /// `Some(mode)` (pure expression position, never an action statement), a
+    /// cached 0-arity LET whose every use sits in a pure `SetMode::SetExt`
+    /// position is lowered under `SetMode::SetExt`.
+    pub(super) fn let_temps(
+        &mut self,
+        defs: &[hir::DefId],
+        body: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        expr_mode: Option<SetMode>,
+    ) -> (LEnv, Vec<(Temp, Expr)>) {
         let mut env2 = env.clone();
         let mut lets = Vec::new();
         if self.primed {
             return (env2, lets);
         }
-        for d in defs {
+        let let_ext = expr_mode.map(|m| self.let_ext_modes(defs, body, m, None, st, SET_EXT_DEPTH));
+        for (idx, d) in defs.iter().enumerate() {
             if !self.ip.is_let_cacheable(*d) {
                 continue;
             }
@@ -131,7 +163,11 @@ impl Lowerer<'_> {
             }
             let hir::DefKind::Op(b) = &self.ip.prog.defs[d.idx()].kind else { continue };
             let b = b.clone();
-            let v = self.expr(&b, &env2, st);
+            let v = if let_ext.as_ref().is_some_and(|xs| xs[idx]) {
+                self.extensional_set_expr(&b, &env2, st)
+            } else {
+                self.expr(&b, &env2, st)
+            };
             if matches!(&*v.kind, ExprKind::Const(_) | ExprKind::ConstWords(_)) {
                 env2 = env2.bind(tlx_eval::env::let_cache_key(*d), LBind::Ir(v));
                 continue;
@@ -142,6 +178,258 @@ impl Lowerer<'_> {
             lets.push((t, v));
         }
         (env2, lets)
+    }
+
+    /// For a state-level operator `d(params) == body` whose return value is
+    /// observed under `ret_mode`, report for each parameter whether every
+    /// syntactic reference to it sits in a pure `SetMode::SetExt` position
+    /// (coinductively across recursive self-calls).
+    pub(super) fn operator_param_ext(&self, d: hir::DefId, params: &[LocalId], body: &hir::Expr, ret_mode: SetMode, st: &St) -> Vec<bool> {
+        self.operator_param_ext_at(d, params, body, ret_mode, st, SET_EXT_DEPTH)
+    }
+
+    fn operator_param_ext_at(
+        &self,
+        d: hir::DefId,
+        params: &[LocalId],
+        body: &hir::Expr,
+        ret_mode: SetMode,
+        st: &St,
+        depth: usize,
+    ) -> Vec<bool> {
+        let mut ext: Vec<bool> = params
+            .iter()
+            .map(|p| self.ip.prog.locals[p.idx()].arity == 0 && super::expr::local_uses(&self.ip.prog, body, *p) > 0)
+            .collect();
+        if !ext.iter().any(|&b| b) {
+            return ext;
+        }
+        loop {
+            let mut changed = false;
+            let snapshot = ext.clone();
+            let ctx = Some(ExtSelf { def: d, ret_mode, param_ext: &snapshot });
+            for (i, p) in params.iter().enumerate() {
+                if ext[i] && !self.uses_all_set_ext(body, ExtTarget::Local(*p), ret_mode, ctx, st, depth) {
+                    ext[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ext
+    }
+
+    /// For a pure expression `LET defs IN body` lowered under `body_mode`,
+    /// report for each `defs[i]` whether it is a 0-arity operator whose every
+    /// syntactic reference across `body` and sibling `defs` sits in a pure
+    /// `SetMode::SetExt` position.
+    fn let_ext_modes(
+        &self,
+        defs: &[hir::DefId],
+        body: &hir::Expr,
+        body_mode: SetMode,
+        self_ctx: Option<ExtSelf<'_>>,
+        st: &St,
+        depth: usize,
+    ) -> Vec<bool> {
+        let mut ext: Vec<bool> = defs
+            .iter()
+            .map(|d| {
+                let def = &self.ip.prog.defs[d.idx()];
+                def.builtin.is_none() && def.params.is_empty() && matches!(def.kind, DefKind::Op(_))
+            })
+            .collect();
+        if !ext.iter().any(|&b| b) {
+            return ext;
+        }
+        loop {
+            let mut changed = false;
+            for (i, d) in defs.iter().enumerate() {
+                if !ext[i] {
+                    continue;
+                }
+                let target = ExtTarget::LetDef(self.ip.redirect_def(*d));
+                let mut ok = self.uses_all_set_ext(body, target, body_mode, self_ctx, st, depth);
+                if ok {
+                    for (j, o) in defs.iter().enumerate() {
+                        let dm = if ext[j] { SetMode::SetExt } else { SetMode::Exact };
+                        ok = self.def_uses_all_set_ext(*o, target, dm, self_ctx, st, depth);
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    ext[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ext
+    }
+
+    fn def_uses_all_set_ext(
+        &self,
+        def_id: hir::DefId,
+        target: ExtTarget,
+        mode: SetMode,
+        self_ctx: Option<ExtSelf<'_>>,
+        st: &St,
+        depth: usize,
+    ) -> bool {
+        match &self.ip.prog.defs[def_id.idx()].kind {
+            DefKind::Op(b) => self.uses_all_set_ext(b, target, mode, self_ctx, st, depth),
+            DefKind::Fn { bounds, body } => {
+                bounds.iter().all(|b| self.uses_all_set_ext(&b.set, target, SetMode::Exact, self_ctx, st, depth))
+                    && self.uses_all_set_ext(body, target, SetMode::Exact, self_ctx, st, depth)
+            }
+            DefKind::Pending => false,
+        }
+    }
+
+    /// Conservative syntactic check: every reference to `target` in `e` (when
+    /// `e` is evaluated as an expression under `cur_mode`) sits in a pure
+    /// `SetMode::SetExt` position.
+    fn uses_all_set_ext(
+        &self,
+        e: &hir::Expr,
+        target: ExtTarget,
+        cur_mode: SetMode,
+        self_ctx: Option<ExtSelf<'_>>,
+        st: &St,
+        depth: usize,
+    ) -> bool {
+        let overridden = |op: B| self.ip.is_builtin_overridden(op);
+        match &*e.kind {
+            H::Local(l) => target != ExtTarget::Local(*l) || cur_mode == SetMode::SetExt,
+            H::OpArg(OpRef::Param(l)) => target != ExtTarget::Local(*l),
+            H::OpArg(OpRef::Def(d)) => target != ExtTarget::LetDef(self.ip.redirect_def(*d)),
+            H::Apply { op, args } => {
+                match op {
+                    OpRef::Param(l) if target == ExtTarget::Local(*l) => return false,
+                    OpRef::Def(d) if target == ExtTarget::LetDef(self.ip.redirect_def(*d)) => {
+                        return args.is_empty() && cur_mode == SetMode::SetExt;
+                    }
+                    _ => {}
+                }
+                let mut arg_ext: Option<Vec<bool>> = None;
+                if let OpRef::Def(d) = op {
+                    let callee = self.ip.redirect_def(*d);
+                    let call_mode = if cur_mode == SetMode::SetExt { SetMode::SetExt } else { SetMode::Exact };
+                    if let Some(sc) = self_ctx {
+                        if sc.def == callee
+                            && args.len() == sc.param_ext.len()
+                            && (sc.ret_mode == SetMode::Exact || call_mode == SetMode::SetExt)
+                        {
+                            arg_ext = Some(sc.param_ext.to_vec());
+                        }
+                    }
+                    if arg_ext.is_none() {
+                        let assigned = if st.init || self.primed { st.assigned.as_slice() } else { &[] };
+                        if let Some(ext) = self.calls.progress_param_ext(callee, self.primed, st.init, assigned, call_mode) {
+                            if ext.len() == args.len() {
+                                arg_ext = Some(ext.to_vec());
+                            }
+                        }
+                    }
+                    if arg_ext.is_none()
+                        && depth > 0
+                        && !args.is_empty()
+                        && !self.ip.prog.def_is_let(callee)
+                        && !self.ip.is_action_level(callee)
+                    {
+                        let def = &self.ip.prog.defs[callee.idx()];
+                        if def.builtin.is_none()
+                            && !self.ip.has_def_value(callee)
+                            && def.params.len() == args.len()
+                            && def.params.iter().all(|p| self.ip.prog.locals[p.idx()].arity == 0)
+                        {
+                            if let DefKind::Op(cbody) = &def.kind {
+                                arg_ext = Some(self.operator_param_ext_at(callee, &def.params, cbody, call_mode, st, depth - 1));
+                            }
+                        }
+                    }
+                }
+                args.iter().enumerate().all(|(i, a)| {
+                    let am = if arg_ext.as_ref().is_some_and(|xs| xs[i]) { SetMode::SetExt } else { SetMode::Exact };
+                    self.uses_all_set_ext(a, target, am, self_ctx, st, depth)
+                })
+            }
+            H::Builtin { op: op @ (B::Eq | B::Neq), args } if args.len() == 2 && !overridden(*op) => {
+                self.uses_all_set_ext(&args[0], target, SetMode::SetExt, self_ctx, st, depth)
+                    && self.uses_all_set_ext(&args[1], target, SetMode::SetExt, self_ctx, st, depth)
+            }
+            H::Builtin { op: op @ (B::In | B::NotIn), args } if args.len() == 2 && !overridden(*op) => {
+                self.uses_all_set_ext(&args[0], target, SetMode::Exact, self_ctx, st, depth)
+                    && self.uses_all_set_ext(&args[1], target, SetMode::SetExt, self_ctx, st, depth)
+            }
+            H::Builtin { op: B::SubsetEq, args } if args.len() == 2 && !overridden(B::SubsetEq) => {
+                self.uses_all_set_ext(&args[0], target, SetMode::SetExt, self_ctx, st, depth)
+                    && self.uses_all_set_ext(&args[1], target, SetMode::SetExt, self_ctx, st, depth)
+            }
+            H::Builtin { op: B::Cardinality, args } if args.len() == 1 && !overridden(B::Cardinality) => {
+                self.uses_all_set_ext(&args[0], target, SetMode::SetExt, self_ctx, st, depth)
+            }
+            H::Builtin { op: op @ (B::Cup | B::Cap | B::SetMinus), args } if args.len() == 2 && !overridden(*op) => {
+                let cm = if cur_mode == SetMode::SetExt { SetMode::SetExt } else { SetMode::Exact };
+                self.uses_all_set_ext(&args[0], target, cm, self_ctx, st, depth)
+                    && self.uses_all_set_ext(&args[1], target, cm, self_ctx, st, depth)
+            }
+            H::Builtin { op: B::Times, args } if !overridden(B::Times) => {
+                let cm = if cur_mode == SetMode::SetExt { SetMode::SetExt } else { SetMode::Exact };
+                args.iter().all(|a| self.uses_all_set_ext(a, target, cm, self_ctx, st, depth))
+            }
+            H::Builtin { op: B::Union, args } if args.len() == 1 && !overridden(B::Union) => {
+                if cur_mode == SetMode::SetExt {
+                    match &*args[0].kind {
+                        H::SetEnum(es) => es.iter().all(|x| self.uses_all_set_ext(x, target, SetMode::SetExt, self_ctx, st, depth)),
+                        _ => self.uses_all_set_ext(&args[0], target, SetMode::SetExt, self_ctx, st, depth),
+                    }
+                } else {
+                    self.uses_all_set_ext(&args[0], target, SetMode::Exact, self_ctx, st, depth)
+                }
+            }
+            H::Quant { bounds, body, .. } => {
+                bounds.iter().all(|b| self.uses_all_set_ext(&b.set, target, SetMode::SetExt, self_ctx, st, depth))
+                    && self.uses_all_set_ext(body, target, SetMode::Exact, self_ctx, st, depth)
+            }
+            H::Choose { set, body, .. } => {
+                set.as_ref().is_none_or(|s| self.uses_all_set_ext(s, target, SetMode::SetExt, self_ctx, st, depth))
+                    && self.uses_all_set_ext(body, target, SetMode::Exact, self_ctx, st, depth)
+            }
+            H::If { cond, then, els } => {
+                self.uses_all_set_ext(cond, target, SetMode::Exact, self_ctx, st, depth)
+                    && self.uses_all_set_ext(then, target, cur_mode, self_ctx, st, depth)
+                    && self.uses_all_set_ext(els, target, cur_mode, self_ctx, st, depth)
+            }
+            H::Case { arms, other } => {
+                arms.iter().all(|(g, v)| {
+                    self.uses_all_set_ext(g, target, SetMode::Exact, self_ctx, st, depth)
+                        && self.uses_all_set_ext(v, target, cur_mode, self_ctx, st, depth)
+                }) && other.as_ref().is_none_or(|o| self.uses_all_set_ext(o, target, cur_mode, self_ctx, st, depth))
+            }
+            H::Let { defs, body } => {
+                let dmodes =
+                    if depth > 0 { self.let_ext_modes(defs, body, cur_mode, self_ctx, st, depth - 1) } else { vec![false; defs.len()] };
+                self.uses_all_set_ext(body, target, cur_mode, self_ctx, st, depth)
+                    && defs.iter().zip(&dmodes).all(|(d, &is_ext)| {
+                        let dm = if is_ext { SetMode::SetExt } else { SetMode::Exact };
+                        self.def_uses_all_set_ext(*d, target, dm, self_ctx, st, depth)
+                    })
+            }
+            _ => {
+                let mut ok = true;
+                tlx_sema::visit::children(e, &mut |c| {
+                    ok = ok && self.uses_all_set_ext(c, target, SetMode::Exact, self_ctx, st, depth);
+                });
+                ok
+            }
+        }
     }
 
     /// Whether enumerating `e` as an action conjunct might produce several

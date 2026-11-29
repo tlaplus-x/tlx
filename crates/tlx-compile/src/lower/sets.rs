@@ -444,26 +444,6 @@ impl Lowerer<'_> {
         Some((Expr::new(Ty::Val, ExprKind::Subsets(base)), ty))
     }
 
-    /// A conservative total fragment for materializing lazy powerset filters.
-    fn total_filter_predicate(&mut self, e: &Expr) -> bool {
-        match &*e.kind {
-            ExprKind::Const(_) | ExprKind::ConstWords(_) | ExprKind::Temp(_) | ExprKind::Var(_) | ExprKind::NextVar(_) => true,
-            ExprKind::Slice { base, .. } | ExprKind::BitCard(base) | ExprKind::Not(base) => self.total_filter_predicate(base),
-            ExprKind::Convert(x)
-                if matches!((self.shape_of(x.ty), e.ty), (Some(Shape::Int { .. }), Ty::Int) | (Some(Shape::Bool), Ty::Bool)) =>
-            {
-                self.total_filter_predicate(x)
-            }
-            ExprKind::IntCmp(_, a, b) => self.total_filter_predicate(a) && self.total_filter_predicate(b),
-            ExprKind::Eq(a, b) if a.ty != Ty::Val && b.ty != Ty::Val => self.total_filter_predicate(a) && self.total_filter_predicate(b),
-            ExprKind::IntBin(IntOp::Add | IntOp::Sub | IntOp::Mul, a, b) => {
-                self.int_range(e).is_some() && self.total_filter_predicate(a) && self.total_filter_predicate(b)
-            }
-            ExprKind::And(xs) | ExprKind::Or(xs) => xs.iter().all(|x| self.total_filter_predicate(x)),
-            _ => false,
-        }
-    }
-
     /// `{x \in S : P}` over an encoded `S` (not a bitset of composites).
     pub(super) fn typed_filter(&mut self, bound: &hir::Bound, pred: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         let extensional = mode.is_extensional();
@@ -487,10 +467,9 @@ impl Lowerer<'_> {
                 }
                 let sid = self.sid(&Shape::Set { elem: Box::new(subset.clone()), max_card: count as usize });
                 let mapped = self.set_filter_into(bound, pred, &subset, env, st, sid)?;
-                let ExprKind::MapSet { cond: Some(cond), .. } = &*mapped.kind else { return None };
                 // SUBSET filters are lazy. Materialize only a total predicate:
                 // no errors or effects may appear beyond an early quantifier hit.
-                return self.total_filter_predicate(cond).then_some(mapped);
+                return self.total_map_set_cond(&mapped).then_some(mapped);
             }
         }
         if let ExprKind::Const(v) = &*set.kind {
@@ -507,8 +486,7 @@ impl Lowerer<'_> {
             }
             let mapped = self.set_filter_into(bound, pred, &elem, env, st, sid)?;
             if !reducible {
-                let ExprKind::MapSet { cond: Some(cond), .. } = &*mapped.kind else { return None };
-                if !self.total_filter_predicate(cond) {
+                if !self.total_map_set_cond(&mapped) {
                     return None;
                 }
                 return Some(mapped);
@@ -1052,6 +1030,20 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether the encoded set shape of `ty` is guaranteed not to exceed TLC's
+    /// `-maxSetSize` bound (so lowering a lazy operand under `SetMode::SetExt`
+    /// cannot diverge from TLC's lazy bound checks).
+    fn set_shape_within_growth_limit(&self, ty: Ty) -> bool {
+        let limit = tlx_value::limits::growth_limit();
+        match self.shape_of(ty) {
+            Some(Shape::Set { elem, max_card }) => match bitset_universe(elem) {
+                Some(n) => (n as i64) <= limit,
+                None => (*max_card as i64) <= limit,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether lowered `x` (from `src` in `env`) is guaranteed to evaluate at
     /// run time to a reducible set (`Value::Set`, `Value::Interval`, or
     /// `LazySet::Enum`).
@@ -1062,12 +1054,57 @@ impl Lowerer<'_> {
             || self.constructs_eager_set(src, env, EAGER_DEPTH)
     }
 
+    /// Whether lowered `x` is acceptable as an operand of `\cup`/`\cap`/`\`
+    /// under `SetMode::SetExt` without risking `-maxSetSize` divergence.
+    fn is_ext_set_operand(&self, x: &Expr, src: &hir::Expr, env: &LEnv) -> bool {
+        let limit = tlx_value::limits::growth_limit();
+        if matches!(self.shape_of(x.ty), Some(Shape::Set { .. })) {
+            return self.set_shape_within_growth_limit(x.ty);
+        }
+        matches!(&*x.kind, ExprKind::ValOp { op: B::DotDot, .. } if !self.ip.is_builtin_overridden(B::DotDot))
+            || matches!(
+                &*x.kind,
+                ExprKind::Const(v)
+                    if v.is_set()
+                        && typed::const_preserves_lazy(v, true)
+                        && tlx_value::ops::size_if_known(v).is_some_and(|n| n <= limit)
+            )
+            || self.constructs_eager_set(src, env, EAGER_DEPTH)
+    }
+
     /// Lower both operands of `\cup`, `\cap`, or `\` (`op`), returning `Err`
     /// with the boxed `val_op` fallback whenever either operand cannot be
     /// proven reducible (or, for `\cup`, when the right operand is not
     /// guaranteed to be an enumerated `Value::Set`, since `{} \cup (a..b)`
-    /// yields `Value::Interval`).
-    fn reducible_set_operands(&mut self, op: B, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St) -> Result<(Expr, Expr), Expr> {
+    /// yields `Value::Interval`). Under `SetMode::SetExt`, operands are lowered
+    /// extensionally and `Shape::Set` / total lazy sets within `-maxSetSize`
+    /// are accepted.
+    fn reducible_set_operands(
+        &mut self,
+        op: B,
+        a: &hir::Expr,
+        b: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        mode: expr::SetMode,
+    ) -> Result<(Expr, Expr), Expr> {
+        let ext = mode == expr::SetMode::SetExt;
+        if ext {
+            let mark = self.frame.snapshot();
+            let la = self.extensional_set_expr(a, env, st);
+            let la = self.set_operand(la);
+            if !self.is_ext_set_operand(&la, a, env) {
+                self.frame.restore(mark);
+                return self.reducible_set_operands(op, a, b, env, st, expr::SetMode::Exact);
+            }
+            let lb = self.extensional_set_expr(b, env, st);
+            let lb = self.set_operand(lb);
+            if !self.is_ext_set_operand(&lb, b, env) {
+                self.frame.restore(mark);
+                return self.reducible_set_operands(op, a, b, env, st, expr::SetMode::Exact);
+            }
+            return Ok((la, lb));
+        }
         let la = self.expr(a, env, st);
         let la = self.set_operand(la);
         if !self.is_reducible_operand(&la, a, env) {
@@ -1091,17 +1128,29 @@ impl Lowerer<'_> {
 
     /// `A \cup B`: inserting enumerated elements into a sorted-array set,
     /// or a bitset union.
-    pub(super) fn typed_union(&mut self, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St) -> Expr {
-        let ha = a;
-        let (a, lb) = match self.reducible_set_operands(B::Cup, a, b, env, st) {
+    pub(super) fn typed_union(&mut self, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Expr {
+        let (ha, hb) = (a, b);
+        let ext = mode == expr::SetMode::SetExt;
+        let mark = ext.then(|| self.frame.snapshot());
+        let (a, lb) = match self.reducible_set_operands(B::Cup, a, b, env, st, mode) {
             Ok(p) => p,
             Err(e) => return e,
+        };
+        let finish = |me: &mut Self, res: Expr| {
+            if ext && (!matches!(res.ty, Ty::Enc(_)) || !me.set_shape_within_growth_limit(res.ty)) {
+                if let Some(m) = mark {
+                    me.frame.restore(m);
+                }
+                me.typed_union(ha, hb, env, st, expr::SetMode::Exact)
+            } else {
+                res
+            }
         };
         // A union universe can encode values whose TLC comparisons fail
         // (e.g. an integer and a string). Word-wise union would omit
         // the merge's required comparisons, even for a subset RHS.
         if [&a, &lb].into_iter().any(|x| self.set_elem_shape(x).is_some_and(|elem| !typed::shapes_comparable(&elem, &elem))) {
-            return self.val_op(B::Cup, vec![a, lb]);
+            return finish(self, self.val_op(B::Cup, vec![a, lb]));
         }
         // A constructed sorted-array operand (e.g. `{x} \cup S`) has room
         // for its own elements only: the union is built into a shape with
@@ -1123,7 +1172,7 @@ impl Lowerer<'_> {
                     if self.preserves_lazy_into(ha, env, &wshape, EAGER_DEPTH) && self.preserves_lazy_into(b, env, &wshape, EAGER_DEPTH) {
                         let wsid = self.sid(&wshape);
                         if let Some(x) = self.sorted_union_into(ha, b, env, st, wsid) {
-                            return x;
+                            return finish(self, x);
                         }
                     }
                 }
@@ -1140,9 +1189,10 @@ impl Lowerer<'_> {
                 // TLC's `SetEnumValue.cup` copies `s` into a fresh growing
                 // vector, so the bound applies to the union's size even when
                 // the right operand adds nothing or an existing element.
-                return self.within_set_bound(out);
+                let out = self.within_set_bound(out);
+                return finish(self, out);
             }
-            return self.val_op(B::Cup, vec![a, lb]);
+            return finish(self, self.val_op(B::Cup, vec![a, lb]));
         }
         let b_eager_ctor = self.constructs_eager_set(b, env, EAGER_DEPTH);
         if let Some((_, ew, max_card)) = self.sorted_elem(a.ty) {
@@ -1157,13 +1207,14 @@ impl Lowerer<'_> {
             } else {
                 let cb = self.coerce_enc(b.clone(), sid);
                 if matches!(&*cb.kind, ExprKind::Convert(_)) {
-                    return self.val_op(B::Cup, vec![a, b]);
+                    return finish(self, self.val_op(B::Cup, vec![a, b]));
                 }
                 cb
             };
             let ty = a.ty;
             let r = Expr::new(ty, ExprKind::SortedOp { op: SetOp::Union, a, b, elem_words: ew, max_card });
-            return self.within_set_bound(r);
+            let r = self.within_set_bound(r);
+            return finish(self, r);
         }
         let b = if b_eager_ctor { self.bitset_operand(b, lb, a.ty, env, st) } else { lb };
         // Bitsets of different element shapes: one converted into the
@@ -1181,9 +1232,10 @@ impl Lowerer<'_> {
                 let u = Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Union, a, b));
                 // (Layout capacity first, then TLC's materialization bound.)
                 let u = self.card_checked(u, bound);
-                self.within_set_bound(u)
+                let u = self.within_set_bound(u);
+                finish(self, u)
             }
-            None => self.val_op(B::Cup, vec![a, b]),
+            None => finish(self, self.val_op(B::Cup, vec![a, b])),
         }
     }
 
@@ -1219,12 +1271,29 @@ impl Lowerer<'_> {
     }
 
     /// `A \cap B` / `A \ B` (`op`) as a bitset or sorted-set operation where
-    /// both operands are provably reducible.
-    pub(super) fn typed_set_op(&mut self, op: B, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St) -> Expr {
-        let (a, lb) = match self.reducible_set_operands(op, a, b, env, st) {
+    /// both operands are provably reducible (or extensional `Shape::Set`s
+    /// within `-maxSetSize` under `SetMode::SetExt`).
+    pub(super) fn typed_set_op(&mut self, op: B, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Expr {
+        let (ha, hb) = (a, b);
+        let ext = mode == expr::SetMode::SetExt;
+        let mark = ext.then(|| self.frame.snapshot());
+        let (a, lb) = match self.reducible_set_operands(op, a, b, env, st, mode) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        let finish = |me: &mut Self, res: Expr| {
+            if ext && (!matches!(res.ty, Ty::Enc(_)) || !me.set_shape_within_growth_limit(res.ty)) {
+                if let Some(m) = mark {
+                    me.frame.restore(m);
+                }
+                me.typed_set_op(op, ha, hb, env, st, expr::SetMode::Exact)
+            } else {
+                res
+            }
+        };
+        if ext && [&a, &lb].into_iter().any(|x| self.set_elem_shape(x).is_some_and(|elem| !typed::shapes_comparable(&elem, &elem))) {
+            return finish(self, self.val_op(op, vec![a, lb]));
+        }
         let b_eager_ctor = self.constructs_eager_set(b, env, EAGER_DEPTH);
         let b_enum =
             b_eager_ctor || matches!(self.shape_of(lb.ty), Some(Shape::Set { .. })) || matches!(&*lb.kind, ExprKind::Const(Value::Set(_)));
@@ -1239,7 +1308,8 @@ impl Lowerer<'_> {
             let sop = if op == B::Cap { SetOp::Inter } else { SetOp::Diff };
             let ty = a.ty;
             let r = Expr::new(ty, ExprKind::SortedOp { op: sop, a, b, elem_words: ew, max_card });
-            return self.within_set_bound(r);
+            let r = self.within_set_bound(r);
+            return finish(self, r);
         }
         let orig_a = a.clone();
         // A reducible constant left operand: encode it like the right operand
@@ -1269,9 +1339,10 @@ impl Lowerer<'_> {
             Some((a, b, sid)) => {
                 let sop = if op == B::Cap { SetOp::Inter } else { SetOp::Diff };
                 let r = Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(sop, a, b));
-                self.within_set_bound(r)
+                let r = self.within_set_bound(r);
+                finish(self, r)
             }
-            None => self.val_op(op, vec![orig_a, b]),
+            None => finish(self, self.val_op(op, vec![orig_a, b])),
         }
     }
 

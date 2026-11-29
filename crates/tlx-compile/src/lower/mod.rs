@@ -20,6 +20,8 @@
 //!   action operators in expressions);
 //! - `select`: function application, record fields, EXCEPT, sequences;
 //! - `sets`: set operators, bitsets and sorted-array sets, iteration;
+//! - `totality`: conservative IR totality analysis for materializing lazy
+//!   filters (`SUBSET`, constant products, lazy domains);
 //! - `member`: set membership;
 //! - `construct`: destination-driven construction into an encoding;
 //! - `maps`: maps (functions over a varying subset of a key universe);
@@ -58,6 +60,7 @@ mod stmt;
 pub(crate) mod summary;
 pub use summary::AnalyzedTyping;
 mod summary_hir;
+mod totality;
 mod typed;
 
 use std::sync::Arc;

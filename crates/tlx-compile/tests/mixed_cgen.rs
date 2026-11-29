@@ -40,7 +40,7 @@ Grow == x < 3 /\ x' = x + 1 /\ s' = s \cup {x} /\ UNCHANGED f
 Pick == \E t \in SUBSET s : Cardinality(t) = 2 /\ s' = t /\ UNCHANGED <<x, f>>
 Fold == \E g \in [s -> s] : s' = {g[i] : i \in s} /\ UNCHANGED <<x, f>>
 Put == \E i \in 1..2 : f' = [f EXCEPT ![i] = SUBSET s] /\ UNCHANGED <<x, s>>
-Inv == Cardinality({t \in SUBSET s : x \in t}) < 10
+Inv == Cardinality({t \in SUBSET s : x \in t /\ (x \div (x + 1)) >= 0}) < 10
 Live == x < 3 \/ ENABLED Fold \/ Cardinality(s) < 2
 Mono == [][Cardinality(s') <= Cardinality(s) + 1]_<<x, s, f>>
 Next == Grow \/ Pick \/ Put \/ Fold"#;

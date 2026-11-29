@@ -14,7 +14,7 @@ use tlx_sema::hir::{self, BoundVars, DefKind, ExprKind as H, LocalId, OpRef, Qua
 use super::*;
 
 /// How much of a set expression's representation the consumer observes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum SetMode {
     /// Full value semantics: representation (`LazySet` vs `Value::Set`),
     /// multiplicity, and lazy filter behavior are all observable.
@@ -169,7 +169,7 @@ impl Lowerer<'_> {
                 None => self.interp(e, env),
             },
             H::Let { defs, body } => {
-                let (env2, lets) = self.let_temps(defs, body, env, st);
+                let (env2, lets) = self.let_temps(defs, body, env, st, Some(mode));
                 let out = self.expr_with_mode(body, &env2, st, mode);
                 let_in(lets.into_iter().rev(), out)
             }
@@ -581,7 +581,7 @@ impl Lowerer<'_> {
         self.inline_with_mode(op, args, env, st, into, SetMode::Exact)
     }
 
-    fn inline_with_mode(
+    pub(super) fn inline_with_mode(
         &mut self,
         op: OpRef,
         args: &[hir::Expr],
@@ -616,11 +616,11 @@ impl Lowerer<'_> {
             return None;
         }
         if let Some(d) = def {
-            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into) {
+            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode) {
                 return Some(x);
             }
-            if mode == SetMode::Exact {
-                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into) {
+            if mode != SetMode::ActionIter {
+                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode) {
                     return Some(x);
                 }
             }
@@ -677,7 +677,7 @@ impl Lowerer<'_> {
             self.inline_stack.push(d);
         }
         let out = match into {
-            Some(sid) => self.expr_into(&body, &env2, st, sid),
+            Some(sid) => self.expr_into_mode(&body, &env2, st, sid, mode),
             None => self.expr_with_mode(&body, &env2, st, mode),
         };
         if def.is_some() {

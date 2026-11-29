@@ -129,7 +129,7 @@ impl Lowerer<'_> {
                 Ok(acc)
             }
             H::Let { defs, body } => {
-                let (env2, lets) = self.let_temps(defs, body, env, st);
+                let (env2, lets) = self.let_temps(defs, body, env, st, None);
                 let n = self.path_count(body, &env2, st)?;
                 Ok(let_in(lets.into_iter().rev(), n))
             }

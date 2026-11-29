@@ -187,7 +187,9 @@ fn count_interp(e: &Expr) -> usize {
 fn typed_invariant(e: &Expr) -> bool {
     fn clean(e: &Expr, costly: &mut bool) -> bool {
         use ExprKind as K;
-        if e.ty == Ty::Val || is_boxed(e) || matches!(&*e.kind, K::Enabled(_)) {
+        let iter_source =
+            matches!(&*e.kind, K::ConstElems { .. } | K::IntRange(..) | K::Subsets(_) | K::OrderedSet { .. } | K::SortedMapKeys { .. });
+        if (!iter_source && e.ty == Ty::Val) || is_boxed(e) || matches!(&*e.kind, K::Enabled(_)) {
             return false;
         }
         *costly |= loop_parts(e).is_some() || matches!(&*e.kind, K::Call { .. });
@@ -196,7 +198,7 @@ fn typed_invariant(e: &Expr) -> bool {
         ok
     }
     let mut costly = false;
-    !is_leaf(e) && clean(e, &mut costly) && costly
+    e.ty != Ty::Val && !is_leaf(e) && clean(e, &mut costly) && costly
 }
 
 /// Whether `f` holds for one of the maximal boxed subtrees of `e` (not
@@ -581,7 +583,7 @@ impl Lowerer<'_> {
     /// temps.
     fn extract_typed(&mut self, e: &mut Expr, bound: &HashSet<Temp>, out: &mut Vec<(Temp, Expr)>, all_conjuncts: bool) {
         use ExprKind as K;
-        if typed_invariant(e) && !free_temps(e).iter().any(|t| bound.contains(t)) {
+        if typed_invariant(e) && !free_temps(e).iter().any(|t| bound.contains(t)) && !self.ir_volatile(e) {
             let t = self.temp(e.ty);
             let r = std::mem::replace(e, temp_ref(e.ty, t));
             out.push((t, r));

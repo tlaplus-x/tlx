@@ -35,6 +35,9 @@ pub(super) struct FnKey {
     init: bool,
     assigned: Vec<bool>,
     into: Option<ShapeId>,
+    /// Return-value observation mode (`SetExt` when `into.is_none()` and the
+    /// caller observes the return value purely extensionally).
+    ret_mode: expr::SetMode,
     /// Captured locals (function definitions in a LET), in parameter order
     /// after the arguments.
     caps: Vec<CapKey>,
@@ -68,6 +71,8 @@ struct FnSrc {
     base: LEnv,
     domains: Option<Vec<hir::Expr>>,
     caps: Vec<Cap>,
+    /// Which parameters are only used in pure `SetMode::SetExt` positions.
+    param_ext: Vec<bool>,
 }
 
 /// A function being lowered.
@@ -78,6 +83,8 @@ pub(super) struct InProgress {
     ret: Option<Ty>,
     /// A recursive call could not be typed: give up.
     poisoned: bool,
+    /// Which parameters are only used in pure `SetMode::SetExt` positions.
+    param_ext: Vec<bool>,
 }
 
 /// Compiled-function state of a lowerer.
@@ -101,6 +108,29 @@ impl Calls {
     /// body).
     pub(super) fn compiling(&self, d: hir::DefId) -> bool {
         self.progress.iter().any(|p| p.key.def == d)
+    }
+
+    /// Parameter extensional-demand mask of a matching in-progress compiled
+    /// function for `d` in the current lowering context, if any.
+    pub(super) fn progress_param_ext(
+        &self,
+        d: hir::DefId,
+        primed: bool,
+        init: bool,
+        assigned: &[bool],
+        cur_mode: expr::SetMode,
+    ) -> Option<&[bool]> {
+        self.progress
+            .iter()
+            .rev()
+            .find(|p| {
+                p.key.def == d
+                    && p.key.primed == primed
+                    && p.key.init == init
+                    && p.key.assigned == assigned
+                    && (p.key.ret_mode == expr::SetMode::Exact || cur_mode == expr::SetMode::SetExt)
+            })
+            .map(|p| p.param_ext.as_slice())
     }
 }
 
@@ -132,6 +162,7 @@ impl Lowerer<'_> {
         env: &LEnv,
         st: &St,
         into: Option<ShapeId>,
+        mode: expr::SetMode,
     ) -> Option<Expr> {
         if !self.is_recursive_def(d) || self.ip.prog.def_is_let(d) || self.ip.is_action_level(d) {
             return None;
@@ -145,23 +176,31 @@ impl Lowerer<'_> {
         if let Some(x) = self.seq_rec_call(d, params, body, base, args, env, st, into) {
             return Some(x);
         }
+        let ret_mode = if mode == expr::SetMode::SetExt { expr::SetMode::SetExt } else { expr::SetMode::Exact };
         // Which next-state variables are assigned only matters where
         // variables may read the next state (Init, primed expressions;
         // non-action operators contain no primes).
         let assigned = if st.init || self.primed { st.assigned.clone() } else { Vec::new() };
-        let in_progress = self
-            .calls
-            .progress
-            .iter()
-            .rposition(|p| p.key.def == d && p.key.primed == self.primed && p.key.init == st.init && p.key.assigned == assigned);
+        let in_progress = self.calls.progress.iter().rposition(|p| {
+            p.key.def == d
+                && p.key.primed == self.primed
+                && p.key.init == st.init
+                && p.key.assigned == assigned
+                && (p.key.ret_mode == expr::SetMode::Exact || ret_mode == expr::SetMode::SetExt)
+        });
         if in_progress.is_none() && self.const_driven_call(args, env) {
             return None;
         }
+        let param_ext = match in_progress {
+            Some(i) => self.calls.progress[i].param_ext.clone(),
+            None => self.operator_param_ext(d, params, body, ret_mode, st),
+        };
         // The arguments, by value (constants encoded).
         let mut vals = Vec::new();
-        for a in args {
-            let x = self.expr(a, env, st);
-            match self.typed_arg(x) {
+        for (idx, a) in args.iter().enumerate() {
+            let arg_mode = if param_ext.get(idx).copied().unwrap_or(false) { expr::SetMode::SetExt } else { expr::SetMode::Exact };
+            let x = self.expr_with_mode(a, env, st, arg_mode);
+            match self.typed_arg_mode(x, arg_mode) {
                 Some(x) => vals.push(x),
                 None => {
                     if let Some(i) = in_progress {
@@ -181,9 +220,10 @@ impl Lowerer<'_> {
             init: st.init,
             assigned,
             into,
+            ret_mode,
             caps: Vec::new(),
         };
-        let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new() };
+        let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
         self.call_fn(key, &src, vals, st)
     }
 
@@ -202,6 +242,7 @@ impl Lowerer<'_> {
         env: &LEnv,
         st: &St,
         into: Option<ShapeId>,
+        mode: expr::SetMode,
     ) -> Option<Expr> {
         if self.ip.prog.def_is_let(d)
             || self.is_recursive_def(d)
@@ -242,11 +283,14 @@ impl Lowerer<'_> {
                 }
             }
         }
+        let ret_mode = if mode == expr::SetMode::SetExt { expr::SetMode::SetExt } else { expr::SetMode::Exact };
+        let param_ext = self.operator_param_ext(d, params, body, ret_mode, st);
         let mark = self.frame.snapshot();
         let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            let x = self.expr(a, env, st);
-            match self.typed_arg(x) {
+        for (idx, a) in args.iter().enumerate() {
+            let arg_mode = if param_ext.get(idx).copied().unwrap_or(false) { expr::SetMode::SetExt } else { expr::SetMode::Exact };
+            let x = self.expr_with_mode(a, env, st, arg_mode);
+            match self.typed_arg_mode(x, arg_mode) {
                 Some(x) => vals.push(x),
                 None => {
                     self.frame.restore(mark);
@@ -262,6 +306,7 @@ impl Lowerer<'_> {
             init: st.init,
             assigned,
             into,
+            ret_mode,
             caps: Vec::new(),
         };
         if let Some(&(id, ret)) = self.calls.done.get(&key) {
@@ -272,7 +317,7 @@ impl Lowerer<'_> {
             return None;
         }
         let start = self.typing.funcs.len();
-        let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new() };
+        let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
         let (out, temps, ptemps) = self.lower_fn_body(&key, &src, st);
         let mut cov = crate::ir::Coverage::default();
         cov.expr(&out);
@@ -366,9 +411,18 @@ impl Lowerer<'_> {
         if let Some(i) = i {
             return Some(self.call_in_progress(i, vals));
         }
-        let key =
-            FnKey { def: d, params: vals.iter().map(|x| x.ty).collect(), primed: self.primed, init: st.init, assigned, into, caps: keys };
-        let src = FnSrc { params, body: body.clone(), base: LEnv::new(Env::default()), domains: Some(domains), caps };
+        let key = FnKey {
+            def: d,
+            params: vals.iter().map(|x| x.ty).collect(),
+            primed: self.primed,
+            init: st.init,
+            assigned,
+            into,
+            ret_mode: expr::SetMode::Exact,
+            caps: keys,
+        };
+        let src =
+            FnSrc { params, body: body.clone(), base: LEnv::new(Env::default()), domains: Some(domains), caps, param_ext: Vec::new() };
         self.call_fn(key, &src, vals, st)
     }
 
@@ -644,7 +698,7 @@ impl Lowerer<'_> {
         self.rollback_fns(start);
         self.typing.funcs.push(placeholder.clone());
         self.typing.funcs_changed();
-        self.calls.progress.push(InProgress { key: key.clone(), id: start as u32, ret, poisoned: false });
+        self.calls.progress.push(InProgress { key: key.clone(), id: start as u32, ret, poisoned: false, param_ext: src.param_ext.clone() });
         let (out, temps, ptemps) = self.lower_fn_body(key, src, st);
         self.typing.invalidate();
         let poisoned = self.calls.progress.pop().is_none_or(|p| p.poisoned);
@@ -678,10 +732,10 @@ impl Lowerer<'_> {
         env = self.bind_caps(&src.caps, env, &mut tys, &mut ptemps);
         let mut out = match key.into {
             Some(sid) => {
-                let x = self.expr_into(&src.body, &env, st, sid);
+                let x = self.expr_into_mode(&src.body, &env, st, sid, key.ret_mode);
                 self.coerce_enc(x, sid)
             }
-            None => self.expr(&src.body, &env, st),
+            None => self.expr_with_mode(&src.body, &env, st, key.ret_mode),
         };
         if let Some(domains) = &src.domains {
             // Applying a function to an argument outside its domain is an
@@ -727,6 +781,27 @@ impl Lowerer<'_> {
             }
         }
         env
+    }
+
+    /// `x` as an argument of a compiled function, allowing non-reducible
+    /// constant sets to encode into bitsets under `SetMode::SetExt` within
+    /// TLC's `-maxSetSize` bound.
+    fn typed_arg_mode(&mut self, x: Expr, mode: expr::SetMode) -> Option<Expr> {
+        if let Some(y) = self.typed_arg(x.clone()) {
+            return Some(y);
+        }
+        if mode == expr::SetMode::SetExt {
+            if let ExprKind::Const(v) = &*x.kind {
+                if v.is_set() && typed::const_preserves_lazy(v, true) {
+                    if let Some(enc) = self.const_bitset(v) {
+                        if self.bitset_bound(enc.ty).is_some_and(|n| n as i64 <= tlx_value::limits::growth_limit()) {
+                            return Some(enc);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// `x` as an argument of a compiled function: typed, or a constant

@@ -22,7 +22,7 @@ const SPEC: &str = r#"EXTENDS Naturals, FiniteSets
 VARIABLES x, y
 Init == x = 0 /\ y = {}
 Next == x < 4 /\ x' = x + 1 /\ y' = y \cup {x}
-Inv == Cardinality({s \in SUBSET y : x - 1 \in s}) # 4
+Inv == Cardinality({s \in SUBSET y : x - 1 \in s /\ (x \div (x + 1)) >= 0}) # 4
 Bad == x # 3 \/ (CHOOSE z \in {} : TRUE) = 0
 TPos == [][x' > x /\ y \subseteq y']_<<x, y>>
 "#;
