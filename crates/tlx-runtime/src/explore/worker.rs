@@ -910,14 +910,22 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             let f =
                 if self.shared.store_gc.is_some() { self.invariant_with_store_gc(task, &t, r) } else { invariant_failure(model, &t, r) };
             span.end(T::Invariants);
+            let mut inv_violated = false;
             if let Some(f) = f {
-                return Err(f);
-            }
-            if let Some(k) = key {
-                if self.checked_outside.is_empty() {
-                    self.checked_outside = vec![0; CHECKED_OUTSIDE_SLOTS];
+                if self.shared.opts.continue_on_violation && matches!(f.0, Outcome::InvariantViolated(_)) {
+                    inv_violated = true;
+                    self.shared.record_continued(f.0, f.1, task.depth, false, depth, (!in_model).then_some(&t));
+                } else {
+                    return Err(f);
                 }
-                self.checked_outside[k as usize & (CHECKED_OUTSIDE_SLOTS - 1)] = k;
+            }
+            if !inv_violated {
+                if let Some(k) = key {
+                    if self.checked_outside.is_empty() {
+                        self.checked_outside = vec![0; CHECKED_OUTSIDE_SLOTS];
+                    }
+                    self.checked_outside[k as usize & (CHECKED_OUTSIDE_SLOTS - 1)] = k;
+                }
             }
         }
         // Action properties are checked on every transition (TLC: implied actions).
@@ -929,7 +937,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             Ok(None) => {}
             Ok(Some(i)) => {
                 let r = lr.unwrap_or_else(|| self.append_log(task.log, fp));
-                return Err((Outcome::ActionPropertyViolated(model.action_property_names()[i].clone()), r));
+                let outcome = Outcome::ActionPropertyViolated(model.action_property_names()[i].clone());
+                if self.shared.opts.continue_on_violation {
+                    self.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model || lr.is_none()).then_some(&t));
+                } else {
+                    return Err((outcome, r));
+                }
             }
             Err(e) => return Err((Outcome::Error(e), lr.unwrap_or_else(|| self.append_log(task.log, fp)))),
         }

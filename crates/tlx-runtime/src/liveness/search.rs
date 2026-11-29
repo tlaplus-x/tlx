@@ -299,6 +299,11 @@ pub struct Fired<'a, M: Model> {
 impl<M: Model> Fired<'_, M> {
     /// The violation, its counterexample's states rebuilt by re-executing
     /// the model.
+    ///
+    /// Under value-store GC (`Caps::gc`), this sweeps dead store handles
+    /// before replaying the lasso, so callers holding encoded states in
+    /// `Found::report` (e.g. `-continue` traces) must decode or drop them
+    /// first.
     pub fn result(&self, input: &LiveInput) -> LiveResult<M::State> {
         let _gc_guard = self.cx.m.caps().gc.map(|gc| gc.enter_scope());
         if let Some(gc) = self.cx.m.caps().gc {

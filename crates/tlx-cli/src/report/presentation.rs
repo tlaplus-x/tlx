@@ -4,19 +4,77 @@ use super::diagnostic::{error_report, fp_set_full};
 use super::*;
 
 pub(super) type SavedTrace = [(Arc<[tlx_value::Value]>, Option<u32>)];
+pub(super) type SavedContinued = [Vec<(Arc<[tlx_value::Value]>, Option<u32>)>];
+
+/// Render every continued violation (`-continue`) in discovery order.
+pub(super) fn print_continued<T: Tier>(r: &Report<T::State>, saved_continued: Option<&SavedContinued>, view: &live::TraceView<T::State>) {
+    for (idx, cv) in r.continued.iter().enumerate() {
+        let saved = saved_continued.and_then(|all| all.get(idx)).map(Vec::as_slice);
+        match &cv.outcome {
+            Outcome::InvariantViolated(name) if cv.in_init => {
+                if let Some(note) = &cv.trace_note {
+                    println!("{note}");
+                }
+                let state = match saved {
+                    Some(s) => s.first().map(|(v, _)| view.show_values(0, v, None, None, None)).unwrap_or_default(),
+                    None => cv.trace.first().map(|t| view.show(0, &t.state, None, None, None)).unwrap_or_default(),
+                };
+                out::error(code::TLC_INVARIANT_VIOLATED_INITIAL, &format!("Invariant {name} is violated by the initial state:\n{state}\n"));
+            }
+            Outcome::InvariantViolated(name) => {
+                out::error(code::TLC_INVARIANT_VIOLATED_BEHAVIOR, &format!("Invariant {name} is violated."));
+                print_trace::<T>(&cv.trace, saved, cv.trace_note.as_deref(), None, view);
+            }
+            Outcome::ActionPropertyViolated(name) => {
+                out::error(code::TLC_ACTION_PROPERTY_VIOLATED_BEHAVIOR, &format!("Action property {name} is violated."));
+                print_trace::<T>(&cv.trace, saved, cv.trace_note.as_deref(), None, view);
+            }
+            Outcome::Deadlock => {
+                out::error(code::TLC_DEADLOCK_REACHED, "Deadlock reached.");
+                print_trace::<T>(&cv.trace, saved, cv.trace_note.as_deref(), None, view);
+            }
+            Outcome::TemporalViolated { properties, counterexample } => {
+                out::error(code::TLC_TEMPORAL_PROPERTY_VIOLATED, &live::violation_message(properties));
+                print!("{counterexample}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Exit code for a continued violation when the search otherwise completed
+/// with `Outcome::Ok`.
+fn continued_exit(o: &Outcome, sim: bool) -> u8 {
+    match o {
+        Outcome::InvariantViolated(_) => EXIT_INVARIANT,
+        Outcome::ActionPropertyViolated(_) => EXIT_LIVENESS,
+        Outcome::Deadlock => EXIT_DEADLOCK,
+        Outcome::TemporalViolated { .. } => {
+            if sim {
+                EXIT_LIVENESS
+            } else {
+                EXIT_INVARIANT
+            }
+        }
+        _ => EXIT_GENERAL_ERROR,
+    }
+}
 
 /// Print the result TLC-style and return TLC's exit code.
 /// `view` shows the states and labels the steps of a trace.
 pub(super) fn report<T: Tier>(
     r: Report<T::State>,
-    saved_trace: Option<&SavedTrace>,
+    saved: Option<&SavedTraces>,
     live: Option<(live::Liveness, Duration)>,
     post: Option<(u32, String)>,
     view: &live::TraceView<T::State>,
     run: &Run,
     dump: &dyn Fn(),
 ) -> ExitCode {
-    let (code, success, post_failed) = outcome::<T>(&r, saved_trace, &live, &post, view, run);
+    let saved_trace = saved.and_then(SavedTraces::trace);
+    let saved_continued = saved.and_then(SavedTraces::continued);
+    print_continued::<T>(&r, saved_continued, view);
+    let (code, complete_graph, post_failed) = outcome::<T>(&r, saved_trace, &live, &post, view, run);
     let incomplete = trace::<T>(&r, saved_trace, view);
     // (TLC's -dumpTrace postconditions, before the statistics.)
     dump();
@@ -24,7 +82,7 @@ pub(super) fn report<T: Tier>(
     if let (Outcome::Deadlock, Some((c, msg)), None) = (&r.outcome, &post, &run.sim) {
         out::error(*c, msg);
     }
-    statistics(&r, &post, run, incomplete, code, success, post_failed)
+    statistics(&r, &post, run, incomplete, code, complete_graph, post_failed)
 }
 
 /// Report the outcome before any behavior or final statistics.
@@ -77,20 +135,24 @@ fn outcome<T: Tier>(
                             post_failed = true;
                             EXIT_ASSUMPTION
                         }
-                        None if run.sim.is_some() => 0,
+                        None if run.sim.is_some() => r.continued.first().map_or(0, |cv| continued_exit(&cv.outcome, true)),
                         None => {
                             success = true;
-                            // TLC's optimistic estimate of a fingerprint collision.
-                            let (n, g) = (r.stats.distinct as f64, r.stats.generated as f64);
-                            let p = n * (g - n).max(0.0) / 2f64.powi(64);
-                            out::info(
-                                code::TLC_SUCCESS,
-                                &format!(
-                                    "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = {}",
-                                    out::probability(p)
-                                ),
-                            );
-                            0
+                            if let Some(first) = r.continued.first() {
+                                continued_exit(&first.outcome, false)
+                            } else {
+                                // TLC's optimistic estimate of a fingerprint collision.
+                                let (n, g) = (r.stats.distinct as f64, r.stats.generated as f64);
+                                let p = n * (g - n).max(0.0) / 2f64.powi(64);
+                                out::info(
+                                    code::TLC_SUCCESS,
+                                    &format!(
+                                        "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = {}",
+                                        out::probability(p)
+                                    ),
+                                );
+                                0
+                            }
                         }
                     }
                 }
@@ -182,11 +244,30 @@ fn trace<'a, T: Tier>(
     // (No behavior for a failure on an initial state: TLC shows the state.)
     let state_only = r.in_init && matches!(r.outcome, Outcome::InvariantViolated(_) | Outcome::Error(_))
         || matches!(r.outcome, Outcome::InitPropertyViolated(_));
-    if let Some(note) = &r.trace_note {
+    if state_only {
+        if let Some(note) = &r.trace_note {
+            println!("{note}");
+        }
+    } else {
+        print_trace::<T>(&r.trace, saved_trace, r.trace_note.as_deref(), incomplete, view);
+    }
+    incomplete
+}
+
+/// Render a single counterexample behavior (with optional trace note and
+/// incomplete successor) via `view`.
+fn print_trace<T: Tier>(
+    steps: &[tlx_runtime::TraceStep<T::State>],
+    saved_trace: Option<&SavedTrace>,
+    trace_note: Option<&str>,
+    incomplete: Option<(Option<u32>, &String)>,
+    view: &live::TraceView<T::State>,
+) {
+    if let Some(note) = trace_note {
         println!("{note}");
     }
-    let trace_len = saved_trace.map_or(r.trace.len(), |s| s.len());
-    if trace_len > 0 && !state_only {
+    let trace_len = saved_trace.map_or(steps.len(), |s| s.len());
+    if trace_len > 0 {
         out::error(code::TLC_BEHAVIOR_UP_TO_THIS_POINT, "The behavior up to this point is:");
         let mut text = String::new();
         if let Some(saved) = saved_trace {
@@ -196,19 +277,18 @@ fn trace<'a, T: Tier>(
                 text += &view.step_values(i, &view.label(*action), vals, prev, next, *action);
             }
         } else {
-            for (i, step) in r.trace.iter().enumerate() {
-                let prev = i.checked_sub(1).and_then(|p| r.trace.get(p)).map(|t| &t.state);
-                let next = r.trace.get(i + 1).map(|t| &t.state);
+            for (i, step) in steps.iter().enumerate() {
+                let prev = i.checked_sub(1).and_then(|p| steps.get(p)).map(|t| &t.state);
+                let next = steps.get(i + 1).map(|t| &t.state);
                 text += &view.step(i, &view.label(step.action), &step.state, prev, next, step.action);
             }
         }
         // The incomplete successor ends the behavior.
-        if let (None, Some((Some(a), state))) = (&r.trace_note, incomplete) {
+        if let (None, Some((Some(a), state))) = (trace_note, incomplete) {
             text += &out::state(trace_len + 1, &view.label(Some(a)), state);
         }
         print!("{text}");
     }
-    incomplete
 }
 
 /// Final simulation/search statistics and the finish message. Simulation's

@@ -12,11 +12,6 @@
    "reason": "documented difference docs/compat.md D-19 (\\cdot follows the TLA+ definition)"
   },
   {
-   "id": "ContinueTest",
-   "result": "unknown",
-   "reason": "TLC command-line option -continue (outside the contract)"
-  },
-  {
    "id": "DepthFirstDieHardTest",
    "result": "unknown",
    "reason": "TLC command-line option -dfid (outside the contract)"
@@ -36,16 +31,6 @@
    "result": "timeout",
    "reason": "tlx's interpreter needs ~40 s CPU (SYMMETRY: canonicalizing every state over 48 permutations dominates; TLC 18 s, tlx -compile 7 s): a timeout under load",
    "flaky": true
-  },
-  {
-   "id": "DistributedDoInitFunctorInvariantContinueTest",
-   "result": "unknown",
-   "reason": "TLC command-line option -continue (outside the contract)"
-  },
-  {
-   "id": "DoInitFunctorInvariantContinueTest",
-   "result": "unknown",
-   "reason": "TLC command-line option -continue (outside the contract)"
   },
   {
    "id": "Github648Test",

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::explore::{Outcome, Report, Stats, TraceStep};
+use crate::explore::{ContinuedViolation, Outcome, Report, Stats, TraceStep};
 use crate::live::{set_current_action, set_generating, set_has_states, CurrentAction};
 use crate::model::Model;
 use crate::stats::T;
@@ -46,6 +46,10 @@ pub struct SimOptions {
     /// Generation mode (TLC's `-generate`): the successors of an action are
     /// computed with random choices (see `live::generating`).
     pub generate: bool,
+    /// `-continue`: record continuable behavior violations (invariant, action
+    /// property, deadlock, temporal property) and keep simulating up to
+    /// `traces` instead of stopping on the first violation.
+    pub continue_on_violation: bool,
 }
 
 /// The phase of a simulation a progress report is about.
@@ -130,6 +134,7 @@ struct Shared<'a, M: Model> {
     diameter: AtomicU64,
     welford: AtomicU64,
     failure: Mutex<Option<(Outcome, Vec<TraceStep<M::State>>)>>,
+    continued: Mutex<Vec<ContinuedViolation<M::State>>>,
     on_progress: &'a (dyn Fn(SimProgress) + Sync),
     check_trace: Option<&'a TraceCheck<'a, M::State>>,
     start: Instant,
@@ -145,6 +150,12 @@ impl<M: Model> Shared<'_, M> {
             *f = Some((outcome, trace));
         }
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Record a continued violation (`-continue`) without stopping workers.
+    fn record_continued(&self, outcome: Outcome, trace: Vec<TraceStep<M::State>>) {
+        let trace = without_stuttering(self.model, trace);
+        self.continued.lock().push(ContinuedViolation { outcome, trace, trace_note: None, in_init: false });
     }
 
     fn stopped(&self) -> bool {
@@ -198,6 +209,7 @@ pub fn simulate<'a, M: Model>(
         trace,
         trace_note: None,
         trace_store_full: false,
+        continued: Vec::new(),
         elapsed: start.elapsed(),
         in_init: true,
         live_graph: None,
@@ -270,6 +282,7 @@ pub fn simulate<'a, M: Model>(
         diameter: AtomicU64::new(0),
         welford: AtomicU64::new(0),
         failure: Mutex::new(None),
+        continued: Mutex::new(Vec::new()),
         on_progress,
         check_trace,
         start,
@@ -305,6 +318,7 @@ pub fn simulate<'a, M: Model>(
     stats.generated = sh.generated.load(Ordering::Relaxed);
     stats.depth = sh.diameter.load(Ordering::Relaxed) as u32;
     let (outcome, trace) = sh.failure.into_inner().unwrap_or((Outcome::Ok, Vec::new()));
+    let continued = sh.continued.into_inner();
     set_current_action(None);
     Report {
         stats,
@@ -312,6 +326,7 @@ pub fn simulate<'a, M: Model>(
         trace,
         trace_note: None,
         trace_store_full: false,
+        continued,
         elapsed: start.elapsed(),
         in_init: false,
         live_graph: None,
@@ -423,7 +438,7 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
     let nactions = m.action_names().len();
     // The generator of the random choices within actions (generation mode).
     let mut gen = rng.next_u64();
-    for _ in 0..sh.opts.traces {
+    'traces: for _ in 0..sh.opts.traces {
         if sh.stopped() {
             return;
         }
@@ -467,6 +482,10 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
                             if let Some((t, a)) = t {
                                 trace.push(TraceStep { state: t, action: Some(a) });
                             }
+                            if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
+                                sh.record_continued(outcome, trace);
+                                continue 'traces;
+                            }
                             return sh.fail(outcome, trace);
                         }
                     }
@@ -492,6 +511,10 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
             drop(unit_ends);
             if next.is_empty() {
                 if sh.opts.check_deadlock {
+                    if sh.opts.continue_on_violation {
+                        sh.record_continued(Outcome::Deadlock, trace);
+                        continue 'traces;
+                    }
                     return sh.fail(Outcome::Deadlock, trace);
                 }
                 break;
@@ -519,6 +542,10 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
                 // (The counterexample of a violation is rendered already;
                 // after an error, TLC shows the behavior.)
                 let trace = if matches!(outcome, Outcome::Error(_)) { trace } else { Vec::new() };
+                if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
+                    sh.record_continued(outcome, trace);
+                    continue 'traces;
+                }
                 return sh.fail(outcome, trace);
             }
         }

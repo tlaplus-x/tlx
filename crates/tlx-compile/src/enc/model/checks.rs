@@ -122,11 +122,11 @@ impl EncModel {
         Ok(())
     }
 
-    /// The first invariant violated by `s`, if any (`check_invariants`).
+    /// The first invariant at or after `start` violated by `s`, if any.
     #[inline(never)]
-    pub(super) fn invariants_violated(&self, s: &EState) -> Result<Option<usize>, ModelError> {
+    pub(super) fn invariants_violated_from(&self, s: &EState, start: usize) -> Result<Option<usize>, ModelError> {
         let decoded = OnceCell::new();
-        for i in 0..self.base.invariant_names().len() {
+        for i in start..self.base.invariant_names().len() {
             let span = stats::span();
             let (holds, path) = self.predicate(
                 PredAt { idx: i, s, t: None, level: s.level, inject: true },
@@ -142,13 +142,18 @@ impl EncModel {
         Ok(None)
     }
 
-    /// GC-aware `invariants_violated`: retries only the failing invariant `i`
+    /// GC-aware `invariants_violated_from`: retries only the failing invariant `i`
     /// across `collect(force_drop_archive)` so earlier invariants' committed
     /// side effects (`TLCSet`, `PrintT`) are never replayed.
     #[inline(never)]
-    pub(super) fn invariants_violated_gc(&self, s: &EState, collect: &mut dyn FnMut(bool) -> bool) -> Result<Option<usize>, ModelError> {
+    pub(super) fn invariants_violated_from_gc(
+        &self,
+        s: &EState,
+        start: usize,
+        collect: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<Option<usize>, ModelError> {
         let decoded = OnceCell::new();
-        for i in 0..self.base.invariant_names().len() {
+        for i in start..self.base.invariant_names().len() {
             let span = stats::span();
             let (holds, path) = self.predicate_gc(
                 PredAt { idx: i, s, t: None, level: s.level, inject: true },

@@ -3,7 +3,7 @@
 //! States are not kept; a trace is rebuilt by re-executing the model along
 //! the fingerprint chain (as TLC does).
 
-use super::{Outcome, TraceStep};
+use super::{ContinuedViolation, Outcome, TraceStep};
 use crate::io::{IoError, Spill, SpillVec};
 use crate::model::{GcEvent, Model, ModelError, StoreGc};
 
@@ -129,6 +129,8 @@ pub(super) fn rebuild_trace<M: Model>(
     at: LogRef,
     outcome: &Outcome,
     store_gc: Option<&dyn StoreGc<M::State>>,
+    extra_traces: &[ContinuedViolation<M::State>],
+    continue_on_violation: bool,
 ) -> Result<TraceBuild<M::State>, IoError> {
     let mut fps = Vec::new();
     let mut cur = at;
@@ -142,18 +144,29 @@ pub(super) fn rebuild_trace<M: Model>(
     let started = std::time::Instant::now();
     if let Some(gc) = store_gc {
         // Sweep dead handles left behind by the completed search before replay
-        // begins so trace reconstruction starts with the full store budget.
-        let _ = gc.collect(&mut |_| Ok(()));
+        // begins so trace reconstruction starts with the full store budget,
+        // while keeping any already-rebuilt continued violation traces rooted.
+        collect_replay(gc, &[], &[], extra_traces, &[]);
     }
-    let rebuilt = if model.coarse_fingerprint() { replay_classes(model, &fps, outcome, store_gc) } else { replay(model, &fps, store_gc) };
+    let rebuilt = if model.coarse_fingerprint() {
+        replay_classes(model, &fps, outcome, store_gc, extra_traces, continue_on_violation)
+    } else {
+        replay(model, &fps, store_gc, extra_traces)
+    };
     crate::stats::set("trace reconstruction", crate::stats::Metric::Secs(started.elapsed().as_secs_f64()));
     Ok(rebuilt)
 }
 
 /// Reclaim transient value-store allocations during single-threaded trace
-/// reconstruction, keeping `trace`, `prefix`, `extra`, and any buffered
-/// thread-local emit handles rooted.
-fn collect_replay<S>(gc: &dyn StoreGc<S>, trace: &[TraceStep<S>], prefix: &[TraceStep<S>], extra: &[&S]) -> bool {
+/// reconstruction, keeping `trace`, `prefix`, `extra_traces`, `extra`, and any
+/// buffered thread-local emit handles rooted.
+fn collect_replay<S>(
+    gc: &dyn StoreGc<S>,
+    trace: &[TraceStep<S>],
+    prefix: &[TraceStep<S>],
+    extra_traces: &[ContinuedViolation<S>],
+    extra: &[&S],
+) -> bool {
     let mut tls = Vec::new();
     gc.take_thread_roots(&mut tls);
     gc.collect(&mut |mark| {
@@ -162,6 +175,11 @@ fn collect_replay<S>(gc: &dyn StoreGc<S>, trace: &[TraceStep<S>], prefix: &[Trac
         }
         for step in prefix {
             gc.mark_state(&step.state, mark);
+        }
+        for cv in extra_traces {
+            for step in &cv.trace {
+                gc.mark_state(&step.state, mark);
+            }
         }
         for s in extra {
             gc.mark_state(s, mark);
@@ -180,18 +198,24 @@ fn replay_pred<S, T>(
     store_gc: Option<&dyn StoreGc<S>>,
     trace: &[TraceStep<S>],
     prefix: &[TraceStep<S>],
+    extra_traces: &[ContinuedViolation<S>],
     extra: &[&S],
     f: impl FnOnce(&mut dyn FnMut(bool) -> bool) -> Result<T, ModelError>,
 ) -> Result<T, ModelError> {
     if let Some(gc) = store_gc {
-        f(&mut |_| collect_replay(gc, trace, prefix, extra))
+        f(&mut |_| collect_replay(gc, trace, prefix, extra_traces, extra))
     } else {
         f(&mut |_| false)
     }
 }
 
 /// Re-execute a chain whose fingerprints identify concrete states.
-fn replay<M: Model>(model: &M, fps: &[u64], store_gc: Option<&dyn StoreGc<M::State>>) -> TraceBuild<M::State> {
+fn replay<M: Model>(
+    model: &M,
+    fps: &[u64],
+    store_gc: Option<&dyn StoreGc<M::State>>,
+    extra_traces: &[ContinuedViolation<M::State>],
+) -> TraceBuild<M::State> {
     let Some((&first, rest)) = fps.split_first() else {
         return TraceBuild::Unavailable;
     };
@@ -208,7 +232,7 @@ fn replay<M: Model>(model: &M, fps: &[u64], store_gc: Option<&dyn StoreGc<M::Sta
             }
             GcEvent::Collect { .. } => {
                 let extra: Vec<&M::State> = found.iter().collect();
-                collect_replay(gc, &[], &[], &extra)
+                collect_replay(gc, &[], &[], extra_traces, &extra)
             }
         });
         if let Err(e) = res {
@@ -231,7 +255,7 @@ fn replay<M: Model>(model: &M, fps: &[u64], store_gc: Option<&dyn StoreGc<M::Sta
         let mut next = None;
         if let Some(gc) = store_gc {
             if gc.needs_gc() {
-                collect_replay(gc, &trace, &[], &[]);
+                collect_replay(gc, &trace, &[], extra_traces, &[]);
             }
             let prev = &trace.last().unwrap().state;
             for a in 0..model.action_names().len() as u32 {
@@ -245,7 +269,7 @@ fn replay<M: Model>(model: &M, fps: &[u64], store_gc: Option<&dyn StoreGc<M::Sta
                     }
                     GcEvent::Collect { .. } => {
                         let extra: Vec<&M::State> = next.as_ref().map(|(s, _)| s).into_iter().collect();
-                        collect_replay(gc, &trace, &[], &extra)
+                        collect_replay(gc, &trace, &[], extra_traces, &extra)
                     }
                 }) {
                     Ok(go) => go,
@@ -285,7 +309,14 @@ fn replay<M: Model>(model: &M, fps: &[u64], store_gc: Option<&dyn StoreGc<M::Sta
 /// log. Alternatives are re-enumerated, retaining only hashes of previously
 /// tried concrete states rather than buffering an entire class of states.
 /// All extra work happens after failure; search-time logging is unchanged.
-fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc: Option<&dyn StoreGc<M::State>>) -> TraceBuild<M::State> {
+fn replay_classes<M: Model>(
+    model: &M,
+    fps: &[u64],
+    outcome: &Outcome,
+    store_gc: Option<&dyn StoreGc<M::State>>,
+    extra_traces: &[ContinuedViolation<M::State>],
+    continue_on_violation: bool,
+) -> TraceBuild<M::State> {
     use crate::live::{self, CurrentPath, PathNode};
     use std::hash::{Hash, Hasher};
     use std::sync::Arc;
@@ -301,7 +332,7 @@ fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc:
     loop {
         if let Some(gc) = store_gc {
             if gc.needs_gc() {
-                collect_replay(gc, &trace, &prefix, &[]);
+                collect_replay(gc, &trace, &prefix, extra_traces, &[]);
             }
         }
         let depth = trace.len();
@@ -319,7 +350,7 @@ fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc:
                 }
                 let step = TraceStep { state: s, action };
                 if terminal {
-                    match matches_outcome(model, prev, &step, outcome, store_gc, &trace, &prefix) {
+                    match matches_outcome(model, prev, &step, outcome, store_gc, &trace, &prefix, extra_traces, continue_on_violation) {
                         Ok(true) => {}
                         Ok(false) => return true,
                         Err(e) => {
@@ -328,7 +359,7 @@ fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc:
                         }
                     }
                 } else {
-                    let admitted = replay_pred(store_gc, &trace, &prefix, &[&step.state], |c| match prev {
+                    let admitted = replay_pred(store_gc, &trace, &prefix, extra_traces, &[&step.state], |c| match prev {
                         None => model.constraint_gc(&step.state, c),
                         Some(p) => crate::model::admits_gc(model, p, &step.state, c),
                     });
@@ -361,7 +392,7 @@ fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc:
                         for a in 0..model.action_names().len() as u32 {
                             let go = model.action_successors_gc(prev, a, &mut |ev| match ev {
                                 GcEvent::Emit(s, act) => consider(s, Some(act)),
-                                GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, &[]),
+                                GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, extra_traces, &[]),
                             });
                             match go {
                                 Ok(true) => {}
@@ -372,7 +403,7 @@ fn replay_classes<M: Model>(model: &M, fps: &[u64], outcome: &Outcome, store_gc:
                         }
                     } else if let Err(e) = model.init_states_gc(&mut |ev| match ev {
                         GcEvent::Emit(s, _) => consider(s, None),
-                        GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, &[]),
+                        GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, extra_traces, &[]),
                     }) {
                         if e.is_store_full() {
                             return Some(e);
@@ -426,13 +457,14 @@ fn replay_expand<M: Model>(
     store_gc: Option<&dyn StoreGc<M::State>>,
     trace: &[TraceStep<M::State>],
     prefix: &[TraceStep<M::State>],
+    extra_traces: &[ContinuedViolation<M::State>],
     mut on_succ: impl FnMut() -> bool,
 ) -> Result<(), ModelError> {
     if let Some(gc) = store_gc {
         for a in 0..model.action_names().len() as u32 {
             let go = model.action_successors_gc(s, a, &mut |ev| match ev {
                 GcEvent::Emit(_, _) => on_succ(),
-                GcEvent::Collect { .. } => collect_replay(gc, trace, prefix, &[s]),
+                GcEvent::Collect { .. } => collect_replay(gc, trace, prefix, extra_traces, &[s]),
             })?;
             if !go {
                 break;
@@ -449,6 +481,7 @@ fn replay_expand<M: Model>(
 /// failing and non-failing states. Constraints may reject the last state
 /// (TLC still checks it), but an evaluation error precedes property checks.
 /// Returns `Err(e)` only on value-store budget exhaustion (`e.is_store_full()`).
+#[allow(clippy::too_many_arguments)]
 fn matches_outcome<M: Model>(
     model: &M,
     prev: Option<&M::State>,
@@ -457,11 +490,13 @@ fn matches_outcome<M: Model>(
     store_gc: Option<&dyn StoreGc<M::State>>,
     trace: &[TraceStep<M::State>],
     prefix: &[TraceStep<M::State>],
+    extra_traces: &[ContinuedViolation<M::State>],
+    continue_on_violation: bool,
 ) -> Result<bool, ModelError> {
     use crate::model::ErrorContext;
     let s = &last.state;
     let extra = [s];
-    let admitted = replay_pred(store_gc, trace, prefix, &extra, |c| match prev {
+    let admitted = replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| match prev {
         None => model.constraint_gc(s, c),
         Some(p) => crate::model::admits_gc(model, p, s, c),
     });
@@ -482,11 +517,26 @@ fn matches_outcome<M: Model>(
         if let Err(e) = admitted {
             return Ok(e == *expected);
         }
-        if check_err(replay_pred(store_gc, trace, prefix, &extra, |c| model.check_invariants_gc(s, c)).map(|_| ()))? {
+        if prev.is_none() && continue_on_violation {
+            let mut start = 0;
+            loop {
+                match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_from_gc(s, start, c)) {
+                    Ok(None) => break,
+                    Ok(Some(i)) => start = i + 1,
+                    Err(e) if e.is_store_full() => return Err(e),
+                    Err(e) => {
+                        if e == *expected {
+                            return Ok(true);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if check_err(replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_gc(s, c)).map(|_| ()))? {
             return Ok(true);
         }
         if let Some(p) = prev {
-            if check_err(replay_pred(store_gc, trace, prefix, &extra, |c| model.check_transition_gc(p, s, c)).map(|_| ()))? {
+            if check_err(replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_transition_gc(p, s, c)).map(|_| ()))? {
                 return Ok(true);
             }
         } else if check_err(model.check_init_property(s).map(|_| ()))? {
@@ -496,28 +546,61 @@ fn matches_outcome<M: Model>(
             return Ok(false);
         }
         return with_last_path(model, last, || {
-            check_err(replay_expand(model, s, store_gc, trace, prefix, || true).map_err(|e| e.in_next_state()))
+            check_err(replay_expand(model, s, store_gc, trace, prefix, extra_traces, || true).map_err(|e| e.in_next_state()))
         });
     }
     if admitted.is_err() {
         return Ok(false);
     }
     match outcome {
-        Outcome::InvariantViolated(name) => match replay_pred(store_gc, trace, prefix, &extra, |c| model.check_invariants_gc(s, c)) {
-            Ok(Some(i)) => Ok(model.invariant_names().get(i) == Some(name)),
-            Ok(None) => Ok(false),
-            Err(e) if e.is_store_full() => Err(e),
-            Err(_) => Ok(false),
-        },
-        Outcome::InitPropertyViolated(name) => match replay_pred(store_gc, trace, prefix, &extra, |c| model.check_invariants_gc(s, c)) {
-            Ok(None) => Ok(model.check_init_property(s).ok().flatten().as_ref() == Some(name)),
-            Ok(Some(_)) => Ok(false),
-            Err(e) if e.is_store_full() => Err(e),
-            Err(_) => Ok(false),
-        },
+        Outcome::InvariantViolated(name) if prev.is_none() && continue_on_violation => {
+            let Some(target) = model.invariant_names().iter().position(|n| n == name) else {
+                return Ok(false);
+            };
+            let mut start = 0;
+            while start <= target {
+                match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_from_gc(s, start, c)) {
+                    Ok(Some(i)) if i == target => return Ok(true),
+                    Ok(Some(i)) if i < target => start = i + 1,
+                    Ok(_) => return Ok(false),
+                    Err(e) if e.is_store_full() => return Err(e),
+                    Err(_) => return Ok(false),
+                }
+            }
+            Ok(false)
+        }
+        Outcome::InvariantViolated(name) => {
+            match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_gc(s, c)) {
+                Ok(Some(i)) => Ok(model.invariant_names().get(i) == Some(name)),
+                Ok(None) => Ok(false),
+                Err(e) if e.is_store_full() => Err(e),
+                Err(_) => Ok(false),
+            }
+        }
+        Outcome::InitPropertyViolated(name) => {
+            if continue_on_violation {
+                let mut start = 0;
+                loop {
+                    match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_from_gc(s, start, c)) {
+                        Ok(None) => break,
+                        Ok(Some(i)) => start = i + 1,
+                        Err(e) if e.is_store_full() => return Err(e),
+                        Err(_) => return Ok(false),
+                    }
+                }
+                Ok(model.check_init_property(s).ok().flatten().as_ref() == Some(name))
+            } else {
+                match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_invariants_gc(s, c)) {
+                    Ok(None) => Ok(model.check_init_property(s).ok().flatten().as_ref() == Some(name)),
+                    Ok(Some(_)) => Ok(false),
+                    Err(e) if e.is_store_full() => Err(e),
+                    Err(_) => Ok(false),
+                }
+            }
+        }
         Outcome::ActionPropertyViolated(name) => match prev {
             None => Ok(false),
-            Some(p) => match replay_pred(store_gc, trace, prefix, &extra, |c| model.check_transition_gc(p, s, c)) {
+            Some(p) => match replay_pred(store_gc, trace, prefix, extra_traces, &extra, |c| model.check_transition_gc(p, s, c)) {
                 Ok(Some(i)) => Ok(model.action_property_names().get(i) == Some(name)),
                 Ok(None) => Ok(false),
                 Err(e) if e.is_store_full() => Err(e),
@@ -530,7 +613,7 @@ fn matches_outcome<M: Model>(
             }
             with_last_path(model, last, || {
                 let mut enabled = false;
-                match replay_expand(model, s, store_gc, trace, prefix, || {
+                match replay_expand(model, s, store_gc, trace, prefix, extra_traces, || {
                     enabled = true;
                     false
                 }) {

@@ -585,6 +585,32 @@ pub trait Model: Sync {
         self.check_invariants(s)
     }
 
+    /// Like `check_invariants`, starting at invariant `start` (used by
+    /// `-continue` to check every invariant on an initial state).
+    fn check_invariants_from(&self, s: &Self::State, start: usize) -> Result<Option<usize>, ModelError> {
+        if start == 0 {
+            self.check_invariants(s)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// GC-aware `check_invariants_from`: retries only the failing invariant
+    /// across `collect(force_drop_archive)`.
+    fn check_invariants_from_gc(
+        &self,
+        s: &Self::State,
+        start: usize,
+        collect: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<Option<usize>, ModelError> {
+        if start == 0 {
+            self.check_invariants_gc(s, collect)
+        } else {
+            let _ = collect;
+            self.check_invariants_from(s, start)
+        }
+    }
+
     /// A key of `s` (whose fingerprint is `fp`) for `check_invariants`, when
     /// that is a pure function of the state (no output, registers, random
     /// choices, ...): states with equal keys get the same result. The

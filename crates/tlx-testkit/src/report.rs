@@ -141,6 +141,7 @@ mod tests {
             ],
             trace_note: None,
             trace_store_full: false,
+            continued: Vec::new(),
             elapsed: r.elapsed,
             in_init: false,
             live_graph: r.live_graph,

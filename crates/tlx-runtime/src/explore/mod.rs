@@ -96,6 +96,9 @@ pub struct Options {
     pub coverage: bool,
     /// ... and report them periodically during the search.
     pub coverage_report: Option<CoverageReport>,
+    /// `-continue`: record invariant and action-property violations and
+    /// continue exploring instead of stopping on the first violation.
+    pub continue_on_violation: bool,
 }
 
 /// Periodic progress reports during the search (TLC reports after 3
@@ -133,6 +136,7 @@ impl Default for Options {
             checkpoint: None,
             coverage: false,
             coverage_report: None,
+            continue_on_violation: false,
         }
     }
 }
@@ -264,6 +268,17 @@ pub struct TraceStep<S> {
     pub action: Option<u32>,
 }
 
+/// A violation recorded and skipped under `-continue`.
+#[derive(Clone, Debug)]
+pub struct ContinuedViolation<S> {
+    pub outcome: Outcome,
+    pub trace: Vec<TraceStep<S>>,
+    pub trace_note: Option<String>,
+    /// True when the violation was reported on an initial state (TLC shows the
+    /// state alone rather than a behavior).
+    pub in_init: bool,
+}
+
 #[derive(Debug)]
 pub struct Report<S> {
     pub stats: Stats,
@@ -280,6 +295,9 @@ pub struct Report<S> {
     /// own a deferred checkpoint (including after a secondary `find_error`
     /// search) preserve it for recovery with a larger `-maxmem`.
     pub trace_store_full: bool,
+    /// Violations recorded and continued past under `-continue`, in discovery
+    /// order.
+    pub continued: Vec<ContinuedViolation<S>>,
     pub elapsed: Duration,
     /// The failure happened while computing (or checking) the initial
     /// states (TLC then reports no statistics).
@@ -330,6 +348,29 @@ fn fp_set_full(seen: &FpSet) -> Failure {
 /// A failure and the log entry of the state at which it occurred.
 type Failure = (Outcome, LogRef);
 
+/// State payload kept for a continued violation (`-continue`) whose target
+/// state is not in the layout-miss archive (e.g. a state outside `CONSTRAINT`
+/// or an action-property violation targeting an already-seen state), so
+/// `ResumePoint::transcode` + `resume_phase` can rewrite its trace-log
+/// fingerprint to the widened layout.
+pub(super) enum UnarchivedState<S> {
+    Words { words: Box<[u64]>, depth: u32, fp: u64 },
+    Obj(S),
+}
+
+/// An un-reconstructed continued violation recorded during BFS under `-continue`.
+pub(super) struct ContinuedRecord<S> {
+    pub(super) outcome: Outcome,
+    pub(super) at: LogRef,
+    /// Depth of the level being expanded when this violation was recorded
+    /// (`0` for initial-state violations, `task.depth` for successors,
+    /// `depth - 1` for `order::resolve_kept`).
+    pub(super) expand_level: u32,
+    pub(super) in_init: bool,
+    pub(super) state_depth: u32,
+    pub(super) unarchived: Option<UnarchivedState<S>>,
+}
+
 struct Shared<'m, M: Model> {
     model: &'m M,
     opts: &'m Options,
@@ -349,6 +390,8 @@ struct Shared<'m, M: Model> {
     init_distinct: AtomicU64,
     start: Instant,
     failure: Mutex<Option<Failure>>,
+    /// Violations recorded and continued past under `-continue`.
+    continued: Mutex<Vec<ContinuedRecord<M::State>>>,
     /// The level-synchronous search (several workers).
     levels: Levels,
     /// Choosing the representatives of the fingerprint classes in BFS
@@ -555,6 +598,42 @@ impl<M: Model> Shared<'_, M> {
         self.control().stop();
     }
 
+    /// Record a violation skipped under `-continue`, keeping an unarchived
+    /// target state payload while layout-miss archiving is active so
+    /// `ResumePoint::transcode` + `resume_phase` can rewrite its trace-log
+    /// fingerprint across layout widenings.
+    pub(super) fn record_continued(
+        &self,
+        outcome: Outcome,
+        at: LogRef,
+        expand_level: u32,
+        in_init: bool,
+        state_depth: u32,
+        unarchived: Option<&M::State>,
+    ) {
+        let unarchived = if self.retention.on && !self.retention.off() {
+            unarchived.map(|s| match self.model.caps().codec() {
+                Some(codec) => {
+                    let mut words = vec![0u64; codec.words()];
+                    let fp = codec.encode(s, &mut words);
+                    UnarchivedState::Words { words: words.into_boxed_slice(), depth: state_depth, fp }
+                }
+                None => UnarchivedState::Obj(s.clone()),
+            })
+        } else {
+            None
+        };
+        self.continued.lock().push(ContinuedRecord { outcome, at, expand_level, in_init, state_depth, unarchived });
+    }
+
+    /// Release any unarchived state payloads held for layout-miss resume once
+    /// archiving has been disabled.
+    fn clear_continued_unarchived(&self) {
+        for rec in self.continued.lock().iter_mut() {
+            rec.unarchived = None;
+        }
+    }
+
     /// Serve the safepoint requests `req`: every active worker is parked
     /// (see `safepoint`).
     fn serve_safepoint(&self, req: u32, crew: &Crew<'_>) {
@@ -609,6 +688,7 @@ impl<M: Model> Shared<'_, M> {
                 slot.lock().archive = None;
             }
             self.frontier.clear_staged_archiving();
+            self.clear_continued_unarchived();
         }
         let res = match self.run_store_gc(gc, keep_archive) {
             Ok(r) => r,
@@ -624,6 +704,7 @@ impl<M: Model> Shared<'_, M> {
                 slot.lock().archive = None;
             }
             self.frontier.clear_staged_archiving();
+            self.clear_continued_unarchived();
             if let Err(e) = self.run_store_gc(gc, false) {
                 self.store_gc_epoch.fetch_add(1, Ordering::Release);
                 self.fail(Outcome::Io(e), NO_PARENT);
@@ -671,6 +752,16 @@ impl<M: Model> Shared<'_, M> {
                         visit(crate::queue::StateRef::Obj(s));
                     }
                 }
+                if include_archive {
+                    for rec in self.continued.lock().iter() {
+                        if let Some(u) = &rec.unarchived {
+                            match u {
+                                UnarchivedState::Words { words, .. } => visit(crate::queue::StateRef::Words(words)),
+                                UnarchivedState::Obj(st) => visit(crate::queue::StateRef::Obj(st)),
+                            }
+                        }
+                    }
+                }
                 for p in self.live_pre.lock().iter() {
                     p.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
                 }
@@ -708,6 +799,16 @@ impl<M: Model> Shared<'_, M> {
                     for &s in extra {
                         visit(crate::queue::StateRef::Obj(s));
                     }
+                    if include_archive {
+                        for rec in self.continued.lock().iter() {
+                            if let Some(u) = &rec.unarchived {
+                                match u {
+                                    UnarchivedState::Words { words, .. } => visit(crate::queue::StateRef::Words(words)),
+                                    UnarchivedState::Obj(st) => visit(crate::queue::StateRef::Obj(st)),
+                                }
+                            }
+                        }
+                    }
                     for p in self.live_pre.lock().iter() {
                         p.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
                     }
@@ -725,11 +826,13 @@ impl<M: Model> Shared<'_, M> {
         }
         if !keep_archive {
             seed.stop_archiving();
+            self.clear_continued_unarchived();
         }
         let res = run(seed, keep_archive)?;
         if keep_archive && Self::should_drop_archive(&res, false) {
             self.retention.drop_archive();
             seed.stop_archiving();
+            self.clear_continued_unarchived();
             let _ = run(seed, false)?;
         }
         crate::stats::add_secs("value store GC", t0.elapsed());
@@ -923,7 +1026,14 @@ impl<M: Model> Shared<'_, M> {
         if !r.on || r.off() || self.frontier.archive_spilling() {
             return false;
         }
-        self.frontier.spill_archive() || r.drop_archive()
+        if self.frontier.spill_archive() {
+            return true;
+        }
+        if r.drop_archive() {
+            self.clear_continued_unarchived();
+            return true;
+        }
+        false
     }
 
     /// Register the components' gauges with the budget.
@@ -1169,6 +1279,38 @@ impl<M: Model> live::Source for Shared<'_, M> {
     }
 }
 
+/// Check initial state `s` (logged at `at`): invariants (every invariant in
+/// order under `-continue`, stopping at the first otherwise), then the
+/// state-predicate parts of `PROPERTY` (always non-continuable).
+fn check_init_state_gc<M: Model>(
+    shared: &Shared<'_, M>,
+    s: &M::State,
+    at: LogRef,
+    unarchived: Option<&M::State>,
+    collect: &mut dyn FnMut(bool) -> bool,
+) -> Option<Failure> {
+    let model = shared.model;
+    if !shared.opts.continue_on_violation {
+        return init_failure_gc(model, s, at, collect);
+    }
+    let mut start = 0;
+    loop {
+        match model.check_invariants_from_gc(s, start, collect) {
+            Ok(None) => break,
+            Ok(Some(i)) => {
+                shared.record_continued(Outcome::InvariantViolated(model.invariant_names()[i].clone()), at, 0, true, 1, unarchived);
+                start = i + 1;
+            }
+            Err(e) => return Some((Outcome::Error(e.on_initial_state(model, s)), at)),
+        }
+    }
+    match model.check_init_property(s) {
+        Ok(None) => None,
+        Ok(Some(p)) => Some((Outcome::InitPropertyViolated(p), at)),
+        Err(e) => Some((Outcome::Error(e.on_initial_state(model, s)), at)),
+    }
+}
+
 /// The failure, if any, of checking initial state `s` (logged at `at`):
 /// invariants, then the state-predicate parts of the properties.
 fn init_failure_gc<M: Model>(model: &M, s: &M::State, at: LogRef, collect: &mut dyn FnMut(bool) -> bool) -> Option<Failure> {
@@ -1390,7 +1532,11 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                 }
                 let mut io_err = None;
                 err = if let Some(gc) = shared.store_gc {
-                    let f = init_failure_gc(model, &s, lr, &mut |force_drop| match shared.gc_store_exclusive(seed, &[&s], force_drop) {
+                    let f = check_init_state_gc(shared, &s, lr, Some(&s), &mut |force_drop| match shared.gc_store_exclusive(
+                        seed,
+                        &[&s],
+                        force_drop,
+                    ) {
                         Ok(()) => true,
                         Err(io) => {
                             io_err = Some(io);
@@ -1406,7 +1552,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                         f
                     }
                 } else {
-                    init_failure_gc(model, &s, lr, &mut |_| false)
+                    check_init_state_gc(shared, &s, lr, Some(&s), &mut |_| false)
                 };
                 return keep_enumerating(&err, &observed, stopped);
             }
@@ -1456,7 +1602,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                     if observed.is_none() {
                         let mut io_err = None;
                         err = if let Some(gc) = shared.store_gc {
-                            let f = init_failure_gc(model, &t, lr, &mut |force_drop| match shared.gc_store_exclusive(
+                            let f = check_init_state_gc(shared, &t, lr, None, &mut |force_drop| match shared.gc_store_exclusive(
                                 seed,
                                 &[&t],
                                 force_drop,
@@ -1476,7 +1622,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                                 f
                             }
                         } else {
-                            init_failure_gc(model, &t, lr, &mut |_| false)
+                            check_init_state_gc(shared, &t, lr, None, &mut |_| false)
                         };
                     }
                     if err.is_none() && shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
@@ -1515,9 +1661,18 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
     // invariant violated by an initial state): an error the model raises
     // in an initial state it would have generated later is not reached.
     if err.is_none() {
-        generated?;
-        if let Some(e) = observed {
-            return Err(e);
+        if let Err(e) = generated {
+            if !shared.continued.lock().is_empty() {
+                err = Some((Outcome::Error(e), NO_PARENT));
+            } else {
+                return Err(e);
+            }
+        } else if let Some(e) = observed {
+            if !shared.continued.lock().is_empty() {
+                err = Some((Outcome::Error(e), NO_PARENT));
+            } else {
+                return Err(e);
+            }
         }
     }
     if let Some(o) = &shared.order {

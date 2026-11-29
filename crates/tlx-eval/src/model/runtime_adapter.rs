@@ -91,9 +91,13 @@ impl Model for InterpModel {
     }
 
     fn check_invariants(&self, s: &State) -> Result<Option<usize>, ModelError> {
+        self.check_invariants_from(s, 0)
+    }
+
+    fn check_invariants_from(&self, s: &State, start: usize) -> Result<Option<usize>, ModelError> {
         let cache = DefCache::over(self.memo(s), None);
         let cx = Ctx::state(&s.vals, s.level).with_cache(&cache);
-        for i in 0..self.invariants.len() {
+        for i in start..self.invariants.len() {
             let span = stats::span();
             let holds = self.invariant_holds(i, &cx);
             span.invariant(i, stats::Path::Interp);

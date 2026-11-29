@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use tlx_value::ser::Writer;
 
-use super::manifest::{FpSection, Manifest};
+use super::manifest::{FpSection, Manifest, ManifestContinued};
 use super::{
     chunked, AfterCommit, CkptRun, Event, Job, JobOut, Out, Part, Segments, ABORT_EXIT, CHUNK_BYTES, K_ARCHIVE, K_EDGES, K_FPSET,
     K_MANIFEST, K_MODEL, K_QUEUE, K_TRACE, MANIFEST, TABLE_PARTS_PER_WORKER, TABLE_PART_SLOTS,
@@ -16,7 +16,7 @@ use super::{
 use crate::explore::history::Shard;
 use crate::explore::resume::BaseCounters;
 use crate::explore::worker::WorkerState;
-use crate::explore::Shared;
+use crate::explore::{Outcome, Shared, UnarchivedState};
 use crate::io::durable::DirCommit;
 use crate::io::{checkpoint_dirs, Spill};
 use crate::model::Model;
@@ -290,6 +290,36 @@ impl<M: Model> Shared<'_, M> {
             outdegree,
             coverage: self.coverage_counts(),
         };
+        let codec = model.caps().codec();
+        let mut ck_buf = Vec::new();
+        let continued: Vec<ManifestContinued> = self
+            .continued
+            .lock()
+            .iter()
+            .filter_map(|rec| {
+                let (kind, name) = match &rec.outcome {
+                    Outcome::InvariantViolated(n) => (0u8, n.clone()),
+                    Outcome::ActionPropertyViolated(n) => (1u8, n.clone()),
+                    _ => return None,
+                };
+                let (words, fp) = match (&rec.unarchived, archive, codec) {
+                    (Some(UnarchivedState::Words { words, fp, .. }), true, Some(cd)) => {
+                        (cd.checkpoint_words(words, &mut ck_buf).to_vec(), *fp)
+                    }
+                    _ => (Vec::new(), 0),
+                };
+                Some(ManifestContinued {
+                    kind,
+                    name,
+                    at: rec.at,
+                    expand_level: rec.expand_level,
+                    in_init: rec.in_init,
+                    state_depth: rec.state_depth,
+                    words,
+                    fp,
+                })
+            })
+            .collect();
         let m = Manifest {
             number: c.number(),
             identity: c.ck.cfg.identity.clone(),
@@ -303,7 +333,7 @@ impl<M: Model> Shared<'_, M> {
             archive,
             edges,
             pre_level: self.live_pre.lock().iter().map(|p| p.depth() + 1).max().unwrap_or(0),
-            words: model.caps().codec().map_or(0, |c| c.words()),
+            words: codec.map_or(0, |c| c.words()),
             fp_sections,
             queue_files,
             streams,
@@ -311,6 +341,7 @@ impl<M: Model> Shared<'_, M> {
             model_files: names,
             snapshots: ps.into_iter().map(|p| p.snapshot).collect(),
             main: model.caps().main_snapshot()?,
+            continued,
         };
         // (The bytes written: not those linked.)
         let linked = c.prev.lock().as_ref().map_or(0, |p| p.linked.load(Ordering::Relaxed));

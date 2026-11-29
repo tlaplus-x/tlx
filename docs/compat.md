@@ -242,10 +242,12 @@ This is the single source for known limitations ([design.md](design.md) and
   eager cup copies the interval), without TLC's memory cost for `1..2147483646`. For homogeneous
   explicit sets, `\cup`, `\cap` and `\` enforce `-maxSetSize` on canonical distinct elements rather
   than imitating TLC's mutable in-place `SetEnumValue.normalize()` aliasing (D-35).
-- **Command line** (outside the contract, section 2): TLC's `-continue`,
+- **Command line** (outside the contract, section 2): TLC's `-dfid`,
   `-fp`, `-lncheck`, `-terse` and others are not implemented and give a usage error
   (exit code 2); `-cleanup` and `-noGenerateSpecTE` are accepted without effect; no `*_TTrace_*`
-  files are written. `-inv` / `-invlevel` synthetic expressions report deterministic
+  files are written. Under `-continue`, when the search finishes with continued violations (and no
+  later stopping failure), tlx omits TLC's `"No error has been found."` line and exits with the
+  first continued violation's status rather than 0. `-inv` / `-invlevel` synthetic expressions report deterministic
   `__DebuggerExpr__N` names (rather than TLC's wall-clock millisecond suffix) and enforce the same
   0-arity, state-level, and startup constant-`FALSE` checks as `.cfg` invariants. Implemented with limits: `-coverage` is action-level only (D-12), `-checkpoint`
   works only at BFS level boundaries and `-recover` accepts only checkpoints written by the same tlx

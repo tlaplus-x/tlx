@@ -155,8 +155,9 @@ fn prerun_shapes_inner(
     let mut obs = Observed { watch: Watch::new(base, defs), chosen: None };
     if faithful {
         let reuse = search.filter(|o| reuse_ok(base, o));
+        let continue_on_violation = search.is_some_and(|o| o.continue_on_violation);
         let live = live_makes_strings(base, &strings);
-        return faithful_prerun(base, &chooser, obs, max_states, &within, hints, reuse, live);
+        return faithful_prerun(base, &chooser, obs, max_states, &within, hints, reuse, live, continue_on_violation);
     }
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
@@ -212,6 +213,7 @@ fn faithful_prerun<'a>(
     hints: &Hints,
     reuse: Option<&Options>,
     live: bool,
+    continue_on_violation: bool,
 ) -> Result<Prerun, ModelError> {
     // (Its report needs the behavior graph if the search records one.)
     let reuse = reuse.filter(|_| live || !base.records_live_edges());
@@ -222,8 +224,14 @@ fn faithful_prerun<'a>(
     // the order of the strings it creates; their shapes are observed, as
     // they were before the pre-run became the search.)
     let opts = match reuse {
-        Some(o) => Options { workers: 1, check_deadlock: o.check_deadlock, fp: o.fp, ..Options::default() },
-        None => Options { workers: 1, check_deadlock: false, ..Options::default() },
+        Some(o) => Options {
+            workers: 1,
+            check_deadlock: o.check_deadlock,
+            fp: o.fp,
+            continue_on_violation: o.continue_on_violation,
+            ..Options::default()
+        },
+        None => Options { workers: 1, check_deadlock: false, continue_on_violation, ..Options::default() },
     };
     let r = explore_observed(base, &opts, &watcher);
     if let Some(o) = reuse {
