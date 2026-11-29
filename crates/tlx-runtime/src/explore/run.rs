@@ -137,6 +137,7 @@ pub(super) fn prepare<'m, M: Model>(
         init_distinct: AtomicU64::new(0),
         start,
         failure: Mutex::new(None),
+        continued: Mutex::new(Vec::new()),
         levels: Levels::new(nworkers),
         order,
         retention: Retention::new(retain),

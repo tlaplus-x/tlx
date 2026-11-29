@@ -21,7 +21,7 @@ use super::frontier::{Local, Task};
 use super::order::Positions;
 use super::tracelog::{split_log_ref, TraceLog, NO_PARENT};
 use super::worker::{WorkerOut, WorkerState};
-use super::{fp_set_full, InitResult, Outcome, OutdegreeHist, Shared, Stats};
+use super::{fp_set_full, ContinuedRecord, ContinuedViolation, InitResult, Outcome, OutdegreeHist, Shared, Stats, UnarchivedState};
 use crate::io::{IoError, Spill};
 use crate::mem::Component;
 use crate::model::{Model, ModelError};
@@ -61,6 +61,8 @@ pub struct ResumePoint<S> {
     /// The disk layer, if the archive went to disk (so does the re-encoded
     /// archive).
     spill: Option<Spill>,
+    /// Continued violations (`-continue`) recorded before level `level`.
+    continued: Vec<ContinuedRecord<S>>,
 }
 
 /// What a resumed or recovered search starts from: the counters of the
@@ -185,7 +187,7 @@ impl<S> ResumePoint<S> {
     where
         S: Send,
     {
-        let ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill } = self;
+        let ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued } = self;
         let archive = parallel_map(archive, threads, |abort, blocks| {
             let mut out = Vec::with_capacity(blocks.len());
             for b in blocks {
@@ -196,7 +198,25 @@ impl<S> ResumePoint<S> {
             }
             Ok(out)
         })?;
-        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill })
+        let continued = continued
+            .into_iter()
+            .map(|rec| {
+                let unarchived = match rec.unarchived {
+                    Some(UnarchivedState::Obj(s)) => Some(UnarchivedState::Obj(f(s)?)),
+                    Some(UnarchivedState::Words { words, depth, fp }) => Some(UnarchivedState::Words { words, depth, fp }),
+                    None => None,
+                };
+                Ok(ContinuedRecord {
+                    outcome: rec.outcome,
+                    at: rec.at,
+                    expand_level: rec.expand_level,
+                    in_init: rec.in_init,
+                    state_depth: rec.state_depth,
+                    unarchived,
+                })
+            })
+            .collect::<Result<Vec<_>, E>>()?;
+        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
     }
 
     /// Re-encode every encoded state with `f(words, depth, out)`, which
@@ -213,7 +233,8 @@ impl<S> ResumePoint<S> {
     where
         S: Send,
     {
-        let ResumePoint { archive, words: old_words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill } = self;
+        let ResumePoint { archive, words: old_words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, mut continued } =
+            self;
         let f = &f;
         let m = &mem;
         let sp = spill.as_ref();
@@ -252,7 +273,15 @@ impl<S> ResumePoint<S> {
             }
             Ok(blocks)
         })?;
-        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill })
+        let mut out = vec![0u64; words];
+        for rec in &mut continued {
+            if let Some(UnarchivedState::Words { words: old, depth, fp }) = &mut rec.unarchived {
+                let new_fp = f(old, *depth, &mut out).map_err(TranscodeError::Encode)?;
+                *old = out.clone().into_boxed_slice();
+                *fp = new_fp;
+            }
+        }
+        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
     }
 }
 
@@ -365,6 +394,7 @@ pub(super) fn resume_point<S>(
     seg_bytes: usize,
     positions: Option<Arc<Positions>>,
     spill: Option<Spill>,
+    continued: Vec<ContinuedRecord<S>>,
 ) -> ResumePoint<S> {
     // All workers expand the same level (level-synchronous search, or a
     // single worker's BFS order): the deepest level any was expanding.
@@ -383,6 +413,9 @@ pub(super) fn resume_point<S>(
     // (Without the next level's states, drained at the end with the
     // current level's in a level-synchronous search.)
     let archive = outs.into_iter().map(|o| o.archive.unwrap_or_default().into_iter().filter(|b| b.depth() <= level).collect()).collect();
+    // Discard violations recorded while expanding `level` (or deeper): those
+    // states will be re-expanded after resume and rediscovered cleanly.
+    let continued = continued.into_iter().filter(|c| c.expand_level < level).collect();
     let base = BaseCounters {
         init_generated: stats.init_generated,
         init_distinct: stats.init_distinct,
@@ -391,7 +424,7 @@ pub(super) fn resume_point<S>(
         outdegree,
         coverage,
     };
-    ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill }
+    ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued }
 }
 
 /// Resume from `c`: its states are distinct; those of its last level go to
@@ -407,7 +440,7 @@ pub(super) fn resume_phase<M: Model>(
 ) -> InitResult {
     let model = shared.model;
     c.base.restore_init(shared, stats);
-    let ResumePoint { archive, words, mut logs, level, positions, .. } = c;
+    let ResumePoint { archive, words, mut logs, level, positions, mut continued, .. } = c;
     // The states of the first level, in order (choosing representatives in
     // BFS order without the stopped search's positions).
     let mut seq = Vec::new();
@@ -504,6 +537,23 @@ pub(super) fn resume_phase<M: Model>(
             return Ok((logs, Some(failure)));
         }
     }
+    let keep_unarchived = shared.retention.on && !shared.retention.off();
+    for rec in &mut continued {
+        if let Some(u) = &rec.unarchived {
+            let fp = match u {
+                UnarchivedState::Words { fp, .. } => *fp,
+                UnarchivedState::Obj(s) => model.fingerprint(s),
+            };
+            let (w, i) = split_log_ref(rec.at);
+            if let Err(e) = logs[w].set_fp(i, fp) {
+                return Ok((logs, Some((Outcome::Io(e.0), NO_PARENT))));
+            }
+        }
+        if !keep_unarchived {
+            rec.unarchived = None;
+        }
+    }
+    *shared.continued.lock() = continued;
     if let Some(p) = &shared.paths {
         found.sort_by_key(|&(depth, ..)| depth);
         let mut p = p.lock();
@@ -580,11 +630,12 @@ pub(super) fn record_archived<'m, M: Model>(
     pre: Vec<Pre<M::State>>,
     threads: usize,
     block_bytes: usize,
+    extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<Vec<EdgeRec<'m, M::State>>, ModelError> {
     if let Some(gc) = model.caps().gc {
         // (The search printed what these states print.)
         model.caps().replaying(true);
-        let res = record_archived_gc(model, atoms, pre, block_bytes, gc);
+        let res = record_archived_gc(model, atoms, pre, block_bytes, gc, extra_traces);
         model.caps().replaying(false);
         return res.map(|rec| vec![rec]);
     }
@@ -611,12 +662,13 @@ pub(super) fn record_archived<'m, M: Model>(
 }
 
 /// Reclaim value-store nodes during pre-resume edge reconstruction, keeping
-/// every unconsumed `Pre` batch, any active in-flight states, and pending
-/// thread-local emit handles rooted.
+/// every unconsumed `Pre` batch, any already-rebuilt continued traces, any
+/// active in-flight states, and pending thread-local emit handles rooted.
 fn collect_pre<M: Model>(
     model: &M,
     gc: &dyn crate::model::StoreGc<M::State>,
     remaining: &[Pre<M::State>],
+    extra_traces: &[ContinuedViolation<M::State>],
     extra: &[&M::State],
 ) -> Result<(), ModelError> {
     let mut tls = Vec::new();
@@ -631,6 +683,11 @@ fn collect_pre<M: Model>(
                 crate::queue::StateRef::Words(w) => gc.mark_words(w, mark),
             })
             .map_err(|e| e.0)?;
+        }
+        for cv in extra_traces {
+            for step in &cv.trace {
+                gc.mark_state(&step.state, mark);
+            }
         }
         for s in extra {
             gc.mark_state(s, mark);
@@ -653,8 +710,9 @@ fn record_archived_gc<'m, M: Model>(
     pre: Vec<Pre<M::State>>,
     block_bytes: usize,
     gc: &'m dyn crate::model::StoreGc<M::State>,
+    extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<EdgeRec<'m, M::State>, ModelError> {
-    collect_pre(model, gc, &pre, &[])?;
+    collect_pre(model, gc, &pre, extra_traces, &[])?;
     let mut rec = EdgeRec::new(atoms, block_bytes);
     let mut prev = XorPrev::new(model.caps().codec().map_or(0, |c| c.words()));
     let mut cache = SegCache::default();
@@ -666,7 +724,7 @@ fn record_archived_gc<'m, M: Model>(
                 let depth = b.depth();
                 b.records(&mut cache, &mut prev, |log, fp, w| {
                     let s = codec.decode(w, depth, fp);
-                    record_state_gc(model, gc, &mut rec, &s, fp, (depth == 1).then_some(log), remaining)
+                    record_state_gc(model, gc, &mut rec, &s, fp, (depth == 1).then_some(log), remaining, extra_traces)
                 })
                 .map_err(|e| ModelError::new(e.0))??;
             }
@@ -680,6 +738,7 @@ fn record_archived_gc<'m, M: Model>(
                         model.fingerprint(&t.state),
                         (t.depth == 1).then_some(t.log),
                         remaining,
+                        extra_traces,
                     )?;
                 }
             }
@@ -690,6 +749,7 @@ fn record_archived_gc<'m, M: Model>(
 
 /// GC-aware `record_state`: expands `s` via `action_successors_gc`, checks
 /// `admits_gc`, and retries `EdgeRec::{successor, end}` across value-store GC.
+#[allow(clippy::too_many_arguments)]
 fn record_state_gc<M: Model>(
     model: &M,
     gc: &dyn crate::model::StoreGc<M::State>,
@@ -698,15 +758,16 @@ fn record_state_gc<M: Model>(
     fp: u64,
     init: Option<u64>,
     remaining: &[Pre<M::State>],
+    extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<(), ModelError> {
     if gc.needs_gc() {
-        collect_pre(model, gc, remaining, &[s])?;
+        collect_pre(model, gc, remaining, extra_traces, &[s])?;
     }
     rec.begin();
     let mut err: Option<ModelError> = None;
     for a in 0..model.action_names().len() as u32 {
         let go = model.action_successors_gc(s, a, &mut |ev| match ev {
-            crate::model::GcEvent::Collect { .. } => match collect_pre(model, gc, remaining, &[s]) {
+            crate::model::GcEvent::Collect { .. } => match collect_pre(model, gc, remaining, extra_traces, &[s]) {
                 Ok(()) => true,
                 Err(e) => {
                     err = Some(e);
@@ -715,13 +776,14 @@ fn record_state_gc<M: Model>(
             },
             crate::model::GcEvent::Emit(t, act) => {
                 let mut gc_err = None;
-                let in_model = crate::model::admits_gc(model, s, &t, &mut |_| match collect_pre(model, gc, remaining, &[s, &t]) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        gc_err = Some(e);
-                        false
-                    }
-                });
+                let in_model =
+                    crate::model::admits_gc(model, s, &t, &mut |_| match collect_pre(model, gc, remaining, extra_traces, &[s, &t]) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            gc_err = Some(e);
+                            false
+                        }
+                    });
                 if let Some(e) = gc_err {
                     err = Some(e);
                     return false;
@@ -740,7 +802,7 @@ fn record_state_gc<M: Model>(
                 let mut edge_res = rec.successor(s, &t, tfp, act, in_model);
                 if matches!(&edge_res, Err(e) if e.is_store_full()) {
                     for stage in crate::model::StoreGcRetry::STAGES {
-                        if let Err(e) = collect_pre(model, gc, remaining, &[s, &t]) {
+                        if let Err(e) = collect_pre(model, gc, remaining, extra_traces, &[s, &t]) {
                             err = Some(e);
                             return false;
                         }
@@ -784,7 +846,7 @@ fn record_state_gc<M: Model>(
     let mut end_res = rec.end(s, fp, init);
     if matches!(&end_res, Err(e) if e.is_store_full()) {
         for stage in crate::model::StoreGcRetry::STAGES {
-            collect_pre(model, gc, remaining, &[s])?;
+            collect_pre(model, gc, remaining, extra_traces, &[s])?;
             let _fb = stage.transient_fallback.then(|| super::TransientFallbackGuard::enter(gc));
             end_res = rec.end(s, fp, init);
             if !matches!(&end_res, Err(e) if e.is_store_full()) {

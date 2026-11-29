@@ -36,7 +36,15 @@ pub(crate) fn print_sim_progress(p: &SimProgress) {
 /// `-simulate`: random behaviors, with the interpreter or (`-compile`) the
 /// compiled tier.
 pub(crate) fn run(a: &Args, model: InterpModel, traces: u64, seed: u64, check_deadlock: bool, started: Instant) -> ExitCode {
-    let opts = tlx_runtime::SimOptions { workers: a.workers, check_deadlock, traces, depth: a.depth, seed, generate: a.generate };
+    let opts = tlx_runtime::SimOptions {
+        workers: a.workers,
+        check_deadlock,
+        traces,
+        depth: a.depth,
+        seed,
+        generate: a.generate,
+        continue_on_violation: a.continue_on_violation,
+    };
     let init_printed = AtomicBool::new(false);
     if a.compile {
         // A layout miss restarts the simulation (with the same seed).

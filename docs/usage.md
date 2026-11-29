@@ -379,7 +379,7 @@ parses the modules in `Spec.tla` without resolving imports, reading a configurat
 model checking (exits 0 on success, 1 on syntax errors, and 2 on argument or file errors). All
 options and defaults are listed in [configuration.md](configuration.md); `tlx check -h` and
 `tlx optimize -h` print the same lists. An unknown option (including TLC options tlx does not
-implement, such as `-continue`) prints a usage line and exits with 2.
+implement, such as `-dfid`) prints a usage line and exits with 2.
 
 | You want to | Use |
 |---|---|
@@ -1042,9 +1042,9 @@ Command-line options are not part of the compatibility contract, but tlx follows
 
 | TLC option | In tlx |
 |---|---|
-| `-config`, `-workers`, `-deadlock`, `-inv`, `-invlevel`, `-postCondition`, `-depth`, `-seed`, `-simulate`, `-generate`, `-dump`, `-dumpTrace`, `-view`, `-difftrace`, `-coverage`, `-tool`, `-nowarning`, `-fpmem`, `-fpbits`, `-maxSetSize`, `-checkpoint`, `-recover`, `-metadir`, `-h` | implemented with TLC's meaning (restrictions: `-simulate` has no `file=`; `-dump` has no `constrained`; `-dumpTrace` has only `json` and `tla`; `-coverage` is action-level only) |
+| `-config`, `-workers`, `-deadlock`, `-continue`, `-inv`, `-invlevel`, `-postCondition`, `-depth`, `-seed`, `-simulate`, `-generate`, `-dump`, `-dumpTrace`, `-view`, `-difftrace`, `-coverage`, `-tool`, `-nowarning`, `-fpmem`, `-fpbits`, `-maxSetSize`, `-checkpoint`, `-recover`, `-metadir`, `-h` | implemented with TLC's meaning (restrictions: `-simulate` has no `file=`; `-dump` has no `constrained`; `-dumpTrace` has only `json` and `tla`; `-coverage` is action-level only) |
 | `-cleanup`, `-noGenerateSpecTE` | accepted, no effect |
-| `-continue`, `-fp`, `-terse`, `-userFile`, `-dfid`, `-lncheck`, `-debugger`, ... | not implemented; usage error, exit code 2 |
+| `-fp`, `-terse`, `-userFile`, `-dfid`, `-lncheck`, `-debugger`, ... | not implemented; usage error, exit code 2 |
 | `-DTLA-Library` | `-I dir` or `TLX_PATH` |
 
 tlx-only options: `-I`, `-progress`, `-compile`, `-interp`, `-tlc`, `-optimize`, `-proofdir`,

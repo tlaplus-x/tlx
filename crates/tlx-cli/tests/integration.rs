@@ -26,6 +26,7 @@ mod cli_formulas;
 mod compile_point_bugs;
 mod config;
 mod constrained_reductions;
+mod continue_opt;
 mod coverage;
 mod diagnostics;
 mod dump_trace;
@@ -91,6 +92,7 @@ fn all_test_files_registered() {
         "compile_point_bugs",
         "config",
         "constrained_reductions",
+        "continue_opt",
         "coverage",
         "diagnostics",
         "dump_trace",

@@ -316,7 +316,15 @@ fn worker_panic_aborts_simulation() {
         let msg = panic_message(move || {
             let m = Counters::new(1000, None, 2);
             let pm = Panicky { inner: &m, at: (3, 2), fired: Default::default() };
-            let opts = tlx_runtime::SimOptions { workers, check_deadlock: false, traces: u64::MAX, depth: 100, seed: 1, generate: false };
+            let opts = tlx_runtime::SimOptions {
+                workers,
+                check_deadlock: false,
+                traces: u64::MAX,
+                depth: 100,
+                seed: 1,
+                generate: false,
+                continue_on_violation: false,
+            };
             tlx_runtime::simulate(&pm, &opts, &|_| {}, None);
         });
         assert_eq!(msg.as_deref(), Some("injected panic at (3, 2)"), "{workers} workers");

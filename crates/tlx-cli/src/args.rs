@@ -16,6 +16,9 @@ pub(crate) struct Args {
     pub(crate) config: Option<PathBuf>,
     pub(crate) workers: usize,
     pub(crate) no_deadlock: bool,
+    /// `-continue`: continue checking after invariant / action-property
+    /// violations (and after behavior violations in simulation).
+    pub(crate) continue_on_violation: bool,
     pub(crate) includes: Vec<PathBuf>,
     /// `TLX_CLASSPATH`: module directories searched after the built-in
     /// standard and community modules (TLC's classpath).
@@ -242,6 +245,7 @@ impl Args {
             checkpoint: self.checkpointer.clone(),
             coverage: false,
             coverage_report: None,
+            continue_on_violation: self.continue_on_violation,
         }
     }
 }
@@ -296,6 +300,7 @@ pub(crate) fn parse_args() -> Args {
         config: None,
         workers: 1,
         no_deadlock: false,
+        continue_on_violation: false,
         includes: Vec::new(),
         classpath: Vec::new(),
         cli_invariants: Vec::new(),
@@ -363,6 +368,7 @@ pub(crate) fn parse_args() -> Args {
             }
             // Like TLC: `-deadlock` turns deadlock checking OFF.
             "-deadlock" => a.no_deadlock = true,
+            "-continue" => a.continue_on_violation = true,
             "-I" => a.includes.push(opt_value(&x, it.next(), |v| Some(PathBuf::from(v)))),
             "-progress" => a.progress = true,
             "-tool" => a.tool = true,

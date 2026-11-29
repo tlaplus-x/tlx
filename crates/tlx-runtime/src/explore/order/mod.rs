@@ -913,8 +913,12 @@ impl<M: Model> WorkerState<'_, '_, M> {
             };
             span.end(T::Invariants);
             if let Some((outcome, at)) = f {
-                shared.fail(outcome, at);
-                break;
+                if shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
+                    shared.record_continued(outcome, at, depth - 1, false, depth, None);
+                } else {
+                    shared.fail(outcome, at);
+                    break;
+                }
             }
             if shared.paths.is_some() {
                 let path = shared.paths.as_ref().and_then(|p| p.lock().get(parent));

@@ -17,7 +17,7 @@ use crate::explore::frontier::{Local, Task};
 use crate::explore::order::Positions;
 use crate::explore::resume::{BaseCounters, Pre};
 use crate::explore::tracelog::{TraceLog, NO_PARENT};
-use crate::explore::{fp_set_full, InitResult, Outcome, Shared, Stats};
+use crate::explore::{fp_set_full, ContinuedRecord, InitResult, Outcome, Shared, Stats, UnarchivedState};
 use crate::io::checkpoint_dirs;
 use crate::mem::Component;
 use crate::model::Model;
@@ -333,6 +333,38 @@ fn recover<'m, M: Model>(
         let pre =
             seed.archived().into_iter().flatten().filter(|b| b.depth() < m.pre_level).filter_map(|b| b.share().map(Pre::Block)).collect();
         *shared.live_pre.lock() = pre;
+    }
+    // Restore continued violations (`-continue`) recorded before the checkpoint.
+    if !m.continued.is_empty() {
+        let codec = model.caps().codec();
+        let mut scratch = Vec::new();
+        let mut restored = Vec::with_capacity(m.continued.len());
+        for c in &m.continued {
+            let outcome = match c.kind {
+                0 => Outcome::InvariantViolated(c.name.clone()),
+                1 => Outcome::ActionPropertyViolated(c.name.clone()),
+                k => return Err(format!("corrupt manifest: unknown continued violation kind {k}")),
+            };
+            let unarchived = if !c.words.is_empty() && seed.archiving() {
+                let cd = codec.ok_or_else(|| "corrupt manifest: encoded continued state without codec".to_string())?;
+                if c.words.len() != words {
+                    return Err(format!("corrupt manifest: continued state has {} words, expected {words}", c.words.len()));
+                }
+                let recovered = cd.recover_words(&c.words, &mut scratch).map_err(|e| format!("corrupt continued state: {e}"))?;
+                Some(UnarchivedState::Words { words: recovered.into(), depth: c.state_depth, fp: c.fp })
+            } else {
+                None
+            };
+            restored.push(ContinuedRecord {
+                outcome,
+                at: c.at,
+                expand_level: c.expand_level,
+                in_init: c.in_init,
+                state_depth: c.state_depth,
+                unarchived,
+            });
+        }
+        *shared.continued.lock() = restored;
     }
     // The queued states.
     read_queue(shared, seed, rec)?;

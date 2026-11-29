@@ -25,7 +25,7 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
     if a.checksymmetry {
         return Ok(None);
     }
-    if a.simulate.is_some() || !model.has_behavior {
+    if a.simulate.is_some() || a.continue_on_violation || !model.has_behavior {
         if !a.tlc {
             if a.optimize {
                 crate::proofs::emit(model, a.proofdir.as_deref(), None)?;

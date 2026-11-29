@@ -18,7 +18,7 @@ use super::resume::{record_archived, resume_point, Pre};
 use super::run::Run;
 use super::tracelog::{rebuild_trace, TraceBuild, TraceLog, NO_PARENT};
 use super::worker::WorkerOut;
-use super::{Failure, Options, Outcome, OutdegreeHist, Report, ResumePoint, Shared, Stats, TraceStep};
+use super::{ContinuedRecord, ContinuedViolation, Failure, Options, Outcome, OutdegreeHist, Report, ResumePoint, Shared, Stats, TraceStep};
 use crate::cache_mem;
 use crate::io::IoError;
 use crate::live;
@@ -103,8 +103,21 @@ pub(super) fn finalize<'m, M: Model>(
     let meters = shared.budget.meters();
     let frontier_peak = shared.frontier.peak_bytes().0;
     let mem = search_memory(&shared, levels0, &logs, &outs);
-    let (outcome, trace, mut trace_note, trace_store_full) = failure_report(model, &shared, &logs, failure, results, resumable);
-    let resume = resumable.then(|| keep_resume(&shared, &stats, &base_outdegree, opts, logs, outs));
+    let mut continued_records = std::mem::take(&mut *shared.continued.lock());
+    let (mut continued, cont_io, cont_store_full) = if !resumable && results && !continued_records.is_empty() {
+        rebuild_continued(model, &shared, &logs, std::mem::take(&mut continued_records))
+    } else {
+        (Vec::new(), None, false)
+    };
+    let (mut outcome, trace, mut trace_note, primary_store_full) =
+        failure_report(model, &shared, &logs, failure, results, resumable, &continued);
+    if matches!(outcome, Outcome::Ok) {
+        if let Some(io) = cont_io {
+            outcome = Outcome::Io(io);
+        }
+    }
+    let trace_store_full = primary_store_full || cont_store_full;
+    let resume = resumable.then(|| keep_resume(&shared, &stats, &base_outdegree, opts, logs, outs, continued_records));
     report_memory(&shared, meters, mem, resume.is_some(), logs_spilled);
     // The search ended (it was not killed): its checkpoint goes, unless the
     // model stopped on a recoverable resource limit (e.g. value-store budget),
@@ -120,6 +133,13 @@ pub(super) fn finalize<'m, M: Model>(
                 if let Some(note) = &mut trace_note {
                     note.push_str(", recovering the last checkpoint, which is kept");
                 }
+                for cv in &mut continued {
+                    if let Some(note) = &mut cv.trace_note {
+                        if note.starts_with("trace cannot be reconstructed:") {
+                            note.push_str(", recovering the last checkpoint, which is kept");
+                        }
+                    }
+                }
             }
         }
         if !c.finish_deferred() && (keep || !interrupted) {
@@ -130,9 +150,9 @@ pub(super) fn finalize<'m, M: Model>(
     // logs) are not needed by liveness: freed before it builds its graph.
     let live_witness = shared.periodic.as_ref().and_then(|p| p.witness.lock().take());
     drop(shared);
-    let (mut outcome, mut live_graph) = (outcome, None);
+    let mut live_graph = None;
     if let (Some(atoms), true) = (live_atoms, build_graph) {
-        match live_graph_of(model, atoms, edges, pre, nworkers, opts, exited) {
+        match live_graph_of(model, atoms, edges, pre, nworkers, opts, exited, &continued) {
             Ok(g) => live_graph = g,
             Err(LiveStop::Atom(e)) => live_error = Some(e),
             // (Reading spilled edge logs back failed: the run fails, as
@@ -159,6 +179,7 @@ pub(super) fn finalize<'m, M: Model>(
             trace,
             trace_note,
             trace_store_full,
+            continued,
             elapsed: start.elapsed(),
             in_init,
             live_graph,
@@ -172,6 +193,46 @@ pub(super) fn finalize<'m, M: Model>(
     )
 }
 
+/// Reconstruct traces for all continued violations (`-continue`) recorded
+/// during the search, keeping previously rebuilt traces rooted across GC.
+fn rebuild_continued<'m, M: Model>(
+    model: &'m M,
+    shared: &Shared<'m, M>,
+    logs: &[TraceLog],
+    records: Vec<ContinuedRecord<M::State>>,
+) -> (Vec<ContinuedViolation<M::State>>, Option<String>, bool) {
+    let replay_gc = shared.store_gc;
+    let snapshot = model.coarse_fingerprint().then(|| live::Source::snapshot(shared));
+    let mut out: Vec<ContinuedViolation<M::State>> = Vec::with_capacity(records.len());
+    let mut io_err: Option<String> = None;
+    let mut store_full = false;
+    for rec in records {
+        let rebuilt = if let Some(snap) = &snapshot {
+            live::with_source(snap, || rebuild_trace(model, logs, rec.at, &rec.outcome, replay_gc, &out, true))
+        } else {
+            rebuild_trace(model, logs, rec.at, &rec.outcome, replay_gc, &out, true)
+        };
+        let (trace, trace_note) = match rebuilt {
+            Ok(TraceBuild::Rebuilt(rebuilt)) => {
+                (rebuilt.trace, (!rebuilt.complete).then(|| model.trace_replay_limit().map(str::to_owned)).flatten())
+            }
+            Ok(TraceBuild::Unavailable) => (Vec::new(), None),
+            Ok(TraceBuild::StoreFull(e)) => {
+                store_full = true;
+                (Vec::new(), Some(format!("trace cannot be reconstructed: {}", e.message)))
+            }
+            Err(e) => {
+                if io_err.is_none() {
+                    io_err = Some(format!("{e} (while rebuilding the trace of: {:?})", rec.outcome));
+                }
+                (Vec::new(), None)
+            }
+        };
+        out.push(ContinuedViolation { outcome: rec.outcome, trace, trace_note, in_init: rec.in_init });
+    }
+    (out, io_err, store_full)
+}
+
 /// The outcome of a search and the counterexample of its first failure, if
 /// any: the trace rebuilt along the fingerprint chain (`rebuild_trace`), or
 /// none if generation kept it from being rebuilt whole, or the results are
@@ -183,6 +244,7 @@ fn failure_report<'m, M: Model>(
     failure: Option<Failure>,
     results: bool,
     resumable: bool,
+    extra_traces: &[ContinuedViolation<M::State>],
 ) -> (Outcome, Vec<TraceStep<M::State>>, Option<String>, bool) {
     match failure {
         None => (Outcome::Ok, Vec::new(), None, false),
@@ -192,13 +254,14 @@ fn failure_report<'m, M: Model>(
             // archives are dead; trace reconstruction can sweep leftover search
             // nodes and reclaim transient replay allocations under `store_gc`.
             let replay_gc = (!resumable).then_some(shared.store_gc).flatten();
+            let cont = shared.opts.continue_on_violation;
             let rebuilt = if no_trace || !results {
                 Ok(TraceBuild::Unavailable)
             } else if model.coarse_fingerprint() {
                 let snapshot = live::Source::snapshot(shared);
-                live::with_source(&snapshot, || rebuild_trace(model, logs, at, &o, replay_gc))
+                live::with_source(&snapshot, || rebuild_trace(model, logs, at, &o, replay_gc, extra_traces, cont))
             } else {
-                rebuild_trace(model, logs, at, &o, replay_gc)
+                rebuild_trace(model, logs, at, &o, replay_gc, extra_traces, cont)
             };
             match rebuilt {
                 Ok(TraceBuild::Rebuilt(rebuilt)) => {
@@ -222,6 +285,7 @@ fn keep_resume<'m, M: Model>(
     opts: &Options,
     logs: Vec<TraceLog>,
     outs: Vec<WorkerOut<'m, M::State>>,
+    continued: Vec<ContinuedRecord<M::State>>,
 ) -> ResumePoint<M::State> {
     let words = shared.frontier.words();
     let positions = shared.order.as_ref().map(|o| o.current());
@@ -237,6 +301,7 @@ fn keep_resume<'m, M: Model>(
         opts.queue.seg_bytes,
         positions,
         shared.frontier.archive_spilling().then(|| opts.spill.clone()),
+        continued,
     )
 }
 
@@ -326,6 +391,7 @@ pub(super) fn in_init_failed<'m, M: Model>(run: &Run<'m, M>, e: ModelError) -> R
         trace: Vec::new(),
         trace_note: None,
         trace_store_full: false,
+        continued: Vec::new(),
         elapsed: shared.start.elapsed(),
         in_init: true,
         live_graph: None,
@@ -345,6 +411,7 @@ pub(super) fn in_init_failed<'m, M: Model>(run: &Run<'m, M>, e: ModelError) -> R
 /// explores the state space again), Some(Err) if the graph does not fit in
 /// the memory budget (`-maxmem`); an error reading spilled edge logs back,
 /// or of an atom on a state of `pre`.
+#[allow(clippy::too_many_arguments)]
 fn live_graph_of<'m, M: Model>(
     model: &'m M,
     atoms: &'m (dyn AtomBits<M::State> + Sync),
@@ -353,12 +420,13 @@ fn live_graph_of<'m, M: Model>(
     threads: usize,
     opts: &Options,
     exited: bool,
+    extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<Option<Result<LiveGraph, String>>, LiveStop> {
     let maxmem = opts.maxmem;
     if !pre.is_empty() {
         let t0 = Instant::now();
         let n = pre.iter().map(|p| p.len()).sum::<usize>();
-        match record_archived(model, atoms, pre, threads, opts.queue.seg_bytes) {
+        match record_archived(model, atoms, pre, threads, opts.queue.seg_bytes, extra_traces) {
             Ok(recs) => edges.extend(recs),
             // (Reading the spilled archive back failed: the run fails.)
             Err(e) => return Err(opts.spill.error().map_or(LiveStop::Atom(e), LiveStop::Io)),

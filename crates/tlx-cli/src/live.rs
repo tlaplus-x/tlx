@@ -310,7 +310,7 @@ pub fn find_error<T: Tier>(
     opts: &tlx_runtime::Options,
     early: bool,
     view: &TraceView<T::State>,
-) -> Option<tlx_runtime::Report<T::State>> {
+) -> Option<(tlx_runtime::Report<T::State>, Option<crate::report::SavedTraces>)> {
     let base = m.base();
     let input = base.liveness_input();
     let values = |s: &T::State| m.values(s);
@@ -323,8 +323,11 @@ pub fn find_error<T: Tier>(
     // once: each requests it where TLC does.)
     let found = tlx_runtime::liveness::find_error(m, &input, m, &atoms, opts, early, &|| base.ip.undo_exit());
     base.ip.set_suppress_print(!printing);
-    let found = found?;
-    let Some(fired) = found.fired else { return Some(found.report) };
+    let mut found = found?;
+    let Some(fired) = found.fired else { return Some((found.report, None)) };
+    // Decode any retained `-continue` traces into owned `Value`s before
+    // `fired.result(&input)` sweeps the value store on `m`.
+    let saved = crate::report::SavedTraces::capture(m, &mut found.report);
     // (TLC names the violated properties where its search stopped.)
     crate::report::record_search_stats(base, &found.report);
     let outcome = match rendered(base, fired.result(&input), view, false) {
@@ -333,7 +336,7 @@ pub fn find_error<T: Tier>(
         Liveness::OutOfMemory(message) => tlx_runtime::Outcome::Error(tlx_runtime::ModelError::new(message)),
         Liveness::Holds => unreachable!("a violation"),
     };
-    Some(tlx_runtime::Report { outcome, trace: Vec::new(), ..found.report })
+    Some((tlx_runtime::Report { outcome, trace: Vec::new(), ..found.report }, saved))
 }
 
 #[cfg(test)]

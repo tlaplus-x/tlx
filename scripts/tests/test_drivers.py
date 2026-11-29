@@ -962,8 +962,8 @@ public class %s extends ModelCheckerTestCase {
         self.assertEqual(tlcsuite.match_expected(entries, "Github12Test", "error")["reason"], "group")
         self.assertIsNone(tlcsuite.match_expected(entries, "Slow", "error"))
         self.assertEqual(tlcsuite.match_expected(entries, "Slow", "timeout")["reason"], "load")
-        case = {"args": ["-continue"], "cls": "C"}
-        self.assertIn("-continue", tlcsuite.reason_for(case, {"result": "success"}, {"result": "error"}, ["result"]))
+        case = {"args": ["-dfid"], "cls": "C"}
+        self.assertIn("-dfid", tlcsuite.reason_for(case, {"result": "success"}, {"result": "error"}, ["result"]))
         case = {"args": [], "cls": "C"}
         self.assertEqual(tlcsuite.reason_for(case, {"result": "success"}, {"result": "error", "error": "x\nError: boom\n"}, ["result"]), "TLC success, tlx error (Error: boom)")
         self.assertIn("distinct", tlcsuite.reason_for(case, {"result": "success"}, {"result": "success"}, ["distinct"]))

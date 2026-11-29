@@ -7,7 +7,44 @@ use super::*;
 mod diagnostic;
 mod presentation;
 
-use presentation::report;
+use presentation::{print_continued, report};
+
+/// Pre-decoded trace snapshots captured before a secondary search (`-dump`,
+/// `liveness`, or `live::find_error`) runs on `m` under value-store GC.
+pub(crate) struct SavedTraces {
+    pub(crate) trace: Option<Vec<(Arc<[tlx_value::Value]>, Option<u32>)>>,
+    pub(crate) continued: Option<Vec<Vec<(Arc<[tlx_value::Value]>, Option<u32>)>>>,
+}
+
+impl SavedTraces {
+    pub(crate) fn capture<T: Tier>(m: &T, r: &mut Report<T::State>) -> Option<SavedTraces> {
+        if m.caps().gc.is_none() || (r.trace.is_empty() && r.continued.is_empty()) {
+            return None;
+        }
+        let trace = (!r.trace.is_empty()).then(|| r.trace.drain(..).map(|t| (m.values(&t.state), t.action)).collect());
+        let continued = (!r.continued.is_empty())
+            .then(|| r.continued.iter_mut().map(|cv| cv.trace.drain(..).map(|t| (m.values(&t.state), t.action)).collect()).collect());
+        Some(SavedTraces { trace, continued })
+    }
+
+    pub(crate) fn trace(&self) -> Option<&[(Arc<[tlx_value::Value]>, Option<u32>)]> {
+        self.trace.as_deref()
+    }
+
+    pub(crate) fn continued(&self) -> Option<&[Vec<(Arc<[tlx_value::Value]>, Option<u32>)>]> {
+        self.continued.as_deref()
+    }
+}
+
+/// Print continued initial-state violations when a spec has no Next action
+/// (before emitting `TLC_STATES_AND_NO_NEXT_ACTION`).
+pub(crate) fn print_continued_violations<T: Tier>(m: &T, r: &Report<T::State>, render: tlx_eval::model::StateRenderOpts) {
+    if r.continued.is_empty() {
+        return;
+    }
+    let view = live::TraceView::new(m, "Initial predicate".to_string(), render);
+    print_continued::<T>(r, None, &view);
+}
 
 /// Exit codes (TLC's `EC.ExitStatus`).
 /// VIOLATION_ASSUMPTION: an assumption or the POSTCONDITION is violated.
@@ -63,27 +100,28 @@ pub(crate) struct Sim {
 
 /// After the search: liveness, POSTCONDITION, then the TLC-style report.
 pub(crate) fn finish<T: Tier>(m: &T, r: Report<T::State>, run: &Run) -> ExitCode {
-    finish_with_trace(m, r, None, run)
+    finish_with_traces(m, r, None, run)
 }
 
-/// Like `finish`, preserving a pre-decoded `saved_trace` snapshot taken before
+/// Like `finish`, preserving pre-decoded `saved` trace snapshots taken before
 /// any secondary search on `m` (such as `-dump`).
-pub(crate) fn finish_with_trace<T: Tier>(
-    m: &T,
-    mut r: Report<T::State>,
-    mut saved_trace: Option<Vec<(Arc<[tlx_value::Value]>, Option<u32>)>>,
-    run: &Run,
-) -> ExitCode {
+pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut saved: Option<SavedTraces>, run: &Run) -> ExitCode {
     let base = m.base();
     let init = run.sim.as_ref().map_or_else(|| "Initial predicate".to_string(), |sim| sim.init_label.clone());
     let view = live::TraceView::new(m, init, run.render);
-    explain_incomplete(m, &mut r, saved_trace.as_deref());
+    explain_incomplete(m, &mut r, saved.as_ref().and_then(SavedTraces::trace));
     let recorded = match &r.live_graph {
         Some(Ok(g)) => g.bytes(),
         _ => 0,
     };
     // (Liveness, if any, starts here.)
     let checks = run.sim.is_none() && matches!(r.outcome, Outcome::Ok) && !base.live.is_empty();
+    if checks && saved.is_none() {
+        // Decode any retained traces (including `-continue` violations) into
+        // owned `Value`s before post-search liveness replay can trigger
+        // value-store GC on `m`.
+        saved = SavedTraces::capture(m, &mut r);
+    }
     let guard =
         tlx_runtime::mem::RssGuard::new(if checks { run.opts.as_ref().map_or(usize::MAX, |o| o.maxmem) } else { usize::MAX }, recorded);
     let periodic = r.live_witness.is_some();
@@ -112,11 +150,11 @@ pub(crate) fn finish_with_trace<T: Tier>(
             }
             _ => true,
         };
-        if again && saved_trace.is_none() && !r.trace.is_empty() && m.caps().gc.is_some() {
-            // Decode the original trace into owned `Value`s before `find_error`
+        if again && saved.is_none() {
+            // Decode retained traces into owned `Value`s before `find_error`
             // launches a second search on `m`, whose safepoint GC sweeps the
-            // value store without rooting `r.trace`.
-            saved_trace = Some(r.trace.drain(..).map(|t| (m.values(&t.state), t.action)).collect());
+            // value store without rooting `r.trace` or `r.continued`.
+            saved = SavedTraces::capture(m, &mut r);
         }
         let found = again.then(|| {
             let t0 = Instant::now();
@@ -124,9 +162,9 @@ pub(crate) fn finish_with_trace<T: Tier>(
             stats::phase("liveness: search again (TLC's errors during its search)", t0.elapsed());
             r2
         });
-        if let Some(r2) = found.flatten() {
+        if let Some((r2, saved2)) = found.flatten() {
             r = Report { elapsed: r.elapsed, ..r2 };
-            saved_trace = None;
+            saved = saved2;
             lv = None;
         }
     }
@@ -151,6 +189,13 @@ pub(crate) fn finish_with_trace<T: Tier>(
                         note.push_str(", recovering the last checkpoint, which is kept");
                     }
                 }
+                for cv in &mut r.continued {
+                    if let Some(note) = &mut cv.trace_note {
+                        if note.starts_with("trace cannot be reconstructed:") && !note.contains("recovering the last checkpoint") {
+                            note.push_str(", recovering the last checkpoint, which is kept");
+                        }
+                    }
+                }
             }
         }
         c.finish();
@@ -158,12 +203,13 @@ pub(crate) fn finish_with_trace<T: Tier>(
     let post = postcondition(base, &r, run.sim.is_some());
     // -dumpTrace: TLC writes the counterexample of a violation (not after
     // an evaluation error, and not when trace reconstruction yielded 0 states).
-    let has_trace = saved_trace.as_ref().map_or(!r.trace.is_empty(), |s| !s.is_empty());
+    let saved_trace = saved.as_ref().and_then(SavedTraces::trace);
+    let has_trace = saved_trace.map_or(!r.trace.is_empty(), |s| !s.is_empty());
     let steps: Option<Vec<_>> = (dump_trace::requested()
         && has_trace
         && matches!(r.outcome, Outcome::InvariantViolated(_) | Outcome::ActionPropertyViolated(_) | Outcome::Deadlock))
-    .then(|| match &saved_trace {
-        Some(saved) => saved.clone(),
+    .then(|| match saved_trace {
+        Some(saved) => saved.to_vec(),
         None => r.trace.iter().map(|t| (m.values(&t.state), t.action)).collect(),
     });
     // (And of a liveness violation, the lasso shown.)
@@ -180,7 +226,7 @@ pub(crate) fn finish_with_trace<T: Tier>(
             dump_trace::write_lasso(base, l);
         }
     };
-    report::<T>(r, saved_trace.as_deref(), lv, post, &view, run, &dump)
+    report::<T>(r, saved.as_ref(), lv, post, &view, run, &dump)
 }
 
 /// An incomplete state reported by a compiled tier (by its message only):

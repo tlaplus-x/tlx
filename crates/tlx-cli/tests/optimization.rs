@@ -277,7 +277,7 @@ fn optimize_disables_default_checkpointer_and_rejects_checkpoint_abort_env() {
     let refused =
         tlx_testkit::tlx_default!().check("Counter.tla").args(["-optimize", "-interp"]).env("TLX_CHECKPOINT_ABORT", "1").dir(&dir).run();
     assert_eq!(refused.code, 2, "{}", refused.text());
-    assert!(refused.stderr.contains("without simulation, symmetry diagnostics, coverage or checkpoints"), "{}", refused.text());
+    assert!(refused.stderr.contains("without simulation, -continue, symmetry diagnostics, coverage or checkpoints"), "{}", refused.text());
 
     // Without `-checkpoint`, `-optimize` must not arm the default 30-minute
     // checkpointer (so `TLX_VALUE_STORE=1` sees `opts.checkpoint.is_none()`

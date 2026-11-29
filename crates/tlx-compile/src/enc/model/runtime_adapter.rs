@@ -200,20 +200,33 @@ impl Model for EncModel {
     }
 
     fn check_invariants(&self, s: &EState) -> Result<Option<usize>, ModelError> {
-        self.check_state_model(s);
-        // (Called on every state or step: nothing to do is cheap.)
-        if self.base.invariant_names().is_empty() {
-            return Ok(None);
-        }
-        self.invariants_violated(s)
+        self.check_invariants_from(s, 0)
     }
 
     fn check_invariants_gc(&self, s: &EState, collect: &mut dyn FnMut(bool) -> bool) -> Result<Option<usize>, ModelError> {
+        self.check_invariants_from_gc(s, 0, collect)
+    }
+
+    fn check_invariants_from(&self, s: &EState, start: usize) -> Result<Option<usize>, ModelError> {
         self.check_state_model(s);
-        if self.base.invariant_names().is_empty() {
+        // (Called on every state or step: nothing to do is cheap.)
+        if start >= self.base.invariant_names().len() {
             return Ok(None);
         }
-        self.invariants_violated_gc(s, collect)
+        self.invariants_violated_from(s, start)
+    }
+
+    fn check_invariants_from_gc(
+        &self,
+        s: &EState,
+        start: usize,
+        collect: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<Option<usize>, ModelError> {
+        self.check_state_model(s);
+        if start >= self.base.invariant_names().len() {
+            return Ok(None);
+        }
+        self.invariants_violated_from_gc(s, start, collect)
     }
 
     fn invariant_key(&self, _s: &EState, fp: u64) -> Option<u64> {

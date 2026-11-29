@@ -104,6 +104,7 @@ pub(crate) fn run_identity(
         ("modules".into(), format!("{} files, {spec:016x}", model.ip.prog.files.len())),
         ("configuration".into(), format!("{cfg:016x}")),
         ("deadlock".into(), if check_deadlock { "checked" } else { "not checked" }.into()),
+        ("continue".into(), if a.continue_on_violation { "on" } else { "off" }.into()),
         ("seed".into(), (seed as i64).to_string()),
         ("maxSetSize".into(), tlx_value::limits::max_set_size().to_string()),
         ("symmetry".into(), symmetry.map_or_else(|| "none".to_string(), |s| s.group.clone())),
@@ -126,6 +127,7 @@ pub(crate) fn identity_mismatch(ck: &[(String, String)], now: &[(String, String)
             "cli_postconditions" => "the command-line postconditions (-postCondition) changed since the checkpoint".to_string(),
             "results" => format!("the checkpoint was taken with {} results, this run asks for {v}", old.unwrap_or("other")),
             "deadlock" => format!("deadlock was {} in the checkpointed run, {v} in this one", old.unwrap_or("?")),
+            "continue" => format!("-continue was {} in the checkpointed run, {v} in this one", old.unwrap_or("?")),
             _ => format!("the {k} differs (checkpoint: {}, this run: {v})", old.unwrap_or("none")),
         });
     }

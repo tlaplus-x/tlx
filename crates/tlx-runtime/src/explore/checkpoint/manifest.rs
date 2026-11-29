@@ -7,7 +7,23 @@ use crate::explore::resume::BaseCounters;
 use crate::explore::{OutdegreeHist, OUTDEGREE_BUCKETS};
 
 /// The version of the manifest's contents.
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
+
+/// A continued violation (`-continue`) recorded before the checkpoint.
+#[derive(Clone, Debug)]
+pub(super) struct ManifestContinued {
+    /// 0 = InvariantViolated, 1 = ActionPropertyViolated.
+    pub(super) kind: u8,
+    pub(super) name: String,
+    pub(super) at: u64,
+    pub(super) expand_level: u32,
+    pub(super) in_init: bool,
+    pub(super) state_depth: u32,
+    /// Checkpoint-normalized words of an unarchived encoded state (empty if
+    /// archived, archive disabled, or object-format model).
+    pub(super) words: Vec<u64>,
+    pub(super) fp: u64,
+}
 
 /// A file of the seen set's fingerprints (ascending).
 #[derive(Clone, Debug)]
@@ -62,6 +78,8 @@ pub(super) struct Manifest {
     /// Per worker, `Checkpointed::worker_snapshot`; `Checkpointed::main_snapshot`.
     pub(super) snapshots: Vec<Vec<u8>>,
     pub(super) main: Vec<u8>,
+    /// Continued violations (`-continue`) recorded before this checkpoint.
+    pub(super) continued: Vec<ManifestContinued>,
 }
 
 impl Manifest {
@@ -131,6 +149,20 @@ impl Manifest {
             w.uvar(c);
         }
         w.uvar(u64::from(self.pre_level));
+        w.usize(self.continued.len());
+        for c in &self.continued {
+            w.u8(c.kind);
+            w.str(&c.name);
+            w.uvar(c.at);
+            w.uvar(u64::from(c.expand_level));
+            w.u8(c.in_init as u8);
+            w.uvar(u64::from(c.state_depth));
+            w.usize(c.words.len());
+            for &word in &c.words {
+                w.uvar(word);
+            }
+            w.uvar(c.fp);
+        }
         w.into_bytes()
     }
 
@@ -206,8 +238,28 @@ impl Manifest {
             coverage.push(r.uvar().map_err(e)?);
         }
         let pre_level = r.uvar().map_err(e)?;
-        r.finish().map_err(e)?;
         let small = |v: u64| u32::try_from(v).map_err(|_| "corrupt manifest: a count out of range".to_string());
+        let n = r.count(8).map_err(e)?;
+        let mut continued = Vec::with_capacity(n);
+        for _ in 0..n {
+            let kind = r.u8().map_err(e)?;
+            if kind > 1 {
+                return Err(format!("corrupt manifest: unknown continued violation kind {kind}"));
+            }
+            let name = r.str().map_err(e)?.to_string();
+            let at = r.uvar().map_err(e)?;
+            let expand_level = small(r.uvar().map_err(e)?)?;
+            let in_init = r.u8().map_err(e)? != 0;
+            let state_depth = small(r.uvar().map_err(e)?)?;
+            let nw = r.count(1).map_err(e)?;
+            let mut cwords = Vec::with_capacity(nw);
+            for _ in 0..nw {
+                cwords.push(r.uvar().map_err(e)?);
+            }
+            let fp = r.uvar().map_err(e)?;
+            continued.push(ManifestContinued { kind, name, at, expand_level, in_init, state_depth, words: cwords, fp });
+        }
+        r.finish().map_err(e)?;
         Ok(Manifest {
             number,
             identity,
@@ -236,6 +288,7 @@ impl Manifest {
             model_files,
             snapshots,
             main,
+            continued,
         })
     }
 }

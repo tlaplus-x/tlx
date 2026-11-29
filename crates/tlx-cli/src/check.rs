@@ -14,8 +14,8 @@ use crate::args::{parse_args, Args};
 use crate::out::code;
 use crate::recovery::{checkpointer, identity_mismatch, print_start, run_identity};
 use crate::report::{
-    finish, finish_with_trace, live_branches, Run, EXIT_ASSUMPTION, EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR,
-    EXIT_LIVENESS_EVAL,
+    finish, finish_with_traces, live_branches, print_continued_violations, Run, SavedTraces, EXIT_ASSUMPTION, EXIT_CONFIG_ERROR,
+    EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL,
 };
 use crate::tier::Tier;
 use crate::{autosym, coverage, live, load, out, process, recovery, settings, simulation, stats, symcheck};
@@ -88,6 +88,7 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
     if a.optimize
         && !a.tlc
         && (a.simulate.is_some()
+            || a.continue_on_violation
             || a.checksymmetry
             || a.coverage.is_some()
             || a.recover.is_some()
@@ -96,7 +97,9 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
             || ck_env.1.is_some()
             || ck_env.2.is_some())
     {
-        eprintln!("tlx: -optimize supports exhaustive checking without simulation, symmetry diagnostics, coverage or checkpoints");
+        eprintln!(
+            "tlx: -optimize supports exhaustive checking without simulation, -continue, symmetry diagnostics, coverage or checkpoints"
+        );
         return Err(ExitCode::from(2));
     }
     let ck_interval = a.checkpoint_interval(ck_env.0);
@@ -243,6 +246,7 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
         // (Unless the fingerprint set filled up while computing them: the
         // capacity error is the more accurate report, and `finish` gives it.)
         if r.stats.distinct > 0 && !matches!(r.outcome, Outcome::FpSetFull { .. }) {
+            print_continued_violations(&model, &r, a.render_opts());
             out::error(code::TLC_STATES_AND_NO_NEXT_ACTION, "No next state actions defined to generate successor states from.");
             print_finished(started);
             return ExitCode::from(EXIT_EVAL_ERROR);
@@ -316,12 +320,11 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
             }
         };
         let mut r = r;
-        let saved_trace = if a.dump.is_some() {
-            // Decode any retained trace into owned `Value`s before the dump
-            // search runs on `m` (whose GC/trace rebuild sweeps the store
-            // without rooting `r.trace`).
-            let saved =
-                (!r.trace.is_empty() && m.caps().gc.is_some()).then(|| r.trace.drain(..).map(|t| (m.values(&t.state), t.action)).collect());
+        let saved_traces = if a.dump.is_some() {
+            // Decode any retained traces (including `-continue` violations)
+            // into owned `Value`s before the dump search runs on `m` (whose
+            // GC/trace rebuild sweeps the store without rooting `r`).
+            let saved = SavedTraces::capture(&m, &mut r);
             // The compiled search may restart; dump with a final search
             // (with the interpreter if it misses: it cannot restart).
             let dump_opts = Options { progress: None, coverage: false, coverage_report: None, checkpoint: None, ..opts.clone() };
@@ -334,7 +337,7 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
         } else {
             None
         };
-        return finish_with_trace(&m, r, saved_trace, &run);
+        return finish_with_traces(&m, r, saved_traces, &run);
     }
     print_start(&recovery);
     let r = explore_dumping(&model, &opts, &a.dump, recovery.as_ref());
