@@ -597,3 +597,171 @@ fn failed_ordered_resume_returns_error_without_panicking() {
     assert!(none.is_none());
     assert!(matches!(r2.outcome, Outcome::FpSetFull { .. }), "expected FpSetFull, got {:?}", r2.outcome);
 }
+
+/// Equivariant coarse model (`coarse_fingerprint() == true`,
+/// `representative_order() == false`): swaps of `(a, b)` are exact
+/// automorphisms, so any representative in an orbit yields identical quotient
+/// successors, invariants and deadlock status.
+struct EquivSymModel {
+    n: u32,
+    spin: u32,
+    /// Violate the invariant whenever `a + b == bad_sum`.
+    bad_sum: Option<u32>,
+    /// Trap a layout miss on the first state with `a + b == trap_sum`.
+    trap_sum: Option<u32>,
+    inv: Vec<String>,
+    acts: Vec<String>,
+}
+
+impl EquivSymModel {
+    fn new(n: u32, spin: u32) -> EquivSymModel {
+        EquivSymModel {
+            n,
+            spin,
+            bad_sum: None,
+            trap_sum: None,
+            inv: vec!["SumBound".into()],
+            acts: vec!["IncA".into(), "IncB".into(), "Swap".into()],
+        }
+    }
+}
+
+impl tlx_runtime::Effects for EquivSymModel {
+    fn interrupts(&self, e: &ModelError) -> bool {
+        e.is_layout_miss()
+    }
+    fn resumes(&self, e: &ModelError) -> bool {
+        e.is_layout_miss()
+    }
+}
+
+impl Model for EquivSymModel {
+    type State = (u32, u32);
+    tlx_runtime::model_without_checks!(but coarse_fingerprint);
+
+    fn init_states(&self, out: &mut dyn FnMut((u32, u32))) -> Result<(), ModelError> {
+        out((0, 0));
+        out((1, 0));
+        out((0, 1));
+        Ok(())
+    }
+
+    fn successors(&self, s: &(u32, u32), out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<(), ModelError> {
+        let mut x = s.0 as u64;
+        for i in 0..self.spin {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i as u64));
+        }
+        let (a, b) = *s;
+        if a < self.n && !out((a + 1, b), 0) {
+            return Ok(());
+        }
+        if b < self.n && !out((a, b + 1), 1) {
+            return Ok(());
+        }
+        if a != b {
+            let _ = out((b, a), 2);
+        }
+        Ok(())
+    }
+
+    fn fingerprint(&self, &(a, b): &(u32, u32)) -> u64 {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        (((lo as u64) << 32) | hi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE
+    }
+
+    fn coarse_fingerprint(&self) -> bool {
+        true
+    }
+
+    fn representative_order(&self) -> bool {
+        false
+    }
+
+    fn check_invariants(&self, &(a, b): &(u32, u32)) -> Result<Option<usize>, ModelError> {
+        if self.trap_sum == Some(a + b) {
+            return Err(ModelError::of_kind(tlx_runtime::ErrorKind::LayoutMiss, "injected miss"));
+        }
+        Ok(self.bad_sum.is_some_and(|lim| a + b >= lim).then_some(0))
+    }
+
+    fn invariant_names(&self) -> &[String] {
+        &self.inv
+    }
+
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+
+    fn render(&self, &(a, b): &(u32, u32)) -> String {
+        format!("/\\ a = {a}\n/\\ b = {b}")
+    }
+
+    fn caps(&self) -> tlx_runtime::Caps<'_, (u32, u32)> {
+        tlx_runtime::Caps { effects: Some(self), ..Default::default() }
+    }
+}
+
+/// An equivariant coarse model (`coarse_fingerprint() == true`,
+/// `representative_order() == false`) bypasses `Order` on multi-worker runs
+/// while preserving exact quotient counts, depth, concrete `replay_classes`
+/// counterexamples, layout-miss resumes, and `-coverage` BFS attribution.
+#[test]
+fn equivariant_coarse_model_skips_order_and_preserves_replay_and_coverage() {
+    let m = EquivSymModel::new(16, 800);
+    let one = explore(&m, &opts(1));
+    assert_eq!(one.outcome, Outcome::Ok);
+    for workers in [2, 4, 8] {
+        let r = explore(&m, &opts(workers));
+        assert_eq!(r.outcome, Outcome::Ok, "{workers} workers");
+        assert_eq!(r.stats.distinct, one.stats.distinct, "{workers} workers distinct");
+        assert_eq!(r.stats.depth, one.stats.depth, "{workers} workers depth");
+    }
+
+    // Invariant violation: multi-worker without Order still reconstructs a
+    // valid concrete trace via `replay_classes` (`coarse_fingerprint() == true`).
+    let mut bad = EquivSymModel::new(16, 400);
+    bad.bad_sum = Some(9);
+    let one_bad = explore(&bad, &opts(1));
+    assert_eq!(one_bad.outcome, Outcome::InvariantViolated("SumBound".into()));
+    for workers in [2, 4] {
+        let r = explore(&bad, &opts(workers));
+        assert_eq!(r.outcome, Outcome::InvariantViolated("SumBound".into()), "{workers} workers");
+        assert_eq!(r.trace.len(), one_bad.trace.len(), "{workers} workers shortest trace length");
+        let mut inits = Vec::new();
+        bad.init_states(&mut |s| inits.push(s)).unwrap();
+        assert!(inits.contains(&r.trace[0].state), "trace must start in Init");
+        for win in r.trace.windows(2) {
+            let mut succs = Vec::new();
+            bad.successors(&win[0].state, &mut |t, a| {
+                succs.push((t, a));
+                true
+            })
+            .unwrap();
+            let step = (win[1].state, win[1].action.expect("non-initial action"));
+            assert!(succs.contains(&step), "step {:?} -> {:?} must be a real concrete transition", win[0].state, step);
+        }
+        let last = r.trace.last().unwrap().state;
+        assert_eq!(bad.check_invariants(&last).unwrap(), Some(0));
+    }
+
+    // Layout-miss resume without Order preserves exact counts and depth.
+    let mut trapped = EquivSymModel::new(14, 400);
+    trapped.trap_sum = Some(7);
+    let (r1, rp) = explore_resumable(&trapped, &opts(4), None, Some(usize::MAX));
+    assert!(matches!(&r1.outcome, Outcome::Error(e) if e.is_layout_miss()));
+    let rp = rp.expect("layout miss must return ResumePoint");
+    let plain = EquivSymModel::new(14, 400);
+    let want = explore(&plain, &opts(1));
+    let (r2, none) = explore_resumable(&plain, &opts(4), Some(rp), None);
+    assert!(none.is_none());
+    assert_eq!(r2.outcome, Outcome::Ok);
+    assert_eq!(r2.stats.distinct, want.stats.distinct);
+    assert_eq!(r2.stats.depth, want.stats.depth);
+
+    // `-coverage` still enables Order and matches single-worker action counts.
+    let cov1 = explore(&m, &Options { coverage: true, ..opts(1) });
+    let cov4 = explore(&m, &Options { coverage: true, ..opts(4) });
+    assert_eq!(cov4.outcome, Outcome::Ok);
+    assert_eq!(cov4.stats.distinct, cov1.stats.distinct);
+    assert_eq!(cov4.coverage, cov1.coverage);
+}

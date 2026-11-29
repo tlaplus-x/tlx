@@ -180,6 +180,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         out::error(code::GENERAL, &e.message);
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;
+    model.compatibility = a.tlc;
     // The initial predicate of a SPECIFICATION (SpecProcessor): without one
     // (its conjuncts were definitions valued TRUE), TLC requires that there
     // is nothing to check but the assumptions, and then finds no states.

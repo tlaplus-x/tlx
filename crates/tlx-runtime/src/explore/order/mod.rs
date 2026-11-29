@@ -1,6 +1,7 @@
 //! The representatives of the fingerprint classes in a search of several
-//! workers when the fingerprint identifies a class of states rather than a
-//! state (VIEW, SYMMETRY: `Model::coarse_fingerprint`).
+//! workers when representative choice can affect the explored graph
+//! (`Model::representative_order`, e.g. uncertified VIEW/SYMMETRY or `-tlc`)
+//! or when `-coverage` attributes each new state to its BFS-first action.
 //!
 //! The first state of a class found in BFS order represents it (as in TLC
 //! with one worker): it is checked against the invariants, expanded, and on

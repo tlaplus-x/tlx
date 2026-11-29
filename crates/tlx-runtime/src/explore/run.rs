@@ -102,9 +102,11 @@ pub(super) fn prepare<'m, M: Model>(
         model.caps().live_atoms
     };
     let resumed = matches!(from, Start::Resume(_));
-    // (Under VIEW or SYMMETRY, not when recording the behavior graph, which
-    // liveness does not use then.)
-    let order = (nworkers > 1 && (counting || model.coarse_fingerprint() && live_atoms.is_none())).then(|| Order::new(nworkers));
+    // (Under uncertified VIEW/SYMMETRY or compatibility mode, not when
+    // recording the behavior graph, which liveness does not use then.
+    // Lean-certified equivariant reductions return `representative_order() == false`
+    // and bypass per-level candidate buffering unless `-coverage` is active.)
+    let order = (nworkers > 1 && (counting || model.representative_order() && live_atoms.is_none())).then(|| Order::new(nworkers));
     if let (Some(o), SpillMode::Always) = (&order, opts.spill.mode()) {
         o.spill(true);
     }
@@ -272,4 +274,69 @@ pub(super) fn workers<'m, M: Model>(
         monitor_done.set();
         outs
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::Component;
+    use crate::model::ModelError;
+
+    struct StubModel {
+        coarse: bool,
+        rep_order: bool,
+    }
+
+    impl Model for StubModel {
+        type State = u64;
+        crate::model_without_checks!(but coarse_fingerprint);
+        fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+            out(0);
+            Ok(())
+        }
+        fn successors(&self, _s: &u64, _out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn fingerprint(&self, s: &u64) -> u64 {
+            *s
+        }
+        fn coarse_fingerprint(&self) -> bool {
+            self.coarse
+        }
+        fn representative_order(&self) -> bool {
+            self.rep_order
+        }
+        fn check_invariants(&self, _s: &u64) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, s: &u64) -> String {
+            s.to_string()
+        }
+    }
+
+    #[test]
+    fn prepare_gates_order_on_representative_order_and_coverage() {
+        let now = Instant::now();
+        let equivariant = StubModel { coarse: true, rep_order: false };
+        let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
+        let run = prepare(&equivariant, &base_opts, &Start::Init, None, None, now);
+        assert!(run.shared.order.is_none(), "certified equivariant model must bypass Order");
+        assert_eq!(run.shared.budget.meters().peak(Component::Candidates), 0);
+
+        let cov_opts = Options { coverage: true, ..base_opts.clone() };
+        let run_cov = prepare(&equivariant, &cov_opts, &Start::Init, None, None, now);
+        assert!(run_cov.shared.order.is_some(), "-coverage must retain Order even when representative_order is false");
+        assert!(run_cov.shared.budget.meters().peak(Component::Candidates) > 0);
+
+        let uncertified = StubModel { coarse: true, rep_order: true };
+        let run_uncert = prepare(&uncertified, &base_opts, &Start::Init, None, None, now);
+        assert!(run_uncert.shared.order.is_some(), "representative_order == true must construct Order");
+        assert!(run_uncert.shared.budget.meters().peak(Component::Candidates) > 0);
+    }
 }

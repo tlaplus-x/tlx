@@ -199,6 +199,10 @@ impl Model for EncModel {
         self.base.has_view_or_symmetry()
     }
 
+    fn representative_order(&self) -> bool {
+        self.base.needs_representative_order()
+    }
+
     fn check_invariants(&self, s: &EState) -> Result<Option<usize>, ModelError> {
         self.check_invariants_from(s, 0)
     }

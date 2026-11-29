@@ -567,12 +567,24 @@ pub trait Model: Sync {
     fn fingerprint(&self, s: &Self::State) -> u64;
 
     /// Whether the fingerprint identifies a class of states rather than a
-    /// state (VIEW, SYMMETRY): states of the same fingerprint may differ in
-    /// what the actions and invariants read, so the results depend on which
-    /// one represents the class (the first found in BFS order, as in TLC).
-    /// A search of several workers then chooses the representatives in
-    /// that order (docs/design.md §7.3).
+    /// state (VIEW, SYMMETRY): trace reconstruction replays along classes
+    /// (`tracelog::replay_classes`) and liveness uses concrete replay instead
+    /// of recording a behavior graph.
     fn coarse_fingerprint(&self) -> bool;
+
+    /// Whether a multi-worker search must choose each fingerprint class's
+    /// BFS-first representative (`explore::order::Order`, as single-worker
+    /// BFS and TLC do).
+    ///
+    /// Defaults to `self.coarse_fingerprint()`, keeping arbitrary or
+    /// uncertified `VIEW`/`SYMMETRY` models conservative (states of the same
+    /// class may enable different actions or invariants). A model whose
+    /// coarse fingerprint arises solely from a certified equivariant
+    /// reduction may return `false` so parallel workers insert directly into
+    /// the seen set without per-level candidate buffering (docs/design.md §7.3).
+    fn representative_order(&self) -> bool {
+        self.coarse_fingerprint()
+    }
 
     /// Returns the index (into `invariant_names`) of the first violated invariant.
     fn check_invariants(&self, s: &Self::State) -> Result<Option<usize>, ModelError>;

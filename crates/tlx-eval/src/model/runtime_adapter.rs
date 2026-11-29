@@ -90,6 +90,10 @@ impl Model for InterpModel {
         self.has_view_or_symmetry()
     }
 
+    fn representative_order(&self) -> bool {
+        self.needs_representative_order()
+    }
+
     fn check_invariants(&self, s: &State) -> Result<Option<usize>, ModelError> {
         self.check_invariants_from(s, 0)
     }
