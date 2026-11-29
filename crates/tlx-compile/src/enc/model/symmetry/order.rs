@@ -33,6 +33,8 @@ pub(super) struct WorkItem<'a> {
     /// words zeroed); identical to `raw` when `SemFp` is inactive or in `Tlc` mode.
     pub(super) canon: &'a [u64],
     pub(super) wide_bitset: bool,
+    /// Unique non-zero id of the owning `FactorSymmetry` (for `Store` orbit caches).
+    pub(super) group_id: u64,
 }
 
 #[inline]
@@ -185,6 +187,10 @@ pub(super) fn apply_item(mode: WordOrder, fg: &FactorGroupSpec, img: &[u16], ite
             }
         }
         WordOrder::Tlc => {
+            debug_assert!(
+                !item.node.has_ref(),
+                "WordOrder::Tlc must compare Shape::Ref slots via pinned Store without freezing permuted images"
+            );
             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
             unsafe { item.plan.apply_unchecked(fg, img, item.raw, dst) };
         }
@@ -362,8 +368,17 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
             visit_moved_in_value(&v, layout, fg, f);
         }
         FactorPlan::Ref(store, layout) => {
-            let v = store.thaw(raw[0]);
-            visit_moved_in_value(&v, layout, fg, f);
+            if layout.has_int_key() {
+                let v = store.thaw(raw[0]);
+                visit_moved_in_value(&v, layout, fg, f);
+            } else {
+                let pin = store.pin();
+                tlx_layout::store::for_each_moved_atom_pin(&pin, raw[0], &mut |atom| {
+                    if let Some((g, k)) = fg.lookup(atom) {
+                        f(g, k);
+                    }
+                });
+            }
         }
     }
 }

@@ -23,6 +23,7 @@ pub mod intern;
 pub mod lazy;
 pub mod limits;
 pub mod ops;
+pub mod orbit_cmp;
 pub mod order;
 pub mod plan;
 mod repr;

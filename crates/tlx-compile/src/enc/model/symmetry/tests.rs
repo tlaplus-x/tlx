@@ -253,11 +253,13 @@ CONSTANTS P, Q, R
 VARIABLES x, f
 Sym == Permutations(P) \cup Permutations(Q) \cup Permutations(R)
 V == <<x, f>>
+VProj == <<f>>
 Init == x \in P /\ f = [q \in Q |-> [r \in R |-> 0]]
 Next == UNCHANGED <<x, f>>
 ===="#;
     let cfg_noview = "CONSTANTS P = {p1,p2,p3,p4} Q = {q1,q2,q3,q4} R = {r1,r2,r3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n";
     let cfg_view = format!("{cfg_noview}VIEW V\n");
+    let cfg_proj = format!("{cfg_noview}VIEW VProj\n");
     let p_shape = atom_shape(&["p1", "p2", "p3", "p4"]);
     let mut q_dom: Vec<Value> = ["q1", "q2", "q3", "q4"].iter().map(|s| mv(s)).collect();
     q_dom.sort();
@@ -288,13 +290,23 @@ Next == UNCHANGED <<x, f>>
         "expected factorized Symmetry engine for |G|=3456"
     );
 
+    // Full-retention bijective tuple VIEW reduces to factorized Fingerprint::Symmetry.
     let base_v = Arc::new(load(src, &cfg_view));
     let view_def = crate::enc::speculate::view_def(&base_v).unwrap();
     let view_shape = Shape::Tuple(vec![p_shape.clone(), f_shape.clone()].into());
-    let model_v = EncModel::new(base_v, Arc::new(Layout::new(vec![p_shape, f_shape])), vec![(view_def, view_shape)], &settings);
+    let model_v =
+        EncModel::new(base_v, Arc::new(Layout::new(vec![p_shape.clone(), f_shape.clone()])), vec![(view_def, view_shape)], &settings);
     assert!(
-        matches!(model_v.fp, super::super::fingerprint::Fingerprint::SymView { engine: SymmetryEngine::Factorized(_), .. }),
-        "expected factorized SymView engine for |G|=3456"
+        matches!(model_v.fp, super::super::fingerprint::Fingerprint::Symmetry { engine: SymmetryEngine::Factorized(_), .. }),
+        "expected bijective tuple VIEW to reduce to factorized Symmetry engine for |G|=3456"
+    );
+
+    // Genuinely projecting VIEW (omitting x) keeps factorized Fingerprint::SymView.
+    let base_p = Arc::new(load(src, &cfg_proj));
+    let model_p = EncModel::new(base_p, Arc::new(Layout::new(vec![p_shape, f_shape])), vec![], &settings);
+    assert!(
+        matches!(model_p.fp, super::super::fingerprint::Fingerprint::SymView { engine: SymmetryEngine::Factorized(_), .. }),
+        "expected projecting VIEW to use factorized SymView engine for |G|=3456"
     );
 }
 
@@ -465,7 +477,8 @@ fn uniform_dyn_fcn_keeps_single_unpinned_block_as_domain_grows() {
         let mut canon = vec![0u64; layout.words];
         // SAFETY: valid encoded words from `layout.encode_state`.
         unsafe { fsym.plans[0].apply_orbit_unchecked(&fg, &fsym.id_img, &words, &mut canon) };
-        let item = WorkItem { plan: &fsym.plans[0], node: layout.node(0), raw: &words, canon: &canon, wide_bitset: false };
+        let item =
+            WorkItem { plan: &fsym.plans[0], node: layout.node(0), raw: &words, canon: &canon, wide_bitset: false, group_id: fsym.id };
         let cands = branch_single_word(&fg, part, item, WordOrder::Orbit, &mut scratch);
         assert_eq!(cands.len(), 1, "n={n}: uniform Dyn payloads must collapse to 1 candidate, not n!");
         assert_eq!(cands[0].block_lo()[0], 0, "n={n}: domain block must start at 0");
@@ -588,4 +601,188 @@ fn sorted_map_and_bool_atom_union_symmetry_words_agree_with_explicit() {
         .min_by(|a, b| a[0].cmp(&b[0]).then_with(|| a[1].cmp(&b[1])))
         .unwrap();
     assert_eq!(layout.decode_state(canon1), expected);
+}
+
+#[test]
+fn sym_view_ref_and_tuple_ref_words_match_interp_without_store_growth() {
+    let src = r#"---- MODULE RefSymViewUnit ----
+EXTENDS Naturals, TLC
+CONSTANT S
+VARIABLES bag, pair, extra
+Sym == Permutations(S)
+Init == bag = {} /\ pair = <<FALSE, {}>> /\ extra = 0
+Next == UNCHANGED <<bag, pair, extra>>
+===="#;
+    let cfg = "CONSTANT S = {rs1, rs2, rs3, rs4}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n";
+    let base = load(src, cfg);
+    let store = tlx_layout::store::StoreRef::new(usize::MAX);
+    let mut keys = [Sym::new("rs1"), Sym::new("rs2"), Sym::new("rs3"), Sym::new("rs4")];
+    keys.sort_unstable();
+    let fg = FactorGroupSpec::new(&[&model_atoms(&keys)]);
+    let layout = Layout::new(vec![
+        Shape::Ref(store.clone()),
+        Shape::Tuple(vec![Shape::Bool, Shape::Ref(store.clone())].into()),
+        Shape::Int { lo: 0, hi: 5 },
+    ]);
+    let plans: Vec<FactorPlan> = layout.vars.iter().map(|s| FactorPlan::compile(s, &fg).unwrap()).collect();
+    let fsym = FactorSymmetry::new(fg.clone(), plans, &layout);
+    assert!(fsym.all_orbit_cmp_safe_modulo_ref);
+    assert!(!fsym.all_orbit_cmp_safe);
+
+    let s = |i: usize| Value::ModelValue(keys[i]);
+    let rec = |src: usize, dst: usize, tag: &str| {
+        Value::record(vec![(Sym::new("dst"), s(dst)), (Sym::new("src"), s(src)), (Sym::new("tag"), Value::str(tag))])
+    };
+    let states = vec![
+        // Distinct messages fixing a unique non-identity permutation; ties break on `pair`.
+        vec![
+            Value::fcn_rcd_from_pairs(vec![(rec(3, 1, "vote"), Value::Int(1)), (rec(2, 3, "append"), Value::Int(2))]).unwrap(),
+            Value::tuple(vec![Value::TRUE, Value::set_from(vec![s(3), s(0)]).unwrap()]),
+            Value::Int(1),
+        ],
+        // Bag with symmetric tie (2 <-> 3 interchangeable in `bag`, broken by `pair`'s Ref).
+        vec![
+            Value::set_from(vec![rec(3, 2, "ping"), rec(2, 3, "ping")]).unwrap(),
+            Value::tuple(vec![Value::FALSE, Value::tuple(vec![s(3), s(1)])]),
+            Value::Int(2),
+        ],
+        // Empty bag (unmoved Ref) + non-trivial Ref inside Tuple.
+        vec![
+            Value::set_from(vec![]).unwrap(),
+            Value::tuple(vec![Value::TRUE, Value::fcn_rcd_from_pairs(vec![(s(2), s(3)), (s(3), s(1))]).unwrap()]),
+            Value::Int(3),
+        ],
+    ];
+
+    let order = base.var_order(layout.vars.len());
+    let mut words = vec![0u64; layout.words];
+    let mut img = Vec::new();
+    for st in &states {
+        layout.encode_state(st, &mut words).unwrap();
+        let nodes_before = store.stats().nodes;
+        let non_id = choose_least_factor_img(&fsym, order, &layout, &words, &mut img).expect("Ref SymView must stay on words");
+        let nodes_after = store.stats().nodes;
+        assert_eq!(nodes_before, nodes_after, "choose_least_factor_img must not allocate any new Store nodes during candidate selection");
+
+        let want = base.least_state_in_orbit(st).unwrap().unwrap_or_else(|| st.clone());
+        let got: Vec<Value> = if non_id {
+            st.iter().map(|v| tlx_value::ops::permute(v, &|a| fg.map_atom(a, &img).cloned()).unwrap()).collect()
+        } else {
+            st.clone()
+        };
+        assert_eq!(got, want, "word-level Ref SymView representative must match interpreter");
+    }
+
+    // Incomparable Ref payload (typed model value mixed with string in set) must
+    // safely return `None` so caller delegates to interpreter's fallible walk.
+    let bad_state = vec![
+        Value::set_from(vec![Value::tuple(vec![s(2), Value::ModelValue(Sym::new("t_A"))]), Value::tuple(vec![s(3), Value::str("x")])])
+            .unwrap(),
+        Value::tuple(vec![Value::FALSE, Value::set_from(vec![]).unwrap()]),
+        Value::Int(0),
+    ];
+    layout.encode_state(&bad_state, &mut words).unwrap();
+    let nodes_before = store.stats().nodes;
+    assert!(choose_least_factor_img(&fsym, order, &layout, &words, &mut img).is_none());
+    assert_eq!(store.stats().nodes, nodes_before, "failed Ref orbit safety check must not allocate Store nodes");
+}
+
+#[test]
+fn bijective_tuple_view_detection_cases() {
+    let src = r#"---- MODULE BijViewCases ----
+EXTENDS Naturals, TLC
+CONSTANT S
+VARIABLES x, y
+Sym == Permutations(S)
+vars == <<x, y>>
+VFlat == <<x, y>>
+VNested == <<vars>>
+VDup == <<x, <<y, x>>>>
+VProj == <<x>>
+VExpr == <<x, y = x>>
+Init == x \in S /\ y \in S
+Next == UNCHANGED <<x, y>>
+===="#;
+    let base_cfg = "CONSTANT S = {b1, b2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n";
+    for (view, expect) in [
+        (None, false),
+        (Some("VFlat"), true),
+        (Some("VNested"), true),
+        (Some("VDup"), true),
+        (Some("VProj"), false),
+        (Some("VExpr"), false),
+    ] {
+        let cfg = match view {
+            Some(v) => format!("{base_cfg}VIEW {v}\n"),
+            None => base_cfg.to_string(),
+        };
+        let model = load(src, &cfg);
+        assert_eq!(super::super::view::is_bijective_tuple(&model), expect, "VIEW={view:?}");
+    }
+}
+
+#[test]
+fn explicit_incomparable_ref_and_mixed_untyped_symmetry_report_tlc_errors() {
+    let settings = Settings::from_lookup(|k| match k {
+        "TLX_NO_NATIVE" | "TLX_PARANOID" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let opts = tlx_runtime::Options { workers: 1, check_deadlock: false, ..Default::default() };
+
+    // 1. Explicit cyclic symmetry + projecting VIEW + Shape::Ref with incomparable Fcn keys.
+    let src_key = r#"---- MODULE ExplicitIncompKeyUnit ----
+EXTENDS TLC
+CONSTANTS p1, p2, p3, t_A
+VARIABLES f, step
+Procs == {p1, p2, p3}
+SymCyclic == {
+    [p \in Procs |-> p],
+    (p1 :> p2 @@ p2 :> p3 @@ p3 :> p1),
+    (p1 :> p3 @@ p2 :> p1 @@ p3 :> p2)
+}
+View == <<f>>
+Init == f = ((<<p1, t_A>> :> TRUE) @@ (<<p2, "x">> :> TRUE)) /\ step = 0
+Next == UNCHANGED <<f, step>>
+===="#;
+    let cfg_key =
+        "CONSTANTS p1 = p1 p2 = p2 p3 = p3 t_A = t_A\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY SymCyclic\nCHECK_DEADLOCK FALSE\n";
+    let base_key = Arc::new(load(src_key, cfg_key));
+    assert!(matches!(tlx_runtime::explore(&*base_key, &opts).outcome, tlx_runtime::Outcome::Error(_)));
+    let store = tlx_layout::store::StoreRef::new(usize::MAX);
+    let model_key = EncModel::new(base_key, Arc::new(Layout::new(vec![Shape::Ref(store), Shape::Int { lo: 0, hi: 1 }])), vec![], &settings);
+    assert!(matches!(model_key.fp, super::super::fingerprint::Fingerprint::SymView { engine: SymmetryEngine::Explicit(_), .. }));
+    assert!(
+        matches!(tlx_runtime::explore(&model_key, &opts).outcome, tlx_runtime::Outcome::Error(_)),
+        "explicit SymView with incomparable Ref Fcn keys must preserve TLC error"
+    );
+
+    // 2. Non-kind-preserving Permutations({t_1, m}) + bijective VIEW on both Shape::Ref and Shape::Dyn.
+    let src_mix = r#"---- MODULE MixedUntypedSymUnit ----
+EXTENDS TLC
+CONSTANTS t_1, m
+VARIABLE s
+Sym == Permutations({t_1, m})
+View == <<s>>
+Init == s = {m, "a"}
+Next == UNCHANGED s
+===="#;
+    let cfg_mix = "CONSTANTS t_1 = t_1 m = m\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    let base_mix = Arc::new(load(src_mix, cfg_mix));
+    assert!(matches!(tlx_runtime::explore(&*base_mix, &opts).outcome, tlx_runtime::Outcome::Error(_)));
+    let store_mix = tlx_layout::store::StoreRef::new(usize::MAX);
+    for (label, shape) in [("Ref", Shape::Ref(store_mix)), ("Dyn", Shape::Dyn)] {
+        let model_mix = EncModel::new(base_mix.clone(), Arc::new(Layout::new(vec![shape])), vec![], &settings);
+        assert!(
+            matches!(
+                model_mix.fp,
+                super::super::fingerprint::Fingerprint::Symmetry { engine: SymmetryEngine::Explicit(_), check_tlc_errors: true, .. }
+            ),
+            "{label}: expected explicit bijective Symmetry with check_tlc_errors=true"
+        );
+        assert!(
+            matches!(tlx_runtime::explore(&model_mix, &opts).outcome, tlx_runtime::Outcome::Error(_)),
+            "{label}: mixed typed/untyped symmetry must preserve TLC error"
+        );
+    }
 }

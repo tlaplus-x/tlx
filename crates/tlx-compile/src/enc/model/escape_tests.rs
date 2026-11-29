@@ -303,11 +303,13 @@ CONSTANT N
 VARIABLES x, y
 Sym == Permutations(N)
 V == <<x, y>>
+VProj == <<y>>
 Init == x = 0 /\ y \in N
 Next == UNCHANGED <<x, y>>
 ===="#;
     let cfg_noview = "CONSTANT N = {n1, n2, n3, n4, n5, n6, n7}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n";
     let cfg_view = format!("{cfg_noview}VIEW V\n");
+    let cfg_proj = format!("{cfg_noview}VIEW VProj\n");
     let mut n_vals: Vec<Value> = (1..=7).map(|i| Value::ModelValue(tlx_value::Sym::new(&format!("n{i}")))).collect();
     n_vals.sort();
     let x_shape = Shape::Int { lo: 0, hi: 1 };
@@ -336,20 +338,36 @@ Next == UNCHANGED <<x, y>>
         assert_eq!(model_nv.words_fp(&outlier, 1).unwrap(), fp_outlier_0);
     }
 
-    // With VIEW: SymView on S_7 handles both force-escaped and genuine outliers.
+    // Bijective full-retention tuple VIEW reduces to Fingerprint::Symmetry on S_7.
     let base_v = Arc::new(load(src, &cfg_view));
     let view_def = super::super::speculate::view_def(&base_v).unwrap();
     let view_shape = Shape::Tuple(vec![x_shape.clone(), y_shape.clone()].into());
-    let model_v = EncModel::new(base_v, Arc::new(Layout::new(vec![x_shape, y_shape])), vec![(view_def, view_shape)], &settings);
-    assert!(matches!(model_v.fp, Fingerprint::SymView { .. }));
+    let model_v =
+        EncModel::new(base_v, Arc::new(Layout::new(vec![x_shape.clone(), y_shape.clone()])), vec![(view_def, view_shape)], &settings);
+    assert!(matches!(model_v.fp, Fingerprint::Symmetry { .. }));
     let codec_v = &model_v.escape.as_ref().unwrap().codec;
     let vfp_inline = model_v.words_fp(&codec_v.encode(&[Value::Int(0), n_vals[0].clone()]).unwrap(), 1).unwrap();
     let vfp_outlier = model_v.words_fp(&codec_v.encode(&[Value::Int(999), n_vals[0].clone()]).unwrap(), 1).unwrap();
+    assert_ne!(vfp_inline, vfp_outlier);
     for v in &n_vals {
         let forced = codec_v.force_escape(&[Value::Int(0), v.clone()]).unwrap();
         let outlier = codec_v.encode(&[Value::Int(999), v.clone()]).unwrap();
         assert_eq!(model_v.words_fp(&forced, 1).unwrap(), vfp_inline);
         assert_eq!(model_v.words_fp(&outlier, 1).unwrap(), vfp_outlier);
+    }
+
+    // Projecting VIEW (omitting x): SymView on S_7 handles both force-escaped and genuine outliers.
+    let base_p = Arc::new(load(src, &cfg_proj));
+    let model_p = EncModel::new(base_p, Arc::new(Layout::new(vec![x_shape, y_shape])), vec![], &settings);
+    assert!(matches!(model_p.fp, Fingerprint::SymView { .. }));
+    let codec_p = &model_p.escape.as_ref().unwrap().codec;
+    let pfp_inline = model_p.words_fp(&codec_p.encode(&[Value::Int(0), n_vals[0].clone()]).unwrap(), 1).unwrap();
+    let pfp_outlier = model_p.words_fp(&codec_p.encode(&[Value::Int(999), n_vals[0].clone()]).unwrap(), 1).unwrap();
+    for v in &n_vals {
+        let forced = codec_p.force_escape(&[Value::Int(0), v.clone()]).unwrap();
+        let outlier = codec_p.encode(&[Value::Int(999), v.clone()]).unwrap();
+        assert_eq!(model_p.words_fp(&forced, 1).unwrap(), pfp_inline);
+        assert_eq!(model_p.words_fp(&outlier, 1).unwrap(), pfp_outlier);
     }
 }
 

@@ -51,7 +51,7 @@ impl Fn<'_> {
 }
 
 /// What a handle is, for the comparisons.
-enum View<'a> {
+pub(super) enum View<'a> {
     Imm(u64),
     BigInt(i64),
     Set(&'a [u64]),
@@ -59,7 +59,7 @@ enum View<'a> {
     Fn(Fn<'a>),
 }
 
-fn view<'a>(s: &'a StorePin<'_>, h: u64) -> View<'a> {
+pub(super) fn view<'a>(s: &'a StorePin<'_>, h: u64) -> View<'a> {
     if is_immediate(h) {
         return View::Imm(h);
     }
@@ -94,7 +94,7 @@ fn delegate_cmp(s: &StorePin<'_>, a: u64, b: u64) -> R<Ordering> {
     tlx_value::order::cmp_tlc(&s.thaw(a), &s.thaw(b)).map_err(|_| RefOpError::Eval)
 }
 
-fn interval_len(lo: i64, hi: i64) -> usize {
+pub(super) fn interval_len(lo: i64, hi: i64) -> usize {
     if hi < lo {
         0
     } else {
@@ -394,7 +394,7 @@ fn domain_cmp(s: &StorePin<'_>, a: u64, b: u64) -> Ordering {
 }
 
 /// Decode the representation; the kind order itself belongs to tlx-value.
-fn comparison_kind(s: &StorePin<'_>, h: u64) -> ComparisonKind {
+pub(super) fn comparison_kind(s: &StorePin<'_>, h: u64) -> ComparisonKind {
     match view(s, h) {
         View::Imm(h) => match tag(h) {
             TAG_MODEL_VALUE => ComparisonKind::ModelValue,

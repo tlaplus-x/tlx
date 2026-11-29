@@ -15,10 +15,12 @@ mod tests;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use tlx_eval::InterpModel;
 use tlx_layout::permute::{AtomPerm, DomMap, FactorGroupSpec, FactorPlan, PermPlan};
+use tlx_layout::store::{handle_orbit_facts_pin, ExplicitAtomMap, StoreRef};
 use tlx_layout::Layout;
 use tlx_native::fp_words;
 use tlx_runtime::ModelError;
@@ -30,6 +32,10 @@ use refine::FactorScratch;
 
 use super::SemFp;
 
+/// Unique non-zero ids for compiled symmetry groups (keys per-thread
+/// `Store`/`Dyn` orbit-safety caches under CODE-11).
+static NEXT_SYM_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Compiled encoded-word SYMMETRY engine: factorized partition refinement for
 /// disjoint symmetric-group products of any order (`|G| <= 720` and `|G| > 720`),
 /// or explicit per-element `PermPlan` iteration for arbitrary non-full subgroups.
@@ -38,8 +44,37 @@ pub(super) enum SymmetryEngine {
     Explicit(SymmetryPlans),
 }
 
+impl SymmetryEngine {
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        match self {
+            SymmetryEngine::Factorized(f) => f.id,
+            SymmetryEngine::Explicit(e) => e.id,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_moved(&self, atom: SymAtom) -> bool {
+        match self {
+            SymmetryEngine::Factorized(f) => f.fg.lookup(atom).is_some(),
+            SymmetryEngine::Explicit(e) => e.moved_keys.binary_search(&atom.compact_key()).is_ok(),
+        }
+    }
+
+    /// Whether every permutation in this symmetry group preserves atom TLC
+    /// comparison kind (`SymAtom::same_kind`).
+    #[inline]
+    pub(super) fn is_kind_preserving(&self) -> bool {
+        match self {
+            SymmetryEngine::Factorized(_) => true,
+            SymmetryEngine::Explicit(e) => e.kind_preserving,
+        }
+    }
+}
+
 /// Per-variable factorized symmetry plans for `prod_g Sym(K_g)`.
 pub(super) struct FactorSymmetry {
+    pub(super) id: u64,
     pub(super) fg: FactorGroupSpec,
     /// Precomputed identity image table for `fg` (zero-alloc identity evaluation).
     id_img: Box<[u16]>,
@@ -56,22 +91,66 @@ pub(super) struct FactorSymmetry {
     /// first, then remaining variables narrowest-first.
     orbit_order: Box<[usize]>,
     /// Precomputed: every variable is `!has_dyn_or_ref() && is_orbit_cmp_safe()`,
-    /// so `SymView` word-level TLC comparison is total and error-free.
+    /// so `SymView` word-level TLC comparison is statically total and error-free.
     pub(super) all_orbit_cmp_safe: bool,
+    /// Precomputed: every variable is `!has_dyn() && is_orbit_cmp_safe_modulo_ref()`,
+    /// so `SymView` word-level TLC comparison is total whenever every fixed `Ref`
+    /// handle in `ref_offsets` is orbit-safe on `ref_store`.
+    pub(super) all_orbit_cmp_safe_modulo_ref: bool,
+    /// Shared value store when `all_orbit_cmp_safe_modulo_ref` has `Ref` slots.
+    ref_store: Option<StoreRef>,
+    /// Fixed word offsets across the state holding `Shape::Ref` handles (only
+    /// populated when `all_orbit_cmp_safe_modulo_ref && !all_orbit_cmp_safe`).
+    ref_offsets: Box<[usize]>,
 }
 
 impl FactorSymmetry {
     fn new(fg: FactorGroupSpec, plans: Vec<FactorPlan>, layout: &Layout) -> Self {
+        let id = NEXT_SYM_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let id_img: Box<[u16]> = fg.identity_img().into();
         let wide_bitset: Box<[bool]> = plans.iter().map(FactorPlan::has_wide_bitset).collect();
         let has_dyn_var: Box<[bool]> = plans.iter().map(FactorPlan::has_dyn).collect();
         let has_dyn = has_dyn_var.iter().any(|&b| b);
         let orbit_order = build_orbit_order(layout, &plans);
+        let has_int_scalarsets = fg.factors.iter().any(|f| matches!(f.keys.first(), Some(SymAtom::Int(_))));
         let all_orbit_cmp_safe = (0..layout.vars.len()).all(|i| {
             let n = layout.node(i);
             !n.has_dyn_or_ref() && n.is_orbit_cmp_safe()
         });
-        Self { fg, id_img, plans, wide_bitset, has_dyn_var, has_dyn, orbit_order, all_orbit_cmp_safe }
+        let all_orbit_cmp_safe_modulo_ref = if has_int_scalarsets {
+            all_orbit_cmp_safe
+        } else {
+            (0..layout.vars.len()).all(|i| {
+                let n = layout.node(i);
+                !n.has_dyn() && n.is_orbit_cmp_safe_modulo_ref()
+            })
+        };
+        let (ref_store, ref_offsets) = if all_orbit_cmp_safe_modulo_ref && !all_orbit_cmp_safe {
+            let store = tlx_layout::layout::store_of(layout.vars.iter());
+            let mut offs = Vec::new();
+            for (s, &off) in layout.vars.iter().zip(&layout.offsets) {
+                if tlx_layout::layout::has_ref(s) {
+                    tlx_layout::layout::ref_offsets(s, off, &mut offs).expect("orbit_cmp_safe_modulo_ref guarantees fixed Ref offsets");
+                }
+            }
+            (store, offs.into_boxed_slice())
+        } else {
+            (None, Box::from([]))
+        };
+        Self {
+            id,
+            fg,
+            id_img,
+            plans,
+            wide_bitset,
+            has_dyn_var,
+            has_dyn,
+            orbit_order,
+            all_orbit_cmp_safe,
+            all_orbit_cmp_safe_modulo_ref,
+            ref_store,
+            ref_offsets,
+        }
     }
 }
 
@@ -95,11 +174,21 @@ fn build_orbit_order(layout: &Layout, plans: &[FactorPlan]) -> Box<[usize]> {
 /// Plans applying each SYMMETRY element to the state layout, with the order
 /// its permutations must be visited in a fallible-by-value selection.
 pub(super) struct SymmetryPlans {
+    pub(super) id: u64,
     /// One plan per variable, indexed like `InterpModel::symmetry_maps()`.
     pub(super) group: Vec<Vec<PermPlan>>,
     /// Indices into `group` in the interpreter's fallible comparison order
     /// (`InterpModel::symmetry_maps_tlc_order`).
     pub(super) visit: Vec<usize>,
+    /// Precompiled atom-to-atom maps matching `group` (for zero-allocation
+    /// `Shape::Ref` TLC comparison on `StorePin`; `None` if a map sends an atom
+    /// to a non-atom `Value`).
+    pub(super) atom_maps: Box<[Option<ExplicitAtomMap>]>,
+    /// Sorted compact keys of all atoms moved by any element of this group.
+    pub(super) moved_keys: Box<[u64]>,
+    /// Whether every permutation preserves atom TLC comparison kind
+    /// (`SymAtom::same_kind`), required for `orbit_cmp_safe` shortcuts.
+    pub(super) kind_preserving: bool,
 }
 
 /// Compile encoded-word SYMMETRY support for `layout` (`None` if the model has
@@ -152,7 +241,14 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
         // the interpreter rather than silently skipping orbit members.
         return None;
     }
-    Some(SymmetryEngine::Explicit(SymmetryPlans { group, visit }))
+    let id = NEXT_SYM_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let atom_maps: Box<[Option<ExplicitAtomMap>]> =
+        maps.iter().enumerate().map(|(pi, m)| ExplicitAtomMap::try_from_perm(m, (pi + 1) as u64)).collect();
+    let mut moved_keys: Vec<u64> = maps.iter().flat_map(|m| m.keys().map(|a| a.compact_key())).collect();
+    moved_keys.sort_unstable();
+    moved_keys.dedup();
+    let kind_preserving = maps.iter().all(|m| m.iter().all(|(&k, v)| SymAtom::from_any_value(v).is_some_and(|img| k.same_kind(img))));
+    Some(SymmetryEngine::Explicit(SymmetryPlans { id, group, visit, atom_maps, moved_keys: moved_keys.into(), kind_preserving }))
 }
 
 /// The variables in the order `orbit_fp` compares them: by increasing
@@ -193,22 +289,33 @@ pub(super) fn apply_factor_img(fsym: &FactorSymmetry, layout: &Layout, img: &[u1
     }
 }
 
-/// Select the TLC-least orbit representative directly on encoded words for a
-/// factorized group (any order, including `|G| > 720`).
+/// Select the TLC-least orbit permutation image table directly on encoded words
+/// for a factorized group (any order, including `|G| > 720`), without
+/// materializing or freezing permuted `Shape::Ref` images into the value store.
 ///
 /// Returns `Some(false)` when `words` itself is least, `Some(true)` when a
-/// non-identity representative was written into `best_buf`, or `None` when
-/// any variable cannot be ordered safely on words and must fall back to
-/// `InterpModel::least_factor_perm`.
-pub(super) fn least_perm_words_factorized(
+/// non-identity image table was written into `img_out`, or `None` when any
+/// variable (or runtime `Ref` value) cannot be ordered safely on words and
+/// must fall back to `InterpModel::least_factor_perm`.
+pub(super) fn choose_least_factor_img(
     fsym: &FactorSymmetry,
     order: &[usize],
     layout: &Layout,
     words: &[u64],
-    best_buf: &mut Vec<u64>,
+    img_out: &mut Vec<u16>,
 ) -> Option<bool> {
-    if !fsym.all_orbit_cmp_safe {
+    if !fsym.all_orbit_cmp_safe_modulo_ref {
         return None;
+    }
+    if !fsym.all_orbit_cmp_safe {
+        let store = fsym.ref_store.as_ref()?;
+        let pin = store.pin();
+        let is_moved = |a: SymAtom| fsym.fg.lookup(a).is_some();
+        for &off in &fsym.ref_offsets {
+            if !handle_orbit_facts_pin(&pin, fsym.id, words[off], &is_moved).orbit_cmp_safe {
+                return None;
+            }
+        }
     }
     FACTOR_SCRATCH.with(|s| {
         let mut scratch = s.borrow_mut();
@@ -216,9 +323,33 @@ pub(super) fn least_perm_words_factorized(
         if !non_id {
             return Some(false);
         }
-        apply_factor_img(fsym, layout, scratch.img.as_slice(), words, best_buf);
+        img_out.clear();
+        img_out.extend_from_slice(scratch.img.as_slice());
         Some(true)
     })
+}
+
+/// Select the TLC-least orbit representative directly on encoded words for a
+/// factorized group (any order, including `|G| > 720`).
+///
+/// Returns `Some(false)` when `words` itself is least, `Some(true)` when a
+/// non-identity representative was written into `best_buf`, or `None` when
+/// any variable cannot be ordered safely on words and must fall back to
+/// `InterpModel::least_factor_perm`.
+#[cfg(test)]
+pub(super) fn least_perm_words_factorized(
+    fsym: &FactorSymmetry,
+    order: &[usize],
+    layout: &Layout,
+    words: &[u64],
+    best_buf: &mut Vec<u64>,
+) -> Option<bool> {
+    let mut img = Vec::new();
+    if !choose_least_factor_img(fsym, order, layout, words, &mut img)? {
+        return Some(false);
+    }
+    apply_factor_img(fsym, layout, &img, words, best_buf);
+    Some(true)
 }
 
 /// Fingerprint of the canonical representative in the SYMMETRY orbit of `words`.

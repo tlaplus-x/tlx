@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use tlx_base::partition::{ImgBuf, Partition, INLINE_KEYS};
 use tlx_layout::pack::{FieldLoc, SlotLayout};
 use tlx_layout::permute::{AtomTable, DomMap, FactorGroupSpec, FactorPlan};
+use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, FactorAtomMap, StoreRef};
 
 use super::branch::branch_single_word;
 use super::order::{apply_item, cmp_words_mode, has_unpinned_words, map_scalar_part, WordOrder, WorkItem};
@@ -62,6 +63,7 @@ fn append_product_tail<'a>(fields: &'a [(FieldLoc, FactorPlan)], start: usize, i
                     raw: &item.raw[o..o + w],
                     canon: &item.canon[o..o + w],
                     wide_bitset: item.wide_bitset && fp.has_wide_bitset(),
+                    group_id: item.group_id,
                 }));
             }
         }
@@ -208,6 +210,7 @@ pub(super) fn refine_deterministic<'a>(
                             raw: &item.raw[o..o + w],
                             canon: &item.canon[o..o + w],
                             wide_bitset: item.wide_bitset && fp.has_wide_bitset(),
+                            group_id: item.group_id,
                         };
                         match refine_deterministic(fg, part, child, mode, scratch) {
                             DetOutcome::Done => {}
@@ -249,7 +252,14 @@ pub(super) fn refine_deterministic<'a>(
             let elem_wide = item.wide_bitset && elem.has_wide_bitset();
             let children = (0..len).map(|i| {
                 let o = 1 + i * ew;
-                WorkItem { plan: elem, node: elem_node, raw: &item.raw[o..o + ew], canon: &item.canon[o..o + ew], wide_bitset: elem_wide }
+                WorkItem {
+                    plan: elem,
+                    node: elem_node,
+                    raw: &item.raw[o..o + ew],
+                    canon: &item.canon[o..o + ew],
+                    wide_bitset: elem_wide,
+                    group_id: item.group_id,
+                }
             });
             refine_ordered_children(fg, part, children, mode, scratch)
         }
@@ -267,6 +277,7 @@ pub(super) fn refine_deterministic<'a>(
                     raw: &item.raw[1..1 + w],
                     canon: &item.canon[1..1 + w],
                     wide_bitset: item.wide_bitset && arm.has_wide_bitset(),
+                    group_id: item.group_id,
                 },
                 mode,
                 scratch,
@@ -382,6 +393,7 @@ fn refine_fixed_slots<'a>(
                     raw: &item.raw[o..o + rw],
                     canon: &item.canon[o..o + rw],
                     wide_bitset: range_wide,
+                    group_id: item.group_id,
                 }
             });
             refine_ordered_children(fg, part, children, mode, scratch)
@@ -433,6 +445,7 @@ fn refine_fixed_map_slots<'a>(
                     raw: &item.raw[o..o + rw],
                     canon: &item.canon[o..o + rw],
                     wide_bitset: range_wide,
+                    group_id: item.group_id,
                 }
             });
             refine_ordered_children(fg, part, children, mode, scratch)
@@ -545,6 +558,7 @@ fn refine_keyed_slots<'a>(
                             raw: &payload_raw[o..o + rw],
                             canon: &payload_canon[o..o + rw],
                             wide_bitset: range_wide,
+                            group_id: item.group_id,
                         };
                         apply_item(mode, fg, img, sub, &mut scratch.payload_buf[o..o + rw]);
                     }
@@ -621,6 +635,7 @@ fn refine_keyed_slots<'a>(
                         raw: &payload_raw[o..o + rw],
                         canon: &payload_canon[o..o + rw],
                         wide_bitset: range_wide,
+                        group_id: item.group_id,
                     }
                 });
                 return refine_ordered_children(fg, part, children, mode, scratch);
@@ -676,6 +691,59 @@ fn refine_keyed_slots<'a>(
     DetOutcome::BranchOne(item)
 }
 
+/// Allocation-free candidate minimization for a `Shape::Ref` leaf in
+/// `WordOrder::Tlc`: compares candidate permutations on the pinned `Store`
+/// without freezing permuted images or thawing into heap `Value`s.
+fn minimize_ref_candidates_tlc(
+    fg: &FactorGroupSpec,
+    candidates: Vec<Partition>,
+    item: WorkItem<'_>,
+    store: &StoreRef,
+    scratch: &mut FactorScratch,
+) -> Vec<Partition> {
+    let h = item.raw[0];
+    let pin = store.pin();
+    let is_moved = |a: tlx_value::SymAtom| fg.lookup(a).is_some();
+    if !handle_orbit_facts_pin(&pin, item.group_id, h, &is_moved).has_moved {
+        return candidates;
+    }
+    let mut best_img: Option<ImgBuf> = None;
+    let mut best_parts: Vec<Partition> = Vec::with_capacity(candidates.len());
+    let mut cur_img = ImgBuf::default();
+    for part in candidates {
+        let refined = if !has_unpinned_words(fg, item.plan, item.raw, &part) {
+            vec![part]
+        } else {
+            let r = branch_single_word(fg, part, item, WordOrder::Tlc, scratch);
+            if r.is_empty() {
+                continue;
+            }
+            r
+        };
+        refined[0].fill_img_buf(fg, &mut cur_img);
+        match &mut best_img {
+            None => {
+                best_img = Some(cur_img.clone());
+                best_parts = refined;
+            }
+            Some(bimg) => {
+                let ord =
+                    cmp_tlc_permuted_pin(&pin, h, &FactorAtomMap::new(fg, cur_img.as_slice()), h, &FactorAtomMap::new(fg, bimg.as_slice()))
+                        .expect("orbit_cmp_safe_pin guarantees total cmp_tlc");
+                match ord {
+                    Ordering::Greater => {}
+                    Ordering::Equal => best_parts.extend(refined),
+                    Ordering::Less => {
+                        bimg.clone_from(&cur_img);
+                        best_parts = refined;
+                    }
+                }
+            }
+        }
+    }
+    best_parts
+}
+
 /// Fast zero-allocation comparison when every candidate partition is already
 /// complete (`is_complete()`): no refinement or branching is needed, and
 /// direct-factor `Fcn` variables compare slot-by-slot so losers are pruned on
@@ -689,6 +757,11 @@ fn minimize_complete_candidates(
 ) -> Vec<Partition> {
     if candidates.len() <= 1 || item.plan.is_identity() {
         return candidates;
+    }
+    if mode == WordOrder::Tlc {
+        if let FactorPlan::Ref(store, _) = item.plan {
+            return minimize_ref_candidates_tlc(fg, candidates, item, store, scratch);
+        }
     }
     if let FactorPlan::Fcn { dom: DomMap::DirectFactor { factor, len }, slot: SlotLayout::Words(rw), range, .. } = item.plan {
         let g = *factor as usize;
@@ -720,6 +793,7 @@ fn minimize_complete_candidates(
                     raw: &item.raw[o..o + rw],
                     canon: &item.canon[o..o + rw],
                     wide_bitset: range_wide,
+                    group_id: item.group_id,
                 };
                 if range.is_identity() {
                     cur_slot.copy_from_slice(sub.canon);
@@ -812,10 +886,17 @@ pub(super) fn minimize_across_candidates(
             if item.plan.is_identity() {
                 return candidates;
             }
-            if candidates.iter().all(Partition::is_complete) {
+            if mode == WordOrder::Tlc {
+                if let FactorPlan::Ref(store, _) = item.plan {
+                    return minimize_ref_candidates_tlc(fg, candidates, item, store, scratch);
+                }
+            }
+            let decompose_for_ref = mode == WordOrder::Tlc && item.node.has_ref();
+            if !decompose_for_ref && candidates.iter().all(Partition::is_complete) {
                 return minimize_complete_candidates(fg, candidates, item, mode, scratch);
             }
-            // Decompose fixed-order composites field-by-field to prune losers early.
+            // Decompose fixed-order composites field-by-field to prune losers early
+            // (and peel `Ref`-bearing `Record`/`Tuple` down to leaf `FactorPlan::Ref`).
             match item.plan {
                 FactorPlan::Product { fields, .. } => {
                     let mut cands = candidates;
@@ -850,6 +931,7 @@ pub(super) fn minimize_across_candidates(
                                         raw: &item.raw[o..o + w],
                                         canon: &item.canon[o..o + w],
                                         wide_bitset: item.wide_bitset && fp.has_wide_bitset(),
+                                        group_id: item.group_id,
                                     }),
                                     mode,
                                     scratch,
@@ -873,6 +955,7 @@ pub(super) fn minimize_across_candidates(
                             raw: &item.raw[1..1 + w],
                             canon: &item.canon[1..1 + w],
                             wide_bitset: item.wide_bitset && arm.has_wide_bitset(),
+                            group_id: item.group_id,
                         }),
                         mode,
                         scratch,
@@ -898,6 +981,7 @@ pub(super) fn minimize_across_candidates(
                                 raw: &item.raw[o..o + ew],
                                 canon: &item.canon[o..o + ew],
                                 wide_bitset: elem_wide,
+                                group_id: item.group_id,
                             }),
                             mode,
                             scratch,
@@ -906,6 +990,9 @@ pub(super) fn minimize_across_candidates(
                     return cands;
                 }
                 _ => {}
+            }
+            if candidates.iter().all(Partition::is_complete) {
+                return minimize_complete_candidates(fg, candidates, item, mode, scratch);
             }
 
             let w = item.plan.words();

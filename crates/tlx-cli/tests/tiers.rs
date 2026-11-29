@@ -538,38 +538,46 @@ fn large_factorized_symmetry_executes_on_encoded_words_under_paranoid() {
         );
     }
 
-    // VIEW + SYMMETRY with S_7 (order 5040) over keyed functions & sets must
-    // run on Fingerprint::SymView encoded words and pass TLX_PARANOID=1.
+    // VIEW + SYMMETRY with S_7 (order 5040) over keyed functions & sets:
+    // - full-retention bijective tuple VIEW `<<active, val>>` reduces to Fingerprint::Symmetry
+    // - genuinely projecting VIEW `<<val>>` runs on Fingerprint::SymView encoded words
     let view_s7_spec = r#"---- MODULE ViewSeven ----
 EXTENDS Naturals, TLC
 CONSTANT N
 VARIABLES active, val
 Sym == Permutations(N)
 V == <<active, val>>
+VProj == <<val>>
 Init == active = {} /\ val = [n \in N |-> 0]
 Next == \E n \in N :
           /\ val[n] < 1
           /\ active' = active \cup {n}
           /\ val' = [val EXCEPT ![n] = 1]
 ===="#;
-    let view_s7_cfg = "CONSTANT N = {n1,n2,n3,n4,n5,n6,n7}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
-    let dir = tlx_testkit::TempDir::with_spec("view-seven-enc", view_s7_spec, view_s7_cfg);
-    let interp =
-        tlx_testkit::tlx!().check("ViewSeven.tla").cfg("ViewSeven.cfg").args(["-tlc", "-workers", "1", "-interp"]).dir(dir.path()).run();
-    let compile = tlx_testkit::tlx!()
-        .check("ViewSeven.tla")
-        .cfg("ViewSeven.cfg")
-        .args(["-tlc", "-workers", "1", "-compile", "-stats"])
-        .dir(dir.path())
-        .env("TLX_PARANOID", "1")
-        .env("TLX_PRERUN_REUSE", "0")
-        .run();
-    assert_eq!(interp.code, 0, "ViewSeven interp:\n{}", interp.text());
-    assert_eq!(compile.code, 0, "ViewSeven compile:\n{}", compile.text());
-    assert_eq!(result_lines(&compile.text()), result_lines(&interp.text()));
-    assert!(
-        compile.text().contains("symmetry: least state on encodings, VIEW of its permuted encoding"),
-        "ViewSeven must use encoded-word SymView:\n{}",
-        compile.text()
-    );
+    for (label, view_name, expected_note) in [
+        ("bijective", "V", "symmetry: permuting encodings (bijective tuple VIEW)"),
+        ("projecting", "VProj", "symmetry: least state on encodings, VIEW of its permuted encoding"),
+    ] {
+        let view_s7_cfg =
+            format!("CONSTANT N = {{n1,n2,n3,n4,n5,n6,n7}}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW {view_name}\nCHECK_DEADLOCK FALSE\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("view-seven-enc-{label}"), view_s7_spec, &view_s7_cfg);
+        let interp = tlx_testkit::tlx!()
+            .check("ViewSeven.tla")
+            .cfg("ViewSeven.cfg")
+            .args(["-tlc", "-workers", "1", "-interp"])
+            .dir(dir.path())
+            .run();
+        let compile = tlx_testkit::tlx!()
+            .check("ViewSeven.tla")
+            .cfg("ViewSeven.cfg")
+            .args(["-tlc", "-workers", "1", "-compile", "-stats"])
+            .dir(dir.path())
+            .env("TLX_PARANOID", "1")
+            .env("TLX_PRERUN_REUSE", "0")
+            .run();
+        assert_eq!(interp.code, 0, "ViewSeven ({label}) interp:\n{}", interp.text());
+        assert_eq!(compile.code, 0, "ViewSeven ({label}) compile:\n{}", compile.text());
+        assert_eq!(result_lines(&compile.text()), result_lines(&interp.text()));
+        assert!(compile.text().contains(expected_note), "ViewSeven ({label}) expected {expected_note:?}:\n{}", compile.text());
+    }
 }
