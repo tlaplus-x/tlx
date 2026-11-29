@@ -600,6 +600,21 @@ impl InterpModel {
         }
     }
 
+    /// Certify a constant-stabilizing permutation subgroup (`SubgroupSymCertificate.lean`).
+    /// Only applies when no state projection or omitting `VIEW` is installed (a
+    /// full-retention tuple `VIEW` is a bijection on states and stays eligible).
+    /// This does not install the subgroup.
+    pub fn subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<String> {
+        if self.state_projection || (self.has_view() && !self.view_retains_all()) {
+            return None;
+        }
+        let next = self.symmetry_cert_next()?;
+        let cfg = &self.ip.cfg;
+        let init_props = self.init_prop_exprs();
+        let spec = self.check_spec(&init_props);
+        tlx_sema::optimize::subgroup_symmetry_certificate_with_spec(&self.ip.prog, cfg, &self.init, &next, spec, subgroup)
+    }
+
     /// Certify `combined` — the declared `.cfg` `SYMMETRY` factors plus extra
     /// disjoint full symmetric groups — as one connected product. Fails closed
     /// unless the declared group factors into full symmetric groups and every

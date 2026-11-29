@@ -503,30 +503,19 @@ pub(super) fn record_field_mask(v: &Value, mask_of: &dyn Fn(SymAtom) -> Mask) ->
     }
 }
 
-/// Whether the transposition of the atoms `a` and `b` maps `v` to
-/// itself; `None` if that cannot be told without enumerating a set the
-/// evaluator defines.
-pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
-    let image = |atom: SymAtom| {
-        if atom == a {
-            Some(b.to_value())
-        } else if atom == b {
-            Some(a.to_value())
-        } else {
-            None
-        }
-    };
+/// Whether `v` is fixed by the sort-preserving permutation `image` (which
+/// returns `Some(img)` for moved atoms and `None` for fixed atoms), rejecting
+/// colliding `Str` record-field names and returning `None` if `v` cannot be
+/// checked without enumerating a custom/lazy evaluator value.
+pub(super) fn fixed_by_perm(v: &Value, image: &dyn Fn(SymAtom) -> Option<Value>) -> Option<bool> {
     match v {
         Value::LazySet(l) => match &**l {
             LazySet::Enum(es) => {
-                if es.iter().any(|e| mentions_record_field(e, a) || mentions_record_field(e, b)) {
+                if es.iter().any(|e| has_moved_record_field(e, image)) {
                     return Some(false);
                 }
                 for e in es {
-                    if !mentions(e, a) && !mentions(e, b) {
-                        continue;
-                    }
-                    let img = match tlx_value::ops::permute_shared(e, &image) {
+                    let img = match tlx_value::ops::permute_shared(e, &|a| image(a)) {
                         Ok(None) => continue,
                         Ok(Some(w)) => w,
                         Err(_) => return None,
@@ -544,29 +533,51 @@ pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
                 }
                 Some(true)
             }
-            LazySet::Subset(x) | LazySet::KSubset(_, x) | LazySet::Seq(x) | LazySet::Union(x) => fixed_by(x, a, b),
+            LazySet::Subset(x) | LazySet::KSubset(_, x) | LazySet::Seq(x) | LazySet::Union(x) => fixed_by_perm(x, image),
             LazySet::FcnSet(x, y) | LazySet::Cup(x, y) | LazySet::Cap(x, y) | LazySet::Diff(x, y) => {
-                Some(fixed_by(x, a, b)? && fixed_by(y, a, b)?)
+                Some(fixed_by_perm(x, image)? && fixed_by_perm(y, image)?)
             }
-            LazySet::Product(vs) => vs.iter().try_fold(true, |acc, x| Some(acc && fixed_by(x, a, b)?)),
+            LazySet::Product(vs) => vs.iter().try_fold(true, |acc, x| Some(acc && fixed_by_perm(x, image)?)),
             LazySet::RecordSet(fs) => {
-                if fs.iter().any(|(k, _)| SymAtom::Str(*k) == a || SymAtom::Str(*k) == b) {
+                if fs.iter().any(|(k, _)| image(SymAtom::Str(*k)).is_some()) {
                     return Some(false);
                 }
-                fs.iter().try_fold(true, |acc, (_, x)| Some(acc && fixed_by(x, a, b)?))
+                fs.iter().try_fold(true, |acc, (_, x)| Some(acc && fixed_by_perm(x, image)?))
             }
             LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => Some(true),
             LazySet::Custom(_) => None,
         },
         Value::LazyFcn(_) => None,
-        _ if !mentions(v, a) && !mentions(v, b) => Some(true),
-        _ if mentions_record_field(v, a) || mentions_record_field(v, b) => Some(false),
-        _ => match tlx_value::ops::permute_shared(v, &image) {
-            Ok(None) => Some(true),
-            Ok(Some(w)) => Some(w == *v),
-            Err(_) => None,
-        },
+        _ => {
+            if has_moved_record_field(v, image) {
+                return Some(false);
+            }
+            match tlx_value::ops::permute_shared(v, &|a| image(a)) {
+                Ok(None) => Some(true),
+                Ok(Some(w)) => Some(w == *v),
+                Err(_) => None,
+            }
+        }
     }
+}
+
+/// Whether the transposition of the atoms `a` and `b` maps `v` to
+/// itself; `None` if that cannot be told without enumerating a set the
+/// evaluator defines.
+pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
+    if !mentions(v, a) && !mentions(v, b) {
+        return Some(true);
+    }
+    let image = |atom: SymAtom| {
+        if atom == a {
+            Some(b.to_value())
+        } else if atom == b {
+            Some(a.to_value())
+        } else {
+            None
+        }
+    };
+    fixed_by_perm(v, &image)
 }
 
 /// Whether atom `atom` occurs in `v` (including as a colliding record field name
@@ -583,21 +594,20 @@ fn mentions(v: &Value, atom: SymAtom) -> bool {
     }
 }
 
-/// Whether `atom` is a `Str` matching a record or record-set field name inside `v`.
-fn mentions_record_field(v: &Value, atom: SymAtom) -> bool {
-    let SymAtom::Str(s) = atom else { return false };
+/// Whether any moved `Str` atom matches a record or record-set field name inside `v`.
+fn has_moved_record_field(v: &Value, image: &dyn Fn(SymAtom) -> Option<Value>) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| mentions_record_field(e, atom)),
-        Value::Record(fs) => fs.iter().any(|(k, x)| *k == s || mentions_record_field(x, atom)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, x)| mentions_record_field(k, atom) || mentions_record_field(x, atom)),
+        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| has_moved_record_field(e, image)),
+        Value::Record(fs) => fs.iter().any(|(k, x)| image(SymAtom::Str(*k)).is_some() || has_moved_record_field(x, image)),
+        Value::Fcn(ps, _) => ps.iter().any(|(k, x)| has_moved_record_field(k, image) || has_moved_record_field(x, image)),
         Value::LazySet(l) => match &**l {
-            LazySet::Enum(es) | LazySet::Product(es) => es.iter().any(|e| mentions_record_field(e, atom)),
-            LazySet::Subset(x) | LazySet::KSubset(_, x) | LazySet::Seq(x) | LazySet::Union(x) => mentions_record_field(x, atom),
+            LazySet::Enum(es) | LazySet::Product(es) => es.iter().any(|e| has_moved_record_field(e, image)),
+            LazySet::Subset(x) | LazySet::KSubset(_, x) | LazySet::Seq(x) | LazySet::Union(x) => has_moved_record_field(x, image),
             LazySet::FcnSet(x, y) | LazySet::Cup(x, y) | LazySet::Cap(x, y) | LazySet::Diff(x, y) => {
-                mentions_record_field(x, atom) || mentions_record_field(y, atom)
+                has_moved_record_field(x, image) || has_moved_record_field(y, image)
             }
-            LazySet::RecordSet(fs) => fs.iter().any(|(k, x)| *k == s || mentions_record_field(x, atom)),
+            LazySet::RecordSet(fs) => fs.iter().any(|(k, x)| image(SymAtom::Str(*k)).is_some() || has_moved_record_field(x, image)),
             LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any | LazySet::Custom(_) => false,
         },
         Value::LazyFcn(_) => false,

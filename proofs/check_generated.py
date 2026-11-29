@@ -25,6 +25,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedPipeline",
     "GeneratedSymmetry",
     "GeneratedEquivSymmetry",
+    "GeneratedSubgroupSymmetry",
     "GeneratedChooseSymmetry",
     "GeneratedNested",
     "GeneratedLive",
@@ -60,6 +61,18 @@ DEFAULT_CASES = (
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/KeyValMaps.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/CfgValueOverride.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/FixedAtomSubsets.tla", None, ("-interp",), (0,)),
+    ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/CoupledClientKey.tla", None, ("-interp",), (0,)),
+    (
+        "GeneratedSubgroupSymmetry",
+        "check",
+        "proofs/symmetry/CoupledClientKey.tla",
+        'CONSTANTS\n  Client = {"c1", "c2", "c3"}\n  Key = {"k1", "k2", "k3"}\n'
+        '  c1 = "c1"\n  c2 = "c2"\n  c3 = "c3"\n  k1 = "k1"\n  k2 = "k2"\n  k3 = "k3"\n'
+        "INIT Init\nNEXT Next\nINVARIANTS\n  TypeOK\n  PrimaryOwnership\n  MutualExclusion\nCHECK_DEADLOCK FALSE\n",
+        ("-interp",),
+        (0,),
+    ),
+    ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/RingAut.tla", None, ("-interp",), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
@@ -315,6 +328,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"orbit_key_equivalent"}
     if namespace == "GeneratedChooseSymmetry":
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
+    if namespace == "GeneratedSubgroupSymmetry":
+        theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
     if namespace in {"GeneratedErasedSymmetry", "GeneratedErasedEquivSymmetry"}:
         theorems |= {"erasure_certificate"}
     if namespace == "GeneratedFieldSymmetry":
@@ -448,6 +463,12 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
                 ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
             ] if namespace in {"GeneratedEquivSymmetry", "GeneratedErasedEquivSymmetry"} else [
+                ("consts.all (fun c => constEqb (c.rename p) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+                ("| .inr i => (consts[i]).toVal ops", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
+                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
+                ("next a b := ∃ s t, project consts s = a ∧ m.concrete.next s t ∧ project consts t = b", "next a b := False ∧ ∃ s t, project consts s = a ∧ m.concrete.next s t ∧ project consts t = b", "discarded subgroup quotient successors"),
+                ("initial a := ∃ s, m.concrete.initial s ∧ project consts s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project consts s = a", "discarded subgroup quotient initialization"),
+            ] if namespace == "GeneratedSubgroupSymmetry" else [
                 ("fun i => p.toFun (keys i)", "fun i => keys i", "failed to rename bound keys"),
                 ("fun m k => r m (p.invFun k)", "fun m k => r m k", "failed to permute map keys"),
                 ("fun f k => fl f (p.invFun k)", "fun f k => fl f k", "failed to permute flag keys"),
@@ -563,6 +584,52 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     r"^  observed := observed$",
                     lambda _: "  observed := fun _ _ => true",
                     "observed dead field in a dead phase",
+                )
+
+            if namespace == "GeneratedSubgroupSymmetry":
+                group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
+                sizes = [int(sz) for _, sz in re.findall(r"(?m)^  \| (\d+) => (\d+)$", gen_block.split("def groupSizes", 1)[1].split("abbrev VarId", 1)[0])]
+                if group_count >= 2:
+                    # Break coupling by replacing the first moved sort's table in the first
+                    # generator with the identity while keeping the remaining sort(s) permuted.
+                    def _decouple_first_gen(m):
+                        prefix, tables_str = m.group(1), m.group(2)
+                        tables = json.loads(tables_str)
+                        mut = [list(row) for row in tables]
+                        mut_idx = next((i for i, row in enumerate(mut) if row != list(range(len(row)))), 0)
+                        mut[mut_idx] = list(range(len(mut[mut_idx])))
+                        inv = []
+                        for row in mut:
+                            inv_row = [0] * len(row)
+                            for s, d in enumerate(row):
+                                inv_row[d] = s
+                            inv.append(inv_row)
+                        return f"{prefix}{json.dumps(mut)} {json.dumps(inv)}"
+                    add_gen_decl_mutation(
+                        r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) \[\[[^\n]+\]\]",
+                        _decouple_first_gen,
+                        "decoupled non-automorphic generator violating coupled constants",
+                    )
+                elif sizes and sizes[0] >= 3:
+                    # Single-sort non-full subgroup (e.g. Z_N or D_N): an adjacent swap
+                    # `[1, 0, 2, ...]` breaks directed/undirected ring adjacency.
+                    swap = list(range(sizes[0]))
+                    swap[0], swap[1] = swap[1], swap[0]
+                    add_gen_decl_mutation(
+                        r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) \[\[[^\n]+\]\]",
+                        lambda m, sw=swap: f"{m.group(1)}{json.dumps([sw])} {json.dumps([sw])}",
+                        "non-automorphic adjacent swap violating ring constants",
+                    )
+                # Corrupt inverse table so FinPerm.isValid fails.
+                def _corrupt_inv(m):
+                    prefix, to_str, inv_str = m.group(1), m.group(2), m.group(3)
+                    inv = json.loads(inv_str)
+                    inv[0] = [0] * len(inv[0])
+                    return f"{prefix}{to_str} {json.dumps(inv)}"
+                add_gen_decl_mutation(
+                    r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])",
+                    _corrupt_inv,
+                    "corrupted FinPerm inverse table",
                 )
 
             if namespace == "GeneratedThresholdSymmetry":

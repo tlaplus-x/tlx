@@ -9,7 +9,9 @@ use tlx_base::format::{self, JsonNewline};
 use tlx_eval::model::autosym::{self, Analysis};
 use tlx_eval::model::symcheck::{self, Bounds};
 use tlx_eval::model::InterpModel;
-use tlx_sema::optimize::{SymGroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER};
+use tlx_sema::optimize::{
+    SymGroup, SymSubgroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+};
 use tlx_value::SymAtom;
 
 use crate::args::Args;
@@ -59,8 +61,16 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
                 if !an.group_text().is_empty() && not_applicable(model, &an).is_none() {
                     let text = match &precertified {
                         Some(pc) => Some(pc.group_text.clone()),
-                        None => certify_groups(model, &eligible_proven(&an))
-                            .map(|(sel, _)| sel.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ")),
+                        None => {
+                            let eligible = eligible_proven(&an);
+                            let full_res = certify_groups(model, &eligible);
+                            let full_ord = full_res.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
+                            if let Some((_, sub_text, _, _)) = certify_subgroups(model, &an.subgroups, &eligible, full_ord) {
+                                Some(sub_text)
+                            } else {
+                                full_res.map(|(sel, _)| sel.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x "))
+                            }
+                        }
                     };
                     Some(text)
                 } else {
@@ -83,11 +93,20 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
     // does not displace a stronger certified symmetry.
     let sym_eligible = !a.noautosymmetry && not_applicable(model, &an).is_none();
     let eligible_sets = if sym_eligible { eligible_proven(&an) } else { Vec::new() };
-    let sym_keys: std::collections::BTreeSet<std::sync::Arc<str>> = eligible_sets
+    let mut sym_keys: std::collections::BTreeSet<std::sync::Arc<str>> = eligible_sets
         .iter()
         .flat_map(|s| s.candidate.elems.iter().filter_map(|e| SymAtom::from_value(e).map(|a| std::sync::Arc::from(a.sym().as_str()))))
         .collect();
-    let mut unprojected = (a.optimize && !eligible_sets.is_empty()).then(|| model.clone());
+    if sym_eligible {
+        for sg in &an.subgroups {
+            for sort in &sg.sorts {
+                for atom in sort {
+                    sym_keys.insert(std::sync::Arc::from(atom.sym().as_str()));
+                }
+            }
+        }
+    }
+    let mut unprojected = (a.optimize && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
     let mut projection = a.optimize.then(|| model.project_state_with_sym_keys(&sym_keys)).flatten();
     let reusable = if projection.is_none() { precertified.take() } else { None };
     let stats_before_apply = tlx_runtime::stats::section("auto symmetry");
@@ -172,6 +191,9 @@ fn report(an: &Analysis) {
     let mut text = String::new();
     for s in an.proven() {
         text.push_str(&format!("{}: proven {}\n", s.candidate.name, s.group_text().unwrap_or_default()));
+    }
+    for sg in &an.subgroups {
+        text.push_str(&format!("{}: proven {}\n", sg.candidates.join(", "), sg.group_text()));
     }
     for line in an.rejections() {
         text.push_str(&line);
@@ -273,14 +295,15 @@ fn apply(model: &mut InterpModel, an: &mut Analysis, off: bool, precertified: Op
         return Ok(None);
     }
     let proven: Vec<&autosym::SetResult> = an.proven().collect();
-    if proven.is_empty() {
+    let has_subgroups = !an.subgroups.is_empty();
+    if proven.is_empty() && !has_subgroups {
         return Ok(None);
     }
     let eligible = eligible_proven(an);
     for s in proven.iter().filter(|s| s.group_order() > MAX_ORDER) {
         note(&format!("{}: not applied (the group would have more than {MAX_ORDER} elements)", s.candidate.name));
     }
-    if eligible.is_empty() {
+    if eligible.is_empty() && !has_subgroups {
         return Ok(None);
     }
     let mut precertified = precertified;
@@ -297,77 +320,94 @@ fn apply(model: &mut InterpModel, an: &mut Analysis, off: bool, precertified: Op
     let mut excluded: Vec<String> = Vec::new();
     let mut fallback: Option<(Vec<&autosym::SetResult>, String)> = None;
     let mut pending_notes: Vec<String> = Vec::new();
-    let (selected, certificate) = loop {
-        let remaining: Vec<&autosym::SetResult> = eligible.iter().copied().filter(|s| !excluded.contains(&s.candidate.name)).collect();
-        let reused = if forced.is_empty() {
-            precertified.take().and_then(|pc| {
-                let sel = pc
-                    .names
-                    .iter()
-                    .map(|name| remaining.iter().copied().find(|s| s.candidate.name == *name))
-                    .collect::<Option<Vec<_>>>()?;
-                Some((sel, pc.certificate))
-            })
-        } else {
-            None
-        };
-        let Some((selected, certificate)) = reused.or_else(|| certify_groups(model, &remaining)) else {
-            if let Some(prev) = fallback.take() {
-                pending_notes.clear();
-                break prev;
-            }
-            if model.has_view() {
-                note("not applied: no connected Lean certificate covers automatic symmetry over the cfg VIEW (an omitted variable may be live in a retained predicate or update)");
+    let full_choice: Option<(Vec<&autosym::SetResult>, String)> = if eligible.is_empty() {
+        None
+    } else {
+        loop {
+            let remaining: Vec<&autosym::SetResult> = eligible.iter().copied().filter(|s| !excluded.contains(&s.candidate.name)).collect();
+            let reused = if forced.is_empty() {
+                precertified.take().and_then(|pc| {
+                    let sel = pc
+                        .names
+                        .iter()
+                        .map(|name| remaining.iter().copied().find(|s| s.candidate.name == *name))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((sel, pc.certificate))
+                })
             } else {
-                note("not applied: no connected Lean certificate for automatic symmetry");
-            }
-            return Ok(None);
-        };
-        let unselected: Vec<&autosym::SetResult> =
-            remaining.iter().copied().filter(|s| s.full() && !selected.iter().any(|chosen| std::ptr::eq(*s, *chosen))).collect();
-        if !unselected.is_empty() {
-            let moved = match &movement {
-                Some(m) => m,
-                None => {
-                    let group_gens: Vec<Vec<_>> = eligible.iter().map(|s| s.generators()).collect();
-                    let bounds = Bounds {
-                        states: EFFECT_PROBE_STATES,
-                        depth: EFFECT_PROBE_DEPTH,
-                        edges: EFFECT_PROBE_EDGES,
-                        time: Some(EFFECT_PROBE_TIME),
-                        ..Bounds::default()
-                    };
-                    let t0 = Instant::now();
-                    let res = symcheck::probe_movement(model, &group_gens, &bounds);
-                    stats::phase("auto symmetry effect probe", t0.elapsed());
-                    let m = res.unwrap_or_else(|_| vec![true; eligible.len()]);
-                    movement.insert(m)
-                }
+                None
             };
-            let is_moved = |s: &autosym::SetResult| eligible.iter().position(|e| std::ptr::eq(*e, s)).is_none_or(|idx| moved[idx]);
-            let inert: Vec<&autosym::SetResult> = selected.iter().copied().filter(|s| !is_moved(s)).collect();
-            let displaced = !inert.is_empty() && unselected.iter().any(|s| is_moved(s));
-            if displaced {
-                for s in &inert {
-                    pending_notes.push(format!(
-                        "{}: not applied (its permutations fix every admitted state the bounded probe reached, and it would displace a productive group)",
-                        s.candidate.name
-                    ));
-                    excluded.push(s.candidate.name.clone());
+            let Some((selected, certificate)) = reused.or_else(|| certify_groups(model, &remaining)) else {
+                if let Some(prev) = fallback.take() {
+                    pending_notes.clear();
+                    break Some(prev);
                 }
-                if fallback.is_none() {
-                    fallback = Some((selected, certificate));
+                break None;
+            };
+            let unselected: Vec<&autosym::SetResult> =
+                remaining.iter().copied().filter(|s| s.full() && !selected.iter().any(|chosen| std::ptr::eq(*s, *chosen))).collect();
+            if !unselected.is_empty() {
+                let moved = match &movement {
+                    Some(m) => m,
+                    None => {
+                        let group_gens: Vec<Vec<_>> = eligible.iter().map(|s| s.generators()).collect();
+                        let bounds = Bounds {
+                            states: EFFECT_PROBE_STATES,
+                            depth: EFFECT_PROBE_DEPTH,
+                            edges: EFFECT_PROBE_EDGES,
+                            time: Some(EFFECT_PROBE_TIME),
+                            ..Bounds::default()
+                        };
+                        let t0 = Instant::now();
+                        let res = symcheck::probe_movement(model, &group_gens, &bounds);
+                        stats::phase("auto symmetry effect probe", t0.elapsed());
+                        let m = res.unwrap_or_else(|_| vec![true; eligible.len()]);
+                        movement.insert(m)
+                    }
+                };
+                let is_moved = |s: &autosym::SetResult| eligible.iter().position(|e| std::ptr::eq(*e, s)).is_none_or(|idx| moved[idx]);
+                let inert: Vec<&autosym::SetResult> = selected.iter().copied().filter(|s| !is_moved(s)).collect();
+                let displaced = !inert.is_empty() && unselected.iter().any(|s| is_moved(s));
+                if displaced {
+                    for s in &inert {
+                        pending_notes.push(format!(
+                            "{}: not applied (its permutations fix every admitted state the bounded probe reached, and it would displace a productive group)",
+                            s.candidate.name
+                        ));
+                        excluded.push(s.candidate.name.clone());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((selected, certificate));
+                    }
+                    continue;
                 }
-                continue;
             }
+            break Some((selected, certificate));
         }
-        break (selected, certificate);
     };
-    for line in pending_notes {
-        note(&line);
-    }
-    let gens: Vec<_> = selected.iter().flat_map(|s| s.generators()).collect();
-    let text = selected.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ");
+    let full_order = full_choice.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
+    let sub_choice = if has_subgroups && !model.has_automatic_projection() && (!model.has_view() || model.view_retains_all()) {
+        certify_subgroups(model, &an.subgroups, &eligible, full_order)
+    } else {
+        None
+    };
+    let (gens, text, certificate) = if let Some((gens, text, certificate, _)) = sub_choice {
+        (gens, text, certificate)
+    } else if let Some((selected, certificate)) = full_choice {
+        for line in pending_notes {
+            note(&line);
+        }
+        let gens: Vec<_> = selected.iter().flat_map(|s| s.generators()).collect();
+        let text = selected.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ");
+        (gens, text, certificate)
+    } else {
+        if model.has_view() {
+            note("not applied: no connected Lean certificate covers automatic symmetry over the cfg VIEW (an omitted variable may be live in a retained predicate or update)");
+        } else {
+            note("not applied: no connected Lean certificate for automatic symmetry");
+        }
+        return Ok(None);
+    };
     let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
     let t0 = Instant::now();
     let check = symcheck::check_perms(model, gens.clone(), &bounds);
@@ -850,6 +890,204 @@ fn certify_groups<'a>(model: &InterpModel, chosen: &[&'a autosym::SetResult]) ->
 
 fn certify_choose_groups<'a>(model: &InterpModel, chosen: &[&'a autosym::SetResult]) -> Option<(Vec<&'a autosym::SetResult>, String)> {
     certify_groups_by(chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate(groups))
+}
+
+#[derive(Clone)]
+struct SubgroupComp {
+    groups: Vec<SymGroup>,
+    index_gens: Vec<Vec<Vec<usize>>>,
+    runtime_gens: Vec<std::collections::HashMap<SymAtom, tlx_value::Value>>,
+    atoms: std::collections::HashSet<SymAtom>,
+    text: String,
+    order: u128,
+    is_subgroup: bool,
+}
+
+fn full_sym_index_gens(n: usize) -> Vec<Vec<Vec<usize>>> {
+    let mut swap: Vec<usize> = (0..n).collect();
+    swap.swap(0, 1);
+    if n == 2 {
+        return vec![vec![swap]];
+    }
+    let mut cycle: Vec<usize> = (1..n).collect();
+    cycle.push(0);
+    vec![vec![swap], vec![cycle]]
+}
+
+fn assemble_subgroup(
+    comps: &[&SubgroupComp],
+) -> Option<(SymSubgroup, Vec<std::collections::HashMap<SymAtom, tlx_value::Value>>, String, u128)> {
+    let mut groups: Vec<SymGroup> = Vec::new();
+    let mut offsets: Vec<(usize, usize)> = Vec::new();
+    let mut universe = 0usize;
+    let mut order = 1u128;
+    for c in comps {
+        let start = groups.len();
+        for g in &c.groups {
+            universe = universe.checked_add(g.keys.len())?;
+            groups.push(g.clone());
+        }
+        offsets.push((start, c.groups.len()));
+        order = order.checked_mul(c.order)?;
+    }
+    if groups.is_empty() || groups.len() > AUTOSYM_MAX_GROUPS || universe > SUBGROUP_MAX_UNIVERSE || order > SUBGROUP_MAX_ORDER {
+        return None;
+    }
+    let id_tables: Vec<Vec<usize>> = groups.iter().map(|g| (0..g.keys.len()).collect()).collect();
+    let mut generators: Vec<Vec<Vec<usize>>> = Vec::new();
+    let mut runtime_gens = Vec::new();
+    let mut labels = Vec::new();
+    for (c, &(start, len)) in comps.iter().zip(&offsets) {
+        for gen in &c.index_gens {
+            let mut full_gen = id_tables.clone();
+            for (local_i, table) in gen.iter().enumerate() {
+                debug_assert!(local_i < len);
+                full_gen[start + local_i] = table.clone();
+            }
+            generators.push(full_gen);
+        }
+        runtime_gens.extend(c.runtime_gens.iter().cloned());
+        labels.push(c.text.clone());
+    }
+    Some((SymSubgroup { groups, generators }, runtime_gens, labels.join(" x "), order))
+}
+
+/// Certify a constant-stabilizing subgroup (optionally combined with disjoint
+/// full-symmetric factors up to `SUBGROUP_MAX_ORDER`) when its certified order
+/// strictly exceeds `min_order`.
+fn certify_subgroups(
+    model: &InterpModel,
+    subgroups: &[autosym::SubgroupResult],
+    eligible_full: &[&autosym::SetResult],
+    min_order: u128,
+) -> Option<(Vec<std::collections::HashMap<SymAtom, tlx_value::Value>>, String, String, u128)> {
+    if min_order >= SUBGROUP_MAX_ORDER {
+        return None;
+    }
+    let mut sub_comps: Vec<SubgroupComp> = subgroups
+        .iter()
+        .filter_map(|sg| {
+            if sg.order < 2 || sg.order > SUBGROUP_MAX_ORDER {
+                return None;
+            }
+            let groups = sg.sym_groups()?;
+            let index_gens = sg.index_generators()?;
+            let atoms: std::collections::HashSet<SymAtom> = sg.sorts.iter().flatten().copied().collect();
+            Some(SubgroupComp {
+                groups,
+                index_gens,
+                runtime_gens: sg.gens.clone(),
+                atoms,
+                text: sg.group_text(),
+                order: sg.order,
+                is_subgroup: true,
+            })
+        })
+        .collect();
+    if sub_comps.is_empty() {
+        return None;
+    }
+    sub_comps.sort_by(|a, b| b.order.cmp(&a.order));
+
+    let mut full_comps: Vec<SubgroupComp> = eligible_full
+        .iter()
+        .filter_map(|s| {
+            if !s.full() {
+                return None;
+            }
+            let ord = s.group_order();
+            if !(2..=SUBGROUP_MAX_ORDER).contains(&ord) {
+                return None;
+            }
+            let keys = candidate_keys(s);
+            if keys.len() > MAX_KEYS {
+                return None;
+            }
+            let group = autosym::sym_group_from_atoms(&keys)?;
+            let text = s.group_text()?;
+            Some(SubgroupComp {
+                groups: vec![group],
+                index_gens: full_sym_index_gens(keys.len()),
+                runtime_gens: s.generators(),
+                atoms: keys.into_iter().collect(),
+                text,
+                order: ord,
+                is_subgroup: false,
+            })
+        })
+        .collect();
+    full_comps.sort_by(|a, b| b.order.cmp(&a.order));
+
+    let all_comps: Vec<&SubgroupComp> = sub_comps.iter().chain(full_comps.iter()).collect();
+    let try_certify =
+        |chosen: &[&SubgroupComp]| -> Option<(Vec<std::collections::HashMap<SymAtom, tlx_value::Value>>, String, String, u128)> {
+            if !chosen.iter().any(|c| c.is_subgroup) {
+                return None;
+            }
+            let (sg, runtime_gens, text, order) = assemble_subgroup(chosen)?;
+            if order <= min_order {
+                return None;
+            }
+            let cert = model.subgroup_symmetry_certificate(&sg)?;
+            Some((runtime_gens, text, cert, order))
+        };
+
+    // Fast path: greedily combine all disjoint subgroup + full components in
+    // descending order up to the subgroup budget.
+    let mut greedy: Vec<&SubgroupComp> = Vec::new();
+    let mut used_atoms: std::collections::HashSet<SymAtom> = std::collections::HashSet::new();
+    let mut cur_order = 1u128;
+    let mut cur_sorts = 0usize;
+    let mut cur_univ = 0usize;
+    for &c in &all_comps {
+        let next_order = cur_order.saturating_mul(c.order);
+        let next_sorts = cur_sorts + c.groups.len();
+        let next_univ = cur_univ + c.atoms.len();
+        if next_order <= SUBGROUP_MAX_ORDER
+            && next_sorts <= AUTOSYM_MAX_GROUPS
+            && next_univ <= SUBGROUP_MAX_UNIVERSE
+            && c.atoms.is_disjoint(&used_atoms)
+        {
+            cur_order = next_order;
+            cur_sorts = next_sorts;
+            cur_univ = next_univ;
+            used_atoms.extend(c.atoms.iter().copied());
+            greedy.push(c);
+        }
+    }
+    if let Some(res) = try_certify(&greedy) {
+        return Some(res);
+    }
+
+    // Fallback: certify the best individual subgroup component and greedily
+    // extend it with disjoint remaining components.
+    let mut best: Option<(Vec<&SubgroupComp>, (Vec<std::collections::HashMap<SymAtom, tlx_value::Value>>, String, String, u128))> = None;
+    for c in &sub_comps {
+        if let Some((sg, runtime_gens, text, order)) = assemble_subgroup(&[c]) {
+            if let Some(cert) = model.subgroup_symmetry_certificate(&sg) {
+                if best.as_ref().is_none_or(|(_, prev)| order > prev.3) {
+                    best = Some((vec![c], (runtime_gens, text, cert, order)));
+                }
+            }
+        }
+    }
+    let (mut chosen, mut best_res) = best?;
+    let mut used: std::collections::HashSet<SymAtom> = chosen.iter().flat_map(|c| c.atoms.iter().copied()).collect();
+    for &c in &all_comps {
+        if chosen.iter().any(|x| std::ptr::eq(*x, c)) || !c.atoms.is_disjoint(&used) {
+            continue;
+        }
+        let mut trial = chosen.clone();
+        trial.push(c);
+        if let Some((sg, runtime_gens, text, order)) = assemble_subgroup(&trial) {
+            if let Some(cert) = model.subgroup_symmetry_certificate(&sg) {
+                used.extend(c.atoms.iter().copied());
+                chosen = trial;
+                best_res = (runtime_gens, text, cert, order);
+            }
+        }
+    }
+    (best_res.3 > min_order).then_some(best_res)
 }
 
 fn certify_groups_by<'a, F: FnMut(&[SymGroup]) -> Option<String>>(

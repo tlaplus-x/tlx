@@ -280,7 +280,7 @@ pub(super) fn target_var(e: &Expr, primed: bool) -> Option<VarId> {
     }
 }
 
-pub(super) fn join_shape(a: &Shape, b: &Shape) -> Shape {
+pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
     if a == b {
         return a.clone();
     }

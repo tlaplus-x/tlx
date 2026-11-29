@@ -21,6 +21,13 @@ struct KSubsetStratum {
 
 impl LowerCtx<'_> {
     pub(super) fn lower_expr_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+        if let Some(s) = self.lower_expr_rec_inner(e, allow_prime, in_prime) {
+            return Some(s);
+        }
+        self.try_lower_subgroup_const(e)
+    }
+
+    fn lower_expr_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
         self.bump()?;
         match &*e.kind {
             ExprKind::Num(n) => Some(self.int_expr(*n)),
@@ -38,10 +45,11 @@ impl LowerCtx<'_> {
             }
             ExprKind::Var(v) => {
                 let idx = self.var_lean_idx(*v)?;
+                let vt = self.state_var_term(idx);
                 if in_prime {
-                    Some(format!("(Expr.primeVar ⟨{idx}, by decide⟩)"))
+                    Some(format!("(Expr.primeVar {vt})"))
                 } else {
-                    Some(format!("(Expr.var ⟨{idx}, by decide⟩)"))
+                    Some(format!("(Expr.var {vt})"))
                 }
             }
             ExprKind::Local(l) => {

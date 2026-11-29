@@ -51,7 +51,9 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {
         "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some() {
-        if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
+        if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
+            "parametric constant-stabilizing subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
             "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
         } else {
             "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"

@@ -62,7 +62,9 @@ pub fn projection_lean(
         (
             "projectionMechanism",
             if rule == Some("keyed-symmetry") {
-                if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
+                if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
+                    "The certified constant-stabilizing permutation subgroup is closed and canonicalized at the fingerprint boundary via SubgroupSymCertificate."
+                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
                     "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
                 } else {
                     "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary."

@@ -141,6 +141,112 @@ pub(super) fn render(
     super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedEquivSymmetry", forms.constrained, false, false)
 }
 
+pub(super) fn render_subgroup(
+    program: &Program,
+    groups: &[GroupInfo],
+    generators: &[Vec<Vec<usize>>],
+    ctx: &mut LowerCtx<'_>,
+    initial: &Expr,
+    forms: &Forms<'_>,
+) -> super::super::OpenCert {
+    // Render constant values first so any key-free atoms inside them are
+    // interned into `ctx.atoms` before `write_common_header` emits `atom{i}`.
+    let lowered_consts = ctx.lowered_consts.clone();
+    let rendered_consts: Vec<String> = lowered_consts.iter().map(|c| c.to_lean(&mut |k| ctx.atom_id_of(k))).collect();
+
+    let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    out.push_str(include_str!("../../SubgroupSymCertificate.lean"));
+    out.push_str("\nnamespace TlxOptimization.GeneratedSubgroupSymmetry\n");
+    out.push_str(
+        "open TlxOptimization EquivRule SubgroupSymRule\n\
+         noncomputable section\n\
+         set_option linter.unusedVariables false\n\
+         set_option maxRecDepth 20000\n",
+    );
+    write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
+    writeln!(
+        out,
+        "def subgroupLayout : String := {}",
+        literal(&format!(
+            "Constant-stabilizing subgroup over {} sort(s) {:?} with {} generator(s) and {} invariant constant(s)",
+            groups.len(),
+            groups.iter().map(|g| (g.kind, &g.keys)).collect::<Vec<_>>(),
+            generators.len(),
+            rendered_consts.len(),
+        ))
+    )
+    .unwrap();
+    out.push_str(
+        "-- A contains key-free atoms only (integers, strings, booleans, unmoved model values).\n\
+         -- Lowering, leaf atom interpretation, totality, group closure and runtime\n\
+         -- canonicalization remain trusted.\n\
+         abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
+    );
+    if rendered_consts.is_empty() {
+        out.push_str("def consts : List (ConstVal groupSizes) := []\n");
+    } else {
+        out.push_str("def consts : List (ConstVal groupSizes) := [\n");
+        for (i, c) in rendered_consts.iter().enumerate() {
+            let comma = if i + 1 < rendered_consts.len() { "," } else { "" };
+            writeln!(out, "  {c}{comma}").unwrap();
+        }
+        out.push_str("]\n");
+    }
+    out.push_str("abbrev ExtVar := VarId ⊕ Fin consts.length\n");
+    out.push_str("def generators : List (FinPerm groupSizes) := [\n");
+    let fmt_tables = |tables: &[Vec<usize>]| -> String {
+        let rows: Vec<String> =
+            tables.iter().map(|t| format!("[{}]", t.iter().map(usize::to_string).collect::<Vec<_>>().join(", "))).collect();
+        format!("[{}]", rows.join(", "))
+    };
+    for (i, gen) in generators.iter().enumerate() {
+        let inv: Vec<Vec<usize>> = gen
+            .iter()
+            .map(|table| {
+                let mut inv_t = vec![0usize; table.len()];
+                for (src, &dst) in table.iter().enumerate() {
+                    inv_t[dst] = src;
+                }
+                inv_t
+            })
+            .collect();
+        let comma = if i + 1 < generators.len() { "," } else { "" };
+        writeln!(out, "  FinPerm.ofTables {} {}{comma}", fmt_tables(gen), fmt_tables(&inv)).unwrap();
+    }
+    out.push_str("]\n");
+    writeln!(out, "def initForm : Form GroupCount ExtVar := {}", forms.init).unwrap();
+    writeln!(out, "def nextForm : Form GroupCount ExtVar := {}", forms.next).unwrap();
+    writeln!(out, "def obsForm : Form GroupCount ExtVar := {}", forms.obs).unwrap();
+    if forms.constrained {
+        writeln!(out, "def initObsForm : Form GroupCount ExtVar := {}", forms.init_obs).unwrap();
+        writeln!(out, "def constraintForm : Form GroupCount ExtVar := {}", forms.constraint).unwrap();
+        writeln!(out, "def actionConstraintForm : Form GroupCount ExtVar := {}", forms.action_constraint).unwrap();
+        writeln!(out, "def actionObsForm : Form GroupCount ExtVar := {}", forms.action_obs).unwrap();
+        out.push_str(
+            "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
+             def model : SubgroupSymRule.Model GroupCount groupSizes VarId A consts where\n\
+             \x20 ops := sem\n\
+             \x20 initForm := initForm\n\
+             \x20 nextForm := nextForm\n\
+             \x20 obsForm := obsForm\n\
+             \x20 initObsForm := initObsForm\n\
+             \x20 constraintForm := constraintForm\n\
+             \x20 actionConstraintForm := actionConstraintForm\n\
+             \x20 actionObsForm := actionObsForm\n",
+        );
+    } else {
+        out.push_str(
+            "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
+             def model : SubgroupSymRule.Model GroupCount groupSizes VarId A consts where\n\
+             \x20 ops := sem\n\
+             \x20 initForm := initForm\n\
+             \x20 nextForm := nextForm\n\
+             \x20 obsForm := obsForm\n",
+        );
+    }
+    super::super::OpenCert::new(out, include_str!("subgroup.lean"), "GeneratedSubgroupSymmetry", forms.constrained, false, false)
+}
+
 pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &Expr, spec: &ErasedSpec<'_>) -> super::super::OpenCert {
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../ErasedEquivCertificate.lean"));

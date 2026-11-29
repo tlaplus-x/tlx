@@ -15,7 +15,10 @@
 //! properties and deadlock.
 
 mod analyze;
+pub(crate) mod aut;
 mod shape;
+
+pub use aut::{SubgroupResult, MAX_SUBGROUP_ORDER, MAX_UNIVERSE};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -75,6 +78,10 @@ pub struct SetResult {
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub sets: Vec<SetResult>,
+    /// Non-trivial constant-stabilizing subgroup components (coupled multi-sort
+    /// or cyclic/dihedral ring automorphisms) deduced by `aut::deduce_subgroups`,
+    /// disjoint from every full-symmetric candidate in `sets`.
+    pub subgroups: Vec<SubgroupResult>,
     /// Builtins whose results or side effects depend on the states explored
     /// (`Print at Spec.tla:10:3`): no count-changing reduction applies.
     pub effects: Vec<String>,
@@ -311,9 +318,32 @@ pub fn analyze(model: &InterpModel) -> Analysis {
         };
         sets.push(SetResult { candidate: c.clone(), verdict, choose_verdict });
     }
+    let subgroups = if an.overflow || !model.has_behavior {
+        Vec::new()
+    } else {
+        let mut excluded: HashSet<SymAtom> = declared.clone();
+        for s in &sets {
+            if matches!(s.verdict, Verdict::Declared | Verdict::Rejected { .. }) || s.full() {
+                for e in &s.candidate.elems {
+                    if let Some(a) = SymAtom::from_value(e) {
+                        excluded.insert(a);
+                    }
+                }
+            }
+        }
+        let non_full: Vec<(usize, &Candidate)> = sets
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                let eligible = matches!(s.verdict, Verdict::Pinned { .. } | Verdict::Proven { .. }) && !s.full();
+                eligible.then_some((idx, &s.candidate))
+            })
+            .collect();
+        aut::deduce_subgroups(&non_full, &excluded, &an.atoms)
+    };
     let mut effects: Vec<String> = an.effects.iter().map(|e| format!("{} at {}", e.what, location(ip, e.span))).collect();
     effects.dedup();
-    Analysis { sets, effects, incomplete: an.overflow, forced: Vec::new(), elapsed: started.elapsed() }
+    Analysis { sets, subgroups, effects, incomplete: an.overflow, forced: Vec::new(), elapsed: started.elapsed() }
 }
 
 fn is_declared(e: &Value, declared: &HashSet<SymAtom>) -> bool {
@@ -441,17 +471,31 @@ impl Analysis {
         self.sets.iter().filter(|s| matches!(s.verdict, Verdict::Proven { .. }))
     }
 
+    /// Whether candidate `s` is already superseded by a deduced subgroup component.
+    fn covered_by_subgroup(&self, s: &SetResult) -> bool {
+        !s.full() && self.subgroups.iter().any(|sub| sub.candidates.iter().any(|c| c == &s.candidate.name))
+    }
+
     /// The proven group as text (`Permutations(RM) x Permutations(Acceptor)`).
     pub fn group_text(&self) -> String {
-        self.proven().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ")
+        self.proven()
+            .filter(|s| !self.covered_by_subgroup(s))
+            .filter_map(|s| s.group_text())
+            .chain(self.subgroups.iter().map(SubgroupResult::group_text))
+            .collect::<Vec<_>>()
+            .join(" x ")
     }
 
     /// A SYMMETRY definition of the proven group, to paste into the spec
     /// (`Permutations(RM) \cup Permutations(Acceptor)`), `None` when a
     /// class cannot be named in TLA+ (it leaves out elements no constant
-    /// names) or when any proven set contains `Value::Str` elements (which
-    /// manual `.cfg` `SYMMETRY` cannot permute).
+    /// names), when a coupled/ring subgroup is present, or when any proven set
+    /// contains `Value::Str` elements (which manual `.cfg` `SYMMETRY` cannot
+    /// permute).
     pub fn symmetry_definition(&self) -> Option<String> {
+        if !self.subgroups.is_empty() {
+            return None;
+        }
         let mut parts = Vec::new();
         for s in self.proven() {
             if !s.full() || s.candidate.elems.iter().any(|e| matches!(e, Value::Str(_))) {
@@ -464,7 +508,11 @@ impl Analysis {
 
     /// The order of the proven group.
     pub fn group_order(&self) -> u128 {
-        self.proven().map(|s| s.group_order()).fold(1u128, |a, b| a.saturating_mul(b))
+        self.proven()
+            .filter(|s| !self.covered_by_subgroup(s))
+            .map(|s| s.group_order())
+            .chain(self.subgroups.iter().map(|s| s.order))
+            .fold(1u128, |a, b| a.saturating_mul(b))
     }
 
     /// The suggestion line: the proven group, if any. `advice` says how to

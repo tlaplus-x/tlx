@@ -1612,3 +1612,130 @@ fn opaque_string_scalarsets_certify_keyed_choose_and_composed_families_end_to_en
         assert!(!r.stdout.contains("(symmetry-reduced)"), "bad ChooseSym {tier} must fail closed:\n{}", r.text());
     }
 }
+
+#[test]
+fn subgroup_automorphisms_certify_and_reduce_across_both_tiers() {
+    let read_single_lean = |proof_dir: &std::path::Path| -> String {
+        let mut files: Vec<_> = std::fs::read_dir(proof_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path().join("Optimization.lean");
+                p.exists().then_some(p)
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "expected 1 Optimization.lean in {proof_dir:?}, found {files:?}");
+        std::fs::read_to_string(files.pop().unwrap()).unwrap()
+    };
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "CoupledClientKey",
+            include_str!("../../../proofs/symmetry/CoupledClientKey.tla"),
+            include_str!("../../../proofs/symmetry/CoupledClientKey.cfg"),
+            "Aut(Client, Key; order 6)",
+        ),
+        (
+            "CoupledClientKeyStr",
+            include_str!("../../../proofs/symmetry/CoupledClientKey.tla"),
+            "CONSTANTS\n  Client = {\"c1\", \"c2\", \"c3\"}\n  Key = {\"k1\", \"k2\", \"k3\"}\n\
+             c1 = \"c1\"\n  c2 = \"c2\"\n  c3 = \"c3\"\n  k1 = \"k1\"\n  k2 = \"k2\"\n  k3 = \"k3\"\n\
+             INIT Init\nNEXT Next\nINVARIANTS\n  TypeOK\n  PrimaryOwnership\n  MutualExclusion\nCHECK_DEADLOCK FALSE\n",
+            "Aut(Client, Key; order 6)",
+        ),
+        (
+            "RingAut",
+            include_str!("../../../proofs/symmetry/RingAut.tla"),
+            include_str!("../../../proofs/symmetry/RingAut.cfg"),
+            "Aut(Node; order 4)",
+        ),
+        (
+            "UndirRingD4",
+            r#"---- MODULE UndirRingD4 ----
+EXTENDS TLC, Naturals
+CONSTANTS Node, n1, n2, n3, n4
+VARIABLES token, active
+Edges == {{n1, n2}, {n2, n3}, {n3, n4}, {n4, n1}}
+Init == token \in Node /\ active = [n \in Node |-> n = token]
+Step == \E m \in Node : {token, m} \in Edges /\ token' = m /\ active' = [active EXCEPT ![token] = FALSE, ![m] = TRUE]
+Toggle == \E n \in Node : n # token /\ active' = [active EXCEPT ![n] = ~@] /\ UNCHANGED token
+Next == Step \/ Toggle
+Inv == active[token] = TRUE
+====
+"#,
+            "CONSTANTS Node = {n1, n2, n3, n4}\n n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Aut(Node; order 8)",
+        ),
+        (
+            "CoupledPlusFull",
+            r#"---- MODULE CoupledPlusFull ----
+EXTENDS TLC, Naturals
+CONSTANTS Client, Key, Val, c1, c2, k1, k2
+VARIABLES owned, tag
+ClientPrimary == c1 :> k1 @@ c2 :> k2
+Init == owned = [c \in Client |-> {}] /\ tag \in Val
+Next == \/ \E c \in Client : owned' = [owned EXCEPT ![c] = {ClientPrimary[c]}] /\ UNCHANGED tag
+        \/ \E v \in Val : tag' = v /\ UNCHANGED owned
+Inv == \A c \in Client : owned[c] \subseteq Key
+====
+"#,
+            "CONSTANTS Client = {c1, c2}\n Key = {k1, k2}\n Val = {v1, v2, v3}\n c1 = c1\n c2 = c2\n k1 = k1\n k2 = k2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Permutations(Val)",
+        ),
+    ];
+
+    for (name, spec, cfg, expected_group) in cases {
+        let mod_name = spec.lines().next().unwrap().split_whitespace().nth(2).unwrap();
+        let dir = tlx_testkit::TempDir::with_spec(mod_name, spec, cfg);
+        let tlc = tlx_testkit::tlx_default!()
+            .args(["check", &format!("{mod_name}.tla"), "-tlc", "-interp", "-workers", "1"])
+            .dir(&dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(tlc.code, 0, "{name} -tlc: {}", tlc.text());
+        let unreduced = distinct_count(&tlc.stdout);
+
+        let mut reduced_counts = Vec::new();
+        for (idx, tier) in ["-interp", "-compile"].iter().enumerate() {
+            let proof_dir = dir.join(format!("proofs-{idx}"));
+            let r = tlx_testkit::tlx_default!()
+                .args(["check", &format!("{mod_name}.tla"), tier, "-workers", "1"])
+                .env("TLX_PROOF_DIR", &proof_dir)
+                .env("TLX_PARANOID", "1")
+                .env("TLX_SYMMETRY_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(120))
+                .run();
+            assert_eq!(r.code, 0, "{name} {tier}: {}", r.text());
+            assert!(r.stdout.contains(expected_group), "{name} {tier} missing `{expected_group}`:\n{}", r.text());
+            let reduced = distinct_count(&r.stdout);
+            assert!(reduced < unreduced, "{name} {tier}: expected {reduced} < {unreduced}:\n{}", r.text());
+            reduced_counts.push(reduced);
+            let lean = read_single_lean(&proof_dir);
+            assert!(lean.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"), "{name} {tier}");
+            assert!(lean.contains("theorem generators_valid"), "{name} {tier}");
+            assert!(lean.contains("theorem generated_subgroup_sound"), "{name} {tier}");
+            assert!(lean.contains("theorem orbit_key_equivalent"), "{name} {tier}");
+            assert!(!lean.contains("sorry"), "{name} {tier}");
+        }
+        assert_eq!(reduced_counts[0], reduced_counts[1], "{name}: -interp and -compile reduced counts must match");
+    }
+
+    // Counterexample lifting under a certified coupled subgroup.
+    let bad_spec = include_str!("../../../proofs/symmetry/CoupledClientKey.tla").replace(
+        "PrimaryOwnership ==\n  \\A c \\in Client : held[c] \\subseteq {ClientPrimary[c]}",
+        "PrimaryOwnership ==\n  \\A c \\in Client : held[c] = {}",
+    );
+    let bad_cfg = include_str!("../../../proofs/symmetry/CoupledClientKey.cfg");
+    let bad_dir = tlx_testkit::TempDir::with_spec("CoupledClientKey", &bad_spec, bad_cfg);
+    for tier in ["-interp", "-compile"] {
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "CoupledClientKey.tla", tier, "-workers", "1"])
+            .env("TLX_PROOF_DIR", bad_dir.join("proofs"))
+            .env("TLX_PARANOID", "1")
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .dir(&bad_dir)
+            .run();
+        assert_eq!(r.code, 12, "coupled counterexample {tier}: {}", r.text());
+        assert!(r.stdout.contains("Invariant PrimaryOwnership is violated."), "coupled counterexample {tier}:\n{}", r.text());
+        assert!(r.stdout.contains("Aut(Client, Key; order 6)"), "coupled counterexample {tier}:\n{}", r.text());
+    }
+}
