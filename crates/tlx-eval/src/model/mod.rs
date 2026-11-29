@@ -149,6 +149,10 @@ pub struct InterpModel {
     /// in every tier (which counts the assignments Init rejects, see
     /// `Interp::init_rejected`). Set by the caller.
     pub coverage: bool,
+    /// `-tlc`: TLC compatibility mode. Preserves BFS-first representative
+    /// ordering for any coarse fingerprint even when a certificate is present.
+    /// Set by the caller.
+    pub compatibility: bool,
     /// VIEW: states are fingerprinted by the value of this expression.
     view: Option<Expr>,
     /// A proved state projection is canonicalized before symmetry.
@@ -512,6 +516,7 @@ impl InterpModel {
         let possible = Arc::new(possible_preds(&ip, cfg)?);
         let model = InterpModel {
             coverage: false,
+            compatibility: false,
             has_behavior,
             no_next,
             check_deadlock: cfg.check_deadlock.unwrap_or(true),
@@ -624,6 +629,9 @@ impl InterpModel {
             Arc::new(Claim { plain, gens: gens.clone(), every, seen: Default::default() })
         });
         self.group = Group::from_generators(gens)?;
+        // Any prior projection-only certificate no longer covers the combined
+        // reduction until the caller records the new composed certificate.
+        self.projection_certificate = None;
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
         Ok(())
@@ -643,6 +651,9 @@ impl InterpModel {
     ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
+        }
+        if self.state_projection || self.has_view() {
+            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a VIEW or state projection"));
         }
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
@@ -698,6 +709,30 @@ impl InterpModel {
 
     pub fn has_view_or_symmetry(&self) -> bool {
         self.view.is_some() || !self.group.is_empty()
+    }
+
+    /// Whether multi-worker exploration must choose each fingerprint class's
+    /// BFS-first representative (`tlx_runtime::Model::representative_order`).
+    ///
+    /// Returns `false` when fingerprints identify concrete states, or when
+    /// compatibility mode (`-tlc`) is off and every active `VIEW` / `SYMMETRY`
+    /// reduction is backed by a connected Lean equivariance certificate:
+    /// certified automatic symmetry, certified superset augmentation of `.cfg`
+    /// `SYMMETRY`, certified `-optimize` state projection (alone or composed
+    /// with certified symmetry), or a declared tuple `VIEW` composed with
+    /// certified symmetry (bijective full-retention or certified-erased).
+    pub fn needs_representative_order(&self) -> bool {
+        if !self.has_view_or_symmetry() {
+            return false;
+        }
+        if self.compatibility || !self.live.is_empty() || self.projection_certificate.is_none() {
+            return true;
+        }
+        if self.has_view() {
+            !(self.state_projection || (!self.group.is_empty() && (self.view_projection || self.view_retains_all())))
+        } else {
+            false
+        }
     }
 
     /// Whether a search of a model of this spec records the liveness

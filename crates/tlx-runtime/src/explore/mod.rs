@@ -395,7 +395,7 @@ struct Shared<'m, M: Model> {
     /// The level-synchronous search (several workers).
     levels: Levels,
     /// Choosing the representatives of the fingerprint classes in BFS
-    /// order (several workers, `Model::coarse_fingerprint`).
+    /// order (several workers, `Model::representative_order` or `-coverage`).
     order: Option<Order>,
     /// Archiving the states done with (see `ResumePoint`).
     retention: Retention,

@@ -54,6 +54,7 @@ mod parse_only;
 mod phase_projection;
 mod prerun;
 mod repr_litmus;
+mod representative_order;
 mod resume_effects;
 mod sema_value_fixes;
 mod sequence_projection;
@@ -122,6 +123,7 @@ fn all_test_files_registered() {
         "phase_projection",
         "prerun",
         "repr_litmus",
+        "representative_order",
         "resume_effects",
         "sema_value_fixes",
         "sequence_projection",

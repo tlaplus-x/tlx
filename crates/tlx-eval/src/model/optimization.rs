@@ -866,6 +866,115 @@ View == <<logVars, serverVars>>
     }
 
     #[test]
+    fn representative_order_reflects_certified_reductions_and_compatibility() {
+        use tlx_runtime::Model;
+
+        // 1. Plain model without VIEW or SYMMETRY never needs Order.
+        let plain_cfg = "CONSTANTS\n  TxId = {t1, t2}\n  Key = {k1, k2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let dir = tlx_testkit::TempDir::with_spec("rep-order-decl", DECLARED, plain_cfg);
+        let load = |cfg: &str| {
+            let p = Program::load(&dir.join("Declared.tla"), &[]).unwrap();
+            let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
+            InterpModel::new(ip).unwrap()
+        };
+        let plain = load(plain_cfg);
+        assert!(!plain.coarse_fingerprint());
+        assert!(!plain.representative_order());
+
+        // 2. Uncertified declared .cfg SYMMETRY retains Order.
+        let sym_cfg =
+            "CONSTANTS\n  TxId = {t1, t2}\n  Key = {k1, k2}\nSYMMETRY Syn\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let mut decl_sym = load(sym_cfg);
+        assert!(decl_sym.coarse_fingerprint());
+        assert!(decl_sym.representative_order());
+
+        // 3. Certified superset augmentation of declared .cfg SYMMETRY skips Order,
+        //    unless compatibility mode (`-tlc`) is set.
+        let mv = |s: &str| tlx_value::SymAtom::Model(tlx_value::Sym::new(s));
+        let factors: Vec<Vec<tlx_value::SymAtom>> = vec![vec![mv("t1"), mv("t2")], vec![mv("k1"), mv("k2")]];
+        let groups: Vec<tlx_sema::optimize::SymGroup> =
+            factors.iter().map(|f| crate::model::autosym::sym_group_from_atoms(f).unwrap()).collect();
+        let cert = decl_sym.augmented_symmetry_certificate(&groups).expect("certified superset");
+        decl_sym.install_augmented_symmetry(factors, Vec::new(), cert).unwrap();
+        assert!(decl_sym.coarse_fingerprint());
+        assert!(!decl_sym.representative_order());
+        decl_sym.compatibility = true;
+        assert!(decl_sym.representative_order());
+
+        // 4. Certified automatic symmetry skips Order; uncertified `apply_symmetry`
+        //    (without a recorded certificate) retains Order.
+        let mut auto_sym = load(plain_cfg);
+        let sym_groups = vec![tlx_sema::optimize::SymGroup::model(vec!["t1".to_owned(), "t2".to_owned()])];
+        let sym_cert = auto_sym.symmetry_certificate(&sym_groups).expect("certified autosym");
+        let swap = std::collections::HashMap::from([
+            (mv("t1"), Value::ModelValue(tlx_value::Sym::new("t2"))),
+            (mv("t2"), Value::ModelValue(tlx_value::Sym::new("t1"))),
+        ]);
+        auto_sym.apply_symmetry(vec![swap.clone()]).unwrap();
+        assert!(auto_sym.representative_order(), "apply_symmetry without certificate must stay conservative");
+        auto_sym.record_symmetry_certificate(sym_cert);
+        assert!(!auto_sym.representative_order());
+        auto_sym.compatibility = true;
+        assert!(auto_sym.representative_order());
+
+        // 5. Certified -optimize projection skips Order; calling apply_symmetry
+        //    clears the projection-only certificate until a composed cert is recorded.
+        let age_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let age_dir = tlx_testkit::TempDir::with_spec("rep-order-age", AGE, age_cfg);
+        let p = Program::load(&age_dir.join("Age.tla"), &[]).unwrap();
+        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(age_cfg).unwrap()).unwrap();
+        let mut age = InterpModel::new(ip).unwrap();
+        assert!(age.project_state().is_some());
+        assert!(age.coarse_fingerprint());
+        assert!(!age.representative_order());
+        age.compatibility = true;
+        assert!(age.representative_order());
+        age.compatibility = false;
+        age.apply_symmetry(vec![swap]).unwrap();
+        assert!(age.representative_order(), "stale projection cert must be cleared by apply_symmetry");
+
+        // 6. Declared omitting & bijective tuple VIEWs: uncertified retains Order;
+        //    certified composition skips Order unless compatibility is set.
+        let view_omit_cfg = "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\n";
+        let mut omit_view = nested_view_model(view_omit_cfg);
+        assert!(omit_view.representative_order());
+        let p_swap = std::collections::HashMap::from([
+            (mv("p1"), Value::ModelValue(tlx_value::Sym::new("p2"))),
+            (mv("p2"), Value::ModelValue(tlx_value::Sym::new("p1"))),
+        ]);
+        let p_groups = vec![tlx_sema::optimize::SymGroup::model(vec!["p1".to_owned(), "p2".to_owned()])];
+        let omit_cert = omit_view.symmetry_certificate(&p_groups).expect("certified erased+sym view");
+        omit_view.apply_symmetry(vec![p_swap.clone()]).unwrap();
+        omit_view.install_view_projection();
+        omit_view.record_symmetry_certificate(omit_cert);
+        assert!(!omit_view.representative_order());
+        omit_view.compatibility = true;
+        assert!(omit_view.representative_order());
+
+        let bij_spec = NESTED_VIEW.replace("View == <<logVars, serverVars>>", "View == <<logVars, serverVars, ghostVars>>");
+        let bij_dir = tlx_testkit::TempDir::with_spec("rep-order-bij", &bij_spec, view_omit_cfg);
+        let bij_prog = Program::load(&bij_dir.join("NestedView.tla"), &[]).unwrap();
+        let mut bij_view = InterpModel::new(Interp::new(bij_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
+        assert!(bij_view.view_retains_all());
+        assert!(bij_view.representative_order(), "uncertified bijective VIEW must retain Order");
+        let bij_cert = bij_view.symmetry_certificate(&p_groups).expect("certified bijective view+sym");
+        bij_view.apply_symmetry(vec![p_swap]).unwrap();
+        bij_view.record_symmetry_certificate(bij_cert);
+        assert!(!bij_view.representative_order());
+        bij_view.compatibility = true;
+        assert!(bij_view.representative_order());
+
+        // 7. Computed (non-tuple) VIEW always retains Order even if a certificate
+        //    string were manually attached.
+        let comp_spec = NESTED_VIEW.replace("View == <<logVars, serverVars>>", "View == IF phase THEN 1 ELSE 0");
+        let comp_dir = tlx_testkit::TempDir::with_spec("rep-order-comp", &comp_spec, view_omit_cfg);
+        let comp_prog = Program::load(&comp_dir.join("NestedView.tla"), &[]).unwrap();
+        let mut comp_view = InterpModel::new(Interp::new(comp_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
+        comp_view.record_symmetry_certificate("-- synthetic".into());
+        assert!(comp_view.representative_order());
+    }
+
+    #[test]
     #[ignore = "requires the local external pragmatic corpus; analysis only"]
     fn external_cleaner_age_filter_has_a_connected_certificate() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
