@@ -1,8 +1,9 @@
 {
   "ages": {
-    "517f59c6": 0,
-    "517f59c67a0a": 0,
-    "517f59c67a0a80ddaee0445c9c413d7fe45780c5": 0
+    "43db1060d0b4": 5,
+    "517f59c67a0a": null,
+    "6b6303768c73": null,
+    "e5dffafd5419e069ccd854d7aa674d18631eea15": 42
   },
   "baseline_inputs": {
     "Bakery-Boulangerie/MCBakery": {
@@ -561,6 +562,10 @@
       "content_digest": "e8fe09289efb992cf6f9761aa8e4fed6da55cba94ac0bc15d9f8b7e61ef94e7d",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
+    "bench/ReprEtcdRaft": {
+      "content_digest": "cefe7713fa44d80afd6e500b674a293a555d6b5b8c395a4ac28312dbd3cb40e4",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
     "bench/ReprKRaft": {
       "content_digest": "fd47bb2abb773e7a41db7f92340f2eff92268ffbe63fc1c920087c2cd6869173",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
@@ -793,6 +798,10 @@
       "content_digest": "c11afebba09329de45e9603c22bb50d4b65ef965ebe32a725f7000d6e33599db",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
+    "ext/alpha-zk/MC_tlx_Zab_new_big": {
+      "content_digest": "07459b9fce87b7a591c2aa100db2e84726687042c341424d216c2248891047fb",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
     "ext/cassandra/Accord_baseline__deep_chain": {
       "content_digest": "ebbdbd4bfb872e733bfda77bc5615d8e9d957405dd26fb8edb056ccffbec2aca",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
@@ -833,8 +842,40 @@
       "content_digest": "5c7a283cc5e8676d54bc303c20426c6f37f8015a942fd494097634d83d1710a9",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
+    "ext/elastic/Storage": {
+      "content_digest": "b8907602f182cf0885560e2dc349f71472a5d2214c007b263376686aa65cfab8",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/elastic/consensus": {
+      "content_digest": "9c488fd92a7f2e3e68eaac9399a07a7b7ebe8eb78e526ba1855d38f6fc9b6202",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/etcd-raft/MCetcdraft_3s_t2": {
+      "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/etcd-raft/MCetcdraft_4s_t3_reconfig": {
+      "content_digest": "fac5a81286b7283aac61dc4d287d02c5b5fbba66235775f187c5c3ef837c888c",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/etcd-raft/Traceetcdraft": {
+      "content_digest": "6eb1adf44dc6390adec983638d3c5c970b328132e5968e3a7c6ec0ba903e2924",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
     "ext/etcd-raft/Traceetcdraft_400": {
       "content_digest": "5b647117599dc24838a514d67c45183a5ad9634710d01c2a5777767ec9c48acf",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/logless-reconfig/MCMongoLoglessDynamicRaft": {
+      "content_digest": "75e25bad661db1cbc611355a2ef692d7f5a4ea7e062ef9450693b63288f1a073",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/logless-reconfig/MCMongoRaftReconfig": {
+      "content_digest": "1390a60867b1567b3fbec5ff182de6bddd90694995851fa0ef3db8e12c945a73",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/logless-reconfig/MCMongoStaticRaft": {
+      "content_digest": "53dce010a323de504dc506ce98d12734446c8112e84d3838b9482ccb9480452e",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
     "ext/mongo/MCMongoReplReconfig": {
@@ -845,12 +886,20 @@
       "content_digest": "8e3789d157861485d000218774f57933e8b810ce8601ef9492513ac799833937",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
+    "ext/mongo/MCOrderedTicketSemaphore": {
+      "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
     "ext/mongo/MCRaftMongo": {
       "content_digest": "d8b38c826ea81c7fbde8ae3695c59715948eac7932a6021b3d56509e50635701",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
     "ext/mongo/MCRaftMongoReplTimestamp": {
       "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/mongo/MCRangeDeletionsSecondaryNodes": {
+      "content_digest": "fef07e1fe48fcc29f54af68be5dad0bd3a1338f60c231e307c3b1e08e0ec44b8",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
     "ext/mongo/MCTxnsMoveRange": {
@@ -861,8 +910,40 @@
       "content_digest": "323a61b0cac12c20d3ccddfb8c3194891538bd14d33e6ed1e3c27dd01edffefd",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
+    "ext/paxosstore/TPaxos_p2_v2_n2": {
+      "content_digest": "f4f1d8d28d377ccaa7f689702debd9cac0dce699e01951707012fb9194ceae1d",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/pingcap/DistributedTransaction_Test1": {
+      "content_digest": "e30cb0cc61f817729cbb1171fd5e6ad2fc64bb5f73ff2559dc613679353b180d",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/pingcap/Percolator_Test1": {
+      "content_digest": "f5285370e25695859e294116c32a7614364bd6a542a5fef95a434f857927227e",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/pingcap/Percolator_Test2": {
+      "content_digest": "dca473f74a7bc309b9c81c4bcc00ebdd82c5ce60f63e05790d8f0212ae124a85",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/pingcap/RaftMerge_Test1": {
+      "content_digest": "db80d5ba46088f28ae8207c8cc5b1c6402fff0f9c35643cd532b6dfcc8e977b0",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/vanlightly-bookkeeper/LedgerChaining": {
+      "content_digest": "d84eb77ab38e4970b35651d395263a76b0c1b00a584b97eed71e87a807517250",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/vanlightly-kafka/consumer_group_protocol_kip_848_v2": {
+      "content_digest": "e67606832fa03750b888b6f09dd052d4a9f155d3b9bdc936a0d8ff31ffb5d764",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
     "ext/vanlightly-kafka/kafka_replication_v3_5": {
       "content_digest": "d15d19d8de3f86c7cf0602d013435726744e85d0ba516923b53a162bd8d95c71",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/vanlightly-kafka/kraft_kip_853_small": {
+      "content_digest": "11506cdb760fa9b6d8f9fefc9b58f0eceb30a46d4655a0854ad03cfadc5ac9d0",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
     "ext/vanlightly-raft/pull-raft-KRaft": {
@@ -871,6 +952,14 @@
     },
     "ext/vanlightly-raft/standard-raft-Raft": {
       "content_digest": "60f693bdd09ef4f3eb049bbf5be78586947056d8f90365b834dc243ca1f14c63",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/zookeeper/FastLeaderElection_medium": {
+      "content_digest": "cf9945a0fe77e6d1b809252de4ef40e9402d09129ccdfbbac1d07c66bae69795",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
+    },
+    "ext/zookeeper/FastLeaderElection_small": {
+      "content_digest": "c5cf19e082b510080542395c50beccb4475bf7cdb5f1d20e4ac5edb05cb1e7d2",
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     },
     "glowingRaccoon/clean": {
@@ -946,7 +1035,7 @@
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     }
   },
-  "reference_revision": "517f59c67a0a80ddaee0445c9c413d7fe45780c5",
+  "reference_revision": "21c76935fd0eb2be86795e32d43153f262451345",
   "report_note": "**Initial baseline, frozen 2026-10-11 at 08:51:23 +08:00.** This snapshot has 279 complete three-sample configurations out of 299. Later retries do not update it automatically. See [baseline provenance](../bench/README.md#frozen-snapshot-provenance) for the historical outcomes and in-progress checkpoints, and [open issues](issues.md) for remaining work.",
   "schema_version": 1,
   "stale_after_revisions": 20

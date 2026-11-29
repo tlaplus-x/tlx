@@ -35,15 +35,15 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The initial benchmark snapshot shows a **9.27× median speedup and a 6.98× median peak-memory
-reduction over TLC in single-worker default mode**, across 168 completed configurations with
+The current benchmark store shows a **9.30× median speedup and a 7.02× median peak-memory
+reduction over TLC in single-worker default mode**, across 171 completed configurations with
 matching TLC baselines.
 
 | Execution mode | Workers | Matched configurations | Median TLC / tlx wall time | Median TLC / tlx peak RSS |
 |---|---:|---:|---:|---:|
-| Default | 1 | 168 | **9.27×** | **6.98×** |
-| Compiled | 1 | 65 | **5.90×** | **7.95×** |
-| Compiled | 16 | 28 | **9.86×** | **6.75×** |
+| Default | 1 | 171 | **9.30×** | **7.02×** |
+| Compiled | 1 | 65 | **5.90×** | **8.00×** |
+| Compiled | 16 | 28 | **10.20×** | **7.04×** |
 
 These measurements use Tencent SA5.4XLARGE32 instances (AMD EPYC 9754, 16 vCPU, 32 GB),
 one warm-up and three timed tlx repetitions. Times exclude the warm-up: the timed samples are

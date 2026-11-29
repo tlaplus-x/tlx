@@ -1,0 +1,151 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "39f25fc5ed5592ea1c498c71ae2317a70b893d3dbac53d64fcf21c76edf07f0a",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC",
+    "revision": "43db1060d0b4",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "39f25fc5ed5592ea1c498c71ae2317a70b893d3dbac53d64fcf21c76edf07f0a",
+    "counts": {
+      "depth": 0,
+      "distinct": 0,
+      "generated": 0,
+      "result": "success"
+    },
+    "date": "2026-11-29 07:25:18",
+    "evaluations": 0,
+    "fully_native": 0,
+    "host_calls": 0,
+    "host_s": 0,
+    "id": "8f5f219bc136b116186c273a",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-shanghai-5, spot 0.1584 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 50.362,
+      "instructions": 560070860532,
+      "rss_mib": 51.6,
+      "wall_s": 50.364
+    },
+    "mode": "-tlc",
+    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/43db1060d0b4-w1a.json#/runs/medium:CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC:tlc:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261128-152026-43db106-tencent-x86_64",
+      "source": "bench/records/2ebe3b72435a22e3e5d118857027e28a7715c0f0431f05e78b565b8b2f53ca34.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": true,
+          "cpu_s": 49.592,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 51.5,
+          "result": "success",
+          "wall_s": 49.605
+        },
+        {
+          "compatibility": true,
+          "cpu_s": 51.189,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 51.6,
+          "result": "success",
+          "wall_s": 51.192
+        },
+        {
+          "compatibility": true,
+          "cpu_s": 50.362,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 51.7,
+          "result": "success",
+          "wall_s": 50.364
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": true,
+          "cpu_s": 49.683,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 51.3,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 0,
+            "fully_native": 0,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": null,
+            "native_share": null,
+            "search_thread_s_est": 0.0
+          },
+          "result": "success",
+          "wall_s": 49.684
+        }
+      ]
+    },
+    "revision": "43db1060d0b4",
+    "samples": {
+      "cpu_s": [
+        49.592,
+        51.189,
+        50.362
+      ],
+      "wall_s": [
+        49.605,
+        51.192,
+        50.364
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.0,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
