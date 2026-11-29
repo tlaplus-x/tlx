@@ -180,11 +180,15 @@ fn a_symmetric_constant_value_is_admitted() {
 }
 
 #[test]
-fn integers_and_unused_sets_are_not_candidates() {
-    let cfg = "CONSTANTS\n  Proc = {p1, p2, p3}\n  Leader = q\n  Ids = {1, 2, 3}\n  Other = {o1, o2}\nINIT Init\nNEXT Next\n";
-    let an =
-        analysis_with("CONSTANTS Ids, Other\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x /\\ Cardinality(Other) = 2 /\\ Ids # {}\n", cfg);
-    assert!(an.sets.iter().all(|s| s.candidate.name != "Ids"));
+fn heterogeneous_and_unused_sets_are_not_proven() {
+    let cfg =
+        "CONSTANTS\n  Proc = {p1, p2, p3}\n  Leader = q\n  Ids = {1, 2, 3}\n  Mixed = {1, m1}\n  Other = {o1, o2}\nINIT Init\nNEXT Next\n";
+    let an = analysis_with(
+        "CONSTANTS Ids, Mixed, Other\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x /\\ Cardinality(Other) = 2 /\\ Ids # {} /\\ Mixed # {}\n",
+        cfg,
+    );
+    assert!(an.sets.iter().all(|s| s.candidate.name != "Mixed"));
+    assert!(matches!(verdict(&an, "Ids"), Verdict::Unused));
     assert!(matches!(verdict(&an, "Other"), Verdict::Unused));
     assert!(matches!(verdict(&an, "Proc"), Verdict::Unused));
     assert!(an.suggestion(Some(true)).is_none());

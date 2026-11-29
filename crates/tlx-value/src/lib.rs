@@ -26,12 +26,14 @@ pub mod ops;
 pub mod order;
 pub mod plan;
 mod repr;
+pub mod scalarset;
 pub mod ser;
 pub mod value;
 
 pub use error::{ValueError, ValueErrorKind};
 pub use intern::Sym;
 pub use lazy::{CustomSet, LazyFcn, LazySet};
+pub use scalarset::ScalarsetLayout;
 pub use value::{FcnDom, FcnKind, SymAtom, Value};
 
 pub type Result<T> = std::result::Result<T, ValueError>;

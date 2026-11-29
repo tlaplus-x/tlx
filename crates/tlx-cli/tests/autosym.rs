@@ -1739,3 +1739,278 @@ Inv == \A c \in Client : owned[c] \subseteq Key
         assert!(r.stdout.contains("Aut(Client, Key; order 6)"), "coupled counterexample {tier}:\n{}", r.text());
     }
 }
+
+#[test]
+fn int_scalarsets_and_coupled_int_subgroups_certify_and_reduce() {
+    let read_single_lean = |proof_dir: &std::path::Path| -> String {
+        let mut files: Vec<_> = std::fs::read_dir(proof_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path().join("Optimization.lean");
+                p.exists().then_some(p)
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "expected 1 Optimization.lean in {proof_dir:?}, found {files:?}");
+        std::fs::read_to_string(files.pop().unwrap()).unwrap()
+    };
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "IntScalarset",
+            include_str!("../../../proofs/symmetry/IntScalarset.tla"),
+            include_str!("../../../proofs/symmetry/IntScalarset.cfg"),
+            "Permutations(Key)",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
+        ),
+        (
+            "CoupledIntKey",
+            include_str!("../../../proofs/symmetry/CoupledIntKey.tla"),
+            include_str!("../../../proofs/symmetry/CoupledIntKey.cfg"),
+            "Aut(Client, Key; order 2)",
+            "namespace TlxOptimization.GeneratedSubgroupSymmetry",
+        ),
+        (
+            "IntRingZ4",
+            r#"---- MODULE IntRingZ4 ----
+EXTENDS TLC, Naturals
+CONSTANTS Node, Limit
+VARIABLES token, steps
+NextNode == 1 :> 2 @@ 2 :> 3 @@ 3 :> 4 @@ 4 :> 1
+Init == token \in Node /\ steps = 0
+Next == steps < Limit /\ token' = NextNode[token] /\ steps' = steps + 1
+Inv == token \in Node /\ steps <= Limit
+====
+"#,
+            "CONSTANTS Node = {1, 2, 3, 4}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Aut(Node; order 4)",
+            "namespace TlxOptimization.GeneratedSubgroupSymmetry",
+        ),
+        (
+            "TupleIntKey",
+            r#"---- MODULE TupleIntKey ----
+EXTENDS Naturals
+CONSTANTS Key, Limit
+VARIABLES pair, ts
+Init == \E k \in Key : pair = <<k, 0>> /\ ts = 0
+Next == ts < Limit /\ ts' = ts + 1 /\ pair' = <<pair[1], ts'>>
+Inv == pair[1] \in Key /\ pair[2] <= Limit
+====
+"#,
+            "CONSTANTS Key = {1, 2}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Permutations(Key)",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
+        ),
+        (
+            "NestedTupleViewIntKey",
+            r#"---- MODULE NestedTupleViewIntKey ----
+EXTENDS Naturals
+CONSTANTS Key, Limit
+VARIABLES owner, count, ts
+View == << <<owner, count>>, ts >>
+Init == owner = [k \in Key |-> k] /\ count = [k \in Key |-> 0] /\ ts = 0
+Next ==
+  \/ (ts < Limit /\ \E k \in Key : count[k] < Limit /\ ts' = ts + 1 /\ count' = [count EXCEPT ![k] = @ + 1] /\ UNCHANGED owner)
+  \/ (\E k1, k2 \in Key : k1 # k2 /\ owner[k1] = k1 /\ owner' = [owner EXCEPT ![k1] = k2] /\ UNCHANGED <<count, ts>>)
+Inv == \A k \in Key : count[k] <= ts
+====
+"#,
+            "CONSTANTS Key = {1, 2}\n  Limit = 2\nINIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Permutations(Key)",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
+        ),
+        (
+            "SingleVarTupleViewIntKey",
+            r#"---- MODULE SingleVarTupleViewIntKey ----
+EXTENDS Naturals
+CONSTANTS Key
+VARIABLES pair
+View == pair
+Init == \E k \in Key : pair = <<k, k>>
+Next == \E k \in Key : pair' = <<pair[1], k>>
+Inv == pair[1] \in Key /\ pair[2] \in Key
+====
+"#,
+            "CONSTANTS Key = {1, 2}\nINIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Permutations(Key)",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
+        ),
+        (
+            "SubgroupConstFn",
+            r#"---- MODULE SubgroupConstFn ----
+EXTENDS TLC, Naturals
+CONSTANTS Client, Key, c1, c2
+VARIABLES t, flag, cur
+Primary == c1 :> 1 @@ c2 :> 2
+Table == TRUE :> Primary @@ FALSE :> Primary
+Init == t = [b \in BOOLEAN |-> Primary] /\ flag = FALSE /\ cur \in Client
+Next == flag' = ~flag /\ t' = (IF flag THEN Table ELSE t) /\ cur' \in Client
+Inv == \A c \in Client : t[flag][c] \in Key /\ t[flag][cur] \in Key
+====
+"#,
+            "CONSTANTS Client = {c1, c2}\n  Key = {1, 2}\n  c1 = c1\n  c2 = c2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Aut(Client, Key; order 2)",
+            "namespace TlxOptimization.GeneratedSubgroupSymmetry",
+        ),
+        (
+            "ConcatHetero",
+            r#"---- MODULE ConcatHetero ----
+EXTENDS Naturals, Sequences
+CONSTANTS Key, Limit
+VARIABLES k, ts
+Init == k \in Key /\ ts = 0
+Next == ts < Limit /\ ts' = ts + 1 /\ k' \in Key
+Inv == Len(<<k>> \o <<ts>>) = 2
+====
+"#,
+            "CONSTANTS Key = {1, 2}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Permutations(Key)",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
+        ),
+    ];
+
+    for (name, spec, cfg, expected_group, expected_ns) in cases {
+        let mod_name = spec.lines().next().unwrap().split_whitespace().nth(2).unwrap();
+        let dir = tlx_testkit::TempDir::with_spec(mod_name, spec, cfg);
+        let tlc = tlx_testkit::tlx_default!()
+            .args(["check", &format!("{mod_name}.tla"), "-tlc", "-interp", "-workers", "1"])
+            .dir(&dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(tlc.code, 0, "{name} -tlc: {}", tlc.text());
+        let unreduced = distinct_count(&tlc.stdout);
+
+        let mut reduced_counts = Vec::new();
+        for (idx, tier) in ["-interp", "-compile"].iter().enumerate() {
+            let proof_dir = dir.join(format!("proofs-{idx}"));
+            let r = tlx_testkit::tlx_default!()
+                .args(["check", &format!("{mod_name}.tla"), tier, "-workers", "1"])
+                .env("TLX_PROOF_DIR", &proof_dir)
+                .env("TLX_PARANOID", "1")
+                .env("TLX_SYMMETRY_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(120))
+                .run();
+            assert_eq!(r.code, 0, "{name} {tier}: {}", r.text());
+            assert!(r.stdout.contains(expected_group), "{name} {tier} missing `{expected_group}`:\n{}", r.text());
+            let reduced = distinct_count(&r.stdout);
+            assert!(reduced < unreduced, "{name} {tier}: expected {reduced} < {unreduced}:\n{}", r.text());
+            reduced_counts.push(reduced);
+            let lean = read_single_lean(&proof_dir);
+            assert!(lean.contains(expected_ns), "{name} {tier}");
+            assert!(lean.contains("def groupIsInt (g : Fin GroupCount) : Bool :="), "{name} {tier}");
+            assert!(lean.contains("theorem sorts_valid"), "{name} {tier}");
+            assert!(!lean.contains("sorry"), "{name} {tier}");
+        }
+        assert_eq!(reduced_counts[0], reduced_counts[1], "{name}: -interp and -compile reduced counts must match");
+    }
+
+    // Counterexample lifting under a certified coupled Int-key subgroup.
+    let bad_spec = include_str!("../../../proofs/symmetry/CoupledIntKey.tla").replace(
+        "LockBound ==\n  \\A k \\in Key : \\A l \\in locks[k] : l.ts <= next_ts",
+        "LockBound ==\n  \\A k \\in Key : locks[k] = {}",
+    );
+    let bad_cfg = include_str!("../../../proofs/symmetry/CoupledIntKey.cfg");
+    let bad_dir = tlx_testkit::TempDir::with_spec("CoupledIntKey", &bad_spec, bad_cfg);
+    for tier in ["-interp", "-compile"] {
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "CoupledIntKey.tla", tier, "-workers", "1"])
+            .env("TLX_PROOF_DIR", bad_dir.join("proofs"))
+            .env("TLX_PARANOID", "1")
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .dir(&bad_dir)
+            .run();
+        assert_eq!(r.code, 12, "coupled Int counterexample {tier}: {}", r.text());
+        assert!(r.stdout.contains("Invariant LockBound is violated."), "coupled Int counterexample {tier}:\n{}", r.text());
+        assert!(r.stdout.contains("Aut(Client, Key; order 2)"), "coupled Int counterexample {tier}:\n{}", r.text());
+    }
+}
+
+#[test]
+fn int_scalarset_cross_sort_leaks_fail_closed() {
+    let base_cfg = "CONSTANTS\n  Key = {1, 2}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let bad_specs: &[(&str, &str, &str)] = &[
+        (
+            "CrossEq",
+            "---- MODULE CrossEq ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+             Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k = ts \\/ k # ts\n====\n",
+            base_cfg,
+        ),
+        (
+            "CrossArith",
+            "---- MODULE CrossArith ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+             Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = k + 1 /\\ k' = k\nInv == ts <= Limit + 2\n====\n",
+            base_cfg,
+        ),
+        (
+            "CrossOrder",
+            "---- MODULE CrossOrder ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+             Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k < ts \\/ ts <= k\n====\n",
+            base_cfg,
+        ),
+        (
+            "CrossInNat",
+            "---- MODULE CrossInNat ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+             Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k \\in Nat\n====\n",
+            base_cfg,
+        ),
+        (
+            "CrossPlainInKey",
+            "---- MODULE CrossPlainInKey ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+             Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == ts \\in Key \\/ ts \\notin Key\n====\n",
+            base_cfg,
+        ),
+        (
+            "CrossSeqIndex",
+            "---- MODULE CrossSeqIndex ----\nEXTENDS Naturals, Sequences\nCONSTANTS Key, Limit\nVARIABLES k, s\n\
+             Init == k \\in Key /\\ s = <<10, 20>>\nNext == k' \\in Key /\\ s' = s\nInv == s[k] > 0\n====\n",
+            base_cfg,
+        ),
+        (
+            "MixTwoIntSorts",
+            "---- MODULE MixTwoIntSorts ----\nCONSTANTS Key1, Key2\nVARIABLES a, b\n\
+             Init == a \\in Key1 /\\ b \\in Key2\nNext == a' \\in Key1 /\\ b' \\in Key2\nInv == a # b\n====\n",
+            "CONSTANTS\n  Key1 = {1, 2}\n  Key2 = {3, 4}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "UnionIntKey",
+            "---- MODULE UnionIntKey ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES st, step\n\
+             Init == st = [tag |-> \"idle\"] /\\ step = 0\n\
+             Next == step < Limit /\\ step' = step + 1 /\\ \\E k \\in Key : st' = [tag |-> \"busy\", key |-> k]\n\
+             Inv == st.tag \\in {\"idle\", \"busy\"}\n====\n",
+            base_cfg,
+        ),
+    ];
+
+    // Bags!IsABag on a function with an IntKey range ({0, 1}) must fail closed and still catch the violation!
+    let is_a_bag_dir = tlx_testkit::TempDir::with_spec(
+        "IsABagFalseSafe",
+        "---- MODULE IsABagFalseSafe ----\nEXTENDS Bags, Naturals\nCONSTANT Key\nVARIABLES m, n, bad\n\
+         Init == \\E k \\in Key : m = [a |-> k] /\\ n = 0 /\\ bad = FALSE\n\
+         Next == (n < 5 /\\ n' = n + 1 /\\ UNCHANGED <<m, bad>>) \\/ (n = 5 /\\ IsABag(m) /\\ bad' = TRUE /\\ UNCHANGED <<m, n>>)\n\
+         Inv == ~bad\n====\n",
+        "CONSTANT Key = {0, 1}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for tier in ["-interp", "-compile"] {
+        let r = tlx_testkit::tlx_default!().args(["check", "IsABagFalseSafe.tla", tier, "-workers", "1"]).dir(&is_a_bag_dir).run();
+        assert_eq!(r.code, 12, "IsABagFalseSafe {tier} must catch invariant violation:\n{}", r.text());
+        assert!(r.stdout.contains("Optimizations: none applicable."), "IsABagFalseSafe {tier}:\n{}", r.text());
+        assert!(r.stdout.contains("Invariant Inv is violated."), "IsABagFalseSafe {tier}:\n{}", r.text());
+    }
+
+    for (name, spec, cfg) in bad_specs {
+        let dir = tlx_testkit::TempDir::with_spec(name, spec, cfg);
+        let base = tlx_testkit::tlx_default!()
+            .args(["check", &format!("{name}.tla"), "-interp", "-noautosymmetry", "-workers", "1"])
+            .dir(&dir)
+            .run();
+        assert_eq!(base.code, 0, "{name} baseline: {}", base.text());
+        let unreduced = distinct_count(&base.stdout);
+
+        for tier in ["-interp", "-compile"] {
+            let r = tlx_testkit::tlx_default!().args(["check", &format!("{name}.tla"), tier, "-workers", "1"]).dir(&dir).run();
+            assert_eq!(r.code, 0, "{name} {tier}: {}", r.text());
+            assert!(r.stdout.contains("Optimizations: none applicable."), "{name} {tier} must refuse Int scalarset:\n{}", r.text());
+            assert!(!r.stdout.contains("(symmetry-reduced)"), "{name} {tier}:\n{}", r.text());
+            assert_eq!(distinct_count(&r.stdout), unreduced, "{name} {tier} count mismatch");
+        }
+    }
+}

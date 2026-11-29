@@ -976,8 +976,11 @@ fn layouts(base: &InterpModel, cands: &[DefId], p: Prerun, orbits: &AtomOrbits) 
             (!has_dyn(&shape) || (view == Some(d) && super::speculate::view_allows_dyn(base, d, &shape))).then_some((d, shape))
         })
         .collect();
-    let shapes = p.shapes.iter().map(|s| orbits.close(s)).collect();
-    let bounded = p.bounded.iter().map(|(v, s)| (*v, orbits.close(s))).collect();
+    let scalar_layouts = base.scalarset_layouts();
+    let var_layout =
+        |v: usize| -> &tlx_value::ScalarsetLayout { scalar_layouts.and_then(|ls| ls.get(v)).unwrap_or(&tlx_value::ScalarsetLayout::Plain) };
+    let shapes = p.shapes.iter().enumerate().map(|(v, s)| orbits.close_with_layout(s, var_layout(v))).collect();
+    let bounded = p.bounded.iter().map(|(v, s)| (*v, orbits.close_with_layout(s, var_layout(*v)))).collect();
     with_bounds(base, shapes, defs, bounded)
 }
 

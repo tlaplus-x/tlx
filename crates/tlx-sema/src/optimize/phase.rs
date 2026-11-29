@@ -30,22 +30,24 @@ mod threshold;
 
 pub use age::{age_projection, age_projection_with_spec};
 pub use cert::{
-    symmetry_certificate, symmetry_certificate_with_spec, symmetry_certificate_with_typed_groups, symmetry_projection_certificate,
-    symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups,
+    symmetry_certificate, symmetry_certificate_with_spec, symmetry_certificate_with_typed_groups,
+    symmetry_certificate_with_typed_groups_and_layout, symmetry_projection_certificate, symmetry_projection_certificate_with_spec,
+    symmetry_projection_certificate_with_typed_groups,
 };
 pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
 pub use equiv_sym::{
-    subgroup_symmetry_certificate_with_spec, symmetry_certificate as equiv_symmetry_certificate,
-    symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
+    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
+    symmetry_certificate as equiv_symmetry_certificate, symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
     symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups,
+    symmetry_certificate_with_typed_groups_and_layout as equiv_symmetry_certificate_with_typed_groups_and_layout,
 };
 pub use erasure::{unobserved_projection, unobserved_projection_with_spec};
 pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
 pub use spec::{
-    CheckSpec, FieldProjection, SymGroup, SymGroupKind, SymSubgroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER,
-    SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, AUTOSYM_MAX_GROUPS,
+    AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 pub use sym_norm::{infer_var_domains, proves_var_membership, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};

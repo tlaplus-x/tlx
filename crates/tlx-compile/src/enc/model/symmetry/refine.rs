@@ -277,7 +277,7 @@ pub(super) fn refine_deterministic<'a>(
             DomMap::DirectFactor { factor, len } => {
                 refine_keyed_slots(fg, part, *factor as usize, *len, None, *slot, range, item, mode, scratch)
             }
-            DomMap::AtomDom(_) | DomMap::Ranked { .. } | DomMap::ValueDom(_) => {
+            DomMap::AtomDom(_) | DomMap::Ranked { .. } | DomMap::ValueDom(..) => {
                 if !has_unpinned_words(fg, item.plan, item.raw, part) {
                     DetOutcome::Done
                 } else {
@@ -332,7 +332,7 @@ pub(super) fn refine_deterministic<'a>(
                 DetOutcome::BranchOne(item)
             }
         }
-        FactorPlan::BitsetRank { .. } | FactorPlan::Sorted { .. } | FactorPlan::Dyn | FactorPlan::Ref(_) => {
+        FactorPlan::BitsetRank { .. } | FactorPlan::Sorted { .. } | FactorPlan::Dyn(_) | FactorPlan::Ref(_, _) => {
             if !has_unpinned_words(fg, item.plan, item.raw, part) {
                 DetOutcome::Done
             } else {

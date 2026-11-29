@@ -16,7 +16,7 @@ use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
 
 use super::domain::Atom;
 use super::sym_norm::SymNormalizer;
-use super::{model_groups, CheckSpec, SymGroup, SymGroupKind, SymSubgroup};
+use super::{model_groups, CertifiedSymmetry, CheckSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup};
 use crate::{hir::*, Program};
 
 pub(in crate::optimize::phase) type GroupMask = u16;
@@ -26,14 +26,17 @@ pub(in crate::optimize::phase) struct GroupInfo {
     pub(in crate::optimize::phase) kind: SymGroupKind,
     pub(in crate::optimize::phase) keys: Vec<Arc<str>>,
     pub(in crate::optimize::phase) key_set: BTreeSet<Arc<str>>,
+    pub(in crate::optimize::phase) int_keys: Vec<i32>,
+    pub(in crate::optimize::phase) int_key_set: BTreeSet<i32>,
 }
 
-/// Kind-separated sets of all moved symmetry keys so `ModelValue("a")` and
-/// `Str("a")` can never alias across kinds.
+/// Kind-separated sets of all moved symmetry keys so `ModelValue("a")`,
+/// `Str("a")`, and sort-separated `Int` keys can never alias across kinds.
 #[derive(Clone, Debug, Default)]
 pub(in crate::optimize::phase) struct MovedKeys {
     pub(in crate::optimize::phase) model: BTreeSet<Arc<str>>,
     pub(in crate::optimize::phase) str: BTreeSet<Arc<str>>,
+    pub(in crate::optimize::phase) int: BTreeSet<i32>,
 }
 
 impl MovedKeys {
@@ -118,8 +121,8 @@ pub fn symmetry_certificate_with_spec(
 }
 
 /// Generate a connected `EquivRule` certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties for typed `Model` and opaque
-/// `Str` scalarset permutation groups.
+/// constraints, action constraints, and action properties for typed `Model`, opaque
+/// `Str`, and sort-separated `Int` scalarset permutation groups.
 pub fn symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -128,6 +131,19 @@ pub fn symmetry_certificate_with_typed_groups(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
 ) -> Option<String> {
+    symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups).map(|c| c.certificate)
+}
+
+/// Like [`symmetry_certificate_with_typed_groups`], also returning the certified
+/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
+pub fn symmetry_certificate_with_typed_groups_and_layout(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+) -> Option<CertifiedSymmetry> {
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
@@ -150,6 +166,8 @@ pub fn symmetry_certificate_with_typed_groups(
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
         return None;
     }
+    let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
+    let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
     let mut ctx = lower::LowerCtx::new(program, &groups, &all_keys, &const_bindings, &totality);
     let init_form = ctx.lower_form(&init_norm, false)?;
     let next_form = ctx.lower_form(&next_norm, true)?;
@@ -183,7 +201,9 @@ pub fn symmetry_certificate_with_typed_groups(
         action_obs: &action_obs_form,
         constrained: spec.is_constrained(),
     };
-    norm.attach_const_subst(output::render(program, &groups, &ctx, init, &forms))
+    let open = output::render(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?;
+    let cert = norm.attach_const_subst(open)?;
+    Some(CertifiedSymmetry { certificate: cert, var_layouts })
 }
 
 /// Generate a connected `SubgroupSymRule` certificate covering invariants,
@@ -203,6 +223,19 @@ pub fn subgroup_symmetry_certificate_with_spec(
     spec: CheckSpec<'_>,
     subgroup: &SymSubgroup,
 ) -> Option<String> {
+    subgroup_symmetry_certificate_with_spec_and_layout(program, cfg, init, next, spec, subgroup).map(|c| c.certificate)
+}
+
+/// Like [`subgroup_symmetry_certificate_with_spec`], also returning the certified
+/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
+pub fn subgroup_symmetry_certificate_with_spec_and_layout(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    subgroup: &SymSubgroup,
+) -> Option<CertifiedSymmetry> {
     let (groups, all_keys, generators) = validate_subgroup(subgroup)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
@@ -212,7 +245,7 @@ pub fn subgroup_symmetry_certificate_with_spec(
     let norm_spec = owned_spec.as_spec();
 
     let const_info = super::sym_totality::collect_const_info(program, cfg);
-    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops(
+    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
         program,
         &groups,
         &all_keys,
@@ -221,10 +254,13 @@ pub fn subgroup_symmetry_certificate_with_spec(
         &next_norm,
         None,
         norm.rec_ops.clone(),
+        Some(&generators),
     );
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
         return None;
     }
+    let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
+    let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
     let mut ctx = lower::LowerCtx::for_subgroup(program, &groups, &all_keys, &const_bindings, &totality, &generators);
     let init_form = ctx.lower_form(&init_norm, false)?;
     let next_form = ctx.lower_form(&next_norm, true)?;
@@ -258,7 +294,9 @@ pub fn subgroup_symmetry_certificate_with_spec(
         action_obs: &action_obs_form,
         constrained: spec.is_constrained(),
     };
-    norm.attach_const_subst(output::render_subgroup(program, &groups, &generators, &mut ctx, init, &forms))
+    let open = output::render_subgroup(program, &groups, &generators, &mut ctx, init, &forms, var_layouts.as_deref())?;
+    let cert = norm.attach_const_subst(open)?;
+    Some(CertifiedSymmetry { certificate: cert, var_layouts })
 }
 
 pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> Option<(Vec<GroupInfo>, MovedKeys, Vec<Vec<Vec<usize>>>)> {
@@ -278,15 +316,32 @@ pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> O
         }
         let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
         let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
-        let target_set = match g.kind {
-            SymGroupKind::Model => &mut all_keys.model,
-            SymGroupKind::Str => &mut all_keys.str,
+        let (int_keys, int_key_set) = match g.kind {
+            SymGroupKind::Model => {
+                if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
+                    return None;
+                }
+                all_keys.model.extend(key_set.iter().cloned());
+                (Vec::new(), BTreeSet::new())
+            }
+            SymGroupKind::Str => {
+                if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
+                    return None;
+                }
+                all_keys.str.extend(key_set.iter().cloned());
+                (Vec::new(), BTreeSet::new())
+            }
+            SymGroupKind::Int => {
+                let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+                let iks: BTreeSet<i32> = ik.iter().copied().collect();
+                if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
+                    return None;
+                }
+                all_keys.int.extend(iks.iter().copied());
+                (ik, iks)
+            }
         };
-        if key_set.len() != g.keys.len() || !target_set.is_disjoint(&key_set) {
-            return None;
-        }
-        target_set.extend(key_set.iter().cloned());
-        groups.push(GroupInfo { kind: g.kind, keys, key_set });
+        groups.push(GroupInfo { kind: g.kind, keys, key_set, int_keys, int_key_set });
     }
     // Validate every generator is a sort-preserving bijection and every sort is moved.
     let mut sort_moved = vec![false; groups.len()];
@@ -354,6 +409,9 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     groups: &[SymGroup],
     view: &Expr,
 ) -> Option<String> {
+    if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
+        return None;
+    }
     let (retained, omitted) = super::parse_retained_view(program, view)?;
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
@@ -495,20 +553,37 @@ pub(in crate::optimize::phase) fn validate_typed_groups(raw: &[SymGroup]) -> Opt
         }
         let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
         let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
-        let target_set = match g.kind {
-            SymGroupKind::Model => &mut all_keys.model,
-            SymGroupKind::Str => &mut all_keys.str,
+        let (int_keys, int_key_set) = match g.kind {
+            SymGroupKind::Model => {
+                if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
+                    return None;
+                }
+                all_keys.model.extend(key_set.iter().cloned());
+                (Vec::new(), BTreeSet::new())
+            }
+            SymGroupKind::Str => {
+                if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
+                    return None;
+                }
+                all_keys.str.extend(key_set.iter().cloned());
+                (Vec::new(), BTreeSet::new())
+            }
+            SymGroupKind::Int => {
+                let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+                let iks: BTreeSet<i32> = ik.iter().copied().collect();
+                if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
+                    return None;
+                }
+                all_keys.int.extend(iks.iter().copied());
+                (ik, iks)
+            }
         };
-        if key_set.len() != g.keys.len() || !target_set.is_disjoint(&key_set) {
-            return None;
-        }
         let fact: u128 = (1..=g.keys.len() as u128).product();
         order = order.checked_mul(fact)?;
         if order > super::AUTOSYM_MAX_ORDER {
             return None;
         }
-        target_set.extend(key_set.iter().cloned());
-        groups.push(GroupInfo { kind: g.kind, keys, key_set });
+        groups.push(GroupInfo { kind: g.kind, keys, key_set, int_keys, int_key_set });
     }
     Some((groups, all_keys))
 }
@@ -528,12 +603,14 @@ pub(in crate::optimize::phase) fn classify_key_set(
         let present = match g.kind {
             SymGroupKind::Model => g.keys.iter().filter(|k| keys.contains(&Atom::Model((*k).clone()))).count(),
             SymGroupKind::Str => g.keys.iter().filter(|k| keys.contains(&Atom::Str((*k).clone()))).count(),
+            SymGroupKind::Int => return None,
         };
         if present == g.keys.len() {
             sym_groups.push(gi);
             match g.kind {
                 SymGroupKind::Model => covered_model.extend(g.keys.iter().cloned()),
                 SymGroupKind::Str => covered_str.extend(g.keys.iter().cloned()),
+                SymGroupKind::Int => return None,
             }
         } else if present != 0 {
             return None;
@@ -712,5 +789,124 @@ Inv == cur \in Node
         let cert_d4 = subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &d4)
             .expect("undirected D_4 ring should certify");
         assert!(cert_d4.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+    }
+
+    #[test]
+    fn int_scalarset_full_and_coupled_certify_with_sorts_valid() {
+        let full_tla = include_str!("../../../../../../proofs/symmetry/IntScalarset.tla");
+        let full_cfg = include_str!("../../../../../../proofs/symmetry/IntScalarset.cfg");
+        let (p, cfg, init, next, invs) = load_and_resolve("IntScalarset", full_tla, full_cfg);
+        let certified = symmetry_certificate_with_typed_groups_and_layout(
+            &p,
+            &cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(&invs),
+            &[SymGroup::int(vec![1, 2, 3])],
+        )
+        .expect("full Int scalarset should certify");
+        assert!(certified.certificate.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+        assert!(certified.certificate.contains("def groupIsInt (g : Fin GroupCount) : Bool :="));
+        assert!(certified.certificate.contains("theorem sorts_valid"));
+        let layouts = certified.var_layouts.expect("Int scalarset must emit var_layouts");
+        assert_eq!(layouts.len(), 3);
+        assert!(layouts[0].has_int_key(), "owner should carry IntKey");
+        assert!(layouts[1].has_int_key(), "count domain should carry IntKey");
+        assert!(!layouts[2].has_int_key(), "ts must stay Plain");
+
+        let coupled_tla = include_str!("../../../../../../proofs/symmetry/CoupledIntKey.tla");
+        let coupled_cfg = include_str!("../../../../../../proofs/symmetry/CoupledIntKey.cfg");
+        let (pc, cfgc, initc, nextc, invsc) = load_and_resolve("CoupledIntKey", coupled_tla, coupled_cfg);
+        let sg = SymSubgroup {
+            groups: vec![SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::int(vec![1, 2])],
+            generators: vec![vec![vec![1, 0], vec![1, 0]]],
+        };
+        let cert_c =
+            subgroup_symmetry_certificate_with_spec_and_layout(&pc, &cfgc, &initc, &nextc, CheckSpec::invariants_only(&invsc), &sg)
+                .expect("coupled (Model, Int) subgroup should certify");
+        assert!(cert_c.certificate.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+        assert!(cert_c.certificate.contains("def groupIsInt (g : Fin GroupCount) : Bool :="));
+        assert!(cert_c.certificate.contains("theorem sorts_valid"));
+        let clayouts = cert_c.var_layouts.expect("coupled Int subgroup must emit var_layouts");
+        assert!(!clayouts[0].has_int_key(), "next_ts must stay Plain");
+        assert!(!clayouts[1].has_int_key(), "client_ts must stay Plain");
+        assert!(clayouts[2].has_int_key(), "locks must carry IntKey");
+    }
+
+    #[test]
+    fn int_scalarset_cross_sort_negatives_fail_closed() {
+        let base_cfg = "CONSTANTS\n  Key = {1, 2}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let groups = [SymGroup::int(vec![1, 2])];
+        let bad_specs: &[(&str, &str)] = &[
+            (
+                "CrossEq",
+                "---- MODULE CrossEq ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+                 Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k = ts \\/ k # ts\n====\n",
+            ),
+            (
+                "CrossArith",
+                "---- MODULE CrossArith ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+                 Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = k + 1 /\\ k' = k\nInv == ts <= Limit + 2\n====\n",
+            ),
+            (
+                "CrossOrder",
+                "---- MODULE CrossOrder ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+                 Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k < ts \\/ ts <= k\n====\n",
+            ),
+            (
+                "CrossInNat",
+                "---- MODULE CrossInNat ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+                 Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == k \\in Nat\n====\n",
+            ),
+            (
+                "CrossPlainInKey",
+                "---- MODULE CrossPlainInKey ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES k, ts\n\
+                 Init == k \\in Key /\\ ts = 0\nNext == ts < Limit /\\ ts' = ts + 1 /\\ k' = k\nInv == ts \\in Key \\/ ts \\notin Key\n====\n",
+            ),
+            (
+                "CrossSeqIndex",
+                "---- MODULE CrossSeqIndex ----\nEXTENDS Naturals, Sequences\nCONSTANTS Key, Limit\nVARIABLES k, s\n\
+                 Init == k \\in Key /\\ s = <<10, 20>>\nNext == k' \\in Key /\\ s' = s\nInv == s[k] > 0\n====\n",
+            ),
+            (
+                "CrossIsABag",
+                "---- MODULE CrossIsABag ----\nEXTENDS Bags, Naturals\nCONSTANTS Key, Limit\nVARIABLES m, bad\n\
+                 Init == \\E k \\in Key : m = [a |-> k] /\\ bad = FALSE\n\
+                 Next == IsABag(m) /\\ bad' = TRUE /\\ UNCHANGED m\nInv == ~bad\n====\n",
+            ),
+            (
+                "UnionIntKey",
+                "---- MODULE UnionIntKey ----\nEXTENDS Naturals\nCONSTANTS Key, Limit\nVARIABLES st, step\n\
+                 Init == st = [tag |-> \"idle\"] /\\ step = 0\n\
+                 Next == step < Limit /\\ step' = step + 1 /\\ \\E k \\in Key : st' = [tag |-> \"busy\", key |-> k]\n\
+                 Inv == st.tag \\in {\"idle\", \"busy\"}\n====\n",
+            ),
+        ];
+        for (name, tla) in bad_specs {
+            let (p, cfg, init, next, invs) = load_and_resolve(name, tla, base_cfg);
+            let res = symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&invs), &groups);
+            assert!(res.is_none(), "{name} must fail closed in sym_totality/equiv_sym");
+        }
+
+        // Mixing two distinct Int sorts (`Key1 \cup Key2` or `k1 = k2`) must fail closed.
+        let two_cfg = "CONSTANTS\n  Key1 = {1, 2}\n  Key2 = {3, 4}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let two_groups = [SymGroup::int(vec![1, 2]), SymGroup::int(vec![3, 4])];
+        for (name, tla) in [
+            (
+                "MixTwoIntUnion",
+                "---- MODULE MixTwoIntUnion ----\nCONSTANTS Key1, Key2\nVARIABLES s\n\
+                 Init == s = Key1 \\cup Key2\nNext == s' = s\nInv == Key1 \\subseteq s\n====\n",
+            ),
+            (
+                "MixTwoIntEq",
+                "---- MODULE MixTwoIntEq ----\nCONSTANTS Key1, Key2\nVARIABLES a, b\n\
+                 Init == a \\in Key1 /\\ b \\in Key2\nNext == a' \\in Key1 /\\ b' \\in Key2\nInv == a # b\n====\n",
+            ),
+        ] {
+            let (p, cfg, init, next, invs) = load_and_resolve(name, tla, two_cfg);
+            let res =
+                symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&invs), &two_groups);
+            assert!(res.is_none(), "{name} must fail closed when mixing two Int sorts");
+        }
     }
 }

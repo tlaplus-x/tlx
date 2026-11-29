@@ -3,10 +3,11 @@
 
 use std::fmt::Write;
 
-use super::{lower::LowerCtx, GroupInfo};
+use super::{lower::LowerCtx, AtomKey, GroupInfo};
 use crate::{
     hir::{Expr, VarId},
     optimize::lean::literal,
+    optimize::phase::{ScalarsetLayout, SymGroupKind},
     Program,
 };
 
@@ -86,13 +87,88 @@ pub(in crate::optimize::phase) fn write_common_header(
     }
 }
 
+fn render_sort_ty(layout: &ScalarsetLayout, ctx: &mut LowerCtx<'_>) -> Option<String> {
+    match layout {
+        ScalarsetLayout::Plain => Some("SortTy.anyKeyFree".to_string()),
+        ScalarsetLayout::IntKey(gi) => Some(format!("(SortTy.key ⟨{gi}, by decide⟩)")),
+        ScalarsetLayout::Set(e) => Some(format!("(SortTy.set {})", render_sort_ty(e, ctx)?)),
+        ScalarsetLayout::Seq(e) => Some(format!("(SortTy.seq {})", render_sort_ty(e, ctx)?)),
+        ScalarsetLayout::Tuple(ts) => {
+            let parts: Vec<String> = ts.iter().map(|t| render_sort_ty(t, ctx)).collect::<Option<_>>()?;
+            Some(format!("(SortTy.tup [{}])", parts.join(", ")))
+        }
+        ScalarsetLayout::Record(fs) => {
+            let mut parts = Vec::with_capacity(fs.len());
+            for (k, v) in fs {
+                let fid = ctx.atom_id_of(AtomKey::Str(k.clone()));
+                parts.push(format!("({fid}, {})", render_sort_ty(v, ctx)?));
+            }
+            Some(format!("(SortTy.record [{}])", parts.join(", ")))
+        }
+        ScalarsetLayout::Func { dom, range } => Some(format!("(SortTy.fn {} {})", render_sort_ty(dom, ctx)?, render_sort_ty(range, ctx)?)),
+        ScalarsetLayout::Union(_) => None,
+    }
+}
+
+fn write_sort_defs(out: &mut String, groups: &[GroupInfo], rendered_var_sorts: &[String], atoms: &[AtomKey]) {
+    out.push_str("def groupIsInt (g : Fin GroupCount) : Bool :=\n  match g.val with\n");
+    for (i, g) in groups.iter().enumerate() {
+        let is_int = g.kind == SymGroupKind::Int;
+        writeln!(out, "  | {i} => {is_int}").unwrap();
+    }
+    out.push_str("  | _ => false\n");
+    out.push_str("def varSort (v : VarId) : SortTy GroupCount :=\n  match v.val with\n");
+    for (i, s) in rendered_var_sorts.iter().enumerate() {
+        writeln!(out, "  | {i} => {s}").unwrap();
+    }
+    out.push_str("  | _ => SortTy.anyKeyFree\n");
+    out.push_str("def atomPos (id : Nat) : Option Nat :=\n  match id with\n");
+    for (i, atom) in atoms.iter().enumerate() {
+        if let AtomKey::Int(n) = atom {
+            if let Ok(pos) = usize::try_from(*n) {
+                if pos >= 1 {
+                    writeln!(out, "  | {i} => some {pos}").unwrap();
+                }
+            }
+        }
+    }
+    out.push_str("  | _ => none\n");
+}
+
+fn write_sorts_valid_theorem(out: &mut String, is_subgroup: bool, constrained: bool) {
+    let extra = if constrained {
+        "initObsForm constraintForm actionConstraintForm actionObsForm"
+    } else {
+        "(Form.truth true) (Form.truth true) (Form.truth true) (Form.truth true)"
+    };
+    if is_subgroup {
+        writeln!(
+            out,
+            "theorem sorts_valid : checkSubgroupModelSorts groupIsInt atomPos varSort consts initForm nextForm obsForm {extra} = true := by decide"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "theorem sorts_valid : checkModelSorts groupIsInt atomPos varSort initForm nextForm obsForm {extra} = true := by decide"
+        )
+        .unwrap();
+    }
+    out.push_str("#print axioms sorts_valid\n");
+}
+
 pub(super) fn render(
     program: &Program,
     groups: &[GroupInfo],
-    ctx: &LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_>,
     initial: &Expr,
     forms: &Forms<'_>,
-) -> super::super::OpenCert {
+    var_layouts: Option<&[ScalarsetLayout]>,
+) -> Option<super::super::OpenCert> {
+    let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
+        Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedEquivSymmetry\n");
     out.push_str(
@@ -102,6 +178,9 @@ pub(super) fn render(
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
+    if let Some(ref vs) = rendered_var_sorts {
+        write_sort_defs(&mut out, groups, vs, &ctx.atoms);
+    }
     out.push_str(
         "-- A contains key-free atoms only (integers, strings, booleans, unmoved model values).\n\
          -- Lowering, leaf atom interpretation, totality, group closure and runtime\n\
@@ -116,6 +195,9 @@ pub(super) fn render(
         writeln!(out, "def constraintForm : Form GroupCount VarId := {}", forms.constraint).unwrap();
         writeln!(out, "def actionConstraintForm : Form GroupCount VarId := {}", forms.action_constraint).unwrap();
         writeln!(out, "def actionObsForm : Form GroupCount VarId := {}", forms.action_obs).unwrap();
+        if rendered_var_sorts.is_some() {
+            write_sorts_valid_theorem(&mut out, false, true);
+        }
         out.push_str(
             "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
              def model : EquivRule.Model GroupCount groupSizes VarId A where\n\
@@ -129,6 +211,9 @@ pub(super) fn render(
              \x20 actionObsForm := actionObsForm\n",
         );
     } else {
+        if rendered_var_sorts.is_some() {
+            write_sorts_valid_theorem(&mut out, false, false);
+        }
         out.push_str(
             "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
              def model : EquivRule.Model GroupCount groupSizes VarId A where\n\
@@ -138,7 +223,7 @@ pub(super) fn render(
              \x20 obsForm := obsForm\n",
         );
     }
-    super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedEquivSymmetry", forms.constrained, false, false)
+    Some(super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedEquivSymmetry", forms.constrained, false, false))
 }
 
 pub(super) fn render_subgroup(
@@ -148,11 +233,16 @@ pub(super) fn render_subgroup(
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
     forms: &Forms<'_>,
-) -> super::super::OpenCert {
-    // Render constant values first so any key-free atoms inside them are
-    // interned into `ctx.atoms` before `write_common_header` emits `atom{i}`.
+    var_layouts: Option<&[ScalarsetLayout]>,
+) -> Option<super::super::OpenCert> {
+    // Render constant values and variable sort annotations first so any key-free
+    // atoms inside them are interned into `ctx.atoms` before `write_common_header`.
     let lowered_consts = ctx.lowered_consts.clone();
     let rendered_consts: Vec<String> = lowered_consts.iter().map(|c| c.to_lean(&mut |k| ctx.atom_id_of(k))).collect();
+    let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
+        Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
 
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../SubgroupSymCertificate.lean"));
@@ -164,6 +254,9 @@ pub(super) fn render_subgroup(
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
+    if let Some(ref vs) = rendered_var_sorts {
+        write_sort_defs(&mut out, groups, vs, &ctx.atoms);
+    }
     writeln!(
         out,
         "def subgroupLayout : String := {}",
@@ -222,6 +315,9 @@ pub(super) fn render_subgroup(
         writeln!(out, "def constraintForm : Form GroupCount ExtVar := {}", forms.constraint).unwrap();
         writeln!(out, "def actionConstraintForm : Form GroupCount ExtVar := {}", forms.action_constraint).unwrap();
         writeln!(out, "def actionObsForm : Form GroupCount ExtVar := {}", forms.action_obs).unwrap();
+        if rendered_var_sorts.is_some() {
+            write_sorts_valid_theorem(&mut out, true, true);
+        }
         out.push_str(
             "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
              def model : SubgroupSymRule.Model GroupCount groupSizes VarId A consts where\n\
@@ -235,6 +331,9 @@ pub(super) fn render_subgroup(
              \x20 actionObsForm := actionObsForm\n",
         );
     } else {
+        if rendered_var_sorts.is_some() {
+            write_sorts_valid_theorem(&mut out, true, false);
+        }
         out.push_str(
             "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
              def model : SubgroupSymRule.Model GroupCount groupSizes VarId A consts where\n\
@@ -244,7 +343,7 @@ pub(super) fn render_subgroup(
              \x20 obsForm := obsForm\n",
         );
     }
-    super::super::OpenCert::new(out, include_str!("subgroup.lean"), "GeneratedSubgroupSymmetry", forms.constrained, false, false)
+    Some(super::super::OpenCert::new(out, include_str!("subgroup.lean"), "GeneratedSubgroupSymmetry", forms.constrained, false, false))
 }
 
 pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &Expr, spec: &ErasedSpec<'_>) -> super::super::OpenCert {

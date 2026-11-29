@@ -72,10 +72,11 @@ pub(super) fn validate_typed_groups(raw: &[SymGroup]) -> Option<(Vec<GroupInfo>,
             .keys
             .iter()
             .map(|k| match g.kind {
-                SymGroupKind::Model => Atom::Model(k.as_str().into()),
-                SymGroupKind::Str => Atom::Str(k.as_str().into()),
+                SymGroupKind::Model => Some(Atom::Model(k.as_str().into())),
+                SymGroupKind::Str => Some(Atom::Str(k.as_str().into())),
+                SymGroupKind::Int => None,
             })
-            .collect();
+            .collect::<Option<_>>()?;
         if keys.len() != g.keys.len() || !domain::compatible(&keys) || !all_keys.is_disjoint(&keys) {
             return None;
         }

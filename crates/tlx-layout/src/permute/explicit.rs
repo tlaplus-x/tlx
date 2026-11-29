@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tlx_value::Value;
+use tlx_value::{ScalarsetLayout, Value};
 
 use crate::dynval;
 use crate::layout::{
@@ -72,10 +72,10 @@ pub enum PermPlan {
     /// A `Dyn` handle: permute the interned value and re-intern it (memoized
     /// per thread by handle; the number identifies the plan, see
     /// `DYN_MEMO`).
-    Dyn(AtomPerm, u64),
+    Dyn(AtomPerm, ScalarsetLayout, u64),
     /// A value store handle: permute the stored value and store it (memoized
     /// like `Dyn`; handles of a store are never reused either).
-    Ref(AtomPerm, crate::store::StoreRef, u64),
+    Ref(AtomPerm, crate::store::StoreRef, ScalarsetLayout, u64),
 }
 
 /// One step of a flat plan.
@@ -119,10 +119,46 @@ impl PermPlan {
     /// if the shape cannot be permuted in place (an atom universe or a
     /// function domain not closed under the permutation).
     pub fn compile(shape: &Shape, perm: &AtomPerm) -> Option<PermPlan> {
+        Self::compile_with_layout(shape, perm, &ScalarsetLayout::Plain)
+    }
+
+    /// Like [`Self::compile`], using `layout` to permute `Shape::Int` positions
+    /// marked as `ScalarsetLayout::IntKey` while leaving plain integers fixed.
+    pub fn compile_with_layout(shape: &Shape, perm: &AtomPerm, layout: &ScalarsetLayout) -> Option<PermPlan> {
         let n = words(shape);
-        let permute_value = |v: &Value| tlx_value::ops::permute(v, &|m| Some(perm(&m.to_value()))).ok();
+        let permute_with = |v: &Value, l: &ScalarsetLayout| {
+            if l.has_int_key() {
+                tlx_value::ops::permute_with_layout(v, l, &|m| Some(perm(&m.to_value()))).ok()
+            } else {
+                tlx_value::ops::permute(v, &|m| Some(perm(&m.to_value()))).ok()
+            }
+        };
         Some(match shape {
-            Shape::Never | Shape::Bool | Shape::Int { .. } => PermPlan::Copy(n),
+            Shape::Never | Shape::Bool => PermPlan::Copy(n),
+            Shape::Int { lo, hi } => {
+                if !layout.is_int_key() {
+                    PermPlan::Copy(n)
+                } else {
+                    let len = hi.checked_sub(*lo).and_then(|d| d.checked_add(1))?;
+                    if len <= 0 || len > 4096 {
+                        return None;
+                    }
+                    let mut map = Vec::with_capacity(len as usize);
+                    for c in 0..len {
+                        let v = Value::Int(*lo + c);
+                        let Value::Int(pv) = perm(&v) else { return None };
+                        if pv < *lo || pv > *hi {
+                            return None;
+                        }
+                        map.push((pv - *lo) as u64);
+                    }
+                    if is_identity(map.iter().map(|m| *m as usize)) {
+                        PermPlan::Copy(n)
+                    } else {
+                        PermPlan::Atom(map.into())
+                    }
+                }
+            }
             Shape::Atom(u) => {
                 let map: Vec<u64> = u.iter().map(|a| u.binary_search(&perm(a)).ok().map(|i| i as u64)).collect::<Option<_>>()?;
                 if is_identity(map.iter().map(|m| *m as usize)) {
@@ -132,18 +168,19 @@ impl PermPlan {
                 }
             }
             Shape::Set { elem, .. } if bitset_universe(elem).is_some() => {
-                let map = rank_map(elem, &permute_value)?;
+                let elem_l = layout.set_elem();
+                let map = rank_map(elem, &|v| permute_with(v, elem_l))?;
                 if is_identity(map.iter().map(|m| *m as usize)) {
                     PermPlan::Copy(n)
                 } else {
                     PermPlan::Bitset { map: map.into(), words: n }
                 }
             }
-            Shape::Set { elem, .. } => match PermPlan::compile(elem, perm)? {
+            Shape::Set { elem, .. } => match PermPlan::compile_with_layout(elem, perm, layout.set_elem())? {
                 PermPlan::Copy(_) => PermPlan::Copy(n),
                 p => PermPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
             },
-            Shape::Seq { elem, .. } => match PermPlan::compile(elem, perm)? {
+            Shape::Seq { elem, .. } => match PermPlan::compile_with_layout(elem, perm, layout.seq_elem())? {
                 PermPlan::Copy(_) => PermPlan::Copy(n),
                 p => match SlotLayout::of(elem) {
                     SlotLayout::Words(ew) => PermPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
@@ -154,46 +191,51 @@ impl PermPlan {
                 },
             },
             Shape::Record(fs) => {
-                let parts: Vec<&Shape> = fs.iter().map(|(_, f)| f).collect();
+                let field_syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
+                let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                    fs.iter().map(|(k, f)| (f, layout.record_field_by_syms(*k, &field_syms))).collect();
                 product_slots(&parts, perm, n)?
             }
             Shape::Tuple(es) => {
-                let parts: Vec<&Shape> = es.iter().collect();
+                let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                    es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
                 product_slots(&parts, perm, n)?
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
                 // Slot of key k moves to the slot of perm(k).
+                let (dom_l, rng_l) = layout.fcn_parts();
                 let extra = witness.extra_words() + key_variants.len();
                 let mut moved = Vec::with_capacity(dom.len());
                 if key_variants.is_empty() {
                     for k in dom.iter() {
-                        let pk = permute_value(k)?;
+                        let pk = permute_with(k, dom_l)?;
                         moved.push(dom.iter().position(|d| d.exact_eq(&pk))?);
                     }
                 } else {
                     // Key-variant indices are fixed per position; only permute in
                     // place when every key (and every variant) is fixed by `perm`.
                     for (i, k) in dom.iter().enumerate() {
-                        if !permute_value(k)?.exact_eq(k) {
+                        if !permute_with(k, dom_l)?.exact_eq(k) {
                             return None;
                         }
                         moved.push(i);
                     }
                     for (_, vs) in key_variants.iter() {
                         for k in vs.iter() {
-                            if !permute_value(k)?.exact_eq(k) {
+                            if !permute_with(k, dom_l)?.exact_eq(k) {
                                 return None;
                             }
                         }
                     }
                 }
-                fcn_slots(range, dom.len(), &moved, extra, perm, n)?
+                fcn_slots(range, rng_l, dom.len(), &moved, extra, perm, n)?
             }
             Shape::Map { key, range, max_card, witness } => {
+                let (dom_l, rng_l) = layout.fcn_parts();
                 let dynamic_witness = *witness == crate::FcnWitness::Dynamic;
                 if let Some(d) = dense_map_dims(key, range, *witness) {
-                    let keys = rank_map(key, &permute_value)?;
-                    let range_plan = PermPlan::compile(range, perm)?;
+                    let keys = rank_map(key, &|v| permute_with(v, dom_l))?;
+                    let range_plan = PermPlan::compile_with_layout(range, perm, rng_l)?;
                     if is_identity(keys.iter().map(|k| *k as usize)) && matches!(range_plan, PermPlan::Copy(_)) {
                         PermPlan::Copy(n)
                     } else {
@@ -217,8 +259,8 @@ impl PermPlan {
                         }
                     }
                 } else {
-                    let key_plan = PermPlan::compile(key, perm)?;
-                    let range_plan = PermPlan::compile(range, perm)?;
+                    let key_plan = PermPlan::compile_with_layout(key, perm, dom_l)?;
+                    let range_plan = PermPlan::compile_with_layout(range, perm, rng_l)?;
                     if key_plan.is_identity() && range_plan.is_identity() {
                         PermPlan::Copy(n)
                     } else {
@@ -228,15 +270,15 @@ impl PermPlan {
                 }
             }
             Shape::Union(arms) => {
-                let plans: Vec<PermPlan> = arms.iter().map(|a| PermPlan::compile(a, perm)).collect::<Option<_>>()?;
+                let plans: Vec<PermPlan> = arms.iter().map(|a| PermPlan::compile_with_layout(a, perm, layout)).collect::<Option<_>>()?;
                 if plans.iter().all(|p| matches!(p, PermPlan::Copy(_))) {
                     PermPlan::Copy(n)
                 } else {
                     PermPlan::Union { arms: plans.into(), words: n }
                 }
             }
-            Shape::Dyn => PermPlan::Dyn(perm.clone(), NEXT_DYN_PLAN.fetch_add(1, Ordering::Relaxed)),
-            Shape::Ref(store) => PermPlan::Ref(perm.clone(), store.clone(), NEXT_DYN_PLAN.fetch_add(1, Ordering::Relaxed)),
+            Shape::Dyn => PermPlan::Dyn(perm.clone(), layout.clone(), NEXT_DYN_PLAN.fetch_add(1, Ordering::Relaxed)),
+            Shape::Ref(store) => PermPlan::Ref(perm.clone(), store.clone(), layout.clone(), NEXT_DYN_PLAN.fetch_add(1, Ordering::Relaxed)),
         })
     }
 
@@ -377,13 +419,13 @@ impl PermPlan {
                         dst[*words - 1] = src[*words - 1];
                     }
                 }
-                PermPlan::Dyn(perm, id) | PermPlan::Ref(perm, _, id) => {
+                PermPlan::Dyn(perm, layout, id) | PermPlan::Ref(perm, _, layout, id) => {
                     // Handles are never reused for other values, and the states
                     // of a search share most of their values: the image of a
                     // handle under this plan is looked up first (keyed by
                     // `gc_gen` for `Ref` so swept nodes are never returned).
                     let store = match self {
-                        PermPlan::Ref(_, store, _) => Some(store),
+                        PermPlan::Ref(_, store, _, _) => Some(store),
                         _ => None,
                     };
                     let gen = store.map_or(0, |s| s.gc_gen());
@@ -411,7 +453,12 @@ impl PermPlan {
                         (y != x).then_some(y)
                     };
                     let mut cacheable = true;
-                    dst[0] = match tlx_value::ops::permute_shared(&v, &image) {
+                    let permuted = if layout.has_int_key() {
+                        tlx_value::ops::permute_shared_with_layout(&v, layout, &image)
+                    } else {
+                        tlx_value::ops::permute_shared(&v, &image)
+                    };
+                    dst[0] = match permuted {
                         // (A full store keeps the handle and records STORE_FULL_HIT;
                         // do not memoize it so a retry after GC computes the image.)
                         Ok(Some(p)) => match store {
@@ -485,9 +532,9 @@ fn rank_map(elem: &Shape, permute_value: &dyn Fn(&Value) -> Option<Value>) -> Op
 }
 
 /// Plan for a `Record` or `Tuple` (`parts` in field/position order).
-fn product_slots(parts: &[&Shape], perm: &AtomPerm, n: usize) -> Option<PermPlan> {
-    let fl = FieldLayout::of_shapes(parts.iter().copied());
-    let plans: Vec<PermPlan> = parts.iter().map(|p| PermPlan::compile(p, perm)).collect::<Option<_>>()?;
+fn product_slots(parts: &[(&Shape, &ScalarsetLayout)], perm: &AtomPerm, n: usize) -> Option<PermPlan> {
+    let fl = FieldLayout::of_shapes(parts.iter().map(|(s, _)| *s));
+    let plans: Vec<PermPlan> = parts.iter().map(|(p, l)| PermPlan::compile_with_layout(p, perm, l)).collect::<Option<_>>()?;
     if plans.iter().all(PermPlan::is_identity) {
         return Some(PermPlan::Copy(n));
     }
@@ -531,8 +578,16 @@ fn product_slots(parts: &[&Shape], perm: &AtomPerm, n: usize) -> Option<PermPlan
 
 /// Plan for a `Fcn` over `len` domain elements where slot `i` moves to `moved[i]`,
 /// followed by `extra` invariant trailing witness / key-variant words.
-fn fcn_slots(range: &Shape, len: usize, moved: &[usize], extra: usize, perm: &AtomPerm, n: usize) -> Option<PermPlan> {
-    let rp = PermPlan::compile(range, perm)?;
+fn fcn_slots(
+    range: &Shape,
+    range_layout: &ScalarsetLayout,
+    len: usize,
+    moved: &[usize],
+    extra: usize,
+    perm: &AtomPerm,
+    n: usize,
+) -> Option<PermPlan> {
+    let rp = PermPlan::compile_with_layout(range, perm, range_layout)?;
     let identity_moves = is_identity(moved.iter().copied());
     if identity_moves && rp.is_identity() {
         return Some(PermPlan::Copy(n));

@@ -788,13 +788,20 @@ impl Hash for Value {
 }
 
 /// A permutation key whose kind distinguishes values sharing an interned name.
+///
+/// `from_value` intentionally returns `Some` ONLY for globally unique `Model`
+/// and `Str` atoms — never `Int`. Sort-separated `Int` scalarset atoms are
+/// constructed exclusively via `from_any_value` or explicit layout-guided
+/// permutation (`ops::permute_shared_with_layout`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SymAtom {
     Model(Sym),
     Str(Sym),
+    Int(i32),
 }
 
 impl SymAtom {
+    /// Extract a globally unique `Model` or `Str` symmetry atom (never `Int`).
     pub fn from_value(value: &Value) -> Option<Self> {
         match value {
             Value::ModelValue(s) => Some(Self::Model(*s)),
@@ -803,20 +810,51 @@ impl SymAtom {
         }
     }
 
+    /// Extract any candidate symmetry atom, including `i32`-bounded `Value::Int`
+    /// for sort-separated `Int` scalarsets.
+    pub fn from_any_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::ModelValue(s) => Some(Self::Model(*s)),
+            Value::Str(s) => Some(Self::Str(*s)),
+            Value::Int(n) => i32::try_from(*n).ok().map(Self::Int),
+            _ => None,
+        }
+    }
+
     pub fn to_value(self) -> Value {
         match self {
             Self::Model(s) => Value::ModelValue(s),
             Self::Str(s) => Value::Str(s),
+            Self::Int(n) => Value::Int(i64::from(n)),
+        }
+    }
+
+    pub fn sym_opt(self) -> Option<Sym> {
+        match self {
+            Self::Model(s) | Self::Str(s) => Some(s),
+            Self::Int(_) => None,
         }
     }
 
     pub fn sym(self) -> Sym {
         match self {
             Self::Model(s) | Self::Str(s) => s,
+            Self::Int(n) => panic!("SymAtom::sym called on Int({n}); use sym_opt() or label()"),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Model(s) | Self::Str(s) => s.as_str().to_owned(),
+            Self::Int(n) => n.to_string(),
         }
     }
 
     pub fn compact_key(self) -> u64 {
-        (u64::from(matches!(self, Self::Str(_))) << 32) | u64::from(self.sym().id())
+        match self {
+            Self::Model(s) => u64::from(s.id()),
+            Self::Str(s) => (1u64 << 32) | u64::from(s.id()),
+            Self::Int(n) => (2u64 << 32) | u64::from(n as u32),
+        }
     }
 }

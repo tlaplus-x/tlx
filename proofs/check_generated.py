@@ -61,7 +61,9 @@ DEFAULT_CASES = (
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/KeyValMaps.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/CfgValueOverride.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/FixedAtomSubsets.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/IntScalarset.tla", None, ("-interp",), (0,)),
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/CoupledClientKey.tla", None, ("-interp",), (0,)),
+    ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/CoupledIntKey.tla", None, ("-interp",), (0,)),
     (
         "GeneratedSubgroupSymmetry",
         "check",
@@ -306,6 +308,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     has_bind = has_preamble_decl(preamble, "theorem Test.bind_concrete")
     has_commutes = has_preamble_decl(preamble, "theorem Decision.commutes")
     is_constrained = has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
+    has_int_sorts = has_decl_line(gen_block, "def groupIsInt (g : Fin GroupCount) : Bool :=")
     has_erasure_constrained = has_decl_line(gen_block, "def constrainedIntermediate := (model sem).erased.constrainedConcrete")
     has_const_declared = has_decl_line(gen_block, "def constSubstDeclared (i : Fin ConstSubstCount) : String :=")
     has_const_expanded = has_decl_line(gen_block, "def constSubstExpanded (i : Fin ConstSubstCount) : String :=")
@@ -330,6 +333,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
     if namespace == "GeneratedSubgroupSymmetry":
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
+    if has_int_sorts:
+        theorems |= {"sorts_valid"}
     if namespace in {"GeneratedErasedSymmetry", "GeneratedErasedEquivSymmetry"}:
         theorems |= {"erasure_certificate"}
     if namespace == "GeneratedFieldSymmetry":
@@ -584,6 +589,63 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     r"^  observed := observed$",
                     lambda _: "  observed := fun _ _ => true",
                     "observed dead field in a dead phase",
+                )
+
+            if has_int_sorts:
+                int_group_match = re.search(
+                    r"(?m)^  \| (\d+) => true$",
+                    gen_block.split("def groupIsInt", 1)[1].split("def varSort", 1)[0],
+                )
+                if int_group_match is None:
+                    raise RuntimeError(f"{path}: groupIsInt has no Int scalarset group")
+                int_gi = int(int_group_match.group(1))
+                add_gen_decl_mutation(
+                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
+                    lambda m, gi=int_gi: (
+                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
+                        f"(Form.eq (Expr.localVar 0) (Expr.atom 0))) {m.group(2)})"
+                    ),
+                    "cross-sort equality between Int scalarset key and plain atom",
+                )
+                add_gen_decl_mutation(
+                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
+                    lambda m, gi=int_gi: (
+                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
+                        f"(Form.eq (Expr.atomOp 0 [(Expr.localVar 0), (Expr.atom 0)]) (Expr.atom 0))) {m.group(2)})"
+                    ),
+                    "cross-sort arithmetic on Int scalarset key",
+                )
+                add_gen_decl_mutation(
+                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
+                    lambda m, gi=int_gi: (
+                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
+                        f"(Form.atomRel 0 [(Expr.localVar 0), (Expr.atom 0)])) {m.group(2)})"
+                    ),
+                    "cross-sort order comparison on Int scalarset key",
+                )
+                add_gen_decl_mutation(
+                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
+                    lambda m, gi=int_gi: (
+                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
+                        f"(Form.isABag (Expr.recLit [(0, (Expr.localVar 0))]))) {m.group(2)})"
+                    ),
+                    "Bags!IsABag inspecting Int scalarset key in range",
+                )
+                def _corrupt_var_sort(m):
+                    body = m.group(2)
+                    corrupted, count = re.subn(
+                        r"(?m)^(  \| \d+ => )[^\n]*SortTy\.key[^\n]*$",
+                        r"\1SortTy.anyKeyFree",
+                        body,
+                        count=1,
+                    )
+                    if count != 1:
+                        raise RuntimeError(f"{path}: varSort has no IntKey-bearing variable to corrupt")
+                    return m.group(1) + corrupted
+                add_gen_decl_mutation(
+                    r"^(def varSort \(v : VarId\) : SortTy GroupCount :=\n  match v\.val with\n)((?:  \| [^\n]+\n)+)",
+                    _corrupt_var_sort,
+                    "corrupted varSort hiding an IntKey variable as anyKeyFree",
                 )
 
             if namespace == "GeneratedSubgroupSymmetry":

@@ -1068,7 +1068,7 @@ fn nine_pairs_rank_and_closure_order_and_tagged_status_fast_path() {
             .collect(),
     )
     .unwrap();
-    assert!(is_orbit_cmp_safe(&status, fg9));
+    assert!(is_orbit_cmp_safe(&status, &ScalarsetLayout::Plain, fg9));
     let t0 = std::time::Instant::now();
     let chosen = g9.least_perm(&mut StateVals::Given(std::slice::from_ref(&status)), &[0]).unwrap();
     assert!(t0.elapsed() < std::time::Duration::from_millis(50), "S_9 tagged status took {:?}", t0.elapsed());
@@ -1163,7 +1163,7 @@ fn overlapping_closure_early_stops_and_fixed_domain_fcns_and_invariant_bags_scal
             .collect(),
     )
     .unwrap();
-    assert!(is_orbit_cmp_safe(&worker_status, fg_w8));
+    assert!(is_orbit_cmp_safe(&worker_status, &ScalarsetLayout::Plain, fg_w8));
     BFS_COMPOSITIONS.with(|c| c.set(0));
     let t0 = std::time::Instant::now();
     let _ = g_w8.least_perm(&mut StateVals::Given(std::slice::from_ref(&worker_status)), &[0]).unwrap();
@@ -1187,7 +1187,7 @@ fn overlapping_closure_early_stops_and_fixed_domain_fcns_and_invariant_bags_scal
     let mut part = Partition::default();
     part.reset(fg_h9);
     let t1 = std::time::Instant::now();
-    let parts = branch_general_value(fg_h9, part, &bag, CmpMode::Tlc).unwrap();
+    let parts = branch_general_value(fg_h9, part, &bag, &ScalarsetLayout::Plain, CmpMode::Tlc).unwrap();
     assert_eq!(parts.len(), 1, "invariant record-key bag must keep 1 compact partition");
     let vals = [bag.clone(), Value::ModelValue(h9[7])];
     let img = apply_chosen(g_h9.least_view_perm(&mut StateVals::Given(&vals), &[0, 1]).unwrap(), &vals);
@@ -1268,10 +1268,11 @@ fn image_order_keeps_the_same_named_string_in_its_own_slot() {
         let other = match x {
             SymAtom::Model(_) => Value::Str(a),
             SymAtom::Str(_) => Value::ModelValue(a),
+            SymAtom::Int(_) => unreachable!("loop iterates only over Model and Str"),
         };
         let keys = [x.to_value(), y.to_value(), other];
         let swap = FastPerm::new(&Perm::from([(x, y.to_value()), (y, x.to_value())]));
-        let order = ImageOrder::new(PermMap::Fast(&swap), 3, &|i| &keys[i]).unwrap();
+        let order = ImageOrder::new(PermMap::Fast(&swap), 3, &|i| &keys[i], &ScalarsetLayout::Plain).unwrap();
         assert_eq!(order.known, 3);
         assert_eq!(&order.src[..3], &[1, 0, 2]);
     }

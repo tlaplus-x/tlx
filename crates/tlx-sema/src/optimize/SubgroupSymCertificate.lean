@@ -1065,4 +1065,59 @@ theorem constrained_certificate :
 end Model
 
 end
+
+mutual
+def constValSort {d : Nat} {sizes : Fin d → Nat} (groupIsInt : Fin d → Bool) : ConstVal sizes → SortTy d
+  | .atom id => .atomLit id
+  | .key k => .key k.1
+  | .seq xs =>
+      let ts := constValListSort groupIsInt xs
+      if ts.any SortTy.isTop then .top else .tup ts
+  | .set xs =>
+      let e := (constValListSort groupIsInt xs).foldl (sortJoin groupIsInt) .bot
+      if e.isTop then .top else .set e
+  | .fn ps =>
+      match ps with
+      | [] => .fn .bot .bot
+      | _ =>
+          match constValRecFieldsSort groupIsInt ps with
+          | some fs => if fs.any (fun (_, v) => v.isTop) then .top else .record fs
+          | none =>
+              let (dm, rn) := constValPairsSort groupIsInt ps
+              if dm.isTop || rn.isTop then .top else .fn dm rn
+
+def constValListSort {d : Nat} {sizes : Fin d → Nat} (groupIsInt : Fin d → Bool) : List (ConstVal sizes) → List (SortTy d)
+  | [] => []
+  | x :: xs => constValSort groupIsInt x :: constValListSort groupIsInt xs
+
+def constValRecFieldsSort {d : Nat} {sizes : Fin d → Nat} (groupIsInt : Fin d → Bool) :
+    List (ConstVal sizes × ConstVal sizes) → Option (List (Nat × SortTy d))
+  | [] => some []
+  | (.atom fid, v) :: ps =>
+      match constValRecFieldsSort groupIsInt ps with
+      | some rest => some ((fid, constValSort groupIsInt v) :: rest)
+      | none => none
+  | _ :: _ => none
+
+def constValPairsSort {d : Nat} {sizes : Fin d → Nat} (groupIsInt : Fin d → Bool) :
+    List (ConstVal sizes × ConstVal sizes) → SortTy d × SortTy d
+  | [] => (.bot, .bot)
+  | (k, v) :: ps =>
+      let (dm, rn) := constValPairsSort groupIsInt ps
+      (sortJoin groupIsInt (constValSort groupIsInt k) dm, sortJoin groupIsInt (constValSort groupIsInt v) rn)
+end
+
+def extVarSort {d : Nat} {sizes : Fin d → Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (varSort : V → SortTy d) (consts : List (ConstVal sizes)) :
+    V ⊕ Fin consts.length → SortTy d
+  | .inl v => varSort v
+  | .inr i => constValSort groupIsInt consts[i]
+
+def checkSubgroupModelSorts {d : Nat} {sizes : Fin d → Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d) (consts : List (ConstVal sizes))
+    (initForm nextForm obsForm initObsForm constraintForm actionConstraintForm actionObsForm : Form d (V ⊕ Fin consts.length)) : Bool :=
+  consts.all (fun c => !(constValSort groupIsInt c).isTop) &&
+  checkModelSorts groupIsInt atomPos (extVarSort groupIsInt varSort consts)
+    initForm nextForm obsForm initObsForm constraintForm actionConstraintForm actionObsForm
+
 end TlxOptimization.SubgroupSymRule

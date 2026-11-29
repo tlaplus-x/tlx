@@ -239,12 +239,76 @@ pub(crate) fn shape_is_key_free(s: &Shape) -> bool {
     match s {
         Shape::Bottom | Shape::Bool | Shape::Int(_) => true,
         Shape::Top => false,
+        Shape::IntKey { groups } => *groups == 0,
         Shape::Str { groups, .. } => *groups == 0,
         Shape::Model { groups, .. } => *groups == 0,
         Shape::Set { elem, .. } | Shape::Seq { elem, .. } => shape_is_key_free(elem),
         Shape::Tuple(ts) | Shape::Union(ts) => ts.iter().all(shape_is_key_free),
         Shape::Record(fs) => fs.values().all(shape_is_key_free),
         Shape::Func { dom, range, .. } => shape_is_key_free(dom) && shape_is_key_free(range),
+    }
+}
+
+pub(super) fn shape_has_int_key(s: &Shape) -> bool {
+    match s {
+        Shape::IntKey { groups } => *groups != 0,
+        Shape::Set { elem, .. } | Shape::Seq { elem, .. } => shape_has_int_key(elem),
+        Shape::Tuple(ts) | Shape::Union(ts) => ts.iter().any(shape_has_int_key),
+        Shape::Record(fs) => fs.values().any(shape_has_int_key),
+        Shape::Func { dom, range, .. } => shape_has_int_key(dom) || shape_has_int_key(range),
+        _ => false,
+    }
+}
+
+pub(super) fn shape_to_scalarset_layout(s: &Shape) -> Option<super::super::ScalarsetLayout> {
+    use super::super::ScalarsetLayout;
+    match s {
+        Shape::Top => None,
+        Shape::Bottom | Shape::Bool | Shape::Int(_) | Shape::Str { .. } | Shape::Model { .. } => Some(ScalarsetLayout::Plain),
+        Shape::IntKey { groups } => {
+            if groups.count_ones() != 1 {
+                return None;
+            }
+            Some(ScalarsetLayout::IntKey(groups.trailing_zeros() as u16))
+        }
+        Shape::Set { elem, .. } => {
+            let e = shape_to_scalarset_layout(elem)?;
+            Some(if e.has_int_key() { ScalarsetLayout::Set(Box::new(e)) } else { ScalarsetLayout::Plain })
+        }
+        Shape::Seq { elem, .. } => {
+            let e = shape_to_scalarset_layout(elem)?;
+            Some(if e.has_int_key() { ScalarsetLayout::Seq(Box::new(e)) } else { ScalarsetLayout::Plain })
+        }
+        Shape::Tuple(ts) => {
+            let parts: Vec<_> = ts.iter().map(shape_to_scalarset_layout).collect::<Option<_>>()?;
+            Some(if parts.iter().any(ScalarsetLayout::has_int_key) { ScalarsetLayout::Tuple(parts) } else { ScalarsetLayout::Plain })
+        }
+        Shape::Record(fs) => {
+            let mut map = std::collections::BTreeMap::new();
+            let mut any_int_key = false;
+            for (k, v) in fs {
+                let l = shape_to_scalarset_layout(v)?;
+                any_int_key |= l.has_int_key();
+                map.insert(k.clone(), l);
+            }
+            Some(if any_int_key { ScalarsetLayout::Record(map) } else { ScalarsetLayout::Plain })
+        }
+        Shape::Func { dom, range, .. } => {
+            let d = shape_to_scalarset_layout(dom)?;
+            let r = shape_to_scalarset_layout(range)?;
+            Some(if d.has_int_key() || r.has_int_key() {
+                ScalarsetLayout::Func { dom: Box::new(d), range: Box::new(r) }
+            } else {
+                ScalarsetLayout::Plain
+            })
+        }
+        Shape::Union(us) => {
+            if us.iter().any(|u| shape_has_int_key(u) || shape_contains_top(u)) {
+                None
+            } else {
+                Some(ScalarsetLayout::Plain)
+            }
+        }
     }
 }
 
@@ -289,6 +353,14 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
         (Shape::Top, _) | (_, Shape::Top) => Shape::Top,
         (Shape::Int(Some((al, ah))), Shape::Int(Some((bl, bh)))) => Shape::Int(Some(((*al).min(*bl), (*ah).max(*bh)))),
         (Shape::Int(_), Shape::Int(_)) => Shape::Int(None),
+        (Shape::IntKey { groups: g1 }, Shape::IntKey { groups: g2 }) => {
+            if g1 == g2 {
+                Shape::IntKey { groups: *g1 }
+            } else {
+                Shape::Top
+            }
+        }
+        (Shape::IntKey { .. }, Shape::Int(_)) | (Shape::Int(_), Shape::IntKey { .. }) => Shape::Top,
         (Shape::Str { groups: g1, unmoved: u1 }, Shape::Str { groups: g2, unmoved: u2 }) => {
             let unmoved = match (u1, u2) {
                 (Some(s1), Some(s2)) => {
@@ -367,6 +439,11 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
                     merged.push(m);
                 }
             }
+            if merged.iter().any(|m| matches!(m, Shape::Top))
+                || (merged.iter().any(|m| matches!(m, Shape::Int(_))) && merged.iter().any(|m| matches!(m, Shape::IntKey { .. })))
+            {
+                return Shape::Top;
+            }
             if merged.len() == 1 {
                 merged.pop().unwrap()
             } else if merged.len() <= MAX_UNION_MEMBERS {
@@ -384,6 +461,7 @@ pub(super) fn same_variant_family(a: &Shape, b: &Shape) -> bool {
         (a, b),
         (Shape::Bool, Shape::Bool)
             | (Shape::Int(_), Shape::Int(_))
+            | (Shape::IntKey { .. }, Shape::IntKey { .. })
             | (Shape::Str { .. }, Shape::Str { .. })
             | (Shape::Model { .. }, Shape::Model { .. })
             | (Shape::Set { .. }, Shape::Set { .. })
@@ -564,6 +642,14 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
         }
         (Shape::Int(None), Shape::Int(Some(b))) => Shape::Int(Some(*b)),
         (Shape::Int(Some(a)), Shape::Int(None)) => Shape::Int(Some(*a)),
+        (Shape::IntKey { groups: g1 }, Shape::IntKey { groups: g2 }) => {
+            let g = g1 & g2;
+            if g == 0 {
+                Shape::Bottom
+            } else {
+                Shape::IntKey { groups: g }
+            }
+        }
         (Shape::Str { groups: g1, unmoved: u1 }, Shape::Str { groups: g2, unmoved: u2 }) => {
             let g = g1 & g2;
             let u = match (u1, u2) {
@@ -622,6 +708,8 @@ pub(super) fn disjoint_shapes(a: &Shape, b: &Shape) -> bool {
     match (a, b) {
         (Shape::Bool, Shape::Bool)
         | (Shape::Int(_), Shape::Int(_))
+        | (Shape::IntKey { .. }, Shape::Int(_))
+        | (Shape::Int(_), Shape::IntKey { .. })
         | (Shape::Str { .. }, Shape::Str { .. })
         | (Shape::Model { .. }, Shape::Model { .. })
         | (Shape::Set { .. }, Shape::Set { .. })
@@ -636,6 +724,7 @@ pub(super) fn disjoint_shapes(a: &Shape, b: &Shape) -> bool {
         | (Shape::Union(_), _)
         | (_, Shape::Union(_)) => false,
         (Shape::Tuple(t1), Shape::Tuple(t2)) => t1.len() != t2.len(),
+        (Shape::IntKey { groups: g1 }, Shape::IntKey { groups: g2 }) => (g1 & g2) == 0,
         (Shape::Tuple(ts), Shape::Record(r)) | (Shape::Record(r), Shape::Tuple(ts)) => !(ts.is_empty() && r.is_empty()),
         (Shape::Record(r1), Shape::Record(r2)) => !(r1.len() == r2.len() && r1.keys().eq(r2.keys())),
         _ => true,
@@ -728,6 +817,8 @@ pub(super) fn shapes_comparable(a: &Shape, b: &Shape) -> bool {
         (Shape::Top, _) | (_, Shape::Top) => false,
         (Shape::Bottom, _) | (_, Shape::Bottom) => true,
         (Shape::Union(us), x) | (x, Shape::Union(us)) => us.iter().all(|u| shapes_comparable(u, x)),
+        (Shape::IntKey { groups: g1 }, Shape::IntKey { groups: g2 }) => *g1 != 0 && g1 == g2 && g1.count_ones() == 1,
+        (Shape::IntKey { .. }, _) | (_, Shape::IntKey { .. }) => false,
         (Shape::Model { mv_type: MvType::Untyped, .. }, _) | (_, Shape::Model { mv_type: MvType::Untyped, .. }) => true,
         (Shape::Model { mv_type: MvType::Typed(c1), .. }, Shape::Model { mv_type: MvType::Typed(c2), .. }) => c1 == c2,
         (Shape::Model { .. }, _) | (_, Shape::Model { .. }) => false,
@@ -892,7 +983,11 @@ pub(super) fn is_seq_shape(s: &Shape) -> bool {
 
 pub(super) fn shape_is_exact_cup_scalar(s: &Shape) -> bool {
     match s {
-        Shape::Bottom | Shape::Bool | Shape::Str { unmoved: Some(_), .. } | Shape::Model { unmoved: Some(_), .. } => true,
+        Shape::Bottom
+        | Shape::Bool
+        | Shape::IntKey { .. }
+        | Shape::Str { unmoved: Some(_), .. }
+        | Shape::Model { unmoved: Some(_), .. } => true,
         Shape::Union(us) => us.iter().all(shape_is_exact_cup_scalar),
         _ => false,
     }
@@ -977,6 +1072,7 @@ pub(super) fn shape_provably_nonempty(s: &Shape, groups: &[GroupInfo]) -> bool {
     match s {
         Shape::Bool => true,
         Shape::Int(Some((lo, hi))) => lo <= hi,
+        Shape::IntKey { groups: mask } => groups.iter().enumerate().any(|(gi, g)| (*mask & (1u16 << gi)) != 0 && !g.int_keys.is_empty()),
         Shape::Str { groups: mask, unmoved } => {
             unmoved.as_ref().is_some_and(|u| !u.is_empty())
                 || groups.iter().enumerate().any(|(gi, g)| (*mask & (1u16 << gi)) != 0 && !g.keys.is_empty())
@@ -1063,6 +1159,9 @@ fn key_inhabits_domain_kind(key: &Shape, dom: &Shape, exact_dom: bool, groups: &
     match dom {
         Shape::Bottom | Shape::Top => false,
         Shape::Int(_) => is_int_shape(key),
+        Shape::IntKey { groups: dg } => {
+            matches!(key, Shape::IntKey { groups: kg } if *kg != 0 && kg == dg && dg.count_ones() == 1)
+        }
         Shape::Str { .. } => matches!(key, Shape::Str { .. }),
         Shape::Bool => matches!(key, Shape::Bool),
         Shape::Model { .. } => matches!(key, Shape::Model { .. }) && shapes_comparable(key, dom),
@@ -1281,6 +1380,7 @@ pub(super) fn shape_in_exact_domain(key: &Shape, dom: &Shape) -> bool {
         (Shape::Union(us), d) => us.iter().all(|u| shape_in_exact_domain(u, d)),
         (Shape::Bool, Shape::Bool) => true,
         (Shape::Int(Some((kl, kh))), Shape::Int(Some((dl, dh)))) => kl >= dl && kh <= dh,
+        (Shape::IntKey { groups: kg }, Shape::IntKey { groups: dg }) => *kg != 0 && (*kg & !dg) == 0,
         (Shape::Str { groups: kg, unmoved: Some(ku) }, Shape::Str { groups: dg, unmoved: Some(du) }) => (kg & !dg) == 0 && ku.is_subset(du),
         (Shape::Model { groups: kg, unmoved: Some(ku), .. }, Shape::Model { groups: dg, unmoved: Some(du), .. }) => {
             (kg & !dg) == 0 && ku.is_subset(du)
@@ -1297,6 +1397,15 @@ pub(super) fn shape_universe_size(s: &Shape, groups: &[GroupInfo]) -> Option<u32
         Shape::Bottom => Some(0),
         Shape::Bool => Some(2),
         Shape::Int(Some((lo, hi))) => u32::try_from(*hi as i128 - *lo as i128 + 1).ok().filter(|&v| v <= MAX_I32_U32),
+        Shape::IntKey { groups: mask } => {
+            let mut total: u32 = 0;
+            for (gi, g) in groups.iter().enumerate() {
+                if (mask & (1u16 << gi)) != 0 {
+                    total = total.checked_add(u32::try_from(g.int_keys.len()).ok()?).filter(|&v| v <= MAX_I32_U32)?;
+                }
+            }
+            Some(total)
+        }
         Shape::Str { groups: mask, unmoved: Some(u) } | Shape::Model { groups: mask, unmoved: Some(u), .. } => {
             let mut total = u32::try_from(u.len()).ok()?;
             for (gi, g) in groups.iter().enumerate() {

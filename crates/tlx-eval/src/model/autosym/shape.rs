@@ -9,14 +9,14 @@
 //! is finite: `limit` cuts it at a depth, replacing deeper parts by "any
 //! value" with their mask.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{DefId, Expr, ExprKind, LocalId};
-use tlx_value::{LazySet, SymAtom, Value};
+use tlx_value::{LazySet, ScalarsetLayout, Sym, SymAtom, Value};
 
 /// Candidate sets, one bit each.
 pub(super) type Mask = u64;
@@ -35,6 +35,8 @@ struct Node {
     /// A Boolean, integer, string or model value, possibly an element of
     /// these candidate sets.
     scalar: Option<Mask>,
+    /// True if this shape may hold a plain (non-scalarset) integer value.
+    plain_int: bool,
     /// A set with elements of this shape (`Some(Sh::default())`: empty).
     set: Option<Sh>,
     /// A function: the shapes of its domain elements and of its values.
@@ -132,9 +134,14 @@ impl Sh {
         Sh::node(Node { scalar: Some(m), ..Node::default() })
     }
 
-    /// A Boolean, integer or string.
+    /// A Boolean or non-integer plain scalar.
     pub(super) fn plain() -> Sh {
         Sh::scalar(0)
+    }
+
+    /// A plain (non-scalarset) integer value.
+    pub(super) fn plain_int() -> Sh {
+        Sh::node(Node { scalar: Some(0), plain_int: true, ..Node::default() })
     }
 
     pub(super) fn set(elems: Sh) -> Sh {
@@ -145,9 +152,9 @@ impl Sh {
         Sh::node(Node { fcn: Some((dom, range)), ..Node::default() })
     }
 
-    /// A sequence with elements of this shape.
+    /// A sequence with elements of this shape (domain `1..n` is plain integers).
     pub(super) fn seq(elems: Sh) -> Sh {
-        Sh::fcn(Sh::plain(), elems)
+        Sh::fcn(Sh::plain_int(), elems)
     }
 
     pub(super) fn rec(fields: BTreeMap<Arc<str>, Sh>) -> Sh {
@@ -176,6 +183,7 @@ impl Sh {
         let mut n = Node {
             any: join_opt(a.any, b.any),
             scalar: join_opt(a.scalar, b.scalar),
+            plain_int: a.plain_int || b.plain_int,
             set: join_sh_opt(&a.set, &b.set),
             fcn: match (&a.fcn, &b.fcn) {
                 (Some((d, r)), Some((e, s))) => Some((d.join(e), r.join(s))),
@@ -256,6 +264,92 @@ impl Sh {
         self.0.as_ref().map_or(0, |n| n.scalar.unwrap_or(0) | n.any.unwrap_or(0))
     }
 
+    /// Whether a value of this shape may be a plain (non-scalarset) integer.
+    pub(super) fn may_be_plain_int(&self) -> bool {
+        self.0.as_ref().is_some_and(|n| n.plain_int || n.any.is_some())
+    }
+
+    /// Return the bitmask of `Int` scalarset candidates violated when comparing
+    /// or joining `self` with `other` (cross-sort mixing with plain integers,
+    /// non-`Int` scalars, or another `Int` scalarset sort), recursing through
+    /// matching container positions.
+    pub(super) fn int_compat_conflict(&self, other: &Sh, int_mask: Mask) -> Mask {
+        if int_mask == 0 {
+            return 0;
+        }
+        let (Some(a), Some(b)) = (&self.0, &other.0) else { return 0 };
+        let mut bad: Mask = 0;
+        let ia = self.scalar_mask() & int_mask;
+        let ib = other.scalar_mask() & int_mask;
+        if ia != 0 && other.may_be_plain_int() {
+            bad |= ia;
+        }
+        if ib != 0 && self.may_be_plain_int() {
+            bad |= ib;
+        }
+        let both = ia | ib;
+        if both.count_ones() > 1 {
+            bad |= both;
+        }
+        if ia != 0 && (other.scalar_mask() & !int_mask) != 0 {
+            bad |= ia;
+        }
+        if ib != 0 && (self.scalar_mask() & !int_mask) != 0 {
+            bad |= ib;
+        }
+        if let (Some(sa), Some(sb)) = (&a.set, &b.set) {
+            bad |= sa.int_compat_conflict(sb, int_mask);
+        }
+        if let (Some((da, ra)), Some((db, rb))) = (&a.fcn, &b.fcn) {
+            bad |= da.int_compat_conflict(db, int_mask) | ra.int_compat_conflict(rb, int_mask);
+        }
+        if let (Some(ra), Some(rb)) = (&a.rec, &b.rec) {
+            for (k, va) in ra {
+                if let Some(vb) = rb.get(k) {
+                    bad |= va.int_compat_conflict(vb, int_mask);
+                }
+            }
+        }
+        if let (Some(ta), Some(tb)) = (&a.tup, &b.tup) {
+            for (xa, xb) in ta.iter().zip(tb.iter()) {
+                bad |= xa.int_compat_conflict(xb, int_mask);
+            }
+        }
+        bad
+    }
+
+    /// Return the bitmask of `Int` scalarset candidates that conflict within
+    /// `self` itself (e.g. a variable assigned both an `IntKey` and a `PlainInt`
+    /// or two distinct `IntKey` sorts).
+    pub(super) fn int_self_conflict(&self, int_mask: Mask) -> Mask {
+        if int_mask == 0 {
+            return 0;
+        }
+        let Some(n) = &self.0 else { return 0 };
+        let mut bad: Mask = 0;
+        let im = self.scalar_mask() & int_mask;
+        if im != 0 && (n.plain_int || n.any.is_some() || im.count_ones() > 1 || (self.scalar_mask() & !int_mask) != 0) {
+            bad |= im;
+        }
+        if let Some(s) = &n.set {
+            bad |= s.int_self_conflict(int_mask);
+        }
+        if let Some((d, r)) = &n.fcn {
+            bad |= d.int_self_conflict(int_mask) | r.int_self_conflict(int_mask);
+        }
+        if let Some(fs) = &n.rec {
+            for f in fs.values() {
+                bad |= f.int_self_conflict(int_mask);
+            }
+        }
+        if let Some(ts) = &n.tup {
+            for t in ts {
+                bad |= t.int_self_conflict(int_mask);
+            }
+        }
+        bad
+    }
+
     /// The scalar part (strings and sequences share `\o`, `Tail`, ...).
     pub(super) fn scalar_part(&self) -> Sh {
         if self.may_be_scalar() {
@@ -279,8 +373,11 @@ impl Sh {
         if let Some((x, _)) = &n.fcn {
             d = d.join(x);
         }
-        if n.rec.is_some() || n.tup.is_some() {
+        if n.rec.is_some() {
             d = d.join(&Sh::plain());
+        }
+        if n.tup.is_some() {
+            d = d.join(&Sh::plain_int());
         }
         d
     }
@@ -394,6 +491,7 @@ impl Sh {
         Sh::node(Node {
             any: n.any,
             scalar: n.scalar,
+            plain_int: n.plain_int,
             set: n.set.as_ref().map(|s| s.limit(d)),
             fcn: n.fcn.as_ref().map(|(x, y)| (x.limit(d), y.limit(d))),
             rec: n.rec.as_ref().map(|fs| fs.iter().map(|(k, v)| (k.clone(), v.limit(d))).collect()),
@@ -438,10 +536,11 @@ pub(super) fn of_value(v: &Value, mask_of: &dyn Fn(SymAtom) -> Mask, string_mask
         Some(s)
     };
     Some(match v {
-        Value::Bool(_) | Value::Int(_) => Sh::plain(),
+        Value::Bool(_) => Sh::plain(),
+        Value::Int(_) => Sh::plain_int(),
         Value::Str(s) => Sh::scalar(mask_of(SymAtom::Str(*s))),
         Value::ModelValue(m) => Sh::scalar(mask_of(SymAtom::Model(*m))),
-        Value::Interval(..) => Sh::set(Sh::plain()),
+        Value::Interval(..) => Sh::set(Sh::plain_int()),
         Value::Set(es) => Sh::set(join_all(&mut es.iter())?),
         Value::Tuple(es) if es.len() <= MAX_TUPLE => Sh::tup(es.iter().map(|e| of_value(e, mask_of, string_mask)).collect::<Option<_>>()?),
         Value::Tuple(es) => Sh::seq(join_all(&mut es.iter())?),
@@ -473,13 +572,215 @@ pub(super) fn of_value(v: &Value, mask_of: &dyn Fn(SymAtom) -> Mask, string_mask
             LazySet::Union(x) => Sh::set(of_value(x, mask_of, string_mask)?.elems().elems()),
             LazySet::Cup(a, b) => Sh::set(of_value(a, mask_of, string_mask)?.elems().join(&of_value(b, mask_of, string_mask)?.elems())),
             LazySet::Cap(a, _) | LazySet::Diff(a, _) => Sh::set(of_value(a, mask_of, string_mask)?.elems()),
-            LazySet::Nat | LazySet::Int => Sh::set(Sh::plain()),
+            LazySet::Nat | LazySet::Int => Sh::set(Sh::plain_int()),
             LazySet::StringSet => Sh::set(Sh::scalar(string_mask)),
             LazySet::Any => Sh::set(Sh::any(0)),
             LazySet::Custom(_) => return None,
         },
         Value::LazyFcn(_) => return None,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ValPathStep {
+    SetElem,
+    SeqIdx(usize),
+    RecField(Sym),
+    FnDom,
+    FnRange,
+}
+
+fn collect_val_int_leaves(v: &Value, path: &mut Vec<ValPathStep>, out: &mut BTreeMap<Vec<ValPathStep>, Vec<Option<i32>>>) {
+    match v {
+        Value::Int(n) => {
+            out.entry(path.clone()).or_default().push(i32::try_from(*n).ok());
+        }
+        Value::Bool(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) | Value::LazySet(_) | Value::LazyFcn(_) => {
+            out.entry(path.clone()).or_default().push(None);
+        }
+        Value::Set(es) => {
+            path.push(ValPathStep::SetElem);
+            for e in es.iter() {
+                collect_val_int_leaves(e, path, out);
+            }
+            path.pop();
+        }
+        Value::Tuple(es) => {
+            for (i, e) in es.iter().enumerate() {
+                path.push(ValPathStep::SeqIdx(i));
+                collect_val_int_leaves(e, path, out);
+                path.pop();
+            }
+        }
+        Value::Record(fs) => {
+            for (k, x) in fs.iter() {
+                path.push(ValPathStep::RecField(*k));
+                collect_val_int_leaves(x, path, out);
+                path.pop();
+            }
+        }
+        Value::Fcn(ps, _) => {
+            path.push(ValPathStep::FnDom);
+            for (k, _) in ps.iter() {
+                collect_val_int_leaves(k, path, out);
+            }
+            path.pop();
+            path.push(ValPathStep::FnRange);
+            for (_, x) in ps.iter() {
+                collect_val_int_leaves(x, path, out);
+            }
+            path.pop();
+        }
+    }
+}
+
+fn of_value_lifted(
+    v: &Value,
+    path: &mut Vec<ValPathStep>,
+    lifts: &BTreeMap<Vec<ValPathStep>, Mask>,
+    mask_of: &dyn Fn(SymAtom) -> Mask,
+    string_mask: Mask,
+) -> Option<(Sh, ScalarsetLayout)> {
+    match v {
+        Value::Int(_) => {
+            if let Some(&bit) = lifts.get(path) {
+                Some((Sh::scalar(bit), ScalarsetLayout::IntKey))
+            } else {
+                Some((Sh::plain_int(), ScalarsetLayout::Plain))
+            }
+        }
+        Value::Bool(_) => Some((Sh::plain(), ScalarsetLayout::Plain)),
+        Value::Str(s) => Some((Sh::scalar(mask_of(SymAtom::Str(*s))), ScalarsetLayout::Plain)),
+        Value::ModelValue(m) => Some((Sh::scalar(mask_of(SymAtom::Model(*m))), ScalarsetLayout::Plain)),
+        Value::Interval(..) => Some((Sh::set(Sh::plain_int()), ScalarsetLayout::Plain)),
+        Value::Set(es) => {
+            path.push(ValPathStep::SetElem);
+            let mut sh = Sh::default();
+            let mut lay = ScalarsetLayout::Plain;
+            for e in es.iter() {
+                let (es_sh, es_lay) = of_value_lifted(e, path, lifts, mask_of, string_mask)?;
+                sh = sh.join(&es_sh);
+                if es_lay.has_int_key() {
+                    lay = es_lay;
+                }
+            }
+            path.pop();
+            let layout = if lay.has_int_key() { ScalarsetLayout::Set(Box::new(lay)) } else { ScalarsetLayout::Plain };
+            Some((Sh::set(sh), layout))
+        }
+        Value::Tuple(es) => {
+            let mut shs = Vec::with_capacity(es.len());
+            let mut lays = Vec::with_capacity(es.len());
+            for (i, e) in es.iter().enumerate() {
+                path.push(ValPathStep::SeqIdx(i));
+                let (esh, elay) = of_value_lifted(e, path, lifts, mask_of, string_mask)?;
+                path.pop();
+                shs.push(esh);
+                lays.push(elay);
+            }
+            let sh = if shs.len() <= MAX_TUPLE { Sh::tup(shs) } else { Sh::seq(shs.into_iter().fold(Sh::default(), |a, b| a.join(&b))) };
+            let layout = if lays.iter().any(ScalarsetLayout::has_int_key) {
+                ScalarsetLayout::Tuple(lays.into_boxed_slice())
+            } else {
+                ScalarsetLayout::Plain
+            };
+            Some((sh, layout))
+        }
+        Value::Record(fs) => {
+            let mut m = BTreeMap::new();
+            let mut lays = Vec::with_capacity(fs.len());
+            for (k, x) in fs.iter() {
+                path.push(ValPathStep::RecField(*k));
+                let (xsh, xlay) = of_value_lifted(x, path, lifts, mask_of, string_mask)?;
+                path.pop();
+                m.insert(Arc::from(k.as_str()), xsh);
+                lays.push((*k, xlay));
+            }
+            let layout = if lays.iter().any(|(_, l)| l.has_int_key()) {
+                ScalarsetLayout::Record(lays.into_boxed_slice())
+            } else {
+                ScalarsetLayout::Plain
+            };
+            Some((Sh::rec(m), layout))
+        }
+        Value::Fcn(ps, _) => {
+            let mut dsh = Sh::default();
+            let mut dlay = ScalarsetLayout::Plain;
+            path.push(ValPathStep::FnDom);
+            for (k, _) in ps.iter() {
+                let (ksh, klay) = of_value_lifted(k, path, lifts, mask_of, string_mask)?;
+                dsh = dsh.join(&ksh);
+                if klay.has_int_key() {
+                    dlay = klay;
+                }
+            }
+            path.pop();
+            let mut rsh = Sh::default();
+            let mut rlay = ScalarsetLayout::Plain;
+            path.push(ValPathStep::FnRange);
+            for (_, x) in ps.iter() {
+                let (xsh, xlay) = of_value_lifted(x, path, lifts, mask_of, string_mask)?;
+                rsh = rsh.join(&xsh);
+                if xlay.has_int_key() {
+                    rlay = xlay;
+                }
+            }
+            path.pop();
+            let layout = if dlay.has_int_key() || rlay.has_int_key() {
+                ScalarsetLayout::Func { dom: Box::new(dlay), range: Box::new(rlay) }
+            } else {
+                ScalarsetLayout::Plain
+            };
+            Some((Sh::fcn(dsh, rsh), layout))
+        }
+        Value::LazySet(_) | Value::LazyFcn(_) => of_value(v, mask_of, string_mask).map(|sh| (sh, ScalarsetLayout::Plain)),
+    }
+}
+
+/// Shape and position-typed `ScalarsetLayout` of a constant value `v`: structural
+/// integer leaf positions whose distinct `i32` values match a unique `Int`
+/// scalarset candidate set in `int_cands` are lifted to that `Int` scalarset;
+/// all other integers remain plain integers.
+pub(super) fn of_value_with_ints(
+    v: &Value,
+    mask_of: &dyn Fn(SymAtom) -> Mask,
+    string_mask: Mask,
+    int_cands: &[(Mask, BTreeSet<i32>)],
+) -> Option<(Sh, ScalarsetLayout)> {
+    if int_cands.is_empty() {
+        return of_value(v, mask_of, string_mask).map(|sh| (sh, ScalarsetLayout::Plain));
+    }
+    let mut leaves: BTreeMap<Vec<ValPathStep>, Vec<Option<i32>>> = BTreeMap::new();
+    let mut path = Vec::new();
+    collect_val_int_leaves(v, &mut path, &mut leaves);
+    let mut lifts: BTreeMap<Vec<ValPathStep>, Mask> = BTreeMap::new();
+    for (pos, vals) in leaves {
+        let Some(ints) = vals.into_iter().collect::<Option<BTreeSet<i32>>>() else { continue };
+        if ints.is_empty() {
+            continue;
+        }
+        let mut matched: Option<Mask> = None;
+        let mut ambiguous = false;
+        for (bit, cand_set) in int_cands {
+            if *cand_set == ints {
+                if matched.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                matched = Some(*bit);
+            }
+        }
+        if !ambiguous {
+            if let Some(bit) = matched {
+                lifts.insert(pos, bit);
+            }
+        }
+    }
+    if lifts.is_empty() {
+        return of_value(v, mask_of, string_mask).map(|sh| (sh, ScalarsetLayout::Plain));
+    }
+    path.clear();
+    of_value_lifted(v, &mut path, &lifts, mask_of, string_mask)
 }
 
 /// Mask of any `Str` candidate sets whose element name collides with a record
@@ -561,11 +862,31 @@ pub(super) fn fixed_by_perm(v: &Value, image: &dyn Fn(SymAtom) -> Option<Value>)
     }
 }
 
-/// Whether the transposition of the atoms `a` and `b` maps `v` to
-/// itself; `None` if that cannot be told without enumerating a set the
-/// evaluator defines.
-pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
-    if !mentions(v, a) && !mentions(v, b) {
+/// Whether `v` is fixed by the sort-preserving permutation `image`, permuting
+/// `Value::Int` ONLY at `ScalarsetLayout::IntKey` positions of `layout`.
+pub(super) fn fixed_by_perm_with_layout(v: &Value, layout: &ScalarsetLayout, image: &dyn Fn(SymAtom) -> Option<Value>) -> Option<bool> {
+    if !layout.has_int_key() {
+        return fixed_by_perm(v, image);
+    }
+    match v {
+        Value::LazySet(_) | Value::LazyFcn(_) => fixed_by_perm(v, image),
+        _ => {
+            if has_moved_record_field(v, image) {
+                return Some(false);
+            }
+            match tlx_value::ops::permute_shared_with_layout(v, layout, &|a| image(a)) {
+                Ok(None) => Some(true),
+                Ok(Some(w)) => Some(w == *v),
+                Err(_) => None,
+            }
+        }
+    }
+}
+
+/// Whether the transposition of the atoms `a` and `b` maps `v` (with `layout`)
+/// to itself; `None` if that cannot be told without enumerating a lazy value.
+pub(super) fn fixed_by_with_layout(v: &Value, layout: &ScalarsetLayout, a: SymAtom, b: SymAtom) -> Option<bool> {
+    if !mentions_with_layout(v, layout, a) && !mentions_with_layout(v, layout, b) {
         return Some(true);
     }
     let image = |atom: SymAtom| {
@@ -577,19 +898,32 @@ pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
             None
         }
     };
-    fixed_by_perm(v, &image)
+    fixed_by_perm_with_layout(v, layout, &image)
 }
 
-/// Whether atom `atom` occurs in `v` (including as a colliding record field name
-/// when `atom` is `SymAtom::Str`; a lazy value counts as mentioning it).
-fn mentions(v: &Value, atom: SymAtom) -> bool {
+#[cfg(test)]
+pub(super) fn fixed_by(v: &Value, a: SymAtom, b: SymAtom) -> Option<bool> {
+    fixed_by_with_layout(v, &ScalarsetLayout::Plain, a, b)
+}
+
+/// Whether atom `atom` occurs in `v` (treating `Value::Int` as an atom ONLY at
+/// `ScalarsetLayout::IntKey` positions of `layout`).
+fn mentions_with_layout(v: &Value, layout: &ScalarsetLayout, atom: SymAtom) -> bool {
     match v {
         Value::ModelValue(x) => atom == SymAtom::Model(*x),
         Value::Str(s) => atom == SymAtom::Str(*s),
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| mentions(e, atom)),
-        Value::Record(fs) => fs.iter().any(|(k, x)| SymAtom::Str(*k) == atom || mentions(x, atom)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, x)| mentions(k, atom) || mentions(x, atom)),
+        Value::Int(n) => layout.is_int_key() && i32::try_from(*n).is_ok_and(|k| atom == SymAtom::Int(k)),
+        Value::Bool(_) | Value::Interval(..) => false,
+        Value::Set(es) => {
+            let elem = layout.set_elem();
+            es.iter().any(|e| mentions_with_layout(e, elem, atom))
+        }
+        Value::Tuple(es) => es.iter().enumerate().any(|(i, e)| mentions_with_layout(e, layout.tuple_elem(i, es.len()), atom)),
+        Value::Record(fs) => fs.iter().any(|(k, x)| SymAtom::Str(*k) == atom || mentions_with_layout(x, layout.record_field(*k, fs), atom)),
+        Value::Fcn(ps, _) => {
+            let (dl, rl) = layout.fcn_parts();
+            ps.iter().any(|(k, x)| mentions_with_layout(k, dl, atom) || mentions_with_layout(x, rl, atom))
+        }
         Value::LazySet(_) | Value::LazyFcn(_) => true,
     }
 }

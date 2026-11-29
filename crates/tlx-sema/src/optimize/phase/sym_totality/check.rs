@@ -79,10 +79,14 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     let (elem, origin) = self.bound_elem_info(&b.set, false, &local_env);
+                    let seq_margin = self.seq_margin_of_set(&b.set, false, &local_env);
                     match &b.vars {
                         BoundVars::Many(ids) => {
                             for &id in ids {
                                 local_env.bind_local(id, elem.clone(), origin.clone());
+                                if let Some((ref seq, sp, margin)) = seq_margin {
+                                    local_env.bind_local_seq_margin(id, seq.clone(), sp, margin);
+                                }
                             }
                         }
                         BoundVars::Tuple(ids) => {
@@ -318,10 +322,14 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     let (elem, origin) = self.bound_elem_info(&b.set, in_prime, &local_env);
+                    let seq_margin = self.seq_margin_of_set(&b.set, in_prime, &local_env);
                     match &b.vars {
                         BoundVars::Many(ids) => {
                             for &id in ids {
                                 local_env.bind_local(id, elem.clone(), origin.clone());
+                                if let Some((ref seq, sp, margin)) = seq_margin {
+                                    local_env.bind_local_seq_margin(id, seq.clone(), sp, margin);
+                                }
                             }
                         }
                         BoundVars::Tuple(ids) => {
@@ -521,6 +529,17 @@ impl<'a> TotalityChecker<'a> {
                 }
             }
             ExprKind::SetEnum(es) => {
+                if let Some(gi) = self.exact_int_group_set_expr(es) {
+                    let card = u32::try_from(self.groups[gi].int_keys.len()).ok().filter(|&v| v <= MAX_I32_U32)?;
+                    return Some(Shape::Set { elem: Box::new(Shape::IntKey { groups: 1u16 << gi }), finite: true, max_card: Some(card) });
+                }
+                if self.subgroup_generators.is_some() && self.has_int_groups() {
+                    if let Some(sh) = self.try_closed_const_shape(e) {
+                        if shape_has_int_key(&sh) {
+                            return Some(sh);
+                        }
+                    }
+                }
                 let mut elem = Shape::Bottom;
                 for x in es {
                     let s = self.check_expr(x, allow_prime, in_prime, env, steps)?;
@@ -709,7 +728,11 @@ impl<'a> TotalityChecker<'a> {
                 let mut e_env = env.clone();
                 self.apply_negative_fact(cond, in_prime, &mut e_env);
                 let b = self.check_expr(els, allow_prime, in_prime, &e_env, steps)?;
-                Some(join_shape(&a, &b))
+                let joined = join_shape(&a, &b);
+                if self.has_int_groups() && shape_contains_top(&joined) {
+                    return None;
+                }
+                Some(joined)
             }
             ExprKind::Case { arms, other } => {
                 if other.is_none() {
@@ -723,6 +746,9 @@ impl<'a> TotalityChecker<'a> {
                     }
                     let s = self.check_expr(b, allow_prime, in_prime, env, steps)?;
                     acc = join_shape(&acc, &s);
+                }
+                if self.has_int_groups() && shape_contains_top(&acc) {
+                    return None;
                 }
                 Some(acc)
             }
@@ -826,6 +852,31 @@ impl<'a> TotalityChecker<'a> {
                 if let Shape::Int(Some((lo, hi))) = key_shape {
                     if lo >= 1 && (hi as u32) <= *min_len {
                         return Some((**elem).clone());
+                    }
+                }
+                // `seq[Len(seq)]` is in bounds whenever `min_len >= 1`.
+                if *min_len >= 1 {
+                    if let ExprKind::Builtin { op: B::Len, args: la } = &*args[0].kind {
+                        if la.len() == 1 && expr_struct_eq(&la[0], in_prime, func, in_prime) {
+                            return Some((**elem).clone());
+                        }
+                    }
+                }
+                // `seq[l + c]` / `seq[c + l]` is in bounds when `1 <= l <= Len(seq) - margin` and `0 <= c <= margin`.
+                if let ExprKind::Builtin { op: B::Plus, args: pa } = &*args[0].kind {
+                    if pa.len() == 2 {
+                        let pair = match (&*pa[0].kind, &*pa[1].kind) {
+                            (ExprKind::Local(l), _) => self.const_exact_i32(&pa[1]).map(|c| (*l, c)),
+                            (_, ExprKind::Local(l)) => self.const_exact_i32(&pa[0]).map(|c| (*l, c)),
+                            _ => None,
+                        };
+                        if let Some((l, c)) = pair {
+                            if let Some((orig, op, margin)) = env.local_seq_margin.get(&l) {
+                                if c >= 0 && c <= *margin && expr_struct_eq(func, in_prime, orig, *op) {
+                                    return Some((**elem).clone());
+                                }
+                            }
+                        }
                     }
                 }
                 return None;
@@ -1307,11 +1358,13 @@ impl<'a> TotalityChecker<'a> {
                         ts.push(ex);
                         Some(Shape::Tuple(ts))
                     }
-                    Shape::Seq { elem, min_len, max_len: Some(hi) } if hi < MAX_I32_U32 => Some(Shape::Seq {
-                        elem: Box::new(join_shape(&elem, &ex)),
-                        min_len: min_len.saturating_add(1),
-                        max_len: Some(hi + 1),
-                    }),
+                    Shape::Seq { elem, min_len, max_len: Some(hi) } if hi < MAX_I32_U32 => {
+                        let joined = join_shape(&elem, &ex);
+                        if self.has_int_groups() && shape_contains_top(&joined) {
+                            return None;
+                        }
+                        Some(Shape::Seq { elem: Box::new(joined), min_len: min_len.saturating_add(1), max_len: Some(hi + 1) })
+                    }
                     _ => None,
                 }
             }
@@ -1326,8 +1379,12 @@ impl<'a> TotalityChecker<'a> {
                     (a, b) => {
                         let (ea, lo1, hi1) = seq_elem_bounds(&a)?;
                         let (eb, lo2, hi2) = seq_elem_bounds(&b)?;
+                        let joined = join_shape(&ea, &eb);
+                        if self.has_int_groups() && shape_contains_top(&joined) {
+                            return None;
+                        }
                         let hi = hi1?.checked_add(hi2?).filter(|&v| v <= MAX_I32_U32)?;
-                        Some(Shape::Seq { elem: Box::new(join_shape(&ea, &eb)), min_len: lo1.saturating_add(lo2), max_len: Some(hi) })
+                        Some(Shape::Seq { elem: Box::new(joined), min_len: lo1.saturating_add(lo2), max_len: Some(hi) })
                     }
                 }
             }
@@ -1370,18 +1427,17 @@ impl<'a> TotalityChecker<'a> {
                     return None;
                 }
                 let joined_dom = join_shape(&da, &db);
+                let joined_ran = join_shape(&ra, &rb);
+                if self.has_int_groups() && (shape_contains_top(&joined_dom) || shape_contains_top(&joined_ran)) {
+                    return None;
+                }
                 let ca = ca.or_else(|| shape_universe_size(&da, self.groups));
                 let cb = cb.or_else(|| shape_universe_size(&db, self.groups));
                 let card = ca
                     .and_then(|x| cb.and_then(|y| x.checked_add(y)))
                     .or_else(|| shape_universe_size(&joined_dom, self.groups))
                     .filter(|&v| v <= MAX_I32_U32)?;
-                Some(Shape::Func {
-                    dom: Box::new(joined_dom),
-                    exact_dom: false,
-                    range: Box::new(join_shape(&ra, &rb)),
-                    max_dom: Some(card),
-                })
+                Some(Shape::Func { dom: Box::new(joined_dom), exact_dom: false, range: Box::new(joined_ran), max_dom: Some(card) })
             }
             // Strict checked 32-bit signed arithmetic across all modes, plus
             // scoped mathematical Nat counter increments when certifying
@@ -1406,6 +1462,9 @@ impl<'a> TotalityChecker<'a> {
             (B::SubSeq, [s, lo, hi]) => {
                 let ss = self.check_expr(s, allow_prime, in_prime, env, steps)?;
                 let (elem, min_len, max_len) = seq_elem_bounds(&ss)?;
+                if self.has_int_groups() && shape_contains_top(&elem) {
+                    return None;
+                }
                 let Shape::Int(Some((l_lo, _))) = self.check_expr(lo, allow_prime, in_prime, env, steps)? else { return None };
                 let Shape::Int(Some((h_lo, h_hi))) = self.check_expr(hi, allow_prime, in_prime, env, steps)? else { return None };
                 if l_lo > h_hi || (l_lo >= 1 && (h_hi as u32) <= min_len && h_lo >= 0) {
@@ -1715,7 +1774,7 @@ impl<'a> TotalityChecker<'a> {
                     ExprKind::SetEnum(_) | ExprKind::SetMap { .. } | ExprKind::Builtin { op: B::DotDot | B::Boolean, .. } => true,
                     ExprKind::Const(c) => matches!(self.consts.get(c), Some(ConstInfo::Value(_))),
                     ExprKind::CfgLiteral(v) => matches!(&**v, CfgValue::Set(_)),
-                    ExprKind::Var(_) => !in_prime && !matches!(env.bound_vars, Some((false, _))),
+                    _ if !in_prime && !matches!(env.bound_vars, Some((false, _))) && is_prestate_var_projection(set) => true,
                     _ => false,
                 };
                 match self.check_enumerable_set(set, allow_prime, in_prime, env, steps) {
@@ -1889,6 +1948,16 @@ impl<'a> TotalityChecker<'a> {
             }
             _ => self.check_enumerable_set(set, allow_prime, in_prime, env, steps).map(|(elem, _)| elem),
         }
+    }
+}
+
+fn is_prestate_var_projection(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field { record, .. } => is_prestate_var_projection(record),
+        ExprKind::FnApp { func, .. } => is_prestate_var_projection(func),
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_prestate_var_projection(&args[0]),
+        _ => false,
     }
 }
 

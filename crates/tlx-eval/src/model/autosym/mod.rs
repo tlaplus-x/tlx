@@ -101,7 +101,8 @@ fn location(ip: &Interp, sp: Span) -> String {
 }
 
 /// The elements of `v` if it is a homogeneous set of at least two model values
-/// of the same model-value type, or at least two strings.
+/// of the same model-value type, at least two strings, or at least two `i32`
+/// integers (explicit set, never `Value::Interval`).
 fn scalarset_elems(v: &Value) -> Option<Vec<Value>> {
     let Value::Set(es) = v else { return None };
     if es.len() < 2 {
@@ -113,6 +114,7 @@ fn scalarset_elems(v: &Value) -> Option<Vec<Value>> {
             es.iter().all(|e| matches!(e, Value::ModelValue(m) if m.model_value_type() == ty)).then(|| es.to_vec())
         }
         Value::Str(_) => es.iter().all(|e| matches!(e, Value::Str(_))).then(|| es.to_vec()),
+        Value::Int(_) => es.iter().all(|e| matches!(e, Value::Int(n) if i32::try_from(*n).is_ok())).then(|| es.to_vec()),
         _ => None,
     }
 }
@@ -123,11 +125,17 @@ pub fn sym_group_from_atoms(keys: &[SymAtom]) -> Option<SymGroup> {
     let kind = match first {
         SymAtom::Model(_) => SymGroupKind::Model,
         SymAtom::Str(_) => SymGroupKind::Str,
+        SymAtom::Int(_) => SymGroupKind::Int,
     };
-    if !keys.iter().all(|k| matches!((first, *k), (SymAtom::Model(_), SymAtom::Model(_)) | (SymAtom::Str(_), SymAtom::Str(_)))) {
+    if !keys.iter().all(|k| {
+        matches!(
+            (first, *k),
+            (SymAtom::Model(_), SymAtom::Model(_)) | (SymAtom::Str(_), SymAtom::Str(_)) | (SymAtom::Int(_), SymAtom::Int(_))
+        )
+    }) {
         return None;
     }
-    Some(SymGroup { kind, keys: keys.iter().map(|m| m.sym().as_str().to_owned()).collect() })
+    Some(SymGroup { kind, keys: keys.iter().map(|m| m.label()).collect() })
 }
 
 /// The value the cfg gives the root constant or definition `name`.
@@ -220,7 +228,7 @@ fn checked_parts(model: &InterpModel) -> Vec<Expr> {
 pub(super) fn trace_replay_limit(model: &InterpModel) -> Option<&'static str> {
     let impure = |entries: &[Expr]| {
         let mask_of = |_: SymAtom| 0;
-        let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0);
+        let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[]);
         an.run(entries);
         (an.effects.iter().any(|e| e.what != "Trace"), an.overflow)
     };
@@ -265,18 +273,30 @@ pub fn analyze(model: &InterpModel) -> Analysis {
     let analyzed: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].elems.iter().all(|e| is_declared(e, &declared))).take(64).collect();
     let mut masks: HashMap<SymAtom, Mask> = HashMap::new();
     let mut string_mask: Mask = 0;
+    let mut int_mask: Mask = 0;
+    let mut int_cands: Vec<(Mask, BTreeSet<i32>)> = Vec::new();
     for (bit, &i) in analyzed.iter().enumerate() {
+        let bit_mask: Mask = 1 << bit;
+        let mut int_set = BTreeSet::new();
         for e in &cands[i].elems {
-            if let Some(atom) = SymAtom::from_value(e) {
-                *masks.entry(atom).or_default() |= 1 << bit;
-                if matches!(atom, SymAtom::Str(_)) {
-                    string_mask |= 1 << bit;
+            if let Some(atom) = SymAtom::from_any_value(e) {
+                *masks.entry(atom).or_default() |= bit_mask;
+                match atom {
+                    SymAtom::Str(_) => string_mask |= bit_mask,
+                    SymAtom::Int(n) => {
+                        int_mask |= bit_mask;
+                        int_set.insert(n);
+                    }
+                    SymAtom::Model(_) => {}
                 }
             }
         }
+        if !int_set.is_empty() {
+            int_cands.push((bit_mask, int_set));
+        }
     }
     let mask_of = |a: SymAtom| masks.get(&a).copied().unwrap_or(0);
-    let mut an = analyze::Analyzer::new(ip, &mask_of, string_mask);
+    let mut an = analyze::Analyzer::new(ip, &mask_of, string_mask, int_mask, &int_cands);
     if !analyzed.is_empty() && model.has_behavior {
         // The declared `VIEW` shapes the reduced fingerprint, so its own
         // effects and (non-)equivariance are part of the reduction: a view that
@@ -325,7 +345,7 @@ pub fn analyze(model: &InterpModel) -> Analysis {
         for s in &sets {
             if matches!(s.verdict, Verdict::Declared | Verdict::Rejected { .. }) || s.full() {
                 for e in &s.candidate.elems {
-                    if let Some(a) = SymAtom::from_value(e) {
+                    if let Some(a) = SymAtom::from_any_value(e) {
                         excluded.insert(a);
                     }
                 }
@@ -347,7 +367,7 @@ pub fn analyze(model: &InterpModel) -> Analysis {
 }
 
 fn is_declared(e: &Value, declared: &HashSet<SymAtom>) -> bool {
-    SymAtom::from_value(e).is_some_and(|a| declared.contains(&a))
+    SymAtom::from_any_value(e).is_some_and(|a| declared.contains(&a))
 }
 
 /// The classes of the elements of `c` that transpositions fixing every
@@ -365,8 +385,8 @@ fn classes(ip: &Interp, c: &Candidate, atoms: &[analyze::Atom]) -> Verdict {
     let mut pinned_by = BTreeSet::new();
     for x in 0..n {
         for y in x + 1..n {
-            let (Some(a), Some(b)) = (SymAtom::from_value(&c.elems[x]), SymAtom::from_value(&c.elems[y])) else { continue };
-            match atoms.iter().find(|at| shape::fixed_by(&at.value, a, b) != Some(true)) {
+            let (Some(a), Some(b)) = (SymAtom::from_any_value(&c.elems[x]), SymAtom::from_any_value(&c.elems[y])) else { continue };
+            match atoms.iter().find(|at| shape::fixed_by_with_layout(&at.value, &at.layout, a, b) != Some(true)) {
                 None => {
                     let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
                     parent[rx] = ry;
@@ -452,8 +472,11 @@ impl SetResult {
 pub fn transpositions(elems: &[Value]) -> Vec<HashMap<SymAtom, Value>> {
     let mut out = Vec::new();
     for pair in elems.windows(2) {
-        let (Some(a), Some(b)) = (SymAtom::from_value(&pair[0]), SymAtom::from_value(&pair[1])) else { continue };
-        if !matches!((a, b), (SymAtom::Model(_), SymAtom::Model(_)) | (SymAtom::Str(_), SymAtom::Str(_))) {
+        let (Some(a), Some(b)) = (SymAtom::from_any_value(&pair[0]), SymAtom::from_any_value(&pair[1])) else { continue };
+        if !matches!(
+            (a, b),
+            (SymAtom::Model(_), SymAtom::Model(_)) | (SymAtom::Str(_), SymAtom::Str(_)) | (SymAtom::Int(_), SymAtom::Int(_))
+        ) {
             continue;
         }
         out.push(HashMap::from([(a, pair[1].clone()), (b, pair[0].clone())]));
@@ -498,7 +521,7 @@ impl Analysis {
         }
         let mut parts = Vec::new();
         for s in self.proven() {
-            if !s.full() || s.candidate.elems.iter().any(|e| matches!(e, Value::Str(_))) {
+            if !s.full() || s.candidate.elems.iter().any(|e| matches!(e, Value::Str(_) | Value::Int(_))) {
                 return None;
             }
             parts.push(format!("Permutations({})", s.candidate.name));

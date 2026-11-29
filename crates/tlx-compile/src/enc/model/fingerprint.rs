@@ -302,11 +302,17 @@ impl EncModel {
     /// non-integer keys.
     fn escape_permute(&self, vals: &[Value], p: usize) -> Result<Vec<Value>, ModelError> {
         let m = &self.base.symmetry_maps()[p];
+        let layouts = self.base.scalarset_layouts();
         vals.iter()
-            .map(|v| {
-                tlx_value::ops::permute_shared(v, &|s| m.get(&s).cloned())
-                    .map(|image| image.unwrap_or_else(|| v.clone()))
-                    .map_err(|x| self.base.error(x.into()))
+            .enumerate()
+            .map(|(i, v)| {
+                let l = layouts.and_then(|ls| ls.get(i)).unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+                let res = if l.has_int_key() {
+                    tlx_value::ops::permute_shared_with_layout(v, l, &|s| m.get(&s).cloned())
+                } else {
+                    tlx_value::ops::permute_shared(v, &|s| m.get(&s).cloned())
+                };
+                res.map(|image| image.unwrap_or_else(|| v.clone())).map_err(|x| self.base.error(x.into()))
             })
             .collect()
     }
@@ -496,7 +502,7 @@ impl EncModel {
     /// words, but take each permuted top-level `Ref` variable's digest from its
     /// decoded value instead of interning the image.
     fn symmetry_fp_values(&self, group: &[Vec<PermPlan>], order: &[usize], words: &[u64]) -> Result<u64, ModelError> {
-        let digests = RefDigests::new(&self.layout, words, self.base.symmetry_maps());
+        let digests = RefDigests::new(&self.layout, words, self.base.symmetry_maps(), self.base.scalarset_layouts());
         orbit_fp_explicit(group, order, &self.layout, words, self.sem.as_ref(), Some(&digests))
     }
 
@@ -746,8 +752,15 @@ impl EncModel {
                     ))
                 };
                 let mut out = Vec::with_capacity(original.len());
-                for v in &original {
-                    match tlx_value::ops::permute(v, &|s| perm.get(&s).cloned()) {
+                let layouts = self.base.scalarset_layouts();
+                for (i, v) in original.iter().enumerate() {
+                    let l = layouts.and_then(|ls| ls.get(i)).unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+                    let res = if l.has_int_key() {
+                        tlx_value::ops::permute_with_layout(v, l, &|s| perm.get(&s).cloned())
+                    } else {
+                        tlx_value::ops::permute(v, &|s| perm.get(&s).cloned())
+                    };
+                    match res {
                         Ok(x) => out.push(x),
                         Err(e) => mismatch(format_args!(
                             "VIEW+SYMMETRY least_perm on state\n{}\ninterpreter permutation {p}: {e:?}\ncompiled:    Ok({word_least:?})",
@@ -833,9 +846,18 @@ impl EncModel {
                 }
                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
                 let got = unsafe { self.layout.decode_state_unchecked(&buf) };
+                let layouts = self.base.scalarset_layouts();
                 let want: Vec<Value> = vals
                     .iter()
-                    .map(|v| tlx_value::ops::permute(v, &|m| fsym.fg.map_atom(m, &gen_img).cloned()).expect("permute"))
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let l = layouts.and_then(|ls| ls.get(i)).unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+                        if l.has_int_key() {
+                            tlx_value::ops::permute_with_layout(v, l, &|m| fsym.fg.map_atom(m, &gen_img).cloned()).expect("permute")
+                        } else {
+                            tlx_value::ops::permute(v, &|m| fsym.fg.map_atom(m, &gen_img).cloned()).expect("permute")
+                        }
+                    })
                     .collect();
                 if got != want {
                     mismatch(format_args!(
@@ -885,7 +907,19 @@ impl EncModel {
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
             let got = unsafe { self.layout.decode_state_unchecked(&buf) };
-            let want: Vec<Value> = vals.iter().map(|v| tlx_value::ops::permute(v, &|s| m.get(&s).cloned()).expect("permute")).collect();
+            let layouts = self.base.scalarset_layouts();
+            let want: Vec<Value> = vals
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let l = layouts.and_then(|ls| ls.get(i)).unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+                    if l.has_int_key() {
+                        tlx_value::ops::permute_with_layout(v, l, &|s| m.get(&s).cloned()).expect("permute")
+                    } else {
+                        tlx_value::ops::permute(v, &|s| m.get(&s).cloned()).expect("permute")
+                    }
+                })
+                .collect();
             if got != want {
                 mismatch(format_args!(
                     "SYMMETRY: the permuted encoding (permutation {m:?}) of\n{}\ndecodes to\n{}\ninstead of\n{}",

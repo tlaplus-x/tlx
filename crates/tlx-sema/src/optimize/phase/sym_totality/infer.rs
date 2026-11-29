@@ -303,16 +303,52 @@ impl<'a> TotalityChecker<'a> {
     // ---- Expression shape inference ----
 
     pub(super) fn try_closed_const_shape(&self, e: &Expr) -> Option<Shape> {
-        let val = super::super::equiv_sym::const_eval::eval_closed_const(
+        let val = super::super::equiv_sym::const_eval::eval_closed_const_lifted(
             self.groups,
             self.all_keys,
             &|cid| match self.consts.get(&cid) {
                 Some(ConstInfo::Value(v)) => Some(*v),
                 _ => None,
             },
+            self.subgroup_generators,
             e,
         )?;
         super::super::equiv_sym::const_eval::const_val_to_shape(&val, self.groups)
+    }
+
+    pub(super) fn exact_int_group_cfg_set(&self, es: &[CfgValue]) -> Option<usize> {
+        if !self.has_int_groups() || es.is_empty() {
+            return None;
+        }
+        let mut ints = BTreeSet::new();
+        for v in es {
+            let CfgValue::Int(n) = v else { return None };
+            let k = i32::try_from(*n).ok()?;
+            ints.insert(k);
+        }
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.kind == SymGroupKind::Int && g.int_key_set == ints {
+                return Some(gi);
+            }
+        }
+        None
+    }
+
+    pub(super) fn exact_int_group_set_expr(&self, es: &[Expr]) -> Option<usize> {
+        if !self.has_int_groups() || es.is_empty() {
+            return None;
+        }
+        let mut ints = BTreeSet::new();
+        for e in es {
+            let k = self.const_exact_i32(e)?;
+            ints.insert(k);
+        }
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.kind == SymGroupKind::Int && g.int_key_set == ints {
+                return Some(gi);
+            }
+        }
+        None
     }
 
     pub(super) fn infer_expr(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &CheckEnv, steps: &mut usize) -> Shape {
@@ -372,6 +408,20 @@ impl<'a> TotalityChecker<'a> {
                 field_of_shape(&rs, field)
             }
             ExprKind::SetEnum(es) => {
+                if let Some(gi) = self.exact_int_group_set_expr(es) {
+                    return Shape::Set {
+                        elem: Box::new(Shape::IntKey { groups: 1u16 << gi }),
+                        finite: true,
+                        max_card: u32::try_from(self.groups[gi].int_keys.len()).ok(),
+                    };
+                }
+                if self.subgroup_generators.is_some() && self.has_int_groups() {
+                    if let Some(sh) = self.try_closed_const_shape(e) {
+                        if shape_has_int_key(&sh) {
+                            return sh;
+                        }
+                    }
+                }
                 let mut elem = Shape::Bottom;
                 for x in es {
                     let s = self.infer_expr(x, in_prime, vars, env, steps);
@@ -1066,6 +1116,13 @@ impl<'a> TotalityChecker<'a> {
             CfgValue::ModelValue(m) => self.model_atom_shape(m),
             CfgValue::Tuple(es) => Shape::Tuple(es.iter().map(|x| self.cfg_value_shape(x)).collect()),
             CfgValue::Set(es) => {
+                if let Some(gi) = self.exact_int_group_cfg_set(es) {
+                    return Shape::Set {
+                        elem: Box::new(Shape::IntKey { groups: 1u16 << gi }),
+                        finite: true,
+                        max_card: u32::try_from(self.groups[gi].int_keys.len()).ok(),
+                    };
+                }
                 let mut elem = Shape::Bottom;
                 for x in es {
                     elem = join_shape(&elem, &self.cfg_value_shape(x));
@@ -1117,6 +1174,9 @@ impl<'a> TotalityChecker<'a> {
         if es.is_empty() {
             return true;
         }
+        if self.exact_int_group_cfg_set(es).is_some() {
+            return true;
+        }
         let mut bools = [false; 2];
         let mut ints = BTreeSet::new();
         let mut unmoved_strs: BTreeSet<&str> = BTreeSet::new();
@@ -1164,6 +1224,7 @@ impl<'a> TotalityChecker<'a> {
             let keys = match g.kind {
                 SymGroupKind::Model => &model_keys,
                 SymGroupKind::Str => &str_keys,
+                SymGroupKind::Int => continue,
             };
             let count = g.key_set.iter().filter(|k| keys.contains(k.as_ref())).count();
             if count > 0 && count != g.key_set.len() {

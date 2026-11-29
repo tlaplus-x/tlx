@@ -22,7 +22,7 @@ use tlx_layout::permute::{AtomPerm, DomMap, FactorGroupSpec, FactorPlan, PermPla
 use tlx_layout::Layout;
 use tlx_native::fp_words;
 use tlx_runtime::ModelError;
-use tlx_value::{SymAtom, Value};
+use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use branch::choose_factorized_words;
 use order::WordOrder;
@@ -105,11 +105,13 @@ pub(super) struct SymmetryPlans {
 /// Compile encoded-word SYMMETRY support for `layout` (`None` if the model has
 /// no symmetry or some variable's shape is not closed under the group).
 pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut Vec<String>) -> Option<SymmetryEngine> {
+    let var_layouts = base.scalarset_layouts();
+    let var_layout = |i: usize| var_layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain);
     if let Some(factors) = base.symmetry_factors() {
         let fg = FactorGroupSpec::new(&factors);
         let mut plans = Vec::with_capacity(layout.vars.len());
         for (i, s) in layout.vars.iter().enumerate() {
-            match FactorPlan::compile(s, &fg) {
+            match FactorPlan::compile_with_layout(s, &fg, var_layout(i)) {
                 Some(p) => plans.push(p),
                 None => {
                     let name = base.ip.prog.vars.get(i).map_or("VIEW", |v| &*v.name);
@@ -131,10 +133,10 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
     for m in maps {
         let m = m.clone();
         let perm: AtomPerm =
-            Arc::new(move |v: &Value| SymAtom::from_value(v).and_then(|a| m.get(&a)).cloned().unwrap_or_else(|| v.clone()));
+            Arc::new(move |v: &Value| SymAtom::from_any_value(v).and_then(|a| m.get(&a)).cloned().unwrap_or_else(|| v.clone()));
         let mut plans = Vec::with_capacity(layout.vars.len());
         for (i, s) in layout.vars.iter().enumerate() {
-            match PermPlan::compile(s, &perm) {
+            match PermPlan::compile_with_layout(s, &perm, var_layout(i)) {
                 Some(p) => plans.push(p),
                 None => {
                     let name = base.ip.prog.vars.get(i).map_or("VIEW", |v| &*v.name);
@@ -363,12 +365,18 @@ pub(super) fn orbit_fp_explicit(
 /// `PermPlan::Ref`.
 pub(super) struct RefDigests<'a> {
     maps: &'a [HashMap<SymAtom, Value>],
+    var_layouts: Option<&'a [ScalarsetLayout]>,
     /// Decoded value of each top-level `Shape::Ref` variable, by variable index.
     vals: Box<[Option<Value>]>,
 }
 
 impl<'a> RefDigests<'a> {
-    pub(super) fn new(layout: &Layout, words: &[u64], maps: &'a [HashMap<SymAtom, Value>]) -> Self {
+    pub(super) fn new(
+        layout: &Layout,
+        words: &[u64],
+        maps: &'a [HashMap<SymAtom, Value>],
+        var_layouts: Option<&'a [ScalarsetLayout]>,
+    ) -> Self {
         let vals = layout
             .vars
             .iter()
@@ -382,7 +390,7 @@ impl<'a> RefDigests<'a> {
                 _ => None,
             })
             .collect();
-        Self { maps, vals }
+        Self { maps, var_layouts, vals }
     }
 
     /// The semantic digest of variable `i`'s value under permutation `p`.
@@ -392,8 +400,13 @@ impl<'a> RefDigests<'a> {
     fn digest(&self, i: usize, p: usize) -> Result<u64, ModelError> {
         let v = self.vals[i].as_ref().expect("ref_digests of a Ref variable");
         let m = &self.maps[p];
-        let permuted = tlx_value::ops::permute_shared(v, &|s| m.get(&s).cloned())
-            .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
+        let l = self.var_layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain);
+        let permuted = if l.has_int_key() {
+            tlx_value::ops::permute_shared_with_layout(v, l, &|s| m.get(&s).cloned())
+        } else {
+            tlx_value::ops::permute_shared(v, &|s| m.get(&s).cloned())
+        }
+        .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
         let value = permuted.as_ref().unwrap_or(v);
         tlx_layout::store::digest_of_value(value).map_err(|e| ModelError::new(format!("value store digest: {e:?}")))
     }

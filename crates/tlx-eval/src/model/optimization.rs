@@ -34,6 +34,32 @@ enum ProbeStep {
     Decline,
 }
 
+/// Convert a `tlx-sema` per-variable scalarset layout into a runtime
+/// `tlx-value` layout (interning field symbols and collapsing `IntKey`-free
+/// subtrees to `Plain`).
+fn convert_scalarset_layout(layout: &tlx_sema::optimize::ScalarsetLayout) -> tlx_value::ScalarsetLayout {
+    use tlx_sema::optimize::ScalarsetLayout as S;
+    use tlx_value::ScalarsetLayout as V;
+    match layout {
+        S::Plain => V::Plain,
+        S::IntKey(_) => V::IntKey,
+        S::Set(e) => V::Set(Box::new(convert_scalarset_layout(e))),
+        S::Seq(e) => V::Seq(Box::new(convert_scalarset_layout(e))),
+        S::Tuple(es) => V::Tuple(es.iter().map(convert_scalarset_layout).collect()),
+        S::Record(fs) => V::Record(fs.iter().map(|(k, v)| (tlx_value::Sym::new(k), convert_scalarset_layout(v))).collect()),
+        S::Func { dom, range } => {
+            V::Func { dom: Box::new(convert_scalarset_layout(dom)), range: Box::new(convert_scalarset_layout(range)) }
+        }
+        S::Union(arms) => V::Union(arms.iter().map(convert_scalarset_layout).collect()),
+    }
+    .normalize()
+}
+
+/// Convert `Option<Vec<tlx_sema::optimize::ScalarsetLayout>>` to runtime layouts.
+fn convert_var_layouts(layouts: Option<Vec<tlx_sema::optimize::ScalarsetLayout>>) -> Option<Vec<tlx_value::ScalarsetLayout>> {
+    layouts.map(|ls| ls.iter().map(convert_scalarset_layout).collect())
+}
+
 impl InterpModel {
     /// The cfg bindings a certified state projection may be installed over.
     /// A zero-arity `Def = value` binding stays refused here: only the
@@ -502,6 +528,61 @@ impl InterpModel {
         (!retained.is_empty()).then_some(retained)
     }
 
+    /// Build the exact [`tlx_value::ScalarsetLayout`] matching the declared cfg `VIEW` expression
+    /// structure (preserving nested tuples and single-variable views), using the same
+    /// 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
+    pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
+        let mut stack = Vec::new();
+        self.build_view_layout(self.view.as_ref()?, var_layouts, &mut stack, 0)
+    }
+
+    fn build_view_layout(
+        &self,
+        e: &Expr,
+        var_layouts: &[tlx_value::ScalarsetLayout],
+        stack: &mut Vec<DefId>,
+        depth: usize,
+    ) -> Option<tlx_value::ScalarsetLayout> {
+        if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
+            return None;
+        }
+        match &*e.kind {
+            ExprKind::Var(v) => {
+                if v.idx() >= self.ip.prog.vars.len() {
+                    return None;
+                }
+                Some(var_layouts.get(v.idx()).cloned().unwrap_or(tlx_value::ScalarsetLayout::Plain))
+            }
+            ExprKind::Tuple(es) => {
+                if es.is_empty() {
+                    return None;
+                }
+                let parts: Vec<tlx_value::ScalarsetLayout> =
+                    es.iter().map(|item| self.build_view_layout(item, var_layouts, stack, depth + 1)).collect::<Option<_>>()?;
+                Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize())
+            }
+            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                if self.ip.has_def_value(*d) {
+                    return None;
+                }
+                let d = self.ip.redirect_def(*d);
+                if self.ip.has_def_value(d) || stack.contains(&d) {
+                    return None;
+                }
+                let def = &self.ip.prog.defs[d.idx()];
+                if !def.params.is_empty() || def.builtin.is_some() {
+                    return None;
+                }
+                let DefKind::Op(body) = &def.kind else { return None };
+                stack.push(d);
+                let out = self.build_view_layout(body, var_layouts, stack, depth + 1);
+                stack.pop();
+                out
+            }
+            _ => None,
+        }
+    }
+
     fn flatten_view_var(&self, e: &Expr, retained: &mut Vec<VarId>, stack: &mut Vec<DefId>, depth: usize) -> Option<()> {
         if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
             return None;
@@ -565,12 +646,26 @@ impl InterpModel {
 
     /// Certify a disjoint product of full key permutation groups. This does not install it.
     pub fn symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<String> {
+        self.symmetry_certificate_with_layout(groups).map(|(cert, _)| cert)
+    }
+
+    /// Certify a disjoint product of full key permutation groups, returning the
+    /// connected Lean certificate and optional per-variable `ScalarsetLayout`s
+    /// (present whenever any group has `SymGroupKind::Int`).
+    pub fn symmetry_certificate_with_layout(
+        &self,
+        groups: &[tlx_sema::optimize::SymGroup],
+    ) -> Option<(String, Option<Vec<tlx_value::ScalarsetLayout>>)> {
+        let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
         let next = self.symmetry_cert_next()?;
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         if self.state_projection {
-            tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
+            if has_int {
+                return None;
+            }
+            let cert = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
                 &self.ip.prog,
                 cfg,
                 &self.init,
@@ -578,14 +673,29 @@ impl InterpModel {
                 spec,
                 groups,
                 self.view.as_ref()?,
-            )
+            )?;
+            Some((cert, None))
         } else if let Some(retained) = self.tuple_view_vars() {
             // A declared tuple `VIEW`: a full-retention view is a bijection on
             // states (plain symmetry certificate); an omitting view composes
             // certified erasure with the orbit quotient over the exact
-            // retained tuple.
+            // retained tuple (fail closed for `Int` groups when omitting vars).
+            if has_int && retained.len() < self.ip.prog.vars.len() {
+                return None;
+            }
+            if has_int {
+                let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout(
+                    &self.ip.prog,
+                    cfg,
+                    &self.init,
+                    &next,
+                    spec,
+                    groups,
+                )?;
+                return Some((certified.certificate, convert_var_layouts(certified.var_layouts)));
+            }
             let span = self.view.as_ref()?.span;
-            tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
+            let cert = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
                 &self.ip.prog,
                 cfg,
                 &self.init,
@@ -594,9 +704,12 @@ impl InterpModel {
                 groups,
                 &retained,
                 span,
-            )
+            )?;
+            Some((cert, None))
         } else {
-            tlx_sema::optimize::symmetry_certificate_with_typed_groups(&self.ip.prog, cfg, &self.init, &next, spec, groups)
+            let certified =
+                tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout(&self.ip.prog, cfg, &self.init, &next, spec, groups)?;
+            Some((certified.certificate, convert_var_layouts(certified.var_layouts)))
         }
     }
 
@@ -605,6 +718,15 @@ impl InterpModel {
     /// full-retention tuple `VIEW` is a bijection on states and stays eligible).
     /// This does not install the subgroup.
     pub fn subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<String> {
+        self.subgroup_symmetry_certificate_with_layout(subgroup).map(|(cert, _)| cert)
+    }
+
+    /// Like [`Self::subgroup_symmetry_certificate`], also returning certified
+    /// per-variable `ScalarsetLayout`s whenever any sort has `SymGroupKind::Int`.
+    pub fn subgroup_symmetry_certificate_with_layout(
+        &self,
+        subgroup: &tlx_sema::optimize::SymSubgroup,
+    ) -> Option<(String, Option<Vec<tlx_value::ScalarsetLayout>>)> {
         if self.state_projection || (self.has_view() && !self.view_retains_all()) {
             return None;
         }
@@ -612,7 +734,9 @@ impl InterpModel {
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
-        tlx_sema::optimize::subgroup_symmetry_certificate_with_spec(&self.ip.prog, cfg, &self.init, &next, spec, subgroup)
+        let certified =
+            tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout(&self.ip.prog, cfg, &self.init, &next, spec, subgroup)?;
+        Some((certified.certificate, convert_var_layouts(certified.var_layouts)))
     }
 
     /// Certify `combined` — the declared `.cfg` `SYMMETRY` factors plus extra

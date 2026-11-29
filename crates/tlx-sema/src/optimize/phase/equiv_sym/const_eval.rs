@@ -192,6 +192,195 @@ fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
     }
 }
 
+/// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`],
+/// optionally lifting orbit-complete `SymGroupKind::Int` scalarset leaf positions
+/// to `ConstVal::Key(g, idx)` whenever `subgroup_generators` is supplied and the
+/// lifted value is stabilized by every generator.
+pub(in crate::optimize::phase) fn eval_closed_const_lifted<'a, 'c>(
+    groups: &'a [GroupInfo],
+    all_keys: &'a MovedKeys,
+    resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
+    subgroup_generators: Option<&[Vec<Vec<usize>>]>,
+    e: &Expr,
+) -> Option<ConstVal> {
+    let val = eval_closed_const(groups, all_keys, resolve_const, e)?;
+    let Some(gens) = subgroup_generators else {
+        return Some(val);
+    };
+    if !groups.iter().any(|g| g.kind == SymGroupKind::Int) {
+        return Some(val);
+    }
+    Some(lift_int_keys_for_generators(val, groups, gens))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PosStep {
+    SeqIdx(usize),
+    SetElem,
+    FnDom,
+    FnRange,
+    RecField(Arc<str>),
+}
+
+fn is_record_map(m: &BTreeMap<ConstVal, ConstVal>) -> bool {
+    !m.is_empty() && m.keys().all(|k| matches!(k, ConstVal::Atom(AtomKey::Str(_))))
+}
+
+fn collect_pos_leaves(val: &ConstVal, path: &mut Vec<PosStep>, out: &mut BTreeMap<Vec<PosStep>, Vec<Option<i32>>>) {
+    match val {
+        ConstVal::Atom(AtomKey::Int(n)) => {
+            out.entry(path.clone()).or_default().push(i32::try_from(*n).ok());
+        }
+        ConstVal::Atom(_) | ConstVal::Key(_, _) => {
+            out.entry(path.clone()).or_default().push(None);
+        }
+        ConstVal::Seq(xs) => {
+            for (i, x) in xs.iter().enumerate() {
+                path.push(PosStep::SeqIdx(i));
+                collect_pos_leaves(x, path, out);
+                path.pop();
+            }
+        }
+        ConstVal::Set(xs) => {
+            path.push(PosStep::SetElem);
+            for x in xs {
+                collect_pos_leaves(x, path, out);
+            }
+            path.pop();
+        }
+        ConstVal::Fn(map) => {
+            if is_record_map(map) {
+                for (k, v) in map {
+                    let ConstVal::Atom(AtomKey::Str(f)) = k else { unreachable!() };
+                    path.push(PosStep::RecField(f.clone()));
+                    collect_pos_leaves(v, path, out);
+                    path.pop();
+                }
+            } else {
+                path.push(PosStep::FnDom);
+                for k in map.keys() {
+                    collect_pos_leaves(k, path, out);
+                }
+                path.pop();
+                path.push(PosStep::FnRange);
+                for v in map.values() {
+                    collect_pos_leaves(v, path, out);
+                }
+                path.pop();
+            }
+        }
+    }
+}
+
+fn is_nontrivial_orbit_union(gi: usize, indices: &BTreeSet<usize>, gens: &[Vec<Vec<usize>>]) -> bool {
+    if indices.is_empty() {
+        return false;
+    }
+    let mut any_moved = false;
+    for gen in gens {
+        let Some(table) = gen.get(gi) else { return false };
+        for &idx in indices {
+            let Some(&img) = table.get(idx) else { return false };
+            if !indices.contains(&img) {
+                return false;
+            }
+            if img != idx {
+                any_moved = true;
+            }
+        }
+    }
+    any_moved
+}
+
+fn apply_int_lift(val: &ConstVal, path: &mut Vec<PosStep>, lifts: &BTreeMap<Vec<PosStep>, usize>, groups: &[GroupInfo]) -> ConstVal {
+    match val {
+        ConstVal::Atom(AtomKey::Int(n)) => {
+            if let Some(&gi) = lifts.get(path) {
+                if let Ok(k) = i32::try_from(*n) {
+                    if let Some(pos) = groups[gi].int_keys.iter().position(|&x| x == k) {
+                        return ConstVal::Key(gi, pos);
+                    }
+                }
+            }
+            val.clone()
+        }
+        ConstVal::Atom(_) | ConstVal::Key(_, _) => val.clone(),
+        ConstVal::Seq(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for (i, x) in xs.iter().enumerate() {
+                path.push(PosStep::SeqIdx(i));
+                out.push(apply_int_lift(x, path, lifts, groups));
+                path.pop();
+            }
+            ConstVal::Seq(out)
+        }
+        ConstVal::Set(xs) => {
+            path.push(PosStep::SetElem);
+            let out = xs.iter().map(|x| apply_int_lift(x, path, lifts, groups)).collect();
+            path.pop();
+            ConstVal::Set(out)
+        }
+        ConstVal::Fn(map) => {
+            let mut out = BTreeMap::new();
+            if is_record_map(map) {
+                for (k, v) in map {
+                    let ConstVal::Atom(AtomKey::Str(f)) = k else { unreachable!() };
+                    path.push(PosStep::RecField(f.clone()));
+                    let lv = apply_int_lift(v, path, lifts, groups);
+                    path.pop();
+                    out.insert(k.clone(), lv);
+                }
+            } else {
+                for (k, v) in map {
+                    path.push(PosStep::FnDom);
+                    let lk = apply_int_lift(k, path, lifts, groups);
+                    path.pop();
+                    path.push(PosStep::FnRange);
+                    let lv = apply_int_lift(v, path, lifts, groups);
+                    path.pop();
+                    out.insert(lk, lv);
+                }
+            }
+            ConstVal::Fn(out)
+        }
+    }
+}
+
+fn lift_int_keys_for_generators(val: ConstVal, groups: &[GroupInfo], gens: &[Vec<Vec<usize>>]) -> ConstVal {
+    let mut leaves: BTreeMap<Vec<PosStep>, Vec<Option<i32>>> = BTreeMap::new();
+    let mut path = Vec::new();
+    collect_pos_leaves(&val, &mut path, &mut leaves);
+    let mut lifts: BTreeMap<Vec<PosStep>, usize> = BTreeMap::new();
+    for (pos, vals) in leaves {
+        let Some(ints) = vals.into_iter().collect::<Option<Vec<i32>>>() else { continue };
+        if ints.is_empty() {
+            continue;
+        }
+        for (gi, g) in groups.iter().enumerate() {
+            if g.kind != SymGroupKind::Int {
+                continue;
+            }
+            if !ints.iter().all(|k| g.int_key_set.contains(k)) {
+                continue;
+            }
+            let indices: BTreeSet<usize> = ints.iter().filter_map(|k| g.int_keys.iter().position(|x| x == k)).collect();
+            if is_nontrivial_orbit_union(gi, &indices, gens) {
+                lifts.insert(pos, gi);
+                break;
+            }
+        }
+    }
+    if lifts.is_empty() {
+        return val;
+    }
+    let lifted = apply_int_lift(&val, &mut Vec::new(), &lifts, groups);
+    if gens.iter().all(|g| lifted.fixed_by(g)) {
+        lifted
+    } else {
+        val
+    }
+}
+
 /// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`].
 /// Fails closed (`None`) on any open reference, unsupported construct, type
 /// mismatch, arithmetic overflow, ambiguous `CASE`, or size/step budget limit.
@@ -1030,7 +1219,7 @@ impl ConstEval<'_, '_, '_> {
         let info = self.groups.get(g)?;
         match info.kind {
             SymGroupKind::Model => Some(MvType::of_name(info.keys.get(i)?)),
-            SymGroupKind::Str => None,
+            SymGroupKind::Str | SymGroupKind::Int => None,
         }
     }
 
@@ -1045,6 +1234,7 @@ impl ConstEval<'_, '_, '_> {
             }
             (ConstVal::Key(g1, i1), ConstVal::Key(g2, i2)) => {
                 match (self.groups.get(*g1).map(|g| g.kind), self.groups.get(*g2).map(|g| g.kind)) {
+                    (Some(SymGroupKind::Int), Some(SymGroupKind::Int)) => g1 == g2,
                     (Some(SymGroupKind::Str), Some(SymGroupKind::Str)) => true,
                     (Some(SymGroupKind::Model), Some(SymGroupKind::Model)) => {
                         mv_types_comparable(self.key_mv_type(*g1, *i1), self.key_mv_type(*g2, *i2))
@@ -1197,6 +1387,7 @@ pub(in crate::optimize::phase) fn const_val_to_shape(val: &ConstVal, groups: &[G
                     Some(Shape::Model { groups: 1u16 << *gi, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(BTreeSet::new()) })
                 }
                 SymGroupKind::Str => Some(Shape::Str { groups: 1u16 << *gi, unmoved: Some(BTreeSet::new()) }),
+                SymGroupKind::Int => Some(Shape::IntKey { groups: 1u16 << *gi }),
             }
         }
         ConstVal::Seq(xs) => {
@@ -1231,6 +1422,15 @@ fn exact_shape_cardinality(sh: &Shape, groups: &[GroupInfo]) -> Option<usize> {
         Shape::Bottom => Some(0),
         Shape::Bool => Some(2),
         Shape::Int(Some((lo, hi))) => usize::try_from(i64::from(*hi) - i64::from(*lo) + 1).ok(),
+        Shape::IntKey { groups: mask } => {
+            let mut total = 0usize;
+            for (gi, g) in groups.iter().enumerate() {
+                if (*mask & (1u16 << gi)) != 0 {
+                    total = total.checked_add(g.int_keys.len())?;
+                }
+            }
+            Some(total)
+        }
         Shape::Model { groups: mask, unmoved: Some(unm), .. } | Shape::Str { groups: mask, unmoved: Some(unm) } => {
             let mut total = unm.len();
             for (gi, g) in groups.iter().enumerate() {

@@ -6,7 +6,7 @@ use tlx_front::cfg::Config;
 use crate::hir::Expr;
 use crate::Program;
 
-use super::spec::{model_groups, CheckSpec, SymGroup};
+use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, SymGroup, SymGroupKind};
 use super::{choose_sym, equiv_sym, keyed, liveness, threshold};
 
 /// An emitted Lean certificate body whose `TlxOptimization.<namespace>` section
@@ -220,7 +220,7 @@ pub fn symmetry_certificate_with_spec(
 }
 
 /// Generate a connected Lean symmetry certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties for typed `Model` / `Str` groups.
+/// constraints, action constraints, and action properties for typed `Model` / `Str` / `Int` groups.
 pub fn symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -229,9 +229,26 @@ pub fn symmetry_certificate_with_typed_groups(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
 ) -> Option<String> {
+    symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups).map(|c| c.certificate)
+}
+
+/// Like [`symmetry_certificate_with_typed_groups`], also returning the certified
+/// per-variable [`super::ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
+pub fn symmetry_certificate_with_typed_groups_and_layout(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+) -> Option<CertifiedSymmetry> {
+    if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
+        return equiv_sym::symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups);
+    }
     keyed::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups)
         .or_else(|| equiv_sym::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups))
         .or_else(|| choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups))
+        .map(|certificate| CertifiedSymmetry { certificate, var_layouts: None })
 }
 
 /// Certify unobserved-variable erasure followed by symmetry for the exact

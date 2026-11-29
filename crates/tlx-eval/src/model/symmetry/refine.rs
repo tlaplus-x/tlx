@@ -5,12 +5,21 @@ use std::cmp::Ordering;
 
 use tlx_base::partition::Partition;
 use tlx_value::order::{self_comparison_is_inert, try_total_cmp};
-use tlx_value::{Sym, SymAtom, Value};
+use tlx_value::{ScalarsetLayout, Sym, SymAtom, Value};
 
 use crate::error::EResult;
 
 use super::factor::FactorizedGroup;
 use super::{cmp_images_mode, cmp_images_with_mode, CmpMode, ImageOrder, PermMap};
+
+#[inline]
+fn atom_at_layout(v: &Value, layout: &ScalarsetLayout) -> Option<SymAtom> {
+    match v {
+        Value::ModelValue(_) | Value::Str(_) => SymAtom::from_value(v),
+        Value::Int(n) if layout.is_int_key() => i32::try_from(*n).ok().map(SymAtom::Int),
+        _ => None,
+    }
+}
 
 /// Scratch buffers reused across deterministic refinement steps.
 #[derive(Default)]
@@ -33,21 +42,20 @@ pub(super) enum DetOutcome<'a> {
     /// `v` was fully refined in place (or had no unpinned atoms).
     Done,
     /// `v` (or a component inside a `Tuple`/`Record` chain) needs branching;
-    /// `pending` lists the remaining sub-values of `v` in lex order.
-    NeedBranch(Vec<&'a Value>),
+    /// `pending` lists the remaining sub-values of `v` with their layouts in lex order.
+    NeedBranch(Vec<(&'a Value, &'a ScalarsetLayout)>),
 }
 
-/// Whether `v` contains any model value moved by `fg` (or a lazy value that
+/// Whether `v` contains any symmetry atom moved by `fg` (or a lazy value that
 /// may contain one).
-pub(super) fn has_any_moved_atom(v: &Value, fg: &FactorizedGroup) -> bool {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => fg.lookup(SymAtom::from_value(v).unwrap()).is_some(),
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| has_any_moved_atom(e, fg)),
-        Value::Record(fs) => fs.iter().any(|(_, e)| has_any_moved_atom(e, fg)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, e)| has_any_moved_atom(k, fg) || has_any_moved_atom(e, fg)),
-        Value::LazySet(_) | Value::LazyFcn(_) => true,
-    }
+pub(super) fn has_any_moved_atom(v: &Value, layout: &ScalarsetLayout, fg: &FactorizedGroup) -> bool {
+    use std::ops::ControlFlow;
+    layout
+        .visit_sym_atoms(v, &mut |atom| match atom {
+            Some(a) if fg.lookup(a).is_none() => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        })
+        .is_break()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +84,11 @@ fn scalar_cmp_kind(v: &Value) -> Option<Option<CmpKind>> {
 /// Fast zero-allocation compatibility check for slices of values (most TLA+
 /// sets and functions have scalar keys/payloads); falls back to recursive
 /// structural compatibility when structured values appear.
-fn iter_orbit_cmp_compatible<'a>(mut iter: impl Iterator<Item = &'a Value> + Clone, fg: &FactorizedGroup) -> bool {
+fn iter_orbit_cmp_compatible<'a>(
+    mut iter: impl Iterator<Item = &'a Value> + Clone,
+    layout: &ScalarsetLayout,
+    fg: &FactorizedGroup,
+) -> bool {
     let mut scalar_kind: Option<CmpKind> = None;
     let mut has_structured = false;
     for v in iter.clone() {
@@ -104,22 +116,24 @@ fn iter_orbit_cmp_compatible<'a>(mut iter: impl Iterator<Item = &'a Value> + Clo
         return true;
     }
     let vals: Vec<&Value> = iter.by_ref().collect();
-    values_orbit_cmp_compatible(&vals, fg)
+    values_orbit_cmp_compatible(&vals, layout, fg)
 }
 
 /// Check column-by-column compatibility of fixed-arity items (same-length
 /// `Tuple`s or same-field `Record`s), partitioning each cohort by any
 /// moved-atom-free column so tagged variants (e.g. `<<0, FALSE>>` vs
 /// `<<1, 42>>`) do not force cross-variant tail checks.
-fn cohorts_columns_orbit_cmp_compatible<'a, T: Copy>(
+fn cohorts_columns_orbit_cmp_compatible<'a, 'l, T: Copy>(
     initial: Vec<Vec<T>>,
     ncols: usize,
     fg: &FactorizedGroup,
     col_of: impl Fn(T, usize) -> &'a Value,
+    col_layout: impl Fn(usize) -> &'l ScalarsetLayout,
 ) -> bool {
     let mut cohorts = initial;
     let mut col_vals: Vec<&Value> = Vec::new();
     for col in 0..ncols {
+        let layout = col_layout(col);
         let mut next: Vec<Vec<T>> = Vec::new();
         for cohort in cohorts {
             if cohort.len() < 2 {
@@ -127,13 +141,13 @@ fn cohorts_columns_orbit_cmp_compatible<'a, T: Copy>(
             }
             col_vals.clear();
             col_vals.extend(cohort.iter().map(|&item| col_of(item, col)));
-            if !values_orbit_cmp_compatible(&col_vals, fg) {
+            if !values_orbit_cmp_compatible(&col_vals, layout, fg) {
                 return false;
             }
             if col + 1 == ncols {
                 continue;
             }
-            if col_vals.iter().all(|v| !has_any_moved_atom(v, fg)) {
+            if col_vals.iter().all(|v| !has_any_moved_atom(v, layout, fg)) {
                 let mut groups: Vec<(&Value, Vec<T>)> = Vec::new();
                 for (item, &cv) in cohort.into_iter().zip(col_vals.iter()) {
                     if let Some((_, g)) = groups.iter_mut().find(|(rep, _)| tlx_value::order::eq_tlc(cv, rep).ok() == Some(true)) {
@@ -161,7 +175,7 @@ fn cohorts_columns_orbit_cmp_compatible<'a, T: Copy>(
 
 /// Whether `cmp_tlc(p(a), q(b))` is guaranteed to succeed for all `a, b` in
 /// `vals` and all permutations `p, q` preserving model-value types.
-fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
+fn values_orbit_cmp_compatible(vals: &[&Value], layout: &ScalarsetLayout, fg: &FactorizedGroup) -> bool {
     let mut kind: Option<CmpKind> = None;
     for &v in vals {
         let vk = match v {
@@ -204,7 +218,7 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
                     _ => {}
                 }
             }
-            elems.len() <= 1 || values_orbit_cmp_compatible(&elems, fg)
+            elems.len() <= 1 || values_orbit_cmp_compatible(&elems, layout.set_elem(), fg)
         }
         Some(CmpKind::Tuple) => {
             let mut by_len: Vec<(usize, Vec<&[Value]>)> = Vec::new();
@@ -220,7 +234,9 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
                     }
                 }
             }
-            by_len.into_iter().all(|(len, g)| g.len() < 2 || cohorts_columns_orbit_cmp_compatible(vec![g], len, fg, |es, col| &es[col]))
+            by_len.into_iter().all(|(len, g)| {
+                g.len() < 2 || cohorts_columns_orbit_cmp_compatible(vec![g], len, fg, |es, col| &es[col], |col| layout.tuple_elem(col, len))
+            })
         }
         Some(CmpKind::Record) => {
             let mut groups: Vec<Vec<&[(Sym, Value)]>> = Vec::new();
@@ -237,10 +253,19 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
             }
             groups.into_iter().all(|g| {
                 let ncols = g[0].len();
-                g.len() < 2 || cohorts_columns_orbit_cmp_compatible(vec![g], ncols, fg, |fs, col| &fs[col].1)
+                let header = g[0];
+                g.len() < 2
+                    || cohorts_columns_orbit_cmp_compatible(
+                        vec![g],
+                        ncols,
+                        fg,
+                        |fs, col| &fs[col].1,
+                        |col| layout.record_field(header[col].0, header),
+                    )
             })
         }
         Some(CmpKind::Fcn) => {
+            let (dom_l, rng_l) = layout.fcn_parts();
             let mut by_len: Vec<(usize, Vec<&[(Value, Value)]>)> = Vec::new();
             for &v in vals {
                 if let Value::Fcn(ps, _) = v {
@@ -264,14 +289,14 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
                 for ps in &fcns {
                     keys.extend(ps.iter().map(|(k, _)| k));
                 }
-                if !values_orbit_cmp_compatible(&keys, fg) {
+                if !values_orbit_cmp_compatible(&keys, dom_l, fg) {
                     return false;
                 }
                 // When every function of this length has a fixed (moved-atom-free)
                 // domain, `fcn_cmp` compares domains first and only compares
                 // payloads at corresponding keys for equal domains (just like
                 // records), so e.g. `(enabled :> Bool) @@ (epoch :> Int)` is safe.
-                if keys.iter().all(|k| !has_any_moved_atom(k, fg)) {
+                if keys.iter().all(|k| !has_any_moved_atom(k, dom_l, fg)) {
                     let mut dom_groups: Vec<Vec<&[(Value, Value)]>> = Vec::new();
                     for ps in fcns {
                         if let Some(g) = dom_groups.iter_mut().find(|g| {
@@ -283,7 +308,7 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
                         }
                     }
                     for g in dom_groups {
-                        if g.len() >= 2 && !cohorts_columns_orbit_cmp_compatible(vec![g], len, fg, |ps, col| &ps[col].1) {
+                        if g.len() >= 2 && !cohorts_columns_orbit_cmp_compatible(vec![g], len, fg, |ps, col| &ps[col].1, |_| rng_l) {
                             return false;
                         }
                     }
@@ -292,7 +317,7 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
                     for ps in &fcns {
                         payloads.extend(ps.iter().map(|(_, val)| val));
                     }
-                    if !values_orbit_cmp_compatible(&payloads, fg) {
+                    if !values_orbit_cmp_compatible(&payloads, rng_l, fg) {
                         return false;
                     }
                 }
@@ -304,74 +329,73 @@ fn values_orbit_cmp_compatible(vals: &[&Value], fg: &FactorizedGroup) -> bool {
 
 /// Whether `cmp_tlc(p(v), q(v))` is guaranteed to succeed (never raise an
 /// incomparable-value error) for every pair of permutations `p, q` in `fg`.
-pub(super) fn is_orbit_cmp_safe(v: &Value, fg: &FactorizedGroup) -> bool {
+pub(super) fn is_orbit_cmp_safe(v: &Value, layout: &ScalarsetLayout, fg: &FactorizedGroup) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) => true,
         Value::Interval(..) => self_comparison_is_inert(v),
         Value::LazySet(_) | Value::LazyFcn(_) => false,
-        Value::Tuple(es) => es.iter().all(|e| is_orbit_cmp_safe(e, fg)),
-        Value::Record(fs) => fs.iter().all(|(_, e)| is_orbit_cmp_safe(e, fg)),
+        Value::Tuple(es) => es.iter().enumerate().all(|(i, e)| is_orbit_cmp_safe(e, layout.tuple_elem(i, es.len()), fg)),
+        Value::Record(fs) => fs.iter().all(|(f, e)| is_orbit_cmp_safe(e, layout.record_field(*f, fs), fg)),
         Value::Set(es) => {
             if es.is_empty() {
                 return true;
             }
-            if !has_any_moved_atom(v, fg) {
+            if !has_any_moved_atom(v, layout, fg) {
                 return self_comparison_is_inert(v);
             }
-            es.iter().all(|e| is_orbit_cmp_safe(e, fg)) && iter_orbit_cmp_compatible(es.iter(), fg)
+            let elem_l = layout.set_elem();
+            es.iter().all(|e| is_orbit_cmp_safe(e, elem_l, fg)) && iter_orbit_cmp_compatible(es.iter(), elem_l, fg)
         }
         Value::Fcn(ps, _) => {
             if ps.is_empty() {
                 return true;
             }
-            if !has_any_moved_atom(v, fg) {
+            if !has_any_moved_atom(v, layout, fg) {
                 return self_comparison_is_inert(v);
             }
-            if !ps.iter().any(|(k, _)| has_any_moved_atom(k, fg)) {
-                return ps.iter().all(|(k, val)| self_comparison_is_inert(k) && is_orbit_cmp_safe(val, fg));
+            let (dom_l, rng_l) = layout.fcn_parts();
+            if !ps.iter().any(|(k, _)| has_any_moved_atom(k, dom_l, fg)) {
+                return ps.iter().all(|(k, val)| self_comparison_is_inert(k) && is_orbit_cmp_safe(val, rng_l, fg));
             }
-            ps.iter().all(|(k, val)| is_orbit_cmp_safe(k, fg) && is_orbit_cmp_safe(val, fg))
-                && iter_orbit_cmp_compatible(ps.iter().map(|(k, _)| k), fg)
-                && iter_orbit_cmp_compatible(ps.iter().map(|(_, val)| val), fg)
+            ps.iter().all(|(k, val)| is_orbit_cmp_safe(k, dom_l, fg) && is_orbit_cmp_safe(val, rng_l, fg))
+                && iter_orbit_cmp_compatible(ps.iter().map(|(k, _)| k), dom_l, fg)
+                && iter_orbit_cmp_compatible(ps.iter().map(|(_, val)| val), rng_l, fg)
         }
     }
 }
 
-/// Whether `v` contains any moved model value that is currently unpinned in
+/// Whether `v` contains any moved atom that is currently unpinned in
 /// `part` (or a lazy value that may contain one).
-fn has_unpinned_atom(v: &Value, fg: &FactorizedGroup, part: &Partition) -> bool {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => fg.lookup(SymAtom::from_value(v).unwrap()).is_some_and(|(g, k)| !part.is_pinned(fg, g, k)),
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| has_unpinned_atom(e, fg, part)),
-        Value::Record(fs) => fs.iter().any(|(_, e)| has_unpinned_atom(e, fg, part)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, e)| has_unpinned_atom(k, fg, part) || has_unpinned_atom(e, fg, part)),
-        Value::LazySet(_) | Value::LazyFcn(_) => !part.is_complete(),
-    }
+fn has_unpinned_atom(v: &Value, layout: &ScalarsetLayout, fg: &FactorizedGroup, part: &Partition) -> bool {
+    use std::ops::ControlFlow;
+    layout
+        .visit_sym_atoms(v, &mut |atom| match atom {
+            Some(a) if fg.lookup(a).is_some_and(|(g, k)| !part.is_pinned(fg, g, k)) => ControlFlow::Break(()),
+            None if !part.is_complete() => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
 }
 
 /// Collect all distinct unpinned `(factor_idx, key_idx)` occurring in `v`
 /// (or all unpinned atoms of `part` when `v` contains a lazy value).
-fn collect_unpinned_atoms(v: &Value, fg: &FactorizedGroup, part: &Partition, out: &mut Vec<(usize, usize)>) {
-    fn walk(v: &Value, fg: &FactorizedGroup, part: &Partition, out: &mut Vec<(usize, usize)>) -> bool {
-        match v {
-            Value::ModelValue(_) | Value::Str(_) => {
-                if let Some((g, k)) = fg.lookup(SymAtom::from_value(v).unwrap()) {
+fn collect_unpinned_atoms(v: &Value, layout: &ScalarsetLayout, fg: &FactorizedGroup, part: &Partition, out: &mut Vec<(usize, usize)>) {
+    use std::ops::ControlFlow;
+    out.clear();
+    let hit_lazy = layout
+        .visit_sym_atoms(v, &mut |atom| match atom {
+            Some(a) => {
+                if let Some((g, k)) = fg.lookup(a) {
                     if !part.is_pinned(fg, g, k) && !out.contains(&(g, k)) {
                         out.push((g, k));
                     }
                 }
-                false
+                ControlFlow::Continue(())
             }
-            Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-            Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| walk(e, fg, part, out)),
-            Value::Record(fs) => fs.iter().any(|(_, e)| walk(e, fg, part, out)),
-            Value::Fcn(ps, _) => ps.iter().any(|(k, e)| walk(k, fg, part, out) || walk(e, fg, part, out)),
-            Value::LazySet(_) | Value::LazyFcn(_) => true,
-        }
-    }
-    out.clear();
-    if walk(v, fg, part, out) {
+            None => ControlFlow::Break(()),
+        })
+        .is_break();
+    if hit_lazy {
         out.clear();
         for (g, f) in fg.factors.iter().enumerate() {
             for k in 0..f.keys.len() {
@@ -384,19 +408,15 @@ fn collect_unpinned_atoms(v: &Value, fg: &FactorizedGroup, part: &Partition, out
 }
 
 /// Whether `v` contains any unpinned atom of factor `target_g` (or a lazy value).
-fn has_unpinned_in_factor(v: &Value, fg: &FactorizedGroup, part: &Partition, target_g: usize) -> bool {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => {
-            fg.lookup(SymAtom::from_value(v).unwrap()).is_some_and(|(g, k)| g == target_g && !part.is_pinned(fg, g, k))
-        }
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| has_unpinned_in_factor(e, fg, part, target_g)),
-        Value::Record(fs) => fs.iter().any(|(_, e)| has_unpinned_in_factor(e, fg, part, target_g)),
-        Value::Fcn(ps, _) => {
-            ps.iter().any(|(k, e)| has_unpinned_in_factor(k, fg, part, target_g) || has_unpinned_in_factor(e, fg, part, target_g))
-        }
-        Value::LazySet(_) | Value::LazyFcn(_) => true,
-    }
+fn has_unpinned_in_factor(v: &Value, layout: &ScalarsetLayout, fg: &FactorizedGroup, part: &Partition, target_g: usize) -> bool {
+    use std::ops::ControlFlow;
+    layout
+        .visit_sym_atoms(v, &mut |atom| match atom {
+            Some(a) if fg.lookup(a).is_some_and(|(g, k)| g == target_g && !part.is_pinned(fg, g, k)) => ControlFlow::Break(()),
+            None => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
 }
 
 /// Check if `es` is a pure key set eligible for Rule 2 (zero-branching block
@@ -453,23 +473,24 @@ fn set_is_rule2_eligible(es: &[Value], fg: &FactorizedGroup, mode: CmpMode) -> b
     true
 }
 
-/// Check if `ps` is a non-empty function whose keys are distinct `ModelValue`s
+/// Check if `ps` is a non-empty function whose keys are distinct symmetry atoms
 /// all belonging to a single factor `g`. If so, returns `Some(g)` and populates
 /// `in_dom` and `payload_idx` (both length `|K_g|`).
 fn single_factor_fcn_domain(
     ps: &[(Value, Value)],
+    dom_layout: &ScalarsetLayout,
     fg: &FactorizedGroup,
     in_dom: &mut Vec<bool>,
     payload_idx: &mut Vec<Option<usize>>,
 ) -> Option<usize> {
-    let (g, _) = fg.lookup(SymAtom::from_value(&ps.first()?.0)?)?;
+    let (g, _) = fg.lookup(atom_at_layout(&ps.first()?.0, dom_layout)?)?;
     let n = fg.factors[g].keys.len();
     in_dom.clear();
     in_dom.resize(n, false);
     payload_idx.clear();
     payload_idx.resize(n, None);
     for (i, (k, _)) in ps.iter().enumerate() {
-        let (kg, ki) = fg.lookup(SymAtom::from_value(k)?)?;
+        let (kg, ki) = fg.lookup(atom_at_layout(k, dom_layout)?)?;
         if kg != g || in_dom[ki] {
             return None;
         }
@@ -482,7 +503,15 @@ fn single_factor_fcn_domain(
 /// True iff `v1` (with `k1` acting as self-key) and `v2` (with `k2` acting as
 /// self-key) have identical structure, contain no unpinned atom other than
 /// their respective self-key, and contain no lazy values.
-fn same_self_template(fg: &FactorizedGroup, part: &Partition, k1: SymAtom, v1: &Value, k2: SymAtom, v2: &Value) -> bool {
+fn same_self_template(
+    fg: &FactorizedGroup,
+    part: &Partition,
+    k1: SymAtom,
+    v1: &Value,
+    k2: SymAtom,
+    v2: &Value,
+    layout: &ScalarsetLayout,
+) -> bool {
     match (v1, v2) {
         (Value::ModelValue(_), Value::ModelValue(_)) | (Value::Str(_), Value::Str(_)) => {
             let m1 = SymAtom::from_value(v1).unwrap();
@@ -495,16 +524,39 @@ fn same_self_template(fg: &FactorizedGroup, part: &Partition, k1: SymAtom, v1: &
             }
             m1 == m2 && fg.lookup(m1).is_none_or(|(g, ki)| part.is_pinned(fg, g, ki))
         }
+        (Value::Int(a), Value::Int(b)) => {
+            if layout.is_int_key() {
+                if let (Ok(ia), Ok(ib)) = (i32::try_from(*a), i32::try_from(*b)) {
+                    let (m1, m2) = (SymAtom::Int(ia), SymAtom::Int(ib));
+                    if m1 == k1 && m2 == k2 {
+                        return true;
+                    }
+                    if m1 == k1 || m2 == k2 {
+                        return false;
+                    }
+                    return m1 == m2 && fg.lookup(m1).is_none_or(|(g, ki)| part.is_pinned(fg, g, ki));
+                }
+            }
+            a == b
+        }
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Interval(l1, h1), Value::Interval(l2, h2)) => l1 == l2 && h1 == h2,
         (Value::Tuple(a), Value::Tuple(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_self_template(fg, part, k1, x, k2, y))
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .enumerate()
+                    .all(|(i, (x, y))| same_self_template(fg, part, k1, x, k2, y, layout.tuple_elem(i, a.len())))
         }
         (Value::Record(a), Value::Record(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|((f1, x), (f2, y))| f1 == f2 && same_self_template(fg, part, k1, x, k2, y))
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((f1, x), (f2, y))| f1 == f2 && same_self_template(fg, part, k1, x, k2, y, layout.record_field(*f1, a)))
         }
-        (Value::Set(a), Value::Set(b)) if a.len() == 1 && b.len() == 1 => same_self_template(fg, part, k1, &a[0], k2, &b[0]),
+        (Value::Set(a), Value::Set(b)) if a.len() == 1 && b.len() == 1 => {
+            same_self_template(fg, part, k1, &a[0], k2, &b[0], layout.set_elem())
+        }
         _ => false,
     }
 }
@@ -514,16 +566,19 @@ fn same_self_template(fg: &FactorizedGroup, part: &Partition, k1: SymAtom, v1: &
 /// atoms, and non-singleton blocks share one self-equivariant payload template
 /// (e.g. `[k \in D |-> k]`, `[k \in D |-> [id |-> k, state |-> "idle"]]`,
 /// `[k \in D |-> {k}]`).
+#[allow(clippy::too_many_arguments)]
 fn is_block_self_equivariant(
     fg: &FactorizedGroup,
     part: &Partition,
     g: usize,
     ps: &[(Value, Value)],
+    dom_layout: &ScalarsetLayout,
+    range_layout: &ScalarsetLayout,
     in_dom: &[bool],
     payload_idx: &[Option<usize>],
 ) -> bool {
     // Fast O(|D|) path for the common identity map `[k \in D |-> k]`.
-    if ps.iter().all(|(k, val)| k == val) {
+    if dom_layout.is_int_key() == range_layout.is_int_key() && ps.iter().all(|(k, val)| k == val) {
         return true;
     }
     let f = &fg.factors[g];
@@ -538,19 +593,19 @@ fn is_block_self_equivariant(
         if in_dom[k0] {
             let v0 = &ps[payload_idx[k0].unwrap()].1;
             if hi - lo == 1 {
-                if has_unpinned_atom(v0, fg, part) {
+                if has_unpinned_atom(v0, range_layout, fg, part) {
                     return false;
                 }
             } else {
                 let s0 = f.keys[k0];
-                if !same_self_template(fg, part, s0, v0, s0, v0) {
+                if !same_self_template(fg, part, s0, v0, s0, v0, range_layout) {
                     return false;
                 }
                 for pos in (lo + 1)..hi {
                     let ki = dom[off + pos] as usize;
                     let si = f.keys[ki];
                     let vi = &ps[payload_idx[ki].unwrap()].1;
-                    if !same_self_template(fg, part, s0, v0, si, vi) {
+                    if !same_self_template(fg, part, s0, v0, si, vi, range_layout) {
                         return false;
                     }
                 }
@@ -566,6 +621,7 @@ pub(super) fn refine_deterministic<'a>(
     fg: &FactorizedGroup,
     part: &mut Partition,
     v: &'a Value,
+    layout: &'a ScalarsetLayout,
     mode: CmpMode,
     scratch: &mut RefineScratch,
 ) -> EResult<DetOutcome<'a>> {
@@ -573,10 +629,12 @@ pub(super) fn refine_deterministic<'a>(
         return Ok(DetOutcome::Done);
     }
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => Ok(DetOutcome::Done),
-        Value::ModelValue(_) | Value::Str(_) => {
-            if let Some((g, k)) = fg.lookup(SymAtom::from_value(v).unwrap()) {
-                part.pin_smallest(fg, g, k);
+        Value::Bool(_) | Value::Interval(..) => Ok(DetOutcome::Done),
+        Value::Int(_) | Value::ModelValue(_) | Value::Str(_) => {
+            if let Some(atom) = atom_at_layout(v, layout) {
+                if let Some((g, k)) = fg.lookup(atom) {
+                    part.pin_smallest(fg, g, k);
+                }
             }
             Ok(DetOutcome::Done)
         }
@@ -585,10 +643,11 @@ pub(super) fn refine_deterministic<'a>(
                 if part.is_complete() {
                     return Ok(DetOutcome::Done);
                 }
-                match refine_deterministic(fg, part, e, mode, scratch)? {
+                let el = layout.tuple_elem(idx, es.len());
+                match refine_deterministic(fg, part, e, el, mode, scratch)? {
                     DetOutcome::Done => {}
                     DetOutcome::NeedBranch(mut pending) => {
-                        pending.extend(es[idx + 1..].iter());
+                        pending.extend(es[idx + 1..].iter().enumerate().map(|(j, x)| (x, layout.tuple_elem(idx + 1 + j, es.len()))));
                         return Ok(DetOutcome::NeedBranch(pending));
                     }
                 }
@@ -596,23 +655,24 @@ pub(super) fn refine_deterministic<'a>(
             Ok(DetOutcome::Done)
         }
         Value::Record(fs) => {
-            for (idx, (_, e)) in fs.iter().enumerate() {
+            for (idx, (f, e)) in fs.iter().enumerate() {
                 if part.is_complete() {
                     return Ok(DetOutcome::Done);
                 }
-                match refine_deterministic(fg, part, e, mode, scratch)? {
+                let fl = layout.record_field(*f, fs);
+                match refine_deterministic(fg, part, e, fl, mode, scratch)? {
                     DetOutcome::Done => {}
                     DetOutcome::NeedBranch(mut pending) => {
-                        pending.extend(fs[idx + 1..].iter().map(|(_, x)| x));
+                        pending.extend(fs[idx + 1..].iter().map(|(f2, x)| (x, layout.record_field(*f2, fs))));
                         return Ok(DetOutcome::NeedBranch(pending));
                     }
                 }
             }
             Ok(DetOutcome::Done)
         }
-        Value::Set(es) => Ok(refine_set(fg, part, v, es, mode, scratch)),
-        Value::Fcn(ps, _) => refine_fcn(fg, part, v, ps, mode, scratch),
-        Value::LazySet(_) | Value::LazyFcn(_) => Ok(DetOutcome::NeedBranch(vec![v])),
+        Value::Set(es) => Ok(refine_set(fg, part, v, es, layout, mode, scratch)),
+        Value::Fcn(ps, _) => refine_fcn(fg, part, v, ps, layout, mode, scratch),
+        Value::LazySet(_) | Value::LazyFcn(_) => Ok(DetOutcome::NeedBranch(vec![(v, layout)])),
     }
 }
 
@@ -622,22 +682,24 @@ fn refine_set<'a>(
     part: &mut Partition,
     v: &'a Value,
     es: &[Value],
+    layout: &'a ScalarsetLayout,
     mode: CmpMode,
     scratch: &mut RefineScratch,
 ) -> DetOutcome<'a> {
-    if es.is_empty() || !has_unpinned_atom(v, fg, part) {
+    if es.is_empty() || !has_unpinned_atom(v, layout, fg, part) {
         return DetOutcome::Done;
     }
     if !set_is_rule2_eligible(es, fg, mode) {
-        return DetOutcome::NeedBranch(vec![v]);
+        return DetOutcome::NeedBranch(vec![(v, layout)]);
     }
+    let elem_l = layout.set_elem();
     for (g, f) in fg.factors.iter().enumerate() {
         let n = f.keys.len();
         scratch.in_set.clear();
         scratch.in_set.resize(n, false);
         let mut any = false;
         for e in es {
-            if let Some(m) = SymAtom::from_value(e) {
+            if let Some(m) = atom_at_layout(e, elem_l) {
                 if let Some((eg, ek)) = fg.lookup(m) {
                     if eg == g {
                         scratch.in_set[ek] = true;
@@ -662,21 +724,23 @@ fn refine_fcn<'a>(
     part: &mut Partition,
     v: &'a Value,
     ps: &'a [(Value, Value)],
+    layout: &'a ScalarsetLayout,
     mode: CmpMode,
     scratch: &mut RefineScratch,
 ) -> EResult<DetOutcome<'a>> {
-    if ps.is_empty() || !has_unpinned_atom(v, fg, part) {
+    if ps.is_empty() || !has_unpinned_atom(v, layout, fg, part) {
         return Ok(DetOutcome::Done);
     }
-    let Some(g) = single_factor_fcn_domain(ps, fg, &mut scratch.in_set, &mut scratch.payload_idx) else {
-        return Ok(DetOutcome::NeedBranch(vec![v]));
+    let (dom_l, rng_l) = layout.fcn_parts();
+    let Some(g) = single_factor_fcn_domain(ps, dom_l, fg, &mut scratch.in_set, &mut scratch.payload_idx) else {
+        return Ok(DetOutcome::NeedBranch(vec![(v, layout)]));
     };
     if ps.len() < fg.factors[g].keys.len() {
         part.split_by_pred(fg, g, |k| scratch.in_set[k], &mut scratch.sort_scratch);
     }
-    let payloads_have_unpinned = ps.iter().any(|(_, val)| has_unpinned_atom(val, fg, part));
+    let payloads_have_unpinned = ps.iter().any(|(_, val)| has_unpinned_atom(val, rng_l, fg, part));
     if !payloads_have_unpinned {
-        let payloads_have_moved = ps.iter().any(|(_, val)| has_any_moved_atom(val, fg));
+        let payloads_have_moved = ps.iter().any(|(_, val)| has_any_moved_atom(val, rng_l, fg));
         let RefineScratch { in_set, payload_idx, sort_scratch, img_buf } = scratch;
         if !payloads_have_moved {
             part.try_refine_by_cmp(
@@ -694,7 +758,14 @@ fn refine_fcn<'a>(
                 g,
                 |k| in_set[k],
                 |k1, k2| {
-                    cmp_images_mode(mode, pmap, &ps[payload_idx[k1 as usize].unwrap()].1, pmap, &ps[payload_idx[k2 as usize].unwrap()].1)
+                    cmp_images_mode(
+                        mode,
+                        pmap,
+                        &ps[payload_idx[k1 as usize].unwrap()].1,
+                        pmap,
+                        &ps[payload_idx[k2 as usize].unwrap()].1,
+                        rng_l,
+                    )
                 },
                 sort_scratch,
             )?;
@@ -721,10 +792,10 @@ fn refine_fcn<'a>(
             if part.is_complete() {
                 return Ok(DetOutcome::Done);
             }
-            match refine_deterministic(fg, part, val, mode, scratch)? {
+            match refine_deterministic(fg, part, val, rng_l, mode, scratch)? {
                 DetOutcome::Done => {}
                 DetOutcome::NeedBranch(mut pending) => {
-                    pending.extend(ordered_vals[idx + 1..].iter().map(|&(_, x)| x));
+                    pending.extend(ordered_vals[idx + 1..].iter().map(|&(_, x)| (x, rng_l)));
                     return Ok(DetOutcome::NeedBranch(pending));
                 }
             }
@@ -734,22 +805,28 @@ fn refine_fcn<'a>(
     // Identity-on-domain (`[k \in D |-> k]`) and self-equivariant payloads
     // (`[k \in D |-> [id |-> k, ...]]`): every permutation preserving the
     // domain-refined partition gives the exact same image; retain 1 partition!
-    if is_block_self_equivariant(fg, part, g, ps, &scratch.in_set, &scratch.payload_idx) {
+    if is_block_self_equivariant(fg, part, g, ps, dom_l, rng_l, &scratch.in_set, &scratch.payload_idx) {
         return Ok(DetOutcome::Done);
     }
-    Ok(DetOutcome::NeedBranch(vec![v]))
+    Ok(DetOutcome::NeedBranch(vec![(v, layout)]))
 }
 
 /// Minimize `v` starting from a single `part`, returning all minimal refined
 /// partitions that achieve the exact minimum image of `v` under `mode`.
-fn minimize_single_value(fg: &FactorizedGroup, mut part: Partition, v: &Value, mode: CmpMode) -> EResult<Vec<Partition>> {
+fn minimize_single_value(
+    fg: &FactorizedGroup,
+    mut part: Partition,
+    v: &Value,
+    layout: &ScalarsetLayout,
+    mode: CmpMode,
+) -> EResult<Vec<Partition>> {
     let mut scratch = RefineScratch::default();
-    match refine_deterministic(fg, &mut part, v, mode, &mut scratch)? {
+    match refine_deterministic(fg, &mut part, v, layout, mode, &mut scratch)? {
         DetOutcome::Done => Ok(vec![part]),
         DetOutcome::NeedBranch(pending) => {
             let mut cands = vec![part];
-            for item in pending {
-                cands = minimize_across_candidates(fg, cands, item, mode)?;
+            for (item, item_l) in pending {
+                cands = minimize_across_candidates(fg, cands, item, item_l, mode)?;
             }
             Ok(cands)
         }
@@ -774,22 +851,24 @@ fn minimize_bounded(
     fg: &FactorizedGroup,
     part: Partition,
     payload: &Value,
+    layout: &ScalarsetLayout,
     bound: Option<(&[u16], &Value)>,
     mode: CmpMode,
 ) -> EResult<BoundedMin> {
     let Some((best_img, best_val)) = bound else {
-        return Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, mode)?, strictly_less: true });
+        return Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true });
     };
     match (payload, best_val) {
         (Value::Tuple(es), Value::Tuple(bs)) => match es.len().cmp(&bs.len()) {
             Ordering::Greater => Ok(BoundedMin::Pruned),
-            Ordering::Less => Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, mode)?, strictly_less: true }),
+            Ordering::Less => Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true }),
             Ordering::Equal => {
                 let mut cands = vec![part];
                 let mut less = false;
-                for (e, b) in es.iter().zip(bs.iter()) {
+                for (i, (e, b)) in es.iter().zip(bs.iter()).enumerate() {
+                    let el = layout.tuple_elem(i, es.len());
                     if !less {
-                        match minimize_bounded_candidates(fg, cands, e, best_img, b, mode)? {
+                        match minimize_bounded_candidates(fg, cands, e, el, best_img, b, mode)? {
                             BoundedMin::Pruned => return Ok(BoundedMin::Pruned),
                             BoundedMin::Kept { parts, strictly_less } => {
                                 cands = parts;
@@ -797,7 +876,7 @@ fn minimize_bounded(
                             }
                         }
                     } else {
-                        cands = minimize_across_candidates(fg, cands, e, mode)?;
+                        cands = minimize_across_candidates(fg, cands, e, el, mode)?;
                     }
                 }
                 Ok(BoundedMin::Kept { parts: cands, strictly_less: less })
@@ -815,13 +894,16 @@ fn minimize_bounded(
             }
             match hdr {
                 Ordering::Greater => Ok(BoundedMin::Pruned),
-                Ordering::Less => Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, mode)?, strictly_less: true }),
+                Ordering::Less => {
+                    Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true })
+                }
                 Ordering::Equal => {
                     let mut cands = vec![part];
                     let mut less = false;
-                    for ((_, e), (_, b)) in rs.iter().zip(bs.iter()) {
+                    for ((f, e), (_, b)) in rs.iter().zip(bs.iter()) {
+                        let fl = layout.record_field(*f, rs);
                         if !less {
-                            match minimize_bounded_candidates(fg, cands, e, best_img, b, mode)? {
+                            match minimize_bounded_candidates(fg, cands, e, fl, best_img, b, mode)? {
                                 BoundedMin::Pruned => return Ok(BoundedMin::Pruned),
                                 BoundedMin::Kept { parts, strictly_less } => {
                                     cands = parts;
@@ -829,7 +911,7 @@ fn minimize_bounded(
                                 }
                             }
                         } else {
-                            cands = minimize_across_candidates(fg, cands, e, mode)?;
+                            cands = minimize_across_candidates(fg, cands, e, fl, mode)?;
                         }
                     }
                     Ok(BoundedMin::Kept { parts: cands, strictly_less: less })
@@ -840,21 +922,21 @@ fn minimize_bounded(
             if ps.len() > bs.len() {
                 Ok(BoundedMin::Pruned)
             } else {
-                Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, mode)?, strictly_less: true })
+                Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true })
             }
         }
         (Value::Set(xs), Value::Set(ys)) if xs.len() != ys.len() => {
             if xs.len() > ys.len() {
                 Ok(BoundedMin::Pruned)
             } else {
-                Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, mode)?, strictly_less: true })
+                Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true })
             }
         }
         _ => {
-            let parts = minimize_single_value(fg, part, payload, mode)?;
+            let parts = minimize_single_value(fg, part, payload, layout, mode)?;
             let mut cur_img = Vec::new();
             parts[0].fill_img_vec(fg, &mut cur_img);
-            match cmp_images_mode(mode, PermMap::Table(fg, &cur_img), payload, PermMap::Table(fg, best_img), best_val)? {
+            match cmp_images_mode(mode, PermMap::Table(fg, &cur_img), payload, PermMap::Table(fg, best_img), best_val, layout)? {
                 Ordering::Greater => Ok(BoundedMin::Pruned),
                 Ordering::Less => Ok(BoundedMin::Kept { parts, strictly_less: true }),
                 Ordering::Equal => Ok(BoundedMin::Kept { parts, strictly_less: false }),
@@ -869,6 +951,7 @@ fn minimize_bounded_candidates(
     fg: &FactorizedGroup,
     candidates: Vec<Partition>,
     elem: &Value,
+    layout: &ScalarsetLayout,
     best_img: &[u16],
     best_elem: &Value,
     mode: CmpMode,
@@ -880,7 +963,7 @@ fn minimize_bounded_candidates(
 
     for part in candidates {
         let bound = if strictly_less { (cur_best_img.as_slice(), elem) } else { (best_img, best_elem) };
-        match minimize_bounded(fg, part, elem, Some(bound), mode)? {
+        match minimize_bounded(fg, part, elem, layout, Some(bound), mode)? {
             BoundedMin::Pruned => {}
             BoundedMin::Kept { parts, strictly_less: beat } => {
                 if beat {
@@ -892,7 +975,7 @@ fn minimize_bounded_candidates(
                     best_parts = parts;
                 } else {
                     parts[0].fill_img_vec(fg, &mut cand_img);
-                    match cmp_images_mode(mode, PermMap::Table(fg, &cand_img), elem, PermMap::Table(fg, &cur_best_img), elem)? {
+                    match cmp_images_mode(mode, PermMap::Table(fg, &cand_img), elem, PermMap::Table(fg, &cur_best_img), elem, layout)? {
                         Ordering::Greater => {}
                         Ordering::Equal => best_parts.extend(parts),
                         Ordering::Less => {
@@ -918,30 +1001,32 @@ pub(super) fn minimize_across_candidates(
     fg: &FactorizedGroup,
     candidates: Vec<Partition>,
     v: &Value,
+    layout: &ScalarsetLayout,
     mode: CmpMode,
 ) -> EResult<Vec<Partition>> {
     match v {
         Value::Tuple(es) => {
             let mut cands = candidates;
-            for e in es.iter() {
+            for (i, e) in es.iter().enumerate() {
                 if cands.len() == 1 && cands[0].is_complete() {
                     break;
                 }
-                cands = minimize_across_candidates(fg, cands, e, mode)?;
+                cands = minimize_across_candidates(fg, cands, e, layout.tuple_elem(i, es.len()), mode)?;
             }
             return Ok(cands);
         }
         Value::Record(fs) => {
             let mut cands = candidates;
-            for (_, e) in fs.iter() {
+            for (f, e) in fs.iter() {
                 if cands.len() == 1 && cands[0].is_complete() {
                     break;
                 }
-                cands = minimize_across_candidates(fg, cands, e, mode)?;
+                cands = minimize_across_candidates(fg, cands, e, layout.record_field(*f, fs), mode)?;
             }
             return Ok(cands);
         }
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => return Ok(candidates),
+        Value::Bool(_) | Value::Interval(..) => return Ok(candidates),
+        Value::Int(_) if !layout.is_int_key() => return Ok(candidates),
         _ => {}
     }
 
@@ -952,15 +1037,15 @@ pub(super) fn minimize_across_candidates(
     let mut scratch = RefineScratch::default();
 
     for mut part in candidates {
-        let refined = match refine_deterministic(fg, &mut part, v, mode, &mut scratch)? {
+        let refined = match refine_deterministic(fg, &mut part, v, layout, mode, &mut scratch)? {
             DetOutcome::Done => vec![part],
             DetOutcome::NeedBranch(pending) => {
-                if pending.len() == 1 && std::ptr::eq(pending[0], v) {
-                    branch_single_value(fg, part, v, mode)?
+                if pending.len() == 1 && std::ptr::eq(pending[0].0, v) {
+                    branch_single_value(fg, part, v, layout, mode)?
                 } else {
                     let mut sub = vec![part];
-                    for item in pending {
-                        sub = minimize_across_candidates(fg, sub, item, mode)?;
+                    for (item, item_l) in pending {
+                        sub = minimize_across_candidates(fg, sub, item, item_l, mode)?;
                     }
                     sub
                 }
@@ -976,7 +1061,7 @@ pub(super) fn minimize_across_candidates(
             continue;
         }
         refined[0].fill_img_vec(fg, &mut cur_img);
-        match cmp_images_with_mode(mode, PermMap::Table(fg, &cur_img), v, PermMap::Table(fg, &best_img), v, &mut best_order)? {
+        match cmp_images_with_mode(mode, PermMap::Table(fg, &cur_img), v, PermMap::Table(fg, &best_img), v, layout, &mut best_order)? {
             Ordering::Greater => {}
             Ordering::Equal => best_parts.extend(refined),
             Ordering::Less => {
@@ -992,15 +1077,22 @@ pub(super) fn minimize_across_candidates(
 /// Branch-and-bound minimization of a single irreducible value `v` starting
 /// from `part`: dispatches key-domain functions to slot-by-slot Case A and
 /// arbitrary recursive values to active-atom Case B.
-fn branch_single_value(fg: &FactorizedGroup, part: Partition, v: &Value, mode: CmpMode) -> EResult<Vec<Partition>> {
+fn branch_single_value(
+    fg: &FactorizedGroup,
+    part: Partition,
+    v: &Value,
+    layout: &ScalarsetLayout,
+    mode: CmpMode,
+) -> EResult<Vec<Partition>> {
     if let Value::Fcn(ps, _) = v {
+        let (dom_l, rng_l) = layout.fcn_parts();
         let mut in_dom = Vec::new();
         let mut payload_idx = Vec::new();
-        if let Some(g) = single_factor_fcn_domain(ps, fg, &mut in_dom, &mut payload_idx) {
-            return branch_keyed_fcn(fg, part, g, ps, &in_dom, &payload_idx, mode);
+        if let Some(g) = single_factor_fcn_domain(ps, dom_l, fg, &mut in_dom, &mut payload_idx) {
+            return branch_keyed_fcn(fg, part, g, ps, rng_l, &in_dom, &payload_idx, mode);
         }
     }
-    branch_general_value(fg, part, v, mode)
+    branch_general_value(fg, part, v, layout, mode)
 }
 
 /// Read-only context for Case A (`[D -> payload]` slot-by-slot DFS).
@@ -1008,6 +1100,7 @@ struct FcnCtx<'c, 'v> {
     fg: &'c FactorizedGroup,
     g: usize,
     ps: &'v [(Value, Value)],
+    range_layout: &'c ScalarsetLayout,
     payload_idx: &'c [Option<usize>],
     dom_slots: Vec<u16>,
     mode: CmpMode,
@@ -1023,11 +1116,13 @@ struct FcnBest<'v> {
 
 /// Case A: slot-by-slot lex-leader branch-and-bound for `Value::Fcn` with
 /// domain `D \subseteq K_g` and payloads containing unpinned atoms.
+#[allow(clippy::too_many_arguments)]
 fn branch_keyed_fcn<'v>(
     fg: &FactorizedGroup,
     part: Partition,
     g: usize,
     ps: &'v [(Value, Value)],
+    range_layout: &ScalarsetLayout,
     in_dom: &[bool],
     payload_idx: &[Option<usize>],
     mode: CmpMode,
@@ -1044,7 +1139,7 @@ fn branch_keyed_fcn<'v>(
     }
     dom_slots.sort_unstable();
 
-    let ctx = FcnCtx { fg, g, ps, payload_idx, dom_slots, mode };
+    let ctx = FcnCtx { fg, g, ps, range_layout, payload_idx, dom_slots, mode };
     let mut cur_payloads: Vec<&'v Value> = Vec::with_capacity(ctx.dom_slots.len());
     let mut best: Option<FcnBest<'v>> = None;
     fcn_dfs(&ctx, part, 0, None, &mut cur_payloads, &mut best)?;
@@ -1065,9 +1160,10 @@ fn cmp_fixed_prefix(
     pmap: PermMap<'_>,
     a: &Value,
     b: &Value,
+    layout: &ScalarsetLayout,
 ) -> tlx_value::Result<Option<Ordering>> {
-    if !has_unpinned_atom(a, fg, part) && !has_unpinned_atom(b, fg, part) {
-        return cmp_images_mode(mode, pmap, a, pmap, b).map(Some);
+    if !has_unpinned_atom(a, layout, fg, part) && !has_unpinned_atom(b, layout, fg, part) {
+        return cmp_images_mode(mode, pmap, a, pmap, b, layout).map(Some);
     }
     match (a, b) {
         (Value::Tuple(es), Value::Tuple(bs)) => {
@@ -1075,8 +1171,8 @@ fn cmp_fixed_prefix(
             if c != Ordering::Equal {
                 return Ok(Some(c));
             }
-            for (x, y) in es.iter().zip(bs.iter()) {
-                match cmp_fixed_prefix(mode, fg, part, pmap, x, y)? {
+            for (i, (x, y)) in es.iter().zip(bs.iter()).enumerate() {
+                match cmp_fixed_prefix(mode, fg, part, pmap, x, y, layout.tuple_elem(i, es.len()))? {
                     Some(Ordering::Equal) => {}
                     other => return Ok(other),
                 }
@@ -1094,8 +1190,8 @@ fn cmp_fixed_prefix(
                     return Ok(Some(c));
                 }
             }
-            for ((_, x), (_, y)) in rs.iter().zip(bs.iter()) {
-                match cmp_fixed_prefix(mode, fg, part, pmap, x, y)? {
+            for ((f, x), (_, y)) in rs.iter().zip(bs.iter()) {
+                match cmp_fixed_prefix(mode, fg, part, pmap, x, y, layout.record_field(*f, rs))? {
                     Some(Ordering::Equal) => {}
                     other => return Ok(other),
                 }
@@ -1134,7 +1230,7 @@ fn filter_min_fixed_prefix<'v, T>(
         let mut dominated = false;
         let mut i = 0;
         while i < kept.len() {
-            match cmp_fixed_prefix(ctx.mode, ctx.fg, part, pmap, payload_of(&item), payload_of(&kept[i]))? {
+            match cmp_fixed_prefix(ctx.mode, ctx.fg, part, pmap, payload_of(&item), payload_of(&kept[i]), ctx.range_layout)? {
                 Some(Ordering::Greater) => {
                     dominated = true;
                     break;
@@ -1198,7 +1294,7 @@ fn fcn_dfs<'v>(
     let can_bulk = contiguous
         && (lo..hi).all(|p| {
             let val = &ctx.ps[ctx.payload_idx[part.dom()[off + p] as usize].unwrap()].1;
-            !matches!(val, Value::LazySet(_) | Value::LazyFcn(_)) && !has_unpinned_in_factor(val, ctx.fg, &part, ctx.g)
+            !matches!(val, Value::LazySet(_) | Value::LazyFcn(_)) && !has_unpinned_in_factor(val, ctx.range_layout, ctx.fg, &part, ctx.g)
         });
     if can_bulk {
         let mut classes: Vec<(Vec<u16>, &'v Value)> = Vec::new();
@@ -1250,7 +1346,7 @@ fn fcn_step_run<'v>(
     let mut next_beat = beat_epoch;
     let sub_parts = match best.as_ref() {
         Some(b) if beat_epoch != Some(b.epoch) => {
-            match minimize_bounded(ctx.fg, part, payload, Some((&b.rep_img, b.slot_payloads[slot_idx])), ctx.mode)? {
+            match minimize_bounded(ctx.fg, part, payload, ctx.range_layout, Some((&b.rep_img, b.slot_payloads[slot_idx])), ctx.mode)? {
                 BoundedMin::Pruned => return Ok(()),
                 BoundedMin::Kept { parts, strictly_less } => {
                     if strictly_less {
@@ -1265,6 +1361,7 @@ fn fcn_step_run<'v>(
                                 payload,
                                 PermMap::Table(ctx.fg, &b.rep_img),
                                 b.slot_payloads[slot_idx + r],
+                                ctx.range_layout,
                             )? {
                                 Ordering::Greater => return Ok(()),
                                 Ordering::Less => {
@@ -1279,7 +1376,7 @@ fn fcn_step_run<'v>(
                 }
             }
         }
-        _ => minimize_single_value(ctx.fg, part, payload, ctx.mode)?,
+        _ => minimize_single_value(ctx.fg, part, payload, ctx.range_layout, ctx.mode)?,
     };
     for _ in 0..run_len {
         cur_payloads.push(payload);
@@ -1300,24 +1397,31 @@ fn is_invariant_under_block_swaps(
     fg: &FactorizedGroup,
     part: &Partition,
     v: &Value,
+    layout: &ScalarsetLayout,
     active: &[(usize, usize)],
     mode: CmpMode,
 ) -> EResult<bool> {
     part.try_all_active_block_swaps(fg, active, |swap_img| {
-        Ok(cmp_images_mode(mode, PermMap::Table(fg, swap_img), v, PermMap::Id, v)? == Ordering::Equal)
+        Ok(cmp_images_mode(mode, PermMap::Table(fg, swap_img), v, PermMap::Id, v, layout)? == Ordering::Equal)
     })
 }
 
 /// Case B: active-atom branch-and-bound for general recursive values (record-key
 /// bags, multi-key sets/tuples, `LazySet`, `LazyFcn`). Only branches on unpinned
 /// atoms that actually occur in `v`, leaving all other blocks and factors intact.
-pub(super) fn branch_general_value(fg: &FactorizedGroup, part: Partition, v: &Value, mode: CmpMode) -> EResult<Vec<Partition>> {
+pub(super) fn branch_general_value(
+    fg: &FactorizedGroup,
+    part: Partition,
+    v: &Value,
+    layout: &ScalarsetLayout,
+    mode: CmpMode,
+) -> EResult<Vec<Partition>> {
     let mut active = Vec::new();
-    collect_unpinned_atoms(v, fg, &part, &mut active);
+    collect_unpinned_atoms(v, layout, fg, &part, &mut active);
     if active.is_empty() {
         return Ok(vec![part]);
     }
-    if is_invariant_under_block_swaps(fg, &part, v, &active, mode)? {
+    if is_invariant_under_block_swaps(fg, &part, v, layout, &active, mode)? {
         return Ok(vec![part]);
     }
 
@@ -1333,17 +1437,19 @@ pub(super) fn branch_general_value(fg: &FactorizedGroup, part: Partition, v: &Va
         leaf.fill_img_vec(fg, &mut cur_img);
         match &mut best {
             None => best = Some(GenBest { img: cur_img.clone(), order: None, parts: vec![leaf] }),
-            Some(b) => match cmp_images_with_mode(mode, PermMap::Table(fg, &cur_img), v, PermMap::Table(fg, &b.img), v, &mut b.order)? {
-                Ordering::Greater => {}
-                Ordering::Equal => b.parts.push(leaf),
-                Ordering::Less => {
-                    b.img.clear();
-                    b.img.extend_from_slice(&cur_img);
-                    b.order = None;
-                    b.parts.clear();
-                    b.parts.push(leaf);
+            Some(b) => {
+                match cmp_images_with_mode(mode, PermMap::Table(fg, &cur_img), v, PermMap::Table(fg, &b.img), v, layout, &mut b.order)? {
+                    Ordering::Greater => {}
+                    Ordering::Equal => b.parts.push(leaf),
+                    Ordering::Less => {
+                        b.img.clear();
+                        b.img.extend_from_slice(&cur_img);
+                        b.order = None;
+                        b.parts.clear();
+                        b.parts.push(leaf);
+                    }
                 }
-            },
+            }
         }
         Ok(())
     })?;

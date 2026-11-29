@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use tlx_base::partition::{FactorLayout, Partition, RefineOutcome};
-use tlx_value::{order, LazySet, Sym, SymAtom, Value};
+use tlx_value::{order, LazySet, ScalarsetLayout, Sym, SymAtom, Value};
 
 use super::analyze::Atom;
 use super::Candidate;
@@ -69,7 +69,7 @@ impl SubgroupResult {
                 let mut map = Vec::with_capacity(sort.len());
                 for &atom in sort {
                     let img = match p.get(&atom) {
-                        Some(v) => SymAtom::from_value(v)?,
+                        Some(v) => SymAtom::from_any_value(v)?,
                         None => atom,
                     };
                     let idx = sort.binary_search(&img).ok()?;
@@ -148,12 +148,14 @@ impl FactorLayout for AutLayout {
 enum AtomSortKind {
     Str,
     Model(Option<char>),
+    Int,
 }
 
 fn sort_kind(atom: SymAtom) -> AtomSortKind {
     match atom {
         SymAtom::Str(_) => AtomSortKind::Str,
         SymAtom::Model(sym) => AtomSortKind::Model(sym.model_value_type()),
+        SymAtom::Int(_) => AtomSortKind::Int,
     }
 }
 
@@ -179,7 +181,7 @@ pub(super) fn deduce_subgroups(
     let mut atom_cands: HashMap<SymAtom, Vec<usize>> = HashMap::new();
     for &(cand_idx, cand) in non_full_cands {
         for v in &cand.elems {
-            let Some(atom) = SymAtom::from_value(v) else { continue };
+            let Some(atom) = SymAtom::from_any_value(v) else { continue };
             if excluded_atoms.contains(&atom) {
                 continue;
             }
@@ -239,7 +241,7 @@ pub(super) fn deduce_subgroups(
             return Vec::new();
         }
         let mut touched = BTreeSet::new();
-        let field_collision = collect_touched_cells(&at.value, &atom_to_cell, &mut touched);
+        let field_collision = collect_touched_cells(&at.value, &at.layout, &atom_to_cell, &mut touched);
         if field_collision {
             for &ci in &touched {
                 blocked_cell[ci] = true;
@@ -278,7 +280,7 @@ pub(super) fn deduce_subgroups(
         for &ci in &comp {
             comp_atom_ids.extend(&cell_atoms[ci]);
         }
-        let comp_atoms: Vec<&Value> = comp_atom_ids.iter().map(|&ai| &atoms[ai].value).collect();
+        let comp_atoms: Vec<(&Value, &ScalarsetLayout)> = comp_atom_ids.iter().map(|&ai| (&atoms[ai].value, &atoms[ai].layout)).collect();
         let sorts: Vec<Vec<SymAtom>> = comp.iter().map(|&ci| cells[ci].1.clone()).collect();
         let layout = AutLayout::new(sorts);
         let Some((gens, total_order)) = solve_component(&layout, &comp_atoms) else {
@@ -358,9 +360,9 @@ fn value_is_opaque(v: &Value) -> bool {
     }
 }
 
-/// Collect all cell indices whose atoms appear in `v`. Returns `true` if `v`
-/// contains an opaque lazy value or colliding record field name.
-fn collect_touched_cells(v: &Value, atom_to_cell: &HashMap<SymAtom, usize>, out: &mut BTreeSet<usize>) -> bool {
+/// Collect all cell indices whose atoms appear in `v` (respecting `layout` for `Value::Int`).
+/// Returns `true` if `v` contains an opaque lazy value or colliding record field name.
+fn collect_touched_cells(v: &Value, layout: &ScalarsetLayout, atom_to_cell: &HashMap<SymAtom, usize>, out: &mut BTreeSet<usize>) -> bool {
     match v {
         Value::ModelValue(m) => {
             if let Some(&ci) = atom_to_cell.get(&SymAtom::Model(*m)) {
@@ -374,32 +376,55 @@ fn collect_touched_cells(v: &Value, atom_to_cell: &HashMap<SymAtom, usize>, out:
             }
             false
         }
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().fold(false, |acc, e| acc | collect_touched_cells(e, atom_to_cell, out)),
+        Value::Int(n) => {
+            if matches!(layout, ScalarsetLayout::IntKey) {
+                if let Ok(k) = i32::try_from(*n) {
+                    if let Some(&ci) = atom_to_cell.get(&SymAtom::Int(k)) {
+                        out.insert(ci);
+                    }
+                }
+            }
+            false
+        }
+        Value::Bool(_) | Value::Interval(..) => false,
+        Value::Set(es) => {
+            let elem = layout.set_elem();
+            es.iter().fold(false, |acc, e| acc | collect_touched_cells(e, elem, atom_to_cell, out))
+        }
+        Value::Tuple(es) => es
+            .iter()
+            .enumerate()
+            .fold(false, |acc, (i, e)| acc | collect_touched_cells(e, layout.tuple_elem(i, es.len()), atom_to_cell, out)),
         Value::Record(fs) => fs.iter().fold(false, |acc, (k, x)| {
             let field_hit = atom_to_cell.get(&SymAtom::Str(*k)).copied();
             if let Some(ci) = field_hit {
                 out.insert(ci);
             }
-            acc | field_hit.is_some() | collect_touched_cells(x, atom_to_cell, out)
+            acc | field_hit.is_some() | collect_touched_cells(x, layout.record_field(*k, fs), atom_to_cell, out)
         }),
-        Value::Fcn(ps, _) => ps
-            .iter()
-            .fold(false, |acc, (k, x)| acc | collect_touched_cells(k, atom_to_cell, out) | collect_touched_cells(x, atom_to_cell, out)),
+        Value::Fcn(ps, _) => {
+            let (dl, rl) = layout.fcn_parts();
+            ps.iter().fold(false, |acc, (k, x)| {
+                acc | collect_touched_cells(k, dl, atom_to_cell, out) | collect_touched_cells(x, rl, atom_to_cell, out)
+            })
+        }
         Value::LazySet(l) => match &**l {
-            LazySet::Enum(es) | LazySet::Product(es) => es.iter().fold(false, |acc, e| acc | collect_touched_cells(e, atom_to_cell, out)),
+            LazySet::Enum(es) | LazySet::Product(es) => {
+                es.iter().fold(false, |acc, e| acc | collect_touched_cells(e, &ScalarsetLayout::Plain, atom_to_cell, out))
+            }
             LazySet::Subset(x) | LazySet::KSubset(_, x) | LazySet::Seq(x) | LazySet::Union(x) => {
-                collect_touched_cells(x, atom_to_cell, out)
+                collect_touched_cells(x, &ScalarsetLayout::Plain, atom_to_cell, out)
             }
             LazySet::FcnSet(x, y) | LazySet::Cup(x, y) | LazySet::Cap(x, y) | LazySet::Diff(x, y) => {
-                collect_touched_cells(x, atom_to_cell, out) | collect_touched_cells(y, atom_to_cell, out)
+                collect_touched_cells(x, &ScalarsetLayout::Plain, atom_to_cell, out)
+                    | collect_touched_cells(y, &ScalarsetLayout::Plain, atom_to_cell, out)
             }
             LazySet::RecordSet(fs) => fs.iter().fold(false, |acc, (k, x)| {
                 let field_hit = atom_to_cell.get(&SymAtom::Str(*k)).copied();
                 if let Some(ci) = field_hit {
                     out.insert(ci);
                 }
-                acc | field_hit.is_some() | collect_touched_cells(x, atom_to_cell, out)
+                acc | field_hit.is_some() | collect_touched_cells(x, &ScalarsetLayout::Plain, atom_to_cell, out)
             }),
             LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => false,
             LazySet::Custom(_) => true,
@@ -427,7 +452,7 @@ enum Sig {
     Lazy(u8, Vec<Sig>),
 }
 
-fn color_signature(v: &Value, focus: SymAtom, layout: &AutLayout, colors: &[u32], depth: usize) -> Sig {
+fn color_signature(v: &Value, v_layout: &ScalarsetLayout, focus: SymAtom, layout: &AutLayout, colors: &[u32], depth: usize) -> Sig {
     if depth == 0 {
         return Sig::Opaque;
     }
@@ -453,25 +478,45 @@ fn color_signature(v: &Value, focus: SymAtom, layout: &AutLayout, colors: &[u32]
             }
         }
         Value::Bool(b) => Sig::Bool(*b),
-        Value::Int(n) => Sig::Int(*n),
+        Value::Int(n) => {
+            if matches!(v_layout, ScalarsetLayout::IntKey) {
+                if let Ok(k) = i32::try_from(*n) {
+                    let a = SymAtom::Int(k);
+                    if a == focus {
+                        return Sig::SelfKey;
+                    } else if let Some(flat) = layout.flat_of(a) {
+                        return Sig::Color(colors[flat]);
+                    }
+                }
+            }
+            Sig::Int(*n)
+        }
         Value::Interval(lo, hi) => Sig::Interval(*lo, *hi),
         Value::Tuple(es) => {
             if es.len() > MAX_SIG_ELEMS {
                 return Sig::Opaque;
             }
-            Sig::Tuple(es.iter().map(|e| color_signature(e, focus, layout, colors, depth - 1)).collect())
+            Sig::Tuple(
+                es.iter()
+                    .enumerate()
+                    .map(|(i, e)| color_signature(e, v_layout.tuple_elem(i, es.len()), focus, layout, colors, depth - 1))
+                    .collect(),
+            )
         }
         Value::Record(fs) => {
             if fs.len() > MAX_SIG_ELEMS {
                 return Sig::Opaque;
             }
-            Sig::Record(fs.iter().map(|(k, e)| (*k, color_signature(e, focus, layout, colors, depth - 1))).collect())
+            Sig::Record(
+                fs.iter().map(|(k, e)| (*k, color_signature(e, v_layout.record_field(*k, fs), focus, layout, colors, depth - 1))).collect(),
+            )
         }
         Value::Set(es) => {
             if es.len() > MAX_SIG_ELEMS {
                 return Sig::Opaque;
             }
-            let mut items: Vec<Sig> = es.iter().map(|e| color_signature(e, focus, layout, colors, depth - 1)).collect();
+            let elem = v_layout.set_elem();
+            let mut items: Vec<Sig> = es.iter().map(|e| color_signature(e, elem, focus, layout, colors, depth - 1)).collect();
             items.sort();
             Sig::Set(items)
         }
@@ -479,9 +524,12 @@ fn color_signature(v: &Value, focus: SymAtom, layout: &AutLayout, colors: &[u32]
             if ps.len() > MAX_SIG_ELEMS {
                 return Sig::Opaque;
             }
+            let (dl, rl) = v_layout.fcn_parts();
             let mut pairs: Vec<(Sig, Sig)> = ps
                 .iter()
-                .map(|(k, e)| (color_signature(k, focus, layout, colors, depth - 1), color_signature(e, focus, layout, colors, depth - 1)))
+                .map(|(k, e)| {
+                    (color_signature(k, dl, focus, layout, colors, depth - 1), color_signature(e, rl, focus, layout, colors, depth - 1))
+                })
                 .collect();
             pairs.sort();
             Sig::Fcn(pairs)
@@ -496,36 +544,55 @@ fn color_signature(v: &Value, focus: SymAtom, layout: &AutLayout, colors: &[u32]
                         uniq.push(e);
                     }
                 }
-                let mut items: Vec<Sig> = uniq.iter().map(|e| color_signature(e, focus, layout, colors, depth - 1)).collect();
+                let mut items: Vec<Sig> =
+                    uniq.iter().map(|e| color_signature(e, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)).collect();
                 items.sort();
                 Sig::Set(items)
             }
-            LazySet::Subset(x) => Sig::Lazy(1, vec![color_signature(x, focus, layout, colors, depth - 1)]),
-            LazySet::KSubset(k, x) => Sig::Lazy(2, vec![Sig::Int(*k), color_signature(x, focus, layout, colors, depth - 1)]),
-            LazySet::Seq(x) => Sig::Lazy(3, vec![color_signature(x, focus, layout, colors, depth - 1)]),
-            LazySet::Union(x) => Sig::Lazy(4, vec![color_signature(x, focus, layout, colors, depth - 1)]),
+            LazySet::Subset(x) => Sig::Lazy(1, vec![color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)]),
+            LazySet::KSubset(k, x) => {
+                Sig::Lazy(2, vec![Sig::Int(*k), color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)])
+            }
+            LazySet::Seq(x) => Sig::Lazy(3, vec![color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)]),
+            LazySet::Union(x) => Sig::Lazy(4, vec![color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)]),
             LazySet::FcnSet(x, y) => Sig::Lazy(
                 5,
-                vec![color_signature(x, focus, layout, colors, depth - 1), color_signature(y, focus, layout, colors, depth - 1)],
+                vec![
+                    color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                    color_signature(y, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                ],
             ),
             LazySet::Cup(x, y) => Sig::Lazy(
                 6,
-                vec![color_signature(x, focus, layout, colors, depth - 1), color_signature(y, focus, layout, colors, depth - 1)],
+                vec![
+                    color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                    color_signature(y, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                ],
             ),
             LazySet::Cap(x, y) => Sig::Lazy(
                 7,
-                vec![color_signature(x, focus, layout, colors, depth - 1), color_signature(y, focus, layout, colors, depth - 1)],
+                vec![
+                    color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                    color_signature(y, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                ],
             ),
             LazySet::Diff(x, y) => Sig::Lazy(
                 8,
-                vec![color_signature(x, focus, layout, colors, depth - 1), color_signature(y, focus, layout, colors, depth - 1)],
+                vec![
+                    color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                    color_signature(y, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1),
+                ],
             ),
             LazySet::Product(vs) if vs.len() <= MAX_SIG_ELEMS => {
-                Sig::Lazy(9, vs.iter().map(|x| color_signature(x, focus, layout, colors, depth - 1)).collect())
+                Sig::Lazy(9, vs.iter().map(|x| color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)).collect())
             }
             LazySet::RecordSet(fs) if fs.len() <= MAX_SIG_ELEMS => Sig::Lazy(
                 10,
-                fs.iter().map(|(k, x)| Sig::Tuple(vec![Sig::Str(*k), color_signature(x, focus, layout, colors, depth - 1)])).collect(),
+                fs.iter()
+                    .map(|(k, x)| {
+                        Sig::Tuple(vec![Sig::Str(*k), color_signature(x, &ScalarsetLayout::Plain, focus, layout, colors, depth - 1)])
+                    })
+                    .collect(),
             ),
             LazySet::Nat => Sig::Lazy(11, Vec::new()),
             LazySet::Int => Sig::Lazy(12, Vec::new()),
@@ -552,7 +619,7 @@ fn fill_colors(layout: &AutLayout, part: &Partition, dom_col: &mut [u32], tgt_co
     }
 }
 
-fn refine_to_fixpoint(layout: &AutLayout, atoms: &[&Value], part: &mut Partition) -> bool {
+fn refine_to_fixpoint(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)], part: &mut Partition) -> bool {
     let total = layout.total_keys();
     let mut dom_col = vec![0u32; total];
     let mut tgt_col = vec![0u32; total];
@@ -568,11 +635,11 @@ fn refine_to_fixpoint(layout: &AutLayout, atoms: &[&Value], part: &mut Partition
                 g,
                 |k| {
                     let atom = layout.atom_at(g, k as usize);
-                    atoms.iter().map(|v| color_signature(v, atom, layout, &dom_col, MAX_SIG_DEPTH)).collect::<Vec<_>>()
+                    atoms.iter().map(|(v, vl)| color_signature(v, vl, atom, layout, &dom_col, MAX_SIG_DEPTH)).collect::<Vec<_>>()
                 },
                 |t| {
                     let atom = layout.atom_at(g, t as usize);
-                    atoms.iter().map(|v| color_signature(v, atom, layout, &tgt_col, MAX_SIG_DEPTH)).collect::<Vec<_>>()
+                    atoms.iter().map(|(v, vl)| color_signature(v, vl, atom, layout, &tgt_col, MAX_SIG_DEPTH)).collect::<Vec<_>>()
                 },
             );
             match outcome {
@@ -587,14 +654,14 @@ fn refine_to_fixpoint(layout: &AutLayout, atoms: &[&Value], part: &mut Partition
     }
 }
 
-fn verify_aut(layout: &AutLayout, atoms: &[&Value], img: &[u16]) -> bool {
+fn verify_aut(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)], img: &[u16]) -> bool {
     let image = |atom: SymAtom| {
         let &(g, k) = layout.lookup.get(&atom)?;
         let (off, _) = layout.factor_range(g);
         let t = img[off + k] as usize;
         (t != k).then(|| layout.atom_at(g, t).to_value())
     };
-    atoms.iter().all(|v| super::shape::fixed_by_perm(v, &image) == Some(true))
+    atoms.iter().all(|(v, vl)| super::shape::fixed_by_perm_with_layout(v, vl, &image) == Some(true))
 }
 
 /// Pick the smallest non-singleton block `(g, lo, hi)` in `part`.
@@ -621,7 +688,12 @@ fn pick_branch_block(layout: &AutLayout, part: &Partition) -> Option<(usize, usi
 
 /// Search for one complete automorphism consistent with `part`.
 /// Returns `Ok(Some(img))` if found, `Ok(None)` if none exists, `Err(())` on budget exhaustion.
-fn find_one_aut(layout: &AutLayout, atoms: &[&Value], mut part: Partition, budget: &mut usize) -> Result<Option<Vec<u16>>, ()> {
+fn find_one_aut(
+    layout: &AutLayout,
+    atoms: &[(&Value, &ScalarsetLayout)],
+    mut part: Partition,
+    budget: &mut usize,
+) -> Result<Option<Vec<u16>>, ()> {
     if *budget == 0 {
         return Err(());
     }
@@ -670,7 +742,12 @@ fn compute_orbit(layout: &AutLayout, g: usize, start: u16, gens: &[Vec<u16>]) ->
 
 /// Orbit-stabilizer backtracking search on the identity chain: computes exact
 /// generators and exact group order `|G|` for one connected component.
-fn stabilize(layout: &AutLayout, atoms: &[&Value], mut part: Partition, budget: &mut usize) -> Option<(Vec<Vec<u16>>, u128)> {
+fn stabilize(
+    layout: &AutLayout,
+    atoms: &[(&Value, &ScalarsetLayout)],
+    mut part: Partition,
+    budget: &mut usize,
+) -> Option<(Vec<Vec<u16>>, u128)> {
     if *budget == 0 {
         return None;
     }
@@ -712,7 +789,7 @@ fn stabilize(layout: &AutLayout, atoms: &[&Value], mut part: Partition, budget: 
     Some((gens, stab_order.saturating_mul(orbit.len() as u128)))
 }
 
-fn solve_component(layout: &AutLayout, atoms: &[&Value]) -> Option<(Vec<Vec<u16>>, u128)> {
+fn solve_component(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)]) -> Option<(Vec<Vec<u16>>, u128)> {
     let mut part = Partition::default();
     part.reset(layout);
     let mut budget = MAX_AUT_NODES;
@@ -838,7 +915,7 @@ mod tests {
     }
 
     fn atom(name: &str, value: Value) -> Atom {
-        Atom { name: name.into(), value, at: None }
+        Atom { name: name.into(), value, layout: ScalarsetLayout::Plain, at: None }
     }
 
     #[test]

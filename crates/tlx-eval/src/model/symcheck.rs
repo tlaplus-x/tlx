@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use tlx_sema::builtins::Builtin;
-use tlx_value::ops;
+use tlx_value::{ops, ScalarsetLayout};
 
 use super::*;
 
@@ -156,11 +156,16 @@ fn permutations(m: &InterpModel, limit: usize) -> EResult<Vec<Perm>> {
     Ok(out)
 }
 
-fn image(m: &InterpModel, s: &State, p: &symmetry::FastPerm) -> Result<State, ModelError> {
+fn layout_at(layouts: Option<&[ScalarsetLayout]>, i: usize) -> &ScalarsetLayout {
+    layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain)
+}
+
+fn image(m: &InterpModel, s: &State, p: &symmetry::FastPerm, layouts: Option<&[ScalarsetLayout]>) -> Result<State, ModelError> {
     let vals: Arc<[Value]> = s
         .vals
         .iter()
-        .map(|v| p.apply(v).map(|x| x.unwrap_or_else(|| v.clone())))
+        .enumerate()
+        .map(|(i, v)| p.apply_with_layout(v, layout_at(layouts, i)).map(|x| x.unwrap_or_else(|| v.clone())))
         .collect::<tlx_value::Result<Vec<_>>>()
         .map_err(|e| ModelError::new(e.to_string()))?
         .into();
@@ -170,9 +175,9 @@ fn image(m: &InterpModel, s: &State, p: &symmetry::FastPerm) -> Result<State, Mo
 
 /// Whether the state's image under `p` differs from it; false when every
 /// variable is fixed (a constant map over a symmetric key set, for example).
-fn moves_state(s: &State, p: &symmetry::FastPerm) -> Result<bool, ModelError> {
-    for v in s.vals.iter() {
-        let Some(image) = p.apply(v).map_err(|e| ModelError::new(e.to_string()))? else { continue };
+fn moves_state(s: &State, p: &symmetry::FastPerm, layouts: Option<&[ScalarsetLayout]>) -> Result<bool, ModelError> {
+    for (i, v) in s.vals.iter().enumerate() {
+        let Some(image) = p.apply_with_layout(v, layout_at(layouts, i)).map_err(|e| ModelError::new(e.to_string()))? else { continue };
         if image != *v {
             return Ok(true);
         }
@@ -215,7 +220,14 @@ fn successors(m: &InterpModel, s: &State, limit: usize) -> Result<Vec<(State, u3
     Ok(out)
 }
 
-fn state_difference(m: &InterpModel, s: &State, ps: &State, p: &symmetry::FastPerm, initial: bool) -> Result<Option<String>, ModelError> {
+fn state_difference(
+    m: &InterpModel,
+    s: &State,
+    ps: &State,
+    p: &symmetry::FastPerm,
+    layouts: Option<&[ScalarsetLayout]>,
+    initial: bool,
+) -> Result<Option<String>, ModelError> {
     let eval = |e: &Expr, s: &State| {
         m.ip.eval(e, &Env::default(), &Ctx::state(&s.vals, s.level)).and_then(|v| Ok(v.normalize()?)).map_err(|e| m.error(e))
     };
@@ -229,7 +241,14 @@ fn state_difference(m: &InterpModel, s: &State, ps: &State, p: &symmetry::FastPe
     }
     if let Some(v) = &m.view {
         let view = m.projected_value(v, &s.vals, s.level).map_err(|e| m.error(e))?;
-        let image = p.apply(&view).map_err(|e| ModelError::new(e.to_string()))?.unwrap_or(view);
+        let image = if let Some(ls) = layouts {
+            let Some(vl) = m.view_scalarset_layout(ls) else {
+                return Ok(Some("VIEW does not have a supported tuple scalarset layout".into()));
+            };
+            p.apply_with_layout(&view, &vl).map_err(|e| ModelError::new(e.to_string()))?.unwrap_or(view)
+        } else {
+            p.apply(&view).map_err(|e| ModelError::new(e.to_string()))?.unwrap_or(view)
+        };
         if image != m.projected_value(v, &ps.vals, ps.level).map_err(|e| m.error(e))? {
             return Ok(Some("VIEW does not commute with the permutation: V(p(s)) != p(V(s))".into()));
         }
@@ -268,14 +287,15 @@ fn compare(
     s: &State,
     ts: &[(State, u32)],
     f: &symmetry::FastPerm,
+    layouts: Option<&[ScalarsetLayout]>,
     initial: bool,
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
-    let ps = image(m, s, f)?;
-    if let Some(part) = state_difference(m, s, &ps, f, initial)? {
+    let ps = image(m, s, f, layouts)?;
+    if let Some(part) = state_difference(m, s, &ps, f, layouts, initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
-    let pts = ts.iter().map(|(t, a)| Ok((image(m, t, f)?, *a))).collect::<Result<Vec<_>, ModelError>>()?;
+    let pts = ts.iter().map(|(t, a)| Ok((image(m, t, f, layouts)?, *a))).collect::<Result<Vec<_>, ModelError>>()?;
     let us = successors(m, &ps, edges)?;
     let actual: HashSet<_> = us.iter().map(|(u, _)| u.fp).collect();
     let expected: HashSet<_> = pts.iter().map(|(u, _)| u.fp).collect();
@@ -288,7 +308,7 @@ fn compare(
         let action = &m.action_names[*a as usize];
         // Check constraints on raw edges, including edges that the
         // constrained search will not admit.
-        if let Some(part) = state_difference(m, t, pt, f, false)? {
+        if let Some(part) = state_difference(m, t, pt, f, layouts, false)? {
             return Ok(Some(at_edge(format!("{part} at successor (action {action})"), t, pt)));
         }
         for (i, e) in m.action_constraints.iter().enumerate() {
@@ -315,10 +335,16 @@ fn compare(
 
 /// `compare` of state `s` with its image under each permutation of `perms`
 /// (`m` unreduced): the label of the first permutation that differs, and how.
-pub(super) fn compare_state(m: &InterpModel, s: &State, perms: &[Perm], edges: usize) -> Result<Option<(String, Mismatch)>, ModelError> {
+pub(super) fn compare_state(
+    m: &InterpModel,
+    s: &State,
+    perms: &[Perm],
+    layouts: Option<&[ScalarsetLayout]>,
+    edges: usize,
+) -> Result<Option<(String, Mismatch)>, ModelError> {
     let ts = successors(m, s, edges)?;
     for p in perms {
-        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), s.level <= 1, edges)? {
+        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, edges)? {
             return Ok(Some((label(p), d)));
         }
     }
@@ -339,6 +365,17 @@ pub fn check(model: &InterpModel, bounds: &Bounds) -> Result<Report, ModelError>
 /// `check` of the given permutations (generators of a group) instead of
 /// the declared SYMMETRY.
 pub fn check_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Result<Report, ModelError> {
+    check_perms_with_layout(model, perms, None, bounds)
+}
+
+/// Like [`check_perms`], using position-directed `ScalarsetLayout`s when `Int`
+/// scalarsets are present.
+pub fn check_perms_with_layout(
+    model: &InterpModel,
+    perms: Vec<Perm>,
+    layouts: Option<&[ScalarsetLayout]>,
+    bounds: &Bounds,
+) -> Result<Report, ModelError> {
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
@@ -369,7 +406,7 @@ pub fn check_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Re
         }
         let ts = successors(&m, &s, bounds.edges)?;
         for (p, f) in perms.iter().zip(&fast) {
-            if let Some(d) = compare(&m, &s, &ts, f, nodes[at].parent.is_none(), bounds.edges)? {
+            if let Some(d) = compare(&m, &s, &ts, f, layouts, nodes[at].parent.is_none(), bounds.edges)? {
                 report.witness = Some(witness(&nodes, at, p, d.image, d.part, d.edge));
                 return Ok(report);
             }
@@ -402,6 +439,17 @@ pub fn check_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Re
 /// not displace a group that does reduce. The answer is evidence, not a
 /// proof; leaving a symmetry unapplied is always sound.
 pub fn probe_movement(model: &InterpModel, groups: &[Vec<Perm>], bounds: &Bounds) -> Result<Vec<bool>, ModelError> {
+    probe_movement_with_layout(model, groups, None, bounds)
+}
+
+/// Like [`probe_movement`], using per-group position-directed layouts when
+/// `Int` scalarsets are present.
+pub fn probe_movement_with_layout(
+    model: &InterpModel,
+    groups: &[Vec<Perm>],
+    group_layouts: Option<&[Option<&[ScalarsetLayout]>]>,
+    bounds: &Bounds,
+) -> Result<Vec<bool>, ModelError> {
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
@@ -448,8 +496,9 @@ pub fn probe_movement(model: &InterpModel, groups: &[Vec<Perm>], bounds: &Bounds
             if moved[i] {
                 continue;
             }
+            let ls = group_layouts.and_then(|gl| gl.get(i).copied().flatten());
             for f in gens {
-                if moves_state(&s, f)? {
+                if moves_state(&s, f, ls)? {
                     moved[i] = true;
                     break;
                 }

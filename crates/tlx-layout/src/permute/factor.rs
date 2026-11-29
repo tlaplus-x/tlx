@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use tlx_base::partition::FactorLayout;
-use tlx_value::{SymAtom, Value};
+use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::explicit::{sort_elems, sort_entries};
 use crate::dynval;
@@ -152,11 +152,27 @@ impl AtomTable {
     /// non-empty subset of some factor `K_g`), `Some(None)` if `u` contains no
     /// moved atoms, and `Some(Some(table))` otherwise.
     pub fn compile(u: &[Value], fg: &FactorGroupSpec) -> Option<Option<Arc<AtomTable>>> {
+        Self::compile_inner(u, fg, false)
+    }
+
+    /// Compile an atom table for an integer range `lo..=hi` at an `IntKey`
+    /// position (`code = (v - lo) as u64`).
+    pub fn compile_int_range(lo: i64, hi: i64, fg: &FactorGroupSpec) -> Option<Option<Arc<AtomTable>>> {
+        let len = hi.checked_sub(lo).and_then(|d| d.checked_add(1))?;
+        if len <= 0 || len > 4096 {
+            return None;
+        }
+        let u: Vec<Value> = (lo..=hi).map(Value::Int).collect();
+        Self::compile_inner(&u, fg, true)
+    }
+
+    fn compile_inner(u: &[Value], fg: &FactorGroupSpec, allow_int: bool) -> Option<Option<Arc<AtomTable>>> {
         let mut code_to_key = vec![None; u.len()];
         let mut key_to_code = vec![u64::MAX; fg.total_keys];
         let mut counts = vec![0usize; fg.factors.len()];
         for (code, v) in u.iter().enumerate() {
-            if let Some(m) = SymAtom::from_value(v) {
+            let atom = if allow_int { SymAtom::from_any_value(v) } else { SymAtom::from_value(v) };
+            if let Some(m) = atom {
                 if let Some((g, k)) = fg.lookup(m) {
                     code_to_key[code] = Some((g as u16, k as u16));
                     key_to_code[fg.factors[g].offset + k] = code as u64;
@@ -223,7 +239,7 @@ pub enum DomMap {
     /// Compound finite domain mapped via a [`RankPlan`].
     Ranked { slot_to_rank: Box<[u64]>, rank_to_slot: Box<[u32]>, plan: Box<RankPlan> },
     /// General compound domain (rare: non-bitset-sized shape) mapped via sorted binary search.
-    ValueDom(Arc<[Value]>),
+    ValueDom(Arc<[Value]>, ScalarsetLayout),
 }
 
 impl DomMap {
@@ -233,7 +249,7 @@ impl DomMap {
             DomMap::Fixed(n) | DomMap::DirectFactor { len: n, .. } => *n,
             DomMap::AtomDom(t) => t.code_to_key.len(),
             DomMap::Ranked { slot_to_rank, .. } => slot_to_rank.len(),
-            DomMap::ValueDom(d) => d.len(),
+            DomMap::ValueDom(d, _) => d.len(),
         }
     }
 
@@ -257,9 +273,14 @@ impl DomMap {
                 let nr = plan.map_rank(fg, img, slot_to_rank[slot]);
                 rank_to_slot[nr as usize] as usize
             }
-            DomMap::ValueDom(dom) => {
+            DomMap::ValueDom(dom, layout) => {
                 let v = &dom[slot];
-                match tlx_value::ops::permute_shared(v, &|m| fg.map_atom(m, img).cloned()) {
+                let res = if layout.has_int_key() {
+                    tlx_value::ops::permute_shared_with_layout(v, layout, &|m| fg.map_atom(m, img).cloned())
+                } else {
+                    tlx_value::ops::permute_shared(v, &|m| fg.map_atom(m, img).cloned())
+                };
+                match res {
                     Ok(Some(p)) => dom.iter().position(|d| d.exact_eq(&p)).expect("closed domain"),
                     _ => slot,
                 }
@@ -289,20 +310,27 @@ impl DomMap {
                     plan.for_each_moved_key(fg, r, f);
                 }
             }
-            DomMap::ValueDom(dom) => {
+            DomMap::ValueDom(dom, layout) => {
                 for v in dom.iter() {
-                    for_each_moved_in_value(v, fg, f);
+                    for_each_moved_in_value_with_layout(v, layout, fg, f);
                 }
             }
         }
     }
 
-    fn compile(dom: &[Value], fg: &FactorGroupSpec) -> Option<DomMap> {
-        if dom.is_empty() || !dom.iter().any(|d| value_has_moved(d, fg)) {
+    fn compile_with_layout(dom: &[Value], fg: &FactorGroupSpec, layout: &ScalarsetLayout) -> Option<DomMap> {
+        if dom.is_empty() || !dom.iter().any(|d| value_has_moved_with_layout(d, layout, fg)) {
             return Some(DomMap::Fixed(dom.len()));
         }
         if dom.iter().all(|d| matches!(d, Value::ModelValue(_) | Value::Str(_))) {
             let table = AtomTable::compile(dom, fg)?.expect("moved atoms present");
+            if let Some(factor) = table.direct_factor {
+                return Some(DomMap::DirectFactor { factor, len: dom.len() });
+            }
+            return Some(DomMap::AtomDom(table));
+        }
+        if layout.is_int_key() && dom.iter().all(|d| matches!(d, Value::Int(_))) {
+            let table = AtomTable::compile_inner(dom, fg, true)?.expect("moved atoms present");
             if let Some(factor) = table.direct_factor {
                 return Some(DomMap::DirectFactor { factor, len: dom.len() });
             }
@@ -317,7 +345,11 @@ impl DomMap {
                 gen_img[off + k] = (k + 1) as u16;
                 gen_img[off + k + 1] = k as u16;
                 for d in dom {
-                    let pk = tlx_value::ops::permute_shared(d, &|m| fg.map_atom(m, &gen_img).cloned()).ok()?;
+                    let pk = if layout.has_int_key() {
+                        tlx_value::ops::permute_shared_with_layout(d, layout, &|m| fg.map_atom(m, &gen_img).cloned()).ok()?
+                    } else {
+                        tlx_value::ops::permute_shared(d, &|m| fg.map_atom(m, &gen_img).cloned()).ok()?
+                    };
                     if let Some(pk) = pk {
                         if !dom.iter().any(|x| x.exact_eq(&pk)) {
                             return None;
@@ -334,7 +366,7 @@ impl DomMap {
             joined = joined.join(&Shape::of(d));
         }
         if let Some(card) = bitset_universe(&joined) {
-            if let Some(plan) = RankPlan::compile(&joined, fg) {
+            if let Some(plan) = RankPlan::compile_with_layout(&joined, fg, layout) {
                 let mut slot_to_rank = Vec::with_capacity(dom.len());
                 let mut rank_to_slot = vec![u32::MAX; card as usize];
                 let mut ok = true;
@@ -358,7 +390,7 @@ impl DomMap {
                 }
             }
         }
-        Some(DomMap::ValueDom(dom.into()))
+        Some(DomMap::ValueDom(dom.into(), layout.clone()))
     }
 }
 
@@ -381,20 +413,44 @@ impl RankPlan {
     /// Compile a factorized rank permutation plan for finite shape `shape`.
     /// Returns `None` if `shape` has no finite universe or is not closed under `fg`.
     pub fn compile(shape: &Shape, fg: &FactorGroupSpec) -> Option<RankPlan> {
+        Self::compile_with_layout(shape, fg, &ScalarsetLayout::Plain)
+    }
+
+    /// Like [`Self::compile`], using `layout` to permute `Shape::Int` positions
+    /// marked as `ScalarsetLayout::IntKey`.
+    pub fn compile_with_layout(shape: &Shape, fg: &FactorGroupSpec, layout: &ScalarsetLayout) -> Option<RankPlan> {
         let _card = shape.cardinality()?;
         Some(match shape {
-            Shape::Never | Shape::Bool | Shape::Int { .. } => RankPlan::Identity,
+            Shape::Never | Shape::Bool => RankPlan::Identity,
+            Shape::Int { lo, hi } => {
+                if !layout.is_int_key() {
+                    RankPlan::Identity
+                } else {
+                    match AtomTable::compile_int_range(*lo, *hi, fg)? {
+                        None => RankPlan::Identity,
+                        Some(t) => RankPlan::Atom(t),
+                    }
+                }
+            }
             Shape::Atom(u) => match AtomTable::compile(u, fg)? {
                 None => RankPlan::Identity,
                 Some(t) => RankPlan::Atom(t),
             },
             Shape::Record(fs) => {
-                let plans: Vec<RankPlan> = fs.iter().map(|(_, f)| RankPlan::compile(f, fg)).collect::<Option<_>>()?;
+                let field_syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
+                let plans: Vec<RankPlan> = fs
+                    .iter()
+                    .map(|(k, f)| RankPlan::compile_with_layout(f, fg, layout.record_field_by_syms(*k, &field_syms)))
+                    .collect::<Option<_>>()?;
                 let cards: Vec<u64> = fs.iter().map(|(_, f)| f.cardinality().unwrap()).collect();
                 compact_rank_product(cards, plans)
             }
             Shape::Tuple(es) => {
-                let plans: Vec<RankPlan> = es.iter().map(|e| RankPlan::compile(e, fg)).collect::<Option<_>>()?;
+                let plans: Vec<RankPlan> = es
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| RankPlan::compile_with_layout(e, fg, layout.tuple_elem(i, es.len())))
+                    .collect::<Option<_>>()?;
                 let cards: Vec<u64> = es.iter().map(|e| e.cardinality().unwrap()).collect();
                 compact_rank_product(cards, plans)
             }
@@ -402,8 +458,9 @@ impl RankPlan {
                 if *witness == FcnWitness::Dynamic || !key_variants.is_empty() {
                     return None;
                 }
-                let dm = DomMap::compile(dom, fg)?;
-                let rp = RankPlan::compile(range, fg)?;
+                let (dom_l, rng_l) = layout.fcn_parts();
+                let dm = DomMap::compile_with_layout(dom, fg, dom_l)?;
+                let rp = RankPlan::compile_with_layout(range, fg, rng_l)?;
                 if dm.is_identity() && rp.is_identity() {
                     RankPlan::Identity
                 } else {
@@ -414,12 +471,13 @@ impl RankPlan {
                 if *witness == FcnWitness::Dynamic || dense_map_dims(key, range, *witness).is_none() {
                     return None;
                 }
+                let (dom_l, rng_l) = layout.fcn_parts();
                 let universe = bitset_universe(key)? as usize;
                 if *max_card < universe {
                     return None;
                 }
-                let kp = RankPlan::compile(key, fg)?;
-                let rp = RankPlan::compile(range, fg)?;
+                let kp = RankPlan::compile_with_layout(key, fg, dom_l)?;
+                let rp = RankPlan::compile_with_layout(range, fg, rng_l)?;
                 if kp.is_identity() && rp.is_identity() {
                     RankPlan::Identity
                 } else {
@@ -427,7 +485,7 @@ impl RankPlan {
                 }
             }
             Shape::Seq { elem, max_len } => {
-                let ep = RankPlan::compile(elem, fg)?;
+                let ep = RankPlan::compile_with_layout(elem, fg, layout.seq_elem())?;
                 if ep.is_identity() || *max_len == 0 {
                     RankPlan::Identity
                 } else {
@@ -446,7 +504,7 @@ impl RankPlan {
                 }
             }
             Shape::Set { elem, max_card } => {
-                let ep = RankPlan::compile(elem, fg)?;
+                let ep = RankPlan::compile_with_layout(elem, fg, layout.set_elem())?;
                 if ep.is_identity() || *max_card == 0 {
                     RankPlan::Identity
                 } else {
@@ -466,7 +524,7 @@ impl RankPlan {
                 }
             }
             Shape::Union(arms) => {
-                let plans: Vec<RankPlan> = arms.iter().map(|a| RankPlan::compile(a, fg)).collect::<Option<_>>()?;
+                let plans: Vec<RankPlan> = arms.iter().map(|a| RankPlan::compile_with_layout(a, fg, layout)).collect::<Option<_>>()?;
                 if plans.iter().all(RankPlan::is_identity) {
                     RankPlan::Identity
                 } else {
@@ -751,35 +809,51 @@ pub enum FactorPlan {
     /// A union: arm index word, then arm payload padded to `words`.
     Union { arms: Box<[FactorPlan]>, words: usize },
     /// A `Dyn` handle.
-    Dyn,
+    Dyn(ScalarsetLayout),
     /// A value store handle.
-    Ref(crate::store::StoreRef),
+    Ref(crate::store::StoreRef, ScalarsetLayout),
 }
 
 impl FactorPlan {
     /// Compile a factorized permutation plan for `shape` under `fg`.
     /// Returns `None` if `shape` is not closed under `fg`.
     pub fn compile(shape: &Shape, fg: &FactorGroupSpec) -> Option<FactorPlan> {
+        Self::compile_with_layout(shape, fg, &ScalarsetLayout::Plain)
+    }
+
+    /// Like [`Self::compile`], using `layout` to permute `Shape::Int` positions
+    /// marked as `ScalarsetLayout::IntKey`.
+    pub fn compile_with_layout(shape: &Shape, fg: &FactorGroupSpec, layout: &ScalarsetLayout) -> Option<FactorPlan> {
         let n = words(shape);
         Some(match shape {
-            Shape::Never | Shape::Bool | Shape::Int { .. } => FactorPlan::Copy(n),
+            Shape::Never | Shape::Bool => FactorPlan::Copy(n),
+            Shape::Int { lo, hi } => {
+                if !layout.is_int_key() {
+                    FactorPlan::Copy(n)
+                } else {
+                    match AtomTable::compile_int_range(*lo, *hi, fg)? {
+                        None => FactorPlan::Copy(n),
+                        Some(table) => FactorPlan::Atom(table),
+                    }
+                }
+            }
             Shape::Atom(u) => match AtomTable::compile(u, fg)? {
                 None => FactorPlan::Copy(n),
                 Some(table) => FactorPlan::Atom(table),
             },
             Shape::Set { elem, .. } if bitset_universe(elem).is_some() => {
-                let rp = RankPlan::compile(elem, fg)?;
+                let rp = RankPlan::compile_with_layout(elem, fg, layout.set_elem())?;
                 match rp {
                     RankPlan::Identity => FactorPlan::Copy(n),
                     RankPlan::Atom(table) => FactorPlan::BitsetAtom { table, words: n },
                     other => FactorPlan::BitsetRank { rank: Box::new(other), words: n },
                 }
             }
-            Shape::Set { elem, .. } => match FactorPlan::compile(elem, fg)? {
+            Shape::Set { elem, .. } => match FactorPlan::compile_with_layout(elem, fg, layout.set_elem())? {
                 FactorPlan::Copy(_) => FactorPlan::Copy(n),
                 p => FactorPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
             },
-            Shape::Seq { elem, .. } => match FactorPlan::compile(elem, fg)? {
+            Shape::Seq { elem, .. } => match FactorPlan::compile_with_layout(elem, fg, layout.seq_elem())? {
                 FactorPlan::Copy(_) => FactorPlan::Copy(n),
                 p => match SlotLayout::of(elem) {
                     SlotLayout::Words(ew) => FactorPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
@@ -792,27 +866,31 @@ impl FactorPlan {
                 },
             },
             Shape::Record(fs) => {
-                let parts: Vec<&Shape> = fs.iter().map(|(_, f)| f).collect();
+                let field_syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
+                let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                    fs.iter().map(|(k, f)| (f, layout.record_field_by_syms(*k, &field_syms))).collect();
                 compile_factor_product(&parts, fg, n)?
             }
             Shape::Tuple(es) => {
-                let parts: Vec<&Shape> = es.iter().collect();
+                let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                    es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
                 compile_factor_product(&parts, fg, n)?
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
+                let (dom_l, rng_l) = layout.fcn_parts();
                 let extra = witness.extra_words() + key_variants.len();
                 let dynamic_witness = *witness == FcnWitness::Dynamic;
                 let dm = if key_variants.is_empty() {
-                    DomMap::compile(dom, fg)?
+                    DomMap::compile_with_layout(dom, fg, dom_l)?
                 } else {
-                    if dom.iter().any(|k| value_has_moved(k, fg))
-                        || key_variants.iter().any(|(_, vs)| vs.iter().any(|k| value_has_moved(k, fg)))
+                    if dom.iter().any(|k| value_has_moved_with_layout(k, dom_l, fg))
+                        || key_variants.iter().any(|(_, vs)| vs.iter().any(|k| value_has_moved_with_layout(k, dom_l, fg)))
                     {
                         return None;
                     }
                     DomMap::Fixed(dom.len())
                 };
-                let rp = FactorPlan::compile(range, fg)?;
+                let rp = FactorPlan::compile_with_layout(range, fg, rng_l)?;
                 let slot = SlotLayout::of(range);
                 if (dm.is_identity() && rp.is_identity()) || matches!(slot, SlotLayout::Words(0)) {
                     FactorPlan::Copy(n)
@@ -821,18 +899,19 @@ impl FactorPlan {
                 }
             }
             Shape::Map { key, range, max_card, witness } => {
+                let (dom_l, rng_l) = layout.fcn_parts();
                 let dynamic_witness = *witness == FcnWitness::Dynamic;
                 if let Some(dims) = dense_map_dims(key, range, *witness) {
-                    let kp = RankPlan::compile(key, fg)?;
-                    let rp = FactorPlan::compile(range, fg)?;
+                    let kp = RankPlan::compile_with_layout(key, fg, dom_l)?;
+                    let rp = FactorPlan::compile_with_layout(range, fg, rng_l)?;
                     if kp.is_identity() && rp.is_identity() {
                         FactorPlan::Copy(n)
                     } else {
                         FactorPlan::Map { key: Box::new(kp), dims, range: Box::new(rp), dynamic_witness, words: n }
                     }
                 } else {
-                    let kp = FactorPlan::compile(key, fg)?;
-                    let rp = FactorPlan::compile(range, fg)?;
+                    let kp = FactorPlan::compile_with_layout(key, fg, dom_l)?;
+                    let rp = FactorPlan::compile_with_layout(range, fg, rng_l)?;
                     if kp.is_identity() && rp.is_identity() {
                         FactorPlan::Copy(n)
                     } else {
@@ -842,15 +921,15 @@ impl FactorPlan {
                 }
             }
             Shape::Union(arms) => {
-                let plans: Vec<FactorPlan> = arms.iter().map(|a| FactorPlan::compile(a, fg)).collect::<Option<_>>()?;
+                let plans: Vec<FactorPlan> = arms.iter().map(|a| FactorPlan::compile_with_layout(a, fg, layout)).collect::<Option<_>>()?;
                 if plans.iter().all(FactorPlan::is_identity) {
                     FactorPlan::Copy(n)
                 } else {
                     FactorPlan::Union { arms: plans.into(), words: n }
                 }
             }
-            Shape::Dyn => FactorPlan::Dyn,
-            Shape::Ref(store) => FactorPlan::Ref(store.clone()),
+            Shape::Dyn => FactorPlan::Dyn(layout.clone()),
+            Shape::Ref(store) => FactorPlan::Ref(store.clone(), layout.clone()),
         })
     }
 
@@ -863,7 +942,7 @@ impl FactorPlan {
     pub fn words(&self) -> usize {
         match self {
             FactorPlan::Copy(n) => *n,
-            FactorPlan::Atom(_) | FactorPlan::Dyn | FactorPlan::Ref(_) => 1,
+            FactorPlan::Atom(_) | FactorPlan::Dyn(_) | FactorPlan::Ref(_, _) => 1,
             FactorPlan::BitsetAtom { words, .. }
             | FactorPlan::BitsetRank { words, .. }
             | FactorPlan::Sorted { words, .. }
@@ -882,7 +961,7 @@ impl FactorPlan {
     /// differs from plain slice `.cmp()`.
     pub fn has_wide_bitset(&self) -> bool {
         match self {
-            FactorPlan::Copy(_) | FactorPlan::Atom(_) | FactorPlan::SeqBits { .. } | FactorPlan::Dyn | FactorPlan::Ref(_) => false,
+            FactorPlan::Copy(_) | FactorPlan::Atom(_) | FactorPlan::SeqBits { .. } | FactorPlan::Dyn(_) | FactorPlan::Ref(_, _) => false,
             FactorPlan::BitsetAtom { words, .. } | FactorPlan::BitsetRank { words, .. } => *words > 1,
             FactorPlan::Sorted { elem, .. } | FactorPlan::Seq { elem, .. } => elem.has_wide_bitset(),
             FactorPlan::Product { fields, .. } => fields.iter().any(|(_, p)| p.has_wide_bitset()),
@@ -896,7 +975,7 @@ impl FactorPlan {
     /// True iff this plan or any descendant contains a `Shape::Dyn` slot.
     pub fn has_dyn(&self) -> bool {
         match self {
-            FactorPlan::Dyn => true,
+            FactorPlan::Dyn(_) => true,
             FactorPlan::Sorted { elem, .. } | FactorPlan::Seq { elem, .. } => elem.has_dyn(),
             FactorPlan::Product { fields, .. } => fields.iter().any(|(_, p)| p.has_dyn()),
             FactorPlan::Fcn { range, .. } | FactorPlan::Map { range, .. } => range.has_dyn(),
@@ -1132,23 +1211,33 @@ impl FactorPlan {
                     dst[0] = src[0];
                     arms[src[0] as usize].apply_impl::<TRUSTED, ORBIT_CANON>(fg, img, &src[1..*words], &mut dst[1..*words]);
                 }
-                FactorPlan::Dyn => {
+                FactorPlan::Dyn(layout) => {
                     let v = if TRUSTED { dynval::lookup_unchecked(src[0]) } else { dynval::lookup(src[0]) };
+                    let permuted = if layout.has_int_key() {
+                        tlx_value::ops::permute_shared_with_layout(&v, layout, &|m| fg.map_atom(m, img).cloned())
+                    } else {
+                        tlx_value::ops::permute_shared(&v, &|m| fg.map_atom(m, img).cloned())
+                    };
                     if ORBIT_CANON {
-                        dst[0] = match tlx_value::ops::permute_shared(&v, &|m| fg.map_atom(m, img).cloned()) {
+                        dst[0] = match permuted {
                             Ok(Some(p)) => orbit_dyn_digest(&p),
                             _ => orbit_dyn_digest(&v),
                         };
                     } else {
-                        dst[0] = match tlx_value::ops::permute_shared(&v, &|m| fg.map_atom(m, img).cloned()) {
+                        dst[0] = match permuted {
                             Ok(Some(p)) => dynval::intern_exact(&p),
                             _ => src[0],
                         };
                     }
                 }
-                FactorPlan::Ref(store) => {
+                FactorPlan::Ref(store, layout) => {
                     let v = if TRUSTED { store.thaw(src[0]) } else { store.try_thaw(src[0]).expect("valid value store handle") };
-                    match tlx_value::ops::permute_shared(&v, &|m| fg.map_atom(m, img).cloned()) {
+                    let permuted = if layout.has_int_key() {
+                        tlx_value::ops::permute_shared_with_layout(&v, layout, &|m| fg.map_atom(m, img).cloned())
+                    } else {
+                        tlx_value::ops::permute_shared(&v, &|m| fg.map_atom(m, img).cloned())
+                    };
+                    match permuted {
                         Ok(Some(p)) => {
                             dst[0] = if ORBIT_CANON {
                                 crate::store::digest_of_value(&p).unwrap_or_else(|_| store.digest(src[0]))
@@ -1193,9 +1282,9 @@ fn compact_rank_product(cards: Vec<u64>, plans: Vec<RankPlan>) -> RankPlan {
     RankPlan::Product { cards: out_cards.into(), plans: out_plans.into() }
 }
 
-fn compile_factor_product(parts: &[&Shape], fg: &FactorGroupSpec, n: usize) -> Option<FactorPlan> {
-    let fl = FieldLayout::of_shapes(parts.iter().copied());
-    let plans: Vec<FactorPlan> = parts.iter().map(|p| FactorPlan::compile(p, fg)).collect::<Option<_>>()?;
+fn compile_factor_product(parts: &[(&Shape, &ScalarsetLayout)], fg: &FactorGroupSpec, n: usize) -> Option<FactorPlan> {
+    let fl = FieldLayout::of_shapes(parts.iter().map(|(s, _)| *s));
+    let plans: Vec<FactorPlan> = parts.iter().map(|(p, l)| FactorPlan::compile_with_layout(p, fg, l)).collect::<Option<_>>()?;
     if plans.iter().all(FactorPlan::is_identity) {
         return Some(FactorPlan::Copy(n));
     }
@@ -1243,47 +1332,32 @@ fn compile_factor_product(parts: &[&Shape], fg: &FactorGroupSpec, n: usize) -> O
     Some(FactorPlan::Product { fields, units: units.into(), words: n })
 }
 
-fn value_has_moved(v: &Value, fg: &FactorGroupSpec) -> bool {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => fg.lookup(SymAtom::from_value(v).unwrap()).is_some(),
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| value_has_moved(e, fg)),
-        Value::Record(fs) => fs.iter().any(|(_, e)| value_has_moved(e, fg)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, e)| value_has_moved(k, fg) || value_has_moved(e, fg)),
-        Value::LazySet(_) | Value::LazyFcn(_) => true,
-    }
+fn value_has_moved_with_layout(v: &Value, layout: &ScalarsetLayout, fg: &FactorGroupSpec) -> bool {
+    use std::ops::ControlFlow;
+    layout
+        .visit_sym_atoms(v, &mut |atom| match atom {
+            Some(a) if fg.lookup(a).is_none() => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        })
+        .is_break()
 }
 
-fn for_each_moved_in_value(v: &Value, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => {
-            if let Some((g, k)) = fg.lookup(SymAtom::from_value(v).unwrap()) {
+fn for_each_moved_in_value_with_layout(v: &Value, layout: &ScalarsetLayout, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
+    use std::ops::ControlFlow;
+    let _ = layout.visit_sym_atoms(v, &mut |atom| match atom {
+        Some(a) => {
+            if let Some((g, k)) = fg.lookup(a) {
                 f(g, k);
             }
+            ControlFlow::Continue(())
         }
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => {}
-        Value::Set(es) | Value::Tuple(es) => {
-            for e in es.iter() {
-                for_each_moved_in_value(e, fg, f);
-            }
-        }
-        Value::Record(fs) => {
-            for (_, e) in fs.iter() {
-                for_each_moved_in_value(e, fg, f);
-            }
-        }
-        Value::Fcn(ps, _) => {
-            for (k, e) in ps.iter() {
-                for_each_moved_in_value(k, fg, f);
-                for_each_moved_in_value(e, fg, f);
-            }
-        }
-        Value::LazySet(_) | Value::LazyFcn(_) => {
+        None => {
             for (g, factor) in fg.factors.iter().enumerate() {
                 for k in 0..factor.keys.len() {
                     f(g, k);
                 }
             }
+            ControlFlow::Break(())
         }
-    }
+    });
 }
