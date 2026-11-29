@@ -514,6 +514,13 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         K::Const(v) => h.value(v),
         K::ConstWords(w) => words(h, w),
         K::OrderedSet { plan, .. } => words(h, plan),
+        K::SortedMapKeys { plan, .. } => match plan {
+            None => h.u64(0),
+            Some(p) => {
+                h.u64(1);
+                words(h, p);
+            }
+        },
         K::Var(v) | K::NextVar(v) => h.u64(*v as u64),
         K::Temp(t) => h.u64(*t as u64),
         K::Not(_)
@@ -529,7 +536,11 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         | K::IntRange(..)
         | K::Subsets(_)
         | K::MapGet { .. }
-        | K::MapMerge(..) => {}
+        | K::MapMerge(..)
+        | K::SortedMapGet { .. }
+        | K::SortedMapMember { .. }
+        | K::SortedMapMerge(..)
+        | K::SortedMapDom(_) => {}
         K::And(xs) | K::Or(xs) | K::Concat(xs) | K::BitSet(xs) | K::Tuple(xs) => h.u64(xs.len() as u64),
         K::Pack { locs, parts } => {
             h.u64(parts.len() as u64);
@@ -544,7 +555,7 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         | K::Filter { bind, .. }
         | K::Collect { bind, .. }
         | K::UnionFold { bind, .. } => h.u64(*bind as u64),
-        K::MapBuild { bind, witness, .. } => {
+        K::MapBuild { bind, witness, .. } | K::SortedMapBuild { bind, witness, .. } => {
             h.u64(*bind as u64);
             h.u64(witness.map_or(u64::MAX, |w| w));
         }
@@ -627,6 +638,15 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         // (The plan's rejected ranks follow from the node's type; insert_witness varies per site.)
         K::MapPut { plan, .. } => {
             h.u64(plan.inserts() as u64);
+            h.u64(plan.insert_witness.map_or(u64::MAX, |w| w));
+        }
+        K::SortedMapPut { plan, .. } => {
+            h.u64(
+                plan.inserts() as u64
+                    | (plan.overwrite as u64) << 1
+                    | (plan.reject_when_empty as u64) << 2
+                    | (plan.reject_when_canonical as u64) << 3,
+            );
             h.u64(plan.insert_witness.map_or(u64::MAX, |w| w));
         }
         // Its statement tree, instead of the expressions in it.

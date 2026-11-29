@@ -140,6 +140,21 @@ pub(crate) enum Src {
         set: Loc,
         k: usize,
     },
+    /// Keys of a sorted map (`[len, k_0, v_0, ...]`) at a fixed location (unordered).
+    FixedSortedMapKeys {
+        map: Loc,
+        kw: usize,
+        ew: usize,
+    },
+    /// Keys of a sorted map (staged, optionally ordered by `plan`).
+    SortedMapKeys {
+        map: LocF,
+        n: usize,
+        stage: usize,
+        kw: usize,
+        ew: usize,
+        plan: Option<Arc<[u64]>>,
+    },
     Val {
         set: ValF,
         how: ValIter,
@@ -271,6 +286,42 @@ impl Src {
                     fx.copy_to(set.plus(1 + i * k), off, k);
                     if !f(fx)? {
                         return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Src::FixedSortedMapKeys { map, kw, ew } => {
+                let Slot::W(off, _) = bind else { return bind_mismatch() };
+                let (kw, ew) = (*kw, *ew);
+                for i in 0..fx.word(*map, 0) as usize {
+                    fx.copy_to(map.plus(1 + i * ew), off, kw);
+                    if !f(fx)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Src::SortedMapKeys { map, n, stage, kw, ew, plan } => {
+                let Slot::W(off, _) = bind else { return bind_mismatch() };
+                let (n, stage, kw, ew) = (*n, *stage, *kw, *ew);
+                let l = map.at(fx)?;
+                fx.copy_to(l, stage, n);
+                let count = fx.fr.w[stage] as usize;
+                if let Some(plan) = plan {
+                    let mut idx = vec![0; count];
+                    crate::encoded_order::indices_strided(plan, &fx.fr.w[stage..stage + n], ew, &mut idx);
+                    for i in idx {
+                        move_words(&mut fx.fr.w, stage + 1 + i as usize * ew, kw, off);
+                        if !f(fx)? {
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    for i in 0..count {
+                        move_words(&mut fx.fr.w, stage + 1 + i * ew, kw, off);
+                        if !f(fx)? {
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -412,6 +463,19 @@ impl Compiler<'_> {
             ExprKind::Subsets(x) => {
                 let (s, n) = self.enc(x)?;
                 Src::Subsets { set: s, n }
+            }
+            ExprKind::SortedMapKeys { map, plan } => {
+                let Ty::Enc(sid) = map.ty else { return Err("sorted map keys of boxed value".into()) };
+                let d = crate::types::sorted_map_dims(self.t.shape(sid)).ok_or("not a sorted map")?;
+                let (kw, ew) = (d.key_words, d.entry_words());
+                let (m, n) = self.enc(map)?;
+                if plan.is_none() {
+                    if let Place::Fixed(l) = self.last {
+                        return Ok(Src::FixedSortedMapKeys { map: l, kw, ew });
+                    }
+                }
+                let stage = self.alloc(n);
+                Src::SortedMapKeys { map: m, n, stage, kw, ew, plan: plan.clone() }
             }
             _ => match set.ty {
                 Ty::Enc(sid) => {

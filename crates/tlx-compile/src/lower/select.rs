@@ -66,8 +66,15 @@ impl Lowerer<'_> {
             // slot of the key (absent: a runtime error, which the
             // interpreter reports).
             Some(Shape::Map { key, range, .. }) => {
-                if let Ok(rank) = tlx_layout::layout::rank(&key, &Value::Str(sym)) {
-                    return self.map_get(r, int_lit(rank as i64), &range);
+                if self.map_parts(r.ty).is_some() {
+                    if let Ok(rank) = tlx_layout::layout::rank(&key, &Value::Str(sym)) {
+                        return self.map_get(r, int_lit(rank as i64), &range);
+                    }
+                } else if self.sorted_map_info(r.ty).is_some() {
+                    let ksid = self.sid(&key);
+                    if let Some(k) = self.const_words(&Value::Str(sym), ksid) {
+                        return self.sorted_map_get(r, k, &range);
+                    }
                 }
             }
             _ => {}
@@ -199,6 +206,10 @@ impl Lowerer<'_> {
                 return self.map_get(f, r, &range);
             }
         }
+        if let Some((key, range, _, _, _)) = self.sorted_map_info(f.ty) {
+            let k = self.sorted_map_key_hir(&key, arg, env, st);
+            return self.sorted_map_get(f, k, &range);
+        }
         // A tuple key on a product domain: f[<<a, b>>].
         if let (Some(Shape::Fcn { dom, .. }), Some((t, tenv))) = (self.shape_of(f.ty).cloned(), self.peel(arg, env)) {
             if let H::Tuple(es) = &*t.kind {
@@ -260,6 +271,18 @@ impl Lowerer<'_> {
             if let Some(r) = self.map_key_rank(&key, a.clone(), true) {
                 return self.map_get(f, r, &range);
             }
+        }
+        if let Some((key, range, _, _, _)) = self.sorted_map_info(f.ty) {
+            let ksid = self.sid(&key);
+            let k = if let ExprKind::Const(v) = &*a.kind {
+                match self.const_words_semantic(v, ksid) {
+                    Some(cw) => cw,
+                    None => return Expr::new(Ty::Val, ExprKind::Apply(to_val(f), to_val(a))),
+                }
+            } else {
+                self.sorted_map_coerce_key(&key, a)
+            };
+            return self.sorted_map_get(f, k, &range);
         }
         if let Some(Shape::Seq { elem, .. }) = self.shape_of(f.ty).cloned() {
             if let Ok(ai) = self.as_int(a.clone()) {
@@ -637,7 +660,16 @@ impl Lowerer<'_> {
                         }
                     }
                 }
-                self.expr(&ix[0], env, st)
+                if let Some((key, _, _, _, _)) = self.sorted_map_info(b.ty) {
+                    if self.constructs(&ix[0], env) {
+                        let ksid = self.sid(&key);
+                        self.expr_into(&ix[0], env, st, ksid)
+                    } else {
+                        self.expr(&ix[0], env, st)
+                    }
+                } else {
+                    self.expr(&ix[0], env, st)
+                }
             }
             hir::ExceptKey::Index(ix) => {
                 // ![a, b] on a product domain.
@@ -647,6 +679,10 @@ impl Lowerer<'_> {
         };
         if self.map_parts(b.ty).is_some() {
             let x = self.map_except(b, key, keys, val, env, st)?;
+            return Some(let_in(bind_b, x));
+        }
+        if self.sorted_map_info(b.ty).is_some() {
+            let x = self.sorted_map_except(b, key, keys, val, env, st)?;
             return Some(let_in(bind_b, x));
         }
         if let Some(Shape::Seq { elem, max_len }) = self.shape_of(b.ty).cloned() {
@@ -1020,7 +1056,13 @@ impl Lowerer<'_> {
             // Only an enumerated-witness map is guaranteed to have a `Value::Set`
             // domain; an interval or dynamic map can hold a `Value::Tuple`
             // (including `<<>>`) whose `DOMAIN` is `Value::Interval(1, n)`.
-            Shape::Map { key, witness: tlx_layout::FcnWitness::Enumerated, .. } => Some(self.map_domain(x, &key)),
+            Shape::Map { key, max_card, witness: tlx_layout::FcnWitness::Enumerated, .. } => {
+                if self.map_parts(x.ty).is_some() {
+                    Some(self.map_domain(x, &key))
+                } else {
+                    self.sorted_map_domain(x, &key, max_card)
+                }
+            }
             Shape::Fcn { dom, witness, key_variants, .. } => {
                 use tlx_value::plan::Witness as PW;
                 // Defer to runtime when any key's construction witness is

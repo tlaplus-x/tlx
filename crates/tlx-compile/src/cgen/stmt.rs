@@ -348,6 +348,23 @@ impl CGen<'_> {
             writeln!(out, "{pad}}} }}").unwrap();
             return Ok(out);
         }
+        if let ExprKind::SortedMapKeys { map, plan } = &*set.kind {
+            let Ty::Enc(sid) = map.ty else { return no("sorted map keys of boxed value") };
+            let Some(d) = crate::types::sorted_map_dims(self.ty.shape(sid)) else { return no("not a sorted map") };
+            let ew = d.entry_words();
+            let m = self.expr(map)?;
+            let k = self.fresh();
+            if let Some(plan) = plan {
+                let cap = d.max_card.max(1);
+                let p = self.static_words(plan);
+                return Ok(format!(
+                    "{pad}{{ const uint64_t *M{k} = {m}; uint64_t I{k}[{cap}]; tlx_order_strided_indices({p}, M{k}, {ew}, I{k});\n{pad}for (uint64_t i{k} = 0; i{k} < M{k}[0]; i{k}++) {{ const uint64_t *{t} = M{k} + 1 + I{k}[i{k}] * {ew};\n{body}{pad}}} }}\n"
+                ));
+            }
+            return Ok(format!(
+                "{pad}{{ const uint64_t *M{k} = {m};\n{pad}for (uint64_t i{k} = 0; i{k} < M{k}[0]; i{k}++) {{ const uint64_t *{t} = M{k} + 1 + i{k} * {ew};\n{body}{pad}}} }}\n"
+            ));
+        }
         if let ExprKind::OrderedSet { set, plan } = &*set.kind {
             let Ty::Enc(sid) = set.ty else { return no("ordered boxed set") };
             let Shape::Set { elem, max_card } = self.ty.shape(sid).clone() else { return no("ordered non-set") };

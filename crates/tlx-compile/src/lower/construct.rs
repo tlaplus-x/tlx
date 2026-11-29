@@ -1147,6 +1147,7 @@ impl Lowerer<'_> {
         let sid = self.sid(&Shape::Map {
             key: Box::new(Shape::Int { lo: klo, hi: khi }),
             range: Box::new(range.clone()),
+            max_card: (khi - klo + 1) as usize,
             witness: tlx_layout::FcnWitness::Interval,
         });
         if self.words(sid) > 1 << 12 || !self.preserves_lazy_into(body, env, &range, sets::EAGER_DEPTH) {
@@ -1204,10 +1205,8 @@ impl Lowerer<'_> {
         };
         self.frame.restore(mark);
         let range = range?;
-        let shape = tlx_layout::shape::map_shape(*elem, range.clone(), tlx_layout::FcnWitness::Enumerated);
-        if !matches!(shape, Shape::Map { .. }) {
-            return None;
-        }
+        let shape = tlx_layout::shape::map_shape(*elem, range.clone(), u as usize, tlx_layout::FcnWitness::Enumerated);
+        tlx_layout::layout::MapDims::of(&shape)?;
         let sid = self.sid(&shape);
         if !self.preserves_lazy_into(body, env, &range, sets::EAGER_DEPTH) {
             return None;

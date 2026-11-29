@@ -711,6 +711,7 @@ impl Lowerer<'_> {
             | ExprKind::ConstElems { .. }
             | ExprKind::Subsets(_)
             | ExprKind::OrderedSet { .. }
+            | ExprKind::SortedMapKeys { .. }
             | ExprKind::RefElems(_) => true,
             _ => matches!(self.shape_of(set.ty), Some(Shape::Set { .. })),
         }
@@ -749,6 +750,11 @@ impl Lowerer<'_> {
                 let (inner, b) = self.share(inner.clone());
                 upfront.extend(b);
                 Expr::new(set.ty, ExprKind::OrderedSet { set: inner, plan: plan.clone() })
+            }
+            ExprKind::SortedMapKeys { map: inner, plan } => {
+                let (inner, b) = self.share(inner.clone());
+                upfront.extend(b);
+                Expr::new(set.ty, ExprKind::SortedMapKeys { map: inner, plan: plan.clone() })
             }
             ExprKind::RefElems(x) => {
                 let (x, b) = self.share(x.clone());

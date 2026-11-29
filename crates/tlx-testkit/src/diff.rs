@@ -1262,6 +1262,13 @@ pub fn expr_kinds(e: &Expr, out: &mut BTreeSet<&'static str>) {
         MapPut { .. } => "MapPut",
         MapBuild { .. } => "MapBuild",
         MapMerge(..) => "MapMerge",
+        SortedMapGet { .. } => "SortedMapGet",
+        SortedMapMember { .. } => "SortedMapMember",
+        SortedMapPut { .. } => "SortedMapPut",
+        SortedMapBuild { .. } => "SortedMapBuild",
+        SortedMapMerge(..) => "SortedMapMerge",
+        SortedMapDom(_) => "SortedMapDom",
+        SortedMapKeys { .. } => "SortedMapKeys",
         Enabled(s) => {
             stmt_kinds(s, out);
             "Enabled"

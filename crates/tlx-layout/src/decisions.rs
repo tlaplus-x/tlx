@@ -104,8 +104,12 @@ pub fn summary(s: &Shape) -> String {
                 format!("Fcn({} keys, {witness:?}, {} key variants) to {}", dom.len(), key_variants.len(), summary(range))
             }
         }
-        Shape::Map { key, range, witness } => {
-            format!("Map(universe {}, {witness:?}) of {} to {}", key.cardinality().unwrap_or(0), summary(key), summary(range))
+        Shape::Map { key, range, max_card, witness } => {
+            if let Some(d) = crate::layout::dense_map_dims(key, range, *witness) {
+                format!("Map(universe {}, {witness:?}) of {} to {}", d.universe, summary(key), summary(range))
+            } else {
+                format!("Map sorted(max {max_card}, {witness:?}) of {} to {}", summary(key), summary(range))
+            }
         }
         Shape::Record(fs) => format!("Record({} fields)", fs.len()),
         Shape::Tuple(es) => format!("Tuple({})", es.len()),
@@ -119,16 +123,15 @@ pub fn summary(s: &Shape) -> String {
 mod tests {
     use super::*;
     use crate::infer::Observer;
-    use tlx_value::{Sym, Value};
+    use tlx_value::Value;
 
-    /// Observing functions with varying domains whose keys have no
-    /// encoding in TLC order notes why the slot is `Dyn`, on that slot only.
+    /// Observing functions with varying domains whose keys carry dynamic
+    /// witnesses notes why the slot is `Dyn`, on that slot only.
     #[test]
     fn dyn_maps_note_their_reason_on_their_slot() {
         enable();
-        let rec = |n: i64| Value::record(vec![(Sym::new("seq"), Value::tuple((0..n).map(Value::Int).collect()))]);
-        let f = Value::fcn_rcd_from_pairs(vec![(rec(0), Value::Int(0)), (rec(1), Value::Int(1))]).unwrap();
-        let g = Value::fcn_rcd_from_pairs(vec![(rec(2), Value::Int(0))]).unwrap();
+        let f = Value::fcn_rcd_from_pairs(vec![(Value::Interval(1, 2), Value::Int(0)), (Value::Interval(1, 3), Value::Int(1))]).unwrap();
+        let g = Value::fcn_rcd_from_pairs(vec![(Value::Interval(2, 3), Value::Int(0))]).unwrap();
         let mut obs = Observer::for_slots(vec![Slot::Def(901), Slot::Def(902)]);
         obs.observe(&[f, Value::Int(3)]);
         obs.observe(&[g, Value::Int(3)]);

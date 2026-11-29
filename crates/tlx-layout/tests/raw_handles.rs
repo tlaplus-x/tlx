@@ -128,7 +128,19 @@ fn checked_layouts_reject_nested_invalid_handles() {
         ),
         (Shape::Seq { elem: Box::new(Shape::Dyn), max_len: 2 }, vec![1, bad, 0]),
         (Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2 }, vec![1, bad, 0]),
-        (Shape::Map { key: Box::new(Shape::Bool), range: Box::new(Shape::Dyn), witness: FcnWitness::Enumerated }, vec![1, bad, 0]),
+        (
+            Shape::Map { key: Box::new(Shape::Bool), range: Box::new(Shape::Dyn), max_card: 2, witness: FcnWitness::Enumerated },
+            vec![1, bad, 0],
+        ),
+        (
+            Shape::Map {
+                key: Box::new(Shape::Int { lo: 0, hi: 10_000 }),
+                range: Box::new(Shape::Dyn),
+                max_card: 2,
+                witness: FcnWitness::Enumerated,
+            },
+            vec![1, 0, bad, 0, 0],
+        ),
         (Shape::Union(vec![Shape::Dyn].into()), vec![0, bad]),
     ];
     for (shape, words) in cases {
@@ -143,8 +155,25 @@ fn checked_layouts_reject_nested_invalid_handles() {
     // Inactive slots are padding, not handles (empty sequences and maps).
     let seq = LayoutNode::new(&Shape::Seq { elem: Box::new(Shape::Dyn), max_len: 1 });
     assert_eq!(seq.decode(&[0, bad]), Value::tuple(vec![]));
-    let map = LayoutNode::new(&Shape::Map { key: Box::new(Shape::Bool), range: Box::new(Shape::Dyn), witness: FcnWitness::Enumerated });
+    let map = LayoutNode::new(&Shape::Map {
+        key: Box::new(Shape::Bool),
+        range: Box::new(Shape::Dyn),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    });
     assert!(map.validate_words(&[0, bad, bad]).is_ok());
+    // Sorted maps reject out-of-bounds length, unsorted/duplicate keys, and invalid handles.
+    let smap = LayoutNode::new(&Shape::Map {
+        key: Box::new(Shape::Int { lo: 0, hi: 10_000 }),
+        range: Box::new(Shape::Int { lo: 0, hi: 10 }),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    });
+    assert!(smap.validate_words(&[3, 0, 0, 1, 0]).is_err(), "accepted len > max_card");
+    assert!(smap.validate_words(&[2, 5, 0, 5, 1]).is_err(), "accepted duplicate sorted-map keys");
+    assert!(smap.validate_words(&[2, 5, 0, 3, 1]).is_err(), "accepted unsorted sorted-map keys");
+    assert!(smap.validate_canonical_words(&[1, 5, 0, 0, 1]).is_err(), "accepted non-zero inactive sorted-map tail");
+    assert!(smap.validate_canonical_words(&[2, 3, 0, 5, 1]).is_ok(), "rejected valid sorted map");
 }
 
 #[test]

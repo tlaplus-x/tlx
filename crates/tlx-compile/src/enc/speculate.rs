@@ -1318,7 +1318,8 @@ pub(super) fn has_dyn(s: &Shape) -> bool {
     match s {
         Shape::Dyn | Shape::Never => true,
         Shape::Set { elem, .. } | Shape::Seq { elem, .. } => has_dyn(elem),
-        Shape::Fcn { range, .. } | Shape::Map { range, .. } => has_dyn(range),
+        Shape::Fcn { range, .. } => has_dyn(range),
+        Shape::Map { key, range, .. } => has_dyn(key) || has_dyn(range),
         Shape::Record(fs) => fs.iter().any(|(_, f)| has_dyn(f)),
         Shape::Tuple(ps) | Shape::Union(ps) => ps.iter().any(has_dyn),
         _ => false,

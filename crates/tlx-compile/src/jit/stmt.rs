@@ -380,6 +380,43 @@ impl Gen<'_, '_, '_> {
                 g.with_temp(bind, t, |g| body(g))
             });
         }
+        if let ExprKind::SortedMapKeys { map, plan } = &*set.kind {
+            let Ty::Enc(sid) = map.ty else { return no("sorted map keys of boxed value") };
+            let shape = self.cx.ty.shape(sid).clone();
+            let Some(d) = crate::types::sorted_map_dims(&shape) else { return no("not a sorted map") };
+            let Shape::Map { key, .. } = &shape else { unreachable!() };
+            let (kw, ew) = (d.key_words, d.entry_words());
+            let m = self.expr(map)?;
+            if let Some(plan) = plan {
+                let ib = self.buf(d.max_card.max(1));
+                let ip = self.addr(ib);
+                let pa = self.cx.statics.words(plan);
+                let p = self.iconst(pa);
+                let stride = self.iconst(ew as i64);
+                self.call_rt(super::rt::order_strided_indices as *const u8, &[p, m, stride, ip]);
+                let (zero, len) = (self.iconst(0), self.load(m, 0));
+                return self.for_range(zero, len, false, &mut |g, i| {
+                    let slot = g.index(ip, i, 1);
+                    let rank = g.load(slot, 0);
+                    let base = g.offset(m, 1);
+                    let t = g.index(base, rank, ew);
+                    g.with_temp(bind, t, |g| body(g))
+                });
+            }
+            let arms = match &**key {
+                Shape::Union(a) if spec && a.len() > 1 && self.spec * a.len() <= MAX_SPEC => a.len(),
+                _ => 0,
+            };
+            let (zero, len) = (self.iconst(0), self.load(m, 0));
+            return self.for_range(zero, len, false, &mut |g, i| {
+                let base = g.offset(m, 1);
+                let t = g.index(base, i, ew);
+                if arms > 0 {
+                    return g.by_arm(t, kw, arms, &mut |g, t| g.with_temp(bind, t, |g| body(g)));
+                }
+                g.with_temp(bind, t, |g| body(g))
+            });
+        }
         if let ExprKind::OrderedSet { set, plan } = &*set.kind {
             let Ty::Enc(sid) = set.ty else { return no("ordered boxed set") };
             let Shape::Set { elem, max_card } = self.cx.ty.shape(sid).clone() else { return no("ordered non-set") };

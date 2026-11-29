@@ -9,9 +9,11 @@ use std::sync::Arc;
 use tlx_base::partition::FactorLayout;
 use tlx_value::{SymAtom, Value};
 
-use super::explicit::sort_elems;
+use super::explicit::{sort_elems, sort_entries};
 use crate::dynval;
-use crate::layout::{bitset_universe, rank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, MapDims, SlotLayout};
+use crate::layout::{
+    bitset_universe, dense_map_dims, rank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, MapDims, SlotLayout, SortedMapDims,
+};
 use crate::shape::{binom, FcnWitness};
 use crate::Shape;
 
@@ -408,11 +410,14 @@ impl RankPlan {
                     RankPlan::Fcn { dom: dm, range_card: range.cardinality()?, range: Box::new(rp) }
                 }
             }
-            Shape::Map { key, range, witness } => {
-                if *witness == FcnWitness::Dynamic {
+            Shape::Map { key, range, max_card, witness } => {
+                if *witness == FcnWitness::Dynamic || dense_map_dims(key, range, *witness).is_none() {
                     return None;
                 }
                 let universe = bitset_universe(key)? as usize;
+                if *max_card < universe {
+                    return None;
+                }
                 let kp = RankPlan::compile(key, fg)?;
                 let rp = RankPlan::compile(range, fg)?;
                 if kp.is_identity() && rp.is_identity() {
@@ -741,6 +746,8 @@ pub enum FactorPlan {
     Fcn { dom: DomMap, slot: SlotLayout, range: Box<FactorPlan>, extra: usize, dynamic_witness: bool, words: usize },
     /// A partial map over a bitset key universe.
     Map { key: Box<RankPlan>, dims: MapDims, range: Box<FactorPlan>, dynamic_witness: bool, words: usize },
+    /// A sorted-entries partial map: permute keys and values, then re-sort entries by key words.
+    SortedMap { key: Box<FactorPlan>, range: Box<FactorPlan>, dims: SortedMapDims, dynamic_witness: bool, words: usize },
     /// A union: arm index word, then arm payload padded to `words`.
     Union { arms: Box<[FactorPlan]>, words: usize },
     /// A `Dyn` handle.
@@ -813,15 +820,25 @@ impl FactorPlan {
                     FactorPlan::Fcn { dom: dm, slot, range: Box::new(rp), extra, dynamic_witness, words: n }
                 }
             }
-            Shape::Map { key, range, witness } => {
-                let kp = RankPlan::compile(key, fg)?;
-                let rp = FactorPlan::compile(range, fg)?;
-                let dims = MapDims::of_parts(key, range);
+            Shape::Map { key, range, max_card, witness } => {
                 let dynamic_witness = *witness == FcnWitness::Dynamic;
-                if kp.is_identity() && rp.is_identity() {
-                    FactorPlan::Copy(n)
+                if let Some(dims) = dense_map_dims(key, range, *witness) {
+                    let kp = RankPlan::compile(key, fg)?;
+                    let rp = FactorPlan::compile(range, fg)?;
+                    if kp.is_identity() && rp.is_identity() {
+                        FactorPlan::Copy(n)
+                    } else {
+                        FactorPlan::Map { key: Box::new(kp), dims, range: Box::new(rp), dynamic_witness, words: n }
+                    }
                 } else {
-                    FactorPlan::Map { key: Box::new(kp), dims, range: Box::new(rp), dynamic_witness, words: n }
+                    let kp = FactorPlan::compile(key, fg)?;
+                    let rp = FactorPlan::compile(range, fg)?;
+                    if kp.is_identity() && rp.is_identity() {
+                        FactorPlan::Copy(n)
+                    } else {
+                        let dims = SortedMapDims::new(*max_card, words(key), words(range));
+                        FactorPlan::SortedMap { key: Box::new(kp), range: Box::new(rp), dims, dynamic_witness, words: n }
+                    }
                 }
             }
             Shape::Union(arms) => {
@@ -855,6 +872,7 @@ impl FactorPlan {
             | FactorPlan::Product { words, .. }
             | FactorPlan::Fcn { words, .. }
             | FactorPlan::Map { words, .. }
+            | FactorPlan::SortedMap { words, .. }
             | FactorPlan::Union { words, .. } => *words,
         }
     }
@@ -870,6 +888,7 @@ impl FactorPlan {
             FactorPlan::Product { fields, .. } => fields.iter().any(|(_, p)| p.has_wide_bitset()),
             FactorPlan::Fcn { range, .. } => range.has_wide_bitset(),
             FactorPlan::Map { dims, range, .. } => dims.bitset_words > 1 || range.has_wide_bitset(),
+            FactorPlan::SortedMap { key, range, .. } => key.has_wide_bitset() || range.has_wide_bitset(),
             FactorPlan::Union { arms, .. } => arms.iter().any(FactorPlan::has_wide_bitset),
         }
     }
@@ -881,6 +900,7 @@ impl FactorPlan {
             FactorPlan::Sorted { elem, .. } | FactorPlan::Seq { elem, .. } => elem.has_dyn(),
             FactorPlan::Product { fields, .. } => fields.iter().any(|(_, p)| p.has_dyn()),
             FactorPlan::Fcn { range, .. } | FactorPlan::Map { range, .. } => range.has_dyn(),
+            FactorPlan::SortedMap { key, range, .. } => key.has_dyn() || range.has_dyn(),
             FactorPlan::Union { arms, .. } => arms.iter().any(FactorPlan::has_dyn),
             _ => false,
         }
@@ -1082,6 +1102,26 @@ impl FactorPlan {
                                 }
                             }
                         }
+                    }
+                    if *dynamic_witness {
+                        dst[*words - 1] = if ORBIT_CANON { 0 } else { src[*words - 1] };
+                    }
+                }
+                FactorPlan::SortedMap { key, range, dims, dynamic_witness, words } => {
+                    let len = src[0] as usize;
+                    let (kw, rw, ew) = (dims.key_words, dims.range_words, dims.entry_words());
+                    dst[0] = src[0];
+                    for i in 0..len {
+                        let ko = 1 + i * ew;
+                        let vo = ko + kw;
+                        key.apply_impl::<TRUSTED, ORBIT_CANON>(fg, img, &src[ko..ko + kw], &mut dst[ko..ko + kw]);
+                        if rw > 0 {
+                            range.apply_impl::<TRUSTED, ORBIT_CANON>(fg, img, &src[vo..vo + rw], &mut dst[vo..vo + rw]);
+                        }
+                    }
+                    dst[1 + len * ew..dims.words()].fill(0);
+                    if !key.is_identity() && len > 1 {
+                        sort_entries(&mut dst[1..1 + len * ew], ew, kw);
                     }
                     if *dynamic_witness {
                         dst[*words - 1] = if ORBIT_CANON { 0 } else { src[*words - 1] };

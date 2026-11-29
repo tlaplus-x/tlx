@@ -52,6 +52,21 @@ Next == Get \/ Ins \/ Upd \/ Rebuild \/ Merge
 Inv == \A k \in DOMAIN m : m[k] \in 0..1
 "#;
 
+/// Maps whose keys contain a variable-length sequence (no dense bitset universe):
+/// the inline sorted-map operations.
+const SORTED_MAPS: &str = r#"EXTENDS Naturals, Sequences, TLC
+VARIABLES m, n
+K(i) == [id |-> i * 1000, log |-> IF i = 0 THEN <<>> ELSE <<i>>]
+Init == m = [k \in {} |-> 0] /\ n = 0
+Get == \E k \in DOMAIN m : m[k] >= 0 /\ UNCHANGED <<m, n>>
+Ins == n < 3 /\ K(n) \notin DOMAIN m /\ m' = m @@ (K(n) :> 1) /\ n' = n + 1
+Upd == \E k \in DOMAIN m : m[k] < 3 /\ m' = [m EXCEPT ![k] = @ + 1] /\ n' = n
+Rebuild == \E k \in DOMAIN m : m' = [j \in DOMAIN m \ {k} |-> m[j]] /\ n' = n
+Merge == n < 3 /\ m' = m @@ [j \in {K(n)} |-> 2] /\ n' = n + 1
+Next == Get \/ Ins \/ Upd \/ Rebuild \/ Merge
+Inv == \A k \in DOMAIN m : m[k] \in 0..3
+"#;
+
 /// Small integer sets: the encoded bitset operations.
 const BITSETS: &str = r#"EXTENDS Naturals, FiniteSets
 VARIABLES S, T
@@ -92,6 +107,8 @@ const REF_MARKERS: &[&str] = &["RefOp", "RefElems"];
 /// operations.
 const REF_DELEGATED: &[&str] = &["h->ref_op", "h->ref_elems"];
 const MAP_MARKERS: &[&str] = &["MapGet", "MapPut", "MapBuild", "MapMerge"];
+const SORTED_MAP_MARKERS: &[&str] =
+    &["SortedMapGet", "SortedMapMember", "SortedMapPut", "SortedMapBuild", "SortedMapMerge", "SortedMapDom", "SortedMapKeys"];
 const SET_MARKERS: &[&str] = &["BitMember", "BitSet", "BitSetOp", "BitCard", "Filter", "MapSet"];
 /// Boxed/interpreted value kinds: the interpreter fallback inside the
 /// compiled tiers.
@@ -130,7 +147,12 @@ fn cases() -> Vec<Case> {
               shapes: Option<Vec<Shape>>,
               markers: &'static [&'static str],
               delegated: &'static [&'static str]| {
-        let src = module(if name == "map-slice" { "MapCall" } else { name }, src);
+        let mod_name = match name {
+            "map-slice" => "MapCall",
+            "sorted-map" => "SortedMap",
+            _ => name,
+        };
+        let src = module(mod_name, src);
         let harness = match shapes {
             Some(shapes) => Harness::with_shapes(&src, CFG, shapes),
             None => Harness::new(&src, CFG),
@@ -140,6 +162,7 @@ fn cases() -> Vec<Case> {
     vec![
         mk("ref", BAG, Some(vec![Shape::Ref(StoreRef::new(1 << 20)), Shape::Int { lo: 0, hi: 9 }]), REF_MARKERS, REF_DELEGATED),
         mk("map", MAPS, None, MAP_MARKERS, &[]),
+        mk("sorted-map", SORTED_MAPS, None, SORTED_MAP_MARKERS, &[]),
         mk("map-slice", MAPCALL, None, MAP_MARKERS, &[]),
         mk("set", BITSETS, None, SET_MARKERS, &[]),
         mk("compose", COMPOSED, Some(vec![Shape::Int { lo: 0, hi: 4 }; 2]), COMPOSE_MARKERS, &[]),
@@ -174,7 +197,7 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
 
     // The interpreter tiers (tree and the pre-resolved code) and the closure
     // executor lower and run every one of these families.
-    for name in ["ref", "map", "set", "compose", "dyn"] {
+    for name in ["ref", "map", "sorted-map", "set", "compose", "dyn"] {
         let row = row_of(&rows, name);
         row.assert_lowered();
         row.assert_executed(Consumer::Closure);
@@ -187,8 +210,8 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
     ref_row.assert_executed(Consumer::Host);
     ref_row.assert_gap(Consumer::Unsupported);
 
-    // map and set run inline in the native backend, with no host callback.
-    for name in ["map", "set"] {
+    // map, sorted-map, and set run inline in the native backend, with no host callback.
+    for name in ["map", "sorted-map", "set"] {
         let r = cases.iter().find(|c| c.name == name).unwrap();
         let row = row_of(&rows, name);
         row.assert_executed(native(r.harness.backend));

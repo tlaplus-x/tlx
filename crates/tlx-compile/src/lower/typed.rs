@@ -1031,8 +1031,24 @@ impl Lowerer<'_> {
                                     key_variants: std::sync::Arc::from([]),
                                 })
                             }
-                            Shape::Map { key, range, witness: tlx_layout::FcnWitness::Dynamic } if !range.has_dynamic_witness() => {
-                                Some(Shape::Map { key: key.clone(), range: range.clone(), witness: tlx_layout::FcnWitness::Enumerated })
+                            Shape::Map { key, range, max_card, witness: tlx_layout::FcnWitness::Dynamic }
+                                if !range.has_dynamic_witness() =>
+                            {
+                                let stripped = Shape::Map {
+                                    key: key.clone(),
+                                    range: range.clone(),
+                                    max_card: *max_card,
+                                    witness: tlx_layout::FcnWitness::Enumerated,
+                                };
+                                // Stripping the trailing witness word can flip a boundary map
+                                // (`dims.words() == MAX_MAP_WORDS`) from Sorted to Dense; only
+                                // slice when the physical map representation stays identical.
+                                let same_repr = matches!(
+                                    (tlx_layout::layout::MapRepr::of(&shape), tlx_layout::layout::MapRepr::of(&stripped)),
+                                    (Some(tlx_layout::layout::MapRepr::Dense(_)), Some(tlx_layout::layout::MapRepr::Dense(_)))
+                                        | (Some(tlx_layout::layout::MapRepr::Sorted(_)), Some(tlx_layout::layout::MapRepr::Sorted(_)))
+                                );
+                                same_repr.then_some(stripped)
                             }
                             _ => None,
                         };
@@ -1070,6 +1086,19 @@ impl Lowerer<'_> {
                     let (_, bind_a) = self.share(a);
                     let (_, bind_b) = self.share(b);
                     return let_in(bind_b.into_iter().chain(bind_a), bool_lit(false));
+                }
+            }
+        }
+        // `DOMAIN m = {}` / `{} = DOMAIN m` for an enumerated sorted map: just `len == 0`.
+        for (dom, other) in [(&a, &b), (&b, &a)] {
+            if let ExprKind::Const(v) = &*other.kind {
+                if matches!(v, Value::Set(es) if es.is_empty()) {
+                    if let Some(m) = self.peel_sorted_map_domain(dom) {
+                        if let Some((_, _, max_card, _, _)) = self.sorted_map_info(m.ty) {
+                            let len = self.int_word(m, 0, max_card as i64);
+                            return eq(len, int_lit(0));
+                        }
+                    }
                 }
             }
         }
@@ -1352,13 +1381,13 @@ fn shape_fcn_like(s: &Shape) -> Option<FcnLike<&Shape>> {
         Shape::Fcn { dom, range, .. } => {
             FcnLike { min: dom.len(), max: dom.len(), keys: keys_of_values(dom.iter()), ranges: vec![&**range] }
         }
-        Shape::Map { key, range, .. } => {
+        Shape::Map { key, range, max_card, .. } => {
             let keys = match &**key {
                 Shape::Int { .. } => FcnKeys::Int,
                 Shape::Atom(u) => keys_of_values(u.iter()),
                 _ => FcnKeys::Other,
             };
-            let max = key.cardinality().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+            let max = key.cardinality().and_then(|n| usize::try_from(n).ok()).map_or(*max_card, |n| n.min(*max_card));
             FcnLike { min: 0, max, keys, ranges: vec![&**range] }
         }
         _ => return None,

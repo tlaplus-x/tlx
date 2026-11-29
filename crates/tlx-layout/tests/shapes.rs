@@ -176,16 +176,21 @@ fn join_basic() {
     let d = vec![mv("p"), mv("q")];
     assert_eq!(sfcn(d.clone(), sint(0, 1)).join(&sfcn(d.clone(), sint(3, 3))), sfcn(d.clone(), sint(0, 3)));
     // Different domains: a map over the union of the keys.
-    let m = Shape::Map { key: Box::new(satom(vec![mv("p"), mv("q")])), range: Box::new(sint(0, 1)), witness: FcnWitness::Enumerated };
+    let m = Shape::Map {
+        key: Box::new(satom(vec![mv("p"), mv("q")])),
+        range: Box::new(sint(0, 1)),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    };
     assert_eq!(sfcn(d, sint(0, 1)).join(&sfcn(vec![mv("p")], sint(0, 1))), m);
     // Tuples are functions on 1..n: with other functions they form a map.
     let ints = sfcn(vec![Value::Int(0)], sint(5, 5));
-    let im = Shape::Map { key: Box::new(sint(0, 2)), range: Box::new(sint(1, 5)), witness: FcnWitness::Dynamic };
+    let im = Shape::Map { key: Box::new(sint(0, 2)), range: Box::new(sint(1, 5)), max_card: 2, witness: FcnWitness::Dynamic };
     assert_eq!(ints.join(&stup(vec![sint(1, 1), sint(2, 2)])), im);
     assert_eq!(sseq(sint(1, 1), 2).join(&ints), im);
     assert_eq!(
         stup(vec![]).join(&ints),
-        Shape::Map { key: Box::new(sint(0, 0)), range: Box::new(sint(5, 5)), witness: FcnWitness::Dynamic }
+        Shape::Map { key: Box::new(sint(0, 0)), range: Box::new(sint(5, 5)), max_card: 1, witness: FcnWitness::Dynamic }
     );
     // Records.
     assert_eq!(srec(&[("a", sint(0, 0))]).join(&srec(&[("a", sint(2, 2))])), srec(&[("a", sint(0, 2))]));
@@ -232,7 +237,12 @@ fn join_unions() {
     assert_eq!(s, Shape::Dyn);
     // Fcn arms with different domains inside a union -> a map arm.
     let f = Shape::Bool.join(&sfcn(vec![mv("p")], Shape::Bool));
-    let m = Shape::Map { key: Box::new(satom(vec![mv("p"), mv("q")])), range: Box::new(Shape::Bool), witness: FcnWitness::Enumerated };
+    let m = Shape::Map {
+        key: Box::new(satom(vec![mv("p"), mv("q")])),
+        range: Box::new(Shape::Bool),
+        max_card: 1,
+        witness: FcnWitness::Enumerated,
+    };
     assert_eq!(f.join(&sfcn(vec![mv("q")], Shape::Bool)), Shape::Union(Arc::from(vec![Shape::Bool, m])));
     // Dyn absorbs unions.
     assert_eq!(f.join(&Shape::Dyn), Shape::Dyn);
@@ -851,8 +861,8 @@ fn packed_industrial_shapes_achieve_over_3x_compression_and_canonical_words() {
     let vals = vec![mv("v1"), mv("v2")];
     let acc_state =
         sfcn(accs, srec(&[("maxBal", sint(-1, 7)), ("maxVBal", sint(-1, 7)), ("maxVal", satom(vec![mv("none"), mv("v1"), mv("v2")]))]));
-    let slot_bal = Shape::Map { key: Box::new(sint(1, 8)), range: Box::new(sint(0, 7)), witness: FcnWitness::Enumerated };
-    let slot_val = Shape::Map { key: Box::new(sint(1, 8)), range: Box::new(satom(vals)), witness: FcnWitness::Enumerated };
+    let slot_bal = Shape::Map { key: Box::new(sint(1, 8)), range: Box::new(sint(0, 7)), max_card: 8, witness: FcnWitness::Enumerated };
+    let slot_val = Shape::Map { key: Box::new(sint(1, 8)), range: Box::new(satom(vals)), max_card: 8, witness: FcnWitness::Enumerated };
     let paxos_layout = Layout::new(vec![acc_state, slot_bal, slot_val]);
     assert_eq!(paxos_layout.words, 7, "expected >3.8x compression (27 -> 7 words)");
 
@@ -946,7 +956,7 @@ fn validate_words_rejects_corrupted_packed_bits_and_padding() {
 
     // 2. Packed Map: key 1..4, range Int 0..2 (2 bits).
     //    Absent key slots and presence-word tail bits must be 0.
-    let map_shape = Shape::Map { key: Box::new(sint(1, 4)), range: Box::new(sint(0, 2)), witness: FcnWitness::Enumerated };
+    let map_shape = Shape::Map { key: Box::new(sint(1, 4)), range: Box::new(sint(0, 2)), max_card: 4, witness: FcnWitness::Enumerated };
     let map_node = LayoutNode::new(&map_shape);
     let mut map_w = vec![0u64; map_node.words()];
     map_node.encode(&fcn(vec![(int(1), int(2)), (int(3), int(1))]), &mut map_w).unwrap();
@@ -1036,5 +1046,47 @@ fn large_child_widths_preserve_host_size_and_map_budget() {
     assert_eq!(words(&inner), 1usize << 32);
     let outer = sseq(inner.clone(), 1);
     assert_eq!(words(&outer), (1usize << 32) + 1);
-    assert_eq!(tlx_layout::shape::map_shape(Shape::Bool, inner, FcnWitness::Enumerated), Shape::Dyn);
+    assert_eq!(tlx_layout::shape::map_shape(Shape::Bool, inner, 2, FcnWitness::Enumerated), Shape::Dyn);
+}
+
+#[test]
+fn sorted_map_encode_decode_widen_and_dense_transition() {
+    use tlx_layout::layout::MapRepr;
+    use tlx_layout::shape::map_shape;
+
+    // 1. Key shape with Seq field cannot use dense universe -> sorted map.
+    let rec_a = |s: &str, n: i64| rec(&[("mk", mv(s)), ("mn", int(n))]);
+    let rec_b = |s: &str, xs: Vec<i64>| rec(&[("mk", mv(s)), ("mseq", tup(xs.into_iter().map(int).collect()))]);
+    let mut obs = Observer::new(1);
+    obs.observe(&[Value::empty_fcn()]);
+    obs.observe(&[fcn(vec![(rec_a("a", 1), int(1))])]);
+    // Still dense while only rec_a keys are seen.
+    assert!(matches!(MapRepr::of(&obs.shapes[0]), Some(MapRepr::Dense(_))), "got {:?}", obs.shapes[0]);
+    // Adding rec_b with varying sequence lengths infers Seq -> transitions to SortedMap.
+    obs.observe(&[fcn(vec![(rec_a("a", 1), int(1)), (rec_b("b", vec![]), int(2)), (rec_b("b", vec![1, 2]), int(3))])]);
+    assert!(matches!(MapRepr::of(&obs.shapes[0]), Some(MapRepr::Sorted(_))), "got {:?}", obs.shapes[0]);
+
+    let finalized = obs.finalize(&Hints::default()).pop().unwrap();
+    assert!(matches!(MapRepr::of(&finalized), Some(MapRepr::Sorted(_))), "got {finalized:?}");
+    let sample = fcn(vec![(rec_a("a", 1), int(2)), (rec_b("b", vec![1, 2]), int(1))]);
+    let e = enc(&finalized, &sample).unwrap();
+    assert_eq!(decode(&finalized, &e), sample);
+
+    // 2. Overflow miss widens max_card using grow_len.
+    let small_sorted = map_shape(sint(0, 10_000), sint(0, 5), 2, FcnWitness::Enumerated);
+    assert!(matches!(MapRepr::of(&small_sorted), Some(MapRepr::Sorted(_))));
+    let three = fcn(vec![(int(1), int(1)), (int(2), int(2)), (int(3), int(3))]);
+    assert!(enc(&small_sorted, &three).is_err());
+    let grown = widen(&small_sorted, &three);
+    assert!(matches!(grown, Shape::Map { max_card, .. } if max_card >= 6), "got {grown:?}");
+    assert_eq!(decode(&grown, &enc(&grown, &three).unwrap()), three);
+
+    // 3. Dense map whose key widens past MAX_MAP_UNIVERSE transitions cleanly to SortedMap.
+    let dense = map_shape(sint(0, 10), sint(0, 5), 11, FcnWitness::Enumerated);
+    assert!(matches!(MapRepr::of(&dense), Some(MapRepr::Dense(_))));
+    let wide_val = fcn(vec![(int(0), int(1)), (int(5_000), int(2))]);
+    let widened = widen(&dense, &wide_val);
+    assert!(matches!(MapRepr::of(&widened), Some(MapRepr::Sorted(_))), "got {widened:?}");
+    assert!(matches!(widened, Shape::Map { max_card, .. } if (4..=16).contains(&max_card)), "got {widened:?}");
+    assert_eq!(decode(&widened, &enc(&widened, &wide_val).unwrap()), wide_val);
 }

@@ -13,6 +13,12 @@ impl<'c> Compiler<'c> {
         Ok(match &*e.kind {
             ExprKind::MapGet { base, rank } => self.map_get(base, rank)?,
             ExprKind::MapPut { base, rank, value, plan } => self.map_put(ty, base, rank, value, plan)?,
+            ExprKind::SortedMapGet { base, key } => self.sorted_map_get(base, key)?,
+            ExprKind::SortedMapMember { base, key } => self.sorted_map_member(base, key)?,
+            ExprKind::SortedMapPut { base, key, value, plan } => self.sorted_map_put(ty, base, key, value, plan)?,
+            ExprKind::SortedMapBuild { bind, set, key, value, witness } => self.sorted_map_build(ty, *bind, set, key, value, *witness)?,
+            ExprKind::SortedMapMerge(a, b) => self.sorted_map_merge(ty, a, b)?,
+            ExprKind::SortedMapDom(m) => self.sorted_map_dom(ty, m)?,
             ExprKind::MapBuild { bind, set, rank, value, witness } => {
                 let MapDims { universe: u, bitset_words: bw, slot } = self.map_dims(ty)?;
                 let n = self.words(ty)?;
@@ -180,6 +186,201 @@ impl<'c> Compiler<'c> {
                 Ok(Loc::frame(out))
             }),
             n,
+            out,
+        ))
+    }
+
+    fn sorted_map_get(&mut self, base: &Expr, key: &Expr) -> C<Code> {
+        let d = self.sorted_map_dims(base.ty)?;
+        let n = self.words(base.ty)?;
+        let (kw, rw, ew) = (d.key_words, d.range_words, d.entry_words());
+        let (b, _) = self.enc(base)?;
+        let (k, _) = self.enc(key)?;
+        Ok(Code::E(
+            Box::new(move |fx| {
+                let m = b.at(fx)?;
+                let lk = k.at(fx)?;
+                let Some(idx) = crate::exec::encops::sorted_map_find(fx.get(m, n), fx.get(lk, kw), kw, rw) else {
+                    return err(NOT_IN_DOMAIN);
+                };
+                Ok(m.plus(1 + idx * ew + kw))
+            }),
+            rw,
+        ))
+    }
+
+    fn sorted_map_member(&mut self, base: &Expr, key: &Expr) -> C<Code> {
+        let d = self.sorted_map_dims(base.ty)?;
+        let n = self.words(base.ty)?;
+        let (kw, rw) = (d.key_words, d.range_words);
+        let (b, _) = self.enc(base)?;
+        let (k, _) = self.enc(key)?;
+        Ok(Code::B(Box::new(move |fx| {
+            let m = b.at(fx)?;
+            let lk = k.at(fx)?;
+            Ok(crate::exec::encops::sorted_map_find(fx.get(m, n), fx.get(lk, kw), kw, rw).is_some())
+        })))
+    }
+
+    fn sorted_map_put(&mut self, ty: Ty, base: &Expr, key: &Expr, value: &Expr, plan: &SortedMapPutPlan) -> C<Code> {
+        let d = self.sorted_map_dims(ty)?;
+        let n = self.words(ty)?;
+        let (kw, rw, ew, max_card) = (d.key_words, d.range_words, d.entry_words(), d.max_card as u64);
+        let dyn_witness = n > d.words();
+        let (b, _) = self.enc(base)?;
+        let (k, _) = self.enc(key)?;
+        let (v, _) = self.enc(value)?;
+        let insert = plan.inserts();
+        let overwrite = plan.overwrite;
+        let insert_witness = plan.insert_witness;
+        let reject_canon = plan.reject_when_canonical;
+        let reject_empty = plan.reject_when_empty;
+        let kstage = self.alloc(kw);
+        let vstage = self.alloc(rw);
+        let mstage = self.alloc(n);
+        let out = self.alloc(n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                let lm = b.at(fx)?;
+                fx.copy_to(lm, mstage, n);
+                let lk = k.at(fx)?;
+                fx.copy_to(lk, kstage, kw);
+                if insert {
+                    let lv = v.at(fx)?;
+                    if rw > 0 {
+                        fx.copy_to(lv, vstage, rw);
+                    }
+                    let (lo, hi) = fx.fr.w.split_at_mut(out);
+                    let ok = crate::exec::encops::sorted_map_insert(
+                        &mut hi[..n],
+                        &lo[mstage..mstage + n],
+                        &lo[kstage..kstage + kw],
+                        &lo[vstage..vstage + rw],
+                        kw,
+                        rw,
+                        max_card,
+                        overwrite,
+                    );
+                    if !ok {
+                        return err("map larger than the layout allows");
+                    }
+                    if let Some(wv) = insert_witness {
+                        hi[n - 1] = wv;
+                    }
+                } else {
+                    let (lo, hi) = fx.fr.w.split_at_mut(out);
+                    hi[..n].copy_from_slice(&lo[mstage..mstage + n]);
+                    let found = crate::exec::encops::sorted_map_find(&hi[..n], &lo[kstage..kstage + kw], kw, rw);
+                    if let Some(idx) = found {
+                        let lv = v.at(fx)?;
+                        if rw > 0 {
+                            fx.copy_to(lv, out + 1 + idx * ew + kw, rw);
+                        }
+                    } else if (!dyn_witness || hi[n - 1] == 0) && (reject_canon || (reject_empty && hi[0] == 0)) {
+                        return err("Attempted to access tuple at a non integral index");
+                    }
+                }
+                Ok(Loc::frame(out))
+            }),
+            n,
+            out,
+        ))
+    }
+
+    fn sorted_map_build(&mut self, ty: Ty, bind: Temp, set: &Expr, key: &Expr, value: &Expr, witness: Option<u64>) -> C<Code> {
+        let d = self.sorted_map_dims(ty)?;
+        let n = self.words(ty)?;
+        let (kw, rw, max_card) = (d.key_words, d.range_words, d.max_card as u64);
+        let src = self.src(set, false)?;
+        let bind = self.slots[bind as usize];
+        let (k, _) = self.enc(key)?;
+        let (v, _) = self.enc(value)?;
+        let kstage = self.alloc(kw);
+        let vstage = self.alloc(rw);
+        let out = self.alloc(n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                fx.fr.w[out..out + n].fill(0);
+                if let Some(wv) = witness {
+                    fx.fr.w[out + n - 1] = wv;
+                }
+                src.run(fx, bind, &mut |fx| {
+                    let lk = k.at(fx)?;
+                    fx.copy_to(lk, kstage, kw);
+                    let lv = v.at(fx)?;
+                    if rw > 0 {
+                        fx.copy_to(lv, vstage, rw);
+                    }
+                    let (lo, hi) = fx.fr.w.split_at_mut(out);
+                    let ok = crate::exec::encops::sorted_map_add(
+                        &mut hi[..n],
+                        &lo[kstage..kstage + kw],
+                        &lo[vstage..vstage + rw],
+                        kw,
+                        rw,
+                        max_card,
+                    );
+                    if !ok {
+                        return err("map larger than the layout allows");
+                    }
+                    Ok(true)
+                })?;
+                Ok(Loc::frame(out))
+            }),
+            n,
+            out,
+        ))
+    }
+
+    fn sorted_map_merge(&mut self, ty: Ty, a: &Expr, b: &Expr) -> C<Code> {
+        let d = self.sorted_map_dims(ty)?;
+        let n = self.words(ty)?;
+        let (kw, rw, max_card) = (d.key_words, d.range_words, d.max_card as u64);
+        let dyn_witness = n > d.words();
+        let (a, _) = self.enc(a)?;
+        let (b, _) = self.enc(b)?;
+        let astage = self.alloc(n);
+        let bstage = self.alloc(n);
+        let out = self.alloc(n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                let la = a.at(fx)?;
+                fx.copy_to(la, astage, n);
+                let lb = b.at(fx)?;
+                fx.copy_to(lb, bstage, n);
+                let (lo, hi) = fx.fr.w.split_at_mut(out);
+                let ok =
+                    crate::exec::encops::sorted_map_merge(&mut hi[..n], &lo[astage..astage + n], &lo[bstage..bstage + n], kw, rw, max_card);
+                if !ok {
+                    return err("map larger than the layout allows");
+                }
+                if dyn_witness {
+                    hi[n - 1] = 1;
+                }
+                Ok(Loc::frame(out))
+            }),
+            n,
+            out,
+        ))
+    }
+
+    fn sorted_map_dom(&mut self, ty: Ty, m: &Expr) -> C<Code> {
+        let d = self.sorted_map_dims(m.ty)?;
+        let mn = self.words(m.ty)?;
+        let out_n = self.words(ty)?;
+        let (kw, rw) = (d.key_words, d.range_words);
+        let (m, _) = self.enc(m)?;
+        let mstage = self.alloc(mn);
+        let out = self.alloc(out_n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                let lm = m.at(fx)?;
+                fx.copy_to(lm, mstage, mn);
+                let (lo, hi) = fx.fr.w.split_at_mut(out);
+                crate::exec::encops::sorted_map_dom(&mut hi[..out_n], &lo[mstage..mstage + mn], kw, rw);
+                Ok(Loc::frame(out))
+            }),
+            out_n,
             out,
         ))
     }

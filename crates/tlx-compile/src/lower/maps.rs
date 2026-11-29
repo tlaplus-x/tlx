@@ -15,7 +15,7 @@ use tlx_value::plan::Absent;
 use tlx_value::Value;
 
 use super::*;
-use crate::types::{map_dims, map_domain_shape};
+use crate::types::{map_dims, map_domain_shape, sorted_map_dims, sorted_map_domain_shape};
 
 /// Most entries of a fixed-domain function converted entry by entry.
 const MAX_COERCED_ENTRIES: usize = 64;
@@ -35,20 +35,219 @@ const PENDING_INSERT: u32 = u32::MAX - 1;
 const PENDING_SORT: u32 = u32::MAX - 2;
 
 impl Lowerer<'_> {
-    /// Key and range shapes of an encoded map.
+    /// Key and range shapes of an encoded dense map.
     pub(super) fn map_parts(&self, t: Ty) -> Option<(Shape, Shape)> {
-        match self.shape_of(t)? {
+        let s = self.shape_of(t)?;
+        map_dims(s)?;
+        match s {
             Shape::Map { key, range, .. } => Some(((**key).clone(), (**range).clone())),
             _ => None,
         }
     }
 
-    /// Key, range, and witness of an encoded map.
+    /// Key, range, and witness of an encoded dense map.
     pub(super) fn map_info(&self, t: Ty) -> Option<(Shape, Shape, tlx_layout::FcnWitness)> {
-        match self.shape_of(t)? {
-            Shape::Map { key, range, witness } => Some(((**key).clone(), (**range).clone(), *witness)),
+        let s = self.shape_of(t)?;
+        map_dims(s)?;
+        match s {
+            Shape::Map { key, range, witness, .. } => Some(((**key).clone(), (**range).clone(), *witness)),
             _ => None,
         }
+    }
+
+    /// Key, range, max_card, witness, and dims of an encoded sorted map.
+    pub(super) fn sorted_map_info(
+        &self,
+        t: Ty,
+    ) -> Option<(Shape, Shape, usize, tlx_layout::FcnWitness, tlx_layout::layout::SortedMapDims)> {
+        let s = self.shape_of(t)?;
+        let dims = sorted_map_dims(s)?;
+        match s {
+            Shape::Map { key, range, max_card, witness } => Some(((**key).clone(), (**range).clone(), *max_card, *witness, dims)),
+            _ => None,
+        }
+    }
+
+    /// `DOMAIN m` for a sorted map `m` whose key lacks a bitset universe.
+    pub(super) fn sorted_map_domain(&mut self, m: Expr, key: &Shape, max_card: usize) -> Option<Expr> {
+        if tlx_layout::layout::bitset_universe(key).is_some() {
+            return None;
+        }
+        let dsid = self.sid(&sorted_map_domain_shape(key, max_card));
+        Some(Expr::new(Ty::Enc(dsid), ExprKind::SortedMapDom(m)))
+    }
+
+    /// If `e` is `DOMAIN m` for an enumerated sorted map `m` (either `SortedMapDom(m)`
+    /// or a boxed `ValOp(Domain, [m])` when `m`'s key has a bitset universe), return `m`.
+    pub(super) fn peel_sorted_map_domain(&self, e: &Expr) -> Option<Expr> {
+        match &*e.kind {
+            ExprKind::SortedMapDom(m) => Some(m.clone()),
+            ExprKind::ValOp { op: B::Domain, args } if !self.ip.is_builtin_overridden(B::Domain) && args.len() == 1 => {
+                let m = match &*args[0].kind {
+                    ExprKind::Convert(inner) if args[0].ty == Ty::Val => inner,
+                    _ => &args[0],
+                };
+                matches!(self.sorted_map_info(m.ty), Some((_, _, _, tlx_layout::FcnWitness::Enumerated, _))).then(|| m.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Coerce a lowered key expression into the sorted map's key encoding.
+    pub(super) fn sorted_map_coerce_key(&mut self, key: &Shape, x: Expr) -> Expr {
+        let ksid = self.sid(key);
+        match x.ty {
+            Ty::Enc(s) if s == ksid => x,
+            Ty::Enc(_) => self.recode(&x, ksid).or_else(|| self.union_arm_coerce(&x, ksid)).unwrap_or_else(|| self.coerce_enc(x, ksid)),
+            _ => self.coerce_enc(x, ksid),
+        }
+    }
+
+    /// Lower a key HIR expression into the sorted map's key encoding.
+    pub(super) fn sorted_map_key_hir(&mut self, key: &Shape, e: &hir::Expr, env: &LEnv, st: &St) -> Expr {
+        let ksid = self.sid(key);
+        let x = if self.constructs(e, env) { self.expr_into(e, env, st, ksid) } else { self.expr(e, env, st) };
+        self.sorted_map_coerce_key(key, x)
+    }
+
+    /// `m[k]` on a sorted map `m` for an encoded key `k`.
+    pub(super) fn sorted_map_get(&mut self, m: Expr, key: Expr, range: &Shape) -> Expr {
+        let rsid = self.sid(range);
+        Expr::new(Ty::Enc(rsid), ExprKind::SortedMapGet { base: m, key })
+    }
+
+    /// `[m EXCEPT ![k]... = val]` on a sorted map `m`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sorted_map_except(
+        &mut self,
+        m: Expr,
+        k: Expr,
+        keys: &[hir::ExceptKey],
+        val: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+    ) -> Option<Expr> {
+        use tlx_layout::FcnWitness as W;
+        let Ty::Enc(msid) = m.ty else { return None };
+        let (key, range, max_card, witness, _) = self.sorted_map_info(m.ty)?;
+        if !typed::shapes_comparable(&key, &key) {
+            return None;
+        }
+        let ksid = self.sid(&key);
+        let k_enc = if let ExprKind::Const(v) = &*k.kind {
+            if let Some(cw) = self.const_words_semantic(v, ksid) {
+                cw
+            } else {
+                if !v.normalize().is_ok_and(|n| typed::comparable(&key, &n)) {
+                    return None;
+                }
+                let mty = m.ty;
+                let fail = || Expr::new(mty, ExprKind::Fail("Attempted to access tuple at a non integral index".into()));
+                return Some(match witness {
+                    W::Enumerated => m,
+                    W::Interval => {
+                        if matches!(v, Value::Int(_)) {
+                            m
+                        } else {
+                            fail()
+                        }
+                    }
+                    W::Dynamic => {
+                        let admit_empty = tlx_value::plan::Witness::Tuple.key_type().admits(v);
+                        let admit_nonempty = crate::types::map_canonical_witness(&key).key_type().admits(v);
+                        if admit_empty && admit_nonempty {
+                            m
+                        } else {
+                            let w_off = self.words(msid) as usize - 1;
+                            let w_word = self.int_word(m.clone(), w_off, 1);
+                            let is_enum = eq(w_word, int_lit(1));
+                            let ok = if !admit_empty && !admit_nonempty {
+                                is_enum
+                            } else {
+                                let len = self.int_word(m.clone(), 0, max_card as i64);
+                                let non_empty = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, len, int_lit(0)));
+                                or(vec![is_enum, non_empty])
+                            };
+                            Expr::new(mty, ExprKind::If(ok, m, fail()))
+                        }
+                    }
+                });
+            }
+        } else {
+            if let Some(ks) = self.shape_of(k.ty) {
+                if !typed::shapes_comparable(&key, ks) {
+                    return None;
+                }
+            }
+            self.sorted_map_coerce_key(&key, k)
+        };
+        let (k_enc, bind) = self.share(k_enc);
+        let old = self.sorted_map_get(m.clone(), k_enc.clone(), &range);
+        let v = self.except_path(old, &keys[1..], val, env, st)?;
+        let ty = m.ty;
+        let plan = self.typing.sorted_map_put_plan(ty, Absent::Unchanged, true, None)?;
+        Some(let_in(bind, Expr::new(ty, ExprKind::SortedMapPut { base: m, key: k_enc, value: v, plan })))
+    }
+
+    /// `[x \in S |-> body]` into sorted map shape `sid`.
+    fn sorted_map_build_into(&mut self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+        use tlx_layout::FcnWitness as W;
+        let (key, range, max_card, map_w, _) = self.sorted_map_info(Ty::Enc(sid))?;
+        let [b] = bounds else { return None };
+        if !binders::single_binder(b) {
+            return None;
+        }
+        let dw = self.domain_witness(&b.set, env, st)?;
+        let witness = match (map_w, dw) {
+            (W::Enumerated, W::Enumerated) | (W::Interval, W::Interval) => None,
+            (W::Dynamic, _) => Some(u64::from(dw == W::Enumerated)),
+            _ => return None,
+        };
+        let s = if self.constructs(&b.set, env) && tlx_layout::layout::bitset_universe(&key).is_none() {
+            let dsid = self.sid(&sorted_map_domain_shape(&key, max_card));
+            self.expr_into(&b.set, env, st, dsid)
+        } else {
+            self.expr(&b.set, env, st)
+        };
+        let pure = !self.volatile_expr(body, env) && !self.expr_makes_strings(body, env);
+        let (src, ety) = self.typed_iter_in(s, pure);
+        if !src.is_typed_source() {
+            return None;
+        }
+        let t = self.temp(ety);
+        let x = temp_ref(ety, t);
+        let k_enc = self.sorted_map_coerce_key(&key, x.clone());
+        let (env2, check) = self.bind_elem(&b.vars, &x, env)?;
+        let rsid = self.sid(&range);
+        let v = self.expr_into(body, &env2, st, rsid);
+        let value = binders::checked(check, self.coerce_enc(v, rsid));
+        Some(Expr::new(Ty::Enc(sid), ExprKind::SortedMapBuild { bind: t, set: src, key: k_enc, value, witness }))
+    }
+
+    /// `base` with key `k` mapped to `v` (inserted if absent; overwritten iff `overwrite`),
+    /// for sorted map shape `sid` (from `:>` / `@@`, so enumerated witness).
+    #[allow(clippy::too_many_arguments)]
+    fn sorted_map_insert(
+        &mut self,
+        base: Expr,
+        k: &hir::Expr,
+        v: &hir::Expr,
+        overwrite: bool,
+        env: &LEnv,
+        st: &St,
+        sid: ShapeId,
+    ) -> Option<Expr> {
+        let (key, range, _, witness, _) = self.sorted_map_info(Ty::Enc(sid))?;
+        if witness == tlx_layout::FcnWitness::Interval {
+            return None;
+        }
+        let k_enc = self.sorted_map_key_hir(&key, k, env, st);
+        let rsid = self.sid(&range);
+        let value = self.expr_into(v, env, st, rsid);
+        let value = self.coerce_enc(value, rsid);
+        let insert_witness = (witness == tlx_layout::FcnWitness::Dynamic).then_some(1);
+        let plan = self.typing.sorted_map_put_plan(Ty::Enc(sid), Absent::Insert, overwrite, insert_witness)?;
+        Some(Expr::new(Ty::Enc(sid), ExprKind::SortedMapPut { base, key: k_enc, value, plan }))
     }
 
     /// `DOMAIN m` for a map `m` with keys of shape `key`: the presence
@@ -166,6 +365,9 @@ impl Lowerer<'_> {
     /// `[x \in S |-> body]` into map shape `sid`: `S` is any set that can
     /// be iterated with typed elements (typically built from `DOMAIN`s).
     pub(super) fn map_build_into(&mut self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+        if self.sorted_map_info(Ty::Enc(sid)).is_some() {
+            return self.sorted_map_build_into(bounds, body, env, st, sid);
+        }
         use tlx_layout::FcnWitness as W;
         let (key, range, map_w) = self.map_info(Ty::Enc(sid))?;
         let [b] = bounds else { return None };
@@ -248,6 +450,13 @@ impl Lowerer<'_> {
 
     /// `k :> v` into map shape `sid`.
     pub(super) fn map_single_into(&mut self, k: &hir::Expr, v: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+        if let Some((_, _, _, witness, _)) = self.sorted_map_info(Ty::Enc(sid)) {
+            if witness == tlx_layout::FcnWitness::Interval {
+                return None;
+            }
+            let empty = self.zero_enc(sid);
+            return self.sorted_map_insert(empty, k, v, true, env, st, sid);
+        }
         let (_, _, witness) = self.map_info(Ty::Enc(sid))?;
         if witness == tlx_layout::FcnWitness::Interval {
             return None;
@@ -256,8 +465,30 @@ impl Lowerer<'_> {
         self.map_insert(empty, k, v, env, st, sid)
     }
 
-    /// `f @@ g` into map shape `sid` (`(k :> v) @@ g` inserts into `g`).
+    /// `f @@ g` into map shape `sid` (`(k :> v) @@ g` and `f @@ (k :> v)` insert directly).
     pub(super) fn map_merge_into(&mut self, f: &hir::Expr, g: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+        if let Some((_, _, _, witness, _)) = self.sorted_map_info(Ty::Enc(sid)) {
+            if witness == tlx_layout::FcnWitness::Interval {
+                return None;
+            }
+            if !self.ip.is_builtin_overridden(B::ColonGt) {
+                if let Some((p, penv)) = self.peel(f, env) {
+                    if let H::Builtin { op: B::ColonGt, args } = &*p.kind {
+                        let base = self.expr_into(g, env, st, sid);
+                        return self.sorted_map_insert(base, &args[0], &args[1], true, &penv, st, sid);
+                    }
+                }
+                if let Some((p, penv)) = self.peel(g, env) {
+                    if let H::Builtin { op: B::ColonGt, args } = &*p.kind {
+                        let base = self.expr_into(f, env, st, sid);
+                        return self.sorted_map_insert(base, &args[0], &args[1], false, &penv, st, sid);
+                    }
+                }
+            }
+            let a = self.expr_into(f, env, st, sid);
+            let b = self.expr_into(g, env, st, sid);
+            return Some(Expr::new(Ty::Enc(sid), ExprKind::SortedMapMerge(a, b)));
+        }
         let (_, _, witness) = self.map_info(Ty::Enc(sid))?;
         if witness == tlx_layout::FcnWitness::Interval {
             return None;
@@ -279,6 +510,9 @@ impl Lowerer<'_> {
     /// universe, or a fixed-domain function, tuple or record) converted to
     /// map shape `sid`; `None` if not possible statically.
     pub(super) fn map_coerce(&mut self, x: &Expr, sid: ShapeId) -> Option<Expr> {
+        if self.sorted_map_info(Ty::Enc(sid)).is_some() {
+            return self.sorted_map_coerce(x, sid);
+        }
         use tlx_layout::FcnWitness as W;
         let (key, range, dst_w) = self.map_info(Ty::Enc(sid))?;
         let src = self.shape_of(x.ty)?.clone();
@@ -287,26 +521,37 @@ impl Lowerer<'_> {
         }
         let rsid = self.sid(&range);
         let (xs, bind) = self.share(x.clone());
-        let out = if let Shape::Map { key: k2, range: r2, witness: src_w } = &src {
+        let out = if let Shape::Map { key: k2, range: r2, witness: src_w, .. } = &src {
             let build_w = match (dst_w, src_w) {
                 (W::Enumerated, W::Enumerated) | (W::Interval, W::Interval) => None,
                 (W::Dynamic, W::Enumerated) => Some(1),
                 (W::Dynamic, W::Interval) => Some(0),
                 _ => return None,
             };
-            // Entry by entry over the source's domain.
-            let dom = self.map_domain(xs.clone(), k2);
-            let (it, ety) = self.typed_iter_in(dom, true);
-            if !it.is_typed_source() {
-                return None;
+            if sorted_map_dims(&src).is_some() {
+                let k2sid = self.sid(k2);
+                let it = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: xs.clone(), plan: None });
+                let t = self.temp(Ty::Enc(k2sid));
+                let e = temp_ref(Ty::Enc(k2sid), t);
+                let to = self.map_key_rank(&key, e.clone(), false)?;
+                let v = self.sorted_map_get(xs, e, r2);
+                let value = self.coerce_enc(v, rsid);
+                Expr::new(Ty::Enc(sid), ExprKind::MapBuild { bind: t, set: it, rank: to, value, witness: build_w })
+            } else {
+                // Entry by entry over the source's domain.
+                let dom = self.map_domain(xs.clone(), k2);
+                let (it, ety) = self.typed_iter_in(dom, true);
+                if !it.is_typed_source() {
+                    return None;
+                }
+                let t = self.temp(ety);
+                let e = temp_ref(ety, t);
+                let from = self.map_key_rank(k2, e.clone(), false)?;
+                let to = self.map_key_rank(&key, e, false)?;
+                let v = self.map_get(xs, from, r2);
+                let value = self.coerce_enc(v, rsid);
+                Expr::new(Ty::Enc(sid), ExprKind::MapBuild { bind: t, set: it, rank: to, value, witness: build_w })
             }
-            let t = self.temp(ety);
-            let e = temp_ref(ety, t);
-            let from = self.map_key_rank(k2, e.clone(), false)?;
-            let to = self.map_key_rank(&key, e, false)?;
-            let v = self.map_get(xs, from, r2);
-            let value = self.coerce_enc(v, rsid);
-            Expr::new(Ty::Enc(sid), ExprKind::MapBuild { bind: t, set: it, rank: to, value, witness: build_w })
         } else {
             let insert_w: Option<u64> = match (&src, dst_w) {
                 (Shape::Tuple(_), W::Interval) => None,
@@ -336,6 +581,81 @@ impl Lowerer<'_> {
                 let value = self.coerce_enc(slot, rsid);
                 let plan = self.typing.map_put_plan(Ty::Enc(sid), Absent::Insert, insert_w);
                 acc = Expr::new(Ty::Enc(sid), ExprKind::MapPut { base: acc, rank: int_lit(r as i64), value, plan });
+            }
+            acc
+        };
+        Some(let_in(bind, out))
+    }
+
+    /// Coerce an encoded map/function/tuple/record into sorted map shape `sid`.
+    fn sorted_map_coerce(&mut self, x: &Expr, sid: ShapeId) -> Option<Expr> {
+        use tlx_layout::FcnWitness as W;
+        let (key, range, max_card, dst_w, _) = self.sorted_map_info(Ty::Enc(sid))?;
+        let src = self.shape_of(x.ty)?.clone();
+        if !matches!(src, Shape::Map { .. } | Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_)) {
+            return None;
+        }
+        let ksid = self.sid(&key);
+        let rsid = self.sid(&range);
+        let (xs, bind) = self.share(x.clone());
+        let out = if let Shape::Map { key: k2, range: r2, witness: src_w, .. } = &src {
+            let build_w = match (dst_w, src_w) {
+                (W::Enumerated, W::Enumerated) | (W::Interval, W::Interval) => None,
+                (W::Dynamic, W::Enumerated) => Some(1),
+                (W::Dynamic, W::Interval) => Some(0),
+                _ => return None,
+            };
+            if sorted_map_dims(&src).is_some() {
+                let k2sid = self.sid(k2);
+                let it = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: xs.clone(), plan: None });
+                let t = self.temp(Ty::Enc(k2sid));
+                let e = temp_ref(Ty::Enc(k2sid), t);
+                let k_enc = self.sorted_map_coerce_key(&key, e.clone());
+                let v = self.sorted_map_get(xs, e, r2);
+                let value = self.coerce_enc(v, rsid);
+                Expr::new(Ty::Enc(sid), ExprKind::SortedMapBuild { bind: t, set: it, key: k_enc, value, witness: build_w })
+            } else {
+                let dom = self.map_domain(xs.clone(), k2);
+                let (it, ety) = self.typed_iter_in(dom, true);
+                if !it.is_typed_source() {
+                    return None;
+                }
+                let t = self.temp(ety);
+                let e = temp_ref(ety, t);
+                let from = self.map_key_rank(k2, e.clone(), false)?;
+                let k_enc = self.sorted_map_coerce_key(&key, e);
+                let v = self.map_get(xs, from, r2);
+                let value = self.coerce_enc(v, rsid);
+                Expr::new(Ty::Enc(sid), ExprKind::SortedMapBuild { bind: t, set: it, key: k_enc, value, witness: build_w })
+            }
+        } else {
+            let insert_w: Option<u64> = match (&src, dst_w) {
+                (Shape::Tuple(_), W::Interval) => None,
+                (Shape::Tuple(_) | Shape::Record(_), W::Dynamic) => Some(0),
+                (Shape::Fcn { witness: W::Enumerated, key_variants, .. }, W::Enumerated) if key_variants.is_empty() => None,
+                (Shape::Fcn { witness: W::Interval, key_variants, .. }, W::Interval) if key_variants.is_empty() => None,
+                (Shape::Fcn { witness: W::Enumerated, key_variants, .. }, W::Dynamic) if key_variants.is_empty() => Some(1),
+                (Shape::Fcn { witness: W::Interval, key_variants, .. }, W::Dynamic) if key_variants.is_empty() => Some(0),
+                _ => return None,
+            };
+            let slots = self.slots(&src)?;
+            if slots.len() > MAX_COERCED_ENTRIES || slots.len() > max_card {
+                return None;
+            }
+            let mut acc = if insert_w == Some(1) {
+                let mut words = vec![0u64; self.words(sid) as usize];
+                *words.last_mut().unwrap() = 1;
+                Expr::new(Ty::Enc(sid), ExprKind::ConstWords(words.into()))
+            } else {
+                self.zero_enc(sid)
+            };
+            for (k, loc, sh) in slots {
+                let k_words = self.const_words(&k, ksid)?;
+                let ssid = self.sid(&sh);
+                let slot = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: xs.clone(), loc });
+                let value = self.coerce_enc(slot, rsid);
+                let plan = self.typing.sorted_map_put_plan(Ty::Enc(sid), Absent::Insert, true, insert_w)?;
+                acc = Expr::new(Ty::Enc(sid), ExprKind::SortedMapPut { base: acc, key: k_words, value, plan });
             }
             acc
         };
@@ -378,6 +698,23 @@ impl Lowerer<'_> {
     /// `x \in [d -> r]` (HIR function set with computed parts) for an
     /// encoded map `x`: `DOMAIN x = d /\ \A k \in DOMAIN x : x[k] \in r`.
     pub(super) fn map_in_fn_set_hir(&mut self, x: Expr, d: &hir::Expr, r: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
+        if let Some((key, range, max_card, _, _)) = self.sorted_map_info(x.ty) {
+            if tlx_layout::layout::bitset_universe(&key).is_some() {
+                return None;
+            }
+            let dsid = self.sid(&sorted_map_domain_shape(&key, max_card));
+            let dl = self.expr_into(d, env, st, dsid);
+            let (xs, bx) = self.share(x);
+            let dom_x = self.sorted_map_domain(xs.clone(), &key, max_card)?;
+            let same_dom = to_bool(self.typed_eq(dl, dom_x));
+            let ksid = self.sid(&key);
+            let it = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: xs.clone(), plan: None });
+            let t = self.temp(Ty::Enc(ksid));
+            let slot = self.sorted_map_get(xs, temp_ref(Ty::Enc(ksid), t), &range);
+            let m = to_bool(self.member_of(slot, r, env, st));
+            let all = Expr::new(Ty::Bool, ExprKind::Forall { bind: t, set: it, body: m });
+            return Some(let_in(bx, and(vec![same_dom, all])));
+        }
         let (key, range) = self.map_parts(x.ty)?;
         let dsid = self.sid(&map_domain_shape(&key));
         let dl = self.expr_into(d, env, st, dsid);

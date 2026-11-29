@@ -7,11 +7,11 @@
 
 use std::cmp::Ordering;
 
-use crate::layout::{FieldLoc, MapDims, SlotLayout};
+use crate::layout::{FieldLoc, MapDims, SlotLayout, SortedMapDims};
 use crate::shape::FcnWitness;
 use tlx_value::Value;
 
-use super::{Kind, LayoutNode};
+use super::{Kind, LayoutNode, MapLayout};
 
 /// Precomputed ordering invariants for a [`LayoutNode`].
 #[derive(Clone, Copy, Debug)]
@@ -66,11 +66,20 @@ impl OrderFacts {
                     has_dyn_or_ref: !dom.is_empty() && range.order.has_dyn_or_ref,
                 }
             }
-            Kind::Map { key, range, .. } => OrderFacts {
-                raw_word_order: false,
-                rank_in_tlc_order: false,
-                orbit_cmp_safe: key.order.rank_in_tlc_order && range.order.orbit_cmp_safe,
-                has_dyn_or_ref: key.order.has_dyn_or_ref || range.order.has_dyn_or_ref,
+            Kind::Map { key, range, max_card, layout, .. } => match layout {
+                MapLayout::Dense { .. } => OrderFacts {
+                    raw_word_order: false,
+                    rank_in_tlc_order: false,
+                    orbit_cmp_safe: key.order.rank_in_tlc_order && range.order.orbit_cmp_safe,
+                    has_dyn_or_ref: key.order.has_dyn_or_ref || range.order.has_dyn_or_ref,
+                },
+                MapLayout::Sorted { .. } => OrderFacts {
+                    raw_word_order: false,
+                    rank_in_tlc_order: false,
+                    orbit_cmp_safe: *max_card == 0
+                        || (range.order.orbit_cmp_safe && (key.order.raw_word_order || (*max_card <= 64 && key.order.orbit_cmp_safe))),
+                    has_dyn_or_ref: *max_card > 0 && (key.order.has_dyn_or_ref || range.order.has_dyn_or_ref),
+                },
             },
             Kind::Record { fields, .. } => OrderFacts {
                 raw_word_order: fields.iter().all(|(_, n, _)| n.order.raw_word_order),
@@ -92,10 +101,11 @@ impl OrderFacts {
             },
             Kind::Union { arms, .. } => {
                 let ordered = !arms.is_empty() && union_arms_strictly_tlc_ordered(arms);
+                let comparable = ordered || union_arms_all_comparable(arms);
                 OrderFacts {
                     raw_word_order: ordered && arms.iter().all(|a| a.order.raw_word_order),
                     rank_in_tlc_order: card.is_some() && ordered && arms.iter().all(|a| a.order.rank_in_tlc_order),
-                    orbit_cmp_safe: ordered && arms.iter().all(|a| a.order.orbit_cmp_safe),
+                    orbit_cmp_safe: comparable && arms.iter().all(|a| a.order.orbit_cmp_safe),
                     has_dyn_or_ref: arms.iter().any(|a| a.order.has_dyn_or_ref),
                 }
             }
@@ -158,7 +168,8 @@ impl LayoutNode {
             Kind::Set { elem, max_card, bitset: Some(n), .. } => cmp_set_bitset(elem, *max_card, *n, a, b),
             Kind::Set { elem, max_card, bitset: None, .. } => cmp_set_sorted(elem, *max_card, a, b),
             Kind::Fcn { dom, range, slot, .. } => cmp_fcn(dom.len(), range, *slot, a, b),
-            Kind::Map { key, range, universe, dims, .. } => cmp_map(key, range, *universe, *dims, a, b),
+            Kind::Map { key, range, layout: MapLayout::Dense { universe, dims }, .. } => cmp_map(key, range, *universe, *dims, a, b),
+            Kind::Map { key, range, layout: MapLayout::Sorted { dims }, .. } => cmp_map_sorted(key, range, *dims, a, b),
             Kind::Record { fields, .. } => cmp_locs(fields.iter().map(|(_, n, loc)| (n, *loc)), a, b),
             Kind::Tuple { elems, .. } => cmp_locs(elems.iter().map(|(n, loc)| (n, *loc)), a, b),
             Kind::Seq { elem, max_len, slot, .. } => cmp_seq(elem, *max_len, *slot, a, b),
@@ -311,6 +322,66 @@ fn cmp_map(key: &LayoutNode, range: &LayoutNode, universe: u64, dims: MapDims, a
     Some(Ordering::Equal)
 }
 
+fn cmp_map_sorted(key: &LayoutNode, range: &LayoutNode, dims: SortedMapDims, a: &[u64], b: &[u64]) -> Option<Ordering> {
+    let la = usize::try_from(a[0]).ok()?;
+    let lb = usize::try_from(b[0]).ok()?;
+    if la > dims.max_card || lb > dims.max_card {
+        return None;
+    }
+    let c = la.cmp(&lb);
+    if c != Ordering::Equal || la == 0 {
+        return Some(c);
+    }
+    let (kw, ew) = (dims.key_words, dims.entry_words());
+    if kw == 0 {
+        return None;
+    }
+    if key.order.raw_word_order {
+        for i in 0..la {
+            let o = 1 + i * ew;
+            let c = a[o..o + kw].cmp(&b[o..o + kw]);
+            if c != Ordering::Equal {
+                return Some(c);
+            }
+        }
+        for i in 0..la {
+            let vo = 1 + i * ew + kw;
+            let c = range.cmp_words(&a[vo..], &b[vo..])?;
+            if c != Ordering::Equal {
+                return Some(c);
+            }
+        }
+        return Some(Ordering::Equal);
+    }
+    if la == 1 {
+        let c = key.cmp_words(&a[1..], &b[1..])?;
+        if c != Ordering::Equal {
+            return Some(c);
+        }
+        return range.cmp_words(&a[1 + kw..], &b[1 + kw..]);
+    }
+    if la > 64 {
+        return None;
+    }
+    let mut oa = [0usize; 64];
+    let mut ob = [0usize; 64];
+    sort_elem_indices(key, &a[1..], ew, la, &mut oa[..la])?;
+    sort_elem_indices(key, &b[1..], ew, la, &mut ob[..la])?;
+    for i in 0..la {
+        let c = key.cmp_words(&a[1 + oa[i] * ew..], &b[1 + ob[i] * ew..])?;
+        if c != Ordering::Equal {
+            return Some(c);
+        }
+    }
+    for i in 0..la {
+        let c = range.cmp_words(&a[1 + oa[i] * ew + kw..], &b[1 + ob[i] * ew + kw..])?;
+        if c != Ordering::Equal {
+            return Some(c);
+        }
+    }
+    Some(Ordering::Equal)
+}
+
 fn cmp_seq_raw(max_len: usize, slot: SlotLayout, a: &[u64], b: &[u64]) -> Option<Ordering> {
     let la = usize::try_from(a[0]).ok()?;
     let lb = usize::try_from(b[0]).ok()?;
@@ -421,6 +492,21 @@ fn is_untyped_mv_in_atom(kind: &Kind, words: &[u64]) -> bool {
 /// pair of distinct arm indices `i < j`.
 fn union_arms_strictly_tlc_ordered(arms: &[LayoutNode]) -> bool {
     arms.windows(2).all(|w| cmp_static_union_arms(&w[0].kind, &w[1].kind) == Some(Ordering::Less))
+}
+
+/// Whether every pair of distinct arms `(i, j)` is statically TLC-comparable
+/// (regardless of arm-index order), so `cmp_union` always returns `Some(ord)`.
+fn union_arms_all_comparable(arms: &[LayoutNode]) -> bool {
+    !arms.is_empty()
+        && (0..arms.len()).all(|i| {
+            (i + 1..arms.len()).all(|j| {
+                cmp_static_union_arms(&arms[i].kind, &arms[j].kind).is_some()
+                    || matches!(
+                        (&arms[i].kind, &arms[j].kind),
+                        (Kind::Record { .. }, Kind::Seq { .. }) | (Kind::Seq { .. }, Kind::Record { .. })
+                    )
+            })
+        })
 }
 
 /// Whether `dom` of a `Shape::Fcn` is strictly ascending in `cmp_tlc` and

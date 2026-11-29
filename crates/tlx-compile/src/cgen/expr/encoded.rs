@@ -27,7 +27,16 @@ impl CGen<'_> {
             | ExprKind::SeqConcat { .. }
             | ExprKind::SeqAppend { .. } => self.seq_expr(e),
             // The map family (dispatched to `maps.rs`).
-            ExprKind::MapGet { .. } | ExprKind::MapPut { .. } | ExprKind::MapBuild { .. } | ExprKind::MapMerge(..) => self.map_expr(e),
+            ExprKind::MapGet { .. }
+            | ExprKind::MapPut { .. }
+            | ExprKind::MapBuild { .. }
+            | ExprKind::MapMerge(..)
+            | ExprKind::SortedMapGet { .. }
+            | ExprKind::SortedMapMember { .. }
+            | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapBuild { .. }
+            | ExprKind::SortedMapMerge(..)
+            | ExprKind::SortedMapDom(_) => self.map_expr(e),
             // The set family: bit sets, sorted sets, the ranks, the recodes, union
             // field access and the boxed builders (dispatched to `sets.rs`).
             ExprKind::BitMember { .. }

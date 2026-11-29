@@ -61,7 +61,7 @@ impl AtomOrbits {
             Shape::Fcn { dom, range, witness, key_variants } => {
                 Shape::Fcn { dom: dom.clone(), range: Box::new(self.close(range)), witness: *witness, key_variants: key_variants.clone() }
             }
-            Shape::Map { key, range, witness } => map_shape(self.close(key), self.close(range), *witness),
+            Shape::Map { key, range, max_card, witness } => map_shape(self.close(key), self.close(range), *max_card, *witness),
             Shape::Never | Shape::Bool | Shape::Int { .. } | Shape::Dyn | Shape::Ref(_) => shape.clone(),
         }
     }

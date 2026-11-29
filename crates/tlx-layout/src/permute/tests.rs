@@ -48,12 +48,17 @@ fn check_all(shape: &Shape, perm: &AtomPerm) {
 #[test]
 fn maps_permute_keys_and_values() {
     let a = atoms(&["a", "b", "c"]);
-    let m = Shape::Map { key: Box::new(a.clone()), range: Box::new(a.clone()), witness: crate::FcnWitness::Enumerated };
+    let m = Shape::Map { key: Box::new(a.clone()), range: Box::new(a.clone()), max_card: 3, witness: crate::FcnWitness::Enumerated };
     check_all(&m, &swap("a", "c"));
-    let m2 = Shape::Map { key: Box::new(Shape::Int { lo: 0, hi: 2 }), range: Box::new(a.clone()), witness: crate::FcnWitness::Enumerated };
+    let m2 = Shape::Map {
+        key: Box::new(Shape::Int { lo: 0, hi: 2 }),
+        range: Box::new(a.clone()),
+        max_card: 3,
+        witness: crate::FcnWitness::Enumerated,
+    };
     check_all(&m2, &swap("a", "b"));
     // Dynamic-witness map preserves its trailing witness word under permutation.
-    let md = Shape::Map { key: Box::new(a.clone()), range: Box::new(a.clone()), witness: crate::FcnWitness::Dynamic };
+    let md = Shape::Map { key: Box::new(a.clone()), range: Box::new(a.clone()), max_card: 3, witness: crate::FcnWitness::Dynamic };
     let perm = swap("a", "c");
     let plan = PermPlan::compile(&md, &perm).unwrap();
     let v = Value::fcn_rcd_from_pairs(vec![(mv("a"), mv("b"))]).unwrap();
@@ -65,6 +70,28 @@ fn maps_permute_keys_and_values() {
     assert_eq!(decode(&md, &dst), want);
     assert!(matches!(decode(&md, &dst), Value::Fcn(_, tlx_value::FcnDom::Enumerated)));
     assert_eq!(dst[words(&md) - 1], 1);
+
+    // Sorted map with multi-word record keys (seq field => non-dense universe) re-sorts entries under permutation.
+    let mut kfs = vec![(Sym::new("src"), a.clone()), (Sym::new("log"), Shape::Seq { elem: Box::new(a.clone()), max_len: 2 })];
+    kfs.sort_by_key(|f| f.0);
+    let skey = Shape::Record(kfs.into());
+    let smap = crate::shape::map_shape(skey, Shape::Int { lo: 0, hi: 5 }, 3, crate::FcnWitness::Enumerated);
+    assert!(matches!(crate::layout::MapRepr::of(&smap), Some(crate::layout::MapRepr::Sorted(_))));
+    let splan = PermPlan::compile(&smap, &perm).unwrap();
+    assert!(matches!(splan, PermPlan::SortedMap { .. }));
+    let mk_rec = |s: &str, l: &[&str]| {
+        Value::record(vec![(Sym::new("src"), mv(s)), (Sym::new("log"), Value::tuple(l.iter().map(|x| mv(x)).collect()))])
+    };
+    let sv = Value::fcn_rcd_from_pairs(vec![(mk_rec("a", &["a", "b"]), Value::Int(1)), (mk_rec("c", &["b"]), Value::Int(2))]).unwrap();
+    let mut ssrc = vec![0u64; words(&smap)];
+    encode(&smap, &sv, &mut ssrc).unwrap();
+    let mut sdst = vec![u64::MAX; words(&smap)];
+    splan.apply(&ssrc, &mut sdst);
+    let swant = tlx_value::ops::permute(&sv, &|m| Some(perm(&m.to_value()))).unwrap();
+    let mut swant_enc = vec![0u64; words(&smap)];
+    encode(&smap, &swant, &mut swant_enc).unwrap();
+    assert_eq!(sdst, swant_enc);
+    assert_eq!(decode(&smap, &sdst), swant);
 }
 
 #[test]
@@ -188,10 +215,32 @@ fn factor_plans_cover_compound_shapes_and_rank_maps() {
     dom.sort();
     let fcn = Shape::Fcn { dom: dom.into(), range: Box::new(a2.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
     check_factor_all(&fcn, &fg, &img);
-    let map_atom = Shape::Map { key: Box::new(a1.clone()), range: Box::new(a2.clone()), witness: FcnWitness::Enumerated };
+    let map_atom = Shape::Map { key: Box::new(a1.clone()), range: Box::new(a2.clone()), max_card: 3, witness: FcnWitness::Enumerated };
     check_factor_all(&map_atom, &fg, &img);
-    let map_pair = Shape::Map { key: Box::new(pair), range: Box::new(Shape::Int { lo: 0, hi: 1 }), witness: FcnWitness::Enumerated };
+    let map_pair =
+        Shape::Map { key: Box::new(pair), range: Box::new(Shape::Int { lo: 0, hi: 1 }), max_card: 6, witness: FcnWitness::Enumerated };
     check_factor_all(&map_pair, &fg, &img);
+    // Sorted map FactorPlan: re-sorts permuted keys and preserves witness.
+    let mut srec_fields = vec![(Sym::new("a"), a1.clone()), (Sym::new("s"), Shape::Seq { elem: Box::new(a2.clone()), max_len: 2 })];
+    srec_fields.sort_by_key(|f| f.0);
+    let smap = crate::shape::map_shape(Shape::Record(srec_fields.into()), a2.clone(), 3, FcnWitness::Dynamic);
+    assert!(matches!(crate::layout::MapRepr::of(&smap), Some(crate::layout::MapRepr::Sorted(_))));
+    let smap_plan = FactorPlan::compile(&smap, &fg).unwrap();
+    assert!(matches!(smap_plan, FactorPlan::SortedMap { .. }));
+    let smap_val = Value::fcn_rcd_from_pairs(vec![
+        (Value::record(vec![(Sym::new("a"), mv("p1")), (Sym::new("s"), Value::tuple(vec![mv("q1")]))]), mv("q2")),
+        (Value::record(vec![(Sym::new("a"), mv("p3")), (Sym::new("s"), Value::tuple(vec![]))]), mv("q1")),
+    ])
+    .unwrap();
+    let mut ssrc = vec![0u64; words(&smap)];
+    encode(&smap, &smap_val, &mut ssrc).unwrap();
+    let mut sdst = vec![u64::MAX; words(&smap)];
+    smap_plan.apply(&fg, &img, &ssrc, &mut sdst);
+    let swant = tlx_value::ops::permute(&smap_val, &|m| fg.map_atom(m, &img).cloned()).unwrap();
+    let mut swant_enc = vec![0u64; words(&smap)];
+    encode(&smap, &swant, &mut swant_enc).unwrap();
+    assert_eq!(sdst, swant_enc);
+    assert_eq!(decode(&smap, &sdst), swant);
     let u = Shape::Union(vec![a1.clone(), Shape::Record(vec![(Sym::new("n"), a2.clone())].into())].into());
     check_factor_all(&u, &fg, &img);
     // Set with Comb rank (max_card < universe) inside a bitset.
@@ -281,7 +330,7 @@ fn orbit_closure_in_nested_map_preserves_fixed_atoms_and_separate_factors() {
     let shape = |server, client| {
         let record = |name, field| Shape::Record(vec![(Sym::new(name), field)].into());
         let key = record("dest", server).join(&record("sender", client));
-        crate::shape::map_shape(key, crate::shape::set_shape(atoms(&["c1", "fixed"]), 2), FcnWitness::Enumerated)
+        crate::shape::map_shape(key, crate::shape::set_shape(atoms(&["c1", "fixed"]), 2), 8, FcnWitness::Enumerated)
     };
     let observed = shape(atoms(&["s1", "s2", "s3"]), atoms(&["c1"]));
     let group = FactorGroupSpec::new(&factors);

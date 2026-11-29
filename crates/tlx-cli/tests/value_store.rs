@@ -8,14 +8,14 @@ use std::path::Path;
 use tlx_testkit::cli::counts;
 use tlx_testkit::TempDir;
 
-/// A bag keyed by records with a sequence field (a `Dyn` shape, so a value
-/// store slot) growing by one key per step: every state's bag is a new
+/// A bag keyed by records containing an interval field (a `Dyn` shape, so a
+/// value store slot) growing by one key per step: every state's bag is a new
 /// node, so cumulative allocations grow quadratically while the live
 /// frontier is a single state (exercising multi-level GC reclamation).
 const SPEC: &str = r#"---- MODULE Store ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n
-K(i) == [id |-> i, log |-> <<i>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0
 Next == n < 1000 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1
 ====
@@ -29,7 +29,7 @@ const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 const WIDE_SPEC: &str = r#"---- MODULE WideStore ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n, branch
-K(i) == [id |-> i, log |-> <<i, i + 1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0 /\ branch = 0
 Next == \/ n < 250 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ branch' = 0
         \/ n = 250 /\ branch = 0 /\ \E b \in 1..1500 :
@@ -47,7 +47,7 @@ const WIDE_COUNTS: [&str; 2] =
 const MID_CHURN_SPEC: &str = r#"---- MODULE MidChurn ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, w, step, tag
-K(i) == [id |-> i, log |-> <<i, i + 1, i + 2>>]
+K(i) == [id |-> i, log |-> <<i, i + 1, 0..0>>]
 ConstBag == (K(999999) :> 42)
 Init == bag = ConstBag /\ w = 0 /\ step = 0 /\ tag = 0
 Next == \/ step < 120 /\ bag' = bag @@ (K(step + 1) :> step) /\ w' = 0 /\ step' = step + 1 /\ tag' = 0
@@ -94,7 +94,7 @@ const VIEW_SYM_SPEC: &str = r#"---- MODULE StoreViewSym ----
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS P
 VARIABLES bag, p, h
-K(i, owner) == [id |-> i, owner |-> owner, log |-> <<i, owner>>]
+K(i, owner) == [id |-> i, owner |-> owner, log |-> <<i, owner, 0..0>>]
 Init == bag = (K(0, CHOOSE x \in P : TRUE) :> 0) /\ p \in P /\ h = 0
 Next == /\ Cardinality(DOMAIN bag) < 6
         /\ \E q \in P :
@@ -112,7 +112,7 @@ const VIEW_SYM_CFG: &str = "CONSTANTS P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW V
 const TRACE_SPEC: &str = r#"---- MODULE StoreTrace ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n
-K(i) == [id |-> i, log |-> <<i, i + 1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0
 Next == n < 60 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1
 Inv == n < 50
@@ -125,7 +125,7 @@ const TRACE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FAL
 const MISS_SPEC: &str = r#"---- MODULE StoreMiss ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n, y
-K(i) == [id |-> i, log |-> <<i>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0 /\ y = 0
 Next == n < 80 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ y' = IF n' > 55 THEN <<"late", n'>> ELSE y
 ====
@@ -847,7 +847,7 @@ Next == \/ n < 120 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ branch' = 0
     const PRINT_VIEW_SPEC: &str = r#"---- MODULE PrintViewGc ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n
-K(i) == [id |-> i, log |-> <<i, i + 1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0
 Next == n < 280
         /\ PrintT(<<"tick", n>>)
@@ -1625,7 +1625,7 @@ fn replay_store_exhaustion_preserves_checkpoints_and_explains_missing_trace() {
     const REPLAY_BUDGET_SPEC: &str = r#"---- MODULE ReplayBudget ----
 EXTENDS Naturals, TLC, Sequences
 VARIABLES bag,n
-K(i) == [id |-> i, log |-> <<i,i+1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Batch(i) == [k \in {K(40*i+j) : j \in 1..40} |-> k.id]
 Init == /\ n=0 /\ bag=(K(0) :> 0)
 Next == /\ n < 180 /\ n'=n+1 /\ bag'=Batch(n+1)
@@ -1675,7 +1675,7 @@ Prop == []<>(n < 180)
     const TRACE_BUDGET_SPEC: &str = r#"---- MODULE TraceBudget ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES n, bag
-K(i) == [id |-> i, log |-> <<i,i+1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Small(i) == (K(0) :> 0) @@ (K(i) :> i)
 Batch(j) == [k \in {K(300*j+i) : i \in 1..300} |-> k.id]
 Init == n = 0 /\ bag = Small(0)
@@ -1849,7 +1849,7 @@ Inv == n < 80
     const ATOM_REPLAY_SPEC: &str = r#"---- MODULE AtomReplay ----
 EXTENDS Naturals, TLC, Sequences
 VARIABLES bag,n
-K(i) == [id |-> i, log |-> <<i,i+1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Batch(i) == [k \in {K(40*i+j) : j \in 1..40} |-> k.id]
 Init == /\ n=0 /\ bag=(K(0) :> 0)
 Next == /\ n < 180 /\ n'=n+1 /\ bag'=Batch(n+1)

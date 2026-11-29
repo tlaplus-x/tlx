@@ -312,7 +312,7 @@ impl<'a> Analyzer<'a> {
             let range = self.body_over_domain(body, &bound.vars, &values, env);
             return VShape::Shape(fcn_shape(values, range, witness));
         }
-        let Some((elem, _)) = domain.as_set() else { return VShape::Shape(Shape::Dyn) };
+        let Some((elem, max_card)) = domain.as_set() else { return VShape::Shape(Shape::Dyn) };
         let witness = self.domain_witness(&domain);
         let entries = match &bound.vars {
             BoundVars::Many(ls) => vec![(ls[0], Abs::Val(VShape::Shape(elem.clone())))],
@@ -324,7 +324,7 @@ impl<'a> Analyzer<'a> {
         self.push_scope(entries);
         let range = self.value(body, env).as_shape();
         self.pop_scope();
-        VShape::Shape(Shape::Map { key: Box::new(elem), range: Box::new(range), witness })
+        VShape::Shape(Shape::Map { key: Box::new(elem), range: Box::new(range), max_card, witness })
     }
 
     /// The body's shape over a finite domain: the join with the bound variable
@@ -578,8 +578,8 @@ impl<'a> Analyzer<'a> {
                 (ExceptKey::Index(_), Shape::Fcn { dom, range, witness, key_variants }) => {
                     Shape::Fcn { dom: dom.clone(), range: Box::new(range.join(&v)), witness: *witness, key_variants: key_variants.clone() }
                 }
-                (ExceptKey::Index(_), Shape::Map { key, range, witness }) => {
-                    Shape::Map { key: key.clone(), range: Box::new(range.join(&v)), witness: *witness }
+                (ExceptKey::Index(_), Shape::Map { key, range, max_card, witness }) => {
+                    Shape::Map { key: key.clone(), range: Box::new(range.join(&v)), max_card: *max_card, witness: *witness }
                 }
                 (ExceptKey::Index(_), Shape::Seq { elem, max_len }) => Shape::Seq { elem: Box::new(elem.join(&v)), max_len: *max_len },
                 _ => return VShape::Shape(Shape::Dyn),
@@ -785,11 +785,11 @@ impl<'a> Analyzer<'a> {
                 keys.sort();
                 VShape::Shape(set_shape(Shape::Atom(keys.into()), fs.len()))
             }
-            Shape::Map { key, witness, .. } => match witness {
-                FcnWitness::Enumerated => match key.cardinality() {
-                    Some(card) => VShape::Shape(set_shape((**key).clone(), usize::try_from(card).unwrap_or(usize::MAX))),
-                    None => VShape::Shape(Shape::Dyn),
-                },
+            Shape::Map { key, max_card, witness, .. } => match witness {
+                FcnWitness::Enumerated => {
+                    let card = key.cardinality().and_then(|c| usize::try_from(c).ok()).map_or(*max_card, |c| c.min(*max_card));
+                    VShape::Shape(set_shape((**key).clone(), card))
+                }
                 FcnWitness::Interval => match &**key {
                     Shape::Int { lo, hi } => VShape::Interval { lo: *lo, hi: *hi },
                     _ => VShape::Shape(Shape::Dyn),

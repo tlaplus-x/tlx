@@ -154,6 +154,22 @@ impl<'a> Check<'a> {
                 require(plan.width() == width, "ordered iteration plan width mismatch")?;
                 Ok(ty)
             }
+            ExprKind::SortedMapKeys { map, plan } => {
+                self.expr(map)?;
+                let s = self.shape(map.ty)?;
+                let Some(dims) = crate::types::sorted_map_dims(s) else {
+                    return Err("sorted map key iteration on non-sorted map".into());
+                };
+                let Shape::Map { key, .. } = s else { unreachable!() };
+                let kty = self.shape_ty(key)?;
+                let width = self.width(kty)?;
+                require(width == dims.key_words, "sorted map key width mismatch")?;
+                if let Some(p) = plan {
+                    let checked = crate::encoded_order::CheckedPlan::new_tree(p, key)?;
+                    require(checked.width() == width, "sorted map key order plan width mismatch")?;
+                }
+                Ok(kty)
+            }
             _ => {
                 self.expr(e)?;
                 if e.ty == Ty::Val {
@@ -659,7 +675,9 @@ impl<'a> Check<'a> {
             MapGet { base, rank } | MapPut { base, rank, .. } => {
                 self.expr(base)?;
                 self.expect(rank, Ty::Int)?;
-                let Shape::Map { range, witness, .. } = self.shape(base.ty)? else {
+                let s = self.shape(base.ty)?;
+                require(crate::types::map_dims(s).is_some(), "dense map operation on non-dense map")?;
+                let Shape::Map { range, witness, .. } = s else {
                     return Err("map operation on non-map".into());
                 };
                 if let MapPut { value, plan, .. } = &*e.kind {
@@ -677,7 +695,9 @@ impl<'a> Check<'a> {
                 }
             }
             MapBuild { bind, set, rank, value, witness: w } => {
-                let Shape::Map { range, witness, .. } = self.shape(e.ty)? else {
+                let s = self.shape(e.ty)?;
+                require(crate::types::map_dims(s).is_some(), "dense map construction on non-dense map")?;
+                let Shape::Map { range, witness, .. } = s else {
                     return Err("map construction result is not a map".into());
                 };
                 require(w.is_some() == (*witness == tlx_layout::FcnWitness::Dynamic), "map build dynamic witness mismatch")?;
@@ -690,12 +710,81 @@ impl<'a> Check<'a> {
                 })
             }
             MapMerge(a, b) => {
-                let Shape::Map { witness, .. } = self.shape(e.ty)? else {
+                let s = self.shape(e.ty)?;
+                require(crate::types::map_dims(s).is_some(), "dense map merge on non-dense map")?;
+                let Shape::Map { witness, .. } = s else {
                     return Err("map merge result is not a map".into());
                 };
                 require(*witness != tlx_layout::FcnWitness::Interval, "map merge into interval map")?;
                 self.expect(a, e.ty)?;
                 self.expect(b, e.ty)
+            }
+            SortedMapGet { base, key } => {
+                self.expr(base)?;
+                let s = self.shape(base.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map get on non-sorted map")?;
+                let Shape::Map { key: ks, range, .. } = s else { unreachable!() };
+                self.expect(key, self.shape_ty(ks)?)?;
+                same(e.ty, self.shape_ty(range)?)
+            }
+            SortedMapMember { base, key } => {
+                same(e.ty, Ty::Bool)?;
+                self.expr(base)?;
+                let s = self.shape(base.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map member on non-sorted map")?;
+                let Shape::Map { key: ks, .. } = s else { unreachable!() };
+                self.expect(key, self.shape_ty(ks)?)
+            }
+            SortedMapPut { base, key, value, plan } => {
+                self.expr(base)?;
+                same(e.ty, base.ty)?;
+                let s = self.shape(base.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map put on non-sorted map")?;
+                let Shape::Map { key: ks, range, witness, .. } = s else { unreachable!() };
+                if plan.inserts() {
+                    let want_dyn = *witness == tlx_layout::FcnWitness::Dynamic;
+                    require(plan.insert_witness.is_some() == want_dyn, "sorted map put dynamic witness mismatch")?;
+                    require(plan.insert_witness.is_none_or(|w| w <= 1), "invalid sorted map put witness value")?;
+                } else {
+                    require(plan.insert_witness.is_none(), "sorted map put unchanged carries insert witness")?;
+                    require(!plan.overwrite, "sorted map put unchanged sets overwrite")?;
+                }
+                self.expect(key, self.shape_ty(ks)?)?;
+                self.expect(value, self.shape_ty(range)?)
+            }
+            SortedMapBuild { bind, set, key, value, witness: w } => {
+                let s = self.shape(e.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map build on non-sorted map")?;
+                let Shape::Map { key: ks, range, witness, .. } = s else { unreachable!() };
+                require(w.is_some() == (*witness == tlx_layout::FcnWitness::Dynamic), "sorted map build dynamic witness mismatch")?;
+                require(w.is_none_or(|v| v <= 1), "invalid sorted map build witness value")?;
+                let kty = self.shape_ty(ks)?;
+                let rty = self.shape_ty(range)?;
+                let ty = self.source(set)?;
+                self.bind(*bind, ty, |c| {
+                    c.expect(key, kty)?;
+                    c.expect(value, rty)
+                })
+            }
+            SortedMapMerge(a, b) => {
+                let s = self.shape(e.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map merge on non-sorted map")?;
+                let Shape::Map { witness, .. } = s else { unreachable!() };
+                require(*witness != tlx_layout::FcnWitness::Interval, "sorted map merge into interval map")?;
+                self.expect(a, e.ty)?;
+                self.expect(b, e.ty)
+            }
+            SortedMapDom(m) => {
+                self.expr(m)?;
+                let s = self.shape(m.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map domain on non-sorted map")?;
+                let Shape::Map { key, max_card, witness, .. } = s else { unreachable!() };
+                require(*witness == tlx_layout::FcnWitness::Enumerated, "sorted map domain requires enumerated witness")?;
+                let Shape::Set { elem, max_card: smc } = self.shape(e.ty)? else {
+                    return Err("sorted map domain result is not a set".into());
+                };
+                require(bitset_universe(elem).is_none(), "sorted map domain result must be sorted-array set")?;
+                require(elem == key && smc == max_card, "sorted map domain set shape mismatch")
             }
             Enabled(s) => {
                 same(e.ty, Ty::Bool)?;
@@ -748,7 +837,9 @@ impl<'a> Check<'a> {
                 Ok(())
             }
             Fail(_) => Ok(()),
-            ConstElems { .. } | IntRange(..) | Subsets(_) | OrderedSet { .. } => Err("iteration source used as a value".into()),
+            ConstElems { .. } | IntRange(..) | Subsets(_) | OrderedSet { .. } | SortedMapKeys { .. } => {
+                Err("iteration source used as a value".into())
+            }
         }
     }
     fn stmt(&mut self, s: &Stmt) -> Result {

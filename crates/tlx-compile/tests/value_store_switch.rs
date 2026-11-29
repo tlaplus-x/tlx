@@ -19,13 +19,13 @@ use tlx_runtime::{AfterCommit, CheckpointConfig, Checkpointer, Options, Outcome,
 use tlx_testkit::spec::{load, run_mode, Mode};
 use tlx_testkit::TempDir;
 
-/// A bag keyed by records with a sequence field: the key universe has no
-/// fixed bound, so the slot's shape has a `Dyn` part and the store holds
-/// it. Every step adds one key, so the states' bags are all new nodes.
+/// A bag keyed by records containing an interval field (a `Dyn` shape, so the
+/// store holds it). Every step adds one key, so the states' bags are all new
+/// nodes.
 const BAG: &str = r#"---- MODULE Bag ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n
-K(i) == [id |-> i, log |-> <<i>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0
 Next == n < 1000 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1
 ====
@@ -38,7 +38,7 @@ Next == n < 1000 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1
 const WIDE_BAG: &str = r#"---- MODULE WideBag ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, n, branch
-K(i) == [id |-> i, log |-> <<i, i + 1>>]
+K(i) == [id |-> i, log |-> <<i, 0..0>>]
 Init == bag = (K(0) :> 0) /\ n = 0 /\ branch = 0
 Next == \/ n < 250 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ branch' = 0
         \/ n = 250 /\ branch = 0 /\ \E b \in 1..1500 :
@@ -54,7 +54,7 @@ Next == \/ n < 250 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ branch' = 0
 const MID_LEVEL_CHURN: &str = r#"---- MODULE MidLevelChurn ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES bag, w, step, tag
-K(i) == [id |-> i, log |-> <<i, i + 1, i + 2>>]
+K(i) == [id |-> i, log |-> <<i, i + 1, 0..0>>]
 ConstBag == (K(999999) :> 42)
 Init == bag = ConstBag /\ w = 0 /\ step = 0 /\ tag = 0
 Next == \/ step < 120 /\ bag' = bag @@ (K(step + 1) :> step) /\ w' = 0 /\ step' = step + 1 /\ tag' = 0

@@ -93,8 +93,10 @@ pub const MAX_UNION_ARMS: usize = 8;
 /// Most tuple arms (of different lengths) kept apart in a union; more
 /// become one `Seq`.
 pub const MAX_TUPLE_ARMS: usize = 4;
-/// Largest encoding of a `Map` (presence bitset and slots), in words.
+/// Largest encoding of a dense `Map` (presence bitset and slots), in words.
 pub const MAX_MAP_WORDS: usize = 4096;
+/// Largest encoding of a sorted-entries `Map`, in words.
+pub const MAX_SORTED_MAP_WORDS: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub enum Shape {
@@ -129,15 +131,20 @@ pub enum Shape {
         /// Empty in the common case (zero extra words).
         key_variants: Arc<[(usize, Arc<[Value]>)]>,
     },
-    /// Functions whose domain varies over subsets of the finite universe of
-    /// `key` (bags, functions on `0..n` with a variable `n`, ...): a
-    /// presence bitset over the universe, then one `range` slot per
-    /// universe element (all zero when absent), followed by one trailing
-    /// witness word when `witness == FcnWitness::Dynamic`. Keys are enumerated
-    /// in TLC order (see `map_key_ok`).
+    /// Functions whose domain varies over subsets of `key` (bags, functions on
+    /// `0..n` with a variable `n`, sparse message maps, ...) with at most
+    /// `max_card` entries:
+    /// - when `key` has a compact finite universe in TLC order (`dense_map_dims`),
+    ///   encoded as a presence bitset plus one `range` slot per key rank;
+    /// - otherwise, encoded as a length word plus `max_card` entries sorted
+    ///   lexicographically by canonical `key` words (`SortedMapDims`),
+    ///   zero-padded past `len`.
+    ///
+    /// Followed by one trailing witness word when `witness == FcnWitness::Dynamic`.
     Map {
         key: Box<Shape>,
         range: Box<Shape>,
+        max_card: usize,
         witness: FcnWitness,
     },
     /// Records with a fixed set of fields (sorted by `Sym` order).
@@ -172,9 +179,10 @@ impl PartialEq for Shape {
                 Shape::Fcn { dom: d1, range: r1, witness: w1, key_variants: kv1 },
                 Shape::Fcn { dom: d2, range: r2, witness: w2, key_variants: kv2 },
             ) => w1 == w2 && r1 == r2 && fcn_dom_exact_eq(d1, kv1, d2, kv2),
-            (Shape::Map { key: k1, range: r1, witness: w1 }, Shape::Map { key: k2, range: r2, witness: w2 }) => {
-                w1 == w2 && k1 == k2 && r1 == r2
-            }
+            (
+                Shape::Map { key: k1, range: r1, max_card: m1, witness: w1 },
+                Shape::Map { key: k2, range: r2, max_card: m2, witness: w2 },
+            ) => m1 == m2 && w1 == w2 && k1 == k2 && r1 == r2,
             (Shape::Record(a), Shape::Record(b)) => a == b,
             (Shape::Tuple(a), Shape::Tuple(b)) | (Shape::Union(a), Shape::Union(b)) => a == b,
             (Shape::Seq { elem: e1, max_len: m1 }, Shape::Seq { elem: e2, max_len: m2 }) => m1 == m2 && e1 == e2,
@@ -216,9 +224,10 @@ impl std::hash::Hash for Shape {
                     }
                 }
             }
-            Shape::Map { key, range, witness } => {
+            Shape::Map { key, range, max_card, witness } => {
                 key.hash(state);
                 range.hash(state);
+                max_card.hash(state);
                 witness.hash(state);
             }
             Shape::Record(fs) => fs.hash(state),
@@ -291,7 +300,9 @@ impl Shape {
             Shape::Fcn { dom, range, witness, key_variants } => {
                 Shape::Fcn { dom: dom.clone(), range: Box::new(range.homogenize()), witness: *witness, key_variants: key_variants.clone() }
             }
-            Shape::Map { key, range, witness } => Shape::Map { key: key.clone(), range: Box::new(range.homogenize()), witness: *witness },
+            Shape::Map { key, range, max_card, witness } => {
+                Shape::Map { key: key.clone(), range: Box::new(range.homogenize()), max_card: *max_card, witness: *witness }
+            }
             Shape::Record(fs) => Shape::Record(fs.iter().map(|(k, f)| (*k, f.homogenize())).collect()),
             Shape::Union(arms) => Shape::Union(arms.iter().map(Shape::homogenize).collect()),
             Shape::Tuple(es) => {
@@ -355,9 +366,9 @@ fn join_same(a: &Shape, b: &Shape) -> Shape {
         }
         (Shape::Fcn { .. } | Shape::Map { .. }, Shape::Fcn { .. } | Shape::Map { .. }) => {
             // Functions with different domains: a map over the union.
-            let (k1, r1, w1) = map_view(a);
-            let (k2, r2, w2) = map_view(b);
-            map_shape(k1.join(&k2), r1.join(&r2), w1.join(w2))
+            let (k1, r1, m1, w1) = map_view(a);
+            let (k2, r2, m2, w2) = map_view(b);
+            map_shape(k1.join(&k2), r1.join(&r2), m1.max(m2), w1.join(w2))
         }
         (Shape::Record(x), Shape::Record(y)) => Shape::Record(x.iter().zip(y.iter()).map(|(p, q)| (p.0, p.1.join(&q.1))).collect()),
         (Shape::Tuple(x), Shape::Tuple(y)) if x.len() == y.len() => Shape::Tuple(x.iter().zip(y.iter()).map(|(p, q)| p.join(q)).collect()),
@@ -417,13 +428,16 @@ fn tuple_alternatives(tuples: &[Shape]) -> bool {
         })
 }
 
-/// Key, range and witness of a function or map shape.
-fn map_view(s: &Shape) -> (Shape, Shape, FcnWitness) {
+/// Key, range, max cardinality and witness of a function or map shape.
+fn map_view(s: &Shape) -> (Shape, Shape, usize, FcnWitness) {
     match s {
-        Shape::Fcn { dom, range, witness, key_variants } => {
-            (join_all(dom.iter().chain(key_variants.iter().flat_map(|(_, vs)| vs.iter())).map(Shape::of)), (**range).clone(), *witness)
-        }
-        Shape::Map { key, range, witness } => ((**key).clone(), (**range).clone(), *witness),
+        Shape::Fcn { dom, range, witness, key_variants } => (
+            join_all(dom.iter().chain(key_variants.iter().flat_map(|(_, vs)| vs.iter())).map(Shape::of)),
+            (**range).clone(),
+            dom.len(),
+            *witness,
+        ),
+        Shape::Map { key, range, max_card, witness } => ((**key).clone(), (**range).clone(), *max_card, *witness),
         _ => unreachable!("map_view on {s:?}"),
     }
 }
@@ -553,11 +567,11 @@ pub fn fcn_dom_matches_exact(ps: &[(Value, Value)], dom: &[Value], key_variants:
     match_fcn_keys_exact(ps.iter().map(|(k, _)| k), dom, key_variants, |_, _| {})
 }
 
-/// Keys whose rank order is TLC's value order (so a map's domain is
+/// Keys whose rank order is TLC's value order (so a dense map's domain is
 /// enumerated like TLC's). (`order_safe` in tlx-compile's lowering also
-/// accepts unions of tuples, which TLC orders by length first; map keys do
-/// not, which keeps the choice of map shapes as it is.)
-fn map_key_ok(s: &Shape) -> bool {
+/// accepts unions of tuples, which TLC orders by length first; dense map keys
+/// do not, which keeps the choice of dense map shapes as it is.)
+pub(crate) fn map_key_ok(s: &Shape) -> bool {
     match s {
         _ if s.is_scalar() => true,
         Shape::Record(fs) => fs.iter().all(|(_, f)| map_key_ok(f)),
@@ -567,27 +581,61 @@ fn map_key_ok(s: &Shape) -> bool {
     }
 }
 
-/// `Map { key, range, witness }` if it has a compact encoding, else `Dyn`.
-pub fn map_shape(key: Shape, range: Shape, witness: FcnWitness) -> Shape {
-    use crate::decisions::{note, summary};
-    let Some(u) = crate::layout::bitset_universe(&key) else {
-        note(|| format!("Dyn: function keys {} have no finite universe of at most 4096 values", summary(&key)));
-        return Shape::Dyn;
+/// Keys accepted by a bounded sorted `Shape::Map`: any non-`Never` shape
+/// without `Dyn`, `Ref`, or dynamic witnesses, and without heterogeneous
+/// top-level unions (so keys do not mix incomparable TLA+ kinds such as `Int`
+/// and `Str`, preserving `Map` witness canonicality).
+pub(crate) fn sorted_map_key_ok(s: &Shape) -> bool {
+    let shape_ok = match s {
+        Shape::Never | Shape::Dyn | Shape::Ref(_) => false,
+        Shape::Union(arms) => {
+            !arms.is_empty() && (arms.iter().all(|a| matches!(a, Shape::Record(_))) || arms.iter().all(|a| matches!(a, Shape::Tuple(_))))
+        }
+        _ => true,
     };
-    let w = crate::layout::MapDims::new(u as usize, crate::pack::SlotLayout::of(&range)).words() + witness.extra_words();
-    if !map_key_ok(&key) || w > MAX_MAP_WORDS || range == Shape::Dyn {
+    shape_ok && !s.has_dynamic_witness() && !crate::layout::has_ref(s)
+}
+
+/// `Map { key, range, max_card, witness }` if it has a compact encoding
+/// (dense bitset+slots when `dense_map_dims` fits, else bounded sorted
+/// key-value entries within `MAX_SORTED_MAP_WORDS`), else `Dyn`.
+pub fn map_shape(key: Shape, range: Shape, max_card: usize, witness: FcnWitness) -> Shape {
+    use crate::decisions::{note, summary};
+    if range == Shape::Dyn || crate::layout::has_ref(&range) {
+        note(|| format!("Dyn: function values are Dyn (keys {})", summary(&key)));
+        return Shape::Dyn;
+    }
+    if crate::layout::dense_map_dims(&key, &range, witness).is_some() {
+        return Shape::Map { key: Box::new(key), range: Box::new(range), max_card, witness };
+    }
+    if range == Shape::Never || !sorted_map_key_ok(&key) {
         note(|| {
-            if !map_key_ok(&key) {
-                format!("Dyn: function keys {} have no encoding in TLC order (universe {u})", summary(&key))
-            } else if w > MAX_MAP_WORDS {
-                format!("Dyn: map of {u} keys to {} needs {w} words, more than {MAX_MAP_WORDS}", summary(&range))
+            if key.has_dynamic_witness() {
+                format!("Dyn: function keys {} carry dynamic witnesses", summary(&key))
             } else {
-                format!("Dyn: function values are Dyn (keys {})", summary(&key))
+                format!("Dyn: function keys {} have no bounded sorted encoding", summary(&key))
             }
         });
         return Shape::Dyn;
     }
-    Shape::Map { key: Box::new(key), range: Box::new(range), witness }
+    let kw = crate::layout::words(&key);
+    if kw == 0 {
+        note(|| format!("Dyn: function keys {} have zero-width encoding", summary(&key)));
+        return Shape::Dyn;
+    }
+    let rw = crate::layout::words(&range);
+    let w = crate::layout::SortedMapDims::new(max_card, kw, rw).words().saturating_add(witness.extra_words());
+    if w > MAX_SORTED_MAP_WORDS {
+        note(|| {
+            format!(
+                "Dyn: sorted map of up to {max_card} {} keys to {} needs {w} words, more than {MAX_SORTED_MAP_WORDS}",
+                summary(&key),
+                summary(&range)
+            )
+        });
+        return Shape::Dyn;
+    }
+    Shape::Map { key: Box::new(key), range: Box::new(range), max_card, witness }
 }
 
 /// Whether a value of the tuple / sequence or record shape `a` can equal
@@ -603,42 +651,46 @@ fn equal_values_possible(a: &Shape, b: &Shape) -> bool {
         (Shape::Tuple(es), Shape::Map { .. }) | (Shape::Map { .. }, Shape::Tuple(es)) if es.is_empty() => return true,
         _ => {}
     }
-    let keys = match b {
+    let (has_int, has_str) = match b {
         Shape::Fcn { dom, .. } => match dom.first() {
             None => return is_seq_like(a),
-            Some(Value::Int(_)) => KeyKind::Int,
-            Some(Value::Str(_)) => KeyKind::Str,
+            Some(Value::Int(_)) => (true, false),
+            Some(Value::Str(_)) => (false, true),
             _ => return false,
         },
-        Shape::Map { key, .. } => match &**key {
-            Shape::Int { .. } => KeyKind::Int,
-            Shape::Atom(u) if u.iter().any(|k| matches!(k, Value::Str(_))) => KeyKind::Str,
-            _ => return false,
-        },
+        Shape::Map { key, .. } => {
+            let mut int = false;
+            let mut str_k = false;
+            for arm in arms_of(key) {
+                match arm {
+                    Shape::Int { .. } => int = true,
+                    Shape::Atom(u) if u.iter().any(|k| matches!(k, Value::Str(_))) => str_k = true,
+                    _ => {}
+                }
+            }
+            (int, str_k)
+        }
         _ => return false,
     };
     match a {
-        Shape::Tuple(_) | Shape::Seq { .. } => keys == KeyKind::Int,
-        Shape::Record(_) => keys == KeyKind::Str,
+        Shape::Tuple(_) | Shape::Seq { .. } => has_int,
+        Shape::Record(_) => has_str,
         _ => false,
     }
 }
 
-#[derive(PartialEq)]
-enum KeyKind {
-    Int,
-    Str,
-}
-
-/// Key, range and witness of a tuple, sequence, record, function or map shape seen as a map.
-fn fcn_view(s: &Shape) -> (Shape, Shape, FcnWitness) {
+/// Key, range, max cardinality and witness of a tuple, sequence, record, function or map shape seen as a map.
+fn fcn_view(s: &Shape) -> (Shape, Shape, usize, FcnWitness) {
     match s {
-        Shape::Record(fs) => {
-            (join_all(fs.iter().map(|(k, _)| Shape::of(&Value::Str(*k)))), join_all(fs.iter().map(|(_, f)| f.clone())), FcnWitness::Dynamic)
-        }
+        Shape::Record(fs) => (
+            join_all(fs.iter().map(|(k, _)| Shape::of(&Value::Str(*k)))),
+            join_all(fs.iter().map(|(_, f)| f.clone())),
+            fs.len(),
+            FcnWitness::Dynamic,
+        ),
         Shape::Tuple(_) | Shape::Seq { .. } => {
             let (e, n) = seq_view(s);
-            (if n == 0 { Shape::Never } else { Shape::Int { lo: 1, hi: n as i64 } }, e, FcnWitness::Interval)
+            (if n == 0 { Shape::Never } else { Shape::Int { lo: 1, hi: n as i64 } }, e, n, FcnWitness::Interval)
         }
         _ => map_view(s),
     }
@@ -664,9 +716,9 @@ fn merge_equal_arms(arms: &mut Vec<Shape>) -> bool {
         let pair =
             (0..arms.len()).find_map(|i| (0..arms.len()).find(|&j| j != i && equal_values_possible(&arms[i], &arms[j])).map(|j| (i, j)));
         let Some((i, j)) = pair else { return true };
-        let (k1, r1, w1) = fcn_view(&arms[i]);
-        let (k2, r2, w2) = fcn_view(&arms[j]);
-        let merged = match map_shape(k1.join(&k2), r1.join(&r2), w1.join(w2)) {
+        let (k1, r1, m1, w1) = fcn_view(&arms[i]);
+        let (k2, r2, m2, w2) = fcn_view(&arms[j]);
+        let merged = match map_shape(k1.join(&k2), r1.join(&r2), m1.max(m2), w1.join(w2)) {
             Shape::Dyn => match (&arms[i], &arms[j]) {
                 (Shape::Record(fs), Shape::Fcn { dom, range, .. }) | (Shape::Fcn { dom, range, .. }, Shape::Record(fs))
                     if fcn_dom_matches_record(dom, fs) =>
@@ -902,13 +954,13 @@ impl Shape {
             }
             (s @ (Shape::Tuple(_) | Shape::Seq { .. }), m @ (Shape::Fcn { .. } | Shape::Map { .. }))
             | (m @ (Shape::Fcn { .. } | Shape::Map { .. }), s @ (Shape::Tuple(_) | Shape::Seq { .. })) => {
-                let (k, r, w) = map_view(m);
+                let (k, r, mc, w) = map_view(m);
                 let (e, n) = seq_view(s);
                 let w = w.join(FcnWitness::Interval);
                 if n == 0 {
-                    return map_shape(k, r, w);
+                    return map_shape(k, r, mc, w);
                 }
-                let j = map_shape(k.join(&Shape::Int { lo: 1, hi: n as i64 }), r.join(&e), w);
+                let j = map_shape(k.join(&Shape::Int { lo: 1, hi: n as i64 }), r.join(&e), mc.max(n), w);
                 if j != Shape::Dyn || equal_values_possible(s, m) {
                     return j;
                 }
@@ -1019,12 +1071,17 @@ impl Shape {
                 }
                 checked_pow(range.cardinality()?, dom.len())
             }
-            // Sum over domains D of |range|^|D| = (|range| + 1)^|universe|.
-            Shape::Map { key, range, witness } => {
-                if *witness == FcnWitness::Dynamic {
+            // Sum over domains D of |range|^|D| = (|range| + 1)^|universe|
+            // (dense maps admitting every subset of their finite key universe).
+            Shape::Map { key, range, max_card, witness } => {
+                if *witness == FcnWitness::Dynamic || crate::layout::dense_map_dims(key, range, *witness).is_none() {
                     return None;
                 }
-                checked_pow(range.cardinality()?.checked_add(1)?, usize::try_from(key.cardinality()?).ok()?)
+                let u = key.cardinality()?;
+                if (*max_card as u64) < u {
+                    return None;
+                }
+                checked_pow(range.cardinality()?.checked_add(1)?, usize::try_from(u).ok()?)
             }
             Shape::Record(fs) => fs.iter().try_fold(1u64, |acc, f| acc.checked_mul(f.1.cardinality()?)),
             Shape::Tuple(es) => es.iter().try_fold(1u64, |acc, e| acc.checked_mul(e.cardinality()?)),
@@ -1103,12 +1160,15 @@ impl Shape {
             (Shape::Record(fs), Value::Record(vs)) => {
                 fs.len() == vs.len() && fs.iter().zip(vs.iter()).all(|(f, x)| f.0 == x.0 && f.1.contains_impl::<SEMANTIC>(&x.1))
             }
-            (Shape::Map { key, range, witness }, _) => {
+            (Shape::Map { key, range, max_card, witness }, _) => {
                 if !(SEMANTIC || witness.accepts_map_value(v)) {
                     return false;
                 }
                 match fcn_pairs(v) {
-                    Some(ps) => ps.iter().all(|(k, x)| key.contains_impl::<SEMANTIC>(k) && range.contains_impl::<SEMANTIC>(x)),
+                    Some(ps) => {
+                        ps.len() <= *max_card
+                            && ps.iter().all(|(k, x)| key.contains_impl::<SEMANTIC>(k) && range.contains_impl::<SEMANTIC>(x))
+                    }
                     None => false,
                 }
             }
@@ -1221,11 +1281,13 @@ mod tests {
         let atom_map = Shape::Map {
             key: Box::new(Shape::Atom(Arc::from([Value::Str(Sym::new("a"))]))),
             range: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            max_card: 1,
             witness: FcnWitness::Enumerated,
         };
         let atom_map_dyn = Shape::Map {
             key: Box::new(Shape::Atom(Arc::from([Value::Str(Sym::new("a"))]))),
             range: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            max_card: 1,
             witness: FcnWitness::Dynamic,
         };
         let seq = Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_len: 2 };

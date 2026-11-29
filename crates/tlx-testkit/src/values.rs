@@ -66,21 +66,38 @@ fn gen(s: &Shape, rng: &mut Rng) -> Value {
                 .collect();
             witness.decode_fcn(pairs, || u64::from(!rng.chance(1, 2)))
         }
-        Shape::Map { key, range, witness } => {
-            let u = key.cardinality().expect("map keys have a finite universe");
-            let dense = rng.below(4);
-            let mut pairs: Vec<(Value, Value)> = Vec::new();
-            for r in 0..u {
-                let present = match dense {
-                    0 => false,
-                    1 => true,
-                    _ => rng.chance(1, 2),
-                };
-                if present {
-                    pairs.push((layout::unrank(key, r), random_value(range, rng)));
+        Shape::Map { key, range, max_card, witness } => {
+            if let Some(dims) = layout::dense_map_dims(key, range, *witness) {
+                let u = dims.universe;
+                let dense = rng.below(4);
+                let mut pairs: Vec<(Value, Value)> = Vec::new();
+                for r in 0..u {
+                    let present = match dense {
+                        0 => false,
+                        1 => true,
+                        _ => rng.chance(1, 2),
+                    };
+                    if present && pairs.len() < *max_card {
+                        pairs.push((layout::unrank(key, r as u64), random_value(range, rng)));
+                    }
                 }
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                witness.decode_map(pairs, || u64::from(!rng.chance(1, 2)))
+            } else {
+                let card = key.cardinality().map_or(usize::MAX, |c| c.min(usize::MAX as u64) as usize);
+                let n = size((*max_card).min(card), rng);
+                let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(n);
+                let mut attempts = 0;
+                while pairs.len() < n && attempts < 8 * n + 8 {
+                    attempts += 1;
+                    let k = random_value(key, rng);
+                    if !pairs.iter().any(|(ek, _)| *ek == k) {
+                        pairs.push((k, random_value(range, rng)));
+                    }
+                }
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                witness.decode_map(pairs, || u64::from(!rng.chance(1, 2)))
             }
-            witness.decode_map(pairs, || u64::from(!rng.chance(1, 2)))
         }
         Shape::Record(fs) => Value::record(fs.iter().map(|(k, f)| (*k, random_value(f, rng))).collect()),
         Shape::Tuple(es) => Value::tuple(es.iter().map(|e| random_value(e, rng)).collect()),

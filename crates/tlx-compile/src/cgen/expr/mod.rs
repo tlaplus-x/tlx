@@ -93,9 +93,11 @@ impl CGen<'_> {
                 _ => return no("boxed constant"),
             },
             ExprKind::ConstWords(w) => self.static_words(w),
-            ExprKind::ConstElems { .. } | ExprKind::IntRange(..) | ExprKind::Subsets(_) | ExprKind::OrderedSet { .. } => {
-                return no("iteration source outside iteration")
-            }
+            ExprKind::ConstElems { .. }
+            | ExprKind::IntRange(..)
+            | ExprKind::Subsets(_)
+            | ExprKind::OrderedSet { .. }
+            | ExprKind::SortedMapKeys { .. } => return no("iteration source outside iteration"),
             ExprKind::Call { func, args } => {
                 if !self.fn_native.get(*func as usize).copied().unwrap_or(false) {
                     return no("call of a function that is not native");
@@ -291,6 +293,12 @@ impl CGen<'_> {
             | ExprKind::MapPut { .. }
             | ExprKind::MapBuild { .. }
             | ExprKind::MapMerge { .. }
+            | ExprKind::SortedMapGet { .. }
+            | ExprKind::SortedMapMember { .. }
+            | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapBuild { .. }
+            | ExprKind::SortedMapMerge { .. }
+            | ExprKind::SortedMapDom(_)
             | ExprKind::SortedMember { .. }
             | ExprKind::Recode { .. }
             | ExprKind::RankUnion { .. }
@@ -338,6 +346,11 @@ impl CGen<'_> {
     fn map_dims(&self, ty: Ty) -> R<MapDims> {
         let Ty::Enc(sid) = ty else { return no("boxed map") };
         crate::types::map_dims(self.ty.shape(sid)).ok_or(Unsupported("not a map shape".into()))
+    }
+
+    fn sorted_map_dims(&self, ty: Ty) -> R<tlx_layout::layout::SortedMapDims> {
+        let Ty::Enc(sid) = ty else { return no("boxed map") };
+        crate::types::sorted_map_dims(self.ty.shape(sid)).ok_or(Unsupported("not a sorted map shape".into()))
     }
 
     /// Slot index of a function argument (out of domain = runtime error).

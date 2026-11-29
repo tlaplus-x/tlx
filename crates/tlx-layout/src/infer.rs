@@ -134,12 +134,12 @@ fn cap_strings(s: &Shape, hints: &Hints) -> Option<Shape> {
         Shape::Fcn { dom, range, witness, key_variants } => {
             Some(Shape::Fcn { dom: dom.clone(), range: Box::new(cap(range)?), witness: *witness, key_variants: key_variants.clone() })
         }
-        Shape::Map { key, range, witness } => {
+        Shape::Map { key, range, max_card, witness } => {
             let (k, r) = (cap(key), cap(range));
             if k.is_none() && r.is_none() {
                 return None;
             }
-            Some(crate::shape::map_shape(k.unwrap_or_else(|| (**key).clone()), r.unwrap_or_else(|| (**range).clone()), *witness))
+            Some(crate::shape::map_shape(k.unwrap_or_else(|| (**key).clone()), r.unwrap_or_else(|| (**range).clone()), *max_card, *witness))
         }
         Shape::Record(fs) => {
             let capped: Vec<Option<Shape>> = fs.iter().map(|(_, f)| cap(f)).collect();
@@ -241,8 +241,8 @@ fn escalate(old: &Shape, new: &Shape, hints: &Hints, prior: u32, value: bool) ->
             witness: *witness,
             key_variants: key_variants.clone(),
         },
-        (Shape::Map { key: k1, range: r1, .. }, Shape::Map { key: k2, range: r2, witness }) => {
-            crate::shape::map_shape(escalate(k1, k2, hints, prior, false), escalate(r1, r2, hints, prior, true), *witness)
+        (Shape::Map { key: k1, range: r1, .. }, Shape::Map { key: k2, range: r2, max_card, witness }) => {
+            crate::shape::map_shape(escalate(k1, k2, hints, prior, false), escalate(r1, r2, hints, prior, true), *max_card, *witness)
         }
         (Shape::Record(f1), Shape::Record(f2)) if f1.len() == f2.len() => {
             Shape::Record(f1.iter().zip(f2.iter()).map(|(a, b)| (b.0, escalate(&a.1, &b.1, hints, prior, value))).collect())
@@ -380,6 +380,30 @@ fn extend_atoms(u: &Arc<[Value]>, hints: &Hints) -> Arc<[Value]> {
     Arc::from(all)
 }
 
+/// Build a `Shape::Map` with appropriate cardinality headroom:
+/// - dense maps admit every subset of their key universe (`max_card = u`);
+/// - sorted maps grow `max_card` via `grow_len` when `grow_card` is set,
+///   clamped to the key universe (if finite) and to `MAX_SORTED_MAP_WORDS`
+///   whenever `max_card` itself fits.
+fn map_with_headroom(key: Shape, range: Shape, max_card: usize, witness: crate::FcnWitness, grow_card: bool) -> Shape {
+    if let Some(d) = crate::layout::dense_map_dims(&key, &range, witness) {
+        return crate::shape::map_shape(key, range, d.universe, witness);
+    }
+    let mut m = if grow_card { grow_len(max_card) } else { max_card };
+    if let Some(n) = key.cardinality() {
+        m = m.min(usize::try_from(n).unwrap_or(usize::MAX)).max(max_card);
+    }
+    let ew = crate::layout::words(&key).saturating_add(crate::layout::words(&range));
+    if ew > 0 {
+        let budget = crate::shape::MAX_SORTED_MAP_WORDS.saturating_sub(1 + witness.extra_words());
+        let fit = budget / ew;
+        if fit >= max_card {
+            m = m.min(fit);
+        }
+    }
+    crate::shape::map_shape(key, range, m, witness)
+}
+
 /// Apply the headroom policy to every node of `s`.
 fn headroom(s: &Shape, hints: &Hints) -> Shape {
     headroom_at(s, hints, false)
@@ -400,7 +424,7 @@ fn headroom_at(s: &Shape, hints: &Hints, in_elem: bool) -> Shape {
         Shape::Fcn { dom, range, witness, key_variants } => {
             Shape::Fcn { dom: dom.clone(), range: Box::new(headroom(range, hints)), witness: *witness, key_variants: key_variants.clone() }
         }
-        Shape::Map { key, range, witness } => {
+        Shape::Map { key, range, max_card, witness } => {
             // Widen the key universe only while the map stays compact, and
             // keys that are strings not by the spec's strings: a map over
             // strings is usually a record built with `:>` and `@@` (its
@@ -416,9 +440,9 @@ fn headroom_at(s: &Shape, hints: &Hints, in_elem: bool) -> Shape {
             };
             [headroom_at(key, &key_hints, true), (**key).clone()]
                 .into_iter()
-                .map(|k| crate::shape::map_shape(k, range.clone(), *witness))
+                .map(|k| map_with_headroom(k, range.clone(), *max_card, *witness, true))
                 .find(|m| *m != Shape::Dyn)
-                .unwrap_or_else(|| s.clone())
+                .unwrap_or_else(|| map_with_headroom((**key).clone(), range, *max_card, *witness, false))
         }
         Shape::Record(fs) => Shape::Record(fs.iter().map(|(k, f)| (*k, headroom(f, hints))).collect()),
         Shape::Tuple(es) => Shape::Tuple(es.iter().map(|e| headroom(e, hints)).collect()),
@@ -475,17 +499,44 @@ fn grow_at(old: &Shape, new: &Shape, obs: Option<&Shape>, hints: &Hints, in_elem
             let o = obs_part(obs, |o| if let Shape::Fcn { range, .. } = o { Some(&**range) } else { None });
             Shape::Fcn { dom: dom.clone(), range: Box::new(grow(r1, r2, o, hints)), witness: *witness, key_variants: key_variants.clone() }
         }
-        (Shape::Map { key: k1, range: r1, .. }, Shape::Map { key: k2, range: r2, witness }) => {
+        (Shape::Map { key: k1, range: r1, max_card: m1, witness: w1 }, Shape::Map { key: k2, range: r2, max_card: m2, witness: w2 }) => {
             // Keys get headroom only while the map stays compact.
             let range = grow(r1, r2, obs_part(obs, |o| if let Shape::Map { range, .. } = o { Some(&**range) } else { None }), hints);
+            let was_dense = crate::layout::dense_map_dims(k1, r1, *w1).is_some();
+            let obs_card = match obs {
+                Some(Shape::Map { max_card, .. }) => Some(*max_card),
+                Some(Shape::Fcn { dom, .. }) => Some(dom.len()),
+                Some(Shape::Tuple(es)) => Some(es.len()),
+                Some(Shape::Record(fs)) => Some(fs.len()),
+                Some(Shape::Seq { max_len, .. }) => Some(*max_len),
+                _ => None,
+            };
             [
                 grow_at(k1, k2, obs_part(obs, |o| if let Shape::Map { key, .. } = o { Some(&**key) } else { None }), hints, true),
                 (**k2).clone(),
             ]
             .into_iter()
-            .map(|k| crate::shape::map_shape(k, range.clone(), *witness))
+            .map(|k| {
+                if crate::layout::dense_map_dims(&k, &range, *w2).is_some() {
+                    map_with_headroom(k, range.clone(), *m2, *w2, false)
+                } else if was_dense {
+                    // Transitioned from a dense map (which admitted every subset
+                    // up to its universe) to a sorted map: size `max_card` from
+                    // the missing value rather than the old dense universe.
+                    let n = obs_card.unwrap_or(*m2);
+                    map_with_headroom(k, range.clone(), n, *w2, true)
+                } else {
+                    map_with_headroom(k, range.clone(), *m2, *w2, m1 != m2)
+                }
+            })
             .find(|m| *m != Shape::Dyn)
-            .unwrap_or_else(|| new.clone())
+            .unwrap_or_else(|| {
+                if crate::layout::dense_map_dims(k2, r2, *w2).is_some() {
+                    map_with_headroom((**k2).clone(), (**r2).clone(), *m2, *w2, false)
+                } else {
+                    new.clone()
+                }
+            })
         }
         (Shape::Record(f1), Shape::Record(f2)) if f1.len() == f2.len() => Shape::Record(
             f1.iter()
@@ -596,8 +647,8 @@ fn replace_records(s: &Shape, joined: &[(Vec<Sym>, Shape)]) -> Shape {
             witness: *witness,
             key_variants: key_variants.clone(),
         },
-        Shape::Map { key, range, witness } => {
-            let m = crate::shape::map_shape(replace_records(key, joined), replace_records(range, joined), *witness);
+        Shape::Map { key, range, max_card, witness } => {
+            let m = map_with_headroom(replace_records(key, joined), replace_records(range, joined), *max_card, *witness, false);
             if m == Shape::Dyn {
                 s.clone()
             } else {
@@ -627,8 +678,8 @@ pub fn map_value_ints(s: &Shape, f: &mut dyn FnMut(i64, i64) -> Option<(i64, i64
             witness: *witness,
             key_variants: key_variants.clone(),
         },
-        Shape::Map { key, range, witness } => {
-            let m = crate::shape::map_shape((**key).clone(), map_value_ints(range, f), *witness);
+        Shape::Map { key, range, max_card, witness } => {
+            let m = map_with_headroom((**key).clone(), map_value_ints(range, f), *max_card, *witness, false);
             if m == Shape::Dyn {
                 s.clone()
             } else {
@@ -783,7 +834,9 @@ pub fn bound_covers(b: &Shape, o: &Shape) -> bool {
         (Shape::Record(bf), Shape::Fcn { dom: od, range: or, .. }) => {
             fcn_dom_matches_record(od, bf) && bf.iter().all(|(_, x)| bound_covers(x, or))
         }
-        (Shape::Map { key: bk, range: br, .. }, Shape::Map { key: ok, range: or, .. }) => bound_covers(bk, ok) && bound_covers(br, or),
+        (Shape::Map { key: bk, range: br, max_card: bm, .. }, Shape::Map { key: ok, range: or, max_card: om, .. }) => {
+            om <= bm && bound_covers(bk, ok) && bound_covers(br, or)
+        }
         (Shape::Record(bf), Shape::Record(of)) => {
             crate::shape::same_field_names(bf, of) && bf.iter().zip(of.iter()).all(|(x, y)| bound_covers(&x.1, &y.1))
         }
@@ -854,8 +907,8 @@ pub fn refine(s: &Shape, b: &Shape) -> Shape {
         (Shape::Tuple(st), Shape::Fcn { dom: bd, range: br, .. }) if fcn_dom_matches_tuple(bd, st.len()) => {
             Shape::Tuple(st.iter().map(|x| refine(x, br)).collect())
         }
-        (Shape::Map { key, range: sr, witness }, Shape::Map { range: br, .. }) => {
-            match crate::shape::map_shape((**key).clone(), refine(sr, br), *witness) {
+        (Shape::Map { key, range: sr, max_card: sm, witness }, Shape::Map { range: br, max_card: bm, .. }) => {
+            match map_with_headroom((**key).clone(), refine(sr, br), (*sm).min(*bm), *witness, false) {
                 Shape::Dyn => s.clone(),
                 m => m,
             }
@@ -936,8 +989,8 @@ fn refine_elem(s: &Shape, b: &Shape, exact: Exact) -> Shape {
         (Shape::Tuple(st), Shape::Fcn { dom: bd, range: br, .. }) if fcn_dom_matches_tuple(bd, st.len()) => {
             Shape::Tuple(st.iter().map(|x| refine_elem(x, br, exact)).collect())
         }
-        (Shape::Map { key: sk, range: sr, witness }, Shape::Map { key: bk, range: br, .. }) => {
-            match crate::shape::map_shape(refine_elem(sk, bk, exact), refine_elem(sr, br, exact), *witness) {
+        (Shape::Map { key: sk, range: sr, max_card: sm, witness }, Shape::Map { key: bk, range: br, max_card: bm, .. }) => {
+            match map_with_headroom(refine_elem(sk, bk, exact), refine_elem(sr, br, exact), (*sm).min(*bm), *witness, false) {
                 Shape::Dyn => s.clone(),
                 m => m,
             }

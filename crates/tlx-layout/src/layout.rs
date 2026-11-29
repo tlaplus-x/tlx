@@ -173,7 +173,22 @@ pub fn bitset_universe(elem: &Shape) -> Option<u64> {
     elem.cardinality().filter(|&n| n <= MAX_BITSET_UNIVERSE)
 }
 
-/// The encoding of a map (`Shape::Map`): a presence bitset over the key
+/// Dense bitset-indexed encoding of a `Shape::Map` when `key` has a compact
+/// finite universe in TLC order and fits within `MAX_MAP_WORDS` (`None`: use
+/// [`SortedMapDims`]).
+pub fn dense_map_dims(key: &Shape, range: &Shape, witness: FcnWitness) -> Option<MapDims> {
+    if !crate::shape::map_key_ok(key) {
+        return None;
+    }
+    let u = bitset_universe(key)? as usize;
+    let dims = MapDims::new(u, SlotLayout::of(range));
+    if dims.words().saturating_add(witness.extra_words()) > crate::shape::MAX_MAP_WORDS {
+        return None;
+    }
+    Some(dims)
+}
+
+/// The encoding of a dense map (`Shape::Map`): a presence bitset over the key
 /// universe (bit `r` set: the key of rank `r` is in the domain), then one
 /// slot per key rank (`slot`, packed MSB-first when sub-word), zero for
 /// absent keys. Every executor of encoded maps (the layout functions, the IR
@@ -193,14 +208,13 @@ impl MapDims {
         MapDims { universe, bitset_words: universe.div_ceil(64), slot }
     }
 
-    /// The dimensions of map shape `s` (None: not a map shape, or keys
-    /// without a bitset universe).
+    /// The dimensions of a dense map shape `s` (`None`: not a dense map shape).
     pub fn of(s: &Shape) -> Option<MapDims> {
-        let Shape::Map { key, range, .. } = s else { return None };
-        Some(MapDims::new(bitset_universe(key)? as usize, SlotLayout::of(range)))
+        let Shape::Map { key, range, witness, .. } = s else { return None };
+        dense_map_dims(key, range, *witness)
     }
 
-    /// The dimensions of maps with keys `key` and values `range`.
+    /// The dimensions of dense maps with keys `key` and values `range`.
     pub fn of_parts(key: &Shape, range: &Shape) -> MapDims {
         MapDims::new(bitset_universe(key).expect("map key universe") as usize, SlotLayout::of(range))
     }
@@ -218,6 +232,91 @@ impl MapDims {
     }
 }
 
+/// The encoding of a bounded sparse/sorted map (`Shape::Map` when
+/// [`dense_map_dims`] is `None`): `[len, k_0, v_0, ..., k_{len-1}, v_{len-1}, 0...]`
+/// where entries are sorted strictly ascending by canonical key words
+/// (`k_i[..key_words]`), unused slots past `len` are zero-padded, and an
+/// optional trailing dynamic witness word sits at `self.words()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortedMapDims {
+    /// Maximum number of entries (`Shape::Map::max_card`).
+    pub max_card: usize,
+    /// Words per encoded key (`layout::words(key)`).
+    pub key_words: usize,
+    /// Words per encoded range value (`layout::words(range)`).
+    pub range_words: usize,
+}
+
+impl SortedMapDims {
+    #[inline]
+    pub fn new(max_card: usize, key_words: usize, range_words: usize) -> Self {
+        Self { max_card, key_words, range_words }
+    }
+
+    /// The dimensions of a sorted map shape `s` (`None`: not a sorted map shape).
+    pub fn of(s: &Shape) -> Option<SortedMapDims> {
+        let Shape::Map { key, range, max_card, witness } = s else { return None };
+        if dense_map_dims(key, range, *witness).is_some() {
+            return None;
+        }
+        Some(SortedMapDims::new(*max_card, words(key), words(range)))
+    }
+
+    /// Words per `(key, value)` entry.
+    #[inline]
+    pub fn entry_words(&self) -> usize {
+        self.key_words.saturating_add(self.range_words)
+    }
+
+    /// Words of the length header and `max_card` entry slots (excluding any
+    /// trailing dynamic witness word).
+    #[inline]
+    pub fn words(&self) -> usize {
+        1usize.saturating_add(self.max_card.saturating_mul(self.entry_words()))
+    }
+
+    /// Word offset of key `i` (from the start of the map encoding).
+    #[inline]
+    pub fn key_offset(&self, i: usize) -> usize {
+        1 + i * self.entry_words()
+    }
+
+    /// Word offset of range value `i` (from the start of the map encoding).
+    #[inline]
+    pub fn val_offset(&self, i: usize) -> usize {
+        1 + i * self.entry_words() + self.key_words
+    }
+}
+
+/// Selected physical representation of a `Shape::Map`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapRepr {
+    Dense(MapDims),
+    Sorted(SortedMapDims),
+}
+
+impl MapRepr {
+    pub fn of(s: &Shape) -> Option<Self> {
+        let Shape::Map { key, range, max_card, witness } = s else { return None };
+        Some(Self::of_parts(key, range, *max_card, *witness))
+    }
+
+    pub fn of_parts(key: &Shape, range: &Shape, max_card: usize, witness: FcnWitness) -> Self {
+        match dense_map_dims(key, range, witness) {
+            Some(d) => Self::Dense(d),
+            None => Self::Sorted(SortedMapDims::new(max_card, words(key), words(range))),
+        }
+    }
+
+    #[inline]
+    pub fn words(&self) -> usize {
+        match self {
+            Self::Dense(d) => d.words(),
+            Self::Sorted(d) => d.words(),
+        }
+    }
+}
+
 /// Number of words used by values of this shape.
 pub fn words(s: &Shape) -> usize {
     match s {
@@ -230,7 +329,7 @@ pub fn words(s: &Shape) -> usize {
         Shape::Fcn { dom, range, witness, key_variants } => {
             SlotLayout::of(range).array_words(dom.len()) + witness.extra_words() + key_variants.len()
         }
-        Shape::Map { key, range, witness } => MapDims::of_parts(key, range).words() + witness.extra_words(),
+        Shape::Map { key, range, max_card, witness } => MapRepr::of_parts(key, range, *max_card, *witness).words() + witness.extra_words(),
         Shape::Record(fs) => FieldLayout::of_shapes(fs.iter().map(|(_, f)| f)).words,
         Shape::Tuple(es) => FieldLayout::of_shapes(es.iter()).words,
         Shape::Seq { elem, max_len } => 1usize.saturating_add(SlotLayout::of(elem).array_words(*max_len)),
@@ -305,8 +404,14 @@ pub fn store_of<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Option<crate
 
 /// Sort fixed-width `ew`-word chunks from `src` into `dst`.
 pub(crate) fn sort_word_chunks(src: &[u64], ew: usize, dst: &mut [u64]) {
+    sort_word_entries(src, ew, ew, dst);
+}
+
+/// Sort fixed-width `ew`-word entries from `src` into `dst` by their leading
+/// `kw`-word keys (`kw <= ew`).
+pub(crate) fn sort_word_entries(src: &[u64], ew: usize, kw: usize, dst: &mut [u64]) {
     let mut chunks: Vec<&[u64]> = src.chunks_exact(ew).collect();
-    chunks.sort_unstable();
+    chunks.sort_unstable_by(|a, b| a[..kw].cmp(&b[..kw]));
     for (i, c) in chunks.into_iter().enumerate() {
         dst[i * ew..(i + 1) * ew].copy_from_slice(c);
     }
@@ -428,18 +533,44 @@ fn enc<const SEMANTIC: bool>(s: &Shape, v: &Value, out: &mut [u64]) -> Result<()
             }
             out[payload_words] = 0;
         }
-        (Shape::Map { key, range, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
+        (Shape::Map { key, range, max_card, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
             if !(SEMANTIC || witness.accepts_map_value(v)) {
                 return Err(Miss::new(v));
             }
-            let d = MapDims::of_parts(key, range);
-            for (k, x) in crate::shape::fcn_pairs(v).expect("function value") {
-                let r = rank_finite::<SEMANTIC>(key, &k).map_err(|m| m.under("DOMAIN"))?;
-                out[(r / 64) as usize] |= 1u64 << (r % 64);
-                enc_loc::<SEMANTIC>(range, &x, out, d.slot_loc(r as usize)).map_err(|m| m.under(format_args!("[{k}]")))?;
+            let pairs = crate::shape::fcn_pairs(v).expect("function value");
+            if pairs.len() > *max_card {
+                return Err(Miss::new(v));
             }
-            if *witness == FcnWitness::Dynamic {
-                out[d.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+            match MapRepr::of_parts(key, range, *max_card, *witness) {
+                MapRepr::Dense(d) => {
+                    for (k, x) in pairs {
+                        let r = rank_finite::<SEMANTIC>(key, &k).map_err(|m| m.under("DOMAIN"))?;
+                        out[(r / 64) as usize] |= 1u64 << (r % 64);
+                        enc_loc::<SEMANTIC>(range, &x, out, d.slot_loc(r as usize)).map_err(|m| m.under(format_args!("[{k}]")))?;
+                    }
+                    if *witness == FcnWitness::Dynamic {
+                        out[d.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+                    }
+                }
+                MapRepr::Sorted(d) => {
+                    out[0] = pairs.len() as u64;
+                    let ew = d.entry_words();
+                    let kw = d.key_words;
+                    if !pairs.is_empty() {
+                        if kw == 0 {
+                            return Err(Miss::new(&pairs[0].0).under("DOMAIN"));
+                        }
+                        let mut buf = vec![0u64; pairs.len() * ew];
+                        for (i, (k, x)) in pairs.iter().enumerate() {
+                            enc::<SEMANTIC>(key, k, &mut buf[i * ew..i * ew + kw]).map_err(|m| m.under("DOMAIN"))?;
+                            enc::<SEMANTIC>(range, x, &mut buf[i * ew + kw..(i + 1) * ew]).map_err(|m| m.under(format_args!("[{k}]")))?;
+                        }
+                        sort_word_entries(&buf, ew, kw, &mut out[1..]);
+                    }
+                    if *witness == FcnWitness::Dynamic {
+                        out[d.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
+                    }
+                }
             }
         }
         (Shape::Record(fs), Value::Record(vs)) => {
@@ -533,16 +664,27 @@ pub unsafe fn decode_unchecked(s: &Shape, words: &[u64]) -> Value {
                     .collect();
                 witness.decode_fcn(pairs, || words[payload_words])
             }
-            Shape::Map { key, range, witness } => {
-                let d = MapDims::of_parts(key, range);
-                let mut pairs = Vec::new();
-                for r in 0..d.universe as u64 {
-                    if words[(r / 64) as usize] >> (r % 64) & 1 == 1 {
-                        pairs.push((unrank_finite(key, r), decode_loc_unchecked(range, words, d.slot_loc(r as usize))));
+            Shape::Map { key, range, max_card, witness } => match MapRepr::of_parts(key, range, *max_card, *witness) {
+                MapRepr::Dense(d) => {
+                    let mut pairs = Vec::new();
+                    for r in 0..d.universe as u64 {
+                        if words[(r / 64) as usize] >> (r % 64) & 1 == 1 {
+                            pairs.push((unrank_finite(key, r), decode_loc_unchecked(range, words, d.slot_loc(r as usize))));
+                        }
                     }
+                    witness.decode_map(pairs, || words[d.words()])
                 }
-                witness.decode_map(pairs, || words[d.words()])
-            }
+                MapRepr::Sorted(d) => {
+                    let len = words[0] as usize;
+                    let mut pairs: Vec<(Value, Value)> = (0..len)
+                        .map(|i| (decode_unchecked(key, &words[d.key_offset(i)..]), decode_unchecked(range, &words[d.val_offset(i)..])))
+                        .collect();
+                    if !pairs.windows(2).all(|w| w[0].0 < w[1].0) {
+                        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    }
+                    witness.decode_map(pairs, || words[d.words()])
+                }
+            },
             Shape::Record(fs) => {
                 let fl = FieldLayout::of_shapes(fs.iter().map(|(_, f)| f));
                 Value::Record(fs.iter().zip(fl.locs.iter()).map(|(f, &loc)| (f.0, decode_loc_unchecked(&f.1, words, loc))).collect())
@@ -682,16 +824,20 @@ fn rank_finite<const SEMANTIC: bool>(s: &Shape, v: &Value) -> Result<u64, Miss> 
             }
             r
         }
-        (Shape::Map { key, range, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
+        (Shape::Map { key, range, max_card, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
             debug_assert!(*witness != FcnWitness::Dynamic, "dynamic witness has no finite cardinality");
             if !(SEMANTIC || witness.accepts_map_value(v)) {
+                return Err(Miss::new(v));
+            }
+            let pairs = crate::shape::fcn_pairs(v).expect("function value");
+            if pairs.len() > *max_card {
                 return Err(Miss::new(v));
             }
             // Mixed radix over the universe: digit 0 = absent, 1 + rank otherwise.
             let u = key.cardinality().unwrap();
             let c = range.cardinality().unwrap() + 1;
             let mut digits = vec![0u64; u as usize];
-            for (k, x) in crate::shape::fcn_pairs(v).expect("function value") {
+            for (k, x) in pairs {
                 let r = rank_finite::<SEMANTIC>(key, &k).map_err(|m| m.under("DOMAIN"))?;
                 digits[r as usize] = 1 + rank_finite::<SEMANTIC>(range, &x).map_err(|m| m.under(format_args!("[{k}]")))?;
             }
@@ -828,7 +974,7 @@ fn unrank_finite(s: &Shape, mut r: u64) -> Value {
             }
             unreachable!("unrank: rank out of range")
         }
-        Shape::Map { key, range, witness } => {
+        Shape::Map { key, range, witness, .. } => {
             let u = key.cardinality().unwrap();
             let c = range.cardinality().unwrap() + 1;
             let mut digits = vec![0u64; u as usize];

@@ -130,9 +130,10 @@ fn node_parts(s: &Shape) -> Option<(u64, Vec<Part<'_>>)> {
         // cardinality then sorted keys (`SET` on word 0), then values in key
         // order (absent slots are zero in both operands, so `product_parts`
         // compares present slots in ascending key order).
-        Shape::Map { key, range, witness }
+        Shape::Map { key, range, witness, .. }
             if *witness != tlx_layout::FcnWitness::Dynamic
                 && key.is_scalar()
+                && layout::dense_map_dims(key, range, *witness).is_some()
                 && layout::bitset_universe(key).is_some_and(|n| (1..=64).contains(&n)) =>
         {
             let n = layout::bitset_universe(key).unwrap() as usize;
@@ -183,7 +184,7 @@ pub(crate) struct CheckedPlan<'a> {
 }
 
 impl<'a> CheckedPlan<'a> {
-    pub(crate) fn new(plan: &'a [u64], elem: &Shape) -> Result<Self, &'static str> {
+    fn validate_tree(plan: &[u64], elem: &Shape) -> Result<usize, &'static str> {
         fn node(plan: &[u64], part: Part<'_>) -> Result<usize, &'static str> {
             let header = plan.get(..HEADER).ok_or("ordered iteration plan too short")?;
             let span = usize::try_from(header[SPAN]).map_err(|_| "ordered iteration plan length overflow")?;
@@ -230,7 +231,11 @@ impl<'a> CheckedPlan<'a> {
             }
             Ok(span)
         }
-        let root = node(plan, Part::Shape(elem))?;
+        node(plan, Part::Shape(elem))
+    }
+
+    pub(crate) fn new(plan: &'a [u64], elem: &Shape) -> Result<Self, &'static str> {
+        let root = Self::validate_tree(plan, elem)?;
         let keys = &plan[root..];
         let ranks = layout::bitset_universe(elem).unwrap_or(0);
         if keys.len() as u64 != ranks {
@@ -245,6 +250,17 @@ impl<'a> CheckedPlan<'a> {
             if std::mem::replace(&mut seen[key as usize], true) {
                 return Err("ordered iteration rank keys are not a permutation");
             }
+        }
+        Ok(Self { tree: &plan[..root] })
+    }
+
+    /// Validate a tree-only order plan (no trailing rank-key permutation table),
+    /// used by `SortedMapKeys` which sorts encoded key words directly.
+    #[allow(dead_code)]
+    pub(crate) fn new_tree(plan: &'a [u64], elem: &Shape) -> Result<Self, &'static str> {
+        let root = Self::validate_tree(plan, elem)?;
+        if !plan[root..].is_empty() {
+            return Err("ordered iteration tree plan has unexpected trailing words");
         }
         Ok(Self { tree: &plan[..root] })
     }
@@ -303,24 +319,36 @@ pub(crate) fn compare(p: &[u64], a: &[u64], b: &[u64]) -> Ordering {
 
 /// Sort element indices, retaining the canonical encoding of the original set.
 pub(crate) fn indices(p: &[u64], set: &[u64], out: &mut [u64]) {
-    // SAFETY: MaybeUninit<u64> has the same layout as u64. The exclusive
-    // borrow is retained, and indices_uninit only writes initialized words,
-    // so this slice remains initialized even if an input causes a panic.
-    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
-    indices_uninit(p, set, out);
+    indices_strided(p, set, p[WIDTH] as usize, out);
 }
 
 /// Initialize the cardinality-sized output prefix without clearing its storage.
+#[allow(dead_code)] // used by jit/rt.rs; included via #[path] in tests/encoded_order.rs
 pub(crate) fn indices_uninit(p: &[u64], set: &[u64], out: &mut [std::mem::MaybeUninit<u64>]) {
-    let k = p[WIDTH] as usize;
-    for i in 0..set[0] as usize {
+    indices_strided_uninit(p, set, p[WIDTH] as usize, out);
+}
+
+/// Sort indices of `data[0]` strided elements (each `stride` words apart,
+/// comparing the leading `p[WIDTH]` words), writing into `out`.
+pub(crate) fn indices_strided(p: &[u64], data: &[u64], stride: usize, out: &mut [u64]) {
+    // SAFETY: MaybeUninit<u64> has the same layout as u64. The exclusive
+    // borrow is retained, and indices_strided_uninit only writes initialized
+    // words, so this slice remains initialized even if an input causes a panic.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+    indices_strided_uninit(p, data, stride, out);
+}
+
+/// Initialize the cardinality-sized output prefix for strided elements
+/// (`data = [len, entry_0, ...]`, stride `stride` words per entry).
+pub(crate) fn indices_strided_uninit(p: &[u64], data: &[u64], stride: usize, out: &mut [std::mem::MaybeUninit<u64>]) {
+    for i in 0..data[0] as usize {
         let mut j = i;
-        let x = &set[1 + i * k..];
+        let x = &data[1 + i * stride..];
         while j > 0 {
             // SAFETY: iterations 0..i initialized that prefix; shifts only
             // copy initialized words, and 0 <= j - 1 < i throughout this loop.
             let prev = unsafe { out[j - 1].assume_init() };
-            if !compare(p, x, &set[1 + prev as usize * k..]).is_lt() {
+            if !compare(p, x, &data[1 + prev as usize * stride..]).is_lt() {
                 break;
             }
             out[j].write(prev);
@@ -464,6 +492,7 @@ mod tests {
         let int_map = Shape::Map {
             key: Box::new(Shape::Int { lo: 1, hi: 3 }),
             range: Box::new(Shape::Int { lo: 0, hi: 2 }),
+            max_card: 3,
             witness: tlx_layout::FcnWitness::Enumerated,
         };
         assert!(!order_safe(&int_map));
@@ -472,7 +501,12 @@ mod tests {
         // Map with a non-order_safe range (bitset) and atom keys.
         let atoms = Shape::Atom(Arc::from(vec![Value::model_value("a"), Value::model_value("b")]));
         let set_range = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
-        let set_map = Shape::Map { key: Box::new(atoms.clone()), range: Box::new(set_range), witness: tlx_layout::FcnWitness::Enumerated };
+        let set_map = Shape::Map {
+            key: Box::new(atoms.clone()),
+            range: Box::new(set_range),
+            max_card: 2,
+            witness: tlx_layout::FcnWitness::Enumerated,
+        };
         assert_plan_matches_tlc(&set_map);
 
         // Union of records where one arm carries a Map (Kafka message union pattern).
@@ -490,6 +524,7 @@ mod tests {
         let dyn_map = Shape::Map {
             key: Box::new(Shape::Int { lo: 1, hi: 2 }),
             range: Box::new(Shape::Int { lo: 0, hi: 1 }),
+            max_card: 2,
             witness: tlx_layout::FcnWitness::Dynamic,
         };
         assert!(plan(&dyn_map).is_none());

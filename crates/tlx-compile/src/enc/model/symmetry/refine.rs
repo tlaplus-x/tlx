@@ -325,6 +325,13 @@ pub(super) fn refine_deterministic<'a>(
                 DetOutcome::BranchOne(item)
             }
         }
+        FactorPlan::SortedMap { .. } => {
+            if item.raw[0] == 0 || !has_unpinned_words(fg, item.plan, item.raw, part) {
+                DetOutcome::Done
+            } else {
+                DetOutcome::BranchOne(item)
+            }
+        }
         FactorPlan::BitsetRank { .. } | FactorPlan::Sorted { .. } | FactorPlan::Dyn | FactorPlan::Ref(_) => {
             if !has_unpinned_words(fg, item.plan, item.raw, part) {
                 DetOutcome::Done

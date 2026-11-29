@@ -80,26 +80,29 @@ impl Shape {
                     && fcn_dom_matches_record(dom, fs.as_ref())
                     && fs.iter().all(|(_, e)| range.accepts_shape(e))
             }
-            (Map { key, range, witness }, Map { key: okey, range: orange, witness: owitness }) => {
-                key.accepts_shape(okey) && witness.accepts_map(*owitness) && range.accepts_shape(orange)
+            (Map { key, range, max_card, witness }, Map { key: okey, range: orange, max_card: omax, witness: owitness }) => {
+                omax <= max_card && key.accepts_shape(okey) && witness.accepts_map(*owitness) && range.accepts_shape(orange)
             }
-            (Map { key, range, witness }, Fcn { dom, range: orange, witness: owitness, key_variants }) => {
-                (*witness == crate::FcnWitness::Dynamic || witness.accepts_map(*owitness))
+            (Map { key, range, max_card, witness }, Fcn { dom, range: orange, witness: owitness, key_variants }) => {
+                dom.len() <= *max_card
+                    && (*witness == crate::FcnWitness::Dynamic || witness.accepts_map(*owitness))
                     // Every key (and every alternate key representation) must
-                    // rank in the slot's finite universe.
+                    // fit the map's key shape.
                     && dom.iter().chain(key_variants.iter().flat_map(|(_, vs)| vs.iter())).all(|k| key.contains(k))
                     && range.accepts_shape(orange)
             }
-            (Map { key, range, witness }, Tuple(es)) => {
+            (Map { key, range, max_card, witness }, Tuple(es)) => {
                 // `accepts_map_value`: `Dynamic` records any construction, an
                 // `Interval` witness accepts tuples (their interval domain),
                 // `Enumerated` does not.
-                *witness != crate::FcnWitness::Enumerated
+                es.len() <= *max_card
+                    && *witness != crate::FcnWitness::Enumerated
                     && (1..=es.len() as i64).all(|i| key.contains(&Value::Int(i)))
                     && es.iter().all(|e| range.accepts_shape(e))
             }
-            (Map { key, range, witness }, Record(fs)) => {
-                *witness == crate::FcnWitness::Dynamic
+            (Map { key, range, max_card, witness }, Record(fs)) => {
+                fs.len() <= *max_card
+                    && *witness == crate::FcnWitness::Dynamic
                     && fs.iter().all(|(f, _)| key.contains(&Value::Str(*f)))
                     && fs.iter().all(|(_, e)| range.accepts_shape(e))
             }
@@ -234,7 +237,7 @@ mod tests {
 
     #[test]
     fn maps_accept_functions_tuples_and_records_over_their_key_universe() {
-        let map = Shape::Map { key: Box::new(atom(&["a", "b"])), range: Box::new(int(0, 2)), witness: FcnWitness::Dynamic };
+        let map = Shape::Map { key: Box::new(atom(&["a", "b"])), range: Box::new(int(0, 2)), max_card: 2, witness: FcnWitness::Dynamic };
         let fcn = Shape::Fcn {
             dom: Arc::from([Value::Str(tlx_value::Sym::new("a"))]),
             range: Box::new(int(0, 1)),
@@ -253,14 +256,18 @@ mod tests {
         assert!(!map.accepts_shape(&key_outside));
         // A tuple is a function over `1..n`: an `Interval` map records its
         // witness, an `Enumerated` one cannot.
-        let enumerated = Shape::Map { key: Box::new(int(1, 1)), range: Box::new(int(0, 1)), witness: FcnWitness::Enumerated };
+        let enumerated = Shape::Map { key: Box::new(int(1, 1)), range: Box::new(int(0, 1)), max_card: 1, witness: FcnWitness::Enumerated };
         let tuple = Shape::Tuple(Arc::from([int(0, 1)]));
         assert!(!enumerated.accepts_shape(&tuple));
-        let interval = Shape::Map { key: Box::new(int(1, 1)), range: Box::new(int(0, 1)), witness: FcnWitness::Interval };
+        let interval = Shape::Map { key: Box::new(int(1, 1)), range: Box::new(int(0, 1)), max_card: 1, witness: FcnWitness::Interval };
         assert!(interval.accepts_shape(&tuple));
         // Alternate key representations on a `Fcn` must also fit the map's key universe.
-        let tuple_map =
-            Shape::Map { key: Box::new(Shape::Tuple(Arc::from([int(0, 0)]))), range: Box::new(int(0, 1)), witness: FcnWitness::Enumerated };
+        let tuple_map = Shape::Map {
+            key: Box::new(Shape::Tuple(Arc::from([int(0, 0)]))),
+            range: Box::new(int(0, 1)),
+            max_card: 1,
+            witness: FcnWitness::Enumerated,
+        };
         let fcn_with_alt_key = Shape::Fcn {
             dom: Arc::from([Value::Tuple(Arc::from([Value::Int(0)]))]),
             range: Box::new(int(0, 1)),
