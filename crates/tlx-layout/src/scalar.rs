@@ -103,6 +103,12 @@ pub fn str_handle(s: Sym) -> u64 {
     encode(s.id() as u64, TAG_STR)
 }
 
+/// The immediate handle of an interned model value.
+#[inline]
+pub fn model_value_handle(s: Sym) -> u64 {
+    encode(s.id() as u64, TAG_MODEL_VALUE)
+}
+
 /// The integer of an immediate integer handle (None: another tag).
 #[inline]
 pub fn as_int(h: u64) -> Option<i64> {

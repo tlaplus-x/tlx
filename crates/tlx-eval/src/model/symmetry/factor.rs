@@ -130,15 +130,6 @@ fn collect_perm_factors(ip: &Arc<Interp>, e: &Expr, out: &mut Vec<Vec<SymAtom>>,
     }
 }
 
-fn same_kind(a: SymAtom, b: SymAtom) -> bool {
-    match (a, b) {
-        (SymAtom::Str(_), SymAtom::Str(_)) => true,
-        (SymAtom::Int(_), SymAtom::Int(_)) => true,
-        (SymAtom::Model(x), SymAtom::Model(y)) => x.model_value_type() == y.model_value_type(),
-        _ => false,
-    }
-}
-
 /// Merge overlapping `Sym(S_i)` sets into pairwise-disjoint connected
 /// components sorted in TLC order (`SymAtom::cmp`). Returns `None` if any merged
 /// component mixes model-value types (so the caller falls back to explicit
@@ -170,7 +161,7 @@ fn merge_uniform_factors(raw: &[Vec<SymAtom>]) -> Option<Vec<Vec<SymAtom>>> {
         }
         g.sort_unstable();
         let ty = g[0];
-        if g[1..].iter().any(|m| !same_kind(*m, ty)) {
+        if g[1..].iter().any(|m| !m.same_kind(ty)) {
             return None;
         }
         factors.push(g);
@@ -251,7 +242,7 @@ pub(super) fn recognize_disjoint_factors(gens: &[Perm]) -> Option<Vec<Vec<SymAto
         let mut syms: Vec<SymAtom> = members.into_iter().map(|i| moved[i]).collect();
         syms.sort_unstable();
         let ty = syms[0];
-        if syms[1..].iter().any(|m| !same_kind(*m, ty)) {
+        if syms[1..].iter().any(|m| !m.same_kind(ty)) {
             return None;
         }
         factors.push(syms);

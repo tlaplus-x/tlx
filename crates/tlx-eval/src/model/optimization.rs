@@ -524,7 +524,7 @@ impl InterpModel {
     pub fn tuple_view_vars(&self) -> Option<Vec<VarId>> {
         let mut retained = Vec::new();
         let mut stack = Vec::new();
-        self.flatten_view_var(self.view.as_ref()?, &mut retained, &mut stack, 0)?;
+        self.flatten_view_var(self.view.as_ref()?, &mut retained, &mut stack, 0, false)?;
         (!retained.is_empty()).then_some(retained)
     }
 
@@ -583,23 +583,36 @@ impl InterpModel {
         }
     }
 
-    fn flatten_view_var(&self, e: &Expr, retained: &mut Vec<VarId>, stack: &mut Vec<DefId>, depth: usize) -> Option<()> {
+    fn flatten_view_var(
+        &self,
+        e: &Expr,
+        retained: &mut Vec<VarId>,
+        stack: &mut Vec<DefId>,
+        depth: usize,
+        allow_duplicates: bool,
+    ) -> Option<()> {
         if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
             return None;
         }
         match &*e.kind {
             ExprKind::Var(v) => {
-                if v.idx() >= self.ip.prog.vars.len() || retained.contains(v) {
+                if v.idx() >= self.ip.prog.vars.len() {
                     return None;
                 }
-                retained.push(*v);
+                if retained.contains(v) {
+                    if !allow_duplicates {
+                        return None;
+                    }
+                } else {
+                    retained.push(*v);
+                }
             }
             ExprKind::Tuple(es) => {
                 if es.is_empty() {
                     return None;
                 }
                 for e in es {
-                    self.flatten_view_var(e, retained, stack, depth + 1)?;
+                    self.flatten_view_var(e, retained, stack, depth + 1, allow_duplicates)?;
                 }
             }
             ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
@@ -618,7 +631,7 @@ impl InterpModel {
                 }
                 let DefKind::Op(body) = &def.kind else { return None };
                 stack.push(d);
-                let flattened = self.flatten_view_var(body, retained, stack, depth + 1);
+                let flattened = self.flatten_view_var(body, retained, stack, depth + 1, allow_duplicates);
                 stack.pop();
                 flattened?;
             }
@@ -632,6 +645,28 @@ impl InterpModel {
     /// view is then a bijection on states and the orbit quotient is unchanged.
     pub fn view_retains_all(&self) -> bool {
         self.tuple_view_vars().is_some_and(|retained| retained.len() == self.ip.prog.vars.len())
+    }
+
+    /// Whether the declared `VIEW` is a pure (possibly nested) tuple of
+    /// unprimed state variables retaining every state variable at least once
+    /// (allowing repeated variables), with no `ordered_projection` or
+    /// `has_projected_symmetry`.
+    ///
+    /// Such a `VIEW` is injective on concrete states and cannot raise an
+    /// evaluation error, so under `SYMMETRY` it induces the exact same orbit
+    /// quotient as plain symmetry reduction whenever TLC orbit comparison
+    /// cannot raise an incomparable-value error.
+    pub fn view_is_bijective_tuple(&self) -> bool {
+        if self.view.is_none() || self.ordered_projection().is_some() || self.has_projected_symmetry() {
+            return false;
+        }
+        let nvars = self.ip.prog.vars.len();
+        if nvars == 0 {
+            return false;
+        }
+        let mut retained = Vec::new();
+        let mut stack = Vec::new();
+        self.flatten_view_var(self.view.as_ref().unwrap(), &mut retained, &mut stack, 0, true).is_some() && retained.len() == nvars
     }
 
     /// Canonicalize the declared tuple `VIEW`'s projected value at the

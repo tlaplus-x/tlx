@@ -16,6 +16,12 @@ use crate::lower::Lowerer;
 use crate::settings::Settings;
 use crate::types::Typing;
 
+/// Whether the declared `VIEW` is a bijective full-retention variable tuple
+/// (delegates to `InterpModel::view_is_bijective_tuple`).
+pub(super) fn is_bijective_tuple(base: &InterpModel) -> bool {
+    base.view_is_bijective_tuple()
+}
+
 /// How an `EncModel` computes the canonical encoding of a `VIEW`.
 pub(super) enum View {
     /// A `VIEW` whose expression is a (possibly nested) tuple of distinct

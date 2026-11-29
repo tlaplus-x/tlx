@@ -26,8 +26,8 @@ use crate::error::{EResult, EvalError};
 pub(in crate::model) use factor::symmetry_group;
 use factor::{recognize_disjoint_factors, FactorizedGroup, FallbackOrder};
 use refine::{
-    branch_general_value, has_any_moved_atom, is_orbit_cmp_safe, minimize_across_candidates, refine_deterministic, DetOutcome,
-    FactorScratch,
+    branch_general_value, has_any_moved_atom, is_orbit_cmp_safe, is_orbit_cmp_safe_by, minimize_across_candidates, refine_deterministic,
+    DetOutcome, FactorScratch,
 };
 
 /// A permutation of model values: maps each moved model value to its image
@@ -486,6 +486,7 @@ enum GroupKind {
     Explicit {
         perms: Vec<FastPerm>,
         moved: Vec<u64>,
+        kind_preserving: bool,
         raw: Vec<Perm>,
     },
 }
@@ -579,7 +580,13 @@ impl Group {
         let mut moved: Vec<u64> = perms.iter().flat_map(|p| p.0.iter().map(|(k, _)| *k)).collect();
         moved.sort_unstable();
         moved.dedup();
-        Group { kind: GroupKind::Explicit { perms, moved, raw }, maps: Arc::new(OnceLock::new()), var_layouts: None, id: Self::next_id() }
+        let kind_preserving = raw.iter().all(|p| p.iter().all(|(&k, v)| SymAtom::from_any_value(v).is_some_and(|img| k.same_kind(img))));
+        Group {
+            kind: GroupKind::Explicit { perms, moved, kind_preserving, raw },
+            maps: Arc::new(OnceLock::new()),
+            var_layouts: None,
+            id: Self::next_id(),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -592,6 +599,19 @@ impl Group {
             GroupKind::Empty => HashSet::new(),
             GroupKind::Factorized(fg) => fg.factors.iter().flat_map(|f| f.keys.iter().copied()).collect(),
             GroupKind::Explicit { raw, .. } => raw.iter().flat_map(|p| p.keys().copied()).collect(),
+        }
+    }
+
+    /// Whether `cmp_tlc(p(v), q(v))` is guaranteed to succeed for every pair
+    /// of permutations `p, q` in this symmetry group for state variable `var_idx`.
+    pub(super) fn value_is_orbit_cmp_safe(&self, var_idx: usize, v: &Value) -> bool {
+        let layout = self.var_layout(var_idx);
+        match &self.kind {
+            GroupKind::Empty => tlx_value::order::self_comparison_is_inert(v),
+            GroupKind::Factorized(fg) => is_orbit_cmp_safe(v, layout, fg),
+            GroupKind::Explicit { moved, kind_preserving, .. } => {
+                *kind_preserving && is_orbit_cmp_safe_by(v, layout, &|a| moved.binary_search(&a.compact_key()).is_ok())
+            }
         }
     }
 

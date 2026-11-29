@@ -857,4 +857,14 @@ impl SymAtom {
             Self::Int(n) => (2u64 << 32) | u64::from(n as u32),
         }
     }
+
+    /// Whether two symmetry atoms share the same TLC comparison kind (both strings,
+    /// both ints, both untyped model values, or both typed model values of the same type).
+    pub fn same_kind(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Str(_), Self::Str(_)) | (Self::Int(_), Self::Int(_)) => true,
+            (Self::Model(x), Self::Model(y)) => x.model_value_type() == y.model_value_type(),
+            _ => false,
+        }
+    }
 }

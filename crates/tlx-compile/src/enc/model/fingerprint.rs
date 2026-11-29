@@ -4,134 +4,22 @@ use std::cell::RefCell;
 
 use tlx_eval::env::Env;
 use tlx_eval::eval::Ctx;
-use tlx_eval::StateVals;
+use tlx_eval::{InterpModel, StateVals};
 use tlx_layout::permute::PermPlan;
-use tlx_layout::{Layout, Shape};
+use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, ExplicitAtomMap};
+use tlx_layout::Shape;
 use tlx_native::fp_words;
 use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::{Model, ModelError};
 use tlx_value::Value;
 
 use super::symmetry::{
-    apply_factor_img, least_perm_words_factorized, orbit_fp, orbit_fp_explicit, orbit_fp_factorized, FactorSymmetry, RefDigests,
-    SymmetryEngine,
+    apply_factor_img, choose_least_factor_img, orbit_fp, orbit_fp_explicit, orbit_fp_factorized, FactorSymmetry, RefDigests,
+    SymmetryEngine, SymmetryPlans,
 };
 use super::view::{CompiledView, ProjectedView};
 use super::{EState, EncModel, View};
 use crate::paranoid::{mismatch, state_list};
-
-/// Canonical fingerprints of encodings holding value store handles
-/// (`Shape::Ref`) or dynamic function-domain witnesses (`FcnWitness::Dynamic`):
-/// a handle is replaced by its semantic digest, and every trailing dynamic
-/// witness word is zeroed before hashing or symmetry comparison so semantically
-/// equal values always share one fingerprint.
-pub(in crate::enc) struct SemFp {
-    pub(in crate::enc) store: Option<tlx_layout::store::StoreRef>,
-    /// The word offsets of the handles in a state.
-    pub(in crate::enc) state: Box<[usize]>,
-    /// The word offsets of the handles in the VIEW's encoding.
-    pub(in crate::enc) view: Box<[usize]>,
-    /// Per variable: its slot is one handle.
-    pub(in crate::enc) ref_vars: Box<[bool]>,
-    /// Per variable: range into `state` of that variable's handle offsets.
-    pub(in crate::enc) var_refs: Box<[std::ops::Range<usize>]>,
-}
-
-thread_local! {
-    static SEM_BUF: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-impl SemFp {
-    /// For a layout (and the VIEW's shape, if fingerprinted by its
-    /// encoding); None when neither holds handles nor dynamic witnesses.
-    pub(super) fn of(layout: &Layout, view: Option<&Shape>) -> Option<SemFp> {
-        let store = tlx_layout::layout::store_of(layout.vars.iter().chain(view));
-        if store.is_none() && !layout.has_dynamic_witness && !view.is_some_and(Shape::has_dynamic_witness) {
-            return None;
-        }
-        let mut state = Vec::new();
-        let mut v = Vec::new();
-        let mut var_refs = Vec::with_capacity(layout.vars.len());
-        if store.is_some() {
-            for (s, off) in layout.vars.iter().zip(&layout.offsets) {
-                let start = state.len();
-                tlx_layout::layout::ref_offsets(s, *off, &mut state).expect("value store handles at fixed positions");
-                var_refs.push(start..state.len());
-            }
-            if let Some(s) = view {
-                tlx_layout::layout::ref_offsets(s, 0, &mut v).expect("value store handles at fixed positions");
-            }
-        } else {
-            var_refs.resize(layout.vars.len(), 0..0);
-        }
-        let ref_vars = layout.vars.iter().map(|s| matches!(s, Shape::Ref(_))).collect();
-        Some(SemFp { store, state: state.into(), view: v.into(), ref_vars, var_refs: var_refs.into() })
-    }
-
-    pub(in crate::enc) fn state_needs_canonical(&self, layout: &Layout) -> bool {
-        !self.state.is_empty() || layout.has_dynamic_witness
-    }
-
-    /// `words` of a state with handles replaced by digests and dynamic
-    /// witness words zeroed.
-    pub(in crate::enc) fn semantic_state(&self, layout: &Layout, words: &[u64], out: &mut Vec<u64>) {
-        out.clear();
-        out.extend_from_slice(words);
-        if let Some(store) = &self.store {
-            if !self.state.is_empty() {
-                let pin = store.pin();
-                for &i in &self.state {
-                    out[i] = pin.digest(out[i]);
-                }
-            }
-        }
-        if layout.has_dynamic_witness {
-            layout.canonicalize_state(out);
-        }
-    }
-
-    /// `words` of a VIEW with handles replaced by digests and dynamic
-    /// witness words zeroed.
-    pub(in crate::enc) fn semantic_view(&self, node: &tlx_layout::LayoutNode, words: &[u64], out: &mut Vec<u64>) {
-        out.clear();
-        out.extend_from_slice(words);
-        if let Some(store) = &self.store {
-            if !self.view.is_empty() {
-                let pin = store.pin();
-                for &i in &self.view {
-                    out[i] = pin.digest(out[i]);
-                }
-            }
-        }
-        if node.has_dynamic_witness() {
-            node.canonicalize_words(out);
-        }
-    }
-
-    /// The canonical fingerprint of encoded state `words`.
-    pub(in crate::enc) fn fp_state(&self, layout: &Layout, words: &[u64]) -> u64 {
-        if !self.state_needs_canonical(layout) {
-            return fp_words(words);
-        }
-        SEM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            self.semantic_state(layout, words, &mut b);
-            fp_words(&b)
-        })
-    }
-
-    /// The canonical fingerprint of encoded VIEW `words`.
-    pub(in crate::enc) fn fp_view(&self, node: &tlx_layout::LayoutNode, words: &[u64]) -> u64 {
-        if self.view.is_empty() && !node.has_dynamic_witness() {
-            return fp_words(words);
-        }
-        SEM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            self.semantic_view(node, words, &mut b);
-            fp_words(&b)
-        })
-    }
-}
 
 /// How an `EncModel` fingerprints its states.
 #[allow(clippy::large_enum_variant)] // one per model; boxing only adds an indirection on the fingerprint path
@@ -140,8 +28,11 @@ pub(super) enum Fingerprint {
     Words,
     /// SYMMETRY on encodings: factorized partition-refinement or explicit
     /// per-element plans (`orbit_fp`, comparing variables in `order`,
-    /// narrowest first).
-    Symmetry { engine: SymmetryEngine, order: Vec<usize> },
+    /// narrowest first). When `check_tlc_errors` is set (a full-retention
+    /// bijective tuple `VIEW` whose layout contains `Dyn`/`Ref` or non-safe
+    /// shapes), states that fail the fast orbit-safety check verify TLC
+    /// comparability before hashing so incomparable-value errors match TLC.
+    Symmetry { engine: SymmetryEngine, order: Vec<usize>, check_tlc_errors: bool },
     /// VIEW computed into an encoding: the fingerprint is that of the
     /// VIEW's encoding.
     View(View),
@@ -156,13 +47,47 @@ pub(super) enum Fingerprint {
     Values,
 }
 
+const DYN_ORBIT_CACHE_SLOTS: usize = 1024;
+
 thread_local! {
     /// Scratch buffers of `EncModel::view_fp`: the extended state and the
     /// VIEW's encoding.
     static VIEW_BUF: RefCell<(Vec<u64>, Vec<u64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
-    /// Scratch buffers of `sym_view_fp`: the best permuted encoding so far and
-    /// the candidate permutation's encoding.
-    static PERM_BUF: RefCell<(Vec<u64>, Vec<u64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    /// Scratch buffers of `sym_view_fp`: the best permuted encoding so far,
+    /// the candidate permutation's encoding, and the winning factorized image.
+    static PERM_BUF: RefCell<(Vec<u64>, Vec<u64>, Vec<u16>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// Direct-mapped `(group_id, dyn_handle) -> orbit_cmp_safe` cache (Dyn
+    /// handles are process-global and immutable; `group_id != 0`, CODE-11).
+    static DYN_ORBIT_CACHE: RefCell<[(u64, u64, bool); DYN_ORBIT_CACHE_SLOTS]> =
+        const { RefCell::new([(0, 0, false); DYN_ORBIT_CACHE_SLOTS]) };
+}
+
+/// Cached orbit-comparison safety for a trusted published `Dyn` handle of state
+/// variable `var_idx` under symmetry group `group_id`.
+///
+/// # Safety
+/// `h` must be a valid published `Dyn` handle (`dynval::lookup_unchecked`).
+unsafe fn dyn_is_orbit_cmp_safe(group_id: u64, var_idx: usize, h: u64, base: &InterpModel) -> bool {
+    debug_assert_ne!(group_id, 0);
+    let has_int_layout = base.scalarset_layouts().and_then(|ls| ls.get(var_idx)).is_some_and(|l| l.has_int_key());
+    if has_int_layout {
+        // SAFETY: caller upholds `dynval::lookup_unchecked`'s publication contract.
+        let v = unsafe { tlx_layout::dynval::lookup_unchecked(h) };
+        return base.value_is_orbit_cmp_safe(var_idx, &v);
+    }
+    let slot = (tlx_base::hash::fmix64(h ^ group_id.rotate_left(23)) as usize) & (DYN_ORBIT_CACHE_SLOTS - 1);
+    let hit = DYN_ORBIT_CACHE.with(|c| {
+        let (gid, kh, safe) = c.borrow()[slot];
+        (gid == group_id && kh == h).then_some(safe)
+    });
+    if let Some(safe) = hit {
+        return safe;
+    }
+    // SAFETY: caller upholds `dynval::lookup_unchecked`'s publication contract.
+    let v = unsafe { tlx_layout::dynval::lookup_unchecked(h) };
+    let safe = base.value_is_orbit_cmp_safe(var_idx, &v);
+    DYN_ORBIT_CACHE.with(|c| c.borrow_mut()[slot] = (group_id, h, safe));
+    safe
 }
 
 impl EncModel {
@@ -195,46 +120,51 @@ impl EncModel {
         }
         match &self.fp {
             Fingerprint::View(v) => self.view_fp(v, words, level),
-            Fingerprint::Symmetry { engine, order } => match engine {
-                SymmetryEngine::Factorized(fsym) => {
-                    let fp = orbit_fp_factorized(fsym, &self.layout, words, self.sem.as_ref());
-                    if self.paranoid {
+            Fingerprint::Symmetry { engine, order, check_tlc_errors } => {
+                if *check_tlc_errors {
+                    self.ensure_tlc_orbit_comparable(engine, words)?;
+                }
+                match engine {
+                    SymmetryEngine::Factorized(fsym) => {
+                        let fp = orbit_fp_factorized(fsym, &self.layout, words, self.sem.as_ref());
+                        if self.paranoid {
+                            let has_store = self.value_store().is_some();
+                            if has_store {
+                                tlx_layout::store::clear_full_hit();
+                            }
+                            self.check_factor_generators(fsym, words, Some(fp));
+                            if has_store {
+                                let _ = tlx_layout::store::take_full_hit();
+                            }
+                        }
+                        Ok(fp)
+                    }
+                    SymmetryEngine::Explicit(plans) => {
                         let has_store = self.value_store().is_some();
                         if has_store {
                             tlx_layout::store::clear_full_hit();
                         }
-                        self.check_factor_generators(fsym, words, Some(fp));
-                        if has_store {
-                            let _ = tlx_layout::store::take_full_hit();
-                        }
-                    }
-                    Ok(fp)
-                }
-                SymmetryEngine::Explicit(plans) => {
-                    let has_store = self.value_store().is_some();
-                    if has_store {
-                        tlx_layout::store::clear_full_hit();
-                    }
-                    if has_store && self.store_pressure() {
-                        return self.symmetry_fp_values(&plans.group, order, words);
-                    }
-                    if self.paranoid {
-                        self.check_permutations(&plans.group, words);
-                        if has_store && tlx_layout::store::take_full_hit() {
+                        if has_store && self.store_pressure() {
                             return self.symmetry_fp_values(&plans.group, order, words);
                         }
+                        if self.paranoid {
+                            self.check_permutations(&plans.group, words);
+                            if has_store && tlx_layout::store::take_full_hit() {
+                                return self.symmetry_fp_values(&plans.group, order, words);
+                            }
+                        }
+                        let fp = orbit_fp_explicit(&plans.group, order, &self.layout, words, self.sem.as_ref(), None)?;
+                        if has_store && tlx_layout::store::take_full_hit() {
+                            // The failed insertion requested a collection: subsequent
+                            // fingerprints take the digest path until it runs. Finish
+                            // this one from decoded values instead of rematerializing
+                            // the image on a retry.
+                            return self.symmetry_fp_values(&plans.group, order, words);
+                        }
+                        Ok(fp)
                     }
-                    let fp = orbit_fp_explicit(&plans.group, order, &self.layout, words, self.sem.as_ref(), None)?;
-                    if has_store && tlx_layout::store::take_full_hit() {
-                        // The failed insertion requested a collection: subsequent
-                        // fingerprints take the digest path until it runs. Finish
-                        // this one from decoded values instead of rematerializing
-                        // the image on a retry.
-                        return self.symmetry_fp_values(&plans.group, order, words);
-                    }
-                    Ok(fp)
                 }
-            },
+            }
             Fingerprint::SymView { engine, order, view } => self.sym_view_fp(engine, order, view, words, level),
             Fingerprint::Words | Fingerprint::Values => Ok(match &self.sem {
                 Some(sem) => sem.fp_state(&self.layout, words),
@@ -252,7 +182,12 @@ impl EncModel {
                 let vals = least.unwrap_or(vals);
                 self.escape_view_fp(view, &vals, level)
             }
-            Fingerprint::Symmetry { engine, order } => {
+            Fingerprint::Symmetry { engine, order, check_tlc_errors } => {
+                if (*check_tlc_errors || self.base.has_view())
+                    && !vals.iter().enumerate().all(|(i, v)| self.base.value_is_orbit_cmp_safe(i, v))
+                {
+                    let _ = self.base.least_state_in_orbit(&vals).inspect_err(|_| self.base.count_generated())?;
+                }
                 let key = e.codec.key(words);
                 if key.len() == self.layout.words {
                     return orbit_fp(engine, order, &self.layout, &key, self.sem.as_ref(), None);
@@ -347,13 +282,222 @@ impl EncModel {
         }
     }
 
+    /// Fast per-state check that TLC orbit comparison on `words` cannot raise
+    /// an incomparable-value error (used when a bijective full-retention tuple
+    /// `VIEW` reduced to `Fingerprint::Symmetry` on a layout containing `Ref`,
+    /// `Dyn`, or non-safe shapes).
+    fn state_is_orbit_cmp_safe(&self, engine: &SymmetryEngine, words: &[u64]) -> bool {
+        if !engine.is_kind_preserving() {
+            return false;
+        }
+        let mut pin = None;
+        let group_id = engine.id();
+        let is_moved = |a: tlx_value::SymAtom| engine.is_moved(a);
+        let var_layouts = self.base.scalarset_layouts();
+        for i in 0..self.layout.vars.len() {
+            let node = self.layout.node(i);
+            if !node.has_dyn_or_ref() && node.is_orbit_cmp_safe() {
+                continue;
+            }
+            if !node.has_dyn() && node.is_orbit_cmp_safe_modulo_ref() {
+                if var_layouts.and_then(|ls| ls.get(i)).is_some_and(|l| l.has_int_key()) {
+                    return false;
+                }
+                let Some(sem) = &self.sem else { return false };
+                let refs = &sem.state[sem.var_refs[i].clone()];
+                if !refs.is_empty() {
+                    let Some(store) = &sem.store else { return false };
+                    let p = pin.get_or_insert_with(|| store.pin());
+                    for &off in refs {
+                        if !handle_orbit_facts_pin(p, group_id, words[off], &is_moved).orbit_cmp_safe {
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(self.layout.vars[i], Shape::Dyn) {
+                let h = words[self.layout.offsets[i]];
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                if !unsafe { dyn_is_orbit_cmp_safe(group_id, i, h, &self.base) } {
+                    return false;
+                }
+                continue;
+            }
+            if matches!(self.layout.vars[i], Shape::Union(_)) {
+                let arm_idx = words[self.layout.offsets[i]] as usize;
+                if node.union_arm(arm_idx).is_some_and(|arm| !arm.has_dyn_or_ref() && arm.is_orbit_cmp_safe()) {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Ensure TLC orbit comparison on `words` does not raise an evaluation
+    /// error; fast-pathed when `state_is_orbit_cmp_safe` succeeds, falling back
+    /// to `InterpModel`'s exact fallible orbit walk otherwise.
+    fn ensure_tlc_orbit_comparable(&self, engine: &SymmetryEngine, words: &[u64]) -> Result<(), ModelError> {
+        if self.state_is_orbit_cmp_safe(engine, words) {
+            if self.paranoid {
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                let vals = unsafe { self.layout.decode_state_unchecked(words) };
+                if let Err(e) = self.base.least_state_in_orbit(&vals) {
+                    mismatch(format_args!(
+                        "bijective tuple VIEW orbit-safety check missed TLC comparison error on state\n{}\ninterpreter: Err({e:?})",
+                        state_list(&self.base, std::slice::from_ref(&vals))
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
+        let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
+        match engine {
+            SymmetryEngine::Factorized(_) => {
+                let _ = self.base.least_factor_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+            }
+            SymmetryEngine::Explicit(_) => {
+                let _ = self.base.least_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fingerprint of the VIEW of the least state of the SYMMETRY orbit of
     /// the state `words` (see `Fingerprint::SymView`).
     fn sym_view_fp(&self, engine: &SymmetryEngine, order: &[usize], v: &View, words: &[u64], level: u32) -> Result<u64, ModelError> {
         match engine {
             SymmetryEngine::Factorized(fsym) => self.sym_view_fp_factorized(fsym, order, v, words, level),
-            SymmetryEngine::Explicit(plans) => self.sym_view_fp_explicit(&plans.group, &plans.visit, order, v, words, level),
+            SymmetryEngine::Explicit(plans) => self.sym_view_fp_explicit(plans, order, v, words, level),
         }
+    }
+
+    /// Replace any `Shape::Ref` handle slots in variable `var`'s encoded slice `dst`
+    /// with their semantic store digests.
+    fn digest_var_refs(&self, var: usize, dst: &mut [u64]) {
+        let Some(sem) = &self.sem else { return };
+        let refs = &sem.state[sem.var_refs[var].clone()];
+        if refs.is_empty() {
+            return;
+        }
+        let Some(store) = &sem.store else { return };
+        let var_lo = self.layout.offsets[var];
+        let pin = store.pin();
+        for &ro in refs {
+            dst[ro - var_lo] = pin.digest(dst[ro - var_lo]);
+        }
+    }
+
+    /// Canonical fingerprint of a projected variable-tuple `VIEW` after
+    /// applying factorized image `img`, writing `Ref` semantic digests directly
+    /// (`apply_orbit_unchecked`) without freezing permuted images into `Store`.
+    /// Returns `None` if a rare `Ref`+`Dyn` fallback hit store pressure.
+    fn projected_view_permuted_factor_fp(&self, fsym: &FactorSymmetry, p: &ProjectedView, img: &[u16], words: &[u64]) -> Option<u64> {
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let out = &mut b.1;
+            out.resize(p.words, 0);
+            let mut off = 0usize;
+            for &var in &p.vars {
+                let r = self.layout.var_range(var);
+                let w = r.len();
+                let plan = &fsym.plans[var];
+                let node = self.layout.node(var);
+                if plan.is_identity() {
+                    out[off..off + w].copy_from_slice(&words[r]);
+                    self.digest_var_refs(var, &mut out[off..off + w]);
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_words(&mut out[off..off + w]);
+                    }
+                } else if node.has_ref() && !node.has_dyn() {
+                    // `apply_orbit_unchecked` writes `Ref` digests directly (zero Store::freeze)
+                    // and zeroes trailing dynamic witness / key_variants words; without `Dyn`
+                    // slots this matches `projected_view_fp` bit-for-bit.
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r], &mut out[off..off + w]) };
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_orbit_words(&mut out[off..off + w]);
+                    }
+                } else {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_unchecked(&fsym.fg, img, &words[r], &mut out[off..off + w]) };
+                    if node.has_ref() {
+                        if tlx_layout::store::take_full_hit() {
+                            return None;
+                        }
+                        self.digest_var_refs(var, &mut out[off..off + w]);
+                    }
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_words(&mut out[off..off + w]);
+                    }
+                }
+                off += w;
+            }
+            Some(fp_words(out))
+        })
+    }
+
+    /// Canonical fingerprint of a projected variable-tuple `VIEW` after
+    /// applying explicit symmetry element `bp`, digesting permuted `Ref` slots
+    /// without freezing them into the value store. Returns `Ok(None)` if a
+    /// nested `Ref` permutation hit store pressure.
+    fn projected_view_permuted_explicit_fp(
+        &self,
+        plans: &SymmetryPlans,
+        p: &ProjectedView,
+        bp: usize,
+        words: &[u64],
+    ) -> Result<Option<u64>, ModelError> {
+        let perm_map = &self.base.symmetry_maps()[bp];
+        let perm_plans = &plans.group[bp];
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let out = &mut b.1;
+            out.resize(p.words, 0);
+            let mut off = 0usize;
+            for &var in &p.vars {
+                let r = self.layout.var_range(var);
+                let w = r.len();
+                let plan = &perm_plans[var];
+                let node = self.layout.node(var);
+                if matches!(self.layout.vars[var], Shape::Ref(_)) && !plan.is_identity() {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    let val = unsafe { node.decode_unchecked(&words[r]) };
+                    let layout = self.base.scalarset_layouts().and_then(|ls| ls.get(var)).unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+                    let permuted = if layout.has_int_key() {
+                        tlx_value::ops::permute_shared_with_layout(&val, layout, &|s| perm_map.get(&s).cloned())
+                    } else {
+                        tlx_value::ops::permute_shared(&val, &|s| perm_map.get(&s).cloned())
+                    }
+                    .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
+                    let vref = permuted.as_ref().unwrap_or(&val);
+                    out[off] =
+                        tlx_layout::store::digest_of_value(vref).map_err(|e| ModelError::new(format!("value store digest: {e:?}")))?;
+                } else if plan.is_identity() {
+                    out[off..off + w].copy_from_slice(&words[r]);
+                    self.digest_var_refs(var, &mut out[off..off + w]);
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_words(&mut out[off..off + w]);
+                    }
+                } else {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_unchecked(&words[r], &mut out[off..off + w]) };
+                    if node.has_ref() && tlx_layout::store::take_full_hit() {
+                        return Ok(None);
+                    }
+                    self.digest_var_refs(var, &mut out[off..off + w]);
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_words(&mut out[off..off + w]);
+                    }
+                }
+                off += w;
+            }
+            Ok(Some(fp_words(out)))
+        })
     }
 
     fn sym_view_fp_factorized(
@@ -377,15 +521,53 @@ impl EncModel {
                 return self.sym_view_fp_values(v, words, level);
             }
         }
+        let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
             let mut b = b.borrow_mut();
-            let best_buf = &mut b.0;
-            let non_id = least_perm_words_factorized(fsym, order, &self.layout, words, best_buf)?;
-            if self.paranoid {
-                self.check_sym_view_least_state(words, non_id, best_buf);
+            let (best_buf, _, img_buf) = &mut *b;
+            let non_id = choose_least_factor_img(fsym, order, &self.layout, words, img_buf)?;
+            if !non_id {
+                if self.paranoid {
+                    self.check_sym_view_least_state(words, false, best_buf);
+                }
+                return Some(self.view_fp(v, words, level));
             }
-            Some(if non_id { self.view_fp(v, best_buf, level) } else { self.view_fp(v, words, level) })
+            if !self.paranoid {
+                if let View::Projected(p) = v {
+                    return match self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
+                        Some(fp) => Some(Ok(fp)),
+                        None => {
+                            store_full = true;
+                            None
+                        }
+                    };
+                }
+            }
+            apply_factor_img(fsym, &self.layout, img_buf, words, best_buf);
+            if has_store && tlx_layout::store::take_full_hit() {
+                store_full = true;
+                return None;
+            }
+            if self.paranoid {
+                self.check_sym_view_least_state(words, true, best_buf);
+            }
+            let fp = self.view_fp(v, best_buf, level);
+            if self.paranoid {
+                if let (Ok(want), View::Projected(p)) = (&fp, v) {
+                    if let Some(got) = self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
+                        if got != *want {
+                            mismatch(format_args!(
+                                "VIEW+SYMMETRY projected_view_permuted_factor_fp mismatch: direct {got:#018x} != full {want:#018x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(fp)
         });
+        if store_full {
+            return self.sym_view_fp_values(v, words, level);
+        }
         if let Some(fp) = word_res {
             return fp;
         }
@@ -400,6 +582,14 @@ impl EncModel {
         let Some(img) = least else {
             return self.view_fp(v, words, level);
         };
+        if !self.paranoid {
+            if let View::Projected(p) = v {
+                return match self.projected_view_permuted_factor_fp(fsym, p, &img, words) {
+                    Some(fp) => Ok(fp),
+                    None => self.sym_view_fp_values(v, words, level),
+                };
+            }
+        }
         PERM_BUF.with(|b| {
             let mut b = b.borrow_mut();
             let buf = &mut b.0;
@@ -411,16 +601,8 @@ impl EncModel {
         })
     }
 
-    #[allow(clippy::too_many_arguments)] // group, visit order, variable order, VIEW, words, level
-    fn sym_view_fp_explicit(
-        &self,
-        group: &[Vec<PermPlan>],
-        visit: &[usize],
-        order: &[usize],
-        v: &View,
-        words: &[u64],
-        level: u32,
-    ) -> Result<u64, ModelError> {
+    fn sym_view_fp_explicit(&self, plans: &SymmetryPlans, order: &[usize], v: &View, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        let group = &plans.group;
         let has_store = self.value_store().is_some();
         if has_store && self.store_pressure() {
             // Completing the winning permutation interns a permuted copy of
@@ -440,11 +622,28 @@ impl EncModel {
                 return self.sym_view_fp_values(v, words, level);
             }
         }
+        let direct_projected = !self.paranoid && matches!(v, View::Projected(_));
         let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
             let mut b = b.borrow_mut();
-            let (best_buf, cand_buf) = &mut *b;
-            let least = self.least_perm_words(group, visit, order, words, best_buf, cand_buf)?;
+            let (best_buf, cand_buf, _) = &mut *b;
+            let least = self.least_perm_words(plans, order, words, !direct_projected, best_buf, cand_buf)?;
+            if direct_projected {
+                return match least {
+                    None => Some(self.view_fp(v, words, level)),
+                    Some(bp) => match v {
+                        View::Projected(p) => match self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
+                            Ok(Some(fp)) => Some(Ok(fp)),
+                            Ok(None) => {
+                                store_full = true;
+                                None
+                            }
+                            Err(e) => Some(Err(e)),
+                        },
+                        View::Compiled(_) => unreachable!(),
+                    },
+                };
+            }
             // Completing the chosen representative permutes its remaining
             // variables, which may intern value-store images. A full store
             // keeps the old handle in the encoding, so retry after reclamation
@@ -456,10 +655,22 @@ impl EncModel {
             if self.paranoid {
                 self.check_sym_view_least(group, words, least, best_buf);
             }
-            Some(match least {
+            let fp = match least {
                 None => self.view_fp(v, words, level),
                 Some(_) => self.view_fp(v, best_buf, level),
-            })
+            };
+            if self.paranoid {
+                if let (Ok(want), Some(bp), View::Projected(p)) = (&fp, least, v) {
+                    if let Ok(Some(got)) = self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
+                        if got != *want {
+                            mismatch(format_args!(
+                                "VIEW+SYMMETRY projected_view_permuted_explicit_fp mismatch: direct {got:#018x} != full {want:#018x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(fp)
         });
         if store_full {
             // The failed insertion requested a collection; subsequent
@@ -480,6 +691,14 @@ impl EncModel {
         let Some(p) = least else {
             return self.view_fp(v, words, level);
         };
+        if !self.paranoid {
+            if let View::Projected(proj) = v {
+                return match self.projected_view_permuted_explicit_fp(plans, proj, p, words)? {
+                    Some(fp) => Ok(fp),
+                    None => self.sym_view_fp_values(v, words, level),
+                };
+            }
+        }
         PERM_BUF.with(|b| {
             let mut b = b.borrow_mut();
             let buf = &mut b.0;
@@ -617,37 +836,45 @@ impl EncModel {
     }
 
     /// Select the TLC-least orbit representative directly on encoded words,
-    /// visiting the permutations in `visit` (the interpreter's fallible
-    /// order, so the first incomparable pair is the same in both tiers) and
-    /// comparing variables in `order` (TLC's variable order), permuting each
-    /// variable lazily only while earlier variables tie.
+    /// visiting the permutations in `sym_plans.visit` (the interpreter's
+    /// fallible order, so the first incomparable pair is the same in both
+    /// tiers) and comparing variables in `order` (TLC's variable order),
+    /// permuting each non-`Ref` variable lazily only while earlier variables
+    /// tie and comparing top-level `Shape::Ref` slots on the pinned `Store`
+    /// without freezing losing permutations.
     ///
     /// Returns `Some(None)` if `words` itself is least, `Some(Some(p))` if
-    /// `group[p]` is least (with the full permuted encoding written into
-    /// `best_buf`), or `None` if any compared variable could not be ordered
-    /// on words (`Dyn`, incomparable union arms, etc.) and must fall back to
+    /// `sym_plans.group[p]` is least (with the full permuted encoding written
+    /// into `best_buf` when `materialize` is set), or `None` if any compared
+    /// variable could not be ordered on words (`Dyn`, incomparable union arms,
+    /// incomparable `Ref` values, etc.) and must fall back to
     /// `InterpModel::least_perm`.
     fn least_perm_words(
         &self,
-        group: &[Vec<PermPlan>],
-        visit: &[usize],
+        sym_plans: &SymmetryPlans,
         order: &[usize],
         words: &[u64],
+        materialize: bool,
         best_buf: &mut Vec<u64>,
         cand_buf: &mut Vec<u64>,
     ) -> Option<Option<usize>> {
         debug_assert_eq!(order.len(), self.layout.vars.len());
+        let group = &sym_plans.group;
+        let id_atom_map = ExplicitAtomMap::identity();
+        let is_moved = |a: tlx_value::SymAtom| sym_plans.moved_keys.binary_search(&a.compact_key()).is_ok();
         best_buf.resize(words.len(), 0);
         cand_buf.resize(words.len(), 0);
         let mut best: Option<usize> = None;
         let mut best_computed: usize = 0;
+        let mut ref_deferred = false;
 
-        'perm: for &pi in visit {
+        'perm: for &pi in &sym_plans.visit {
             let plans = &group[pi];
             for (k, &i) in order.iter().enumerate() {
                 let r = self.layout.var_range(i);
                 let plan_id = plans[i].is_identity();
-                if plan_id && best.is_none_or(|bp| group[bp][i].is_identity()) {
+                let node = self.layout.node(i);
+                if !node.has_dyn_or_ref() && plan_id && best.is_none_or(|bp| group[bp][i].is_identity()) {
                     // Identity vs identity on a non-Dyn/Ref variable is always Equal.
                     if best.is_some() && k == best_computed {
                         best_buf[r.clone()].copy_from_slice(&words[r]);
@@ -655,11 +882,54 @@ impl EncModel {
                     }
                     continue;
                 }
-                // Never apply a non-identity plan to a Dyn/Ref-bearing variable
-                // during candidate comparison: doing so would permanently intern
-                // or freeze losing permutations into `dynval` or the value store.
-                if self.layout.node(i).has_dyn_or_ref() {
+                if node.has_dyn() {
                     return None;
+                }
+                if node.has_ref() {
+                    // Compare top-level `Shape::Ref` directly on the pinned Store
+                    // without freezing losing permutations; defer materializing
+                    // the winning `Ref` image until after the loop.
+                    if !sym_plans.kind_preserving || self.base.scalarset_layouts().and_then(|ls| ls.get(i)).is_some_and(|l| l.has_int_key())
+                    {
+                        return None;
+                    }
+                    let Shape::Ref(store) = &self.layout.vars[i] else { return None };
+                    let cand_map = sym_plans.atom_maps[pi].as_ref()?;
+                    let best_map = match best {
+                        None => &id_atom_map,
+                        Some(bp) => sym_plans.atom_maps[bp].as_ref()?,
+                    };
+                    let h = words[r.start];
+                    let pin = store.pin();
+                    let facts = handle_orbit_facts_pin(&pin, sym_plans.id, h, &is_moved);
+                    if !facts.orbit_cmp_safe {
+                        return None;
+                    }
+                    let ord = if !facts.has_moved {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        cmp_tlc_permuted_pin(&pin, h, cand_map, h, best_map).ok()?
+                    };
+                    ref_deferred = true;
+                    if best.is_some() && k == best_computed {
+                        best_computed += 1;
+                    }
+                    match ord {
+                        std::cmp::Ordering::Greater => continue 'perm,
+                        std::cmp::Ordering::Equal => continue,
+                        std::cmp::Ordering::Less => {
+                            for &j in &order[..k] {
+                                if !self.layout.node(j).has_ref() && plans[j].is_identity() {
+                                    let rj = self.layout.var_range(j);
+                                    cand_buf[rj.clone()].copy_from_slice(&words[rj]);
+                                }
+                            }
+                            std::mem::swap(best_buf, cand_buf);
+                            best = Some(pi);
+                            best_computed = k + 1;
+                            continue 'perm;
+                        }
+                    }
                 }
                 let cand_var: &[u64] = if plan_id {
                     &words[r.clone()]
@@ -683,12 +953,12 @@ impl EncModel {
                         &best_buf[r.clone()]
                     }
                 };
-                match self.layout.node(i).cmp_tlc_words(cand_var, best_var)? {
+                match node.cmp_tlc_words(cand_var, best_var)? {
                     std::cmp::Ordering::Greater => continue 'perm,
                     std::cmp::Ordering::Equal => {}
                     std::cmp::Ordering::Less => {
                         for &j in &order[..=k] {
-                            if plans[j].is_identity() {
+                            if !self.layout.node(j).has_ref() && plans[j].is_identity() {
                                 let rj = self.layout.var_range(j);
                                 cand_buf[rj.clone()].copy_from_slice(&words[rj]);
                             }
@@ -702,14 +972,29 @@ impl EncModel {
             }
         }
 
-        if let Some(bp) = best {
-            for &i in &order[best_computed..] {
-                let r = self.layout.var_range(i);
-                if group[bp][i].is_identity() {
-                    best_buf[r.clone()].copy_from_slice(&words[r]);
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { group[bp][i].apply_unchecked(&words[r.clone()], &mut best_buf[r]) };
+        if materialize {
+            if let Some(bp) = best {
+                if ref_deferred {
+                    for &i in &order[..best_computed] {
+                        if self.layout.node(i).has_ref() {
+                            let r = self.layout.var_range(i);
+                            if group[bp][i].is_identity() {
+                                best_buf[r.clone()].copy_from_slice(&words[r]);
+                            } else {
+                                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                unsafe { group[bp][i].apply_unchecked(&words[r.clone()], &mut best_buf[r]) };
+                            }
+                        }
+                    }
+                }
+                for &i in &order[best_computed..] {
+                    let r = self.layout.var_range(i);
+                    if group[bp][i].is_identity() {
+                        best_buf[r.clone()].copy_from_slice(&words[r]);
+                    } else {
+                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                        unsafe { group[bp][i].apply_unchecked(&words[r.clone()], &mut best_buf[r]) };
+                    }
                 }
             }
         }

@@ -39,12 +39,17 @@
 mod ops;
 mod order;
 mod ser;
+mod symmetry;
 
 #[cfg(test)]
 mod tests;
 
 pub use self::ops::{witness, Absent, RefOpError};
 pub use self::order::{cmp_tlc, cmp_tlc_pin, eq_tlc, eq_tlc_pin};
+pub use self::symmetry::{
+    cmp_tlc_permuted_pin, for_each_moved_atom_pin, handle_orbit_facts_pin, has_moved_atom_pin, is_orbit_cmp_safe_pin, AtomMap,
+    ExplicitAtomMap, FactorAtomMap, HandleOrbitFacts, IdentityAtomMap,
+};
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -62,8 +67,8 @@ use tlx_value::{FcnDom, Sym, Value};
 /// backends that inline the scalar operations all derive from the same
 /// constants (ARCH-07). Only the node format below is this store's own.
 pub use crate::scalar::{
-    as_bool, as_int, bool_handle, immediate, int_handle, is_immediate, str_handle, tag, TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK,
-    TAG_MODEL_VALUE, TAG_STR,
+    as_bool, as_int, bool_handle, immediate, int_handle, is_immediate, model_value_handle, str_handle, tag, TAG_BITS, TAG_BOOL, TAG_INT,
+    TAG_MASK, TAG_MODEL_VALUE, TAG_STR,
 };
 
 /// The tag of a node handle: this store's own composite format, with the

@@ -37,6 +37,7 @@ mod exec;
 mod fingerprint;
 mod liveness;
 mod runtime_adapter;
+mod sem;
 mod symmetry;
 mod tier;
 mod view;
@@ -51,7 +52,7 @@ use crate::lower::Lowerer;
 use crate::settings::{Inject, Settings};
 use crate::types::Typing;
 use fingerprint::Fingerprint;
-pub(super) use fingerprint::SemFp;
+pub(super) use sem::SemFp;
 use symmetry::{compile_symmetry, symmetry_order};
 use view::View;
 
@@ -408,7 +409,8 @@ impl EncModel {
             settings.escape.then(|| actions.iter().map(|a| a.as_ref().is_some_and(|f| lw.stmt_volatile_beyond_output(&f.body))).collect());
         let typing = lw.into_typing();
         let symmetry = compile_symmetry(&base, &layout, &mut notes);
-        let view = View::compile(&base, &layout, &def_shapes, settings, &mut notes);
+        let bijective_view = symmetry.is_some() && !base.has_projected_symmetry() && view::is_bijective_tuple(&base);
+        let view = if bijective_view { None } else { View::compile(&base, &layout, &def_shapes, settings, &mut notes) };
         let fast_regions = match native.as_deref().and_then(|n| n.regions.as_ref()) {
             Some(t) => FastRegions::compile(t, &typing, &fast.prog),
             _ => Vec::new(),
@@ -420,7 +422,20 @@ impl EncModel {
             // state in TLC's value order (`base.var_order`), found directly on
             // encoded words with fallback to by-value selection when needed.
             (Some(engine), Some(view)) => Fingerprint::SymView { engine, order: base.var_order(layout.vars.len()).to_vec(), view },
-            (Some(engine), None) if !base.has_view() => Fingerprint::Symmetry { engine, order: symmetry_order(&layout) },
+            // Full-retention bijective tuple VIEW under SYMMETRY: V(least(s1)) =
+            // V(least(s2)) <=> s1 ~_G s2 whenever TLC orbit comparison cannot
+            // raise an error, so `orbit_fp` induces the exact same quotient.
+            (Some(engine), None) if bijective_view => {
+                let check_tlc_errors = !engine.is_kind_preserving()
+                    || !(0..layout.vars.len()).all(|i| {
+                        let n = layout.node(i);
+                        !n.has_dyn_or_ref() && n.is_orbit_cmp_safe()
+                    });
+                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors }
+            }
+            (Some(engine), None) if !base.has_view() => {
+                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors: false }
+            }
             (None, Some(view)) if !has_symmetry => Fingerprint::View(view),
             _ if base.has_view_or_symmetry() => Fingerprint::Values,
             _ => Fingerprint::Words,
@@ -434,6 +449,7 @@ impl EncModel {
         );
         let pure_invariants = !base.invariant_names().is_empty() && !super::speculate::invariants_volatile(&base);
         match fp {
+            Fingerprint::Symmetry { .. } if bijective_view => notes.push("symmetry: permuting encodings (bijective tuple VIEW)".into()),
             Fingerprint::Symmetry { .. } => notes.push("symmetry: permuting encodings".into()),
             Fingerprint::SymView { .. } => notes.push("symmetry: least state on encodings, VIEW of its permuted encoding".into()),
             _ => {}

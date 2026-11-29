@@ -587,6 +587,14 @@ impl InterpModel {
         !self.init_props.is_empty()
     }
 
+    /// Whether `cmp_tlc(p(v), q(v))` is guaranteed error-free across this
+    /// model's `SYMMETRY` group for state variable `var_idx` (reused by
+    /// `tlx-compile` for `Dyn`/escape orbit-safety checks without duplicating
+    /// the analysis).
+    pub fn value_is_orbit_cmp_safe(&self, var_idx: usize, v: &Value) -> bool {
+        self.group.value_is_orbit_cmp_safe(var_idx, v)
+    }
+
     /// Read-only per-factor ordered `Sym` slices (`m_{g,0} <_{tlc} ... <_{tlc} m_{g,n_g-1}`)
     /// when `SYMMETRY` is a factorized disjoint symmetric-group product.
     pub fn symmetry_factors(&self) -> Option<Vec<&[SymAtom]>> {

@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use tlx_base::partition::{ImgBuf, Partition, INLINE_KEYS};
 use tlx_layout::pack::SlotLayout;
 use tlx_layout::permute::{AtomTable, DomMap, FactorGroupSpec, FactorPlan};
+use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, FactorAtomMap, StoreRef};
 use tlx_layout::{Layout, LayoutNode};
 
 use super::order::{
@@ -45,6 +46,7 @@ pub(super) fn branch_single_word(
                     item.canon,
                     &dom_slots[..n],
                     mode,
+                    item.group_id,
                     scratch,
                 );
             }
@@ -60,6 +62,7 @@ pub(super) fn branch_single_word(
                 item.canon,
                 &dom_slots,
                 mode,
+                item.group_id,
                 scratch,
             );
         }
@@ -96,6 +99,7 @@ pub(super) fn branch_single_word(
                             &item.canon[bw..],
                             &dom_slots[..m],
                             mode,
+                            item.group_id,
                             scratch,
                         );
                     }
@@ -122,6 +126,7 @@ pub(super) fn branch_single_word(
                         &item.canon[bw..],
                         &dom_slots,
                         mode,
+                        item.group_id,
                         scratch,
                     );
                 }
@@ -146,6 +151,7 @@ fn branch_keyed(
     payload_canon: &[u64],
     dom_slots: &[u16],
     mode: WordOrder,
+    group_id: u64,
     scratch: &mut FactorScratch,
 ) -> Vec<Partition> {
     match slot {
@@ -363,6 +369,7 @@ fn branch_keyed(
                 payload_canon: &'a [u64],
                 dom_slots: &'a [u16],
                 mode: WordOrder,
+                group_id: u64,
             }
             struct WordsBest {
                 epoch: u64,
@@ -412,6 +419,7 @@ fn branch_keyed(
                     raw: &ctx.payload_raw[o..o + ctx.rw],
                     canon: &ctx.payload_canon[o..o + ctx.rw],
                     wide_bitset: ctx.range_wide,
+                    group_id: ctx.group_id,
                 };
                 let mut min_inline = [0u64; 16];
                 let mut min_heap: Vec<u64> = if ctx.rw > 16 { vec![0u64; ctx.rw] } else { Vec::new() };
@@ -651,8 +659,19 @@ fn branch_keyed(
                 }
             }
 
-            let ctx =
-                WordsCtx { fg, g, rw, range, range_node, range_wide: range.has_wide_bitset(), payload_raw, payload_canon, dom_slots, mode };
+            let ctx = WordsCtx {
+                fg,
+                g,
+                rw,
+                range,
+                range_node,
+                range_wide: range.has_wide_bitset(),
+                payload_raw,
+                payload_canon,
+                dom_slots,
+                mode,
+                group_id,
+            };
             let total_w = dom_slots.len() * rw;
             let mut cur_inline = [0u64; INLINE_RUN_WORDS];
             let mut cur_heap: Vec<u64> = if total_w > INLINE_RUN_WORDS { vec![0u64; total_w] } else { Vec::new() };
@@ -684,6 +703,59 @@ fn is_invariant_under_block_swaps_words(
     })
 }
 
+/// Allocation-free Case B branch-and-bound for a `Shape::Ref` slot in
+/// `WordOrder::Tlc`: compares permuted images directly on the pinned `Store`
+/// without freezing losing permutations or thawing into heap `Value`s.
+fn branch_ref_tlc(
+    fg: &FactorGroupSpec,
+    part: Partition,
+    group_id: u64,
+    store: &StoreRef,
+    h: u64,
+    active: &[(usize, usize)],
+) -> Vec<Partition> {
+    let pin = store.pin();
+    let is_moved = |a: tlx_value::SymAtom| fg.lookup(a).is_some();
+    if !handle_orbit_facts_pin(&pin, group_id, h, &is_moved).has_moved {
+        return vec![part];
+    }
+    let id_map = FactorAtomMap::identity(fg);
+    let invariant = part.all_active_block_swaps(fg, active, |swap_img| {
+        cmp_tlc_permuted_pin(&pin, h, &FactorAtomMap::new(fg, swap_img), h, &id_map) == Ok(Ordering::Equal)
+    });
+    if invariant {
+        return vec![part];
+    }
+
+    let mut best_img: Option<ImgBuf> = None;
+    let mut best_parts: Vec<Partition> = Vec::new();
+    let mut cur_img = ImgBuf::default();
+    part.for_each_active_completion(fg, active, |leaf| {
+        leaf.fill_img_buf(fg, &mut cur_img);
+        match &mut best_img {
+            None => {
+                best_img = Some(cur_img.clone());
+                best_parts.push(leaf);
+            }
+            Some(bimg) => {
+                let ord =
+                    cmp_tlc_permuted_pin(&pin, h, &FactorAtomMap::new(fg, cur_img.as_slice()), h, &FactorAtomMap::new(fg, bimg.as_slice()))
+                        .expect("orbit_cmp_safe_pin guarantees total cmp_tlc");
+                match ord {
+                    Ordering::Greater => {}
+                    Ordering::Equal => best_parts.push(leaf),
+                    Ordering::Less => {
+                        bimg.clone_from(&cur_img);
+                        best_parts.clear();
+                        best_parts.push(leaf);
+                    }
+                }
+            }
+        }
+    });
+    best_parts
+}
+
 /// Case B: active-atom branch-and-bound for general recursive encodings
 /// (`Sorted`, `BitsetRank`, multi-factor `Fcn`/`Map`, `Dyn`, `Ref`).
 fn branch_general_words(fg: &FactorGroupSpec, part: Partition, item: WorkItem<'_>, mode: WordOrder) -> Vec<Partition> {
@@ -691,6 +763,11 @@ fn branch_general_words(fg: &FactorGroupSpec, part: Partition, item: WorkItem<'_
     collect_unpinned_words(fg, item.plan, item.raw, &part, &mut active);
     if active.is_empty() {
         return vec![part];
+    }
+    if mode == WordOrder::Tlc {
+        if let FactorPlan::Ref(store, _) = item.plan {
+            return branch_ref_tlc(fg, part, item.group_id, store, item.raw[0], &active);
+        }
     }
     if is_invariant_under_block_swaps_words(fg, &part, item, &active, mode) {
         return vec![part];
@@ -793,7 +870,14 @@ pub(super) fn choose_factorized_words(
                 _ => raw_slice,
             }
         };
-        let item = WorkItem { plan: &fsym.plans[i], node, raw: raw_slice, canon: canon_slice, wide_bitset: fsym.wide_bitset[i] };
+        let item = WorkItem {
+            plan: &fsym.plans[i],
+            node,
+            raw: raw_slice,
+            canon: canon_slice,
+            wide_bitset: fsym.wide_bitset[i],
+            group_id: fsym.id,
+        };
         if let Some(cs) = cands.take() {
             let mut next = minimize_across_candidates(fg, cs, PendingItem::Word(item), mode, scratch);
             if next.len() == 1 {

@@ -27,86 +27,163 @@ pub(super) struct OrderFacts {
     /// type-preserving model-value permutation) is guaranteed TLC-comparable
     /// and ordered by `cmp_tlc_words` without error or `None` fallback.
     pub(super) orbit_cmp_safe: bool,
-    /// This node or an active child may hold a `Dyn` or `Ref` handle.
-    pub(super) has_dyn_or_ref: bool,
+    /// Like `orbit_cmp_safe`, except fixed-position `Kind::Ref` slots (top-level
+    /// or inside `Record`/`Tuple`) are allowed and validated per-state on the
+    /// `Store` (each `Ref` slot is only ever compared against permutations of
+    /// itself, never cross-compared with another `Ref` slot).
+    pub(super) orbit_cmp_safe_modulo_ref: bool,
+    /// This node or an active child may hold a `Dyn` handle.
+    pub(super) has_dyn: bool,
+    /// This node or an active child may hold a `Ref` handle.
+    pub(super) has_ref: bool,
 }
 
 impl OrderFacts {
     pub(super) fn of(kind: &Kind, card: Option<u64>) -> OrderFacts {
         match kind {
-            Kind::Never => OrderFacts { raw_word_order: false, rank_in_tlc_order: false, orbit_cmp_safe: false, has_dyn_or_ref: false },
-            Kind::Bool => OrderFacts { raw_word_order: true, rank_in_tlc_order: true, orbit_cmp_safe: true, has_dyn_or_ref: false },
+            Kind::Never => OrderFacts {
+                raw_word_order: false,
+                rank_in_tlc_order: false,
+                orbit_cmp_safe: false,
+                orbit_cmp_safe_modulo_ref: false,
+                has_dyn: false,
+                has_ref: false,
+            },
+            Kind::Bool => OrderFacts {
+                raw_word_order: true,
+                rank_in_tlc_order: true,
+                orbit_cmp_safe: true,
+                orbit_cmp_safe_modulo_ref: true,
+                has_dyn: false,
+                has_ref: false,
+            },
             Kind::Int { lo, hi } => {
                 let ok = lo <= hi;
-                OrderFacts { raw_word_order: ok, rank_in_tlc_order: ok, orbit_cmp_safe: ok, has_dyn_or_ref: false }
+                OrderFacts {
+                    raw_word_order: ok,
+                    rank_in_tlc_order: ok,
+                    orbit_cmp_safe: ok,
+                    orbit_cmp_safe_modulo_ref: ok,
+                    has_dyn: false,
+                    has_ref: false,
+                }
             }
             Kind::Atom(u) => {
                 let ok = !u.is_empty() && atom_all_comparable(u);
-                OrderFacts { raw_word_order: ok, rank_in_tlc_order: ok, orbit_cmp_safe: ok, has_dyn_or_ref: false }
+                OrderFacts {
+                    raw_word_order: ok,
+                    rank_in_tlc_order: ok,
+                    orbit_cmp_safe: ok,
+                    orbit_cmp_safe_modulo_ref: ok,
+                    has_dyn: false,
+                    has_ref: false,
+                }
             }
-            Kind::Dyn | Kind::Ref(_) => {
-                OrderFacts { raw_word_order: false, rank_in_tlc_order: false, orbit_cmp_safe: false, has_dyn_or_ref: true }
-            }
-            Kind::Set { elem, max_card, bitset, .. } => OrderFacts {
-                raw_word_order: bitset.is_none() && (*max_card == 0 || elem.order.raw_word_order),
+            Kind::Dyn => OrderFacts {
+                raw_word_order: false,
                 rank_in_tlc_order: false,
-                orbit_cmp_safe: match bitset {
+                orbit_cmp_safe: false,
+                orbit_cmp_safe_modulo_ref: false,
+                has_dyn: true,
+                has_ref: false,
+            },
+            Kind::Ref(_) => OrderFacts {
+                raw_word_order: false,
+                rank_in_tlc_order: false,
+                orbit_cmp_safe: false,
+                orbit_cmp_safe_modulo_ref: true,
+                has_dyn: false,
+                has_ref: true,
+            },
+            Kind::Set { elem, max_card, bitset, .. } => {
+                let safe = match bitset {
                     Some(_) => elem.order.rank_in_tlc_order,
                     None => *max_card == 0 || elem.order.raw_word_order || (*max_card <= 64 && elem.order.orbit_cmp_safe),
-                },
-                has_dyn_or_ref: *max_card > 0 && elem.order.has_dyn_or_ref,
-            },
+                };
+                OrderFacts {
+                    raw_word_order: bitset.is_none() && (*max_card == 0 || elem.order.raw_word_order),
+                    rank_in_tlc_order: false,
+                    orbit_cmp_safe: safe,
+                    orbit_cmp_safe_modulo_ref: safe,
+                    has_dyn: *max_card > 0 && elem.order.has_dyn,
+                    has_ref: *max_card > 0 && elem.order.has_ref,
+                }
+            }
             Kind::Fcn { dom, range, witness, key_variants, .. } => {
                 let no_extra = *witness != FcnWitness::Dynamic && key_variants.is_empty();
+                let safe = key_variants.is_empty() && (dom.is_empty() || (fcn_dom_orbit_cmp_safe(dom) && range.order.orbit_cmp_safe));
                 OrderFacts {
                     raw_word_order: no_extra && (dom.is_empty() || range.order.raw_word_order),
                     rank_in_tlc_order: card.is_some() && no_extra && (dom.is_empty() || range.order.rank_in_tlc_order),
-                    orbit_cmp_safe: key_variants.is_empty()
-                        && (dom.is_empty() || (fcn_dom_orbit_cmp_safe(dom) && range.order.orbit_cmp_safe)),
-                    has_dyn_or_ref: !dom.is_empty() && range.order.has_dyn_or_ref,
+                    orbit_cmp_safe: safe,
+                    orbit_cmp_safe_modulo_ref: safe,
+                    has_dyn: !dom.is_empty() && range.order.has_dyn,
+                    has_ref: !dom.is_empty() && range.order.has_ref,
                 }
             }
             Kind::Map { key, range, max_card, layout, .. } => match layout {
-                MapLayout::Dense { .. } => OrderFacts {
-                    raw_word_order: false,
-                    rank_in_tlc_order: false,
-                    orbit_cmp_safe: key.order.rank_in_tlc_order && range.order.orbit_cmp_safe,
-                    has_dyn_or_ref: key.order.has_dyn_or_ref || range.order.has_dyn_or_ref,
-                },
-                MapLayout::Sorted { .. } => OrderFacts {
-                    raw_word_order: false,
-                    rank_in_tlc_order: false,
-                    orbit_cmp_safe: *max_card == 0
-                        || (range.order.orbit_cmp_safe && (key.order.raw_word_order || (*max_card <= 64 && key.order.orbit_cmp_safe))),
-                    has_dyn_or_ref: *max_card > 0 && (key.order.has_dyn_or_ref || range.order.has_dyn_or_ref),
-                },
+                MapLayout::Dense { .. } => {
+                    let safe = key.order.rank_in_tlc_order && range.order.orbit_cmp_safe;
+                    OrderFacts {
+                        raw_word_order: false,
+                        rank_in_tlc_order: false,
+                        orbit_cmp_safe: safe,
+                        orbit_cmp_safe_modulo_ref: safe,
+                        has_dyn: key.order.has_dyn || range.order.has_dyn,
+                        has_ref: key.order.has_ref || range.order.has_ref,
+                    }
+                }
+                MapLayout::Sorted { .. } => {
+                    let safe = *max_card == 0
+                        || (range.order.orbit_cmp_safe && (key.order.raw_word_order || (*max_card <= 64 && key.order.orbit_cmp_safe)));
+                    OrderFacts {
+                        raw_word_order: false,
+                        rank_in_tlc_order: false,
+                        orbit_cmp_safe: safe,
+                        orbit_cmp_safe_modulo_ref: safe,
+                        has_dyn: *max_card > 0 && (key.order.has_dyn || range.order.has_dyn),
+                        has_ref: *max_card > 0 && (key.order.has_ref || range.order.has_ref),
+                    }
+                }
             },
             Kind::Record { fields, .. } => OrderFacts {
                 raw_word_order: fields.iter().all(|(_, n, _)| n.order.raw_word_order),
                 rank_in_tlc_order: card.is_some() && fields.iter().all(|(_, n, _)| n.order.rank_in_tlc_order),
                 orbit_cmp_safe: fields.iter().all(|(_, n, _)| n.order.orbit_cmp_safe),
-                has_dyn_or_ref: fields.iter().any(|(_, n, _)| n.order.has_dyn_or_ref),
+                orbit_cmp_safe_modulo_ref: fields.iter().all(|(_, n, _)| n.order.orbit_cmp_safe_modulo_ref),
+                has_dyn: fields.iter().any(|(_, n, _)| n.order.has_dyn),
+                has_ref: fields.iter().any(|(_, n, _)| n.order.has_ref),
             },
             Kind::Tuple { elems, .. } => OrderFacts {
                 raw_word_order: elems.iter().all(|(n, _)| n.order.raw_word_order),
                 rank_in_tlc_order: card.is_some() && elems.iter().all(|(n, _)| n.order.rank_in_tlc_order),
                 orbit_cmp_safe: elems.iter().all(|(n, _)| n.order.orbit_cmp_safe),
-                has_dyn_or_ref: elems.iter().any(|(n, _)| n.order.has_dyn_or_ref),
+                orbit_cmp_safe_modulo_ref: elems.iter().all(|(n, _)| n.order.orbit_cmp_safe_modulo_ref),
+                has_dyn: elems.iter().any(|(n, _)| n.order.has_dyn),
+                has_ref: elems.iter().any(|(n, _)| n.order.has_ref),
             },
-            Kind::Seq { elem, max_len, .. } => OrderFacts {
-                raw_word_order: *max_len == 0 || elem.order.raw_word_order,
-                rank_in_tlc_order: card.is_some() && (*max_len == 0 || elem.order.rank_in_tlc_order),
-                orbit_cmp_safe: *max_len == 0 || elem.order.orbit_cmp_safe,
-                has_dyn_or_ref: *max_len > 0 && elem.order.has_dyn_or_ref,
-            },
+            Kind::Seq { elem, max_len, .. } => {
+                let safe = *max_len == 0 || elem.order.orbit_cmp_safe;
+                OrderFacts {
+                    raw_word_order: *max_len == 0 || elem.order.raw_word_order,
+                    rank_in_tlc_order: card.is_some() && (*max_len == 0 || elem.order.rank_in_tlc_order),
+                    orbit_cmp_safe: safe,
+                    orbit_cmp_safe_modulo_ref: safe,
+                    has_dyn: *max_len > 0 && elem.order.has_dyn,
+                    has_ref: *max_len > 0 && elem.order.has_ref,
+                }
+            }
             Kind::Union { arms, .. } => {
                 let ordered = !arms.is_empty() && union_arms_strictly_tlc_ordered(arms);
                 let comparable = ordered || union_arms_all_comparable(arms);
+                let safe = comparable && arms.iter().all(|a| a.order.orbit_cmp_safe);
                 OrderFacts {
                     raw_word_order: ordered && arms.iter().all(|a| a.order.raw_word_order),
                     rank_in_tlc_order: card.is_some() && ordered && arms.iter().all(|a| a.order.rank_in_tlc_order),
-                    orbit_cmp_safe: comparable && arms.iter().all(|a| a.order.orbit_cmp_safe),
-                    has_dyn_or_ref: arms.iter().any(|a| a.order.has_dyn_or_ref),
+                    orbit_cmp_safe: safe,
+                    orbit_cmp_safe_modulo_ref: safe,
+                    has_dyn: arms.iter().any(|a| a.order.has_dyn),
+                    has_ref: arms.iter().any(|a| a.order.has_ref),
                 }
             }
         }
@@ -117,7 +194,19 @@ impl LayoutNode {
     /// Whether this node or any active child may hold a `Dyn` or `Ref` handle.
     #[inline]
     pub fn has_dyn_or_ref(&self) -> bool {
-        self.order.has_dyn_or_ref
+        self.order.has_dyn || self.order.has_ref
+    }
+
+    /// Whether this node or any active child may hold a `Dyn` handle.
+    #[inline]
+    pub fn has_dyn(&self) -> bool {
+        self.order.has_dyn
+    }
+
+    /// Whether this node or any active child may hold a `Ref` handle.
+    #[inline]
+    pub fn has_ref(&self) -> bool {
+        self.order.has_ref
     }
 
     /// Whether raw unsigned slice comparison agrees unconditionally with
@@ -133,6 +222,14 @@ impl LayoutNode {
     #[inline]
     pub fn is_orbit_cmp_safe(&self) -> bool {
         self.order.orbit_cmp_safe
+    }
+
+    /// Whether this node is guaranteed TLC-comparable across any orbit once
+    /// each fixed-position `Ref` slot inside it is verified orbit-safe on the
+    /// value store.
+    #[inline]
+    pub fn is_orbit_cmp_safe_modulo_ref(&self) -> bool {
+        self.order.orbit_cmp_safe_modulo_ref
     }
 
     /// Compare two canonical encodings of this node's shape in TLC's value
@@ -255,7 +352,7 @@ fn cmp_set_sorted(elem: &LayoutNode, max_card: usize, a: &[u64], b: &[u64]) -> O
     if la == 1 {
         return elem.cmp_words(&a[1..], &b[1..]);
     }
-    if !elem.order.has_dyn_or_ref && a[1..1 + la * ew] == b[1..1 + la * ew] {
+    if !elem.order.has_dyn && !elem.order.has_ref && a[1..1 + la * ew] == b[1..1 + la * ew] {
         return Some(Ordering::Equal);
     }
     if la > 64 {
