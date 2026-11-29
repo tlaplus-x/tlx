@@ -773,7 +773,7 @@ fn def_mentions_local(ip: &Interp, d: DefId, target: LocalId, env: &Env, seen_de
 
 /// Conservative check that `e` does not read a runtime value containing a
 /// `LazyFcn` or `LazySet::Custom` (which could wrap an effectful expression).
-fn expr_reads_lazy_callable(ip: &Interp, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+pub(crate) fn expr_reads_lazy_callable(ip: &Interp, e: &Expr, env: &Env, cx: &Ctx) -> bool {
     expr_reads_lazy_callable_in(ip, e, env, cx, &mut HashSet::new(), 0)
 }
 
@@ -873,10 +873,15 @@ fn env_has_lazy_callable(ip: &Interp, env: &Env, cx: &Ctx, depth: usize) -> bool
 /// hide side effects even when reached indirectly through a user-defined or
 /// `LET` operator).
 pub(crate) fn expr_or_state_has_lazy_callable(ip: &Interp, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+    state_or_env_has_lazy_callable(ip, env, cx) || expr_reads_lazy_callable(ip, e, env, cx)
+}
+
+/// The state and environment half of `expr_or_state_has_lazy_callable`, for
+/// callers that test several expressions in one context.
+pub(crate) fn state_or_env_has_lazy_callable(ip: &Interp, env: &Env, cx: &Ctx) -> bool {
     cx.s0.is_some_and(|s| s.iter().any(|v| value_has_lazy_callable(v, 0)))
         || cx.s1.is_some_and(|s| s.iter().flatten().any(|v| value_has_lazy_callable(v, 0)))
         || env_has_lazy_callable(ip, env, cx, 0)
-        || expr_reads_lazy_callable(ip, e, env, cx)
 }
 
 pub(crate) fn value_has_lazy_callable(v: &Value, depth: usize) -> bool {

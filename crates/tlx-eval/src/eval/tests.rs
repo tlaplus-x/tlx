@@ -252,3 +252,125 @@ fn for_each_binding_streams_first_variable_fastest() {
         ]
     );
 }
+
+#[test]
+fn three_binder_bindings_reuse_the_frame_in_place_and_detach() {
+    let dir = tlx_testkit::TempDir::new("flat_order");
+    let path = dir.write(
+        "FlatOrder.tla",
+        "---- MODULE FlatOrder ----\n\
+         EXTENDS Naturals\n\
+         Three == \\A i, j, k \\in {1, 2} : TRUE\n\
+         ====\n",
+    );
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let Some(RootSymbol::Def(def)) = prog.lookup_root("Three") else { panic!("Three") };
+    let DefKind::Op(body) = &prog.defs[def.idx()].kind else { panic!("body") };
+    let ExprKind::Quant { bounds, .. } = &*body.kind else { panic!("quant") };
+    let bounds = bounds.clone();
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    // A closure that reads the bindings but keeps nothing: every tuple is
+    // evaluated in the same flat frame (`Env::id` is its innermost frame).
+    let mut ids = Vec::new();
+    let mut order = Vec::new();
+    let completed = ip
+        .for_each_binding(&bounds, &Env::default(), &Ctx::NONE, &mut |env| {
+            ids.push(env.id());
+            let mut triple = Vec::new();
+            for b in &bounds {
+                for l in b.vars.locals() {
+                    triple.push(ip.read_local(*l, env, &Ctx::NONE)?.to_string());
+                }
+            }
+            order.push(triple.join(","));
+            Ok(true)
+        })
+        .unwrap();
+    assert!(completed);
+    assert_eq!(order, vec!["1,1,1", "2,1,1", "1,2,1", "2,2,1", "1,1,2", "2,1,2", "1,2,2", "2,2,2"]);
+    assert!(ids.windows(2).all(|w| w[0] == w[1]), "an unretained binding reuses its frame");
+
+    // A closure that keeps the environments forces the frame to detach: each
+    // visit keeps its own values, so the reused frame is never overwritten.
+    let mut envs = Vec::new();
+    ip.for_each_binding(&bounds, &Env::default(), &Ctx::NONE, &mut |env| {
+        envs.push(env.clone());
+        Ok(true)
+    })
+    .unwrap();
+    let kept: Vec<String> = envs
+        .iter()
+        .map(|env| {
+            let mut triple = Vec::new();
+            for b in &bounds {
+                for l in b.vars.locals() {
+                    triple.push(ip.read_local(*l, env, &Ctx::NONE).unwrap().to_string());
+                }
+            }
+            triple.join(",")
+        })
+        .collect();
+    assert_eq!(kept, order);
+}
+
+#[test]
+fn three_binder_outer_guard_is_not_evaluated_before_the_inner_binder_short_circuits() {
+    let dir = tlx_testkit::TempDir::new("guard_order");
+    let path = dir.write(
+        "GuardOrder.tla",
+        "---- MODULE GuardOrder ----\n\
+         EXTENDS Naturals\n\
+         S == 1..3\n\
+         \\* `i # i` is false for every value of the innermost binder, so the\n\
+         \\* erroring conjunct about the outer binder `j` must never be reached.\n\
+         NotPremature ==\n\
+             \\A i, j, k \\in S :\n\
+                 /\\ i # i\n\
+                 /\\ j \\div (j - j) = 0\n\
+                 /\\ k > 0\n\
+                 => TRUE\n\
+         \\* The same conjunct errors as soon as an evaluation reaches it.\n\
+         Reached ==\n\
+             \\A i, j, k \\in S :\n\
+                 /\\ i = i\n\
+                 /\\ j \\div (j - j) = 0\n\
+                 /\\ k > 0\n\
+                 => TRUE\n\
+         \\* `j > 1` is false for the first outer value and true afterwards: a\n\
+         \\* cached false must not be reused for the later outer values, where\n\
+         \\* the erroring conjunct is reached.\n\
+         StaleGuard ==\n\
+             \\A i, j, k \\in S :\n\
+                 /\\ i > 0\n\
+                 /\\ j > 1\n\
+                 /\\ k \\div (k - k) = 0\n\
+                 => TRUE\n\
+         \\* A streamed domain (`SUBSET`) reports no odometer position, so the\n\
+         \\* guarded evaluation must fall back to uncached conjuncts.\n\
+         Streamed ==\n\
+             \\A i, j, k \\in SUBSET (1..2) :\n\
+                 /\\ i \\subseteq i\n\
+                 /\\ j \\subseteq j\n\
+                 /\\ k \\subseteq k\n\
+                 => i = i\n\
+         ====\n",
+    );
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let body_of = |prog: &mut tlx_sema::Program, name: &str| -> Expr {
+        let Some(RootSymbol::Def(def)) = prog.lookup_root(name) else { panic!("{name}") };
+        let DefKind::Op(body) = &prog.defs[def.idx()].kind else { panic!("body") };
+        body.clone()
+    };
+    let not_premature = body_of(&mut prog, "NotPremature");
+    let reached = body_of(&mut prog, "Reached");
+    let stale = body_of(&mut prog, "StaleGuard");
+    let streamed = body_of(&mut prog, "Streamed");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    assert_eq!(ip.eval(&not_premature, &Env::default(), &Ctx::NONE).unwrap(), Value::Bool(true));
+    assert_eq!(ip.eval(&streamed, &Env::default(), &Ctx::NONE).unwrap(), Value::Bool(true));
+    for (name, body) in [("Reached", &reached), ("StaleGuard", &stale)] {
+        let err = ip.eval(body, &Env::default(), &Ctx::NONE).expect_err("{name} errors when its guard is reached");
+        assert!(err.to_string().contains("\\div"), "{name}: unexpected error: {err}");
+    }
+}

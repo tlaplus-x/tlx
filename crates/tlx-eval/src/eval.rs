@@ -5,6 +5,8 @@ mod context;
 #[cfg(test)]
 mod tests;
 
+mod binders;
+
 use std::sync::Arc;
 
 use tlx_sema::hir::*;
@@ -596,123 +598,6 @@ impl Interp {
     // ------------------------------------------------------------------
     // bound variables
 
-    /// Enumerate the bindings of `bounds` (first variable varies fastest, like
-    /// TLC's ContextEnumerator). `f` returns false to stop.
-    pub(crate) fn for_each_binding(
-        self: &Arc<Self>,
-        bounds: &[Bound],
-        env: &Env,
-        cx: &Ctx,
-        f: &mut dyn FnMut(&Env) -> EResult<bool>,
-    ) -> EResult<bool> {
-        // The common case: one variable over one set. The binding is
-        // updated in place unless `f` kept the environment.
-        if let [Bound { vars: BoundVars::Many(ls), set }] = bounds {
-            if let [l] = ls.as_slice() {
-                let mut elems = match self.bound_elems(set, env, cx)? {
-                    BoundElems::Elems(elems) => elems,
-                    // The domain cannot be materialized: stream it
-                    // (`for_each_enumerated`, TLC's `Enumerable.elements()`)
-                    // and stop as soon as `f` does.
-                    BoundElems::Stream(v) => {
-                        let mut err = None;
-                        let done = ops::for_each_enumerated(&v, &mut |x| match f(&env.bind_val(*l, x)) {
-                            Ok(go_on) => Ok(go_on),
-                            Err(e) => {
-                                err = Some(e);
-                                Ok(false)
-                            }
-                        })?;
-                        return match err {
-                            Some(e) => Err(e),
-                            None => Ok(done),
-                        };
-                    }
-                };
-                let Some(first) = elems.next() else {
-                    return Ok(true);
-                };
-                let mut env2 = env.bind_val(*l, first);
-                loop {
-                    if !f(&env2)? {
-                        return Ok(false);
-                    }
-                    let Some(x) = elems.next() else {
-                        return Ok(true);
-                    };
-                    if let Err(x) = env2.rebind_head(x) {
-                        env2 = env.bind_val(*l, x);
-                    }
-                }
-            }
-        }
-        // Flatten `x, y \in S` into one (var, domain) slot per variable.
-        // Validate every domain in left-to-right source order and track
-        // emptiness before iterating the product, matching TLC's Tool.contexts.
-        let mut slots: Vec<(&BoundVars, Option<LocalId>, BoundElems)> = Vec::new();
-        let mut any_empty = false;
-        let mut has_stream = false;
-        for b in bounds {
-            let elems = self.bound_elems(&b.set, env, cx)?;
-            match &elems {
-                BoundElems::Elems(e) => any_empty |= e.is_empty(),
-                BoundElems::Stream(v) => {
-                    has_stream = true;
-                    // Probing the first element performs full Subset/KSubset
-                    // base validation and detects empty kSubset(k, S) in
-                    // O(|base|).
-                    any_empty |= ops::for_each_enumerated(v, &mut |_| Ok(false))?;
-                }
-            }
-            match &b.vars {
-                BoundVars::Many(ls) => {
-                    for l in ls {
-                        slots.push((&b.vars, Some(*l), elems.clone()));
-                    }
-                }
-                BoundVars::Tuple(_) => slots.push((&b.vars, None, elems)),
-            }
-        }
-        if any_empty {
-            return Ok(true);
-        }
-        if has_stream {
-            return self.for_each_stream_slot(&slots, env, f);
-        }
-        if let [(_, Some(l0), BoundElems::Elems(e0)), (_, Some(l1), BoundElems::Elems(e1))] = slots.as_slice() {
-            return for_each_pair(*l0, e0, *l1, e1, env, f);
-        }
-        let mut idx = vec![0usize; slots.len()];
-        loop {
-            let mut env2 = env.clone();
-            for (k, (vars, l, elems)) in slots.iter().enumerate() {
-                let BoundElems::Elems(e) = elems else { unreachable!() };
-                let x = e.get(idx[k]);
-                env2 = match l {
-                    Some(l) => env2.bind_val(*l, x),
-                    None => self.bind_bound_vars(vars, x, &env2)?,
-                };
-            }
-            if !f(&env2)? {
-                return Ok(false);
-            }
-            // Odometer, first slot fastest.
-            let mut k = 0;
-            loop {
-                if k == slots.len() {
-                    return Ok(true);
-                }
-                let BoundElems::Elems(e) = &slots[k].2 else { unreachable!() };
-                idx[k] += 1;
-                if idx[k] < e.len() {
-                    break;
-                }
-                idx[k] = 0;
-                k += 1;
-            }
-        }
-    }
-
     /// Collect all bindings of `bounds` in a constant context (`Ctx::NONE`) for
     /// action splitting and liveness leaf matching. When any bound is
     /// `BoundElems::Stream` (`SUBSET S` / `kSubset(k, S)`), refuses to expand
@@ -753,51 +638,6 @@ impl Interp {
         })
         .ok()?;
         Some(envs)
-    }
-
-    /// Recursive product traversal when at least one slot is `BoundElems::Stream`.
-    /// Descends from the last slot (outermost) down to slot 0 (innermost) so
-    /// the first variable varies fastest, matching TLC's `ContextEnumerator`.
-    fn for_each_stream_slot(
-        self: &Arc<Self>,
-        slots: &[(&BoundVars, Option<LocalId>, BoundElems)],
-        env: &Env,
-        f: &mut dyn FnMut(&Env) -> EResult<bool>,
-    ) -> EResult<bool> {
-        let Some(((vars, local, elems), rest)) = slots.split_last() else {
-            return f(env);
-        };
-        let mut step = |x: Value| -> EResult<bool> {
-            let env2 = match local {
-                Some(l) => env.bind_val(*l, x),
-                None => self.bind_bound_vars(vars, x, env)?,
-            };
-            self.for_each_stream_slot(rest, &env2, f)
-        };
-        match elems {
-            BoundElems::Elems(e) => {
-                for i in 0..e.len() {
-                    if !step(e.get(i))? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            BoundElems::Stream(v) => {
-                let mut err = None;
-                let done = ops::for_each_enumerated(v, &mut |x| match step(x) {
-                    Ok(go_on) => Ok(go_on),
-                    Err(e) => {
-                        err = Some(e);
-                        Ok(false)
-                    }
-                })?;
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(done),
-                }
-            }
-        }
     }
 
     /// Bind a single-variable or tuple binder to `x`.
@@ -1417,41 +1257,6 @@ impl Interp {
             }
             DefKind::Fn { bounds, body } => self.fn_construct(bounds, body, env, cx),
             DefKind::Pending => Err(EvalError::at(format!("definition {} could not be resolved", self.prog.defs[d.idx()].name), span)),
-        }
-    }
-}
-
-/// Two non-empty single-variable slots (`\E x, y \in D`): updates both
-/// bindings in place via `rebind_head` (first variable `l0` varies fastest,
-/// matching TLC's `ContextEnumerator`).
-fn for_each_pair(l0: LocalId, e0: &Elems, l1: LocalId, e1: &Elems, env: &Env, f: &mut dyn FnMut(&Env) -> EResult<bool>) -> EResult<bool> {
-    let mut env1 = env.bind_val(l1, e1.get(0));
-    let mut i1 = 0;
-    loop {
-        {
-            let mut env2 = env1.bind_val(l0, e0.get(0));
-            let mut i0 = 0;
-            loop {
-                if !f(&env2)? {
-                    return Ok(false);
-                }
-                i0 += 1;
-                if i0 >= e0.len() {
-                    break;
-                }
-                let x = e0.get(i0);
-                if let Err(x) = env2.rebind_head(x) {
-                    env2 = env1.bind_val(l0, x);
-                }
-            }
-        }
-        i1 += 1;
-        if i1 >= e1.len() {
-            return Ok(true);
-        }
-        let y = e1.get(i1);
-        if let Err(y) = env1.rebind_head(y) {
-            env1 = env.bind_val(l1, y);
         }
     }
 }

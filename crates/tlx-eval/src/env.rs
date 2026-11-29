@@ -211,6 +211,23 @@ impl Env {
         self.bind(id, Binding::Val(v))
     }
 
+    /// The most single-variable slots of a multi-variable binder that
+    /// `bind_all` puts in one frame (`Interp::for_each_binding`'s flat path).
+    pub(crate) const FLAT_SLOTS: usize = 4;
+
+    /// Rebind slot `i` (0: the first, innermost variable) of the frame
+    /// `bind_all` made for a multi-variable binder in place, if nothing else
+    /// refers to this environment; otherwise give `v` back.
+    pub(crate) fn rebind_slot(&mut self, i: usize, v: Value) -> Result<(), Value> {
+        match self.0.as_mut().and_then(Arc::get_mut).and_then(|f| f.slots.get_mut(i)) {
+            Some(slot) => {
+                slot.binding = Binding::Val(v);
+                Ok(())
+            }
+            None => Err(v),
+        }
+    }
+
     /// Bind the innermost local to `v` instead, in place, if nothing else
     /// refers to this environment; otherwise give `v` back.
     pub(crate) fn rebind_head(&mut self, v: Value) -> Result<(), Value> {
