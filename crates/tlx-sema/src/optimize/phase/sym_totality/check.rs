@@ -591,7 +591,7 @@ impl<'a> TotalityChecker<'a> {
                 let card = card.or_else(|| shape_universe_size(&res, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
                 Some(Shape::Set { elem: Box::new(res), finite: true, max_card: Some(card) })
             }
-            ExprKind::FnConstruct { bounds, body } => {
+            ExprKind::FnConstruct { bounds, body } => (|| {
                 let mut local_env = env.clone();
                 let mut doms = Vec::new();
                 let mut max_dom: Option<u32> = Some(1);
@@ -627,7 +627,8 @@ impl<'a> TotalityChecker<'a> {
                 let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
                 let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
                 Some(Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom: Some(max_dom) })
-            }
+            })()
+            .or_else(|| self.try_closed_const_shape(e)),
             ExprKind::FnApp { func, args } => {
                 let mut res = self.check_fn_app_base(func, args, allow_prime, in_prime, env, steps)?;
                 for (oe, op, os) in &env.expr_overrides {
@@ -711,6 +712,9 @@ impl<'a> TotalityChecker<'a> {
                 Some(join_shape(&a, &b))
             }
             ExprKind::Case { arms, other } => {
+                if other.is_none() {
+                    return self.try_closed_const_shape(e);
+                }
                 let o = other.as_ref()?;
                 let mut acc = self.check_expr(o, allow_prime, in_prime, env, steps)?;
                 for (c, b) in arms {
@@ -1350,6 +1354,9 @@ impl<'a> TotalityChecker<'a> {
                 Some(Shape::Func { dom: Box::new(ks), exact_dom, range: Box::new(vs), max_dom: Some(1) })
             }
             (B::AtAt, [a, b]) => {
+                if let Some(sh) = self.try_closed_const_shape(e) {
+                    return Some(sh);
+                }
                 let sa = self.check_expr(a, allow_prime, in_prime, env, steps)?;
                 let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
                 let (da, ra, ca) = fn_dom_range(&sa)?;

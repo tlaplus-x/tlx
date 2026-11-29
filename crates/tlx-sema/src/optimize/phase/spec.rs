@@ -20,6 +20,12 @@ pub const AUTOSYM_MAX_KEYS: usize = 7;
 /// factor in the emitters' `GroupMask`.
 pub const AUTOSYM_MAX_GROUPS: usize = 16;
 
+/// Maximum order (`6!`) and moved-atom universe size accepted by the
+/// constant-stabilizing subgroup certificate emitter (`SubgroupSymCertificate.lean`),
+/// matching the explicit runtime canonicalizer's bounded subgroup budget.
+pub const SUBGROUP_MAX_ORDER: u128 = 720;
+pub const SUBGROUP_MAX_UNIVERSE: usize = 24;
+
 /// Atom kind of one full permutation group factor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SymGroupKind {
@@ -44,6 +50,18 @@ impl SymGroup {
     pub fn str(keys: Vec<String>) -> Self {
         Self { kind: SymGroupKind::Str, keys }
     }
+}
+
+/// A sort-preserving permutation subgroup `G <= prod_i Sym(S_i)` specified by
+/// typed disjoint atom sorts and generating permutations.
+///
+/// Each generator in `generators` has `groups.len()` tables; table `g` is a
+/// bijection `0..groups[g].keys.len() -> 0..groups[g].keys.len()` mapping key
+/// index `i` to `table[i]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymSubgroup {
+    pub groups: Vec<SymGroup>,
+    pub generators: Vec<Vec<Vec<usize>>>,
 }
 
 pub(in crate::optimize::phase) fn model_groups(raw: &[Vec<String>]) -> Vec<SymGroup> {

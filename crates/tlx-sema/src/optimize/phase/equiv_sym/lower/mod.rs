@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
+use super::const_eval::{self, ConstVal};
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
 use crate::optimize::phase::sym_totality::{CheckEnv, Shape, TotalityChecker};
 use crate::optimize::phase::SymGroupKind;
@@ -56,6 +57,9 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     atom_rel_ids: BTreeMap<String, usize>,
     pub(in crate::optimize::phase) atom_preds: Vec<String>,
     atom_pred_ids: BTreeMap<String, usize>,
+    subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+    pub(in crate::optimize::phase) lowered_consts: Vec<ConstVal>,
+    lowered_const_ids: BTreeMap<ConstVal, usize>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -67,7 +71,19 @@ impl<'a> LowerCtx<'a> {
         totality: &'a TotalityChecker<'a>,
     ) -> Self {
         let var_map = (0..program.vars.len()).map(Some).collect();
-        Self::with_var_map(var_map, groups, all_keys, consts, totality)
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, None)
+    }
+
+    pub(in crate::optimize::phase) fn for_subgroup(
+        program: &'a Program,
+        groups: &'a [GroupInfo],
+        all_keys: &'a MovedKeys,
+        consts: &'a BTreeMap<ConstId, &'a CfgValue>,
+        totality: &'a TotalityChecker<'a>,
+        generators: &'a [Vec<Vec<usize>>],
+    ) -> Self {
+        let var_map = (0..program.vars.len()).map(Some).collect();
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, Some(generators))
     }
 
     pub(in crate::optimize::phase) fn with_retained(
@@ -82,7 +98,7 @@ impl<'a> LowerCtx<'a> {
         for (slot, &v) in retained.iter().enumerate() {
             var_map[v.idx()] = Some(slot);
         }
-        Self::with_var_map(var_map, groups, all_keys, consts, totality)
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, None)
     }
 
     fn with_var_map(
@@ -91,6 +107,7 @@ impl<'a> LowerCtx<'a> {
         all_keys: &'a MovedKeys,
         consts: &'a BTreeMap<ConstId, &'a CfgValue>,
         totality: &'a TotalityChecker<'a>,
+        subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
     ) -> Self {
         Self {
             var_map,
@@ -116,7 +133,40 @@ impl<'a> LowerCtx<'a> {
             atom_rel_ids: BTreeMap::new(),
             atom_preds: Vec::new(),
             atom_pred_ids: BTreeMap::new(),
+            subgroup_generators,
+            lowered_consts: Vec::new(),
+            lowered_const_ids: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn state_var_term(&self, idx: usize) -> String {
+        if self.subgroup_generators.is_some() {
+            format!("(.inl ⟨{idx}, by decide⟩)")
+        } else {
+            format!("⟨{idx}, by decide⟩")
+        }
+    }
+
+    /// In subgroup-certificate mode, evaluate a closed expression that failed
+    /// full-group equivariant lowering into a finite `ConstVal`, verify it is
+    /// stabilized by every subgroup generator, intern it in `lowered_consts`,
+    /// and emit a reference to `.inr ⟨cid, by decide⟩`.
+    pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr) -> Option<String> {
+        let gens = self.subgroup_generators?;
+        let val = const_eval::eval_closed_const(self.groups, self.all_keys, &|cid| self.consts.get(&cid).copied(), e)?;
+        if !gens.iter().all(|g| val.fixed_by(g)) {
+            return None;
+        }
+        self.used_groups |= val.used_groups();
+        let cid = if let Some(&id) = self.lowered_const_ids.get(&val) {
+            id
+        } else {
+            let id = self.lowered_consts.len();
+            self.lowered_consts.push(val.clone());
+            self.lowered_const_ids.insert(val, id);
+            id
+        };
+        Some(format!("(Expr.var (.inr ⟨{cid}, by decide⟩))"))
     }
 
     pub(super) fn var_lean_idx(&self, v: VarId) -> Option<usize> {
@@ -658,7 +708,8 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Var(v) if omitted.contains(v) => Some("(Form.truth true)".to_string()),
             ExprKind::Var(v) => {
                 let idx = self.var_lean_idx(*v)?;
-                Some(format!("(Form.eq (Expr.primeVar ⟨{idx}, by decide⟩) (Expr.var ⟨{idx}, by decide⟩))"))
+                let vt = self.state_var_term(idx);
+                Some(format!("(Form.eq (Expr.primeVar {vt}) (Expr.var {vt}))"))
             }
             ExprKind::Tuple(es) => {
                 let mut acc: Option<String> = None;
@@ -682,7 +733,8 @@ impl<'a> LowerCtx<'a> {
         match &*arg.kind {
             ExprKind::Var(v) => {
                 let idx = self.var_lean_idx(*v)?;
-                Some(format!("(Form.eq (Expr.primeVar ⟨{idx}, by decide⟩) (Expr.var ⟨{idx}, by decide⟩))"))
+                let vt = self.state_var_term(idx);
+                Some(format!("(Form.eq (Expr.primeVar {vt}) (Expr.var {vt}))"))
             }
             ExprKind::Tuple(es) => {
                 if es.is_empty() {
@@ -842,6 +894,14 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_set_pred_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+        if let Some(s) = self.lower_set_pred_rec_inner(e, allow_prime, in_prime) {
+            return Some(s);
+        }
+        let expr = self.try_lower_subgroup_const(e)?;
+        Some(format!("(SetPred.expr {expr})"))
+    }
+
+    fn lower_set_pred_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
         self.bump()?;
         match &*e.kind {
             ExprKind::Const(cid) => {

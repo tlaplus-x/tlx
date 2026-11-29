@@ -173,6 +173,18 @@ impl PartBuf {
     }
 }
 
+/// Outcome of paired domain/target color refinement ([`Partition::refine_paired`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefineOutcome {
+    /// Some block's domain and target key multisets disagreed; no bijection
+    /// consistent with this partition can preserve the coloring.
+    Incompatible,
+    /// Every block's multisets agreed and no block was split.
+    Unchanged,
+    /// Every block's multisets agreed and at least one block was split.
+    Refined,
+}
+
 /// Ordered block partition of every factor `K_g`: each block `[lo, hi)` maps
 /// the domain keys `dom[off + lo .. off + hi]` bijectively onto the target
 /// slots `tgt[off + lo .. off + hi]`, which are always kept sorted ascending.
@@ -464,6 +476,80 @@ impl Partition {
         scratch: &mut Vec<u16>,
     ) {
         let Ok(()) = self.try_refine_by_cmp::<Infallible>(fg, g, in_dom, |a, b| Ok(cmp(a, b)), scratch);
+    }
+
+    /// Paired color refinement for factor `g`: split every multi-element block
+    /// `[lo, hi)` by sorting domain keys by `dom_key` and target slots by
+    /// `(tgt_key, tgt_slot)` (keeping target slots sorted ascending inside each
+    /// sub-block). Returns [`RefineOutcome::Incompatible`] if any block's sorted
+    /// domain and target key multisets disagree.
+    pub fn refine_paired<K: Ord>(
+        &mut self,
+        fg: &impl FactorLayout,
+        g: usize,
+        mut dom_key: impl FnMut(u16) -> K,
+        mut tgt_key: impl FnMut(u16) -> K,
+    ) -> RefineOutcome {
+        let (off, n) = fg.factor_range(g);
+        let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
+        let mut refined = false;
+        let mut lo = 0usize;
+        while lo < n {
+            let hi = block_hi[off + lo] as usize;
+            let len = hi - lo;
+            if len > 1 {
+                let mut d_items: Vec<(K, u16)> = (lo..hi)
+                    .map(|pos| {
+                        let k = dom[off + pos];
+                        (dom_key(k), k)
+                    })
+                    .collect();
+                let mut t_items: Vec<(K, u16)> = (lo..hi)
+                    .map(|pos| {
+                        let t = tgt[off + pos];
+                        (tgt_key(t), t)
+                    })
+                    .collect();
+                d_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                t_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                if d_items.iter().zip(&t_items).any(|(d, t)| d.0 != t.0) {
+                    return RefineOutcome::Incompatible;
+                }
+                if d_items[0].0 != d_items[len - 1].0 {
+                    refined = true;
+                    for i in 0..len {
+                        let pos = lo + i;
+                        let k = d_items[i].1;
+                        dom[off + pos] = k;
+                        tgt[off + pos] = t_items[i].1;
+                        pos_of[off + k as usize] = pos as u16;
+                    }
+                    let mut sub_lo = 0usize;
+                    while sub_lo < len {
+                        let mut sub_hi = sub_lo + 1;
+                        while sub_hi < len && d_items[sub_hi].0 == d_items[sub_lo].0 {
+                            sub_hi += 1;
+                        }
+                        let abs_lo = lo + sub_lo;
+                        let abs_hi = lo + sub_hi;
+                        for pos in abs_lo..abs_hi {
+                            block_lo[off + pos] = abs_lo as u16;
+                            block_hi[off + pos] = abs_hi as u16;
+                        }
+                        if sub_hi - sub_lo == 1 {
+                            self.unpinned -= 1;
+                        }
+                        sub_lo = sub_hi;
+                    }
+                }
+            }
+            lo = hi;
+        }
+        if refined {
+            RefineOutcome::Refined
+        } else {
+            RefineOutcome::Unchanged
+        }
     }
 
     /// Fill `dst` (`dst.len() >= fg.total_keys()`) with `dst[off + k] = target(k)`
@@ -1025,5 +1111,38 @@ mod tests {
             leaves.push(img);
         });
         assert_eq!(leaves.len(), 6);
+    }
+
+    #[test]
+    fn refine_paired_splits_matching_multisets_and_rejects_mismatches() {
+        let fg = TestLayout::new(&[4, 2]);
+        let mut part = Partition::default();
+        part.reset(&fg);
+
+        // Uniform coloring is a no-op.
+        assert_eq!(part.refine_paired(&fg, 0, |_| 0u8, |_| 0u8), RefineOutcome::Unchanged);
+        assert_invariants(&fg, &part);
+
+        // Matching multisets: dom {0, 2} -> 0, {1, 3} -> 1; tgt {1, 3} -> 0, {0, 2} -> 1.
+        let out = part.refine_paired(&fg, 0, |k| k % 2, |t| (t + 1) % 2);
+        assert_eq!(out, RefineOutcome::Refined);
+        assert_invariants(&fg, &part);
+        assert_eq!(&part.dom()[0..2], &[0, 2]);
+        assert_eq!(&part.tgt()[0..2], &[1, 3]);
+        assert_eq!(&part.dom()[2..4], &[1, 3]);
+        assert_eq!(&part.tgt()[2..4], &[0, 2]);
+        assert_eq!(part.unpinned(), 6);
+
+        // Refining down to singletons updates unpinned accurately.
+        let out = part.refine_paired(&fg, 0, |k| if k == 2 { 0u8 } else { 1 }, |t| if t == 3 { 0u8 } else { 1 });
+        assert_eq!(out, RefineOutcome::Refined);
+        assert_invariants(&fg, &part);
+        assert_eq!(part.pinned_target(&fg, 0, 2), Some(3));
+        assert_eq!(part.pinned_target(&fg, 0, 0), Some(1));
+        assert_eq!(part.unpinned(), 4);
+
+        // Mismatched multiset returns Incompatible.
+        let bad = part.refine_paired(&fg, 1, |k| k, |_| 0);
+        assert_eq!(bad, RefineOutcome::Incompatible);
     }
 }

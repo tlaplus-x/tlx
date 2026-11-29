@@ -29,6 +29,14 @@ connected Lean certificate emitters:
    `CHOOSE` specifications (unique-witness key `CHOOSE` including `ChooseOne` and
    inductively proved at-most-one active key, projected uniform/constant-value
    `CHOOSE`, and commutative-associative recursive `CHOOSE` integer set-sum folds).
+4. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
+   permutation subgroups (`|G| <= 720`, universe `<= 24` moved `ModelValue` and
+   opaque `String` atoms) deduced from the colored constant hypergraph `Aut(C)`,
+   covering coupled multi-sort mappings (such as `(c1 c2)(k1 k2)` fixing
+   `c1 :> k1 @@ c2 :> k2`) and cyclic/dihedral ring automorphisms (`Z_N`, `D_N`).
+   Every read constant structure is lifted into Lean `ConstVal` and every
+   runtime generator is decidably verified (`generatorsValid consts generators = true`)
+   so Lean rejects non-automorphic permutations violating coupled or ring constants.
 
 ## Examples
 
@@ -98,6 +106,16 @@ connected Lean certificate emitters:
   the same composition built from variable-group definitions over a set of
   two-key records, outside the keyed rule IR, certified by
   `ErasedEquivCertificate`.
+- [CoupledClientKey.tla](CoupledClientKey.tla)
+  ([CoupledClientKey.cfg](CoupledClientKey.cfg)): coupled multi-sort mapping
+  `ClientPrimary == c1 :> k1 @@ c2 :> k2 @@ c3 :> k3` whose constant-stabilizing
+  automorphism subgroup `Aut(Client, Key; order 6)` permutes clients and primary
+  keys simultaneously; certified by `SubgroupSymCertificate` over both
+  `ModelValue` and opaque `String` scalarsets.
+- [RingAut.tla](RingAut.tla) ([RingAut.cfg](RingAut.cfg)): directed 4-node ring
+  `NextNode` whose cyclic automorphism subgroup `Aut(Node; order 4)` (`Z_4`) is
+  automatically deduced, explicitly canonicalized, and certified by
+  `SubgroupSymCertificate`.
 
 A declared `.cfg` `SYMMETRY` that already factors into disjoint `Permutations(...)`
 groups is enlarged by the same certified analysis in the default mode

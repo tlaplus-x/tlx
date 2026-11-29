@@ -302,11 +302,29 @@ impl<'a> TotalityChecker<'a> {
 
     // ---- Expression shape inference ----
 
+    pub(super) fn try_closed_const_shape(&self, e: &Expr) -> Option<Shape> {
+        let val = super::super::equiv_sym::const_eval::eval_closed_const(
+            self.groups,
+            self.all_keys,
+            &|cid| match self.consts.get(&cid) {
+                Some(ConstInfo::Value(v)) => Some(*v),
+                _ => None,
+            },
+            e,
+        )?;
+        super::super::equiv_sym::const_eval::const_val_to_shape(&val, self.groups)
+    }
+
     pub(super) fn infer_expr(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &CheckEnv, steps: &mut usize) -> Shape {
         if *steps == 0 {
             return Shape::Top;
         }
         *steps -= 1;
+        if matches!(&*e.kind, ExprKind::Builtin { op: B::AtAt, .. } | ExprKind::Case { other: None, .. }) {
+            if let Some(sh) = self.try_closed_const_shape(e) {
+                return sh;
+            }
+        }
         match &*e.kind {
             ExprKind::Bool(_) => Shape::Bool,
             ExprKind::Num(n) => i32::try_from(*n).map_or(Shape::Top, |k| Shape::Int(Some((k, k)))),
@@ -436,6 +454,11 @@ impl<'a> TotalityChecker<'a> {
                 let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
                 let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
                 let range = self.infer_expr(body, in_prime, vars, &local_env, steps);
+                if matches!(range, Shape::Bottom | Shape::Top) {
+                    if let Some(sh) = self.try_closed_const_shape(e) {
+                        return sh;
+                    }
+                }
                 Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom }
             }
             ExprKind::FnApp { func, args } => {

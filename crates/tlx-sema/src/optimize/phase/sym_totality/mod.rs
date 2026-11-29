@@ -25,6 +25,7 @@ mod infer;
 mod progress;
 mod shape;
 
+pub(in crate::optimize::phase) use shape::join_shape as join_shape_pub;
 use shape::*;
 
 const MAX_STEPS: usize = 80_000;

@@ -5,17 +5,18 @@
 //! products of full permutation groups (order <= 5040). Used as a certified
 //! fallback when the narrower `keyed` certificate does not apply.
 
+pub(in crate::optimize::phase) mod const_eval;
 pub(in crate::optimize::phase) mod lower;
 pub(in crate::optimize::phase) mod output;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
 
 use super::domain::Atom;
 use super::sym_norm::SymNormalizer;
-use super::{model_groups, CheckSpec, SymGroup, SymGroupKind};
+use super::{model_groups, CheckSpec, SymGroup, SymGroupKind, SymSubgroup};
 use crate::{hir::*, Program};
 
 pub(in crate::optimize::phase) type GroupMask = u16;
@@ -183,6 +184,163 @@ pub fn symmetry_certificate_with_typed_groups(
         constrained: spec.is_constrained(),
     };
     norm.attach_const_subst(output::render(program, &groups, &ctx, init, &forms))
+}
+
+/// Generate a connected `SubgroupSymRule` certificate covering invariants,
+/// init properties, constraints, action constraints, and action properties for
+/// a constant-stabilizing permutation subgroup `G <= prod_i Sym(S_i)`.
+///
+/// Closed constant expressions referencing moved keys (such as coupled maps
+/// `c1 :> k1 @@ c2 :> k2` or ring adjacency tables) are evaluated to `ConstVal`
+/// entries in `consts`, checked against every generator in `subgroup.generators`,
+/// and re-verified decidably inside Lean (`generatorsValid consts generators = true`).
+/// Unsupported constructs or non-automorphic generators fail closed (`None`).
+pub fn subgroup_symmetry_certificate_with_spec(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    subgroup: &SymSubgroup,
+) -> Option<String> {
+    let (groups, all_keys, generators) = validate_subgroup(subgroup)?;
+    let const_bindings = collect_const_bindings(program, cfg)?;
+    let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    let init_norm = norm.normalize(init)?;
+    let next_norm = norm.normalize(next)?;
+    let owned_spec = spec.try_map(|e| norm.normalize(e))?;
+    let norm_spec = owned_spec.as_spec();
+
+    let const_info = super::sym_totality::collect_const_info(program, cfg);
+    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops(
+        program,
+        &groups,
+        &all_keys,
+        const_info,
+        &init_norm,
+        &next_norm,
+        None,
+        norm.rec_ops.clone(),
+    );
+    if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
+        return None;
+    }
+    let mut ctx = lower::LowerCtx::for_subgroup(program, &groups, &all_keys, &const_bindings, &totality, &generators);
+    let init_form = ctx.lower_form(&init_norm, false)?;
+    let next_form = ctx.lower_form(&next_norm, true)?;
+    let lower_conj = |ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool| -> Option<String> {
+        let mut acc = String::from("(Form.truth true)");
+        for e in es {
+            let f = if action { ctx.lower_action_pred(e)? } else { ctx.lower_form(e, false)? };
+            acc = if acc == "(Form.truth true)" { f } else { format!("(Form.conj {acc} {f})") };
+        }
+        Some(acc)
+    };
+    let obs_form = lower_conj(&mut ctx, norm_spec.invariants, false)?;
+    let init_obs_form = lower_conj(&mut ctx, norm_spec.init_props, false)?;
+    let constraint_form = lower_conj(&mut ctx, norm_spec.constraints, false)?;
+    let action_constraint_form = lower_conj(&mut ctx, norm_spec.action_constraints, true)?;
+    let action_obs_form = lower_conj(&mut ctx, norm_spec.action_props, true)?;
+
+    // Refuse if any sort in the subgroup is never referenced by the spec.
+    let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
+    if ctx.used_groups != full_mask {
+        return None;
+    }
+
+    let forms = output::Forms {
+        init: &init_form,
+        next: &next_form,
+        obs: &obs_form,
+        init_obs: &init_obs_form,
+        constraint: &constraint_form,
+        action_constraint: &action_constraint_form,
+        action_obs: &action_obs_form,
+        constrained: spec.is_constrained(),
+    };
+    norm.attach_const_subst(output::render_subgroup(program, &groups, &generators, &mut ctx, init, &forms))
+}
+
+pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> Option<(Vec<GroupInfo>, MovedKeys, Vec<Vec<Vec<usize>>>)> {
+    if subgroup.groups.is_empty() || subgroup.groups.len() > super::AUTOSYM_MAX_GROUPS || subgroup.generators.is_empty() {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(subgroup.groups.len());
+    let mut all_keys = MovedKeys::default();
+    let mut universe = 0usize;
+    for g in &subgroup.groups {
+        if g.keys.len() < 2 {
+            return None;
+        }
+        universe = universe.checked_add(g.keys.len())?;
+        if universe > super::SUBGROUP_MAX_UNIVERSE {
+            return None;
+        }
+        let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
+        let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
+        let target_set = match g.kind {
+            SymGroupKind::Model => &mut all_keys.model,
+            SymGroupKind::Str => &mut all_keys.str,
+        };
+        if key_set.len() != g.keys.len() || !target_set.is_disjoint(&key_set) {
+            return None;
+        }
+        target_set.extend(key_set.iter().cloned());
+        groups.push(GroupInfo { kind: g.kind, keys, key_set });
+    }
+    // Validate every generator is a sort-preserving bijection and every sort is moved.
+    let mut sort_moved = vec![false; groups.len()];
+    let mut flat_gens: Vec<Vec<usize>> = Vec::with_capacity(subgroup.generators.len());
+    for gen in &subgroup.generators {
+        if gen.len() != groups.len() {
+            return None;
+        }
+        let mut flat = Vec::with_capacity(universe);
+        let mut offset = 0usize;
+        for (gi, (table, g)) in gen.iter().zip(&groups).enumerate() {
+            let n = g.keys.len();
+            if table.len() != n {
+                return None;
+            }
+            let mut seen = vec![false; n];
+            for (i, &img) in table.iter().enumerate() {
+                if img >= n || seen[img] {
+                    return None;
+                }
+                seen[img] = true;
+                if img != i {
+                    sort_moved[gi] = true;
+                }
+                flat.push(offset + img);
+            }
+            offset += n;
+        }
+        flat_gens.push(flat);
+    }
+    if !sort_moved.iter().all(|&m| m) {
+        return None;
+    }
+    // Verify 2 <= |<generators>| <= SUBGROUP_MAX_ORDER via bounded BFS closure.
+    let id: Vec<usize> = (0..universe).collect();
+    let mut visited: HashSet<Vec<usize>> = HashSet::new();
+    let mut queue: VecDeque<Vec<usize>> = VecDeque::new();
+    visited.insert(id.clone());
+    queue.push_back(id);
+    while let Some(cur) = queue.pop_front() {
+        for gen in &flat_gens {
+            let next: Vec<usize> = cur.iter().map(|&x| gen[x]).collect();
+            if visited.insert(next.clone()) {
+                if (visited.len() as u128) > super::SUBGROUP_MAX_ORDER {
+                    return None;
+                }
+                queue.push_back(next);
+            }
+        }
+    }
+    if visited.len() < 2 {
+        return None;
+    }
+    Some((groups, all_keys, subgroup.generators.clone()))
 }
 
 /// Generate a connected `ErasedEquivRule` certificate composing unobserved-variable
@@ -424,4 +582,135 @@ pub(in crate::optimize::phase) fn collect_const_bindings<'a>(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod subgroup_tests {
+    use super::*;
+    use tlx_front::cfg::parse_cfg;
+
+    fn load_and_resolve(name: &str, tla: &str, cfg_src: &str) -> (Program, Config, Expr, Expr, Vec<Expr>) {
+        let dir = tlx_testkit::TempDir::new(name);
+        let path = dir.write(&format!("{name}.tla"), tla);
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let cfg = parse_cfg(cfg_src).unwrap();
+        let mut resolve = |op: &str| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(op) else { panic!("missing {op}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        };
+        let init = resolve("Init");
+        let next = resolve("Next");
+        let invs: Vec<Expr> = cfg.invariants.iter().map(|i| resolve(i)).collect();
+        (p, cfg, init, next, invs)
+    }
+
+    #[test]
+    fn certifies_coupled_model_and_str_subgroups_and_rejects_broken_generators() {
+        let tla = r#"---- MODULE CoupledSub ----
+EXTENDS TLC, Naturals
+CONSTANTS Client, Key, c1, c2, k1, k2
+VARIABLE owned
+ClientPrimary == c1 :> k1 @@ c2 :> k2
+Init == owned = [c \in Client |-> ClientPrimary[c]]
+Next == \E c \in Client : owned' = [owned EXCEPT ![c] = ClientPrimary[c]]
+Inv == \A c \in Client : owned[c] \in Key
+====
+"#;
+        let cfg_src =
+            "CONSTANTS Client = {c1, c2}\n Key = {k1, k2}\n c1 = c1\n c2 = c2\n k1 = k1\n k2 = k2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (p, cfg, init, next, invs) = load_and_resolve("CoupledSub", tla, cfg_src);
+        let spec = CheckSpec::invariants_only(&invs);
+        let good = SymSubgroup {
+            groups: vec![SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::model(vec!["k1".into(), "k2".into()])],
+            generators: vec![vec![vec![1, 0], vec![1, 0]]],
+        };
+        let cert =
+            subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &good).expect("coupled (c1 c2)(k1 k2) should certify");
+        assert!(cert.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+        assert!(cert.contains("def consts : List (ConstVal groupSizes)"));
+        assert!(cert.contains("theorem generators_valid"));
+        assert!(cert.contains("theorem generated_subgroup_sound"));
+
+        // Uncoupled generator `(c1 c2)` alone breaks ClientPrimary and must be refused.
+        let bad = SymSubgroup { groups: good.groups.clone(), generators: vec![vec![vec![1, 0], vec![0, 1]]] };
+        assert!(subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &bad).is_none());
+
+        // String scalarset variant.
+        let tla_str = r#"---- MODULE CoupledStr ----
+EXTENDS TLC, Naturals
+CONSTANTS Client, Key
+VARIABLE owned
+ClientPrimary == "c1" :> "k1" @@ "c2" :> "k2"
+Init == owned = [c \in Client |-> ClientPrimary[c]]
+Next == \E c \in Client : owned' = [owned EXCEPT ![c] = ClientPrimary[c]]
+Inv == \A c \in Client : owned[c] \in Key
+====
+"#;
+        let cfg_str = "CONSTANTS Client = {\"c1\", \"c2\"}\n Key = {\"k1\", \"k2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (ps, cfgs, inits, nexts, invss) = load_and_resolve("CoupledStr", tla_str, cfg_str);
+        let good_str = SymSubgroup {
+            groups: vec![SymGroup::str(vec!["c1".into(), "c2".into()]), SymGroup::str(vec!["k1".into(), "k2".into()])],
+            generators: vec![vec![vec![1, 0], vec![1, 0]]],
+        };
+        let cert_str = subgroup_symmetry_certificate_with_spec(&ps, &cfgs, &inits, &nexts, CheckSpec::invariants_only(&invss), &good_str)
+            .expect("coupled opaque String subgroup should certify");
+        assert!(cert_str.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+    }
+
+    #[test]
+    fn certifies_directed_and_undirected_ring_subgroups_and_constrained_spec() {
+        let tla = r#"---- MODULE RingSub ----
+EXTENDS TLC, Naturals
+CONSTANTS Node, n1, n2, n3, n4
+VARIABLE tok, step
+NextNode == [n \in Node |-> CASE n = n1 -> n2 [] n = n2 -> n3 [] n = n3 -> n4 [] n = n4 -> n1]
+Edges == {{n1, n2}, {n2, n3}, {n3, n4}, {n4, n1}}
+Init == tok \in Node /\ step = 0
+Next == step < 3 /\ tok' = NextNode[tok] /\ step' = step + 1
+Inv == tok \in Node
+StateConstraint == step <= 2
+ActProp == [step' >= step]_<<tok, step>>
+====
+"#;
+        let cfg_src = "CONSTANTS Node = {n1, n2, n3, n4}\n n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (mut p, cfg, init, next, invs) = load_and_resolve("RingSub", tla, cfg_src);
+        let mut resolve = |op: &str| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(op) else { panic!("missing {op}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        };
+        let constraints = [resolve("StateConstraint")];
+        let action_props = [resolve("ActProp")];
+        let spec = CheckSpec { invariants: &invs, constraints: &constraints, action_props: &action_props, ..CheckSpec::default() };
+
+        // Directed Z_4 rotation fixes NextNode.
+        let z4 = SymSubgroup {
+            groups: vec![SymGroup::model(vec!["n1".into(), "n2".into(), "n3".into(), "n4".into()])],
+            generators: vec![vec![vec![1, 2, 3, 0]]],
+        };
+        let cert = subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &z4)
+            .expect("directed Z_4 constrained ring should certify");
+        assert!(cert.contains("theorem constrained_optimization_correct"));
+        assert!(cert.contains("theorem generators_valid"));
+
+        // Reflection `(n1 n4)(n2 n3)` breaks directed NextNode and must be refused.
+        let d4 = SymSubgroup { groups: z4.groups.clone(), generators: vec![vec![vec![1, 2, 3, 0]], vec![vec![3, 2, 1, 0]]] };
+        assert!(subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &d4).is_none());
+
+        // Undirected ring using Edges certifies full D_4.
+        let tla_undir = r#"---- MODULE UndirRing ----
+EXTENDS TLC, Naturals
+CONSTANTS Node, n1, n2, n3, n4
+VARIABLE cur
+Edges == {{n1, n2}, {n2, n3}, {n3, n4}, {n4, n1}}
+Init == cur \in Node
+Next == \E m \in Node : {cur, m} \in Edges /\ cur' = m
+Inv == cur \in Node
+====
+"#;
+        let (pu, cfgu, initu, nextu, invsu) = load_and_resolve("UndirRing", tla_undir, cfg_src);
+        let cert_d4 = subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &d4)
+            .expect("undirected D_4 ring should certify");
+        assert!(cert_d4.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+    }
 }
