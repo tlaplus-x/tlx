@@ -52,6 +52,7 @@ mod member;
 mod refs;
 mod regions;
 mod select;
+mod seq_rec;
 mod sets;
 mod stmt;
 pub(crate) mod summary;

@@ -5,13 +5,16 @@ use std::collections::HashSet;
 use tlx_eval::strings::StringMakers;
 use tlx_eval::InterpModel;
 use tlx_layout::infer::Hints;
+use tlx_layout::Shape;
+use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefId};
 use tlx_value::Value;
 
 use super::model_strings;
 
 /// Static hints for shape inference: atoms (cfg model values, string
-/// literals) and integer ranges (cfg integers, constant intervals/sets).
+/// literals), integer ranges (cfg integers, constant intervals/sets) and the
+/// closed values state variables are unioned with (`union_seeds`).
 pub fn hints(base: &InterpModel) -> Hints {
     let cfg = base.ip.cfg_values();
     let mut atoms: Vec<Value> = cfg.iter().flat_map(atoms_of).collect();
@@ -35,7 +38,128 @@ pub fn hints(base: &InterpModel) -> Hints {
             _ => {}
         }
     }
-    Hints { atoms, int_ranges }
+    Hints { atoms, int_ranges, seed: union_seeds(base) }
+}
+
+/// The values each state variable is statically unioned with: for
+/// `v' = v \cup S` (or a chain `v \cup A \cup B`) with a closed `S`, every
+/// value of `S` is in `v`'s shape too. Joined into the observed shape before
+/// the first layout (`Hints::seed`), a message set that starts empty infers
+/// all of its record variants up front instead of missing the layout when a
+/// deeper state first holds one.
+fn union_seeds(base: &InterpModel) -> Vec<(usize, Shape)> {
+    use tlx_sema::hir::ExprKind as H;
+    let ip = &base.ip;
+    // A constant definition that creates strings must not be evaluated
+    // here: the strings it interns would precede the ones `Init` creates
+    // (the same reason `reachable_const_values` skips them).
+    let strings = StringMakers::typed(ip);
+    let mut seeds: Vec<Option<Shape>> = vec![None; ip.prog.vars.len()];
+    let mut stack: Vec<hir::Expr> = vec![base.init_expr().clone()];
+    stack.extend(base.actions().iter().map(|a| a.expr.clone()));
+    while let Some(e) = stack.pop() {
+        if let H::Builtin { op: B::Cup, .. } = &*e.kind {
+            let mut terms = Vec::new();
+            flatten_union(&e, &mut terms);
+            let vars: Vec<usize> = terms
+                .iter()
+                .filter_map(|t| match &*t.kind {
+                    H::Var(v) => Some(v.idx()),
+                    _ => None,
+                })
+                .collect();
+            for var in vars {
+                for t in &terms {
+                    if matches!(&*t.kind, H::Var(_)) || !seed_term(base, &strings, t, 0) {
+                        continue;
+                    }
+                    let Ok(v) = ip.eval(t, &tlx_eval::env::Env::default(), &tlx_eval::eval::Ctx::NONE) else { continue };
+                    let Value::Set(es) = &v else { continue };
+                    if es.len() > 64 || !es.iter().all(|e| concrete(e, 0)) {
+                        continue;
+                    }
+                    let s = Shape::of(&v);
+                    seeds[var] = Some(match seeds[var].take() {
+                        Some(old) => old.join(&s),
+                        None => s,
+                    });
+                }
+            }
+        }
+        tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
+    }
+    seeds.into_iter().enumerate().filter_map(|(i, s)| s.map(|s| (i, s))).collect()
+}
+
+/// Whether `e` is a closed value the pre-run can evaluate without side
+/// effects or materializing a lazy set: literals, pure constant definitions,
+/// set/tuple/record literals and arithmetic over them.
+fn seed_term(base: &InterpModel, strings: &StringMakers<'_>, e: &hir::Expr, depth: usize) -> bool {
+    use tlx_sema::hir::{ExprKind as H, OpRef};
+    let ip = &base.ip;
+    if depth > 16 {
+        return false;
+    }
+    fn all<'a>(base: &InterpModel, strings: &StringMakers<'_>, mut es: impl Iterator<Item = &'a hir::Expr>, depth: usize) -> bool {
+        es.all(|x| seed_term(base, strings, x, depth + 1))
+    }
+    match &*e.kind {
+        H::Num(_) | H::Str(_) | H::Bool(_) => true,
+        H::Const(c) => match ip.const_op_ref(*c) {
+            None => true,
+            Some(OpRef::Def(d)) => seed_def(ip, strings, d),
+            Some(_) => false,
+        },
+        H::Apply { op: OpRef::Def(d), args } => args.is_empty() && seed_def(ip, strings, *d),
+        H::SetEnum(es) | H::Tuple(es) => all(base, strings, es.iter(), depth),
+        H::Record(fs) => all(base, strings, fs.iter().map(|f| &f.1), depth),
+        H::Apply { op: OpRef::Const(c), args } if args.is_empty() => match ip.const_op_ref(*c) {
+            None => true,
+            Some(OpRef::Def(d)) => seed_def(ip, strings, d),
+            Some(_) => false,
+        },
+        H::Builtin { op, args } | H::Apply { op: OpRef::Builtin(op), args } => {
+            !ip.is_effectful_builtin(*op)
+                && matches!(op, B::Plus | B::Minus | B::Mul | B::Div | B::Mod | B::Neg | B::Pow | B::Gcd)
+                && all(base, strings, args.iter(), depth)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the constant definition `d` is a pure value that creates no
+/// strings: evaluating it while computing the hints would intern them
+/// before `Init` does.
+fn seed_def(ip: &tlx_eval::Interp, strings: &StringMakers<'_>, d: hir::DefId) -> bool {
+    let d = ip.redirect_def(d);
+    ip.is_const_def(d) && ip.is_pure_def(d) && !strings.applied(d)
+}
+
+/// Whether `v` holds no lazy set or function (`Shape::of` would materialize
+/// it) at the given nesting depth.
+fn concrete(v: &Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match v {
+        Value::LazySet(_) | Value::LazyFcn(_) | Value::Interval(..) => false,
+        Value::Set(es) | Value::Tuple(es) => es.iter().all(|x| concrete(x, depth + 1)),
+        Value::Record(fs) => fs.iter().all(|(_, x)| concrete(x, depth + 1)),
+        Value::Fcn(ps, _) => ps.iter().all(|(k, x)| concrete(k, depth + 1) && concrete(x, depth + 1)),
+        _ => true,
+    }
+}
+
+/// The operands of a `\cup` chain.
+fn flatten_union<'a>(e: &'a hir::Expr, out: &mut Vec<&'a hir::Expr>) {
+    use tlx_sema::hir::ExprKind as H;
+    if let H::Builtin { op: B::Cup, args } = &*e.kind {
+        for a in args {
+            flatten_union(a, out);
+        }
+    } else {
+        out.push(e);
+    }
 }
 
 /// Values of the 0-ary constant definitions the model uses (from Init, the

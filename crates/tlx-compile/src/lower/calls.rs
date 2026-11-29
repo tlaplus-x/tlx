@@ -96,6 +96,14 @@ pub(super) struct Calls {
     seen_helpers: std::collections::HashSet<hir::DefId>,
 }
 
+impl Calls {
+    /// Whether `d` is being compiled (a recursive application inside its own
+    /// body).
+    pub(super) fn compiling(&self, d: hir::DefId) -> bool {
+        self.progress.iter().any(|p| p.key.def == d)
+    }
+}
+
 /// Most attempts at inferring a result representation.
 const ATTEMPTS: usize = 4;
 /// Minimum HIR nodes to outline a pure non-recursive operator into a shared
@@ -130,6 +138,12 @@ impl Lowerer<'_> {
         }
         if params.iter().any(|p| self.ip.prog.locals[p.idx()].arity > 0) {
             return None;
+        }
+        // A structural sequence recursion (`RemoveNone`-style filter, map or
+        // additive fold over `Head`/`Tail`) lowers to an iterative loop
+        // instead of a compiled recursive function.
+        if let Some(x) = self.seq_rec_call(d, params, body, base, args, env, st, into) {
+            return Some(x);
         }
         // Which next-state variables are assigned only matters where
         // variables may read the next state (Init, primed expressions;
@@ -756,7 +770,7 @@ impl Lowerer<'_> {
     }
 
     /// All arguments are compile-time constants: unrolling folds.
-    fn const_driven_call(&self, args: &[hir::Expr], env: &LEnv) -> bool {
+    pub(super) fn const_driven_call(&self, args: &[hir::Expr], env: &LEnv) -> bool {
         args.iter().all(|a| self.const_value(a, env).is_some())
     }
 
