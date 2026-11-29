@@ -65,7 +65,7 @@ use crate::queue::{Reader, SegCache, Writer};
 
 pub use self::checkpoint::{AfterCommit, CheckpointConfig, Checkpointer, Event as CheckpointEvent, Recovery};
 pub use self::coverage::{Coverage, CoverageReport};
-pub use self::edges::{liveness_memory_error, ActionMasks, AtomBits, LiveGraph, LIVENESS_MEMORY};
+pub use self::edges::{liveness_memory_error, ActionMasks, AtomBits, Fps, LiveGraph, Stutter, LIVENESS_MEMORY};
 pub use self::observer::{ExpandedBatch, SearchObserver};
 pub use self::resume::{ResumePoint, TranscodeError};
 
@@ -412,10 +412,13 @@ struct Shared<'m, M: Model> {
     /// recording.
     live_atoms: Option<&'m (dyn AtomBits<M::State> + Sync)>,
     /// A resumed search that records the behavior graph: the states of the
-    /// levels before its resume point, whose edges are recorded after the
-    /// search (docs/scale.md §8.3).
+    /// levels before its resume point, whose edges are recorded lazily on the
+    /// first periodic check or at finalization (docs/scale.md §8.3).
     periodic: Option<periodic::Periodic>,
     live_pre: Mutex<Vec<Pre<M::State>>>,
+    /// Cached pre-resume edge records reconstructed once by `Periodic::check`
+    /// and consumed by `finish::live_graph_of` without re-expanding `live_pre`.
+    live_pre_edges: Mutex<PreEdges<'m, M::State>>,
     /// Stages 2 and 3 of memory pressure: workers write the full blocks of
     /// their trace logs (liveness edge logs) to disk.
     spill_logs: AtomicBool,
@@ -444,6 +447,17 @@ struct Shared<'m, M: Model> {
     /// left the layout-miss archive intact: forces the next `gc_store` cycle
     /// to drop the archive before declaring store exhaustion.
     store_gc_drop_archive: AtomicBool,
+}
+
+/// Cached pre-resume edge reconstruction state on [`Shared`].
+enum PreEdges<'m, S> {
+    /// Not yet reconstructed (or `live_pre` is empty).
+    Pending,
+    /// Successfully reconstructed once during a quiescent `Periodic::check`.
+    Ready(Vec<edges::EdgeRec<'m, S>>),
+    /// Reconstruction hit a non-IO, non-StoreFull error during a periodic check;
+    /// skip retries and let `finish::live_graph_of` surface it if the search finishes.
+    Failed,
 }
 
 /// RAII guard for `StoreGc::set_transient_fallback` so the thread-local hint
@@ -716,6 +730,56 @@ impl<M: Model> Shared<'_, M> {
     }
 
     fn run_store_gc(&self, gc: &dyn StoreGc<M::State>, include_archive: bool) -> Result<GcResult, String> {
+        self.run_store_gc_with(gc, include_archive, None, &[], &[])
+    }
+
+    /// Collect the value store during a quiescent `Periodic::check` while
+    /// re-expanding `pre` (keeping every frontier, parked worker, continued,
+    /// `pre`, and in-flight state rooted).
+    pub(super) fn collect_for_pre_replay(
+        &self,
+        gc: &dyn StoreGc<M::State>,
+        pre: &[Pre<M::State>],
+        force_drop_archive: bool,
+        extra: &[&M::State],
+    ) -> Result<(), ModelError> {
+        let t0 = Instant::now();
+        let mut tls = Vec::new();
+        gc.take_thread_roots(&mut tls);
+        let mut keep_archive = self.retention.on && !self.retention.off();
+        if keep_archive && force_drop_archive {
+            self.retention.drop_archive();
+            keep_archive = false;
+        }
+        if !keep_archive {
+            for slot in self.gc_roots.iter() {
+                slot.lock().archive = None;
+            }
+            self.frontier.clear_staged_archiving();
+            self.clear_continued_unarchived();
+        }
+        let res = self.run_store_gc_with(gc, keep_archive, Some(pre), extra, &tls).map_err(ModelError::new)?;
+        if keep_archive && Self::should_drop_archive(&res, false) {
+            self.retention.drop_archive();
+            for slot in self.gc_roots.iter() {
+                slot.lock().archive = None;
+            }
+            self.frontier.clear_staged_archiving();
+            self.clear_continued_unarchived();
+            self.run_store_gc_with(gc, false, Some(pre), extra, &tls).map_err(ModelError::new)?;
+        }
+        crate::stats::add_secs("value store GC", t0.elapsed());
+        Ok(())
+    }
+
+    fn run_store_gc_with(
+        &self,
+        gc: &dyn StoreGc<M::State>,
+        include_archive: bool,
+        pre_override: Option<&[Pre<M::State>]>,
+        extra: &[&M::State],
+        extra_tls: &[u64],
+    ) -> Result<GcResult, String> {
         let mut cache = SegCache::default();
         let mut prev = self.frontier.scratch();
         gc.collect(&mut |mark| {
@@ -762,14 +826,26 @@ impl<M: Model> Shared<'_, M> {
                         }
                     }
                 }
-                for p in self.live_pre.lock().iter() {
-                    p.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
+                if let Some(pre) = pre_override {
+                    for p in pre {
+                        p.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
+                    }
+                } else {
+                    for p in self.live_pre.lock().iter() {
+                        p.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
+                    }
+                }
+                for &s in extra {
+                    visit(crate::queue::StateRef::Obj(s));
                 }
             }
             for slot in self.gc_roots.iter() {
                 for &h in &slot.lock().extra_handles {
                     mark(h);
                 }
+            }
+            for &h in extra_tls {
+                mark(h);
             }
             Ok(())
         })

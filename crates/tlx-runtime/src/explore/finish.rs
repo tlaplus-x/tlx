@@ -18,7 +18,9 @@ use super::resume::{record_archived, resume_point, Pre};
 use super::run::Run;
 use super::tracelog::{rebuild_trace, TraceBuild, TraceLog, NO_PARENT};
 use super::worker::WorkerOut;
-use super::{ContinuedRecord, ContinuedViolation, Failure, Options, Outcome, OutdegreeHist, Report, ResumePoint, Shared, Stats, TraceStep};
+use super::{
+    ContinuedRecord, ContinuedViolation, Failure, Options, Outcome, OutdegreeHist, PreEdges, Report, ResumePoint, Shared, Stats, TraceStep,
+};
 use crate::cache_mem;
 use crate::io::IoError;
 use crate::live;
@@ -78,7 +80,9 @@ pub(super) fn finalize<'m, M: Model>(
     let (logs, mut edges, all_edges) = history.into_parts();
     // (A quiet search's results only if its observer wants them.)
     let results = !quiet || observer.is_some_and(|o| o.complete_results());
+    let live_witness = shared.periodic.as_ref().and_then(|p| p.witness.lock().take());
     let graph_wanted = live_atoms.is_some()
+        && live_witness.is_none()
         && failure.is_none()
         && !in_init
         && (stats.left == 0 || exited)
@@ -89,6 +93,7 @@ pub(super) fn finalize<'m, M: Model>(
     // whichever fails first, too.)
     let mut live_error = if graph_wanted { edges.iter_mut().find_map(|e| e.take_error()) } else { None };
     let pre = std::mem::take(&mut *shared.live_pre.lock());
+    let pre_edges = std::mem::replace(&mut *shared.live_pre_edges.lock(), PreEdges::Pending);
     // (Not after a resume, or a recovery that still owes pre-resume edges:
     // the levels before the resume point were expanded by an earlier search
     // without recording their liveness atoms.)
@@ -148,11 +153,10 @@ pub(super) fn finalize<'m, M: Model>(
     }
     // The search's structures (fingerprint set, queues, archive, trace
     // logs) are not needed by liveness: freed before it builds its graph.
-    let live_witness = shared.periodic.as_ref().and_then(|p| p.witness.lock().take());
     drop(shared);
     let mut live_graph = None;
     if let (Some(atoms), true) = (live_atoms, build_graph) {
-        match live_graph_of(model, atoms, edges, pre, nworkers, opts, exited, &continued) {
+        match live_graph_of(model, atoms, edges, pre, pre_edges, nworkers, opts, exited, &continued) {
             Ok(g) => live_graph = g,
             Err(LiveStop::Atom(e)) => live_error = Some(e),
             // (Reading spilled edge logs back failed: the run fails, as
@@ -160,7 +164,7 @@ pub(super) fn finalize<'m, M: Model>(
             Err(LiveStop::Io(e)) => outcome = Outcome::Io(e.0),
         }
     } else {
-        drop((edges, pre));
+        drop((edges, pre, pre_edges));
     }
     drop(_store_gc_guard);
     // Pending requests can hold the last spill directory lease even when
@@ -417,41 +421,57 @@ fn live_graph_of<'m, M: Model>(
     atoms: &'m (dyn AtomBits<M::State> + Sync),
     mut edges: Vec<edges::EdgeRec<'m, M::State>>,
     pre: Vec<Pre<M::State>>,
+    pre_edges: PreEdges<'m, M::State>,
     threads: usize,
     opts: &Options,
     exited: bool,
     extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<Option<Result<LiveGraph, String>>, LiveStop> {
     let maxmem = opts.maxmem;
-    if !pre.is_empty() {
-        let t0 = Instant::now();
-        let n = pre.iter().map(|p| p.len()).sum::<usize>();
-        match record_archived(model, atoms, pre, threads, opts.queue.seg_bytes, extra_traces) {
-            Ok(recs) => edges.extend(recs),
-            // (Reading the spilled archive back failed: the run fails.)
-            Err(e) => return Err(opts.spill.error().map_or(LiveStop::Atom(e), LiveStop::Io)),
+    match pre_edges {
+        PreEdges::Ready(recs) => {
+            drop(pre);
+            edges.extend(recs);
         }
-        stats::add_secs("liveness: edges of the levels before the resume point", t0.elapsed());
-        stats::add_count("liveness: states expanded again for their edges", n as u64);
+        PreEdges::Pending | PreEdges::Failed => {
+            if !pre.is_empty() {
+                let t0 = Instant::now();
+                let n = pre.iter().map(|p| p.len()).sum::<usize>();
+                match record_archived(model, atoms, &pre, threads, opts.queue.seg_bytes, extra_traces) {
+                    Ok(recs) => edges.extend(recs),
+                    // (Reading the spilled archive back failed: the run fails.)
+                    Err(e) => return Err(opts.spill.error().map_or(LiveStop::Atom(e), LiveStop::Io)),
+                }
+                drop(pre);
+                stats::add_secs("liveness: edges of the levels before the resume point", t0.elapsed());
+                stats::add_count("liveness: states expanded again for their edges", n as u64);
+            }
+        }
     }
     let t0 = Instant::now();
     if stats::on() {
         let bytes = edges.iter().map(|e| e.bytes()).sum::<usize>();
         stats::set(&format!("{}liveness edge logs", stats::MEMORY), stats::Metric::Bytes(bytes as u64));
     }
-    if maxmem != usize::MAX {
+    let stream_fps = if maxmem != usize::MAX {
         // (The records are freed as the graph is built, after its arrays
         // are allocated. Only what the graph adds counts against the
         // budget, with at least a quarter of it: `mem::live_limit`.)
-        let (n, e, bytes) = edges::build_bytes(edges.iter());
+        let (n, e, mem_bytes) = edges::build_bytes(edges.iter(), false);
         let base = crate::mem::live_base();
+        let limit = crate::mem::live_limit(maxmem, base);
+        let stream_fps = edges::should_stream_fps(&opts.spill, maxmem, base, limit, mem_bytes, n);
+        let bytes = if stream_fps { edges::build_bytes(edges.iter(), true).2 } else { mem_bytes };
         let need = base + bytes;
-        if need > crate::mem::live_limit(maxmem, base) {
+        if need > limit {
             let what = format!("its behavior graph ({n} states, {e} edges: {} MiB)", bytes.div_ceil(1 << 20));
             return Ok(Some(Err(liveness_memory_error(&what, need, maxmem))));
         }
-    }
-    let g = edges::build(edges, &opts.spill, exited).map_err(LiveStop::Io)?;
+        stream_fps
+    } else {
+        false
+    };
+    let g = edges::build(edges, &opts.spill, exited, stream_fps).map_err(LiveStop::Io)?;
     stats::add_secs("liveness: edge graph (CSR)", t0.elapsed());
     Ok(g.map(Ok))
 }

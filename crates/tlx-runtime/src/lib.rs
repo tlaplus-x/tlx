@@ -17,8 +17,8 @@ pub mod stats;
 pub use dump::{DumpObserver, DumpOptions};
 pub use explore::{
     explore, explore_from, explore_observed, explore_resumable, ActionMasks, AfterCommit, AtomBits, CheckpointConfig, CheckpointEvent,
-    Checkpointer, ContinuedViolation, Coverage, CoverageReport, ExpandedBatch, LiveGraph, Options, Outcome, Outdegree, Progress, Recovery,
-    Report, ResumePoint, SearchObserver, Start, Stats, TraceStep, TranscodeError,
+    Checkpointer, ContinuedViolation, Coverage, CoverageReport, ExpandedBatch, Fps, LiveGraph, Options, Outcome, Outdegree, Progress,
+    Recovery, Report, ResumePoint, SearchObserver, Start, Stats, Stutter, TraceStep, TranscodeError,
 };
 pub use fpset::FpConfig;
 pub use live::{CurrentAction, LiveStats};

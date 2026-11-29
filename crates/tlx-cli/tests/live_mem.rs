@@ -19,6 +19,10 @@ Next == \/ x < 79 /\ x' = x + 1 /\ y' = y /\ s' = "n" \o ToString(x' * 1000 + y'
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 Live == <>(x = 79)
 Bad == <>(x + y = 200)
+BigNext == \/ x < 99 /\ x' = x + 1 /\ y' = y /\ s' = "n" \o ToString(x' * 1000 + y')
+           \/ y < 99 /\ y' = y + 1 /\ x' = x /\ s' = "n" \o ToString(x' * 1000 + y')
+BigSpec == Init /\ [][BigNext]_vars /\ WF_vars(BigNext)
+BigLive == <>(x = 99)
 Small == x < 3 /\ y < 3
 SmallLive == <>(x = 2)
 Vw == <<x, y>>
@@ -89,11 +93,11 @@ fn resumed_search_records_the_graph() {
 /// tiers; the default budget checks the property.
 #[test]
 fn graph_over_the_budget() {
-    let dir = spec_dir("budget", "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n");
+    let dir = spec_dir("budget", "SPECIFICATION BigSpec\nPROPERTY BigLive\nCHECK_DEADLOCK FALSE\n");
     for args in [&["-maxmem", "1"][..], &["-maxmem", "1", "-compile", "-workers", "2"]] {
         let (code, out) = run(&dir, args, &[]);
         assert_eq!(code, 255, "{args:?}:\n{out}");
-        assert!(out.contains("Error: liveness needs more memory: with its behavior graph (6400 states, "), "{out}");
+        assert!(out.contains("Error: liveness needs more memory: with its behavior graph (10000 states, "), "{out}");
         assert!(out.contains("over the memory budget of 1 MiB (-maxmem); rerun with -maxmem "), "{out}");
         assert!(!out.contains("Temporal properties were violated") && !out.contains("State 1:"), "{out}");
     }

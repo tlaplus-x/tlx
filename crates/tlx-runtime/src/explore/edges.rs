@@ -22,10 +22,154 @@
 
 use tlx_base::hash::{FpMap, Interner};
 
-pub use tlx_live::{Ids, Offsets};
+pub use tlx_live::{Ids, Offsets, Stutter};
 
-use crate::io::{IoError, Spill, SpillVec};
+use crate::io::{IoError, Spill, SpillMode, SpillVec};
 use crate::model::{ErrorKind, ModelError};
+
+/// The bytes of a block of the spilled fingerprints (1 MiB).
+pub(crate) const FPS_BLOCK_BYTES: usize = 1 << 20;
+
+/// The fingerprints of the behavior graph's nodes (`8 B` each): in memory,
+/// or streamed/spilled to disk so the product search never holds them in RAM —
+/// only the nodes of a counterexample lasso are read back on a violation.
+pub enum Fps {
+    Mem(Vec<u64>),
+    Disk(SpillVec<u64>),
+}
+
+impl Default for Fps {
+    fn default() -> Self {
+        Fps::Mem(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for Fps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fps::Mem(v) => f.debug_tuple("Mem").field(v).finish(),
+            Fps::Disk(v) => f.debug_struct("Disk").field("len", &v.len()).field("bytes", &v.bytes()).finish(),
+        }
+    }
+}
+
+impl Fps {
+    pub fn len(&self) -> usize {
+        match self {
+            Fps::Mem(v) => v.len(),
+            Fps::Disk(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_disk(&self) -> bool {
+        matches!(self, Fps::Disk(_))
+    }
+
+    /// Borrow the underlying slice when kept in memory.
+    pub fn as_slice(&self) -> Option<&[u64]> {
+        match self {
+            Fps::Mem(v) => Some(v),
+            Fps::Disk(_) => None,
+        }
+    }
+
+    /// Mutable access when kept in memory.
+    pub fn as_mut_vec(&mut self) -> Option<&mut Vec<u64>> {
+        match self {
+            Fps::Mem(v) => Some(v),
+            Fps::Disk(_) => None,
+        }
+    }
+
+    /// The memory held (bytes).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Fps::Mem(v) => v.capacity() * std::mem::size_of::<u64>(),
+            Fps::Disk(v) => v.bytes(),
+        }
+    }
+
+    /// The fingerprint of node `i`.
+    pub fn get(&self, i: usize) -> Result<u64, IoError> {
+        match self {
+            Fps::Mem(v) => Ok(v[i]),
+            Fps::Disk(v) => v.get(i),
+        }
+    }
+
+    fn new_for_build(n: usize, stream_disk: bool) -> Self {
+        if stream_disk && n > 0 {
+            Fps::Disk(SpillVec::new(FPS_BLOCK_BYTES, "liveness-fps"))
+        } else {
+            Fps::Mem(Vec::with_capacity(n))
+        }
+    }
+
+    #[inline]
+    fn push_stream(&mut self, fp: u64, spill: &Spill) -> Result<(), IoError> {
+        match self {
+            Fps::Mem(v) => {
+                v.push(fp);
+                Ok(())
+            }
+            Fps::Disk(disk) => {
+                disk.push(fp);
+                if disk.len().is_multiple_of(disk.block_len()) {
+                    disk.spill(spill, false)?;
+                    disk.settle()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_stream(&mut self, spill: &Spill) -> Result<(), IoError> {
+        if let Fps::Disk(disk) = self {
+            if !disk.is_empty() {
+                disk.spill(spill, true)?;
+                disk.settle()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the fingerprints to the spill file, returning the bytes they
+    /// held in memory; the values are read back with `get`. Nothing for no
+    /// fingerprints, when they are already on disk, or with `-spill off`.
+    ///
+    /// The blocks are written and freed as they are copied, so that the
+    /// spilled copy never adds a whole second vector of fingerprints to the
+    /// memory the check is trying to give back.
+    pub(crate) fn spill(&mut self, spill: &Spill) -> Result<usize, IoError> {
+        if spill.mode() == SpillMode::Off {
+            return Ok(0);
+        }
+        let Self::Mem(fps) = self else { return Ok(0) };
+        if fps.is_empty() {
+            return Ok(0);
+        }
+        let freed = fps.capacity() * std::mem::size_of::<u64>();
+        let mut disk = SpillVec::new(FPS_BLOCK_BYTES, "liveness-fps");
+        let block = disk.block_len();
+        for (i, &fp) in fps.iter().enumerate() {
+            disk.push(fp);
+            if (i + 1) % block == 0 {
+                disk.spill(spill, false)?;
+                disk.settle()?;
+            }
+        }
+        disk.spill(spill, true)?;
+        disk.settle()?;
+        // (The vector is freed here; the pages go back before the product.)
+        *self = Self::Disk(disk);
+        crate::mem::purge();
+        Ok(freed)
+    }
+}
 
 /// Evaluation of the liveness atoms (state predicates and action predicates
 /// of the temporal properties and fairness) on the states of a model.
@@ -116,20 +260,23 @@ impl ActionMasks {
 pub struct LiveGraph {
     /// The initial states (node ids), in the order they were generated.
     pub init: Vec<u32>,
-    /// The fingerprint of each node.
-    pub fps: Vec<u64>,
-    /// The edges of node `i` are at positions `off[i]..off[i + 1]`.
+    /// The fingerprint of each node (in memory or streamed to disk).
+    pub fps: Fps,
+    /// The explicit edges of node `i` are at positions `off[i]..off[i + 1]`.
     pub off: Offsets,
-    /// The target of each edge. The edges of a state are its successors in
-    /// the model in the order they were generated, then the stuttering step
-    /// (to itself).
+    /// The target of each explicit edge. The edges of a state are its
+    /// successors in the model in the order they were generated, followed by
+    /// the stuttering self-loop (stored explicitly only when `stutter` is
+    /// [`Stutter::Explicit`]).
     pub tgt: Vec<u32>,
-    /// The action-atom pattern (index into `action_pats`) of each edge.
+    /// The action-atom pattern (index into `action_pats`) of each explicit edge.
     pub edge_pat: Ids,
     /// The state-atom pattern (index into `state_pats`) of each node.
-    pub state_pat: Vec<u32>,
+    pub state_pat: Ids,
     pub state_pats: Vec<Box<[u64]>>,
     pub action_pats: Vec<Box<[u64]>>,
+    /// Whether each non-sink node's trailing stuttering self-loop is implicit.
+    pub stutter: Stutter,
 }
 
 impl LiveGraph {
@@ -141,15 +288,55 @@ impl LiveGraph {
         self.fps.is_empty()
     }
 
+    /// Action-pattern id of node `s`'s implicit trailing stuttering self-loop,
+    /// if any.
+    #[inline]
+    pub fn implicit_stutter(&self, s: u32) -> Option<u32> {
+        match self.stutter {
+            Stutter::Implicit { nodes, pat } if s < nodes => Some(pat),
+            _ => None,
+        }
+    }
+
+    /// Total number of logical edges (explicit plus implicit stuttering).
+    pub fn edge_count(&self) -> usize {
+        let extra = match self.stutter {
+            Stutter::Explicit => 0,
+            Stutter::Implicit { nodes, .. } => nodes as usize,
+        };
+        self.tgt.len() + extra
+    }
+
+    /// Logical out-degree of node `s` (including any implicit stuttering step).
+    #[inline]
+    pub fn degree(&self, s: u32) -> usize {
+        self.off.range(s as usize).len() + usize::from(self.implicit_stutter(s).is_some())
+    }
+
+    /// Edge `i` of node `s`: its target node id and action-pattern id.
+    #[inline]
+    pub fn edge_info(&self, s: u32, i: usize) -> (u32, u32) {
+        let r = self.off.range(s as usize);
+        let explicit = r.end - r.start;
+        if i < explicit {
+            let e = r.start + i;
+            (self.tgt[e], self.edge_pat.get(e))
+        } else {
+            debug_assert_eq!(i, explicit);
+            let pat = self.implicit_stutter(s).expect("edge index out of bounds");
+            (s, pat)
+        }
+    }
+
     /// The memory held (for `-stats`).
     pub fn bytes(&self) -> usize {
         let pats = |p: &Vec<Box<[u64]>>| p.capacity() * 16 + p.iter().map(|b| b.len() * 8).sum::<usize>();
         self.init.capacity() * 4
-            + self.fps.capacity() * 8
+            + self.fps.bytes()
             + self.off.bytes()
             + self.tgt.capacity() * 4
             + self.edge_pat.bytes()
-            + self.state_pat.capacity() * 4
+            + self.state_pat.bytes()
             + pats(&self.state_pats)
             + pats(&self.action_pats)
     }
@@ -181,6 +368,11 @@ pub(super) struct EdgeRec<'m, S> {
     actions: Dict,
     /// The states recorded.
     records: u32,
+    /// Common local action-pattern id of every recorded state's stuttering
+    /// step, if all recorded states so far agree on one.
+    stutter_pat: Option<u32>,
+    /// True once two recorded states have different stuttering action patterns.
+    stutter_varies: bool,
     /// The initial states among them: (trace-log entry, record).
     init: Vec<(u64, u32)>,
     /// The state being expanded: the targets and patterns of its steps in
@@ -214,6 +406,8 @@ impl<'m, S> EdgeRec<'m, S> {
             states: Dict::default(),
             actions: Dict::default(),
             records: 0,
+            stutter_pat: None,
+            stutter_varies: false,
             init: Vec::new(),
             cur_fps: Vec::new(),
             cur_pats: Vec::new(),
@@ -234,8 +428,19 @@ impl<'m, S> EdgeRec<'m, S> {
         let b = self.fps.block_len() * 8;
         self.fps = SpillVec::new(b, "edges-fps");
         self.meta = SpillVec::new(b, "edges-meta");
+        self.stutter_pat = None;
+        self.stutter_varies = false;
         self.init = Vec::new();
         Err(e)
+    }
+
+    #[inline]
+    fn note_stutter(&mut self, stutter: u32) {
+        match self.stutter_pat {
+            None => self.stutter_pat = Some(stutter),
+            Some(prev) if prev != stutter => self.stutter_varies = true,
+            Some(_) => {}
+        }
     }
 
     /// Before the successors of a state are generated.
@@ -387,6 +592,7 @@ impl<'m, S> EdgeRec<'m, S> {
             self.meta.push(p);
         }
         self.meta.push(stutter);
+        self.note_stutter(stutter);
         if let Some(at) = init {
             self.init.push((at, self.records));
         }
@@ -509,6 +715,27 @@ impl<'m, S> EdgeRec<'m, S> {
         r.finish().map_err(e)?;
         super::checkpoint::read_values(&mut rec.fps, nfps, fps).map_err(|m| bad(&m))?;
         super::checkpoint::read_values(&mut rec.meta, nmeta, meta).map_err(|m| bad(&m))?;
+        if !rec.failed && rec.records > 0 {
+            let (mut stutter_pat, mut stutter_varies) = (None, false);
+            {
+                let mut mi = rec.meta.iter(None);
+                for _ in 0..rec.records {
+                    mi.next().ok_or_else(|| bad("truncated metadata"))?;
+                    let m = mi.next().ok_or_else(|| bad("truncated metadata"))?;
+                    for _ in 0..m {
+                        mi.next().ok_or_else(|| bad("truncated metadata"))?;
+                    }
+                    let stutter = mi.next().ok_or_else(|| bad("truncated metadata"))?;
+                    match stutter_pat {
+                        None => stutter_pat = Some(stutter),
+                        Some(prev) if prev != stutter => stutter_varies = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+            rec.stutter_pat = stutter_pat;
+            rec.stutter_varies = stutter_varies;
+        }
         Ok(rec)
     }
 }
@@ -552,21 +779,77 @@ const KINDS: [ErrorKind; 12] = [
     ErrorKind::StoreFull,
 ];
 
-/// The memory `build` allocates for the graph of the records `recs`
-/// (bytes): the CSR arrays and the fingerprint index, while the records are
-/// freed as they are read.
-pub(super) fn build_bytes<'a, 'm: 'a, S: 'm>(recs: impl Iterator<Item = &'a EdgeRec<'m, S>> + Clone) -> (usize, usize, usize) {
-    let (n, e) = recs.clone().map(|r| r.counts()).fold((0, 0), |(n, e), (a, b)| (n + a, e + b));
+/// Whether every recorded state across `recs` shares one stuttering
+/// action-atom pattern (allowing `Stutter::Implicit`).
+fn uniform_stutter<'a, 'm: 'a, S: 'm>(recs: impl Iterator<Item = &'a EdgeRec<'m, S>>) -> bool {
+    let mut common: Option<&[u64]> = None;
+    for r in recs {
+        if r.records == 0 {
+            continue;
+        }
+        if r.stutter_varies {
+            return false;
+        }
+        let Some(p) = r.stutter_pat else { return false };
+        let bits: &[u64] = &r.actions.pats[p as usize];
+        match common {
+            None => common = Some(bits),
+            Some(prev) if prev != bits => return false,
+            Some(_) => {}
+        }
+    }
+    common.is_some()
+}
+
+/// Estimated peak allocation (bytes) of `build_graph` for `n` states and
+/// `e_total` logical edges (including one stuttering step per state).
+///
+/// Pass 2a holds `off + fps + tgt + index`; `index` is dropped before Pass 2b
+/// allocates `edge_pat` and `state_pat`.
+fn estimate_build_bytes(n: usize, e_total: usize, implicit: bool, apats: usize, spats: usize, stream_fps: bool) -> usize {
+    let e_stored = if implicit { e_total.saturating_sub(n) } else { e_total };
     let index = FpMap::bytes_with_capacity(n);
-    // (At most this many action patterns: each record's are distinct.)
-    let pats: usize = recs.map(|r| r.actions.pats.len()).sum();
-    let pat_bytes = match Ids::zeros(0, pats.saturating_sub(1) as u32) {
+    let id_bytes = |count: usize| match Ids::zeros(0, count.saturating_sub(1) as u32) {
         Ids::U8(_) => 1,
         Ids::U16(_) => 2,
         Ids::U32(_) => 4,
     };
-    let off_bytes = if e <= u32::MAX as usize { 4 } else { 8 };
-    (n, e, off_bytes * (n + 1) + 8 * n + 4 * n + (4 + pat_bytes) * e + index)
+    let apat_bytes = id_bytes(apats);
+    let spat_bytes = id_bytes(spats);
+    let off_bytes = if e_stored <= u32::MAX as usize { 4 } else { 8 };
+    let fps_bytes = if stream_fps { FPS_BLOCK_BYTES.min(n.saturating_mul(8)) } else { 8 * n };
+    let base_arrays = off_bytes * (n + 1) + fps_bytes + 4 * e_stored;
+    let pass_2a = base_arrays + index;
+    let pass_2b = base_arrays + apat_bytes * e_stored + spat_bytes * n;
+    pass_2a.max(pass_2b)
+}
+
+/// Whether `build_graph` should stream node fingerprints directly to a
+/// [`SpillVec`] instead of holding a `Vec<u64>` in RAM.
+pub(super) fn should_stream_fps(spill: &Spill, budget: usize, base: usize, limit: usize, mem_bytes: usize, n: usize) -> bool {
+    if budget == usize::MAX || n == 0 {
+        return false;
+    }
+    match spill.mode() {
+        SpillMode::Off => false,
+        SpillMode::Always => true,
+        SpillMode::Auto => base.saturating_add(mem_bytes) > limit || mem_bytes > budget / 2,
+    }
+}
+
+/// The peak memory `build` allocates for the graph of the records `recs`
+/// (bytes): the CSR arrays and the fingerprint index (dropped before pattern
+/// arrays are allocated), while the records are freed as they are read.
+pub(super) fn build_bytes<'a, 'm: 'a, S: 'm>(
+    recs: impl Iterator<Item = &'a EdgeRec<'m, S>> + Clone,
+    stream_fps: bool,
+) -> (usize, usize, usize) {
+    let (n, e) = recs.clone().map(|r| r.counts()).fold((0, 0), |(n, e), (a, b)| (n + a, e + b));
+    let implicit = uniform_stutter(recs.clone());
+    // (At most this many patterns: each record's are distinct.)
+    let apats: usize = recs.clone().map(|r| r.actions.pats.len()).sum();
+    let spats: usize = recs.map(|r| r.states.pats.len()).sum();
+    (n, e, estimate_build_bytes(n, e, implicit, apats, spats, stream_fps))
 }
 
 /// The start of the message of `liveness_memory_error`.
@@ -600,16 +883,22 @@ pub fn liveness_memory_error(what: &str, need: usize, budget: usize) -> String {
 /// expanded, where the others have no node (LiveWorker skips them: no
 /// behavior goes on from them, not even by stuttering). Here they are one
 /// sink node (the last, without edges).
-pub(super) fn build<S>(mut recs: Vec<EdgeRec<'_, S>>, spill: &Spill, partial: bool) -> Result<Option<LiveGraph>, IoError> {
-    build_graph(recs.iter_mut().collect(), spill, partial, true)
+pub(super) fn build<S>(
+    mut recs: Vec<EdgeRec<'_, S>>,
+    spill: &Spill,
+    partial: bool,
+    stream_fps: bool,
+) -> Result<Option<LiveGraph>, IoError> {
+    build_graph(recs.iter_mut().collect(), spill, partial, true, stream_fps)
 }
 
 /// A periodic snapshot borrows the same logs that final translation drains.
 pub(super) fn build_graph<S>(
-    recs: Vec<&mut EdgeRec<'_, S>>,
+    mut recs: Vec<&mut EdgeRec<'_, S>>,
     spill: &Spill,
     partial: bool,
     drain: bool,
+    stream_fps: bool,
 ) -> Result<Option<LiveGraph>, IoError> {
     if recs.iter().any(|r| r.failed) {
         return Ok(None);
@@ -630,71 +919,95 @@ pub(super) fn build_graph<S>(
         let a: Vec<u32> = r.actions.pats.iter().map(|p| actions.intern(p.to_vec())).collect();
         remap.push((s, a));
     }
-    // Node ids and initial states (reading the logs' headers).
+    let implicit = uniform_stutter(recs.iter().map(|r| &**r));
+    let stutter = if implicit {
+        let pat = recs
+            .iter()
+            .zip(&remap)
+            .find_map(|(r, (_, amap))| (r.records > 0).then(|| amap[r.stutter_pat.expect("uniform stutter") as usize]))
+            .expect("non-empty graph");
+        Stutter::Implicit { nodes: n as u32, pat }
+    } else {
+        Stutter::Explicit
+    };
+    let e_total: usize = recs.iter().map(|r| r.fps.len()).sum();
+    let e_stored = if implicit { e_total.saturating_sub(n) } else { e_total };
+    let extra_edge = usize::from(!implicit);
+    let total_nodes = n + usize::from(sink.is_some());
+    // Pass 1: node ids, initial states, CSR offsets, and node fingerprints
+    // (streamed directly to disk when requested).
     let mut index = FpMap::with_capacity(n);
-    let mut fps = Vec::with_capacity(n);
+    let mut fps = Fps::new_for_build(total_nodes, stream_fps);
     let mut init = Vec::new();
-    let mut degs = Vec::with_capacity(n);
+    let mut off = Offsets::with_capacity(total_nodes + 1, e_stored);
+    off.push(0);
+    let mut next = 0usize;
     let mut base = 0u32;
-    for r in &recs {
+    for (r, (_, amap)) in recs.iter().zip(&remap) {
         init.extend(r.init.iter().map(|&(at, k)| (at, base + k)));
         let mut it = r.fps.iter(Some(spill));
         let mut mi = r.meta.iter(Some(spill));
+        let mut write_err = None;
         let ok = (|| -> Option<()> {
             for k in 0..r.records {
                 let fp = it.next()?;
                 if !index.insert_new(fp, base + k) {
                     return None;
                 }
-                fps.push(fp);
+                if let Err(e) = fps.push_stream(fp, spill) {
+                    write_err = Some(e);
+                    return None;
+                }
                 mi.next()?;
                 let m = mi.next()?;
-                degs.push(m);
+                next += m as usize + extra_edge;
+                off.push(next);
                 for _ in 0..m {
                     it.next()?;
                     mi.next()?;
                 }
-                mi.next()?;
+                let stut = mi.next()?;
+                if let Stutter::Implicit { pat, .. } = stutter {
+                    debug_assert_eq!(amap[stut as usize], pat);
+                }
             }
             Some(())
         })();
-        if let Some(e) = it.error().or(mi.error()) {
-            return Err(e.clone());
+        if let Some(e) = write_err.or_else(|| it.error().or(mi.error()).cloned()) {
+            return Err(e);
         }
         if ok.is_none() {
             return Ok(None);
         }
         base += r.records;
     }
+    debug_assert_eq!(next, e_stored);
+    if sink.is_some() {
+        // (Its state pattern does not matter: no behavior goes through it.)
+        fps.push_stream(0, spill)?;
+        off.push(e_stored);
+    }
+    fps.finish_stream(spill)?;
     init.sort_unstable();
     let init: Vec<u32> = init.into_iter().map(|(_, id)| id).collect();
-    // (The largest offset, one past the last edge, picks the widths: `u32`
-    // offsets unless the graph has more than `u32::MAX` edges.)
-    let edges: usize = degs.iter().map(|&d| d as usize + 1).sum();
-    let mut off = Offsets::with_capacity(n + 2, edges);
-    off.push(0);
-    let mut next = 0usize;
-    for &d in &degs {
-        next += d as usize + 1;
-        off.push(next);
+    // Pass 2a: translate target fingerprints into `tgt` using `index`, then
+    // drop `index` before allocating `edge_pat` and `state_pat`.
+    let mut tgt = vec![0u32; e_stored];
+    let ok = translate_targets(&mut recs, &index, sink, &off, &mut tgt, implicit, spill, drain)?;
+    let index_bytes = index.bytes();
+    drop(index);
+    if index_bytes >= 64 << 20 || stream_fps {
+        crate::mem::purge();
     }
-    drop(degs);
-    let mut tgt = vec![0u32; edges];
-    let mut edge_pat = Ids::zeros(edges, actions.pats.len().saturating_sub(1) as u32);
-    let mut state_pat = vec![0u32; n];
-    let ok = match &mut edge_pat {
-        Ids::U8(p) => translate(recs, remap, &index, sink, &off, &mut tgt, p, &mut state_pat, spill, drain)?,
-        Ids::U16(p) => translate(recs, remap, &index, sink, &off, &mut tgt, p, &mut state_pat, spill, drain)?,
-        Ids::U32(p) => translate(recs, remap, &index, sink, &off, &mut tgt, p, &mut state_pat, spill, drain)?,
-    };
     if !ok {
         return Ok(None);
     }
-    if sink.is_some() {
-        // (Its state pattern does not matter: no behavior goes through it.)
-        fps.push(0);
-        off.push(edges);
-        state_pat.push(0);
+    // Pass 2b: populate compact `edge_pat` and `state_pat` from `r.meta` alone.
+    let mut edge_pat = Ids::zeros(e_stored, actions.pats.len().saturating_sub(1) as u32);
+    let mut state_pat = Ids::zeros(total_nodes, states.pats.len().saturating_sub(1) as u32);
+    let ok = translate_patterns(recs, remap, &off, &mut edge_pat, &mut state_pat, n, implicit, spill, drain)?;
+    if !ok {
+        return Ok(None);
     }
     Ok(Some(LiveGraph {
         init,
@@ -705,10 +1018,11 @@ pub(super) fn build_graph<S>(
         state_pat,
         state_pats: states.pats.into_values(),
         action_pats: actions.pats.into_values(),
+        stutter,
     }))
 }
 
-/// A pattern id of an edge (`Ids`).
+/// A pattern id (`Ids`).
 trait PatId: Copy + Send {
     fn of(x: u32) -> Self;
 }
@@ -734,68 +1048,150 @@ impl PatId for u32 {
     }
 }
 
-/// The second pass of `build`: translate the targets of the records `recs`
-/// to node ids (`index`) and their patterns to global ones (`remap`), into
-/// the CSR arrays (in parallel, a record per thread; the records are freed
-/// as they are read, spilled ones read back with `spill`). False if a
-/// target was not recorded and there is no `sink` (see `build`); an error
-/// reading spilled records.
+/// Pass 2a of `build_graph`: translate edge target fingerprints from `r.fps`
+/// into node ids in `tgt` using `index` (in parallel, one record per thread).
 #[allow(clippy::too_many_arguments)]
-fn translate<S, P: PatId>(
-    recs: Vec<&mut EdgeRec<'_, S>>,
-    remap: Vec<(Vec<u32>, Vec<u32>)>,
+fn translate_targets<S>(
+    recs: &mut [&mut EdgeRec<'_, S>],
     index: &FpMap,
     sink: Option<u32>,
     off: &Offsets,
     tgt: &mut [u32],
-    edge_pat: &mut [P],
-    state_pat: &mut [u32],
+    implicit: bool,
     spill: &Spill,
     drain: bool,
 ) -> Result<bool, IoError> {
-    let mut parts = Vec::new();
-    let (mut tgt_rest, mut pat_rest, mut sp_rest) = (tgt, edge_pat, state_pat);
-    let off_ref = off;
+    let extra_edge = usize::from(!implicit);
+    let mut parts = Vec::with_capacity(recs.len());
+    let mut tgt_rest = tgt;
+    let mut base = 0usize;
+    for r in recs.iter_mut() {
+        let records = r.records as usize;
+        let (lo, hi) = (off.get(base), off.get(base + records));
+        let (t, tr) = tgt_rest.split_at_mut(hi - lo);
+        tgt_rest = tr;
+        let first = base as u32;
+        base += records;
+        parts.push((&mut **r, t, first, records));
+    }
+    if parts.is_empty() {
+        return Ok(true);
+    }
+    let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
+    let results = pool.map_owned(parts, |abort, (r, t, first, records)| {
+        let EdgeRec { fps, .. } = r;
+        let mut it =
+            if drain { std::mem::replace(fps, SpillVec::new(4096, "edges-fps")).drain(Some(spill)) } else { fps.iter(Some(spill)) };
+        let ok = (|| -> Option<()> {
+            let mut e = 0;
+            for k in 0..records {
+                if abort.requested() {
+                    return None;
+                }
+                let u = first as usize + k;
+                let m = (off.get(u + 1) - off.get(u)) - extra_edge;
+                it.next()?;
+                for _ in 0..m {
+                    t[e] = index.get(it.next()?).or(sink)?;
+                    e += 1;
+                }
+                if !implicit {
+                    t[e] = first + k as u32;
+                    e += 1;
+                }
+            }
+            Some(())
+        })();
+        match it.error() {
+            Some(e) => Err(e.clone()),
+            None => Ok(ok),
+        }
+    })?;
+    Ok(results.into_iter().all(|result| result.is_some()))
+}
+
+/// Pass 2b of `build_graph`: dispatch on the narrow `Ids` widths of `edge_pat`
+/// and `state_pat` and fill both from `r.meta` after `index` is dropped.
+#[allow(clippy::too_many_arguments)]
+fn translate_patterns<S>(
+    recs: Vec<&mut EdgeRec<'_, S>>,
+    remap: Vec<(Vec<u32>, Vec<u32>)>,
+    off: &Offsets,
+    edge_pat: &mut Ids,
+    state_pat: &mut Ids,
+    n: usize,
+    implicit: bool,
+    spill: &Spill,
+    drain: bool,
+) -> Result<bool, IoError> {
+    macro_rules! dispatch {
+        ($ep:expr) => {
+            match state_pat {
+                Ids::U8(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
+                Ids::U16(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
+                Ids::U32(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
+            }
+        };
+    }
+    match edge_pat {
+        Ids::U8(ep) => dispatch!(ep),
+        Ids::U16(ep) => dispatch!(ep),
+        Ids::U32(ep) => dispatch!(ep),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_patterns_typed<S, E: PatId, P: PatId>(
+    recs: Vec<&mut EdgeRec<'_, S>>,
+    remap: Vec<(Vec<u32>, Vec<u32>)>,
+    off: &Offsets,
+    edge_pat: &mut [E],
+    state_pat: &mut [P],
+    implicit: bool,
+    spill: &Spill,
+    drain: bool,
+) -> Result<bool, IoError> {
+    let mut parts = Vec::with_capacity(recs.len());
+    let (mut pat_rest, mut sp_rest) = (edge_pat, state_pat);
     let mut base = 0usize;
     for (r, (smap, amap)) in recs.into_iter().zip(remap) {
         let records = r.records as usize;
-        let (lo, hi) = (off_ref.get(base), off_ref.get(base + records));
-        let (t, tr) = tgt_rest.split_at_mut(hi - lo);
+        let (lo, hi) = (off.get(base), off.get(base + records));
         let (p, pr) = pat_rest.split_at_mut(hi - lo);
         let (s, sr) = sp_rest.split_at_mut(records);
-        (tgt_rest, pat_rest, sp_rest) = (tr, pr, sr);
-        let first = base as u32;
+        (pat_rest, sp_rest) = (pr, sr);
         base += records;
-        parts.push((r, smap, amap, t, p, s, first));
+        parts.push((r, smap, amap, p, s));
+    }
+    if parts.is_empty() {
+        return Ok(true);
     }
     let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
-    let results = pool.map_owned(parts, |abort, (r, smap, amap, t, p, s, first)| {
-        let EdgeRec { fps, meta, .. } = r;
-        let mut it =
-            if drain { std::mem::replace(fps, SpillVec::new(4096, "edges-fps")).drain(Some(spill)) } else { fps.iter(Some(spill)) };
+    let results = pool.map_owned(parts, |abort, (r, smap, amap, p, s)| {
+        let EdgeRec { meta, .. } = r;
         let mut mi =
             if drain { std::mem::replace(meta, SpillVec::new(4096, "edges-meta")).drain(Some(spill)) } else { meta.iter(Some(spill)) };
         let ok = (|| -> Option<()> {
             let mut e = 0;
-            for (k, sk) in s.iter_mut().enumerate() {
+            for sk in s.iter_mut() {
                 if abort.requested() {
                     return None;
                 }
-                it.next()?;
-                *sk = smap[mi.next()? as usize];
+                *sk = P::of(smap[mi.next()? as usize]);
                 let m = mi.next()?;
                 for _ in 0..m {
-                    t[e] = index.get(it.next()?).or(sink)?;
-                    p[e] = P::of(amap[mi.next()? as usize]);
+                    p[e] = E::of(amap[mi.next()? as usize]);
                     e += 1;
                 }
-                t[e] = first + k as u32;
-                p[e] = P::of(amap[mi.next()? as usize]);
-                e += 1;
+                let stut = mi.next()?;
+                if !implicit {
+                    p[e] = E::of(amap[stut as usize]);
+                    e += 1;
+                }
             }
             Some(())
         })();
-        match it.error().or(mi.error()) {
+        match mi.error() {
             Some(e) => Err(e.clone()),
             None => Ok(ok),
         }
@@ -804,261 +1200,4 @@ fn translate<S, P: PatId>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// States are numbers; state atom 0: even; action atom 0: `t = s + 1`.
-    struct Parity;
-
-    impl AtomBits<u64> for Parity {
-        fn state(&self, s: &u64, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
-            // Atom 1: some step increments (ENABLED from the steps).
-            let inc = out.iter().any(|b| b[0] & 1 == 1);
-            Ok(vec![u64::from(s.is_multiple_of(2)) | (u64::from(inc) << 1)])
-        }
-        fn action(&self, s: &u64, t: &u64) -> Result<Vec<u64>, ModelError> {
-            if *t == u64::MAX {
-                return Err(ModelError::new("atom failed"));
-            }
-            Ok(vec![u64::from(*t == s + 1)])
-        }
-    }
-
-    fn build_mem(recs: Vec<EdgeRec<'_, u64>>) -> Option<LiveGraph> {
-        build(recs, &Spill::default(), false).unwrap()
-    }
-
-    fn fp(s: u64) -> u64 {
-        s.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
-    }
-
-    /// Record the expansion of `s` with successors `succ` (state, in model).
-    fn expand(r: &mut EdgeRec<'_, u64>, s: u64, succ: &[(u64, bool)], init: Option<u64>) {
-        r.begin();
-        for &(t, m) in succ {
-            let _ = r.successor(&s, &t, fp(t), 0, m);
-        }
-        let _ = r.end(&s, fp(s), init);
-    }
-
-    #[test]
-    fn records_to_csr() {
-        // 0 -> 1, 0 -> 2 (cut), 1 -> 0, 1 -> 0; 2 is outside the model.
-        // Two workers, one state each; the initial states are 1 (trace-log
-        // entry 3) and 0 (entry 7), in that order.
-        let mut w0 = EdgeRec::new(&Parity, 1 << 20);
-        let mut w1 = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w0, 0, &[(1, true), (2, false)], Some(7));
-        expand(&mut w1, 1, &[(0, true), (0, true)], Some(3));
-        assert!(w0.bytes() > 0);
-        let g = build_mem(vec![w0, w1]).expect("complete");
-        assert_eq!(g.fps, vec![fp(0), fp(1)]);
-        assert_eq!(g.init, vec![1, 0]);
-        assert_eq!(g.off, Offsets::from(vec![0, 2, 5]));
-        assert_eq!(g.tgt, vec![1, 0, 0, 0, 1]);
-        let pat = |e: usize| g.action_pats[g.edge_pat.get(e) as usize][0];
-        assert_eq!((0..5).map(pat).collect::<Vec<_>>(), vec![1, 0, 0, 0, 0]);
-        // State 0: even, and its step to 1 increments; state 1: neither
-        // (its steps go back; the stuttering one does not increment).
-        let sp = |i: usize| g.state_pats[g.state_pat[i] as usize][0];
-        assert_eq!((sp(0), sp(1)), (0b11, 0b00));
-        // Patterns are stored once.
-        assert_eq!(g.action_pats.len(), 2);
-        assert!(g.bytes() > 0);
-    }
-
-    #[test]
-    fn cut_steps_count_for_enabled() {
-        // 4 -> 5 leaves the model: no edge, but ENABLED of the increment.
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w, 4, &[(5, false)], Some(0));
-        let g = build_mem(vec![w]).expect("complete");
-        assert_eq!(g.tgt, vec![0]);
-        assert_eq!(g.state_pats[g.state_pat[0] as usize][0], 0b11);
-    }
-
-    #[test]
-    fn incomplete_records() {
-        // A target that was not expanded.
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w, 0, &[(1, true)], Some(0));
-        assert!(build_mem(vec![w]).is_none());
-        // An atom that fails: nothing more is recorded.
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w, 0, &[(u64::MAX, true)], Some(0));
-        expand(&mut w, 1, &[], None);
-        assert!(w.failed && w.records == 0);
-        assert!(build_mem(vec![w]).is_none());
-    }
-
-    #[test]
-    fn the_first_failure_is_kept_and_survives_a_checkpoint() {
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w, 0, &[(u64::MAX, true)], Some(0));
-        assert_eq!(w.error.as_ref().map(|e| e.message.as_str()), Some("atom failed"));
-        let head = w.header();
-
-        let mut back = EdgeRec::read_from(&Parity, 1 << 20, &head, &mut || Ok(None), &mut || Ok(None)).unwrap();
-        assert!(back.failed());
-        assert_eq!(back.take_error(), w.take_error());
-        // A header of an older checkpoint (no error after the dictionaries).
-        let mut old = head.clone();
-        old.truncate(old.len() - "atom failed".len() - 2);
-        let mut back = EdgeRec::read_from(&Parity, 1 << 20, &old, &mut || Ok(None), &mut || Ok(None)).unwrap();
-        assert!(back.failed() && back.take_error().is_none());
-    }
-
-    #[test]
-    fn function_domain_and_all_error_kinds_round_trip_checkpoint() {
-        for &kind in &KINDS {
-            let code = kind_code(kind);
-            assert_eq!(kind_of_code(code), Some(kind), "round-trip for {kind:?}");
-        }
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        w.failed = true;
-        w.error = Some(ModelError::of_kind(ErrorKind::FunctionDomain, "not in domain"));
-        let head = w.header();
-        let mut back = EdgeRec::read_from(&Parity, 1 << 20, &head, &mut || Ok(None), &mut || Ok(None)).unwrap();
-        assert!(back.failed());
-        let err = back.take_error().expect("recovered error");
-        assert_eq!(err.kind, ErrorKind::FunctionDomain);
-        assert_eq!(err.message, "not in domain");
-    }
-
-    /// Action atoms 0 and 1 are `<<A>>` and `<<B>>` of actions 0 and 1
-    /// (decided by them, see `ActionMasks`): A goes up by one, B by one
-    /// from even states and by two from odd ones. Atom 2 (`t > s`) is not
-    /// decided. Counts the atoms evaluated.
-    struct Labeled {
-        masks: ActionMasks,
-        evaluated: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Labeled {
-        fn new() -> Labeled {
-            Labeled { masks: ActionMasks::new(vec![0b011], vec![vec![0b001], vec![0b010]]), evaluated: Default::default() }
-        }
-    }
-
-    impl AtomBits<u64> for Labeled {
-        fn state(&self, _: &u64, _: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
-            Ok(vec![0])
-        }
-        fn action(&self, s: &u64, t: &u64) -> Result<Vec<u64>, ModelError> {
-            self.action_only(s, t, &[u64::MAX])
-        }
-        fn action_masks(&self) -> Option<&ActionMasks> {
-            Some(&self.masks)
-        }
-        fn action_only(&self, s: &u64, t: &u64, mask: &[u64]) -> Result<Vec<u64>, ModelError> {
-            let b = if s.is_multiple_of(2) { s + 1 } else { s + 2 };
-            let bits = [*t == s + 1, *t == b, t > s];
-            self.evaluated.fetch_add((0..3).filter(|i| mask[0] >> i & 1 == 1).count(), std::sync::atomic::Ordering::Relaxed);
-            Ok(vec![(0..3).filter(|&i| bits[i] && mask[0] >> i & 1 == 1).fold(0, |w, i| w | 1 << i)])
-        }
-    }
-
-    #[test]
-    fn atoms_decided_by_actions() {
-        let atoms = Labeled::new();
-        let mut w = EdgeRec::new(&atoms, 1 << 20);
-        // From 0, A and B both step to 1; from 1, A steps to 2 and B to 3
-        // (outside the model).
-        for (s, succ) in [(0u64, vec![(1u64, 0u32, true), (1, 1, true)]), (1, vec![(2, 0, true), (3, 1, false)]), (2, vec![])] {
-            w.begin();
-            for (t, a, m) in succ {
-                w.successor(&s, &t, fp(t), a, m).unwrap();
-            }
-            w.end(&s, fp(s), (s == 0).then_some(0)).unwrap();
-        }
-        let g = build_mem(vec![w]).expect("complete");
-        let pat = |e: usize| g.action_pats[g.edge_pat.get(e) as usize][0];
-        // 0 -> 1 is an A step and a B step on both edges; 1 -> 2 an A step
-        // only; stuttering steps neither.
-        assert_eq!(g.tgt, vec![1, 1, 0, 2, 1, 2]);
-        assert_eq!((0..6).map(pat).collect::<Vec<_>>(), vec![0b111, 0b111, 0, 0b101, 0, 0]);
-        // Per step in the model: the atoms of its action and atom 2; per
-        // stuttering step: all three.
-        assert_eq!(atoms.evaluated.load(std::sync::atomic::Ordering::Relaxed), 4 * 2 + 3 * 3);
-    }
-
-    #[test]
-    fn partial_records_lead_to_a_sink() {
-        // The search stopped at TLCSet("exit"): 1 and 2 were not expanded.
-        let mut w = EdgeRec::new(&Parity, 1 << 20);
-        expand(&mut w, 0, &[(1, true), (2, true)], Some(0));
-        let g = build(vec![w], &Spill::default(), true).unwrap().expect("partial");
-        assert_eq!(g.fps.len(), 2);
-        assert_eq!(g.off, Offsets::from(vec![0, 3, 3]));
-        assert_eq!(g.tgt, vec![1, 1, 0]);
-        assert_eq!(g.state_pat.len(), 2);
-        // No states recorded: no sink.
-        let g = build(vec![EdgeRec::new(&Parity, 1 << 20)], &Spill::default(), true).unwrap().expect("partial");
-        assert!(g.is_empty() && g.off == Offsets::from(vec![0]));
-    }
-
-    #[test]
-    fn spilled_records_give_the_same_graph() {
-        let scratch = tlx_testkit::TempDir::new("edges");
-        let dir = scratch.child_path("spill");
-        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
-        let n = 5000u64;
-        let record = |bytes: usize, spill: Option<&Spill>| {
-            let mut ws: Vec<EdgeRec<'_, u64>> = (0..2).map(|_| EdgeRec::new(&Parity, bytes)).collect();
-            for s in 0..n {
-                let w = &mut ws[(s % 2) as usize];
-                expand(w, s, &[((s + 1) % n, true), ((s + 7) % n, true), (n + s, false)], (s < 3).then_some(s));
-                if let (Some(sp), true) = (spill, s % 1000 == 999) {
-                    w.spill(sp, false).unwrap();
-                }
-            }
-            if let Some(sp) = spill {
-                for w in &mut ws {
-                    w.spill(sp, true).unwrap();
-                    w.settle().unwrap();
-                    assert!(w.fps.spilled_blocks() > 10 && w.bytes() == 0);
-                }
-            }
-            ws
-        };
-        let a = build_mem(record(1 << 20, None)).expect("complete");
-        let b = build(record(4096, Some(&spill)), &spill, false).unwrap().expect("complete");
-        assert_eq!(
-            (&a.init, &a.fps, &a.off, &a.tgt, &a.edge_pat, &a.state_pat),
-            (&b.init, &b.fps, &b.off, &b.tgt, &b.edge_pat, &b.state_pat)
-        );
-        assert_eq!((a.state_pats, a.action_pats), (b.state_pats, b.action_pats));
-        spill.wait_for_writes();
-        spill.wait_for_reads();
-        assert!(spill.counters().read > 0 && spill.error().is_none());
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn many_states_across_chunks() {
-        // A ring of n states with two parallel edges each, over 3 workers.
-        // Miri is ~100x slower and the node checks below scan the ring
-        // linearly, so a large ring is quadratic there.
-        let n = if cfg!(miri) { 400u64 } else { 50_000u64 };
-        let mut ws: Vec<EdgeRec<'_, u64>> = (0..3).map(|_| EdgeRec::new(&Parity, 1 << 20)).collect();
-        for s in 0..n {
-            let t = (s + 1) % n;
-            expand(&mut ws[(s % 3) as usize], s, &[(t, true), (t, true)], (s == 0).then_some(0));
-        }
-        let g = build_mem(ws).expect("complete");
-        assert_eq!(g.len(), n as usize);
-        assert_eq!(g.tgt.len(), 3 * n as usize);
-        // Every node: two edges to the next state, then the stuttering one.
-        for i in 0..g.len() {
-            let s = (0..n).find(|&s| fp(s) == g.fps[i]).unwrap_or(0);
-            let next = g.fps.iter().position(|&f| f == fp((s + 1) % n)).unwrap() as u32;
-            let es = &g.tgt[g.off.range(i)];
-            assert_eq!(es, &[next, next, i as u32]);
-            if i > 200 {
-                break;
-            }
-        }
-        assert_eq!(g.init.len(), 1);
-        assert_eq!(g.fps[g.init[0] as usize], fp(0));
-    }
-}
+mod tests;

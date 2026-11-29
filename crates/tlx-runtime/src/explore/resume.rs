@@ -616,6 +616,22 @@ impl<S> Pre<S> {
     }
 }
 
+/// RAII guard restoring `Effects::replaying(false)` on every exit (including panic).
+struct ReplayingGuard<'m, M: Model>(&'m M);
+
+impl<'m, M: Model> ReplayingGuard<'m, M> {
+    fn enter(model: &'m M) -> Self {
+        model.caps().replaying(true);
+        Self(model)
+    }
+}
+
+impl<M: Model> Drop for ReplayingGuard<'_, M> {
+    fn drop(&mut self) {
+        self.0.caps().replaying(false);
+    }
+}
+
 /// Record the liveness edges of the states `pre` (of the levels before the
 /// resume point of a resumed search, which expanded them in another layout:
 /// docs/scale.md §8.3) by expanding them again with `model`, as a worker
@@ -627,37 +643,70 @@ impl<S> Pre<S> {
 pub(super) fn record_archived<'m, M: Model>(
     model: &'m M,
     atoms: &'m (dyn AtomBits<M::State> + Sync),
-    pre: Vec<Pre<M::State>>,
+    pre: &[Pre<M::State>],
     threads: usize,
     block_bytes: usize,
     extra_traces: &[ContinuedViolation<M::State>],
 ) -> Result<Vec<EdgeRec<'m, M::State>>, ModelError> {
     if let Some(gc) = model.caps().gc {
         // (The search printed what these states print.)
-        model.caps().replaying(true);
-        let res = record_archived_gc(model, atoms, pre, block_bytes, gc, extra_traces);
-        model.caps().replaying(false);
+        let _replaying = ReplayingGuard::enter(model);
+        let res = record_archived_gc(model, atoms, pre, block_bytes, gc, true, &mut |remaining, _force_drop, extra| {
+            collect_pre(model, gc, remaining, extra_traces, extra)
+        });
         return res.map(|rec| vec![rec]);
     }
-    // Contiguous runs of about the same number of states.
+    record_archived_parallel(model, atoms, pre, threads, block_bytes)
+}
+
+/// Like [`record_archived`], invoked during a quiescent `Periodic::check`
+/// while `shared` and its frontier/worker roots remain live.
+pub(super) fn record_archived_live<'m, M: Model>(
+    shared: &Shared<'m, M>,
+    atoms: &'m (dyn AtomBits<M::State> + Sync),
+    pre: &[Pre<M::State>],
+) -> Result<Vec<EdgeRec<'m, M::State>>, ModelError> {
+    let model = shared.model;
+    let block_bytes = shared.opts.queue.seg_bytes;
+    if let Some(gc) = shared.store_gc {
+        let _replaying = ReplayingGuard::enter(model);
+        let res = record_archived_gc(model, atoms, pre, block_bytes, gc, false, &mut |_, force_drop, extra| {
+            shared.collect_for_pre_replay(gc, pre, force_drop, extra)
+        });
+        return res.map(|rec| vec![rec]);
+    }
+    record_archived_parallel(model, atoms, pre, shared.slots.len(), block_bytes)
+}
+
+fn record_archived_parallel<'m, M: Model>(
+    model: &'m M,
+    atoms: &'m (dyn AtomBits<M::State> + Sync),
+    pre: &[Pre<M::State>],
+    threads: usize,
+    block_bytes: usize,
+) -> Result<Vec<EdgeRec<'m, M::State>>, ModelError> {
+    // Contiguous slices of about the same number of states.
     let total: usize = pre.iter().map(|p| p.len()).sum();
     let per = total.div_ceil(threads.max(1)).max(1);
-    let mut runs: Vec<Vec<Pre<M::State>>> = vec![Vec::new()];
+    let mut runs: Vec<&[Pre<M::State>]> = Vec::new();
+    let mut start = 0;
     let mut n = 0;
-    for p in pre {
-        if n >= per {
-            runs.push(Vec::new());
+    for (i, p) in pre.iter().enumerate() {
+        if n >= per && i > start {
+            runs.push(&pre[start..i]);
+            start = i;
             n = 0;
         }
         n += p.len();
-        runs.last_mut().expect("a run").push(p);
+    }
+    if start < pre.len() {
+        runs.push(&pre[start..]);
     }
     // (The search printed what these states print.)
-    model.caps().replaying(true);
-    let pool = Pool { threads: runs.len(), stack: Stack::Eval };
+    let _replaying = ReplayingGuard::enter(model);
+    let pool = Pool { threads: runs.len().max(1), stack: Stack::Eval };
     let recs =
         pool.map_owned(runs, |abort, run| Ok::<_, std::convert::Infallible>(record_run(model, atoms, run, block_bytes, abort))).unwrap();
-    model.caps().replaying(false);
     recs.into_iter().collect()
 }
 
@@ -701,18 +750,22 @@ fn collect_pre<M: Model>(
     .map_err(ModelError::new)
 }
 
-/// GC-aware `record_archived`: sweeps dead search nodes first, then re-expands
-/// the unconsumed `pre` batches while collecting on store pressure and retrying
+/// GC-aware `record_archived`: optionally sweeps dead search nodes first, then
+/// re-expands the `pre` batches while collecting on store pressure and retrying
 /// atom evaluation before latching `StoreFull`.
+#[allow(clippy::too_many_arguments)]
 fn record_archived_gc<'m, M: Model>(
     model: &'m M,
     atoms: &'m (dyn AtomBits<M::State> + Sync),
-    pre: Vec<Pre<M::State>>,
+    pre: &[Pre<M::State>],
     block_bytes: usize,
     gc: &'m dyn crate::model::StoreGc<M::State>,
-    extra_traces: &[ContinuedViolation<M::State>],
+    sweep_first: bool,
+    collect: &mut dyn FnMut(&[Pre<M::State>], bool, &[&M::State]) -> Result<(), ModelError>,
 ) -> Result<EdgeRec<'m, M::State>, ModelError> {
-    collect_pre(model, gc, &pre, extra_traces, &[])?;
+    if sweep_first {
+        collect(pre, false, &[])?;
+    }
     let mut rec = EdgeRec::new(atoms, block_bytes);
     let mut prev = XorPrev::new(model.caps().codec().map_or(0, |c| c.words()));
     let mut cache = SegCache::default();
@@ -724,7 +777,7 @@ fn record_archived_gc<'m, M: Model>(
                 let depth = b.depth();
                 b.records(&mut cache, &mut prev, |log, fp, w| {
                     let s = codec.decode(w, depth, fp);
-                    record_state_gc(model, gc, &mut rec, &s, fp, (depth == 1).then_some(log), remaining, extra_traces)
+                    record_state_gc(model, gc, &mut rec, &s, fp, (depth == 1).then_some(log), remaining, collect)
                 })
                 .map_err(|e| ModelError::new(e.0))??;
             }
@@ -738,7 +791,7 @@ fn record_archived_gc<'m, M: Model>(
                         model.fingerprint(&t.state),
                         (t.depth == 1).then_some(t.log),
                         remaining,
-                        extra_traces,
+                        collect,
                     )?;
                 }
             }
@@ -758,16 +811,16 @@ fn record_state_gc<M: Model>(
     fp: u64,
     init: Option<u64>,
     remaining: &[Pre<M::State>],
-    extra_traces: &[ContinuedViolation<M::State>],
+    collect: &mut dyn FnMut(&[Pre<M::State>], bool, &[&M::State]) -> Result<(), ModelError>,
 ) -> Result<(), ModelError> {
     if gc.needs_gc() {
-        collect_pre(model, gc, remaining, extra_traces, &[s])?;
+        collect(remaining, false, &[s])?;
     }
     rec.begin();
     let mut err: Option<ModelError> = None;
     for a in 0..model.action_names().len() as u32 {
         let go = model.action_successors_gc(s, a, &mut |ev| match ev {
-            crate::model::GcEvent::Collect { .. } => match collect_pre(model, gc, remaining, extra_traces, &[s]) {
+            crate::model::GcEvent::Collect { force_drop_archive } => match collect(remaining, force_drop_archive, &[s]) {
                 Ok(()) => true,
                 Err(e) => {
                     err = Some(e);
@@ -776,14 +829,13 @@ fn record_state_gc<M: Model>(
             },
             crate::model::GcEvent::Emit(t, act) => {
                 let mut gc_err = None;
-                let in_model =
-                    crate::model::admits_gc(model, s, &t, &mut |_| match collect_pre(model, gc, remaining, extra_traces, &[s, &t]) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            gc_err = Some(e);
-                            false
-                        }
-                    });
+                let in_model = crate::model::admits_gc(model, s, &t, &mut |force_drop| match collect(remaining, force_drop, &[s, &t]) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        gc_err = Some(e);
+                        false
+                    }
+                });
                 if let Some(e) = gc_err {
                     err = Some(e);
                     return false;
@@ -802,7 +854,7 @@ fn record_state_gc<M: Model>(
                 let mut edge_res = rec.successor(s, &t, tfp, act, in_model);
                 if matches!(&edge_res, Err(e) if e.is_store_full()) {
                     for stage in crate::model::StoreGcRetry::STAGES {
-                        if let Err(e) = collect_pre(model, gc, remaining, extra_traces, &[s, &t]) {
+                        if let Err(e) = collect(remaining, stage.force_drop_archive, &[s, &t]) {
                             err = Some(e);
                             return false;
                         }
@@ -846,7 +898,7 @@ fn record_state_gc<M: Model>(
     let mut end_res = rec.end(s, fp, init);
     if matches!(&end_res, Err(e) if e.is_store_full()) {
         for stage in crate::model::StoreGcRetry::STAGES {
-            collect_pre(model, gc, remaining, extra_traces, &[s])?;
+            collect(remaining, stage.force_drop_archive, &[s])?;
             let _fb = stage.transient_fallback.then(|| super::TransientFallbackGuard::enter(gc));
             end_res = rec.end(s, fp, init);
             if !matches!(&end_res, Err(e) if e.is_store_full()) {
@@ -870,7 +922,7 @@ fn record_state_gc<M: Model>(
 fn record_run<'m, M: Model>(
     model: &'m M,
     atoms: &'m (dyn AtomBits<M::State> + Sync),
-    run: Vec<Pre<M::State>>,
+    run: &[Pre<M::State>],
     block_bytes: usize,
     abort: &Abort,
 ) -> Result<EdgeRec<'m, M::State>, ModelError> {

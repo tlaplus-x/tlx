@@ -25,16 +25,17 @@ impl FpMap {
         FpMap::default()
     }
 
-    /// An empty map that holds `n` entries without growing (at most half
+    /// An empty map that holds `n` entries without growing (at most 3/4
     /// full then).
     pub fn with_capacity(n: usize) -> FpMap {
         let cap = Self::slots(n);
         FpMap { keys: vec![0; cap], vals: vec![EMPTY; cap], len: 0 }
     }
 
-    /// The slots of `with_capacity(n)`.
+    /// The slots of `with_capacity(n)`: exact 3/4-load sizing (non-power-of-two,
+    /// avoiding 2x power-of-two oversizing at large state counts).
     fn slots(n: usize) -> usize {
-        (2 * n).next_power_of_two().max(16)
+        n.saturating_mul(4).div_ceil(3).max(16)
     }
 
     /// The memory of `with_capacity(n)`, in bytes (`bytes`).
@@ -52,18 +53,22 @@ impl FpMap {
     }
 
     #[inline]
-    fn slot(fp: u64, mask: usize) -> usize {
-        (fp.wrapping_mul(INTEGER_MULTIPLIER) >> 32) as usize & mask
+    fn slot(fp: u64, cap: usize) -> usize {
+        let h = fp.wrapping_mul(INTEGER_MULTIPLIER);
+        ((u128::from(h) * cap as u128) >> 64) as usize
     }
 
     /// The slot of `fp`: its entry, or the empty slot where it goes. The
     /// table must have an empty slot.
     #[inline]
     fn find(&self, fp: u64) -> usize {
-        let mask = self.vals.len() - 1;
-        let mut i = Self::slot(fp, mask);
+        let cap = self.vals.len();
+        let mut i = Self::slot(fp, cap);
         while self.vals[i] != EMPTY && self.keys[i] != fp {
-            i = (i + 1) & mask;
+            i += 1;
+            if i == cap {
+                i = 0;
+            }
         }
         i
     }
@@ -183,5 +188,27 @@ mod tests {
             assert!(f.insert_new(k, i as u32));
         }
         assert_eq!(f.bytes(), cap);
+    }
+
+    #[test]
+    fn non_power_of_two_capacity_avoids_oversizing_and_wraps() {
+        // 248M states: exact 3/4 load uses ~3.70 GiB instead of 6.00 GiB (512M slots).
+        let bytes_248m = FpMap::bytes_with_capacity(248_006_200);
+        assert!(bytes_248m < (4usize << 30), "248M FpMap took {bytes_248m} bytes");
+        assert!(bytes_248m > (3usize << 30), "248M FpMap unexpectedly small: {bytes_248m}");
+
+        // Non-power-of-two capacity with dense collisions wraps cleanly around `cap`.
+        let n = 1000usize;
+        let mut m = FpMap::with_capacity(n);
+        assert!(!m.vals.len().is_power_of_two());
+        let cap = m.bytes();
+        for i in 0..n as u64 {
+            assert!(m.insert_new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i as u32));
+        }
+        assert_eq!(m.bytes(), cap, "sized map must not grow");
+        for i in 0..n as u64 {
+            assert_eq!(m.get(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)), Some(i as u32));
+        }
+        assert_eq!(m.get(u64::MAX), None);
     }
 }

@@ -68,20 +68,37 @@ pub struct Graph {
     pub edges: Vec<Vec<(u32, Bits)>>,
 }
 
+/// How stuttering self-loops are represented in a [`Csr`] graph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stutter {
+    /// Every edge (including any stuttering self-loop) is stored explicitly in
+    /// `off`/`tgt`/`edge_pat`.
+    #[default]
+    Explicit,
+    /// Every node `u < nodes` has an implicit trailing stuttering self-loop
+    /// `(u -> u)` with action-pattern index `pat` (into `action_pats`); nodes
+    /// `>= nodes` (such as a partial-search sink) have no implicit self-loop.
+    Implicit { nodes: u32, pat: u32 },
+}
+
 /// The behavior graph in CSR form, with the bits of states and edges
-/// interned: the edges of state `s` are at positions `off[s]..off[s + 1]`
-/// of `tgt` (targets) and `edge_pat` (index into `action_pats`); the bits of
-/// state `s` are `state_pats[state_pat[s]]`. Same conventions as [`Graph`]
-/// (a stuttering self-loop in every state's edges).
+/// interned: the explicit edges of state `s` are at positions
+/// `off[s]..off[s + 1]` of `tgt` (targets) and `edge_pat` (index into
+/// `action_pats`); when `stutter` is [`Stutter::Implicit`], each node
+/// `s < nodes` also has an implicit trailing stuttering self-loop `(s -> s)`
+/// with action pattern `pat`. The bits of state `s` are
+/// `state_pats[state_pat.get(s)]`. Same logical conventions as [`Graph`]
+/// (a stuttering self-loop in every non-sink state's edges).
 #[derive(Clone, Debug, Default)]
 pub struct Csr {
     pub init: Vec<u32>,
     pub off: Offsets,
     pub tgt: Vec<u32>,
     pub edge_pat: Ids,
-    pub state_pat: Vec<u32>,
+    pub state_pat: Ids,
     pub state_pats: Vec<Bits>,
     pub action_pats: Vec<Bits>,
+    pub stutter: Stutter,
 }
 
 impl Csr {
@@ -94,22 +111,57 @@ impl Csr {
         self.state_pat.is_empty()
     }
 
-    /// The number of edges of state `s`.
+    /// Action-pattern id of node `s`'s implicit trailing stuttering self-loop,
+    /// if `self.stutter` is [`Stutter::Implicit`] and `s` is not a sink node.
+    #[inline]
+    pub fn implicit_stutter(&self, s: u32) -> Option<u32> {
+        match self.stutter {
+            Stutter::Implicit { nodes, pat } if s < nodes => Some(pat),
+            _ => None,
+        }
+    }
+
+    /// Total number of logical edges (explicit plus implicit stuttering).
+    pub fn edge_count(&self) -> usize {
+        let extra = match self.stutter {
+            Stutter::Explicit => 0,
+            Stutter::Implicit { nodes, .. } => nodes as usize,
+        };
+        self.tgt.len() + extra
+    }
+
+    /// The number of edges of state `s` (including any implicit stuttering step).
+    #[inline]
     pub fn degree(&self, s: u32) -> usize {
-        self.off.range(s as usize).len()
+        self.off.range(s as usize).len() + usize::from(self.implicit_stutter(s).is_some())
+    }
+
+    /// Edge `i` of state `s`: its target node id and action-pattern id.
+    #[inline]
+    pub fn edge_info(&self, s: u32, i: usize) -> (u32, u32) {
+        let r = self.off.range(s as usize);
+        let explicit = r.end - r.start;
+        if i < explicit {
+            let e = r.start + i;
+            (self.tgt[e], self.edge_pat.get(e))
+        } else {
+            debug_assert_eq!(i, explicit);
+            let pat = self.implicit_stutter(s).expect("edge index out of bounds");
+            (s, pat)
+        }
     }
 
     /// Edge `i` of state `s`: its target and action-atom bits.
     #[inline]
     pub fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
-        let e = self.off.get(s as usize) + i;
-        (self.tgt[e], &self.action_pats[self.edge_pat.get(e) as usize])
+        let (t, pat) = self.edge_info(s, i);
+        (t, &self.action_pats[pat as usize])
     }
 
     /// The state-atom bits of state `s`.
     #[inline]
     pub fn state_bits(&self, s: u32) -> &Bits {
-        &self.state_pats[self.state_pat[s as usize] as usize]
+        &self.state_pats[self.state_pat.get(s as usize) as usize]
     }
 
     /// The CSR form of `g` (each state's and edge's bits a pattern of their
@@ -176,6 +228,25 @@ impl Ids {
             Ids::U32(v) => v.push(x),
             Ids::U8(v) if x <= u16::MAX as u32 => *self = Ids::U16(v.iter().map(|&y| y as u16).chain([x as u16]).collect()),
             _ => *self = Ids::U32((0..self.len()).map(|i| self.get(i)).chain([x]).collect()),
+        }
+    }
+
+    /// Set entry `i` to `x`, widening the type if needed.
+    pub fn set(&mut self, i: usize, x: u32) {
+        match self {
+            Ids::U8(v) if x <= u8::MAX as u32 => v[i] = x as u8,
+            Ids::U16(v) if x <= u16::MAX as u32 => v[i] = x as u16,
+            Ids::U32(v) => v[i] = x,
+            Ids::U8(v) if x <= u16::MAX as u32 => {
+                let mut wide: Vec<u16> = v.iter().map(|&y| y as u16).collect();
+                wide[i] = x as u16;
+                *self = Ids::U16(wide);
+            }
+            _ => {
+                let mut wide: Vec<u32> = (0..self.len()).map(|k| self.get(k)).collect();
+                wide[i] = x;
+                *self = Ids::U32(wide);
+            }
         }
     }
 
@@ -554,6 +625,12 @@ pub fn check_lasso_csr_stats(
     stats: &mut CheckStats,
 ) -> Result<Result<(), Lasso>, Exhausted> {
     assert_eq!(g.off.len(), g.state_pat.len() + 1, "one edge range and one bitset per state");
+    if let Stutter::Implicit { nodes, pat } = g.stutter {
+        assert!(nodes as usize <= g.len(), "implicit stuttering node count exceeds graph size");
+        if nodes > 0 {
+            assert!((pat as usize) < g.action_pats.len(), "implicit stuttering pattern out of bounds");
+        }
+    }
     match search::find_fair_accepting(g, prop, fairness, threads, within, stats) {
         Ok(Some(l)) => Ok(Err(l)),
         Ok(None) => Ok(Ok(())),
