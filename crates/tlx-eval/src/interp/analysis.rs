@@ -10,16 +10,22 @@ use tlx_sema::hir::*;
 
 use super::{ConstVal, Interp};
 
-/// Built-ins whose result is nondeterministic or that have side effects.
-fn is_effectful_builtin(b: B) -> bool {
-    b.is_volatile()
-}
+impl Interp {
+    /// Whether an application of `b` is nondeterministic or has side effects
+    /// (`Builtin::is_volatile`). A read-only external input is not effectful
+    /// when the program never changes one (`inputs_immutable`): re-evaluating
+    /// it then returns the same value.
+    pub fn is_effectful_builtin(&self, b: B) -> bool {
+        b.is_volatile() && !(self.inputs_immutable && b.is_read_only_input())
+    }
 
-/// Whether an application of `b` is constant-level (TLC level 0) when its
-/// arguments are: no prime, UNCHANGED, ENABLED or temporal operator, and
-/// deterministic without effects (the builtin metadata's effect).
-pub(crate) fn constant_level_builtin(b: B) -> bool {
-    !(matches!(b, B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo) || is_effectful_builtin(b))
+    /// Whether an application of `b` is constant-level (TLC level 0) when its
+    /// arguments are: no prime, UNCHANGED, ENABLED or temporal operator, and
+    /// deterministic without effects (the builtin metadata's effect, refined
+    /// by `is_effectful_builtin` for immutable external inputs).
+    pub fn constant_level_builtin(&self, b: B) -> bool {
+        !(matches!(b, B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo) || self.is_effectful_builtin(b))
+    }
 }
 
 /// Mark definition `i` with `to` whenever one of its dependencies (in any of
@@ -80,6 +86,7 @@ impl Interp {
 
     /// Fill the per-definition classification tables.
     pub(super) fn analyze_defs(&mut self) {
+        self.inputs_immutable = !self.program_mutates_inputs();
         let n = self.prog.defs.len();
         let (is_const, const_deps) = self.constness(false);
         let (act, act_deps) = self.action_levels(true);
@@ -188,6 +195,48 @@ impl Interp {
         self.def_recursive = recursive_defs(&call_deps);
         self.def_read_vars = self.compute_def_read_vars();
         self.closed_bounds = self.find_closed_bounds();
+    }
+
+    /// Whether any definition or constant of the program can write a file or
+    /// run an external command (`Builtin::mutates_inputs`): a read-only
+    /// external input (`Builtin::is_read_only_input`) is then not fixed for
+    /// the run. Merely loading a module's writer definition (`EXTENDS Json`
+    /// imports `JsonSerialize`) does not count: only applying one does. A
+    /// definition that applies one counts even if no call reaches it: the
+    /// call graph is dynamic (operator arguments, cfg overrides, lazily
+    /// applied values), so an unreachable-in-practice writer would otherwise
+    /// have to be ruled out by a second, less conservative analysis.
+    fn program_mutates_inputs(&self) -> bool {
+        let def_mutates = |d: DefId| self.def_mutates_inputs(d);
+        let bound = |c: &ConstVal| match c {
+            ConstVal::Op(OpRef::Builtin(b)) => self.builtin_mutates_inputs(*b),
+            ConstVal::Op(OpRef::Def(d)) | ConstVal::Def(d) => def_mutates(*d),
+            _ => false,
+        };
+        self.consts.iter().flatten().any(bound)
+            // `ASSUME` expressions are module-level formulas, not definitions
+            // (`tests/specs/SJ2.tla` writes and reads files in them).
+            || self.prog.assumes.iter().any(|e| scan_mutating_builtin(self, e))
+            || self.prog.defs.iter().any(|def| match &def.kind {
+                DefKind::Op(e) => scan_mutating_builtin(self, e),
+                DefKind::Fn { body, bounds } => {
+                    scan_mutating_builtin(self, body) || bounds.iter().any(|b| scan_mutating_builtin(self, &b.set))
+                }
+                DefKind::Pending => false,
+            })
+    }
+
+    /// Whether an application of `b` can write a file or run a command: the
+    /// builtin itself, or the definition a `.cfg` redirects it to
+    /// (`builtin_override`).
+    fn builtin_mutates_inputs(&self, b: B) -> bool {
+        b.mutates_inputs() || self.builtin_override(b).is_some_and(|d| self.def_mutates_inputs(d))
+    }
+
+    /// Whether definition `d` (following `.cfg` `Def <- Other` redirections)
+    /// is a builtin that can write a file or run a command.
+    fn def_mutates_inputs(&self, d: DefId) -> bool {
+        self.prog.defs[self.redirect_def(d).idx()].builtin.is_some_and(|b| b.mutates_inputs())
     }
 
     /// The domains of bound variables of quantifiers (also `\E` in actions)
@@ -318,11 +367,13 @@ impl Interp {
             .iter()
             .map(|def| {
                 let local = match &def.kind {
-                    DefKind::Op(e) => scan_effects(e, params),
-                    DefKind::Fn { body, bounds } => scan_effects(body, params) || bounds.iter().any(|b| scan_effects(&b.set, params)),
+                    DefKind::Op(e) => scan_effects(self, e, params),
+                    DefKind::Fn { body, bounds } => {
+                        scan_effects(self, body, params) || bounds.iter().any(|b| scan_effects(self, &b.set, params))
+                    }
                     DefKind::Pending => true,
                 };
-                local || def.builtin.is_some_and(is_effectful_builtin)
+                local || def.builtin.is_some_and(|b| self.is_effectful_builtin(b))
             })
             .collect();
         // A definition evaluated once at startup (`def_const`) has its
@@ -367,7 +418,7 @@ impl Interp {
                         ov_deps.push(ov);
                         false
                     }
-                    _ => is_effectful_builtin(b),
+                    _ => self.is_effectful_builtin(b),
                 },
                 None => false,
             };
@@ -384,7 +435,7 @@ impl Interp {
                     deps.push(ov);
                     false
                 } else {
-                    is_effectful_builtin(*op)
+                    self.is_effectful_builtin(*op)
                 }
             }
             ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => true,
@@ -395,7 +446,7 @@ impl Interp {
                             deps.push(ov);
                             false
                         } else {
-                            is_effectful_builtin(*op)
+                            self.is_effectful_builtin(*op)
                         }
                     }
                     Some(ConstVal::Op(OpRef::Param(_)) | ConstVal::Table(_)) => true,
@@ -432,7 +483,7 @@ impl Interp {
                     if ov != d {
                         deps[i].push(ov);
                     }
-                } else if !constant_level_builtin(b) {
+                } else if !self.constant_level_builtin(b) {
                     closed_ok[i] = false;
                 }
                 continue;
@@ -517,7 +568,7 @@ impl Interp {
                             deps.push(ov);
                             true
                         } else {
-                            constant_level_builtin(b)
+                            self.constant_level_builtin(b)
                         }
                     } else {
                         deps.push(t);
@@ -540,7 +591,7 @@ impl Interp {
                             deps.push(ov);
                             true
                         } else {
-                            constant_level_builtin(*op)
+                            self.constant_level_builtin(*op)
                         }
                     }
                     _ => false,
@@ -555,7 +606,7 @@ impl Interp {
                     deps.push(ov);
                     true
                 } else {
-                    constant_level_builtin(*op)
+                    self.constant_level_builtin(*op)
                 }
             }
             _ => true,
@@ -576,7 +627,7 @@ impl Interp {
             ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
                 match &self.consts[c.idx()] {
                     Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => def(*d),
-                    Some(ConstVal::Op(OpRef::Builtin(op))) => constant_level_builtin(*op),
+                    Some(ConstVal::Op(OpRef::Builtin(op))) => self.constant_level_builtin(*op),
                     _ => true,
                 }
             }
@@ -594,7 +645,7 @@ impl Interp {
             | ExprKind::AngleAction { .. }
             | ExprKind::Fairness { .. }
             | ExprKind::TemporalQuant { .. } => false,
-            ExprKind::Builtin { op, .. } => constant_level_builtin(*op),
+            ExprKind::Builtin { op, .. } => self.constant_level_builtin(*op),
             _ => true,
         };
         let mut ok = here;
@@ -610,7 +661,7 @@ impl Interp {
         // Only inspect calls whose implementation is known here. User
         // operators and LET bodies can force captured lazy values, including
         // cached constants, or invoke higher-order parameters.
-        let builtin = |op| self.builtin_override(op).is_none() && constant_level_builtin(op);
+        let builtin = |op| self.builtin_override(op).is_none() && self.constant_level_builtin(op);
         let here = match &*e.kind {
             ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
                 !self.has_def_value(*d) && self.redirect_def(*d) == *d && self.prog.defs[d.idx()].builtin.is_some_and(builtin)
@@ -663,7 +714,7 @@ impl Interp {
                 if let Some(b) = ip.prog.defs[t.idx()].builtin {
                     match ip.builtin_override(b) {
                         Some(ov) => !ip.def_effectful_strict[ov.idx()] && !ip.def_by_name[ov.idx()],
-                        None => constant_level_builtin(b),
+                        None => ip.constant_level_builtin(b),
                     }
                 } else {
                     !ip.def_effectful_strict[t.idx()] && !ip.def_by_name[t.idx()]
@@ -677,7 +728,7 @@ impl Interp {
                         Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => check_def(*d),
                         Some(ConstVal::Op(OpRef::Builtin(op))) => match ip.builtin_override(*op) {
                             Some(ov) => !ip.def_effectful_strict[ov.idx()] && !ip.def_by_name[ov.idx()],
-                            None => constant_level_builtin(*op),
+                            None => ip.constant_level_builtin(*op),
                         },
                         _ => false,
                     }
@@ -700,7 +751,7 @@ impl Interp {
                 ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
                     match ip.builtin_override(*op) {
                         Some(ov) => !ip.def_effectful_strict[ov.idx()] && !ip.def_by_name[ov.idx()],
-                        None => constant_level_builtin(*op),
+                        None => ip.constant_level_builtin(*op),
                     }
                 }
                 _ => true,
@@ -745,7 +796,7 @@ impl Interp {
             | ExprKind::AngleAction { .. }
             | ExprKind::Fairness { .. }
             | ExprKind::TemporalQuant { .. } => false,
-            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } => constant_level_builtin(*op),
+            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } => self.constant_level_builtin(*op),
             _ => true,
         };
         let mut ok = here;
@@ -760,7 +811,8 @@ impl Interp {
         let here = match &*e.kind {
             ExprKind::Var(_) => false,
             ExprKind::Builtin { op, .. } => {
-                !(matches!(op, B::Prime | B::Unchanged | B::Enabled) || (is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
+                !(matches!(op, B::Prime | B::Unchanged | B::Enabled)
+                    || (self.is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
             }
             ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
                 deps.push(*d);
@@ -774,7 +826,7 @@ impl Interp {
                     }
                     Some(ConstVal::Op(OpRef::Builtin(op))) => {
                         !(matches!(op, B::Prime | B::Unchanged | B::Enabled)
-                            || (is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
+                            || (self.is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
                     }
                     _ => true,
                 }
@@ -805,16 +857,37 @@ fn mentions_trace(e: &Expr) -> bool {
     found
 }
 
+/// Whether `e` (not counting called definitions) applies a builtin that can
+/// write a file or run a command: directly, through a bundled module
+/// definition with a native override (`CSVWrite(...)` is `Apply { Def(d) }`
+/// with `d.builtin = Some(CsvWrite)`), or through a constant bound to one.
+fn scan_mutating_builtin(ip: &Interp, e: &Expr) -> bool {
+    let here = match &*e.kind {
+        ExprKind::Builtin { op, .. } => ip.builtin_mutates_inputs(*op),
+        ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => ip.builtin_mutates_inputs(*op),
+        ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => ip.def_mutates_inputs(*d),
+        ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => match &ip.consts[c.idx()] {
+            Some(ConstVal::Op(OpRef::Builtin(b))) => ip.builtin_mutates_inputs(*b),
+            Some(ConstVal::Op(OpRef::Def(d))) | Some(ConstVal::Def(d)) => ip.def_mutates_inputs(*d),
+            _ => false,
+        },
+        _ => false,
+    };
+    let mut found = here;
+    tlx_sema::visit::children(e, &mut |c| found |= scan_mutating_builtin(ip, c));
+    found
+}
+
 /// Whether `e` (not counting called definitions) is nondeterministic or has
 /// effects, or (`params`) applies an operator argument.
-fn scan_effects(e: &Expr, params: bool) -> bool {
+fn scan_effects(ip: &Interp, e: &Expr, params: bool) -> bool {
     let here = match &*e.kind {
-        ExprKind::Builtin { op, .. } => is_effectful_builtin(*op),
+        ExprKind::Builtin { op, .. } => ip.is_effectful_builtin(*op),
         ExprKind::Apply { op: OpRef::Param(_), .. } => params,
         _ => false,
     };
     let mut found = here;
-    tlx_sema::visit::children(e, &mut |c| found |= scan_effects(c, params));
+    tlx_sema::visit::children(e, &mut |c| found |= scan_effects(ip, c, params));
     found
 }
 

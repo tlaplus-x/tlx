@@ -141,6 +141,35 @@ fn all_builtin_properties_match_legacy_consumers() {
 }
 
 #[test]
+fn read_only_inputs_and_mutators_are_disjoint_and_classified() {
+    // Every read-only input is volatile (it reads the outside world), every
+    // mutator is volatile, and no builtin is both. The two sets are the
+    // single owner of "can the program change what this reads?" (ARCH-06).
+    for &b in Builtin::ALL {
+        assert!(!(b.is_read_only_input() && b.mutates_inputs()), "{b:?} is both a reader and a mutator");
+        if b.is_read_only_input() || b.mutates_inputs() {
+            assert!(b.is_volatile(), "{b:?} is an external input but not volatile");
+        }
+    }
+    let readers: Vec<_> = Builtin::ALL.iter().copied().filter(|b| b.is_read_only_input()).collect();
+    assert_eq!(readers, [B::CsvRecords, B::CsvRead, B::JsonDeserialize, B::NdJsonDeserialize], "the read-only external inputs");
+    for b in [
+        B::CsvWrite,
+        B::CsvWriteRecord,
+        B::JsonSerialize,
+        B::NdJsonSerialize,
+        B::IOExec,
+        B::IOEnvExec,
+        B::IOExecTemplate,
+        B::IOEnvExecTemplate,
+    ] {
+        assert!(b.mutates_inputs(), "{b:?} changes an external input");
+    }
+    // `IOEnv` reads the process environment, which no builtin changes.
+    assert!(!B::IOEnv.mutates_inputs() && !B::IOEnv.is_volatile());
+}
+
+#[test]
 fn operator_argument_metadata_matches_bundled_signatures() {
     use std::collections::HashSet;
     let mut checked = HashSet::new();

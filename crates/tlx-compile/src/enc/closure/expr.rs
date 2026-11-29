@@ -465,7 +465,7 @@ impl<'a> Analyzer<'a> {
                         | B::SubsetEq
                         | B::IsFiniteSet
                 ) && !ip.is_builtin_overridden(*op)
-                    && !op.is_volatile()
+                    && !ip.is_effectful_builtin(*op)
                     && !op.makes_strings();
                 if !allowed {
                     return None;

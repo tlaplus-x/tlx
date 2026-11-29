@@ -931,7 +931,7 @@ impl Lowerer<'_> {
     /// `op` applied to constant arguments, evaluated now (strict, pure,
     /// not overridden builtins only).
     fn fold_op(&self, op: B, args: &[Expr]) -> Option<Value> {
-        if self.ip.is_builtin_overridden(op) || super::analysis::is_volatile_builtin(op) || op == B::Assert {
+        if self.ip.is_builtin_overridden(op) || self.ip.is_effectful_builtin(op) || op == B::Assert {
             return None;
         }
         let vs = args.iter().map(const_of).collect::<Option<Vec<Value>>>()?;

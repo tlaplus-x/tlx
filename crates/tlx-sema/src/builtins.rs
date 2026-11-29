@@ -294,7 +294,11 @@ impl Builtin {
     pub fn is_output(self) -> bool {
         self.metadata().effect == Effect::Output
     }
-    /// Nondeterministic or effectful: never fold or memoize per state.
+    /// Nondeterministic or effectful: never fold or memoize per state. A
+    /// read-only external input (`is_read_only_input`) is not an effect for
+    /// the run when the program never changes one: consumers ask the
+    /// interpreter's program-scoped `is_effectful_builtin`, which refines
+    /// this.
     pub fn is_volatile(self) -> bool {
         self.metadata().effect != Effect::Pure
     }
@@ -306,6 +310,30 @@ impl Builtin {
     /// Syntactic string creation; eval refines sequence overloads by type.
     pub fn makes_strings(self) -> bool {
         self.metadata().strings != Strings::Never
+    }
+    /// A read-only external input: it reads a file (`JsonDeserialize`,
+    /// `NdJsonDeserialize`, `CsvRecords`, `CsvRead`) and has no other
+    /// effect. Its result is a function of the file's bytes, so it is fixed
+    /// for a run in which nothing writes a file or runs a command
+    /// (`mutates_inputs`).
+    pub fn is_read_only_input(self) -> bool {
+        matches!(self, Self::JsonDeserialize | Self::NdJsonDeserialize | Self::CsvRecords | Self::CsvRead)
+    }
+    /// A writer or external-command builtin: it can change what
+    /// `is_read_only_input` reads during the run. `IOEnv` reads the
+    /// process environment, which these cannot change.
+    pub fn mutates_inputs(self) -> bool {
+        matches!(
+            self,
+            Self::JsonSerialize
+                | Self::NdJsonSerialize
+                | Self::CsvWrite
+                | Self::CsvWriteRecord
+                | Self::IOExec
+                | Self::IOEnvExec
+                | Self::IOExecTemplate
+                | Self::IOEnvExecTemplate
+        )
     }
     /// A pure operation on evaluated value arguments, suitable for boxed IR.
     pub fn is_strict_value_op(self) -> bool {

@@ -251,6 +251,80 @@ fn equal_length_ndjson_overwrite_is_restored_after_layout_miss() {
     json_overwrite_after_miss("8\n", "<<8>>", true);
 }
 
+/// A file written by one evaluation is read again by the next: a program
+/// that writes does not cache its reads.
+#[test]
+fn write_then_read_sees_the_new_file() {
+    let spec = r#"---- MODULE WriteThenRead ----
+EXTENDS Naturals, Sequences, TLC, Json
+VARIABLES x, seen
+Init == x = 0 /\ seen = <<>>
+Next == /\ x < 2
+        /\ seen' = JsonDeserialize("out.json")
+        /\ JsonSerialize("out.json", <<x + 1>>)
+        /\ x' = x + 1
+Inv == /\ x = 0 => seen = <<>>
+       /\ x = 1 => seen = <<0>>
+       /\ x = 2 => seen = <<1>>
+====
+"#;
+    let dir = spec_dir("WriteThenRead", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    // Each run starts from `[0]`: x = 0 reads `[0]` and writes `[1]`, and
+    // x = 1 must read the bytes this run wrote, not the ones it first read.
+    for (env, args) in [(&[][..], &[][..]), (&[][..], &["-compile"][..]), (&[("TLX_NO_NATIVE", "1")][..], &["-compile"][..])] {
+        std::fs::write(dir.join("out.json"), "[0]").unwrap();
+        run(&dir, "WriteThenRead", env, args);
+    }
+}
+
+/// A writer that appears only in a module-level `ASSUME` still makes the
+/// reads in the later ones read the file again: `prog.assumes` is not a
+/// definition.
+#[test]
+fn assume_only_write_then_read_is_not_cached() {
+    let spec = r#"---- MODULE AssumeRead ----
+EXTENDS Naturals, Sequences, TLC, Json
+ASSUME JsonSerialize("out.json", <<1>>)
+ASSUME JsonDeserialize("out.json") = <<1>>
+ASSUME JsonSerialize("out.json", <<2>>)
+ASSUME JsonDeserialize("out.json") = <<2>>
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let dir = spec_dir("AssumeRead", spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    for (env, args) in [(&[][..], &[][..]), (&[][..], &["-compile"][..]), (&[("TLX_NO_NATIVE", "1")][..], &["-compile"][..])] {
+        run(&dir, "AssumeRead", env, args);
+    }
+}
+
+/// A `.cfg` redirected operator (`Write <- JsonSerialize`) writes: the read
+/// after it sees the new bytes instead of a cached first read.
+#[test]
+fn cfg_redirected_write_then_read_is_not_cached() {
+    let spec = r#"---- MODULE CfgRead ----
+EXTENDS Naturals, Sequences, TLC, Json
+Write(p, v) == TRUE
+VARIABLES x, seen
+Init == x = 0 /\ seen = <<>>
+Next == /\ x < 2
+        /\ seen' = JsonDeserialize("out.json")
+        /\ Write("out.json", <<x + 1>>)
+        /\ x' = x + 1
+Inv == /\ x = 0 => seen = <<>>
+       /\ x = 1 => seen = <<0>>
+       /\ x = 2 => seen = <<1>>
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS Write <- JsonSerialize\n";
+    let dir = spec_dir("CfgRead", spec, cfg);
+    for (env, args) in [(&[][..], &[][..]), (&[][..], &["-compile"][..]), (&[("TLX_NO_NATIVE", "1")][..], &["-compile"][..])] {
+        std::fs::write(dir.join("out.json"), "[0]").unwrap();
+        run(&dir, "CfgRead", env, args);
+    }
+}
+
 /// Serializing a lazy function can evaluate another writer. Its effects
 /// must finish before the outer file's checkpoint is captured.
 #[test]

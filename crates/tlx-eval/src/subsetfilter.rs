@@ -35,7 +35,7 @@ use tlx_value::{ops, order, LazySet, Value, ValueError};
 use crate::env::Env;
 use crate::error::EvalError;
 use crate::eval::Ctx;
-use crate::interp::{constant_level_builtin, ConstVal, Interp};
+use crate::interp::{ConstVal, Interp};
 
 /// Maximum base size for per-element constraint probing (`\A e \in E : Q(e)`,
 /// `E \subseteq T`, membership comparability). Keeps up-front probing bounded
@@ -553,7 +553,7 @@ fn is_effect_free_primed_independent(
     if depth > MAX_EXPAND {
         return false;
     }
-    let builtin = |op| ip.builtin_override(op).is_none() && constant_level_builtin(op);
+    let builtin = |op| ip.builtin_override(op).is_none() && ip.constant_level_builtin(op);
     match &*e.kind {
         H::Builtin { op: B::Prime, args } if !in_prime && args.len() == 1 && ip.builtin_override(B::Prime).is_none() => {
             return is_effect_free_primed_independent(ip, &args[0], var, s1, env, true, depth);

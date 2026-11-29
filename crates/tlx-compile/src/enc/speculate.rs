@@ -550,20 +550,22 @@ fn volatile(base: &InterpModel, mut stack: Vec<hir::Expr>) -> bool {
     let mut seen = HashSet::new();
     while let Some(e) = stack.pop() {
         let def = match &*e.kind {
-            H::Builtin { op, .. } | H::Apply { op: OpRef::Builtin(op), .. } | H::OpArg(OpRef::Builtin(op)) if op.is_volatile() => {
+            H::Builtin { op, .. } | H::Apply { op: OpRef::Builtin(op), .. } | H::OpArg(OpRef::Builtin(op))
+                if ip.is_effectful_builtin(*op) =>
+            {
                 return true
             }
             H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => Some(*d),
             H::Apply { op: OpRef::Const(c), .. } | H::OpArg(OpRef::Const(c)) => match ip.const_op_ref(*c) {
                 Some(OpRef::Def(d)) => Some(d),
-                Some(OpRef::Builtin(op)) if op.is_volatile() => return true,
+                Some(OpRef::Builtin(op)) if ip.is_effectful_builtin(op) => return true,
                 _ => None,
             },
             _ => None,
         };
         if let Some(d) = def.map(|d| ip.redirect_def(d)).filter(|d| seen.insert(*d)) {
             let def = &ip.prog.defs[d.idx()];
-            if def.builtin.is_some_and(|b| b.is_volatile()) {
+            if def.builtin.is_some_and(|b| ip.is_effectful_builtin(b)) {
                 return true;
             }
             match &def.kind {
@@ -835,7 +837,7 @@ fn const_set_expr(base: &InterpModel, e: &hir::Expr, depth: usize) -> bool {
         },
         H::Apply { op: OpRef::Def(d), args } => args.is_empty() && ip.is_const_def(ip.redirect_def(*d)),
         H::Builtin { op, args } | H::Apply { op: OpRef::Builtin(op), args } => {
-            !op.is_volatile() && !makes_strings(*op) && all(&mut args.iter())
+            !ip.is_effectful_builtin(*op) && !makes_strings(*op) && all(&mut args.iter())
         }
         H::SetEnum(es) | H::Tuple(es) => all(&mut es.iter()),
         H::Record(fs) | H::RecordSet(fs) => all(&mut fs.iter().map(|f| &f.1)),

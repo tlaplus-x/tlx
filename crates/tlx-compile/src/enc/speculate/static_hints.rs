@@ -194,7 +194,8 @@ fn state_level_def(base: &InterpModel, d: DefId) -> bool {
         while let Some(e) = todo.pop() {
             match &*e.kind {
                 H::Builtin { op, .. }
-                    if op.is_volatile() || matches!(op, B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo) =>
+                    if ip.is_effectful_builtin(*op)
+                        || matches!(op, B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo) =>
                 {
                     ok = false
                 }

@@ -308,7 +308,7 @@ impl Lowerer<'_> {
 
     pub(super) fn expr_volatile(&self, e: &hir::Expr) -> bool {
         let here = match &*e.kind {
-            H::Builtin { op, .. } => is_volatile_builtin(*op),
+            H::Builtin { op, .. } => self.ip.is_effectful_builtin(*op),
             H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => self.def_volatile(*d),
             H::Apply { op: OpRef::Const(c), .. } => matches!(self.ip.const_op_ref(*c), Some(OpRef::Def(d)) if self.def_volatile(d)),
             _ => false,
@@ -331,7 +331,7 @@ impl Lowerer<'_> {
             }
             let def = &self.ip.prog.defs[d.idx()];
             if let Some(b) = def.builtin {
-                return b.is_volatile() && !b.is_output();
+                return self.ip.is_effectful_builtin(b) && !b.is_output();
             }
             match &def.kind {
                 DefKind::Op(body) => self.expr_volatile_beyond_output(body, seen),
@@ -342,7 +342,7 @@ impl Lowerer<'_> {
             }
         };
         let here = match &*e.kind {
-            H::Builtin { op, .. } => is_volatile_builtin(*op) && !op.is_output(),
+            H::Builtin { op, .. } => self.ip.is_effectful_builtin(*op) && !op.is_output(),
             H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => def(*d, seen),
             H::Apply { op: OpRef::Const(c), .. } => match self.ip.const_op_ref(*c) {
                 Some(OpRef::Def(d)) => def(d, seen),
@@ -406,7 +406,7 @@ impl Lowerer<'_> {
                         Deferred::OpRef(..) => false,
                     })
             }
-            K::ValOp { op, .. } => is_volatile_builtin(*op) && !(output_ok && op.is_output()),
+            K::ValOp { op, .. } => self.ip.is_effectful_builtin(*op) && !(output_ok && op.is_output()),
             _ => false,
         }
     }
@@ -450,7 +450,7 @@ impl Lowerer<'_> {
             // LET definitions are checked where they are applied.
             H::Let { .. } => true,
             H::Builtin { op: B::Prime | B::Unchanged | B::Enabled, .. } => false,
-            H::Builtin { op, .. } if is_volatile_builtin(*op) => false,
+            H::Builtin { op, .. } if self.ip.is_effectful_builtin(*op) => false,
             // Locals bound inside `e` are not in `env`; locals of the action
             // instance are constants; IR-bound, by-name and operator locals are not.
             H::Local(l) => match env.binds.iter().rev().find(|(x, _)| x == l) {
@@ -661,10 +661,4 @@ fn def_uses(e: &hir::Expr, d: hir::DefId) -> usize {
     let mut n = here;
     tlx_sema::visit::children(e, &mut |c| n += def_uses(c, d));
     n
-}
-
-/// Builtins whose value is nondeterministic or that have side effects:
-/// never evaluated at compile time.
-pub(super) fn is_volatile_builtin(op: B) -> bool {
-    op.is_volatile()
 }
