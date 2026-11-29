@@ -108,3 +108,31 @@ changes = { maxClock = 3 }
 source = "KeyValueStore/MCKVSSafetySmall"
 cfg = "bench/repr-configs/KVS.cfg"
 changes = { TxId = ["t1", "t2"] }
+
+["bench/ReprBPConProof"]
+source = "byzpaxos/BPConProof"
+cfg = "bench/repr-configs/BPConProof.cfg"
+changes = { Value = ["v1"], Acceptor = ["a1"], Ballot = [0] }
+
+["bench/ReprTLCSailfish2"]
+source = "dag-consensus/TLCSailfish2"
+cfg = "bench/repr-configs/TLCSailfish2.cfg"
+changes = { R = [1, 2, 3, 4], DagVertices = 13 }
+wrapper = "bench/repr-configs/ReprTLCSailfish2.tla"
+
+["bench/ReprC1CS"]
+source = "c1cs/c1cs"
+cfg = "bench/repr-configs/C1CS.cfg"
+changes = { Values = ["v1"], ReceivedMessages = "N - T PROPOSED only" }
+wrapper = "bench/repr-configs/ReprC1CS.tla"
+
+["bench/ReprEnvironmentController"]
+source = "detector_chan96/EnvironmentController"
+cfg = "bench/repr-configs/EnvironmentController.cfg"
+changes = { AgeBound = 2, d0 = 1 }
+wrapper = "bench/repr-configs/ReprEnvironmentController.tla"
+
+["bench/ReprMC_HDiskSynod"]
+source = "diskpaxos/MC_HDiskSynod"
+cfg = "bench/repr-configs/MC_HDiskSynod.cfg"
+changes = { BallotCountPerProcess = 1, Inputs = ["in1"] }

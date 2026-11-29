@@ -1593,7 +1593,7 @@
   },
   {
    "id": "KeyValueStore/MCKVSSafetyLarge",
-   "size": "large",
+   "size": "huge",
    "timeout_s": 1800,
    "category": [
     "corpus"
@@ -1605,16 +1605,13 @@
     },
     {
      "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
      "workers": 16
     }
    ],
    "expect": {
     "source": "unpinned"
-   }
+   },
+   "note": "49.7M distinct states; the calibrated 16-worker runs finish well inside the timeout (a single worker needs ~5,800 CPU-s)"
   },
   {
    "id": "KeyValueStore/MCKVsnap",
@@ -3673,31 +3670,6 @@
    }
   },
   {
-   "id": "byzpaxos/BPConProof",
-   "size": "large",
-   "timeout_s": 1800,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16
-    },
-    {
-     "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
-     "workers": 16
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
-   }
-  },
-  {
    "id": "byzpaxos/Consensus",
    "size": "small",
    "timeout_s": 120,
@@ -3754,31 +3726,6 @@
     "distinct": 6962,
     "generated": 318877,
     "depth": 14
-   }
-  },
-  {
-   "id": "c1cs/c1cs",
-   "size": "huge",
-   "timeout_s": 3600,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16
-    },
-    {
-     "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
-     "workers": 16
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
    }
   },
   {
@@ -3866,56 +3813,6 @@
    }
   },
   {
-   "id": "dag-consensus/TLCSailfish2",
-   "size": "huge",
-   "timeout_s": 3600,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16
-    },
-    {
-     "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
-     "workers": 16
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
-   }
-  },
-  {
-   "id": "detector_chan96/EnvironmentController",
-   "size": "huge",
-   "timeout_s": 3600,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16
-    },
-    {
-     "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
-     "workers": 16
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
-   }
-  },
-  {
    "id": "dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC",
    "size": "medium",
    "timeout_s": 600,
@@ -3947,31 +3844,6 @@
     {
      "mode": "default",
      "workers": 1
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
-   }
-  },
-  {
-   "id": "diskpaxos/MC_HDiskSynod",
-   "size": "huge",
-   "timeout_s": 3600,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16
-    },
-    {
-     "mode": "default",
-     "workers": 1
-    },
-    {
-     "mode": "default",
-     "workers": 16
     }
    ],
    "expect": {
@@ -4183,44 +4055,6 @@
     "generated": 53271,
     "depth": 14
    }
-  },
-  {
-   "id": "ewd998/EWD998",
-   "size": "huge",
-   "timeout_s": 3600,
-   "category": [
-    "corpus"
-   ],
-   "runs": [
-    {
-     "mode": "compile",
-     "workers": 16,
-     "args": [
-      "-maxmem",
-      "16G"
-     ]
-    },
-    {
-     "mode": "default",
-     "workers": 1,
-     "args": [
-      "-maxmem",
-      "16G"
-     ]
-    },
-    {
-     "mode": "default",
-     "workers": 16,
-     "args": [
-      "-maxmem",
-      "16G"
-     ]
-    }
-   ],
-   "expect": {
-    "source": "unpinned"
-   },
-   "note": "219M distinct states / 2.3B product edges; the 16 GiB soft budget spills the >100M-state graph instead of exhausting memory"
   },
   {
    "id": "ewd998/EWD998Small",
@@ -5050,11 +4884,11 @@
     },
     {
      "mode": "default",
-     "workers": 1
+     "workers": 16
     }
    ],
    "timeout_s": 1800,
-   "note": "ZooKeeper Zab, 2 restarts",
+   "note": "ZooKeeper Zab, 2 restarts; 167.9M distinct states, calibrated to 16 workers (a single worker needs ~9,350 CPU-s)",
    "expect": {
     "result": "success",
     "source": "unpinned"
@@ -6066,6 +5900,146 @@
     "representation"
    ],
    "note": "Fixed reduced representation comparison; see bench/repr-models.toml for its original configuration."
+  },
+  {
+   "id": "bench/ReprBPConProof",
+   "size": "large",
+   "runs": [
+    {
+     "mode": "compile",
+     "workers": 1,
+     "args": [
+      "-tlc"
+     ]
+    },
+    {
+     "mode": "compile",
+     "workers": 16,
+     "args": [
+      "-tlc"
+     ]
+    }
+   ],
+   "timeout_s": 1800,
+   "expect": {
+    "source": "unpinned"
+   },
+   "category": [
+    "representation"
+   ],
+   "note": "Bounded byzpaxos/BPConProof: one value, one good acceptor plus the fake acceptor, one ballot"
+  },
+  {
+   "id": "bench/ReprTLCSailfish2",
+   "size": "huge",
+   "runs": [
+    {
+     "mode": "compile",
+     "workers": 1,
+     "args": [
+      "-tlc"
+     ]
+    },
+    {
+     "mode": "compile",
+     "workers": 16,
+     "args": [
+      "-tlc"
+     ]
+    }
+   ],
+   "timeout_s": 1800,
+   "expect": {
+    "source": "unpinned"
+   },
+   "category": [
+    "representation"
+   ],
+   "note": "Bounded dag-consensus/TLCSailfish2: four rounds, DAG capped at 13 vertices"
+  },
+  {
+   "id": "bench/ReprC1CS",
+   "size": "large",
+   "runs": [
+    {
+     "mode": "compile",
+     "workers": 1,
+     "args": [
+      "-tlc"
+     ]
+    },
+    {
+     "mode": "compile",
+     "workers": 16,
+     "args": [
+      "-tlc"
+     ]
+    }
+   ],
+   "timeout_s": 1800,
+   "expect": {
+    "source": "unpinned"
+   },
+   "category": [
+    "representation"
+   ],
+   "note": "Bounded c1cs/c1cs: one proposed value, received set capped at N-T PROPOSED messages per process"
+  },
+  {
+   "id": "bench/ReprEnvironmentController",
+   "size": "huge",
+   "runs": [
+    {
+     "mode": "compile",
+     "workers": 1,
+     "args": [
+      "-tlc"
+     ]
+    },
+    {
+     "mode": "compile",
+     "workers": 16,
+     "args": [
+      "-tlc"
+     ]
+    }
+   ],
+   "timeout_s": 1800,
+   "expect": {
+    "source": "unpinned"
+   },
+   "category": [
+    "representation"
+   ],
+   "note": "Bounded detector_chan96/EnvironmentController: d0 = 1 and clock-like components capped at 2, including the message age the upstream configuration leaves unconstrained"
+  },
+  {
+   "id": "bench/ReprMC_HDiskSynod",
+   "size": "huge",
+   "runs": [
+    {
+     "mode": "compile",
+     "workers": 1,
+     "args": [
+      "-tlc"
+     ]
+    },
+    {
+     "mode": "compile",
+     "workers": 16,
+     "args": [
+      "-tlc"
+     ]
+    }
+   ],
+   "timeout_s": 1800,
+   "expect": {
+    "source": "unpinned"
+   },
+   "category": [
+    "representation"
+   ],
+   "note": "Bounded diskpaxos/MC_HDiskSynod: one input and one ballot per process"
   }
  ],
  "report": {

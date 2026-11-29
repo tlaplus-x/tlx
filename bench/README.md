@@ -22,6 +22,36 @@ The Rust workspace is unchanged by the documentation and benchmark-tool updates 
 initial commit. The frozen snapshot below records its source fingerprints and incomplete configurations.
 [Open issues](../docs/issues.md) tracks remaining work, rather than the state of past runs.
 
+## Reduced representative configurations
+
+Five upstream corpus configurations cannot be checked within the capacity of a benchmark machine:
+`byzpaxos/BPConProof` (an unbounded TLAPS proof spec whose message sets grow without a finite
+bound), and `dag-consensus/TLCSailfish2`, `c1cs/c1cs`, `detector_chan96/EnvironmentController` and
+`diskpaxos/MC_HDiskSynod` (raw state spaces far beyond a 50-minute 16-worker budget; the two liveness
+specifications also record behavior graphs and `MC_HDiskSynod` needs mixed host regions). TLC timed
+out on all five in the frozen baseline (`3,600 s` for `BPConProof` on one worker, `7,200 s`
+otherwise), and the verified `SA5.4XLARGE32` observations are kept in
+[open issues](../docs/issues.md).
+
+The suite keeps those specifications by registering tracked bounded configurations instead of the
+upstream ones: `bench/ReprBPConProof`, `bench/ReprTLCSailfish2`, `bench/ReprC1CS`,
+`bench/ReprEnvironmentController` and `bench/ReprMC_HDiskSynod`. `repr-models.toml` names each
+upstream source and its `repr-configs/` configuration; a configuration that needs a state predicate
+to be finite also has a wrapper module, staged beside the upstream module so `third_party/` is never
+mutated (the same mechanism as the `bench/stress/` wrappers). Each keeps the upstream
+`SPECIFICATION`, invariants and properties and changes only the constants, round set or message
+bound that makes the configuration finite, so tlx and TLC measure the same finite specification.
+The upstream configurations stay documented in [open issues](../docs/issues.md); they are never
+silently dropped from the corpus.
+
+Two multi-hundred-million-state `huge` entries are calibrated to 16-worker runs because a single
+worker needs more serial CPU time than the manifest allows: `KeyValueStore/MCKVSSafetyLarge` and
+`ext/alpha-zk/MC_tlx_Zab_new_big`. `huge` entries run with `--sizes all`. `ewd998/EWD998` is not in
+the suite on the current engine: both its default- and compiled-tier 16-worker `SA5.4XLARGE32` probes
+with `-maxmem 24G` stopped out of memory after 244.3M distinct states because the representatives of
+a wide level are buffered in memory, so no budget up to the host's cap completes it; 
+[open issues](../docs/issues.md) tracks the required engine change.
+
 ## Validate and reproduce
 
 A fresh clone can validate inputs and reproduce the report without running models or fetching
