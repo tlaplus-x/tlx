@@ -1,7 +1,7 @@
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
     hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::symmetry_certificate,
+    optimize::{symmetry_certificate, symmetry_certificate_with_typed_groups, CheckSpec, SymGroup},
     Program,
 };
 
@@ -237,4 +237,93 @@ Inv == Cardinality(S) = 3
         .expect("mixed KeySet cardinality should certify via equiv_sym");
     assert!(!proof.contains("namespace TlxOptimization.GeneratedSymmetry"), "keyed certifier must decline mixed KeySet Cardinality(S)");
     assert!(proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"), "equiv_sym should certify mixed KeySet Cardinality(S)");
+}
+
+fn typed_certificate_with(name: &str, spec: &str, cfg: &str, groups: &[SymGroup]) -> Option<String> {
+    let dir = tlx_testkit::TempDir::new("keyed-sema-typed");
+    let path = dir.write(&format!("{name}.tla"), spec);
+    let mut p = Program::load(&path, &[]).unwrap();
+    p.resolve_all_root();
+    let roots = ["Init", "Next", "Inv"].map(|root| {
+        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
+        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+    });
+    symmetry_certificate_with_typed_groups(
+        &p,
+        &parse_cfg(cfg).unwrap(),
+        &roots[0],
+        &roots[1],
+        CheckSpec::invariants_only(&roots[2..]),
+        groups,
+    )
+}
+
+#[test]
+fn opaque_string_scalarsets_certify_keyed_and_refuse_collisions() {
+    let str_group = [SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])];
+    let keyed_cfg = "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let proof = typed_certificate_with("Keyed", include_str!("../../../proofs/symmetry/Keyed.tla"), keyed_cfg, &str_group)
+        .expect("Keyed.tla with Str scalarset should certify via KeyedCertificate");
+    assert!(proof.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    assert!(proof.contains("theorem orbit_key_equivalent"));
+
+    // Mixed ModelValue x Str product certifies via KeyedCertificate.
+    let prod_groups = [SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::str(vec!["s1".into(), "s2".into()])];
+    let prod_cfg = "CONSTANTS Client = {c1, c2}\n  Server = {\"s1\", \"s2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let prod_proof =
+        typed_certificate_with("ProductSets", include_str!("../../../proofs/symmetry/ProductSets.tla"), prod_cfg, &prod_groups)
+            .expect("mixed Model x Str product should certify via KeyedCertificate");
+    assert!(prod_proof.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    assert!(prod_proof.contains("abbrev GroupCount : Nat := 2"));
+
+    // Negative fail-closed checks: moved string literal in guard/leaf, colliding record field in
+    // FixedRecord, RecordSet, and core record, plus unbounded STRING must all refuse.
+    let base_cfg = "CONSTANT Key = {\"k1\", \"k2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let k_group = [SymGroup::str(vec!["k1".into(), "k2".into()])];
+    for (name, spec) in [
+        (
+            "KeyedStrLitGuard",
+            "---- MODULE KeyedStrLitGuard ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE m\n\
+             Init == m = [k \\in Key |-> 0]\n\
+             Next == \\E k \\in Key : m[k] = 0 /\\ m' = [m EXCEPT ![k] = IF k = \"k1\" THEN 1 ELSE 2]\n\
+             Inv == \\A k \\in Key : m[k] <= 2\n====\n",
+        ),
+        (
+            "KeyedStrLitLeaf",
+            "---- MODULE KeyedStrLitLeaf ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, tag\n\
+             Init == m = [k \\in Key |-> 0] /\\ tag = \"ok\"\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ tag' = \"k1\"\n\
+             Inv == \\A k \\in Key : m[k] <= 1\n====\n",
+        ),
+        (
+            "KeyedFixedRecCollide",
+            "---- MODULE KeyedFixedRecCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE r\n\
+             Init == r = [k1 |-> [k \\in Key |-> 0], ok |-> 0]\n\
+             Next == \\E k \\in Key : r' = [r EXCEPT !.k1[k] = 1]\n\
+             Inv == \\A k \\in Key : r.k1[k] <= 1\n====\n",
+        ),
+        (
+            "KeyedRecSetCollide",
+            "---- MODULE KeyedRecSetCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE msgs\n\
+             Init == msgs = {}\n\
+             Next == \\E k \\in Key : msgs' = msgs \\cup {[k1 |-> k, tag |-> 0]}\n\
+             Inv == TRUE\n====\n",
+        ),
+        (
+            "KeyedCoreRecCollide",
+            "---- MODULE KeyedCoreRecCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, c\n\
+             Init == m = [k \\in Key |-> 0] /\\ c = [k1 |-> 0]\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ c' = [c EXCEPT !.k1 = 1]\n\
+             Inv == c.k1 <= 1\n====\n",
+        ),
+        (
+            "KeyedUnboundedString",
+            "---- MODULE KeyedUnboundedString ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, s\n\
+             Init == m = [k \\in Key |-> 0] /\\ s \\in {\"s1\", \"s2\", \"s3\", \"s4\", \"s5\", \"s6\", \"s7\", \"s8\", \"s9\", \"s10\", \"s11\", \"s12\", \"s13\", \"s14\", \"s15\", \"s16\", \"s17\", \"s18\", \"s19\", \"s20\", \"s21\", \"s22\", \"s23\", \"s24\", \"s25\", \"s26\", \"s27\", \"s28\", \"s29\", \"s30\", \"s31\", \"s32\", \"s33\"}\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ s' = s\n\
+             Inv == s \\in STRING\n====\n",
+        ),
+    ] {
+        assert!(typed_certificate_with(name, spec, base_cfg, &k_group).is_none(), "{name} must fail closed");
+    }
 }

@@ -1811,7 +1811,7 @@ impl Analysis<'_> {
     }
 
     fn is_avoided_atom(a: &Atom, avoid_keys: Option<&BTreeSet<Arc<str>>>) -> bool {
-        matches!(a, Atom::Model(m) if avoid_keys.is_some_and(|s| s.contains(m)))
+        matches!(a, Atom::Model(m) | Atom::Str(m) if avoid_keys.is_some_and(|s| s.contains(m)))
     }
 
     fn expr_mentions_avoided_key(&self, e: &Expr, avoid_keys: Option<&BTreeSet<Arc<str>>>) -> bool {
@@ -1826,6 +1826,13 @@ impl Analysis<'_> {
                 if let Some(set) = self.domains.exact_set(e) {
                     return set.iter().any(|a| Self::is_avoided_atom(a, Some(avoid)));
                 }
+                true
+            }
+            ExprKind::Field { field, .. } if avoid.contains(field) => true,
+            ExprKind::Record(fs) | ExprKind::RecordSet(fs) if fs.iter().any(|(k, _)| avoid.contains(k)) => true,
+            ExprKind::Except { updates, .. }
+                if updates.iter().any(|(p, _)| p.iter().any(|seg| matches!(seg, ExceptKey::Field(f) if avoid.contains(f)))) =>
+            {
                 true
             }
             _ => {
@@ -1866,7 +1873,7 @@ impl Analysis<'_> {
                     }
                 }
                 for preferred in [Atom::Num(0), Atom::Bool(false), Atom::Str("".into())] {
-                    if atoms.contains(&preferred) {
+                    if atoms.contains(&preferred) && !Self::is_avoided_atom(&preferred, avoid_keys) {
                         if let Some(e) = self.domains.atom_expr(&preferred, span) {
                             return e;
                         }
@@ -1888,7 +1895,7 @@ impl Analysis<'_> {
             }
             Domain::Set(_) => return Expr::new(ExprKind::SetEnum(vec![]), span),
             Domain::Seq(_) => return Expr::new(ExprKind::Tuple(vec![]), span),
-            Domain::Record(fs) => {
+            Domain::Record(fs) if !fs.keys().any(|k| avoid_keys.is_some_and(|s| s.contains(k))) => {
                 let mut init_fields: BTreeMap<&str, &Expr> = BTreeMap::new();
                 if let Some(seed) = init_seed {
                     if let ExprKind::Record(sfs) = &*seed.kind {

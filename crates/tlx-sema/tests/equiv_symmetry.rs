@@ -2747,17 +2747,16 @@ Inv == x \in S
         "widened Shape::Str {{ unmoved: None }} must fail closed when Str group is active"
     );
 
-    // 9. Public typed non-EquivSym entry points decline Str groups (choose_sym, projection emitters).
-    let dir = tlx_testkit::TempDir::new("public-str-decline");
+    // 9. Public typed entry points certify Str groups across Keyed and composed projection emitters.
+    let dir = tlx_testkit::TempDir::new("public-str-cert");
     let path = dir.write(
-        "StrDeclinePub.tla",
-        r#"---- MODULE StrDeclinePub ----
+        "StrCertPub.tla",
+        r#"---- MODULE StrCertPub ----
 CONSTANTS KeyEntries
 VARIABLES x, dead
 Init == x \in KeyEntries /\ dead = 0
 Next == x' \in KeyEntries /\ dead' = dead
 Inv == x \in KeyEntries
-View == <<x>>
 ====
 "#,
     );
@@ -2770,12 +2769,15 @@ View == <<x>>
     let init_e = resolve("Init");
     let next_e = resolve("Next");
     let inv_es = [resolve("Inv")];
-    let view_e = resolve("View");
+    let view_e = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), p.vars[0].span)]), init_e.span);
     let cfg_parsed = parse_cfg(base_cfg).unwrap();
     let spec = CheckSpec::invariants_only(&inv_es);
+    // No CHOOSE in this model, so choose_sym still declines.
     assert!(choose_symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group).is_none());
-    assert!(symmetry_projection_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group, &view_e).is_none());
     let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group)
-        .expect("symmetry_certificate_with_typed_groups should certify via EquivSym");
-    assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+        .expect("symmetry_certificate_with_typed_groups should certify Str groups via Keyed");
+    assert!(dispatched.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group, &view_e)
+        .expect("symmetry_projection_certificate_with_typed_groups should certify Str groups via ErasedKeyed");
+    assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
 }

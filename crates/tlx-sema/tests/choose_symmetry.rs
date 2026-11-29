@@ -1,7 +1,10 @@
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
     hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::{choose_symmetry_certificate, symmetry_certificate},
+    optimize::{
+        choose_symmetry_certificate, choose_symmetry_certificate_with_typed_groups, symmetry_certificate,
+        symmetry_certificate_with_typed_groups, CheckSpec, SymGroup,
+    },
     Program,
 };
 
@@ -718,4 +721,126 @@ Inv == (CHOOSE m \in msgs : TRUE).val = 7
         cert_with_invs("MsgInitOuterWitness", msg_init_witness, cfg, &["Inv"], g).is_none(),
         "outer Init witness inside message comprehension payload must refuse"
     );
+}
+
+fn typed_choose_cert(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[SymGroup]) -> Option<String> {
+    let dir = tlx_testkit::TempDir::new("choose-sym-typed");
+    let path = dir.write(&format!("{name}.tla"), spec);
+    let mut p = Program::load(&path, &[]).unwrap();
+    p.resolve_all_root();
+    let mut root_expr = |root: &str| {
+        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
+        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+    };
+    let init = root_expr("Init");
+    let next = root_expr("Next");
+    let obs: Vec<Expr> = inv_names.iter().map(|n| root_expr(n)).collect();
+    choose_symmetry_certificate_with_typed_groups(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&obs), groups)
+}
+
+#[test]
+fn opaque_string_scalarsets_certify_all_choose_patterns_and_refuse_capture() {
+    let str_procs = [SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])];
+    let choose_cfg = "CONSTANT Proc = {\"p1\", \"p2\", \"p3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let proof = typed_choose_cert("ChooseSym", include_str!("../../../proofs/symmetry/ChooseSym.tla"), choose_cfg, &["Inv"], &str_procs)
+        .expect("ChooseSym.tla with Str scalarset should certify");
+    for needle in [
+        "namespace TlxOptimization.GeneratedChooseSymmetry",
+        "UniqueKind.atMostOneFlag",
+        "ProjKind.msgUniform",
+        "ChoiceTest.bindFold",
+        "opsValid := by decide",
+        "theorem orbit_key_equivalent",
+    ] {
+        assert!(proof.contains(needle), "missing {needle}");
+    }
+
+    // Cigarette Smokers pattern with Str scalarset and exact k-subset family over Str!
+    let smokers_spec = r#"---- MODULE SmokersStr ----
+EXTENDS Integers, FiniteSets
+CONSTANT Ingredients, Offers
+VARIABLES smokers, dealer
+TypeOK == /\ smokers \in [Ingredients -> [smoking: BOOLEAN]]
+          /\ dealer \in Offers \/ dealer = {}
+ChooseOne(S, P(_)) == CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
+Init == /\ smokers = [r \in Ingredients |-> [smoking |-> FALSE]]
+        /\ dealer \in Offers
+startSmoking == /\ dealer /= {}
+                /\ smokers' = [r \in Ingredients |-> [smoking |-> {r} \cup dealer = Ingredients]]
+                /\ dealer' = {}
+stopSmoking == /\ dealer = {}
+               /\ LET r == ChooseOne(Ingredients, LAMBDA x : smokers[x].smoking)
+                  IN smokers' = [smokers EXCEPT ![r].smoking = FALSE]
+               /\ dealer' \in Offers
+Next == startSmoking \/ stopSmoking
+AtMostOne == Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
+====
+"#;
+    let smokers_cfg = "CONSTANTS\n  Ingredients = {\"matches\", \"paper\", \"tobacco\"}\n  Offers = {{\"matches\", \"paper\"}, {\"matches\", \"tobacco\"}, {\"paper\", \"tobacco\"}}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK AtMostOne\n";
+    let ing_group = [SymGroup::str(vec!["matches".into(), "paper".into(), "tobacco".into()])];
+    let smokers_proof = typed_choose_cert("SmokersStr", smokers_spec, smokers_cfg, &["TypeOK", "AtMostOne"], &ing_group)
+        .expect("Smokers with Str k-subset Offers should certify");
+    assert!(smokers_proof.contains("namespace TlxOptimization.GeneratedChooseSymmetry"));
+    assert!(smokers_proof.contains("UniqueKind.only"));
+    assert!(smokers_proof.contains("FlagInit.cardinal"));
+
+    // Negative fail-closed checks: string literal capture inside CHOOSE, ChooseOne, msgUniform,
+    // CA fold, and colliding record field names in MsgSet / comprehension must all fail closed!
+    let choose_src = include_str!("../../../proofs/symmetry/ChooseSym.tla");
+    for (label, mod_name, mutated) in [
+        (
+            "choose_unique_str_capture",
+            "ChooseSym",
+            choose_src.replace("CHOOSE p \\in Proc : p \\in leaders", "CHOOSE p \\in Proc : p = \"p1\""),
+        ),
+        (
+            "choose_msg_filter_str_capture",
+            "ChooseSym",
+            choose_src.replace("CHOOSE m \\in msgs : m.tag >= 0", "CHOOSE m \\in msgs : m.from = \"p1\""),
+        ),
+        (
+            "choose_fold_str_capture",
+            "ChooseSym",
+            choose_src.replace("votes[p] + sum[S \\ {p}]", "(IF p = \"p1\" THEN 0 ELSE votes[p]) + sum[S \\ {p}]"),
+        ),
+        ("choose_msg_field_collision", "ChooseSym", choose_src.replace("from", "p1")),
+        ("choose_msg_init_str_val", "ChooseSym", choose_src.replace("val |-> 7", "val |-> \"p1\"").replace(".val = 7", ".val = \"p1\"")),
+        (
+            "choose_comprehension_field_collision",
+            "CompCollide",
+            r#"---- MODULE CompCollide ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES votes, round
+Init == votes = [p \in Proc |-> 0] /\ round = 0
+Next == /\ \E p \in Proc : votes' = [votes EXCEPT ![p] = 1]
+        /\ round' = (CHOOSE r \in {[p1 |-> q, val |-> round] : q \in Proc} : TRUE).val
+Inv == round = 0
+====
+"#
+            .to_string(),
+        ),
+    ] {
+        let dir = tlx_testkit::TempDir::new(label);
+        let path = dir.write(&format!("{mod_name}.tla"), &mutated);
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let mut root_expr = |root: &str| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        };
+        let init = root_expr("Init");
+        let next = root_expr("Next");
+        let inv = [root_expr("Inv")];
+        let parsed_cfg = parse_cfg(choose_cfg).unwrap();
+        let check = CheckSpec::invariants_only(&inv);
+        assert!(
+            choose_symmetry_certificate_with_typed_groups(&p, &parsed_cfg, &init, &next, check, &str_procs).is_none(),
+            "{label} must fail closed in choose_sym"
+        );
+        assert!(
+            symmetry_certificate_with_typed_groups(&p, &parsed_cfg, &init, &next, check, &str_procs).is_none(),
+            "{label} must fail closed across all symmetry emitters"
+        );
+    }
 }

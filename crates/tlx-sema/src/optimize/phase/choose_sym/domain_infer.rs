@@ -1,7 +1,7 @@
 //! State-variable shape classification, k-subset family matching, and choice-aware
 //! branch splitting for `choose_sym`.
 
-pub(super) use super::super::sym_groups::{comparable, group_mask_exact, independent, mask_atoms_domain, validate_groups, GroupInfo};
+pub(super) use super::super::sym_groups::{comparable, group_mask_exact, independent, mask_atoms_domain, validate_typed_groups, GroupInfo};
 use super::super::{
     domain::{self, Atom, Domain},
     max_local, variable, Branch,
@@ -79,7 +79,7 @@ pub(super) fn classify_var(
                 return Some(VarShape::KeySetFlag { mask, flag_id });
             }
             if let Domain::Record(fs) = &**elem {
-                if !comparable(elem) {
+                if !comparable(elem) || fs.keys().any(|name| all_keys.contains(&Atom::Str(name.clone()))) {
                     return None;
                 }
                 let dep: Vec<(&Arc<str>, &Domain)> = fs.iter().filter(|(_, fd)| !independent(fd, all_keys)).collect();
@@ -143,8 +143,12 @@ pub(super) fn exact_k_subset_family(program: &Program, cfg: &Config, set_expr: &
         let CfgValue::Set(elems) = item else { return None };
         let mut s = BTreeSet::new();
         for el in elems {
-            let CfgValue::ModelValue(mv) = el else { return None };
-            s.insert(Atom::Model(mv.as_str().into()));
+            let atom = match el {
+                CfgValue::ModelValue(mv) => Atom::Model(mv.as_str().into()),
+                CfgValue::Str(sv) => Atom::Str(sv.as_str().into()),
+                _ => return None,
+            };
+            s.insert(atom);
         }
         if s.len() != elems.len() || s.is_empty() {
             return None;

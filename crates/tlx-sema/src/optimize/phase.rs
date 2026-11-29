@@ -63,7 +63,7 @@ pub(in crate::optimize::phase) use hir_util::{
     atom_nat, collect_unchanged_excluding, expr_alpha_eq, expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_local,
     mentions_var, mentions_var_where, mentions_vars, ordinary_unchanged,
 };
-pub(in crate::optimize::phase) use spec::{has_str_group, model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
+pub(in crate::optimize::phase) use spec::{model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -94,9 +94,9 @@ pub fn phase_projection_with_spec(
     phase_projection_with_spec_avoiding(program, cfg, init, next, spec, &BTreeSet::new())
 }
 
-/// Derive one field projection while avoiding any model value in `avoid_keys`
-/// as a dead-field sentinel, so the resulting `VIEW` remains equivariant under
-/// permutations moving `avoid_keys`.
+/// Derive one field projection while avoiding any model or opaque string key in
+/// `avoid_keys` as a dead-field sentinel, so the resulting `VIEW` remains
+/// equivariant under permutations moving `avoid_keys`.
 pub fn phase_projection_with_spec_avoiding(
     program: &Program,
     cfg: &Config,
@@ -169,10 +169,9 @@ pub fn symmetry_view_certificate_with_spec(
     symmetry_view_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, retained, span)
 }
 
-/// Typed-group counterpart of [`symmetry_view_certificate_with_spec`]. Full-retention
-/// views compose with typed symmetry groups (including opaque `Str` scalarsets); views
-/// omitting variables delegate to [`symmetry_projection_certificate_with_typed_groups`],
-/// which currently declines `Str` groups.
+/// Typed-group counterpart of [`symmetry_view_certificate_with_spec`]. Both
+/// full-retention views and views omitting variables support typed `Model` and
+/// opaque `Str` scalarset groups.
 #[allow(clippy::too_many_arguments)]
 pub fn symmetry_view_certificate_with_typed_groups(
     program: &Program,

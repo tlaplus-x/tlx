@@ -12,8 +12,8 @@ There are two consumers:
 - **Checking reductions (`tlx check -optimize` and default-mode automatic symmetry).** Opt-in
   state projections prove a quotient over resolved HIR and install an internal `VIEW` that
   fingerprints only retained state summaries (`crates/tlx-eval/src/model/optimization.rs`);
-  default-mode symmetry canonicalizes orbits over proven model-value groups
-  (`crates/tlx-cli/src/autosym.rs`). Executable actions and stored representatives remain full
+  default-mode symmetry canonicalizes orbits over proven model-value or opaque string scalarset
+  groups (`crates/tlx-cli/src/autosym.rs`). Executable actions and stored representatives remain full
   concrete states, and counterexamples are reconstructed along actual `Init` and `Next` transitions.
 - **Finite counter export (`tlx optimize`).** Lowers a restricted scalar counter fragment into a
   typed transition IR, runs cached inductive cleanup and threshold-counter saturation passes,
@@ -52,10 +52,10 @@ negative mutation checks are explicit.
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled (`-optimize`) |
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
-| Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
-| Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
-| Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
-| Projection composed with symmetry | `ErasedKeyedCertificate.lean`, `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified keyed or equivariant symmetry (including disjoint products of full groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
+| Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values or opaque strings each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
+| Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
+| Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
+| Projection composed with symmetry | `ErasedKeyedCertificate.lean`, `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified keyed or equivariant symmetry (including disjoint products of full model-value or opaque string groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
 | Declared tuple `VIEW` | `KeyedCertificate.lean`, `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedKeyedCertificate.lean` / `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables, over the exact retained tuple | Enabled in default mode; computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
 
@@ -282,11 +282,12 @@ projections are insufficient:
 
 Default-mode automatic symmetry (`crates/tlx-cli/src/autosym.rs`) certifies a **disjoint product of
 one or more full permutation groups** (`GroupPerm sizes` acting on the tagged disjoint union
-`Key sizes := \Sigma g, Fin (sizes g)`), where each factor permutes 2 to 6 model values of one
-compatibility class and the product order is at most 720 (`MAX_ORDER`). After `autosym` screens
-candidate sets, `phase::symmetry_certificate` attempts three connected certificate generators in
-order (`KeyedCertificate.lean`, then fallback `EquivSymCertificate.lean`, or
-`ChooseSymCertificate.lean` when `CHOOSE` is used). See
+`Key sizes := \Sigma g, Fin (sizes g)`), where each factor permutes 2 to 7 model values or opaque
+strings of one compatibility class (with opaque string keys strictly disjoint from unmoved string
+literals and record field names) and the product order is at most 5,040 (`AUTOSYM_MAX_ORDER`). After
+`autosym` screens candidate sets, `phase::symmetry_certificate_with_typed_groups` attempts three
+connected certificate generators in order (`KeyedCertificate.lean`, then fallback
+`EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` when `CHOOSE` is used). See
 [proofs/symmetry/README.md](../proofs/symmetry/README.md) for reproduction commands.
 
 ### Scope
@@ -776,7 +777,7 @@ concrete source model via `Rules.lean`'s `compose` and `composeConstrained`:
 - **Erasure × symmetry:** `-optimize` selects `unobserved-state-projection`, installing a
   retained-variable tuple `VIEW` in source variable order, and the retained variables plus `Init`,
   `Next`, and checks satisfy `KeyedCertificate` or `EquivSymCertificate` for a disjoint product of
-  full model-value groups while omitted variables use certified pure/total updates.
+  full model-value or opaque string groups while omitted variables use certified pure/total updates.
 - **Field masking × symmetry (`GeneratedFieldSymmetry`):** `-optimize` selects
   `phase-field-projection` while passing eligible proven symmetry keys
   (`project_state_with_sym_keys`) so dead-field sentinels avoid moved keys and preserve

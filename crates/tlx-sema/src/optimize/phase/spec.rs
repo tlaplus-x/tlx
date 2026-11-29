@@ -50,10 +50,6 @@ pub(in crate::optimize::phase) fn model_groups(raw: &[Vec<String>]) -> Vec<SymGr
     raw.iter().map(|keys| SymGroup::model(keys.clone())).collect()
 }
 
-pub(in crate::optimize::phase) fn has_str_group(groups: &[SymGroup]) -> bool {
-    groups.iter().any(|g| g.kind == SymGroupKind::Str)
-}
-
 /// All safety-level observations and admission constraints checked by `tlx-runtime`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckSpec<'a> {

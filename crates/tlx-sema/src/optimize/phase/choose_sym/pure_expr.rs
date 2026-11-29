@@ -1,5 +1,6 @@
 //! Choice-free total expression lowering (`PureTest` and `PureExpr`).
 
+use super::super::sym_groups::{expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field};
 use super::super::{max_local, variable};
 use super::domain_infer::{exact_k_subset_family, group_mask_exact, independent, is_pure_bool_domain, VarShape};
 use super::{subst_local, Emitter, GroupMask, KeyRef, Locals};
@@ -373,6 +374,7 @@ impl Emitter<'_> {
         if let Some(v) = variable(set, false) {
             if let VarShape::KeySetFlag { .. } = self.shapes[v.idx()] {
                 if independent(&self.eval_expr_domain(elem, &Locals::new()), self.all_keys)
+                    && !expr_mentions_moved_str_or_field(elem, self.all_keys)
                     && !self.mentions_non_core(elem)
                     && !self.mentions_keys(elem, keys, aux)
                 {
@@ -468,6 +470,7 @@ impl Emitter<'_> {
                         let eq = format!("(PureTest.equal {} {})", kref.lean(), iref.lean());
                         out = if out == "(PureTest.truth false)" { eq } else { bounded(format!("(PureTest.disj {out} {eq})"))? };
                     } else if !independent(&self.eval_expr_domain(item, &Locals::new()), self.all_keys)
+                        || expr_mentions_moved_str_or_field(item, self.all_keys)
                         || self.mentions_non_core(item)
                         || self.mentions_keys(item, keys, aux)
                     {
@@ -585,12 +588,17 @@ impl Emitter<'_> {
         if let Some(trivial) = self.mask_special_hole(e, keys, aux, next, reads) {
             return Some(trivial);
         }
+        if expr_node_mentions_moved_str_or_field(e, self.all_keys) {
+            return None;
+        }
         match &*e.kind {
             ExprKind::Var(v) if self.is_non_core(*v) => return None,
             ExprKind::Local(id) if keys.iter().any(|(k, _)| k == id) || aux.msg_vars.iter().any(|mv| mv.local == *id) => {
                 return None;
             }
-            ExprKind::Const(_) if !independent(&self.eval_expr_domain(e, &Locals::new()), self.all_keys) => return None,
+            ExprKind::Const(_) | ExprKind::CfgLiteral(_) if !independent(&self.eval_expr_domain(e, &Locals::new()), self.all_keys) => {
+                return None;
+            }
             ExprKind::Builtin { op: B::Prime, .. } if self.mentions_non_core(e) => return None,
             ExprKind::Quant { .. }
             | ExprKind::Choose { .. }
@@ -1125,11 +1133,16 @@ impl Emitter<'_> {
                 return Some(Expr::new(ExprKind::Local(hole), e.span));
             }
         }
+        if expr_node_mentions_moved_str_or_field(e, self.all_keys) {
+            return None;
+        }
         let empty_aux = AuxScope::default();
         match &*e.kind {
             ExprKind::Var(v) if self.is_non_core(*v) => return None,
             ExprKind::Local(id) if keys.iter().any(|(k, _)| k == id) => return None,
-            ExprKind::Const(_) if !independent(&self.eval_expr_domain(e, &Locals::new()), self.all_keys) => return None,
+            ExprKind::Const(_) | ExprKind::CfgLiteral(_) if !independent(&self.eval_expr_domain(e, &Locals::new()), self.all_keys) => {
+                return None;
+            }
             ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => return None,
             ExprKind::Builtin { op: B::Unchanged, .. } => return None,
             ExprKind::Quant { .. }

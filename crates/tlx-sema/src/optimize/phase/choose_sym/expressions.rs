@@ -7,7 +7,7 @@ use super::bounds::{eval_elem_bound, eval_val_bound, fold_partial_sums_fit_i32, 
 use super::domain_infer::{domain_is_integer, expr_has_choose, group_mask_exact, mask_atoms_domain, GroupInfo, VarShape};
 use super::mentions_local;
 use super::pure_expr::{bounded, AuxScope, MsgBoundVar};
-use super::{subst_local, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
+use super::{subst_local, Atom, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -685,6 +685,9 @@ impl Emitter<'_> {
         let (base_locals, base_lbounds) = self.choose_scope_env(keys, aux);
         let base_env = self.choose_check_env(keys, aux);
         let ExprKind::Record(fs) = &*rec_expr.kind else { return None };
+        if fs.iter().any(|(name, _)| self.all_keys.contains(&Atom::Str(name.clone()))) {
+            return None;
+        }
         let (_, val_expr) = fs.iter().find(|(k, _)| k == field)?;
         if mentions_local(val_expr, p_id) || self.check_choose_expr(val_expr, &base_env, &base_locals, &base_lbounds).is_none() {
             return None;

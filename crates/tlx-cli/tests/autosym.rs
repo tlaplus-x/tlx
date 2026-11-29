@@ -1500,3 +1500,115 @@ fn same_name_model_value_and_str_isolation_end_to_end() {
         assert_eq!(distinct_count(&r.stdout), 9, "Coexist augment {tier}: {}", r.text());
     }
 }
+
+#[test]
+fn opaque_string_scalarsets_certify_keyed_choose_and_composed_families_end_to_end() {
+    let read_single_lean = |proof_dir: &std::path::Path| -> String {
+        let mut files: Vec<_> = std::fs::read_dir(proof_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path().join("Optimization.lean");
+                p.exists().then_some(p)
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "expected 1 Optimization.lean in {proof_dir:?}, found {files:?}");
+        std::fs::read_to_string(files.pop().unwrap()).unwrap()
+    };
+
+    // 1. KeyedCertificate (`GeneratedSymmetry`), 2. ChooseSymCertificate (`GeneratedChooseSymmetry`),
+    // 3. ErasedKeyedCertificate (`GeneratedErasedSymmetry`), 4. ErasedEquivCertificate (`GeneratedErasedEquivSymmetry`),
+    // 5. FieldSymCertificate (`GeneratedFieldSymmetry`), 6. ThresholdSymCertificate (`GeneratedThresholdSymmetry`).
+    let cases: &[(&str, &str, &str, &[&str], &str)] = &[
+        (
+            "Keyed",
+            include_str!("../../../proofs/symmetry/Keyed.tla"),
+            "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            "namespace TlxOptimization.GeneratedSymmetry",
+        ),
+        (
+            "ChooseSym",
+            include_str!("../../../proofs/symmetry/ChooseSym.tla"),
+            "CONSTANT Proc = {\"p1\", \"p2\", \"p3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            "namespace TlxOptimization.GeneratedChooseSymmetry",
+        ),
+        (
+            "Erased",
+            include_str!("../../../proofs/symmetry/Erased.tla"),
+            "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &["-optimize"],
+            "namespace TlxOptimization.GeneratedErasedSymmetry",
+        ),
+        (
+            "ErasedMultiKey",
+            include_str!("../../../proofs/symmetry/ErasedMultiKey.tla"),
+            "CONSTANT Node = {\"n1\", \"n2\", \"n3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &["-optimize"],
+            "namespace TlxOptimization.GeneratedErasedEquivSymmetry",
+        ),
+        (
+            "ActionChecks",
+            include_str!("../../../proofs/field/ActionChecks.tla"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Actors = {\"a1\", \"a2\", \"a3\"}\nCONSTANT Rounds = 2\nCONSTANT Values = {0, 1}\nCHECK_DEADLOCK FALSE\n",
+            &["-optimize"],
+            "namespace TlxOptimization.GeneratedFieldSymmetry",
+        ),
+        (
+            "ThresholdProtocol",
+            include_str!("../../../proofs/counter/ThresholdProtocol.tla"),
+            "INIT Init\nNEXT Next\nCONSTANT Actor = {\"a1\", \"a2\", \"a3\"}\nINVARIANTS\n  TypeOK\n  EscalatedImpliesRetries\n  DegradedImpliesFailure\nCHECK_DEADLOCK TRUE\n",
+            &["-optimize"],
+            "namespace TlxOptimization.GeneratedThresholdSymmetry",
+        ),
+    ];
+
+    for (name, spec, cfg, extra_args, expected_ns) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(name, spec, cfg);
+        let tlc = tlx_testkit::tlx_default!()
+            .args(["check", &format!("{name}.tla"), "-tlc", "-interp", "-workers", "1"])
+            .dir(&dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(tlc.code, 0, "{name} -tlc: {}", tlc.text());
+        let unreduced = distinct_count(&tlc.stdout);
+
+        for (idx, tier) in ["-interp", "-compile"].iter().enumerate() {
+            let proof_dir = dir.join(format!("proofs-{idx}"));
+            let r = tlx_testkit::tlx_default!()
+                .args(["check", &format!("{name}.tla"), tier, "-workers", "1"])
+                .args(*extra_args)
+                .env("TLX_PROOF_DIR", &proof_dir)
+                .env("TLX_PARANOID", "1")
+                .env("TLX_SYMMETRY_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(120))
+                .run();
+            assert_eq!(r.code, 0, "{name} {tier}: {}", r.text());
+            let reduced = distinct_count(&r.stdout);
+            assert!(reduced < unreduced, "{name} {tier}: expected {reduced} < {unreduced}:\n{}", r.text());
+            let lean = read_single_lean(&proof_dir);
+            assert!(lean.contains(expected_ns), "{name} {tier}: missing `{expected_ns}`");
+            assert!(lean.contains("theorem counterexample_lifts"), "{name} {tier}");
+            assert!(!lean.contains("sorry"), "{name} {tier}");
+        }
+    }
+
+    // String literal capture inside CHOOSE must fail closed end-to-end across both tiers!
+    let bad_choose_spec = include_str!("../../../proofs/symmetry/ChooseSym.tla")
+        .replace("CHOOSE p \\in Proc : p \\in leaders", "CHOOSE p \\in Proc : p = \"p1\"");
+    let bad_choose_cfg = "CONSTANT Proc = {\"p1\", \"p2\", \"p3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let bad_dir = tlx_testkit::TempDir::with_spec("ChooseSym", &bad_choose_spec, bad_choose_cfg);
+    let bad_tlc = tlx_testkit::tlx_default!().args(["check", "ChooseSym.tla", "-tlc", "-interp", "-workers", "1"]).dir(&bad_dir).run();
+    for tier in ["-interp", "-compile"] {
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "ChooseSym.tla", tier, "-workers", "1"])
+            .env("TLX_PROOF_DIR", bad_dir.join("proofs"))
+            .env("TLX_PARANOID", "1")
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .dir(&bad_dir)
+            .run();
+        assert_eq!(r.code, bad_tlc.code, "bad ChooseSym {tier}: {}", r.text());
+        assert!(!r.stdout.contains("(symmetry-reduced)"), "bad ChooseSym {tier} must fail closed:\n{}", r.text());
+    }
+}

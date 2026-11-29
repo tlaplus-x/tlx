@@ -78,6 +78,7 @@ pub(super) fn emit_composed(
     };
 
     // Lower sentinel expressions as closed key-free `Expr d Empty`.
+    let avoid_keys = all_keys.all_names();
     let fallback_atom_id = ctx.atom_id_of(AtomKey::Bool(false));
     let fallback_expr = format!("(Expr.atom {fallback_atom_id})");
     let mut sentinel_exprs = Vec::with_capacity(fields.len());
@@ -85,7 +86,7 @@ pub(super) fn emit_composed(
         let is_dead_somewhere = a.live.get(slot).is_some_and(|ps| ps.len() < phases.len());
         let sentinel = match installed_sentinels.get(slot) {
             Some(s) => s.clone(),
-            None => a.sentinel_for_slot(slot, initial, Some(&all_keys.model), orig_init.span)?,
+            None => a.sentinel_for_slot(slot, initial, Some(&avoid_keys), orig_init.span)?,
         };
         match ctx.lower_empty_var_expr(&sentinel) {
             Some(expr) => sentinel_exprs.push(expr),
@@ -135,16 +136,26 @@ pub(super) fn emit_composed(
     let mut core_count = 0usize;
     let mut var_roles = Vec::with_capacity(program.vars.len());
     let ctrl_field_atom = match &a.control {
-        Control::RecordField { field, .. } => Some(ctx.atom_id_of(AtomKey::Str(field.clone()))),
+        Control::RecordField { field, .. } => {
+            if all_keys.contains_str(field) {
+                return None;
+            }
+            Some(ctx.atom_id_of(AtomKey::Str(field.clone())))
+        }
         Control::Var { .. } => None,
     };
-    let rec_field_atoms: Vec<usize> = fields
-        .iter()
-        .map(|s| match s {
-            Slot::RecordField(f) => ctx.atom_id_of(AtomKey::Str(f.clone())),
-            Slot::CompanionVar(_) => 0,
-        })
-        .collect();
+    let mut rec_field_atoms = Vec::with_capacity(fields.len());
+    for s in &fields {
+        match s {
+            Slot::RecordField(f) => {
+                if all_keys.contains_str(f) {
+                    return None;
+                }
+                rec_field_atoms.push(ctx.atom_id_of(AtomKey::Str(f.clone())));
+            }
+            Slot::CompanionVar(_) => rec_field_atoms.push(0),
+        }
+    }
     for i in 0..program.vars.len() {
         let vid = VarId(i as u32);
         let role = match &a.control {

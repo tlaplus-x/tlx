@@ -712,6 +712,7 @@ impl Emitter<'_> {
                         let (_, vexpr) = fs.iter().find(|(k, _)| k == vf)?;
                         if !mentions_any_var(vexpr)
                             && !mentions_any_local(vexpr)
+                            && !super::super::sym_groups::expr_mentions_moved_str_or_field(vexpr, self.all_keys)
                             && independent(&self.eval_expr_domain(vexpr, &Locals::new()), self.all_keys)
                         {
                             let const_id = self.intern_const_val(Some(vexpr), format!("{vexpr:#?}"));
