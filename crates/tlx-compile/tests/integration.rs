@@ -28,6 +28,7 @@ mod mixed_regions;
 mod operation_matrix;
 mod ordered_function_sets;
 mod raw_state;
+mod read_only_inputs;
 mod recursive_ops;
 mod region_formation;
 mod regions;
@@ -68,6 +69,7 @@ fn all_test_files_registered() {
         "operation_matrix",
         "ordered_function_sets",
         "raw_state",
+        "read_only_inputs",
         "recursive_ops",
         "region_formation",
         "regions",

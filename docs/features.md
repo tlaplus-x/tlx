@@ -230,6 +230,18 @@ TLC has Java overrides for 12 of its operators (all but `AssertEq` and `TLCGetAn
 
 (CommunityModules contains another `Json.tla` that differs from the standard one only in comments; with the built-in modules the standard version comes first, and a copy in a directory given with `-I` takes precedence, which is TLC's order too.)
 
+A read-only input (`JsonDeserialize`, `ndJsonDeserialize`, `CSV!CSVRecords`, `CSV!CSVRead`) is
+constant-level when the specification contains no file writer (`JsonSerialize`, `ndJsonSerialize`,
+`CSVWrite`, `CSVWriteRecord`) and no external command (`IOExec`, `IOEnvExec` and their `...Template`
+forms): the program cannot change the file, so tlx reads `JsonDeserialize`, `ndJsonDeserialize` and
+`CSVRecords` once per path for the whole run, where TLC reads the file again on every evaluation
+(`CSVRead` re-reads the file: its columns and delimiter are part of the result). A 0-ary constant
+definition that reads a file is evaluated once as
+before (at startup when its strings must keep TLC's creation order). A specification that uses any
+of those writers keeps reading: a file it wrote is seen by the next read
+(`crates/tlx-eval/tests/read_only_inputs.rs`, `crates/tlx-compile/tests/read_only_inputs.rs`,
+`crates/tlx-cli/tests/resume_effects.rs`).
+
 ### 3.8 Toolbox and TLC-internal modules
 
 | Module / operator | tlx | Remarks |

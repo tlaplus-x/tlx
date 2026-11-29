@@ -275,6 +275,20 @@ impl Interp {
             }
             return self.apply_opval_values(&OpVal::Ref(OpRef::Def(self.redirect_def(d))), a.to_vec(), cx, span);
         }
+        // A read-only external input whose only argument is the file
+        // (`JsonDeserialize`, `NdJsonDeserialize`, `CSVRecords`) reads the
+        // same value every time when the program never writes a file or runs
+        // a command: read it once. (`CSVRead` takes the columns and the
+        // delimiter too, so it is not cached by path.)
+        let input = match (op.is_read_only_input() && op.arity() == 1 && self.inputs_immutable(), a.first()) {
+            (true, Some(Value::Str(path))) => Some((op, *path)),
+            _ => None,
+        };
+        if let Some(key) = input {
+            if let Some(v) = self.input_cache.lock().unwrap().get(&key).cloned() {
+                return Ok(v);
+            }
+        }
         let r: EResult<Value> = (|| {
             Ok(match op {
                 B::Eq
@@ -530,7 +544,12 @@ impl Interp {
                 | B::UnsupportedTLCEvalDefinition => return Err(EvalError::new(format!("`{}` cannot be applied to values", op.name()))),
             })
         })();
-        r.map_err(|e| e.with_span(span))
+        let r = r.map_err(|e| e.with_span(span));
+        // (A failed read is reported again on every evaluation.)
+        if let (Some(key), Ok(v)) = (input, &r) {
+            self.input_cache.lock().unwrap().insert(key, v.clone());
+        }
+        r
     }
 
     /// `TLCExt!Trace` (TLCExt.java `getTrace`): the states from an initial

@@ -578,7 +578,7 @@ impl Interp {
             // (`Nat <- NatOverride`: the definition applied instead.)
             return self.prog.defs[self.redirect_def(d).idx()].builtin.is_none() && self.op_closed(OpRef::Def(d));
         }
-        crate::interp::constant_level_builtin(b)
+        self.constant_level_builtin(b)
     }
 
     /// The value of `c` (`eval` of its expression).

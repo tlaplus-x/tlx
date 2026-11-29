@@ -220,7 +220,7 @@ struct Analyzer<'a> {
 
 /// Builtins whose value depends on more than their arguments.
 fn impure_builtin(ip: &Interp, op: B) -> bool {
-    matches!(op, B::Prime | B::Unchanged | B::Enabled) || op.is_volatile() || ip.is_builtin_overridden(op)
+    matches!(op, B::Prime | B::Unchanged | B::Enabled) || ip.is_effectful_builtin(op) || ip.is_builtin_overridden(op)
 }
 
 impl Policy for Analyzer<'_> {

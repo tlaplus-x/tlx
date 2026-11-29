@@ -6,7 +6,6 @@
 //! those methods use are declared here.
 
 mod analysis;
-pub(crate) use analysis::constant_level_builtin;
 mod cfg;
 pub(crate) mod effects;
 pub(crate) mod local;
@@ -20,7 +19,7 @@ use tlx_front::cfg::Config;
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::*;
 use tlx_sema::Program;
-use tlx_value::Value;
+use tlx_value::{Sym, Value};
 
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
@@ -82,8 +81,9 @@ pub struct Interp {
     /// Constant-level definitions of any arity.
     pub(crate) def_pure: Vec<bool>,
     /// Definitions that (transitively) use a nondeterministic or
-    /// side-effecting builtin (`Builtin::is_volatile`), not counting
-    /// applications of operator parameters (`def_effectful`).
+    /// side-effecting builtin (`Interp::is_effectful_builtin`, which counts a
+    /// read-only external input only when the program can change one), not
+    /// counting applications of operator parameters (`def_effectful`).
     pub(crate) def_effectful: Vec<bool>,
     /// Definitions that transitively reach any volatile builtin (including
     /// through `def_const` definitions, cfg builtin overrides, or operator
@@ -112,6 +112,15 @@ pub struct Interp {
     pub(crate) let_cacheable: Vec<bool>,
     /// Values of the `def_const` definitions, computed on first use.
     pub(crate) const_cache: Vec<OnceLock<EResult<Value>>>,
+    /// Single-path read-only external inputs already read, by
+    /// `(builtin, path)`: when `inputs_immutable`, the program never changes
+    /// a file, so a path reads to the same value for the whole run
+    /// (`builtin_values`).
+    pub(crate) input_cache: Mutex<HashMap<(Builtin, Sym), Value>>,
+    /// No definition or constant of the program can write a file or run a
+    /// command (`Builtin::mutates_inputs`), so `Builtin::is_read_only_input`
+    /// applications are constant-level and are read once per path.
+    inputs_immutable: bool,
     /// Domains of bound variables that are closed constant expressions
     /// (`is_closed_constant`), keyed by the address of their `ExprKind`:
     /// their slot in the per-thread tables (`local::Slot::Bound`, filled by
@@ -320,6 +329,8 @@ impl Interp {
             def_effectful_strict: Vec::new(),
             def_memo: Vec::new(),
             const_cache: Vec::new(),
+            input_cache: Mutex::new(HashMap::new()),
+            inputs_immutable: false,
             closed_bounds: Default::default(),
             constant_defns,
             constant_defns_done: std::sync::Once::new(),
@@ -406,6 +417,14 @@ impl Interp {
         self.def_const[d.idx()]
     }
 
+    /// Whether the program contains no builtin that writes a file or runs a
+    /// command (`Builtin::mutates_inputs`): a read-only external input
+    /// (`Builtin::is_read_only_input`) then cannot change during the run, so
+    /// it is constant-level and is read once per path.
+    pub fn inputs_immutable(&self) -> bool {
+        self.inputs_immutable
+    }
+
     /// 0-ary constant-level definition whose value is already computed (and
     /// cached): using it creates no strings.
     pub fn const_def_evaluated(&self, d: DefId) -> bool {
@@ -419,8 +438,8 @@ impl Interp {
 
     /// Whether definition `d` (after redirection by a cfg override)
     /// transitively uses a nondeterministic or side-effecting builtin
-    /// (`Builtin::is_volatile`: Print, TLCSet, RandomElement, ...) or is
-    /// still pending: its applications must be evaluated every time. An
+    /// (`Interp::is_effectful_builtin`: Print, TLCSet, RandomElement, ...)
+    /// or is still pending: its applications must be evaluated every time. An
     /// application of an operator parameter does not count (the operator it
     /// ends up applying is scanned where it is written). Independent of
     /// constness: a volatile constant definition is still evaluated once
