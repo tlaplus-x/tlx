@@ -1,0 +1,118 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/mongo/MCOrderedTicketSemaphore",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "last-attempt",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "timeout"
+    },
+    "date": "2026-11-29 22:42:07",
+    "id": "8efe0a018e94499c9fd0f64c",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 1734.749,
+      "instructions": null,
+      "rss_mib": 3570.4,
+      "wall_s": 120.126
+    },
+    "mode": "-tlc",
+    "model": "ext/mongo/MCOrderedTicketSemaphore",
+    "provenance": {
+      "count_problems": [
+        "sample 1: incomplete TLC timing"
+      ],
+      "legacy": false,
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 0,
+        "requested": 3
+      },
+      "source": "bench/tlc-baselines/85fc96b5cce18b0cdbe8bff328c6f63903822086e18744f4eb93e9439e67cdf0.json"
+    },
+    "raw_result": {
+      "aggregation": "last-attempt",
+      "at_timeout": {
+        "init": 1
+      },
+      "count_problems": [
+        "sample 1: incomplete TLC timing"
+      ],
+      "cpu_s": 1734.749,
+      "exit": -9,
+      "load": [
+        3.27,
+        13.77
+      ],
+      "maxrss_mib": 3570.4,
+      "result": "timeout",
+      "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_repetitions": 3,
+      "tlc_samples": [
+        {
+          "at_timeout": {
+            "init": 1
+          },
+          "cpu_s": 1734.749,
+          "exit": -9,
+          "load": [
+            3.27,
+            13.77
+          ],
+          "maxrss_mib": 3570.4,
+          "result": "timeout",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "wall_s": 120.126
+        }
+      ],
+      "wall_s": 120.126
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        1734.749
+      ],
+      "wall_s": [
+        120.126
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

@@ -104,4 +104,4 @@ in [docs/cloud-verification.md](docs/cloud-verification.md).
 Do not treat timeouts, errors, or incomplete samples as completed timings. Keep
 published claims tied to reproducible evidence and matching configurations.
 [bench/README.md](bench/README.md) describes the baseline layout;
-`python3 scripts/bench.py report --check` verifies its generated report.
+`python3 scripts/bench.py report --check` verifies its generated report and summary chart.

@@ -311,7 +311,7 @@ class ReleasedTree(unittest.TestCase):
         copied = set(tracked(self.tree))
         self.assertEqual(copied, set(self.kept))
         # What the checks read has to be here, or their agreement means nothing.
-        for path in ('crates/tlx-base/src/knobs.rs', 'docs/performance.md', 'scripts/doccheck.py', 'README.md'):
+        for path in ('crates/tlx-base/src/knobs.rs', 'docs/performance.md', 'docs/assets/performance.svg', 'scripts/doccheck.py', 'README.md'):
             self.assertIn(path, copied)
 
     def test_the_tree_carries_none_of_the_unshipped_set(self):
@@ -357,9 +357,11 @@ class ReleasedTree(unittest.TestCase):
         self.assertTrue((self.tree / 'bench/tlc-baselines').is_dir())
         before = paths(self.tree)
         report = (self.tree / 'docs/performance.md').read_bytes()
+        chart = (self.tree / 'docs/assets/performance.svg').read_bytes()
         result = run('scripts/bench.py', 'report', cwd=self.tree)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.tree / 'docs/performance.md').read_bytes(), report)
+        self.assertEqual((self.tree / 'docs/assets/performance.svg').read_bytes(), chart)
         result = run('scripts/bench.py', 'report', '--check', cwd=self.tree)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(paths(self.tree), before)

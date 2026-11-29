@@ -1,0 +1,162 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "84ef9521f41ba9797532a42c6aaa85acea014252d913bddade6b4121ada5267a",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "N-Queens/Queens.toolbox/FourQueens/MC",
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "82731732894b646020048c09",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "84ef9521f41ba9797532a42c6aaa85acea014252d913bddade6b4121ada5267a",
+    "counts": {
+      "depth": 5,
+      "distinct": 46,
+      "generated": 80,
+      "result": "safety failure"
+    },
+    "date": "2026-11-29 22:57:36",
+    "evaluations": 153,
+    "fully_native": 151,
+    "host_calls": 2,
+    "host_s": 0.001016696,
+    "host_time_share": 0.24029685653509808,
+    "id": "15279c69f3e8cf4ae0b79786",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-guangzhou-6, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.112,
+      "instructions": 557143678,
+      "rss_mib": 48.7,
+      "wall_s": 0.07
+    },
+    "mode": "default",
+    "model": "N-Queens/Queens.toolbox/FourQueens/MC",
+    "native_share": 0.9869281045751634,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/suite-corpus-def16w.json#/runs/small:N-Queens/Queens.toolbox/FourQueens/MC:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261129-065205-b8c8c23-tencent-x86_64",
+      "source": "bench/records/a3591ae227bbe12f3216982812b049703bc78fa0aafe33a4304661ce59e3ece6.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.108,
+          "depth": 5,
+          "distinct": 46,
+          "generated": 80,
+          "maxrss_mib": 48.7,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "NoSolutions",
+          "wall_s": 0.069
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.115,
+          "depth": 5,
+          "distinct": 46,
+          "generated": 80,
+          "maxrss_mib": 48.7,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "NoSolutions",
+          "wall_s": 0.07
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.112,
+          "depth": 5,
+          "distinct": 46,
+          "generated": 80,
+          "maxrss_mib": 48.7,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "NoSolutions",
+          "wall_s": 0.071
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.267,
+          "depth": 5,
+          "distinct": 46,
+          "generated": 80,
+          "maxrss_mib": 96.9,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 153,
+            "fully_native": 151,
+            "host_calls": 2,
+            "host_time_s": 0.001016696,
+            "host_time_share": 0.24029685653509808,
+            "native_share": 0.9869281045751634,
+            "search_thread_s_est": 0.004231
+          },
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "NoSolutions",
+          "wall_s": 0.283
+        }
+      ]
+    },
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "samples": {
+      "cpu_s": [
+        0.108,
+        0.115,
+        0.112
+      ],
+      "wall_s": [
+        0.069,
+        0.07,
+        0.071
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.004231,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

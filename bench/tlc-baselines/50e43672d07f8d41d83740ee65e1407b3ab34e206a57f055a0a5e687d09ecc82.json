@@ -1,0 +1,168 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "dca473f74a7bc309b9c81c4bcc00ebdd82c5ce60f63e05790d8f0212ae124a85",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/pingcap/Percolator_Test2",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "last-attempt",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "dca473f74a7bc309b9c81c4bcc00ebdd82c5ce60f63e05790d8f0212ae124a85",
+    "counts": {
+      "depth": 18,
+      "distinct": 3308,
+      "generated": 9247,
+      "result": "error"
+    },
+    "date": "2026-11-29 22:42:28",
+    "id": "37e06b2cfa259e13362450f0",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 3.708,
+      "instructions": null,
+      "rss_mib": 240.1,
+      "wall_s": 0.673
+    },
+    "mode": "-tlc",
+    "model": "ext/pingcap/Percolator_Test2",
+    "provenance": {
+      "count_problems": [
+        "sample 2: TLC results disagree"
+      ],
+      "legacy": false,
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/tlc-baselines/50e43672d07f8d41d83740ee65e1407b3ab34e206a57f055a0a5e687d09ecc82.json"
+    },
+    "raw_result": {
+      "aggregation": "last-attempt",
+      "count_problems": [
+        "sample 2: TLC results disagree"
+      ],
+      "cpu_s": 3.708,
+      "depth": 18,
+      "distinct": 3308,
+      "exit": 0,
+      "finished_s": 0.572,
+      "generated": 9247,
+      "init": 1,
+      "left": 0,
+      "load": [
+        13.36,
+        13.36
+      ],
+      "maxrss_mib": 238.6,
+      "result": "error",
+      "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_repetitions": 3,
+      "tlc_samples": [
+        {
+          "cpu_s": 3.736,
+          "depth": 18,
+          "distinct": 3308,
+          "exit": 0,
+          "finished_s": 0.559,
+          "generated": 9247,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.36,
+            13.36
+          ],
+          "maxrss_mib": 240.1,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.652
+        },
+        {
+          "cpu_s": 3.689,
+          "depth": 17,
+          "distinct": 3308,
+          "exit": 0,
+          "finished_s": 0.559,
+          "generated": 9247,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.36,
+            13.36
+          ],
+          "maxrss_mib": 247.0,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.662
+        },
+        {
+          "cpu_s": 3.708,
+          "depth": 18,
+          "distinct": 3308,
+          "exit": 0,
+          "finished_s": 0.572,
+          "generated": 9247,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.36,
+            13.36
+          ],
+          "maxrss_mib": 238.6,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.673
+        }
+      ],
+      "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+      "wall_s": 0.673
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        3.736,
+        3.689,
+        3.708
+      ],
+      "wall_s": [
+        0.652,
+        0.662,
+        0.673
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

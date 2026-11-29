@@ -35,30 +35,39 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The current benchmark store shows a **9.30× median speedup and a 7.02× median peak-memory
-reduction over TLC in single-worker default mode**, across 171 completed configurations with
-matching TLC baselines.
+The current benchmark store shows a **9.36× median speedup and 7.02× median peak-memory
+reduction over TLC at 1 worker** (and **8.87× wall / 4.32× peak RSS at 16 workers**) across **170
+paired [tlaplus/Examples](https://github.com/tlaplus/Examples) configurations**, plus **6.64× /
+10.11× at 1 worker** and **7.59× / 5.34× at 16 workers** across **26 paired industrial
+specifications**.
 
-| Execution mode | Workers | Matched configurations | Median TLC / tlx wall time | Median TLC / tlx peak RSS |
-|---|---:|---:|---:|---:|
-| Default | 1 | 171 | **9.30×** | **7.02×** |
-| Compiled | 1 | 65 | **5.90×** | **8.00×** |
-| Compiled | 16 | 28 | **10.20×** | **7.04×** |
+![tlx vs. TLC benchmark summary on Tencent SA5.4XLARGE32](docs/assets/performance.svg)
 
-These measurements use Tencent SA5.4XLARGE32 instances (AMD EPYC 9754, 16 vCPU, 32 GB),
-one warm-up and three timed tlx repetitions. Times exclude the warm-up: the timed samples are
-separate process runs that follow a discarded warm-up whose native cache may be reused across
-the batch, rather than isolated per configuration, so the discarded run is not a cold-cache
-measurement. Each ratio uses the same input, machine class and worker count as its TLC baseline,
-and the memory ratio pairs the same two records' stored median peak RSS (`metrics.rss_mib`), so a
-value above one means tlx used less peak memory; a record without a measurement is excluded
-rather than read as a zero-byte footprint. The report names, per row, the optimization the tlx
-record states - a row that states one
-ran with it, so its counts are those of that reduced search; the row does not assert what the
-TLC side was configured with. The mode cohorts differ, and the measurements compare complete
-implementations (separate from later Lean gating and `-optimize` projections) rather than
-isolating each mechanism's contribution. Incomplete runs and expectation mismatches are excluded;
-see the [full performance report](docs/performance.md) and [open issues](docs/issues.md).
+Benchmark suites shown above (default-mode `tlx check` runs comparing identical matched model sets
+at `1w` and `16w` from the [full performance report](docs/performance.md)):
+
+- **TLA+ Examples (`1w` / `16w`):** specifications from the standard
+  [tlaplus/Examples](https://github.com/tlaplus/Examples) corpus — both worker counts compare the
+  exact same **170** matched configurations.
+- **Industrial Specs (`1w` / `16w`):** open-source industrial TLA+ specifications from real
+  distributed systems — including MongoDB, Microsoft CCF, Apache Cassandra (Accord), Apache
+  Kafka/KRaft, etcd (`etcd-raft`), ZooKeeper, TiKV/PingCAP, BookKeeper, Elastic, and Neon —
+  tracked in [corpus/external.json](corpus/external.json); both worker counts compare the exact
+  same **26** matched specifications.
+
+Measurements run on Tencent SA5.4XLARGE32 instances (AMD EPYC 9754, 16 vCPU, 32 GB) as the median
+of three timed runs after one discarded warm-up, pairing each configuration with its matching TLC
+baseline on the same input, machine class, and worker count. Configurations where either tool
+times out or does not complete are excluded from the chart's medians rather than counted as lower
+bounds — including verified `tlx` completions where TLC timed out (such as
+`CarTalkPuzzle/.../Model_3/MC` in 49.71 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 63.58 s vs.
+1,800 s, `MultiPaxos-SMR/MultiPaxos_MC` in 535.46 s vs. 3,600 s, and
+`ext/vanlightly-kafka/kraft_kip_853_small` in 60.01 s at `16w` vs. 360 s) as well as large models
+that still time out or hit memory limits in `tlx` today. See the
+[full performance report](docs/performance.md) for per-model evidence and methodology,
+[bench/](bench/README.md) to reproduce the report from a fresh clone,
+[docs/benchmarking.md](docs/benchmarking.md) for the protocol, and [open issues](docs/issues.md)
+for remaining gaps and timeouts.
 
 TLC is the semantic oracle: `-tlc` enforces TLC-identical verdicts and state-space statistics,
 while the default mode preserves verdicts and counterexample validity ([Compatibility with TLC](#compatibility-with-tlc),
@@ -311,19 +320,6 @@ Known limitations ([docs/compat.md](docs/compat.md) section 5): real numbers and
 quantifiers (`\EE`, `\AA`) are not supported (as in TLC); PlusCal is not translated (check the
 generated TLA+); some TLC options (`-dfid`, `-fp`, ...) are not implemented;
 liveness checking needs memory for the behavior graph; `-coverage` reports per action only.
-
-## Performance
-
-[docs/performance.md](docs/performance.md) is the shipped performance report. It gives median
-TLC/tlx wall-time ratios and ranges by model cohort, machine, mode and worker count, with the
-record identities and measurement conditions. Results vary by workload; some reported ratios
-are below 1, meaning tlx was slower than TLC.
-
-The current configurations, measurement records and report policy are tracked in
-[bench/](bench/README.md), so a fresh clone can reproduce the report and inspect its evidence.
-Raw run histories, superseded data and backup snapshots are archived outside the published tree. The
-[open issues](docs/issues.md) document exclusions and unfinished work;
-[docs/benchmarking.md](docs/benchmarking.md) owns the protocol and tooling.
 
 ## How it works
 

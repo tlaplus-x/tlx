@@ -1,0 +1,158 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "d15d19d8de3f86c7cf0602d013435726744e85d0ba516923b53a162bd8d95c71",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/vanlightly-kafka/kafka_replication_v3_5",
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "945965db53c571c9ec5e74f5",
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "d15d19d8de3f86c7cf0602d013435726744e85d0ba516923b53a162bd8d95c71",
+    "counts": {
+      "depth": 21,
+      "distinct": 7247281,
+      "generated": 32358615,
+      "result": "deadlock"
+    },
+    "date": "2026-11-29 22:43:11",
+    "evaluations": 285193378,
+    "fully_native": 284079355,
+    "host_calls": 521435,
+    "host_s": 0.860828658,
+    "host_time_share": 0.0043461303644946585,
+    "id": "e952d41ca6507fb32b340413",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-guangzhou-6, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 189.423,
+      "instructions": 1131895607145,
+      "rss_mib": 2875.6,
+      "wall_s": 21.106
+    },
+    "mode": "default",
+    "model": "ext/vanlightly-kafka/kafka_replication_v3_5",
+    "native_share": 0.9960937978019953,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/suite-ext-def16w.json#/runs/huge:ext/vanlightly-kafka/kafka_replication_v3_5:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261129-063455-b8c8c23-tencent-x86_64",
+      "source": "bench/records/26d7655f24bf24ee9a1738421bcedc58c92180a7ed56cc8dc0d7cecec39464ea.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 193.566,
+          "depth": 21,
+          "distinct": 7207915,
+          "generated": 32074636,
+          "maxrss_mib": 2875.6,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 21.389
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 165.988,
+          "depth": 21,
+          "distinct": 6180944,
+          "generated": 26685406,
+          "maxrss_mib": 2329.6,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 19.586
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 189.423,
+          "depth": 21,
+          "distinct": 7247281,
+          "generated": 32358615,
+          "maxrss_mib": 2949.2,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 21.106
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 243.55,
+          "depth": 21,
+          "distinct": 7243545,
+          "generated": 32335818,
+          "maxrss_mib": 2908.4,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 285193378,
+            "fully_native": 284079355,
+            "host_calls": 521435,
+            "host_time_s": 0.860828658,
+            "host_time_share": 0.0043461303644946585,
+            "native_share": 0.9960937978019953,
+            "search_thread_s_est": 198.067841
+          },
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 51.274
+        }
+      ]
+    },
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "samples": {
+      "cpu_s": [
+        193.566,
+        165.988,
+        189.423
+      ],
+      "wall_s": [
+        21.389,
+        19.586,
+        21.106
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 198.067841,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

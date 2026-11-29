@@ -231,8 +231,8 @@ Unit tests for the benchmark store and suite (`test_bench_records.py`, `test_ben
 assuming the working tree's `bench/` contents, while `test_release_tree.py`,
 `test_bench_report_evidence.py`, `python3 scripts/bench.py suite-check`, and
 `python3 scripts/bench.py report --check` verify the tracked `bench/suite.json`, `bench/records/`,
-`bench/tlc-baselines/`, and `docs/performance.md` shipped with the repository
-([benchmarking.md](benchmarking.md) section 6.2).
+`bench/tlc-baselines/`, `docs/performance.md`, and `docs/assets/performance.svg` shipped with the
+repository ([benchmarking.md](benchmarking.md) section 6.2).
 
 Other driver commands: `python3 scripts/matrix.py --list`, `python3 scripts/fuzz_expr.py --show
 --seed 1 --count 5`. The drivers' default parallelism is 3 jobs; TLC runs are capped at 2 JVMs at

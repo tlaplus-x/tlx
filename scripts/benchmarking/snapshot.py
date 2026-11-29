@@ -19,6 +19,7 @@ INPUTS = ('bench/README.md', 'bench/suite.json', 'bench/report-policy.json',
           'bench/repr-models.toml', 'bench/repr-configs/', 'bench/stress/', 'bench/scaling/')
 DATA = ('bench/records/', 'bench/tlc-baselines/', 'bench/history/', 'bench/environment/', 'bench/validation/', 'docs/research/post-fix-validation.md')
 REPORT = 'docs/performance.md'
+CHART = 'docs/assets/performance.svg'
 
 
 def allowed(name):
@@ -26,7 +27,7 @@ def allowed(name):
     if path.is_absolute() or '..' in path.parts or str(path) != name:
         return False
     source = path.parts[0] == 'scripts' and path.suffix == '.py' and 'tests' not in path.parts
-    return source or name == REPORT or any(name.startswith(p) if p.endswith('/') else name == p
+    return source or name in (REPORT, CHART) or any(name.startswith(p) if p.endswith('/') else name == p
                                  for p in (*INPUTS, *DATA))
 
 
@@ -75,6 +76,13 @@ def verify_report(root):
                                     report_note=policy.get('report_note'))
     if rendered != (root / REPORT).read_text():
         raise ValueError('snapshot measurements and policy do not reproduce docs/performance.md')
+    chart = bench_records.render_chart(records)
+    chart_path = root / CHART
+    if chart is not None:
+        if not chart_path.exists() or chart_path.read_text() != chart:
+            raise ValueError('snapshot measurements do not reproduce docs/assets/performance.svg')
+    elif chart_path.exists():
+        raise ValueError('snapshot contains stale docs/assets/performance.svg')
     return len(records)
 
 
@@ -116,6 +124,8 @@ def create(root, output):
     if output.exists() or output.with_name(output.name + '.sha256').exists():
         raise ValueError(f'output already exists: {output}')
     paths = {REPORT}
+    if (root / CHART).is_file():
+        paths.add(CHART)
     paths.update(str(p.relative_to(root)) for p in (root / 'scripts').rglob('*.py')
                  if 'tests' not in p.relative_to(root).parts)
     for item in (*INPUTS, *DATA):

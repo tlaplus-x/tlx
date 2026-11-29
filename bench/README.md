@@ -6,7 +6,7 @@ Superseded measurements, source bundles, packaged snapshots and one-off analysis
 
 | Path | Purpose |
 |---|---|
-| `suite.json` | Model selection, modes, workers, limits and expected results |
+| `suite.json` | Model selection, paired `1w`/`16w` `default` runs, limits and expected results |
 | `repr-models.toml`, `repr-configs/` | Reduced model configurations and wrappers |
 | `stress/`, `scaling/` | Fixed stress-model configurations and wrappers |
 | `report-policy.json` | Pinned report reference, input keys and freeze note |
@@ -24,8 +24,8 @@ initial commit. The frozen snapshot below records its source fingerprints and in
 
 ## Validate and reproduce
 
-A fresh clone can validate inputs and reproduce the report without running models or fetching
-private measurement archives:
+A fresh clone can validate inputs and reproduce both `docs/performance.md` and its summary chart
+`docs/assets/performance.svg` without running models or fetching private measurement archives:
 
 ```sh
 PYTHONPATH=scripts python3 -m benchmarking.snapshot inputs
@@ -152,6 +152,14 @@ worker count. Timeout durations are lower bounds, not completed TLC timings.
 The [2026-10-11 fix validation](../docs/research/post-fix-validation.md) records completed CCF and
 MCInnerSerial checks, bounded enumeration timeouts, and the single-sample Kafka diagnostic.
 It does not change the initial baseline or establish a repeated Kafka speedup.
+
+Subsequent `SA5.4XLARGE32` `--isolate-cache --repeat 3` campaign records (including paired `1w` and
+`16w` `default`-mode runs) have been ingested into `bench/records/` alongside the initial frozen
+baseline; the [performance report](../docs/performance.md) and its
+[summary chart](../docs/assets/performance.svg) reflect the combined canonical store while the
+frozen provenance table above retains the 2026-10-11 freeze record. Standalone `-compile` suite
+runs are deprecated (`default` already runs the compiled tier); historical `-compile` records remain
+in `bench/records/` marked `(deprecated)` in the report for provenance only.
 
 Documentation-only history cleanup changes Git commit identifiers.
 [source-equivalents.toml](environment/source-equivalents.toml) maps the original measured

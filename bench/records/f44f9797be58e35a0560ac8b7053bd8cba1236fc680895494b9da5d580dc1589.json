@@ -1,0 +1,170 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "9616561516607bde4a027857f6537cc40373e5e93277697b51898a5dd669e8a4",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "01c1d1132fba5fcbde1b1ec3",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "9616561516607bde4a027857f6537cc40373e5e93277697b51898a5dd669e8a4",
+    "counts": {
+      "depth": 12,
+      "distinct": 15,
+      "generated": 73,
+      "result": "safety failure"
+    },
+    "date": "2026-11-29 22:57:36",
+    "evaluations": 42,
+    "fully_native": 42,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "7a8c49fd60f422153db9cc73",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-guangzhou-6, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.101,
+      "instructions": 722899791,
+      "rss_mib": 48.7,
+      "wall_s": 0.095
+    },
+    "mode": "default",
+    "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/suite-corpus-def16w.json#/runs/small:MissionariesAndCannibals/MissionariesAndCannibals:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261129-065205-b8c8c23-tencent-x86_64",
+      "source": "bench/records/f44f9797be58e35a0560ac8b7053bd8cba1236fc680895494b9da5d580dc1589.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.101,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 73,
+          "maxrss_mib": 48.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.094
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.101,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 73,
+          "maxrss_mib": 48.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.105
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.102,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 73,
+          "maxrss_mib": 48.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.095
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.204,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 73,
+          "maxrss_mib": 96.1,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 42,
+            "fully_native": 42,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.000546
+          },
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.209
+        }
+      ]
+    },
+    "revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+    "samples": {
+      "cpu_s": [
+        0.101,
+        0.101,
+        0.102
+      ],
+      "wall_s": [
+        0.094,
+        0.105,
+        0.095
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.000546,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

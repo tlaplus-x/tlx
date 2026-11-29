@@ -118,3 +118,33 @@ class Snapshot(unittest.TestCase):
             self.assertFalse(snapshot.allowed(name))
         self.assertTrue(snapshot.allowed('bench/records/example.json'))
         self.assertTrue(snapshot.allowed('bench/suite.json'))
+        self.assertTrue(snapshot.allowed('docs/assets/performance.svg'))
+
+    def test_matched_records_include_and_verify_summary_chart(self):
+        tc = records.normalize(
+            {'date': '2026-10-11', 'machine': 'x86_64, tencent SA5.4XLARGE32', 'tlc_version': '1813307'},
+            {'model': 'M', 'mode': 'tlc', 'workers': 1, 'wall_s': 10, 'maxrss_mib': 200,
+             'result': 'success', 'distinct': 2},
+            'bench/history/tlc.json', '/M',
+        )
+        tc['tool'] = 'tlc'
+        tc['revision'] = None
+        tx = records.normalize(
+            {'commit': 'abc', 'date': '2026-11-28', 'machine': 'x86_64, tencent SA5.4XLARGE32'},
+            {'model': 'M', 'mode': 'compile', 'workers': 1, 'walls': [1, 1, 1], 'maxrss_mib': 25,
+             'result': 'success', 'distinct': 2},
+            'bench/history/example.json', '/M',
+        )
+        tx['category'] = ['compiled']
+        tx['baseline'] = tc['id']
+        records.realign_store([tx, tc], self.root)
+        bench_records.generate(self.root)
+        self.assertTrue((self.root / snapshot.CHART).is_file())
+        count, _ = snapshot.create(self.root, self.output)
+        self.assertEqual(count, 2)
+        self.assertEqual(snapshot.verify(self.output), 2)
+        with tarfile.open(self.output) as archive:
+            self.assertIn(snapshot.CHART, archive.getnames())
+        (self.root / snapshot.CHART).write_text('<svg/>')
+        with self.assertRaisesRegex(ValueError, 'do not reproduce docs/assets/performance.svg'):
+            snapshot.create(self.root, self.output.with_name('bad-chart.tar.gz'))
