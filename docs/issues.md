@@ -9,73 +9,25 @@ provenance and historical failures. Fixes and later validation do not rewrite th
 
 ## Full-model validation and performance follow-up
 
-The following checks remain open after the code fixes. Passing a regression test does not establish
-completion or performance on the original benchmark configuration.
+The following configurations in `bench/suite.json` remain open after `SA5.4XLARGE32` (16 vCPU,
+32 GiB RAM, isolated cache, revision `43db1060d0b4`) verification. Timeouts and memory-limit exits
+are recorded as diagnostic bounds, never as completed timings. The
+[frozen observations](../bench/README.md#timeout-observations-at-the-freeze-point) retain the
+original limits and TLC results.
 
-| Configuration | Remaining work |
-|---|---|
-| `ext/vanlightly-kafka/kafka_replication_v3_5`, compiled 16 workers and default one worker | Collect repeated same-instance before/after samples with explicit cache conditions. Investigate remaining layout migration and interpreted-region costs; compiler cancellation alone does not establish that the timeout problem is solved. |
-| `bcastFolklore/bcastFolklore`, default one worker | Collect repeated cloud benchmark samples after hoisting suffix-invariant temporal conditions out of `<>`/`[]` and compacting product storage (local `-maxmem 2048 -stats` verification now completes with 5 tableau states, 655,360 product nodes, 6,483,968 product edges, 58.3 MiB CSR, 76.2 MiB largest product and 239.7 MiB peak RSS vs. the 16,845 MiB freeze failure). |
-
-A [20-second Kafka prefix diagnostic](research/kafka-prefix.json) on Linux x86_64
-(2026-11-24, `test-release`, original fetched config, `-compile -tlc -workers 1
--maxmem 512 -stats json=stats.json`, normal asynchronous native compilation,
-SIGTERM with five seconds of grace) observed three layout misses, two completed
-resumes and four model builds. Completed model-build timers accounted for 6.90 s;
-completed re-encoding of 4,383 states accounted for 0.30 s. The signal arrived
-during another restart, so that migration's unfinished work is not in these phase
-totals. The partial snapshot retained 25,236 expansions and 1,802,965 host-region
-calls (1.20 s of instrumented host time). The largest aggregated host rows were
-`ReceiveBrokerRegResponse`'s `Var` (0.111 s), `ReceiveMetadataUpdate`'s boxed `>`
-(0.107 s) and membership (0.099 s), and `SendAlterPartitionRequest`'s interpreted
-record construction (0.088 s). Repeated model compilation was a substantial
-observed cost, larger than all measured host-region work; no single host region
-dominated. The incomplete migration timer prevents ranking total migration cost.
-Adaptive metadata retained 93 worker/model/library observations: 15 last chose
-mixed native, 16 fallback, and 62 were undecided. These are historical observations,
-not 93 simultaneously active functions. The snapshot includes 62 optimized-slot
-and 31 quick-slot rows; installed-model revisits reuse the same rows.
-
-A preceding `coverage.py --dynamic` prefix with synchronous native compilation
-spent its entire 20-second budget before search, after generating 9.1 MB of C.
-Both runs now preserve `interrupted: true`; neither establishes a completed timing,
-a full-run bottleneck, or a performance improvement. Timers overlap and partial
-snapshots lag, so these numbers are not an additive wall-time breakdown. The machine
-was shared and cache state uncontrolled (an optimized native cache hit was observed). Fetch with `scripts/fetch-external.py
---repos vanlightly-kafka`; the original module/config are under
-`third_party/external/vanlightly-kafka/kafka_data_replication/kraft/v3.5/`.
-Full-model repeated cloud measurements remain open.
-
-Other long-running configurations still need completion or a documented resource bound:
-`KeyValueStore/MCKVSSafetyLarge`, `TLC/TestMCReachability`, `byzpaxos/BPConProof`, `c1cs/c1cs`,
-`dag-consensus/TLCSailfish2`, `detector_chan96/EnvironmentController`, `diskpaxos/MC_HDiskSynod`
-and `ewd998/EWD998`. Several matching TLC runs also timed out; a timeout is not a completed timing.
-The [frozen observations](../bench/README.md#timeout-observations-at-the-freeze-point) retain the
-original limits and TLC results. Later successful runs, including extended retries, need review
-before they become a new baseline.
-
-## Enumeration resource limits
-
-`SpanningTree/SpanTreeTest5Nodes` (`Nodes = {n1..n5}`, `SUBSET (SUBSET Nodes)` = 2^32 subsets
-filtered by `\A e \in E : Cardinality(e) = 2`) previously reached the 600-second warm-up limit with
-no timed samples in the [post-fix validation](research/post-fix-validation.md) (TLC completed in
-598.2 s / 1 worker and 588.9 s / 16 workers with 410,112 distinct states, 3,150,464 generated
-states, depth 5, and 2,652.4 MiB peak RSS). After adding leading-prefix powerset filter pruning
-(`subsetfilter` + `for_each_constrained_subset`) and promoting nested bitset `max_card` to full
-bitmask ranking when `2^n` fits in the same 64-bit word count, local single-worker `test-release`
-verification now completes in both default and `-tlc` modes with exact oracle counts (410,112
-distinct states, 3,150,464 generated states, depth 5, 128.2 MiB peak RSS, 0 boxed/interpreter IR
-nodes); repeated cloud benchmark samples remain open.
-
-`CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC` (`N = 121`, `P = 5`, `[1..5 -> 1..121]` =
-25,937,424,601 functions) previously hit the 600-second warm-up limit in the same validation pass
-(and timed out in TLC at 14,400 s / 1 worker and 1,800 s / 16 workers). After extending
-`seqfilter` (bounded recursive unfolding, constant `LET`/`CHOOSE`, integer interval pruning with
-binary range splitting, and small constant-domain quantifier unrolling) together with interpreter
-bound caching, zero-allocation disjoint-intersection checks, and borrowed constant memo lookups,
-local single-worker `test-release` verification now completes with the expected solution
-`{<<1, 3, 9, 27, 81>>}` (0 states, 52.6 MiB peak RSS); repeated cloud benchmark samples remain
-open.
+| Configuration | Verified `SA5.4XLARGE32` observation (`43db1060d0b4`) | Primary bottleneck / remaining work |
+|---|---|---|
+| `KeyValueStore/MCKVSSafetyLarge` | `compile 16w` completes in 364.3 s median (49.7M distinct states, certified `TxId × Key × Val` symmetry, 3.44 GiB peak RSS, 5,805 s CPU; TLC timed out at 7,200 s on 1w and 16w). `default 1w` timed out against the 1,800 s manifest limit. | Single-worker execution exceeds the 1,800 s limit due to ~5,800 s of serial CPU work; requires manifest calibration or further single-worker throughput gains. |
+| `ext/alpha-zk/MC_tlx_Zab_new_big` | `compile 16w -tlc` completes in 589.8–672.0 s across timed runs (167.9M distinct states, 7.61 GiB peak RSS, 9,352 s CPU; TLC timed out at 360 s on 1w and 16w). `default 1w` timed out against the 1,800 s limit. | Single-worker execution requires ~9,350 s of serial CPU work, exceeding the 1,800 s manifest limit. |
+| `ewd998/EWD998` | `compile 16w -maxmem 16G` finishes exploring all 248.0M distinct states (2.70B generated, depth 104) in 313.9 s min, then exits at liveness checking needing ~23,296 MiB for its behavior graph (2.41B edges) over `-maxmem 16G`. `default 1w -maxmem 16G` timed out; TLC timed out at 7,200 s (1w) and 1,800 s (16w). | Compact or spill liveness behavior-graph CSR storage to fit `-maxmem 16G`, or raise the configured memory budget on 32 GiB hosts. |
+| `TLC/TestMCReachability` | `compile 16w` explores 637M–776M distinct states (1.10B–1.34B generated, depth 52) and is OOM-killed at ~30.2 GiB RSS before finding the liveness counterexample (TLC finds it in 462.3 s / 16w at 26.2M states and 1,492.2 s / 1w at 17.7M states). | Periodic closed-subgraph liveness checking does not run after compiled pre-run resume while `live_pre` remains non-empty; enable periodic checks on resumed runs so early liveness violations stop before BFS exhausts memory. |
+| `byzpaxos/BPConProof` | Even with certified `Permutations(Value) × Permutations(Acceptor)` symmetry, `compile 16w` reaches 471.3M distinct states at depth 3 (969k queued) and stops out of memory at 29.2 GiB RSS past its 15.6 GiB budget; `default 1w` timed out at 1,425 s. TLC timed out at 3,600 s (1w) and 7,200 s (16w). | Multi-worker level-candidate buffering (`Order`) holds wide-level representatives in memory even for certified equivariant reductions; skip unnecessary candidate buffering or spill wide levels. |
+| `ext/etcd-raft/Traceetcdraft` | Both `default 1w` and `compile 1w -tlc` timed out at 300 s (147 MiB RSS). TLC timed out at 360 s (1w) and fails `ASSUME TLCGet("config").worker = 1` on 16w. | Bounded 15 s `-stats` shows `units=0` with 640 host regions and 3.99 s spent on 1 pre-run state; pure-reader `NdJsonDeserialize`/`IOEnv` trace inputs are re-evaluated instead of folded/memoized once. |
+| `ext/etcd-raft/MCetcdraft_3s_t2` | `compile 1w/16w -tlc` and `default 1w/16w` all timed out at 600 s (16w: ~9,000 s CPU, 4.22 GiB RSS). TLC timed out at 360 s (1w and 16w). | Bounded 15 s `-stats` shows `fingerprint` taking ~80% of search time (7.70 s) due to `SymView` decoding `Ref` slots under non-equivariant `SYMMETRY`, plus 218 host regions and layout restarts. |
+| `ext/etcd-raft/MCetcdraft_4s_t3_reconfig` | `compile 1w -tlc` timed out at 1,800 s; `compile 16w -tlc` timed out at 1,105 s remaining lease (14,320 s CPU, 4.89 GiB RSS). TLC timed out at 360 s (1w and 16w). | Same `SymView` / non-equivariant `SYMMETRY` fingerprinting bottleneck (`fingerprint` 6.96 s in 15 s `-stats`, 253 host regions, 1.83 s re-encoding). |
+| `ext/elastic/consensus` | `compile 1w -tlc` timed out at 1,800 s (5.60 GiB RSS); `compile 16w -tlc` timed out at 1,202 s remaining lease (18,697 s CPU, 15.7 GiB RSS). TLC timed out at 360 s (1w and 16w). | Bounded 15 s `-stats` shows symmetry encoding-permutation fingerprinting (3.77 s), 7 layout misses (8 model builds), 105 host regions, and mixed/interpreted hot actions. |
+| `ext/zookeeper/FastLeaderElection_medium` | `compile 1w -tlc` timed out at 1,800 s (9.55 GiB RSS); `compile 16w -tlc` did not complete within the remaining lease. TLC timed out at 360 s (1w and 16w). | Bounded 15 s `-stats` shows 427 state words, ~28k fallback calls per `ReceiveNotmsg` action from recursive sequence filtering, and 5.0 s combined in fingerprinting and encode/decode. |
+| `c1cs/c1cs`, `dag-consensus/TLCSailfish2`, `detector_chan96/EnvironmentController`, `diskpaxos/MC_HDiskSynod` | All four timed out on `compile 16w` at ~2,938–3,113 s (e.g., `TLCSailfish2` reached 15,303 s CPU and 24.8 GiB RSS). TLC also timed out at 7,200 s on both 1w and 16w for all four. | No automatic reduction applies (`Optimizations: none applicable`); raw state spaces exceed a 50-minute 16-worker budget (`c1cs` and `MC_HDiskSynod` also execute mixed host regions; `c1cs` and `EnvironmentController` retain liveness archives). Require either certified reductions or bounded representative configurations. |
 
 ## Measurement quality and high-speedup validation
 
