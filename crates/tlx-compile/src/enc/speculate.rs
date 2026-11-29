@@ -1019,7 +1019,7 @@ fn collect_bounds(base: &InterpModel, e: &hir::Expr, depth: usize, out: &mut Vec
 /// once anyway) and set constructors over them, without nondeterministic or
 /// side-effecting builtins. (Lazy sets such as `SUBSET S` and `[S -> T]` are
 /// not enumerated by evaluating them.)
-fn const_set_expr(base: &InterpModel, e: &hir::Expr, depth: usize) -> bool {
+pub(super) fn const_set_expr(base: &InterpModel, e: &hir::Expr, depth: usize) -> bool {
     use tlx_sema::hir::{ExprKind as H, OpRef};
     let ip = &base.ip;
     if depth > 32 {

@@ -374,3 +374,83 @@ fn a_clock_stopped_prerun_reports_a_checkpoint() {
     let m = unbounded("VARIABLES n, s\nInit == n = 0 /\\ s = \"a\"\nNext == n' = n + 1 /\\ s' = ToString(n')");
     assert_clock_stopped_at_a_checkpoint(&m);
 }
+
+/// A record value with the given fields (sorted, the canonical order).
+fn rec(fields: &[(&str, Value)]) -> Value {
+    let mut fs: Vec<(tlx_value::Sym, Value)> = fields.iter().map(|(k, v)| (tlx_value::Sym::new(k), v.clone())).collect();
+    fs.sort_by(|a, b| a.0.cmp(&b.0));
+    Value::Record(fs.into())
+}
+
+/// `msgs' = msgs \cup {<closed record>}` in three disjuncts: the union arms
+/// are static, but a bounded pre-run that expands one of them may never
+/// reach the others.
+#[test]
+fn closed_union_arms_are_seeded_into_the_variable_shape() {
+    let src = tlx_testkit::module(
+        "Seed",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES msgs, n
+Init == msgs = {} /\ n = 0
+Join == msgs' = msgs \cup {[method |-> "join", from |-> 0]} /\ n' = n + 1
+Commit == msgs' = msgs \cup {[method |-> "commit", to |-> 0]} /\ n' = n
+Publish == msgs' = msgs \cup {[method |-> "publish", id |-> 0]} /\ n' = n
+Next == Join \/ Commit \/ Publish
+"#,
+    );
+    let m = tlx_testkit::spec::load(&src, "INIT Init\nNEXT Next\n");
+    let h = hints(&m);
+    let seed = h.seed.iter().find(|(v, _)| *v == 0).map(|(_, s)| s).expect("msgs is not seeded");
+    let arms = [
+        rec(&[("from", Value::Int(0)), ("method", Value::str("join"))]),
+        rec(&[("method", Value::str("commit")), ("to", Value::Int(0))]),
+        rec(&[("id", Value::Int(0)), ("method", Value::str("publish"))]),
+    ];
+    for arm in &arms {
+        let one = Value::set_from(vec![arm.clone()]).unwrap();
+        assert!(seed.contains(&one), "the seed misses {arm}: {seed:?}");
+    }
+    // A pre-run that only saw the empty message set still finalizes a shape
+    // holding every arm, so a deeper state's first record is no layout miss.
+    let mut obs = Observer::new(2);
+    obs.observe(&[Value::empty_set(), Value::Int(0)]);
+    let shapes = obs.finalize(&h);
+    for pair in arms.windows(2) {
+        let both = Value::set_from(pair.to_vec()).unwrap();
+        assert!(shapes[0].contains(&both), "the first layout misses {pair:?}: {:?}", shapes[0]);
+    }
+    for arm in &arms {
+        assert!(shapes[0].contains(&Value::set_from(vec![arm.clone()]).unwrap()), "the first layout misses {arm}: {:?}", shapes[0]);
+    }
+}
+
+/// A seed term may name a constant definition that computes strings
+/// (`ToString`). Such a definition is evaluated by the startup constant pass
+/// in TLC's order before any hint is computed, so joining its value into a
+/// shape interns nothing ahead of `Init`; the seed reads the cached value.
+/// The `!StringMakers::applied` guard in `seed_def` keeps that true if such a
+/// definition ever stops being evaluated at startup.
+#[test]
+fn seed_terms_create_no_strings_ahead_of_init() {
+    let src = tlx_testkit::module(
+        "SeedStrings",
+        r#"EXTENDS Naturals, FiniteSets, TLC
+VARIABLES msgs, vals, n
+InitMsgs == {[id |-> ToString(1)]}
+Vals == {[method |-> "join"]}
+Init == msgs = {} /\ vals = {} /\ n = 0
+Add == msgs' = msgs \cup InitMsgs /\ vals' = vals \cup Vals /\ n' = n + 1
+Next == Add
+"#,
+    );
+    let m = tlx_testkit::spec::load(&src, "INIT Init\nNEXT Next\n");
+    let d = m.ip.prog.defs.iter().position(|d| &*d.name == "InitMsgs").map(|i| tlx_sema::hir::DefId(i as u32)).expect("InitMsgs");
+    assert!(m.ip.const_def_evaluated(d), "a string-making constant definition was not evaluated at startup");
+    assert!(!StringMakers::typed(&m.ip).applied(d), "evaluating the seed would create new strings");
+    // Computing the hints only reads that cached value; the literal constant
+    // set next to it is seeded like any other.
+    let h = hints(&m);
+    assert!(h.seed.iter().any(|(v, _)| *v == 0), "the cached constant set was not seeded: {:?}", h.seed);
+    let one = Value::set_from(vec![rec(&[("method", Value::str("join"))])]).unwrap();
+    assert!(h.seed.iter().any(|(v, s)| *v == 1 && s.contains(&one)), "a plain literal constant set was not seeded: {:?}", h.seed);
+}

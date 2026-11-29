@@ -31,6 +31,11 @@ pub struct Hints {
     /// definitions): an observed range is extended to the hint ranges it
     /// overlaps or touches before headroom is added.
     pub int_ranges: Vec<(i64, i64)>,
+    /// Values a variable is statically known to be unioned with (`v' = v
+    /// \cup S` with a closed `S`): the variable's observed shape is joined
+    /// with these before headroom, so record variants a bounded pre-run does
+    /// not reach are in the first layout (see `static_hints`).
+    pub seed: Vec<(usize, Shape)>,
 }
 
 fn extend_int(mut lo: i64, mut hi: i64, hints: &Hints) -> (i64, i64) {
@@ -109,7 +114,22 @@ impl Observer {
     /// (`widen_int`), extend atom universes with hints, give sets/sequences
     /// headroom on `max_card`/`max_len`.
     pub fn finalize(&self, hints: &Hints) -> Vec<Shape> {
-        self.shapes.iter().enumerate().map(|(i, s)| in_slot(Self::slot(&self.slots, i), || headroom(&s.homogenize(), hints))).collect()
+        self.shapes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                in_slot(Self::slot(&self.slots, i), || {
+                    // A variable's shape also holds the values it is
+                    // statically unioned with (`seed`); a materialized
+                    // definition's does not.
+                    let seeded = match (self.slots.is_none()).then(|| hints.seed.iter().find(|(v, _)| *v == i)).flatten() {
+                        Some((_, seed)) => s.homogenize().join(seed),
+                        None => s.homogenize(),
+                    };
+                    headroom(&seeded, hints)
+                })
+            })
+            .collect()
     }
 }
 

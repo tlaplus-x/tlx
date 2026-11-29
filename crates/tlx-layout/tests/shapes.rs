@@ -551,7 +551,7 @@ fn dyn_immediate_scalars() {
 #[test]
 fn observer_caps_computed_strings() {
     use tlx_layout::infer::MAX_OBSERVED_STRINGS;
-    let hints = Hints { atoms: (0..10).map(|i| st(&format!("cap_hint_{i}"))).collect(), int_ranges: Vec::new() };
+    let hints = Hints { atoms: (0..10).map(|i| st(&format!("cap_hint_{i}"))).collect(), ..Hints::default() };
     let mut obs = Observer::new(2);
     for v in &hints.atoms {
         obs.observe_with(&[v.clone(), Value::set_from(vec![v.clone()]).unwrap()], &hints);

@@ -141,3 +141,193 @@ fn the_new_lowerings_do_not_delegate_to_the_host() {
         assert!(delegated.is_empty(), "{name} delegates to the host interpreter: {delegated:?} (all callbacks: {callbacks:?})");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Structural sequence recursion (`lower/seq_rec.rs`)
+
+/// `q` is a queue of `[mtype |-> m]` records: `RemoveNone` (a `CASE`-guarded
+/// `Head`/`Tail` filter assigned back to `q`), `MapMtype` (a recursive map
+/// rebuilding each record) and `KeepNonZero` (a filter whose element
+/// predicate errors on a zero) walk it. `pos` adds up non-negative
+/// `[amount |-> a]` records with a recursive `SumMtype`. The empty queue, all
+/// elements filtered out, none filtered out and the erroring element are all
+/// reachable.
+const SEQ_REC: &str = r#"EXTENDS Naturals, Sequences, TLC
+CONSTANTS NONE, M1, M2
+VARIABLES q, mapped, pos, total
+RECURSIVE RemoveNone(_)
+RemoveNone(s) == CASE s = <<>> -> <<>>
+                   [] s /= <<>> -> IF Head(s).mtype = NONE
+                                     THEN RemoveNone(Tail(s))
+                                     ELSE <<Head(s)>> \o RemoveNone(Tail(s))
+RECURSIVE MapMtype(_)
+MapMtype(s) == IF s = <<>> THEN <<>>
+               ELSE <<[mtype |-> Head(s).mtype]>> \o MapMtype(Tail(s))
+RECURSIVE KeepGood(_)
+KeepGood(s) == IF s = <<>> THEN <<>>
+               ELSE IF 1 \div (IF Head(s).mtype = M2 THEN 0 ELSE 1) = 1
+                    THEN <<Head(s)>> \o KeepGood(Tail(s))
+                    ELSE KeepGood(Tail(s))
+RECURSIVE SumAmount(_)
+SumAmount(s) == IF s = <<>> THEN 0
+                ELSE Head(s) + SumAmount(Tail(s))
+Init == q = <<>> /\ mapped = <<>> /\ pos = <<>> /\ total = 0
+Push == \E m \in {NONE, M1, M2} : Len(q) < 4 /\ q' = Append(q, [mtype |-> m]) /\ UNCHANGED <<mapped, pos, total>>
+PushPos == \E a \in 0..3 : Len(pos) < 3 /\ pos' = Append(pos, a) /\ total' = total + a /\ UNCHANGED <<q, mapped>>
+Pop == Len(q) > 0 /\ q' = RemoveNone(Tail(q)) /\ mapped' = MapMtype(q) /\ UNCHANGED <<pos, total>>
+Map == Len(q) > 0 /\ q' = q /\ mapped' = MapMtype(q) /\ UNCHANGED <<pos, total>>
+Next == Push \/ PushPos \/ Pop \/ Map
+Inv1 == Len(RemoveNone(mapped)) <= Len(mapped)
+Inv2 == total = SumAmount(pos) /\ SumAmount(pos) >= 0 /\ Len(mapped) <= Len(q)
+Inv3 == Len(KeepGood(q)) <= Len(q)
+"#;
+const SEQ_REC_CFG: &str = "CONSTANTS NONE = NONE M1 = M1 M2 = M2\nINIT Init\nNEXT Next\nINVARIANT Inv1 Inv2 Inv3\n";
+
+/// The structural filter, map and sum lower to `SeqFilter`, `Collect` and
+/// `Fold`, and every tier agrees with the interpreter on every reachable and
+/// random state (no function stays on the general recursive path).
+#[test]
+fn structural_sequence_recursion_agrees_across_tiers() {
+    let h = Harness::new(&module("SeqRec", SEQ_REC), SEQ_REC_CFG);
+    let kinds = h.node_kinds();
+    assert!(kinds.contains("SeqFilter"), "the case does not lower SeqFilter: {kinds:?}");
+    assert!(kinds.contains("Collect"), "the case does not lower Collect: {kinds:?}");
+    assert!(kinds.contains("Fold"), "the case does not lower Fold: {kinds:?}");
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    assert!(h.not_native().is_empty(), "not native: {:?} (notes: {:?})", h.not_native(), h.notes);
+    // The loops are fully typed: no host region or boxed node is left in an
+    // action or an invariant.
+    for (i, a) in h.actions.iter().enumerate() {
+        if let Some(a) = a {
+            let c = tlx_compile::coverage::Coverage::of_stmt(&a.body);
+            assert!(c.fully_typed(), "action {} has boxed/interpreted nodes: {c:?}", h.base.actions()[i].name);
+        }
+    }
+    for p in &h.invariants {
+        let mut c = tlx_compile::coverage::Coverage::default();
+        c.expr(&p.body);
+        assert!(c.fully_typed(), "invariant {} has boxed/interpreted nodes: {c:?}", p.name);
+    }
+    let mut rep: DiffReport = h.run_reachable(400);
+    h.run_random(&mut Rng::new(seed(0x0f04)), 300, &mut rep);
+    rep.assert_ok("structural sequence recursion");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(native.unsupported, 0, "{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
+}
+
+/// The lowered loops keep the interpreter's error: `1 \div Head(s).mtype`
+/// fails on an element with `mtype = 0`, and every tier fails there too.
+#[test]
+fn structural_sequence_filter_propagates_element_errors() {
+    let h = Harness::new(&module("SeqRecError", SEQ_REC), SEQ_REC_CFG);
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(60);
+    h.run_random(&mut Rng::new(seed(0x0f05)), 60, &mut rep);
+    rep.assert_ok("structural sequence recursion error");
+    let (exec, native) = rep.totals();
+    assert!(exec.both_fail > 0 || native.both_fail > 0, "the error path was not reached\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}
+
+/// `src` and `dst` hold the same element shape, but `dst` grows to a longer
+/// sequence than `src`: assigning `RemoveNone(src)` to `dst` targets a
+/// destination encoding with more room, which `SeqFilter` cannot write (it
+/// reads and writes one sequence encoding). The structural recursion must
+/// stay on the general path, and every tier must agree with the interpreter.
+const WIDER_DESTINATION: &str = r#"EXTENDS Naturals, Sequences
+VARIABLES src, dst
+RECURSIVE RemoveNone(_)
+RemoveNone(s) == IF s = <<>> THEN <<>>
+               ELSE IF Head(s) = 0
+                    THEN RemoveNone(Tail(s))
+                    ELSE <<Head(s)>> \o RemoveNone(Tail(s))
+Init == src = <<>> /\ dst = <<>>
+GrowSrc == Len(src) < 2 /\ src' = Append(src, 1) /\ UNCHANGED dst
+GrowDst == Len(dst) < 5 /\ dst' = Append(dst, 1) /\ UNCHANGED src
+Trim == Len(src) > 0 /\ src' = Tail(src) /\ UNCHANGED dst
+Copy == dst' = RemoveNone(src) /\ UNCHANGED src
+Next == GrowSrc \/ GrowDst \/ Trim \/ Copy
+Inv == Len(src) <= 2 /\ Len(dst) <= 5
+"#;
+
+#[test]
+fn filter_into_a_longer_destination_stays_correct() {
+    let h = Harness::new(&module("WiderDestination", WIDER_DESTINATION), "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(400);
+    h.run_random(&mut Rng::new(seed(0x0f06)), 300, &mut rep);
+    rep.assert_ok("wider destination");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}
+
+/// A `LET` in the kept expression hides the sequence parameter inside a
+/// separate definition body: `LET k == Len(s) IN k = 1` counts the remaining
+/// suffix, and `LET h == Head(s) IN h = "skip"` tests the element itself.
+/// Neither is a per-element filter, so the recursion must stay on the
+/// general path; a lowering that binds `s` to the element silently keeps the
+/// wrong elements on a sequence of strings.
+const LET_IN_PREDICATE: &str = r#"EXTENDS Naturals, Sequences
+VARIABLES q
+RECURSIVE KeepSuffixOne(_)
+KeepSuffixOne(s) == IF s = <<>>
+                    THEN <<>>
+                    ELSE IF (LET k == Len(s) IN k = 1)
+                         THEN <<Head(s)>> \o KeepSuffixOne(Tail(s))
+                         ELSE KeepSuffixOne(Tail(s))
+RECURSIVE DropSkip(_)
+DropSkip(s) == IF s = <<>> THEN <<>>
+               ELSE IF (LET h == Head(s) IN h = "skip")
+                    THEN DropSkip(Tail(s))
+                    ELSE <<Head(s)>> \o DropSkip(Tail(s))
+Init == q = <<>>
+Push == \E x \in {"a", "bb", "skip"} : Len(q) < 3 /\ q' = Append(q, x)
+Pop == Len(q) > 0 /\ q' = KeepSuffixOne(q)
+Drop == Len(q) > 0 /\ q' = DropSkip(q)
+Next == Push \/ Pop \/ Drop
+Inv == Len(q) <= 3
+"#;
+
+#[test]
+fn let_definitions_in_sequence_recursion_stay_correct() {
+    let h = Harness::new(&module("LetInPredicate", LET_IN_PREDICATE), "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(400);
+    h.run_random(&mut Rng::new(seed(0x0f07)), 300, &mut rep);
+    rep.assert_ok("LET in sequence recursion");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}
+
+/// `CONSTANT Head <- MyHead` replaces the standard `Head` for the model. A
+/// structural sequence recursion must keep that override (the interpreter
+/// evaluates `MyHead`), not the builtin `Head`: recognizing `H::Builtin`
+/// nodes and lowering them anyway would silently compile the builtin
+/// semantics.
+const OVERRIDDEN_HEAD: &str = r#"EXTENDS Naturals, Sequences
+VARIABLES q
+MyHead(s) == 0
+RECURSIVE ZeroAll(_)
+ZeroAll(s) == IF s = <<>> THEN <<>> ELSE <<Head(s)>> \o ZeroAll(Tail(s))
+Init == q = <<>>
+Grow == Len(q) < 2 /\ q' = Append(q, 1)
+Zero == Len(q) > 0 /\ q' = ZeroAll(q)
+Next == Grow \/ Zero
+"#;
+
+#[test]
+fn overridden_sequence_builtins_stay_on_the_general_path() {
+    let src = module("OverriddenHead", OVERRIDDEN_HEAD);
+    let h = Harness::new(&src, "INIT Init\nNEXT Next\nCONSTANT Head <- MyHead\n");
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    let mut rep: DiffReport = h.run_reachable(50);
+    h.run_random(&mut Rng::new(seed(0x0f08)), 50, &mut rep);
+    rep.assert_ok("overridden Head");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
+}

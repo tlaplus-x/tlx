@@ -209,3 +209,29 @@ fn a_prerun_that_ends_early_is_the_search() {
         assert_eq!(results(code, &out), results(compiled_code, &compiled), "{what}\n--- compiled search:\n{compiled}");
     }
 }
+
+/// The message set starts empty and three disjuncts add differently-shaped
+/// records. With the pre-run limited to the initial state (`TLX_PRERUN=1`)
+/// it only sees `{}`; the statically closed union arms seed the set's
+/// element shape, so the first record of any kind is no layout miss.
+const SEEDED_SPEC: &str = r#"---- MODULE Seed ----
+EXTENDS Naturals, FiniteSets
+VARIABLES msgs, n
+Init == msgs = {} /\ n = 0
+Join == n < 2 /\ msgs' = msgs \cup {[method |-> "join"]} /\ n' = n + 1
+Commit == n < 2 /\ msgs' = msgs \cup {[method |-> "commit", to |-> 0]} /\ n' = n + 1
+Publish == n < 2 /\ msgs' = msgs \cup {[method |-> "publish", id |-> 0]} /\ n' = n + 1
+Next == Join \/ Commit \/ Publish
+Inv == Cardinality(msgs) <= n
+====
+"#;
+
+#[test]
+fn static_union_arms_avoid_layout_misses_after_a_shallow_prerun() {
+    let dir = tlx_testkit::TempDir::with_spec("prerun", SEEDED_SPEC, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let out =
+        tlx_testkit::tlx!().args(["check", "Seed.tla", "-config", "Seed.cfg", "-compile"]).env("TLX_PRERUN", "1").dir(&dir).run().text();
+    assert!(out.contains("compile: pre-run:"), "{out}");
+    assert!(!out.contains("layout miss"), "the seeded shape missed a record arm:\n{out}");
+    assert!(out.contains("10 distinct states found"), "{out}");
+}

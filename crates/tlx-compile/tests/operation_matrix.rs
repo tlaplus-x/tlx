@@ -92,6 +92,28 @@ Next == Step \/ Reset
 Inv == x + y >= 0
 "#;
 
+/// `Head`/`Tail` structural recursion over a sequence: the iterative loops
+/// `lower/seq_rec.rs` emits (`SelectSeq`'s filter, a map's collect and the
+/// sum fold), all of which the native tiers run inline.
+const SEQ_RECURSION: &str = r#"EXTENDS Naturals, Sequences
+VARIABLES q, n
+RECURSIVE RemoveNone(_)
+RemoveNone(s) == CASE s = <<>> -> <<>>
+                   [] s /= <<>> -> IF Head(s) = 0
+                                     THEN RemoveNone(Tail(s))
+                                     ELSE <<Head(s)>> \o RemoveNone(Tail(s))
+RECURSIVE Double(_)
+Double(s) == IF s = <<>> THEN <<>>
+             ELSE <<2 * Head(s)>> \o Double(Tail(s))
+RECURSIVE Sum(_)
+Sum(s) == IF s = <<>> THEN 0 ELSE Head(s) + Sum(Tail(s))
+Init == q = <<>> /\ n = 0
+Push == \E x \in 0..3 : Len(q) < 3 /\ q' = Append(q, x) /\ n' = n + 1
+Pop == Len(q) > 0 /\ q' = RemoveNone(Tail(q)) /\ n' = n
+Next == Push \/ Pop
+Inv == Sum(q) >= 0 /\ Len(Double(q)) = Len(q)
+"#;
+
 /// A lookup on a function with a fixed domain: lowers to `Slice` on the
 /// encoded function, not to the map kinds (the negative control).
 const MAPCALL: &str = r#"EXTENDS Naturals, TLC
@@ -110,6 +132,8 @@ const MAP_MARKERS: &[&str] = &["MapGet", "MapPut", "MapBuild", "MapMerge"];
 const SORTED_MAP_MARKERS: &[&str] =
     &["SortedMapGet", "SortedMapMember", "SortedMapPut", "SortedMapBuild", "SortedMapMerge", "SortedMapDom", "SortedMapKeys"];
 const SET_MARKERS: &[&str] = &["BitMember", "BitSet", "BitSetOp", "BitCard", "Filter", "MapSet"];
+/// The sequence loop kinds a structural `Head`/`Tail` recursion lowers to.
+const SEQ_LOOP_MARKERS: &[&str] = &["SeqFilter", "Collect", "Fold", "SeqIndex", "IntRange"];
 /// Boxed/interpreted value kinds: the interpreter fallback inside the
 /// compiled tiers.
 const BOXED_MARKERS: &[&str] = &["ValOp", "Apply", "Interp", "ValField"];
@@ -165,6 +189,7 @@ fn cases() -> Vec<Case> {
         mk("sorted-map", SORTED_MAPS, None, SORTED_MAP_MARKERS, &[]),
         mk("map-slice", MAPCALL, None, MAP_MARKERS, &[]),
         mk("set", BITSETS, None, SET_MARKERS, &[]),
+        mk("seqrec", SEQ_RECURSION, None, SEQ_LOOP_MARKERS, &[]),
         mk("compose", COMPOSED, Some(vec![Shape::Int { lo: 0, hi: 4 }; 2]), COMPOSE_MARKERS, &[]),
         mk("dyn", BAG, Some(vec![Shape::Dyn, Shape::Int { lo: 0, hi: 9 }]), BOXED_MARKERS, &[]),
     ]
@@ -197,7 +222,7 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
 
     // The interpreter tiers (tree and the pre-resolved code) and the closure
     // executor lower and run every one of these families.
-    for name in ["ref", "map", "sorted-map", "set", "compose", "dyn"] {
+    for name in ["ref", "map", "sorted-map", "set", "seqrec", "compose", "dyn"] {
         let row = row_of(&rows, name);
         row.assert_lowered();
         row.assert_executed(Consumer::Closure);
@@ -210,8 +235,9 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
     ref_row.assert_executed(Consumer::Host);
     ref_row.assert_gap(Consumer::Unsupported);
 
-    // map, sorted-map, and set run inline in the native backend, with no host callback.
-    for name in ["map", "sorted-map", "set"] {
+    // map, sorted-map, set and the sequence loops run inline in the native
+    // backend, with no host callback.
+    for name in ["map", "sorted-map", "set", "seqrec"] {
         let r = cases.iter().find(|c| c.name == name).unwrap();
         let row = row_of(&rows, name);
         row.assert_executed(native(r.harness.backend));
