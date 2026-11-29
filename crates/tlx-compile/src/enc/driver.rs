@@ -862,21 +862,11 @@ fn migrate(m: &EncModel, c: ResumePoint<EState>, old: &Layout, workers: usize, s
     // returns `None`, `run_check` reclaims the partial allocations before
     // restarting from scratch.
     let _store_gc_guard = m.value_store().map(|s| s.0.enter_gc_scope());
+    let transcoder = tlx_layout::layout_tree::LayoutTranscoder::new(old, &m.layout);
     // An archived state (`words` in layout `old`, of depth `depth`) in the
     // layout of `m`: its words in `out`, its fingerprint.
     let reencode = |words: &[u64], depth: u32, out: &mut [u64]| -> Result<u64, tlx_runtime::ModelError> {
-        let s = m.migrate(
-            old,
-            &EState {
-                words: words.into(),
-                level: depth,
-                fp: 0,
-                #[cfg(debug_assertions)]
-                model: 0,
-            },
-        )?;
-        out.copy_from_slice(&s.words);
-        Ok(s.fp)
+        m.migrate_words(&transcoder, old, words, depth, out)
     };
     if n > SAMPLE {
         let k = SAMPLE.min(n);

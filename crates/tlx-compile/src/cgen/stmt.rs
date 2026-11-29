@@ -17,7 +17,15 @@ impl CGen<'_> {
             Stmt::Compose { .. } => return no("action composition uses the compiled executor"),
             Stmt::Stop => {}
             Stmt::Emit => match &self.emit_target {
-                Some((flag, label)) => writeln!(out, "{pad}{{ {flag} = 1; goto {label}; }}").unwrap(),
+                Some(super::EmitTarget::Flag { flag, label }) => writeln!(out, "{pad}{{ {flag} = 1; goto {label}; }}").unwrap(),
+                Some(super::EmitTarget::Then { flag, label, masks }) => {
+                    let idx = if masks.len() == 1 {
+                        0
+                    } else {
+                        masks.iter().position(|m| m == &self.assigned).expect("verified then assignment mask")
+                    };
+                    writeln!(out, "{pad}{{ {flag} = {}; goto {label}; }}", idx + 1).unwrap();
+                }
                 None => writeln!(out, "{pad}if (h->emit(cx, s1, 0)) return TLX_STOP;").unwrap(),
             },
             Stmt::Branches(bs) => {
@@ -41,23 +49,42 @@ impl CGen<'_> {
                 self.stmt(els, ind + 1, out)?;
                 writeln!(out, "{pad}}}").unwrap();
             }
-            Stmt::Then { first, assigned, rest } => {
+            Stmt::Then { first, paths } => {
                 let k = self.fresh();
                 let (flag, label) = (format!("jn{k}"), format!("jn{k}_done"));
                 writeln!(out, "{pad}{{ int {flag} = 0;").unwrap();
-                let saved = self.emit_target.replace((flag.clone(), label.clone()));
+                let masks: Vec<Vec<bool>> = paths.iter().map(|p| p.assigned.clone()).collect();
+                let saved = self.emit_target.replace(super::EmitTarget::Then { flag: flag.clone(), label: label.clone(), masks });
                 let r = self.stmt(first, ind + 1, out);
                 self.emit_target = saved;
                 r?;
-                writeln!(out, "{pad}{label}: ; if ({flag}) {{").unwrap();
-                let outer_assigned = self.assigned.clone();
-                for (a, b) in self.assigned.iter_mut().zip(assigned) {
-                    *a |= *b;
+                writeln!(out, "{pad}{label}: ;").unwrap();
+                if paths.len() == 1 {
+                    writeln!(out, "{pad}if ({flag}) {{").unwrap();
+                    let outer_assigned = self.assigned.clone();
+                    for (a, b) in self.assigned.iter_mut().zip(&paths[0].assigned) {
+                        *a |= *b;
+                    }
+                    let r = self.stmt(&paths[0].rest, ind + 1, out);
+                    self.assigned = outer_assigned;
+                    r?;
+                    writeln!(out, "{pad}}} }}").unwrap();
+                } else {
+                    writeln!(out, "{pad}switch ({flag}) {{").unwrap();
+                    for (idx, path) in paths.iter().enumerate() {
+                        writeln!(out, "{pad}  case {}: {{", idx + 1).unwrap();
+                        let outer_assigned = self.assigned.clone();
+                        for (a, b) in self.assigned.iter_mut().zip(&path.assigned) {
+                            *a |= *b;
+                        }
+                        let r = self.stmt(&path.rest, ind + 2, out);
+                        self.assigned = outer_assigned;
+                        r?;
+                        writeln!(out, "{pad}    break;").unwrap();
+                        writeln!(out, "{pad}  }}").unwrap();
+                    }
+                    writeln!(out, "{pad}}} }}").unwrap();
                 }
-                let r = self.stmt(rest, ind + 1, out);
-                self.assigned = outer_assigned;
-                r?;
-                writeln!(out, "{pad}}} }}").unwrap();
             }
             Stmt::Let { temp: t, value, body } => {
                 let v = self.expr(value)?;

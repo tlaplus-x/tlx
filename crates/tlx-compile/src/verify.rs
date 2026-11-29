@@ -57,8 +57,10 @@ struct Check<'a> {
     assigned: Vec<bool>,
     current: bool,
     partial: bool,
-    /// Inside `Stmt::Then::first`: every `Emit` must have assigned at least these variables.
-    emit_need: Option<Vec<bool>>,
+    /// Inside `Stmt::Then::first`: allowed assignment masks at `Emit`.
+    /// When a single mask is present, `Emit` must assign at least those
+    /// variables; with multiple masks, `Emit` must match one mask exactly.
+    emit_masks: Option<Vec<Vec<bool>>>,
     repeats: Vec<u32>,
 }
 
@@ -73,7 +75,7 @@ impl<'a> Check<'a> {
             assigned: vec![matches!(context, Context::Transition); t.var_sid.len()],
             current: !matches!(context, Context::Init),
             partial: matches!(context, Context::Value),
-            emit_need: None,
+            emit_masks: None,
             repeats: Vec::new(),
         };
         for &ty in temps {
@@ -699,11 +701,11 @@ impl<'a> Check<'a> {
                 same(e.ty, Ty::Bool)?;
                 let assigned = std::mem::replace(&mut self.assigned, vec![false; self.t.var_sid.len()]);
                 let partial = std::mem::replace(&mut self.partial, true);
-                let emit_need = self.emit_need.take();
+                let emit_masks = self.emit_masks.take();
                 let result = self.stmt(s);
                 self.assigned = assigned;
                 self.partial = partial;
-                self.emit_need = emit_need;
+                self.emit_masks = emit_masks;
                 result
             }
             Tuple(xs) => {
@@ -752,10 +754,11 @@ impl<'a> Check<'a> {
     fn stmt(&mut self, s: &Stmt) -> Result {
         match s {
             Stmt::Stop | Stmt::Error(_) => Ok(()),
-            Stmt::Emit => match &self.emit_need {
-                Some(need) => {
-                    require(need.iter().zip(&self.assigned).all(|(n, a)| !*n || *a), "then branch emits without required assignments")
+            Stmt::Emit => match &self.emit_masks {
+                Some(masks) if masks.len() == 1 => {
+                    require(masks[0].iter().zip(&self.assigned).all(|(n, a)| !*n || *a), "then branch emits without required assignments")
                 }
+                Some(masks) => require(masks.iter().any(|m| m == &self.assigned), "then branch emits with unexpected assignment mask"),
                 None => require(self.partial || self.assigned.iter().all(|x| *x), "emit with unassigned state variables"),
             },
             Stmt::Branches(bs) => {
@@ -773,22 +776,31 @@ impl<'a> Check<'a> {
                 self.stmt(then)?;
                 self.stmt(els)
             }
-            Stmt::Then { first, assigned, rest } => {
+            Stmt::Then { first, paths } => {
                 require(first.is_deterministic(), "non-deterministic statement before Then join")?;
-                require(assigned.len() == self.assigned.len(), "then assignment mask length")?;
+                require(!paths.is_empty(), "then without continuation paths")?;
+                let mut masks = Vec::with_capacity(paths.len());
+                for path in paths {
+                    require(path.assigned.len() == self.assigned.len(), "then assignment mask length")?;
+                    require(!masks.contains(&path.assigned), "duplicate then assignment mask")?;
+                    masks.push(path.assigned.clone());
+                }
                 let outer_partial = std::mem::replace(&mut self.partial, true);
-                let outer_need = self.emit_need.replace(assigned.clone());
+                let outer_masks = self.emit_masks.replace(masks);
                 let first_res = self.stmt(first);
                 self.partial = outer_partial;
-                self.emit_need = outer_need;
+                self.emit_masks = outer_masks;
                 first_res?;
-                let outer_assigned = self.assigned.clone();
-                for (a, b) in self.assigned.iter_mut().zip(assigned) {
-                    *a |= *b;
+                for path in paths {
+                    let outer_assigned = self.assigned.clone();
+                    for (a, b) in self.assigned.iter_mut().zip(&path.assigned) {
+                        *a |= *b;
+                    }
+                    let rest_res = self.stmt(&path.rest);
+                    self.assigned = outer_assigned;
+                    rest_res?;
                 }
-                let rest_res = self.stmt(rest);
-                self.assigned = outer_assigned;
-                rest_res
+                Ok(())
             }
             Stmt::Let { temp, value, body } => {
                 self.expr(value)?;
@@ -825,11 +837,11 @@ impl<'a> Check<'a> {
                 require(second.emitted_assignments(self.assigned.len()).as_ref() == Some(&masks), "composition assignment mask mismatch")?;
                 let outer = std::mem::replace(&mut self.assigned, vec![false; self.t.var_sid.len()]);
                 let partial = std::mem::replace(&mut self.partial, true);
-                let emit_need = self.emit_need.take();
+                let emit_masks = self.emit_masks.take();
                 let result = self.stmt(first).and_then(|_| self.stmt(second));
                 self.assigned = outer;
                 self.partial = partial;
-                self.emit_need = emit_need;
+                self.emit_masks = emit_masks;
                 result?;
                 for path in paths {
                     let outer = self.assigned.clone();

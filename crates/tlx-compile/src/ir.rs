@@ -588,10 +588,11 @@ pub enum Stmt {
     Guard { cond: Expr, then: Box<Stmt> },
     /// Evaluate `cond` once and run `then` if true, else `els`.
     If { cond: Expr, then: Box<Stmt>, els: Box<Stmt> },
-    /// Run deterministic `first` (at most one `Emit`, guaranteeing `assigned`
-    /// are set at every `Emit`), then run `rest` with `s1` carrying those
-    /// assignments. Factors CPS join points without duplicating `rest`.
-    Then { first: Box<Stmt>, assigned: Vec<bool>, rest: Box<Stmt> },
+    /// Run deterministic `first` (at most one `Emit`). Each `Emit` in `first`
+    /// selects the matching entry of `paths` by its static assignment mask,
+    /// then runs that path's `rest` with `s1` carrying those assignments.
+    /// Factors CPS join points without duplicating `rest` per syntactic branch.
+    Then { first: Box<Stmt>, paths: Vec<ComposePath> },
     /// Bind `temp` and continue.
     Let { temp: Temp, value: Expr, body: Box<Stmt> },
     /// For each element of `set` bind `bind`, run `body`. Elements come in
@@ -888,7 +889,7 @@ impl Stmt {
             Stmt::Stop | Stmt::Emit | Stmt::Error(_) => true,
             Stmt::Guard { then, .. } | Stmt::Let { body: then, .. } | Stmt::Assign { body: then, .. } => then.is_deterministic(),
             Stmt::If { then, els, .. } => then.is_deterministic() && els.is_deterministic(),
-            Stmt::Then { first, rest, .. } => first.is_deterministic() && rest.is_deterministic(),
+            Stmt::Then { first, paths } => first.is_deterministic() && paths.iter().all(|p| p.rest.is_deterministic()),
             Stmt::Branches(_) | Stmt::ForEach { .. } | Stmt::Repeat { .. } | Stmt::Count(_) | Stmt::Compose { .. } => false,
         }
     }
@@ -950,9 +951,11 @@ impl Stmt {
                 f(then);
                 f(els);
             }
-            Stmt::Then { first, rest, .. } => {
+            Stmt::Then { first, paths } => {
                 f(first);
-                f(rest);
+                for path in paths {
+                    f(&mut path.rest);
+                }
             }
             Stmt::Compose { first, second, paths, .. } => {
                 f(first);
@@ -997,21 +1000,29 @@ impl Stmt {
                     mask[*var as usize] = old;
                     ok
                 }
-                Stmt::Then { first, assigned, rest } => {
-                    if assigned.len() != mask.len() {
-                        return false;
-                    }
+                Stmt::Then { first, paths } => {
                     let Some(first_masks) = first.emitted_assignments_from(mask) else { return false };
                     if first_masks.is_empty() {
                         return true;
                     }
                     let old = mask.to_vec();
-                    for (a, b) in mask.iter_mut().zip(assigned) {
-                        *a |= *b;
+                    for path in paths {
+                        if path.assigned.len() != mask.len() {
+                            return false;
+                        }
+                        if paths.len() > 1 && !first_masks.iter().any(|m| m == &path.assigned) {
+                            continue;
+                        }
+                        for (a, b) in mask.iter_mut().zip(&path.assigned) {
+                            *a |= *b;
+                        }
+                        let ok = walk(&path.rest, mask, out);
+                        mask.copy_from_slice(&old);
+                        if !ok {
+                            return false;
+                        }
                     }
-                    let ok = walk(rest, mask, out);
-                    mask.copy_from_slice(&old);
-                    ok
+                    true
                 }
                 Stmt::Compose { paths, .. } => {
                     let old = mask.to_vec();
@@ -1041,6 +1052,23 @@ impl Stmt {
         walk(self, &mut mask, &mut out).then_some(out)
     }
 
+    /// Number of `Stmt::Emit` leaves that propagate out of `self` (excluding
+    /// emits consumed internally by nested `Then::first` or `Compose`).
+    pub fn outer_emit_count(&self) -> usize {
+        match self {
+            Stmt::Emit => 1,
+            Stmt::Stop | Stmt::Error(_) | Stmt::Count(_) => 0,
+            Stmt::Branches(bs) => bs.iter().map(Stmt::outer_emit_count).sum(),
+            Stmt::Guard { then: b, .. }
+            | Stmt::Let { body: b, .. }
+            | Stmt::ForEach { body: b, .. }
+            | Stmt::Assign { body: b, .. }
+            | Stmt::Repeat { rest: b, .. } => b.outer_emit_count(),
+            Stmt::If { then, els, .. } => then.outer_emit_count() + els.outer_emit_count(),
+            Stmt::Then { paths, .. } | Stmt::Compose { paths, .. } => paths.iter().map(|p| p.rest.outer_emit_count()).sum(),
+        }
+    }
+
     /// Call `f` on every direct sub-statement (in order).
     pub fn for_each_sub_stmt(&self, f: &mut dyn FnMut(&Stmt)) {
         match self {
@@ -1051,9 +1079,11 @@ impl Stmt {
                 f(then);
                 f(els);
             }
-            Stmt::Then { first, rest, .. } => {
+            Stmt::Then { first, paths } => {
                 f(first);
-                f(rest);
+                for path in paths {
+                    f(&path.rest);
+                }
             }
             Stmt::Compose { first, second, paths, .. } => {
                 f(first);

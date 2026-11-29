@@ -380,11 +380,13 @@ impl Gen<'_, '_, '_> {
                 let (j, r) = self.join();
                 let saved_s1 = std::mem::replace(&mut self.s1, sp);
                 let saved_en = std::mem::replace(&mut self.in_enabled, true);
-                let saved_target = self.emit_target.replace((j, true));
+                let saved_target = self.emit_target.replace(super::gen::EmitTarget::Enabled(j));
+                let saved_assigned = std::mem::replace(&mut self.assigned, vec![false; self.cx.ty.layout.vars.len()]);
                 let res = self.stmt(s);
                 self.s1 = saved_s1;
                 self.in_enabled = saved_en;
                 self.emit_target = saved_target;
+                self.assigned = saved_assigned;
                 res?;
                 let z = self.iconst(0);
                 self.b.ins().jump(j, &[z.into()]);

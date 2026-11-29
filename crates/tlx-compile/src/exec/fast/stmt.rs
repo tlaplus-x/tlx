@@ -468,10 +468,20 @@ impl Compiler<'_> {
                 let els = self.stmt(els)?;
                 Box::new(move |fx, emit| if c(fx)? { then(fx, emit) } else { els(fx, emit) })
             }
-            Stmt::Then { first, rest, .. } => {
+            Stmt::Then { first, paths } => {
                 let first = self.stmt(first)?;
-                let rest = self.stmt(rest)?;
-                Box::new(move |fx, emit| first(fx, &mut |fx| rest(fx, emit)))
+                if paths.len() == 1 {
+                    let rest = self.stmt(&paths[0].rest)?;
+                    Box::new(move |fx, emit| first(fx, &mut |fx| rest(fx, emit)))
+                } else {
+                    let paths = paths.iter().map(|p| Ok((p.assigned.clone(), self.stmt(&p.rest)?))).collect::<C<Vec<_>>>()?;
+                    Box::new(move |fx, emit| {
+                        first(fx, &mut |fx| {
+                            let (_, rest) = paths.iter().find(|(mask, _)| mask == &fx.assigned).expect("verified then assignment mask");
+                            rest(fx, emit)
+                        })
+                    })
+                }
             }
             Stmt::Let { temp, value, body } => {
                 let code = self.expr(value)?;

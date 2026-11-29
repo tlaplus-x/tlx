@@ -13,12 +13,15 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 mod order;
+mod transcode;
+
+pub use transcode::{transcode, transcode_unchecked, LayoutTranscoder, NodeTranscoder};
 
 use crate::dynval;
 use crate::layout::{same_domain, sorted_set, FieldLayout, FieldLoc, MapDims, Miss, SlotLayout};
 use crate::shape::{
     binom, fcn_dom_exact_eq, fcn_dom_matches_exact, fcn_dom_matches_record, fcn_dom_matches_tuple, fcn_key_at, fit_repr, force,
-    match_fcn_keys_exact, set_elems, set_len, values_exact_eq, FcnWitness, Shape, MAX_BITSET_UNIVERSE,
+    match_fcn_keys_exact, set_elems, set_len, FcnWitness, Shape, MAX_BITSET_UNIVERSE,
 };
 use tlx_value::{FcnDom, Sym, Value};
 
@@ -1150,154 +1153,6 @@ impl LayoutNode {
                 }
             }
             Kind::Never | Kind::Dyn | Kind::Ref(_) => unreachable!("unrank: shape without finite universe"),
-        }
-    }
-}
-
-/// Re-encode the encoding `src` of a value of layout `old` as layout `new`
-/// into `dst` (zeroed): word by word where the encodings correspond (equal
-/// shapes, shifted integer ranges, the same structure around them), else
-/// through the value. False if the value does not fit `new`.
-pub fn transcode(old: &LayoutNode, new: &LayoutNode, src: &[u64], dst: &mut [u64]) -> bool {
-    // SAFETY: the false instantiation checks handles before materializing them.
-    unsafe { transcode_impl::<false>(old, new, src, dst) }
-}
-
-/// Transcode a trusted value, preserving its valid Dyn handles.
-///
-/// # Safety
-/// `src` must satisfy `old.decode_unchecked`'s valid-encoding and publication
-/// contract. The destination must have space for `new.words()` words.
-pub unsafe fn transcode_unchecked(old: &LayoutNode, new: &LayoutNode, src: &[u64], dst: &mut [u64]) -> bool {
-    // SAFETY: the caller guarantees the original active payloads are valid.
-    unsafe { transcode_impl::<true>(old, new, src, dst) }
-}
-
-unsafe fn transcode_impl<const TRUSTED: bool>(old: &LayoutNode, new: &LayoutNode, src: &[u64], dst: &mut [u64]) -> bool {
-    // SAFETY: recursive active slots inherit the trusted contract, or the
-    // false instantiation uses checked decoding when materializing a value.
-    unsafe {
-        if old == new {
-            let w = new.words;
-            dst[..w].copy_from_slice(&src[..w]);
-            return true;
-        }
-        match (&old.kind, &new.kind) {
-            (Kind::Int { lo: l0, .. }, Kind::Int { lo: l1, hi: h1 }) => {
-                let v = l0.wrapping_add(src[0] as i64);
-                dst[0] = v.wrapping_sub(*l1) as u64;
-                *l1 <= v && v <= *h1
-            }
-            (
-                Kind::Fcn { dom: d0, range: r0, slot: s0, witness: w0, key_variants: kv0 },
-                Kind::Fcn { dom: d1, range: r1, slot: s1, witness: w1, key_variants: kv1 },
-            ) if kv0.is_empty() && kv1.is_empty() && values_exact_eq(d0, d1) && (w0 == w1 || *w1 == FcnWitness::Dynamic) => {
-                if !(0..d0.len()).all(|i| transcode_field::<TRUSTED>(r0, src, s0.loc(0, i), r1, dst, s1.loc(0, i))) {
-                    return false;
-                }
-                if *w1 == FcnWitness::Dynamic {
-                    dst[s1.array_words(d1.len())] = match w0 {
-                        FcnWitness::Dynamic => src[s0.array_words(d0.len())],
-                        FcnWitness::Enumerated => 1,
-                        FcnWitness::Interval => 0,
-                    };
-                }
-                true
-            }
-            (Kind::Record { fields: f0, .. }, Kind::Record { fields: f1, .. })
-                if f0.len() == f1.len() && f0.iter().zip(f1.iter()).all(|(a, b)| a.0 == b.0) =>
-            {
-                f0.iter().zip(f1.iter()).all(|(a, b)| transcode_field::<TRUSTED>(&a.1, src, a.2, &b.1, dst, b.2))
-            }
-            (Kind::Tuple { elems: t0, .. }, Kind::Tuple { elems: t1, .. }) if t0.len() == t1.len() => {
-                t0.iter().zip(t1.iter()).all(|(a, b)| transcode_field::<TRUSTED>(&a.0, src, a.1, &b.0, dst, b.1))
-            }
-            (Kind::Seq { elem: e0, slot: s0, .. }, Kind::Seq { elem: e1, max_len, slot: s1, .. }) => {
-                let n = src[0] as usize;
-                dst[0] = src[0];
-                n <= *max_len && (0..n).all(|i| transcode_field::<TRUSTED>(e0, src, s0.loc(1, i), e1, dst, s1.loc(1, i)))
-            }
-            // Maps on the same keys, or on integer ranges: each present slot.
-            (
-                Kind::Map { key: k0, range: r0, universe: u0, dims: d0, witness: w0 },
-                Kind::Map { key: k1, range: r1, universe: u1, dims: d1, witness: w1 },
-            ) if (w0 == w1 || *w1 == FcnWitness::Dynamic)
-                && (k0 == k1 || matches!((&k0.kind, &k1.kind), (Kind::Int { .. }, Kind::Int { .. }))) =>
-            {
-                // Rank in the new universe of the key of rank `r` in the old one.
-                let shift = match (&k0.kind, &k1.kind) {
-                    (Kind::Int { lo: l0, .. }, Kind::Int { lo: l1, .. }) => l0 - l1,
-                    _ => 0,
-                };
-                for r in 0..*u0 as usize {
-                    if src[r / 64] >> (r % 64) & 1 == 1 {
-                        let Some(q) = usize::try_from(r as i64 + shift).ok().filter(|&q| (q as u64) < *u1) else { return false };
-                        dst[q / 64] |= 1 << (q % 64);
-                        if !transcode_field::<TRUSTED>(r0, src, d0.slot_loc(r), r1, dst, d1.slot_loc(q)) {
-                            return false;
-                        }
-                    }
-                }
-                if *w1 == FcnWitness::Dynamic {
-                    dst[d1.words()] = match w0 {
-                        FcnWitness::Dynamic => src[d0.words()],
-                        FcnWitness::Enumerated => 1,
-                        FcnWitness::Interval => 0,
-                    };
-                }
-                true
-            }
-            // Sets of the same elements: the same bitset, or the same sorted
-            // elements with another maximal cardinality (which a bitset must
-            // respect too, as `encode` checks).
-            (Kind::Set { elem: e0, bitset, .. }, Kind::Set { elem: e1, max_card, .. }) if e0 == e1 => match bitset {
-                Some(n) => {
-                    let w = n.div_ceil(64) as usize;
-                    dst[..w].copy_from_slice(&src[..w]);
-                    src[..w].iter().map(|x| x.count_ones() as usize).sum::<usize>() <= *max_card
-                }
-                None => {
-                    let w = 1 + src[0] as usize * e0.words;
-                    dst[..w].copy_from_slice(&src[..w]);
-                    src[0] as usize <= *max_card
-                }
-            },
-            _ => new.encode(&if TRUSTED { old.decode_unchecked(src) } else { old.decode(src) }, dst).is_ok(),
-        }
-    }
-}
-
-/// Transcode a single child slot (word-aligned or bit-packed) inside a zeroed
-/// composite destination `dst`.
-unsafe fn transcode_field<const TRUSTED: bool>(
-    old: &LayoutNode,
-    src: &[u64],
-    old_loc: FieldLoc,
-    new: &LayoutNode,
-    dst: &mut [u64],
-    new_loc: FieldLoc,
-) -> bool {
-    // SAFETY: active child slots inherit `transcode_impl`'s contract; packed
-    // bitfields are always scalars (never Dyn/Ref handles).
-    unsafe {
-        let src_tmp;
-        let src_slice = match old_loc {
-            FieldLoc::Words(o0) => &src[o0..],
-            FieldLoc::Bits(p0) => {
-                src_tmp = [p0.extract(src)];
-                &src_tmp[..]
-            }
-        };
-        match new_loc {
-            FieldLoc::Words(o1) => transcode_impl::<TRUSTED>(old, new, src_slice, &mut dst[o1..]),
-            FieldLoc::Bits(p1) => {
-                let mut d_buf = [0u64];
-                if !transcode_impl::<TRUSTED>(old, new, src_slice, &mut d_buf) {
-                    return false;
-                }
-                p1.set_zeroed(dst, d_buf[0]);
-                true
-            }
         }
     }
 }

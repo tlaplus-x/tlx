@@ -64,6 +64,15 @@ pub struct Library {
     pub plan: NativePlan,
 }
 
+/// Where `Stmt::Emit` transfers control when redirected away from `h->emit`.
+pub(super) enum EmitTarget {
+    /// Inside `ENABLED`: set flag to 1 and jump to label.
+    Flag { flag: String, label: String },
+    /// Inside `Stmt::Then::first`: set flag to `path_index + 1` (matched by
+    /// the current static `assigned` mask) and jump to label.
+    Then { flag: String, label: String, masks: Vec<Vec<bool>> },
+}
+
 /// Generates one C translation unit.
 pub struct CGen<'a> {
     ty: &'a Typing,
@@ -85,8 +94,8 @@ pub struct CGen<'a> {
     temps: Vec<Ty>,
     /// Inside `ENABLED`: regions see the local scratch next state.
     in_enabled: bool,
-    /// Redirect `Stmt::Emit` to `{ flag = 1; goto label; }` (inside `ENABLED` or `Stmt::Then::first`).
-    emit_target: Option<(String, String)>,
+    /// Redirect `Stmt::Emit` inside `ENABLED` or `Stmt::Then::first`.
+    emit_target: Option<EmitTarget>,
     /// Which compiled functions (`Typing::funcs`) are native.
     fn_native: Vec<bool>,
     /// Generating the body of a compiled function.

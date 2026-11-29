@@ -29,13 +29,19 @@ impl Gen<'_, '_, '_> {
         match s {
             Stmt::Compose { .. } => return no("action composition uses the compiled executor"),
             Stmt::Stop => {}
-            Stmt::Emit => match self.emit_target {
-                Some((done, true)) => {
+            Stmt::Emit => match &self.emit_target {
+                Some(super::gen::EmitTarget::Enabled(done)) => {
+                    let done = *done;
                     let one = self.iconst(1);
                     self.b.ins().jump(done, &[one.into()]);
                     self.dead();
                 }
-                Some((done, false)) => {
+                Some(super::gen::EmitTarget::Then(targets)) => {
+                    let done = if targets.len() == 1 {
+                        targets[0].1
+                    } else {
+                        targets.iter().find(|(m, _)| m == &self.assigned).expect("verified then assignment mask").1
+                    };
                     self.b.ins().jump(done, &[]);
                     self.dead();
                 }
@@ -67,17 +73,27 @@ impl Gen<'_, '_, '_> {
                 self.b.ins().jump(after, &[]);
                 self.switch(after);
             }
-            Stmt::Then { first, rest, .. } => {
-                let join = self.b.create_block();
+            Stmt::Then { first, paths } => {
+                let targets: Vec<(Vec<bool>, cranelift_codegen::ir::Block)> =
+                    paths.iter().map(|p| (p.assigned.clone(), self.b.create_block())).collect();
+                let joins: Vec<cranelift_codegen::ir::Block> = targets.iter().map(|(_, blk)| *blk).collect();
                 let after = self.b.create_block();
-                let saved = self.emit_target.replace((join, false));
+                let saved = self.emit_target.replace(super::gen::EmitTarget::Then(targets));
                 let res = self.stmt(first);
                 self.emit_target = saved;
                 res?;
                 self.b.ins().jump(after, &[]);
-                self.switch(join);
-                self.stmt(rest)?;
-                self.b.ins().jump(after, &[]);
+                for (join, path) in joins.into_iter().zip(paths) {
+                    self.switch(join);
+                    let outer_assigned = self.assigned.clone();
+                    for (a, b) in self.assigned.iter_mut().zip(&path.assigned) {
+                        *a |= *b;
+                    }
+                    let res = self.stmt(&path.rest);
+                    self.assigned = outer_assigned;
+                    res?;
+                    self.b.ins().jump(after, &[]);
+                }
                 self.switch(after);
             }
             Stmt::Let { temp, value, body } => {
@@ -139,7 +155,10 @@ impl Gen<'_, '_, '_> {
                     let dst = self.var_ptr(s1, i);
                     self.copy(dst, src, n);
                 }
-                self.stmt(body)?;
+                let was = std::mem::replace(&mut self.assigned[i], true);
+                let res = self.stmt(body);
+                self.assigned[i] = was;
+                res?;
             }
             Stmt::Error(_) => self.fail(),
             Stmt::Count(id) => {

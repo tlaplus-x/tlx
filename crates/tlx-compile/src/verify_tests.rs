@@ -464,16 +464,40 @@ fn sorted_member_of_a_constant_word_array() {
 fn if_and_then_stmt_contracts() {
     let t = typing();
     let assign0 = |body| Stmt::Assign { var: 0, value: int(), body: Box::new(body) };
+    let path = |assigned, rest| ComposePath { assigned, rest };
     let ok = ActionFn {
         name: "then_ok".into(),
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(assign0(Stmt::Emit)) }),
-            assigned: vec![true],
-            rest: Box::new(Stmt::Emit),
+            paths: vec![path(vec![true], Stmt::Emit)],
         },
     };
     super::action(&t, &ok, Context::Action).unwrap();
+
+    // Multi-mask `Then` with distinct masks is accepted.
+    let multi_ok = ActionFn {
+        name: "then_multi_ok".into(),
+        temps: vec![],
+        body: Stmt::Then {
+            first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(Stmt::Emit) }),
+            paths: vec![path(vec![true], Stmt::Emit), path(vec![false], assign0(Stmt::Emit))],
+        },
+    };
+    super::action(&t, &multi_ok, Context::Action).unwrap();
+
+    // Duplicate masks in `Then` are rejected.
+    let dup_mask = ActionFn {
+        name: "then_dup_mask".into(),
+        temps: vec![],
+        body: Stmt::Then { first: Box::new(assign0(Stmt::Emit)), paths: vec![path(vec![true], Stmt::Emit), path(vec![true], Stmt::Emit)] },
+    };
+    assert!(super::action(&t, &dup_mask, Context::Action).unwrap_err().contains("duplicate"));
+
+    // Empty paths in `Then` are rejected.
+    let empty_paths =
+        ActionFn { name: "then_empty".into(), temps: vec![], body: Stmt::Then { first: Box::new(Stmt::Stop), paths: vec![] } };
+    assert!(super::action(&t, &empty_paths, Context::Action).unwrap_err().contains("without continuation"));
 
     // Non-deterministic `first` is rejected.
     let nondet = ActionFn {
@@ -481,8 +505,7 @@ fn if_and_then_stmt_contracts() {
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::Branches(vec![assign0(Stmt::Emit), assign0(Stmt::Emit)])),
-            assigned: vec![true],
-            rest: Box::new(Stmt::Emit),
+            paths: vec![path(vec![true], Stmt::Emit)],
         },
     };
     assert!(super::action(&t, &nondet, Context::Action).unwrap_err().contains("deterministic"));
@@ -491,7 +514,7 @@ fn if_and_then_stmt_contracts() {
     let bad_mask = ActionFn {
         name: "then_mask_len".into(),
         temps: vec![],
-        body: Stmt::Then { first: Box::new(assign0(Stmt::Emit)), assigned: vec![], rest: Box::new(Stmt::Emit) },
+        body: Stmt::Then { first: Box::new(assign0(Stmt::Emit)), paths: vec![path(vec![], Stmt::Emit)] },
     };
     assert!(super::action(&t, &bad_mask, Context::Action).unwrap_err().contains("mask length"));
 
@@ -501,8 +524,7 @@ fn if_and_then_stmt_contracts() {
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(Stmt::Emit) }),
-            assigned: vec![true],
-            rest: Box::new(Stmt::Emit),
+            paths: vec![path(vec![true], Stmt::Emit)],
         },
     };
     assert!(super::action(&t, &missing_assign, Context::Action).unwrap_err().contains("required assignments"));
@@ -513,8 +535,7 @@ fn if_and_then_stmt_contracts() {
         temps: vec![Ty::Bool],
         body: Stmt::Then {
             first: Box::new(Stmt::Let { temp: 0, value: boolean(), body: Box::new(assign0(Stmt::Emit)) }),
-            assigned: vec![true],
-            rest: Box::new(Stmt::Guard { cond: Expr::new(Ty::Bool, ExprKind::Temp(0)), then: Box::new(Stmt::Emit) }),
+            paths: vec![path(vec![true], Stmt::Guard { cond: Expr::new(Ty::Bool, ExprKind::Temp(0)), then: Box::new(Stmt::Emit) })],
         },
     };
     assert!(super::action(&t, &leaked_temp, Context::Action).unwrap_err().contains("outside its definition scope"));
