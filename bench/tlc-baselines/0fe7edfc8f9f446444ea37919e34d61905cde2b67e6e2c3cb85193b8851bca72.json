@@ -1,0 +1,172 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "f4f1d8d28d377ccaa7f689702debd9cac0dce699e01951707012fb9194ceae1d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/paxosstore/TPaxos_p2_v2_n2",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "f4f1d8d28d377ccaa7f689702debd9cac0dce699e01951707012fb9194ceae1d",
+    "counts": {
+      "depth": 20,
+      "distinct": 15845,
+      "generated": 55173,
+      "result": "success"
+    },
+    "date": "2026-11-29 22:42:12",
+    "id": "59fb8cea95b6779c89b2ef77",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 10.645,
+      "instructions": null,
+      "rss_mib": 444.6,
+      "wall_s": 1.124
+    },
+    "mode": "-tlc",
+    "model": "ext/paxosstore/TPaxos_p2_v2_n2",
+    "provenance": {
+      "count_problems": [],
+      "legacy": false,
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "sample_spread": {
+        "cpu_s": 0.06378581493658982,
+        "wall_s": 0.046263345195729375
+      },
+      "source": "bench/tlc-baselines/0fe7edfc8f9f446444ea37919e34d61905cde2b67e6e2c3cb85193b8851bca72.json"
+    },
+    "raw_result": {
+      "aggregation": "median",
+      "count_problems": [],
+      "cpu_s": 10.645,
+      "depth": 20,
+      "distinct": 15845,
+      "exit": 0,
+      "finished_s": 1.048,
+      "generated": 55173,
+      "init": 1,
+      "left": 0,
+      "load": [
+        13.78,
+        13.78
+      ],
+      "maxrss_mib": 444.6,
+      "result": "success",
+      "sample_spread": {
+        "cpu_s": 0.06378581493658982,
+        "wall_s": 0.046263345195729375
+      },
+      "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_repetitions": 3,
+      "tlc_samples": [
+        {
+          "cpu_s": 10.351,
+          "depth": 20,
+          "distinct": 15845,
+          "exit": 0,
+          "finished_s": 0.995,
+          "generated": 55173,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.77,
+            13.77
+          ],
+          "maxrss_mib": 444.6,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 1.1
+        },
+        {
+          "cpu_s": 10.645,
+          "depth": 20,
+          "distinct": 15845,
+          "exit": 0,
+          "finished_s": 1.02,
+          "generated": 55173,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.77,
+            13.78
+          ],
+          "maxrss_mib": 441.1,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 1.124
+        },
+        {
+          "cpu_s": 11.03,
+          "depth": 20,
+          "distinct": 15845,
+          "exit": 0,
+          "finished_s": 1.048,
+          "generated": 55173,
+          "init": 1,
+          "left": 0,
+          "load": [
+            13.78,
+            13.78
+          ],
+          "maxrss_mib": 446.4,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 1.152
+        }
+      ],
+      "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+      "wall_s": 1.124
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        10.351,
+        10.645,
+        11.03
+      ],
+      "wall_s": [
+        1.1,
+        1.124,
+        1.152
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

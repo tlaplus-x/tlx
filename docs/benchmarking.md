@@ -11,10 +11,14 @@ local reduced runs are diagnostics, and a shared machine is never loaded artific
 
 ## 1. Benchmarks: `scripts/bench.py`
 
-The public performance report is [performance.md](performance.md), generated only from the
+The public performance report is [performance.md](performance.md), paired with its generated SVG
+summary chart [assets/performance.svg](assets/performance.svg); both are generated only from the
 measurements in the current benchmark store (`bench/records/`, section 6.2), which ships with
-the sources. Record via the suite, never ad hoc. Benchmarks of record run on the cloud; local
-reduced runs are diagnostics. Use release binaries.
+the sources. All repository charts use scholarly paper style (`scripts/benchmarking/chart.py`:
+serif typography, open left/bottom axes with outward major/minor ticks, muted print-safe colors
+with hatching for grayscale readability, and `(a)`/`(b)` subfigure captions). Record via the
+suite, never ad hoc. Benchmarks of record run on the cloud; local reduced runs are diagnostics.
+Use release binaries.
 
 ```sh
 python3 scripts/bench.py suite-check --oracle
@@ -24,8 +28,8 @@ python3 scripts/bench.py report
 python3 scripts/bench.py report --check
 ```
 
-The fixed report covers default end-to-end runs, compiled execution, external industrial
-models, liveness, trace replay, worker scaling, memory pressure and the interpreter. It lists
+The fixed report covers default end-to-end runs (with paired `1w` and `16w` suites), external industrial
+models, liveness, trace replay, worker scaling, memory pressure, and the interpreter. It lists
 missing modes and missing/stale TLC baselines. Every number is named by the record behind it:
 the Evidence column carries that record's revision, instance, date and store file, as text
 as a link that resolves in a fresh clone (section 6.2); unknown provenance stays unknown. The
@@ -318,7 +322,9 @@ recorded revision on the same instance, records the result and fails on a regres
 
 **The manifest** (`bench/suite.json`, checked by `bench.py suite-check [--oracle]` and the unit
 tests): per model its size class (`small`, `medium`, `large`; `huge` runs only with `--sizes all`),
-the runs (`default`, `compile`, `interp` or `tlc`, worker counts, optional arguments and cgroup limits), a
+the runs (`default`, `interp`, or `tlc` — standalone `compile` suite runs are deprecated because
+`default` already runs the compiled tier; `1w` and `16w` default runs cover the same models within
+each suite outside single-worker trace validation — worker counts, optional arguments and cgroup limits), a
 timeout and the expected counts (`result`, and for a successful search `distinct`, `generated`,
 `depth`) with their source: `tlc-oracle` (TLC's 1-worker result under `corpus/out`, checked by
 `suite-check --oracle`), `tlc-bench` (counts TLC confirmed in the scaling and liveness records),
@@ -396,10 +402,10 @@ baseline row. Section 1 describes how the report pairs the two.
   `--instance-type` if planning off-host) to inspect the filtered, sliced and ordered run list without
   building or running `tlx`.
 
-Use `bench.py suite --modes compile` to select only compiled entries when a manifest
-also contains default-mode runs. The CCF and MongoDB compiled entries pass `-tlc`
-so their pinned counts remain comparable when automatic symmetry changes default
-mode. For matching region profiles, pass `bench.py profile --extra=-tlc`.
+Standalone `-compile` suite runs are deprecated (`default` mode already runs the compiled tier, and
+`bench/suite.json` schedules paired `1w` and `16w` `default` runs instead); use `--workers 1` or
+`--workers 16` to select a worker count, and `--with-tlc-companion` when exact-count `-tlc` twins
+are needed. For matching region profiles, pass `bench.py profile --extra=-tlc`.
 When profiling an existing binary with `--bin`, pass `--bin-rev REV` to record
 its revision; otherwise that revision remains unknown, independently of the
 checkout running the profiler. Full per-worker `.stats.json` files retain region
@@ -431,7 +437,7 @@ hit rates, the load and the sample ranges alongside the medians.
 ```sh
 python3 scripts/bench.py track            # HEAD, A/B against the previous recorded revision, Tencent spot
 python3 scripts/bench.py track --dry-run  # print the cloud_verify.py command
-git add bench/report-policy.json docs/performance.md
+git add bench/report-policy.json docs/performance.md docs/assets/performance.svg
 git commit -m "bench: refresh generated performance report"
 ```
 
@@ -551,7 +557,8 @@ count in `bench/report-policy.json`.
 
 `scripts/doccheck.py` calls `bench_records.check(..., sources=False)`, validating every stored
 record and baseline key in `bench/records/` and `bench/tlc-baselines/`, checking that
-`docs/performance.md` matches a fresh render from `bench/report-policy.json` and `bench/suite.json`,
+`docs/performance.md` and `docs/assets/performance.svg` match a fresh render from
+`bench/report-policy.json` and `bench/suite.json`,
 and rejecting ad hoc Markdown under `bench/` (outside `bench/README.md`). `python3 scripts/bench.py report --check`
 runs `bench_records.check(..., sources=True)`, which additionally checks source locators — re-deriving
 any present raw sources and verifying archived source digests when an archive inventory is present —
@@ -618,6 +625,8 @@ of its own rather than a subdirectory's worth of churn. Every reader takes both.
 
 The source repository publishes the current benchmark inputs, `bench/records/`,
 `bench/tlc-baselines/`, embedded samples, environment evidence and `bench/report-policy.json`.
+Historical standalone `-compile` records remain in `bench/records/` for provenance only (they are
+no longer scheduled in `bench/suite.json` or included in `## Summary`).
 A fresh clone can reproduce the performance report and follow its record links without private
 archives. Raw histories for a frozen baseline can be archived after their per-configuration results are
 embedded and provenance is repointed to the independent canonical files. Superseded records,
@@ -723,7 +732,7 @@ adaptive chooser produced.
   SHA-256 digest (`benchmarking.records.archived_bytes`).
 - Migration is idempotent: running `bench.py migrate` twice changes nothing. A file is written only
   when its bytes would change, so a fold that re-derives the same store leaves
-  `bench/report-policy.json` and `docs/performance.md` alone.
+  `bench/report-policy.json`, `docs/performance.md`, and `docs/assets/performance.svg` alone.
 - A new field is added only together with the reader that consumes it, and a `schema_version` bump
   updates the validator (`scripts/benchmarking/records.py`), the readers and the migration in one change.
 

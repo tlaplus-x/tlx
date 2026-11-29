@@ -1,0 +1,172 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "b8907602f182cf0885560e2dc349f71472a5d2214c007b263376686aa65cfab8",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/elastic/Storage",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "b8907602f182cf0885560e2dc349f71472a5d2214c007b263376686aa65cfab8",
+    "counts": {
+      "depth": 21,
+      "distinct": 4267,
+      "generated": 13253,
+      "result": "success"
+    },
+    "date": "2026-11-29 22:40:01",
+    "id": "770b04d32e2392f991c89172",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 3.61,
+      "instructions": null,
+      "rss_mib": 259.8,
+      "wall_s": 0.641
+    },
+    "mode": "-tlc",
+    "model": "ext/elastic/Storage",
+    "provenance": {
+      "count_problems": [],
+      "legacy": false,
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "sample_spread": {
+        "cpu_s": 0.1842105263157896,
+        "wall_s": 0.054602184087363545
+      },
+      "source": "bench/tlc-baselines/258bac1fd320b80d8835c9c6477ec1a586bd974f2b5afd23683dc1152a8ec37d.json"
+    },
+    "raw_result": {
+      "aggregation": "median",
+      "count_problems": [],
+      "cpu_s": 3.61,
+      "depth": 21,
+      "distinct": 4267,
+      "exit": 0,
+      "finished_s": 0.575,
+      "generated": 13253,
+      "init": 1,
+      "left": 0,
+      "load": [
+        3.29,
+        3.29
+      ],
+      "maxrss_mib": 259.8,
+      "result": "success",
+      "sample_spread": {
+        "cpu_s": 0.1842105263157896,
+        "wall_s": 0.054602184087363545
+      },
+      "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_repetitions": 3,
+      "tlc_samples": [
+        {
+          "cpu_s": 3.61,
+          "depth": 21,
+          "distinct": 4267,
+          "exit": 0,
+          "finished_s": 0.544,
+          "generated": 13253,
+          "init": 1,
+          "left": 0,
+          "load": [
+            3.49,
+            3.49
+          ],
+          "maxrss_mib": 263.9,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.641
+        },
+        {
+          "cpu_s": 3.602,
+          "depth": 21,
+          "distinct": 4267,
+          "exit": 0,
+          "finished_s": 0.54,
+          "generated": 13253,
+          "init": 1,
+          "left": 0,
+          "load": [
+            3.49,
+            3.29
+          ],
+          "maxrss_mib": 259.8,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.632
+        },
+        {
+          "cpu_s": 4.267,
+          "depth": 21,
+          "distinct": 4267,
+          "exit": 0,
+          "finished_s": 0.575,
+          "generated": 13253,
+          "init": 1,
+          "left": 0,
+          "load": [
+            3.29,
+            3.29
+          ],
+          "maxrss_mib": 258.4,
+          "result": "success",
+          "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-138-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+          "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+          "wall_s": 0.667
+        }
+      ],
+      "tlc_version": "2026.10.02.163556 (rev: 1813307)",
+      "wall_s": 0.641
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        3.61,
+        3.602,
+        4.267
+      ],
+      "wall_s": [
+        0.641,
+        0.632,
+        0.667
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 16
+  },
+  "schema_version": 2
+}

@@ -447,7 +447,7 @@ def filter_missing_entries(es, records, *, revision, instance_type, digests,
     return missing, satisfied
 
 
-def entries(man, sizes=DEFAULT_SIZES, models="", modes="", pin_adapt="", with_tlc_companion=False):
+def entries(man, sizes=DEFAULT_SIZES, models="", modes="", pin_adapt="", with_tlc_companion=False, workers=""):
     """The runs to measure: [{key, model, size, mode, workers, timeout_s, expect, tlc_1w_s}].
     `key` has the form of bench.py's history keys (tier:model:mode:Nw, tier = size)."""
     sizes = [s for s in sizes.split(",") if s] if sizes != "all" else list(SIZES)
@@ -458,12 +458,19 @@ def entries(man, sizes=DEFAULT_SIZES, models="", modes="", pin_adapt="", with_tl
     modes = {x for x in modes.split(",") if x}
     if bad := modes - set(MODES):
         raise ValueError(f"unknown mode(s): {', '.join(sorted(bad))}")
+    worker_set = set()
+    for raw_w in [x.strip() for x in str(workers or "").split(",") if x.strip()]:
+        if not raw_w.isdigit() or int(raw_w) <= 0:
+            raise ValueError(f"invalid worker count {raw_w!r}; expected positive integer")
+        worker_set.add(int(raw_w))
     out = []
     for m in man["models"]:
         if m["size"] not in sizes or (only and not any(o == m["id"] or o in m["id"] for o in only)):
             continue
         for r in m["runs"]:
             if modes and r["mode"] not in modes:
+                continue
+            if worker_set and r["workers"] not in worker_set:
                 continue
             env = r.get("env") or None
             if pin_adapt and r["mode"] in ("compile", "default") and (pin_adapt == "all" or m.get("pin_adapt")):
@@ -965,7 +972,7 @@ def run_suite(a, bench=None, resolve=None, man=None, *, root=ROOT):
             sys.exit(str(e))
 
     es = entries(man, a.sizes, a.models, getattr(a, "modes", ""), getattr(a, "pin_adapt", ""),
-                 with_tlc_companion=with_companion)
+                 with_tlc_companion=with_companion, workers=getattr(a, "workers", ""))
     if not es:
         sys.exit("no benchmark runs selected")
 
@@ -1564,6 +1571,7 @@ def add_args(sub):
     p.add_argument("--sizes", default=DEFAULT_SIZES, help=f"comma-separated of {', '.join(SIZES)}, or all (default {DEFAULT_SIZES})")
     p.add_argument("--models", default="", help="only models whose id equals or contains one of these")
     p.add_argument("--modes", default="", help="only these run modes: default,compile,interp,tlc (default: all)")
+    p.add_argument("--workers", default="", help="only these worker counts, comma-separated (default: all)")
     p.add_argument("--bin", default="", help="tlx binary under test (default: build target/release)")
     p.add_argument("--bin-rev", default="", help="the revision of --bin (recorded on the history and used by --missing)")
     p.add_argument("--base-bin", default="", help="tlx binary of the previous recorded revision (A/B)")

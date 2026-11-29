@@ -1,9 +1,10 @@
 {
   "ages": {
-    "43db1060d0b4": 5,
+    "43db1060d0b4": 13,
     "517f59c67a0a": null,
     "6b6303768c73": null,
-    "e5dffafd5419e069ccd854d7aa674d18631eea15": 42
+    "77481b0812d04c5c6730168dbfb91d2cfa0f2d54": 0,
+    "e5dffafd5419e069ccd854d7aa674d18631eea15": 50
   },
   "baseline_inputs": {
     "Bakery-Boulangerie/MCBakery": {
@@ -1035,8 +1036,8 @@
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     }
   },
-  "reference_revision": "21c76935fd0eb2be86795e32d43153f262451345",
-  "report_note": "**Initial baseline, frozen 2026-10-11 at 08:51:23 +08:00.** This snapshot has 279 complete three-sample configurations out of 299. Later retries do not update it automatically. See [baseline provenance](../bench/README.md#frozen-snapshot-provenance) for the historical outcomes and in-progress checkpoints, and [open issues](issues.md) for remaining work.",
+  "reference_revision": "77481b0812d04c5c6730168dbfb91d2cfa0f2d54",
+  "report_note": "**Canonical SA5.4XLARGE32 measurement store.** Built on the initial 2026-10-11 frozen baseline (279 complete three-sample configurations out of 299) plus subsequent isolated-cache `SA5.4XLARGE32` measurements (including paired `1w`/`16w` `default`-mode runs through revision `77481b0812d0`). In the paired `TLA+ Examples` cohort, `1w` records mostly come from `517f59c67a0a` (prior to mandatory Lean-certificate symmetry gating) while `16w` records come from `77481b0812d0` (with Lean-certificate gating), which accounts for the difference in state-reduced model counts (`34` vs. `19`). Unfinished runs and expectation mismatches remain excluded from headlines. See [baseline provenance](../bench/README.md#frozen-snapshot-provenance) for the initial freeze record and [open issues](issues.md) for remaining work.",
   "schema_version": 1,
   "stale_after_revisions": 20
 }

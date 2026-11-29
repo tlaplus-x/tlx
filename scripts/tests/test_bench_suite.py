@@ -127,10 +127,26 @@ class Manifest(unittest.TestCase):
                          [("compile", 1, []), ("compile", 1, ["-tlc", "-maxmem", "512"]),
                           ("default", 1, []), ("tlc", 1, [])])
 
-    def test_manifest_flagship_external_models_have_1w_16w_and_tlc_compile(self):
+    def test_manifest_drops_compile_and_pairs_1w_16w_default(self):
         manifest = S.load_manifest()
         self.assertEqual(S.validate_manifest(manifest), [])
         by_id = {m["id"]: m for m in manifest["models"]}
+        trace_only = {
+            "ewd998/EWD998ChanTrace",
+            "ext/ccf/TraceMultiNodeReads_ElectionNoRollback",
+            "ext/ccf/TraceMultiNodeReads_RollbackSameSeqno",
+            "ext/etcd-raft/Traceetcdraft_400",
+            "ext/etcd-raft/Traceetcdraft",
+        }
+        for m in manifest["models"]:
+            runs = m["runs"]
+            self.assertFalse(any(r["mode"] == "compile" for r in runs),
+                             f"{m['id']} still schedules deprecated compile mode")
+            has_1w = any(r["mode"] == "default" and r["workers"] == 1 for r in runs)
+            has_16w = any(r["mode"] == "default" and r["workers"] == 16 for r in runs)
+            self.assertTrue(has_1w, f"{m['id']} missing default 1w")
+            if m["id"] not in trace_only and "trace-validation" not in (m.get("category") or []):
+                self.assertTrue(has_16w, f"{m['id']} missing paired default 16w")
         flagship = (
             "ext/etcd-raft/MCetcdraft_3s_t2",
             "ext/etcd-raft/MCetcdraft_4s_t3_reconfig",
@@ -149,19 +165,15 @@ class Manifest(unittest.TestCase):
             with self.subTest(model=mid):
                 runs = by_id[mid]["runs"]
                 for w in (1, 16):
-                    self.assertTrue(any(r["mode"] == "compile" and r["workers"] == w and "-tlc" in (r.get("args") or [])
-                                        for r in runs), f"{mid} missing compile -tlc {w}w")
                     self.assertTrue(any(r["mode"] == "default" and r["workers"] == w
                                         for r in runs), f"{mid} missing default {w}w")
-        # Every external compile run sitting beside a default run passes -tlc.
-        for m in manifest["models"]:
-            if not m["id"].startswith("ext/"):
-                continue
-            has_default = any(r["mode"] == "default" and "-tlc" not in (r.get("args") or []) for r in m["runs"])
-            if has_default:
-                for r in m["runs"]:
-                    if r["mode"] == "compile":
-                        self.assertIn("-tlc", r.get("args") or [], f"{m['id']} compile {r['workers']}w missing -tlc")
+
+    def test_entries_workers_filter(self):
+        m = man()
+        self.assertEqual([e["workers"] for e in S.entries(m, "all", workers="16")], [16])
+        self.assertEqual([e["workers"] for e in S.entries(m, "all", workers="1")], [1, 1])
+        with self.assertRaises(ValueError):
+            S.entries(m, "all", workers="0")
 
     def test_oracle_problems(self):
         m = man()

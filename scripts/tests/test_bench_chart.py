@@ -1,0 +1,149 @@
+"""Tests for deterministic SVG benchmark chart generation and verification."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from benchmarking import bench_records as br
+from benchmarking import chart
+from benchmarking import records as store
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_pair(model, *, mode='default', workers=1, category=('corpus',),
+               tlx_wall=1.0, tlc_wall=10.0, tlx_rss=20.0, tlc_rss=140.0,
+               instance='SA5.4XLARGE32', optimizations=None):
+    tlc_header = {'date': '2026-10-11', 'machine': f'x86_64, tencent {instance}', 'tlc_version': '1813307'}
+    tlx_header = {'commit': '43db1060d0b4', 'date': '2026-11-28', 'machine': f'x86_64, tencent {instance}'}
+    tc = store.normalize(
+        tlc_header,
+        {'model': model, 'mode': 'tlc', 'workers': workers, 'wall_s': tlc_wall,
+         'cpu_s': tlc_wall, 'maxrss_mib': tlc_rss, 'result': 'success', 'distinct': 100},
+        'bench/history/tlc.json', f'/{model}/{workers}w',
+    )
+    tc['tool'] = 'tlc'
+    tc['revision'] = None
+    sample = {'wall_s': tlx_wall, 'cpu_s': tlx_wall, 'maxrss_mib': tlx_rss, 'result': 'success'}
+    if optimizations is not None:
+        sample['optimizations'] = list(optimizations)
+    tx = store.normalize(
+        tlx_header,
+        {'model': model, 'mode': mode, 'workers': workers, 'walls': [tlx_wall] * 3,
+         'cpu': [tlx_wall] * 3, 'samples': [sample] * 3, 'result': 'success',
+         'distinct': 100 if mode != 'default' else 50},
+        'bench/history/tlx.json', f'/{model}/{mode}/{workers}w',
+    )
+    tx['category'] = list(category)
+    tx['baseline'] = tc['id']
+    return tx, tc
+
+
+class BenchmarkChartTest(unittest.TestCase):
+    def test_empty_or_unmatched_records_produce_no_chart(self):
+        self.assertIsNone(chart.render_svg({}))
+        tx, _ = _make_pair('M1')
+        tx['baseline'] = None
+        self.assertIsNone(br.render_chart([tx]))
+
+    def test_render_svg_is_valid_xml_deterministic_and_pairs_1w_16w_identically(self):
+        rows = []
+        # Include <1x, 2-5x, 5-10x (reduced), and 10-25x models to test every code path.
+        specs = [
+            ('SlowModel', 2.0, 1.0, 20.0, 10.0, []),
+            ('MidModel', 1.0, 4.0, 20.0, 100.0, []),
+            ('ReducedModel', 1.0, 8.0, 10.0, 100.0, ['symmetry Permutations(N)']),
+            ('FastModel', 1.0, 20.0, 10.0, 150.0, []),
+        ]
+        for model, tw, cw, tr, cr, opts in specs:
+            rows.extend(_make_pair(model, mode='default', workers=1, category=('corpus',),
+                                   tlx_wall=tw, tlc_wall=cw, tlx_rss=tr, tlc_rss=cr,
+                                   optimizations=opts))
+            rows.extend(_make_pair(model, mode='default', workers=16, category=('corpus', 'scaling'),
+                                   tlx_wall=tw * 0.5, tlc_wall=cw * 0.5, tlx_rss=tr * 1.2, tlc_rss=cr,
+                                   optimizations=opts))
+        # Extra 1w-only corpus model must be excluded from paired 1w/16w intersection.
+        rows.extend(_make_pair('OneWorkerOnlyModel', mode='default', workers=1, category=('corpus',),
+                               tlx_wall=1.0, tlc_wall=50.0, tlx_rss=10.0, tlc_rss=100.0,
+                               optimizations=[]))
+        # Deprecated -compile rows must not appear on the chart.
+        rows.extend(_make_pair('CompModel', mode='compile', workers=16, category=('compiled', 'scaling'),
+                               tlx_wall=0.5, tlc_wall=6.0, tlx_rss=30.0, tlc_rss=240.0,
+                               optimizations=[]))
+
+        first = br.render_chart(rows)
+        second = br.render_chart(list(reversed(rows)))
+        self.assertIsNotNone(first)
+        self.assertEqual(first, second, 'chart rendering must be deterministic')
+        root_elem = ET.fromstring(first)
+        self.assertTrue(root_elem.tag.endswith('svg'))
+        self.assertIn('SA5.4XLARGE32', first)
+        self.assertIn('TLA+ Examples 1w', first)
+        self.assertIn('TLA+ Examples 16w', first)
+        self.assertNotIn('Compiled', first)
+        self.assertIn('n</tspan> = 4 (1 state-reduced)', first)
+        self.assertIn('Full state space (3)', first)
+        self.assertIn('State-space reduction (1)', first)
+        self.assertIn('3/4 (75.0%) faster than TLC', first)
+        # Equal 1w/16w state-reduced counts must not emit the revision-skew note.
+        self.assertNotIn('Lean-certificate symmetry gating', first)
+
+    def test_generate_and_check_enforce_chart_sync_and_stale_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'bench').mkdir()
+            (root / 'bench/suite.json').write_text(json.dumps({'version': 1, 'models': []}))
+            (root / 'bench/report-policy.json').write_text(json.dumps({'stale_after_revisions': 20, 'ages': {}}))
+            tx, tc = _make_pair('M1')
+            store.realign_store([tx, tc], root)
+            report = br.generate(root)
+            chart_path = root / br.CHART_PATH
+            self.assertTrue(chart_path.is_file())
+            self.assertIn('![tlx vs. TLC benchmark summary](assets/performance.svg)', report)
+            self.assertEqual(br.check(root, sources=False), [])
+
+            # Tampering with the chart must fail check().
+            original = chart_path.read_text()
+            chart_path.write_text(original + '<!-- edited -->\n')
+            problems = br.check(root, sources=False)
+            self.assertTrue(any('performance chart differs' in p for p in problems), problems)
+
+            # Removing the baseline leaves no matched pairs; check() flags stale chart and generate() cleans it.
+            tx['baseline'] = None
+            store.realign_store([tx], root)
+            (root / 'docs/performance.md').write_text(br.render([tx], {'models': []}, ages={}))
+            problems = br.check(root, sources=False)
+            self.assertTrue(any('stale performance chart' in p for p in problems), problems)
+            br.generate(root)
+            self.assertFalse(chart_path.exists())
+            self.assertEqual(br.check(root, sources=False), [])
+
+    def test_committed_chart_is_valid_xml_with_expected_headline_medians(self):
+        chart_path = ROOT / br.CHART_PATH
+        self.assertTrue(chart_path.is_file(), f'missing {br.CHART_PATH}')
+        committed = chart_path.read_text(encoding='utf-8')
+        root_elem = ET.fromstring(committed)
+        self.assertTrue(root_elem.tag.endswith('svg'))
+        for token in (
+            'SA5.4XLARGE32', 'TLA+ Examples 1w', 'TLA+ Examples 16w',
+            'Industrial Specs 1w', 'Industrial Specs 16w',
+            '9.36×', '7.02×', '8.87×', '4.32×', '6.64×', '10.11×', '7.59×', '5.34×',
+            'n</tspan> = 170 (34 state-reduced)', 'n</tspan> = 170 (19 state-reduced)',
+            'n</tspan> = 26 (0 state-reduced)',
+            'Full state space (136)', 'State-space reduction (34)',
+            'Lean-certificate symmetry gating',
+            'serif', 'id="pat-rss"', 'id="pat-opt"', '(a) ', '(b) ',
+        ):
+            self.assertIn(token, committed)
+        self.assertNotIn('Compiled', committed)
+        self.assertNotIn('Recorded optimization', committed)
+        self.assertNotIn('opt.)', committed)
+
+
+if __name__ == '__main__':
+    unittest.main()

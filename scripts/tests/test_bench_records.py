@@ -1695,10 +1695,26 @@ class RecordsTest(unittest.TestCase):
         tc['workers'] = 8
         self.assertNotIn('3.00×', br.render([tx, tc], {'models': []}))
 
+    def test_deprecated_compile_cohorts_are_omitted_from_summary(self):
+        # Historical standalone `-compile` runs are preserved in the deprecated
+        # provenance section, but never clutter `## Summary`.
+        tx = self.record(category=['corpus', 'compiled'], content_digest='digest')
+        tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
+        tc['metrics']['wall_s'] = 9
+        tc['id'] += '-tlc'
+        tx['baseline'] = tc['id']
+        text = br.render([tx, tc], {'models': []})
+        summary = text.split('## Summary')[1].split('\n## ')[0]
+        self.assertNotIn('-compile', summary)
+        self.assertIn('No eligible records with a matching TLC baseline.', summary)
+        detail = text.split('## Compiled tier per model (deprecated)')[1].split('\n## ')[0]
+        self.assertIn('**Deprecated:**', detail)
+        self.assertIn('| 3.00× |', detail)
+
     def test_report_pairs_peak_rss_in_the_summary_and_detail_tables(self):
         # The stored RSS of both tools is published side by side: the summary's
         # cohort median and range, and each detail row's TLC footprint and ratio.
-        tx = self.record(category=['corpus'], content_digest='digest')
+        tx = self.record(mode='default', category=['corpus'], content_digest='digest')
         tx['metrics']['rss_mib'] = 100.0
         tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
         tc['metrics']['wall_s'] = 9
@@ -1709,7 +1725,7 @@ class RecordsTest(unittest.TestCase):
         summary = text.split('## Summary')[1].split('## ')[0]
         self.assertIn('Median TLC / tlx RSS', summary)
         self.assertIn('| 3.00× | 3.00–3.00× | 4.00× | 4.00–4.00× |', summary)
-        detail = text.split('## Compiled tier per model')[1].split('## ')[0]
+        detail = text.split('## ' + br.SECTIONS[1])[1].split('## ')[0]
         self.assertIn('TLC RSS MiB', detail)
         # TLC wall/CPU, TLC RSS, wall ratio, RSS ratio: a 400 MiB baseline
         # against a 100 MiB tlx row is a 4× footprint reduction.
@@ -1718,7 +1734,7 @@ class RecordsTest(unittest.TestCase):
     def test_missing_or_zero_peak_rss_stays_unknown_not_zero(self):
         # Unknown metadata stays unknown (never 0.00), on either side and in
         # the summary, which therefore says `—` rather than inventing a ratio.
-        tx = self.record(category=['corpus'], content_digest='digest')
+        tx = self.record(mode='default', category=['corpus'], content_digest='digest')
         tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
         tc['metrics']['wall_s'] = 9
         tc['id'] += '-tlc'
@@ -1730,7 +1746,7 @@ class RecordsTest(unittest.TestCase):
                 text = br.render([tx, tc], {'models': []})
                 summary = text.split('## Summary')[1].split('## ')[0]
                 self.assertIn('| 3.00× | 3.00–3.00× | — | — |', summary)
-                detail = text.split('## Compiled tier per model')[1].split('## ')[0]
+                detail = text.split('## ' + br.SECTIONS[1])[1].split('## ')[0]
                 # The tlx footprint cell follows the same unknown rule as the
                 # ratio and the TLC cell: a stored zero is not 0.00 MiB.
                 if tlx_rss in (None, 0):
