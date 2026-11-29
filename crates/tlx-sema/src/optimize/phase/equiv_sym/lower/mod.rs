@@ -147,13 +147,28 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// In subgroup-certificate mode, evaluate a closed expression that failed
-    /// full-group equivariant lowering into a finite `ConstVal`, verify it is
-    /// stabilized by every subgroup generator, intern it in `lowered_consts`,
-    /// and emit a reference to `.inr ⟨cid, by decide⟩`.
-    pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr) -> Option<String> {
+    pub(super) fn int_groups_mask(&self) -> GroupMask {
+        let mut mask: GroupMask = 0;
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.kind == SymGroupKind::Int {
+                mask |= 1 << gi;
+            }
+        }
+        mask
+    }
+
+    /// In subgroup-certificate mode, evaluate a closed expression into a finite
+    /// `ConstVal` (lifting orbit-complete `SymGroupKind::Int` positions when
+    /// stabilized by `subgroup_generators`), verify it is fixed by every subgroup
+    /// generator, intern it in `lowered_consts`, and emit `.inr ⟨cid, by decide⟩`.
+    /// When `require_int_key` is true, only succeeds if the lifted constant actually
+    /// contains at least one `SymGroupKind::Int` key.
+    pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr, require_int_key: bool) -> Option<String> {
         let gens = self.subgroup_generators?;
-        let val = const_eval::eval_closed_const(self.groups, self.all_keys, &|cid| self.consts.get(&cid).copied(), e)?;
+        let val = const_eval::eval_closed_const_lifted(self.groups, self.all_keys, &|cid| self.consts.get(&cid).copied(), Some(gens), e)?;
+        if require_int_key && (val.used_groups() & self.int_groups_mask()) == 0 {
+            return None;
+        }
         if !gens.iter().all(|g| val.fixed_by(g)) {
             return None;
         }
@@ -897,7 +912,7 @@ impl<'a> LowerCtx<'a> {
         if let Some(s) = self.lower_set_pred_rec_inner(e, allow_prime, in_prime) {
             return Some(s);
         }
-        let expr = self.try_lower_subgroup_const(e)?;
+        let expr = self.try_lower_subgroup_const(e, false)?;
         Some(format!("(SetPred.expr {expr})"))
     }
 
@@ -944,6 +959,11 @@ impl<'a> LowerCtx<'a> {
                         if let Some(ksub) = self.try_symmetric_k_subsets(elems) {
                             return Some(format!("(SetPred.expr {ksub})"));
                         }
+                    }
+                }
+                if self.subgroup_generators.is_some() && self.int_groups_mask() != 0 {
+                    if let Some(expr) = self.try_lower_subgroup_const(e, true) {
+                        return Some(format!("(SetPred.expr {expr})"));
                     }
                 }
                 let items: Vec<_> = es.iter().map(|x| self.lower_expr_rec(x, allow_prime, in_prime)).collect::<Option<_>>()?;

@@ -133,6 +133,7 @@ fn collect_perm_factors(ip: &Arc<Interp>, e: &Expr, out: &mut Vec<Vec<SymAtom>>,
 fn same_kind(a: SymAtom, b: SymAtom) -> bool {
     match (a, b) {
         (SymAtom::Str(_), SymAtom::Str(_)) => true,
+        (SymAtom::Int(_), SymAtom::Int(_)) => true,
         (SymAtom::Model(x), SymAtom::Model(y)) => x.model_value_type() == y.model_value_type(),
         _ => false,
     }
@@ -190,7 +191,7 @@ pub(super) fn recognize_disjoint_factors(gens: &[Perm]) -> Option<Vec<Vec<SymAto
         let mut pairs = Vec::with_capacity(p.len());
         let mut imgs = HashSet::with_capacity(p.len());
         for (&k, v) in p {
-            let img = SymAtom::from_value(v)?;
+            let img = SymAtom::from_any_value(v)?;
             if !imgs.insert(img) {
                 return None;
             }
@@ -383,7 +384,7 @@ impl FactorizedGroup {
     pub(super) fn perm_to_img(&self, p: &Perm) -> Vec<u16> {
         let mut img = self.identity_img();
         for (&k, v) in p {
-            if let (Some((g, ki)), Some(m)) = (self.lookup(k), SymAtom::from_value(v)) {
+            if let (Some((g, ki)), Some(m)) = (self.lookup(k), SymAtom::from_any_value(v)) {
                 if let Some((mg, mi)) = self.lookup(m) {
                     debug_assert_eq!(g, mg);
                     img[self.factors[g].offset + ki] = mi as u16;

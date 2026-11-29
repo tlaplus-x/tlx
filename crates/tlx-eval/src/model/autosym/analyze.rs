@@ -34,12 +34,12 @@ mod defs;
 mod expr;
 mod folds;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
-use tlx_value::{Sym, SymAtom, Value};
+use tlx_value::{ScalarsetLayout, Sym, SymAtom, Value};
 
 use super::shape::{Mask, Sh, ALL};
 use crate::interp::Interp;
@@ -64,6 +64,7 @@ pub(super) struct Effect {
 #[derive(Clone, Debug)]
 pub(super) struct Atom {
     pub value: Value,
+    pub layout: ScalarsetLayout,
     pub name: String,
     /// The definition computing the value (`None`: the cfg gives it).
     pub at: Option<Span>,
@@ -116,6 +117,10 @@ pub(super) struct Analyzer<'a> {
     mask_of: &'a dyn Fn(SymAtom) -> Mask,
     /// Bitmask of all analyzed `Value::Str` scalarset candidates.
     string_mask: Mask,
+    /// Bitmask of all analyzed `Value::Int` scalarset candidates.
+    int_mask: Mask,
+    /// Exact `i32` element sets of each analyzed `Value::Int` candidate.
+    int_cands: &'a [(Mask, BTreeSet<i32>)],
     /// The shapes of the variables (fixed during a pass).
     pub vars: Vec<Sh>,
     /// The shapes assigned to the variables in this pass.
@@ -140,12 +145,20 @@ pub(super) struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
-    pub(super) fn new(ip: &'a Arc<Interp>, mask_of: &'a dyn Fn(SymAtom) -> Mask, string_mask: Mask) -> Analyzer<'a> {
+    pub(super) fn new(
+        ip: &'a Arc<Interp>,
+        mask_of: &'a dyn Fn(SymAtom) -> Mask,
+        string_mask: Mask,
+        int_mask: Mask,
+        int_cands: &'a [(Mask, BTreeSet<i32>)],
+    ) -> Analyzer<'a> {
         let n = ip.prog.vars.len();
         Analyzer {
             ip,
             mask_of,
             string_mask,
+            int_mask,
+            int_cands,
             vars: vec![Sh::default(); n],
             next_vars: vec![Sh::default(); n],
             memo: HashMap::new(),
@@ -180,6 +193,20 @@ impl<'a> Analyzer<'a> {
             }
             let next: Vec<Sh> = self.next_vars.iter().map(|s| s.limit(DEPTH)).collect();
             if next.iter().zip(&self.vars).all(|(n, v)| n.le(v)) {
+                if self.int_mask != 0 {
+                    let conflicts: Vec<(usize, Mask)> = self
+                        .vars
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(vi, vsh)| {
+                            let bad = vsh.int_self_conflict(self.int_mask);
+                            (bad != 0).then_some((vi, bad))
+                        })
+                        .collect();
+                    for (vi, bad) in conflicts {
+                        self.breaker(bad, "mixed integer sort", self.ip.prog.vars[vi].span);
+                    }
+                }
                 return;
             }
             self.vars = if pass >= MAX_PASSES {
@@ -195,6 +222,13 @@ impl<'a> Analyzer<'a> {
     fn breaker(&mut self, mask: Mask, what: impl Into<String>, span: Span) {
         if mask != 0 {
             self.breakers.push(Breaker { mask, what: what.into(), span });
+        }
+    }
+
+    fn check_int_compat(&mut self, a: &Sh, b: &Sh, what: &str, span: Span) {
+        if self.int_mask != 0 {
+            let bad = a.int_compat_conflict(b, self.int_mask);
+            self.breaker(bad, format!("cross-sort integer {what}"), span);
         }
     }
 

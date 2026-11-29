@@ -75,6 +75,11 @@ pub(crate) enum Shape {
     Bool,
     /// Signed 32-bit integer (`Some((lo, hi))` = guaranteed `lo <= v <= hi` in `i32`).
     Int(Option<(i32, i32)>),
+    /// Sort-separated `SymGroupKind::Int` scalarset key, strictly disjoint from
+    /// plain integers (`Shape::Int`) and other `Int` scalarset sorts.
+    IntKey {
+        groups: GroupMask,
+    },
     /// Strings: moved `SymGroupKind::Str` symmetry `groups` and optional exact finite
     /// set of unmoved string literals (`None` = widened/unbounded string).
     Str {
@@ -144,6 +149,9 @@ pub(crate) struct CheckEnv {
     /// `local_dom_except[l] = (f, in_prime, excl)` means `l \in DOMAIN f \cup {excl}`,
     /// so `l # excl` promotes `l` into `local_dom` for `f`.
     local_dom_except: HashMap<LocalId, (Expr, bool, Expr)>,
+    /// `local_seq_margin[l] = (seq, in_prime, margin)` means `1 <= l <= Len(seq) - margin`
+    /// (`margin >= 0`), so `l + c` (`0 <= c <= margin`) is proven in `1..Len(seq)`.
+    local_seq_margin: HashMap<LocalId, (Expr, bool, i32)>,
     /// Proven `key \in DOMAIN f` facts for arbitrary expressions (not just `Local`).
     proven_in_dom: Vec<(Expr, Expr, bool)>,
     /// Sets statically proven non-empty along the current path (`S # {}`, `e \in S`, `Cardinality(S) > 0`).
@@ -192,11 +200,16 @@ impl CheckEnv {
     pub(crate) fn bind_local(&mut self, id: LocalId, shape: Shape, dom_origin: Option<(Expr, bool)>) {
         self.locals.insert(id, shape);
         self.local_dom_except.remove(&id);
+        self.local_seq_margin.remove(&id);
         if let Some(d) = dom_origin {
             self.local_dom.insert(id, d);
         } else {
             self.local_dom.remove(&id);
         }
+    }
+
+    pub(super) fn bind_local_seq_margin(&mut self, id: LocalId, seq: Expr, in_prime: bool, margin: i32) {
+        self.local_seq_margin.insert(id, (seq, in_prime, margin));
     }
 
     pub(super) fn bind_local_dom_except(&mut self, id: LocalId, func: Expr, in_prime: bool, excl: Expr) {
@@ -213,6 +226,7 @@ impl CheckEnv {
         self.locals.remove(&id);
         self.local_dom.remove(&id);
         self.local_dom_except.remove(&id);
+        self.local_seq_margin.remove(&id);
         self.fn_app_overrides.retain(|(_, _, ks), _| !ks.contains(&PlaceKey::Local(id)));
         self.expr_overrides.retain(|(e, _, _)| !expr_mentions_local(e, id));
         self.nonempty_sets.retain(|(e, _)| !expr_mentions_local(e, id));
@@ -221,6 +235,10 @@ impl CheckEnv {
 
     fn bind_var_override(&mut self, v: VarId, primed: bool, shape: Shape) {
         self.var_overrides.insert((v, primed), shape);
+    }
+
+    pub(crate) fn replace_at_shape(&mut self, shape: Option<Shape>) -> Option<Shape> {
+        std::mem::replace(&mut self.at_shape, shape)
     }
 }
 
@@ -491,6 +509,9 @@ pub(crate) struct TotalityChecker<'a> {
     /// Scoped strictly to certified threshold-counter/symmetry compositions:
     /// permits non-negative constant increments on proven mathematical Nat counters.
     threshold_counters: BTreeSet<VarId>,
+    /// Active subgroup generators when checking a constant-stabilizing subgroup
+    /// (enables orbit-complete `IntKey` lifting on closed subgroup constants).
+    subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
 }
 
 /// True if `cfg` contains any definition override (`Def = v`, `Def <- Other`, or module-scoped
@@ -859,6 +880,31 @@ impl<'a> TotalityChecker<'a> {
         allow_choose_folds: Option<&'a HashMap<LocalId, Option<Expr>>>,
         rec_ops: HashMap<DefId, RecOpKind>,
     ) -> Self {
+        Self::with_const_info_and_rec_ops_and_subgroup(
+            program,
+            groups,
+            all_keys,
+            consts,
+            init_norm,
+            next_norm,
+            allow_choose_folds,
+            rec_ops,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_const_info_and_rec_ops_and_subgroup(
+        program: &'a Program,
+        groups: &'a [GroupInfo],
+        all_keys: &'a MovedKeys,
+        consts: BTreeMap<ConstId, ConstInfo<'a>>,
+        init_norm: &Expr,
+        next_norm: &Expr,
+        allow_choose_folds: Option<&'a HashMap<LocalId, Option<Expr>>>,
+        rec_ops: HashMap<DefId, RecOpKind>,
+        subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+    ) -> Self {
         let mut checker = Self {
             program,
             groups,
@@ -870,9 +916,32 @@ impl<'a> TotalityChecker<'a> {
             allow_unbounded_seq_len: false,
             age_clock: None,
             threshold_counters: BTreeSet::new(),
+            subgroup_generators,
         };
         checker.var_shapes = checker.infer_var_shapes(init_norm, next_norm);
         checker
+    }
+
+    pub(super) fn int_groups_mask(&self) -> GroupMask {
+        let mut mask: GroupMask = 0;
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.kind == SymGroupKind::Int {
+                mask |= 1u16 << gi;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn has_int_groups(&self) -> bool {
+        self.int_groups_mask() != 0
+    }
+
+    /// Extract certified per-variable [`super::ScalarsetLayout`]s from the converged
+    /// `Init`+`Next` variable shapes. Fails closed (`None`) if any variable has `Shape::Top`,
+    /// an ambiguous multi-group `IntKey`, or an ambiguous union mixing `IntKey` with plain
+    /// integers or overlapping container tags.
+    pub(crate) fn extract_var_layouts(&self) -> Option<Vec<super::ScalarsetLayout>> {
+        self.var_shapes.iter().map(shape_to_scalarset_layout).collect()
     }
 
     pub(super) fn str_groups_mask(&self) -> GroupMask {
@@ -993,6 +1062,23 @@ impl<'a> TotalityChecker<'a> {
         is_seq_shape(&s)
     }
 
+    /// Infer the `@` shape for each update in an `EXCEPT` expression so lowering
+    /// can query `is_definitely_seq(@)` and related predicates inside update RHSs.
+    pub(crate) fn except_at_shapes(&self, base: &Expr, updates: &[(Vec<ExceptKey>, Expr)], in_prime: bool, env: &CheckEnv) -> Vec<Shape> {
+        let mut steps = MAX_STEPS;
+        let mut cur = self.infer_expr(base, in_prime, &self.var_shapes, env, &mut steps);
+        let mut out = Vec::with_capacity(updates.len());
+        for (ui, (path, rhs)) in updates.iter().enumerate() {
+            let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
+            let mut rhs_env = env.clone();
+            rhs_env.at_shape = Some(old_at.clone());
+            let val = self.infer_expr(rhs, in_prime, &self.var_shapes, &rhs_env, &mut steps);
+            cur = apply_except_shape(&cur, path, &val);
+            out.push(old_at);
+        }
+        out
+    }
+
     /// Infer the accumulator and item shapes for a sequence fold body during lowering.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seq_fold_body_shapes(
@@ -1040,7 +1126,36 @@ impl<'a> TotalityChecker<'a> {
         (elem, origin)
     }
 
+    pub(super) fn seq_margin_of_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> Option<(Expr, bool, i32)> {
+        match &*set.kind {
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.seq_margin_of_set(&args[0], in_prime, env),
+            ExprKind::SetFilter { bound, .. } => self.seq_margin_of_set(&bound.set, in_prime, env),
+            ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 && matches!(&*args[0].kind, ExprKind::Num(1)) => {
+                match &*args[1].kind {
+                    ExprKind::Builtin { op: B::Len, args: la } if la.len() == 1 && self.is_definitely_seq(&la[0], in_prime, env) => {
+                        Some((la[0].clone(), in_prime, 0))
+                    }
+                    ExprKind::Builtin { op: B::Minus, args: ma } if ma.len() == 2 => {
+                        if let ExprKind::Builtin { op: B::Len, args: la } = &*ma[0].kind {
+                            if la.len() == 1 && self.is_definitely_seq(&la[0], in_prime, env) {
+                                if let Some(d) = self.const_exact_i32(&ma[1]).filter(|&d| d >= 0) {
+                                    return Some((la[0].clone(), in_prime, d));
+                                }
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn dom_origin_of_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> Option<(Expr, bool)> {
+        if let Some((seq, sp, _)) = self.seq_margin_of_set(set, in_prime, env) {
+            return Some((seq, sp));
+        }
         match &*set.kind {
             ExprKind::Builtin { op: B::Domain | B::BagToSet, args } if args.len() == 1 => Some((args[0].clone(), in_prime)),
             ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => self.dom_origin_of_set(&args[0], in_prime, env),
@@ -1049,17 +1164,6 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.dom_origin_of_set(&args[0], in_prime, env),
             ExprKind::SetFilter { bound, .. } => self.dom_origin_of_set(&bound.set, in_prime, env),
-            ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 && matches!(&*args[0].kind, ExprKind::Num(1)) => {
-                if let ExprKind::Builtin { op: B::Len, args: la } = &*args[1].kind {
-                    if la.len() == 1 && self.is_definitely_seq(&la[0], in_prime, env) {
-                        Some((la[0].clone(), in_prime))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
             _ => None,
         }
     }
@@ -1092,6 +1196,7 @@ impl<'a> TotalityChecker<'a> {
     pub(crate) fn group_key_shape(&self, mask: GroupMask) -> Shape {
         let mut model_mask: GroupMask = 0;
         let mut str_mask: GroupMask = 0;
+        let mut int_mask: GroupMask = 0;
         let mut mv_type: Option<MvType> = None;
         for (gi, g) in self.groups.iter().enumerate() {
             let bit = 1u16 << gi;
@@ -1107,8 +1212,17 @@ impl<'a> TotalityChecker<'a> {
                     SymGroupKind::Str => {
                         str_mask |= bit;
                     }
+                    SymGroupKind::Int => {
+                        int_mask |= bit;
+                    }
                 }
             }
+        }
+        if int_mask != 0 {
+            if model_mask != 0 || str_mask != 0 || int_mask.count_ones() != 1 {
+                return Shape::Top;
+            }
+            return Shape::IntKey { groups: int_mask };
         }
         match (model_mask != 0, str_mask != 0) {
             (true, false) => {

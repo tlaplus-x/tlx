@@ -4999,4 +4999,887 @@ theorem evalBounds_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [H
       (by rw [← renameEnv_push]; exact evalBounds_equivariant p ops s t (push env w) doms ws)
 
 end
+
+/-! Computable sort-typing checker for position-typed `Int` scalarsets.
+Verifies decidably (`by decide`, zero axioms) that no `Int` scalarset sort
+(`groupIsInt g = true`) ever crosses into arithmetic/order/atom operations,
+plain-integer sets (`Nat`, `Int`, intervals), sequence indices, or another sort,
+and that every state variable assignment matches its declared `varSort`. -/
+
+inductive SortTy (d : Nat) where
+  | bot
+  | atom
+  | atomLit (id : Nat)
+  | key (g : Fin d)
+  | set (elem : SortTy d)
+  | seq (elem : SortTy d)
+  | tup (elems : List (SortTy d))
+  | record (fields : List (Nat × SortTy d))
+  | fn (dom ran : SortTy d)
+  | anyKeyFree
+  | top
+
+mutual
+def SortTy.depth {d : Nat} : SortTy d → Nat
+  | .set e => 1 + e.depth
+  | .seq e => 1 + e.depth
+  | .tup xs => 1 + SortTy.depthList xs
+  | .record fs => 1 + SortTy.depthFields fs
+  | .fn a b => 1 + max a.depth b.depth
+  | _ => 0
+
+def SortTy.depthList {d : Nat} : List (SortTy d) → Nat
+  | [] => 0
+  | x :: xs => max x.depth (SortTy.depthList xs)
+
+def SortTy.depthFields {d : Nat} : List (Nat × SortTy d) → Nat
+  | [] => 0
+  | (_, x) :: fs => max x.depth (SortTy.depthFields fs)
+end
+
+def SortTy.isTop {d : Nat} : SortTy d → Bool
+  | .top => true
+  | _ => false
+
+def recLookup {d : Nat} : List (Nat × SortTy d) → Nat → Option (SortTy d)
+  | [], _ => none
+  | (k, v) :: rest, target => if k == target then some v else recLookup rest target
+
+mutual
+def sortNonIntKey {d : Nat} (groupIsInt : Fin d → Bool) : SortTy d → Bool
+  | .bot | .atom | .atomLit _ | .anyKeyFree => true
+  | .top => false
+  | .key g => !(groupIsInt g)
+  | .set e => sortNonIntKey groupIsInt e
+  | .seq e => sortNonIntKey groupIsInt e
+  | .tup xs => sortNonIntKeyList groupIsInt xs
+  | .record fs => sortNonIntKeyFields groupIsInt fs
+  | .fn dom ran => sortNonIntKey groupIsInt dom && sortNonIntKey groupIsInt ran
+
+def sortNonIntKeyList {d : Nat} (groupIsInt : Fin d → Bool) : List (SortTy d) → Bool
+  | [] => true
+  | x :: xs => sortNonIntKey groupIsInt x && sortNonIntKeyList groupIsInt xs
+
+def sortNonIntKeyFields {d : Nat} (groupIsInt : Fin d → Bool) : List (Nat × SortTy d) → Bool
+  | [] => true
+  | (_, x) :: fs => sortNonIntKey groupIsInt x && sortNonIntKeyFields groupIsInt fs
+end
+
+def groupMaskSort {d : Nat} (groupIsInt : Fin d → Bool) (mask : GroupMask d) : SortTy d :=
+  match (List.finRange d).filter mask with
+  | [] => .bot
+  | [g] => .key g
+  | gs => if gs.any groupIsInt then .top else .anyKeyFree
+
+def sortJoinAux {d : Nat} (groupIsInt : Fin d → Bool) : Nat → SortTy d → SortTy d → SortTy d
+  | 0, _, _ => .top
+  | _, .bot, x => x
+  | _, x, .bot => x
+  | _, .top, _ => .top
+  | _, _, .top => .top
+  | _, .atomLit a, .atomLit b => if a == b then .atomLit a else .atom
+  | _, .atom, .atom => .atom
+  | _, .atom, .atomLit _ => .atom
+  | _, .atomLit _, .atom => .atom
+  | _, .key g1, .key g2 =>
+      if g1 == g2 then .key g1
+      else if groupIsInt g1 || groupIsInt g2 then .top
+      else .anyKeyFree
+  | _, .key g, x => if groupIsInt g then .top else if sortNonIntKey groupIsInt x then .anyKeyFree else .top
+  | _, x, .key g => if groupIsInt g then .top else if sortNonIntKey groupIsInt x then .anyKeyFree else .top
+  | n + 1, .set a, .set b =>
+      let e := sortJoinAux groupIsInt n a b
+      if e.isTop then .top else .set e
+  | n + 1, .seq a, .seq b =>
+      let e := sortJoinAux groupIsInt n a b
+      if e.isTop then .top else .seq e
+  | n + 1, .tup xs, .tup ys =>
+      if xs.length == ys.length then
+        let joined := (xs.zip ys).map (fun (a, b) => sortJoinAux groupIsInt n a b)
+        if joined.any SortTy.isTop then .top else .tup joined
+      else
+        let e := (xs ++ ys).foldl (sortJoinAux groupIsInt n) .bot
+        if e.isTop then .top else .seq e
+  | n + 1, .seq a, .tup xs =>
+      let e := xs.foldl (sortJoinAux groupIsInt n) a
+      if e.isTop then .top else .seq e
+  | n + 1, .tup xs, .seq a =>
+      let e := xs.foldl (sortJoinAux groupIsInt n) a
+      if e.isTop then .top else .seq e
+  | n + 1, .record r1, .record r2 =>
+      if r1.length == r2.length && r1.all (fun (k, _) => (recLookup r2 k).isSome) then
+        let joined := r1.map (fun (k, v1) =>
+          match recLookup r2 k with
+          | some v2 => (k, sortJoinAux groupIsInt n v1 v2)
+          | none => (k, .top))
+        if joined.any (fun (_, v) => v.isTop) then .top else .record joined
+      else if sortNonIntKeyFields groupIsInt r1 && sortNonIntKeyFields groupIsInt r2 then
+        .anyKeyFree
+      else
+        .top
+  | n + 1, .fn d1 r1, .fn d2 r2 =>
+      let dm := sortJoinAux groupIsInt n d1 d2
+      let rn := sortJoinAux groupIsInt n r1 r2
+      if dm.isTop || rn.isTop then .top else .fn dm rn
+  | n + 1, .fn dm rn, .record fs =>
+      if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := fs.foldl (fun acc (_, v) => sortJoinAux groupIsInt n acc v) rn
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | n + 1, .record fs, .fn dm rn =>
+      if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := fs.foldl (fun acc (_, v) => sortJoinAux groupIsInt n acc v) rn
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | n + 1, .fn dm rn, .seq e =>
+      if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := sortJoinAux groupIsInt n rn e
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | n + 1, .seq e, .fn dm rn =>
+      if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := sortJoinAux groupIsInt n rn e
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | n + 1, .fn dm rn, .tup ts =>
+      if ts.isEmpty then .fn dm rn
+      else if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := ts.foldl (sortJoinAux groupIsInt n) rn
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | n + 1, .tup ts, .fn dm rn =>
+      if ts.isEmpty then .fn dm rn
+      else if sortNonIntKey groupIsInt dm then
+        let dm' := sortJoinAux groupIsInt n dm .atom
+        let r' := ts.foldl (sortJoinAux groupIsInt n) rn
+        if dm'.isTop || r'.isTop then .top else .fn dm' r'
+      else .top
+  | _, a, b =>
+      if sortNonIntKey groupIsInt a && sortNonIntKey groupIsInt b then .anyKeyFree else .top
+
+def sortJoin {d : Nat} (groupIsInt : Fin d → Bool) (a b : SortTy d) : SortTy d :=
+  sortJoinAux groupIsInt (max a.depth b.depth + 2) a b
+
+def sortCompatibleAux {d : Nat} (groupIsInt : Fin d → Bool) : Nat → SortTy d → SortTy d → Bool
+  | 0, _, _ => false
+  | _, .top, _ => false
+  | _, _, .top => false
+  | _, .bot, _ => true
+  | _, _, .bot => true
+  | _, .key g1, .key g2 => if g1 == g2 then true else !(groupIsInt g1 || groupIsInt g2)
+  | _, .key g, x => !(groupIsInt g) && sortNonIntKey groupIsInt x
+  | _, x, .key g => !(groupIsInt g) && sortNonIntKey groupIsInt x
+  | _, .atom, x => sortNonIntKey groupIsInt x
+  | _, x, .atom => sortNonIntKey groupIsInt x
+  | _, .atomLit _, x => sortNonIntKey groupIsInt x
+  | _, x, .atomLit _ => sortNonIntKey groupIsInt x
+  | _, .anyKeyFree, x => sortNonIntKey groupIsInt x
+  | _, x, .anyKeyFree => sortNonIntKey groupIsInt x
+  | n + 1, .set a, .set b => sortCompatibleAux groupIsInt n a b
+  | n + 1, .seq a, .seq b => sortCompatibleAux groupIsInt n a b
+  | n + 1, .tup xs, .tup ys =>
+      if xs.length != ys.length then true
+      else (xs.zip ys).all (fun (a, b) => sortCompatibleAux groupIsInt n a b)
+  | n + 1, .seq a, .tup xs => xs.all (sortCompatibleAux groupIsInt n a)
+  | n + 1, .tup xs, .seq a => xs.all (sortCompatibleAux groupIsInt n a)
+  | n + 1, .record r1, .record r2 =>
+      if r1.length != r2.length then true
+      else r1.all (fun (k, v1) =>
+        match recLookup r2 k with
+        | some v2 => sortCompatibleAux groupIsInt n v1 v2
+        | none => true)
+  | n + 1, .fn d1 r1, .fn d2 r2 =>
+      sortCompatibleAux groupIsInt n d1 d2 && sortCompatibleAux groupIsInt n r1 r2
+  | n + 1, .fn dm rn, .seq e => sortNonIntKey groupIsInt dm && sortCompatibleAux groupIsInt n rn e
+  | n + 1, .seq e, .fn dm rn => sortNonIntKey groupIsInt dm && sortCompatibleAux groupIsInt n rn e
+  | n + 1, .fn dm rn, .tup ts =>
+      ts.isEmpty || (sortNonIntKey groupIsInt dm && ts.all (sortCompatibleAux groupIsInt n rn))
+  | n + 1, .tup ts, .fn dm rn =>
+      ts.isEmpty || (sortNonIntKey groupIsInt dm && ts.all (sortCompatibleAux groupIsInt n rn))
+  | n + 1, .fn dm rn, .record fs =>
+      sortNonIntKey groupIsInt dm && fs.all (fun (_, v) => sortCompatibleAux groupIsInt n rn v)
+  | n + 1, .record fs, .fn dm rn =>
+      sortNonIntKey groupIsInt dm && fs.all (fun (_, v) => sortCompatibleAux groupIsInt n rn v)
+  | _, .tup [], .record _ => true
+  | _, .record _, .tup [] => true
+  | _, _, _ => false
+
+def sortCompatible {d : Nat} (groupIsInt : Fin d → Bool) (a b : SortTy d) : Bool :=
+  sortCompatibleAux groupIsInt (max a.depth b.depth + 2) a b
+
+def sortSetElem {d : Nat} : SortTy d → Option (SortTy d)
+  | .set e => some e
+  | .bot => some .bot
+  | .anyKeyFree => some .anyKeyFree
+  | _ => none
+
+def sortSeqElem {d : Nat} (groupIsInt : Fin d → Bool) : SortTy d → Option (SortTy d)
+  | .seq e => some e
+  | .tup xs =>
+      let e := xs.foldl (sortJoin groupIsInt) .bot
+      if e.isTop then none else some e
+  | .bot => some .bot
+  | .anyKeyFree => some .anyKeyFree
+  | _ => none
+
+def sortFnDomRan {d : Nat} (groupIsInt : Fin d → Bool) : SortTy d → Option (SortTy d × SortTy d)
+  | .fn dm rn => some (dm, rn)
+  | .seq e => some (.atom, e)
+  | .tup xs => some (if xs.isEmpty then .bot else .atom, xs.foldl (sortJoin groupIsInt) .bot)
+  | .record fs => some (.atom, fs.foldl (fun acc (_, v) => sortJoin groupIsInt acc v) .bot)
+  | .bot => some (.bot, .bot)
+  | .anyKeyFree => some (.anyKeyFree, .anyKeyFree)
+  | _ => none
+
+def sortTupleExcept {d : Nat} (groupIsInt : Fin d → Bool) :
+    Nat → SortTy d → List (SortTy d) → Option (List (SortTy d))
+  | _, _, [] => none
+  | 0, vt, old :: rest =>
+      let u := sortJoin groupIsInt old vt
+      if u.isTop then none else some (u :: rest)
+  | n + 1, vt, old :: rest =>
+      (sortTupleExcept groupIsInt n vt rest).map (old :: ·)
+
+def sortFnApp {d : Nat} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (ft argt : SortTy d) : SortTy d :=
+  if ft.isTop || argt.isTop then .top
+  else match ft with
+  | .bot => .bot
+  | .anyKeyFree => if sortNonIntKey groupIsInt argt then .anyKeyFree else .top
+  | .fn dm rn => if sortCompatible groupIsInt dm argt then rn else .top
+  | .seq e => if sortNonIntKey groupIsInt argt then e else .top
+  | .tup xs =>
+      match argt with
+      | .atomLit fid =>
+          match atomPos fid with
+          | some idx => if idx >= 1 && idx <= xs.length then xs[idx - 1]?.getD .top else .top
+          | none => .top
+      | _ => if sortNonIntKey groupIsInt argt then xs.foldl (sortJoin groupIsInt) .bot else .top
+  | .record fs =>
+      match argt with
+      | .atomLit fid => (recLookup fs fid).getD .top
+      | _ => if sortNonIntKey groupIsInt argt then fs.foldl (fun acc (_, v) => sortJoin groupIsInt acc v) .bot else .top
+  | _ => .top
+
+def sortExcept {d : Nat} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (bt kt vt : SortTy d) : SortTy d :=
+  if bt.isTop || kt.isTop || vt.isTop then .top
+  else match bt with
+  | .bot => .bot
+  | .anyKeyFree => if sortNonIntKey groupIsInt kt && sortNonIntKey groupIsInt vt then .anyKeyFree else .top
+  | .fn dm rn =>
+      if sortCompatible groupIsInt dm kt then
+        let r' := sortJoin groupIsInt rn vt
+        if r'.isTop then .top else .fn dm r'
+      else .top
+  | .seq e =>
+      if sortNonIntKey groupIsInt kt then
+        let e' := sortJoin groupIsInt e vt
+        if e'.isTop then .top else .seq e'
+      else .top
+  | .tup xs =>
+      match kt with
+      | .atomLit fid =>
+          match atomPos fid with
+          | some idx =>
+              if idx >= 1 then
+                match sortTupleExcept groupIsInt (idx - 1) vt xs with
+                | some updated => .tup updated
+                | none => .top
+              else .top
+          | none => .top
+      | _ =>
+          if sortNonIntKey groupIsInt kt then
+            let e' := xs.foldl (sortJoin groupIsInt) vt
+            if e'.isTop then .top else .seq e'
+          else .top
+  | .record fs =>
+      match kt with
+      | .atomLit fid =>
+          if (recLookup fs fid).isSome then
+            let updated := fs.map (fun (k, old) => if k == fid then (k, sortJoin groupIsInt old vt) else (k, old))
+            if updated.any (fun (_, v) => v.isTop) then .top else .record updated
+          else .top
+      | _ =>
+          if sortNonIntKey groupIsInt kt then
+            let updated := fs.map (fun (k, old) => (k, sortJoin groupIsInt old vt))
+            if updated.any (fun (_, v) => v.isTop) then .top else .record updated
+          else .top
+  | _ => .top
+
+mutual
+def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : Expr d V → Option (SortTy d)
+  | .err => none
+  | .atom id => some (.atomLit id)
+  | .var v => some (varSort v)
+  | .primeVar v => some (varSort v)
+  | .localVar idx => env[idx]?
+  | .groupSet mask =>
+      let k := groupMaskSort groupIsInt mask
+      if k.isTop then none else some (.set k)
+  | .seqLit elems =>
+      match checkExprListSort groupIsInt atomPos varSort env elems with
+      | some ts => some (.tup ts)
+      | none => none
+  | .setEnum elems =>
+      match checkExprListSort groupIsInt atomPos varSort env elems with
+      | some ts =>
+          let elem := ts.foldl (sortJoin groupIsInt) .bot
+          if elem.isTop then none else some (.set elem)
+      | none => none
+  | .recLit fields =>
+      match checkRecFieldsSort groupIsInt atomPos varSort env fields with
+      | some fs => some (.record fs)
+      | none => none
+  | .colonGt k v =>
+      match checkExprSort groupIsInt atomPos varSort env k, checkExprSort groupIsInt atomPos varSort env v with
+      | some kt, some vt => if kt.isTop || vt.isTop then none else some (.fn kt vt)
+      | _, _ => none
+  | .atAt f g =>
+      match checkExprSort groupIsInt atomPos varSort env f, checkExprSort groupIsInt atomPos varSort env g with
+      | some ft, some gt =>
+          match sortFnDomRan groupIsInt ft, sortFnDomRan groupIsInt gt with
+          | some (d1, r1), some (d2, r2) =>
+              if sortCompatible groupIsInt d1 d2 then
+                let dm := sortJoin groupIsInt d1 d2
+                let rn := sortJoin groupIsInt r1 r2
+                if dm.isTop || rn.isTop then none else some (.fn dm rn)
+              else none
+          | _, _ => none
+      | _, _ => none
+  | .fnApp f arg =>
+      match checkExprSort groupIsInt atomPos varSort env f, checkExprSort groupIsInt atomPos varSort env arg with
+      | some ft, some argt =>
+          let r := sortFnApp groupIsInt atomPos ft argt
+          if r.isTop then none else some r
+      | _, _ => none
+  | .domain f =>
+      match checkExprSort groupIsInt atomPos varSort env f with
+      | some ft =>
+          match sortFnDomRan groupIsInt ft with
+          | some (dm, _) => if dm.isTop then none else some (.set dm)
+          | none => none
+      | none => none
+  | .except base key rhs =>
+      match checkExprSort groupIsInt atomPos varSort env base, checkExprSort groupIsInt atomPos varSort env key with
+      | some bt, some kt =>
+          let atTy := sortFnApp groupIsInt atomPos bt kt
+          if atTy.isTop then none
+          else match checkExprSort groupIsInt atomPos varSort (atTy :: env) rhs with
+          | some vt =>
+              let res := sortExcept groupIsInt atomPos bt kt vt
+              if res.isTop then none else some res
+          | none => none
+      | _, _ => none
+  | .fnConstruct dom body =>
+      match checkExprSort groupIsInt atomPos varSort env dom with
+      | some dt =>
+          match sortSetElem dt with
+          | some elem =>
+              match checkExprSort groupIsInt atomPos varSort (elem :: env) body with
+              | some bt => if bt.isTop then none else some (.fn elem bt)
+              | none => none
+          | none => none
+      | none => none
+  | .setFilter dom pred =>
+      match checkExprSort groupIsInt atomPos varSort env dom with
+      | some dt =>
+          match sortSetElem dt with
+          | some elem =>
+              if checkFormSort groupIsInt atomPos varSort (elem :: env) pred then some (.set elem) else none
+          | none => none
+      | none => none
+  | .setMap dom body =>
+      match checkExprSort groupIsInt atomPos varSort env dom with
+      | some dt =>
+          match sortSetElem dt with
+          | some elem =>
+              match checkExprSort groupIsInt atomPos varSort (elem :: env) body with
+              | some bt => if bt.isTop then none else some (.set bt)
+              | none => none
+          | none => none
+      | none => none
+  | .cup a b =>
+      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      | some sa, some sb =>
+          match sortSetElem sa, sortSetElem sb with
+          | some ea, some eb =>
+              if sortCompatible groupIsInt ea eb then
+                let j := sortJoin groupIsInt ea eb
+                if j.isTop then none else some (.set j)
+              else none
+          | _, _ => none
+      | _, _ => none
+  | .cap a b =>
+      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      | some sa, some sb =>
+          match sortSetElem sa, sortSetElem sb with
+          | some ea, some eb =>
+              if sortCompatible groupIsInt ea eb then
+                let j := sortJoin groupIsInt ea eb
+                if j.isTop then none else some (.set j)
+              else none
+          | _, _ => none
+      | _, _ => none
+  | .setMinus a b =>
+      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      | some sa, some sb =>
+          match sortSetElem sa, sortSetElem sb with
+          | some ea, some eb =>
+              if sortCompatible groupIsInt ea eb then some (.set ea) else none
+          | _, _ => none
+      | _, _ => none
+  | .union s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st =>
+          match sortSetElem st with
+          | some inner =>
+              match sortSetElem inner with
+              | some e => some (.set e)
+              | none => none
+          | none => none
+      | none => none
+  | .powerset s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st =>
+          match sortSetElem st with
+          | some e => some (.set (.set e))
+          | none => none
+      | none => none
+  | .cartesian sets =>
+      match checkExprListSort groupIsInt atomPos varSort env sets with
+      | some ts =>
+          match ts.mapM sortSetElem with
+          | some elems => some (.set (.tup elems))
+          | none => none
+      | none => none
+  | .fnSet dom ran =>
+      match checkExprSort groupIsInt atomPos varSort env dom, checkExprSort groupIsInt atomPos varSort env ran with
+      | some dt, some rt =>
+          match sortSetElem dt, sortSetElem rt with
+          | some de, some re => some (.set (.fn de re))
+          | _, _ => none
+      | _, _ => none
+  | .recSet fields =>
+      match checkRecFieldsSort groupIsInt atomPos varSort env fields with
+      | some fs =>
+          match fs.mapM (fun (k, s) => (sortSetElem s).map (fun e => (k, e))) with
+          | some efs => some (.set (.record efs))
+          | none => none
+      | none => none
+  | .card s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st => if (sortSetElem st).isSome then some .atom else none
+      | none => none
+  | .len s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some (.tup _) => some .atom
+      | some st => if (sortSeqElem groupIsInt st).isSome then some .atom else none
+      | none => none
+  | .head s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some (.tup (x :: _)) => some x
+      | some st => sortSeqElem groupIsInt st
+      | none => none
+  | .tail s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some (.tup (_ :: xs)) => some (.tup xs)
+      | some st => (sortSeqElem groupIsInt st).map SortTy.seq
+      | none => none
+  | .append s elem =>
+      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env elem with
+      | some (.tup ts), some et =>
+          if et.isTop then none else some (.tup (ts ++ [et]))
+      | some st, some et =>
+          match sortSeqElem groupIsInt st with
+          | some se =>
+              let j := sortJoin groupIsInt se et
+              if j.isTop then none else some (.seq j)
+          | none => none
+      | _, _ => none
+  | .concat a b =>
+      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      | some (.tup ta), some (.tup tb) => some (.tup (ta ++ tb))
+      | some sa, some sb =>
+          match sortSeqElem groupIsInt sa, sortSeqElem groupIsInt sb with
+          | some ea, some eb =>
+              let j := sortJoin groupIsInt ea eb
+              if j.isTop then none else some (.seq j)
+          | _, _ => none
+      | _, _ => none
+  | .subseq s lo hi =>
+      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env lo, checkExprSort groupIsInt atomPos varSort env hi with
+      | some st, some lt, some ht =>
+          if sortNonIntKey groupIsInt lt && sortNonIntKey groupIsInt ht then
+            (sortSeqElem groupIsInt st).map SortTy.seq
+          else none
+      | _, _, _ => none
+  | .selectSeq s pred =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st =>
+          match sortSeqElem groupIsInt st with
+          | some e => if checkFormSort groupIsInt atomPos varSort (e :: env) pred then some (.seq e) else none
+          | none => none
+      | none => none
+  | .foldSeq _ onDomain s base step =>
+      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env base with
+      | some st, some bt =>
+          match sortSeqElem groupIsInt st with
+          | some se =>
+              let itemTy := if onDomain then .atom else se
+              match checkExprSort groupIsInt atomPos varSort (itemTy :: bt :: env) step with
+              | some r1 =>
+                  let acc := sortJoin groupIsInt bt r1
+                  if acc.isTop then none
+                  else match checkExprSort groupIsInt atomPos varSort (itemTy :: acc :: env) step with
+                  | some r2 =>
+                      let acc2 := sortJoin groupIsInt acc r2
+                      if acc2.isTop then none else some acc2
+                  | none => none
+              | none => none
+          | none => none
+      | _, _ => none
+  | .foldSetAC op dom base elem =>
+      match checkExprSort groupIsInt atomPos varSort env dom, checkExprSort groupIsInt atomPos varSort env base with
+      | some dt, some bt =>
+          match sortSetElem dt with
+          | some de =>
+              match checkExprSort groupIsInt atomPos varSort (de :: env) elem with
+              | some et =>
+                  match op with
+                  | .intAdd | .intMul | .boolAnd | .boolOr =>
+                      if sortNonIntKey groupIsInt bt && sortNonIntKey groupIsInt et then some .atom else none
+                  | .setCup | .setCap =>
+                      match sortSetElem bt, sortSetElem et with
+                      | some be, some ee =>
+                          if sortCompatible groupIsInt be ee then
+                            let j := sortJoin groupIsInt be ee
+                            if j.isTop then none else some (.set j)
+                          else none
+                      | _, _ => none
+              | none => none
+          | none => none
+      | _, _ => none
+  | .copiesIn elem bag =>
+      match checkExprSort groupIsInt atomPos varSort env elem, checkExprSort groupIsInt atomPos varSort env bag with
+      | some et, some bt =>
+          match sortFnDomRan groupIsInt bt with
+          | some (dm, rn) => if sortCompatible groupIsInt dm et && sortNonIntKey groupIsInt rn then some .atom else none
+          | none => none
+      | _, _ => none
+  | .bagCup b1 b2 =>
+      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      | some t1, some t2 =>
+          match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
+          | some (d1, r1), some (d2, r2) =>
+              if sortCompatible groupIsInt d1 d2 && sortNonIntKey groupIsInt r1 && sortNonIntKey groupIsInt r2 then
+                let dm := sortJoin groupIsInt d1 d2
+                if dm.isTop then none else some (.fn dm .atom)
+              else none
+          | _, _ => none
+      | _, _ => none
+  | .bagDiff b1 b2 =>
+      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      | some t1, some t2 =>
+          match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
+          | some (d1, r1), some (d2, r2) =>
+              if sortCompatible groupIsInt d1 d2 && sortNonIntKey groupIsInt r1 && sortNonIntKey groupIsInt r2 then some (.fn d1 .atom) else none
+          | _, _ => none
+      | _, _ => none
+  | .bagUnion s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st =>
+          match sortSetElem st with
+          | some bt =>
+              match sortFnDomRan groupIsInt bt with
+              | some (dm, rn) => if sortNonIntKey groupIsInt rn then some (.fn dm .atom) else none
+              | none => none
+          | none => none
+      | none => none
+  | .bagCard b =>
+      match checkExprSort groupIsInt atomPos varSort env b with
+      | some bt =>
+          match sortFnDomRan groupIsInt bt with
+          | some (_, rn) => if sortNonIntKey groupIsInt rn then some .atom else none
+          | none => none
+      | none => none
+  | .bagOfAll bag f =>
+      match checkExprSort groupIsInt atomPos varSort env bag with
+      | some bt =>
+          match sortFnDomRan groupIsInt bt with
+          | some (dm, rn) =>
+              if sortNonIntKey groupIsInt rn then
+                match checkExprSort groupIsInt atomPos varSort (dm :: env) f with
+                | some ft => if ft.isTop then none else some (.fn ft .atom)
+                | none => none
+              else none
+          | none => none
+      | none => none
+  | .foldBag op bag base =>
+      match checkExprSort groupIsInt atomPos varSort env bag, checkExprSort groupIsInt atomPos varSort env base with
+      | some bt, some baset =>
+          match sortFnDomRan groupIsInt bt with
+          | some (dm, rn) =>
+              if sortNonIntKey groupIsInt rn then
+                match op with
+                | .intAdd | .intMul | .boolAnd | .boolOr =>
+                    if sortNonIntKey groupIsInt baset && sortNonIntKey groupIsInt dm then some .atom else none
+                | .setCup | .setCap =>
+                    match sortSetElem baset, sortSetElem dm with
+                    | some be, some de =>
+                        if sortCompatible groupIsInt be de then
+                          let j := sortJoin groupIsInt be de
+                          if j.isTop then none else some (.set j)
+                        else none
+                    | _, _ => none
+              else none
+          | none => none
+      | _, _ => none
+  | .ite cond yes no =>
+      if checkFormSort groupIsInt atomPos varSort env cond then
+        match checkExprSort groupIsInt atomPos varSort env yes, checkExprSort groupIsInt atomPos varSort env no with
+        | some yt, some nt =>
+            let j := sortJoin groupIsInt yt nt
+            if j.isTop then none else some j
+        | _, _ => none
+      else none
+  | .letBind val body =>
+      match checkExprSort groupIsInt atomPos varSort env val with
+      | some vt => checkExprSort groupIsInt atomPos varSort (vt :: env) body
+      | none => none
+  | .ofForm f =>
+      if checkFormSort groupIsInt atomPos varSort env f then some .atom else none
+  | .atomOp _ args =>
+      match checkExprListSort groupIsInt atomPos varSort env args with
+      | some ts => if sortNonIntKeyList groupIsInt ts then some .atom else none
+      | none => none
+  | .atomSetOp _ args =>
+      match checkExprListSort groupIsInt atomPos varSort env args with
+      | some ts => if sortNonIntKeyList groupIsInt ts then some (.set .atom) else none
+      | none => none
+  | .atomSetAgg _ s =>
+      match checkExprSort groupIsInt atomPos varSort env s with
+      | some st =>
+          match sortSetElem st with
+          | some e => if sortNonIntKey groupIsInt e then some .atom else none
+          | none => none
+      | none => none
+  | .atomChoose dom pred =>
+      match checkExprSort groupIsInt atomPos varSort env dom with
+      | some dt =>
+          match sortSetElem dt with
+          | some e =>
+              if sortNonIntKey groupIsInt e && checkFormSort groupIsInt atomPos varSort (e :: env) pred then some e else none
+          | none => none
+      | none => none
+  | .chooseKeyFree dom pred =>
+      match checkExprSort groupIsInt atomPos varSort env dom with
+      | some dt =>
+          match sortSetElem dt with
+          | some e =>
+              if sortNonIntKey groupIsInt e && checkFormSort groupIsInt atomPos varSort (e :: env) pred then some e else none
+          | none => none
+      | none => none
+  | .fixSet _ init step =>
+      match checkExprSort groupIsInt atomPos varSort env init with
+      | some it =>
+          match checkExprSort groupIsInt atomPos varSort (it :: env) step with
+          | some s1 =>
+              let acc := sortJoin groupIsInt it s1
+              if acc.isTop then none
+              else match checkExprSort groupIsInt atomPos varSort (acc :: env) step with
+              | some s2 =>
+                  let acc2 := sortJoin groupIsInt acc s2
+                  if acc2.isTop then none else some acc2
+              | none => none
+          | none => none
+      | none => none
+  | .iterRec _ init cond step base =>
+      match checkExprSort groupIsInt atomPos varSort env init with
+      | some it =>
+          if checkFormSort groupIsInt atomPos varSort (it :: env) cond then
+            match checkExprSort groupIsInt atomPos varSort (it :: env) step, checkExprSort groupIsInt atomPos varSort (it :: env) base with
+            | some st, some bt =>
+                let x := sortJoin groupIsInt it st
+                if x.isTop || bt.isTop then none
+                else if checkFormSort groupIsInt atomPos varSort (x :: env) cond then
+                  match checkExprSort groupIsInt atomPos varSort (x :: env) step, checkExprSort groupIsInt atomPos varSort (x :: env) base with
+                  | some st2, some bt2 =>
+                      let x2 := sortJoin groupIsInt x st2
+                      let res := sortJoin groupIsInt bt bt2
+                      if x2.isTop || res.isTop then none else some res
+                  | _, _ => none
+                else none
+            | _, _ => none
+          else none
+      | none => none
+
+def checkExprListSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : List (Expr d V) → Option (List (SortTy d))
+  | [] => some []
+  | e :: es =>
+      match checkExprSort groupIsInt atomPos varSort env e, checkExprListSort groupIsInt atomPos varSort env es with
+      | some t, some ts => some (t :: ts)
+      | _, _ => none
+
+def checkRecFieldsSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : List (Nat × Expr d V) → Option (List (Nat × SortTy d))
+  | [] => some []
+  | (k, e) :: fs =>
+      match checkExprSort groupIsInt atomPos varSort env e, checkRecFieldsSort groupIsInt atomPos varSort env fs with
+      | some t, some rest => some ((k, t) :: rest)
+      | _, _ => none
+
+def checkFormSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : Form d V → Bool
+  | .truth _ => true
+  | .ofExpr e =>
+      match checkExprSort groupIsInt atomPos varSort env e with
+      | some t => sortNonIntKey groupIsInt t
+      | none => false
+  | .eq a b =>
+      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      | some ta, some tb => sortCompatible groupIsInt ta tb
+      | _, _ => false
+  | .mem elem set =>
+      match checkExprSort groupIsInt atomPos varSort env elem, checkSetPredSort groupIsInt atomPos varSort env set with
+      | some te, some ts => sortCompatible groupIsInt te ts
+      | _, _ => false
+  | .subsetEq sub sup =>
+      match checkExprSort groupIsInt atomPos varSort env sub, checkSetPredSort groupIsInt atomPos varSort env sup with
+      | some ts, some tsup =>
+          match sortSetElem ts with
+          | some te => sortCompatible groupIsInt te tsup
+          | none => false
+      | _, _ => false
+  | .isFiniteSet e => (checkExprSort groupIsInt atomPos varSort env e).isSome
+  | .isABag b =>
+      match checkExprSort groupIsInt atomPos varSort env b with
+      | some bt =>
+          if sortNonIntKey groupIsInt bt then true
+          else match sortFnDomRan groupIsInt bt with
+          | some (_, rn) => sortNonIntKey groupIsInt rn
+          | none => false
+      | none => false
+  | .bagIn elem bag =>
+      match checkExprSort groupIsInt atomPos varSort env elem, checkExprSort groupIsInt atomPos varSort env bag with
+      | some te, some tb =>
+          match sortFnDomRan groupIsInt tb with
+          | some (dm, rn) => sortCompatible groupIsInt dm te && sortNonIntKey groupIsInt rn
+          | none => false
+      | _, _ => false
+  | .sqSubseteq b1 b2 =>
+      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      | some t1, some t2 =>
+          match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
+          | some (d1, r1), some (d2, r2) =>
+              sortCompatible groupIsInt d1 d2 && sortNonIntKey groupIsInt r1 && sortNonIntKey groupIsInt r2
+          | _, _ => false
+      | _, _ => false
+  | .conj a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
+  | .disj a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
+  | .neg a => checkFormSort groupIsInt atomPos varSort env a
+  | .impl a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
+  | .iff a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
+  | .ite cond yes no =>
+      checkFormSort groupIsInt atomPos varSort env cond &&
+      checkFormSort groupIsInt atomPos varSort env yes &&
+      checkFormSort groupIsInt atomPos varSort env no
+  | .letBind val body =>
+      match checkExprSort groupIsInt atomPos varSort env val with
+      | some vt => checkFormSort groupIsInt atomPos varSort (vt :: env) body
+      | none => false
+  | .all dom body =>
+      match checkSetPredSort groupIsInt atomPos varSort env dom with
+      | some elem => checkFormSort groupIsInt atomPos varSort (elem :: env) body
+      | none => false
+  | .some dom body =>
+      match checkSetPredSort groupIsInt atomPos varSort env dom with
+      | some elem => checkFormSort groupIsInt atomPos varSort (elem :: env) body
+      | none => false
+  | .atomRel _ args =>
+      match checkExprListSort groupIsInt atomPos varSort env args with
+      | some ts => sortNonIntKeyList groupIsInt ts
+      | none => false
+
+def checkSetPredSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : SetPred d V → Option (SortTy d)
+  | .expr e =>
+      match checkExprSort groupIsInt atomPos varSort env e with
+      | some st => sortSetElem st
+      | none => none
+  | .atomPred _ => some .atom
+  | .group mask =>
+      let k := groupMaskSort groupIsInt mask
+      if k.isTop then none else some k
+  | .enum elems =>
+      match checkExprListSort groupIsInt atomPos varSort env elems with
+      | some ts =>
+          let e := ts.foldl (sortJoin groupIsInt) .bot
+          if e.isTop then none else some e
+      | none => none
+  | .cup a b =>
+      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      | some ea, some eb =>
+          if sortCompatible groupIsInt ea eb then
+            let j := sortJoin groupIsInt ea eb
+            if j.isTop then none else some j
+          else none
+      | _, _ => none
+  | .cap a b =>
+      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      | some ea, some eb =>
+          if sortCompatible groupIsInt ea eb then
+            let j := sortJoin groupIsInt ea eb
+            if j.isTop then none else some j
+          else none
+      | _, _ => none
+  | .diff a b =>
+      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      | some ea, some eb => if sortCompatible groupIsInt ea eb then some ea else none
+      | _, _ => none
+  | .subset p => (checkSetPredSort groupIsInt atomPos varSort env p).map SortTy.set
+  | .seq p => (checkSetPredSort groupIsInt atomPos varSort env p).map SortTy.seq
+  | .times ps => (checkSetPredListSort groupIsInt atomPos varSort env ps).map SortTy.tup
+  | .fnSet dom ran =>
+      match checkSetPredSort groupIsInt atomPos varSort env dom, checkSetPredSort groupIsInt atomPos varSort env ran with
+      | some de, some re => some (.fn de re)
+      | _, _ => none
+  | .recSet fields => (checkRecSetFieldsSort groupIsInt atomPos varSort env fields).map SortTy.record
+  | .filter dom pred =>
+      match checkSetPredSort groupIsInt atomPos varSort env dom with
+      | some elem => if checkFormSort groupIsInt atomPos varSort (elem :: env) pred then some elem else none
+      | none => none
+
+def checkSetPredListSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : List (SetPred d V) → Option (List (SortTy d))
+  | [] => some []
+  | p :: ps =>
+      match checkSetPredSort groupIsInt atomPos varSort env p, checkSetPredListSort groupIsInt atomPos varSort env ps with
+      | some t, some ts => some (t :: ts)
+      | _, _ => none
+
+def checkRecSetFieldsSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : List (Nat × SetPred d V) → Option (List (Nat × SortTy d))
+  | [] => some []
+  | (k, p) :: fs =>
+      match checkSetPredSort groupIsInt atomPos varSort env p, checkRecSetFieldsSort groupIsInt atomPos varSort env fs with
+      | some t, some rest => some ((k, t) :: rest)
+      | _, _ => none
+end
+
+def checkModelSorts {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (initForm nextForm obsForm initObsForm constraintForm actionConstraintForm actionObsForm : Form d V) : Bool :=
+  checkFormSort groupIsInt atomPos varSort [] initForm &&
+  checkFormSort groupIsInt atomPos varSort [] nextForm &&
+  checkFormSort groupIsInt atomPos varSort [] obsForm &&
+  checkFormSort groupIsInt atomPos varSort [] initObsForm &&
+  checkFormSort groupIsInt atomPos varSort [] constraintForm &&
+  checkFormSort groupIsInt atomPos varSort [] actionConstraintForm &&
+  checkFormSort groupIsInt atomPos varSort [] actionObsForm
+
 end TlxOptimization.EquivRule

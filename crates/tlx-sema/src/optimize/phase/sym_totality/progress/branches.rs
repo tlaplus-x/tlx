@@ -245,9 +245,10 @@ fn split_action(
             if let Some(v) = target_var(&args[0], true) {
                 if branch.updates[v.idx()].is_none() {
                     if expr_mentions_prime(&args[1]) {
-                        return None;
+                        branch.updates[v.idx()] = Some(VarUpdate::Other);
+                    } else {
+                        branch.updates[v.idx()] = Some(VarUpdate::Expr(args[1].clone()));
                     }
-                    branch.updates[v.idx()] = Some(VarUpdate::Expr(args[1].clone()));
                     out.push(branch);
                     return Some(());
                 }
@@ -702,4 +703,18 @@ pub(super) fn guards_prove_in(guards: &[Expr], elem: &Expr, set: &Expr) -> bool 
                 if args.len() == 2 && expr_alpha_eq(&args[0], false, elem, false) && expr_alpha_eq(&args[1], false, set, false)
         )
     })
+}
+
+pub(super) fn branch_proves_in(branch: &ActionBranch, elem: &Expr, set: &Expr) -> bool {
+    if guards_prove_in(&branch.guards, elem, set) {
+        return true;
+    }
+    if let ExprKind::Local(l) = &*elem.kind {
+        if let Some((_, bound_set, _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
+            if expr_alpha_eq(bound_set, false, set, false) {
+                return true;
+            }
+        }
+    }
+    false
 }

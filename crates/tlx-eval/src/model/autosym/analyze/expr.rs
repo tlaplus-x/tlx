@@ -23,7 +23,8 @@ impl<'a> Analyzer<'a> {
             return Sh::any(ALL);
         }
         match &*e.kind {
-            ExprKind::Num(_) | ExprKind::Decimal(_) | ExprKind::Bool(_) => Sh::plain(),
+            ExprKind::Num(_) => Sh::plain_int(),
+            ExprKind::Decimal(_) | ExprKind::Bool(_) => Sh::plain(),
             ExprKind::Str(s) => self.str_lit(s, e.span),
             // Synthesized only by a certified normalization; no automatic
             // symmetry candidate is derived from it.
@@ -43,10 +44,10 @@ impl<'a> Analyzer<'a> {
             ExprKind::Quant { bounds, body, .. } => self.quant(bounds, body),
             ExprKind::QuantUnbounded { vars, body, .. } | ExprKind::TemporalQuant { vars, body, .. } => self.quant_unbounded(vars, body),
             ExprKind::Choose { vars, set, body } => self.choose(e, vars, set, body),
-            ExprKind::If { cond, then, els } => self.ite(cond, then, els),
-            ExprKind::Case { arms, other } => self.case(arms, other),
+            ExprKind::If { cond, then, els } => self.ite(cond, then, els, e.span),
+            ExprKind::Case { arms, other } => self.case(arms, other, e.span),
             ExprKind::Let { body, .. } => self.expr(body),
-            ExprKind::SetEnum(es) => self.set_enum(es),
+            ExprKind::SetEnum(es) => self.set_enum(es, e.span),
             ExprKind::SetFilter { bound, pred } => self.set_filter(bound, pred),
             ExprKind::SetMap { expr, bounds } => self.set_map(expr, bounds),
             ExprKind::Tuple(es) => Sh::tup(es.iter().map(|x| self.expr(x)).collect()),
@@ -149,30 +150,38 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `IF`/`THEN`/`ELSE`: the join of both branches.
-    fn ite(&mut self, cond: &Expr, then: &Expr, els: &Expr) -> Sh {
+    fn ite(&mut self, cond: &Expr, then: &Expr, els: &Expr, span: Span) -> Sh {
         self.expr(cond);
         let a = self.expr(then);
-        a.join(&self.expr(els))
+        let b = self.expr(els);
+        self.check_int_compat(&a, &b, "IF", span);
+        a.join(&b)
     }
 
     /// `CASE`: the join of every arm and the `OTHER` branch.
-    fn case(&mut self, arms: &[(Expr, Expr)], other: &Option<Expr>) -> Sh {
+    fn case(&mut self, arms: &[(Expr, Expr)], other: &Option<Expr>, span: Span) -> Sh {
         let mut r = Sh::default();
         for (g, v) in arms {
             self.expr(g);
-            r = r.join(&self.expr(v));
+            let sv = self.expr(v);
+            self.check_int_compat(&r, &sv, "CASE", span);
+            r = r.join(&sv);
         }
         if let Some(o) = other {
-            r = r.join(&self.expr(o));
+            let so = self.expr(o);
+            self.check_int_compat(&r, &so, "CASE", span);
+            r = r.join(&so);
         }
         r
     }
 
     /// A set enumeration: the join of its elements.
-    fn set_enum(&mut self, es: &[Expr]) -> Sh {
+    fn set_enum(&mut self, es: &[Expr], span: Span) -> Sh {
         let mut r = Sh::default();
         for x in es {
-            r = r.join(&self.expr(x));
+            let sx = self.expr(x);
+            self.check_int_compat(&r, &sx, "set", span);
+            r = r.join(&sx);
         }
         Sh::set(r)
     }
@@ -209,11 +218,13 @@ impl<'a> Analyzer<'a> {
     /// `f[a]`: indexing a function (a tuple index, otherwise its range).
     fn fn_app(&mut self, func: &Expr, args: &[Expr], span: Span) -> Sh {
         let f = self.expr(func);
-        for a in args {
-            self.expr(a);
-        }
+        let mut arg_shs: Vec<Sh> = args.iter().map(|a| self.expr(a)).collect();
         if self.string_mask != 0 {
             self.breaker(f.scalar_mask() & self.string_mask, "string indexing", span);
+        }
+        if self.int_mask != 0 {
+            let key_sh = if arg_shs.len() == 1 { arg_shs.pop().unwrap() } else { Sh::tup(arg_shs) };
+            self.check_int_compat(&f.dom(), &key_sh, "indexing", span);
         }
         if args.len() == 1 {
             f.apply(Lit::of(&args[0]).as_ref())
@@ -324,7 +335,10 @@ impl<'a> Analyzer<'a> {
             ExceptKey::Index(ix) => {
                 let mut ks: Vec<Sh> = ix.iter().map(|x| self.expr(x)).collect();
                 let (ksh, lit) = if ks.len() == 1 { (ks.pop().unwrap(), Lit::of(&ix[0])) } else { (Sh::tup(ks), None) };
-                let inner = self.update(&b.apply(lit.as_ref()), rest, v, span);
+                self.check_int_compat(&b.dom(), &ksh, "EXCEPT indexing", span);
+                let old = b.apply(lit.as_ref());
+                let inner = self.update(&old, rest, v, span);
+                self.check_int_compat(&old, &inner, "EXCEPT update", span);
                 b.with_entry(&ksh, lit.as_ref(), &inner)
             }
         }
@@ -364,8 +378,8 @@ impl<'a> Analyzer<'a> {
             let field_mask = shape::record_field_mask(v, self.mask_of);
             self.breaker(field_mask, format!("record field name in {name}"), span);
         }
-        let sh = match shape::of_value(v, self.mask_of, self.string_mask) {
-            Some(sh) => sh,
+        let (sh, layout) = match shape::of_value_with_ints(v, self.mask_of, self.string_mask, self.int_cands) {
+            Some(pair) => pair,
             None => {
                 self.breaker(ALL, format!("the value of {name}"), span);
                 return Sh::any(ALL);
@@ -373,7 +387,7 @@ impl<'a> Analyzer<'a> {
         };
         if sh.mask() != 0 && self.atom_keys.insert(key) {
             let at = matches!(key, AtomKey::StrLit(_)).then_some(span);
-            self.atoms.push(Atom { value: v.clone(), name: name.to_string(), at });
+            self.atoms.push(Atom { value: v.clone(), layout, name: name.to_string(), at });
         }
         sh
     }
@@ -395,10 +409,10 @@ impl<'a> Analyzer<'a> {
             Ok(v) => {
                 let field_mask = if self.string_mask != 0 { shape::record_field_mask(&v, self.mask_of) } else { 0 };
                 self.breaker(field_mask, format!("record field name in {}", def.name), def.span);
-                let sh = match shape::of_value(&v, self.mask_of, self.string_mask) {
-                    Some(sh) => {
+                let sh = match shape::of_value_with_ints(&v, self.mask_of, self.string_mask, self.int_cands) {
+                    Some((sh, layout)) => {
                         if sh.mask() != 0 && self.atom_keys.insert(AtomKey::Def(d)) {
-                            self.atoms.push(Atom { value: v, name: def.name.to_string(), at: Some(def.span) });
+                            self.atoms.push(Atom { value: v, layout, name: def.name.to_string(), at: Some(def.span) });
                         }
                         Some(sh)
                     }

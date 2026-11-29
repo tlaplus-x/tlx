@@ -113,6 +113,9 @@ pub(super) struct ProjectionOrbit {
 
 impl ProjectionOrbit {
     fn compile(base: &InterpModel, shape: &Shape, notes: &mut Vec<String>) -> Option<Self> {
+        if base.scalarset_layouts().is_some() {
+            return None;
+        }
         let Shape::Tuple(parts) = shape else { return None };
         let fl = tlx_layout::pack::FieldLayout::of_shape(shape)?;
         let mut units = Vec::new();

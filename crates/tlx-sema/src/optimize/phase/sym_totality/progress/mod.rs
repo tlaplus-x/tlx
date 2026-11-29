@@ -116,20 +116,22 @@ pub(super) fn infer_progress_bounds(
 
     let dag_comps = find_dag_components(checker, cur_shapes, &refined_branches);
     let grow_comps = find_grow_set_components(checker, cur_shapes, &refined_branches);
-    let shrink_comps = find_shrink_set_components(checker, cur_shapes, &refined_branches, &dag_comps, &grow_comps);
+    let shrink_comps = find_shrink_set_components(checker, init_shapes, cur_shapes, &refined_branches, &dag_comps, &grow_comps);
 
     if dag_comps.is_empty() && grow_comps.is_empty() && shrink_comps.is_empty() {
         return empty;
     }
 
-    // Compute weights so that every `GrowOne` on shrink components is strictly offset by a
-    // simultaneously strictly-decreasing `Dag` or `GrowSet` component on that same branch.
+    // Compute weights so that every `GrowOne` on coupled shrink components is strictly offset by a
+    // simultaneously strictly-decreasing `Dag`, `GrowSet`, or pure-shrinking `ShrinkSet` component
+    // on that same branch.
     let mut dag_weights = vec![1u32; dag_comps.len()];
     let mut grow_weights = vec![1u32; grow_comps.len()];
+    let mut shrink_weights = vec![1u32; shrink_comps.len()];
     for branch in &refined_branches {
         let grow_ones: u32 = shrink_comps
             .iter()
-            .filter(|sc| matches!(eval_shrink_on_branch(checker, sc, cur_shapes, branch), ShrinkEffect::GrowOne))
+            .filter(|sc| !sc.pure && matches!(eval_shrink_on_branch(checker, sc, cur_shapes, branch), ShrinkEffect::GrowOne))
             .count() as u32;
         if grow_ones == 0 {
             continue;
@@ -146,6 +148,14 @@ pub(super) fn infer_progress_bounds(
             for (i, dc) in dag_comps.iter().enumerate() {
                 if eval_dag_strict_on_branch(checker, dc, cur_shapes, branch) {
                     dag_weights[i] = dag_weights[i].max(needed);
+                    covered = true;
+                }
+            }
+        }
+        if !covered {
+            for (i, sc) in shrink_comps.iter().enumerate() {
+                if sc.pure && matches!(eval_shrink_on_branch(checker, sc, cur_shapes, branch), ShrinkEffect::Shrink { strict: true }) {
+                    shrink_weights[i] = shrink_weights[i].max(needed);
                     covered = true;
                 }
             }
@@ -169,8 +179,8 @@ pub(super) fn infer_progress_bounds(
         };
         bound = next_b;
     }
-    for sc in &shrink_comps {
-        let Some(next_b) = bound.checked_add(sc.max_potential) else {
+    for (sc, &w) in shrink_comps.iter().zip(&shrink_weights) {
+        let Some(next_b) = w.checked_mul(sc.max_potential).and_then(|t| bound.checked_add(t)) else {
             return empty;
         };
         bound = next_b;
@@ -194,11 +204,11 @@ pub(super) fn infer_progress_bounds(
                 delta -= i64::from(w);
             }
         }
-        for sc in &shrink_comps {
+        for (sc, &w) in shrink_comps.iter().zip(&shrink_weights) {
             match eval_shrink_on_branch(checker, sc, cur_shapes, branch) {
                 ShrinkEffect::Unchanged | ShrinkEffect::Shrink { strict: false } => {}
-                ShrinkEffect::Shrink { strict: true } => delta -= 1,
-                ShrinkEffect::GrowOne => delta += 1,
+                ShrinkEffect::Shrink { strict: true } => delta -= i64::from(w),
+                ShrinkEffect::GrowOne => delta += i64::from(w),
                 ShrinkEffect::Invalid => return empty,
             }
         }

@@ -1,6 +1,9 @@
 //! Check specifications, automatic-symmetry bounds, and retained-view parsing
 //! shared by every structural projection.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::hir::{Expr, ExprKind, VarId};
 use crate::Program;
 
@@ -33,9 +36,11 @@ pub enum SymGroupKind {
     Model,
     /// Permutes opaque `String` scalarset atoms (never record field names).
     Str,
+    /// Permutes sort-separated `Int` scalarset atoms (only at certified `IntKey` positions).
+    Int,
 }
 
-/// One typed full permutation group factor (`Model` or opaque `Str`).
+/// One typed full permutation group factor (`Model`, opaque `Str`, or sort-separated `Int`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymGroup {
     pub kind: SymGroupKind,
@@ -50,6 +55,72 @@ impl SymGroup {
     pub fn str(keys: Vec<String>) -> Self {
         Self { kind: SymGroupKind::Str, keys }
     }
+
+    pub fn int(keys: Vec<i32>) -> Self {
+        Self { kind: SymGroupKind::Int, keys: keys.into_iter().map(|k| k.to_string()).collect() }
+    }
+}
+
+/// Verified per-variable position-directed scalarset layout produced by
+/// `sym_totality` for sort-separated `Int` scalarsets.
+///
+/// Only `IntKey(group_idx)` positions may permute `Value::Int` values; every
+/// other `Value::Int` position is treated as `Plain` (never permuted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScalarsetLayout {
+    /// Contains no `Int` scalarset position anywhere inside this subtree.
+    Plain,
+    /// A scalar `Value::Int` belonging strictly to the single `Int` scalarset
+    /// group at index `group_idx`.
+    IntKey(u16),
+    /// A set whose elements follow the inner layout.
+    Set(Box<ScalarsetLayout>),
+    /// A sequence (`1..n`) whose elements follow the inner layout.
+    Seq(Box<ScalarsetLayout>),
+    /// A fixed-length tuple.
+    Tuple(Vec<ScalarsetLayout>),
+    /// A fixed-field record.
+    Record(BTreeMap<Arc<str>, ScalarsetLayout>),
+    /// A finite function `[dom -> range]`.
+    Func { dom: Box<ScalarsetLayout>, range: Box<ScalarsetLayout> },
+    /// A finite union of distinct structural layouts (at most one arm accepts `Value::Int`).
+    Union(Vec<ScalarsetLayout>),
+}
+
+impl ScalarsetLayout {
+    pub fn has_int_key(&self) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::IntKey(_) => true,
+            Self::Set(e) | Self::Seq(e) => e.has_int_key(),
+            Self::Tuple(ts) | Self::Union(ts) => ts.iter().any(Self::has_int_key),
+            Self::Record(fs) => fs.values().any(Self::has_int_key),
+            Self::Func { dom, range } => dom.has_int_key() || range.has_int_key(),
+        }
+    }
+
+    pub fn normalize(self) -> Self {
+        if !self.has_int_key() {
+            return Self::Plain;
+        }
+        match self {
+            Self::Plain | Self::IntKey(_) => self,
+            Self::Set(e) => Self::Set(Box::new(e.normalize())),
+            Self::Seq(e) => Self::Seq(Box::new(e.normalize())),
+            Self::Tuple(ts) => Self::Tuple(ts.into_iter().map(Self::normalize).collect()),
+            Self::Record(fs) => Self::Record(fs.into_iter().map(|(k, v)| (k, v.normalize())).collect()),
+            Self::Func { dom, range } => Self::Func { dom: Box::new(dom.normalize()), range: Box::new(range.normalize()) },
+            Self::Union(arms) => Self::Union(arms.into_iter().map(Self::normalize).collect()),
+        }
+    }
+}
+
+/// A certified symmetry proof together with optional position-directed
+/// per-variable layouts (present whenever any `SymGroupKind::Int` group is active).
+#[derive(Clone, Debug)]
+pub struct CertifiedSymmetry {
+    pub certificate: String,
+    pub var_layouts: Option<Vec<ScalarsetLayout>>,
 }
 
 /// A sort-preserving permutation subgroup `G <= prod_i Sym(S_i)` specified by

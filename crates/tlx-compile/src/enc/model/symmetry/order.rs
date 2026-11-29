@@ -7,7 +7,7 @@ use tlx_base::partition::Partition;
 use tlx_layout::pack::{FieldLoc, SlotLayout};
 use tlx_layout::permute::{AtomTable, FactorGroupSpec, FactorPlan};
 use tlx_layout::LayoutNode;
-use tlx_value::Value;
+use tlx_value::{ScalarsetLayout, Value};
 
 // ---------------------------------------------------------------------------
 // Word comparison & item application
@@ -207,38 +207,24 @@ pub(super) fn map_scalar_part(fg: &FactorGroupSpec, table: &AtomTable, part: &Pa
 // Unpinned atom inspection on encoded words
 // ---------------------------------------------------------------------------
 
-fn visit_moved_in_value(v: &Value, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
-    match v {
-        Value::ModelValue(_) | Value::Str(_) => {
-            if let Some((g, k)) = fg.lookup(tlx_value::SymAtom::from_value(v).unwrap()) {
+fn visit_moved_in_value(v: &Value, layout: &ScalarsetLayout, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
+    use std::ops::ControlFlow;
+    let _ = layout.visit_sym_atoms(v, &mut |atom| match atom {
+        Some(a) => {
+            if let Some((g, k)) = fg.lookup(a) {
                 f(g, k);
             }
+            ControlFlow::Continue(())
         }
-        Value::Bool(_) | Value::Int(_) | Value::Interval(..) => {}
-        Value::Set(es) | Value::Tuple(es) => {
-            for e in es.iter() {
-                visit_moved_in_value(e, fg, f);
-            }
-        }
-        Value::Record(fs) => {
-            for (_, e) in fs.iter() {
-                visit_moved_in_value(e, fg, f);
-            }
-        }
-        Value::Fcn(ps, _) => {
-            for (k, e) in ps.iter() {
-                visit_moved_in_value(k, fg, f);
-                visit_moved_in_value(e, fg, f);
-            }
-        }
-        Value::LazySet(_) | Value::LazyFcn(_) => {
+        None => {
             for (g, factor) in fg.factors.iter().enumerate() {
                 for k in 0..factor.keys.len() {
                     f(g, k);
                 }
             }
+            ControlFlow::Break(())
         }
-    }
+    });
 }
 
 fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f: &mut impl FnMut(usize, usize)) {
@@ -370,14 +356,14 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
             let arm = &arms[raw[0] as usize];
             for_each_moved_words(fg, arm, &raw[1..1 + arm.words()], f);
         }
-        FactorPlan::Dyn => {
+        FactorPlan::Dyn(layout) => {
             // SAFETY: active Dyn handles were published before fingerprinting.
             let v = unsafe { tlx_layout::dynval::lookup_unchecked(raw[0]) };
-            visit_moved_in_value(&v, fg, f);
+            visit_moved_in_value(&v, layout, fg, f);
         }
-        FactorPlan::Ref(store) => {
+        FactorPlan::Ref(store, layout) => {
             let v = store.thaw(raw[0]);
-            visit_moved_in_value(&v, fg, f);
+            visit_moved_in_value(&v, layout, fg, f);
         }
     }
 }

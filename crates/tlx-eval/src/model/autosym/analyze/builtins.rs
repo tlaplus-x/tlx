@@ -17,6 +17,7 @@ impl<'a> Analyzer<'a> {
             (B::Prime, [x]) => return self.expr(x),
             (B::Eq, [a, b]) => {
                 let (sa, sb) = (self.expr(a), self.expr(b));
+                self.check_int_compat(&sa, &sb, "=", span);
                 if let Some(v) = self.target(a) {
                     self.assign(v, &sb);
                 }
@@ -26,16 +27,19 @@ impl<'a> Analyzer<'a> {
                 return Sh::plain();
             }
             (B::In, [a, s]) => {
-                self.expr(a);
+                let sa = self.expr(a);
                 let el = self.expr(s).elems();
+                self.check_int_compat(&sa, &el, "\\in", span);
                 if let Some(v) = self.target(a) {
                     self.assign(v, &el);
                 }
                 return Sh::plain();
             }
             (B::SubsetEq, [a, s]) => {
-                self.expr(a);
-                let sub = Sh::set(self.expr(s).elems());
+                let sa = self.expr(a);
+                let el = self.expr(s).elems();
+                self.check_int_compat(&sa.elems(), &el, "\\subseteq", span);
+                let sub = Sh::set(el);
                 if let Some(v) = self.target(a) {
                     self.assign(v, &sub);
                 }
@@ -63,35 +67,90 @@ impl<'a> Analyzer<'a> {
         let plain = Sh::plain;
         match op {
             // Predicates and numbers.
-            B::Eq | B::Neq | B::In | B::NotIn | B::Not | B::Implies | B::Equiv => plain(),
-            B::SubsetEq | B::IsFiniteSet | B::IsABag => plain(),
-            B::Lt | B::Gt | B::Le | B::Ge => {
-                self.breaker((arg(0).scalar_mask() | arg(1).scalar_mask()) & self.string_mask, op.name(), span);
+            B::Eq | B::Neq => {
+                self.check_int_compat(&arg(0), &arg(1), op.name(), span);
                 plain()
             }
-            B::BagIn | B::SqSubseteq | B::IsInjective | B::GraphConnected => plain(),
+            B::In | B::NotIn => {
+                self.check_int_compat(&arg(0), &arg(1).elems(), op.name(), span);
+                plain()
+            }
+            B::SubsetEq => {
+                self.check_int_compat(&arg(0).elems(), &arg(1).elems(), op.name(), span);
+                plain()
+            }
+            B::Not | B::Implies | B::Equiv | B::IsFiniteSet => plain(),
+            B::IsABag => {
+                self.breaker(arg(0).range().scalar_mask() & self.int_mask, "IsABag", span);
+                plain()
+            }
+            B::Lt | B::Gt | B::Le | B::Ge => {
+                self.breaker((arg(0).scalar_mask() | arg(1).scalar_mask()) & (self.string_mask | self.int_mask), op.name(), span);
+                plain()
+            }
+            B::BagIn => {
+                self.breaker(arg(1).range().scalar_mask() & self.int_mask, "BagIn", span);
+                self.check_int_compat(&arg(0), &arg(1).dom(), "BagIn", span);
+                plain()
+            }
+            B::SqSubseteq => {
+                self.breaker((arg(0).range().scalar_mask() | arg(1).range().scalar_mask()) & self.int_mask, op.name(), span);
+                self.check_int_compat(&arg(0).dom(), &arg(1).dom(), op.name(), span);
+                plain()
+            }
+            B::IsInjective | B::GraphConnected => plain(),
             B::GraphStronglyConnected | B::UGraphConnected | B::UGraphStronglyConnected => plain(),
             B::Assert | B::AssertError | B::Unchanged | B::Enabled | B::Always => plain(),
-            B::Eventually | B::LeadsTo | B::Compose | B::WhilePlus | B::Plus | B::Minus => plain(),
-            B::Mul | B::Pow | B::Div | B::Mod | B::Neg | B::Cardinality => plain(),
-            B::Len | B::Atoi => {
-                self.breaker(arg(0).scalar_mask() & self.string_mask, op.name(), span);
-                plain()
+            B::Eventually | B::LeadsTo | B::Compose | B::WhilePlus => plain(),
+            B::Plus | B::Minus | B::Mul | B::Pow | B::Div | B::Mod | B::Gcd => {
+                self.breaker((arg(0).scalar_mask() | arg(1).scalar_mask()) & self.int_mask, op.name(), span);
+                Sh::plain_int()
             }
-            B::BagCardinality | B::CopiesIn | B::Gcd | B::Choose => plain(),
+            B::Neg => {
+                self.breaker(arg(0).scalar_mask() & self.int_mask, op.name(), span);
+                Sh::plain_int()
+            }
+            B::Cardinality => Sh::plain_int(),
+            B::BagCardinality => {
+                self.breaker(arg(0).range().scalar_mask() & self.int_mask, "BagCardinality", span);
+                Sh::plain_int()
+            }
+            B::CopiesIn => {
+                self.breaker(arg(1).range().scalar_mask() & self.int_mask, "CopiesIn", span);
+                self.check_int_compat(&arg(0), &arg(1).dom(), "CopiesIn", span);
+                Sh::plain_int()
+            }
+            B::Len | B::Atoi => {
+                self.breaker(arg(0).scalar_mask() & (self.string_mask | self.int_mask), op.name(), span);
+                Sh::plain_int()
+            }
+            B::Choose => plain(),
             B::Prime | B::TLCEval => arg(0),
             B::TLCCache => arg(0),
-            B::Boolean | B::Nat | B::Int => Sh::set(plain()),
+            B::Boolean => Sh::set(plain()),
+            B::Nat | B::Int => Sh::set(Sh::plain_int()),
             B::StringSet => Sh::set(Sh::scalar(self.string_mask)),
-            B::DotDot => Sh::set(plain()),
+            B::DotDot => {
+                self.breaker((arg(0).scalar_mask() | arg(1).scalar_mask()) & self.int_mask, "..", span);
+                Sh::set(Sh::plain_int())
+            }
             B::Any => Sh::set(Sh::any(0)),
             // Sets.
             B::Subset => Sh::set(Sh::set(arg(0).elems())),
-            B::KSubset => Sh::set(Sh::set(arg(1).elems())),
+            B::KSubset => {
+                self.breaker(arg(0).scalar_mask() & self.int_mask, "KSubset", span);
+                Sh::set(Sh::set(arg(1).elems()))
+            }
             B::Union => Sh::set(arg(0).elems().elems()),
             B::Domain => Sh::set(arg(0).dom()),
-            B::Cup => Sh::set(arg(0).elems().join(&arg(1).elems())),
-            B::Cap | B::SetMinus => Sh::set(arg(0).elems()),
+            B::Cup => {
+                self.check_int_compat(&arg(0).elems(), &arg(1).elems(), "\\cup", span);
+                Sh::set(arg(0).elems().join(&arg(1).elems()))
+            }
+            B::Cap | B::SetMinus => {
+                self.check_int_compat(&arg(0).elems(), &arg(1).elems(), op.name(), span);
+                Sh::set(arg(0).elems())
+            }
             B::Times => Sh::set(Sh::tup(a.iter().map(|s| s.elems()).collect())),
             B::Permutations => self.permutations(arg(0)),
             B::SetToSeqs => Sh::set(Sh::seq(arg(0).elems())),
@@ -99,16 +158,26 @@ impl<'a> Analyzer<'a> {
             B::Seq => Sh::set(Sh::seq(arg(0).elems())),
             B::Concat => {
                 if arg(0).may_be_scalar() || arg(1).may_be_scalar() {
-                    self.breaker(self.string_mask, "\\o", span);
+                    self.breaker(self.string_mask | self.int_mask, "\\o", span);
                 }
                 Sh::seq(arg(0).range().join(&arg(1).range())).join(&arg(0).scalar_part()).join(&arg(1).scalar_part())
             }
-            B::Append => Sh::seq(arg(0).range().join(&arg(1))),
+            B::Append => {
+                self.check_int_compat(&arg(0).range(), &arg(1), "Append", span);
+                Sh::seq(arg(0).range().join(&arg(1)))
+            }
             B::Head => arg(0).range(),
-            B::Tail | B::SubSeq => {
+            B::Tail => {
                 if arg(0).may_be_scalar() {
-                    self.breaker(self.string_mask, op.name(), span);
+                    self.breaker(self.string_mask | self.int_mask, op.name(), span);
                 }
+                Sh::seq(arg(0).range()).join(&arg(0).scalar_part())
+            }
+            B::SubSeq => {
+                if arg(0).may_be_scalar() {
+                    self.breaker(self.string_mask | self.int_mask, op.name(), span);
+                }
+                self.breaker((arg(1).scalar_mask() | arg(2).scalar_mask()) & self.int_mask, op.name(), span);
                 Sh::seq(arg(0).range()).join(&arg(0).scalar_part())
             }
             // The result holds `r`'s and `t`'s elements (`s` is only searched
@@ -126,10 +195,25 @@ impl<'a> Analyzer<'a> {
             B::SelectInSubSeq | B::SelectLastInSubSeq => self.select_in_sub_seq(arg(0), arg(3), span),
             // Functions and bags.
             B::ColonGt => Sh::fcn(arg(0), arg(1)),
-            B::AtAt | B::BagCup | B::BagDiff => arg(0).join(&arg(1)),
+            B::AtAt => {
+                self.check_int_compat(&arg(0).dom(), &arg(1).dom(), "@@", span);
+                self.check_int_compat(&arg(0).range(), &arg(1).range(), "@@", span);
+                arg(0).join(&arg(1))
+            }
+            B::BagCup | B::BagDiff => {
+                self.breaker((arg(0).range().scalar_mask() | arg(1).range().scalar_mask()) & self.int_mask, op.name(), span);
+                self.check_int_compat(&arg(0).dom(), &arg(1).dom(), op.name(), span);
+                arg(0).join(&arg(1))
+            }
             B::EmptyBag => Sh::fcn(Sh::default(), plain()),
-            B::BagUnion => arg(0).elems(),
-            B::BagToSet => Sh::set(arg(0).dom()),
+            B::BagUnion => {
+                self.breaker(arg(0).elems().range().scalar_mask() & self.int_mask, "BagUnion", span);
+                arg(0).elems()
+            }
+            B::BagToSet => {
+                self.breaker(arg(0).range().scalar_mask() & self.int_mask, "BagToSet", span);
+                Sh::set(arg(0).dom())
+            }
             B::SetToBag => Sh::fcn(arg(0).elems(), plain()),
             B::BagOfAll => self.bag_of_all(arg(0), arg(1), span),
             // Folds: the order of iteration over a set (or a function's
@@ -210,6 +294,7 @@ impl<'a> Analyzer<'a> {
 
     /// `BagOfAll`: the operator applies to the bag's domain.
     fn bag_of_all(&mut self, op: Sh, bag: Sh, span: Span) -> Sh {
+        self.breaker(bag.range().scalar_mask() & self.int_mask, "BagOfAll", span);
         let x = self.apply_ops(&op, vec![bag.dom()], span);
         Sh::fcn(x, Sh::plain())
     }
@@ -235,6 +320,7 @@ impl<'a> Analyzer<'a> {
 
     /// `FoldBag`: fold `op` over the domain of a bag.
     fn fold_bag(&mut self, op: Sh, base: Sh, bag: Sh, span: Span) -> Sh {
+        self.breaker(bag.range().scalar_mask() & self.int_mask, "FoldBag", span);
         self.fold_order(&op, bag.dom().mask(), "FoldBag", span);
         self.fold(&op, base, bag.dom(), span)
     }

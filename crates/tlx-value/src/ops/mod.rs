@@ -246,3 +246,165 @@ pub fn permute(v: &Value, perm: &dyn Fn(SymAtom) -> Option<Value>) -> Result<Val
         Value::LazySet(_) | Value::LazyFcn(_) => permute(&v.normalize()?, perm)?,
     })
 }
+
+/// Position-directed variant of [`permute_shared`]: permutes `ModelValue` and
+/// `Str` atoms everywhere, and permutes `Value::Int` ONLY at positions marked
+/// [`crate::ScalarsetLayout::IntKey`].
+pub fn permute_shared_with_layout(
+    v: &Value,
+    layout: &crate::ScalarsetLayout,
+    image: &impl Fn(SymAtom) -> Option<Value>,
+) -> Result<Option<Value>> {
+    use crate::ScalarsetLayout;
+    if matches!(layout, ScalarsetLayout::Plain) {
+        return permute_shared(v, image);
+    }
+    let layout = layout.select_for_value(v);
+    if matches!(layout, ScalarsetLayout::Plain) {
+        return permute_shared(v, image);
+    }
+    Ok(match v {
+        Value::ModelValue(m) => image(SymAtom::Model(*m)),
+        Value::Str(s) => image(SymAtom::Str(*s)),
+        Value::Int(n) => {
+            if matches!(layout, ScalarsetLayout::IntKey) {
+                i32::try_from(*n).ok().and_then(|k| image(SymAtom::Int(k)))
+            } else {
+                None
+            }
+        }
+        Value::Bool(_) | Value::Interval(..) => None,
+        Value::Set(es) => {
+            let elem_l = layout.set_elem();
+            let mut changed_at = None;
+            for (i, e) in es.iter().enumerate() {
+                if let Some(y) = permute_shared_with_layout(e, elem_l, image)? {
+                    changed_at = Some((i, y));
+                    break;
+                }
+            }
+            match changed_at {
+                None => None,
+                Some((i, first)) => {
+                    let mut out = Vec::with_capacity(es.len());
+                    out.extend_from_slice(&es[..i]);
+                    out.push(first);
+                    for e in &es[i + 1..] {
+                        out.push(permute_shared_with_layout(e, elem_l, image)?.unwrap_or_else(|| e.clone()));
+                    }
+                    Some(Value::set_from(out)?)
+                }
+            }
+        }
+        Value::Tuple(es) => {
+            let len = es.len();
+            let mut changed_at = None;
+            for (i, e) in es.iter().enumerate() {
+                if let Some(y) = permute_shared_with_layout(e, layout.tuple_elem(i, len), image)? {
+                    changed_at = Some((i, y));
+                    break;
+                }
+            }
+            match changed_at {
+                None => None,
+                Some((i, first)) => {
+                    let mut out = Vec::with_capacity(len);
+                    out.extend_from_slice(&es[..i]);
+                    out.push(first);
+                    for (j, e) in es[i + 1..].iter().enumerate() {
+                        let el = layout.tuple_elem(i + 1 + j, len);
+                        out.push(permute_shared_with_layout(e, el, image)?.unwrap_or_else(|| e.clone()));
+                    }
+                    Some(Value::tuple(out))
+                }
+            }
+        }
+        Value::Record(fs) => {
+            let mut changed_at = None;
+            for (i, (k, x)) in fs.iter().enumerate() {
+                let fl = layout.record_field(*k, fs);
+                if let Some(y) = permute_shared_with_layout(x, fl, image)? {
+                    changed_at = Some((i, y));
+                    break;
+                }
+            }
+            match changed_at {
+                None => None,
+                Some((i, first)) => {
+                    let mut out: Vec<(Sym, Value)> = fs.to_vec();
+                    out[i].1 = first;
+                    for (k, v) in &mut out[i + 1..] {
+                        let fl = layout.record_field(*k, fs);
+                        if let Some(x) = permute_shared_with_layout(v, fl, image)? {
+                            *v = x;
+                        }
+                    }
+                    Some(Value::Record(out.into()))
+                }
+            }
+        }
+        Value::Fcn(ps, d) => {
+            // An Fcn with string keys may have a Record layout (TLA+ extensional equality).
+            if let ScalarsetLayout::Record(fs) = layout {
+                let mut out: Option<Vec<(Value, Value)>> = None;
+                let mut keys_changed = false;
+                for (i, (k, x)) in ps.iter().enumerate() {
+                    let k2 = permute_shared(k, image)?;
+                    let fl = match k {
+                        Value::Str(s) => fs.iter().find(|(fk, _)| fk == s).map_or(&ScalarsetLayout::Plain, |(_, l)| l),
+                        _ => &ScalarsetLayout::Plain,
+                    };
+                    let x2 = permute_shared_with_layout(x, fl, image)?;
+                    if k2.is_none() && x2.is_none() {
+                        continue;
+                    }
+                    keys_changed |= k2.is_some();
+                    let o = out.get_or_insert_with(|| ps.to_vec());
+                    if let Some(k2) = k2 {
+                        o[i].0 = k2;
+                    }
+                    if let Some(x2) = x2 {
+                        o[i].1 = x2;
+                    }
+                }
+                return Ok(match out {
+                    None => None,
+                    Some(o) if !keys_changed => Some(Value::Fcn(o.into(), *d)),
+                    Some(o) => Some(Value::fcn_rcd_from_pairs(o)?),
+                });
+            }
+            let (dom_l, range_l) = layout.fcn_parts();
+            let mut out: Option<Vec<(Value, Value)>> = None;
+            let mut keys_changed = false;
+            for (i, (k, x)) in ps.iter().enumerate() {
+                let k2 = permute_shared_with_layout(k, dom_l, image)?;
+                let x2 = permute_shared_with_layout(x, range_l, image)?;
+                if k2.is_none() && x2.is_none() {
+                    continue;
+                }
+                keys_changed |= k2.is_some();
+                let o = out.get_or_insert_with(|| ps.to_vec());
+                if let Some(k2) = k2 {
+                    o[i].0 = k2;
+                }
+                if let Some(x2) = x2 {
+                    o[i].1 = x2;
+                }
+            }
+            match out {
+                None => None,
+                Some(o) if !keys_changed => Some(Value::Fcn(o.into(), *d)),
+                Some(o) => Some(Value::fcn_rcd_from_pairs(o)?),
+            }
+        }
+        Value::LazySet(_) | Value::LazyFcn(_) => {
+            let n = v.normalize()?;
+            Some(permute_shared_with_layout(&n, layout, image)?.unwrap_or(n))
+        }
+    })
+}
+
+/// Position-directed variant of [`permute`], always returning a canonical [`Value`].
+pub fn permute_with_layout(v: &Value, layout: &crate::ScalarsetLayout, perm: &dyn Fn(SymAtom) -> Option<Value>) -> Result<Value> {
+    Ok(permute_shared_with_layout(v, layout, &|a| perm(a))?.unwrap_or_else(|| v.clone()))
+}

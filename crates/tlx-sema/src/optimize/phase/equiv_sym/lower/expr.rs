@@ -21,10 +21,18 @@ struct KSubsetStratum {
 
 impl LowerCtx<'_> {
     pub(super) fn lower_expr_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+        if self.subgroup_generators.is_some()
+            && self.int_groups_mask() != 0
+            && matches!(&*e.kind, ExprKind::Builtin { op: B::AtAt, .. } | ExprKind::Case { other: None, .. } | ExprKind::FnConstruct { .. })
+        {
+            if let Some(s) = self.try_lower_subgroup_const(e, true) {
+                return Some(s);
+            }
+        }
         if let Some(s) = self.lower_expr_rec_inner(e, allow_prime, in_prime) {
             return Some(s);
         }
-        self.try_lower_subgroup_const(e)
+        self.try_lower_subgroup_const(e, false)
     }
 
     fn lower_expr_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
@@ -80,6 +88,11 @@ impl LowerCtx<'_> {
                         }
                     }
                 }
+                if self.subgroup_generators.is_some() && self.int_groups_mask() != 0 {
+                    if let Some(s) = self.try_lower_subgroup_const(e, true) {
+                        return Some(s);
+                    }
+                }
                 let items: Vec<_> = es.iter().map(|x| self.lower_expr_rec(x, allow_prime, in_prime)).collect::<Option<_>>()?;
                 Some(format!("(Expr.setEnum [{}])", items.join(", ")))
             }
@@ -109,7 +122,8 @@ impl LowerCtx<'_> {
             }
             ExprKind::Except { base, updates } => {
                 let base_e = self.lower_expr_rec(base, allow_prime, in_prime)?;
-                self.lower_except_seq(base_e, updates, allow_prime, in_prime)
+                let at_shapes = self.totality.except_at_shapes(base, updates, in_prime, &self.check_env);
+                self.lower_except_seq(base_e, updates, &at_shapes, allow_prime, in_prime)
             }
             ExprKind::FnConstruct { bounds, body } => self.lower_fn_construct(bounds, body, allow_prime, in_prime),
             ExprKind::SetFilter { bound, pred } => {
@@ -587,16 +601,25 @@ impl LowerCtx<'_> {
         self.charge(format!("(Expr.foldSeq {right} {on_domain} {eseq} {ebase} {estep})"))
     }
 
-    fn lower_except_seq(&mut self, base: String, updates: &[(Vec<ExceptKey>, Expr)], allow_prime: bool, in_prime: bool) -> Option<String> {
+    fn lower_except_seq(
+        &mut self,
+        base: String,
+        updates: &[(Vec<ExceptKey>, Expr)],
+        at_shapes: &[Shape],
+        allow_prime: bool,
+        in_prime: bool,
+    ) -> Option<String> {
         if updates.is_empty() {
             return Some(base);
         }
         let (path, rhs) = &updates[0];
         let rest = &updates[1..];
+        let at_shape = at_shapes.first().cloned();
+        let rest_shapes = if at_shapes.is_empty() { at_shapes } else { &at_shapes[1..] };
         self.locals.push(Slot::Temp);
-        let updated = self.lower_except_path(0, path, rhs, allow_prime, in_prime);
+        let updated = self.lower_except_path(0, path, rhs, at_shape, allow_prime, in_prime);
         let result = match updated {
-            Some(upd) => self.lower_except_seq(upd, rest, allow_prime, in_prime),
+            Some(upd) => self.lower_except_seq(upd, rest, rest_shapes, allow_prime, in_prime),
             None => None,
         };
         self.locals.pop();
@@ -623,6 +646,7 @@ impl LowerCtx<'_> {
         target_depth: usize,
         path: &[ExceptKey],
         rhs: &Expr,
+        at_shape: Option<Shape>,
         allow_prime: bool,
         in_prime: bool,
     ) -> Option<String> {
@@ -634,12 +658,14 @@ impl LowerCtx<'_> {
         let target_ref = format!("(Expr.localVar {})", target_depth + 1);
         let body = if path.len() == 1 {
             self.locals.push(Slot::At);
+            let prev_at = self.check_env.replace_at_shape(at_shape);
             let rhs_e = self.lower_expr_rec(rhs, allow_prime, in_prime);
+            self.check_env.replace_at_shape(prev_at);
             self.locals.pop();
             rhs_e.map(|r| format!("(Expr.except {target_ref} (Expr.localVar 0) {r})"))
         } else {
             self.locals.push(Slot::Temp);
-            let sub = self.lower_except_path(0, &path[1..], rhs, allow_prime, in_prime);
+            let sub = self.lower_except_path(0, &path[1..], rhs, at_shape, allow_prime, in_prime);
             self.locals.pop();
             sub.map(|s| format!("(Expr.except {target_ref} (Expr.localVar 0) {s})"))
         };
@@ -828,6 +854,23 @@ impl LowerCtx<'_> {
 
     pub(super) fn try_group_set<'b>(&self, val: &'b CfgValue) -> Option<(GroupMask, Vec<&'b CfgValue>)> {
         let CfgValue::Set(elems) = val else { return None };
+        // Exact sort-separated Int scalarset group set (e.g. `KEY = {1, 2}`).
+        if self.int_groups_mask() != 0 && !elems.is_empty() {
+            if let Some(ints) = elems
+                .iter()
+                .map(|e| match e {
+                    CfgValue::Int(n) => i32::try_from(*n).ok(),
+                    _ => None,
+                })
+                .collect::<Option<BTreeSet<i32>>>()
+            {
+                for (gi, g) in self.groups.iter().enumerate() {
+                    if g.kind == SymGroupKind::Int && g.int_key_set == ints {
+                        return Some((1 << gi, Vec::new()));
+                    }
+                }
+            }
+        }
         let mut model_names: BTreeSet<&str> = BTreeSet::new();
         let mut str_names: BTreeSet<&str> = BTreeSet::new();
         let mut fixed = Vec::new();
@@ -847,6 +890,7 @@ impl LowerCtx<'_> {
             let names = match g.kind {
                 SymGroupKind::Model => &model_names,
                 SymGroupKind::Str => &str_names,
+                SymGroupKind::Int => continue,
             };
             let count = g.key_set.iter().filter(|k| names.contains(k.as_ref())).count();
             if count == g.key_set.len() {

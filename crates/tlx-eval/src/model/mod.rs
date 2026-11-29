@@ -194,6 +194,8 @@ struct Claim {
     plain: InterpModel,
     /// Generators of the group.
     gens: Vec<Perm>,
+    /// Position-directed layouts when `Int` scalarsets are active.
+    var_layouts: Option<Arc<[tlx_value::ScalarsetLayout]>>,
     /// One expanded state in `every` is checked.
     every: u64,
     seen: std::sync::atomic::AtomicU64,
@@ -607,6 +609,12 @@ impl InterpModel {
         self.group.symmetry_maps_tlc_order()
     }
 
+    /// Position-directed per-variable scalarset layouts when an `Int` scalarset
+    /// is active (`None` for pure ModelValue/Str symmetry groups).
+    pub fn scalarset_layouts(&self) -> Option<&[tlx_value::ScalarsetLayout]> {
+        self.group.var_layouts()
+    }
+
     pub fn has_view(&self) -> bool {
         self.view.is_some()
     }
@@ -622,13 +630,26 @@ impl InterpModel {
     /// `TLX_SYMMETRY_PARANOID=N` one expanded state in N is checked against
     /// it (`check_symmetry_claim`).
     pub fn apply_symmetry(&mut self, gens: Vec<std::collections::HashMap<SymAtom, Value>>) -> EResult<()> {
+        self.apply_symmetry_with_layout(gens, None)
+    }
+
+    /// Like [`Self::apply_symmetry`], installing certified per-variable
+    /// `ScalarsetLayout`s when sort-separated `Int` scalarsets are active.
+    pub fn apply_symmetry_with_layout(
+        &mut self,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
+    ) -> EResult<()> {
         assert!(self.group.is_empty(), "apply_symmetry with a declared SYMMETRY");
+        let mut group = Group::from_generators(gens.clone())?;
+        group.set_var_layouts(layouts);
+        let var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, gens: gens.clone(), every, seen: Default::default() })
+            Arc::new(Claim { plain, gens, var_layouts, every, seen: Default::default() })
         });
-        self.group = Group::from_generators(gens)?;
+        self.group = group;
         // Any prior projection-only certificate no longer covers the combined
         // reduction until the caller records the new composed certificate.
         self.projection_certificate = None;
@@ -658,7 +679,7 @@ impl InterpModel {
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, gens: extra_gens, every, seen: Default::default() })
+            Arc::new(Claim { plain, gens: extra_gens, var_layouts: None, every, seen: Default::default() })
         });
         self.group = symmetry::Group::from_factor_sets(factors)?;
         self.record_symmetry_certificate(certificate);
@@ -685,7 +706,7 @@ impl InterpModel {
     pub fn check_symmetry_claim(&self, s: &State) {
         let Some(c) = &self.claim else { return };
         // (An evaluation error is the search's to report.)
-        if let Ok(Some((perm, d))) = symcheck::compare_state(&c.plain, s, &c.gens, usize::MAX) {
+        if let Ok(Some((perm, d))) = symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), usize::MAX) {
             let edge = match &d.edge {
                 Some(symcheck::Edge::Images { original, image }) => {
                     format!("\nsuccessor t:\n{}\np(t):\n{}", c.plain.render(original), c.plain.render(image))
@@ -1014,8 +1035,8 @@ impl InterpModel {
             return Ok((symmetry::combine_fps(&fps)?, Some(var_fps)));
         };
         let mut least = fps;
-        for (v, f) in vals.iter().zip(least.iter_mut()) {
-            if let Some(x) = p.apply(v)? {
+        for (i, (v, f)) in vals.iter().zip(least.iter_mut()).enumerate() {
+            if let Some(x) = p.apply_with_layout(v, self.group.var_layout(i))? {
                 *f = tlx_value::fingerprint::fingerprint(&x)?;
             }
         }
@@ -1032,7 +1053,11 @@ impl InterpModel {
         let Some(p) = self.least_perm_chosen(&mut StateVals::Given(vals))? else {
             return Ok(None);
         };
-        vals.iter().map(|v| Ok(p.apply(v)?.unwrap_or_else(|| v.clone()))).collect::<EResult<Vec<_>>>().map(Some)
+        vals.iter()
+            .enumerate()
+            .map(|(i, v)| Ok(p.apply_with_layout(v, self.group.var_layout(i))?.unwrap_or_else(|| v.clone())))
+            .collect::<EResult<Vec<_>>>()
+            .map(Some)
     }
 
     fn least_perm_chosen(&self, vals: &mut StateVals) -> EResult<Option<ChosenPerm<'_>>> {
@@ -1089,7 +1114,12 @@ impl InterpModel {
         let Some(p) = self.group.least_total_state_perm(vals, order).map_err(|e| self.error(e))? else {
             return Ok(None);
         };
-        vals.iter().map(|v| Ok(p.apply(v)?.unwrap_or_else(|| v.clone()))).collect::<EResult<Vec<_>>>().map(Some).map_err(|e| self.error(e))
+        vals.iter()
+            .enumerate()
+            .map(|(i, v)| Ok(p.apply_with_layout(v, self.group.var_layout(i))?.unwrap_or_else(|| v.clone())))
+            .collect::<EResult<Vec<_>>>()
+            .map(Some)
+            .map_err(|e| self.error(e))
     }
 
     /// The fingerprints of the values of `vals`; those of values shared with

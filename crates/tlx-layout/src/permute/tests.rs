@@ -385,3 +385,73 @@ fn string_symmetry_plans_preserve_model_values_and_record_labels() {
         assert_eq!(layout.decode_state(&out), vec![value(b)]);
     }
 }
+
+#[test]
+fn int_scalarset_plans_permute_only_marked_positions() {
+    use tlx_value::ScalarsetLayout;
+
+    let primary = Sym::new("primary");
+    let ts = Sym::new("ts");
+    let keys = [SymAtom::Int(1), SymAtom::Int(2)];
+    let group = FactorGroupSpec::new(&[&keys]);
+    let swap: AtomPerm = Arc::new(|v| match v {
+        Value::Int(1) => Value::Int(2),
+        Value::Int(2) => Value::Int(1),
+        _ => v.clone(),
+    });
+
+    let rec_shape = Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 2 }), (ts, Shape::Int { lo: 0, hi: 5 })].into());
+    let rec_scalar = ScalarsetLayout::Record(Box::new([(primary, ScalarsetLayout::IntKey), (ts, ScalarsetLayout::Plain)])).normalize();
+
+    let rec_val = Value::record(vec![(primary, Value::Int(1)), (ts, Value::Int(1))]);
+    let expected_rec = Value::record(vec![(primary, Value::Int(2)), (ts, Value::Int(1))]);
+
+    for shape in [rec_shape.clone(), Shape::Dyn] {
+        let layout = crate::Layout::new(vec![shape.clone()]);
+        let explicit = PermPlan::compile_with_layout(&shape, &swap, &rec_scalar).expect("explicit plan");
+        let factor = FactorPlan::compile_with_layout(&shape, &group, &rec_scalar).expect("factor plan");
+        let mut words = vec![0; layout.words];
+        layout.encode_state(std::slice::from_ref(&rec_val), &mut words).unwrap();
+        let mut out = words.clone();
+        explicit.apply(&words, &mut out);
+        assert_eq!(layout.decode_state(&out), vec![expected_rec.clone()]);
+        factor.apply(&group, &[1, 0], &words, &mut out);
+        assert_eq!(layout.decode_state(&out), vec![expected_rec.clone()]);
+    }
+
+    // Enumerated function `[Key -> Set(Record)]` permutes domain keys AND `primary`, leaving `ts` untouched.
+    let fcn_shape = Shape::Fcn {
+        dom: vec![Value::Int(1), Value::Int(2)].into(),
+        range: Box::new(crate::shape::set_shape(rec_shape, 4)),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let fcn_scalar =
+        ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Set(Box::new(rec_scalar))) };
+    let fcn_val = Value::Fcn(
+        Arc::from(vec![(Value::Int(1), Value::set_from(vec![rec_val]).unwrap()), (Value::Int(2), Value::empty_set())]),
+        tlx_value::FcnDom::Enumerated,
+    );
+    let expected_fcn = Value::Fcn(
+        Arc::from(vec![(Value::Int(1), Value::empty_set()), (Value::Int(2), Value::set_from(vec![expected_rec]).unwrap())]),
+        tlx_value::FcnDom::Enumerated,
+    );
+    let layout = crate::Layout::new(vec![fcn_shape.clone()]);
+    let explicit = PermPlan::compile_with_layout(&fcn_shape, &swap, &fcn_scalar).expect("fcn explicit");
+    let factor = FactorPlan::compile_with_layout(&fcn_shape, &group, &fcn_scalar).expect("fcn factor");
+    let mut words = vec![0; layout.words];
+    layout.encode_state(&[fcn_val], &mut words).unwrap();
+    let mut out = words.clone();
+    explicit.apply(&words, &mut out);
+    assert_eq!(layout.decode_state(&out), vec![expected_fcn.clone()]);
+    factor.apply(&group, &[1, 0], &words, &mut out);
+    assert_eq!(layout.decode_state(&out), vec![expected_fcn]);
+
+    // `AtomOrbits::close_with_layout` widens `IntKey` positions across their full Int orbit
+    // while leaving `Plain` Int positions strictly untouched.
+    let partial_rec = Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 1 }), (ts, Shape::Int { lo: 1, hi: 1 })].into());
+    let rec_scalar2 = ScalarsetLayout::Record(Box::new([(primary, ScalarsetLayout::IntKey), (ts, ScalarsetLayout::Plain)])).normalize();
+    let orbits = AtomOrbits::from_factors(&[&[SymAtom::Int(1), SymAtom::Int(2), SymAtom::Int(3)]]);
+    let closed = orbits.close_with_layout(&partial_rec, &rec_scalar2);
+    assert_eq!(closed, Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 3 }), (ts, Shape::Int { lo: 1, hi: 1 })].into()));
+}

@@ -197,12 +197,18 @@ fn fold_bag_eff_card(ac: AcOpKind, info: &BagInfo) -> Option<u32> {
 /// True iff `IsABag(v)` cannot raise an evaluation error on values of shape `s`:
 /// non-functions return `FALSE` without error, while function-like values must
 /// have finitely enumerable, self-comparable domains with safe set cardinalities.
+/// When any sort-separated `Int` scalarset is active, also rejects any `IntKey`
+/// (or widened `Top`) in the range, since `IsABag` tests whether range values
+/// are strictly positive integers (`> 0`).
 fn is_a_bag_arg_total(s: &Shape, groups: &[GroupInfo]) -> bool {
+    let has_int_groups = groups.iter().any(|g| g.kind == crate::optimize::phase::SymGroupKind::Int);
     match s {
         Shape::Top => false,
         Shape::Bottom | Shape::Bool | Shape::Int(_) | Shape::Str { .. } | Shape::Model { .. } | Shape::Set { .. } => true,
-        Shape::Func { .. } | Shape::Tuple(_) | Shape::Seq { .. } | Shape::Record(_) => fn_dom_range(s).is_some_and(|(d, _, c)| {
-            shape_self_comparable(&d)
+        Shape::IntKey { .. } => false,
+        Shape::Func { .. } | Shape::Tuple(_) | Shape::Seq { .. } | Shape::Record(_) => fn_dom_range(s).is_some_and(|(d, r, c)| {
+            (!has_int_groups || (!shape_has_int_key(&r) && !shape_contains_top(&r)))
+                && shape_self_comparable(&d)
                 && shape_has_safe_set_cards(&d, groups)
                 && c.or_else(|| shape_universe_size(&d, groups)).is_some_and(|v| v <= MAX_I32_U32)
         }),

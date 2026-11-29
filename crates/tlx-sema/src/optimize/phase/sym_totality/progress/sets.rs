@@ -1,9 +1,11 @@
 //! Monotone-growing and coupled-shrinking finite-subset potential components.
 
+use std::sync::Arc;
+
 use super::super::shape::*;
 use super::super::{Shape, TotalityChecker};
 use super::branches::{
-    eval_const_bool, guards_prove_in, guards_prove_nonempty_set, guards_prove_not_in, key_in_exact_dom, ActionBranch, VarUpdate,
+    branch_proves_in, eval_const_bool, guards_prove_nonempty_set, guards_prove_not_in, key_in_exact_dom, ActionBranch, VarUpdate,
 };
 use super::dag::{eval_dag_strict_on_branch, DagComponent};
 use super::{MAX_DOM_SIZE, MAX_UNIV_SIZE};
@@ -20,6 +22,8 @@ pub(super) struct GrowSetComponent {
 pub(super) struct ShrinkSetComponent {
     var: usize,
     dom: Option<(Shape, u32)>,
+    field: Option<Arc<str>>,
+    pub(super) pure: bool,
     pub(super) max_potential: u32,
 }
 
@@ -145,60 +149,127 @@ fn extract_singleton_elem(e: &Expr) -> Option<&Expr> {
 
 // ---- Shrinking / coupled finite-subset components ----
 
+fn init_set_card_bound(init_shape: &Shape, has_dom: bool, field: Option<&str>, elem: &Shape, checker: &TotalityChecker<'_>) -> Option<u32> {
+    let init_set = match (init_shape, has_dom, field) {
+        (Shape::Set { finite: true, max_card, .. }, false, None) => *max_card,
+        (Shape::Func { range, .. }, true, None) => match &**range {
+            Shape::Set { finite: true, max_card, .. } => *max_card,
+            _ => None,
+        },
+        (Shape::Func { range, .. }, true, Some(f)) => match &**range {
+            Shape::Record(fs) => match fs.get(f) {
+                Some(Shape::Set { finite: true, max_card, .. }) => *max_card,
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    init_set
+        .filter(|&c| c <= MAX_UNIV_SIZE)
+        .or_else(|| shape_universe_size(elem, checker.groups).filter(|u| (1..=MAX_UNIV_SIZE).contains(u)))
+}
+
 pub(super) fn find_shrink_set_components(
     checker: &TotalityChecker<'_>,
+    init_shapes: &[Shape],
     cur_shapes: &[Shape],
     branches: &[ActionBranch],
     dag_comps: &[DagComponent],
     grow_comps: &[GrowSetComponent],
 ) -> Vec<ShrinkSetComponent> {
-    let mut out = Vec::new();
+    let mut candidates: Vec<ShrinkSetComponent> = Vec::new();
     for var in 0..checker.program.vars.len() {
         // Do not double-count a variable already tracked as a GrowSet component.
         if grow_comps.iter().any(|g| g.var == var) {
             continue;
         }
-        let (dom, univ) = match &cur_shapes[var] {
+        match &cur_shapes[var] {
             Shape::Set { elem, finite: true, .. } => {
-                let Some(u) = shape_universe_size(elem, checker.groups).filter(|u| (1..=MAX_UNIV_SIZE).contains(u)) else {
+                let Some(card) = init_set_card_bound(&init_shapes[var], false, None, elem, checker) else {
                     continue;
                 };
-                (None, u)
+                candidates.push(ShrinkSetComponent { var, dom: None, field: None, pure: false, max_potential: card });
             }
-            Shape::Func { dom, exact_dom: true, range, max_dom: Some(d) } if *d >= 1 && *d <= MAX_DOM_SIZE => {
-                let Shape::Set { elem, finite: true, .. } = &**range else { continue };
-                let Some(u) = shape_universe_size(elem, checker.groups).filter(|u| (1..=MAX_UNIV_SIZE).contains(u)) else {
-                    continue;
-                };
-                (Some(((**dom).clone(), *d)), u)
-            }
-            _ => continue,
-        };
-        let slots = dom.as_ref().map_or(1, |(_, d)| *d);
-        let Some(max_potential) = slots.checked_mul(univ) else { continue };
-        let candidate = ShrinkSetComponent { var, dom, max_potential };
-        let mut any_strict = false;
-        let mut valid = true;
-        for b in branches {
-            match eval_shrink_on_branch(checker, &candidate, cur_shapes, b) {
-                ShrinkEffect::Unchanged | ShrinkEffect::Shrink { strict: false } => {}
-                ShrinkEffect::Shrink { strict: true } => any_strict = true,
-                ShrinkEffect::GrowOne => {
-                    let offset = grow_comps.iter().any(|gc| eval_grow_strict_on_branch(checker, gc, cur_shapes, b))
-                        || dag_comps.iter().any(|dc| eval_dag_strict_on_branch(checker, dc, cur_shapes, b));
-                    if !offset {
-                        valid = false;
-                        break;
+            Shape::Func { dom, exact_dom: true, range, max_dom: Some(d) } if *d >= 1 && *d <= MAX_DOM_SIZE => match &**range {
+                Shape::Set { elem, finite: true, .. } => {
+                    let Some(card) = init_set_card_bound(&init_shapes[var], true, None, elem, checker) else {
+                        continue;
+                    };
+                    let Some(max_potential) = d.checked_mul(card) else { continue };
+                    candidates.push(ShrinkSetComponent { var, dom: Some(((**dom).clone(), *d)), field: None, pure: false, max_potential });
+                }
+                Shape::Record(fs) => {
+                    for (fname, fshape) in fs {
+                        let Shape::Set { elem, finite: true, .. } = fshape else { continue };
+                        let Some(card) = init_set_card_bound(&init_shapes[var], true, Some(fname), elem, checker) else {
+                            continue;
+                        };
+                        let Some(max_potential) = d.checked_mul(card) else { continue };
+                        candidates.push(ShrinkSetComponent {
+                            var,
+                            dom: Some(((**dom).clone(), *d)),
+                            field: Some(fname.clone()),
+                            pure: false,
+                            max_potential,
+                        });
                     }
                 }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // Pass 1: pure-shrinking components (zero `GrowOne` branches).
+    let mut pure_comps: Vec<ShrinkSetComponent> = Vec::new();
+    let mut coupled_cands: Vec<ShrinkSetComponent> = Vec::new();
+    for mut cand in candidates {
+        let mut any_strict = false;
+        let mut any_grow = false;
+        let mut valid = true;
+        for b in branches {
+            match eval_shrink_on_branch(checker, &cand, cur_shapes, b) {
+                ShrinkEffect::Unchanged | ShrinkEffect::Shrink { strict: false } => {}
+                ShrinkEffect::Shrink { strict: true } => any_strict = true,
+                ShrinkEffect::GrowOne => any_grow = true,
                 ShrinkEffect::Invalid => {
                     valid = false;
                     break;
                 }
             }
         }
-        if valid && any_strict {
-            out.push(candidate);
+        if !valid || !any_strict {
+            continue;
+        }
+        if !any_grow {
+            cand.pure = true;
+            pure_comps.push(cand);
+        } else {
+            coupled_cands.push(cand);
+        }
+    }
+
+    // Pass 2: coupled-shrinking components whose every `GrowOne` is strictly offset
+    // by a `GrowSet`, `Dag`, or Pass-1 pure-shrinking `ShrinkSet` component.
+    let mut out = pure_comps.clone();
+    for cand in coupled_cands {
+        let mut valid = true;
+        for b in branches {
+            if matches!(eval_shrink_on_branch(checker, &cand, cur_shapes, b), ShrinkEffect::GrowOne) {
+                let offset = grow_comps.iter().any(|gc| eval_grow_strict_on_branch(checker, gc, cur_shapes, b))
+                    || dag_comps.iter().any(|dc| eval_dag_strict_on_branch(checker, dc, cur_shapes, b))
+                    || pure_comps
+                        .iter()
+                        .any(|pc| matches!(eval_shrink_on_branch(checker, pc, cur_shapes, b), ShrinkEffect::Shrink { strict: true }));
+                if !offset {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            out.push(cand);
         }
     }
     out
@@ -231,15 +302,29 @@ pub(super) fn eval_shrink_on_branch(
                 return ShrinkEffect::Invalid;
             }
             let (path, urhs) = &updates[0];
-            let [ExceptKey::Index(ixs)] = path.as_slice() else {
-                return ShrinkEffect::Invalid;
-            };
-            let [key] = ixs.as_slice() else {
-                return ShrinkEffect::Invalid;
-            };
-            let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
-            let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
-            eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
+            match (&sc.field, path.as_slice()) {
+                (None, [ExceptKey::Index(ixs)]) => {
+                    let [key] = ixs.as_slice() else {
+                        return ShrinkEffect::Invalid;
+                    };
+                    let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
+                    let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
+                    eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
+                }
+                (Some(fname), [ExceptKey::Index(ixs), ExceptKey::Field(f)]) => {
+                    if f != fname {
+                        return ShrinkEffect::Unchanged;
+                    }
+                    let [key] = ixs.as_slice() else {
+                        return ShrinkEffect::Invalid;
+                    };
+                    let rec = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
+                    let slot = Expr::new(ExprKind::Field { record: rec, field: fname.clone() }, rhs.span);
+                    let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
+                    eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
+                }
+                _ => ShrinkEffect::Invalid,
+            }
         }
     }
 }
@@ -313,9 +398,9 @@ fn is_syntactic_subset_of(sub: &Expr, target: &Expr) -> bool {
 }
 
 fn is_nonempty_subset_of(sub: &Expr, target: &Expr, branch: &ActionBranch) -> bool {
-    // Case 1: `{e}` with `e \in target` in guards.
+    // Case 1: `{e}` with `e \in target` in guards or `\E e \in target` locals.
     if let Some(elem) = extract_singleton_elem(sub) {
-        if guards_prove_in(&branch.guards, elem, target) {
+        if branch_proves_in(branch, elem, target) {
             return true;
         }
     }
