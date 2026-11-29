@@ -1,9 +1,12 @@
 //! Geometric checks on the completed records of a quiescent BFS level.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use super::{edges, Outcome, Shared, NO_PARENT};
+use super::resume::record_archived_live;
+use super::{edges, Outcome, PreEdges, Shared, NO_PARENT};
+use crate::io::SpillMode;
 use crate::liveness::{recorded, RecordedWitness};
 use crate::model::Model;
 
@@ -33,24 +36,76 @@ impl Periodic {
     /// until after the search has released its roots.
     pub(super) fn check<M: Model>(&self, shared: &Shared<'_, M>) {
         self.next.store(self.expanded.load(Ordering::Relaxed).saturating_mul(2), Ordering::Relaxed);
-        if !shared.live_pre.lock().is_empty() {
-            return; // The initial levels still need reconstruction at finalization.
+        let budget = shared.opts.maxmem;
+        let mut pre_edges = shared.live_pre_edges.lock();
+        if matches!(*pre_edges, PreEdges::Failed) {
+            return;
+        }
+        if matches!(*pre_edges, PreEdges::Pending) {
+            let pre = shared.live_pre.lock();
+            if !pre.is_empty() {
+                if budget != usize::MAX && crate::mem::live_base() >= budget {
+                    return;
+                }
+                let atoms = shared.live_atoms.unwrap();
+                let t0 = Instant::now();
+                let n = pre.iter().map(|p| p.len()).sum::<usize>();
+                match record_archived_live(shared, atoms, &pre) {
+                    Ok(mut recs) => {
+                        if shared.spill_edges.load(Ordering::Relaxed) || shared.opts.spill.mode() == SpillMode::Always {
+                            for r in &mut recs {
+                                if let Err(e) = r.spill(&shared.opts.spill, true).and_then(|()| r.settle()) {
+                                    drop(pre);
+                                    shared.fail(Outcome::Io(e.0), NO_PARENT);
+                                    return;
+                                }
+                            }
+                        }
+                        crate::stats::add_secs("liveness: edges of the levels before the resume point", t0.elapsed());
+                        crate::stats::add_count("liveness: states expanded again for their edges", n as u64);
+                        *pre_edges = PreEdges::Ready(recs);
+                    }
+                    Err(e) => {
+                        drop(pre);
+                        if let Some(io) = shared.opts.spill.error() {
+                            shared.fail(Outcome::Io(io.0), NO_PARENT);
+                        } else if e.is_store_full() {
+                            shared.fail(Outcome::Error(e), NO_PARENT);
+                        } else {
+                            *pre_edges = PreEdges::Failed;
+                        }
+                        return;
+                    }
+                }
+            }
         }
         let shards = shared.history.lock().snapshot();
         let mut guards: Vec<_> = shards.iter().map(|shard| shard.lock()).collect();
-        let Some(records) = guards.iter_mut().map(|g| g.as_mut()?.edges.as_mut()).collect::<Option<Vec<_>>>() else { return };
-        let budget = shared.opts.maxmem;
-        let base = if budget == usize::MAX {
-            0
+        let Some(mut records) = guards.iter_mut().map(|g| g.as_mut()?.edges.as_mut()).collect::<Option<Vec<_>>>() else { return };
+        if let PreEdges::Ready(ref mut pre_recs) = *pre_edges {
+            if shared.spill_edges.load(Ordering::Relaxed) {
+                for r in pre_recs.iter_mut() {
+                    if let Err(e) = r.spill(&shared.opts.spill, true).and_then(|()| r.settle()) {
+                        shared.fail(Outcome::Io(e.0), NO_PARENT);
+                        return;
+                    }
+                }
+            }
+            records.extend(pre_recs.iter_mut());
+        }
+        let (base, stream_fps) = if budget == usize::MAX {
+            (0, false)
         } else {
-            let (_, _, bytes) = edges::build_bytes(records.iter().map(|r| &**r));
+            let (n, _, mem_bytes) = edges::build_bytes(records.iter().map(|r| &**r), false);
             let base = crate::mem::live_base();
+            let stream_fps = edges::should_stream_fps(&shared.opts.spill, budget, base, budget, mem_bytes, n);
+            let bytes = if stream_fps { edges::build_bytes(records.iter().map(|r| &**r), true).2 } else { mem_bytes };
             if base.saturating_add(bytes) > budget {
                 return;
             }
-            base
+            (base, stream_fps)
         };
-        let graph = match edges::build_graph(records, &shared.opts.spill, true, false) {
+        let graph = match edges::build_graph(records, &shared.opts.spill, true, false, stream_fps) {
             Ok(Some(g)) => g,
             Ok(None) => return,
             Err(e) => {

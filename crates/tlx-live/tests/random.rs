@@ -237,6 +237,36 @@ fn csr_relabeled_agrees() {
         });
         violations += usize::from(want.is_err());
         assert_eq!(got, want, "case {case}\n{g:?}\n{prop:?}\n{fair:?}");
+
+        // When every state shares one stuttering pattern at its trailing edge,
+        // `Stutter::Implicit` must produce the exact same verdict and lasso.
+        let mut g_tail = g.clone();
+        let common_stut = g_tail.edges[0][0].1.clone();
+        for (s, es) in g_tail.edges.iter_mut().enumerate() {
+            es.remove(0);
+            es.push((s as u32, common_stut.clone()));
+        }
+        let mut ci = Csr { init: g_tail.init.iter().map(|&s| perm[s as usize]).collect(), ..Csr::default() };
+        ci.off.push(0);
+        let stut_pat = intern(&mut ci.action_pats, &common_stut);
+        for &s in &inv {
+            let sp = intern(&mut ci.state_pats, &g_tail.state_bits[s]);
+            ci.state_pat.push(sp);
+            let explicit_len = g_tail.edges[s].len() - 1;
+            for (t, b) in &g_tail.edges[s][..explicit_len] {
+                ci.tgt.push(perm[*t as usize]);
+                let ep = intern(&mut ci.action_pats, b);
+                ci.edge_pat.push(ep);
+            }
+            ci.off.push(ci.tgt.len());
+        }
+        ci.stutter = tlx_live::Stutter::Implicit { nodes: n as u32, pat: stut_pat };
+        let want_tail = check_lasso(&g_tail, &prop, &fair);
+        let got_tail = check_lasso_csr(&ci, &prop, &fair).map_err(|l| {
+            let back = |v: Vec<(u32, u32)>| v.into_iter().map(|(s, e)| (inv[s as usize] as u32, e)).collect();
+            tlx_live::Lasso { prefix: back(l.prefix), cycle: back(l.cycle) }
+        });
+        assert_eq!(got_tail, want_tail, "case {case} (implicit stutter)\n{g_tail:?}\n{prop:?}\n{fair:?}");
     }
     assert!(violations > cases / 10);
 }

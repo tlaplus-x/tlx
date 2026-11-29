@@ -405,7 +405,7 @@ fn csr_topology_is_released_before_replay() {
     FREED_TGT.store(false, Ordering::Relaxed);
     FREED_FPS.store(false, Ordering::Relaxed);
     WATCH_TGT.store(g.tgt.as_ptr() as usize, Ordering::Relaxed);
-    WATCH_FPS.store(g.fps.as_ptr() as usize, Ordering::Relaxed);
+    WATCH_FPS.store(g.fps.as_slice().expect("in-memory fps").as_ptr() as usize, Ordering::Relaxed);
 
     m.replaying.store(true, Ordering::Relaxed);
     let res = liveness::check(&m, &input, &m, 1, usize::MAX, Some(Ok(g)), RssGuard::new(usize::MAX, 0), None);
@@ -520,6 +520,32 @@ fn spill_off_never_writes_the_fingerprints() {
     assert!(matches!(got, LiveResult::OutOfMemory(_)), "expected a memory error");
     assert_eq!(spill.counters().written, 0, "-spill off wrote to disk");
     assert!(!dir.exists());
+}
+
+/// Under bounded `-maxmem` with `-spill always`, `build_graph` streams node
+/// fingerprints directly into `Fps::Disk` (without first allocating a `Vec<u64>`),
+/// preserves exact lasso replay, and cleans up the spill directory when done.
+#[test]
+fn bounded_spill_always_streams_fps_during_graph_build() {
+    let scratch = tlx_testkit::TempDir::new("liveness-fps-stream");
+    let (dir, spill) = spilled(&scratch, SpillMode::Always, |_| {});
+    let m = Ring::new(6);
+    let props = infinitely_often_zero();
+    let alone: Vec<Ltl> = props.iter().map(|(_, f)| f.clone()).collect();
+    let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
+    let r = explore(&m, &Options { workers: 1, check_deadlock: false, maxmem: 512 << 20, spill: spill.clone(), ..Default::default() });
+    assert_eq!(r.outcome, Outcome::Ok);
+    let g = r.live_graph.expect("recorded graph").expect("built");
+    assert!(g.fps.is_disk(), "bounded -spill always should stream fps to disk during build_graph");
+    assert_eq!(g.fps.bytes(), 0, "streamed fps blocks should be settled on disk");
+    assert!(matches!(g.stutter, tlx_runtime::Stutter::Implicit { nodes: 6, .. }));
+    let res = liveness::check(&m, &input, &m, 1, usize::MAX, Some(Ok(g)), RssGuard::new(512 << 20, 0), Some(&spill));
+    let LiveResult::Violated(v) = res else { panic!("expected stuttering violation") };
+    assert_eq!(v.names, ["P"]);
+    assert!(v.lasso.stuttering());
+    assert_eq!(v.lasso.states[0], (0, None));
+    assert_eq!(spill.counters().used, 0);
+    assert!(!dir.exists(), "spill directory must be cleaned up after check");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

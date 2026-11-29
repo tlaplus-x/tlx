@@ -149,6 +149,7 @@ pub(super) fn prepare<'m, M: Model>(
         live_atoms,
         periodic: live_atoms.filter(|a| observer.is_none() && a.live_input().is_some()).map(|_| super::periodic::Periodic::new()),
         live_pre: Mutex::new(Vec::new()),
+        live_pre_edges: Mutex::new(super::PreEdges::Pending),
         spill_logs: AtomicBool::new(opts.spill.mode() == SpillMode::Always),
         spill_edges: AtomicBool::new(opts.spill.mode() == SpillMode::Always),
         ckpt,

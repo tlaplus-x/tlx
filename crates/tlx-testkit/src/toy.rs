@@ -73,15 +73,17 @@ pub struct CanonEdge {
 }
 
 pub fn canon(g: &LiveGraph) -> Canon {
-    let initial = g.init.iter().map(|&i| g.fps[i as usize]).collect();
+    let fp = |i: usize| g.fps.get(i).expect("live graph fingerprint");
+    let initial = g.init.iter().map(|&i| fp(i as usize)).collect();
     let mut nodes: Vec<_> = (0..g.len())
         .map(|i| CanonNode {
-            fingerprint: g.fps[i],
-            state_atoms: g.state_pats[g.state_pat[i] as usize].to_vec(),
-            edges: g
-                .off
-                .range(i)
-                .map(|e| CanonEdge { target: g.fps[g.tgt[e] as usize], action_atoms: g.action_pats[g.edge_pat.get(e) as usize].to_vec() })
+            fingerprint: fp(i),
+            state_atoms: g.state_pats[g.state_pat.get(i) as usize].to_vec(),
+            edges: (0..g.degree(i as u32))
+                .map(|k| {
+                    let (t, pat) = g.edge_info(i as u32, k);
+                    CanonEdge { target: fp(t as usize), action_atoms: g.action_pats[pat as usize].to_vec() }
+                })
                 .collect(),
         })
         .collect();

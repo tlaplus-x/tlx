@@ -4,12 +4,9 @@ use std::borrow::Cow;
 
 use super::shape::{violated, violated_names, Shape};
 use super::{LiveInput, LiveResult, STUTTER};
-use crate::io::{IoError, Spill, SpillMode, SpillVec};
+use crate::io::{IoError, Spill, SpillMode};
 use crate::mem::RssGuard;
-use crate::{LiveGraph, Model, ModelError};
-
-/// The bytes of a block of the spilled fingerprints (1 MiB).
-const FPS_BLOCK_BYTES: usize = 1 << 20;
+use crate::{Fps, LiveGraph, Model, ModelError};
 
 #[derive(Debug)]
 struct ReplayStep {
@@ -69,61 +66,6 @@ impl RecordedWitness {
     }
 }
 
-/// The fingerprints of the behavior graph's nodes (`8 B` each): in memory,
-/// or spilled to disk before the product search, which never reads them —
-/// only the nodes of a counterexample lasso are read back, on a violation.
-enum Fps {
-    Mem(Vec<u64>),
-    Disk(SpillVec<u64>),
-}
-
-impl Fps {
-    fn is_disk(&self) -> bool {
-        matches!(self, Fps::Disk(_))
-    }
-
-    /// The fingerprint of node `i`.
-    fn get(&self, i: usize) -> Result<u64, IoError> {
-        match self {
-            Fps::Mem(v) => Ok(v[i]),
-            Fps::Disk(v) => v.get(i),
-        }
-    }
-
-    /// Move the fingerprints to the spill file, returning the bytes they
-    /// held in memory; the values are read back with `get`. Nothing for no
-    /// fingerprints, when they are already on disk, or with `-spill off`.
-    ///
-    /// The blocks are written and freed as they are copied, so that the
-    /// spilled copy never adds a whole second vector of fingerprints to the
-    /// memory the check is trying to give back.
-    fn spill(&mut self, spill: &Spill) -> Result<usize, IoError> {
-        if spill.mode() == SpillMode::Off {
-            return Ok(0);
-        }
-        let Self::Mem(fps) = self else { return Ok(0) };
-        if fps.is_empty() {
-            return Ok(0);
-        }
-        let freed = fps.capacity() * std::mem::size_of::<u64>();
-        let mut disk = SpillVec::new(FPS_BLOCK_BYTES, "liveness-fps");
-        let block = disk.block_len();
-        for (i, &fp) in fps.iter().enumerate() {
-            disk.push(fp);
-            if (i + 1) % block == 0 {
-                disk.spill(spill, false)?;
-                disk.settle()?;
-            }
-        }
-        disk.spill(spill, true)?;
-        disk.settle()?;
-        // (The vector is freed here; the pages go back before the product.)
-        *self = Self::Disk(disk);
-        crate::mem::purge();
-        Ok(freed)
-    }
-}
-
 /// The fingerprints of a recorded graph while it is checked: dropped
 /// (freeing the blocks of a spilled one and the spill directory they made)
 /// before `RecordedWitness::replay` runs, which re-executes the model with
@@ -170,10 +112,11 @@ pub(crate) fn scan(
     spill: &Spill,
 ) -> Result<Option<RecordedWitness>, String> {
     record_live_graph(&g);
-    let LiveGraph { init, fps, off, tgt, edge_pat, state_pat, state_pats, action_pats } = g;
+    let LiveGraph { init, fps, off, tgt, edge_pat, state_pat, state_pats, action_pats, stutter } = g;
     let bits = |p: Vec<Box<[u64]>>| p.into_iter().map(tlx_live::Bits::from_boxed_words).collect();
-    let graph = tlx_live::Csr { init, off, tgt, edge_pat, state_pat, state_pats: bits(state_pats), action_pats: bits(action_pats) };
-    let mut fps = FpsLease { fps: Fps::Mem(fps), spill };
+    let graph =
+        tlx_live::Csr { init, off, tgt, edge_pat, state_pat, state_pats: bits(state_pats), action_pats: bits(action_pats), stutter };
+    let mut fps = FpsLease { fps, spill };
     if spill.mode() == SpillMode::Always {
         // (The fingerprints are of no use to the product: write them out
         // before it is built.)
@@ -209,15 +152,14 @@ pub(crate) fn scan(
             let mut steps = Vec::with_capacity(cx.prefix.len() + cx.cycle.len());
             for &(src, edge) in cx.prefix.iter().chain(&cx.cycle) {
                 let idx = edge as usize;
-                let e = graph.off.get(src as usize) + idx;
-                let t = graph.tgt[e];
+                let (t, action_pat) = graph.edge_info(src, idx);
                 steps.push(ReplayStep {
                     src,
                     edge,
                     stutter: idx + 1 == graph.degree(src),
                     target_fp: fps.get(t as usize)?,
-                    state_pat: graph.state_pat[src as usize],
-                    action_pat: graph.edge_pat.get(e),
+                    state_pat: graph.state_pat.get(src as usize),
+                    action_pat,
                 });
             }
             let first = match steps.first() {
@@ -420,7 +362,7 @@ fn record_live_graph(g: &LiveGraph) {
         return;
     }
     stats::set("liveness: graph states", Metric::Count(g.len() as u64));
-    stats::set("liveness: graph edges", Metric::Count(g.tgt.len() as u64));
+    stats::set("liveness: graph edges", Metric::Count(g.edge_count() as u64));
     stats::set("liveness: state patterns", Metric::Count(g.state_pats.len() as u64));
     stats::set("liveness: action patterns", Metric::Count(g.action_pats.len() as u64));
     stats::set(&format!("{}liveness behavior graph (CSR)", stats::MEMORY), Metric::Bytes(g.bytes() as u64));

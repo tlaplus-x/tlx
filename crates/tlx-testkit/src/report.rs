@@ -113,20 +113,22 @@ pub fn project<S: Clone>(report: &Report<S>, policy: ComparisonPolicy) -> Projec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tlx_runtime::{explore, LiveGraph, ModelError, Options, TraceStep};
+    use tlx_runtime::{explore, Fps, LiveGraph, ModelError, Options, TraceStep};
 
     fn fixture() -> Report<u32> {
         let mut r = explore(&crate::toy::Counters::new(1, None, 1), &Options { check_deadlock: false, ..Default::default() });
         let mut graph = LiveGraph {
             init: vec![0, 0],
-            fps: vec![17, 23],
+            fps: Fps::Mem(vec![17, 23]),
             off: vec![0, 2, 3].into(),
             tgt: vec![1, 0, 1],
-            state_pat: vec![0, 1],
             state_pats: vec![vec![1].into(), vec![2].into()],
             action_pats: vec![vec![4].into(), vec![8].into()],
             ..Default::default()
         };
+        for id in [0, 1] {
+            graph.state_pat.push(id);
+        }
         for id in [0, 1, 0] {
             graph.edge_pat.push(id);
         }
@@ -174,7 +176,7 @@ mod tests {
         |r| r.coverage = None,
         |r| r.live_graph = None,
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().init.push(1),
-        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().fps[0] += 1,
+        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().fps.as_mut_vec().unwrap()[0] += 1,
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().state_pats[0][0] += 1,
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().tgt.swap(0, 1),
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().action_pats[0][0] += 1,
@@ -265,12 +267,17 @@ mod tests {
     fn legacy_graph(r: &Report<u32>) -> Option<String> {
         r.live_graph.as_ref().map(|g| {
             let g = g.as_ref().unwrap();
-            let init: Vec<_> = g.init.iter().map(|&i| g.fps[i as usize]).collect();
+            let fp = |i: usize| g.fps.get(i).unwrap();
+            let init: Vec<_> = g.init.iter().map(|&i| fp(i as usize)).collect();
             let mut nodes: Vec<_> = (0..g.len())
                 .map(|i| {
-                    let edges: Vec<_> =
-                        g.off.range(i).map(|e| (g.fps[g.tgt[e] as usize], g.action_pats[g.edge_pat.get(e) as usize].to_vec())).collect();
-                    (g.fps[i], g.state_pats[g.state_pat[i] as usize].to_vec(), edges)
+                    let edges: Vec<_> = (0..g.degree(i as u32))
+                        .map(|k| {
+                            let (t, pat) = g.edge_info(i as u32, k);
+                            (fp(t as usize), g.action_pats[pat as usize].to_vec())
+                        })
+                        .collect();
+                    (fp(i), g.state_pats[g.state_pat.get(i) as usize].to_vec(), edges)
                 })
                 .collect();
             nodes.sort_by_key(|n| n.0);
@@ -370,8 +377,11 @@ mod tests {
     fn canonical_graph_retains_order_and_multiplicity_across_node_numbering() {
         let original = fixture().live_graph.unwrap().unwrap();
         let mut renumbered = fixture().live_graph.unwrap().unwrap();
-        renumbered.fps.reverse();
-        renumbered.state_pat.reverse();
+        renumbered.fps.as_mut_vec().unwrap().reverse();
+        renumbered.state_pat = Default::default();
+        for id in [1, 0] {
+            renumbered.state_pat.push(id);
+        }
         renumbered.init = vec![1, 1];
         renumbered.off = vec![0, 1, 3].into();
         renumbered.tgt = vec![0, 0, 1];

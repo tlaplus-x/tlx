@@ -157,3 +157,72 @@ fn tight_budget_defers_periodic_lasso_to_final_check() {
     assert!(text.contains("81 distinct states found") && text.contains("Temporal property Goal was violated."), "{text}");
     assert!(text.contains("Stuttering"), "{text}");
 }
+
+/// Spec whose compiled pre-run (`TLX_PRERUN=3`) bounds `x` via `TypeOK` and
+/// observes only `y = 0`, causing a single layout miss at `x = 5`
+/// (`y' = {<<i, i>> : i \in 1..70}`, widening `y` to `Dyn`/`Ref` under
+/// `TLX_VALUE_STORE=1`) and resuming via `Start::Resume` with 5 states in
+/// `shared.live_pre` before `Periodic::check` fires.
+const RESUMED_PROGRESS: &str = r#"---- MODULE ResumedProgress ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+TypeOK == x \in 0..80
+Init == x = 0 /\ y = 0
+Step == x < 80 /\ x' = x + 1 /\ y' = IF x = 5 THEN {<<i, i>> : i \in 1..70} ELSE y
+Spec == Init /\ [][Step]_vars
+Fair == Spec /\ WF_vars(Step)
+Goal == <>(x = 80)
+====
+"#;
+
+#[test]
+fn periodic_checks_run_after_compiled_prerun_resume() {
+    for (behavior, expected) in [("Fair", 0), ("Spec", 13)] {
+        let cfg = format!("SPECIFICATION {behavior}\nINVARIANT TypeOK\nPROPERTY Goal\nCHECK_DEADLOCK FALSE\n");
+        let dir = tlx_testkit::TempDir::with_spec("periodic-resumed", RESUMED_PROGRESS, &cfg);
+        for (label, use_default, tier_args, extra_env) in [
+            ("default-1w", true, &["-workers", "1"][..], &[][..]),
+            ("compile-1w", false, &["-compile", "-workers", "1"][..], &[][..]),
+            ("compile-4w", false, &["-compile", "-workers", "4"][..], &[][..]),
+            ("compile-store-gc", false, &["-compile", "-workers", "2"][..], &[("TLX_VALUE_STORE", "1")][..]),
+        ] {
+            let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+            cmd.dir(&dir)
+                .args(["check", "ResumedProgress.tla", "-stats"])
+                .args(tier_args)
+                .env("TLX_PRERUN", "3")
+                .env("TLX_LIVE_CHECK_FIRST", "8")
+                .env("TLX_PARANOID", "1")
+                .timeout(std::time::Duration::from_secs(30));
+            for &(k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.run();
+            let text = out.text();
+            assert_eq!(out.code, expected, "{behavior} {label}: {text}");
+            assert!(text.contains("resumed searches"), "{behavior} {label} must exercise Start::Resume (live_pre): {text}");
+            assert!(text.contains("liveness: periodic checks"), "{behavior} {label} must run Periodic::check after resume: {text}");
+            let stat_num = |prefix: &str| -> Option<u64> {
+                text.lines().find_map(|l| l.trim().strip_prefix(prefix)?.trim().replace(',', "").parse().ok())
+            };
+            assert_eq!(stat_num("resumed searches"), Some(1), "{behavior} {label} expected single resume: {text}");
+            // Pre-resume states (depths 1..5 = 5 states) must be reconstructed
+            // once in Periodic::check and reused without re-expanding at finalize.
+            assert_eq!(
+                stat_num("liveness: states expanded again for their edges"),
+                Some(5),
+                "{behavior} {label} should expand pre-resume levels exactly once: {text}"
+            );
+            if expected == 0 {
+                assert!(text.contains("81 distinct states found"), "{behavior} {label}: {text}");
+            } else {
+                assert!(
+                    !text.contains("81 distinct states found") && text.contains("Temporal property Goal was violated."),
+                    "{behavior} {label} must stop early on closed cycle: {text}"
+                );
+                assert!(text.contains("/\\ x = 0") && text.contains("Stuttering"), "{behavior} {label}: {text}");
+            }
+        }
+    }
+}

@@ -1057,9 +1057,11 @@ fn run_worker_in<'s, 'm, M: Model>(
                 break;
             }
             if let Some(p) = shared.periodic.as_ref().filter(|p| p.due()) {
+                w.deposit_roots(&[]);
                 w.publish_history();
                 p.check(shared);
                 w.lease_history();
+                w.take_roots();
                 if shared.control().stopped() {
                     break;
                 }

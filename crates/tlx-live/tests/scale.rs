@@ -317,7 +317,7 @@ fn sparse_part_avoids_eager_dense_allocation() {
     }
     off.push(tgt.len() as u32);
     // Pattern 0: none; 1: st(3); 2: st(0)|st(3); 3: st(1)|st(3); 4: st(2)|st(3).
-    let mut state_pat = vec![0u32; n];
+    let mut state_pat = vec![0u8; n];
     for pat in &mut state_pat[..active] {
         *pat = 1;
     }
@@ -329,7 +329,7 @@ fn sparse_part_avoids_eager_dense_allocation() {
         off: Offsets::U32(off),
         tgt,
         edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat,
+        state_pat: Ids::U8(state_pat),
         state_pats: vec![
             Bits::new(),
             Bits::from_u64(1 << 3),
@@ -338,6 +338,7 @@ fn sparse_part_avoids_eager_dense_allocation() {
             Bits::from_u64((1 << 2) | (1 << 3)),
         ],
         action_pats: vec![Bits::new()],
+        stutter: tlx_live::Stutter::Explicit,
     };
     let prop = or(vec![not(st(0)), always(not(st(1))), always(not(st(2))), eventually(not(st(3)))]);
 
@@ -367,7 +368,7 @@ fn sparse_part_avoids_eager_dense_allocation() {
 
     // Removing st(2) makes the property hold with the same sparse footprint.
     let mut holding = csr;
-    holding.state_pat[100] = 1;
+    holding.state_pat.set(100, 1);
     let mut hold_peak = 0usize;
     let hold_res = check_lasso_csr_stats(
         &holding,
@@ -406,7 +407,7 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
         tgt.push(s as u32);
     }
     off.push(tgt.len() as u32);
-    let mut state_pat = vec![0u32; n];
+    let mut state_pat = vec![0u8; n];
     for pat in &mut state_pat[..active] {
         *pat = 1;
     }
@@ -415,9 +416,10 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
         off: Offsets::U32(off),
         tgt,
         edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat,
+        state_pat: Ids::U8(state_pat),
         state_pats: vec![Bits::new(), Bits::from_u64(0b11)],
         action_pats: vec![Bits::new()],
+        stutter: tlx_live::Stutter::Explicit,
     };
     let prop = and(vec![eventually(not(st(0))), eventually(not(st(1)))]);
 
@@ -508,9 +510,10 @@ fn high_outdegree_product_checks_budget_during_insertion() {
         off: Offsets::U32(off),
         tgt,
         edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat: vec![0; n],
+        state_pat: Ids::U8(vec![0; n]),
         state_pats: vec![Bits::new()],
         action_pats: vec![Bits::new()],
+        stutter: tlx_live::Stutter::Explicit,
     };
     let prop = eventually(st(0)); // ¬prop = []~st(0): 1 non-waiting accepting state
     let mut max_seen_nodes = 0usize;
