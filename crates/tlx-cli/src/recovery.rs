@@ -108,7 +108,16 @@ pub(crate) fn run_identity(
         ("seed".into(), (seed as i64).to_string()),
         ("maxSetSize".into(), tlx_value::limits::max_set_size().to_string()),
         ("symmetry".into(), symmetry.map_or_else(|| "none".to_string(), |s| s.group.clone())),
-        ("projection".into(), if model.has_automatic_projection() { "applied" } else { "none" }.into()),
+        (
+            "projection".into(),
+            if model.tau_action_count() > 0 {
+                format!("tau-confluence:{}", model.tau_action_count())
+            } else if model.has_automatic_projection() {
+                "applied".into()
+            } else {
+                "none".into()
+            },
+        ),
     ]
 }
 

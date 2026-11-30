@@ -1,8 +1,116 @@
 //! Disjunctive branch splitting and the variable-binding queries computed over
 //! one normalized branch.
 
+use std::collections::BTreeMap;
+
 use crate::builtins::Builtin as B;
-use crate::hir::{Bound, Expr, ExprKind, QuantKind, VarId};
+use crate::hir::{Bound, Expr, ExprKind, LocalId, QuantKind, VarId};
+
+use super::domain::Atom;
+use super::{collect_unchanged_vars, mentions_prime_or_unchanged};
+
+const MAX_ALIASED_BRANCHES: usize = 64;
+
+/// A single disjunctive action branch carrying active ground local aliases and
+/// condition/bound expressions read before entering the branch.
+pub(in crate::optimize::phase) struct AliasedBranch {
+    pub(in crate::optimize::phase) terms: Vec<Expr>,
+    pub(in crate::optimize::phase) aliases: BTreeMap<LocalId, Atom>,
+    pub(in crate::optimize::phase) extra_reads: Vec<Expr>,
+}
+
+/// Split an action expression into disjunctive [`AliasedBranch`]es while
+/// tracking ground local aliases (stripping shadowed existential binders) and
+/// recording `IF` conditions / existential domain sets in `extra_reads`.
+/// Fails closed (`None`) if nesting or branch count exceeds the bound.
+pub(in crate::optimize::phase) fn split_aliased_branches(
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    depth: usize,
+    out: &mut Vec<AliasedBranch>,
+) -> Option<()> {
+    if depth >= 64 || out.len() > MAX_ALIASED_BRANCHES {
+        return None;
+    }
+    match &*e.kind {
+        ExprKind::Or(es) => {
+            for x in es {
+                split_aliased_branches(x, aliases, depth + 1, out)?;
+                if out.len() > MAX_ALIASED_BRANCHES {
+                    return None;
+                }
+            }
+            Some(())
+        }
+        ExprKind::And(es) => {
+            let mut acc = vec![AliasedBranch { terms: vec![], aliases: aliases.clone(), extra_reads: vec![] }];
+            for x in es {
+                let mut sub = Vec::new();
+                split_aliased_branches(x, aliases, depth + 1, &mut sub)?;
+                if acc.len().saturating_mul(sub.len()) > MAX_ALIASED_BRANCHES {
+                    return None;
+                }
+                let mut next_acc = Vec::with_capacity(acc.len() * sub.len());
+                for a in &acc {
+                    for b in &sub {
+                        let mut merged =
+                            AliasedBranch { terms: a.terms.clone(), aliases: a.aliases.clone(), extra_reads: a.extra_reads.clone() };
+                        merged.terms.extend(b.terms.iter().cloned());
+                        merged.extra_reads.extend(b.extra_reads.iter().cloned());
+                        // Keep only aliases present in both (shadowed locals removed).
+                        merged.aliases.retain(|k, _| b.aliases.contains_key(k));
+                        next_acc.push(merged);
+                    }
+                }
+                acc = next_acc;
+            }
+            out.extend(acc);
+            Some(())
+        }
+        ExprKind::If { cond, then, els } if mentions_prime_or_unchanged(then) || mentions_prime_or_unchanged(els) => {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            split_aliased_branches(then, aliases, depth + 1, &mut left)?;
+            split_aliased_branches(els, aliases, depth + 1, &mut right)?;
+            for b in &mut left {
+                b.extra_reads.push(cond.clone());
+            }
+            for b in &mut right {
+                b.extra_reads.push(cond.clone());
+            }
+            if out.len() + left.len() + right.len() > MAX_ALIASED_BRANCHES {
+                return None;
+            }
+            out.extend(left);
+            out.extend(right);
+            Some(())
+        }
+        ExprKind::Quant { kind: QuantKind::Exists, bounds, body } if mentions_prime_or_unchanged(body) => {
+            let mut inner_aliases = aliases.clone();
+            let mut set_exprs = Vec::new();
+            for b in bounds {
+                set_exprs.push(b.set.clone());
+                for &lid in b.vars.locals() {
+                    inner_aliases.remove(&lid);
+                }
+            }
+            let mut sub = Vec::new();
+            split_aliased_branches(body, &inner_aliases, depth + 1, &mut sub)?;
+            for b in &mut sub {
+                b.extra_reads.extend(set_exprs.iter().cloned());
+            }
+            if out.len() + sub.len() > MAX_ALIASED_BRANCHES {
+                return None;
+            }
+            out.extend(sub);
+            Some(())
+        }
+        _ => {
+            out.push(AliasedBranch { terms: vec![e.clone()], aliases: aliases.clone(), extra_reads: vec![] });
+            Some(())
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::optimize::phase) struct Branch {
@@ -134,14 +242,6 @@ pub(in crate::optimize::phase) fn unchanged(e: &Expr, v: VarId) -> usize {
         ExprKind::Var(x) => usize::from(*x == v),
         ExprKind::Tuple(es) => es.iter().map(|e| unchanged(e, v)).sum(),
         _ => 0,
-    }
-}
-
-fn collect_unchanged_vars(e: &Expr, out: &mut Vec<VarId>) {
-    match &*e.kind {
-        ExprKind::Var(x) => out.push(*x),
-        ExprKind::Tuple(es) => es.iter().for_each(|x| collect_unchanged_vars(x, out)),
-        _ => {}
     }
 }
 

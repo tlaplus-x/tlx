@@ -73,7 +73,7 @@ pub(super) fn analyze_counters(
         let var = VarId(i as u32);
         match dom {
             Domain::Function(keys, range)
-                if !keys.is_empty() && keys.len() <= MAX_MAP_KEYS && compatible(keys) && range.integer_min().is_some_and(|m| m >= 0) =>
+                if !keys.is_empty() && keys.len() <= MAX_MAP_KEYS && compatible(keys) && range.is_nonneg_int() =>
             {
                 candidates.insert(
                     var,
@@ -87,7 +87,7 @@ pub(super) fn analyze_counters(
                     },
                 );
             }
-            d if d.integer_min().is_some_and(|m| m >= 0) => {
+            d if d.is_nonneg_int() => {
                 candidates.insert(
                     var,
                     CounterSpec {

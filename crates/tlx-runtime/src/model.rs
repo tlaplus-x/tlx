@@ -547,6 +547,37 @@ pub trait Model: Sync {
         self.action_successors(s, action, &mut |t, a| out(GcEvent::Emit(t, a)))
     }
 
+    /// Like `successors`, with mid-emission value-store GC support and
+    /// certified tau-confluence action prioritization (`prioritized_action_count`).
+    ///
+    /// Sweeps actions `0..action_names().len()` via `action_successors_gc`,
+    /// counting only `GcEvent::Emit` (not `GcEvent::Collect`) as enabling an
+    /// action, honoring callback stops and errors, and stopping after the first
+    /// emitting prioritized action (`a < prioritized_action_count()`).
+    fn successors_gc(&self, s: &Self::State, out: &mut dyn FnMut(GcEvent<Self::State>) -> bool) -> Result<(), ModelError> {
+        let prio = self.prioritized_action_count();
+        for a in 0..self.action_names().len() as u32 {
+            let mut emitted = false;
+            let go = self.action_successors_gc(s, a, &mut |ev| {
+                if matches!(ev, GcEvent::Emit(_, _)) {
+                    emitted = true;
+                }
+                out(ev)
+            })?;
+            if !go || ((a as usize) < prio && emitted) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of leading actions (`0..prioritized_action_count()`) certified as
+    /// well-founded confluent tau actions: once any such action emits a
+    /// successor on `s`, remaining actions are skipped on `s`.
+    fn prioritized_action_count(&self) -> usize {
+        0
+    }
+
     /// Whether the model evaluates `TLCExt!Trace`: the search then keeps
     /// the path to each state it has yet to expand (`live::current_path`).
     fn uses_trace(&self) -> bool {

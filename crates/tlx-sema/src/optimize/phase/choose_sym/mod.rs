@@ -21,7 +21,7 @@ mod step;
 use super::domain::{Atom, Domain, Domains, Locals};
 use super::sym_groups::{expr_mentions_moved_str_or_field, subst_local, ActionKeyRef, GroupInfo, GroupMask, KeyRef};
 use super::sym_norm::SymNormalizer;
-use super::{max_local, mentions_local, variable, Branch};
+use super::{max_local, mentions_any_var, mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use bounds::{infer_model_bounds, LocalBounds, ModelBounds};
 use domain_infer::{
@@ -220,15 +220,6 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     };
 
     norm.attach_const_subst(e.finish(&initial, &init_branches, &steps, norm_spec)?)
-}
-
-pub(super) fn mentions_any_var(e: &Expr) -> bool {
-    if matches!(&*e.kind, ExprKind::Var(_)) {
-        return true;
-    }
-    let mut found = false;
-    visit::children(e, &mut |c| found |= mentions_any_var(c));
-    found
 }
 
 pub(super) fn mentions_any_local(e: &Expr) -> bool {

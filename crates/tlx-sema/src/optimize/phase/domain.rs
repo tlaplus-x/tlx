@@ -146,6 +146,21 @@ impl Domain {
         }
     }
 
+    /// Whether this domain contains only non-negative integers (`>= 0`).
+    pub(super) fn is_nonneg_int(&self) -> bool {
+        self.integer_min().is_some_and(|lo| lo >= 0)
+    }
+
+    /// Whether a scalar (`is_map_slot == false`) or map-range
+    /// (`is_map_slot == true`) value in this domain is a non-negative integer.
+    pub(super) fn slot_is_nonneg_int(&self, is_map_slot: bool) -> bool {
+        if is_map_slot {
+            matches!(self, Self::Function(_, range) | Self::Mapping(range) if range.is_nonneg_int())
+        } else {
+            self.is_nonneg_int()
+        }
+    }
+
     fn range(&self) -> Option<&Self> {
         match self {
             Self::Seq(d) | Self::Function(_, d) | Self::Mapping(d) => Some(d),
@@ -173,6 +188,7 @@ impl Domains {
         }
         match &*e.kind {
             ExprKind::Const(c) => self.total_const_atoms.get(c).cloned(),
+            ExprKind::CfgLiteral(v) => cfg_atom(v),
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.atom_value(&args[0]),
             ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => {
                 let Atom::Num(n) = self.atom_value(&args[0])? else { return None };
@@ -607,6 +623,7 @@ impl Domains {
         match &*e.kind {
             ExprKind::Var(v) => self.vars[v.idx()].clone(),
             ExprKind::Const(c) => self.constants.get(c).cloned().unwrap_or(D::Top),
+            ExprKind::CfgLiteral(v) => config_value(v),
             ExprKind::Local(l) => locals.get(l).cloned().unwrap_or(D::Top),
             ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Quant { .. } => D::boolean(),
             ExprKind::SetEnum(es) => D::Set(Box::new(es.iter().fold(D::Bottom, |d, e| d.join(&val(e))))),
@@ -782,7 +799,7 @@ impl Domains {
                             match (x, y) {
                                 (Atom::Num(xn), Atom::Num(yn)) if i32::try_from(xn - yn).is_ok() => {
                                     out.insert(Atom::Num(xn - yn));
-                                    if out.len() > 64 {
+                                    if out.len() > 32 {
                                         ok = false;
                                         break 'outer;
                                     }
@@ -1008,6 +1025,7 @@ impl Domains {
     pub fn exact_set(&self, e: &Expr) -> Option<BTreeSet<Atom>> {
         match &*e.kind {
             ExprKind::Const(c) => self.exact_const_sets.get(c).cloned(),
+            ExprKind::CfgLiteral(v) => config_exact_set(v).filter(atoms_mutually_comparable),
             ExprKind::SetEnum(es) => {
                 let s: BTreeSet<Atom> = es.iter().map(|e| self.atom_value(e)).collect::<Option<_>>()?;
                 (s.len() <= 64 && atoms_mutually_comparable(&s)).then_some(s)
@@ -1225,6 +1243,16 @@ fn update(domain: &mut Domain, keys: &[ExceptKey], value: &Domain) {
         }
         (_, Domain::Bottom) => {}
         _ => *domain = Domain::Top,
+    }
+}
+
+pub(super) fn cfg_atom(v: &CfgValue) -> Option<Atom> {
+    match v {
+        CfgValue::Int(n) if i32::try_from(*n).is_ok() => Some(Atom::Num(i128::from(*n))),
+        CfgValue::Str(s) => Some(Atom::Str(s.as_str().into())),
+        CfgValue::Bool(b) => Some(Atom::Bool(*b)),
+        CfgValue::ModelValue(s) => Some(Atom::Model(s.as_str().into())),
+        _ => None,
     }
 }
 

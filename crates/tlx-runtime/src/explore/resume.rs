@@ -794,81 +794,72 @@ fn record_state_gc<M: Model>(
     }
     rec.begin();
     let mut err: Option<ModelError> = None;
-    for a in 0..model.action_names().len() as u32 {
-        let go = model.action_successors_gc(s, a, &mut |ev| match ev {
-            crate::model::GcEvent::Collect { force_drop_archive } => match collect(remaining, force_drop_archive, &[s]) {
+    let res = model.successors_gc(s, &mut |ev| match ev {
+        crate::model::GcEvent::Collect { force_drop_archive } => match collect(remaining, force_drop_archive, &[s]) {
+            Ok(()) => true,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        },
+        crate::model::GcEvent::Emit(t, act) => {
+            let mut gc_err = None;
+            let in_model = crate::model::admits_gc(model, s, &t, &mut |force_drop| match collect(remaining, force_drop, &[s, &t]) {
                 Ok(()) => true,
                 Err(e) => {
-                    err = Some(e);
+                    gc_err = Some(e);
                     false
                 }
-            },
-            crate::model::GcEvent::Emit(t, act) => {
-                let mut gc_err = None;
-                let in_model = crate::model::admits_gc(model, s, &t, &mut |force_drop| match collect(remaining, force_drop, &[s, &t]) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        gc_err = Some(e);
-                        false
+            });
+            if let Some(e) = gc_err {
+                err = Some(e);
+                return false;
+            }
+            let in_model = match in_model {
+                Ok(b) => b,
+                Err(e) => {
+                    if e.is_store_full() {
+                        gc.mark_full();
                     }
-                });
-                if let Some(e) = gc_err {
                     err = Some(e);
                     return false;
                 }
-                let in_model = match in_model {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if e.is_store_full() {
-                            gc.mark_full();
-                        }
+            };
+            let tfp = model.fingerprint(&t);
+            let mut edge_res = rec.successor(s, &t, tfp, act, in_model);
+            if matches!(&edge_res, Err(e) if e.is_store_full()) {
+                for stage in crate::model::StoreGcRetry::STAGES {
+                    if let Err(e) = collect(remaining, stage.force_drop_archive, &[s, &t]) {
                         err = Some(e);
                         return false;
                     }
-                };
-                let tfp = model.fingerprint(&t);
-                let mut edge_res = rec.successor(s, &t, tfp, act, in_model);
-                if matches!(&edge_res, Err(e) if e.is_store_full()) {
-                    for stage in crate::model::StoreGcRetry::STAGES {
-                        if let Err(e) = collect(remaining, stage.force_drop_archive, &[s, &t]) {
-                            err = Some(e);
-                            return false;
-                        }
-                        let _fb = stage.transient_fallback.then(|| super::TransientFallbackGuard::enter(gc));
-                        edge_res = rec.successor(s, &t, tfp, act, in_model);
-                        if !matches!(&edge_res, Err(e) if e.is_store_full()) {
-                            break;
-                        }
-                    }
-                }
-                match edge_res {
-                    Ok(()) => true,
-                    Err(e) => {
-                        if e.is_store_full() {
-                            gc.mark_full();
-                            let _ = rec.fail(e.clone());
-                        }
-                        err = Some(e);
-                        false
+                    let _fb = stage.transient_fallback.then(|| super::TransientFallbackGuard::enter(gc));
+                    edge_res = rec.successor(s, &t, tfp, act, in_model);
+                    if !matches!(&edge_res, Err(e) if e.is_store_full()) {
+                        break;
                     }
                 }
             }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        match go {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
-                if e.is_store_full() {
-                    gc.mark_full();
+            match edge_res {
+                Ok(()) => true,
+                Err(e) => {
+                    if e.is_store_full() {
+                        gc.mark_full();
+                        let _ = rec.fail(e.clone());
+                    }
+                    err = Some(e);
+                    false
                 }
-                return Err(e);
             }
         }
-    }
+    });
     if let Some(e) = err {
+        return Err(e);
+    }
+    if let Err(e) = res {
+        if e.is_store_full() {
+            gc.mark_full();
+        }
         return Err(e);
     }
     let mut end_res = rec.end(s, fp, init);

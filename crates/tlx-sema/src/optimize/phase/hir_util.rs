@@ -8,47 +8,76 @@
 //! them (for example the `independent` rules of the age, threshold and nested
 //! ordered emitters).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use super::domain::{Atom, Domains};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::{visit, Program};
 
-/// True for an `UNCHANGED` argument that is a bare variable or a tuple of such
-/// frames. Any computed expression makes `UNCHANGED` a guard rather than a
-/// frame, so it is not accepted here.
-pub(in crate::optimize::phase) fn ordinary_unchanged(e: &Expr) -> bool {
+/// Walk every variable inside an `UNCHANGED` frame expression (`Var` or nested
+/// `Tuple`), returning `true` iff every leaf is a bare `Var`.
+fn visit_unchanged_vars(e: &Expr, f: &mut impl FnMut(VarId, &Expr)) -> bool {
     match &*e.kind {
-        ExprKind::Var(_) => true,
-        ExprKind::Tuple(es) => es.iter().all(ordinary_unchanged),
+        ExprKind::Var(v) => {
+            f(*v, e);
+            true
+        }
+        ExprKind::Tuple(es) => {
+            let mut all_ok = true;
+            for x in es {
+                all_ok &= visit_unchanged_vars(x, f);
+            }
+            all_ok
+        }
         _ => false,
     }
 }
 
+/// True for an `UNCHANGED` argument that is a bare variable or a tuple of such
+/// frames. Any computed expression makes `UNCHANGED` a guard rather than a
+/// frame, so it is not accepted here.
+pub(in crate::optimize::phase) fn ordinary_unchanged(e: &Expr) -> bool {
+    visit_unchanged_vars(e, &mut |_, _| {})
+}
+
+/// Collect every state variable inside an `UNCHANGED` frame expression,
+/// recursing into nested tuples and ignoring non-variable leaves.
+pub(in crate::optimize::phase) fn collect_unchanged_vars(e: &Expr, out: &mut Vec<VarId>) {
+    let _ = visit_unchanged_vars(e, &mut |v, _| out.push(v));
+}
+
 /// Collect every variable expression inside an ordinary `UNCHANGED` frame that
 /// is not excluded by `exclude`. Fails closed (`None`) on non-variable /
-/// non-tuple expressions.
+/// non-tuple expressions without retaining partial pushes.
 pub(in crate::optimize::phase) fn collect_unchanged_excluding(
     e: &Expr,
     exclude: &mut impl FnMut(VarId) -> bool,
     out: &mut Vec<Expr>,
 ) -> Option<()> {
-    match &*e.kind {
-        ExprKind::Var(v) => {
-            if !exclude(*v) {
-                out.push(e.clone());
-            }
-            Some(())
+    let mark = out.len();
+    if visit_unchanged_vars(e, &mut |v, expr| {
+        if !exclude(v) {
+            out.push(expr.clone());
         }
-        ExprKind::Tuple(es) => {
-            for x in es {
-                collect_unchanged_excluding(x, exclude, out)?;
-            }
-            Some(())
-        }
-        _ => None,
+    }) {
+        Some(())
+    } else {
+        out.truncate(mark);
+        None
     }
+}
+
+/// Strip any enclosing unary `TLCEval(...)` wrappers from `e`.
+pub(in crate::optimize::phase) fn unwrap_tlc_eval(mut e: &Expr) -> &Expr {
+    while let ExprKind::Builtin { op: B::TLCEval, args } = &*e.kind {
+        if args.len() == 1 {
+            e = &args[0];
+        } else {
+            break;
+        }
+    }
+    e
 }
 
 /// Whether `e` references any state variable accepted by `selected`.
@@ -65,6 +94,11 @@ pub(in crate::optimize::phase) fn mentions_var_where(e: &Expr, selected: &mut im
     found
 }
 
+/// Whether `e` references any state variable.
+pub(in crate::optimize::phase) fn mentions_any_var(e: &Expr) -> bool {
+    mentions_var_where(e, &mut |_| true)
+}
+
 /// Whether `e` references state variable `var`.
 pub(in crate::optimize::phase) fn mentions_var(e: &Expr, var: VarId) -> bool {
     mentions_var_where(e, &mut |v| v == var)
@@ -73,6 +107,16 @@ pub(in crate::optimize::phase) fn mentions_var(e: &Expr, var: VarId) -> bool {
 /// Whether `e` references any state variable in `vars`.
 pub(in crate::optimize::phase) fn mentions_vars(e: &Expr, vars: &[VarId]) -> bool {
     mentions_var_where(e, &mut |v| vars.contains(&v))
+}
+
+/// Whether `e` contains any prime (`x'`) or `UNCHANGED` operator.
+pub(in crate::optimize::phase) fn mentions_prime_or_unchanged(e: &Expr) -> bool {
+    if matches!(&*e.kind, ExprKind::Builtin { op: B::Prime | B::Unchanged, .. }) {
+        return true;
+    }
+    let mut found = false;
+    visit::children(e, &mut |child| found |= mentions_prime_or_unchanged(child));
+    found
 }
 
 /// Whether `e` references bound variable or operator parameter `local`.
@@ -400,6 +444,45 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
     }
 }
 
+/// Computes longest-path-to-sink ranks on a finite directed graph (`rank[u] > rank[v]`
+/// for every edge `u -> v`, with sinks at rank `0`). Returns `Err(remaining_cycle_nodes)`
+/// containing vertices that could not be peeled from sinks if the graph has a cycle.
+pub(in crate::optimize::phase) fn compute_dag_ranks(adj: &[BTreeSet<usize>]) -> Result<Vec<usize>, BTreeSet<usize>> {
+    let n = adj.len();
+    let mut out_deg = vec![0usize; n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, nbrs) in adj.iter().enumerate() {
+        out_deg[u] = nbrs.len();
+        for &v in nbrs {
+            rev[v].push(u);
+        }
+    }
+    let mut queue = VecDeque::new();
+    for (u, &deg) in out_deg.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(u);
+        }
+    }
+    let mut ranks = vec![0usize; n];
+    let mut visited = 0usize;
+    while let Some(v) = queue.pop_front() {
+        visited += 1;
+        for &u in &rev[v] {
+            ranks[u] = ranks[u].max(ranks[v] + 1);
+            out_deg[u] -= 1;
+            if out_deg[u] == 0 {
+                queue.push_back(u);
+            }
+        }
+    }
+    if visited == n {
+        Ok(ranks)
+    } else {
+        let cycle_nodes: BTreeSet<usize> = out_deg.iter().enumerate().filter_map(|(u, &d)| (d > 0).then_some(u)).collect();
+        Err(cycle_nodes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,17 +518,23 @@ mod tests {
         assert!(!ordinary_unchanged(&e(ExprKind::FnApp { func: var(0), args: vec![] })));
 
         let nested = e(ExprKind::Tuple(vec![var(0), e(ExprKind::Tuple(vec![var(1), var(2)]))]));
+        let mut all_vars = Vec::new();
+        collect_unchanged_vars(&nested, &mut all_vars);
+        assert_eq!(all_vars, vec![VarId(0), VarId(1), VarId(2)]);
         let mut kept = Vec::new();
         assert!(collect_unchanged_excluding(&nested, &mut |v| v == VarId(1), &mut kept).is_some());
         assert_eq!(kept.len(), 2);
         assert!(matches!(&*kept[0].kind, ExprKind::Var(VarId(0))));
         assert!(matches!(&*kept[1].kind, ExprKind::Var(VarId(2))));
         assert!(collect_unchanged_excluding(&e(ExprKind::Tuple(vec![var(0), num(1)])), &mut |_| false, &mut kept).is_none());
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]
     fn mentions_var_follows_children_and_distinguishes_selection() {
         let expr = e(ExprKind::FnApp { func: var(0), args: vec![local(1), num(2)] });
+        assert!(mentions_any_var(&expr));
+        assert!(!mentions_any_var(&e(ExprKind::Tuple(vec![local(1), num(2)]))));
         assert!(mentions_var(&expr, VarId(0)));
         assert!(!mentions_var(&expr, VarId(1)));
         assert!(mentions_var_where(&expr, &mut |v| v == VarId(0)));
@@ -453,6 +542,11 @@ mod tests {
         assert!(!mentions_vars(&expr, &[VarId(2)]));
         assert!(!mentions_local(&expr, LocalId(0)));
         assert!(mentions_local(&expr, LocalId(1)));
+        let wrapped = e(ExprKind::Builtin { op: B::TLCEval, args: vec![e(ExprKind::Builtin { op: B::TLCEval, args: vec![var(0)] })] });
+        assert!(matches!(&*unwrap_tlc_eval(&wrapped).kind, ExprKind::Var(VarId(0))));
+        assert!(!mentions_prime_or_unchanged(&expr));
+        assert!(mentions_prime_or_unchanged(&e(ExprKind::Builtin { op: B::Prime, args: vec![var(0)] })));
+        assert!(mentions_prime_or_unchanged(&e(ExprKind::Builtin { op: B::Unchanged, args: vec![var(0)] })));
     }
 
     #[test]

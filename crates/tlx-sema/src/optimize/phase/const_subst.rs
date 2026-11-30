@@ -9,7 +9,7 @@ use tlx_front::cfg::{CfgValue, Config};
 use crate::hir::{Bound, BoundVars, ConstId, ExceptKey, Expr, ExprKind, LocalId};
 use crate::Program;
 
-use super::cert::OpenCert;
+use super::cert::{CertKind, OpenCert};
 pub(crate) use super::cfg_override::cfg_def_redirects;
 use super::cfg_override::AppliedOverride;
 
@@ -327,6 +327,7 @@ fn write_const_subst_fn(body: &mut String, count: &str, fn_name: &str, vals: &[&
     write_const_subst_tree(body, vals, 0, vals.len(), 2);
 }
 
+#[allow(clippy::too_many_arguments)] // structured emitter parameters for Lean lifting theorems
 fn write_subst_lifting_theorems(
     body: &mut String,
     prefix: &str,
@@ -334,6 +335,7 @@ fn write_subst_lifting_theorems(
     count: &str,
     declared_fn: &str,
     applied_fn: &str,
+    kind: CertKind,
     constrained: bool,
 ) {
     use std::fmt::Write;
@@ -341,8 +343,31 @@ fn write_subst_lifting_theorems(
         body,
         "theorem {prefix}_bindings_match :\n\
          \x20 ∀ i : Fin {count}, {declared_fn} i = {applied_fn} i := by\n\
-         \x20 intro i; rfl\n\
-         theorem {prefix}_sound {{{val_ty} : Type}}\n\
+         \x20 intro i; rfl"
+    )
+    .unwrap();
+    if matches!(kind, CertKind::Confluence) {
+        writeln!(
+            body,
+            "theorem {prefix}_sound {{{val_ty} : Type}}\n\
+             \x20 (eval : String → {val_ty})\n\
+             \x20 (sys : (Fin {count} → {val_ty}) → System _)\n\
+             \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = before sem) :\n\
+             \x20 ConfluenceCert (sys (fun i => eval ({declared_fn} i))) (tauAll sem) (tauPrio sem) (measure sem) :=\n\
+             \x20 const_subst_confluence_certificate sys (tauAll sem) (tauPrio sem) (measure sem)\n\
+             \x20   (fun i => eval ({declared_fn} i))\n\
+             \x20   (fun i => eval ({applied_fn} i))\n\
+             \x20   (fun i => congrArg eval ({prefix}_bindings_match i))\n\
+             \x20   (hModel ▸ certificate sem)\n\
+             #print axioms {prefix}_bindings_match\n\
+             #print axioms {prefix}_sound"
+        )
+        .unwrap();
+        return;
+    }
+    writeln!(
+        body,
+        "theorem {prefix}_sound {{{val_ty} : Type}}\n\
          \x20 (eval : String → {val_ty})\n\
          \x20 (sys : (Fin {count} → {val_ty}) → System _)\n\
          \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = before sem) :\n\
@@ -437,7 +462,7 @@ fn validate_const_subst_rows(
     Some(entries)
 }
 
-fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], constrained: bool) {
+fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], kind: CertKind, constrained: bool) {
     use std::fmt::Write;
     writeln!(out, "abbrev DefSubstCount : Nat := {}", rows.len()).unwrap();
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
@@ -448,7 +473,26 @@ fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], constrain
     write_const_subst_fn(out, "DefSubstCount", "defSubstTarget", &targets);
     write_const_subst_fn(out, "DefSubstCount", "defSubstDeclared", &declared);
     write_const_subst_fn(out, "DefSubstCount", "defSubstAppliedCanonical", &applied);
-    write_subst_lifting_theorems(out, "def_subst", "DefVal", "DefSubstCount", "defSubstDeclared", "defSubstAppliedCanonical", constrained);
+    write_subst_lifting_theorems(
+        out,
+        "def_subst",
+        "DefVal",
+        "DefSubstCount",
+        "defSubstDeclared",
+        "defSubstAppliedCanonical",
+        kind,
+        constrained,
+    );
+    if matches!(kind, CertKind::Confluence) {
+        out.push_str(
+            "theorem certificate_with_overrides :\n\
+             \x20 ConfluenceCert (before sem) (tauAll sem) (tauPrio sem) (measure sem) ∧\n\
+             \x20 (∀ i : Fin DefSubstCount, defSubstDeclared i = defSubstAppliedCanonical i) :=\n\
+             \x20 ⟨certificate sem, def_subst_bindings_match⟩\n\
+             #print axioms certificate_with_overrides\n",
+        );
+        return;
+    }
     out.push_str(
         "theorem certificate_with_overrides :\n\
          \x20 Certificate (before sem) (after sem) (project sem) ∧\n",
@@ -466,7 +510,7 @@ fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], constrain
     out.push_str(", def_subst_bindings_match⟩\n#print axioms certificate_with_overrides\n");
 }
 
-fn write_const_subst_obligations(out: &mut String, entries: &[(String, String, String, String)], constrained: bool) {
+fn write_const_subst_obligations(out: &mut String, entries: &[(String, String, String, String)], kind: CertKind, constrained: bool) {
     use std::fmt::Write;
     writeln!(out, "abbrev ConstSubstCount : Nat := {}", entries.len()).unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
@@ -484,6 +528,7 @@ fn write_const_subst_obligations(out: &mut String, entries: &[(String, String, S
         "ConstSubstCount",
         "constSubstDeclared",
         "constSubstExpanded",
+        kind,
         constrained,
     );
 }
@@ -504,12 +549,12 @@ pub(super) fn attach_const_subst_obligation(
 ) -> Option<String> {
     let override_rows = validate_override_rows(program, applied_overrides, declare_override)?;
     let const_rows = validate_const_subst_rows(program, cfg, expanded_substs, declare)?;
-    Some(cert.finish(|out, constrained| {
+    Some(cert.finish(|out, kind, constrained| {
         if !override_rows.is_empty() {
-            write_def_subst_obligations(out, &override_rows, constrained);
+            write_def_subst_obligations(out, &override_rows, kind, constrained);
         }
         if !const_rows.is_empty() {
-            write_const_subst_obligations(out, &const_rows, constrained);
+            write_const_subst_obligations(out, &const_rows, kind, constrained);
         }
     }))
 }
