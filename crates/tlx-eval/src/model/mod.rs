@@ -16,6 +16,7 @@ pub mod liveness;
 mod optimization;
 mod ordered;
 mod print_order;
+mod probe;
 mod report;
 mod runtime_adapter;
 mod spec;
