@@ -272,19 +272,46 @@ pub fn try_rewrite_locals(e: &mut Expr, shadowed: &mut Vec<LocalId>, depth: usiz
 /// every binding site has a unique `LocalId`). LET definition bodies are
 /// separate `Def`s and are not rewritten.
 pub fn subst_locals(e: &mut Expr, map: &HashMap<LocalId, Expr>) {
-    struct MapRewriter<'a>(&'a HashMap<LocalId, Expr>);
+    let _ = subst_locals_impl(e, map, 0, None);
+}
+
+/// Like [`subst_locals`], failing closed (`false`) if expression nesting
+/// exceeds `max_depth`. Returns `true` immediately when `map` is empty.
+pub fn subst_locals_bounded(e: &mut Expr, map: &HashMap<LocalId, Expr>, max_depth: usize) -> bool {
+    if map.is_empty() {
+        return true;
+    }
+    subst_locals_impl(e, map, 0, Some(max_depth))
+}
+
+fn subst_locals_impl(e: &mut Expr, map: &HashMap<LocalId, Expr>, depth: usize, max_depth: Option<usize>) -> bool {
+    struct MapRewriter<'a> {
+        map: &'a HashMap<LocalId, Expr>,
+        max_depth: Option<usize>,
+        apply_depths: Vec<usize>,
+    }
     impl LocalRewriter for MapRewriter<'_> {
-        fn pre(&mut self, e: &Expr, shadowed: &[LocalId], _depth: usize) -> RewriteAction {
+        fn pre(&mut self, e: &Expr, shadowed: &[LocalId], depth: usize) -> RewriteAction {
+            if self.max_depth.is_some_and(|limit| depth >= limit) {
+                return RewriteAction::Abort;
+            }
             match &*e.kind {
                 ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) if !shadowed.contains(l) => {
-                    self.0.get(l).map_or(RewriteAction::Keep, |r| RewriteAction::Replace(r.clone()))
+                    self.map.get(l).map_or(RewriteAction::Keep, |r| RewriteAction::Replace(r.clone()))
+                }
+                ExprKind::Apply { op: OpRef::Param(l), .. } if !shadowed.contains(l) => {
+                    if self.max_depth.is_some() {
+                        self.apply_depths.push(depth);
+                    }
+                    RewriteAction::Keep
                 }
                 _ => RewriteAction::Keep,
             }
         }
 
         fn apply_param(&mut self, l: LocalId, args: &mut Vec<Expr>, span: Span, _shadowed: &[LocalId]) -> RewriteAction {
-            let Some(r) = self.0.get(&l) else {
+            let apply_depth = self.apply_depths.pop().unwrap_or(0);
+            let Some(r) = self.map.get(&l) else {
                 return RewriteAction::Keep;
             };
             match &*r.kind {
@@ -295,14 +322,17 @@ pub fn subst_locals(e: &mut Expr, map: &HashMap<LocalId, Expr>) {
                 ExprKind::Lambda { params, body } if params.len() == args.len() => {
                     let inner: HashMap<LocalId, Expr> = params.iter().copied().zip(std::mem::take(args)).collect();
                     let mut b = body.clone();
-                    subst_locals(&mut b, &inner);
-                    RewriteAction::Replace(b)
+                    if subst_locals_impl(&mut b, &inner, apply_depth + 1, self.max_depth) {
+                        RewriteAction::Replace(b)
+                    } else {
+                        RewriteAction::Abort
+                    }
                 }
                 _ => RewriteAction::Keep,
             }
         }
     }
-    let _ = try_rewrite_locals(e, &mut Vec::new(), 0, &mut MapRewriter(map));
+    try_rewrite_locals(e, &mut Vec::new(), depth, &mut MapRewriter { map, max_depth, apply_depths: Vec::new() })
 }
 
 /// Whether `DefId` `d` (or any nested `LET` definition inside it) references a

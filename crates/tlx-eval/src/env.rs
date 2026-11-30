@@ -363,6 +363,24 @@ impl Env {
         self.for_each_slot(&mut |s| f(&s.binding));
     }
 
+    /// Collect all non-cache local bindings (innermost wins), failing closed
+    /// (`None`) if any active binding is not a concrete `Binding::Val`.
+    pub(crate) fn value_bindings(&self) -> Option<Vec<(LocalId, Value)>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut ok = true;
+        self.for_each_slot(&mut |s| {
+            if !ok || is_let_cache_key(s.id) || !seen.insert(s.id) {
+                return;
+            }
+            match &s.binding {
+                Binding::Val(v) => out.push((s.id, v.clone())),
+                _ => ok = false,
+            }
+        });
+        ok.then_some(out)
+    }
+
     fn for_each_slot(&self, f: &mut dyn FnMut(&Slot)) {
         let mut cur = &self.0;
         while let Some(n) = cur {

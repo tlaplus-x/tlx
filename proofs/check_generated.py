@@ -36,6 +36,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedThresholdSymmetry",
     "GeneratedTemporalSymmetry",
     "GeneratedTemporalSubgroupSymmetry",
+    "GeneratedConfluence",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -97,6 +98,7 @@ DEFAULT_CASES = (
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedMultiKey.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedFieldSymmetry", "check", "proofs/field/ActionChecks.tla", None, ("-interp", "-optimize"), (0,)),
     (
         "GeneratedFieldSymmetry",
@@ -549,6 +551,11 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
                 ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
             ] if namespace == "GeneratedTemporalSubgroupSymmetry" else [
+                ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
+                ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
+                ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
+                ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
+            ] if namespace == "GeneratedConfluence" else [
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
             ])
@@ -618,6 +625,29 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     r"^  observed := observed$",
                     lambda _: "  observed := fun _ _ => true",
                     "observed dead field in a dead phase",
+                )
+
+            if namespace == "GeneratedConfluence":
+                # 1. Non-commuting actions: force every action to read every slot so
+                #    disjointness fails on every non-mutex sibling pair.
+                add_gen_decl_mutation(
+                    r"^  readsPhase := readsPhase\n  writesPhase := writesPhase\n  readsData := readsData\n  writesData := writesData\n  readsNat := readsNat$",
+                    lambda _: "  readsPhase := fun _ _ => true\n  writesPhase := writesPhase\n  readsData := fun _ _ => true\n  writesData := writesData\n  readsNat := fun _ _ => true",
+                    "non-commuting slot reads across actions",
+                )
+                # 2. Cyclic / non-decreasing tau measure: flatten phase ranks and
+                #    nat measure kinds so strict well-founded decrease fails.
+                add_gen_decl_mutation(
+                    r"^  phaseRank := phaseRank\n  natMeasureKind := natMeasureKind$",
+                    lambda _: "  phaseRank := fun _ _ => 1\n  natMeasureKind := fun _ => .none",
+                    "cyclic non-decreasing tau measure",
+                )
+                # 3. Invariant-hiding diamond: mark every slot fully observed so
+                #    tau transitions violate observation preservation.
+                add_gen_decl_mutation(
+                    r"^  obsPhaseClass := obsPhaseClass\n  obsData := obsData\n  obsNat := obsNat$",
+                    lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true",
+                    "invariant-hiding tau diamond",
                 )
 
             if has_int_sorts:
@@ -746,7 +776,12 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "disconnected constrained intermediate model",
                     )
 
-            after_pat = r"^def after := \(model sem\)\.reduced$"
+            after_pat = (
+                r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
+                if namespace == "GeneratedConfluence"
+                else r"^def after := \(model sem\)\.reduced$"
+            )
+            after_base = "reduced (before sem) (tauPrio sem)" if namespace == "GeneratedConfluence" else "(model sem).reduced"
             if namespace == "GeneratedLive":
                 add_gen_decl_mutation(
                     after_pat,
@@ -764,7 +799,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 # there, so the mutation would be inert rather than rejected.
                 add_gen_decl_mutation(
                     after_pat,
-                    lambda _: "def after := { (model sem).reduced with safe := fun _ => True }",
+                    lambda _, base=after_base: f"def after := {{ {base} with safe := fun _ => True }}",
                     "changed reduced observation",
                 )
             if is_constrained:

@@ -52,6 +52,7 @@ negative mutation checks are explicit.
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled (`-optimize`) |
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
+| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled (`-optimize`) for unconstrained safety |
 | Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values or opaque strings each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values, opaque strings, or sort-separated position-typed `Int` scalarsets) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
@@ -109,9 +110,13 @@ no `VIEW` is present; see [reductions.md](reductions.md) sections 2.4 and 2.6.)
 
 When `-optimize` runs, `InterpModel::project_state` tries projection families in priority order —
 unobserved variables, relative ages (including combined age/history), standalone finite history,
-phase-dependent fields, sequence lengths, ordered allocation, and threshold counters — and installs
-the first candidate that produces a connected certificate; an uncertified candidate never preempts a
-certified later rule. Selection is certificate-based; it does not compare state counts between a
+ordered allocation, threshold counters, phase-dependent fields, and sequence lengths — followed by
+well-founded tau-confluence action prioritization (`apply_confluence`) when no state projection
+applies, and installs the first candidate that produces a connected certificate; an uncertified
+candidate never preempts a certified later rule. For tau-confluence prioritization, a bounded skip
+probe (`<= 1,024` states, `<= 20,000` edges, `20 ms`) additionally confirms at least one reachable
+state enables both a certified `tau` action and a sibling action so prioritization never installs as
+a no-op. Selection is certificate-based; it does not compare state counts between a
 reduced and an unreduced search. For the newly enabled action-check cases, and for every
 threshold-counter saturation, a certified projection is additionally declined when a **bounded merge
 probe** finds no pair of distinct admitted states with the same projected key: a quotient that never
@@ -1028,6 +1033,37 @@ an external specification before adding shared abstractions.
   (`emit.rs`), and whichever model checker later runs `Optimized.tla`. Mathematical natural
   saturation eliminates concrete 32-bit counter overflow, and exported traces describe the abstract
   graph (`optimization.txt` is explanatory documentation, never a reusable authorization token).
+
+## Well-founded tau-confluence action prioritization
+
+When a specification has deterministic local staging or countdown actions (`tau`) that commute with
+sibling `Next` disjuncts, `tlx check -optimize` can reduce explored interleavings without changing
+state fingerprints (`crates/tlx-sema/src/optimize/phase/confluence/`). Unlike state projections,
+tau-confluence prioritization restricts the transition relation `nextRed` directly: certified `tau`
+actions are reordered to leading action indices `0..tau_action_count`, and whenever a prioritized
+`tau` action yields its unique successor on a state `s`, remaining `Next` disjuncts are skipped on
+`s` identically in `-interp`, `-compile`, and value-store GC loops (`Model::prioritized_action_count`).
+
+- **Certificate (`ConfluenceCertificate.lean`):** proves `confluence_safety_iff`,
+  `confluence_specification_iff`, `confluence_counterexample_lifts`, and `confluence_deadlock_iff`
+  directly over `System State` (`Rules.lean`). Separation of `tauAll` (union of certified `tau`
+  actions) from `tauPrio` (least-index enabled `tau`) lets well-founded normalization terminate at
+  a `tauPrio` normal form and close 1-step diamonds cleanly without circular premises. Each lowered
+  `SlotModel` discharges `guardReadsOk`, `tauNatConsistent`, `allCommute`, `allMeasureDecrease`, and
+  `allObsPreserved` in Lean's kernel via `by decide`.
+- **Evidence:** see [proofs/confluence/README.md](../proofs/confluence/README.md) for the tracked
+  `StagedPipeline.tla` example and the unchanged upstream `SlushProtocol/Slush.tla`
+  (`SlushSmall.cfg`) release benchmark (1,621,541 -> 1,026,459 generated, 274,678 -> 255,302
+  distinct, 1.44x compiled / 1.52x interpreted single-worker speedup).
+- **Refusals & TCB:** fails closed on `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init or
+  `[][A]_sub` `PROPERTY`, temporal/liveness properties, `VIEW`, `SYMMETRY`, `ALIAS`,
+  `POSTCONDITION`, `_POSSIBLE`, `-tlc`, nondeterministic `tau` actions, cyclic measures,
+  invariant-distinguishing `tau` transitions, and sibling mutex guards preceded by non-total
+  conjuncts (so runtime evaluation errors in skipped siblings are never hidden). Does not compose
+  with automatic symmetry; when both apply, `autosym` compares both reduced graphs on its bounded
+  probe and keeps whichever reduces more states. HIR lowering, domain and inductive non-negativity
+  analysis, leading-guard extraction, runtime prioritized dispatch, and offline Lean checking remain
+  in the TCB.
 
 ## Lean output for checking
 

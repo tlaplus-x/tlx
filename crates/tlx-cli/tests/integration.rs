@@ -45,6 +45,7 @@ mod live_miss;
 mod max_set_size;
 mod maxmem;
 mod optimization_composition;
+mod optimization_confluence;
 mod optimization_lean;
 mod optimization_live_versions;
 mod optimization_nested;
@@ -116,6 +117,7 @@ fn all_test_files_registered() {
         "maxmem",
         "optimization",
         "optimization_composition",
+        "optimization_confluence",
         "optimization_lean",
         "optimization_live_versions",
         "optimization_nested",

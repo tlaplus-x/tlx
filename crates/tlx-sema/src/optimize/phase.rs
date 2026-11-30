@@ -12,6 +12,8 @@ mod branch;
 mod cert;
 mod cfg_override;
 mod choose_sym;
+mod confluence;
+mod const_eval;
 mod const_subst;
 mod domain;
 mod equiv_sym;
@@ -20,6 +22,7 @@ mod hir_util;
 mod history;
 mod keyed;
 mod liveness;
+mod nonneg;
 mod normalize;
 mod ordered;
 mod sequence;
@@ -37,6 +40,7 @@ pub use cert::{
     symmetry_projection_certificate, symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups,
 };
 pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
+pub use confluence::{confluence_reduction, ConfluenceActionInput, ConfluencePlan};
 pub use equiv_sym::{
     is_closed_expr, subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate as equiv_symmetry_certificate,
@@ -68,16 +72,21 @@ pub use threshold::{threshold_counter_projection, threshold_counter_projection_w
 // Supporting items the `phase` submodules import from `super`.
 pub(in crate::optimize::phase) use branch::{
     binding, binding_with_index, branches, branches_positioned, branches_with_if, branches_with_if_positioned, mentions_phase_var,
-    unchanged, variable, Branch, BranchBindings,
+    split_aliased_branches, unchanged, variable, AliasedBranch, Branch, BranchBindings,
 };
 pub(in crate::optimize::phase) use cert::OpenCert;
 pub(in crate::optimize::phase) use cfg_override::{
     cfg_def_redirects, resolve_const_subst_chain, resolve_const_subst_name, resolve_const_subst_target, resolve_override_name,
     CfgOverrideResolver, CfgRedirects, ConstSubstTarget,
 };
+pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exact_set, EvalCtx};
 pub(in crate::optimize::phase) use hir_util::{
-    atom_nat, collect_unchanged_excluding, def_body, def_is_recursive, expr_alpha_eq, expr_alpha_eq_with_locals, expr_structurally_eq,
-    max_local, mentions_local, mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged,
+    atom_nat, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive, expr_alpha_eq,
+    expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_any_var, mentions_local, mentions_prime_or_unchanged,
+    mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, unwrap_tlc_eval,
+};
+pub(in crate::optimize::phase) use nonneg::{
+    detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
 };
 pub(in crate::optimize::phase) use spec::{model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
 

@@ -151,33 +151,29 @@ pub(crate) fn find_next_state<M: Model>(
     }
     let mut next = None;
     let mut err = None;
-    for action in 0..model.action_names().len() as u32 {
-        let go = model.action_successors_gc(prev, action, &mut |ev| {
-            if err.is_some() {
-                return false;
-            }
-            match ev {
-                GcEvent::Emit(t, action) => match accept(t, action, &mut |extra| collect_roots(gc, extra, retained)) {
-                    Ok(Some(t)) => {
-                        next = Some((t, action));
-                        false
-                    }
-                    Ok(None) => true,
-                    Err(e) => {
-                        err = Some(e);
-                        false
-                    }
-                },
-                GcEvent::Collect { .. } => collect_roots(gc, &[], retained),
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
+    let res = model.successors_gc(prev, &mut |ev| {
+        if err.is_some() {
+            return false;
         }
-        if !go? {
-            break;
+        match ev {
+            GcEvent::Emit(t, action) => match accept(t, action, &mut |extra| collect_roots(gc, extra, retained)) {
+                Ok(Some(t)) => {
+                    next = Some((t, action));
+                    false
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    err = Some(e);
+                    false
+                }
+            },
+            GcEvent::Collect { .. } => collect_roots(gc, &[], retained),
         }
+    });
+    if let Some(e) = err {
+        return Err(e);
     }
+    res?;
     Ok(next)
 }
 

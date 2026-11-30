@@ -66,14 +66,24 @@ impl Model for InterpModel {
         }
         // (With statistics, each action is timed on its own.)
         if stats::on() || self.actions.len() <= 1 {
+            let prio = self.tau_action_count;
             for i in 0..self.actions.len() {
-                if !self.action_successors(s, i as u32, out)? {
+                let mut emitted = false;
+                let go = self.action_successors(s, i as u32, &mut |t, a| {
+                    emitted = true;
+                    out(t, a)
+                })?;
+                if !go || (i < prio && emitted) {
                     break;
                 }
             }
             return Ok(());
         }
         self.successors_all(s, out)
+    }
+
+    fn prioritized_action_count(&self) -> usize {
+        self.tau_action_count
     }
 
     fn action_successors(&self, s: &State, action: u32, out: &mut dyn FnMut(State, u32) -> bool) -> Result<bool, ModelError> {

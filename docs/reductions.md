@@ -312,8 +312,11 @@ unless the caller asked for the default mode; then it compares only the verdict 
 
 Searching the CLI option table and the tree for the spellings of the rest of the design finds none of
 them: `-nosleep`, `-nopor`, `-maxlevel`, `-swarm`, `-bitstate`, `-recheck` and `-symmetry trust` are
-not options (an unknown option is rejected with exit 2), and there is no sleep set, partial-order
-reduction, bounded search, swarm mode, bitstate storage or incremental re-check in any crate. The
+not options (an unknown option is rejected with exit 2), and there is no sleep set, general
+partial-order reduction, bounded search, swarm mode, bitstate storage or incremental re-check in any
+crate. (Opt-in `-optimize` includes Lean-certified well-founded tau-confluence action prioritization
+for unconstrained safety via `ConfluenceCertificate.lean`; see
+[optimization.md](optimization.md#well-founded-tau-confluence-action-prioritization).) The
 incomplete-search exit code 4 that a class B technique would use is likewise a proposal: it is unused
 by TLC and by tlx, and no code produces it. Sleep sets, partial-order reduction and bounded search
 were measured and ranked in an archived design study, not in current documentation.

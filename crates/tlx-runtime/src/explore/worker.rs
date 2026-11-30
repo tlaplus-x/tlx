@@ -429,26 +429,19 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     ) -> Result<(), ModelError> {
         let model = self.shared.model;
         let gc = self.shared.store_gc.expect("store_gc");
-        for a in 0..model.action_names().len() as u32 {
-            let go = model.action_successors_gc(&task.state, a, &mut |ev| match ev {
+        model
+            .successors_gc(&task.state, &mut |ev| match ev {
                 crate::model::GcEvent::Emit(t, act) => self.successor::<STATS, ORDERED, COV, false>(task, t, act, count, failure, 0),
                 crate::model::GcEvent::Collect { force_drop_archive } => {
                     self.park_for_store_gc(&[&task.state], force_drop_archive);
                     !self.shared.control().stopped()
                 }
-            });
-            match go {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    if e.is_store_full() {
-                        gc.mark_full();
-                    }
-                    return Err(e);
+            })
+            .inspect_err(|e| {
+                if e.is_store_full() {
+                    gc.mark_full();
                 }
-            }
-        }
-        Ok(())
+            })
     }
 
     /// Unified cold retry path for liveness edge recorder operations (`end`,
@@ -613,8 +606,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         let from = model.fingerprint(&task.state);
         if !o.buffers() {
             if let Some(gc) = self.shared.store_gc {
-                for a in 0..model.action_names().len() as u32 {
-                    let go = model.action_successors_gc(&task.state, a, &mut |ev| match ev {
+                return model
+                    .successors_gc(&task.state, &mut |ev| match ev {
                         crate::model::GcEvent::Emit(t, act) => {
                             self.successor::<STATS, ORDERED, COV, true>(task, t, act, count, failure, from)
                         }
@@ -622,19 +615,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                             self.park_for_store_gc(&[&task.state], force_drop_archive);
                             !self.shared.control().stopped()
                         }
-                    });
-                    match go {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            if e.is_store_full() {
-                                gc.mark_full();
-                            }
-                            return Err(e);
+                    })
+                    .inspect_err(|e| {
+                        if e.is_store_full() {
+                            gc.mark_full();
                         }
-                    }
-                }
-                return Ok(());
+                    });
             }
             return model
                 .successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, true>(task, t, a, count, failure, from));
@@ -646,9 +632,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
         self.obs_pending.clear();
         let res = if let Some(gc) = self.shared.store_gc {
-            let mut action_res = Ok(());
-            for a in 0..model.action_names().len() as u32 {
-                let r = model.action_successors_gc(&task.state, a, &mut |ev| match ev {
+            model
+                .successors_gc(&task.state, &mut |ev| match ev {
                     crate::model::GcEvent::Emit(t, act) => {
                         self.obs_pending.push((t, act));
                         true
@@ -657,16 +642,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                         self.park_for_store_gc(&[&task.state], force_drop_archive);
                         !self.shared.control().stopped()
                     }
-                });
-                if let Err(e) = r {
+                })
+                .inspect_err(|e| {
                     if e.is_store_full() {
                         gc.mark_full();
                     }
-                    action_res = Err(e);
-                    break;
-                }
-            }
-            action_res
+                })
         } else {
             model.successors(&task.state, &mut |t, a| {
                 self.obs_pending.push((t, a));
@@ -714,9 +695,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             deferred_queued: 0,
             defer_enqueue: self.shared.slots.len() > 1,
         };
-        let mut res = Ok(());
-        for a in 0..model.action_names().len() as u32 {
-            let go = model.action_successors_gc(&task.state, a, &mut |ev| match ev {
+        let res = model
+            .successors_gc(&task.state, &mut |ev| match ev {
                 crate::model::GcEvent::Emit(t, act) => {
                     self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, count, failure, from, Some(&mut filter))
                 }
@@ -724,19 +704,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     self.park_for_store_gc(&[&task.state], force_drop_archive);
                     !self.shared.control().stopped()
                 }
-            });
-            match go {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    if e.is_store_full() {
-                        gc.mark_full();
-                    }
-                    res = Err(e);
-                    break;
+            })
+            .inspect_err(|e| {
+                if e.is_store_full() {
+                    gc.mark_full();
                 }
-            }
-        }
+            });
         if failure.is_some() {
             self.obs_admitted.clear();
             return res;

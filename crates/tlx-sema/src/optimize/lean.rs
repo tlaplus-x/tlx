@@ -79,6 +79,8 @@ pub fn projection_lean(
                 "The afterViewHIR expression saturates threshold counters at uniform per-group caps before full-group orbit canonicalization at the fingerprint boundary."
             } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
                 "The afterViewHIR expression projects to retained variables before equivariant full-group orbit canonicalization at the fingerprint boundary."
+            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluence")) {
+                "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
             } else if ordered.is_some() {
                 "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary."
             } else {

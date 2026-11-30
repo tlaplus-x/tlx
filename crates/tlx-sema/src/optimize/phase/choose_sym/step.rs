@@ -2,13 +2,13 @@
 //! `Write` / `ChoiceSlotExpr` / `FlagStep` / `MsgStep` emission) for `choose_sym`.
 
 use super::super::sym_totality::IntBoundHint;
-use super::super::{variable, Branch};
+use super::super::{collect_unchanged_vars, mentions_any_var, variable, Branch};
 use super::bounds::{eval_elem_bound, LocalBounds, ValBound};
 use super::domain_infer::{collect_primed_vars, exact_k_subset_family, group_mask_exact, independent, mentions_primed_var, VarShape};
 use super::expressions::{find_first_choice_node, replace_cached_choices, ExtractedChoice};
 use super::invariant::{record_empty_guards, FlagStepKind, MsgStepKind};
 use super::pure_expr::{bounded, AuxScope};
-use super::{mentions_any_local, mentions_any_var, mentions_local, Emitter, GroupMask, KeyRef, Locals};
+use super::{mentions_any_local, mentions_local, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -782,18 +782,6 @@ fn build_meta_record(fs: &[(Arc<str>, Expr)], key_field: &Arc<str>, val_field: O
         Expr::new(ExprKind::Num(0), span)
     } else {
         Expr::new(ExprKind::Record(kept), span)
-    }
-}
-
-fn collect_unchanged_vars(e: &Expr, out: &mut Vec<VarId>) {
-    match &*e.kind {
-        ExprKind::Var(v) => out.push(*v),
-        ExprKind::Tuple(es) => {
-            for item in es {
-                collect_unchanged_vars(item, out);
-            }
-        }
-        _ => {}
     }
 }
 

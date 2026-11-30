@@ -13,7 +13,7 @@ pub use lean::projection_lean;
 pub use phase::{
     age_projection, age_projection_with_spec, cfg_constants_supported, cfg_constants_supported_with_value_defs,
     choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups,
-    equiv_symmetry_certificate, equiv_symmetry_certificate_with_spec, equiv_symmetry_certificate_with_typed_groups,
+    confluence_reduction, equiv_symmetry_certificate, equiv_symmetry_certificate_with_spec, equiv_symmetry_certificate_with_typed_groups,
     equiv_symmetry_certificate_with_typed_groups_and_layout, equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     history_projection, history_projection_with_spec, infer_var_domains, is_closed_expr, ordered_projection, ordered_projection_with_spec,
     phase_projection, phase_projection_with_spec, phase_projection_with_spec_avoiding, proves_var_membership, sequence_length_projection,
@@ -27,9 +27,10 @@ pub use phase::{
     temporal_symmetry_certificate_with_spec, temporal_symmetry_certificate_with_typed_groups,
     temporal_symmetry_certificate_with_typed_groups_and_layout, temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     threshold_counter_projection, threshold_counter_projection_with_spec, unobserved_projection, unobserved_projection_with_spec,
-    CertifiedSymmetry, CheckSpec, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PosStep,
-    RawConst, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS,
-    AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    CertifiedSymmetry, CheckSpec, ConfluenceActionInput, ConfluencePlan, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory,
+    OrderedPlan, OrderedShape, PosStep, RawConst, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness,
+    TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
+    SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 pub use projection::unobserved_variables;
 mod certify;

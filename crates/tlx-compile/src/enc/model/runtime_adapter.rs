@@ -116,12 +116,22 @@ impl Model for EncModel {
         if self.base.symmetry_check_due() {
             self.base.check_symmetry_claim(&self.decode_current(s));
         }
+        let prio = self.base.tau_action_count();
         for i in 0..self.actions.len() {
-            if !self.action_successors(s, i as u32, out)? {
+            let mut emitted = false;
+            let go = self.action_successors(s, i as u32, &mut |t, a| {
+                emitted = true;
+                out(t, a)
+            })?;
+            if !go || (i < prio && emitted) {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn prioritized_action_count(&self) -> usize {
+        self.base.tau_action_count()
     }
 
     fn action_successors(&self, s: &EState, action: u32, out: &mut dyn FnMut(EState, u32) -> bool) -> Result<bool, ModelError> {

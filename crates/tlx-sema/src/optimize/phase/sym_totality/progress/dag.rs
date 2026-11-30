@@ -1,6 +1,6 @@
 //! Finite-literal DAG potential components for finite-progress step bounds.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::shape::*;
@@ -393,35 +393,21 @@ pub(super) fn find_dag_components(checker: &TotalityChecker<'_>, cur_shapes: &[S
 
 /// Topological sort & longest-path-to-sink ranks on `(values, edges)`; returns `None` if cyclic.
 fn compute_dag_ranks(values: &BTreeSet<LitVal>, edges: &BTreeMap<LitVal, BTreeSet<LitVal>>) -> Option<BTreeMap<LitVal, u32>> {
-    let mut in_deg: BTreeMap<&LitVal, usize> = values.iter().map(|v| (v, 0)).collect();
-    for targets in edges.values() {
+    let ordered: Vec<&LitVal> = values.iter().collect();
+    let idx_of: BTreeMap<&LitVal, usize> = ordered.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ordered.len()];
+    for (u, targets) in edges {
+        if targets.is_empty() {
+            continue;
+        }
+        let &ui = idx_of.get(u)?;
         for t in targets {
-            *in_deg.get_mut(t)? += 1;
+            let &ti = idx_of.get(t)?;
+            adj[ui].insert(ti);
         }
     }
-    let mut q: VecDeque<&LitVal> = in_deg.iter().filter(|&(_, &d)| d == 0).map(|(&v, _)| v).collect();
-    let mut topo: Vec<&LitVal> = Vec::with_capacity(values.len());
-    while let Some(u) = q.pop_front() {
-        topo.push(u);
-        if let Some(targets) = edges.get(u) {
-            for t in targets {
-                let d = in_deg.get_mut(t)?;
-                *d -= 1;
-                if *d == 0 {
-                    q.push_back(t);
-                }
-            }
-        }
-    }
-    if topo.len() != values.len() {
-        return None;
-    }
-    let mut ranks: BTreeMap<LitVal, u32> = BTreeMap::new();
-    for &u in topo.iter().rev() {
-        let r = edges.get(u).map_or(0, |ts| ts.iter().map(|t| ranks[t] + 1).max().unwrap_or(0));
-        ranks.insert(u.clone(), r);
-    }
-    Some(ranks)
+    let ranks = crate::optimize::phase::compute_dag_ranks(&adj).ok()?;
+    ordered.into_iter().zip(ranks).map(|(v, r)| Some((v.clone(), u32::try_from(r).ok()?))).collect()
 }
 
 pub(super) fn eval_dag_strict_on_branch(

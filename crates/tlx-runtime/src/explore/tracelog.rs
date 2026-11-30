@@ -347,16 +347,12 @@ fn replay_classes<M: Model>(
                 // successor: the original search may have stopped before it.
                 if let Some(gc) = store_gc {
                     if let Some(prev) = prev {
-                        for a in 0..model.action_names().len() as u32 {
-                            let go = model.action_successors_gc(prev, a, &mut |ev| match ev {
-                                GcEvent::Emit(s, act) => consider(s, Some(act)),
-                                GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, extra_traces, &[]),
-                            });
-                            match go {
-                                Ok(true) => {}
-                                Ok(false) => break,
-                                Err(e) if e.is_store_full() => return Some(e),
-                                Err(_) => break,
+                        if let Err(e) = model.successors_gc(prev, &mut |ev| match ev {
+                            GcEvent::Emit(s, act) => consider(s, Some(act)),
+                            GcEvent::Collect { .. } => collect_replay(gc, &trace, &prefix, extra_traces, &[]),
+                        }) {
+                            if e.is_store_full() {
+                                return Some(e);
                             }
                         }
                     } else if let Err(e) = model.init_states_gc(&mut |ev| match ev {
@@ -419,16 +415,10 @@ fn replay_expand<M: Model>(
     mut on_succ: impl FnMut() -> bool,
 ) -> Result<(), ModelError> {
     if let Some(gc) = store_gc {
-        for a in 0..model.action_names().len() as u32 {
-            let go = model.action_successors_gc(s, a, &mut |ev| match ev {
-                GcEvent::Emit(_, _) => on_succ(),
-                GcEvent::Collect { .. } => collect_replay(gc, trace, prefix, extra_traces, &[s]),
-            })?;
-            if !go {
-                break;
-            }
-        }
-        Ok(())
+        model.successors_gc(s, &mut |ev| match ev {
+            GcEvent::Emit(_, _) => on_succ(),
+            GcEvent::Collect { .. } => collect_replay(gc, trace, prefix, extra_traces, &[s]),
+        })
     } else {
         model.successors(s, &mut |_, _| on_succ())
     }
