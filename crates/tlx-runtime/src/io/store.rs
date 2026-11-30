@@ -356,6 +356,39 @@ impl BlockStore {
         }
     }
 
+    /// Reserve `0..len` on a fresh store dedicated to a single read-only
+    /// `mmap`-backed array (`mapped::MappedArrayBuilder`). Enforces `-maxdisk`,
+    /// `fail_after`, and filesystem free-space checks up front, and charges
+    /// `self.live` / `ctx.used` / `ctx.peak` immediately so `BlockStore::drop`
+    /// always credits the reservation back even if a write fails or unwinds.
+    pub(crate) fn reserve_mapped(&self, len: u64) -> Result<(), IoError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (off, used_after) = self.reserve_append(len).map_err(|e| self.ctx.fail(e))?;
+        assert_eq!(off, 0, "reserve_mapped requires an empty store");
+        {
+            let mut st = self.alloc.lock();
+            st.in_flight_writes -= 1;
+        }
+        self.live.fetch_add(len, Ordering::Relaxed);
+        self.ctx.peak.fetch_max(used_after, Ordering::Relaxed);
+        self.ctx.blocks.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Write `data` at byte offset `off` inside a range previously reserved by
+    /// `reserve_mapped`. Disjoint byte ranges may be written concurrently.
+    pub(crate) fn write_raw_at(&self, off: u64, data: &[u8]) -> Result<(), IoError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all_at(data, off).map_err(|e| {
+            self.alloc.lock().has_failed_write = true;
+            self.ctx.fail(IoError(format!("cannot write the spill file {}: {e}", self.path.display())))
+        })
+    }
+
     /// Append `header` followed by `body`, zero-padded to a whole multiple of
     /// `PAGE`, without copying `body` on the heap. Only use on a store whose
     /// blocks are all page-sized so offsets stay page-aligned for full
@@ -475,28 +508,40 @@ impl BlockStore {
     /// a range of blocks), if the system gives one. Reading it may stop the
     /// process (SIGBUS) where reading the file would fail.
     pub fn map(&self, lo: u64, hi: u64) -> Option<Mapping> {
-        use std::os::fd::AsRawFd;
-        if hi <= lo {
-            return None;
-        }
-        // SAFETY: no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
-        let base = lo / page * page;
-        let len = usize::try_from(hi - base).ok()?;
-        // SAFETY: a valid descriptor; a new mapping (no address given) of
-        // bytes the file has.
-        let ptr =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file.as_raw_fd(), base as libc::off_t) };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
         // Lookups read single pages at random: a page fault that is not
         // in the page cache should read that page, not the system's
         // read-around window (on Linux 128 KiB: 32 times the bytes read,
         // and the pages read around evict others; best effort).
-        // SAFETY: advice on the mapping just made.
-        unsafe { libc::madvise(ptr, len, libc::MADV_RANDOM) };
-        Some(Mapping { ptr: ptr.cast(), len, base })
+        self.map_with_advice(lo, hi, libc::MADV_RANDOM).ok()
+    }
+
+    /// A read-only mapping of the bytes `lo..hi` of the file with
+    /// `MADV_SEQUENTIAL` read-ahead advice for streaming CSR scans.
+    pub(crate) fn map_sequential(&self, lo: u64, hi: u64) -> Result<Mapping, IoError> {
+        self.map_with_advice(lo, hi, libc::MADV_SEQUENTIAL).map_err(|e| self.ctx.fail(e))
+    }
+
+    fn map_with_advice(&self, lo: u64, hi: u64, advice: libc::c_int) -> Result<Mapping, IoError> {
+        use std::os::fd::AsRawFd;
+        if hi <= lo {
+            return Err(IoError(format!("cannot map an empty range of {}", self.path.display())));
+        }
+        // SAFETY: no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+        let base = lo / page * page;
+        let len = usize::try_from(hi - base)
+            .map_err(|_| IoError(format!("cannot map the spill file {}: range too large", self.path.display())))?;
+        // SAFETY: a valid descriptor; a new read-only mapping (no address given)
+        // of bytes the file has.
+        let ptr =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file.as_raw_fd(), base as libc::off_t) };
+        if ptr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            return Err(IoError(format!("cannot map the spill file {}: {err}", self.path.display())));
+        }
+        // SAFETY: advice on the mapping just made (best effort).
+        unsafe { libc::madvise(ptr, len, advice) };
+        Ok(Mapping { ptr: ptr.cast(), len, base })
     }
 
     /// Verify page `page` of block `r` (read as `data`) against its

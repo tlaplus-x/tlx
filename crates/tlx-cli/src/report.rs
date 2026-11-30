@@ -111,7 +111,7 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
     let view = live::TraceView::new(m, init, run.render);
     explain_incomplete(m, &mut r, saved.as_ref().and_then(SavedTraces::trace));
     let recorded = match &r.live_graph {
-        Some(Ok(g)) => g.bytes(),
+        Some(Ok(g)) => g.anon_bytes(),
         _ => 0,
     };
     // (Liveness, if any, starts here.)

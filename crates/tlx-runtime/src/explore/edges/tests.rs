@@ -328,36 +328,217 @@ fn streamed_fps_matches_in_memory_graph() {
     let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
     let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
     assert!(disk.fps.is_disk());
+    assert!(disk.tgt.is_mapped());
+    assert!(disk.edge_pat.is_mapped());
     assert_eq!(disk.fps.bytes(), 0, "all streamed fps blocks settled on disk");
+    assert_eq!(disk.tgt.anon_bytes(), 0, "mapped tgt holds 0 anonymous heap bytes");
+    assert_eq!(disk.edge_pat.anon_bytes(), 0, "mapped edge_pat holds 0 anonymous heap bytes");
+    assert_eq!(disk.mapped_bytes(), disk.tgt.len() * 4 + disk.edge_pat.len());
     assert_eq!(disk.fps.len(), mem.fps.len());
-    assert!(disk.bytes() < mem.bytes());
+    assert_eq!(disk.tgt, mem.tgt);
+    assert_eq!(disk.edge_pat, mem.edge_pat);
+    assert_eq!(disk.state_pat, mem.state_pat);
+    assert!(disk.anon_bytes() < mem.anon_bytes());
     for i in [0, 1, 137, n as usize - 1] {
         assert_eq!(disk.fps.get(i).unwrap(), mem.fps.get(i).unwrap());
     }
     drop(disk);
     spill.wait_for_writes();
     spill.wait_for_reads();
+    assert_eq!(spill.counters().used, 0);
     assert!(!dir.exists());
+}
+
+// Uses `TempDir` / `Spill` filesystem I/O, which Miri isolation rejects.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
+    /// Action atom encodes `s` (distinct pattern per edge) to exercise `Ids::U16`/`Ids::U32`.
+    struct DistinctActionBits {
+        vary_stutter: bool,
+    }
+    impl AtomBits<u64> for DistinctActionBits {
+        fn state(&self, s: &u64, _: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![s & 0xff])
+        }
+        fn action(&self, s: &u64, t: &u64) -> Result<Vec<u64>, ModelError> {
+            if s == t {
+                Ok(vec![if self.vary_stutter { s & 1 } else { 0 }])
+            } else {
+                Ok(vec![(*s << 1) | 1])
+            }
+        }
+    }
+
+    let assert_same_graph = |label: &str, mem: &LiveGraph, disk: &LiveGraph| {
+        assert_eq!(disk.init, mem.init, "{label}: init");
+        assert_eq!(disk.off, mem.off, "{label}: off");
+        assert_eq!(disk.tgt, mem.tgt, "{label}: tgt");
+        assert_eq!(disk.edge_pat, mem.edge_pat, "{label}: edge_pat");
+        assert_eq!(disk.state_pat, mem.state_pat, "{label}: state_pat");
+        assert_eq!(disk.state_pats, mem.state_pats, "{label}: state_pats");
+        assert_eq!(disk.action_pats, mem.action_pats, "{label}: action_pats");
+        assert_eq!(disk.stutter, mem.stutter, "{label}: stutter");
+        assert_eq!(disk.fps.len(), mem.fps.len(), "{label}: fps len");
+        for i in [0, disk.fps.len() / 2, disk.fps.len().saturating_sub(1)] {
+            if i < disk.fps.len() {
+                assert_eq!(disk.fps.get(i).unwrap(), mem.fps.get(i).unwrap(), "{label}: fp[{i}]");
+            }
+        }
+    };
+
+    let scratch = tlx_testkit::TempDir::new("stream-csr-variants");
+
+    // 1. Stutter::Explicit (varying stutter patterns) + Ids::U8 + 3 workers.
+    {
+        let dir = scratch.child_path("explicit-u8");
+        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+        let atoms = DistinctActionBits { vary_stutter: true };
+        let mk = || {
+            let mut ws: Vec<EdgeRec<'_, u64>> = (0..3).map(|_| EdgeRec::new(&atoms, 1 << 20)).collect();
+            for s in 0..30u64 {
+                expand(&mut ws[(s % 3) as usize], s, &[((s + 1) % 30, true)], (s == 0).then_some(0));
+            }
+            ws
+        };
+        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        assert_eq!(disk.stutter, Stutter::Explicit);
+        assert!(matches!(disk.edge_pat, Ids::U8(_)) && disk.edge_pat.is_mapped());
+        assert!(disk.tgt.is_mapped());
+        assert_same_graph("explicit-u8", &mem, &disk);
+        drop(disk);
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert!(!dir.exists());
+    }
+
+    // 2. Ids::U16 (300 distinct action patterns) + Stutter::Implicit + 2 workers.
+    {
+        let dir = scratch.child_path("implicit-u16");
+        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+        let atoms = DistinctActionBits { vary_stutter: false };
+        let n = 300u64;
+        let mk = || {
+            let mut ws: Vec<EdgeRec<'_, u64>> = (0..2).map(|_| EdgeRec::new(&atoms, 1 << 20)).collect();
+            for s in 0..n {
+                expand(&mut ws[(s % 2) as usize], s, &[((s + 1) % n, true)], (s == 0).then_some(0));
+            }
+            ws
+        };
+        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        assert!(matches!(disk.stutter, Stutter::Implicit { nodes: 300, .. }));
+        assert!(matches!(disk.edge_pat, Ids::U16(_)) && disk.edge_pat.is_mapped());
+        assert_eq!(disk.edge_pat.anon_bytes(), 0);
+        assert_eq!(disk.edge_pat.mapped_bytes(), n as usize * 2);
+        assert_same_graph("implicit-u16", &mem, &disk);
+        drop(disk);
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert!(!dir.exists());
+    }
+
+    // 3. Ids::U32 (> 65,536 distinct action patterns) + Stutter::Implicit + 4 workers.
+    {
+        let dir = scratch.child_path("implicit-u32");
+        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+        let atoms = DistinctActionBits { vary_stutter: false };
+        let n = 65_600u64;
+        let mk = || {
+            let mut ws: Vec<EdgeRec<'_, u64>> = (0..4).map(|_| EdgeRec::new(&atoms, 1 << 20)).collect();
+            for s in 0..n {
+                expand(&mut ws[(s % 4) as usize], s, &[((s + 1) % n, true)], (s == 0).then_some(0));
+            }
+            ws
+        };
+        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        assert!(matches!(disk.edge_pat, Ids::U32(_)) && disk.edge_pat.is_mapped());
+        assert_eq!(disk.edge_pat.anon_bytes(), 0);
+        assert_eq!(disk.edge_pat.mapped_bytes(), n as usize * 4);
+        assert_same_graph("implicit-u32", &mem, &disk);
+        drop(disk);
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert!(!dir.exists());
+    }
+
+    // 4. Empty-edge graph (all model steps cut, Stutter::Implicit) and partial sink graph.
+    {
+        let dir = scratch.child_path("empty-and-partial");
+        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+        let mut w = EdgeRec::new(&Parity, 1 << 20);
+        expand(&mut w, 4, &[(5, false)], Some(0));
+        let disk = build(vec![w], &spill, false, true).unwrap().expect("empty edges");
+        assert!(disk.tgt.is_empty() && disk.edge_pat.is_empty());
+        assert_eq!(disk.degree(0), 1);
+        assert_eq!(disk.state_pats[disk.state_pat.get(0) as usize][0], 0b11);
+        drop(disk);
+
+        let mk_partial = || {
+            let mut w = EdgeRec::new(&Parity, 1 << 20);
+            expand(&mut w, 0, &[(1, true), (2, true)], Some(0));
+            vec![w]
+        };
+        let mem_p = build(mk_partial(), &Spill::default(), true, false).unwrap().expect("mem partial");
+        let disk_p = build(mk_partial(), &spill, true, true).unwrap().expect("disk partial");
+        assert!(disk_p.tgt.is_mapped());
+        assert_same_graph("partial-sink", &mem_p, &disk_p);
+        drop(disk_p);
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert_eq!(spill.counters().used, 0);
+        assert!(!dir.exists());
+    }
+
+    // 5. Incomplete record and write failure clean up partial mapped files cleanly.
+    {
+        let dir = scratch.child_path("incomplete");
+        let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+        let mut w = EdgeRec::new(&Parity, 1 << 20);
+        expand(&mut w, 0, &[(1, true)], Some(0));
+        assert!(build(vec![w], &spill, false, true).unwrap().is_none());
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert_eq!(spill.counters().used, 0);
+        assert!(!dir.exists());
+
+        let dir_fail = scratch.child_path("fail");
+        let spill_fail = Spill::new(crate::io::SpillConfig { dir: Some(dir_fail.clone()), fail_after: Some(0), ..Default::default() });
+        let mut w = EdgeRec::new(&Parity, 1 << 20);
+        expand(&mut w, 0, &[(0, true)], Some(0));
+        assert!(build(vec![w], &spill_fail, false, true).is_err());
+        spill_fail.wait_for_writes();
+        spill_fail.wait_for_reads();
+        assert_eq!(spill_fail.counters().used, 0);
+        assert!(!dir_fail.exists());
+    }
 }
 
 #[test]
 fn build_bytes_reduces_248m_peak_by_over_5gib() {
     let n = 248_006_200usize;
-    let e_total = 2_418_000_000usize;
+    let e_stored = 2_166_000_000usize;
+    let e_total = n + e_stored;
     // Legacy footprint: pow2 512M 12B FpMap + Vec<u64> fps + Vec<u32> state_pat
     // + materialized stuttering edges + simultaneous index and pattern arrays.
     let legacy_index = 12 * (2 * n).next_power_of_two();
     let legacy = 4 * (n + 1) + 8 * n + 4 * n + 5 * e_total + legacy_index;
     let compact_streamed = estimate_build_bytes(n, e_total, true, 16, 16, true);
+    let compact_streamed_explicit = estimate_build_bytes(n, e_stored, false, 16, 16, true);
     let compact_mem = estimate_build_bytes(n, e_total, true, 16, 16, false);
     assert!(
-        legacy - compact_streamed > (8usize << 30),
-        "expected > 8 GiB reduction with streamed fps: legacy={legacy}, compact={compact_streamed}"
+        legacy - compact_streamed > (15usize << 30),
+        "expected > 15 GiB reduction with streamed CSR: legacy={legacy}, compact={compact_streamed}"
     );
     assert!(
         legacy - compact_mem > (6usize << 30),
-        "expected > 6 GiB reduction even with in-memory fps: legacy={legacy}, compact={compact_mem}"
+        "expected > 6 GiB reduction even with in-memory CSR: legacy={legacy}, compact={compact_mem}"
     );
-    // Fits comfortably within 16 GiB -maxmem on SA5.4XLARGE32.
-    assert!(compact_streamed < (13usize << 30), "compact_streamed={compact_streamed}");
+    // Streamed Pass 2a peak (`off + fps_buf + tgt_buf + index`) must stay well
+    // below 7.5 GiB (leaving ample headroom inside `-maxmem 16G`).
+    let limit_7_5_gib = (15usize << 30) / 2;
+    assert!(compact_streamed < limit_7_5_gib, "streamed peak at n={n}, e_stored={e_stored} was {compact_streamed} bytes (>= 7.5 GiB)");
+    assert!(compact_streamed_explicit < limit_7_5_gib, "explicit-stutter streamed peak was {compact_streamed_explicit} bytes (>= 7.5 GiB)");
 }

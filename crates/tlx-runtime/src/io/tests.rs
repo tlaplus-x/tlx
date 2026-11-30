@@ -757,3 +757,124 @@ fn write_creating_parents_and_append() {
     std::fs::write(dir.join("file"), b"").unwrap();
     assert!(write_creating_parents(&dir.join("file/x"), b"").is_err());
 }
+
+#[test]
+fn mapped_array_round_trip_sequential_and_parallel() {
+    let scratch = tlx_testkit::TempDir::new("io-mapped");
+    let dir = scratch.child_path("spill");
+    let spill = Spill::new(SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+
+    // Empty array creates no file or spill directory.
+    let mut empty_builder = MappedArrayBuilder::<u32>::new(&spill, "empty", 0).unwrap();
+    let empty_writer = empty_builder.writer(PAGE);
+    empty_writer.finish().unwrap();
+    let empty = empty_builder.finish().unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(&*empty, &[] as &[u32]);
+    assert!(!dir.exists());
+
+    // Sequential round-trip for u8, u16, u32 across page boundaries with non-page-aligned tails.
+    let n = PAGE * 2 + 137;
+    let mut b8 = MappedArrayBuilder::<u8>::new(&spill, "arr-u8", n).unwrap();
+    let mut w8 = b8.writer(PAGE);
+    for i in 0..n {
+        w8.push((i % 251) as u8).unwrap();
+    }
+    w8.finish().unwrap();
+    let s8 = b8.finish().unwrap();
+    assert_eq!(s8.len(), n);
+    assert!(s8.iter().enumerate().all(|(i, &v)| v == (i % 251) as u8));
+
+    let mut b16 = MappedArrayBuilder::<u16>::new(&spill, "arr-u16", n).unwrap();
+    let mut w16 = b16.writer(PAGE);
+    for i in 0..n {
+        w16.push(((i * 7) % 65_003) as u16).unwrap();
+    }
+    w16.finish().unwrap();
+    let s16 = b16.finish().unwrap();
+    assert!(s16.iter().enumerate().all(|(i, &v)| v == ((i * 7) % 65_003) as u16));
+
+    // Parallel disjoint ranges (including an empty worker range) for u32.
+    let total = 20_000usize;
+    let mut b32 = MappedArrayBuilder::<u32>::new(&spill, "arr-u32", total).unwrap();
+    let ranges = vec![0..5_123, 5_123..5_123, 5_123..13_777, 13_777..total];
+    let writers = b32.split_ranges(&ranges, 16 << 10);
+    std::thread::scope(|scope| {
+        for (range, mut w) in ranges.iter().cloned().zip(writers) {
+            scope.spawn(move || {
+                for i in range {
+                    w.push((i as u32).wrapping_mul(2_654_435_761)).unwrap();
+                }
+                w.finish().unwrap();
+            });
+        }
+    });
+    let s32 = b32.finish().unwrap();
+    assert_eq!(s32.len(), total);
+    assert!(s32.iter().enumerate().all(|(i, &v)| v == (i as u32).wrapping_mul(2_654_435_761)));
+    assert_eq!(spill.counters().written, (n + n * 2 + total * 4) as u64);
+    assert!(spill.counters().used > 0);
+    assert!(dir.exists());
+
+    drop((s8, s16, s32));
+    assert_eq!(spill.counters().used, 0);
+    assert!(!dir.exists(), "mapped spill directory must be removed on drop");
+}
+
+#[test]
+fn mapped_array_enforces_maxdisk_and_fail_after() {
+    let scratch = tlx_testkit::TempDir::new("io-mapped-limits");
+
+    let dir_disk = scratch.child_path("maxdisk");
+    let spill_disk = Spill::new(SpillConfig { dir: Some(dir_disk.clone()), maxdisk: Some(4096), ..Default::default() });
+    let err = MappedArrayBuilder::<u32>::new(&spill_disk, "too-big", 4096).err().expect("exceeds -maxdisk");
+    assert!(err.0.contains("-maxdisk"), "{err}");
+    assert_eq!(spill_disk.counters().used, 0);
+    assert!(!dir_disk.exists());
+
+    let dir_fail = scratch.child_path("fail-after");
+    let spill_fail = Spill::new(SpillConfig { dir: Some(dir_fail.clone()), fail_after: Some(0), ..Default::default() });
+    let err = MappedArrayBuilder::<u32>::new(&spill_fail, "fail", 16).err().expect("fail_after");
+    assert!(err.0.contains("injected write error"), "{err}");
+    assert_eq!(spill_fail.counters().used, 0);
+    assert!(!dir_fail.exists());
+}
+
+#[test]
+fn mapped_array_rejects_second_partition_after_interrupted_write() {
+    let scratch = tlx_testkit::TempDir::new("io-mapped-retry");
+    let dir = scratch.child_path("spill");
+    let spill = Spill::new(SpillConfig { dir: Some(dir.clone()), ..Default::default() });
+
+    // Interrupted first attempt flushes the first half (PAGE elements) to disk
+    // and drops its writer without finishing the tail.
+    let total = 2 * PAGE;
+    let mut builder = MappedArrayBuilder::<u32>::new(&spill, "single-partition", total).unwrap();
+    {
+        let mut w = builder.writer(PAGE * 4);
+        for i in 0..PAGE {
+            w.push(i as u32).unwrap();
+        }
+        // Drop `w` before writing the second half.
+    }
+
+    // Requesting a second writer partition must be rejected so a retry cannot
+    // rewrite the prefix and inflate `written` to `total` while leaving the
+    // file's tail unwritten.
+    let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = builder.writer(PAGE * 4);
+    }));
+    assert!(retry.is_err(), "second writer partition must be rejected");
+
+    let split_retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = builder.split_ranges(&[0..PAGE, PAGE..total], PAGE * 4);
+    }));
+    assert!(split_retry.is_err(), "second split_ranges partition must be rejected");
+
+    // Finalizing the incomplete builder must also refuse to publish a slice
+    // and clean up the spill file and directory on drop.
+    let finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || builder.finish()));
+    assert!(finish.is_err(), "incomplete builder must not publish a mapped slice");
+    assert_eq!(spill.counters().used, 0);
+    assert!(!dir.exists(), "spill directory must be removed after failed builder drop");
+}

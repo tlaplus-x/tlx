@@ -537,7 +537,12 @@ fn bounded_spill_always_streams_fps_during_graph_build() {
     assert_eq!(r.outcome, Outcome::Ok);
     let g = r.live_graph.expect("recorded graph").expect("built");
     assert!(g.fps.is_disk(), "bounded -spill always should stream fps to disk during build_graph");
+    assert!(g.tgt.is_mapped(), "bounded -spill always should mmap-back tgt during build_graph");
+    assert!(g.edge_pat.is_mapped(), "bounded -spill always should mmap-back edge_pat during build_graph");
     assert_eq!(g.fps.bytes(), 0, "streamed fps blocks should be settled on disk");
+    assert_eq!(g.tgt.anon_bytes(), 0, "mapped tgt must charge 0 anonymous heap bytes");
+    assert_eq!(g.edge_pat.anon_bytes(), 0, "mapped edge_pat must charge 0 anonymous heap bytes");
+    assert_eq!(g.mapped_bytes(), g.tgt.len() * 4 + g.edge_pat.len());
     assert!(matches!(g.stutter, tlx_runtime::Stutter::Implicit { nodes: 6, .. }));
     let res = liveness::check(&m, &input, &m, 1, usize::MAX, Some(Ok(g)), RssGuard::new(512 << 20, 0), Some(&spill));
     let LiveResult::Violated(v) = res else { panic!("expected stuttering violation") };
@@ -546,6 +551,150 @@ fn bounded_spill_always_streams_fps_during_graph_build() {
     assert_eq!(v.lasso.states[0], (0, None));
     assert_eq!(spill.counters().used, 0);
     assert!(!dir.exists(), "spill directory must be cleaned up after check");
+}
+
+/// A dense ring `0..n` where each state `s` has `fanout` outgoing steps to
+/// `(s + 1 + k) % n` (`k in 0..fanout`), giving a high edge-to-state ratio
+/// without needing many states.
+struct DenseRing {
+    n: u32,
+    fanout: u32,
+    inv: Vec<String>,
+    acts: Vec<String>,
+}
+
+impl DenseRing {
+    fn new(n: u32, fanout: u32) -> Self {
+        Self { n, fanout, inv: Vec::new(), acts: vec!["Next".into()] }
+    }
+}
+
+impl Model for DenseRing {
+    type State = u32;
+    tlx_runtime::model_without_checks!();
+    fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+        out(0);
+        Ok(())
+    }
+    fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+        for k in 0..self.fanout {
+            if !out((s + 1 + k) % self.n, 0) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn fingerprint(&self, s: &u32) -> u64 {
+        (*s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn invariant_names(&self) -> &[String] {
+        &self.inv
+    }
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+    fn render(&self, s: &u32) -> String {
+        format!("/\\ x = {s}")
+    }
+    fn caps(&self) -> Caps<'_, u32> {
+        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+    }
+}
+
+impl AtomBits<u32> for DenseRing {
+    fn state(&self, s: &u32, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+        let enabled = out.iter().any(|b| b[0] & 1 == 1);
+        Ok(vec![u64::from(*s == 0) | u64::from(enabled) << 1])
+    }
+    fn action(&self, s: &u32, t: &u32) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(s != t)])
+    }
+}
+
+/// Under `-spill auto` with a tight `-maxmem` budget (where in-memory CSR
+/// construction exceeds `budget / 2` and `live_limit`), `build_graph` streams
+/// `tgt` and `edge_pat` to read-only `mmap`-backed files, charges only
+/// anonymous heap bytes in `LiveGraph::anon_bytes()`, succeeds where `-spill off`
+/// fails with `LIVENESS_MEMORY`, and produces identical verdicts and
+/// counterexample lassos to in-memory `Csr`.
+#[test]
+fn spill_auto_streams_and_maps_csr_under_tight_budget() {
+    let scratch = tlx_testkit::TempDir::new("liveness-csr-auto");
+    // 5,000 states x 200 edges = 1,000,000 explicit edges (fanout <= 255 so
+    // `gedge` stays `Ids::U8`, keeping product capacity ~5.5 MiB):
+    // - In-memory CSR build peak is ~5.1 MiB (fails under -maxmem 8M where
+    //   live_limit guarantees base + 2 MiB, and exceeds budget / 2 = 4 MiB).
+    // - Streamed CSR build peak is ~1.1 MiB (<= 2 MiB headroom) and
+    //   anon_bytes is ~25 KiB (vs ~5.0 MiB in-memory).
+    let m = DenseRing::new(5_000, 200);
+    let props = infinitely_often_zero();
+    let alone: Vec<Ltl> = props.iter().map(|(_, f)| f.clone()).collect();
+    let budget = 8 << 20;
+
+    // Reference in-memory build and violation lasso.
+    let mem_r = explore(&m, &Options { workers: 2, check_deadlock: false, ..Default::default() });
+    assert_eq!(mem_r.outcome, Outcome::Ok);
+    let mem_g = mem_r.live_graph.expect("mem graph").expect("built");
+    assert!(!mem_g.tgt.is_mapped() && !mem_g.edge_pat.is_mapped());
+    let mem_anon = mem_g.anon_bytes();
+    assert!(mem_anon > 4 << 20, "expected >4 MiB in-memory CSR, got {mem_anon}");
+    let input_unfair = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
+    let LiveResult::Violated(want) =
+        liveness::check(&m, &input_unfair, &m, 1, usize::MAX, Some(Ok(mem_g)), RssGuard::new(usize::MAX, 0), None)
+    else {
+        panic!("expected stuttering violation in memory");
+    };
+
+    // Under `-spill off` and `-maxmem 8M`, the in-memory CSR exceeds the budget.
+    let (_, off_spill) = spilled(&scratch, SpillMode::Off, |_| {});
+    let off_r = explore(&m, &Options { workers: 2, check_deadlock: false, maxmem: budget, spill: off_spill, ..Default::default() });
+    assert_eq!(off_r.outcome, Outcome::Ok);
+    let off_err = off_r.live_graph.expect("recorded result").expect_err("expected -spill off to exceed tight budget");
+    assert!(off_err.starts_with(tlx_runtime::explore::LIVENESS_MEMORY), "{off_err}");
+
+    // Under `-spill auto` and the exact same `-maxmem 8M`, CSR streams to mapped
+    // files, fits comfortably in memory, and reproduces the exact same verdict
+    // and counterexample lasso.
+    let (dir, auto_spill) = spilled(&scratch, SpillMode::Auto, |_| {});
+    let auto_r =
+        explore(&m, &Options { workers: 2, check_deadlock: false, maxmem: budget, spill: auto_spill.clone(), ..Default::default() });
+    assert_eq!(auto_r.outcome, Outcome::Ok);
+    let auto_g = auto_r.live_graph.expect("recorded graph").expect("streamed CSR should fit within budget");
+    assert!(auto_g.fps.is_disk(), "auto streamed fps");
+    assert!(auto_g.tgt.is_mapped(), "auto mapped tgt");
+    assert!(auto_g.edge_pat.is_mapped(), "auto mapped edge_pat");
+    assert_eq!(auto_g.tgt.anon_bytes(), 0);
+    assert_eq!(auto_g.edge_pat.anon_bytes(), 0);
+    assert_eq!(auto_g.mapped_bytes(), 1_000_000 * 5);
+    assert!(auto_g.anon_bytes() < 128 << 10, "expected tiny anonymous CSR footprint, got {}", auto_g.anon_bytes());
+    let recorded = auto_g.anon_bytes();
+    // Use a 512 MiB guard for the in-process product check (matching
+    // `bounded_spill_always_streams_fps_during_graph_build`) so concurrent
+    // integration tests sharing this process cannot trip `rss_bytes()`.
+    let product_budget = 512 << 20;
+    let got = match liveness::check(
+        &m,
+        &input_unfair,
+        &m,
+        1,
+        usize::MAX,
+        Some(Ok(auto_g)),
+        RssGuard::new(product_budget, recorded),
+        Some(&auto_spill),
+    ) {
+        LiveResult::Violated(v) => v,
+        LiveResult::Holds => panic!("expected stuttering violation on mapped CSR, got Holds"),
+        LiveResult::Error(e) => panic!("expected stuttering violation on mapped CSR, got Error({e})"),
+        LiveResult::OutOfMemory(msg) => panic!("expected stuttering violation on mapped CSR, got OutOfMemory({msg})"),
+    };
+    assert_eq!(got.names, want.names);
+    assert_eq!(got.lasso.states, want.lasso.states);
+    assert_eq!((got.lasso.cycle, got.lasso.close), (want.lasso.cycle, want.lasso.close));
+    assert_eq!(auto_spill.counters().used, 0);
+    assert!(!dir.exists(), "spill directory must be removed after check");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
