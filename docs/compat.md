@@ -68,8 +68,11 @@ graph with the worker schedule. Such models use `oracle_workers: 1` and
 `asymmetric_symmetry: true` in the external manifest. Single-worker counts and
 depth remain exact; multi-worker counts/depth only have to be valid (D-22).
 Liveness-failure counts and depth are also timing-dependent: TLC can stop at a
-periodic liveness check before the graph is exhausted, while tlx checks offline.
-These statistics are not exact comparison fields, even with one worker.
+periodic liveness check before the graph is exhausted, and tlx likewise checks the
+recorded graph during the search at geometric quiescent-level boundaries (`TLX_LIVE_CHECK_FIRST`,
+default 250,000 expanded states, doubling thereafter) in addition to its final post-search check.
+The two tools check at different intervals and on different schedules, so these statistics are not
+exact comparison fields, even with one worker.
 
 Parts of tier 3 that already agree with TLC (the lasso construction, error classes, string order) are
 kept, but no new alignment work is done for tier 3. Entries in section 1 that belong to tier 3
@@ -252,10 +255,10 @@ This is the single source for known limitations ([design.md](design.md) and
   0-arity, state-level, and startup constant-`FALSE` checks as `.cfg` invariants. Implemented with limits: `-coverage` is action-level only (D-12), `-checkpoint`
   works only at BFS level boundaries and `-recover` accepts only checkpoints written by the same tlx
   binary (D-16). Item by item in [features.md](features.md) section 1.
-- **Memory**: liveness is checked offline after the search and needs extra memory for the
-  behavior graph; beyond `-maxmem` tlx reports `liveness needs more memory` (a system error, exit
-  code 255). With `-fpmem` the fingerprint set has a fixed size and a full table is a capacity
-  error (it does not enter the disk tier).
+- **Memory**: liveness is checked periodically during the search and again after it, and both need
+  extra memory for the behavior graph; beyond `-maxmem` tlx reports `liveness needs more memory` (a
+  system error, exit code 255). With `-fpmem` the fingerprint set has a fixed size and a full table
+  is a capacity error (it does not enter the disk tier).
 - **Compiled tier** (results are not affected): there is a long tail of coverage (VIEW together
   with SYMMETRY selects the TLC-least orbit representative directly on encoded words for fixed
   shapes and falls back to values only when comparison reaches a handle-bearing `Dyn`/`Ref`

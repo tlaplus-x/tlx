@@ -8,9 +8,10 @@
 tlx reads TLA+ specifications (`.tla`) and TLC configuration files (`.cfg`), explores their
 reachable states, and checks safety and liveness properties. It compiles models to native code
 (using an interpreter for expressions or actions it cannot compile) and supports
-Lean-certified [state reductions](#state-reduction-and-lean-certificates) — automatic symmetry
-in default mode and opt-in state projections under `-optimize` — for safety checking. Java is
-not needed to run it.
+Lean-certified [state reductions](#state-reduction-and-lean-certificates) — automatic symmetry over
+interchangeable model values, opaque strings, and position-typed `Int` scalarsets (including
+constant-hypergraph subgroups) in default mode, and opt-in state projections under `-optimize` — for
+safety checking. Java is not needed to run it.
 
 Core design and architecture:
 
@@ -27,9 +28,10 @@ Core design and architecture:
 - **Parallel state-space exploration.** Level-synchronous workers share an atomic fingerprint
   table, supporting concurrent successor generation and duplicate detection.
 - **Lean-certified state reduction.** Safety runs apply automatic symmetry over interchangeable
-  model-value and opaque string scalarset orbits in default mode and opt-in state projections under
-  `-optimize`, each gated on a compiler-generated Lean certificate while preserving concrete
-  counterexamples.
+  model-value, opaque-string, and position-typed `Int` scalarset orbits — plus constant-hypergraph
+  subgroup automorphisms — in default mode and opt-in state projections under `-optimize` (including
+  certified projection × symmetry compositions), each gated on a compiler-generated Lean certificate
+  while preserving concrete counterexamples.
 
 [docs/design.md](docs/design.md), [docs/optimization.md](docs/optimization.md) and
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
@@ -219,15 +221,19 @@ Automatic state reductions require a compiler-generated Lean certificate connect
 that application:
 
 1. **[Automatic symmetry](proofs/symmetry/README.md) (default mode).** Applies disjoint
-   products of full permutation groups (two to seven model values or opaque strings each, total
-   order at most 5,040) when backed by a connected Lean certificate across keyed state
+   products of full permutation groups (two to seven model values, opaque strings, or
+   sort-separated position-typed `Int` scalarset keys each, total order at most 5,040) when backed by
+   a connected Lean certificate across keyed state
    (`KeyedCertificate`: fixed/mixed maps, scalar or optional key slots, sets of keys, single-key
    tagged record sets, and fixed records), recursive equivariant finite values
-   (`EquivSymCertificate`: model-value and opaque string scalarsets, key-valued and nested maps,
-   multi-key records, bounded sequences/tuples, set comprehensions, `KSubset`, `IsInjective`), or
-   choice-irrelevant `CHOOSE` (`ChooseSymCertificate`: unique-witness `CHOOSE`, projected
-   uniform/constant-value `CHOOSE`, and commutative-associative recursive `CHOOSE` integer
-   set-sum folds). A declared `.cfg` `SYMMETRY` that already factors into such groups may be
+   (`EquivSymCertificate`: model-value, opaque string, and position-typed `Int` scalarsets,
+   key-valued and nested maps, multi-key records, bounded sequences/tuples, set comprehensions,
+   `KSubset`, `IsInjective`), or choice-irrelevant `CHOOSE` (`ChooseSymCertificate`: unique-witness
+   `CHOOSE`, projected uniform/constant-value `CHOOSE`, and commutative-associative recursive
+   `CHOOSE` integer set-sum folds). Constant-stabilizing subgroups of the colored constant
+   hypergraph — coupled multi-sort mappings and cyclic/dihedral ring automorphisms up to order 720
+   over at most 24 moved atoms — are covered by `SubgroupSymCertificate`. A declared `.cfg`
+   `SYMMETRY` that already factors into such groups may be
    enlarged by the same analysis in the default mode, provided one connected certificate
    covers the whole combined product; `-tlc` and `-noautosymmetry` use the declaration verbatim
    ([details](docs/reductions.md)). A user-declared `VIEW` that is a (possibly nested) tuple of
@@ -239,11 +245,12 @@ that application:
    initialization, successor correspondence, observations, counterexample lifting and deadlock
    preservation:
    - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
-     [compose with keyed symmetry](proofs/symmetry/README.md) through one shared source model).
+     [compose with keyed symmetry](proofs/symmetry/README.md) through one shared source model as
+     `ErasedKeyedCertificate` or `ErasedEquivCertificate`).
    - *Phase-dependent fields:* [erases record, map-of-records, or parallel companion slots](proofs/field/README.md)
      in phases where they are overwritten before their next use, with Lean-checked finite liveness
      and phase-indexed observation tables (and composes with automatic equivariant symmetry over
-     one shared source model).
+     one shared source model as `FieldSymCertificate`).
    - *Sequence lengths:* merges sequences when every consumer depends only on current lengths.
    - *Ordered allocation and live versions:* reduces scalar or fixed nested allocation frontiers
      ([nested allocation example](proofs/ordered/README.md), 13 states across two families) and
@@ -256,9 +263,9 @@ that application:
      with dynamic filter domains and dependent transfers).
    - *Threshold counters:* [saturates scalar or fixed-domain](proofs/counter/README.md) monotone and
      resettable natural counters at `min(c, K)` in the `VIEW` when every read is a threshold
-     comparison, keeping concrete un-capped counter values in traces (forgetting a monotone
-     counter no accepted predicate reads, `K = 0`, and composing with automatic equivariant
-     symmetry over one shared source model).
+     comparison (`ThresholdCounterCertificate`), keeping concrete un-capped counter values in traces
+     (forgetting a monotone counter no accepted predicate reads, `K = 0`, and composing with
+     automatic equivariant symmetry as `ThresholdSymCertificate` over one shared source model).
 3. **[Counter export](proofs/counter/README.md) (`tlx optimize`).** Emits closed Lean proofs
    for each actual cleanup and threshold-saturation pass plus their composition. The generated
    finite model can be checked separately; export does not itself check safety.
