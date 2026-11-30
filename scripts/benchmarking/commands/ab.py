@@ -2,8 +2,8 @@
 
 `benchmarking/cli.py` owns the parser and `scripts/bench.py` dispatches; the
 warm-up, sampling and summary of the pass live here (CODE-03). The shared
-helpers (`bench.tlx`, `bench.load_records`) and the summary handler a test
-replaces (`bench._ab_summary`) are reached through the entry point module, the
+runners (`benchmarking.runner.tlx`) and the store reader
+(`benchmarking.records.load_records`) are imported from their library owners;
 way `bench_profile`/`bench_ttfr` do: it is the namespace a test patches a pass
 in through, and the entry point publishes itself under its import name, so that
 lookup is the running module and not a second copy of it (HARNESS-03).
@@ -12,9 +12,12 @@ import json, math, os, statistics, subprocess, sys, time
 
 import tempdirs
 from benchmarking import models as bench_models, machine as bench_machine
-from benchmarking.records import COMPLETE, normal_exits
 from benchmarking import bench_budget
-from tlxlib import ROOT
+from benchmarking import runner
+from benchmarking.records import COMPLETE, load_records, normal_exits
+from benchmarking.report import ok_result
+from benchmarking.tlcbase import load_tlc_baseline
+from tlxlib import ROOT, interp_args
 
 
 class Hogs:
@@ -101,13 +104,12 @@ def measured_costs(keys, workers=1, mode='-compile', root=None):
     models, in the mode this pass measures and at its worker count, are looked
     up; missing or unreadable history is not an error (the caller then keeps
     the shared admission's existing fallback)."""
-    import bench
     root = root or ROOT
     wanted = {k for k in keys if k}
     if not wanted:
         return {}
     try:
-        records = bench.load_records(root)
+        records = load_records(root)
     except (OSError, ValueError):
         return {}
     walls = {}
@@ -125,7 +127,6 @@ def measured_costs(keys, workers=1, mode='-compile', root=None):
 
 
 def cmd_ab(a):
-    import bench
     bins = []
     for b in a.bin:
         name, _, path = b.partition("=")
@@ -187,7 +188,7 @@ def cmd_ab(a):
     for k in keys:
         if k in costs:
             d[k] = {**d[k], "estimate_s": costs[k]}
-    bin_args = {n: (bench.interp_args(p) if a.interp else []) + args + extra[n] for n, p in bins}
+    bin_args = {n: (interp_args(p) if a.interp else []) + args + extra[n] for n, p in bins}
     env_desc = "".join(f"; {n} with {' '.join(f'{k}={v}' for k, v in e.items())}" for n, e in envs.items() if e)
     env_desc += "".join(f"; {n} also {' '.join(x)}" for n, x in extra.items() if x)
     print(f"ab on {bench_machine.machine_desc()}: {', '.join(f'{n}={p}' for n, p in bins)}; args {' '.join(args)}{' (interpreter)' if a.interp else ''}"
@@ -200,7 +201,7 @@ def cmd_ab(a):
                         checkpoints=samples)
         except AbWarmupFailure as error:
             sys.exit(f"ab aborted: {error}")
-    summary = bench._ab_summary(a, bins, keys, d, args, envs, res, bin_revs=bin_revs, checkpoints=samples,
+    summary = _ab_summary(a, bins, keys, d, args, envs, res, bin_revs=bin_revs, checkpoints=samples,
                                 backend=backend)
     # (c-r05, c-r09: a named model without a complete sample set - a skipped or
     # crashed round - is not a green pass; the non-zero exit is what a caller
@@ -220,7 +221,6 @@ def _ab_warmup_failure(k, n, r):
     does not match the verdict - would make the pass compare missing samples
     with a plausible-looking banner, so it stops instead and keeps the raw
     evidence in the partial artifact."""
-    import bench
     if r.get("result") in ("timeout", "skipped"):
         return None
     normal = normal_exits().get(r.get("result"))
@@ -241,7 +241,6 @@ def _ab_samples(a, bins, keys, d, bin_args, envs, res, stats_file, *, checkpoint
     fields, phases included) and, with the samples so far, to
     `--out`.partial.json - so an interrupted or aborted pass keeps its evidence
     (c-d15, bpa-abi)."""
-    import bench
     if a.stats:
         bin_args = {n: x + ["-stats", f"json={stats_file}"] for n, x in bin_args.items()}
 
@@ -261,7 +260,7 @@ def _ab_samples(a, bins, keys, d, bin_args, envs, res, stats_file, *, checkpoint
         # sample's -stats document, and only a real verdict keeps stats.)
         if a.stats and os.path.exists(stats_file):
             os.unlink(stats_file)
-        return bench.tlx(d[k], bin_args[n] + bench_models.bench_flags(d[k]), a.timeout, exe=p, env=envs[n], raw=True)
+        return runner.tlx(d[k], bin_args[n] + bench_models.bench_flags(d[k]), a.timeout, exe=p, env=envs[n], raw=True)
 
     def sample_row(r):
         stats = run_stats(stats_file) if a.stats and r.get("result") in normal_exits() else {}
@@ -305,7 +304,6 @@ def _ab_samples(a, bins, keys, d, bin_args, envs, res, stats_file, *, checkpoint
 
 
 def _ab_summary(a, bins, keys, d, args, envs, res, *, bin_revs=None, checkpoints=None, backend=""):
-    import bench
     base = bins[0][0]
     print(f"\n{'model':<48} {'binary':<14} {'cpu min':>8} {'cpu med':>8} {'wall min':>8} {'wall med':>8} {'rss med':>8} "
           f"{'cpu med/' + base:>14} {'wall med/' + base:>15}  distinct")
@@ -384,14 +382,14 @@ def _ab_summary(a, bins, keys, d, args, envs, res, *, bin_revs=None, checkpoints
                 g = math.exp(statistics.fmean(math.log(r["wall_s"] / summary[f"{k}#{n}"]["wall_median"]) for k, r in eligible.items()))
                 print(f"geometric mean wall speedup of {n} over TLC: {g:.2f}× ({len(eligible)} of {len(keys)} models)")
     if a.tlc_baseline:
-        bh, base_runs = bench.load_tlc_baseline(a.tlc_baseline)
+        bh, base_runs = load_tlc_baseline(a.tlc_baseline)
         w = int(args[args.index("-workers") + 1]) if "-workers" in args[:-1] else 1
-        print(f"\nTLC baseline {os.path.basename(bench.history_path(a.tlc_baseline))} ({w} workers; TLC {bh.get('tla2tools', {}).get('short')} "
+        print(f"\nTLC baseline {os.path.basename(runner.history_path(a.tlc_baseline))} ({w} workers; TLC {bh.get('tla2tools', {}).get('short')} "
               f"on {bh.get('machine')}): speedup = TLC time / median time of the binary")
         print(f"{'model':<48} {'TLC wall':>9} {'TLC cpu':>9}  " + "  ".join(f"{n + ' wall':>14} {n + ' cpu':>14}" for n, _ in bins))
         for k in keys:
             r = base_runs.get((k, w))
-            if not r or not bench.ok_result(r) or any(not summary[f'{k}#{n}']['complete'] or
+            if not r or not ok_result(r) or any(not summary[f'{k}#{n}']['complete'] or
                                                       summary[f'{k}#{n}']['wall_median'] <= 0 or
                                                       summary[f'{k}#{n}']['cpu_median'] <= 0 for n, _ in bins):
                 print(f"{k:<48} {'-' if not r else r.get('result'):>9}")
@@ -410,7 +408,7 @@ def _ab_summary(a, bins, keys, d, args, envs, res, *, bin_revs=None, checkpoints
                   # backend is recorded, so the pass's provenance says what it timed.)
                   "bin_revs": dict(bin_revs or {}), "backend": backend,
                   "summary": summary, "runs": {f"{k}#{n}": v for (k, n), v in res.items()},
-                  **({"tlc_baseline": {"file": os.path.basename(bench.history_path(a.tlc_baseline)) if a.tlc_baseline else "canonical-store", "runs": tlc_side}} if tlc_side else {})}
+                  **({"tlc_baseline": {"file": os.path.basename(runner.history_path(a.tlc_baseline)) if a.tlc_baseline else "canonical-store", "runs": tlc_side}} if tlc_side else {})}
         if checkpoints is not None:
             header["samples"] = list(checkpoints)
         with open(a.out, "w") as stream:

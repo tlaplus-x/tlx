@@ -257,22 +257,73 @@ def scaling_identity(r):
             r['provenance']['source'], tuple(stripped), r['configuration'].get('cgroup_mib'))
 
 
+#: The models a release is read by first: the external industrial
+#: specifications and the corpus models whose id names Raft, Zab or Mongo
+#: (docs/performance.md's flagship cohort).
+FLAGSHIP = ('Raft', 'Zab', 'Mongo')
+
+
+def flagship(model):
+    """Whether a model belongs to the published report's flagship cohort."""
+    return str(model).startswith('ext/') or any(name in str(model) for name in FLAGSHIP)
+
+
+def summary_key(r):
+    """The identity of one published measurement: model, mode, workers, machine,
+    category and run configuration. Two rows with this key are the same
+    measurement and only the newest is published, so machines and categories
+    are never pooled."""
+    return (r['model'], r['mode'], r['workers'], (r.get('instance') or {}).get('type'),
+            (r.get('instance') or {}).get('arch'), tuple(r.get('category') or ()),
+            tuple(r.get('configuration', {}).get('args', [])),
+            r.get('configuration', {}).get('cgroup_mib'))
+
+
+def latest_rows(records, *, key=None, order=None):
+    """The newest eligible row per measurement identity `key`.
+
+    The report's selection rule ("latest by (date, id) over eligible rows"),
+    shared so an auditor cannot read a different set of rows than the published
+    report: `speedup_audit` and the cross-release report call this instead of
+    keeping their own copy. `key` defaults to `summary_key`; `order` sorts the
+    result (another consumer's identity order).
+    """
+    key = key or summary_key
+    latest = {}
+    for r in sorted(records, key=lambda r: (r.get('date') or '', r['id'])):
+        if eligible(r):
+            latest[key(r)] = r
+    rows = list(latest.values())
+    if order is not None:
+        return sorted(rows, key=order)
+    return sorted(rows, key=lambda r: (r['model'], r['mode'], r['workers'],
+                                       (r.get('instance') or {}).get('type') or '', r['id']))
+
+
+def paired_rows(rows, by_id):
+    """`(row, baseline)` for every selected row the report pairs with TLC.
+
+    A stored row names its TLC baseline by id; the pairing only holds when
+    `baselines.historical_match` agrees on every dimension of the measurement.
+    """
+    out = []
+    for r in rows:
+        tc = by_id.get(r.get('baseline'))
+        if tc is not None and historical_match(r, tc):
+            out.append((r, tc))
+    return out
+
+
 def _prepare_summary(records):
     """Select the latest eligible rows and group matched pairs by cohort."""
     ordered = sorted(records, key=lambda r: (r['date'] or '', r['id']))
     by_id = {r['id']: r for r in ordered}
     # Latest per model/mode/workers/machine/category/config; never pool machines.
-    latest = {}
-    for r in ordered:
-        if eligible(r):
-            key = (r['model'], r['mode'], r['workers'], r['instance']['type'], r['instance']['arch'],
-                   tuple(r['category']), tuple(r['configuration'].get('args', [])), r['configuration'].get('cgroup_mib'))
-            latest[key] = r
-    rows = sorted(latest.values(), key=lambda r: (r['model'], r['mode'], r['workers'], r['instance']['type'] or '', r['id']))
+    rows = latest_rows(ordered)
+    paired = {r["id"]: tc for r, tc in paired_rows(rows, by_id)}
 
     def baseline(r):
-        tc = by_id.get(r.get('baseline'))
-        return tc if tc and historical_match(r, tc) else None
+        return paired.get(r["id"])
 
     def ratio(r):
         tc = baseline(r)

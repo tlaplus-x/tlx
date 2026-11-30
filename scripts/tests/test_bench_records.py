@@ -2,6 +2,7 @@
 
 import ast
 from benchmarking import baselines, legacy, machine as bench_machine, records as store
+from benchmarking import tlcbase as tlcbase_lib
 from benchmarking.baselines import (cached_tlc, content_digest, find_baseline, historical_match,
                                     raw_baseline, seed_baselines)
 from benchmarking.legacy import adopt_legacy, ingest, legacy_rows, measurement_rows, migrate
@@ -543,7 +544,7 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(br.eligible(r))
 
     def test_suite_expectation_failures_survive_ingest_migration_and_render(self):
-        from benchmarking import bench_suite
+        from benchmarking import suite_run
         entry = {'size': 'large', 'model': 'ext/ccf/MCccfraft_1C3N',
                  'mode': 'compile', 'workers': 1, 'expect': {'result': 'success', 'distinct': 10}}
         good = {'result': 'success', 'distinct': 10, 'wall_s': 12, 'cpu_s': 12}
@@ -553,7 +554,7 @@ class RecordsTest(unittest.TestCase):
         source = self.root / 'bench/checked.json'
         for samples, warmups in cases:
             with self.subTest(samples=samples, warmups=warmups):
-                raw = bench_suite.record_of(entry, samples, {}, warmups=warmups)
+                raw = suite_run.record_of(entry, samples, {}, warmups=warmups)
                 self.assertTrue(raw['count_problems'])
                 raw['content_digest'] = 'verified-input'
                 h = {'suite': True, 'repeat': len(samples), 'commit': 'abc123',
@@ -591,11 +592,11 @@ class RecordsTest(unittest.TestCase):
                 self.assertTrue(br.eligible(repaired))
 
     def test_expected_complete_verdicts_and_legacy_rows_remain_eligible(self):
-        from benchmarking import bench_suite
+        from benchmarking import suite_run
         for verdict in ('success', 'safety failure', 'deadlock'):
             entry = {'size': 'small', 'model': 'M', 'mode': 'compile',
                      'workers': 1, 'expect': {'result': verdict}}
-            raw = bench_suite.record_of(entry, [{'result': verdict, 'wall_s': 1}], {})
+            raw = suite_run.record_of(entry, [{'result': verdict, 'wall_s': 1}], {})
             self.assertEqual(raw['count_problems'], [])
             r = normalize({'commit': 'abc'}, raw, 'bench/checked.json', '/runs/M')
             self.assertTrue(br.eligible(r))
@@ -1123,12 +1124,12 @@ class RecordsTest(unittest.TestCase):
             snapshots.append(before)
         def cache(m, w, collect, **kw):
             return cached_tlc(m, w, collect, root=self.root, version='v', instance='SA5.4XLARGE32', **kw)
-        with patch.object(bench, 'tlcbase_models', return_value={'M': model}), \
+        with patch.object(tlcbase, 'tlcbase_models', return_value={'M': model}), \
              patch.object(bench_machine, 'machine_desc', return_value=f'{platform.machine()} SA5.4XLARGE32'), \
              patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'v'}), \
              patch.object(bench_machine, 'jvm_info', return_value={}), \
              patch.object(baselines, 'cached_tlc', side_effect=cache), \
-             patch.object(tlcbase, '_collect_tlc_measured', side_effect=samples) as collect, \
+             patch.object(tlcbase_lib, '_collect_tlc_measured', side_effect=samples) as collect, \
              patch.object(legacy, 'ingest', side_effect=import_history), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             bench.cmd_tlcbase(a)
@@ -1198,13 +1199,13 @@ class RecordsTest(unittest.TestCase):
         def cache(m, w, fn, **kw):
             return cached_tlc(m, w, fn, root=self.root, version=key['tlc_version'],
                               instance=key['instance_type'], **kw)
-        with patch.object(bench, 'tlcbase_models', return_value={key['model']: model}), \
+        with patch.object(tlcbase, 'tlcbase_models', return_value={key['model']: model}), \
              patch.object(bench_machine, 'machine_desc', return_value=f"x86_64 {key['instance_type']}"), \
              patch.object(bench_machine, 'tla2tools_info', return_value={'revision': key['tlc_version']}), \
              patch.object(bench_machine, 'jvm_info', return_value={}), \
              patch.object(baselines, 'content_digest', return_value=key['content_digest']), \
              patch.object(baselines, 'cached_tlc', side_effect=cache), \
-             patch.object(tlcbase, '_collect_tlc_measured', side_effect=collect), \
+             patch.object(tlcbase_lib, '_collect_tlc_measured', side_effect=collect), \
              patch.object(legacy, 'ingest', side_effect=lambda p: ingest(p, self.root)), \
              patch('platform.machine', return_value='x86_64'), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -1228,14 +1229,14 @@ class RecordsTest(unittest.TestCase):
         def run_tlcbase(root, out_path, collector):
             args = argparse.Namespace(workers='1', missing=False, out=str(out_path),
                                       timeout=60, slice='', tlc_repetitions=3)
-            with patch.object(bench, 'tlcbase_models', return_value={'M': model}), \
+            with patch.object(tlcbase, 'tlcbase_models', return_value={'M': model}), \
                  patch.object(bench_machine, 'machine_desc', return_value=f'{platform.machine()} SA5.4XLARGE32'), \
                  patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'v'}), \
                  patch.object(bench_machine, 'jvm_info', return_value={}), \
                  patch.object(baselines, 'cached_tlc',
                               side_effect=lambda m, w, fn, **kw: cached_tlc(m, w, fn, root=root, version='v',
                                                                             instance='SA5.4XLARGE32', **kw)), \
-                 patch.object(tlcbase, '_collect_tlc_measured', side_effect=collector) as mocked, \
+                 patch.object(tlcbase_lib, '_collect_tlc_measured', side_effect=collector) as mocked, \
                  patch.object(legacy, 'ingest', side_effect=lambda p: ingest(p, root)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 bench.cmd_tlcbase(args)
@@ -1285,14 +1286,15 @@ class RecordsTest(unittest.TestCase):
     def test_tlcbase_missing_ignores_stale_raw_history_shortcut(self):
         import argparse
         import bench
+        from benchmarking.commands import tlcbase
         path = self.root / 'old-baseline.json'
         path.write_text(json.dumps({'kind': 'tlc-baseline', 'models': {
             'M': {'runs': {'1': {'result': 'success', 'wall_s': 123}}}}}))
         model = {**self.model, 'source': 'fixture', 'tlc': {}}
         a = argparse.Namespace(workers='1', missing=True, collect=True, out=str(path), force=False, timeout=1, slice='')
         raw = {'result': 'success', 'distinct': 1, 'wall_s': 7, 'cpu_s': 8, 'maxrss_mib': 10}
-        with patch.object(bench, 'tlcbase_models', return_value={'M': model}), patch.object(bench_machine, 'jvm_info', return_value={}), \
-             patch.object(bench_machine, 'git_commit', return_value='fixture'), patch.object(bench, 'tlc_measured', return_value=raw) as collect:
+        with patch.object(tlcbase, 'tlcbase_models', return_value={'M': model}), patch.object(bench_machine, 'jvm_info', return_value={}), \
+             patch.object(bench_machine, 'git_commit', return_value='fixture'), patch.object(tlcbase, 'tlc_measured', return_value=raw) as collect:
             bench.cmd_tlcbase(a)
         self.assertEqual(collect.call_count, 1)
         self.assertEqual(json.loads(path.read_text())['models']['M']['runs']['1']['wall_s'], 7)
@@ -1372,14 +1374,14 @@ class RecordsTest(unittest.TestCase):
             def fake_measured(m, w, t, **mkw):
                 calls.append((m['id'], w, t, mkw))
                 return {'result': 'success', 'distinct': 5, 'wall_s': 1.0, 'cpu_s': 1.0, 'maxrss_mib': 10.0}
-            with patch.object(bench, 'tlcbase_models', return_value=models), \
-                 patch.object(tlcbase, '_suite_timeouts', return_value=suite_timeouts), \
+            with patch.object(tlcbase, 'tlcbase_models', return_value=models), \
+                 patch.object(tlcbase, 'manifest_timeouts', return_value=suite_timeouts), \
                  patch.object(baselines, 'stored_baseline', side_effect=lookup), \
                  patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'v', 'short': 'v'}), \
                  patch.object(bench_machine, 'machine_desc', return_value=f'{platform.machine()} SA5.4XLARGE32'), \
                  patch.object(bench_machine, 'jvm_info', return_value={}), \
                  patch.object(bench_machine, 'git_commit', return_value='fixture'), \
-                 patch.object(bench, 'tlc_measured', side_effect=fake_measured), \
+                 patch.object(tlcbase, 'tlc_measured', side_effect=fake_measured), \
                  patch.object(legacy, 'ingest'), \
                  contextlib.redirect_stdout(io.StringIO()) as buf:
                 bench.cmd_tlcbase(a)
@@ -1430,7 +1432,7 @@ class RecordsTest(unittest.TestCase):
                                   force=False, timeout=1800, slice='', tlc_repetitions=1)
         real_cached = baselines.cached_tlc
         real_ingest = legacy.ingest
-        with patch.object(bench, 'tlcbase_models', return_value=models), \
+        with patch.object(tlcbase, 'tlcbase_models', return_value=models), \
              patch.object(bench_machine, 'machine_desc', return_value=f'{platform.machine()} SA5.4XLARGE32'), \
              patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'v', 'short': 'v'}), \
              patch.object(bench_machine, 'jvm_info', return_value={}), \
@@ -1438,7 +1440,7 @@ class RecordsTest(unittest.TestCase):
              patch.object(baselines, 'cached_tlc',
                           side_effect=lambda m, w, fn, **kw: real_cached(m, w, fn, root=self.root, version='v',
                                                                          instance='SA5.4XLARGE32', **kw)), \
-             patch.object(tlcbase, '_collect_tlc_measured', side_effect=lambda m, w, t, *_: dict(outcomes[m['id']])), \
+             patch.object(tlcbase_lib, '_collect_tlc_measured', side_effect=lambda m, w, t, *_: dict(outcomes[m['id']])), \
              patch.object(legacy, 'ingest', side_effect=lambda p: real_ingest(p, self.root)), \
              contextlib.redirect_stdout(io.StringIO()):
             bench.cmd_tlcbase(args)

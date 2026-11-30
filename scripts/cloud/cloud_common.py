@@ -8,6 +8,7 @@ import contextlib, dataclasses, datetime, hashlib, http.client, json, os, re, sh
 
 from tlxlib import ROOT, git, fmt_secs
 from cloud import deadline as request_deadline
+from benchmarking.records import same_revision
 KEY_FILE = os.path.expanduser("~/.ssh/tlx-verify")
 INFRA_FAIL = 3
 
@@ -908,6 +909,7 @@ def rust_tarball_url(toolchain, arch):
 
 # --- The launched machine ------------------------------------------------------
 
+
 def over_ssh(cmd):
     """Whether `cmd` reaches the instance over ssh: ssh(1), rsync over ssh
     (`-e` carries the transport) or git over an ssh:// remote. Every other
@@ -1106,6 +1108,7 @@ def direct_public_ip():
 
 
 # --- Setup, verification, results ------------------------------------------------
+
 
 def run_bg(fn, name, errors, timings):
     """Run `fn()` (returns a status line or None) in a thread; record its
@@ -1457,6 +1460,16 @@ def fetch_results(m, logdir, local_dir, quiet=False, deadline=None):
 # evidence, never a result to record.
 VERDICT_EXITS = (0, 1, 2)
 
+#: Where a launch writes its result directory, relative to the checkout root.
+BENCH_RESULTS = ('target', 'bench')
+
+
+def bench_results_dir(root=ROOT):
+    """`root/target/bench`: where `cloud_verify.py --bench` leaves each launch's
+    result directory and its receipt."""
+    from pathlib import Path
+    return Path(root).joinpath(*BENCH_RESULTS)
+
 
 def is_verdict_exit(code):
     """True when `code` is a status a completed benchmark suite produces: the
@@ -1465,10 +1478,14 @@ def is_verdict_exit(code):
 
 
 def same_rev(a, b):
-    """Two spellings of one revision: a short hash and its full hash match, and
-    a `-dirty` suffix and the revision it names match."""
-    a, b = str(a or "").split("-dirty")[0], str(b or "").split("-dirty")[0]
-    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
+    """Two spellings of one revision (the store's one rule, `records.same_revision`).
+
+    Strict: a `-dirty` spelling names an unpushed working tree and never
+    authorizes a clean launch or a clean binary pin. The base-commit form is
+    reserved for the suite history, whose `commit` appends `-dirty` to the
+    runner commit a launch's receipt pins.
+    """
+    return same_revision(str(a or ""), str(b or ""))
 
 
 def read_receipt(directory):
@@ -1555,7 +1572,23 @@ def receipt_problem(receipt, rev, bench_bins=(), exit_code=0, bench=None):
     return None
 
 
-def select_bench_receipt(directory, rev, bench_bins=(), exit_code=0, bench=None):
+def receipt_names(directory):
+    """The result-directory names under `directory` right now.
+
+    A launch gets a fresh time-stamped directory of its own
+    (`cloud/setup.local_dir`), so the names present before it starts are exactly
+    the earlier invocations' receipts: one of those must never authorize this
+    run (`HARNESS-06`). A resumed campaign re-issues the same command (a
+    0-missing launch writes no history file, so its name is not taken), and
+    without this the previous no-op's receipt would either double the match or
+    stand in for a run that wrote none.
+    """
+    from pathlib import Path
+    path = Path(directory)
+    return frozenset(entry.name for entry in path.iterdir() if entry.is_dir()) if path.is_dir() else frozenset()
+
+
+def select_bench_receipt(directory, rev, bench_bins=(), exit_code=0, bench=None, exclude=()):
     """The one result directory under `directory` whose receipt authorizes the
     benchmark run of `rev` with `bench_bins` that exited `exit_code`, as
     `(path, receipt, problem)`. `bench` optionally names the exact remote bench
@@ -1564,9 +1597,15 @@ def select_bench_receipt(directory, rev, bench_bins=(), exit_code=0, bench=None)
     receipt, or its results did not come back) and more than one match (two
     concurrent runs of the same revision and arguments) both authorize nothing:
     the caller must refuse instead of guessing by mtime (HARNESS-06). `problem`
-    is None exactly when a unique directory was found."""
+    is None exactly when a unique directory was found. `exclude` names the
+    result directories that were already there before this invocation (see
+    `receipt_names`): a stale PASS left by an earlier resumed campaign never
+    authorizes a run that measured nothing (`HARNESS-06`)."""
+    excluded = frozenset(exclude)
     matches = []
     for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+        if name in excluded:
+            continue
         path = os.path.join(directory, name)
         if not os.path.isdir(path):
             continue

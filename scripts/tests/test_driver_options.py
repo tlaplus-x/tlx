@@ -51,6 +51,13 @@ PARSER_OWNERS = {"bench": os.path.join("benchmarking", "cli.py")}
 CONSUMER_OWNERS = {
     "cloud_verify": [os.path.join("cloud", "setup.py"), os.path.join("cloud", "remote.py"),
                      os.path.join("cloud", "session.py")],
+    # `scripts/bench.py` is now only a parser and dispatcher: each subcommand's
+    # option reads live in its pass module under `benchmarking/`.
+    "bench": [os.path.join("benchmarking", "commands", name + ".py")
+              for name in ("run", "ab", "layout", "history", "tlcbase", "scale")]
+             + [os.path.join("benchmarking", name + ".py")
+                for name in ("suite_run", "suite_track", "bench_suite", "bench_disk", "bench_profile",
+                             "bench_ttfr", "bench_liveness", "bench_smoke", "release", "tlcbase")],
 }
 
 
@@ -185,9 +192,8 @@ def _module_tree(dotted):
 def _module_attribute(tree, attribute):
     """The FunctionDef a module's attribute names: a def in it, or a name it re-exports.
 
-    ``bench.tlx`` is the first shape. ``bench.run_bench`` is the second: a pass in
-    ``scripts/benchmarking/commands/`` calls its collaborators through the entry
-    point module, which imports them, so the attribute names the owning module's def.
+    ``bench_cli.build_parser`` is the first shape; a name the entry point imports
+    from the module that defines it (``bench_cli.build_parser``) is the second.
     """
     defs = _function_defs(tree)
     if attribute in defs:

@@ -5,6 +5,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import bench
+from benchmarking import machine as bench_machine
+from benchmarking import tlcbase
+from benchmarking.commands import tlcbase as tlcbase_pass
 from cloud import cloud_common as common
 import cloud_verify as cloud
 import tlc
@@ -248,13 +251,13 @@ class LocalGuards(unittest.TestCase):
     def test_measured_tlc_keeps_the_jvm_default_heap(self):
         # The collected baselines and the oracle measure TLC at the JVM's
         # default heap; `tlc_heap`'s 4 GB local default must not reach them.
-        self.assertEqual(bench.measured_jvm_options([]), [tlxlib.TLC_JVM_DEFAULT_HEAP])
-        cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [bench.TLC_MS_PROP, *bench.measured_jvm_options([])]))
+        self.assertEqual(tlcbase.measured_jvm_options([]), [tlxlib.TLC_JVM_DEFAULT_HEAP])
+        cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [tlcbase.TLC_MS_PROP, *tlcbase.measured_jvm_options([])]))
         self.assertEqual([x for x in cmd if x.startswith("-Xmx")], [])
         # An explicitly measured heap wins, and then carries no default-heap marker.
-        self.assertEqual(bench.measured_jvm_options(["-Xmx6g"]), ["-Xmx6g"])
-        self.assertEqual(bench.measured_jvm_options(["-Xmx6g"], default_heap=False), ["-Xmx6g"])
-        cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [bench.TLC_MS_PROP, *bench.measured_jvm_options(["-Xmx6g"])]))
+        self.assertEqual(tlcbase.measured_jvm_options(["-Xmx6g"]), ["-Xmx6g"])
+        self.assertEqual(tlcbase.measured_jvm_options(["-Xmx6g"], default_heap=False), ["-Xmx6g"])
+        cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [tlcbase.TLC_MS_PROP, *tlcbase.measured_jvm_options(["-Xmx6g"])]))
         self.assertEqual([x for x in cmd if x.startswith("-Xmx")], ["-Xmx6g"])
 
     def test_tlcbase_measures_at_the_default_heap_under_one_key(self):
@@ -268,8 +271,8 @@ class LocalGuards(unittest.TestCase):
         keys = []
         with patch.object(benchmarking.baselines, "cached_tlc",
                           side_effect=lambda m, w, collect, **kw: keys.append(m) or {"wall_s": 1, "result": "success"}):
-            bench.tlc_measured(model, 1, 10)
-            bench.tlc_measured(model, 1, 10, jvm_extra=["-Xmx6g"])
+            tlcbase.tlc_measured(model, 1, 10)
+            tlcbase.tlc_measured(model, 1, 10, jvm_extra=["-Xmx6g"])
         self.assertNotIn("measurement_constraints", keys[0])
         self.assertEqual(keys[1]["measurement_constraints"], ["-Xmx6g"])
         self.assertNotIn(tlxlib.TLC_JVM_DEFAULT_HEAP, json.dumps(keys))
@@ -282,10 +285,10 @@ class LocalGuards(unittest.TestCase):
             raw = {"result": "success", "distinct": 1, "wall_s": 7, "cpu_s": 8, "maxrss_mib": 10}
             a = argparse.Namespace(workers="1", missing=False, collect=True, out=out, force=False, timeout=1, slice="")
             from benchmarking import bench_records
-            with patch.object(bench, "tlcbase_models", return_value={"M": model}), \
-                 patch.object(bench.bench_machine, "jvm_info", return_value={}), \
-                 patch.object(bench.bench_machine, "git_commit", return_value="fixture"), \
-                 patch.object(bench, "tlc_measured", return_value=raw), \
+            with patch.object(tlcbase_pass, "tlcbase_models", return_value={"M": model}), \
+                 patch.object(bench_machine, "jvm_info", return_value={}), \
+                 patch.object(bench_machine, "git_commit", return_value="fixture"), \
+                 patch.object(tlcbase_pass, "tlc_measured", return_value=raw), \
                  patch.object(bench_records, "ingest"):
                 bench.cmd_tlcbase(a)
             with open(out) as stream:

@@ -2,23 +2,21 @@
 
 `benchmarking/cli.py` owns the parser and `scripts/bench.py` dispatches; the
 pass this subcommand runs lives here, so the command line and the execution it
-requests are separate responsibilities (CODE-03). The shared helpers
-(`bench.tlx`, `bench.mode_args`, `bench.HISTORY`) are reached through the entry
-point module, the namespace a test replaces one in, the way
-`bench_profile`/`bench_ttfr` do (HARNESS-03: the entry point publishes itself
-under its import name, so that lookup is the running module and not a second
-copy of it).
+requests are separate responsibilities (CODE-03). The runners and history-file
+helpers come from their library owner (`benchmarking/runner.py`), so the pass
+imports no entry point (HARNESS-03).
 """
 import json, os, statistics, sys, tempfile, time
 
 from benchmarking import models as bench_models, machine as bench_machine
 from benchmarking import bench_budget
+from benchmarking import runner
+from benchmarking.report import TLC_MODE, counts_check, ok_result
 from tlxlib import ROOT
 
 
 def cmd_run(a):
-    import bench
-    with bench.build_release("tlx-bench-") as binary:
+    with runner.build_release("tlx-bench-") as binary:
         run_bench(a, binary)
 
 
@@ -27,10 +25,9 @@ def sample_problem(r, ref, *, mode, workers, asymmetric_symmetry=False):
     reference result `ref` (bench.counts_check), '' when it agrees or the
     comparison is not conclusive. The sample is seen with exactly the fields
     the aggregate record has always carried."""
-    import bench
     sample = {k: r.get(k) for k in ("result", "distinct", "compatibility")}
     sample.update(mode=mode, workers=workers, compatibility=r.get("compatibility", mode == "tlc"))
-    return "" if bench.counts_check(sample, ref, asymmetric_symmetry=asymmetric_symmetry) is not False \
+    return "" if counts_check(sample, ref, asymmetric_symmetry=asymmetric_symmetry) is not False \
         else "result or distinct differs from TLC"
 
 
@@ -39,7 +36,6 @@ def run_problems(rs, ref, *, mode, workers, asymmetric_symmetry=False):
     (reported to the user unprefixed, as before) and, named by position, any
     earlier sample whose problem differs from it — a mismatch of an earlier
     sample is never erased by a later agreeing one."""
-    import bench
     if not rs:
         return []
     kw = {"mode": mode, "workers": workers, "asymmetric_symmetry": asymmetric_symmetry}
@@ -50,7 +46,6 @@ def run_problems(rs, ref, *, mode, workers, asymmetric_symmetry=False):
 
 
 def run_bench(a, binary):
-    import bench
     if a.external:
         sel = bench_models.external_selection(a.external, a.models)
         if not sel:
@@ -73,8 +68,8 @@ def run_bench(a, binary):
             if not all(os.path.isfile(d[k][p]) for p in ("tla", "cfg")):
                 sys.exit(f"missing stress model {k}; run scripts/fetch-deps.sh and scripts/fetch-external.py --repos tlaplus-tests")
     cores = os.cpu_count() or 1
-    out = a.out or os.path.join(bench.HISTORY, f"{bench_machine.git_commit()}.json")
-    hist = bench.read_json(out, {})
+    out = a.out or os.path.join(runner.HISTORY, f"{bench_machine.git_commit()}.json")
+    hist = runner.read_json(out, {})
     hist.update({"commit": bench_machine.git_commit(), "date": time.strftime("%Y-%m-%d %H:%M:%S"), "machine": bench_machine.machine_desc()})
     runs = hist.setdefault("runs", {})
     # TLC once per model and worker count (models recur across tiers; with
@@ -98,12 +93,12 @@ def run_bench(a, binary):
             m = d[k]
             if a.tlc:
                 for w in sorted(set(tlc_workers) | ({1} if m.get("asymmetric_symmetry") else set())):
-                    key = f"{t}:{k}:{bench.TLC_MODE}:{w}w"
+                    key = f"{t}:{k}:{TLC_MODE}:{w}w"
                     if (k, w) not in tlc_done:
                         load0 = os.getloadavg()[0]
-                        r = bench.tlc(m, w, a.tlc_timeout or a.timeout)
+                        r = runner.tlc(m, w, a.tlc_timeout or a.timeout)
                         tlc_done[k, w] = {
-                            "model": k, "mode": bench.TLC_MODE, "workers": w,
+                            "model": k, "mode": TLC_MODE, "workers": w,
                             "content_digest": r.get("content_digest"), "tlc_version": r.get("tlc_version"), "date": r.get("date"),
                             "baseline_id": r.get("baseline_id"), "measurement_revision": r.get("measurement_revision"),
                             "walls": [r["wall_s"]], "min": r["wall_s"], "median": r["wall_s"], "cpu": [r.get("cpu_s")],
@@ -119,7 +114,7 @@ def run_bench(a, binary):
                     save()
             # The reference of the counts check: TLC on this machine (1 worker,
             # else the fewest workers that finished), else the oracle.
-            ref = next((r for r in (tlc_done.get((k, w)) for w in ([1] if m.get("asymmetric_symmetry") else sorted({1, *tlc_workers}))) if r and bench.ok_result(r)), None) or m["tlc"] or None
+            ref = next((r for r in (tlc_done.get((k, w)) for w in ([1] if m.get("asymmetric_symmetry") else sorted({1, *tlc_workers}))) if r and ok_result(r)), None) or m["tlc"] or None
             for mode in modes:
                 for w in sorted({min(w, cores) for w in workers}):
                     key = f"{t}:{k}:{mode}:{w}w"
@@ -130,7 +125,7 @@ def run_bench(a, binary):
                     from benchmarking.measurement import cache_environment
                     with cache_environment(getattr(a, 'isolate_cache', False)) as (cache_env, cache):
                         for _ in range(a.repeat):
-                            rs.append(bench.tlx(m, bench.mode_args(mode, w, m, exe=binary), a.timeout, exe=binary, env=cache_env or None))
+                            rs.append(runner.tlx(m, runner.mode_args(mode, w, m, exe=binary), a.timeout, exe=binary, env=cache_env or None))
                             if rs[-1].get("result") == "timeout":
                                 break
                         walls = [r["wall_s"] for r in rs]
@@ -145,14 +140,14 @@ def run_bench(a, binary):
                             "expected_distinct": m["tlc"].get("distinct"),
                             "load": [round(load0, 2), round(os.getloadavg()[0], 2)],
                         }
-                        from benchmarking.bench_suite import sample_record
+                        from benchmarking.suite import sample_record
                         rec["samples"] = [sample_record(r) for r in rs]
                         if a.stats:
                             with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
                                 path = f.name
-                            bench.tlx(m, bench.mode_args(mode, w, m, binary) + ["-stats", f"json={path}"], a.timeout, exe=binary, env=cache_env or None)
+                            runner.tlx(m, runner.mode_args(mode, w, m, binary) + ["-stats", f"json={path}"], a.timeout, exe=binary, env=cache_env or None)
                             try:
-                                rec["stats"] = bench.read_json(path)
+                                rec["stats"] = runner.read_json(path)
                             except (OSError, ValueError):
                                 pass
                             os.unlink(path)

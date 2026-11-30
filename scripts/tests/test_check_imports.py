@@ -129,10 +129,13 @@ class PartialTree(unittest.TestCase):
         })), [])
 
     def test_a_tree_holding_one_member_reports_the_stale_cluster(self):
-        found = check_imports.problems_in(tree({
+        # The declaration is synthetic: the real tree no longer holds this
+        # cluster, and a partial fixture must still report a declared cluster it
+        # only half contains as stale.
+        found = problems({
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
             "scripts/benchmarking/bench_suite.py": "VALUE = 1\n",
-        }))
+        }, cluster("bench", "benchmarking.bench_suite"))
         self.assertEqual(len(found), 1, found)
         self.assertIn("stale cycle declaration for bench", found[0])
 

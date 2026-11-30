@@ -2,7 +2,10 @@
 
 from benchmarking import baselines as bench_baselines, legacy as bench_legacy
 from benchmarking import models as bench_models, machine as bench_machine
+from benchmarking import runner
+from benchmarking.commands import ab as ab_pass
 from benchmarking.records import normal_exits
+from tlxlib import ROOT
 import contextlib
 import io
 import json
@@ -12,8 +15,6 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-
-import bench
 
 
 class ABStats(unittest.TestCase):
@@ -26,7 +27,7 @@ class ABStats(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'stats.json'
             path.write_text(json.dumps(stats))
-            row = bench.run_stats(path)
+            row = ab_pass.run_stats(path)
         self.assertEqual(row['raw_stats'], stats)
         self.assertEqual(row['region_evals'], 8)
         self.assertEqual(row['regions_by_var'], {'x': 5})
@@ -43,9 +44,9 @@ class ABStats(unittest.TestCase):
                 checkpoints.append(Path(args.out + '.partial.json').exists())
                 return dict(result='success', distinct=1, wall_s=1, cpu_s=1, maxrss_mib=1)
             res = {('A', 'main'): [], ('A', 'new'): []}
-            with patch.object(bench, 'tlx', side_effect=run), patch.object(bench_models, 'bench_flags', return_value=[]), \
+            with patch.object(runner, 'tlx', side_effect=run), patch.object(bench_models, 'bench_flags', return_value=[]), \
                  contextlib.redirect_stdout(io.StringIO()):
-                bench._ab_samples(args, [('main', '/main'), ('new', '/new')], ['A'], {'A': {}},
+                ab_pass._ab_samples(args, [('main', '/main'), ('new', '/new')], ['A'], {'A': {}},
                                   {'main': [], 'new': []}, {'main': {}, 'new': {}}, res, str(sf))
             self.assertEqual(checkpoints, [False, True])
             checkpoint = json.loads(Path(args.out + '.partial.json').read_text())
@@ -67,11 +68,11 @@ class ABStats(unittest.TestCase):
                     with patch.object(bench_baselines, 'find_baseline', return_value={'id': 'test'}), \
                          patch.object(bench_baselines, 'raw_baseline', return_value=oracle), \
                          patch.object(bench_legacy, 'ingest'), \
-                         patch.object(bench, 'load_tlc_baseline', return_value=({}, {('A', 1): oracle})), \
-                         patch.object(bench, 'history_path', side_effect=lambda x: x), \
+                         patch.object(ab_pass, 'load_tlc_baseline', return_value=({}, {('A', 1): oracle})), \
+                         patch.object(runner, 'history_path', side_effect=lambda x: x), \
                          patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'test'}), \
                          contextlib.redirect_stdout(io.StringIO()) as output:
-                        bench._ab_summary(args, [('main', '/main'), ('new', '/new')], ['A'], {'A': {}},
+                        ab_pass._ab_summary(args, [('main', '/main'), ('new', '/new')], ['A'], {'A': {}},
                                           ['-compile', '-workers', '1'], {}, res)
                     evidence = json.loads(Path(args.out).read_text())
                     row = evidence['summary']['A#new']
@@ -101,15 +102,15 @@ class ABStats(unittest.TestCase):
                 self.assertEqual(result['result'], verdict)
                 res = {('A', 'main'): [], ('A', 'new'): []}
                 bins = [('main', '/main'), ('new', '/new')]
-                with patch.object(bench, 'tlx', return_value=result), \
+                with patch.object(runner, 'tlx', return_value=result), \
                      patch.object(bench_models, 'bench_flags', return_value=[]), \
                      patch('benchmarking.baselines.find_baseline', return_value=None), \
                      patch('benchmarking.legacy.ingest'), \
                      contextlib.redirect_stdout(io.StringIO()):
-                    bench._ab_samples(args, bins, ['A'], {'A': {}},
+                    ab_pass._ab_samples(args, bins, ['A'], {'A': {}},
                                       {'main': [], 'new': []}, {'main': {}, 'new': {}},
                                       res, str(Path(directory) / 'stats.json'))
-                    bench._ab_summary(args, bins, ['A'], {'A': {}}, [], {}, res)
+                    ab_pass._ab_summary(args, bins, ['A'], {'A': {}}, [], {}, res)
                 evidence = json.loads(Path(args.out).read_text())
                 row = evidence['summary']['A#new']
                 self.assertEqual(evidence['runs']['A#new'][0]['exit'], exit_code)
@@ -118,7 +119,7 @@ class ABStats(unittest.TestCase):
                 self.assertEqual(row['cpu_ratio_median'], 1 if complete else None)
 
     def test_normal_exit_mapping_matches_cli_source(self):
-        source = (Path(bench.ROOT) / 'crates/tlx-cli/src/report.rs').read_text()
+        source = (Path(ROOT) / 'crates/tlx-cli/src/report.rs').read_text()
         constants = {name: int(value) for name, value in re.findall(
             r'pub\(crate\) const (EXIT_\w+): u8 = (\d+);', source)}
         self.assertEqual(normal_exits(), {

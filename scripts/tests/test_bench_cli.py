@@ -12,11 +12,11 @@ with the generic "table is now the fixed docs/performance.md" line and no
 diagnostic, so `bench.py table --models X` looked like it had measured X.
 
 The entry point dispatches; the pass of a subcommand lives in
-`scripts/benchmarking/commands/` (run, ab, layout) and reaches its collaborators
-through the entry point module. So the entry point has to be one module also when
-a pass imports it, and moving a pass must not change the argv, the refusal or the
-exit status the entry point produces -- both are checked below as real children
-with the complete command kept (HARNESS-03, HARNESS-22).
+`scripts/benchmarking/commands/` (run, ab, layout) and reaches its shared runners
+through the library owner `benchmarking/runner.py`, never back through the
+entrypoint. Moving a pass must not change the argv, the refusal or the exit
+status the entry point produces -- both are checked below as real children with
+the complete command kept (HARNESS-03, HARNESS-22).
 """
 
 import argparse
@@ -33,6 +33,7 @@ import unittest
 from unittest import mock
 
 import bench
+from benchmarking import runner
 from benchmarking import bench_records
 from benchmarking import bench_smoke
 from benchmarking import cli, legacy as bench_legacy
@@ -365,16 +366,14 @@ class MovedPassesThroughTheEntryPoint(unittest.TestCase):
                 self.assertNotIn("PASS", result.stdout)
 
 
-class OneEntrypointModuleIdentity(unittest.TestCase):
-    """The entry point is one module, also when a pass imports it (HARNESS-03).
+class SharedRunnerOwner(unittest.TestCase):
+    """A pass reaches its collaborators through a library, not the entry point.
 
-    A pass reaches its collaborators through the entry point module
-    (`bench.tlx`), the way bench_profile/bench_ttfr/bench_suite do, so that name
-    must resolve to the running entry point. Running as a script the entry point
-    is `__main__`: without publishing itself under its import name, the pass's
-    first `import bench` loads a second, identical copy of every global — the
-    duplicate module identity HARNESS-03 names, and the namespace a test patches
-    a pass in through stops being the one the pass reads.
+    The shared runners and history-file helpers have one owner,
+    `benchmarking/runner.py`; a pass importing `bench` back would be the import
+    cycle `scripts/check_imports.py` refuses (HARNESS-03). Running the entry
+    point as a script, the module named `bench` is therefore never loaded: the
+    entry point is `__main__` and nothing imports it under its import name.
     """
 
     # (argv, the pass module it enters) for every pass the entry point dispatches
@@ -389,21 +388,18 @@ class OneEntrypointModuleIdentity(unittest.TestCase):
              (("scale-report", "nosuch"), "benchmarking.commands.scale",
               "no (unique) history file for nosuch")]
 
-    def test_a_pass_reaches_the_running_entry_point_not_a_second_copy(self):
-        # `ab --models A` enters the A/B pass (whose first statement imports
-        # `bench`) and is then refused for the missing --bin: the pass ran, and
-        # the probe needs no binary. Known-bad before the entry point published
-        # itself: this same run reported `import time: ... | bench`.
+    def test_a_pass_reaches_a_library_not_a_second_copy_of_the_entry_point(self):
         for argv, pass_module, message in self.MOVED:
             with self.subTest(argv=argv):
                 result, imported = entry_point_imports(list(argv))
                 self.assertEqual(result.returncode, 1, f"{result.command}: {result.stderr[-400:]}")
                 self.assertIn(message, result.stderr, result.command)
-                # The control: the pass the case names really ran, so its own
-                # `import bench` did happen and would show up below.
+                # The control: the pass the case names really ran.
                 self.assertIn(pass_module, imported, f"{result.command}: import probe reported {imported[:5]}")
+                self.assertIn("benchmarking.runner", imported,
+                              f"{result.command}: the pass did not reach the shared runner library")
                 self.assertNotIn("bench", imported,
-                                 f"{result.command}: the pass imported a second copy of the entry point")
+                                 f"{result.command}: a pass imported the entry point back (HARNESS-03)")
 
 
 class TlcbaseMergeSlices(unittest.TestCase):
@@ -437,7 +433,7 @@ class TlcbaseMergeSlices(unittest.TestCase):
         out = self.dir / "merged.json"
         a = argparse.Namespace(inputs=[str(p) for p in inputs], out=str(out), set=[])
         tlcbase.cmd_tlcbase_merge(a)
-        return bench.read_json(str(out))
+        return runner.read_json(str(out))
 
     def test_differing_worker_headers_merge_into_their_union(self):
         one = self.lane("one.json", {"A": {"runs": {"1": {"result": "success", "wall_s": 5.0}}}}, [1])
@@ -482,14 +478,14 @@ class HistoryPathResolution(unittest.TestCase):
     would silently report a fraction of the corpus.
     """
 
-    fmt = staticmethod(bench.history_path)
+    fmt = staticmethod(runner.history_path)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.addCleanup(setattr, bench, "HISTORY", bench.HISTORY)
-        bench.HISTORY = str(self.dir)
+        self.addCleanup(setattr, runner, "HISTORY", runner.HISTORY)
+        runner.HISTORY = str(self.dir)
 
     def touch(self, *names):
         for name in names:

@@ -22,12 +22,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import bench
+from benchmarking import runner
 from benchmarking import bench_budget
 from benchmarking import bench_disk
 from benchmarking import bench_profile
 from benchmarking import models
-from benchmarking.commands import tlcbase
+from benchmarking import tlcbase as tlcbase_lib
 import testkit
 import tlc
 import tlxlib
@@ -337,7 +337,7 @@ class ReapRepeatedTlc(testkit.GuardedTestCase):
 
     def collect(self, *args, timeout=30):
         with patch.object(tlc, "tlc_cmd", return_value=[self.exe, *args]):
-            return bench._collect_tlc(self.model, 1, timeout)
+            return runner._collect_tlc(self.model, 1, timeout)
 
     def test_parallel_lanes_keep_their_own_cpu(self):
         # (Two lanes at once, each with its own known CPU burn: the sum of both
@@ -391,8 +391,8 @@ class StagedChild(testkit.GuardedTestCase):
             asked.append((m, args, exe))
             return [self.exe, "burn", "0.05", "0"]
 
-        with patch.object(bench, "tlx_cmd", command):
-            r = bench.tlx(self.model, ["-workers", "1"], 60)
+        with patch.object(runner, "tlx_cmd", command):
+            r = runner.tlx(self.model, ["-workers", "1"], 60)
         self.assertEqual((r["result"], r["exit"]), ("success", 0))
         self.assertGreater(r["cpu_s"], 0.03)  # this child's own usage
         seen = recorded(self.context)
@@ -463,8 +463,8 @@ class RootRelativeStaging(testkit.GuardedTestCase):
         environ.start()
         self.addCleanup(environ.stop)
         exe = child(self.tmp.name)
-        with patch.object(bench, "tlx_cmd", lambda m, args, binary: [exe, "burn", "0.02", "0"]):
-            r = bench.tlx(self.model, ["-workers", "1"], 60)
+        with patch.object(runner, "tlx_cmd", lambda m, args, binary: [exe, "burn", "0.02", "0"]):
+            r = runner.tlx(self.model, ["-workers", "1"], 60)
         self.assertEqual(r["result"], "success")
         seen = recorded(context)
         self.assertEqual(os.path.realpath(seen["cwd"]), os.path.realpath(self.root))
@@ -546,7 +546,7 @@ class TimeoutClassification(unittest.TestCase):
     def test_a_run_that_fails_slowly_is_not_a_timeout(self):
         failed = self.result(returncode=3, wall=200, stdout="Error: Invariant I is violated\n")
         with patch.object(bench_profile, "run_proc", return_value=failed), \
-             patch.object(bench, "tlx_cmd", return_value=["fake", "check"]):
+             patch.object(runner, "tlx_cmd", return_value=["fake", "check"]):
             r = bench_profile.run_one(self.model, [], 120, "fake")
         # (The classifier this replaces read any nonzero exit after the deadline
         # as a timeout; the child's own exit code is the measurement.)
@@ -554,16 +554,16 @@ class TimeoutClassification(unittest.TestCase):
 
     def test_a_run_killed_below_its_deadline_is_not_a_timeout(self):
         oom = self.result(returncode=-signal.SIGKILL, wall=200)
-        with patch.object(bench, "run_proc", return_value=oom), \
-             patch.object(bench, "tlx_cmd", return_value=["fake", "check"]):
-            r = bench.tlx(self.model, [], 120)
+        with patch.object(runner, "run_proc", return_value=oom), \
+             patch.object(runner, "tlx_cmd", return_value=["fake", "check"]):
+            r = runner.tlx(self.model, [], 120)
         self.assertNotEqual(r["result"], "timeout")
 
     def test_an_expired_deadline_is_kept_for_a_killed_run(self):
         expired = self.result(returncode=-signal.SIGKILL, wall=120, timed_out=True)
-        with patch.object(bench, "run_proc", return_value=expired), \
-             patch.object(bench, "tlx_cmd", return_value=["fake", "check"]):
-            r = bench.tlx(self.model, [], 120)
+        with patch.object(runner, "run_proc", return_value=expired), \
+             patch.object(runner, "tlx_cmd", return_value=["fake", "check"]):
+            r = runner.tlx(self.model, [], 120)
         self.assertEqual((r["result"], r["wall_s"]), ("timeout", 120))
 
 
@@ -609,18 +609,18 @@ class TlcCollectorArguments(testkit.GuardedTestCase):
         self.assertEqual(models.oracle_tlc_args({}), [])
 
     def test_bench_collect_tlc_passes_the_oracle_arguments(self):
-        with patch.object(bench, "run_proc", self.fake_proc), \
+        with patch.object(runner, "run_proc", self.fake_proc), \
              patch.object(tlc, "tlc_cmd", self.capture_tlc_cmd):
-            r = bench._collect_tlc(self.model, 1, 10)
+            r = runner._collect_tlc(self.model, 1, 10)
         self.assert_oracle_arguments()
         # A fresh `run --tlc` baseline needs this child's own peak RSS, not just
         # its CPU time, or the history row and the canonical baseline lose it.
         self.assertEqual(r["maxrss_mib"], measurement.rss_mib(RUSAGE))
 
     def test_tlcbase_measured_collector_passes_the_oracle_arguments(self):
-        with patch.object(bench, "run_proc", self.fake_proc), \
+        with patch.object(tlcbase_lib, "run_proc", self.fake_proc), \
              patch.object(tlc, "tlc_cmd", self.capture_tlc_cmd):
-            tlcbase._collect_tlc_measured(self.model, 1, 10)
+            tlcbase_lib._collect_tlc_measured(self.model, 1, 10)
         self.assert_oracle_arguments()
 
     def test_disk_collector_passes_the_oracle_arguments(self):

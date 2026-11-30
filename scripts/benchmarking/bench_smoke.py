@@ -5,6 +5,7 @@ paths and simulation. They use tiny state spaces and never write benchmark recor
 """
 
 from benchmarking import models as bench_models, machine as bench_machine
+from benchmarking import runner
 import tempdirs
 
 import os
@@ -48,7 +49,6 @@ def preflight(commands, fresh=None):
 
 
 def run(args):
-    import bench
     from benchmarking import bench_disk
     from benchmarking import bench_profile
     if args.cmd == 'layout' and args.models:
@@ -92,7 +92,7 @@ Next == x' = (x + 1) % 3
             elif args.cmd == 'profile':
                 result = bench_profile.run_one(model, flags, 10, binary)
             else:
-                result = bench.tlx(model, flags, 10, exe=binary)
+                result = runner.tlx(model, flags, 10, exe=binary)
             if result.get('result') != 'success':
                 raise ValueError(f"{args.cmd} {kind} smoke failed: {result}")
             print(f"PASS smoke {args.cmd} {kind}: {result['wall_s']:.3f}s", flush=True)

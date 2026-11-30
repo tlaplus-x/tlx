@@ -38,6 +38,9 @@ nonempty selection and no error, incomplete or mismatched model.
 """
 
 from benchmarking import models as bench_models, machine as bench_machine
+from benchmarking import runner
+from benchmarking.report import best
+from benchmarking.tlcbase import load_tlc_baseline
 import tempdirs
 
 import json, math, os, shutil, sys, tempfile, threading, time
@@ -202,7 +205,6 @@ def outcome(ms, out):
 
 
 def run(a):
-    import bench
     # (Absolute paths: scratch models run in another directory.)
     bins = {n: os.path.abspath(p) for n, p in (b.split("=", 1) for b in a.bin)}
     for name, path in bins.items():
@@ -211,7 +213,7 @@ def run(a):
     stats_bin = a.stats_bin or list(bins)[-1]
     base = {}
     if a.tlc_baseline:
-        _, runs = bench.load_tlc_baseline(a.tlc_baseline)
+        _, runs = load_tlc_baseline(a.tlc_baseline)
         base = {k: r for (k, w), r in runs.items() if w == 1}
     ms = models_of(a)
     if not ms:
@@ -229,7 +231,7 @@ def run(a):
     start = time.time()
 
     def tlc_time(k, m):
-        r = bench.tlc(m, 1, a.tlc_timeout)
+        r = runner.tlc(m, 1, a.tlc_timeout)
         return {**r, "source": "canonical TLC baseline"}
 
     once = set(a.once.split(","))
@@ -268,21 +270,21 @@ def run(a):
             cache = tempdirs.mkdtemp(prefix="tlx-ttfr-")
             try:
                 env = {"TLX_CACHE": cache}
-                cold = bench.tlx(m, args, cap, exe=path, env=env)
-                bench.wait_builds(cache)
+                cold = runner.tlx(m, args, cap, exe=path, env=env)
+                runner.wait_builds(cache)
                 once = name in a.once.split(",")
-                warm = [] if once or cold.get("result") == "timeout" else [bench.tlx(m, args, cap, exe=path, env=env)
+                warm = [] if once or cold.get("result") == "timeout" else [runner.tlx(m, args, cap, exe=path, env=env)
                                                                     for _ in range(a.warm if (tw or 99) < 5 else 1)]
-                bench.wait_builds(cache)
+                runner.wait_builds(cache)
                 metadata = {"content_digest": digest, "tlc_version": bench_machine.tla2tools_info().get("revision")}
-                r = {"cold": {**short(cold), **metadata}, "warm": {**short(bench.best(warm)), **metadata} if warm else {**short(cold), **metadata} if once else None, "warm_runs": [w.get("wall_s") for w in warm],
+                r = {"cold": {**short(cold), **metadata}, "warm": {**short(best(warm)), **metadata} if warm else {**short(cold), **metadata} if once else None, "warm_runs": [w.get("wall_s") for w in warm],
                      "same": all(same(x, t, m.get("tlc") or {}) for x in [cold, *warm] if x.get("result") != "timeout")}
                 worst = max(x.get("wall_s") or cap for x in [cold, *warm])
                 if name == stats_bin and tw and (cold.get("result") == "timeout" or worst >= a.near * tw):
                     sc = tempdirs.mkdtemp(prefix="tlx-ttfr-stats-")
                     sf = os.path.join(sc, "stats.json")
-                    s = bench.tlx(m, [*args, "-stats", f"json={sf}"], cap, exe=path, env={"TLX_CACHE": sc})
-                    bench.wait_builds(sc)
+                    s = runner.tlx(m, [*args, "-stats", f"json={sf}"], cap, exe=path, env={"TLX_CACHE": sc})
+                    runner.wait_builds(sc)
                     try:
                         ph = json.load(open(sf)).get("phases", {})
                         r["stats"] = {"wall_s": s.get("wall_s"), **{n: ph.get(key) for key, n in PHASES if ph.get(key) is not None},

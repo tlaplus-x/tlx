@@ -235,231 +235,27 @@ to tlx.
 """
 from benchmarking import measurement as bench_measure
 from benchmarking import models as bench_models, machine as bench_machine
-# load_records stays imported here: the A/B pass reads it through this module
-# (bench.load_records), which is the patch point its tests replace it at.
-from benchmarking.records import load_records  # noqa: F401
 from benchmarking import cli as bench_cli
-import tempdirs
-
 from benchmarking import bench_budget
+from benchmarking import runner
 
-import json, math, os, re, shutil, statistics, subprocess, sys, tempfile, time
+import os, shutil, subprocess, sys, tempfile
 
-from tlxlib import ROOT, TP, load_oracle, geomean, interp_args, run_proc, build_tlx
-HISTORY = os.path.join(ROOT, "bench", "history")
-from tlc import parse
+from tlxlib import ROOT, run_proc
 
 
-# Running as a script this module is `__main__`; the subcommand passes in
-# `benchmarking/commands/` reach the shared helpers through it (`bench.tlx`) and
-# a test patches a pass in through it, so publish it under its import name
-# first: without that, the first lazy `import bench` inside a pass would load a
-# second, identical copy of every global (HARNESS-03, duplicate module
-# identity).
-
-# Running as a script this module is `__main__`; the subcommand passes in
-# `benchmarking/commands/` reach the shared helpers through it (`bench.tlx`) and
-# a test patches a pass in through it, so publish it under its import name
-# first: without that, the first lazy `import bench` inside a pass would load a
-# second, identical copy of every global (HARNESS-03, duplicate module
-# identity).
-if __name__ == "__main__":
-    sys.modules.setdefault("bench", sys.modules[__name__])
-
-# The subcommand passes live in `benchmarking/commands/`, and their names stay
-# importable from here: this module is the namespace a pass reaches its
-# collaborators through and the surface the other bench_*.py modules read
-# (`bench.mode_args`, `bench.build_release`, `bench.HISTORY`).
-from benchmarking.commands.ab import (_ab_samples, _ab_summary, _ab_warmup_failure, cmd_ab,
-                                      measured_costs, run_stats)
+# This module parses the command line and dispatches a subcommand; the passes
+# live in `benchmarking/commands/` and the benchmark libraries. The runners and
+# history-file helpers they all share have one library owner
+# (`benchmarking/runner.py`), and no pass imports this entry point back
+# (HARNESS-03): `scripts/bench.py` is one module identity, not a namespace the
+# rest of the tree reaches through.
+from benchmarking.commands.ab import cmd_ab
 from benchmarking.commands.layout import cmd_layout
-from benchmarking.commands.run import cmd_run, run_bench, run_problems, sample_problem
-# The rendering, comparison and history-file helpers live in libraries of their
-# own now (benchmarking/report.py, benchmarking/commands/*.py); they stay
-# importable from here, because this module is the namespace the passes, the
-# drivers and the tests reach them through (`bench.counts_check`,
-# `bench.compare_runs`, `bench.load_tlc_baseline`, `bench.SCALE_KIND`) -- and the
-# name a test replaces one at, which is why the moved passes call them through
-# it too (HARNESS-03, duplicate module identity).
-from benchmarking.report import (INCOMPLETE, TIME_BUCKETS, TLC_MODE, best, compare_runs,
-                                 comparison_samples, counts_check, merge_rows, ok_result, parse_table,
-                                 render_row, report_markdown, scale_counts, scale_report, table_cells,
-                                 table_columns, table_header, upgrade_rows)
+from benchmarking.commands.run import cmd_run
 from benchmarking.commands.history import cmd_compare, cmd_history_report
-from benchmarking.commands.tlcbase import (TLCBASE_KIND, TLC_MS_PROP, _collect_tlc_measured, cmd_tlcbase,
-                                           cmd_tlcbase_merge, cmd_tlcbase_report, load_tlc_baseline,
-                                           measured_jvm_options, tlc_measured, tlc_mismatch, tlcbase_estimate,
-                                           tlcbase_models, tlcbase_slices, workers_list)
-from benchmarking.commands.scale import SCALE_KIND, cmd_scale, cmd_scale_report, run_scale, scale_runs
-
-
-def read_json(path, default=None):
-    """The JSON of `path`, or `default` when it is absent; the handle is always
-    closed (an unclosed `open()` is a ResourceWarning, and the drivers escalate
-    warnings to errors)."""
-    try:
-        with open(path) as stream:
-            return json.load(stream)
-    except FileNotFoundError:
-        return default
-
-
-def tlx_cmd(m, args, exe=None):
-    binary = exe or bench_machine.TLX
-    bench_machine.require_fresh(binary)
-    return bench_measure.check_argv(binary, m, args)
-
-
-@bench_budget.model_pass
-def tlx(m, args, timeout, exe=None, env=None, wrap=(), raw=False):
-    """One run of tlx (binary `exe`, default target/release/tlx; extra
-    environment `env`): the parsed result with wall and CPU time and the
-    peak resident memory (MiB). `wrap`: a command prefix (e.g. perf stat).
-
-    `raw`: also keep the child's exact output and exit code under `raw`, for a
-    run whose parsed verdict alone would hide a crash (bpa-abi: an exit-101
-    panic printed `unknown/None` and looked like a missing performance sample).
-    The child runs with `rusage=True`, which folds its stderr into stdout, so
-    `output` is the whole stream and `stderr` is kept only for callers that do
-    not use rusage."""
-    # (A model that writes files gets a scratch copy of its spec directory.)
-    exe = bench_measure.binary_path(exe)
-    with bench_measure.staged_run(m, "tlx-bench-") as (m, cwd, _):
-        p = run_proc([*wrap, *tlx_cmd(m, args, exe)], timeout, cwd=cwd, env=bench_measure.measured_env(env),
-                     rusage=True, raise_timeout=False, start_new_session=True)
-        # (The child's own deadline result: a run killed by anything else - the
-        # OOM killer - is not a timeout, and a run that failed at its own pace
-        # after the deadline is not one either.)
-        r = bench_measure.result_of(p, timeout)
-        if raw:
-            r["raw"] = {"output": p.stdout, "stderr": p.stderr, "exit": p.returncode}
-    ru = p.rusage
-    r["cpu_s"] = bench_measure.cpu_seconds(ru)
-    r["maxrss_mib"] = bench_measure.rss_mib(ru)
-    return r
-
-
-@bench_budget.model_pass
-def _collect_tlc(m, workers, timeout):
-    """One run of TLC on model `m` with `workers` (and the model's simulation
-    flags, seed 1): the parsed result with wall and CPU time and peak RSS.
-
-    The CPU time and peak RSS are this child's own wait4 usage. A process-wide
-    RUSAGE_CHILDREN delta around the call would fold in every other child
-    reaped meanwhile, and bench_ttfr runs its lanes in parallel (HARNESS-09)."""
-    from tlc import tlc_cmd
-    args = ["-config", m["cfg"], "-workers", str(workers)]
-    if m.get("flags"):
-        args += m["flags"] + ["-seed", "1"]
-    args += bench_models.oracle_tlc_args(m)
-    spec = os.path.abspath(m["tla"])
-    with bench_measure.staged_tlc_run(m) as (cwd, module):
-        cmd = tlc_cmd(spec, args, m.get("features") or (), module=module)
-        p = run_proc(cmd, timeout, cwd=cwd, rusage=True, raise_timeout=False, start_new_session=True)
-    r = bench_measure.result_of(p, timeout)
-    if not p.timed_out:
-        # (This child's own CPU and peak RSS; a timed-out run is recorded
-        # without them, as before: the record's usage is unmeasured rather
-        # than a partial number.)
-        r["cpu_s"] = bench_measure.cpu_seconds(p.rusage)
-        r["maxrss_mib"] = bench_measure.rss_mib(p.rusage)
-    return r
-
-
-def tlc(m, workers, timeout):
-    from benchmarking.baselines import cached_tlc
-    return cached_tlc(m, workers, lambda: _collect_tlc(m, workers, timeout))
-
-
-def mode_args(mode, workers, m, exe=None):
-    """Select the execution tier, including older A/B binaries."""
-    a = ["-workers", str(workers)]
-    if mode == "compile":
-        a.append("-compile")
-    elif mode == "tlc":
-        a.append("-tlc")
-    elif mode == "interp":
-        a += interp_args(exe or bench_machine.TLX)
-    return a + bench_models.bench_flags(m)
-
-
-def _lane_file(name):
-    """Per-slice TLC baseline file, named `<baseline>-lane<slice>.json`."""
-    return bool(re.search(r"-lane[^/]*\.json$", name))
-
-
-def history_path(x):
-    if os.path.exists(x):
-        return x
-    p = os.path.join(HISTORY, f"{x}.json")
-    if os.path.exists(p):
-        return p
-    cands = sorted(f for f in os.listdir(HISTORY) if f.startswith(x)) if os.path.isdir(HISTORY) else []
-    # A baseline may exist both as its canonical file and as per-slice lane files
-    # (`tlc-<ver>-lane<s>.json`). Prefer the canonical file, but never guess
-    # between lanes: several lane files matching one name stay an error.
-    primary = [f for f in cands if not _lane_file(f)]
-    cands = primary or cands
-    if len(cands) == 1:
-        return os.path.join(HISTORY, cands[0])
-    sys.exit(f"no (unique) history file for {x}")
-
-
-def cmd_tiers(a):
-    sel = bench_models.select(list(bench_models.TIERS), a.per_tier)
-    d = bench_models.oracle([k for ks in sel.values() for k in ks])
-    for t, ks in sel.items():
-        desc, modes, workers = bench_models.TIERS[t]
-        print(f"{t}: {desc}; modes {','.join(modes)}; workers {','.join(map(str, workers))}")
-        for k in ks:
-            wall = d[k]["tlc"].get("wall_s")
-            timing = f"{wall:8.2f}s" if wall is not None else "unmeasured"
-            print(f"  {k:<60} TLC {timing}  {d[k]['tlc'].get('distinct') or '-'} states")
-
-
-def build_release(prefix):
-    """build_tlx of the release binary (benchmarks never use the fast profile).
-    cloud_verify.py --bench runs this file with an older revision's tlxlib,
-    whose build_tlx has no `profile` and builds release by default."""
-    try:
-        return build_tlx(profile="release", prefix=prefix)
-    except TypeError:
-        return build_tlx(prefix=prefix)
-
-
-# A discarded run that builds the C library synchronously, so that the timed
-# runs after it find it in the cache.
-WARMUP_ENV = {"TLX_NATIVE_SYNC": "1"}
-
-
-def wait_builds(cache):
-    """Wait for the C builds still running in TLX_CACHE directory `cache`
-    (started by a tlx run that has exited): each holds the advisory lock of
-    its slot's build.lock (tlx-native/src/build.rs)."""
-    import fcntl
-    for d, _, files in os.walk(cache):
-        if "build.lock" in files:
-            with open(os.path.join(d, "build.lock"), "a") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def tlx_cold(m, args, timeout, exe=None, env=None):
-    """One run of tlx with an empty TLX_CACHE (as a user's first run), then
-    waiting for its background C build outside the measured time."""
-    cache = tempdirs.mkdtemp(prefix="tlx-bench-cold-")
-    try:
-        r = tlx(m, args, timeout, exe=exe, env={**(env or {}), "TLX_CACHE": cache})
-        wait_builds(cache)
-    finally:
-        shutil.rmtree(cache, ignore_errors=True)
-    return r
-
-
-def cmd_table(a):
-    from benchmarking.bench_records import generate
-    generate()
-    print("table is now the fixed docs/performance.md; record new measurements via bench.py suite/track")
+from benchmarking.commands.tlcbase import cmd_tlcbase, cmd_tlcbase_merge, cmd_tlcbase_report
+from benchmarking.commands.scale import cmd_scale, cmd_scale_report
 
 
 def perf_report(budget, key, perf, data, timeout=900, estimate=120):
@@ -504,7 +300,7 @@ def cmd_perf(a):
 
     def measured_cmd(k, exe):
         # (Built only when a pass is admitted: tlx_cmd may rebuild a stale binary.)
-        return tlx_cmd(d[k], a.args.split() + bench_models.bench_flags(d[k]), exe)
+        return runner.tlx_cmd(d[k], a.args.split() + bench_models.bench_flags(d[k]), exe)
 
     print(f"perf on {bench_machine.machine_desc()}: {perf}; {', '.join(f'{n}={p}' for n, p in bins)}; args {a.args}", flush=True)
     for k in keys:
@@ -554,8 +350,22 @@ def cmd_perf(a):
     print(f"recorded in {out}")
 
 
-def finish_bench(result):
-    return result or int(bool(bench_budget.current().failures or bench_budget.current().skipped))
+def cmd_tiers(a):
+    sel = bench_models.select(list(bench_models.TIERS), a.per_tier)
+    d = bench_models.oracle([k for ks in sel.values() for k in ks])
+    for t, ks in sel.items():
+        desc, modes, workers = bench_models.TIERS[t]
+        print(f"{t}: {desc}; modes {','.join(modes)}; workers {','.join(map(str, workers))}")
+        for k in ks:
+            wall = d[k]["tlc"].get("wall_s")
+            timing = f"{wall:8.2f}s" if wall is not None else "unmeasured"
+            print(f"  {k:<60} TLC {timing}  {d[k]['tlc'].get('distinct') or '-'} states")
+
+
+def cmd_table(a):
+    from benchmarking.bench_records import generate
+    generate()
+    print("table is now the fixed docs/performance.md; record new measurements via bench.py suite/track")
 
 
 def main():
@@ -564,7 +374,8 @@ def main():
     # and argument contract in coverage.py, with this single forwarding entry.
     if argv and argv[0] == "coverage":
         import coverage
-        return coverage.main(argv[1:])
+        from benchmarking import bench_smoke
+        return coverage.main(argv[1:], smoke=bench_smoke.run)
     ap, a = bench_cli.parse_args(argv, __doc__)
     try:
         bench_budget.configure(a)
@@ -609,14 +420,14 @@ def main():
     from benchmarking import bench_ttfr
     from benchmarking import release as bench_release
     if a.cmd in ("suite", "suite-check", "suite-report", "suite-judge", "suite-merge", "track"):
-        return finish_bench(bench_suite.dispatch(a))
+        return runner.finish_bench(bench_suite.dispatch(a))
     result = {"tiers": cmd_tiers, "run": cmd_run, "compare": cmd_compare, "history-report": cmd_history_report, "ab": cmd_ab, "perf": cmd_perf,
               "layout": cmd_layout, "table": cmd_table,
               "tlcbase": cmd_tlcbase, "tlcbase-merge": cmd_tlcbase_merge, "tlcbase-report": cmd_tlcbase_report, "scale": cmd_scale,
               "scale-report": cmd_scale_report, "liveness": bench_liveness.run, "disk": bench_disk.run,
               "profile": bench_profile.run, "ttfr": bench_ttfr.run, "ttfr-report": bench_ttfr.run_report,
               "release": bench_release.cmd_release}[a.cmd](a)
-    return finish_bench(result)
+    return runner.finish_bench(result)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import bench, corpus, coverage, difftest, fuzz_expr, spectest, tlcsuite, tlxlib, verify, verify_compare
+from benchmarking import report as bench_report
+from benchmarking import runner
 
 
 class Drivers(unittest.TestCase):
@@ -377,14 +379,14 @@ class Drivers(unittest.TestCase):
                                                                "example::test": "ok"})
 
     def test_bench_builds_release(self):
-        with patch.object(bench, "build_tlx") as build:
-            bench.build_release("p-")
+        with patch.object(runner, "build_tlx") as build:
+            runner.build_release("p-")
             build.assert_called_once_with(profile="release", prefix="p-")
         # An older revision's tlxlib (cloud_verify.py --bench): no `profile`, release by default.
         def old(copy=True, *, release=True, prefix="tlx-run-", build=True):
             return prefix
-        with patch.object(bench, "build_tlx", side_effect=old):
-            self.assertEqual(bench.build_release("p-"), "p-")
+        with patch.object(runner, "build_tlx", side_effect=old):
+            self.assertEqual(runner.build_release("p-"), "p-")
 
     def bench_compare(self, left, right, metric="wall"):
         with tempfile.TemporaryDirectory() as root:
@@ -571,8 +573,8 @@ class Drivers(unittest.TestCase):
     def test_bench_usage(self):
         result = tlxlib.ProcResult("Model checking completed. No error has been found.\n", "", 0, 1.25,
                                    rusage=SimpleNamespace(ru_utime=.5, ru_stime=.25, ru_maxrss=1 << 20))
-        with patch.object(bench, "run_proc", return_value=result) as run:
-            measured = bench.tlx({"tla": "Spec.tla", "cfg": "Spec.cfg"}, [], 10, exe="private-tlx")
+        with patch.object(runner, "run_proc", return_value=result) as run:
+            measured = runner.tlx({"tla": "Spec.tla", "cfg": "Spec.cfg"}, [], 10, exe="private-tlx")
         self.assertEqual(measured["result"], "success")
         self.assertEqual(measured["cpu_s"], .75)
         # (By absolute path: a scratch model runs in another directory.)
@@ -580,22 +582,22 @@ class Drivers(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs["rusage"])
 
     def test_bench_table_tier_columns(self):
-        cols = bench.table_columns("TLC 1w (baseline)", 16)
+        cols = bench_report.table_columns("TLC 1w (baseline)", 16)
         self.assertEqual(cols[7:10], ["tlx jit 1w", "tlx c 1w", "tlx compile 1w cold"])
-        line = bench.render_row(("M/A", 100, 10.0, 2.0, 5.0, 1.0, 0.5, 1.25, 0.8, None, True))
-        self.assertEqual(bench.table_cells(line), ["M/A", "100", "10.00", "2.00", "5.00", "1.00", "0.50", "1.25", "0.80", "-", "10.0×", "4.0×", "✓"])
+        line = bench_report.render_row(("M/A", 100, 10.0, 2.0, 5.0, 1.0, 0.5, 1.25, 0.8, None, True))
+        self.assertEqual(bench_report.table_cells(line), ["M/A", "100", "10.00", "2.00", "5.00", "1.00", "0.50", "1.25", "0.80", "-", "10.0×", "4.0×", "✓"])
         text = "\n".join(["# t", "", "| " + " | ".join(cols) + " |", "|---|", line, "", "not a row"])
-        self.assertEqual(bench.table_header(text), cols)
-        self.assertEqual(bench.parse_table(text), [("M/A", line)])
+        self.assertEqual(bench_report.table_header(text), cols)
+        self.assertEqual(bench_report.parse_table(text), [("M/A", line)])
         # Rows kept from a table without the tier columns (and another TLC 1w source) get "-" there.
         old_cols = ["model", "distinct", "TLC 1w (oracle, -j 4)", "TLC 16w", "tlx interp 1w", "tlx compile 1w", "tlx compile 16w",
                     "speedup (1w)", "speedup (16w)", "counts"]
         old = [("M/B", "| M/B | 7 | 3.00 | 1.00 | 2.00 | 0.30 | 0.10 | 10.0× | 10.0× | ✓ |")]
-        (k, up), = bench.upgrade_rows(old, old_cols, cols)
+        (k, up), = bench_report.upgrade_rows(old, old_cols, cols)
         self.assertEqual(k, "M/B")
-        self.assertEqual(bench.table_cells(up), ["M/B", "7", "3.00", "1.00", "2.00", "0.30", "0.10", "-", "-", "-", "10.0×", "10.0×", "✓"])
-        self.assertIs(bench.upgrade_rows(old, cols, cols), old)
-        self.assertEqual(bench.merge_rows(bench.upgrade_rows(old, old_cols, cols), {"M/A": line}, ["M/A"]), [up, line])
+        self.assertEqual(bench_report.table_cells(up), ["M/B", "7", "3.00", "1.00", "2.00", "0.30", "0.10", "-", "-", "-", "10.0×", "10.0×", "✓"])
+        self.assertIs(bench_report.upgrade_rows(old, cols, cols), old)
+        self.assertEqual(bench_report.merge_rows(bench_report.upgrade_rows(old, old_cols, cols), {"M/A": line}, ["M/A"]), [up, line])
 
     def test_bench_external_models(self):
         sel = bench_models.external_selection("small,medium")
@@ -627,13 +629,13 @@ class Drivers(unittest.TestCase):
               # TLC 1w timed out: the counts are checked against TLC Nw.
               run("ext-large", "D", "tlc", 1, 50.0, "timeout"), run("ext-large", "D", "tlc", 16, 20.0), run("ext-large", "D", "compile", 16, 2.0)]
         h = {"runs": {f"{r['tier']}:{r['model']}:{r['mode']}:{r['workers']}w": r for r in rs}}
-        self.assertTrue(bench.counts_check(rs[3], rs[0]))
-        self.assertFalse(bench.counts_check({**rs[3], "distinct": 11}, rs[0]))
-        self.assertTrue(bench.counts_check(rs[6], rs[5]))
-        self.assertFalse(bench.counts_check(rs[7], rs[5]))
-        self.assertIsNone(bench.counts_check(rs[9], rs[8]))
-        out = bench.report_markdown(h)
-        rows = {bench.table_cells(l)[0]: bench.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
+        self.assertTrue(bench_report.counts_check(rs[3], rs[0]))
+        self.assertFalse(bench_report.counts_check({**rs[3], "distinct": 11}, rs[0]))
+        self.assertTrue(bench_report.counts_check(rs[6], rs[5]))
+        self.assertFalse(bench_report.counts_check(rs[7], rs[5]))
+        self.assertIsNone(bench_report.counts_check(rs[9], rs[8]))
+        out = bench_report.report_markdown(h)
+        rows = {bench_report.table_cells(l)[0]: bench_report.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
         self.assertEqual(rows["A"][1:], ["ext-small", "success", "10", "8.00", "2.00", "4.00", "4.00", "0.50", "2.0×", "2.0×", "4.0×", "✓"])
         self.assertEqual(rows["B"][-1], "✗")
         self.assertEqual(rows["C"][4:8] + rows["C"][-1:], [">50", "-", "-", "5.00", "?"])
@@ -649,8 +651,8 @@ class Drivers(unittest.TestCase):
         self.assertNotIn("A (", out[-1])
         # TLC's multi-worker counts differing from its own 1-worker ones are noted, not a tlx failure.
         rs += [run("ext-small", "E", "tlc", 1, 8.0), run("ext-small", "E", "tlc", 16, 2.0, d=11), run("ext-small", "E", "compile", 16, 0.5)]
-        out = bench.report_markdown({"runs": {f"{r['tier']}:{r['model']}:{r['mode']}:{r['workers']}w": r for r in rs}})
-        rows = {bench.table_cells(l)[0]: bench.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
+        out = bench_report.report_markdown({"runs": {f"{r['tier']}:{r['model']}:{r['mode']}:{r['workers']}w": r for r in rs}})
+        rows = {bench_report.table_cells(l)[0]: bench_report.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
         self.assertEqual(rows["E"][-1], "✓")
         self.assertIn("E (success 11 vs success 10)", out[-1])
 
@@ -662,8 +664,8 @@ class Drivers(unittest.TestCase):
             os.makedirs(os.path.join(env["TLX_CACHE"], "slot"))
             open(os.path.join(env["TLX_CACHE"], "slot", "build.lock"), "w").close()
             return {"result": "success", "wall_s": 1.0}
-        with patch.object(bench, "tlx", side_effect=fake):
-            self.assertEqual(bench.tlx_cold({}, ["-compile"], 10, env={"TLX_JIT": "tier"})["wall_s"], 1.0)
+        with patch.object(runner, "tlx", side_effect=fake):
+            self.assertEqual(runner.tlx_cold({}, ["-compile"], 10, env={"TLX_JIT": "tier"})["wall_s"], 1.0)
         self.assertEqual(seen["TLX_JIT"], "tier")
         # A fresh cache per run, removed afterwards (after waiting for the unlocked build).
         self.assertFalse(os.path.exists(seen["TLX_CACHE"]))
@@ -692,14 +694,14 @@ class Drivers(unittest.TestCase):
             "C": {"tlx": {"1": run(1.0)}, "tlc": {}},
             "D": {"tlx": {"1": run(1.0, d=9)}, "tlc": {}, "reference": {"distinct": 9, "source": "tlc-x"}},
         }}
-        self.assertEqual([bench.scale_counts(h["models"][k]) for k in "ABCD"], ["✓", "✗", "?", "✓"])
+        self.assertEqual([bench_report.scale_counts(h["models"][k]) for k in "ABCD"], ["✓", "✗", "?", "✓"])
         # Unfinished runs (timed out, killed) neither count nor fail.
         unfinished = {"tlx": {"1": run(1.0), "4": {"result": "timeout", "min": 9.0}}, "tlc": {"4": {"result": "killed", "wall_s": 3.0}}}
-        self.assertEqual(bench.scale_counts(unfinished), "?")
-        self.assertEqual(bench.scale_counts({**unfinished, "tlc": {**unfinished["tlc"], "1": tlc(9.0)}}), "✓")
-        self.assertEqual(bench.scale_counts({**unfinished, "tlc": {"1": {**tlc(9.0), "result": "deadlock"}}}), "✗")
-        out = bench.scale_report(h)
-        rows = {(i // 5, bench.table_cells(l)[2]): bench.table_cells(l)[3:5] for i, l in enumerate(out[2:22])}
+        self.assertEqual(bench_report.scale_counts(unfinished), "?")
+        self.assertEqual(bench_report.scale_counts({**unfinished, "tlc": {**unfinished["tlc"], "1": tlc(9.0)}}), "✓")
+        self.assertEqual(bench_report.scale_counts({**unfinished, "tlc": {"1": {**tlc(9.0), "result": "deadlock"}}}), "✗")
+        out = bench_report.scale_report(h)
+        rows = {(i // 5, bench_report.table_cells(l)[2]): bench_report.table_cells(l)[3:5] for i, l in enumerate(out[2:22])}
         self.assertEqual(rows[0, "tlx s"], ["64.00", "20.00"])
         self.assertEqual(rows[0, "tlx speedup over TLC"], ["10.0×", "16.0×"])
         self.assertEqual(rows[0, "tlx efficiency"], ["100%", "80%"])
@@ -707,7 +709,7 @@ class Drivers(unittest.TestCase):
         # B has no TLC 1-worker run: TLC's efficiency is relative to its smallest count.
         self.assertEqual(rows[1, "TLC efficiency (vs 4w)"], ["-", "100%"])
         self.assertEqual(rows[1, "tlx speedup over TLC"], ["-", "10.0×"])
-        gm = {bench.table_cells(l)[0]: bench.table_cells(l)[1:] for l in out[23:]}
+        gm = {bench_report.table_cells(l)[0]: bench_report.table_cells(l)[1:] for l in out[23:]}
         self.assertEqual(gm["tlx speedup over TLC"], ["10.0×", f"{(16.0 * 10.0) ** .5:.1f}×"])
         self.assertEqual(gm["TLC efficiency (models with a TLC 1w run)"], ["100%", "50%"])
 

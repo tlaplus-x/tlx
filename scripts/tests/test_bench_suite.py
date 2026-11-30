@@ -7,9 +7,14 @@ import subprocess
 import argparse, contextlib, io, json, os, shutil, stat, sys, tempfile, unittest
 
 from benchmarking import bench_records as br
+from benchmarking.report import compare_runs
+from benchmarking import machine as bench_machine
+from benchmarking import records as store
 import bench
 from benchmarking import bench_budget
 from benchmarking import bench_suite as S
+from benchmarking import runner, suite as suite_mod, suite_run, suite_track as track
+from benchmarking.commands import run as run_pass
 from cloud import cloud_common
 import testkit
 import tlxlib
@@ -39,35 +44,35 @@ def rec(tier="small", walls=(1.0, 1.01, 1.02), distinct=5, result="success", mod
 
 class Manifest(unittest.TestCase):
     def test_validation(self):
-        self.assertEqual(S.validate_manifest(man()), [])
+        self.assertEqual(suite_mod.validate_manifest(man()), [])
         bad = man(size="giant", timeout_s=0, runs=[{"mode": "jit", "workers": 0}], expect={"result": "success", "source": "tlc-oracle"})
-        text = "\n".join(S.validate_manifest(bad))
+        text = "\n".join(suite_mod.validate_manifest(bad))
         for s in ("size must", "timeout_s", "run mode", "run workers", "needs expect.distinct"):
             self.assertIn(s, text)
         dup = man()
         dup["models"].append(dict(dup["models"][0]))
-        self.assertIn("duplicate id", "\n".join(S.validate_manifest(dup)))
-        self.assertIn("duplicate run", "\n".join(S.validate_manifest(man(runs=[{"mode": "compile", "workers": 1}] * 2))))
-        self.assertIn("expect.source", "\n".join(S.validate_manifest(man(expect={"result": "success", "source": "guess", "distinct": 1}))))
+        self.assertIn("duplicate id", "\n".join(suite_mod.validate_manifest(dup)))
+        self.assertIn("duplicate run", "\n".join(suite_mod.validate_manifest(man(runs=[{"mode": "compile", "workers": 1}] * 2))))
+        self.assertIn("expect.source", "\n".join(suite_mod.validate_manifest(man(expect={"result": "success", "source": "guess", "distinct": 1}))))
         with self.assertRaises(ValueError):
             tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
             json.dump({"version": 2, "models": []}, tmp)
             tmp.close()
-            S.load_manifest(tmp.name)
+            suite_mod.load_manifest(tmp.name)
 
     def test_entries(self):
         m = man()
-        es = S.entries(m, "small,medium,large")
+        es = suite_mod.entries(m, "small,medium,large")
         self.assertEqual([e["key"] for e in es], ["small:A/one:compile:1w", "small:A/one:interp:1w", "large:B/two:compile:16w"])
-        self.assertEqual([e["model"] for e in S.entries(m, "large")], ["B/two"])
-        self.assertEqual(len(S.entries(m, "all")), 3)
-        self.assertEqual([e["model"] for e in S.entries(m, "all", "two")], ["B/two"])
+        self.assertEqual([e["model"] for e in suite_mod.entries(m, "large")], ["B/two"])
+        self.assertEqual(len(suite_mod.entries(m, "all")), 3)
+        self.assertEqual([e["model"] for e in suite_mod.entries(m, "all", "two")], ["B/two"])
         with self.assertRaises(ValueError):
-            S.entries(m, "tiny")
-        self.assertEqual([e["mode"] for e in S.entries(m, "all", modes="compile")], ["compile", "compile"])
-        self.assertEqual(S.entries(m, "all", modes="default"), [])
+            suite_mod.entries(m, "tiny")
+        self.assertEqual([e["mode"] for e in suite_mod.entries(m, "all", modes="compile")], ["compile", "compile"])
+        self.assertEqual(suite_mod.entries(m, "all", modes="default"), [])
         with self.assertRaisesRegex(ValueError, "unknown mode"):
-            S.entries(m, "all", modes="compiled")
+            suite_mod.entries(m, "all", modes="compiled")
 
     def test_companion_entries_pair_each_default_run_with_its_tlc_twin(self):
         # (The companion is scheduled from the manifest, not from a run result:
@@ -82,9 +87,9 @@ class Manifest(unittest.TestCase):
              "runs": [{"mode": "default", "workers": 1}, {"mode": "tlc", "workers": 1},
                       {"mode": "default", "workers": 2, "args": ["-tlc"]}],
              "expect": {"result": "success", "source": "tlc-oracle", "distinct": 5}}]}
-        self.assertEqual([e["mode"] for e in S.entries(m, "small")],
+        self.assertEqual([e["mode"] for e in suite_mod.entries(m, "small")],
                          ["default", "default", "default", "tlc", "default"])
-        es = S.entries(m, "small", with_tlc_companion=True)
+        es = suite_mod.entries(m, "small", with_tlc_companion=True)
         self.assertEqual([e["mode"] for e in es],
                          ["default", "tlc", "default", "tlc", "default", "tlc", "default"])
         self.assertEqual([e["model"] for e in es], ["T/pinned"] * 4 + ["O/oracle"] * 3)
@@ -100,7 +105,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(es[5]["expect"], {"result": "success", "source": "tlc-oracle", "distinct": 5})
         # A default run that already asks for `-tlc` gets no second twin.
         self.assertFalse(any(e["mode"] == "tlc" and "-tlc" in e["args"] for e in es))
-        self.assertEqual(S.companion_expect({"result": "deadlock", "source": "tlc-bench"}),
+        self.assertEqual(suite_mod.companion_expect({"result": "deadlock", "source": "tlc-bench"}),
                          {"result": "deadlock", "source": "tlc-bench"})
 
     def test_with_companions_deduplicates_compile_tlc_entries(self):
@@ -117,7 +122,7 @@ class Manifest(unittest.TestCase):
                       {"mode": "default", "workers": 1}],
              "expect": {"result": "success", "source": "tlc-oracle", "distinct": 5}},
         ]}
-        es = S.entries(m, "medium", with_tlc_companion=True)
+        es = suite_mod.entries(m, "medium", with_tlc_companion=True)
         covered = [e for e in es if e["model"] == "M/covered"]
         self.assertEqual([(e["mode"], e["workers"], e["args"]) for e in covered],
                          [("compile", 1, ["-tlc"]), ("compile", 16, ["-tlc"]),
@@ -128,8 +133,8 @@ class Manifest(unittest.TestCase):
                           ("default", 1, []), ("tlc", 1, [])])
 
     def test_manifest_drops_compile_and_pairs_1w_16w_default(self):
-        manifest = S.load_manifest()
-        self.assertEqual(S.validate_manifest(manifest), [])
+        manifest = suite_mod.load_manifest()
+        self.assertEqual(suite_mod.validate_manifest(manifest), [])
         by_id = {m["id"]: m for m in manifest["models"]}
         trace_only = {
             "ewd998/EWD998ChanTrace",
@@ -170,35 +175,35 @@ class Manifest(unittest.TestCase):
 
     def test_entries_workers_filter(self):
         m = man()
-        self.assertEqual([e["workers"] for e in S.entries(m, "all", workers="16")], [16])
-        self.assertEqual([e["workers"] for e in S.entries(m, "all", workers="1")], [1, 1])
+        self.assertEqual([e["workers"] for e in suite_mod.entries(m, "all", workers="16")], [16])
+        self.assertEqual([e["workers"] for e in suite_mod.entries(m, "all", workers="1")], [1, 1])
         with self.assertRaises(ValueError):
-            S.entries(m, "all", workers="0")
+            suite_mod.entries(m, "all", workers="0")
 
     def test_oracle_problems(self):
         m = man()
         ok = {"A/one": {"tlc": {"result": "success", "distinct": 5, "generated": 10, "depth": 3}},
               "B/two": {"tlc": {"result": "success", "distinct": 5, "generated": 10, "depth": 3}}}
-        self.assertEqual(S.oracle_problems(m, ok), [])
+        self.assertEqual(suite_mod.oracle_problems(m, ok), [])
         ok["A/one"]["tlc"]["distinct"] = 6
-        self.assertIn("distinct 6", S.oracle_problems(m, ok)[0])
-        self.assertIn("no oracle result", S.oracle_problems(m, {})[0])
+        self.assertIn("distinct 6", suite_mod.oracle_problems(m, ok)[0])
+        self.assertIn("no oracle result", suite_mod.oracle_problems(m, {})[0])
 
     def test_the_ewd_trace_pin_matches_the_corrected_oracle(self):
         # The active suite pin and the correctness oracle move together: the
         # pre-fix staging's `error` is now the corrected complete search, with
         # TLC collected under `-fp 0` (docs/compat.md D-25).
-        manifest = S.load_manifest()
-        self.assertEqual(S.validate_manifest(manifest), [])
+        manifest = suite_mod.load_manifest()
+        self.assertEqual(suite_mod.validate_manifest(manifest), [])
         entry = next(m for m in manifest["models"] if m["id"] == "ewd998/EWD998ChanTrace")
         expect = entry["expect"]
         self.assertEqual(expect["source"], "tlc-oracle")
         self.assertEqual({f: expect[f] for f in ("result", "distinct", "generated", "depth")},
                          {"result": "success", "distinct": 659, "generated": 11169, "depth": 655})
         corrected = {"result": "success", "distinct": 659, "generated": 11169, "depth": 655}
-        self.assertEqual(S.check_counts(corrected, expect), [])
+        self.assertEqual(suite_mod.check_counts(corrected, expect), [])
         # (The frozen staging's result stays a mismatch; it is not relabelled.)
-        self.assertTrue(S.check_counts({"result": "error"}, expect))
+        self.assertTrue(suite_mod.check_counts({"result": "error"}, expect))
 
 
 class Counts(unittest.TestCase):
@@ -206,18 +211,18 @@ class Counts(unittest.TestCase):
 
     def test_match_and_mismatch(self):
         good = rec(generated=10, depth=3)
-        self.assertEqual(S.check_counts(good, self.ex), [])
-        self.assertEqual(len(S.check_counts({**good, "distinct": 6}, self.ex)), 1)
-        self.assertIn("depth 4", S.check_counts({**good, "depth": 4}, self.ex)[0])
-        self.assertIn("result 'timeout'", S.check_counts({**good, "result": "timeout"}, self.ex)[0])
+        self.assertEqual(suite_mod.check_counts(good, self.ex), [])
+        self.assertEqual(len(suite_mod.check_counts({**good, "distinct": 6}, self.ex)), 1)
+        self.assertIn("depth 4", suite_mod.check_counts({**good, "depth": 4}, self.ex)[0])
+        self.assertIn("result 'timeout'", suite_mod.check_counts({**good, "result": "timeout"}, self.ex)[0])
 
     def test_violations_check_only_the_kind(self):
         ex = {"result": "deadlock", "source": "tlc-oracle"}
-        self.assertEqual(S.check_counts(rec(result="deadlock", distinct=7), ex), [])
-        self.assertTrue(S.check_counts(rec(result="success"), ex))
+        self.assertEqual(suite_mod.check_counts(rec(result="deadlock", distinct=7), ex), [])
+        self.assertTrue(suite_mod.check_counts(rec(result="success"), ex))
 
     def test_unpinned_is_not_enforced(self):
-        self.assertEqual(S.check_counts(rec(result="anything"), {"source": "unpinned", "result": None, "distinct": None}), [])
+        self.assertEqual(suite_mod.check_counts(rec(result="anything"), {"source": "unpinned", "result": None, "distinct": None}), [])
 
 
 class SampleContract(unittest.TestCase):
@@ -240,27 +245,27 @@ class SampleContract(unittest.TestCase):
         discarded warm-up first): the last bin's record and the runs made."""
         runs = []
 
-        def once(bench, m, e, exe, instr, **kw):
+        def once(m, e, exe, instr, **kw):
             runs.append(script[len(runs)])
             return runs[-1]
 
         entry = entry or self.entry()
-        with patch.object(S, 'measure_once', side_effect=once), contextlib.redirect_stdout(io.StringIO()):
-            records = S.measure_entry(bench, {}, entry, [("new", "fake")], repeat, False, lambda _: 1,
+        with patch.object(suite_run, 'measure_once', side_effect=once), contextlib.redirect_stdout(io.StringIO()):
+            records = suite_run.measure_entry({}, entry, [("new", "fake")], repeat, False, lambda _: 1,
                                       budget=bench_budget.Budget())
         return records["new"], runs
 
     def test_isolated_cache_is_shared_with_samples_but_not_other_binary(self):
         seen = {}
-        def once(bench, m, e, exe, instr, **kw):
+        def once(m, e, exe, instr, **kw):
             env = kw['env']
             path = env['TLX_CACHE']
             self.assertTrue(os.path.isdir(path))
             self.assertEqual(env['TLX_NATIVE_SYNC'], '1')
             seen.setdefault(exe, []).append(path)
             return self.sample()
-        with patch.object(S, 'measure_once', side_effect=once), contextlib.redirect_stdout(io.StringIO()):
-            records = S.measure_entry(bench, {}, self.entry(), [('base', 'a'), ('new', 'b')], 3,
+        with patch.object(suite_run, 'measure_once', side_effect=once), contextlib.redirect_stdout(io.StringIO()):
+            records = suite_run.measure_entry({}, self.entry(), [('base', 'a'), ('new', 'b')], 3,
                                       False, lambda _: 1, budget=bench_budget.Budget(), isolate_cache=True)
         self.assertEqual(len(seen['a']), 4)
         self.assertEqual(len(set(seen['a'])), 1)
@@ -318,7 +323,7 @@ class SampleContract(unittest.TestCase):
         script = [self.sample(distinct=2, compatibility=False) for _ in range(4)]
         rec, _ = self.measure(script, entry)
         self.assertEqual(rec["count_problems"], [])
-        self.assertEqual(S.judge(None, {entry["key"]: rec}, [], [], bench.compare_runs)["count_failures"], [])
+        self.assertEqual(suite_run.judge(None, {entry["key"]: rec}, [], [], compare_runs)["count_failures"], [])
         script[2] = self.sample(result='violation', distinct=2, compatibility=False)
         rec, _ = self.measure(script, entry)
         self.assertEqual(rec["count_problems"], ["sample 2: result 'violation', expected 'success'"])
@@ -343,7 +348,7 @@ class SampleContract(unittest.TestCase):
 
 class Comparator(unittest.TestCase):
     def cmp(self, a, b, **kw):
-        return bench.compare_runs({"k": a}, {"k": b}, **kw)
+        return compare_runs({"k": a}, {"k": b}, **kw)
 
     def test_pass_regression_faster(self):
         self.assertEqual(self.cmp(rec(), rec(walls=(1.01, 1.02, 1.03)))["rows"][0]["flag"], "PASS")
@@ -356,7 +361,7 @@ class Comparator(unittest.TestCase):
         self.assertEqual((noisy["inconclusive"], noisy["regress"]), (["k"], []))
         few = self.cmp(rec(walls=(1.0, 1.0)), rec(walls=(2.0, 2.0)))
         self.assertEqual(few["inconclusive"], ["k"])
-        self.assertEqual(bench.compare_runs({"k": rec()}, {})["inconclusive"], ["k"])
+        self.assertEqual(compare_runs({"k": rec()}, {})["inconclusive"], ["k"])
 
     def test_noise_does_not_hide_a_big_regression_threshold(self):
         # A 2x slowdown is a regression when the samples are quiet, never when they are noisy (inconclusive instead).
@@ -381,7 +386,7 @@ class Comparator(unittest.TestCase):
 
 class Verdict(unittest.TestCase):
     def judge(self, base, runs, skipped=()):
-        return S.judge(base, runs, [], skipped, bench.compare_runs)
+        return suite_run.judge(base, runs, [], skipped, compare_runs)
 
     def test_outcomes(self):
         ok = {"k": rec(count_problems=[])}
@@ -390,14 +395,14 @@ class Verdict(unittest.TestCase):
         slow = {"k": rec(walls=(2.0, 2.01, 2.02), count_problems=[])}
         v = self.judge({"k": rec()}, slow)
         self.assertEqual((v["outcome"], v["regressions"][0]["key"]), ("REGRESSION", "k"))
-        self.assertEqual(S.exit_status(v), 1)
+        self.assertEqual(suite_run.exit_status(v), 1)
         v = self.judge(None, {"k": rec(count_problems=["distinct 6, expected 5"])})
         self.assertEqual((v["outcome"], v["count_failures"][0]["key"]), ("REGRESSION", "k"))
         v = self.judge({"k": rec()}, {"k": rec(walls=(1.0, 1.4, 1.1), count_problems=[])})
-        self.assertEqual((v["outcome"], S.exit_status(v)), ("INCONCLUSIVE", 2))
+        self.assertEqual((v["outcome"], suite_run.exit_status(v)), ("INCONCLUSIVE", 2))
         v = self.judge(None, ok, skipped=["large:B/two:compile:16w"])
-        self.assertEqual((v["outcome"], S.exit_status(v)), ("INCONCLUSIVE", 2))
-        self.assertEqual(S.exit_status({"outcome": "PASS"}), 0)
+        self.assertEqual((v["outcome"], suite_run.exit_status(v)), ("INCONCLUSIVE", 2))
+        self.assertEqual(suite_run.exit_status({"outcome": "PASS"}), 0)
 
     def test_regression_names_model_and_range(self):
         h = {"commit": "bbb", "base": {"commit": "aaa"}, "runs": {"k": {}}, "machine": "m", "range": ["abc1234 slower thing"]}
@@ -405,7 +410,7 @@ class Verdict(unittest.TestCase):
              "regressions": [{"key": "small:A/one:compile:1w", "ratio": 2.0, "a": 1.0, "b": 2.0}]}
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            S.print_verdict(h, v)
+            suite_run.print_verdict(h, v)
         text = buf.getvalue()
         self.assertIn("small:A/one:compile:1w", text)
         self.assertIn("aaa..bbb", text)
@@ -414,9 +419,9 @@ class Verdict(unittest.TestCase):
 
 class Parsing(unittest.TestCase):
     def test_perf_output(self):
-        self.assertEqual(S.instructions_of("# started\n12345678,,instructions:u,100,100.00,,\n"), 12345678)
-        self.assertIsNone(S.instructions_of("<not counted>,,instructions:u,0,100.00,,\n"))
-        self.assertIsNone(S.instructions_of(""))
+        self.assertEqual(suite_run.instructions_of("# started\n12345678,,instructions:u,100,100.00,,\n"), 12345678)
+        self.assertIsNone(suite_run.instructions_of("<not counted>,,instructions:u,0,100.00,,\n"))
+        self.assertIsNone(suite_run.instructions_of(""))
 
 
 FAKE = """#!/usr/bin/env python3
@@ -456,13 +461,13 @@ class EndToEnd(testkit.GuardedTestCase):
         # wall and cpu time are fixed at FAKE_WALL_S times the forced slow-down,
         # so machine load cannot make a PASS inconclusive. The noise rules are
         # exercised with injected samples in Comparator and Verdict.
-        real = S.measure_once
-        def clocked(bench, m, entry, exe, instr, slow=1.0, **kw):
-            r = real(bench, m, entry, exe, instr, slow=1.0, **kw)
+        real = suite_run.measure_once
+        def clocked(m, entry, exe, instr, slow=1.0, **kw):
+            r = real(m, entry, exe, instr, slow=1.0, **kw)
             if r.get("result") not in ("timeout", "skipped"):
                 r["wall_s"] = r["cpu_s"] = round(FAKE_WALL_S * slow, 3)
             return r
-        patcher = patch.object(S, "measure_once", clocked)
+        patcher = patch.object(suite_run, "measure_once", clocked)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -471,7 +476,7 @@ class EndToEnd(testkit.GuardedTestCase):
 
     def test_sample_checkpoint_exists_before_next_sample_times_out(self):
         calls = []
-        def measure(bench, model, entry, exe, instr, **kwargs):
+        def measure(model, entry, exe, instr, **kwargs):
             calls.append(entry['key'])
             if len(calls) == 3:
                 saved = read(os.path.join(self.d, 'h.json'))
@@ -479,7 +484,7 @@ class EndToEnd(testkit.GuardedTestCase):
                 self.assertEqual(saved['runs'][entry['key']]['walls'], [1])
                 raise subprocess.TimeoutExpired('fake', 30)
             return {'result': 'success', 'wall_s': 1, 'cpu_s': 1, 'distinct': 5, 'generated': 10, 'depth': 3}
-        with patch.object(S, 'measure_once', side_effect=measure):
+        with patch.object(suite_run, 'measure_once', side_effect=measure):
             rc, output, history = self.run_suite(fake(self.d, 'checkpoint'))
         self.assertNotEqual(rc, 0)
         self.assertIn('sample timeout', str(history['budget']['skipped']))
@@ -537,9 +542,9 @@ print("The depth of the complete state graph search is 3.")
         # HS: zero and partial samples are never a pass. The warm-up times out, so
         # no measured sample is even started: the entry is skipped, its record
         # claims nothing, and the verdict is not PASS.
-        def measure(bench, model, entry, exe, instr, **kwargs):
+        def measure(model, entry, exe, instr, **kwargs):
             raise subprocess.TimeoutExpired('fake', 30)
-        with patch.object(S, 'measure_once', side_effect=measure) as called:
+        with patch.object(suite_run, 'measure_once', side_effect=measure) as called:
             rc, out, h = self.run_suite(fake(self.d, 'zero'))
         self.assertEqual(called.call_count, 2)  # one warm-up per model, no measured sample
         self.assertEqual((rc, h['verdict']['outcome']), (2, 'INCONCLUSIVE'), out)
@@ -558,7 +563,7 @@ print("The depth of the complete state graph search is 3.")
             setattr(a, k, v)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = S.run_suite(a, bench=bench, resolve=lambda mid: self.model, man=self.man)
+            rc = suite_run.run_suite(a, resolve=lambda mid: self.model, man=self.man)
         return rc, buf.getvalue(), read(a.out)
 
     def test_baseline_pass_and_forced_regression(self):
@@ -641,65 +646,45 @@ class Report(unittest.TestCase):
                 "runs": {"small:A/one:compile:1w": rec(walls=(wall, wall, wall), tlc_1w_s=10.0, rss_mib=[100.0, 110.0, 105.0], instructions=[2e9, 2.1e9, 2e9]),
                          "small:A/one:interp:1w": rec(mode="interp", walls=(wall * 5,) * 3)}}
 
-    def test_trend(self):
-        hs = [self.hist("aaaaaaaaaaaa", "2026-10-01 10:00:00", 1.0), self.hist("bbbbbbbbbbbb", "2026-10-02 10:00:00", 2.0, verdict="REGRESSION")]
-        text = S.trend_markdown(hs)
-        self.assertIn("`bbbbbbbbbbbb`", text)
-        self.assertIn("| small | A/one | compile | 1 | 2.00 |", text)
-        self.assertIn("5.0x", text)           # 10 s of TLC / 2 s
-        self.assertIn("2.00x", text)          # against the previous revision
-        self.assertIn("2.0", text)            # instructions in G
-        self.assertIn("REGRESSION", text)
-        self.assertIn("1.00 | 2.00", text)    # the time-over-revisions row
-        self.assertIn("geometric mean", text.lower())
-
-    def test_other_machine_is_not_compared(self):
-        text = S.trend_markdown([self.hist("a" * 12, "2026-10-01 10:00:00", 1.0, "m1"), self.hist("b" * 12, "2026-10-02 10:00:00", 1.0, "m2")])
-        self.assertIn("different machine", text)
-        self.assertNotIn("1.00x", text)
-
-    def test_empty(self):
-        self.assertIn("No suite run", S.trend_markdown([]))
-
     def test_load_history_and_previous(self):
         with tempfile.TemporaryDirectory() as d:
             for h in (self.hist("a" * 12, "2026-10-01 10:00:00", 1.0), self.hist("b" * 12, "2026-10-02 10:00:00", 1.0)):
                 write(os.path.join(d, h["commit"] + ".json"), json.dumps(h))
             write(os.path.join(d, "other.json"), "{}")     # not a suite history
             write(os.path.join(d, "broken.json"), "{")
-            hs = S.load_history(d)
+            hs = track.load_history(d)
             self.assertEqual([h["commit"][0] for h in hs], ["a", "b"])
-            self.assertEqual(S.previous_recorded("c" * 12, hs, lambda c, r: True), "b" * 12)
-            self.assertEqual(S.previous_recorded("b" * 12, hs, lambda c, r: True), "a" * 12)
-            self.assertIsNone(S.previous_recorded("c" * 12, hs, lambda c, r: False))
-            self.assertIsNone(S.previous_recorded("c" * 12, [], lambda c, r: True))
+            self.assertEqual(track.previous_recorded("c" * 12, hs, lambda c, r: True), "b" * 12)
+            self.assertEqual(track.previous_recorded("b" * 12, hs, lambda c, r: True), "a" * 12)
+            self.assertIsNone(track.previous_recorded("c" * 12, hs, lambda c, r: False))
+            self.assertIsNone(track.previous_recorded("c" * 12, [], lambda c, r: True))
 
 
 class Track(unittest.TestCase):
     def test_cloud_command(self):
         a = argparse.Namespace(sizes="small,medium", repeat=3, max_minutes=40, setup_minutes=20, models="", inject_slow=["Raft=2"],
                                provider="tencent", instance_type="")
-        args = S.remote_args(a, "abc123")
+        args = track.remote_args(a, "abc123")
         self.assertIn("--base-bin target/bench-bins/base/tlx --base-rev abc123", args)
         self.assertIn("--inject-slow Raft=2", args)
-        cmd = S.cloud_command(a, "def456", "abc123", args)
+        cmd = track.cloud_command(a, "def456", "abc123", args)
         self.assertIn("--bench", cmd)
         self.assertEqual(cmd[cmd.index("--bench-bin") + 1], "base=abc123")
         self.assertEqual(cmd[cmd.index("--max-minutes") + 1], "60")      # one launch of at most 60 minutes
-        self.assertNotIn("--bench-bin", S.cloud_command(a, "def456", None, S.remote_args(a, None)))
-        self.assertNotIn("--base-bin", S.remote_args(a, None))
+        self.assertNotIn("--bench-bin", track.cloud_command(a, "def456", None, track.remote_args(a, None)))
+        self.assertNotIn("--base-bin", track.remote_args(a, None))
         # The companion collection travels to the cloud launch with the rest of
         # the run's protocol, so the twin is measured on the same instance.
         a.with_tlc_companion = True
-        self.assertIn("--with-tlc-companion", S.remote_args(a, None))
+        self.assertIn("--with-tlc-companion", track.remote_args(a, None))
         # A shard of the suite is one launch's work: the slice travels to the
         # remote `suite` and names the history file `track` copies back.
         a.slice = "2/3"
-        self.assertIn("--slice 2/3", S.remote_args(a, None))
+        self.assertIn("--slice 2/3", track.remote_args(a, None))
 
     def test_track_refuses_a_bad_slice_before_the_launch(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            S.cmd_track(argparse.Namespace(rev="HEAD", base="none", sizes="all", models="", repeat=3,
+            track.cmd_track(argparse.Namespace(rev="HEAD", base="none", sizes="all", models="", repeat=3,
                                            max_minutes=40, setup_minutes=20, provider="tencent",
                                            instance_type="", inject_slow=[], slice="3/2", dry_run=True))
         self.assertIn("--slice expects I/N", str(cm.exception))
@@ -729,7 +714,7 @@ class SuiteMerge(unittest.TestCase):
     def merge(self, out, inputs, sets=()):
         a = argparse.Namespace(out=str(out), inputs=[str(p) for p in inputs], set=list(sets))
         with contextlib.redirect_stdout(io.StringIO()) as buf, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = S.cmd_suite_merge(a)
+            code = track.cmd_suite_merge(a)
         return code, read(out), buf.getvalue() + err.getvalue()
 
     def slice(self, directory, name, h):
@@ -818,18 +803,20 @@ class SuiteMerge(unittest.TestCase):
         self.assertEqual(out["base"]["runs"][k]["min"], 10.0)
 
     def test_run_evidence_matches_the_store_order(self):
-        clean = S._suite_run_evidence({"result": "success", "min": 10.6, "date": "d"})
+        clean = track.run_evidence({"result": "success", "min": 10.6, "date": "d"})
         # A zero minimum is a measurement, not an unknown: it must not be read
         # as `float("inf")` by a truthiness test.
-        zero = S._suite_run_evidence({"result": "success", "min": 0.0, "date": "d"})
+        zero = track.run_evidence({"result": "success", "min": 0.0, "date": "d"})
         self.assertEqual(zero[0], 2)
         self.assertGreater(zero, clean)
         # An expectation mismatch proves no more than no verdict (records.evidence).
-        bad = S._suite_run_evidence({"result": "success", "min": 1.0, "count_problems": ["distinct 5 -> 6"]})
+        bad = track.run_evidence({"result": "success", "min": 1.0, "count_problems": ["distinct 5 -> 6"]})
         self.assertEqual(bad[0], 0)
         # Two timeouts: the longer measured bound proves more.
-        self.assertGreater(S._suite_run_evidence({"result": "timeout", "min": 20.0}),
-                           S._suite_run_evidence({"result": "timeout", "min": 10.0}))
+        self.assertGreater(track.run_evidence({"result": "timeout", "min": 20.0}),
+                           track.run_evidence({"result": "timeout", "min": 10.0}))
+        # A completed row with no measured minimum is not a timing either.
+        self.assertEqual(track.run_evidence({"result": "success", "min": None, "date": "d"})[0], 0)
 
     def test_a_skipped_stub_does_not_beat_a_real_measurement(self):
         # A shard that hit `--max-minutes` records a (skipped, skipped) stub
@@ -883,7 +870,7 @@ class SuiteMerge(unittest.TestCase):
                     a = argparse.Namespace(out=os.path.join(d, "merged.json"), inputs=[first, second], set=[])
                     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                             self.assertRaises(SystemExit):
-                        S.cmd_suite_merge(a)
+                        track.cmd_suite_merge(a)
 
     def test_spot_launch_identities_of_one_instance_type_merge(self):
         # Slices are separate spot launches, so their recorded machine strings
@@ -920,11 +907,12 @@ class TrackReceipt(testkit.GuardedTestCase):
         self.results = os.path.join(self.tmp.name, "bench")
         os.makedirs(self.results)
         for name, value in (("BENCH_RESULTS", self.results), ("HISTORY", os.path.join(self.tmp.name, "history"))):
-            p = patch.object(S, name, value)
+            p = patch.object(track, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for target in ("ingest", "generate"):
-            p = patch.object(S.bench_records if hasattr(S, "bench_records") else br, target)
+        from benchmarking import legacy as legacy_module
+        for target, owner in (("ingest", legacy_module), ("generate", track)):
+            p = patch.object(owner, target)
             p.start()
             self.addCleanup(p.stop)
 
@@ -938,7 +926,7 @@ class TrackReceipt(testkit.GuardedTestCase):
     def bench_args(self, base=None, slice_spec=""):
         """The remote `bench.py suite` command `cmd_track` launches, as the
         receipt records it."""
-        return S.remote_args(self.namespace(base, slice_spec), None if base == "none" else self.BASE)
+        return track.remote_args(self.namespace(base, slice_spec), None if base == "none" else self.BASE)
 
     def receipt(self, rev=REV, exit_code=0, bins=(), bench=None, **over):
         r = {"provider": "tencent", "rev": rev, "verify_exit": exit_code, "verify_env": {}, "arch": "arm64",
@@ -975,14 +963,30 @@ class TrackReceipt(testkit.GuardedTestCase):
             ref = args[-1]
             return self.BASE if ref == self.BASE else self.REV
 
-        with patch.object(S, "git", side_effect=fake_git), \
-             patch.object(S.subprocess, "run", return_value=Mock(returncode=rc)), \
+        # A real launch creates its result directory *during* the run; the
+        # receipt of an invocation that was already there before it must never
+        # authorize it (HARNESS-06), so stage the fixtures outside `before` and
+        # move them into place while the mocked launch runs.
+        staged = []
+        for name in os.listdir(self.results) if os.path.isdir(self.results) else []:
+            src = os.path.join(self.results, name)
+            dst = os.path.join(self.results, ".staged-" + name)
+            os.rename(src, dst)
+            staged.append((src, dst))
+
+        def launch(*args, **kwargs):
+            for src, dst in staged:
+                os.rename(dst, src)
+            return Mock(returncode=rc)
+
+        with patch.object(track, "git", side_effect=fake_git), \
+             patch.object(track.subprocess, "run", side_effect=launch), \
              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = S.cmd_track(a)
+            code = track.cmd_track(a)
         return code, out.getvalue() + err.getvalue()
 
     def recorded(self):
-        return sorted(os.listdir(S.HISTORY)) if os.path.isdir(S.HISTORY) else []
+        return sorted(os.listdir(track.HISTORY)) if os.path.isdir(track.HISTORY) else []
 
     def clear(self):
         """A clean slate for the control of a pairing: two result directories that
@@ -990,8 +994,8 @@ class TrackReceipt(testkit.GuardedTestCase):
         record runs against an empty results root."""
         for name in os.listdir(self.results):
             shutil.rmtree(os.path.join(self.results, name))
-        if os.path.isdir(S.HISTORY):
-            shutil.rmtree(S.HISTORY)
+        if os.path.isdir(track.HISTORY):
+            shutil.rmtree(track.HISTORY)
 
     def test_a_fresh_pass_and_regression_are_recorded(self):
         self.result_dir("run-pass", self.receipt(bins=[("base", self.BASE, "")]),
@@ -1003,6 +1007,20 @@ class TrackReceipt(testkit.GuardedTestCase):
                         self.suite_history(outcome="REGRESSION"))
         code, _ = self.invoke(1)
         self.assertEqual(code, 1)
+
+    def test_a_fresh_exit_zero_launch_without_its_history_is_refused(self):
+        # `track` never requests `--missing`, so an exit-0 launch that recorded
+        # no history is not a 0-missing no-op: the release campaign owns that
+        # rule. Without the matching artifact there is nothing to record, and
+        # the same receipt with the artifact records.
+        self.result_dir("run-empty", self.receipt(bins=[("base", self.BASE, "")]))
+        code, message = self.invoke(0)
+        self.assertEqual((code, self.recorded()), (3, []))
+        self.assertIn("holds no suite history", message)
+        self.clear()
+        self.result_dir("run-full", self.receipt(bins=[("base", self.BASE, "")]), self.suite_history())
+        self.assertEqual(self.invoke(0)[0], 0)
+        self.assertEqual(self.recorded(), ["history.json"])
 
     def test_an_infrastructure_exit_is_refused_despite_a_stale_pass(self):
         # A PASS of an earlier run of the same revision sits next to a run that
@@ -1127,8 +1145,8 @@ class CommitRangePrivacy(unittest.TestCase):
             base = git('rev-parse', 'HEAD')
             git('commit', '--allow-empty', '-qm', 'Merge ' + 'TST' + '-12: private backlog title')
             head = git('rev-parse', '--short', 'HEAD')
-            with patch.object(S, 'git', side_effect=git):
-                self.assertEqual(S.commit_range(base, 'HEAD'), [head])
+            with patch.object(suite_run, 'git', side_effect=git):
+                self.assertEqual(suite_run.commit_range(base, 'HEAD'), [head])
 
 
 class RunBench(unittest.TestCase):
@@ -1157,22 +1175,22 @@ class RunBench(unittest.TestCase):
         made = []
 
         def fake(m, args, timeout, exe=None, env=None):
-            # bench.tlx is wrapped by bench_budget.model_pass, which marks a run
+            # runner.tlx is wrapped by bench_budget.model_pass, which marks a run
             # TLC-compatible exactly when -tlc is among its arguments.
             made.append(args)
             return {**samples[len(made) - 1], "compatibility": "-tlc" in args}
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(bench_models, "oracle", return_value={"A": self.model}))
-            stack.enter_context(patch.object(bench, "tlx", side_effect=fake))
+            stack.enter_context(patch.object(runner, "tlx", side_effect=fake))
             if tlc:
                 # The cache-miss collector's record; test_bench_measurement owns
                 # that each fresh collection really measures the child's RSS.
-                stack.enter_context(patch.object(bench, "tlc", return_value={
+                stack.enter_context(patch.object(runner, "tlc", return_value={
                     "wall_s": 1.0, "cpu_s": 1.0, "maxrss_mib": 8.0, "result": "success",
                     "distinct": 5, "generated": 10, "depth": 3}))
             output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            bench.run_bench(a, "/fake/tlx")
+            run_pass.run_bench(a, "/fake/tlx")
         runs = read(self.out)["runs"]
         if tlc:
             return runs, output.getvalue(), made
@@ -1210,7 +1228,7 @@ print('10 states generated, 5 distinct states found, 0 states left on queue.')
         with patch.object(bench_models, 'oracle', return_value={'A': self.model}), \
              patch.dict(os.environ, {'TLX_CACHE': inherited, 'CHILD_LOG': log}), \
              contextlib.redirect_stdout(io.StringIO()):
-            bench.run_bench(a, exe)
+            run_pass.run_bench(a, exe)
         with open(log) as f:
             children = [json.loads(line) for line in f]
         self.assertEqual(len(children), 3)
@@ -1272,9 +1290,9 @@ print('10 states generated, 5 distinct states found, 0 states left on queue.')
 
 class NativeCoverage(unittest.TestCase):
     def test_record_keeps_discarded_warmup_metric_separate_from_timing_samples(self):
-        e = S.entries(man())[0]
+        e = suite_mod.entries(man())[0]
         sample = {'result': 'success', 'wall_s': 1, 'distinct': 5, 'generated': 10, 'depth': 3}
-        r = S.record_of(e, [sample], [0, 0], warmups=[{**sample, 'native_coverage': {'native_share': .75, 'host_time_share': .2}}])
+        r = suite_run.record_of(e, [sample], [0, 0], warmups=[{**sample, 'native_coverage': {'native_share': .75, 'host_time_share': .2}}])
         self.assertEqual(r['native_coverage']['native_share'], .75)
         self.assertEqual(r['walls'], [1])
 
@@ -1286,13 +1304,14 @@ class NativeCoverage(unittest.TestCase):
             path = args[args.index('-stats') + 1].removeprefix('json=')
             directory = os.path.dirname(path)
             directories.append(directory)
-            self.assertEqual(tempdirs.owner(directory)['root'], os.path.realpath(S.ROOT))
+            self.assertEqual(tempdirs.owner(directory)['root'], os.path.realpath(store.ROOT))
             with open(path, 'w') as f:
                 json.dump({'actions': [{'calls': {'native': 3}, 'fully_native': 3}]}, f)
             return {'result': 'success', 'wall_s': .1}
         fake = SimpleNamespace(mode_args=lambda *a, **kw: [], tlx=run)
         entry = {'mode': 'compile', 'workers': 1, 'timeout_s': 5}
-        result = S.measure_once(fake, {}, entry, '/usr/bin/true', False, collect_native=True)
+        with patch.object(suite_run, 'runner', fake):
+            result = suite_run.measure_once({}, entry, '/usr/bin/true', False, collect_native=True)
         self.assertEqual(result['native_coverage']['native_share'], 1)
         self.assertEqual(result['native_coverage']['evaluations'], 3)
         self.assertNotIn('regions', result['native_coverage'])
@@ -1302,14 +1321,14 @@ class NativeCoverage(unittest.TestCase):
     def test_native_share_drop_is_regression_even_with_equal_timings(self):
         a = {'k': rec(native_coverage={'native_share': .9})}
         b = {'k': rec(native_coverage={'native_share': .8})}
-        v = S.judge(a, b, [], [], bench.compare_runs)
+        v = suite_run.judge(a, b, [], [], compare_runs)
         self.assertEqual(v['outcome'], 'REGRESSION')
         self.assertEqual(v['regressions'][0]['metric'], 'native_share')
 
     def test_missing_new_counter_is_inconclusive_not_a_pass(self):
         a = {'k': rec(native_coverage={'native_share': .9})}
         b = {'k': rec()}
-        self.assertEqual(S.judge(a, b, [], [], bench.compare_runs)['outcome'], 'INCONCLUSIVE')
+        self.assertEqual(suite_run.judge(a, b, [], [], compare_runs)['outcome'], 'INCONCLUSIVE')
 
 
 class SuiteCheck(unittest.TestCase):
@@ -1323,7 +1342,7 @@ class SuiteCheck(unittest.TestCase):
                  patch.object(bench_models, "scale_models", return_value={"scaled": {"from": "scale"}}) as scale, \
                  patch.object(corpus, "models", return_value=[{"id": mid} for mid in ids[:-1]]) as examples, \
                  patch.object(bench_models, "declared_run_fields", return_value={"tlc_args": ["-seed", "1"]}):
-                resolved = S.resolve_models(ids, stage=stage)
+                resolved = suite_mod.resolve_models(ids, stage=stage)
                 self.assertEqual(resolved, {
                     "cached": {"from": "oracle"},
                     "scaled": {"from": "scale"},
@@ -1345,10 +1364,39 @@ class SuiteCheck(unittest.TestCase):
                  patch.object(corpus, "EXTERNAL", absent_ext), \
                  patch.object(corpus, "EX", absent_ex), \
                  contextlib.redirect_stdout(buf):
-                rc = S.run_check(argparse.Namespace(manifest=S.SUITE, oracle=False))
+                rc = S.run_check(argparse.Namespace(manifest=suite_mod.SUITE, oracle=False))
             self.assertEqual(rc, 0, buf.getvalue())
             self.assertIn("models,", buf.getvalue())
             self.assertIn("runs", buf.getvalue())
+
+    def test_suite_check_oracle_path_is_wired_into_the_cli(self):
+        import corpus
+        with tempfile.TemporaryDirectory() as tmp:
+            absent_tp = os.path.join(tmp, "third_party")
+            manifest = os.path.join(tmp, "suite.json")
+            write(manifest, json.dumps(man()))
+            found = {"tlc": {"result": "success", "distinct": 5, "generated": 10, "depth": 3}}
+            oracle = {"A/one": found, "B/two": dict(found)}
+            buf = io.StringIO()
+            with patch.object(bench_models, "TP", absent_tp), \
+                 patch.object(bench_models, "load_oracle", side_effect=lambda *a, **kw: {}), \
+                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")), \
+                 patch.object(S, "load_oracles", return_value=oracle), \
+                 contextlib.redirect_stdout(buf):
+                rc = S.run_check(argparse.Namespace(manifest=manifest, oracle=True))
+            self.assertEqual(rc, 0, buf.getvalue())
+            oracle["A/one"]["tlc"]["distinct"] = 6
+            buf = io.StringIO()
+            with patch.object(bench_models, "TP", absent_tp), \
+                 patch.object(bench_models, "load_oracle", side_effect=lambda *a, **kw: {}), \
+                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")), \
+                 patch.object(S, "load_oracles", return_value=oracle), \
+                 contextlib.redirect_stdout(buf):
+                rc = S.run_check(argparse.Namespace(manifest=manifest, oracle=True))
+            self.assertEqual(rc, 1, buf.getvalue())
+            self.assertIn("distinct 6", buf.getvalue())
 
     def test_suite_check_still_rejects_unknown_external_model_without_third_party(self):
         import corpus
@@ -1393,7 +1441,7 @@ class SuiteCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = os.path.join(tmp, "root")
             os.makedirs(tmp_root)
-            os.symlink(os.path.join(S.ROOT, "bench"), os.path.join(tmp_root, "bench"))
+            os.symlink(os.path.join(store.ROOT, "bench"), os.path.join(tmp_root, "bench"))
             tmp_tp = os.path.join(tmp, "third_party")
             tmp_ext = os.path.join(tmp_tp, "external")
             cases = [
@@ -1420,11 +1468,11 @@ class SuiteCheck(unittest.TestCase):
     def _checkout_fixture(self, tmp):
         root = os.path.join(tmp, "repo")
         os.makedirs(root)
-        shutil.copytree(os.path.join(S.ROOT, "scripts"), os.path.join(root, "scripts"),
+        shutil.copytree(os.path.join(store.ROOT, "scripts"), os.path.join(root, "scripts"),
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copytree(os.path.join(S.ROOT, "bench"), os.path.join(root, "bench"))
+        shutil.copytree(os.path.join(store.ROOT, "bench"), os.path.join(root, "bench"))
         os.makedirs(os.path.join(root, "corpus"))
-        shutil.copyfile(os.path.join(S.ROOT, "corpus", "external.json"),
+        shutil.copyfile(os.path.join(store.ROOT, "corpus", "external.json"),
                         os.path.join(root, "corpus", "external.json"))
         return root
 
@@ -1646,7 +1694,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         from benchmarking.records import write_records
         tlx_fast = self._stored_row("ext/Medium", mode="default", workers=1, wall=1.5)
         tlc_heavy = self._stored_row("ext/Heavy", mode="-tlc", workers=1, wall=250.0, rev=None, tool="tlc", ptr="/runs/tlc")
-        tlx_walls, tlc_walls = S._cost_indices([tlx_fast, tlc_heavy])
+        tlx_walls, tlc_walls = suite_mod.cost_indices([tlx_fast, tlc_heavy])
         man = {"version": 1, "models": [
             {"id": "ext/Heavy", "size": "large", "timeout_s": 600,
              "runs": [{"mode": "default", "workers": 1}], "expect": {"source": "unpinned"}},
@@ -1657,23 +1705,23 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
             {"id": "ext/Fast", "size": "small", "timeout_s": 120,
              "runs": [{"mode": "default", "workers": 1}], "expect": {"source": "unpinned"}},
         ]}
-        es = S.entries(man, "all", with_tlc_companion=True)
+        es = suite_mod.entries(man, "all", with_tlc_companion=True)
         # Cost priorities: (a) stored tlx (1.5s), (b) stored TLC (250s), (c) size fallback (small=2s, huge=600s).
-        by_key = {e["key"]: S.estimate_entry_cost(e, tlx_walls=tlx_walls, tlc_walls=tlc_walls) for e in es}
+        by_key = {e["key"]: suite_mod.estimate_entry_cost(e, tlx_walls=tlx_walls, tlc_walls=tlc_walls) for e in es}
         self.assertEqual(by_key["medium:ext/Medium:default:1w"], 1.5)
         self.assertEqual(by_key["small:ext/Fast:default:1w"], 2.0)
         self.assertEqual(by_key["large:ext/Heavy:default:1w"], 250.0)
         self.assertEqual(by_key["huge:ext/Unknown:default:1w"], 600.0)
         # Shortest-first orders models by total cost and keeps default + companion adjacent.
-        ordered = S.order_entries_shortest_first(es, records=[tlx_fast, tlc_heavy])
+        ordered = suite_mod.order_entries_shortest_first(es, records=[tlx_fast, tlc_heavy])
         models_order = list(dict.fromkeys(e["model"] for e in ordered))
         self.assertEqual(models_order, ["ext/Fast", "ext/Medium", "ext/Heavy", "ext/Unknown"])
         for i in range(0, len(ordered), 2):
             self.assertEqual(ordered[i]["model"], ordered[i + 1]["model"])
             self.assertEqual((ordered[i]["mode"], ordered[i + 1]["mode"]), ("default", "tlc"))
         # LPT slicing keeps all entries of each model in the same slice.
-        s1 = S.slice_entries(es, "1/2", records=[tlx_fast, tlc_heavy])
-        s2 = S.slice_entries(es, "2/2", records=[tlx_fast, tlc_heavy])
+        s1 = suite_mod.slice_entries(es, "1/2", records=[tlx_fast, tlc_heavy])
+        s2 = suite_mod.slice_entries(es, "2/2", records=[tlx_fast, tlc_heavy])
         m1, m2 = {e["model"] for e in s1}, {e["model"] for e in s2}
         self.assertEqual(m1 & m2, set())
         self.assertEqual(m1 | m2, {"ext/Fast", "ext/Medium", "ext/Heavy", "ext/Unknown"})
@@ -1696,7 +1744,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
              "runs": [{"mode": "default", "workers": 1}],
              "expect": {"source": "unpinned"}},
         ]}
-        es = S.entries(man, "all", with_tlc_companion=True)
+        es = suite_mod.entries(man, "all", with_tlc_companion=True)
         digests = {mid: content_digest(m) for mid, m in self.specs.items()}
         records = [
             # ext/Fast has both default and compile -tlc paired under full_rev + fresh-per-model.
@@ -1709,7 +1757,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
             self._stored_row("ext/Heavy", mode="-tlc", rev=full_rev, cache_mode="fresh-per-model", count_problems=["mismatch"]),
         ]
         # When running with matching full_rev/arch/tlc_version, ext/Medium's stored default can pair with the new twin.
-        missing, satisfied = S.filter_missing_entries(
+        missing, satisfied = suite_mod.filter_missing_entries(
             es, records, revision=full_rev, instance_type="SA5.4XLARGE32", digests=digests,
             with_tlc_companion=True, isolate_cache=True, instance_arch="x86_64", tlc_version="tlc-v1")
         self.assertEqual(satisfied, 3)  # ext/Fast default + compile -tlc, plus ext/Medium default
@@ -1718,7 +1766,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         # Adding a matching `-compile -tlc` record satisfies ext/Medium's synthesized `tlc` companion too.
         records.append(self._stored_row("ext/Medium", mode="-compile", rev=full_rev, args=["-tlc"],
                                         compatibility=True, cache_mode="fresh-per-model"))
-        missing2, satisfied2 = S.filter_missing_entries(
+        missing2, satisfied2 = suite_mod.filter_missing_entries(
             es, records, revision=full_rev, instance_type="SA5.4XLARGE32", digests=digests,
             with_tlc_companion=True, isolate_cache=True, instance_arch="x86_64", tlc_version="tlc-v1")
         self.assertEqual(satisfied2, 4)
@@ -1728,7 +1776,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         # an unpaired single half at full_rev cannot pair with a short_rev follow-up run!
         unpaired_single = [self._stored_row("ext/Medium", mode="default", rev=full_rev, cache_mode="fresh-per-model")]
         med_es = [e for e in es if e["model"] == "ext/Medium"]
-        missing_short, satisfied_short = S.filter_missing_entries(
+        missing_short, satisfied_short = suite_mod.filter_missing_entries(
             med_es, unpaired_single, revision=short_rev, instance_type="SA5.4XLARGE32", digests=digests,
             with_tlc_companion=True, isolate_cache=True, instance_arch="x86_64", tlc_version="tlc-v1")
         self.assertEqual(satisfied_short, 0)
@@ -1740,11 +1788,11 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
             self._stored_row("ext/Fast", mode="default", rev=full_rev, cache_mode="fresh-per-model"),
             self._stored_row("ext/Fast", mode="-compile", rev=short_rev, args=["-tlc"], compatibility=True, cache_mode="fresh-per-model"),
         ]
-        m_short, _ = S.filter_missing_entries(
+        m_short, _ = suite_mod.filter_missing_entries(
             fast_es, mixed_rev, revision=short_rev, instance_type="SA5.4XLARGE32", digests=digests,
             with_tlc_companion=True, isolate_cache=True, instance_arch="x86_64", tlc_version="tlc-v1")
         self.assertEqual([(e["model"], e["mode"]) for e in m_short], [("ext/Fast", "default")])
-        m_full, _ = S.filter_missing_entries(
+        m_full, _ = suite_mod.filter_missing_entries(
             fast_es, mixed_rev, revision=full_rev, instance_type="SA5.4XLARGE32", digests=digests,
             with_tlc_companion=True, isolate_cache=True, instance_arch="x86_64", tlc_version="tlc-v1")
         self.assertEqual([(e["model"], e["mode"]) for e in m_full], [("ext/Fast", "compile")])
@@ -1770,7 +1818,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
                                      arch=twin_over.get("arch", "x86_64"),
                                      variant=twin_over.get("variant")),
                 ]
-                got_missing, _ = S.filter_missing_entries(
+                got_missing, _ = suite_mod.filter_missing_entries(
                     fast_es, pair, revision=full_rev, instance_type="SA5.4XLARGE32", digests=digests,
                     with_tlc_companion=True, isolate_cache=(twin_over.get("cache_mode", "fresh-per-model") == "fresh-per-model"),
                     instance_arch="x86_64", tlc_version="tlc-v1",
@@ -1799,9 +1847,9 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
                                    threshold=0.05, max_noise=0.5, min_delta=0.01,
                                    no_instructions=True, inject_slow=[], out=out)
             buf = io.StringIO()
-            with patch.object(S.bench_machine, "machine_desc", return_value="x86_64, tencent SA5.4XLARGE32"), \
+            with patch.object(bench_machine, "machine_desc", return_value="x86_64, tencent SA5.4XLARGE32"), \
                  contextlib.redirect_stdout(buf):
-                rc = S.run_suite(a, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+                rc = suite_run.run_suite(a, resolve=self.specs.__getitem__, man=man, root=self.root)
             return rc, buf.getvalue()
 
         # Pass 1: collect ext/Fast into default history path and ingest into bench/records/.
@@ -1855,7 +1903,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
                                no_instructions=True, inject_slow=[], out="")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = S.run_suite(a, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+            rc = suite_run.run_suite(a, resolve=self.specs.__getitem__, man=man, root=self.root)
         self.assertEqual(rc, 0)
         self.assertIn("1 missing run(s) (1 satisfied)", buf.getvalue())
         self.assertIn("small:ext/Fast:default:1w", buf.getvalue())
@@ -1864,7 +1912,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         a.slice = "2/2"
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
-            rc = S.run_suite(a, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+            rc = suite_run.run_suite(a, resolve=self.specs.__getitem__, man=man, root=self.root)
         self.assertEqual(rc, 0)
         self.assertIn("0 runs in slice", buf2.getvalue())
         # Refusals: --missing --bin without --bin-rev; --bin-rev without --bin (non-dry-run); --instance-type mismatch.
@@ -1877,9 +1925,9 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
             with self.subTest(case=label):
                 bad = argparse.Namespace(**{**vars(a), **over})
                 with self.assertRaisesRegex(SystemExit, msg):
-                    S.run_suite(bad, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+                    suite_run.run_suite(bad, resolve=self.specs.__getitem__, man=man, root=self.root)
         # External --bin provenance (HARNESS-19): commit is None when --bin-rev is omitted,
-        # and print_verdict + trend_markdown + previous_recorded handle commit=None cleanly.
+        # and print_verdict + previous_recorded handle commit=None cleanly.
         fake_bin = fake(self.tmp.name, "ext-tlx", sleep=0.0)
         out_path = os.path.join(self.tmp.name, "ext-run.json")
         run_args = argparse.Namespace(manifest=None, sizes="small", models="ext/Fast", modes="", pin_adapt="",
@@ -1891,7 +1939,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
                                       no_instructions=True, inject_slow=[], out=out_path)
         out_buf = io.StringIO()
         with contextlib.redirect_stdout(out_buf):
-            rc = S.run_suite(run_args, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+            rc = suite_run.run_suite(run_args, resolve=self.specs.__getitem__, man=man, root=self.root)
         self.assertEqual(rc, 0, out_buf.getvalue())
         h = read(out_path)
         self.assertIsNone(h["commit"])
@@ -1899,15 +1947,13 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         self.assertTrue(h["runner_commit"])
         self.assertNotIn("bin_revs", h)
         self.assertIn("baseline, unknown", out_buf.getvalue())
-        md = S.trend_markdown([h])
-        self.assertIn("`unknown`", md)
-        self.assertIsNone(S.previous_recorded("abc1234", [h], lambda c, r: True))
+        self.assertIsNone(track.previous_recorded("abc1234", [h], lambda c, r: True))
         # With explicit --bin-rev, commit and bin_revs.new record the supplied revision.
         out_path2 = os.path.join(self.tmp.name, "ext-run-rev.json")
         run_args.bin_rev = "e5dffafd5419"
         run_args.out = out_path2
         with contextlib.redirect_stdout(io.StringIO()):
-            rc2 = S.run_suite(run_args, bench=bench, resolve=self.specs.__getitem__, man=man, root=self.root)
+            rc2 = suite_run.run_suite(run_args, resolve=self.specs.__getitem__, man=man, root=self.root)
         self.assertEqual(rc2, 0)
         h2 = read(out_path2)
         self.assertEqual(h2["commit"], "e5dffafd5419")

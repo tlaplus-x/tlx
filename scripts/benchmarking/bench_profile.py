@@ -28,6 +28,7 @@ ext/<repo>/<name>; suffix `@interp` runs it without -compile.
 from benchmarking import models as bench_models, machine as bench_machine
 
 from benchmarking import bench_budget
+from benchmarking import runner
 
 import argparse
 import json
@@ -40,7 +41,7 @@ import sys
 import time
 
 from benchmarking import measurement
-from tlxlib import ROOT, run_proc
+from tlxlib import ROOT, interp_args, run_proc
 from tlc import compile_fallback
 
 PERF_EVENTS = ["task-clock", "context-switches", "cpu-migrations", "page-faults", "cycles", "instructions", "cache-references",
@@ -183,10 +184,9 @@ def resolve(ids):
 def run_one(m, args, timeout, exe, env=None, wrap=()):
     """One tlx run (wrapped by `wrap`, e.g. perf stat): the parsed result,
     wall, user and system CPU, peak RSS."""
-    import bench
     exe = measurement.binary_path(exe)
     with measurement.staged_run(m, "tlx-prof-") as (m, cwd, _):
-        cmd = [*wrap, *bench.tlx_cmd(m, args + bench_models.bench_flags(m), exe)]
+        cmd = [*wrap, *runner.tlx_cmd(m, args + bench_models.bench_flags(m), exe)]
         p = run_proc(cmd, timeout, cwd=cwd, env=measurement.measured_env(env), rusage=True, raise_timeout=False, start_new_session=True)
         # (The child's own deadline result, not "any nonzero exit that took
         # long": a model that fails at its own pace is not a timeout.)
@@ -216,7 +216,6 @@ def summarize_stats(s):
 
 
 def run(a):
-    import bench
     env = {}
     for item in a.env:
         key, equal, value = item.partition("=")
@@ -267,16 +266,16 @@ def run(a):
         with open(out, "w") as stream:
             json.dump(h, stream, indent=1, sort_keys=True)
 
-    ctx = bench.build_release("tlx-prof-") if not a.bin else None
+    ctx = runner.build_release("tlx-prof-") if not a.bin else None
     exe = os.path.abspath(a.bin) if a.bin else ctx.__enter__()
     try:
         for k, (m, margs) in ms.items():
             tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", k)
             compiled = bool(margs)
-            margs = (margs or bench.interp_args(exe)) + shlex.split(getattr(a, "extra", ""))
+            margs = (margs or interp_args(exe)) + shlex.split(getattr(a, "extra", ""))
             rec = models.setdefault(k, {"args": margs, "runs": {}})
             if compiled:
-                r = run_one(m, margs + ["-workers", str(max(ws))], a.timeout, exe, env={**env, **bench.WARMUP_ENV})
+                r = run_one(m, margs + ["-workers", str(max(ws))], a.timeout, exe, env={**env, **runner.WARMUP_ENV})
                 print(f"  {k:<56} warm-up {max(ws)}w {r.get('result')} {r.get('distinct')} wall {r['wall_s']:.2f}s", flush=True)
             reports = {}
             # (@interp: -interp since the compiled tier is the default; an
@@ -332,7 +331,7 @@ def run(a):
                         r["top"] = [(p, sym) for p, _, _, sym in reports[w][0][:25]]
                 if k in c2c and w in c2c[k] and perf:
                     cdata = os.path.join(outdir, f"{tag}-{w}w.c2c.data")
-                    rc, txt = sh([perf, "c2c", "record", "-o", cdata, "--", *bench.tlx_cmd(m, args, exe)], timeout=a.timeout,
+                    rc, txt = sh([perf, "c2c", "record", "-o", cdata, "--", *runner.tlx_cmd(m, args, exe)], timeout=a.timeout,
                                  env=measurement.measured_env(env))
                     if rc == 0:
                         rc, txt = sh([perf, "c2c", "report", "-i", cdata, "--stdio", "--full-symbols"], timeout=900)
