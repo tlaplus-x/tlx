@@ -340,11 +340,7 @@ fn recover<'m, M: Model>(
         let mut scratch = Vec::new();
         let mut restored = Vec::with_capacity(m.continued.len());
         for c in &m.continued {
-            let outcome = match c.kind {
-                0 => Outcome::InvariantViolated(c.name.clone()),
-                1 => Outcome::ActionPropertyViolated(c.name.clone()),
-                k => return Err(format!("corrupt manifest: unknown continued violation kind {k}")),
-            };
+            let outcome = c.outcome();
             let unarchived = if !c.words.is_empty() && seed.archiving() {
                 let cd = codec.ok_or_else(|| "corrupt manifest: encoded continued state without codec".to_string())?;
                 if c.words.len() != words {
