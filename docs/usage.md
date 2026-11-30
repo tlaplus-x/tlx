@@ -26,12 +26,17 @@ Contents: [1 Installation](#1-installation) · [2 First run](#2-first-run) ·
 
 | Requirement | Used for |
 |---|---|
-| Rust toolchain through [rustup](https://rustup.rs) (`rust-toolchain.toml` pins 1.93.0 and rustup installs it on the first `cargo` command) | building tlx |
-| A C compiler named `cc` (clang on macOS, gcc or clang on Linux; override with the environment variable `CC`) | building tlx itself (the tree-sitter grammar) and, at run time, compiling the generated C code of the compiled tier (without it the JIT code stays; with no JIT either, the default tier is the interpreter) |
+| Rust toolchain through [rustup](https://rustup.rs) (`rust-toolchain.toml` pins 1.93.0 and rustup installs it on the first `cargo` command) | building tlx from source (not needed when downloading a pre-built release archive directly) |
+| A C compiler named `cc` (clang on macOS, gcc or clang on Linux; override with the environment variable `CC`) | building tlx from source (the tree-sitter grammar) and, at run time, compiling the generated C code of the compiled tier (without it the JIT code stays; with no JIT either, the default tier is the interpreter) |
 | Java (optional) | **not needed to run tlx**; only the test scripts that compare tlx with TLC or SANY use it, see [testing.md](testing.md) |
 
+Install a pre-built release binary with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
+(pre-built archives for macOS arm64 and Linux x86_64 / arm64 are published on [GitHub Releases](https://github.com/tlaplus-x/tlx/releases)),
+or compile from [crates.io](https://crates.io/crates/tlx):
+
 ```sh
-cargo install tlx                     # install from crates.io into ~/.cargo/bin/tlx
+cargo binstall tlx                    # pre-built binary from GitHub Releases into ~/.cargo/bin/tlx
+cargo install tlx                     # compile from crates.io into ~/.cargo/bin/tlx
 ```
 
 Or build from a source checkout:

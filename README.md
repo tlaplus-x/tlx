@@ -80,16 +80,18 @@ while the default mode preserves verdicts and counterexample validity ([Compatib
 Supported platforms are macOS arm64 (Apple Silicon) and Linux x86_64 / arm64; Windows is not
 supported. [docs/usage.md](docs/usage.md#1-installation) owns the installation requirements:
 
-- Rust through [rustup](https://rustup.rs); [rust-toolchain.toml](rust-toolchain.toml) pins 1.93.0.
+- Rust through [rustup](https://rustup.rs) when building from source; [rust-toolchain.toml](rust-toolchain.toml) pins 1.93.0.
 - A C compiler available as `cc` (clang or gcc; override with `CC`). It builds the tree-sitter
-  dependency and, at run time, generated C code. If the C compiler is unavailable at run time,
+  dependency from source and, at run time, generated C code. If the C compiler is unavailable at run time,
   the default build can keep using the JIT.
 - Java is **not** needed to build or run tlx. Running TLC or SANY for comparison requires Java.
 
-Install from [crates.io](https://crates.io/crates/tlx):
+Install a pre-built binary with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
+(macOS arm64, Linux x86_64 / arm64) or compile from [crates.io](https://crates.io/crates/tlx):
 
 ```sh
-cargo install tlx
+cargo binstall tlx   # pre-built binary from GitHub Releases
+cargo install tlx    # or compile from crates.io
 ```
 
 Or build from source at the repository root:
