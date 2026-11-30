@@ -361,10 +361,11 @@ pub(crate) fn indices_strided_uninit(p: &[u64], data: &[u64], stride: usize, out
 /// Append rank -> TLC-order keys for a finite bitset universe. Only the
 /// present ranks are sorted during a call; no scan of the whole universe.
 pub(crate) fn with_rank_keys(p: Arc<[u64]>, elem: &Shape, n: u64) -> Arc<[u64]> {
-    let k = layout::words(elem);
+    let node = tlx_layout::LayoutNode::new(elem);
+    let k = node.words();
     let mut ws = vec![0; n as usize * k];
     for i in 0..n as usize {
-        layout::encode(elem, &layout::unrank(elem, i as u64), &mut ws[i * k..(i + 1) * k]).expect("unrank fits");
+        node.encode(&node.unrank(i as u64), &mut ws[i * k..(i + 1) * k]).expect("unrank fits");
     }
     let mut ranks: Vec<usize> = (0..n as usize).collect();
     ranks.sort_unstable_by(|a, b| compare(&p, &ws[a * k..], &ws[b * k..]));
@@ -499,7 +500,9 @@ mod tests {
         assert_plan_matches_tlc(&int_map);
 
         // Map with a non-order_safe range (bitset) and atom keys.
-        let atoms = Shape::Atom(Arc::from(vec![Value::model_value("a"), Value::model_value("b")]));
+        let mut atom_vals = vec![Value::model_value("a"), Value::model_value("b")];
+        atom_vals.sort();
+        let atoms = Shape::Atom(Arc::from(atom_vals));
         let set_range = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
         let set_map = Shape::Map {
             key: Box::new(atoms.clone()),

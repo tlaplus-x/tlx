@@ -812,8 +812,9 @@ impl Lowerer<'_> {
             return Some(Expr::new(Ty::Bool, ExprKind::Forall { bind: e, set: src, body: m }));
         };
         let mut mask = vec![0u64; self.words(sid) as usize];
+        let elem_node = tlx_layout::LayoutNode::new(elem);
         for r in 0..n {
-            let v = tlx_layout::layout::unrank(elem, r);
+            let v = elem_node.unrank(r);
             if tlx_value::ops::member(&v, t).ok()? {
                 set_bit(&mut mask, r);
             }
@@ -836,9 +837,10 @@ impl Lowerer<'_> {
             if n > 1 << 16 {
                 return None;
             }
+            let node = self.typing.node(sid);
             let mut mask = vec![0u64; n.div_ceil(64).max(1) as usize];
             for e in elems {
-                if let Ok(r) = tlx_layout::layout::rank(shape, e) {
+                if let Ok(r) = node.rank(e) {
                     set_bit(&mut mask, r);
                 }
             }
@@ -861,11 +863,12 @@ impl Lowerer<'_> {
         // of their encodings (elements that do not fit `shape` are never
         // equal to `x`).
         let ew = self.words(sid) as usize;
+        let node = self.typing.node(sid);
         let mut encs: Vec<Vec<u64>> = elems
             .iter()
             .filter_map(|e| {
                 let mut w = vec![0u64; ew];
-                tlx_layout::layout::encode_semantic(shape, &e.normalize().ok()?, &mut w).ok().map(|_| w)
+                node.encode_semantic(&e.normalize().ok()?, &mut w).ok().map(|_| w)
             })
             .collect();
         encs.sort();

@@ -37,10 +37,10 @@ pub struct Settings {
     pub no_materialize: bool,
     /// `TLX_VALUE_STORE` (experimental): slots whose shape would be `Dyn`
     /// hold handles into a run-owned value store (`Shape::Ref`,
-    /// `tlx_layout::store`). The store is off with `TLX_ESCAPE` (the
-    /// escape slots replace its layout) and for checkpoints (it has no
-    /// checkpoint format yet): the driver decides that per run
-    /// (`enc::driver`).
+    /// `tlx_layout::store`). Checkpoints persist the store in `model-store`
+    /// (`tlx_layout::store::ser`) and validate store mode on recovery. The
+    /// store is off with `TLX_ESCAPE` (the escape slots replace its layout):
+    /// the driver decides that per run (`enc::driver`).
     pub value_store: bool,
     /// Experimental stable inline slots with action-local deoptimization.
     pub escape: bool,

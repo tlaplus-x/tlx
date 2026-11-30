@@ -77,35 +77,6 @@ fn product_has_non_identity_tail(fields: &[(FieldLoc, FactorPlan)], start: usize
         .any(|(loc, fp)| !fp.is_identity() && matches!((*loc, fp), (FieldLoc::Words(_), _) | (FieldLoc::Bits(_), FactorPlan::Atom(_))))
 }
 
-/// Lazy iterator over set bit indices in a bitset word slice.
-struct BitsetIter<'a> {
-    words: &'a [u64],
-    word_idx: usize,
-    cur: u64,
-}
-
-impl<'a> BitsetIter<'a> {
-    #[inline]
-    fn new(words: &'a [u64]) -> Self {
-        Self { words, word_idx: 0, cur: words.first().copied().unwrap_or(0) }
-    }
-}
-
-impl Iterator for BitsetIter<'_> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        while self.cur == 0 {
-            self.word_idx += 1;
-            self.cur = *self.words.get(self.word_idx)?;
-        }
-        let bit = self.cur.trailing_zeros() as usize;
-        self.cur &= self.cur - 1;
-        Some(self.word_idx * 64 + bit)
-    }
-}
-
 /// Deterministically refine an ordered sequence of child `WorkItem`s. When a
 /// child branches, its pending work precedes every remaining sibling in
 /// iterator order so later siblings break ties; deterministic and single-child
@@ -417,18 +388,13 @@ fn refine_fixed_map_slots<'a>(
     match dims.slot {
         SlotLayout::Bits(bits) => {
             if let FactorPlan::Atom(table) = range {
-                for (wi, &w) in item.raw[..bw].iter().enumerate() {
-                    let mut b = w;
-                    while b != 0 {
-                        if part.is_complete() {
-                            return DetOutcome::Done;
-                        }
-                        let r = wi * 64 + b.trailing_zeros() as usize;
-                        b &= b - 1;
-                        let c = SlotLayout::extract(bits, &item.raw[bw..], r) as usize;
-                        if let Some((g, k)) = table.code_to_key[c] {
-                            part.pin_smallest(fg, g as usize, k as usize);
-                        }
+                for r in crate::exec::words::bit_ranks(&item.raw[..bw]) {
+                    if part.is_complete() {
+                        return DetOutcome::Done;
+                    }
+                    let c = SlotLayout::extract(bits, &item.raw[bw..], r) as usize;
+                    if let Some((g, k)) = table.code_to_key[c] {
+                        part.pin_smallest(fg, g as usize, k as usize);
                     }
                 }
             }
@@ -437,7 +403,7 @@ fn refine_fixed_map_slots<'a>(
         SlotLayout::Words(rw) => {
             let range_node = item.node.range_node().expect("map range node");
             let range_wide = item.wide_bitset && range.has_wide_bitset();
-            let children = BitsetIter::new(&item.raw[..bw]).map(|r| {
+            let children = crate::exec::words::bit_ranks(&item.raw[..bw]).map(|r| {
                 let o = bw + r * rw;
                 WorkItem {
                     plan: range,
