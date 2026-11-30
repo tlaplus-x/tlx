@@ -253,6 +253,7 @@ struct FilterSet {
 /// filtered on prefixes (`SeqPred::filter`); `visit(x, known)` visits an
 /// element whose membership is `known` (else evaluates the predicate).
 struct SeqVisitor<'a> {
+    ip: &'a Interp,
     pred: &'a SeqPred,
     visit: &'a mut dyn FnMut(Value, Option<bool>) -> tlx_value::Result<bool>,
 }
@@ -263,7 +264,7 @@ impl ops::SeqsVisitor for SeqVisitor<'_> {
     }
 
     fn seqs(&mut self, n: usize, range: &[Value]) -> tlx_value::Result<Option<bool>> {
-        self.pred.filter(n, range, self.visit)
+        self.pred.filter(self.ip, n, range, self.visit)
     }
 }
 
@@ -386,36 +387,44 @@ impl CustomSet for FilterSet {
                 Ok(true)
             }
         };
-        let done = match &self.base {
-            Value::LazySet(l) if matches!(**l, LazySet::Subset(_)) => {
-                match self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                    Some(pred) => ops::for_each_enumerated_subsets(
-                        &self.base,
-                        &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
-                    )?,
-                    None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+        let done = if self.ip.paranoid {
+            // Under TLX_PARANOID=1, keep FilterSet on plain unpruned enumeration
+            // so compiled execution is cross-checked against unpruned reference
+            // semantics rather than seqfilter/subsetfilter fast paths.
+            ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?
+        } else {
+            match &self.base {
+                Value::LazySet(l) if matches!(**l, LazySet::Subset(_)) => {
+                    match self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
+                        Some(pred) => ops::for_each_enumerated_subsets(
+                            &self.base,
+                            &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
+                        )?,
+                        None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                    }
                 }
-            }
-            Value::LazySet(l) if matches!(**l, LazySet::FcnSet(..)) => {
-                match self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                    Some(pred) => ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { pred, visit: &mut visit })?,
-                    None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                Value::LazySet(l) if matches!(**l, LazySet::FcnSet(..)) => {
+                    match self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
+                        Some(pred) => ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?,
+                        None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                    }
                 }
-            }
-            Value::LazySet(l) if matches!(**l, LazySet::Union(_)) => {
-                if let Some(pred) = self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                    ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { pred, visit: &mut visit })?
-                } else if let Some(pred) = self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env))
-                {
-                    ops::for_each_enumerated_subsets(
-                        &self.base,
-                        &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
-                    )?
-                } else {
-                    ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?
+                Value::LazySet(l) if matches!(**l, LazySet::Union(_)) => {
+                    if let Some(pred) = self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
+                        ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?
+                    } else if let Some(pred) =
+                        self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env))
+                    {
+                        ops::for_each_enumerated_subsets(
+                            &self.base,
+                            &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
+                        )?
+                    } else {
+                        ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?
+                    }
                 }
+                _ => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
             }
-            _ => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
         };
         if done {
             if let Some(k) = kept {
@@ -525,5 +534,77 @@ mod let_cycle_tests {
         let v = eval("Used");
         assert!(ops::member(&Value::Int(5), &v).unwrap());
         assert!(!ops::member(&Value::Int(1), &v).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod paranoid_filter_tests {
+    use super::*;
+
+    fn build_filter_set(ip: &Arc<Interp>, name: &str) -> FilterSet {
+        let def = ip.root_def(name).expect("root def");
+        let DefKind::Op(expr) = &ip.prog.defs[def.idx()].kind else { panic!("expected Op") };
+        let ExprKind::SetFilter { bound, pred } = &*expr.kind else { panic!("expected SetFilter") };
+        let base = ip.eval(&bound.set, &Env::default(), &Ctx::NONE).expect("eval base");
+        FilterSet {
+            ip: ip.clone(),
+            vars: bound.vars.clone(),
+            base,
+            pred: pred.clone(),
+            env: Env::default(),
+            snap: Snap::of(&Ctx::NONE),
+            memo: OnceLock::new(),
+            seq_pred: OnceLock::new(),
+            subset_pred: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn paranoid_mode_bypasses_seqfilter_and_subsetfilter_fast_paths() {
+        let dir = tlx_testkit::TempDir::new("lazy-paranoid");
+        let path = dir.write(
+            "ParanoidFilter.tla",
+            &tlx_testkit::module(
+                "ParanoidFilter",
+                "\
+EXTENDS Integers, FiniteSets, Sequences
+SeqF == {s \\in [1..3 -> 1..4] : s[1] + s[2] = 4 /\\ s[2] =< s[3]}
+SubF == {E \\in SUBSET (1..5) : (\\A x \\in E : x > 1) /\\ Cardinality(E) = 2}
+UnionSeqF == {s \\in UNION {[1..k -> 1..3] : k \\in 1..2} : \\A i \\in 1..Len(s) : s[i] >= 2}
+UnionSubF == {E \\in UNION {SUBSET (1..4)} : 2 \\in E /\\ Cardinality(E) =< 2}
+",
+            ),
+        );
+        let load = |paranoid: bool| -> Arc<Interp> {
+            let prog = tlx_sema::Program::load(&path, &[]).expect("load");
+            let mut ip = Interp::new(prog, Default::default()).expect("interp");
+            Arc::get_mut(&mut ip).expect("unique Interp").paranoid = paranoid;
+            ip
+        };
+        let ip_fast = load(false);
+        let ip_paranoid = load(true);
+
+        for (name, expect_seq, expect_sub) in
+            [("SeqF", true, false), ("SubF", false, true), ("UnionSeqF", true, false), ("UnionSubF", false, true)]
+        {
+            let fast = build_filter_set(&ip_fast, name);
+            let para = build_filter_set(&ip_paranoid, name);
+
+            let fast_elems = fast.enumerate().expect("fast enum").expect("finite");
+            let para_elems = para.enumerate().expect("paranoid enum").expect("finite");
+
+            assert_eq!(fast_elems, para_elems, "{name}: fast and paranoid results must match element-for-element");
+            if expect_seq {
+                assert!(fast.seq_pred.get().and_then(|o| o.as_ref()).is_some(), "{name}: non-paranoid FilterSet must install SeqPred");
+            }
+            if expect_sub {
+                assert!(
+                    fast.subset_pred.get().and_then(|o| o.as_ref()).is_some(),
+                    "{name}: non-paranoid FilterSet must install SubsetPred"
+                );
+            }
+            assert!(para.seq_pred.get().is_none(), "{name}: paranoid FilterSet must bypass SeqPred");
+            assert!(para.subset_pred.get().is_none(), "{name}: paranoid FilterSet must bypass SubsetPred");
+        }
     }
 }

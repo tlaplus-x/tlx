@@ -278,16 +278,33 @@ Inv == \\A e \\in Edges : (e \\subseteq Nodes) /\\ (Cardinality(e) = 2)
         ),
     );
     dir.write("SubsetEdges.cfg", "CONSTANTS\n  Nodes = {n1, n2, n3, n4, n5}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
-    for (mode, args, envs) in [
-        ("interp", vec!["-interp", "-tlc"], vec![]),
-        ("compile", vec!["-compile", "-tlc"], vec![("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")]),
-    ] {
+    dir.write("SubsetEdges4.cfg", "CONSTANTS\n  Nodes = {n1, n2, n3, n4}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    // Five nodes (|SUBSET (SUBSET Nodes)| = 2^32): verifies native lowering and
+    // subset-filter pruning across interpreter and compiled tiers.
+    for (mode, args, envs) in
+        [("interp-5", vec!["-interp", "-tlc"], vec![]), ("compile-5", vec!["-compile", "-tlc"], vec![("TLX_PRERUN_REUSE", "0")])]
+    {
         let mut cmd = tlx_testkit::tlx!();
         cmd.check("SubsetEdges.tla").cfg("SubsetEdges.cfg").dir(dir.path()).args(&args).envs(envs.iter().copied());
         let out = cmd.run();
         assert_eq!(out.code, 0, "mode={mode}\n{}", out.text());
         assert!(out.text().contains("2047 distinct states found"), "mode={mode}\n{}", out.text());
-        if mode == "compile" {
+        if mode == "compile-5" {
+            assert!(out.text().contains("0 boxed, 0 interpreter"), "expected fully native lowering:\n{}", out.text());
+        }
+    }
+    // Four nodes (|SUBSET (SUBSET Nodes)| = 2^16 = 65,536): cross-checks native
+    // compiled execution against the independent unpruned TLX_PARANOID=1 oracle.
+    for (mode, args, envs) in [
+        ("interp-4", vec!["-interp", "-tlc"], vec![]),
+        ("compile-4-paranoid", vec!["-compile", "-tlc"], vec![("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")]),
+    ] {
+        let mut cmd = tlx_testkit::tlx!();
+        cmd.check("SubsetEdges.tla").cfg("SubsetEdges4.cfg").dir(dir.path()).args(&args).envs(envs.iter().copied());
+        let out = cmd.run();
+        assert_eq!(out.code, 0, "mode={mode}\n{}", out.text());
+        assert!(out.text().contains("127 distinct states found"), "mode={mode}\n{}", out.text());
+        if mode == "compile-4-paranoid" {
             assert!(out.text().contains("0 boxed, 0 interpreter"), "expected fully native lowering:\n{}", out.text());
         }
     }
