@@ -11,6 +11,7 @@ use super::super::super::{
     equiv_sym::{lower::LowerCtx, output::write_common_header, GroupInfo, GroupMask},
     OpenCert,
 };
+use super::super::lean::output::{write_liveness_tables, write_seed_phase_table, TableTypes};
 use super::super::{Analysis, Slot};
 use super::{SeedData, StepCase};
 
@@ -100,68 +101,9 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
     }
     writeln!(out, "  | _ => {}", spec.fallback_expr).unwrap();
 
-    // Liveness and branch tables.
-    out.push_str("def live (p : Fin PhaseCount) (f : Fin FieldCount) : Bool :=\n  match p.val, f.val with\n");
-    for (pi, p) in spec.phases.iter().enumerate() {
-        for (fi, slot) in spec.fields.iter().enumerate() {
-            if spec.analysis.live[slot].contains(p) {
-                writeln!(out, "  | {pi}, {fi} => true").unwrap();
-            }
-        }
-    }
-    out.push_str("  | _, _ => false\n");
-
-    out.push_str("def source (b : Fin BranchCount) : Fin PhaseCount :=\n  match b.val with\n");
-    for (bi, c) in spec.cases.iter().enumerate() {
-        writeln!(out, "  | {bi} => ⟨{}, by decide⟩", c.source).unwrap();
-    }
-    out.push_str("  | _ => ⟨0, by decide⟩\n");
-
-    out.push_str("def target (b : Fin BranchCount) : Fin PhaseCount :=\n  match b.val with\n");
-    for (bi, c) in spec.cases.iter().enumerate() {
-        writeln!(out, "  | {bi} => ⟨{}, by decide⟩", c.target).unwrap();
-    }
-    out.push_str("  | _ => ⟨0, by decide⟩\n");
-
-    out.push_str("def readsActor (b : Fin BranchCount) (f : Fin FieldCount) : Bool :=\n  match b.val, f.val with\n");
-    for (bi, c) in spec.cases.iter().enumerate() {
-        for (fi, &r) in c.reads.actor.iter().enumerate() {
-            if r {
-                writeln!(out, "  | {bi}, {fi} => true").unwrap();
-            }
-        }
-    }
-    out.push_str("  | _, _ => false\n");
-
-    out.push_str("def readsGlobal (b : Fin BranchCount) (f : Fin FieldCount) : Bool :=\n  match b.val, f.val with\n");
-    for (bi, c) in spec.cases.iter().enumerate() {
-        for (fi, &r) in c.reads.global.iter().enumerate() {
-            if r {
-                writeln!(out, "  | {bi}, {fi} => true").unwrap();
-            }
-        }
-    }
-    out.push_str("  | _, _ => false\n");
-
-    out.push_str("def writes (b : Fin BranchCount) (f : Fin FieldCount) : Bool :=\n  match b.val, f.val with\n");
-    for (bi, c) in spec.cases.iter().enumerate() {
-        for (fi, &w) in c.writes.iter().enumerate() {
-            if w {
-                writeln!(out, "  | {bi}, {fi} => true").unwrap();
-            }
-        }
-    }
-    out.push_str("  | _, _ => false\n");
-
-    out.push_str("def observed (p : Fin PhaseCount) (f : Fin FieldCount) : Bool :=\n  match p.val, f.val with\n");
-    for (pi, row) in spec.observed.iter().enumerate() {
-        for (fi, &o) in row.iter().enumerate() {
-            if o {
-                writeln!(out, "  | {pi}, {fi} => true").unwrap();
-            }
-        }
-    }
-    out.push_str("  | _, _ => false\n");
+    // Liveness and branch tables (shared with `liveness/lean/output.rs`).
+    let tys = TableTypes { phase: "Fin PhaseCount", field: "Fin FieldCount", branch: "Fin BranchCount" };
+    write_liveness_tables(&mut out, spec.analysis, spec.fields, spec.phases, spec.cases, spec.observed, tys);
 
     // Seed tables.
     out.push_str("def seedValid (b : Fin BranchCount) : Bool :=\n  match b.val with\n");
@@ -182,11 +124,7 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
     }
     out.push_str("  | _ => Form.truth false\n");
 
-    out.push_str("def seedPhase (b : Fin BranchCount) : Fin PhaseCount :=\n  match b.val with\n");
-    for (bi, s) in spec.seeds.iter().enumerate() {
-        writeln!(out, "  | {bi} => ⟨{}, by decide⟩", s.phase).unwrap();
-    }
-    out.push_str("  | _ => ⟨0, by decide⟩\n");
+    write_seed_phase_table(&mut out, spec.seeds.iter().map(|s| s.phase), tys);
 
     out.push_str(
         "def seedValueExpr (b : Fin BranchCount) (f : Fin FieldCount) : EquivRule.Expr GroupCount FullVar :=\n  match b.val, f.val with\n",

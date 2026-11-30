@@ -634,12 +634,12 @@ def orbitQuotient : OrbitQuotient sizes m.FState where
   rename_identity := m.renameFieldState_identity
   rename_then := m.renameFieldState_then
   rename_inverse := m.renameFieldState_inverse
-  next_rename := m.intermediate_next_rename
-  safe_rename := m.intermediate_safe_rename
-  initSafe_rename := m.intermediate_initSafe_rename
-  constraint_rename := m.intermediate_constraint_rename
-  actionConstraint_rename := m.intermediate_actionConstraint_rename
-  actionSafe_rename := m.intermediate_actionSafe_rename
+  next_rename := fun p _ => m.intermediate_next_rename p
+  safe_rename := fun p _ => m.intermediate_safe_rename p
+  initSafe_rename := fun p _ => m.intermediate_initSafe_rename p
+  constraint_rename := fun p _ => m.intermediate_constraint_rename p
+  actionConstraint_rename := fun p _ => m.intermediate_actionConstraint_rename p
+  actionSafe_rename := fun p _ => m.intermediate_actionSafe_rename p
 
 def FieldOrbit (a b : m.FState) : Prop :=
   m.orbitQuotient.Orbit a b
@@ -657,44 +657,32 @@ theorem symmetry_certificate : Certificate m.intermediate m.reduced m.symProject
   m.orbitQuotient.symmetry_certificate
 
 def project (s : m.FState) : Quotient m.fieldOrbits :=
-  m.symProject (m.fieldProject s)
+  m.orbitQuotient.composeProject m.fieldProject s
 
 theorem certificate : Certificate m.concrete m.reduced m.project :=
-  compose (p := m.fieldProject) (q := m.symProject) m.field_certificate m.symmetry_certificate
+  m.orbitQuotient.compose_certificate m.field_certificate
 
 theorem orbit_key_equivalent (s t : m.FState) :
-    m.project s = m.project t ↔ m.FieldOrbit (m.fieldProject s) (m.fieldProject t) := by
-  constructor
-  · exact Quotient.exact
-  · intro h
-    exact Quotient.sound (show m.fieldOrbits.r (m.fieldProject s) (m.fieldProject t) from h)
+    m.project s = m.project t ↔ m.FieldOrbit (m.fieldProject s) (m.fieldProject t) :=
+  m.orbitQuotient.compose_orbit_key_equivalent m.fieldProject s t
 
 theorem optimization_correct :
     (∀ s, Reachable m.concrete s → m.concrete.safe s) ↔
-    (∀ q, Reachable m.reduced q → m.reduced.safe q) := safety_iff m.certificate
+    (∀ q, Reachable m.reduced q → m.reduced.safe q) :=
+  safety_iff m.certificate
 
 theorem specification_correct :
     (∀ s, Reachable (withStuttering m.concrete) s → m.concrete.safe s) ↔
-    (∀ q, Reachable (withStuttering m.reduced) q → m.reduced.safe q) := by
-  simpa only [stuttering_reachable_iff] using m.optimization_correct
+    (∀ q, Reachable (withStuttering m.reduced) q → m.reduced.safe q) :=
+  certificate_specification_correct m.certificate
 
 theorem counterexample_lifts {q} (hq : Reachable m.reduced q) (bad : ¬ m.reduced.safe q) :
-    ∃ s, Reachable m.concrete s ∧ m.project s = q ∧ ¬ m.concrete.safe s := by
-  obtain ⟨s, hs, he⟩ := reachable_backward m.certificate hq
-  refine ⟨s, hs, he, ?_⟩
-  intro good
-  apply bad
-  rw [← he]
-  exact (m.certificate.observe s).mp good
+    ∃ s, Reachable m.concrete s ∧ m.project s = q ∧ ¬ m.concrete.safe s :=
+  certificate_counterexample_lifts m.certificate hq bad
 
 theorem deadlock_preserved (s : m.FState) :
-    (¬ ∃ t, m.concrete.next s t) ↔ (¬ ∃ q, m.reduced.next (m.project s) q) := by
-  constructor
-  · intro noStep ⟨q, hq⟩
-    obtain ⟨t, ht, _⟩ := (m.certificate.next s q).mp hq
-    exact noStep ⟨t, ht⟩
-  · intro noStep ⟨t, ht⟩
-    exact noStep ⟨m.project t, (m.certificate.next s (m.project t)).mpr ⟨t, ht, rfl⟩⟩
+    (¬ ∃ t, m.concrete.next s t) ↔ (¬ ∃ q, m.reduced.next (m.project s) q) :=
+  certificate_deadlock_preserved m.certificate s
 
 def constrainedReduced : ConstrainedSystem (Quotient m.fieldOrbits) :=
   m.orbitQuotient.constrainedReduced
@@ -705,8 +693,7 @@ theorem symmetry_constrained_certificate :
 
 theorem constrained_certificate :
     ConstrainedCertificate m.constrainedConcrete m.constrainedReduced m.project :=
-  composeConstrained (p := m.fieldProject) (q := m.symProject)
-    m.field_constrained_certificate m.symmetry_constrained_certificate
+  m.orbitQuotient.compose_constrained_certificate m.field_constrained_certificate
 
 end Model
 end

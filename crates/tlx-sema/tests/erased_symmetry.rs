@@ -299,3 +299,43 @@ Inv == \A a \in Actors : r[a].mode \in {"idle", "busy"}
         assert!(proof.contains("theorem constrained_certificate"));
     }
 }
+
+#[test]
+fn threshold_domain_handling_preserves_plain_vs_sym_distinction() {
+    // Plain ThresholdCounterCertificate allows `DOMAIN c` on a fixed-domain map
+    // counter as an independent fixed atom (`ALLOW_MAP_DOMAIN = true`), whereas
+    // ThresholdSymCertificate fails closed on `DOMAIN c` (`ALLOW_MAP_DOMAIN = false`)
+    // because `c` is a projected map counter, not a core variable in `LowerCtx`.
+    let dom_eq_spec = r#"---- MODULE ThresholdDomainCore ----
+EXTENDS Naturals
+CONSTANT Actor
+VARIABLE c, seen
+Init == c = [a \in Actor |-> 0] /\ seen = {}
+Next ==
+  \/ \E a \in Actor : c' = [c EXCEPT ![a] = c[a] + 1] /\ seen' = seen
+  \/ \E a \in Actor : c[a] >= 2 /\ seen' = DOMAIN c /\ UNCHANGED c
+Inv == seen \subseteq DOMAIN c
+====
+"#;
+    let dir = tlx_testkit::TempDir::new("threshold-domain-core");
+    let path = dir.write("ThresholdDomainCore.tla", dom_eq_spec);
+    let mut p = Program::load(&path, &[]).unwrap();
+    p.resolve_all_root();
+    let mut resolve = |name: &str| {
+        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+    };
+    let init = resolve("Init");
+    let next = resolve("Next");
+    let invs = [resolve("Inv")];
+    let cfg = parse_cfg("CONSTANT Actor = {a1, a2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let check = CheckSpec::invariants_only(&invs);
+    let proj = threshold_counter_projection_with_spec(&p, &cfg, &init, &next, check)
+        .expect("plain ThresholdCounterCertificate must accept DOMAIN map_counter in core assignment/inv");
+    assert!(proj.certificate.as_deref().unwrap().contains("namespace TlxOptimization.GeneratedThresholdCounter"));
+    let groups = [SymGroup::model(vec!["a1".into(), "a2".into()])];
+    assert!(
+        symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &groups, &proj.view).is_none(),
+        "ThresholdSymCertificate must fail closed on DOMAIN map_counter in core expressions"
+    );
+}

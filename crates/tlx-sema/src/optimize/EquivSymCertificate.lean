@@ -626,6 +626,241 @@ theorem ValEq.rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
   rw [rawDepth_rename]
   exact ValEqAux_rename p (rawDepth x + 1) x y
 
+def rawPairsEqb {K A : Type} (eqb : RawVal K A → RawVal K A → Bool)
+    (ps qs : List (RawVal K A × RawVal K A)) : Bool :=
+  ps.all (fun kv => qs.any (fun q => eqb kv.1 q.1 && eqb kv.2 q.2)) &&
+  qs.all (fun q => ps.any (fun kv => eqb kv.1 q.1 && eqb kv.2 q.2))
+
+def rawEqbAux {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A] :
+    Nat → RawVal K A → RawVal K A → Bool
+  | 0, _, _ => false
+  | _ + 1, .err, .err => true
+  | _ + 1, .atom a, .atom b => decide (a = b)
+  | _ + 1, .key k1, .key k2 => decide (k1 = k2)
+  | n + 1, .set xs, .set ys =>
+      xs.all (fun x => ys.any (fun y => rawEqbAux n x y)) &&
+      ys.all (fun y => xs.any (fun x => rawEqbAux n x y))
+  | n + 1, .seq xs, .seq ys => rawPairsEqb (rawEqbAux n) (seqPairs xs) (seqPairs ys)
+  | n + 1, .seq xs, .fn qs => rawPairsEqb (rawEqbAux n) (seqPairs xs) qs
+  | n + 1, .fn ps, .seq ys => rawPairsEqb (rawEqbAux n) ps (seqPairs ys)
+  | n + 1, .fn ps, .fn qs => rawPairsEqb (rawEqbAux n) ps qs
+  | _ + 1, _, _ => false
+
+def rawEqb {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A]
+    (x y : RawVal K A) : Bool :=
+  rawEqbAux (rawDepth x + 1) x y
+
+private theorem rawPairsEqb_iff_fnPairsEq {K A : Type}
+    {eqb : RawVal K A → RawVal K A → Bool} {R : RawVal K A → RawVal K A → Prop}
+    (h : ∀ x y, eqb x y = true ↔ R x y)
+    (ps qs : List (RawVal K A × RawVal K A)) :
+    rawPairsEqb eqb ps qs = true ↔ fnPairsEq R ps qs := by
+  simp only [rawPairsEqb, fnPairsEq, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, h]
+
+theorem rawEqbAux_iff_ValEqAux {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A] :
+    ∀ (n : Nat) (x y : RawVal K A), rawEqbAux n x y = true ↔ ValEqAux n x y
+  | 0, _, _ => by simp [rawEqbAux, ValEqAux]
+  | n + 1, x, y => by
+    have ih := rawEqbAux_iff_ValEqAux (K := K) (A := A) n
+    cases x with
+    | err => cases y <;> simp [rawEqbAux, ValEqAux]
+    | atom _ => cases y <;> simp [rawEqbAux, ValEqAux]
+    | key _ => cases y <;> simp [rawEqbAux, ValEqAux]
+    | set xs =>
+      cases y with
+      | set ys => simp only [rawEqbAux, ValEqAux, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, ih]
+      | _ => simp [rawEqbAux, ValEqAux]
+    | seq xs =>
+      cases y with
+      | seq ys => exact rawPairsEqb_iff_fnPairsEq ih (seqPairs xs) (seqPairs ys)
+      | fn qs => exact rawPairsEqb_iff_fnPairsEq ih (seqPairs xs) qs
+      | _ => simp [rawEqbAux, ValEqAux]
+    | fn ps =>
+      cases y with
+      | seq ys => exact rawPairsEqb_iff_fnPairsEq ih ps (seqPairs ys)
+      | fn qs => exact rawPairsEqb_iff_fnPairsEq ih ps qs
+      | _ => simp [rawEqbAux, ValEqAux]
+
+theorem rawEqb_iff_ValEq {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A]
+    (x y : RawVal K A) : rawEqb x y = true ↔ ValEq x y :=
+  rawEqbAux_iff_ValEqAux (rawDepth x + 1) x y
+
+theorem rawEqb_refl {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A]
+    (x : RawVal K A) : rawEqb x x = true :=
+  (rawEqb_iff_ValEq x x).mpr (ValEq.refl x)
+
+theorem rawEqb_symm {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A]
+    {x y : RawVal K A} (h : rawEqb x y = true) : rawEqb y x = true :=
+  (rawEqb_iff_ValEq y x).mpr ((rawEqb_iff_ValEq x y).mp h).symm
+
+theorem rawEqb_trans {K A : Type} [DecidableEq K] [DecidableEq A] [HasNatAtom A]
+    {x y z : RawVal K A} (hxy : rawEqb x y = true) (hyz : rawEqb y z = true) :
+    rawEqb x z = true :=
+  (rawEqb_iff_ValEq x z).mpr (((rawEqb_iff_ValEq x y).mp hxy).trans ((rawEqb_iff_ValEq y z).mp hyz))
+
+theorem rawEqb_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [DecidableEq A] [HasNatAtom A]
+    (p : GroupPerm sizes) (x y : RawVal (Key sizes) A) :
+    rawEqb (renameRaw p x) (renameRaw p y) = rawEqb x y :=
+  Bool.eq_iff_iff.mpr ((rawEqb_iff_ValEq _ _).trans ((ValEq.rename p x y).trans (rawEqb_iff_ValEq _ _).symm))
+
+mutual
+def mapAtomRaw {K A B : Type} (f : A → B) : RawVal K A → RawVal K B
+  | .err => .err
+  | .atom a => .atom (f a)
+  | .key k => .key k
+  | .seq xs => .seq (mapAtomRawList f xs)
+  | .set xs => .set (mapAtomRawList f xs)
+  | .fn ps => .fn (mapAtomRawPairs f ps)
+
+def mapAtomRawList {K A B : Type} (f : A → B) : List (RawVal K A) → List (RawVal K B)
+  | [] => []
+  | x :: xs => mapAtomRaw f x :: mapAtomRawList f xs
+
+def mapAtomRawPairs {K A B : Type} (f : A → B) :
+    List (RawVal K A × RawVal K A) → List (RawVal K B × RawVal K B)
+  | [] => []
+  | (k, v) :: ps => (mapAtomRaw f k, mapAtomRaw f v) :: mapAtomRawPairs f ps
+end
+
+theorem mapAtomRawList_eq_map {K A B : Type} (f : A → B) (xs : List (RawVal K A)) :
+    mapAtomRawList f xs = xs.map (mapAtomRaw f) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp only [mapAtomRawList, List.map_cons, ih]
+
+theorem mapAtomRawPairs_eq_map {K A B : Type} (f : A → B) (ps : List (RawVal K A × RawVal K A)) :
+    mapAtomRawPairs f ps = ps.map (fun kv => (mapAtomRaw f kv.1, mapAtomRaw f kv.2)) := by
+  induction ps with
+  | nil => rfl
+  | cons kv ps ih => cases kv; simp only [mapAtomRawPairs, List.map_cons, ih]
+
+mutual
+theorem mapAtomRaw_rename {d : Nat} {sizes : Fin d → Nat} {A B : Type}
+    (p : GroupPerm sizes) (f : A → B) :
+    ∀ x : RawVal (Key sizes) A, mapAtomRaw f (renameRaw p x) = renameRaw p (mapAtomRaw f x)
+  | .err => rfl
+  | .atom _ => rfl
+  | .key _ => rfl
+  | .seq xs => congrArg RawVal.seq (mapAtomRawList_rename p f xs)
+  | .set xs => congrArg RawVal.set (mapAtomRawList_rename p f xs)
+  | .fn ps => congrArg RawVal.fn (mapAtomRawPairs_rename p f ps)
+
+theorem mapAtomRawList_rename {d : Nat} {sizes : Fin d → Nat} {A B : Type}
+    (p : GroupPerm sizes) (f : A → B) :
+    ∀ xs : List (RawVal (Key sizes) A), mapAtomRawList f (renameRawList p xs) = renameRawList p (mapAtomRawList f xs)
+  | [] => rfl
+  | x :: xs => by simp only [renameRawList, mapAtomRawList, mapAtomRaw_rename p f x, mapAtomRawList_rename p f xs]
+
+theorem mapAtomRawPairs_rename {d : Nat} {sizes : Fin d → Nat} {A B : Type}
+    (p : GroupPerm sizes) (f : A → B) :
+    ∀ ps : List (RawVal (Key sizes) A × RawVal (Key sizes) A),
+      mapAtomRawPairs f (renameRawPairs p ps) = renameRawPairs p (mapAtomRawPairs f ps)
+  | [] => rfl
+  | (k, v) :: ps => by
+    simp only [renameRawPairs, mapAtomRawPairs, mapAtomRaw_rename p f k, mapAtomRaw_rename p f v,
+      mapAtomRawPairs_rename p f ps]
+end
+
+mutual
+theorem rawDepth_mapAtomRaw {K A B : Type} (f : A → B) :
+    ∀ x : RawVal K A, rawDepth (mapAtomRaw f x) = rawDepth x
+  | .err => rfl
+  | .atom _ => rfl
+  | .key _ => rfl
+  | .seq xs => congrArg (1 + ·) (rawDepthList_mapAtomRaw f xs)
+  | .set xs => congrArg (1 + ·) (rawDepthList_mapAtomRaw f xs)
+  | .fn ps => congrArg (1 + ·) (rawDepthPairs_mapAtomRaw f ps)
+
+theorem rawDepthList_mapAtomRaw {K A B : Type} (f : A → B) :
+    ∀ xs : List (RawVal K A), rawDepthList (mapAtomRawList f xs) = rawDepthList xs
+  | [] => rfl
+  | x :: xs => by simp only [mapAtomRawList, rawDepthList, rawDepth_mapAtomRaw f x, rawDepthList_mapAtomRaw f xs]
+
+theorem rawDepthPairs_mapAtomRaw {K A B : Type} (f : A → B) :
+    ∀ ps : List (RawVal K A × RawVal K A), rawDepthPairs (mapAtomRawPairs f ps) = rawDepthPairs ps
+  | [] => rfl
+  | (k, v) :: ps => by
+    simp only [mapAtomRawPairs, rawDepthPairs, rawDepth_mapAtomRaw f k, rawDepth_mapAtomRaw f v, rawDepthPairs_mapAtomRaw f ps]
+end
+
+private theorem seqPairsAux_mapAtomRaw {K A B : Type} [HasNatAtom A] [HasNatAtom B]
+    (f : A → B) (hf : ∀ n, f (HasNatAtom.natAtom n) = HasNatAtom.natAtom n) :
+    ∀ (base : Nat) (xs : List (RawVal K A)),
+      seqPairsAux HasNatAtom.natAtom base (mapAtomRawList f xs) =
+        mapAtomRawPairs f (seqPairsAux HasNatAtom.natAtom base xs)
+  | _, [] => rfl
+  | base, x :: xs => by
+    simp only [mapAtomRawList, seqPairsAux, mapAtomRawPairs, mapAtomRaw, hf, seqPairsAux_mapAtomRaw f hf (base + 1) xs]
+
+private theorem fnPairsEq_mapAtom {K A B : Type} [HasNatAtom A] [HasNatAtom B]
+    (f : A → B) {n : Nat} {ps qs : List (RawVal K A × RawVal K A)}
+    (hstep : ∀ a b : RawVal K A, ValEqAux n a b → ValEqAux n (mapAtomRaw f a) (mapAtomRaw f b))
+    (h : fnPairsEq (ValEqAux n) ps qs) :
+    fnPairsEq (ValEqAux n) (mapAtomRawPairs f ps) (mapAtomRawPairs f qs) := by
+  simp only [fnPairsEq, mapAtomRawPairs_eq_map]
+  constructor
+  · intro a' ha'
+    rcases List.mem_map.mp ha' with ⟨a, ha, rfl⟩
+    rcases h.1 a ha with ⟨b, hb, h1, h2⟩
+    exact ⟨(mapAtomRaw f b.1, mapAtomRaw f b.2), List.mem_map_of_mem hb, hstep _ _ h1, hstep _ _ h2⟩
+  · intro b' hb'
+    rcases List.mem_map.mp hb' with ⟨b, hb, rfl⟩
+    rcases h.2 b hb with ⟨a, ha, h1, h2⟩
+    exact ⟨(mapAtomRaw f a.1, mapAtomRaw f a.2), List.mem_map_of_mem ha, hstep _ _ h1, hstep _ _ h2⟩
+
+theorem ValEqAux_mapAtom {K A B : Type} [HasNatAtom A] [HasNatAtom B]
+    (f : A → B) (hf : ∀ n, f (HasNatAtom.natAtom n) = HasNatAtom.natAtom n) :
+    ∀ (n : Nat) (x y : RawVal K A), ValEqAux n x y → ValEqAux n (mapAtomRaw f x) (mapAtomRaw f y)
+  | 0, _, _, h => False.elim h
+  | n + 1, x, y, h => by
+    cases x with
+    | err => cases y with | err => trivial | _ => exact False.elim h
+    | atom _ => cases y with | atom _ => exact congrArg f h | _ => exact False.elim h
+    | key _ => cases y with | key _ => exact h | _ => exact False.elim h
+    | set xs =>
+      cases y with
+      | set ys =>
+        change (∀ a ∈ mapAtomRawList f xs, ∃ b ∈ mapAtomRawList f ys, ValEqAux n a b) ∧
+               (∀ b ∈ mapAtomRawList f ys, ∃ a ∈ mapAtomRawList f xs, ValEqAux n a b)
+        rw [mapAtomRawList_eq_map, mapAtomRawList_eq_map]
+        constructor
+        · intro a' ha'
+          rcases List.mem_map.mp ha' with ⟨a, ha, rfl⟩
+          rcases h.1 a ha with ⟨b, hb, hab⟩
+          exact ⟨mapAtomRaw f b, List.mem_map_of_mem hb, ValEqAux_mapAtom f hf n a b hab⟩
+        · intro b' hb'
+          rcases List.mem_map.mp hb' with ⟨b, hb, rfl⟩
+          rcases h.2 b hb with ⟨a, ha, hab⟩
+          exact ⟨mapAtomRaw f a, List.mem_map_of_mem ha, ValEqAux_mapAtom f hf n a b hab⟩
+      | _ => exact False.elim h
+    | seq xs =>
+      cases y with
+      | seq ys =>
+        change fnPairsEq (ValEqAux n) (seqPairs (mapAtomRawList f xs)) (seqPairs (mapAtomRawList f ys))
+        rw [seqPairs, seqPairs, seqPairsAux_mapAtomRaw f hf, seqPairsAux_mapAtomRaw f hf]
+        exact fnPairsEq_mapAtom f (ValEqAux_mapAtom f hf n) h
+      | fn qs =>
+        change fnPairsEq (ValEqAux n) (seqPairs (mapAtomRawList f xs)) (mapAtomRawPairs f qs)
+        rw [seqPairs, seqPairsAux_mapAtomRaw f hf]
+        exact fnPairsEq_mapAtom f (ValEqAux_mapAtom f hf n) h
+      | _ => exact False.elim h
+    | fn ps =>
+      cases y with
+      | seq ys =>
+        change fnPairsEq (ValEqAux n) (mapAtomRawPairs f ps) (seqPairs (mapAtomRawList f ys))
+        rw [seqPairs, seqPairsAux_mapAtomRaw f hf]
+        exact fnPairsEq_mapAtom f (ValEqAux_mapAtom f hf n) h
+      | fn qs => exact fnPairsEq_mapAtom f (ValEqAux_mapAtom f hf n) h
+      | _ => exact False.elim h
+
+theorem ValEq.mapAtom {K A B : Type} [HasNatAtom A] [HasNatAtom B]
+    (f : A → B) (hf : ∀ n, f (HasNatAtom.natAtom n) = HasNatAtom.natAtom n)
+    {x y : RawVal K A} (h : ValEq x y) :
+    ValEq (mapAtomRaw f x) (mapAtomRaw f y) := by
+  unfold ValEq
+  rw [rawDepth_mapAtomRaw]
+  exact ValEqAux_mapAtom f hf (rawDepth x + 1) x y h
+
 theorem ValEq.rawFnPairs_some {K A : Type} [HasNatAtom A] {x y : RawVal K A}
     (h : ValEq x y) :
     (rawFnPairs x).isSome = (rawFnPairs y).isSome := by
