@@ -647,3 +647,104 @@ Get == TLCGet(1)
     assert_eq!(eval("Effect", Some(original.clone())), original);
     assert_eq!(eval("Get", None), Value::Int(123), "the no-op replacement still runs its effect");
 }
+
+/// A standalone module whose first definition (`DefId(0)`) is a 0-ary cacheable
+/// `LET` inside (or enclosing) an `EXCEPT` update must not collide with `AT`
+/// (`@`), in either `code.rs` or `eval_tree`.
+#[test]
+fn def_id_zero_let_cache_does_not_collide_with_except_at() {
+    use tlx_sema::hir::{DefId, Expr};
+
+    // Standalone modules without `EXTENDS` assign `DefId(0)` directly to `a`.
+    let cases = [
+        ("ASSUME [[k \\in {1} |-> 2] EXCEPT ![1] = LET a == @ IN {a, 3}] = <<{2, 3}>>\n", true),
+        ("ASSUME (LET a == 10 IN [[k \\in {1} |-> 2] EXCEPT ![1] = <<@, a>>]) = <<<<2, 10>>>>\n", true),
+        ("EXTENDS Naturals\nASSUME [[k \\in {1} |-> 2] EXCEPT ![1] = LET a == @ IN a + 1] = <<3>>\n", false),
+        ("EXTENDS Naturals\nASSUME (LET a == 10 IN [[k \\in {1} |-> 2] EXCEPT ![1] = @ + a]) = <<12>>\n", false),
+    ];
+    for (i, (body, expect_def0)) in cases.iter().enumerate() {
+        let (_dir, path) = write_spec("M", body);
+        let prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("case {i}: {e:?}"));
+        let ip = Interp::new(prog, Default::default()).unwrap_or_else(|e| panic!("case {i}: {e}"));
+        let a_idx = ip.prog.defs.iter().position(|d| d.name.as_ref() == "a").expect("LET `a`");
+        if *expect_def0 {
+            assert_eq!(a_idx, 0, "case {i}: expected `a` to be DefId(0)");
+        }
+        assert!(ip.is_let_cacheable(DefId(a_idx as u32)), "case {i}: `a` must be a cacheable 0-ary LET");
+        assert_eq!(ip.prog.assumes.len(), 1, "case {i}: expected one ASSUME");
+        let assume_expr = &ip.prog.assumes[0];
+        assert!(ip.prog.expr_id(assume_expr).is_some(), "case {i}: assume expression is in arena");
+        // Exercise both `code.rs` (arena root) and `eval_tree` (detached LHS
+        // `EXCEPT`/`LET` expression, plus detached root).
+        assert_eq!(ip.eval(assume_expr, &Env::default(), &Ctx::NONE).unwrap(), tlx_value::Value::TRUE, "case {i} (code.rs)");
+        let ExprKind::Builtin { args, .. } = &*assume_expr.kind else { panic!("case {i}: expected equality") };
+        let lhs = &args[0];
+        let rhs = ip.eval(&args[1], &Env::default(), &Ctx::NONE).unwrap();
+        let detached_lhs = Expr::new((*lhs.kind).clone(), lhs.span);
+        assert!(ip.prog.expr_id(&detached_lhs).is_none());
+        assert_eq!(ip.eval(&detached_lhs, &Env::default(), &Ctx::NONE).unwrap(), rhs, "case {i} (eval_tree)");
+    }
+}
+
+/// 2-binder quantifiers cache pure outer-binder guards while preserving exact
+/// TLC short-circuiting, empty-domain, and error-order semantics.
+#[test]
+fn two_binder_quantifier_guard_caching_and_error_order() {
+    use tlx_sema::hir::{DefKind, Expr};
+
+    let body = r#"EXTENDS Naturals
+OuterForall == \A x \in 1..4, y \in 1..3 : (y > 1) => (x + y >= 3)
+OuterExists == \E x \in 1..4, y \in 1..3 : (y = 3) /\ (x = 4)
+OuterConjunction == \A x \in 1..3, y \in 1..3 : (y > 0) /\ (x > 0)
+InnerGuard == \A x \in 1..3, y \in 1..2 : (x > 1) => (x + y >= 3)
+EmptySecondOuterErr == \A x \in 1..3, y \in {} : (y \div (y - y) = 0) => FALSE
+EmptySecondInnerErr == \A x \in 1..3, y \in {} : (x \div (x - x) = 0) => FALSE
+EmptyFirstOuterErr == \A x \in {}, y \in 1..3 : (y \div (y - y) = 0) => FALSE
+EmptySecondExists == \E x \in 1..3, y \in {} : (y \div (y - y) = 0) /\ TRUE
+ShortCircuitOuterErr == \A x \in 1..3, y \in 1..3 : (x # x /\ y \div (y - y) = 0) => FALSE
+InnerGuardErrors == \A x \in 1..3, y \in 1..2 : (x \div (x - x) = 0) => TRUE
+OuterGuardErrors == \A x \in 1..3, y \in 1..2 : (y \div (y - y) = 0) => TRUE
+StaleFalseMustNotMask == \A x \in 1..3, y \in 1..2 : (y > 1 /\ (x + y) \div (x - x) = 0) => TRUE
+StreamedTwo == \A x \in SUBSET {1, 2}, y \in SUBSET {1, 2} : (y \subseteq {1, 2}) => (x \subseteq {1, 2})
+"#;
+    let (_dir, path) = write_spec("M", body);
+    let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let ok_cases = [
+        ("OuterForall", "TRUE"),
+        ("OuterExists", "TRUE"),
+        ("OuterConjunction", "TRUE"),
+        ("InnerGuard", "TRUE"),
+        ("EmptySecondOuterErr", "TRUE"),
+        ("EmptySecondInnerErr", "TRUE"),
+        ("EmptyFirstOuterErr", "TRUE"),
+        ("EmptySecondExists", "FALSE"),
+        ("ShortCircuitOuterErr", "TRUE"),
+        ("StreamedTwo", "TRUE"),
+    ];
+    let err_cases = ["InnerGuardErrors", "OuterGuardErrors", "StaleFalseMustNotMask"];
+    let mut defs = Vec::new();
+    for name in ok_cases.iter().map(|(n, _)| *n).chain(err_cases) {
+        let Some(RootSymbol::Def(d)) = prog.lookup_root(name) else { panic!("{name} not defined") };
+        defs.push((name, d));
+    }
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let eval_both = |d: tlx_sema::hir::DefId| {
+        let DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("operator body") };
+        let compiled = ip.eval(body, &Env::default(), &Ctx::NONE);
+        let detached = Expr::new((*body.kind).clone(), body.span);
+        let walked = ip.eval(&detached, &Env::default(), &Ctx::NONE);
+        (compiled, walked)
+    };
+    for ((name, expected), (_, d)) in ok_cases.iter().zip(&defs) {
+        let (compiled, walked) = eval_both(*d);
+        assert_eq!(compiled.unwrap().to_string(), *expected, "{name} (code.rs)");
+        assert_eq!(walked.unwrap().to_string(), *expected, "{name} (eval_tree)");
+    }
+    for (name, d) in defs.iter().skip(ok_cases.len()) {
+        let (compiled, walked) = eval_both(*d);
+        let ec = compiled.expect_err(&format!("{name} (code.rs) must error")).to_string();
+        let ew = walked.expect_err(&format!("{name} (eval_tree) must error")).to_string();
+        assert!(ec.contains("\\div"), "{name} (code.rs): unexpected error {ec}");
+        assert!(ew.contains("\\div"), "{name} (eval_tree): unexpected error {ew}");
+    }
+}

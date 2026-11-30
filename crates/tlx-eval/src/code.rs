@@ -18,13 +18,12 @@ use tlx_value::{ops, Sym, Value};
 
 use crate::apply::{apply_tail, field_tail, Cow};
 use crate::builtins::{builtin1, compare2, is_compare2, is_plain1, is_plain2};
-use crate::env::{Binding, Env};
+use crate::env::{Binding, Env, AT};
 use crate::error::EResult;
-use crate::eval::{as_bool, fn_domain, Ctx, Elems, AT};
+use crate::eval::{as_bool, Ctx};
 use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
-use crate::lazy::LambdaFcn;
 
 mod quant;
 
@@ -701,17 +700,7 @@ impl Interp {
             Node::SetFilter(f) => {
                 let (bound, set, pred_expr, pred) = &**f;
                 let set = self.exec(set, env, cx)?;
-                if set.enum_elements().is_none() && !matches!(set, Value::Interval(..)) {
-                    return Ok(crate::lazy::lazy_filter(self, &bound.vars, set, pred_expr, env, cx));
-                }
-                let mut out = Vec::new();
-                for x in Elems::of(&set)? {
-                    let env2 = self.bind_bound_vars(&bound.vars, x.clone(), env)?;
-                    if self.exec_bool(pred, &env2, cx)? {
-                        tlx_value::limits::push(&mut out, x)?;
-                    }
-                }
-                Value::set_enum(out)?
+                self.set_filter_in(&bound.vars, set, pred_expr, env, cx, |env2| self.exec_bool(pred, env2, cx))?
             }
             Node::SetMap(bounds, expr) => {
                 let mut out = Vec::new();
@@ -723,21 +712,7 @@ impl Interp {
             }
             Node::FnConstruct(f) => {
                 let (bounds, body_expr, body) = &**f;
-                let sets = self.bound_sets(bounds, env, cx)?;
-                // (`fn_construct`.)
-                let plain = sets.iter().all(|s| matches!(s, Value::Set(_) | Value::Interval(..)));
-                let domain = fn_domain(sets)?;
-                if !plain || cx.keep_lazy {
-                    let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body_expr.clone(), domain, env.clone(), cx, plain);
-                    return Ok(Value::LazyFcn(Arc::new(f)));
-                }
-                let mut pairs = Vec::new();
-                for x in ops::enumerate_normalized(&domain)? {
-                    let env2 = self.bind_fn_args(bounds, &x, env)?;
-                    let v = self.exec(body, &env2, cx)?;
-                    pairs.push((x, v));
-                }
-                Value::fcn_over(&domain, pairs)?
+                self.fn_construct_in(bounds, body_expr, env, cx, |env2| self.exec(body, env2, cx))?
             }
             Node::Choose(ch) => {
                 let (vars, set, body) = &**ch;

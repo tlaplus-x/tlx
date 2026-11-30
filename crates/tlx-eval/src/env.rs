@@ -95,15 +95,47 @@ impl LetFrame {
     }
 }
 
+/// Pseudo-local holding the value of `@` inside an EXCEPT update.
+///
+/// Reserved `LocalId` key layout (all five ranges are disjoint):
+/// - `0 ..= u32::MAX / 8`: ordinary HIR local variables (`LocalId`).
+/// - `(u32::MAX / 8 + 1) ..= (u32::MAX / 4)`: primed `def_value_key(d, true)`,
+///   counting down from `u32::MAX / 4`.
+/// - `(u32::MAX / 4 + 1) ..= (u32::MAX / 2)`: unprimed `def_value_key(d, false)`,
+///   counting down from `u32::MAX / 2`.
+/// - `(u32::MAX / 2 + 1) ..= (u32::MAX - 1)`: `let_cache_key(d)`, counting down
+///   from `u32::MAX - 1`.
+/// - `u32::MAX`: `AT` (`@` inside `EXCEPT`).
+pub(crate) const AT: LocalId = LocalId(u32::MAX);
+
+const DEF_PRIMED_MIN: u32 = u32::MAX / 8 + 1;
+const DEF_PRIMED_TOP: u32 = u32::MAX / 4;
+const DEF_UNPRIMED_MIN: u32 = u32::MAX / 4 + 1;
+const DEF_UNPRIMED_TOP: u32 = u32::MAX / 2;
+const LET_CACHE_MIN: u32 = u32::MAX / 2 + 1;
+const LET_CACHE_TOP: u32 = u32::MAX - 1;
+
+const _: () = {
+    assert!(DEF_PRIMED_MIN > 0);
+    assert!(DEF_PRIMED_MIN <= DEF_PRIMED_TOP);
+    assert!(DEF_PRIMED_TOP + 1 == DEF_UNPRIMED_MIN);
+    assert!(DEF_UNPRIMED_MIN <= DEF_UNPRIMED_TOP);
+    assert!(DEF_UNPRIMED_TOP + 1 == LET_CACHE_MIN);
+    assert!(LET_CACHE_MIN <= LET_CACHE_TOP);
+    assert!(LET_CACHE_TOP + 1 == AT.0);
+};
+
 /// The environment key of the value cache of LET definition `d` (a reserved
-/// range of local ids, counted down from the top).
+/// range of local ids, counted down from `u32::MAX - 1` below `AT`).
 pub fn let_cache_key(d: tlx_sema::hir::DefId) -> LocalId {
-    LocalId(u32::MAX - d.0)
+    let raw = LET_CACHE_TOP.checked_sub(d.0).expect("DefId exceeds let_cache_key range");
+    assert!(raw >= LET_CACHE_MIN, "DefId({}) overflows let_cache_key range", d.0);
+    LocalId(raw)
 }
 
-/// Whether `l` is a `let_cache_key`.
+/// Whether `l` is a `let_cache_key` (excludes `AT` at `u32::MAX`).
 pub fn is_let_cache_key(l: LocalId) -> bool {
-    l.0 > u32::MAX / 2
+    (LET_CACHE_MIN..=LET_CACHE_TOP).contains(&l.0)
 }
 
 /// The environment key under which the compiled tier hands the value of
@@ -111,18 +143,19 @@ pub fn is_let_cache_key(l: LocalId) -> bool {
 /// the complete next state) to an interpreter fallback: it seeds the
 /// context's `DefCache`. Reserved ranges below the LET cache keys.
 pub fn def_value_key(d: tlx_sema::hir::DefId, primed: bool) -> LocalId {
-    LocalId(if primed { u32::MAX / 4 - d.0 } else { u32::MAX / 2 - d.0 })
+    let (min, top) = if primed { (DEF_PRIMED_MIN, DEF_PRIMED_TOP) } else { (DEF_UNPRIMED_MIN, DEF_UNPRIMED_TOP) };
+    let raw = top.checked_sub(d.0).expect("DefId exceeds def_value_key range");
+    assert!(raw >= min, "DefId({}) overflows def_value_key range", d.0);
+    LocalId(raw)
 }
 
 /// The definition (and whether primed) of a `def_value_key`, if `l` is one.
 pub fn def_of_value_key(l: LocalId) -> Option<(tlx_sema::hir::DefId, bool)> {
     use tlx_sema::hir::DefId;
-    if is_let_cache_key(l) {
-        None
-    } else if l.0 > u32::MAX / 4 {
-        Some((DefId(u32::MAX / 2 - l.0), false))
-    } else if l.0 > u32::MAX / 8 {
-        Some((DefId(u32::MAX / 4 - l.0), true))
+    if (DEF_UNPRIMED_MIN..=DEF_UNPRIMED_TOP).contains(&l.0) {
+        Some((DefId(DEF_UNPRIMED_TOP - l.0), false))
+    } else if (DEF_PRIMED_MIN..=DEF_PRIMED_TOP).contains(&l.0) {
+        Some((DefId(DEF_PRIMED_TOP - l.0), true))
     } else {
         None
     }
@@ -337,5 +370,50 @@ impl Env {
             cur = &n.next.0;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tlx_sema::hir::DefId;
+
+    use super::*;
+
+    #[test]
+    fn reserved_local_id_ranges_are_disjoint() {
+        let l0 = LocalId(0);
+        let l_max = LocalId(DEF_PRIMED_MIN - 1);
+        let dp0 = def_value_key(DefId(0), true);
+        let du0 = def_value_key(DefId(0), false);
+        let lc0 = let_cache_key(DefId(0));
+        let lc1 = let_cache_key(DefId(1));
+
+        assert_ne!(lc0, AT);
+        assert_ne!(lc0, lc1);
+        assert!(!is_let_cache_key(AT));
+        assert!(!is_let_cache_key(l0));
+        assert!(!is_let_cache_key(l_max));
+        assert!(!is_let_cache_key(dp0));
+        assert!(!is_let_cache_key(du0));
+        assert!(is_let_cache_key(lc0));
+        assert!(is_let_cache_key(lc1));
+
+        assert_eq!(def_of_value_key(AT), None);
+        assert_eq!(def_of_value_key(lc0), None);
+        assert_eq!(def_of_value_key(l0), None);
+        assert_eq!(def_of_value_key(l_max), None);
+        assert_eq!(def_of_value_key(dp0), Some((DefId(0), true)));
+        assert_eq!(def_of_value_key(du0), Some((DefId(0), false)));
+        assert_eq!(def_of_value_key(LocalId(DEF_PRIMED_MIN)), Some((DefId(DEF_PRIMED_TOP - DEF_PRIMED_MIN), true)));
+        assert_eq!(def_of_value_key(LocalId(DEF_UNPRIMED_MIN)), Some((DefId(DEF_UNPRIMED_TOP - DEF_UNPRIMED_MIN), false)));
+
+        // Both AT and DefId(0)'s LET cache coexist in either nesting order.
+        let e1 = Env::default().bind_val(AT, Value::Int(2)).bind(lc0, Binding::LetCache(LetCell::with_value(Value::Int(10))));
+        assert!(matches!(e1.lookup(AT), Some(Binding::Val(Value::Int(2)))));
+        assert!(matches!(e1.lookup(lc0), Some(Binding::LetCache(_))));
+
+        let e2 = Env::default().bind(lc0, Binding::LetCache(LetCell::with_value(Value::Int(10)))).bind_val(AT, Value::Int(2));
+        assert!(matches!(e2.lookup(AT), Some(Binding::Val(Value::Int(2)))));
+        assert!(matches!(e2.lookup(lc0), Some(Binding::LetCache(_))));
     }
 }
