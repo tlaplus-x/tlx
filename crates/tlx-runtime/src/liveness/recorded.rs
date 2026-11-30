@@ -112,10 +112,8 @@ pub(crate) fn scan(
     spill: &Spill,
 ) -> Result<Option<RecordedWitness>, String> {
     record_live_graph(&g);
-    let LiveGraph { init, fps, off, tgt, edge_pat, state_pat, state_pats, action_pats, stutter } = g;
-    let bits = |p: Vec<Box<[u64]>>| p.into_iter().map(tlx_live::Bits::from_boxed_words).collect();
-    let graph =
-        tlx_live::Csr { init, off, tgt, edge_pat, state_pat, state_pats: bits(state_pats), action_pats: bits(action_pats), stutter };
+    let LiveGraph { fps, csr } = g;
+    let mut graph = csr;
     let mut fps = FpsLease { fps, spill };
     if spill.mode() == SpillMode::Always {
         // (The fingerprints are of no use to the product: write them out
@@ -166,10 +164,8 @@ pub(crate) fn scan(
                 Some(step) => Some(fps.get(step.src as usize)?),
                 None => None,
             };
-            let (state_pats, action_pats) = {
-                let mut csr = graph;
-                (std::mem::take(&mut csr.state_pats), std::mem::take(&mut csr.action_pats))
-            };
+            let state_pats = std::mem::take(&mut graph.state_pats);
+            let action_pats = std::mem::take(&mut graph.action_pats);
             return Ok(Some(RecordedWitness { first, steps, prefix: cx.prefix.len(), prop: i, state_pats, action_pats }));
         }
     }

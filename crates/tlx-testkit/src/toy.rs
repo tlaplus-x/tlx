@@ -78,11 +78,11 @@ pub fn canon(g: &LiveGraph) -> Canon {
     let mut nodes: Vec<_> = (0..g.len())
         .map(|i| CanonNode {
             fingerprint: fp(i),
-            state_atoms: g.state_pats[g.state_pat.get(i) as usize].to_vec(),
+            state_atoms: g.state_pats[g.state_pat.get(i) as usize].words().to_vec(),
             edges: (0..g.degree(i as u32))
                 .map(|k| {
                     let (t, pat) = g.edge_info(i as u32, k);
-                    CanonEdge { target: fp(t as usize), action_atoms: g.action_pats[pat as usize].to_vec() }
+                    CanonEdge { target: fp(t as usize), action_atoms: g.action_pats[pat as usize].words().to_vec() }
                 })
                 .collect(),
         })

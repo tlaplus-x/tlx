@@ -31,7 +31,7 @@ impl Pats {
 
     pub(super) fn bytes(&self) -> usize {
         self.pats.capacity() * std::mem::size_of::<Bits>()
-            + self.pats.map_capacity() * (std::mem::size_of::<(Box<[u64]>, u32)>() + 1)
+            + tlx_base::hash::hash_table_bytes::<(Box<[u64]>, u32)>(self.pats.map_capacity())
             + self.pats.iter().map(|b| b.words().len() * 16).sum::<usize>()
     }
 }

@@ -17,6 +17,24 @@ pub type FxBuildHasher = rustc_hash::FxBuildHasher;
 pub type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub type FxSet<K> = HashSet<K, FxBuildHasher>;
 
+/// Heap bytes of a `hashbrown` table (`HashMap`/`HashSet`, std's included)
+/// holding `capacity` entries, as reported by `HashMap::capacity()`.
+///
+/// A table keeps its buckets at a power of two with at most 7/8 of them
+/// occupied, so `capacity` already is the post-load-factor count and the
+/// bucket count is `capacity * 8 / 7` rounded up to a power of two (at least
+/// `4`). Each bucket holds one `T` (the `(K, V)` tuple or the `K` of a set)
+/// plus one control byte: pass `<T>` explicitly. An empty table allocates
+/// nothing.
+pub const fn hash_table_bytes<T>(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = (capacity.saturating_mul(8) / 7).next_power_of_two();
+    let buckets = if buckets < 4 { 4 } else { buckets };
+    buckets.saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+}
+
 /// One multiplication per integer key (addresses, symbols); measured fastest
 /// for those, but poor on slices and strings, so only for single-word keys.
 #[derive(Default)]
@@ -336,6 +354,37 @@ mod tests {
             identity.write_u64(value);
             assert_eq!(identity.finish(), value);
         }
+    }
+
+    /// `hash_table_bytes` recovers the actual power-of-two bucket count of a
+    /// `hashbrown` table from its reported capacity: each bucket holds one
+    /// 16-byte `(u64, u32)` entry plus its control byte (`17 B`), and the
+    /// reported capacity is 7/8 of the buckets (one reserved bucket when the
+    /// mask is below 8).
+    #[test]
+    fn hash_table_bytes_tracks_power_of_two_buckets() {
+        assert_eq!(std::mem::size_of::<(u64, u32)>(), 16, "(u64, u32) is 8-byte aligned");
+        assert_eq!(hash_table_bytes::<(u64, u32)>(0), 0);
+        assert_eq!(hash_table_bytes::<u8>(0), 0);
+        for requested in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 28, 29, 100, 1_000, 10_000] {
+            let map: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(requested, FxBuildHasher::default());
+            let capacity = map.capacity();
+            assert!(capacity >= requested, "with_capacity({requested}) holds {capacity}");
+            if capacity == 0 {
+                assert_eq!(hash_table_bytes::<(u64, u32)>(capacity), 0);
+                continue;
+            }
+            let bytes = hash_table_bytes::<(u64, u32)>(capacity);
+            let buckets = bytes / (std::mem::size_of::<(u64, u32)>() + 1);
+            assert!(buckets.is_power_of_two() && buckets >= 4, "capacity {capacity}: {buckets} buckets");
+            // hashbrown's `bucket_mask_to_capacity`: reserve one empty bucket
+            // for tables up to 8 buckets, 1/8 of them above.
+            let mask = buckets - 1;
+            let held = if mask < 8 { mask } else { (mask + 1) / 8 * 7 };
+            assert_eq!(held, capacity, "capacity {capacity} recovered {buckets} buckets");
+        }
+        // A `(u64, u32)` entry is 16 B, not 12: an 8-bucket table holds 136 B.
+        assert_eq!(hash_table_bytes::<(u64, u32)>(7), 8 * 17);
     }
 
     #[test]

@@ -65,7 +65,9 @@ use crate::queue::{Reader, SegCache, Writer};
 
 pub use self::checkpoint::{AfterCommit, CheckpointConfig, Checkpointer, Event as CheckpointEvent, Recovery};
 pub use self::coverage::{Coverage, CoverageReport};
-pub use self::edges::{liveness_memory_error, ActionMasks, AtomBits, Fps, LiveGraph, Stutter, LIVENESS_MEMORY};
+pub use self::edges::{
+    liveness_memory_error, ActionMasks, AtomBits, Bits, Csr, Fps, Ids, LiveGraph, Offsets, SliceBuf, Stutter, LIVENESS_MEMORY,
+};
 pub use self::observer::{ExpandedBatch, SearchObserver};
 pub use self::resume::{ResumePoint, TranscodeError};
 
@@ -456,8 +458,9 @@ enum PreEdges<'m, S> {
     /// Successfully reconstructed once during a quiescent `Periodic::check`.
     Ready(Vec<edges::EdgeRec<'m, S>>),
     /// Reconstruction hit a non-IO, non-StoreFull error during a periodic check;
-    /// skip retries and let `finish::live_graph_of` surface it if the search finishes.
-    Failed,
+    /// skip retries and retain its exact error for `finish::live_graph_of`,
+    /// which reports it without re-expanding the archived pre-resume states.
+    Failed(ModelError),
 }
 
 /// RAII guard for `StoreGc::set_transient_fallback` so the thread-local hint

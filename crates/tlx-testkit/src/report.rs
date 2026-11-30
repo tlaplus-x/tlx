@@ -113,18 +113,20 @@ pub fn project<S: Clone>(report: &Report<S>, policy: ComparisonPolicy) -> Projec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tlx_runtime::{explore, Fps, LiveGraph, ModelError, Options, TraceStep};
+    use tlx_runtime::{explore, Bits, Csr, Fps, LiveGraph, ModelError, Options, TraceStep};
 
     fn fixture() -> Report<u32> {
         let mut r = explore(&crate::toy::Counters::new(1, None, 1), &Options { check_deadlock: false, ..Default::default() });
         let mut graph = LiveGraph {
-            init: vec![0, 0],
             fps: Fps::Mem(vec![17, 23]),
-            off: vec![0, 2, 3].into(),
-            tgt: vec![1, 0, 1].into(),
-            state_pats: vec![vec![1].into(), vec![2].into()],
-            action_pats: vec![vec![4].into(), vec![8].into()],
-            ..Default::default()
+            csr: Csr {
+                init: vec![0, 0],
+                off: vec![0, 2, 3].into(),
+                tgt: vec![1, 0, 1].into(),
+                state_pats: vec![Bits::from_u64(1), Bits::from_u64(2)],
+                action_pats: vec![Bits::from_u64(4), Bits::from_u64(8)],
+                ..Default::default()
+            },
         };
         for id in [0, 1] {
             graph.state_pat.push(id);
@@ -177,9 +179,9 @@ mod tests {
         |r| r.live_graph = None,
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().init.push(1),
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().fps.as_mut_vec().unwrap()[0] += 1,
-        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().state_pats[0][0] += 1,
+        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().state_pats[0].set(0, false),
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().tgt.to_mut_vec().swap(0, 1),
-        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().action_pats[0][0] += 1,
+        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().action_pats[0].set(2, false),
         |r| r.live_error = Some(ModelError::new("atom failure")),
     ];
 
@@ -274,10 +276,10 @@ mod tests {
                     let edges: Vec<_> = (0..g.degree(i as u32))
                         .map(|k| {
                             let (t, pat) = g.edge_info(i as u32, k);
-                            (fp(t as usize), g.action_pats[pat as usize].to_vec())
+                            (fp(t as usize), g.action_pats[pat as usize].words().to_vec())
                         })
                         .collect();
-                    (fp(i), g.state_pats[g.state_pat.get(i) as usize].to_vec(), edges)
+                    (fp(i), g.state_pats[g.state_pat.get(i) as usize].words().to_vec(), edges)
                 })
                 .collect();
             nodes.sort_by_key(|n| n.0);
