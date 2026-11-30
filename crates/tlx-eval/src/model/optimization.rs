@@ -1,14 +1,15 @@
 //! Apply frontend state-reduction proofs through the existing VIEW machinery.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use tlx_front::cfg::ConstBinding;
+use tlx_runtime::ModelError;
 use tlx_sema::hir::*;
 use tlx_value::Value;
 
 use crate::{env::Env, error::EResult, eval::Ctx};
 
+use super::probe::{self, Admit, BfsVisitor, Visit};
 use super::{behavior, Behavior, FpMode, InterpModel, State};
 
 /// Bounded BFS summary of a model's reduced state space, used to compare
@@ -24,14 +25,16 @@ pub struct ReducedProbe {
     pub cumulative_by_depth: Vec<usize>,
 }
 
-/// One admitted state's verdict in the merge probe (`projection_merges`).
-enum ProbeStep {
-    /// Two distinct admitted states share a projected key.
-    Merge,
-    /// Admitted, not a merge (possibly a duplicate concrete state).
-    Continue,
-    /// Budget exhausted or evaluation failed before a witness.
-    Decline,
+/// Extract variable values directly when `view` is a flat tuple of unprimed
+/// state variables (`<<v1, v2, ...>>`), avoiding general expression evaluation.
+fn tuple_var_values(view: &Expr, values: &[Value]) -> Option<Vec<Value>> {
+    let ExprKind::Tuple(es) = &*view.kind else { return None };
+    es.iter()
+        .map(|e| match &*e.kind {
+            ExprKind::Var(v) => Some(values[v.idx()].clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Convert a `tlx-sema` per-variable scalarset layout into a runtime
@@ -139,18 +142,74 @@ impl InterpModel {
         reduced.ordered_projection = projection.ordered.clone().map(std::sync::Arc::new);
         reduced.state_projection = true;
         reduced.fp_mode = FpMode::Reduced;
-        let plain = self.with_fp_mode(FpMode::Plain);
-        let generated = self.ip.composed_states.load(Ordering::Relaxed);
-        let stats_on = tlx_runtime::stats::suspend();
-        let merges = self.merge_probe(&plain, &reduced, &projection.view);
-        tlx_runtime::stats::resume(stats_on);
-        self.ip.composed_states.store(generated, Ordering::Relaxed);
-        merges
+
+        struct MergeVisitor<'a> {
+            reduced: &'a InterpModel,
+            view: &'a Expr,
+            keys: HashMap<u64, u64>,
+            enumerated: usize,
+            admitted: usize,
+            witness: bool,
+        }
+        impl BfsVisitor for MergeVisitor<'_> {
+            fn on_candidate(
+                &mut self,
+                m: &InterpModel,
+                parent: Option<(usize, &State, u32)>,
+                s: &State,
+                _seen: &HashSet<u64>,
+            ) -> Result<Admit, ModelError> {
+                self.enumerated += 1;
+                if self.enumerated > InterpModel::MERGE_PROBE_ENUM {
+                    return Ok(Admit::StopAll);
+                }
+                if !probe::state_admitted(m, parent.map(|(_, p, _)| p), s)? {
+                    return Ok(Admit::Skip);
+                }
+                self.admitted += 1;
+                if self.admitted > InterpModel::MERGE_PROBE_STATES {
+                    return Ok(Admit::StopAll);
+                }
+                let Ok(projected) = self.reduced.projected_value(self.view, &s.vals, s.level) else {
+                    return Ok(Admit::StopAll);
+                };
+                let Ok(key) = tlx_value::fingerprint::fingerprint(&projected) else {
+                    return Ok(Admit::StopAll);
+                };
+                match self.keys.get(&key) {
+                    Some(&full) if full != s.fp => {
+                        self.witness = true;
+                        return Ok(Admit::StopAll);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.keys.insert(key, s.fp);
+                    }
+                }
+                Ok(Admit::Enqueue)
+            }
+
+            fn on_visit(
+                &mut self,
+                _m: &InterpModel,
+                _idx: usize,
+                _s: &State,
+                _depth: u32,
+                _seen_count: usize,
+            ) -> Result<Visit, ModelError> {
+                Ok(Visit::Expand)
+            }
+        }
+
+        let mut visitor =
+            MergeVisitor { reduced: &reduced, view: &projection.view, keys: HashMap::new(), enumerated: 0, admitted: 0, witness: false };
+        let _ = probe::bfs(self, FpMode::Plain, &mut visitor);
+        visitor.witness
     }
 
     /// Bounded level-by-level BFS of this model's reduced state space (`VIEW`
-    /// and/or symmetry). Suspends `-stats` and restores `composed_states` so
-    /// probing never alters search metrics; returns `None` on evaluation error.
+    /// and/or symmetry). Runs under [`probe::ProbeScope`] so probing never
+    /// alters search metrics; returns `None` on evaluation error.
     pub fn probe_reduced_size(
         &self,
         max_states: usize,
@@ -158,242 +217,89 @@ impl InterpModel {
         max_edges: usize,
         max_time: std::time::Duration,
     ) -> Option<ReducedProbe> {
-        use tlx_runtime::Model;
-        let started = std::time::Instant::now();
-        let mut m = self.with_fp_mode(FpMode::Reduced);
-        m.claim = None;
-        let generated = self.ip.composed_states.load(Ordering::Relaxed);
-        let stats_on = tlx_runtime::stats::suspend();
-        let result = (|| {
-            let mut seen: HashSet<u64> = HashSet::new();
-            let mut frontier: Vec<State> = Vec::new();
-            let mut cumulative_by_depth: Vec<usize> = Vec::new();
-            let mut hit_budget = false;
-            let mut failed = false;
+        struct ReducedSizeVisitor {
+            started: std::time::Instant,
+            max_states: usize,
+            max_depth: u32,
+            max_edges: usize,
+            max_time: std::time::Duration,
+            total_edges: usize,
+            distinct: usize,
+            completed: bool,
+            cumulative_by_depth: Vec<usize>,
+        }
+        impl BfsVisitor for ReducedSizeVisitor {
+            fn on_candidate(
+                &mut self,
+                m: &InterpModel,
+                parent: Option<(usize, &State, u32)>,
+                s: &State,
+                seen: &HashSet<u64>,
+            ) -> Result<Admit, ModelError> {
+                if parent.is_some() {
+                    self.total_edges += 1;
+                    if self.total_edges > self.max_edges {
+                        return Ok(Admit::StopAll);
+                    }
+                }
+                if self.started.elapsed() >= self.max_time {
+                    return Ok(Admit::StopAll);
+                }
+                if seen.contains(&s.fp) {
+                    return Ok(Admit::Skip);
+                }
+                if !probe::state_admitted(m, parent.map(|(_, p, _)| p), s)? {
+                    return Ok(Admit::Skip);
+                }
+                if seen.len() + 1 > self.max_states {
+                    Ok(Admit::EnqueueStopAll)
+                } else {
+                    Ok(Admit::Enqueue)
+                }
+            }
 
-            if m.init_states_while(&mut |s| {
-                if started.elapsed() >= max_time {
-                    hit_budget = true;
+            fn on_enqueued(&mut self, _idx: usize, _parent: Option<(usize, u32)>, _s: &State) {
+                self.distinct += 1;
+            }
+
+            fn on_visit(
+                &mut self,
+                _m: &InterpModel,
+                _idx: usize,
+                _s: &State,
+                _depth: u32,
+                _seen_count: usize,
+            ) -> Result<Visit, ModelError> {
+                if self.started.elapsed() >= self.max_time {
+                    Ok(Visit::Stop)
+                } else {
+                    Ok(Visit::Expand)
+                }
+            }
+
+            fn on_level_done(&mut self, depth: u32, seen_count: usize, next_empty: bool) -> bool {
+                self.cumulative_by_depth.push(seen_count);
+                if next_empty {
+                    self.completed = true;
                     return false;
                 }
-                match m.constraint(&s) {
-                    Ok(true) => {}
-                    Ok(false) => return true,
-                    Err(_) => {
-                        failed = true;
-                        return false;
-                    }
-                }
-                if seen.insert(s.fp) {
-                    frontier.push(s);
-                    if seen.len() > max_states {
-                        hit_budget = true;
-                        return false;
-                    }
-                }
-                true
-            })
-            .is_err()
-                || failed
-            {
-                return None;
+                depth < self.max_depth
             }
-            if hit_budget {
-                return Some(ReducedProbe { distinct: seen.len(), completed: false, cumulative_by_depth });
-            }
-            cumulative_by_depth.push(seen.len());
-            if frontier.is_empty() {
-                return Some(ReducedProbe { distinct: seen.len(), completed: true, cumulative_by_depth });
-            }
+        }
 
-            let mut total_edges = 0usize;
-            for _depth in 0..max_depth {
-                let mut next_frontier = Vec::new();
-                for s in &frontier {
-                    if started.elapsed() >= max_time {
-                        hit_budget = true;
-                        break;
-                    }
-                    if m.successors(s, &mut |t, _| {
-                        total_edges += 1;
-                        if total_edges > max_edges || started.elapsed() >= max_time {
-                            hit_budget = true;
-                            return false;
-                        }
-                        if seen.contains(&t.fp) {
-                            return true;
-                        }
-                        let admitted = match m.constraint(&t) {
-                            Ok(true) => match m.action_constraint(s, &t) {
-                                Ok(ok) => ok,
-                                Err(_) => {
-                                    failed = true;
-                                    return false;
-                                }
-                            },
-                            Ok(false) => false,
-                            Err(_) => {
-                                failed = true;
-                                return false;
-                            }
-                        };
-                        if admitted && seen.insert(t.fp) {
-                            next_frontier.push(t);
-                            if seen.len() > max_states {
-                                hit_budget = true;
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .is_err()
-                        || failed
-                    {
-                        return None;
-                    }
-                    if hit_budget {
-                        break;
-                    }
-                }
-                if hit_budget {
-                    return Some(ReducedProbe { distinct: seen.len(), completed: false, cumulative_by_depth });
-                }
-                cumulative_by_depth.push(seen.len());
-                if next_frontier.is_empty() {
-                    return Some(ReducedProbe { distinct: seen.len(), completed: true, cumulative_by_depth });
-                }
-                frontier = next_frontier;
-            }
-            Some(ReducedProbe { distinct: seen.len(), completed: false, cumulative_by_depth })
-        })();
-        tlx_runtime::stats::resume(stats_on);
-        self.ip.composed_states.store(generated, Ordering::Relaxed);
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)] // one admission path shared by initial states and successors
-    fn probe_admit(
-        plain: &InterpModel,
-        reduced: &InterpModel,
-        view: &Expr,
-        s: State,
-        parent: Option<&State>,
-        keys: &mut HashMap<u64, u64>,
-        seen: &mut HashSet<u64>,
-        queue: &mut VecDeque<State>,
-        admitted: &mut usize,
-        enumerated: &mut usize,
-    ) -> ProbeStep {
-        use tlx_runtime::Model;
-        *enumerated += 1;
-        if *enumerated > Self::MERGE_PROBE_ENUM {
-            return ProbeStep::Decline;
-        }
-        match plain.constraint(&s) {
-            Ok(true) => {}
-            Ok(false) => return ProbeStep::Continue,
-            Err(_) => return ProbeStep::Decline,
-        }
-        if let Some(parent) = parent {
-            match plain.action_constraint(parent, &s) {
-                Ok(true) => {}
-                Ok(false) => return ProbeStep::Continue,
-                Err(_) => return ProbeStep::Decline,
-            }
-        }
-        *admitted += 1;
-        if *admitted > Self::MERGE_PROBE_STATES {
-            return ProbeStep::Decline;
-        }
-        let projected = match reduced.projected_value(view, &s.vals, s.level) {
-            Ok(v) => v,
-            Err(_) => return ProbeStep::Decline,
+        let mut visitor = ReducedSizeVisitor {
+            started: std::time::Instant::now(),
+            max_states,
+            max_depth,
+            max_edges,
+            max_time,
+            total_edges: 0,
+            distinct: 0,
+            completed: false,
+            cumulative_by_depth: Vec::new(),
         };
-        let key = match tlx_value::fingerprint::fingerprint(&projected) {
-            Ok(k) => k,
-            Err(_) => return ProbeStep::Decline,
-        };
-        match keys.get(&key) {
-            Some(&full) if full != s.fp => return ProbeStep::Merge,
-            Some(_) => {}
-            None => {
-                keys.insert(key, s.fp);
-            }
-        }
-        if seen.insert(s.fp) {
-            queue.push_back(s);
-        }
-        ProbeStep::Continue
-    }
-
-    fn merge_probe(&self, plain: &InterpModel, reduced: &InterpModel, view: &Expr) -> bool {
-        use tlx_runtime::Model;
-        let mut queue = VecDeque::new();
-        let mut seen = HashSet::new();
-        let mut keys: HashMap<u64, u64> = HashMap::new();
-        let mut enumerated = 0usize;
-        let mut admitted = 0usize;
-        let mut witness = false;
-        let mut decline = false;
-        let init = plain.init_states_while(&mut |s| match Self::probe_admit(
-            plain,
-            reduced,
-            view,
-            s,
-            None,
-            &mut keys,
-            &mut seen,
-            &mut queue,
-            &mut admitted,
-            &mut enumerated,
-        ) {
-            ProbeStep::Merge => {
-                witness = true;
-                false
-            }
-            ProbeStep::Decline => {
-                decline = true;
-                false
-            }
-            ProbeStep::Continue => true,
-        });
-        if witness {
-            return true;
-        }
-        if decline || init.is_err() {
-            return false;
-        }
-        while let Some(s) = queue.pop_front() {
-            let result = plain.successors(&s, &mut |t, _| match Self::probe_admit(
-                plain,
-                reduced,
-                view,
-                t,
-                Some(&s),
-                &mut keys,
-                &mut seen,
-                &mut queue,
-                &mut admitted,
-                &mut enumerated,
-            ) {
-                ProbeStep::Merge => {
-                    witness = true;
-                    false
-                }
-                ProbeStep::Decline => {
-                    decline = true;
-                    false
-                }
-                ProbeStep::Continue => true,
-            });
-            if witness {
-                return true;
-            }
-            if decline || result.is_err() {
-                return false;
-            }
-        }
-        false
+        probe::bfs(self, FpMode::Reduced, &mut visitor).ok()?;
+        Some(ReducedProbe { distinct: visitor.distinct, completed: visitor.completed, cumulative_by_depth: visitor.cumulative_by_depth })
     }
 
     /// Forget proved irrelevant values in fingerprints, retaining concrete
@@ -524,7 +430,9 @@ impl InterpModel {
     pub fn tuple_view_vars(&self) -> Option<Vec<VarId>> {
         let mut retained = Vec::new();
         let mut stack = Vec::new();
-        self.flatten_view_var(self.view.as_ref()?, &mut retained, &mut stack, 0, false)?;
+        self.fold_tuple_view(self.view.as_ref()?, &mut stack, 0, &mut |v| (!retained.contains(&v)).then(|| retained.push(v)), &mut |_| {
+            Some(())
+        })?;
         (!retained.is_empty()).then_some(retained)
     }
 
@@ -533,87 +441,43 @@ impl InterpModel {
     /// 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
     pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
         let mut stack = Vec::new();
-        self.build_view_layout(self.view.as_ref()?, var_layouts, &mut stack, 0)
+        self.fold_tuple_view(
+            self.view.as_ref()?,
+            &mut stack,
+            0,
+            &mut |v| Some(var_layouts.get(v.idx()).cloned().unwrap_or(tlx_value::ScalarsetLayout::Plain)),
+            &mut |parts| Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize()),
+        )
     }
 
-    fn build_view_layout(
+    /// Single cfg-aware recursive resolver for pure tuple-of-variables `VIEW`
+    /// expressions (`ExprKind::Var`, non-empty `ExprKind::Tuple`, and 0-ary
+    /// pure variable-group definitions after `.cfg` `Def <- OtherDef`
+    /// redirects). Consumers fold leaves and tuples on the fly so distinctness
+    /// checks reject immediately on the first repeated variable without
+    /// materializing an expanded tree.
+    fn fold_tuple_view<T>(
         &self,
         e: &Expr,
-        var_layouts: &[tlx_value::ScalarsetLayout],
         stack: &mut Vec<DefId>,
         depth: usize,
-    ) -> Option<tlx_value::ScalarsetLayout> {
+        on_var: &mut impl FnMut(VarId) -> Option<T>,
+        on_tuple: &mut impl FnMut(Vec<T>) -> Option<T>,
+    ) -> Option<T> {
         if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
             return None;
         }
         match &*e.kind {
-            ExprKind::Var(v) => {
-                if v.idx() >= self.ip.prog.vars.len() {
-                    return None;
-                }
-                Some(var_layouts.get(v.idx()).cloned().unwrap_or(tlx_value::ScalarsetLayout::Plain))
-            }
+            ExprKind::Var(v) => (v.idx() < self.ip.prog.vars.len()).then_some(*v).and_then(on_var),
             ExprKind::Tuple(es) => {
                 if es.is_empty() {
                     return None;
                 }
-                let parts: Vec<tlx_value::ScalarsetLayout> =
-                    es.iter().map(|item| self.build_view_layout(item, var_layouts, stack, depth + 1)).collect::<Option<_>>()?;
-                Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize())
-            }
-            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
-                if self.ip.has_def_value(*d) {
-                    return None;
+                let mut items = Vec::with_capacity(es.len());
+                for item in es {
+                    items.push(self.fold_tuple_view(item, stack, depth + 1, on_var, on_tuple)?);
                 }
-                let d = self.ip.redirect_def(*d);
-                if self.ip.has_def_value(d) || stack.contains(&d) {
-                    return None;
-                }
-                let def = &self.ip.prog.defs[d.idx()];
-                if !def.params.is_empty() || def.builtin.is_some() {
-                    return None;
-                }
-                let DefKind::Op(body) = &def.kind else { return None };
-                stack.push(d);
-                let out = self.build_view_layout(body, var_layouts, stack, depth + 1);
-                stack.pop();
-                out
-            }
-            _ => None,
-        }
-    }
-
-    fn flatten_view_var(
-        &self,
-        e: &Expr,
-        retained: &mut Vec<VarId>,
-        stack: &mut Vec<DefId>,
-        depth: usize,
-        allow_duplicates: bool,
-    ) -> Option<()> {
-        if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
-            return None;
-        }
-        match &*e.kind {
-            ExprKind::Var(v) => {
-                if v.idx() >= self.ip.prog.vars.len() {
-                    return None;
-                }
-                if retained.contains(v) {
-                    if !allow_duplicates {
-                        return None;
-                    }
-                } else {
-                    retained.push(*v);
-                }
-            }
-            ExprKind::Tuple(es) => {
-                if es.is_empty() {
-                    return None;
-                }
-                for e in es {
-                    self.flatten_view_var(e, retained, stack, depth + 1, allow_duplicates)?;
-                }
+                on_tuple(items)
             }
             ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
                 // `name = value` in the cfg replaces the definition with a
@@ -631,13 +495,12 @@ impl InterpModel {
                 }
                 let DefKind::Op(body) = &def.kind else { return None };
                 stack.push(d);
-                let flattened = self.flatten_view_var(body, retained, stack, depth + 1, allow_duplicates);
+                let out = self.fold_tuple_view(body, stack, depth + 1, on_var, on_tuple);
                 stack.pop();
-                flattened?;
+                out
             }
-            _ => return None,
+            _ => None,
         }
-        Some(())
     }
 
     /// Whether the declared tuple `VIEW` retains every state variable (a
@@ -666,7 +529,21 @@ impl InterpModel {
         }
         let mut retained = Vec::new();
         let mut stack = Vec::new();
-        self.flatten_view_var(self.view.as_ref().unwrap(), &mut retained, &mut stack, 0, true).is_some() && retained.len() == nvars
+        let ok = self
+            .fold_tuple_view(
+                self.view.as_ref().unwrap(),
+                &mut stack,
+                0,
+                &mut |v| {
+                    if !retained.contains(&v) {
+                        retained.push(v);
+                    }
+                    Some(())
+                },
+                &mut |_| Some(()),
+            )
+            .is_some();
+        ok && retained.len() == nvars
     }
 
     /// Canonicalize the declared tuple `VIEW`'s projected value at the
@@ -834,18 +711,8 @@ impl InterpModel {
     pub(super) fn projected_value(&self, view: &Expr, values: &[Value], level: u32) -> EResult<Value> {
         if let Some(plan) = &self.ordered_projection {
             super::ordered::project(plan, values)
-        } else if let ExprKind::Tuple(es) = &*view.kind {
-            if es.iter().all(|e| matches!(&*e.kind, ExprKind::Var(_))) {
-                let parts: Vec<Value> = es
-                    .iter()
-                    .map(|e| match &*e.kind {
-                        ExprKind::Var(v) => values[v.idx()].clone(),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                return Ok(Value::tuple(parts));
-            }
-            Ok(self.ip.eval(view, &Env::default(), &Ctx::state(values, level))?.normalize()?)
+        } else if let Some(parts) = tuple_var_values(view, values) {
+            Ok(Value::tuple(parts))
         } else {
             Ok(self.ip.eval(view, &Env::default(), &Ctx::state(values, level))?.normalize()?)
         }
@@ -876,36 +743,27 @@ impl InterpModel {
     /// falls back to `projected_orbit` if TLC comparison encounters mixed types.
     pub(super) fn projected_orbit_fp(&self, view: &Expr, vals: &[Value], level: u32) -> EResult<u64> {
         if self.ordered_projection.is_none() {
-            if let ExprKind::Tuple(es) = &*view.kind {
-                if !es.is_empty() && es.iter().all(|e| matches!(&*e.kind, ExprKind::Var(_))) {
-                    let retained: Vec<Value> = es
-                        .iter()
-                        .map(|e| match &*e.kind {
-                            ExprKind::Var(v) => vals[v.idx()].clone(),
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    let order: Vec<usize> = (0..retained.len()).collect();
-                    if let Ok(opt_p) = self.group.least_perm(&mut super::symmetry::StateVals::Given(&retained), &order) {
-                        let mut fps = Vec::with_capacity(retained.len());
-                        match opt_p {
-                            None => {
-                                for v in &retained {
-                                    fps.push(tlx_value::fingerprint::fingerprint(v)?);
-                                }
-                            }
-                            Some(perm) => {
-                                for v in &retained {
-                                    let fp = match perm.apply(v)? {
-                                        Some(img) => tlx_value::fingerprint::fingerprint(&img)?,
-                                        None => tlx_value::fingerprint::fingerprint(v)?,
-                                    };
-                                    fps.push(fp);
-                                }
+            if let Some(retained) = tuple_var_values(view, vals).filter(|v| !v.is_empty()) {
+                let order: Vec<usize> = (0..retained.len()).collect();
+                if let Ok(opt_p) = self.group.least_perm(&mut super::symmetry::StateVals::Given(&retained), &order) {
+                    let mut fps = Vec::with_capacity(retained.len());
+                    match opt_p {
+                        None => {
+                            for v in &retained {
+                                fps.push(tlx_value::fingerprint::fingerprint(v)?);
                             }
                         }
-                        return super::symmetry::combine_fps(&fps);
+                        Some(perm) => {
+                            for v in &retained {
+                                let fp = match perm.apply(v)? {
+                                    Some(img) => tlx_value::fingerprint::fingerprint(&img)?,
+                                    None => tlx_value::fingerprint::fingerprint(v)?,
+                                };
+                                fps.push(fp);
+                            }
+                        }
                     }
+                    return super::symmetry::combine_fps(&fps);
                 }
             }
         }
@@ -1022,6 +880,34 @@ View == <<logVars, serverVars>>
         // A `.cfg` `Def <- OtherDef` redirect is followed to the replacement group.
         let redirect = "CONSTANT Proc = {p1, p2}\nCONSTANT serverVars <- ghostVars\nINIT Init\nNEXT Next\nVIEW View\n";
         assert_eq!(nested_view_model(redirect).tuple_view_vars(), Some(vec![VarId(1), VarId(2)]));
+    }
+
+    #[test]
+    fn shared_subgroup_view_rejects_duplicate_early_without_tree_blowup() {
+        // 28 levels of doubling shared definitions (`2^28` leaves if fully
+        // expanded) sit comfortably inside `VIEW_GROUP_RESOLUTION_LIMIT` (64).
+        // First verify the same nesting depth without duplicates is accepted,
+        // then verify `tuple_view_vars` rejects the doubling DAG immediately at
+        // the first repeated variable rather than materializing an expanded tree.
+        let mut defs = String::from("h0 == <<pc>>\ng0 == <<pc>>\n");
+        for i in 1..=28 {
+            defs.push_str(&format!("h{i} == <<h{}>>\n", i - 1));
+            defs.push_str(&format!("g{i} == <<g{}, g{}>>\n", i - 1, i - 1));
+        }
+        let spec = format!(
+            "---- MODULE SharedView ----\nVARIABLE pc\n{defs}Init == pc = 0\nNext == UNCHANGED pc\nViewOk == h28\nViewDup == g28\n====\n"
+        );
+        let dir = tlx_testkit::TempDir::new("shared-view-dag");
+        let path = dir.write("SharedView.tla", &spec);
+        let ok_cfg = "INIT Init\nNEXT Next\nVIEW ViewOk\n";
+        let ok_prog = Program::load(&path, &[]).unwrap();
+        let ok_model = InterpModel::new(Interp::new(ok_prog, tlx_front::cfg::parse_cfg(ok_cfg).unwrap()).unwrap()).unwrap();
+        assert_eq!(ok_model.tuple_view_vars(), Some(vec![VarId(0)]));
+
+        let dup_cfg = "INIT Init\nNEXT Next\nVIEW ViewDup\n";
+        let dup_prog = Program::load(&path, &[]).unwrap();
+        let dup_model = InterpModel::new(Interp::new(dup_prog, tlx_front::cfg::parse_cfg(dup_cfg).unwrap()).unwrap()).unwrap();
+        assert_eq!(dup_model.tuple_view_vars(), None);
     }
 
     #[test]

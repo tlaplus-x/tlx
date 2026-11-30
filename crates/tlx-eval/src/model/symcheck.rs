@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use tlx_sema::builtins::Builtin;
 use tlx_value::{ops, ScalarsetLayout};
 
+use super::probe::{self, Admit, BfsVisitor, Visit};
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -369,7 +370,8 @@ pub fn check_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Re
 }
 
 /// Like [`check_perms`], using position-directed `ScalarsetLayout`s when `Int`
-/// scalarsets are present.
+/// scalarsets are present. Runs under [`probe::ProbeScope`] so probing leaves
+/// `ip.composed_states`, `ip.init_rejected`, and `-stats` counters unchanged.
 pub fn check_perms_with_layout(
     model: &InterpModel,
     perms: Vec<Perm>,
@@ -379,54 +381,82 @@ pub fn check_perms_with_layout(
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
-    let started = std::time::Instant::now();
-    let m = model.with_fp_mode(FpMode::Plain);
-    let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
-    let mut report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
-    let mut nodes = Vec::new();
-    let mut seen = HashSet::new();
-    m.init_states_while(&mut |s| {
-        if seen.insert(s.fp) {
-            if nodes.len() == bounds.states {
-                report.limited = true;
-                return false;
-            }
-            nodes.push(Node { state: s, parent: None, action: None });
-        }
-        true
-    })?;
-    let mut at = 0;
-    while at < nodes.len() {
-        let s = nodes[at].state.clone();
-        report.checked += 1;
-        report.depth = report.depth.max(s.level - 1);
-        if bounds.time.is_some_and(|t| started.elapsed() >= t) {
-            report.limited = true;
-            break;
-        }
-        let ts = successors(&m, &s, bounds.edges)?;
-        for (p, f) in perms.iter().zip(&fast) {
-            if let Some(d) = compare(&m, &s, &ts, f, layouts, nodes[at].parent.is_none(), bounds.edges)? {
-                report.witness = Some(witness(&nodes, at, p, d.image, d.part, d.edge));
-                return Ok(report);
-            }
-        }
-        if m.constraint(&s)? {
-            for (t, a) in ts {
-                if !m.constraint(&t)? || !m.action_constraint(&s, &t)? || seen.contains(&t.fp) {
-                    continue;
-                }
-                if s.level > bounds.depth || nodes.len() >= bounds.states {
-                    report.limited = true;
-                    continue;
-                }
-                seen.insert(t.fp);
-                nodes.push(Node { state: t, parent: Some(at), action: Some(a) });
-            }
-        }
-        at += 1;
+
+    struct CheckVisitor<'a> {
+        started: std::time::Instant,
+        perms: Vec<Perm>,
+        fast: Vec<symmetry::FastPerm>,
+        layouts: Option<&'a [ScalarsetLayout]>,
+        bounds: &'a Bounds,
+        nodes: Vec<Node>,
+        report: Report,
     }
-    Ok(report)
+
+    impl BfsVisitor for CheckVisitor<'_> {
+        fn on_candidate(
+            &mut self,
+            m: &InterpModel,
+            parent: Option<(usize, &State, u32)>,
+            s: &State,
+            seen: &HashSet<u64>,
+        ) -> Result<Admit, ModelError> {
+            match parent {
+                None => {
+                    if seen.contains(&s.fp) {
+                        return Ok(Admit::Skip);
+                    }
+                    if seen.len() >= self.bounds.states {
+                        self.report.limited = true;
+                        return Ok(Admit::StopEnum);
+                    }
+                    Ok(Admit::Enqueue)
+                }
+                Some((_, p, _)) => {
+                    if !probe::state_admitted(m, Some(p), s)? || seen.contains(&s.fp) {
+                        return Ok(Admit::Skip);
+                    }
+                    if p.level > self.bounds.depth || seen.len() >= self.bounds.states {
+                        self.report.limited = true;
+                        return Ok(Admit::Skip);
+                    }
+                    Ok(Admit::Enqueue)
+                }
+            }
+        }
+
+        fn on_enqueued(&mut self, idx: usize, parent: Option<(usize, u32)>, s: &State) {
+            debug_assert_eq!(idx, self.nodes.len());
+            self.nodes.push(Node { state: s.clone(), parent: parent.map(|(p, _)| p), action: parent.map(|(_, a)| a) });
+        }
+
+        fn on_visit(&mut self, m: &InterpModel, idx: usize, s: &State, _depth: u32, _seen_count: usize) -> Result<Visit, ModelError> {
+            self.report.checked += 1;
+            self.report.depth = self.report.depth.max(s.level - 1);
+            if self.bounds.time.is_some_and(|t| self.started.elapsed() >= t) {
+                self.report.limited = true;
+                return Ok(Visit::Stop);
+            }
+            let ts = successors(m, s, self.bounds.edges)?;
+            let is_initial = self.nodes[idx].parent.is_none();
+            for (p, f) in self.perms.iter().zip(&self.fast) {
+                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.bounds.edges)? {
+                    self.report.witness = Some(witness(&self.nodes, idx, p, d.image, d.part, d.edge));
+                    return Ok(Visit::Stop);
+                }
+            }
+            if m.constraint(s)? {
+                Ok(Visit::ExpandGiven(ts))
+            } else {
+                Ok(Visit::Skip)
+            }
+        }
+    }
+
+    let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
+    let report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
+    let mut visitor = CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, bounds, nodes: Vec::new(), report };
+    probe::bfs(model, FpMode::Plain, &mut visitor)?;
+    Ok(visitor.report)
 }
 
 /// Explore at most `bounds.states` admitted states (filtered by state and
@@ -443,7 +473,9 @@ pub fn probe_movement(model: &InterpModel, groups: &[Vec<Perm>], bounds: &Bounds
 }
 
 /// Like [`probe_movement`], using per-group position-directed layouts when
-/// `Int` scalarsets are present.
+/// `Int` scalarsets are present. Runs under [`probe::ProbeScope`] so probing
+/// leaves `ip.composed_states`, `ip.init_rejected`, and `-stats` counters
+/// unchanged.
 pub fn probe_movement_with_layout(
     model: &InterpModel,
     groups: &[Vec<Perm>],
@@ -453,99 +485,90 @@ pub fn probe_movement_with_layout(
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
-    let started = std::time::Instant::now();
-    let m = model.with_fp_mode(FpMode::Plain);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    struct MovementVisitor<'a> {
+        started: std::time::Instant,
+        fast: Vec<Vec<symmetry::FastPerm>>,
+        group_layouts: Option<&'a [Option<&'a [ScalarsetLayout]>]>,
+        bounds: &'a Bounds,
+        moved: Vec<bool>,
+        edge_count: usize,
+    }
+
+    impl MovementVisitor<'_> {
+        fn time_exceeded(&self) -> bool {
+            self.bounds.time.is_some_and(|t| self.started.elapsed() >= t)
+        }
+    }
+
+    impl BfsVisitor for MovementVisitor<'_> {
+        fn on_candidate(
+            &mut self,
+            m: &InterpModel,
+            parent: Option<(usize, &State, u32)>,
+            s: &State,
+            seen: &HashSet<u64>,
+        ) -> Result<Admit, ModelError> {
+            match parent {
+                None => {
+                    if self.time_exceeded() {
+                        return Ok(Admit::StopEnum);
+                    }
+                    if !m.constraint(s)? || seen.contains(&s.fp) {
+                        return Ok(Admit::Skip);
+                    }
+                }
+                Some((_, p, _)) => {
+                    if self.edge_count >= self.bounds.edges || self.time_exceeded() {
+                        return Ok(Admit::StopEnum);
+                    }
+                    self.edge_count += 1;
+                    if seen.contains(&s.fp) || !probe::state_admitted(m, Some(p), s)? {
+                        return Ok(Admit::Skip);
+                    }
+                }
+            }
+            if seen.len() + 1 >= self.bounds.states {
+                Ok(Admit::EnqueueStopEnum)
+            } else {
+                Ok(Admit::Enqueue)
+            }
+        }
+
+        fn on_visit(&mut self, _m: &InterpModel, idx: usize, s: &State, _depth: u32, seen_count: usize) -> Result<Visit, ModelError> {
+            if idx > 0 && self.time_exceeded() {
+                return Ok(Visit::Stop);
+            }
+            for (i, gens) in self.fast.iter().enumerate() {
+                if self.moved[i] {
+                    continue;
+                }
+                let ls = self.group_layouts.and_then(|gl| gl.get(i).copied().flatten());
+                for f in gens {
+                    if moves_state(s, f, ls)? {
+                        self.moved[i] = true;
+                        break;
+                    }
+                }
+            }
+            if self.moved.iter().all(|&m| m) {
+                return Ok(Visit::Stop);
+            }
+            if s.level <= self.bounds.depth && seen_count < self.bounds.states {
+                self.edge_count = 0;
+                Ok(Visit::Expand)
+            } else {
+                Ok(Visit::Skip)
+            }
+        }
+    }
+
     let fast: Vec<Vec<_>> = groups.iter().map(|gs| gs.iter().map(symmetry::FastPerm::new).collect()).collect();
-    let mut moved = vec![false; fast.len()];
-    if moved.is_empty() {
-        return Ok(moved);
-    }
-    let mut nodes: Vec<State> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut init_err: Option<ModelError> = None;
-    m.init_states_while(&mut |s| {
-        if bounds.time.is_some_and(|t| started.elapsed() >= t) {
-            return false;
-        }
-        match m.constraint(&s) {
-            Ok(true) => {}
-            Ok(false) => return true,
-            Err(e) => {
-                init_err = Some(e);
-                return false;
-            }
-        }
-        if seen.insert(s.fp) {
-            nodes.push(s);
-            if nodes.len() >= bounds.states {
-                return false;
-            }
-        }
-        true
-    })?;
-    if let Some(e) = init_err {
-        return Err(e);
-    }
-    let mut at = 0;
-    while at < nodes.len() {
-        if at > 0 && bounds.time.is_some_and(|t| started.elapsed() >= t) {
-            break;
-        }
-        let s = nodes[at].clone();
-        for (i, gens) in fast.iter().enumerate() {
-            if moved[i] {
-                continue;
-            }
-            let ls = group_layouts.and_then(|gl| gl.get(i).copied().flatten());
-            for f in gens {
-                if moves_state(&s, f, ls)? {
-                    moved[i] = true;
-                    break;
-                }
-            }
-        }
-        if moved.iter().all(|&m| m) {
-            break;
-        }
-        if s.level <= bounds.depth && nodes.len() < bounds.states {
-            let mut edge_count = 0usize;
-            let mut succ_err: Option<ModelError> = None;
-            m.successors(&s, &mut |t, _| {
-                if edge_count >= bounds.edges || bounds.time.is_some_and(|lim| started.elapsed() >= lim) {
-                    return false;
-                }
-                edge_count += 1;
-                if seen.contains(&t.fp) {
-                    return true;
-                }
-                let admitted = match m.constraint(&t) {
-                    Ok(true) => match m.action_constraint(&s, &t) {
-                        Ok(ok) => ok,
-                        Err(e) => {
-                            succ_err = Some(e);
-                            return false;
-                        }
-                    },
-                    Ok(false) => false,
-                    Err(e) => {
-                        succ_err = Some(e);
-                        return false;
-                    }
-                };
-                if admitted {
-                    seen.insert(t.fp);
-                    nodes.push(t);
-                    if nodes.len() >= bounds.states {
-                        return false;
-                    }
-                }
-                true
-            })?;
-            if let Some(e) = succ_err {
-                return Err(e);
-            }
-        }
-        at += 1;
-    }
-    Ok(moved)
+    let moved = vec![false; fast.len()];
+    let mut visitor = MovementVisitor { started: std::time::Instant::now(), fast, group_layouts, bounds, moved, edge_count: 0 };
+    probe::bfs(model, FpMode::Plain, &mut visitor)?;
+    Ok(visitor.moved)
 }
