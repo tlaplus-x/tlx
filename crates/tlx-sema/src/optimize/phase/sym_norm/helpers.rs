@@ -192,28 +192,6 @@ fn desugar_except_at_rec(e: &Expr, outer_at: Option<&Expr>, used_outer_at: &mut 
     }
 }
 
-/// Deliberately narrower than `hir_util::expr_structurally_eq`: the `EXCEPT`
-/// merge below only needs the scalar, field, application and tuple arms, and
-/// widening the relation would accept additional merges and change normalized
-/// output. `SetEnum` / `Builtin` equality is sound in general, so this stays a
-/// separate documented relation rather than a duplicate of the threshold walker.
-pub(super) fn expr_syntactically_eq(a: &Expr, b: &Expr) -> bool {
-    match (&*a.kind, &*b.kind) {
-        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
-        (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
-        (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
-        (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
-        (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
-        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
-        (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => f1 == f2 && expr_syntactically_eq(r1, r2),
-        (ExprKind::FnApp { func: f1, args: a1 }, ExprKind::FnApp { func: f2, args: a2 }) => {
-            a1.len() == a2.len() && expr_syntactically_eq(f1, f2) && a1.iter().zip(a2).all(|(x, y)| expr_syntactically_eq(x, y))
-        }
-        (ExprKind::Tuple(a1), ExprKind::Tuple(a2)) => a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_syntactically_eq(x, y)),
-        _ => false,
-    }
-}
-
 /// Normalize `Init` and `Next` and infer forward may-value domains for every
 /// state variable, returning `(var_name, debug_domain)` pairs.
 ///

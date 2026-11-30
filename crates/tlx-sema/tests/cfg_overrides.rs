@@ -1,12 +1,90 @@
 //! Regression tests for canonical `.cfg` binding, override, arity, and
 //! `sym_totality` / `ordered` resolution.
 
+use std::path::PathBuf;
+use std::process::Command;
+
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
     hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::{ordered_projection, symmetry_certificate},
+    optimize::{
+        ordered_projection, phase_projection_with_spec, symmetry_certificate, symmetry_certificate_with_spec,
+        symmetry_projection_certificate_with_spec, threshold_counter_projection_with_spec, CheckSpec,
+    },
     CfgNameError, CfgSubstError, Program,
 };
+
+fn find_lean_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("LEAN_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(out) = Command::new("lean").arg("--version").output() {
+        if out.status.success() {
+            return Some(PathBuf::from("lean"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let elan = PathBuf::from(home).join(".elan/bin/lean");
+        if elan.is_file() {
+            return Some(elan);
+        }
+    }
+    None
+}
+
+const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
+
+/// Verify a generated Lean certificate with real `lean` + `#print axioms`
+/// (accepting only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`).
+fn verify_lean_if_available(label: &str, cert: &str, expected_theorems: &[&str]) {
+    assert!(!cert.contains("sorry"), "{label}: certificate must not contain sorry");
+    assert!(!cert.contains("defSubstModelHIR"), "{label}: vacuous model HIR window must not be emitted");
+    assert!(!cert.contains("def_subst_model_slice"), "{label}: vacuous model slice must not be emitted");
+    let Some(lean) = find_lean_binary() else {
+        return;
+    };
+    let dir = tlx_testkit::TempDir::new(&format!("lean-verify-{label}"));
+    let standalone = format!("{RULES_LEAN}\n{cert}");
+    let path = dir.write("Certificate.lean", &standalone);
+    let out = Command::new(&lean).args(["-t0", "-DwarningAsError=true"]).arg(&path).output().expect("failed to invoke lean");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{label}: lean verification failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+    assert!(!stdout.contains("sorryAx"), "{label}: Lean output reports sorryAx:\n{stdout}");
+    let mut rest = stdout.as_ref();
+    while let Some(idx) = rest.find(" depends on axioms: [") {
+        let after = &rest[idx + " depends on axioms: [".len()..];
+        let end = after.find(']').unwrap_or_else(|| panic!("{label}: unterminated axiom list in:\n{stdout}"));
+        for ax in after[..end].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            assert!(ALLOWED_AXIOMS.contains(&ax), "{label}: unexpected axiom `{ax}` in:\n{stdout}");
+        }
+        rest = &after[end + 1..];
+    }
+    for thm in expected_theorems {
+        let expected_marker = format!(".{thm}'");
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.contains(&expected_marker) && (l.contains("does not depend on any axioms") || l.contains("depends on axioms:"))),
+            "{label}: missing #print axioms output for `{thm}`:\n{stdout}"
+        );
+    }
+}
+
+fn verify_lean_mutation_rejected_if_available(label: &str, mutated_cert: &str) {
+    let Some(lean) = find_lean_binary() else {
+        return;
+    };
+    let dir = tlx_testkit::TempDir::new(&format!("lean-neg-{label}"));
+    let standalone = format!("{RULES_LEAN}\n{mutated_cert}");
+    let path = dir.write("Broken.lean", &standalone);
+    let out = Command::new(&lean).args(["-t0", "-DwarningAsError=true"]).arg(&path).output().expect("failed to invoke lean");
+    assert!(!out.status.success(), "{label}: mutated certificate MUST be rejected by Lean");
+}
 
 fn load_spec(files: &[(&str, &str)], root: &str) -> Program {
     let dir = tlx_testkit::TempDir::new("sema-cfg-overrides");
@@ -63,7 +141,8 @@ Inv == owner \in Proc
     let cfg_val = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT Flag = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     let cert = symmetry_certificate(&prog, &cfg_val, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]])
         .expect("zero-arity Def = value on an anonymous-INSTANCE operator must certify");
-    assert!(cert.contains("def_subst_model_slice"), "value-override obligation missing");
+    assert!(cert.contains("def_subst_bindings_match"), "value-override obligation missing");
+    assert!(cert.contains("certificate_with_overrides"), "value-override certificate missing");
 
     // A pure substitution of an operator imported via anonymous INSTANCE is
     // what the runtime applies (`bind_cfg` looks it up in root scope), so the
@@ -71,7 +150,8 @@ Inv == owner \in Proc
     let cfg_subst = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT Flag <- BadFlag\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     let cert = symmetry_certificate(&prog, &cfg_subst, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]])
         .expect("pure anonymous-INSTANCE substitution must certify the applied replacement");
-    assert!(cert.contains("def_subst_model_slice"), "override obligation missing");
+    assert!(cert.contains("def_subst_bindings_match"), "override obligation missing");
+    assert!(cert.contains("certificate_with_overrides"), "override certificate missing");
 }
 
 #[test]
@@ -281,9 +361,11 @@ Inv == owner \in Proc
     // configured body and record the higher-arity obligation.
     let cert = cert_for(&prog, "CONSTANT Proc = {p1, p2}\nCONSTANT F <- Same\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv")
         .expect("parameterized constant substitution must certify");
-    assert!(cert.contains("def_subst_model_slice"), "{cert}");
-    assert!(cert.contains("defSubstApplied"), "{cert}");
+    assert!(cert.contains("def_subst_bindings_match"), "{cert}");
+    assert!(cert.contains("def_subst_sound"), "{cert}");
+    assert!(cert.contains("defSubstAppliedCanonical"), "{cert}");
     assert!(cert.contains("certificate_with_overrides"), "{cert}");
+    verify_lean_if_available("param-const-override", &cert, &["def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"]);
 
     // A definition override on a root operator certifies the replacement body.
     let prog = load_spec(&[("OverrideCert.tla", tla)], "OverrideCert.tla");
@@ -319,7 +401,8 @@ Inv == owner \in Proc
     assert!(tlx_sema::optimize::cfg_constants_supported(&prog, &cfg), "cfg gate must accept the pure override");
     let cert = cert_for(&prog, "CONSTANT Proc = {p1, p2}\nCONSTANT A <- C\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv")
         .expect("terminal replacement must certify");
-    assert!(cert.contains("def_subst_model_slice"), "{cert}");
+    assert!(cert.contains("def_subst_bindings_match"), "{cert}");
+    assert!(cert.contains("certificate_with_overrides"), "{cert}");
 }
 
 #[test]
@@ -370,8 +453,9 @@ fn cfg_value_override_on_zero_arity_definitions_certifies() {
     for lit in ["Lit(Model(\\\"NoVal\\\"))", "Lit(Set([Int(0),Int(1)]))", "Lit(Str(\\\"idle\\\"))"] {
         assert!(cert.contains(lit), "missing recorded literal {lit}");
     }
-    // Declared, applied-canonical, applied and the model occurrence all carry it.
-    assert!(cert.matches("Lit(Model(\\\"NoVal\\\"))").count() >= 3, "declared/applied/recorded rows");
+    // Declared, applied-canonical, and target rows all carry it.
+    assert!(cert.matches("Lit(Model(\\\"NoVal\\\"))").count() >= 3, "declared/applied/target rows");
+    verify_lean_if_available("cfg-value-override", &cert, &["def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"]);
 }
 
 #[test]
@@ -542,4 +626,228 @@ fn stratified_k_subsets_reject_broken_strata() {
     let short = replace("{a1, a2}, {a1, a3}, {a2, a3}", "{a1, a2}, {a1, a3}");
     assert_ne!(short, FIXED_ATOM_CFG);
     assert!(certify_with(&short).is_none(), "an incomplete empty stratum must be refused");
+}
+
+#[test]
+fn composed_constrained_field_and_threshold_symmetry_with_overrides_certify_and_verify() {
+    // 1. Composed constrained `FieldProjection` + `SYMMETRY` with a `.cfg` operator override.
+    // Previously refused because post-hoc string splicing refused `def constrainedIntermediate :=`.
+    let field_tla = r#"---- MODULE FieldSymOverride ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLE r
+Allow(p) == FALSE
+AllowReal(p) == p \in Proc
+Init == r = [p \in Proc |-> [pc |-> "idle", buf |-> 0]]
+Start(p) == /\ Allow(p)
+            /\ r[p].pc = "idle"
+            /\ \E v \in {1, 2} : r' = [r EXCEPT ![p].pc = "busy", ![p].buf = v]
+Finish(p) == /\ r[p].pc = "busy"
+             /\ r[p].buf > 0
+             /\ r' = [r EXCEPT ![p].pc = "idle"]
+Next == \E p \in Proc : Start(p) \/ Finish(p)
+Inv == \A p \in Proc : r[p].pc \in {"idle", "busy"}
+StateBound == \A p \in Proc : r[p].pc \in {"idle", "busy"}
+====
+"#;
+    let field_cfg_src = "CONSTANTS\n  Proc = {p1, p2}\n  Allow <- AllowReal\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n";
+    let field_prog = load_spec(&[("FieldSymOverride.tla", field_tla)], "FieldSymOverride.tla");
+    let field_cfg = parse_cfg(field_cfg_src).unwrap();
+    let f_init = root_call_prog(&field_prog, "Init");
+    let f_next = root_call_prog(&field_prog, "Next");
+    let f_inv = [root_call_prog(&field_prog, "Inv")];
+    let f_constraint = [root_call_prog(&field_prog, "StateBound")];
+    let f_spec = CheckSpec { invariants: &f_inv, constraints: &f_constraint, ..CheckSpec::default() };
+    let proj = phase_projection_with_spec(&field_prog, &field_cfg, &f_init, &f_next, f_spec)
+        .expect("constrained field projection with override must derive");
+    let groups = [vec!["p1".to_string(), "p2".to_string()]];
+    let field_sym_cert = symmetry_projection_certificate_with_spec(&field_prog, &field_cfg, &f_init, &f_next, f_spec, &groups, &proj.view)
+        .expect("composed constrained FieldSym certificate with .cfg override must certify");
+    assert!(field_sym_cert.contains("namespace TlxOptimization.GeneratedFieldSymmetry"));
+    assert!(field_sym_cert.contains("theorem field_constrained_certificate"));
+    assert!(field_sym_cert.contains("theorem def_subst_constrained_sound"));
+    assert!(field_sym_cert.contains("theorem certificate_with_overrides"));
+    verify_lean_if_available(
+        "composed-constrained-field-sym-override",
+        &field_sym_cert,
+        &[
+            "field_constrained_certificate",
+            "symmetry_constrained_certificate",
+            "constrained_certificate",
+            "def_subst_bindings_match",
+            "def_subst_sound",
+            "def_subst_constrained_sound",
+            "certificate_with_overrides",
+        ],
+    );
+
+    // 2. Composed constrained `Threshold` + `SYMMETRY` with a `.cfg` operator override.
+    let thresh_tla = r#"---- MODULE ThresholdSymOverride ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES owner, count
+IncOk(p) == FALSE
+IncOkReal(p) == p \in Proc
+Init == owner \in Proc /\ count = 0
+Inc == \E p \in Proc : IncOk(p) /\ owner' = p /\ count' = count + 1
+Reset == owner' = owner /\ count' = 0
+Next == Inc \/ Reset
+Inv == owner \in Proc /\ (count >= 2 => owner \in Proc)
+StateBound == owner \in Proc /\ count \in Nat
+====
+"#;
+    let thresh_cfg_src = "CONSTANTS\n  Proc = {p1, p2}\n  IncOk <- IncOkReal\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n";
+    let thresh_prog = load_spec(&[("ThresholdSymOverride.tla", thresh_tla)], "ThresholdSymOverride.tla");
+    let thresh_cfg = parse_cfg(thresh_cfg_src).unwrap();
+    let t_init = root_call_prog(&thresh_prog, "Init");
+    let t_next = root_call_prog(&thresh_prog, "Next");
+    let t_inv = [root_call_prog(&thresh_prog, "Inv")];
+    let t_constraint = [root_call_prog(&thresh_prog, "StateBound")];
+    let t_spec = CheckSpec { invariants: &t_inv, constraints: &t_constraint, ..CheckSpec::default() };
+    let t_proj = threshold_counter_projection_with_spec(&thresh_prog, &thresh_cfg, &t_init, &t_next, t_spec)
+        .expect("constrained threshold projection with override must derive");
+    let thresh_sym_cert =
+        symmetry_projection_certificate_with_spec(&thresh_prog, &thresh_cfg, &t_init, &t_next, t_spec, &groups, &t_proj.view)
+            .expect("composed constrained ThresholdSym certificate with .cfg override must certify");
+    assert!(thresh_sym_cert.contains("namespace TlxOptimization.GeneratedThresholdSymmetry"));
+    assert!(thresh_sym_cert.contains("theorem threshold_constrained_certificate"));
+    assert!(thresh_sym_cert.contains("theorem def_subst_constrained_sound"));
+    assert!(thresh_sym_cert.contains("theorem certificate_with_overrides"));
+    verify_lean_if_available(
+        "composed-constrained-threshold-sym-override",
+        &thresh_sym_cert,
+        &[
+            "threshold_constrained_certificate",
+            "symmetry_constrained_certificate",
+            "constrained_certificate",
+            "def_subst_bindings_match",
+            "def_subst_sound",
+            "def_subst_constrained_sound",
+            "certificate_with_overrides",
+        ],
+    );
+}
+
+#[test]
+fn const_subst_and_override_lean_verification_and_negative_mutations() {
+    let tla = r#"---- MODULE ConstAndOverride ----
+EXTENDS Naturals
+CONSTANTS Proc, Limit
+MaxVal == 2
+Ok(x) == FALSE
+OkBound(x) == x \in Proc
+VARIABLES owner, step
+Init == owner \in Proc /\ step = 0
+Next == /\ \E p \in Proc : Ok(p) /\ owner' = p
+        /\ step' = IF step < Limit THEN step + 1 ELSE step
+Inv == owner \in Proc /\ step <= Limit
+StateBound == step <= Limit
+====
+"#;
+    let prog = load_spec(&[("ConstAndOverride.tla", tla)], "ConstAndOverride.tla");
+    let cfg = parse_cfg(
+        "CONSTANTS\n  Proc = {p1, p2}\n  Limit <- MaxVal\n  Ok <- OkBound\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n",
+    )
+    .unwrap();
+    let init = root_call_prog(&prog, "Init");
+    let next = root_call_prog(&prog, "Next");
+    let inv = [root_call_prog(&prog, "Inv")];
+    let constraint = [root_call_prog(&prog, "StateBound")];
+    let spec = CheckSpec { invariants: &inv, constraints: &constraint, ..CheckSpec::default() };
+    let groups = [vec!["p1".to_string(), "p2".to_string()]];
+    let cert = symmetry_certificate_with_spec(&prog, &cfg, &init, &next, spec, &groups)
+        .expect("constrained spec with both constant subst and def override must certify");
+    verify_lean_if_available(
+        "const-and-override-positive",
+        &cert,
+        &[
+            "const_subst_bindings_match",
+            "const_subst_sound",
+            "const_subst_constrained_sound",
+            "def_subst_bindings_match",
+            "def_subst_sound",
+            "def_subst_constrained_sound",
+            "certificate_with_overrides",
+        ],
+    );
+
+    // Mutating `defSubstDeclared` or `defSubstAppliedCanonical` MUST fail Lean verification.
+    let needle = "def defSubstDeclared (i : Fin DefSubstCount) : String :=\n  if i.val = 0 then \"";
+    assert!(cert.contains(needle), "expected defSubstDeclared table");
+    let bad_declared = cert.replacen(needle, &format!("{needle}tampered_"), 1);
+    assert_ne!(bad_declared, cert);
+    verify_lean_mutation_rejected_if_available("def-subst-declared-tamper", &bad_declared);
+
+    let applied_needle = "def defSubstAppliedCanonical (i : Fin DefSubstCount) : String :=\n  if i.val = 0 then \"";
+    assert!(cert.contains(applied_needle), "expected defSubstAppliedCanonical table");
+    let bad_applied = cert.replacen(applied_needle, &format!("{applied_needle}tampered_"), 1);
+    assert_ne!(bad_applied, cert);
+    verify_lean_mutation_rejected_if_available("def-subst-applied-tamper", &bad_applied);
+
+    // Cyclic `.cfg` operator overrides (`A <- B`, `B <- A`) and cyclic constant chains (`C <- D`, `D <- C`) must fail closed.
+    let cyc_tla = r#"---- MODULE CyclicOverrides ----
+CONSTANTS Proc, C, D
+A == TRUE
+B == TRUE
+VARIABLE owner
+Init == owner \in Proc
+Next == owner' \in Proc /\ A /\ C = D
+Inv == owner \in Proc
+====
+"#;
+    let cyc_prog = load_spec(&[("CyclicOverrides.tla", cyc_tla)], "CyclicOverrides.tla");
+    assert!(
+        cert_for(
+            &cyc_prog,
+            "CONSTANTS\n  Proc = {p1, p2}\n  C = 1\n  D = 1\n  A <- B\n  B <- A\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            "Inv"
+        )
+        .is_none(),
+        "cyclic operator override A <- B, B <- A must fail closed"
+    );
+    assert!(
+        cert_for(&cyc_prog, "CONSTANTS\n  Proc = {p1, p2}\n  C <- D\n  D <- C\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_none(),
+        "cyclic constant substitution C <- D, D <- C must fail closed"
+    );
+}
+
+#[test]
+fn syntactic_perturbation_param_names_and_cfg_order_certify_identically() {
+    let tla_ab = r#"---- MODULE Perturb ----
+CONSTANTS Proc, F(_, _), G(_, _)
+CheckF(a, b) == \E z \in Proc : a = z /\ b = z
+CheckG(a, b) == a # b
+VARIABLE owner
+Init == owner \in Proc
+Next == \E p \in Proc : (F(owner, p) \/ G(owner, p)) /\ owner' = p
+Inv == owner \in Proc
+====
+"#;
+    let tla_xy = r#"---- MODULE Perturb ----
+CONSTANTS Proc, F(_, _), G(_, _)
+CheckF(x, y) == \E w \in Proc : x = w /\ y = w
+CheckG(u, v) == u # v
+VARIABLE owner
+Init == owner \in Proc
+Next == \E p \in Proc : (F(owner, p) \/ G(owner, p)) /\ owner' = p
+Inv == owner \in Proc
+====
+"#;
+    let cfg_fg = "CONSTANTS\n  Proc = {p1, p2}\n  F <- CheckF\n  G <- CheckG\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let cfg_gf = "CONSTANTS\n  G <- CheckG\n  Proc = {p1, p2}\n  F <- CheckF\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    let prog_ab = load_spec(&[("Perturb.tla", tla_ab)], "Perturb.tla");
+    let prog_xy = load_spec(&[("Perturb.tla", tla_xy)], "Perturb.tla");
+
+    let cert_ab_fg = cert_for(&prog_ab, cfg_fg, "Inv").expect("F(a, b) + (F, G) cfg order must certify");
+    let cert_xy_gf = cert_for(&prog_xy, cfg_gf, "Inv").expect("F(x, y) + (G, F) cfg order must certify");
+    assert_eq!(
+        cert_ab_fg, cert_xy_gf,
+        "renaming operator parameters and reordering .cfg entries must produce byte-for-byte identical certificates"
+    );
+    verify_lean_if_available(
+        "syntactic-perturbation",
+        &cert_ab_fg,
+        &["def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"],
+    );
 }

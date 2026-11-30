@@ -9,51 +9,72 @@ use crate::Program;
 use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, SymGroup, SymGroupKind};
 use super::{choose_sym, equiv_sym, keyed, liveness, threshold};
 
+/// Structural shape of an open Lean certificate before finalization.
+#[derive(Clone, Copy, Debug)]
+enum CertKind {
+    Standard { include_erasure_cert: bool, is_choose: bool },
+    Composed { stage_prefix: &'static str, stage_project: &'static str },
+}
+
 /// An emitted Lean certificate body whose `TlxOptimization.<namespace>` section
-/// remains open until optional constrained and constant-substitution obligations
-/// are appended and the namespace is closed once.
+/// remains open until optional constrained theorems and `.cfg` substitution or
+/// override obligations are appended structurally and the namespace is closed
+/// once.
 #[derive(Clone)]
 pub(in crate::optimize::phase) struct OpenCert {
-    pub(in crate::optimize::phase) body: String,
-    pub(in crate::optimize::phase) namespace: &'static str,
-    pub(in crate::optimize::phase) constrained: bool,
+    body: String,
+    tail: String,
+    namespace: &'static str,
+    constrained: bool,
+    kind: CertKind,
 }
 
 impl OpenCert {
     pub(in crate::optimize::phase) fn new(
-        mut body: String,
+        body: String,
         tail: &str,
         namespace: &'static str,
         constrained: bool,
         include_erasure_cert: bool,
         is_choose: bool,
     ) -> Self {
-        body.push_str(tail);
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        if constrained {
-            push_constrained_theorems(&mut body, include_erasure_cert, is_choose);
-        }
-        Self { body, namespace, constrained }
+        Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Standard { include_erasure_cert, is_choose } }
     }
 
     pub(in crate::optimize::phase) fn new_composed(
-        mut body: String,
+        body: String,
         tail: &str,
         namespace: &'static str,
         constrained: bool,
         stage_prefix: &'static str,
         stage_project: &'static str,
     ) -> Self {
-        body.push_str(tail);
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
+        Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Composed { stage_prefix, stage_project } }
+    }
+
+    /// Render the emitter tail and optional constrained theorems, invoke
+    /// `append_obligations` to attach structured `.cfg` substitution/override
+    /// obligations without post-hoc text splicing, and close the namespace once.
+    pub(in crate::optimize::phase) fn finish(self, append_obligations: impl FnOnce(&mut String, bool)) -> String {
+        use std::fmt::Write;
+        let mut out = self.body;
+        out.push_str(&self.tail);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
         }
-        if constrained {
-            push_composed_constrained_theorems(&mut body, stage_prefix, stage_project);
+        if self.constrained {
+            match self.kind {
+                CertKind::Standard { include_erasure_cert, is_choose } => {
+                    push_constrained_theorems(&mut out, include_erasure_cert, is_choose);
+                }
+                CertKind::Composed { stage_prefix, stage_project } => {
+                    push_composed_constrained_theorems(&mut out, stage_prefix, stage_project);
+                }
+            }
         }
-        Self { body, namespace, constrained }
+        append_obligations(&mut out, self.constrained);
+        writeln!(out, "end\nend TlxOptimization.{}", self.namespace).unwrap();
+        out
     }
 }
 

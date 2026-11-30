@@ -666,7 +666,7 @@ Inv == \A n \in Nodes : state[n] \in 0..2
         if let Ok(entries) = std::fs::read_dir(&tr.proof_dir) {
             for entry in entries {
                 let lean = std::fs::read_to_string(entry.unwrap().path().join("Optimization.lean")).unwrap();
-                found |= lean.contains("def_subst_model_slice");
+                found |= lean.contains("theorem certificate_with_overrides");
             }
         }
         assert!(found, "{tier}: override obligation missing in the generated certificate");

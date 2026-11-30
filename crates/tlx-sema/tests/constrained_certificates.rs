@@ -1638,8 +1638,9 @@ StateBound == \A n \in Nodes : state[n] <= 2
     .expect("constrained override projection must certify")
     .certificate
     .expect("certificate");
-    assert!(cert.contains("def_subst_model_slice_0"), "model slice missing");
     assert!(cert.contains("def_subst_bindings_match"), "declared/applied binding missing");
+    assert!(cert.contains("def_subst_sound"), "override soundness lifting missing");
+    assert!(cert.contains("def_subst_constrained_sound"), "constrained override soundness lifting missing");
     assert!(cert.contains("certificate_with_overrides"), "combined certificate missing");
-    assert!(cert.contains("defSubstModelHIR"), "model HIR record missing");
+    assert!(!cert.contains("defSubstModelHIR"), "vacuous model HIR window must not be emitted");
 }

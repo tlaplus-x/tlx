@@ -1,10 +1,10 @@
 //! Bounded, analysis-only expansion. Executable definitions remain untouched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tlx_front::cfg::Config;
 
-use super::ConstSubstTarget;
+use super::{CfgOverrideResolver, ConstSubstTarget};
 use crate::{
     builtins::{Builtin as B, Effect},
     hir::*,
@@ -15,20 +15,7 @@ pub(super) struct Normalizer<'a> {
     program: &'a Program,
     cfg: &'a Config,
     stack: Vec<DefId>,
-    const_stack: Vec<ConstId>,
-    expanded_substs: BTreeMap<ConstId, String>,
-    /// `.cfg` definition and builtin overrides the runtime would apply; `None`
-    /// when the configuration has an override this analysis cannot certify, in
-    /// which case lowering any operator definition fails closed.
-    redirect: Option<super::CfgRedirects>,
-    /// Definition and parameterized-constant overrides actually lowered, with
-    /// the argument tuple each use site applied.
-    expanded_overrides: Vec<super::AppliedOverride>,
-    override_keys: HashSet<(String, Vec<String>)>,
-    /// Syntactic HIR of each normalized formula once an override was applied;
-    /// the override connection theorems are stated against these formulas.
-    model_hirs: Vec<String>,
-    saw_override: bool,
+    overrides: CfgOverrideResolver<'a>,
     remaining: usize,
     local: u32,
     at_stack: Vec<(Expr, bool)>,
@@ -46,13 +33,7 @@ impl<'a> Normalizer<'a> {
             program,
             cfg,
             stack: Vec::new(),
-            const_stack: Vec::new(),
-            expanded_substs: BTreeMap::new(),
-            redirect: super::cfg_def_redirects(program, cfg),
-            expanded_overrides: Vec::new(),
-            override_keys: HashSet::new(),
-            model_hirs: Vec::new(),
-            saw_override: false,
+            overrides: CfgOverrideResolver::new(program, Some(cfg)),
             remaining: 100_000,
             local: program.locals.len() as u32,
             at_stack: Vec::new(),
@@ -73,153 +54,50 @@ impl<'a> Normalizer<'a> {
         &mut self.opaque_vars_cache
     }
 
-    fn builtin_override(&self, op: B) -> Option<(DefId, DefId)> {
-        self.redirect.as_ref()?.builtins.get(&op).copied()
-    }
-
     fn is_recursive_def(&mut self, target: DefId) -> bool {
-        if let Some(&cached) = self.recursive_cache.get(&target) {
-            return cached;
-        }
-        let mut visited = std::collections::HashSet::new();
-        let mut stack = vec![target];
-        let mut reaches_target = false;
-        while let Some(id) = stack.pop() {
-            if let Some(body) = Self::def_body(&self.program.defs[id.idx()]) {
-                collect_def_callees(&body, &mut |callee| {
-                    if callee == target {
-                        reaches_target = true;
-                    } else if visited.insert(callee) {
-                        stack.push(callee);
-                    }
-                });
-                if reaches_target {
-                    break;
-                }
-            }
-        }
-        self.recursive_cache.insert(target, reaches_target);
-        reaches_target
-    }
-
-    fn def_body(d: &Def) -> Option<Expr> {
-        match &d.kind {
-            DefKind::Op(body) => Some(body.clone()),
-            DefKind::Fn { bounds, body } => Some(Expr::new(ExprKind::FnConstruct { bounds: bounds.clone(), body: body.clone() }, d.span)),
-            DefKind::Pending => None,
-        }
+        *self.recursive_cache.entry(target).or_insert_with(|| super::def_is_recursive(self.program, target))
     }
 
     pub fn attach_const_subst(&self, cert: super::OpenCert) -> Option<String> {
-        super::attach_const_subst_obligation(
-            self.program,
-            self.cfg,
-            &self.expanded_substs,
-            &super::OverrideObligations { applied: &self.expanded_overrides, model_hirs: &self.model_hirs },
+        self.overrides.attach_const_subst(
+            cert,
             |cid| Self::expand_declared_const_subst(self.program, self.cfg, cid),
             |name, args| Self::expand_declared_override(self.program, self.cfg, name, args),
-            cert,
         )
     }
 
-    /// Re-derive a `.cfg` definition override from the configuration alone: the
-    /// configured replacement body applied to `args`, or the configured literal
-    /// of a `Def = value` binding, canonicalized the same way the lowering
-    /// records it.
-    fn expand_declared_override(program: &'a Program, cfg: &'a Config, name: &str, args: &[Expr]) -> Option<String> {
-        if let Some(repr) = Self::expand_declared_value_override(program, cfg, name, args) {
-            return Some(repr);
-        }
-        let target = cfg.last_constant_subst(name)?;
-        let super::ConstSubstTarget::Def(target) = super::resolve_override_name(program, target)? else { return None };
-        let mut fresh = Self::with_config(program, cfg);
-        let expanded = fresh.apply_def(target, args, &HashMap::new(), 1)?;
-        super::canonical_expr_repr(program, &expanded)
-    }
-
-    /// Re-derive a zero-arity `Def = value` binding from the configuration
-    /// alone: the canonical HIR of the configured literal, or `None` when the
-    /// binding is not a value assignment on a zero-arity root definition.
-    fn expand_declared_value_override(program: &'a Program, cfg: &'a Config, name: &str, args: &[Expr]) -> Option<String> {
-        if !args.is_empty() {
-            return None;
-        }
-        let value = cfg.last_def_value(name)?;
-        let Some(RootSymbol::Def(d)) = program.lookup_resolved_root(name) else { return None };
-        if !program.defs[d.idx()].params.is_empty() {
-            return None;
-        }
-        Some(super::cfg_value_repr(value))
-    }
-
-    /// The configured literal a zero-arity use of `id` evaluates to, with the
-    /// definition that carries the binding.
-    fn value_override(&self, id: DefId) -> Option<(DefId, std::sync::Arc<tlx_front::cfg::CfgValue>)> {
-        let (owner, value) = self.redirect.as_ref()?.value_of(id)?;
-        Some((owner, value.clone()))
-    }
-
-    /// Lower a zero-arity use of a definition the configuration binds to a
-    /// literal (`Def = value`) to that literal and record the applied override.
-    fn apply_value_def(&mut self, id: DefId, owner: DefId, value: std::sync::Arc<tlx_front::cfg::CfgValue>, args: &[Expr]) -> Option<Expr> {
-        // The runtime returns the bound value for every call of the node, but
-        // the certified path only models the zero-arity form.
-        if !args.is_empty() {
-            return None;
-        }
-        let leaf = Expr::new(ExprKind::CfgLiteral(value.clone()), self.program.defs[owner.idx()].span);
-        let name = self.program.defs[id.idx()].name.to_string();
-        let target = if owner == id { super::cfg_value_repr(&value) } else { self.program.defs[owner.idx()].name.to_string() };
-        self.record_override(name, target, args, &leaf)?;
-        Some(leaf)
+    /// Re-derive a `.cfg` definition override from the configuration alone.
+    pub(super) fn expand_declared_override(program: &'a Program, cfg: &'a Config, name: &str, args: &[Expr]) -> Option<String> {
+        CfgOverrideResolver::expand_declared_override(program, cfg, name, args, |target, args| {
+            let mut fresh = Self::with_config(program, cfg);
+            fresh.local = super::next_fresh_local(program, args);
+            fresh.apply_def(target, args, &HashMap::new(), 1)
+        })
     }
 
     pub fn expand_declared_const_subst(program: &'a Program, cfg: &'a Config, c: ConstId) -> Option<String> {
-        let (seen, terminal) = super::resolve_const_subst_chain(program, cfg, c)?;
-        let resolved = match terminal {
-            ConstSubstTarget::PureBuiltin(op, span) => {
+        CfgOverrideResolver::expand_declared_const_subst(
+            program,
+            cfg,
+            c,
+            |seen, op, span| {
                 let mut fresh = Self::with_config(program, cfg);
-                match fresh.builtin_override(op) {
-                    Some((_, target)) => fresh.apply_def(target, &[], &HashMap::new(), 1)?,
-                    None => Expr::new(ExprKind::Builtin { op, args: vec![] }, span),
+                fresh.overrides.extend_const_stack(seen);
+                match fresh.overrides.builtin_override(op) {
+                    Some((_, target)) => fresh.apply_def(target, &[], &HashMap::new(), 1),
+                    None => Some(Expr::new(ExprKind::Builtin { op, args: vec![] }, span)),
                 }
-            }
-            ConstSubstTarget::Const(other) => Expr::new(ExprKind::Const(other), Span::default()),
-            ConstSubstTarget::Def(id) => {
+            },
+            |seen, id| {
                 let mut fresh = Self::with_config(program, cfg);
-                match fresh.value_override(id) {
-                    Some((owner, value)) => fresh.apply_value_def(id, owner, value, &[])?,
-                    None => {
-                        let body = Self::def_body(&program.defs[id.idx()])?;
-                        fresh.const_stack.extend_from_slice(&seen);
-                        fresh.stack.push(id);
-                        fresh.expand(&body, &HashMap::new(), None, 1)?
-                    }
-                }
-            }
-        };
-        super::canonical_expr_repr(program, &resolved)
-    }
-
-    fn record_const_subst(&mut self, c: ConstId, res: &Expr) -> bool {
-        let Some(repr) = super::canonical_expr_repr(self.program, res) else {
-            return false;
-        };
-        match self.expanded_substs.get(&c) {
-            Some(prev) => prev == &repr,
-            None => {
-                self.expanded_substs.insert(c, repr);
-                true
-            }
-        }
+                fresh.overrides.extend_const_stack(seen);
+                fresh.apply_def(id, &[], &HashMap::new(), 1)
+            },
+        )
     }
 
     pub fn root(&mut self, e: &Expr) -> Option<Expr> {
-        let result = self.expand(e, &HashMap::new(), None, 0)?;
-        if self.saw_override {
-            self.model_hirs.push(super::syntactic_expr_repr(self.program, &result)?);
-        }
-        Some(result)
+        self.expand(e, &HashMap::new(), None, 0)
     }
 
     fn bind(&mut self, vars: &BoundVars, env: &mut HashMap<LocalId, Expr>, span: Span) -> BoundVars {
@@ -251,43 +129,27 @@ impl<'a> Normalizer<'a> {
     }
 
     fn expand_const(&mut self, c: ConstId, span: Span, env: &HashMap<LocalId, Expr>, lex_at: Option<usize>, depth: usize) -> Option<Expr> {
-        if self.program.consts[c.idx()].arity != 0 || self.cfg.last_constant_subst(&self.program.consts[c.idx()].name).is_none() {
+        if !self.overrides.has_const_subst(c) {
             return Some(Expr::new(ExprKind::Const(c), span));
         }
-        if self.const_stack.contains(&c) {
+        if !self.overrides.push_const(c) {
             return None;
         }
-        let res = match super::resolve_const_subst_target(self.program, self.cfg, c)? {
-            ConstSubstTarget::PureBuiltin(op, span) => match self.builtin_override(op) {
-                Some((_, target)) => self.apply_def(target, &[], env, depth + 1)?,
-                None => Expr::new(ExprKind::Builtin { op, args: vec![] }, span),
+        let res = match self.overrides.const_subst_target(c) {
+            Some(ConstSubstTarget::PureBuiltin(op, bspan)) => match self.overrides.builtin_override(op) {
+                Some((lhs, target)) => self.apply_def(target, &[], env, depth + 1).and_then(|r| {
+                    self.overrides.record_def_override(lhs, target, &[], &r)?;
+                    Some(r)
+                }),
+                None => Some(Expr::new(ExprKind::Builtin { op, args: vec![] }, bspan)),
             },
-            ConstSubstTarget::Def(id) => {
-                if self.stack.contains(&id) {
-                    return None;
-                }
-                if let Some((owner, value)) = self.value_override(id) {
-                    // `C <- D` where the configuration binds `D` to a literal:
-                    // the runtime returns that value at every use of `C`.
-                    self.apply_value_def(id, owner, value, &[])?
-                } else {
-                    let body = Self::def_body(&self.program.defs[id.idx()])?;
-                    self.const_stack.push(c);
-                    self.stack.push(id);
-                    let res = self.expand(&body, &HashMap::new(), None, depth + 1);
-                    self.stack.pop();
-                    self.const_stack.pop();
-                    res?
-                }
-            }
-            ConstSubstTarget::Const(other) => {
-                self.const_stack.push(c);
-                let res = self.expand(&Expr::new(ExprKind::Const(other), span), env, lex_at, depth + 1);
-                self.const_stack.pop();
-                res?
-            }
+            Some(ConstSubstTarget::Def(id)) => self.apply_def(id, &[], &HashMap::new(), depth + 1),
+            Some(ConstSubstTarget::Const(other)) => self.expand(&Expr::new(ExprKind::Const(other), span), env, lex_at, depth + 1),
+            None => None,
         };
-        self.record_const_subst(c, &res).then_some(res)
+        self.overrides.pop_const();
+        let res = res?;
+        self.overrides.record_const_subst(c, &res).then_some(res)
     }
 
     /// Lower a call of `id` after applying the `.cfg` definition overrides the
@@ -295,16 +157,15 @@ impl<'a> Normalizer<'a> {
     /// replacement body and recorded for the certificate's override obligation;
     /// a configuration with an uncertifiable override fails closed.
     fn apply_def(&mut self, id: DefId, args: &[Expr], env: &HashMap<LocalId, Expr>, depth: usize) -> Option<Expr> {
-        if let Some((owner, value)) = self.value_override(id) {
-            return self.apply_value_def(id, owner, value, args);
+        if let Some((owner, value)) = self.overrides.value_override(id) {
+            return self.overrides.apply_value_def(id, owner, value, args);
         }
-        let redirect = self.redirect.as_ref()?;
-        let target = *redirect.defs.get(&id).unwrap_or(&id);
+        let target = self.overrides.resolve_def_target(id)?;
         let d = &self.program.defs[target.idx()];
         if let Some(op) = d.builtin {
             // A builtin operator replaced through this definition: the
             // replacement body runs at every use of the operator.
-            if let Some((_, replacement)) = self.builtin_override(op) {
+            if let Some((_, replacement)) = self.overrides.builtin_override(op) {
                 return self.apply_def(replacement, args, env, depth);
             }
             return Some(Expr::new(ExprKind::Builtin { op, args: args.to_vec() }, d.span));
@@ -330,31 +191,16 @@ impl<'a> Normalizer<'a> {
         // actuals.
         let mut scope = env.clone();
         scope.extend(d.params.iter().copied().zip(args.iter().cloned()));
-        let body = Self::def_body(d)?;
+        let body = super::def_body(d)?;
         let def_at = self.let_at.get(&target).copied().unwrap_or(None);
         self.stack.push(target);
         let result = self.expand(&body, &scope, def_at, depth + 1);
         self.stack.pop();
         let result = result?;
         if target != id {
-            let name = self.program.defs[id.idx()].name.to_string();
-            let target_name = self.program.defs[target.idx()].name.to_string();
-            self.record_override(name, target_name, args, &result)?;
+            self.overrides.record_def_override(id, target, args, &result)?;
         }
         Some(result)
-    }
-
-    /// Record one applied override use site, deduplicated by the replaced name
-    /// and canonical argument tuple.
-    fn record_override(&mut self, name: String, target: String, args: &[Expr], result: &Expr) -> Option<()> {
-        let key = (name.clone(), args.iter().map(|a| super::canonical_expr_repr(self.program, a)).collect::<Option<Vec<_>>>()?);
-        if self.override_keys.insert(key) {
-            let applied = super::canonical_expr_repr(self.program, result)?;
-            let applied_syntax = super::syntactic_expr_repr(self.program, result)?;
-            self.expanded_overrides.push(super::AppliedOverride { name, target, args: args.to_vec(), applied, applied_syntax });
-        }
-        self.saw_override = true;
-        Some(())
     }
 
     fn expand(&mut self, e: &Expr, env: &HashMap<LocalId, Expr>, lex_at: Option<usize>, depth: usize) -> Option<Expr> {
@@ -390,29 +236,19 @@ impl<'a> Normalizer<'a> {
                 let expanded: Vec<_> = args.iter().map(|a| self.expand(a, env, lex_at, depth + 1)).collect::<Option<_>>()?;
                 match op {
                     OpRef::Builtin(op) => {
-                        if let Some((lhs, target)) = self.builtin_override(*op) {
+                        if let Some((lhs, target)) = self.overrides.builtin_override(*op) {
                             let result = self.apply_def(target, &expanded, env, depth + 1)?;
-                            let name = self.program.defs[lhs.idx()].name.to_string();
-                            let target_name = self.program.defs[target.idx()].name.to_string();
-                            self.record_override(name, target_name, &expanded, &result)?;
+                            self.overrides.record_def_override(lhs, target, &expanded, &result)?;
                             return Some(result);
                         }
                         ExprKind::Builtin { op: *op, args: expanded }
                     }
                     OpRef::Def(id) => return self.apply_def(*id, &expanded, env, depth + 1),
                     OpRef::Const(c) => {
-                        let arity = self.program.consts[c.idx()].arity;
-                        let name = self.program.consts[c.idx()].name.to_string();
-                        let target = self.cfg.last_constant_subst(&name)?;
-                        let super::ConstSubstTarget::Def(target) = super::resolve_override_name(self.program, target)? else {
-                            return None;
-                        };
-                        if self.program.defs[target.idx()].params.len() != arity {
-                            return None;
-                        }
+                        let (name, target) = self.overrides.resolve_param_const_override(*c)?;
                         let result = self.apply_def(target, &expanded, env, depth + 1)?;
                         let target_name = self.program.defs[target.idx()].name.to_string();
-                        self.record_override(name, target_name, &expanded, &result)?;
+                        self.overrides.record_override(name, target_name, &expanded, &result)?;
                         return Some(result);
                     }
                     OpRef::Param(_) => return None,
@@ -421,13 +257,11 @@ impl<'a> Normalizer<'a> {
             ExprKind::InstVar { subst, .. } if self.expand_inst_var && !self.in_enabled => {
                 return self.expand(subst, env, lex_at, depth + 1);
             }
-            ExprKind::Builtin { op, args } if self.builtin_override(*op).is_some() => {
+            ExprKind::Builtin { op, args } if self.overrides.builtin_override(*op).is_some() => {
                 let expanded: Vec<_> = args.iter().map(|a| self.expand(a, env, lex_at, depth + 1)).collect::<Option<_>>()?;
-                let (lhs, target) = self.builtin_override(*op)?;
+                let (lhs, target) = self.overrides.builtin_override(*op)?;
                 let result = self.apply_def(target, &expanded, env, depth + 1)?;
-                let name = self.program.defs[lhs.idx()].name.to_string();
-                let target_name = self.program.defs[target.idx()].name.to_string();
-                self.record_override(name, target_name, &expanded, &result)?;
+                self.overrides.record_def_override(lhs, target, &expanded, &result)?;
                 return Some(result);
             }
             ExprKind::Builtin { op: crate::builtins::Builtin::Enabled, args } if self.expand_inst_var => {
@@ -538,13 +372,6 @@ impl<'a> Normalizer<'a> {
         }
         Some(Expr::new(kind, e.span))
     }
-}
-
-fn collect_def_callees(e: &Expr, f: &mut impl FnMut(DefId)) {
-    if let ExprKind::Apply { op: OpRef::Def(id), .. } = &*e.kind {
-        f(*id);
-    }
-    visit::children(e, &mut |c| collect_def_callees(c, f));
 }
 
 /// Transitively prove that `root` is pure, state-level, and lexically closed

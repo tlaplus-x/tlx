@@ -268,15 +268,14 @@ configured `Bound == v <= 2` reaches 3), so `-tlc` and `-optimize` agree on 145
 generated / 64 distinct states while `tag` is erased, and automatic symmetry reduces
 the same model to 46 / 20.
 
-Every applied use site is recorded as a `defSubstApplied` expansion, located in the
-syntactic HIR of the normalized model formula that the certificate lowers
-(`defSubstModel` with a `defSubstModelPrefix`/`Suffix` split), and checked by Lean
-with a `++` decomposition (`def_subst_model_slice_<i>`). The generated
-`certificate_with_overrides` theorem conjoins those decompositions with the ordinary
-and constrained certificates, so the override connection is part of the certified
-result. A declaration that the lowering did not apply, or an expansion that does not
-occur in the normalized model, refuses certification; value, module-scoped, cyclic,
-impure and arity-changing overrides stay refused.
+Every applied use site is recorded as an alpha-canonical `defSubstAppliedCanonical` expansion
+cross-checked against an independent `.cfg` re-derivation (`defSubstDeclared`). Lean checks
+declared-vs-applied agreement (`def_subst_bindings_match`), lifts the ordinary and constrained
+certificates via `const_subst_certificate` / `const_subst_constrained_certificate`
+(`def_subst_sound` / `def_subst_constrained_sound`), and bundles them in
+`certificate_with_overrides`. A declaration that mismatches what the lowering applied, a cyclic
+or recursive replacement target, or an unsupported module-scoped/impure/arity-changing override
+refuses certification.
 
 ```sh
 ./target/release/tlx check proofs/symmetry/Override.tla -config proofs/symmetry/Override.cfg -tlc
@@ -285,5 +284,5 @@ impure and arity-changing overrides stay refused.
 ```
 
 `python3 proofs/check_generated.py --lean lean --tlx target/release/tlx --negative`
-audits the override tables and requires mutations of the applied expansion, the model
-formula record, and its prefix/suffix to be rejected by Lean.
+audits the override tables and requires mutations of the declared expansion, the canonical
+applied expansion, and the lifting theorem's `hModel` connection to be rejected by Lean.
