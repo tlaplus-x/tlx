@@ -226,3 +226,45 @@ fn periodic_checks_run_after_compiled_prerun_resume() {
         }
     }
 }
+
+#[test]
+fn periodic_and_final_checks_match_under_spill_always_mapped_csr() {
+    for (behavior, expected) in [("Fair", 0), ("Spec", 13)] {
+        let cfg = format!("SPECIFICATION {behavior}\nPROPERTY Goal\nCHECK_DEADLOCK FALSE\n");
+        let dir = tlx_testkit::TempDir::with_spec("periodic-mapped", PROGRESS, &cfg);
+        let meta = dir.child_path("meta");
+        for tier in ["-interp", "-compile"] {
+            for workers in ["1", "3"] {
+                let out = tlx_testkit::tlx!()
+                    .dir(&dir)
+                    .args([
+                        "check",
+                        "Progress.tla",
+                        tier,
+                        "-workers",
+                        workers,
+                        "-spill",
+                        "always",
+                        "-metadir",
+                        meta.to_str().unwrap(),
+                        "-stats",
+                    ])
+                    .env("TLX_LIVE_CHECK_FIRST", "4")
+                    .env("TLX_PARANOID", "1")
+                    .timeout(std::time::Duration::from_secs(30))
+                    .run();
+                let text = out.text();
+                assert_eq!(out.code, expected, "{behavior} {tier} {workers}: {text}");
+                assert!(text.contains("liveness: periodic checks"), "{text}");
+                assert!(text.contains("liveness: behavior graph mapped (file-backed)"), "{text}");
+                assert!(!meta.exists(), "{behavior} {tier} {workers}: spill directory was left behind");
+                if expected == 0 {
+                    assert!(text.contains("81 distinct states found"), "{text}");
+                } else {
+                    assert!(text.contains("5 distinct states found") && text.contains("Temporal property Goal was violated."), "{text}");
+                    assert!(text.contains("Stuttering"), "{text}");
+                }
+            }
+        }
+    }
+}

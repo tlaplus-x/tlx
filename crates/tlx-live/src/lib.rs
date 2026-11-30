@@ -19,10 +19,12 @@ use std::ops::Range;
 mod normal;
 mod recurrence;
 mod search;
+mod slice_buf;
 mod tableau;
 mod tlc;
 
 pub use normal::{branches, is_tautology, needs_cycle_conditions};
+pub use slice_buf::SliceBuf;
 pub use tlc::{
     check_concrete, check_size, check_trace, reports_early, tableau_initial_checks, tableau_state_atoms, CLasso, CStep, Conc,
     ConcreteChecker, Event, Expand, Expansion, Succ, TraceState,
@@ -93,7 +95,7 @@ pub enum Stutter {
 pub struct Csr {
     pub init: Vec<u32>,
     pub off: Offsets,
-    pub tgt: Vec<u32>,
+    pub tgt: SliceBuf<u32>,
     pub edge_pat: Ids,
     pub state_pat: Ids,
     pub state_pats: Vec<Bits>,
@@ -109,6 +111,46 @@ impl Csr {
 
     pub fn is_empty(&self) -> bool {
         self.state_pat.is_empty()
+    }
+
+    /// Anonymous heap memory held by this CSR graph (bytes): excludes
+    /// file-backed `SliceBuf::Mapped` slices (`0` anonymous bytes).
+    pub fn anon_bytes(&self) -> usize {
+        let pats = |p: &Vec<Bits>| p.capacity() * std::mem::size_of::<Bits>() + p.iter().map(Bits::heap_bytes).sum::<usize>();
+        self.init.capacity() * 4
+            + self.off.bytes()
+            + self.tgt.anon_bytes()
+            + self.edge_pat.anon_bytes()
+            + self.state_pat.anon_bytes()
+            + pats(&self.state_pats)
+            + pats(&self.action_pats)
+    }
+
+    /// Logical byte size of this CSR graph (including file-backed mapped slices).
+    pub fn bytes(&self) -> usize {
+        let pats = |p: &Vec<Bits>| p.capacity() * std::mem::size_of::<Bits>() + p.iter().map(Bits::heap_bytes).sum::<usize>();
+        self.init.capacity() * 4
+            + self.off.bytes()
+            + self.tgt.bytes()
+            + self.edge_pat.bytes()
+            + self.state_pat.bytes()
+            + pats(&self.state_pats)
+            + pats(&self.action_pats)
+    }
+
+    /// Resolve slice backings once into a borrowed view with direct slice
+    /// indexing (avoiding per-edge dynamic dispatch for `SliceBuf::Mapped`).
+    fn as_view(&self) -> CsrView<'_> {
+        CsrView {
+            init: &self.init,
+            off: &self.off,
+            tgt: self.tgt.as_slice(),
+            edge_pat: self.edge_pat.as_slice_ref(),
+            state_pat: self.state_pat.as_slice_ref(),
+            state_pats: &self.state_pats,
+            action_pats: &self.action_pats,
+            stutter: self.stutter,
+        }
     }
 
     /// Action-pattern id of node `s`'s implicit trailing stuttering self-loop,
@@ -188,14 +230,41 @@ impl Csr {
 /// usually has only a few distinct patterns, and tens of millions of edges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ids {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
-    U32(Vec<u32>),
+    U8(SliceBuf<u8>),
+    U16(SliceBuf<u16>),
+    U32(SliceBuf<u32>),
 }
 
 impl Default for Ids {
     fn default() -> Ids {
-        Ids::U8(Vec::new())
+        Ids::U8(SliceBuf::default())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IdsRef<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+}
+
+impl IdsRef<'_> {
+    #[inline]
+    fn get(self, i: usize) -> u32 {
+        match self {
+            IdsRef::U8(v) => v[i] as u32,
+            IdsRef::U16(v) => v[i] as u32,
+            IdsRef::U32(v) => v[i],
+        }
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            IdsRef::U8(v) => v.len(),
+            IdsRef::U16(v) => v.len(),
+            IdsRef::U32(v) => v.len(),
+        }
     }
 }
 
@@ -203,49 +272,64 @@ impl Ids {
     /// `len` zeros, in the narrowest type that holds ids up to `max`.
     pub fn zeros(len: usize, max: u32) -> Ids {
         if max <= u8::MAX as u32 {
-            Ids::U8(vec![0; len])
+            Ids::U8(SliceBuf::Heap(vec![0; len]))
         } else if max <= u16::MAX as u32 {
-            Ids::U16(vec![0; len])
+            Ids::U16(SliceBuf::Heap(vec![0; len]))
         } else {
-            Ids::U32(vec![0; len])
+            Ids::U32(SliceBuf::Heap(vec![0; len]))
+        }
+    }
+
+    /// Whether the underlying storage is file-backed (`SliceBuf::Mapped`).
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        match self {
+            Ids::U8(v) => v.is_mapped(),
+            Ids::U16(v) => v.is_mapped(),
+            Ids::U32(v) => v.is_mapped(),
+        }
+    }
+
+    #[inline]
+    fn as_slice_ref(&self) -> IdsRef<'_> {
+        match self {
+            Ids::U8(v) => IdsRef::U8(v.as_slice()),
+            Ids::U16(v) => IdsRef::U16(v.as_slice()),
+            Ids::U32(v) => IdsRef::U32(v.as_slice()),
         }
     }
 
     #[inline]
     pub fn get(&self, i: usize) -> u32 {
-        match self {
-            Ids::U8(v) => v[i] as u32,
-            Ids::U16(v) => v[i] as u32,
-            Ids::U32(v) => v[i],
-        }
+        self.as_slice_ref().get(i)
     }
 
-    /// Append `x`, widening the type if needed.
+    /// Append `x`, widening the type (and copying out of a mapped buffer) if needed.
     pub fn push(&mut self, x: u32) {
         match self {
             Ids::U8(v) if x <= u8::MAX as u32 => v.push(x as u8),
             Ids::U16(v) if x <= u16::MAX as u32 => v.push(x as u16),
             Ids::U32(v) => v.push(x),
-            Ids::U8(v) if x <= u16::MAX as u32 => *self = Ids::U16(v.iter().map(|&y| y as u16).chain([x as u16]).collect()),
-            _ => *self = Ids::U32((0..self.len()).map(|i| self.get(i)).chain([x]).collect()),
+            Ids::U8(v) if x <= u16::MAX as u32 => *self = Ids::U16(SliceBuf::Heap(v.iter().map(|&y| y as u16).chain([x as u16]).collect())),
+            _ => *self = Ids::U32(SliceBuf::Heap((0..self.len()).map(|i| self.get(i)).chain([x]).collect())),
         }
     }
 
-    /// Set entry `i` to `x`, widening the type if needed.
+    /// Set entry `i` to `x`, widening the type (and copying out of a mapped buffer) if needed.
     pub fn set(&mut self, i: usize, x: u32) {
         match self {
-            Ids::U8(v) if x <= u8::MAX as u32 => v[i] = x as u8,
-            Ids::U16(v) if x <= u16::MAX as u32 => v[i] = x as u16,
-            Ids::U32(v) => v[i] = x,
+            Ids::U8(v) if x <= u8::MAX as u32 => v.to_mut_vec()[i] = x as u8,
+            Ids::U16(v) if x <= u16::MAX as u32 => v.to_mut_vec()[i] = x as u16,
+            Ids::U32(v) => v.to_mut_vec()[i] = x,
             Ids::U8(v) if x <= u16::MAX as u32 => {
                 let mut wide: Vec<u16> = v.iter().map(|&y| y as u16).collect();
                 wide[i] = x as u16;
-                *self = Ids::U16(wide);
+                *self = Ids::U16(SliceBuf::Heap(wide));
             }
             _ => {
                 let mut wide: Vec<u32> = (0..self.len()).map(|k| self.get(k)).collect();
                 wide[i] = x;
-                *self = Ids::U32(wide);
+                *self = Ids::U32(SliceBuf::Heap(wide));
             }
         }
     }
@@ -262,12 +346,30 @@ impl Ids {
         self.len() == 0
     }
 
-    /// The memory held (bytes).
+    /// Anonymous heap memory held (bytes): `0` for `SliceBuf::Mapped`.
+    pub fn anon_bytes(&self) -> usize {
+        match self {
+            Ids::U8(v) => v.anon_bytes(),
+            Ids::U16(v) => v.anon_bytes(),
+            Ids::U32(v) => v.anon_bytes(),
+        }
+    }
+
+    /// File-backed mapped bytes held (`0` for heap buffers).
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Ids::U8(v) => v.mapped_bytes(),
+            Ids::U16(v) => v.mapped_bytes(),
+            Ids::U32(v) => v.mapped_bytes(),
+        }
+    }
+
+    /// The logical byte size held (heap capacity or mapped byte length).
     pub fn bytes(&self) -> usize {
         match self {
-            Ids::U8(v) => v.capacity(),
-            Ids::U16(v) => v.capacity() * 2,
-            Ids::U32(v) => v.capacity() * 4,
+            Ids::U8(v) => v.bytes(),
+            Ids::U16(v) => v.bytes(),
+            Ids::U32(v) => v.bytes(),
         }
     }
 }
@@ -400,24 +502,51 @@ impl GraphView for Graph {
     }
 }
 
-impl GraphView for Csr {
+struct CsrView<'a> {
+    init: &'a [u32],
+    off: &'a Offsets,
+    tgt: &'a [u32],
+    edge_pat: IdsRef<'a>,
+    state_pat: IdsRef<'a>,
+    state_pats: &'a [Bits],
+    action_pats: &'a [Bits],
+    stutter: Stutter,
+}
+
+impl GraphView for CsrView<'_> {
     fn init(&self) -> &[u32] {
-        &self.init
+        self.init
     }
     fn num_states(&self) -> usize {
-        self.len()
+        self.state_pat.len()
     }
     #[inline]
     fn state_bits(&self, s: u32) -> &Bits {
-        Csr::state_bits(self, s)
+        &self.state_pats[self.state_pat.get(s as usize) as usize]
     }
     #[inline]
     fn degree(&self, s: u32) -> usize {
-        Csr::degree(self, s)
+        let extra = match self.stutter {
+            Stutter::Implicit { nodes, .. } if s < nodes => 1,
+            _ => 0,
+        };
+        self.off.range(s as usize).len() + extra
     }
     #[inline]
     fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
-        Csr::edge(self, s, i)
+        let r = self.off.range(s as usize);
+        let explicit = r.end - r.start;
+        if i < explicit {
+            let e = r.start + i;
+            (self.tgt[e], &self.action_pats[self.edge_pat.get(e) as usize])
+        } else {
+            debug_assert_eq!(i, explicit);
+            let Stutter::Implicit { nodes, pat } = self.stutter else {
+                panic!("edge index out of bounds");
+            };
+            assert!(s < nodes, "edge index out of bounds");
+            (s, &self.action_pats[pat as usize])
+        }
     }
 }
 
@@ -631,7 +760,8 @@ pub fn check_lasso_csr_stats(
             assert!((pat as usize) < g.action_pats.len(), "implicit stuttering pattern out of bounds");
         }
     }
-    match search::find_fair_accepting(g, prop, fairness, threads, within, stats) {
+    let view = g.as_view();
+    match search::find_fair_accepting(&view, prop, fairness, threads, within, stats) {
         Ok(Some(l)) => Ok(Err(l)),
         Ok(None) => Ok(Ok(())),
         Err(()) => Err(Exhausted),
@@ -778,5 +908,87 @@ mod tests {
         }
         assert!(Offsets::default().is_empty());
         assert_eq!(Offsets::default().bytes(), 0);
+    }
+
+    #[test]
+    fn slice_buf_and_mapped_csr_accounting_and_parity() {
+        use super::{check_lasso_csr, Csr, Fairness, Ids, SliceBuf, Stutter};
+        use std::sync::Arc;
+
+        // Ring 0 -> 1 -> 2 -> 0; state 0 has bit 0, non-stutter edges have action bit 0.
+        let prop = Ltl::Always(Box::new(Ltl::Eventually(Box::new(Ltl::State(0)))));
+        let fair = [Fairness { strong: false, enabled: 1, taken: 0 }];
+        let state_pats = vec![Bits::from_indices([0, 1]), Bits::from_indices([1])];
+        let action_pats = vec![Bits::new(), Bits::from_indices([0])];
+
+        for stutter in [Stutter::Explicit, Stutter::Implicit { nodes: 3, pat: 0 }] {
+            let (off_v, tgt_v, ep_v): (Vec<usize>, Vec<u32>, Vec<u32>) = match stutter {
+                Stutter::Explicit => (vec![0, 2, 4, 6], vec![1, 0, 2, 1, 0, 2], vec![1, 0, 1, 0, 1, 0]),
+                Stutter::Implicit { .. } => (vec![0, 1, 2, 3], vec![1, 2, 0], vec![1, 1, 1]),
+            };
+            let sp_v = vec![0u8, 1, 1];
+            let heap = Csr {
+                init: vec![0],
+                off: Offsets::from(off_v.clone()),
+                tgt: SliceBuf::Heap(tgt_v.clone()),
+                edge_pat: Ids::U8(SliceBuf::Heap(ep_v.iter().map(|&x| x as u8).collect())),
+                state_pat: Ids::U8(SliceBuf::Heap(sp_v.clone())),
+                state_pats: state_pats.clone(),
+                action_pats: action_pats.clone(),
+                stutter,
+            };
+            for width in [8u8, 16, 32] {
+                let mapped_ep = match width {
+                    8 => Ids::U8(SliceBuf::mapped(Arc::new(ep_v.iter().map(|&x| x as u8).collect::<Vec<_>>()))),
+                    16 => Ids::U16(SliceBuf::mapped(Arc::new(ep_v.iter().map(|&x| x as u16).collect::<Vec<_>>()))),
+                    _ => Ids::U32(SliceBuf::mapped(Arc::new(ep_v.clone()))),
+                };
+                assert!(mapped_ep.is_mapped());
+                assert_eq!(mapped_ep.anon_bytes(), 0);
+                assert_eq!(mapped_ep.mapped_bytes(), ep_v.len() * (width as usize / 8));
+                let mapped = Csr {
+                    init: vec![0],
+                    off: Offsets::from(off_v.clone()),
+                    tgt: SliceBuf::mapped(Arc::new(tgt_v.clone())),
+                    edge_pat: mapped_ep,
+                    state_pat: Ids::U8(SliceBuf::Heap(sp_v.clone())),
+                    state_pats: state_pats.clone(),
+                    action_pats: action_pats.clone(),
+                    stutter,
+                };
+                assert!(mapped.tgt.is_mapped());
+                assert_eq!(mapped.tgt.anon_bytes(), 0);
+                assert_eq!(mapped.tgt.mapped_bytes(), tgt_v.len() * 4);
+                assert!(mapped.anon_bytes() < heap.anon_bytes(), "mapped CSR must not charge tgt/edge_pat as anonymous heap");
+                assert!(mapped.bytes() > mapped.anon_bytes());
+                // Identical verdicts and lassos both without fairness (violated) and with fairness (holds).
+                assert_eq!(check_lasso_csr(&mapped, &prop, &[]), check_lasso_csr(&heap, &prop, &[]));
+                assert!(check_lasso_csr(&mapped, &prop, &[]).is_err());
+                assert_eq!(check_lasso_csr(&mapped, &prop, &fair), check_lasso_csr(&heap, &prop, &fair));
+                assert!(check_lasso_csr(&mapped, &prop, &fair).is_ok());
+            }
+        }
+
+        // Copy-on-write mutation on a mapped Ids / SliceBuf preserves values.
+        let mut ids = Ids::U8(SliceBuf::mapped(Arc::new(vec![1u8, 2, 3])));
+        ids.set(1, 300);
+        assert!(!ids.is_mapped());
+        assert_eq!((ids.get(0), ids.get(1), ids.get(2)), (1, 300, 3));
+        ids.push(70_000);
+        assert_eq!(ids.get(3), 70_000);
+
+        // Empty-edge graph with implicit stuttering self-loop.
+        let empty_edges = Csr {
+            init: vec![0],
+            off: Offsets::from(vec![0, 0]),
+            tgt: SliceBuf::mapped(Arc::new(Vec::<u32>::new())),
+            edge_pat: Ids::U8(SliceBuf::mapped(Arc::new(Vec::<u8>::new()))),
+            state_pat: Ids::U8(SliceBuf::Heap(vec![0])),
+            state_pats: vec![Bits::from_indices([0])],
+            action_pats: vec![Bits::new()],
+            stutter: Stutter::Implicit { nodes: 1, pat: 0 },
+        };
+        assert_eq!(empty_edges.edge_count(), 1);
+        assert!(check_lasso_csr(&empty_edges, &prop, &[]).is_ok());
     }
 }

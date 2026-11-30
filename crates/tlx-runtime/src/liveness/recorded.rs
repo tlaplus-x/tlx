@@ -365,5 +365,9 @@ fn record_live_graph(g: &LiveGraph) {
     stats::set("liveness: graph edges", Metric::Count(g.edge_count() as u64));
     stats::set("liveness: state patterns", Metric::Count(g.state_pats.len() as u64));
     stats::set("liveness: action patterns", Metric::Count(g.action_pats.len() as u64));
-    stats::set(&format!("{}liveness behavior graph (CSR)", stats::MEMORY), Metric::Bytes(g.bytes() as u64));
+    stats::set(&format!("{}liveness behavior graph (CSR)", stats::MEMORY), Metric::Bytes(g.anon_bytes() as u64));
+    let mapped = g.mapped_bytes();
+    if mapped > 0 {
+        stats::set("liveness: behavior graph mapped (file-backed)", Metric::Bytes(mapped as u64));
+    }
 }

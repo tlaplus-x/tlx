@@ -453,25 +453,25 @@ fn live_graph_of<'m, M: Model>(
         let bytes = edges.iter().map(|e| e.bytes()).sum::<usize>();
         stats::set(&format!("{}liveness edge logs", stats::MEMORY), stats::Metric::Bytes(bytes as u64));
     }
-    let stream_fps = if maxmem != usize::MAX {
+    let stream_csr = if maxmem != usize::MAX {
         // (The records are freed as the graph is built, after its arrays
         // are allocated. Only what the graph adds counts against the
         // budget, with at least a quarter of it: `mem::live_limit`.)
         let (n, e, mem_bytes) = edges::build_bytes(edges.iter(), false);
         let base = crate::mem::live_base();
         let limit = crate::mem::live_limit(maxmem, base);
-        let stream_fps = edges::should_stream_fps(&opts.spill, maxmem, base, limit, mem_bytes, n);
-        let bytes = if stream_fps { edges::build_bytes(edges.iter(), true).2 } else { mem_bytes };
+        let stream_csr = edges::should_stream_csr(&opts.spill, maxmem, base, limit, mem_bytes, n);
+        let bytes = if stream_csr { edges::build_bytes(edges.iter(), true).2 } else { mem_bytes };
         let need = base + bytes;
         if need > limit {
             let what = format!("its behavior graph ({n} states, {e} edges: {} MiB)", bytes.div_ceil(1 << 20));
             return Ok(Some(Err(liveness_memory_error(&what, need, maxmem))));
         }
-        stream_fps
+        stream_csr
     } else {
         false
     };
-    let g = edges::build(edges, &opts.spill, exited, stream_fps).map_err(LiveStop::Io)?;
+    let g = edges::build(edges, &opts.spill, exited, stream_csr).map_err(LiveStop::Io)?;
     stats::add_secs("liveness: edge graph (CSR)", t0.elapsed());
     Ok(g.map(Ok))
 }

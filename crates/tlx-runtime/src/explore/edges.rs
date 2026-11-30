@@ -20,15 +20,22 @@
 //! and the same bits), so the liveness checker, which numbers its product
 //! nodes in BFS order from the initial states, finds the same counterexample.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use tlx_base::hash::{FpMap, Interner};
 
-pub use tlx_live::{Ids, Offsets, Stutter};
+pub use tlx_live::{Ids, Offsets, SliceBuf, Stutter};
 
-use crate::io::{IoError, Spill, SpillMode, SpillVec};
+use crate::io::{IoError, MappedArrayBuilder, MappedSlice, MappedWriter, Plain, Spill, SpillMode, SpillVec};
 use crate::model::{ErrorKind, ModelError};
 
 /// The bytes of a block of the spilled fingerprints (1 MiB).
 pub(crate) const FPS_BLOCK_BYTES: usize = 1 << 20;
+
+/// Target total heap budget for write buffers while streaming CSR edge arrays
+/// (`tgt` and `edge_pat`) across worker parts (1 MiB).
+pub(crate) const CSR_STREAM_BUF_BYTES: usize = 1 << 20;
 
 /// The fingerprints of the behavior graph's nodes (`8 B` each): in memory,
 /// or streamed/spilled to disk so the product search never holds them in RAM —
@@ -268,7 +275,7 @@ pub struct LiveGraph {
     /// successors in the model in the order they were generated, followed by
     /// the stuttering self-loop (stored explicitly only when `stutter` is
     /// [`Stutter::Explicit`]).
-    pub tgt: Vec<u32>,
+    pub tgt: SliceBuf<u32>,
     /// The action-atom pattern (index into `action_pats`) of each explicit edge.
     pub edge_pat: Ids,
     /// The state-atom pattern (index into `state_pats`) of each node.
@@ -328,17 +335,29 @@ impl LiveGraph {
         }
     }
 
-    /// The memory held (for `-stats`).
-    pub fn bytes(&self) -> usize {
+    /// Anonymous heap memory held (bytes; excludes disk-spilled `fps` and
+    /// file-backed `SliceBuf::Mapped` edge arrays).
+    pub fn anon_bytes(&self) -> usize {
         let pats = |p: &Vec<Box<[u64]>>| p.capacity() * 16 + p.iter().map(|b| b.len() * 8).sum::<usize>();
         self.init.capacity() * 4
             + self.fps.bytes()
             + self.off.bytes()
-            + self.tgt.capacity() * 4
-            + self.edge_pat.bytes()
-            + self.state_pat.bytes()
+            + self.tgt.anon_bytes()
+            + self.edge_pat.anon_bytes()
+            + self.state_pat.anon_bytes()
             + pats(&self.state_pats)
             + pats(&self.action_pats)
+    }
+
+    /// File-backed mapped bytes held by `tgt`, `edge_pat`, and `state_pat`
+    /// (`0` when fully in-memory).
+    pub fn mapped_bytes(&self) -> usize {
+        self.tgt.mapped_bytes() + self.edge_pat.mapped_bytes() + self.state_pat.mapped_bytes()
+    }
+
+    /// The anonymous heap memory held (for `-stats` and `RssGuard`).
+    pub fn bytes(&self) -> usize {
+        self.anon_bytes()
     }
 }
 
@@ -801,12 +820,14 @@ fn uniform_stutter<'a, 'm: 'a, S: 'm>(recs: impl Iterator<Item = &'a EdgeRec<'m,
     common.is_some()
 }
 
-/// Estimated peak allocation (bytes) of `build_graph` for `n` states and
-/// `e_total` logical edges (including one stuttering step per state).
+/// Estimated peak anonymous heap allocation (bytes) of `build_graph` for `n`
+/// states and `e_total` logical edges (including one stuttering step per state).
 ///
 /// Pass 2a holds `off + fps + tgt + index`; `index` is dropped before Pass 2b
-/// allocates `edge_pat` and `state_pat`.
-fn estimate_build_bytes(n: usize, e_total: usize, implicit: bool, apats: usize, spats: usize, stream_fps: bool) -> usize {
+/// populates `edge_pat` and `state_pat`. When `stream_csr` is enabled, `fps`,
+/// `tgt`, and `edge_pat` stream through bounded buffers to disk (`tgt` and
+/// `edge_pat` are `mmap`-backed read-only with `0` anonymous residency).
+fn estimate_build_bytes(n: usize, e_total: usize, implicit: bool, apats: usize, spats: usize, stream_csr: bool) -> usize {
     let e_stored = if implicit { e_total.saturating_sub(n) } else { e_total };
     let index = FpMap::bytes_with_capacity(n);
     let id_bytes = |count: usize| match Ids::zeros(0, count.saturating_sub(1) as u32) {
@@ -816,17 +837,28 @@ fn estimate_build_bytes(n: usize, e_total: usize, implicit: bool, apats: usize, 
     };
     let apat_bytes = id_bytes(apats);
     let spat_bytes = id_bytes(spats);
-    let off_bytes = if e_stored <= u32::MAX as usize { 4 } else { 8 };
-    let fps_bytes = if stream_fps { FPS_BLOCK_BYTES.min(n.saturating_mul(8)) } else { 8 * n };
-    let base_arrays = off_bytes * (n + 1) + fps_bytes + 4 * e_stored;
-    let pass_2a = base_arrays + index;
-    let pass_2b = base_arrays + apat_bytes * e_stored + spat_bytes * n;
+    let off_bytes: usize = if e_stored <= u32::MAX as usize { 4 } else { 8 };
+    let off_size = off_bytes.saturating_mul(n + 1);
+    let fps_bytes = if stream_csr { FPS_BLOCK_BYTES.min(n.saturating_mul(8)) } else { 8usize.saturating_mul(n) };
+    let (pass_2a, pass_2b) = if stream_csr {
+        let tgt_buf = CSR_STREAM_BUF_BYTES.min(e_stored.saturating_mul(4));
+        let edge_pat_buf = CSR_STREAM_BUF_BYTES.min(e_stored.saturating_mul(apat_bytes));
+        let p2a = off_size.saturating_add(fps_bytes).saturating_add(tgt_buf).saturating_add(index);
+        let p2b = off_size.saturating_add(fps_bytes).saturating_add(edge_pat_buf).saturating_add(spat_bytes.saturating_mul(n));
+        (p2a, p2b)
+    } else {
+        let base_arrays = off_size.saturating_add(fps_bytes).saturating_add(4usize.saturating_mul(e_stored));
+        let p2a = base_arrays.saturating_add(index);
+        let p2b = base_arrays.saturating_add(apat_bytes.saturating_mul(e_stored)).saturating_add(spat_bytes.saturating_mul(n));
+        (p2a, p2b)
+    };
     pass_2a.max(pass_2b)
 }
 
-/// Whether `build_graph` should stream node fingerprints directly to a
-/// [`SpillVec`] instead of holding a `Vec<u64>` in RAM.
-pub(super) fn should_stream_fps(spill: &Spill, budget: usize, base: usize, limit: usize, mem_bytes: usize, n: usize) -> bool {
+/// Whether `build_graph` should stream `fps` to a [`SpillVec`] and stream
+/// `tgt` and `edge_pat` to read-only `mmap`-backed spill files instead of
+/// holding them on the anonymous heap.
+pub(super) fn should_stream_csr(spill: &Spill, budget: usize, base: usize, limit: usize, mem_bytes: usize, n: usize) -> bool {
     if budget == usize::MAX || n == 0 {
         return false;
     }
@@ -838,18 +870,19 @@ pub(super) fn should_stream_fps(spill: &Spill, budget: usize, base: usize, limit
 }
 
 /// The peak memory `build` allocates for the graph of the records `recs`
-/// (bytes): the CSR arrays and the fingerprint index (dropped before pattern
-/// arrays are allocated), while the records are freed as they are read.
+/// (bytes): the CSR arrays (or bounded stream buffers when `stream_csr` is
+/// set) and the fingerprint index (dropped before pattern arrays are
+/// allocated), while the records are freed as they are read.
 pub(super) fn build_bytes<'a, 'm: 'a, S: 'm>(
     recs: impl Iterator<Item = &'a EdgeRec<'m, S>> + Clone,
-    stream_fps: bool,
+    stream_csr: bool,
 ) -> (usize, usize, usize) {
     let (n, e) = recs.clone().map(|r| r.counts()).fold((0, 0), |(n, e), (a, b)| (n + a, e + b));
     let implicit = uniform_stutter(recs.clone());
     // (At most this many patterns: each record's are distinct.)
     let apats: usize = recs.clone().map(|r| r.actions.pats.len()).sum();
     let spats: usize = recs.map(|r| r.states.pats.len()).sum();
-    (n, e, estimate_build_bytes(n, e, implicit, apats, spats, stream_fps))
+    (n, e, estimate_build_bytes(n, e, implicit, apats, spats, stream_csr))
 }
 
 /// The start of the message of `liveness_memory_error`.
@@ -887,9 +920,9 @@ pub(super) fn build<S>(
     mut recs: Vec<EdgeRec<'_, S>>,
     spill: &Spill,
     partial: bool,
-    stream_fps: bool,
+    stream_csr: bool,
 ) -> Result<Option<LiveGraph>, IoError> {
-    build_graph(recs.iter_mut().collect(), spill, partial, true, stream_fps)
+    build_graph(recs.iter_mut().collect(), spill, partial, true, stream_csr)
 }
 
 /// A periodic snapshot borrows the same logs that final translation drains.
@@ -898,7 +931,7 @@ pub(super) fn build_graph<S>(
     spill: &Spill,
     partial: bool,
     drain: bool,
-    stream_fps: bool,
+    stream_csr: bool,
 ) -> Result<Option<LiveGraph>, IoError> {
     if recs.iter().any(|r| r.failed) {
         return Ok(None);
@@ -937,7 +970,7 @@ pub(super) fn build_graph<S>(
     // Pass 1: node ids, initial states, CSR offsets, and node fingerprints
     // (streamed directly to disk when requested).
     let mut index = FpMap::with_capacity(n);
-    let mut fps = Fps::new_for_build(total_nodes, stream_fps);
+    let mut fps = Fps::new_for_build(total_nodes, stream_csr);
     let mut init = Vec::new();
     let mut off = Offsets::with_capacity(total_nodes + 1, e_stored);
     off.push(0);
@@ -990,25 +1023,27 @@ pub(super) fn build_graph<S>(
     fps.finish_stream(spill)?;
     init.sort_unstable();
     let init: Vec<u32> = init.into_iter().map(|(_, id)| id).collect();
-    // Pass 2a: translate target fingerprints into `tgt` using `index`, then
-    // drop `index` before allocating `edge_pat` and `state_pat`.
-    let mut tgt = vec![0u32; e_stored];
-    let ok = translate_targets(&mut recs, &index, sink, &off, &mut tgt, implicit, spill, drain)?;
+    // Pass 2a: translate target fingerprints into `tgt` (in-memory or
+    // streamed to a read-only mapped spill file) using `index`, then drop
+    // `index` before Pass 2b populates `edge_pat` and `state_pat`.
+    let tgt = build_targets(&mut recs, &index, sink, &off, e_stored, implicit, spill, drain, stream_csr)?;
     let index_bytes = index.bytes();
     drop(index);
-    if index_bytes >= 64 << 20 || stream_fps {
+    if index_bytes >= 64 << 20 || stream_csr {
         crate::mem::purge();
     }
-    if !ok {
+    let Some(tgt) = tgt else {
         return Ok(None);
-    }
-    // Pass 2b: populate compact `edge_pat` and `state_pat` from `r.meta` alone.
-    let mut edge_pat = Ids::zeros(e_stored, actions.pats.len().saturating_sub(1) as u32);
-    let mut state_pat = Ids::zeros(total_nodes, states.pats.len().saturating_sub(1) as u32);
-    let ok = translate_patterns(recs, remap, &off, &mut edge_pat, &mut state_pat, n, implicit, spill, drain)?;
-    if !ok {
+    };
+    // Pass 2b: populate compact `edge_pat` (in-memory or streamed read-only
+    // mapping) and `state_pat` from `r.meta` alone.
+    let max_apat = actions.pats.len().saturating_sub(1) as u32;
+    let max_spat = states.pats.len().saturating_sub(1) as u32;
+    let Some((edge_pat, state_pat)) =
+        build_patterns(recs, remap, &off, e_stored, total_nodes, n, max_apat, max_spat, implicit, spill, drain, stream_csr)?
+    else {
         return Ok(None);
-    }
+    };
     Ok(Some(LiveGraph {
         init,
         fps,
@@ -1048,42 +1083,136 @@ impl PatId for u32 {
     }
 }
 
-/// Pass 2a of `build_graph`: translate edge target fingerprints from `r.fps`
-/// into node ids in `tgt` using `index` (in parallel, one record per thread).
+/// Output sink for one worker's contiguous CSR edge slice during Pass 2a/2b,
+/// abstracting over in-memory `&mut [T]` slices and buffered disk writers.
+trait ElemSink<T: Copy>: Send {
+    fn push(&mut self, value: T) -> Result<(), IoError>;
+    fn finish(self) -> Result<(), IoError>;
+}
+
+struct SliceSink<'a, T> {
+    buf: &'a mut [T],
+    pos: usize,
+}
+
+impl<T: Copy + Send> ElemSink<T> for SliceSink<'_, T> {
+    #[inline]
+    fn push(&mut self, value: T) -> Result<(), IoError> {
+        self.buf[self.pos] = value;
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), IoError> {
+        debug_assert_eq!(self.pos, self.buf.len());
+        Ok(())
+    }
+}
+
+impl<T: Plain> ElemSink<T> for MappedWriter<'_, T> {
+    #[inline]
+    fn push(&mut self, value: T) -> Result<(), IoError> {
+        MappedWriter::push(self, value)
+    }
+
+    fn finish(self) -> Result<(), IoError> {
+        MappedWriter::finish(self)
+    }
+}
+
+fn slice_buf_from_mapped<T: Plain>(mapped: MappedSlice<T>) -> SliceBuf<T> {
+    if mapped.is_empty() {
+        SliceBuf::Heap(Vec::new())
+    } else {
+        SliceBuf::mapped(Arc::new(mapped))
+    }
+}
+
+fn worker_edge_ranges<S>(recs: &[&mut EdgeRec<'_, S>], off: &Offsets) -> Vec<Range<usize>> {
+    let mut ranges = Vec::with_capacity(recs.len());
+    let mut base = 0usize;
+    for r in recs {
+        let records = r.records as usize;
+        ranges.push(off.get(base)..off.get(base + records));
+        base += records;
+    }
+    ranges
+}
+
+fn split_slice_sinks<'a, S, T>(mut slice: &'a mut [T], recs: &[&mut EdgeRec<'_, S>], off: &Offsets) -> Vec<SliceSink<'a, T>> {
+    let mut sinks = Vec::with_capacity(recs.len());
+    let mut base = 0usize;
+    for r in recs {
+        let records = r.records as usize;
+        let (lo, hi) = (off.get(base), off.get(base + records));
+        let (head, rest) = slice.split_at_mut(hi - lo);
+        slice = rest;
+        base += records;
+        sinks.push(SliceSink { buf: head, pos: 0 });
+    }
+    sinks
+}
+
 #[allow(clippy::too_many_arguments)]
-fn translate_targets<S>(
+fn build_targets<S>(
     recs: &mut [&mut EdgeRec<'_, S>],
     index: &FpMap,
     sink: Option<u32>,
     off: &Offsets,
-    tgt: &mut [u32],
+    e_stored: usize,
+    implicit: bool,
+    spill: &Spill,
+    drain: bool,
+    stream_csr: bool,
+) -> Result<Option<SliceBuf<u32>>, IoError> {
+    if stream_csr {
+        let mut builder = MappedArrayBuilder::<u32>::new(spill, "liveness-tgt", e_stored)?;
+        let ranges = worker_edge_ranges(recs, off);
+        let writers = builder.split_ranges(&ranges, CSR_STREAM_BUF_BYTES);
+        let ok = translate_targets_into(recs, index, sink, off, writers, implicit, spill, drain)?;
+        if !ok {
+            return Ok(None);
+        }
+        return Ok(Some(slice_buf_from_mapped(builder.finish()?)));
+    }
+    let mut tgt = vec![0u32; e_stored];
+    let sinks = split_slice_sinks(&mut tgt, recs, off);
+    let ok = translate_targets_into(recs, index, sink, off, sinks, implicit, spill, drain)?;
+    Ok(ok.then_some(SliceBuf::Heap(tgt)))
+}
+
+/// Pass 2a of `build_graph`: translate edge target fingerprints from `r.fps`
+/// into node ids in `sinks` using `index` (in parallel, one record per thread).
+#[allow(clippy::too_many_arguments)]
+fn translate_targets_into<S, W: ElemSink<u32>>(
+    recs: &mut [&mut EdgeRec<'_, S>],
+    index: &FpMap,
+    sink: Option<u32>,
+    off: &Offsets,
+    sinks: Vec<W>,
     implicit: bool,
     spill: &Spill,
     drain: bool,
 ) -> Result<bool, IoError> {
     let extra_edge = usize::from(!implicit);
     let mut parts = Vec::with_capacity(recs.len());
-    let mut tgt_rest = tgt;
     let mut base = 0usize;
-    for r in recs.iter_mut() {
+    for (r, out) in recs.iter_mut().zip(sinks) {
         let records = r.records as usize;
-        let (lo, hi) = (off.get(base), off.get(base + records));
-        let (t, tr) = tgt_rest.split_at_mut(hi - lo);
-        tgt_rest = tr;
         let first = base as u32;
         base += records;
-        parts.push((&mut **r, t, first, records));
+        parts.push((&mut **r, out, first, records));
     }
     if parts.is_empty() {
         return Ok(true);
     }
     let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
-    let results = pool.map_owned(parts, |abort, (r, t, first, records)| {
+    let results = pool.map_owned(parts, |abort, (r, mut out, first, records)| {
         let EdgeRec { fps, .. } = r;
         let mut it =
             if drain { std::mem::replace(fps, SpillVec::new(4096, "edges-fps")).drain(Some(spill)) } else { fps.iter(Some(spill)) };
+        let mut write_err = None;
         let ok = (|| -> Option<()> {
-            let mut e = 0;
             for k in 0..records {
                 if abort.requested() {
                     return None;
@@ -1092,28 +1221,106 @@ fn translate_targets<S>(
                 let m = (off.get(u + 1) - off.get(u)) - extra_edge;
                 it.next()?;
                 for _ in 0..m {
-                    t[e] = index.get(it.next()?).or(sink)?;
-                    e += 1;
+                    let target = index.get(it.next()?).or(sink)?;
+                    if let Err(e) = out.push(target) {
+                        write_err = Some(e);
+                        return None;
+                    }
                 }
                 if !implicit {
-                    t[e] = first + k as u32;
-                    e += 1;
+                    if let Err(e) = out.push(first + k as u32) {
+                        write_err = Some(e);
+                        return None;
+                    }
                 }
+            }
+            if let Err(e) = out.finish() {
+                write_err = Some(e);
+                return None;
             }
             Some(())
         })();
-        match it.error() {
-            Some(e) => Err(e.clone()),
+        match write_err.or_else(|| it.error().cloned()) {
+            Some(e) => Err(e),
             None => Ok(ok),
         }
     })?;
     Ok(results.into_iter().all(|result| result.is_some()))
 }
 
-/// Pass 2b of `build_graph`: dispatch on the narrow `Ids` widths of `edge_pat`
-/// and `state_pat` and fill both from `r.meta` after `index` is dropped.
 #[allow(clippy::too_many_arguments)]
-fn translate_patterns<S>(
+fn build_patterns<S>(
+    recs: Vec<&mut EdgeRec<'_, S>>,
+    remap: Vec<(Vec<u32>, Vec<u32>)>,
+    off: &Offsets,
+    e_stored: usize,
+    total_nodes: usize,
+    n: usize,
+    max_apat: u32,
+    max_spat: u32,
+    implicit: bool,
+    spill: &Spill,
+    drain: bool,
+    stream_csr: bool,
+) -> Result<Option<(Ids, Ids)>, IoError> {
+    let mut state_pat = Ids::zeros(total_nodes, max_spat);
+    if stream_csr {
+        let edge_pat = if max_apat <= u8::MAX as u32 {
+            build_patterns_streamed::<S, u8>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+                .map(|m| Ids::U8(slice_buf_from_mapped(m)))
+        } else if max_apat <= u16::MAX as u32 {
+            build_patterns_streamed::<S, u16>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+                .map(|m| Ids::U16(slice_buf_from_mapped(m)))
+        } else {
+            build_patterns_streamed::<S, u32>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+                .map(|m| Ids::U32(slice_buf_from_mapped(m)))
+        };
+        return Ok(edge_pat.map(|ep| (ep, state_pat)));
+    }
+    let mut edge_pat = Ids::zeros(e_stored, max_apat);
+    let ok = translate_patterns_mem(recs, remap, off, &mut edge_pat, &mut state_pat, n, implicit, spill, drain)?;
+    Ok(ok.then_some((edge_pat, state_pat)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_patterns_streamed<S, E: PatId + Plain>(
+    recs: Vec<&mut EdgeRec<'_, S>>,
+    remap: Vec<(Vec<u32>, Vec<u32>)>,
+    off: &Offsets,
+    e_stored: usize,
+    state_pat: &mut Ids,
+    n: usize,
+    implicit: bool,
+    spill: &Spill,
+    drain: bool,
+) -> Result<Option<MappedSlice<E>>, IoError> {
+    let mut builder = MappedArrayBuilder::<E>::new(spill, "liveness-edge-pat", e_stored)?;
+    let ranges = worker_edge_ranges(&recs, off);
+    let writers = builder.split_ranges(&ranges, CSR_STREAM_BUF_BYTES);
+    let ok = match state_pat {
+        Ids::U8(sp) => {
+            let sp = sp.as_mut_slice().expect("in-memory state_pat");
+            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
+        }
+        Ids::U16(sp) => {
+            let sp = sp.as_mut_slice().expect("in-memory state_pat");
+            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
+        }
+        Ids::U32(sp) => {
+            let sp = sp.as_mut_slice().expect("in-memory state_pat");
+            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
+        }
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some(builder.finish()?))
+}
+
+/// Pass 2b of `build_graph` (in-memory): dispatch on the narrow `Ids` widths
+/// of `edge_pat` and `state_pat` and fill both from `r.meta` after `index` is dropped.
+#[allow(clippy::too_many_arguments)]
+fn translate_patterns_mem<S>(
     recs: Vec<&mut EdgeRec<'_, S>>,
     remap: Vec<(Vec<u32>, Vec<u32>)>,
     off: &Offsets,
@@ -1125,13 +1332,24 @@ fn translate_patterns<S>(
     drain: bool,
 ) -> Result<bool, IoError> {
     macro_rules! dispatch {
-        ($ep:expr) => {
+        ($ep:expr) => {{
+            let ep = $ep.as_mut_slice().expect("in-memory edge_pat");
+            let sinks = split_slice_sinks(ep, &recs, off);
             match state_pat {
-                Ids::U8(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
-                Ids::U16(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
-                Ids::U32(sp) => translate_patterns_typed(recs, remap, off, $ep, &mut sp[..n], implicit, spill, drain),
+                Ids::U8(sp) => {
+                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
+                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
+                }
+                Ids::U16(sp) => {
+                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
+                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
+                }
+                Ids::U32(sp) => {
+                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
+                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
+                }
             }
-        };
+        }};
     }
     match edge_pat {
         Ids::U8(ep) => dispatch!(ep),
@@ -1141,38 +1359,33 @@ fn translate_patterns<S>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn translate_patterns_typed<S, E: PatId, P: PatId>(
+fn translate_patterns_into<S, E: PatId, P: PatId, W: ElemSink<E>>(
     recs: Vec<&mut EdgeRec<'_, S>>,
     remap: Vec<(Vec<u32>, Vec<u32>)>,
-    off: &Offsets,
-    edge_pat: &mut [E],
+    sinks: Vec<W>,
     state_pat: &mut [P],
     implicit: bool,
     spill: &Spill,
     drain: bool,
 ) -> Result<bool, IoError> {
     let mut parts = Vec::with_capacity(recs.len());
-    let (mut pat_rest, mut sp_rest) = (edge_pat, state_pat);
-    let mut base = 0usize;
-    for (r, (smap, amap)) in recs.into_iter().zip(remap) {
+    let mut sp_rest = state_pat;
+    for ((r, (smap, amap)), out) in recs.into_iter().zip(remap).zip(sinks) {
         let records = r.records as usize;
-        let (lo, hi) = (off.get(base), off.get(base + records));
-        let (p, pr) = pat_rest.split_at_mut(hi - lo);
         let (s, sr) = sp_rest.split_at_mut(records);
-        (pat_rest, sp_rest) = (pr, sr);
-        base += records;
-        parts.push((r, smap, amap, p, s));
+        sp_rest = sr;
+        parts.push((r, smap, amap, out, s));
     }
     if parts.is_empty() {
         return Ok(true);
     }
     let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
-    let results = pool.map_owned(parts, |abort, (r, smap, amap, p, s)| {
+    let results = pool.map_owned(parts, |abort, (r, smap, amap, mut out, s)| {
         let EdgeRec { meta, .. } = r;
         let mut mi =
             if drain { std::mem::replace(meta, SpillVec::new(4096, "edges-meta")).drain(Some(spill)) } else { meta.iter(Some(spill)) };
+        let mut write_err = None;
         let ok = (|| -> Option<()> {
-            let mut e = 0;
             for sk in s.iter_mut() {
                 if abort.requested() {
                     return None;
@@ -1180,19 +1393,27 @@ fn translate_patterns_typed<S, E: PatId, P: PatId>(
                 *sk = P::of(smap[mi.next()? as usize]);
                 let m = mi.next()?;
                 for _ in 0..m {
-                    p[e] = E::of(amap[mi.next()? as usize]);
-                    e += 1;
+                    if let Err(e) = out.push(E::of(amap[mi.next()? as usize])) {
+                        write_err = Some(e);
+                        return None;
+                    }
                 }
                 let stut = mi.next()?;
                 if !implicit {
-                    p[e] = E::of(amap[stut as usize]);
-                    e += 1;
+                    if let Err(e) = out.push(E::of(amap[stut as usize])) {
+                        write_err = Some(e);
+                        return None;
+                    }
                 }
+            }
+            if let Err(e) = out.finish() {
+                write_err = Some(e);
+                return None;
             }
             Some(())
         })();
-        match mi.error() {
-            Some(e) => Err(e.clone()),
+        match write_err.or_else(|| mi.error().cloned()) {
+            Some(e) => Err(e),
             None => Ok(ok),
         }
     })?;

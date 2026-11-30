@@ -327,9 +327,9 @@ fn sparse_part_avoids_eager_dense_allocation() {
     let csr = Csr {
         init: vec![0],
         off: Offsets::U32(off),
-        tgt,
-        edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat: Ids::U8(state_pat),
+        tgt: tgt.into(),
+        edge_pat: Ids::U8(vec![0; 2 * n].into()),
+        state_pat: Ids::U8(state_pat.into()),
         state_pats: vec![
             Bits::new(),
             Bits::from_u64(1 << 3),
@@ -414,9 +414,9 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     let csr = Csr {
         init: vec![0],
         off: Offsets::U32(off),
-        tgt,
-        edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat: Ids::U8(state_pat),
+        tgt: tgt.into(),
+        edge_pat: Ids::U8(vec![0; 2 * n].into()),
+        state_pat: Ids::U8(state_pat.into()),
         state_pats: vec![Bits::new(), Bits::from_u64(0b11)],
         action_pats: vec![Bits::new()],
         stutter: tlx_live::Stutter::Explicit,
@@ -508,9 +508,9 @@ fn high_outdegree_product_checks_budget_during_insertion() {
     let csr = Csr {
         init: vec![0],
         off: Offsets::U32(off),
-        tgt,
-        edge_pat: Ids::U8(vec![0; 2 * n]),
-        state_pat: Ids::U8(vec![0; n]),
+        tgt: tgt.into(),
+        edge_pat: Ids::U8(vec![0; 2 * n].into()),
+        state_pat: Ids::U8(vec![0; n].into()),
         state_pats: vec![Bits::new()],
         action_pats: vec![Bits::new()],
         stutter: tlx_live::Stutter::Explicit,

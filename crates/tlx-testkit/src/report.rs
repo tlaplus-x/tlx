@@ -121,7 +121,7 @@ mod tests {
             init: vec![0, 0],
             fps: Fps::Mem(vec![17, 23]),
             off: vec![0, 2, 3].into(),
-            tgt: vec![1, 0, 1],
+            tgt: vec![1, 0, 1].into(),
             state_pats: vec![vec![1].into(), vec![2].into()],
             action_pats: vec![vec![4].into(), vec![8].into()],
             ..Default::default()
@@ -178,7 +178,7 @@ mod tests {
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().init.push(1),
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().fps.as_mut_vec().unwrap()[0] += 1,
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().state_pats[0][0] += 1,
-        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().tgt.swap(0, 1),
+        |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().tgt.to_mut_vec().swap(0, 1),
         |r| r.live_graph.as_mut().unwrap().as_mut().unwrap().action_pats[0][0] += 1,
         |r| r.live_error = Some(ModelError::new("atom failure")),
     ];
@@ -384,7 +384,7 @@ mod tests {
         }
         renumbered.init = vec![1, 1];
         renumbered.off = vec![0, 1, 3].into();
-        renumbered.tgt = vec![0, 0, 1];
+        renumbered.tgt = vec![0, 0, 1].into();
         renumbered.edge_pat = Default::default();
         for id in [0, 0, 1] {
             renumbered.edge_pat.push(id);

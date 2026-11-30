@@ -93,19 +93,19 @@ impl Periodic {
             }
             records.extend(pre_recs.iter_mut());
         }
-        let (base, stream_fps) = if budget == usize::MAX {
+        let (base, stream_csr) = if budget == usize::MAX {
             (0, false)
         } else {
             let (n, _, mem_bytes) = edges::build_bytes(records.iter().map(|r| &**r), false);
             let base = crate::mem::live_base();
-            let stream_fps = edges::should_stream_fps(&shared.opts.spill, budget, base, budget, mem_bytes, n);
-            let bytes = if stream_fps { edges::build_bytes(records.iter().map(|r| &**r), true).2 } else { mem_bytes };
+            let stream_csr = edges::should_stream_csr(&shared.opts.spill, budget, base, budget, mem_bytes, n);
+            let bytes = if stream_csr { edges::build_bytes(records.iter().map(|r| &**r), true).2 } else { mem_bytes };
             if base.saturating_add(bytes) > budget {
                 return;
             }
-            (base, stream_fps)
+            (base, stream_csr)
         };
-        let graph = match edges::build_graph(records, &shared.opts.spill, true, false, stream_fps) {
+        let graph = match edges::build_graph(records, &shared.opts.spill, true, false, stream_csr) {
             Ok(Some(g)) => g,
             Ok(None) => return,
             Err(e) => {
@@ -113,7 +113,7 @@ impl Periodic {
                 return;
             }
         };
-        let guard = crate::mem::RssGuard::periodic(budget, base, graph.bytes());
+        let guard = crate::mem::RssGuard::periodic(budget, base, graph.anon_bytes());
         let input = shared.live_atoms.unwrap().live_input().unwrap();
         crate::stats::add_count("liveness: periodic checks", 1);
         match recorded::scan(&input, graph, shared.slots.len(), guard, &shared.opts.spill) {

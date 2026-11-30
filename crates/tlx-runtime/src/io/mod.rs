@@ -45,6 +45,7 @@
 //! (`Spill::store_cached`), read at random a page at a time.
 
 pub mod durable;
+mod mapped;
 mod spillvec;
 mod store;
 
@@ -163,6 +164,7 @@ pub fn checkpoint_dirs(metadir: &Path) -> DirCommit {
 }
 
 pub use self::durable::DirCommit;
+pub use self::mapped::{MappedArrayBuilder, MappedSlice, MappedWriter};
 pub use self::spillvec::SpillVec;
 pub use self::store::{BlockRef, BlockStore, Mapping, PAGE};
 
@@ -527,6 +529,7 @@ pub unsafe trait Plain: Copy + Default + Send + Sync + 'static {}
 
 // SAFETY: integers and arrays of them.
 unsafe impl Plain for u8 {}
+unsafe impl Plain for u16 {}
 unsafe impl Plain for u32 {}
 unsafe impl Plain for u64 {}
 unsafe impl Plain for [u64; 2] {}
