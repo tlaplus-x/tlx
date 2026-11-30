@@ -11,34 +11,38 @@ use crate::repr::{force_fcn, FcnRef};
 use crate::value::Value;
 use crate::Result;
 
+/// `v \in elems` for a normalized sorted `Value::Set` element slice, preserving
+/// TLC's exact binary-search probe order and untyped model-value fast path.
+pub(super) fn member_in_slice(v: &Value, elems: &[Value]) -> Result<bool> {
+    // (An untyped model value compares with a model value by symbol
+    // and sorts before the other values, without an error: `mv_cmp`.)
+    if let Value::ModelValue(m) = v {
+        if m.model_value_type().is_none() {
+            return Ok(elems
+                .binary_search_by(|e| match e {
+                    Value::ModelValue(n) => n.cmp(m),
+                    _ => Ordering::Greater,
+                })
+                .is_ok());
+        }
+    }
+    let (mut lo, mut hi) = (0usize, elems.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (a, b) = Direction::Probe.operands(&elems[mid], v);
+        match cmp_tlc(a, b)? {
+            Ordering::Equal => return Ok(true),
+            Ordering::Less => hi = mid,
+            Ordering::Greater => lo = mid + 1,
+        }
+    }
+    Ok(false)
+}
+
 /// `v \in s`
 pub fn member(v: &Value, s: &Value) -> Result<bool> {
     match s {
-        Value::Set(elems) => {
-            // (An untyped model value compares with a model value by symbol
-            // and sorts before the other values, without an error: `mv_cmp`.)
-            if let Value::ModelValue(m) = v {
-                if m.model_value_type().is_none() {
-                    return Ok(elems
-                        .binary_search_by(|e| match e {
-                            Value::ModelValue(n) => n.cmp(m),
-                            _ => Ordering::Greater,
-                        })
-                        .is_ok());
-                }
-            }
-            let (mut lo, mut hi) = (0usize, elems.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let (a, b) = Direction::Probe.operands(&elems[mid], v);
-                match cmp_tlc(a, b)? {
-                    Ordering::Equal => return Ok(true),
-                    Ordering::Less => hi = mid,
-                    Ordering::Greater => lo = mid + 1,
-                }
-            }
-            Ok(false)
-        }
+        Value::Set(elems) => member_in_slice(v, elems),
         Value::Interval(lo, hi) => match v {
             Value::Int(x) => Ok(lo <= x && x <= hi),
             Value::ModelValue(m) if m.model_value_type().is_none() => Ok(false),
