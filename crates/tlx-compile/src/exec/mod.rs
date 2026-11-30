@@ -4,7 +4,7 @@ pub mod encops;
 pub mod fast;
 pub mod memo;
 pub mod refops;
-mod words;
+pub(crate) mod words;
 
 use std::cell::RefCell;
 use std::rc::Rc;

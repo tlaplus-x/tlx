@@ -21,16 +21,12 @@
 
 use std::sync::Arc;
 
-use crate::dynval;
 use crate::layout_tree::LayoutNode;
 pub use crate::pack::{
     bit_mask, bits_for_max, extract_bits, insert_bits, scalar_bits, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout,
 };
-use crate::shape::{
-    arm_for, arm_for_semantic, binom, fcn_dom_matches_record, fcn_dom_matches_tuple, fcn_key_at, fit_shape, force, match_fcn_keys_exact,
-    same_field_names, set_elems, set_len, FcnWitness, Shape, MAX_BITSET_UNIVERSE,
-};
-use tlx_value::{FcnDom, Value};
+use crate::shape::{FcnWitness, Shape, MAX_BITSET_UNIVERSE};
+use tlx_value::Value;
 
 /// A value does not fit the layout (speculation failed); the host widens the
 /// shape and recompiles. When `store_full` is set, encoding failed because a
@@ -419,315 +415,36 @@ pub(crate) fn sort_word_entries(src: &[u64], ew: usize, kw: usize, dst: &mut [u6
 
 /// Encode `v` into `out[..words(s)]` (later words of `out` are untouched),
 /// preserving function-domain construction witnesses.
+///
+/// Convenience wrapper over [`LayoutNode`]; hot paths and loops should reuse a
+/// precomputed [`LayoutNode`] (e.g. via [`Layout::node`]).
 pub fn encode(s: &Shape, v: &Value, out: &mut [u64]) -> Result<(), Miss> {
-    out[..words(s)].fill(0);
-    enc::<false>(s, v, out)
+    LayoutNode::new_codec(s).encode(v, out)
 }
 
 /// Encode `v` into `out[..words(s)]` ignoring function-domain construction
 /// witnesses (for semantic equality/membership probes; trailing dynamic witness
 /// words are written as 0).
 pub fn encode_semantic(s: &Shape, v: &Value, out: &mut [u64]) -> Result<(), Miss> {
-    out[..words(s)].fill(0);
-    enc::<true>(s, v, out)
+    LayoutNode::new_codec(s).encode_semantic(v, out)
 }
 
-/// `encode` into an already zeroed `out`.
-fn enc<const SEMANTIC: bool>(s: &Shape, v: &Value, out: &mut [u64]) -> Result<(), Miss> {
-    if let Shape::Dyn = s {
-        out[0] = if SEMANTIC { dynval::intern(v) } else { dynval::intern_exact(v) };
-        return Ok(());
-    }
-    if let Shape::Ref(store) = s {
-        // (A value the store cannot hold, or a full store, is a miss of
-        // this slot; the compiled tier distinguishes `store_full` for GC/retry.)
-        out[0] = store.freeze(v).map_err(|e| match e {
-            crate::store::StoreError::Full => Miss::store_full(v),
-            _ => Miss::new(v),
-        })?;
-        return Ok(());
-    }
-    let Some(v) = force(v) else { return Err(Miss::new(v)) };
-    let v = if SEMANTIC { fit_shape(s, v) } else { v };
-    let v = &*v;
-    match (s, v) {
-        (Shape::Bool, Value::Bool(b)) => out[0] = *b as u64,
-        (Shape::Int { lo, hi }, Value::Int(n)) if lo <= n && n <= hi => out[0] = n.wrapping_sub(*lo) as u64,
-        (Shape::Atom(u), Value::Str(_) | Value::ModelValue(_)) => match u.binary_search(v) {
-            Ok(i) => out[0] = i as u64,
-            Err(_) => return Err(Miss::new(v)),
-        },
-        (Shape::Set { elem, max_card }, Value::Set(_) | Value::Interval(..)) => {
-            if !SEMANTIC && matches!(v, Value::Interval(..)) {
-                return Err(Miss::new(v));
-            }
-            if set_len(v).unwrap() > *max_card as u64 {
-                return Err(Miss::new(v));
-            }
-            let es = set_elems(v).unwrap();
-            if bitset_universe(elem).is_some() {
-                for e in es.iter() {
-                    let r = rank_finite::<SEMANTIC>(elem, e).map_err(|m| m.under("{}"))?;
-                    out[(r / 64) as usize] |= 1u64 << (r % 64);
-                }
-            } else {
-                let ew = words(elem);
-                out[0] = es.len() as u64;
-                if ew == 0 {
-                    // Only possible for the empty set (elements of shape Never).
-                    if let Some(e) = es.first() {
-                        return Err(Miss::new(e).under("{}"));
-                    }
-                    return Ok(());
-                }
-                let mut buf = vec![0u64; es.len() * ew];
-                for (i, e) in es.iter().enumerate() {
-                    enc::<SEMANTIC>(elem, e, &mut buf[i * ew..]).map_err(|m| m.under("{}"))?;
-                }
-                sort_word_chunks(&buf, ew, &mut out[1..]);
-            }
-        }
-        (Shape::Fcn { dom, range, witness, key_variants }, Value::Fcn(ps, d)) => {
-            if !(SEMANTIC || witness.accepts_dom(*d)) {
-                return Err(Miss::new(v));
-            }
-            let slot = SlotLayout::of(range);
-            let payload_words = slot.array_words(dom.len());
-            let kv_base = payload_words + witness.extra_words();
-            let dom_ok = if SEMANTIC {
-                same_domain(ps, dom)
-            } else {
-                match_fcn_keys_exact(ps.iter().map(|(k, _)| k), dom, key_variants, |slot, idx| {
-                    out[kv_base + slot] = idx as u64;
-                })
-            };
-            if !dom_ok {
-                return Err(Miss::new(v));
-            }
-            for (i, (k, x)) in ps.iter().enumerate() {
-                enc_loc::<SEMANTIC>(range, x, out, slot.loc(0, i)).map_err(|m| m.under(format_args!("[{k}]")))?;
-            }
-            if *witness == FcnWitness::Dynamic {
-                out[payload_words] = u64::from(!SEMANTIC && *d == FcnDom::Enumerated);
-            }
-        }
-        (Shape::Fcn { dom, range, witness: FcnWitness::Dynamic, key_variants }, Value::Tuple(vs)) => {
-            if (!SEMANTIC && !key_variants.is_empty()) || !fcn_dom_matches_tuple(dom, vs.len()) {
-                return Err(Miss::new(v));
-            }
-            let slot = SlotLayout::of(range);
-            let payload_words = slot.array_words(dom.len());
-            for (i, x) in vs.iter().enumerate() {
-                enc_loc::<SEMANTIC>(range, x, out, slot.loc(0, i)).map_err(|m| m.under(format_args!("[{}]", i + 1)))?;
-            }
-            out[payload_words] = 0;
-        }
-        (Shape::Fcn { dom, range, witness: FcnWitness::Dynamic, key_variants }, Value::Record(fs)) => {
-            if (!SEMANTIC && !key_variants.is_empty()) || !fcn_dom_matches_record(dom, fs) {
-                return Err(Miss::new(v));
-            }
-            let slot = SlotLayout::of(range);
-            let payload_words = slot.array_words(dom.len());
-            for (i, (k, x)) in fs.iter().enumerate() {
-                enc_loc::<SEMANTIC>(range, x, out, slot.loc(0, i)).map_err(|m| m.under(format_args!(".{}", k.as_str())))?;
-            }
-            out[payload_words] = 0;
-        }
-        (Shape::Map { key, range, max_card, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
-            if !(SEMANTIC || witness.accepts_map_value(v)) {
-                return Err(Miss::new(v));
-            }
-            let pairs = crate::shape::fcn_pairs(v).expect("function value");
-            if pairs.len() > *max_card {
-                return Err(Miss::new(v));
-            }
-            match MapRepr::of_parts(key, range, *max_card, *witness) {
-                MapRepr::Dense(d) => {
-                    for (k, x) in pairs {
-                        let r = rank_finite::<SEMANTIC>(key, &k).map_err(|m| m.under("DOMAIN"))?;
-                        out[(r / 64) as usize] |= 1u64 << (r % 64);
-                        enc_loc::<SEMANTIC>(range, &x, out, d.slot_loc(r as usize)).map_err(|m| m.under(format_args!("[{k}]")))?;
-                    }
-                    if *witness == FcnWitness::Dynamic {
-                        out[d.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
-                    }
-                }
-                MapRepr::Sorted(d) => {
-                    out[0] = pairs.len() as u64;
-                    let ew = d.entry_words();
-                    let kw = d.key_words;
-                    if !pairs.is_empty() {
-                        if kw == 0 {
-                            return Err(Miss::new(&pairs[0].0).under("DOMAIN"));
-                        }
-                        let mut buf = vec![0u64; pairs.len() * ew];
-                        for (i, (k, x)) in pairs.iter().enumerate() {
-                            enc::<SEMANTIC>(key, k, &mut buf[i * ew..i * ew + kw]).map_err(|m| m.under("DOMAIN"))?;
-                            enc::<SEMANTIC>(range, x, &mut buf[i * ew + kw..(i + 1) * ew]).map_err(|m| m.under(format_args!("[{k}]")))?;
-                        }
-                        sort_word_entries(&buf, ew, kw, &mut out[1..]);
-                    }
-                    if *witness == FcnWitness::Dynamic {
-                        out[d.words()] = u64::from(!SEMANTIC && matches!(v, Value::Fcn(_, FcnDom::Enumerated)));
-                    }
-                }
-            }
-        }
-        (Shape::Record(fs), Value::Record(vs)) => {
-            if !same_field_names(fs, vs) {
-                return Err(Miss::new(v));
-            }
-            let fl = FieldLayout::of_shapes(fs.iter().map(|(_, f)| f));
-            for ((f, x), &loc) in fs.iter().zip(vs.iter()).zip(fl.locs.iter()) {
-                enc_loc::<SEMANTIC>(&f.1, &x.1, out, loc).map_err(|m| m.under(format_args!(".{}", f.0.as_str())))?;
-            }
-        }
-        (Shape::Tuple(ss), Value::Tuple(vs)) => {
-            if ss.len() != vs.len() {
-                return Err(Miss::new(v));
-            }
-            let fl = FieldLayout::of_shapes(ss.iter());
-            for (i, ((s, x), &loc)) in ss.iter().zip(vs.iter()).zip(fl.locs.iter()).enumerate() {
-                enc_loc::<SEMANTIC>(s, x, out, loc).map_err(|m| m.under(format_args!("[{}]", i + 1)))?;
-            }
-        }
-        (Shape::Seq { elem, max_len }, Value::Tuple(vs)) => {
-            if vs.len() > *max_len {
-                return Err(Miss::new(v));
-            }
-            out[0] = vs.len() as u64;
-            let slot = SlotLayout::of(elem);
-            for (i, x) in vs.iter().enumerate() {
-                enc_loc::<SEMANTIC>(elem, x, out, slot.loc(1, i)).map_err(|m| m.under(format_args!("[{}]", i + 1)))?;
-            }
-        }
-        (Shape::Union(arms), _) => match if SEMANTIC { arm_for_semantic(arms, v) } else { arm_for(arms, v) } {
-            Some(i) => {
-                out[0] = i as u64;
-                enc::<SEMANTIC>(&arms[i], v, &mut out[1..])?;
-            }
-            None => return Err(Miss::new(v)),
-        },
-        _ => return Err(Miss::new(v)),
-    }
-    Ok(())
-}
-
+/// Decode `words` as a value of shape `s`, validating every active handle and
+/// scalar range first. Unranks only present bitset elements and dense-map keys
+/// without materializing reusable compound universe tables.
 pub fn decode(s: &Shape, words: &[u64]) -> Value {
-    LayoutNode::new(s).validate_words(words).unwrap_or_else(|e| panic!("{e}"));
-    // SAFETY: all active Dyn handles are checked and published; malformed
-    // scalar encodings can only panic through checked Rust indexing.
-    unsafe { decode_unchecked(s, words) }
+    LayoutNode::new_codec(s).decode_oneshot(words)
 }
 
-/// Decode a trusted encoding of `s` without checking Dyn publication.
+/// Decode a trusted encoding of `s` without checking Dyn publication or
+/// materializing reusable compound universe tables.
 ///
 /// # Safety
 /// `words` must encode a value of `s`; every Dyn handle must satisfy
 /// `dynval::lookup_unchecked`'s publication contract.
 pub unsafe fn decode_unchecked(s: &Shape, words: &[u64]) -> Value {
-    // SAFETY: recursive payloads inherit the caller's valid-encoding contract.
-    unsafe {
-        match s {
-            Shape::Never => panic!("decode: no value has shape Never"),
-            Shape::Bool => Value::Bool(words[0] != 0),
-            Shape::Int { lo, .. } => Value::Int(lo.wrapping_add(words[0] as i64)),
-            Shape::Atom(u) => u[words[0] as usize].clone(),
-            Shape::Set { elem, .. } => {
-                let mut es: Vec<Value> = Vec::new();
-                if let Some(n) = bitset_universe(elem) {
-                    for (wi, &w) in words[..n.div_ceil(64) as usize].iter().enumerate() {
-                        let mut bits = w;
-                        while bits != 0 {
-                            let b = bits.trailing_zeros() as u64;
-                            bits &= bits - 1;
-                            es.push(unrank_finite(elem, wi as u64 * 64 + b));
-                        }
-                    }
-                } else {
-                    let ew = self::words(elem);
-                    let len = words[0] as usize;
-                    es.extend((0..len).map(|i| decode_unchecked(elem, &words[1 + i * ew..])));
-                }
-                sorted_set(es)
-            }
-            Shape::Fcn { dom, range, witness, key_variants } => {
-                let slot = SlotLayout::of(range);
-                let payload_words = slot.array_words(dom.len());
-                let kv_base = payload_words + witness.extra_words();
-                let mut kv_slot = 0usize;
-                let pairs: Vec<(Value, Value)> = (0..dom.len())
-                    .map(|i| {
-                        let key = fcn_key_at(dom, key_variants, &mut kv_slot, i, |slot, _| words[kv_base + slot] as usize).clone();
-                        (key, decode_loc_unchecked(range, words, slot.loc(0, i)))
-                    })
-                    .collect();
-                witness.decode_fcn(pairs, || words[payload_words])
-            }
-            Shape::Map { key, range, max_card, witness } => match MapRepr::of_parts(key, range, *max_card, *witness) {
-                MapRepr::Dense(d) => {
-                    let mut pairs = Vec::new();
-                    for r in 0..d.universe as u64 {
-                        if words[(r / 64) as usize] >> (r % 64) & 1 == 1 {
-                            pairs.push((unrank_finite(key, r), decode_loc_unchecked(range, words, d.slot_loc(r as usize))));
-                        }
-                    }
-                    witness.decode_map(pairs, || words[d.words()])
-                }
-                MapRepr::Sorted(d) => {
-                    let len = words[0] as usize;
-                    let mut pairs: Vec<(Value, Value)> = (0..len)
-                        .map(|i| (decode_unchecked(key, &words[d.key_offset(i)..]), decode_unchecked(range, &words[d.val_offset(i)..])))
-                        .collect();
-                    if !pairs.windows(2).all(|w| w[0].0 < w[1].0) {
-                        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    }
-                    witness.decode_map(pairs, || words[d.words()])
-                }
-            },
-            Shape::Record(fs) => {
-                let fl = FieldLayout::of_shapes(fs.iter().map(|(_, f)| f));
-                Value::Record(fs.iter().zip(fl.locs.iter()).map(|(f, &loc)| (f.0, decode_loc_unchecked(&f.1, words, loc))).collect())
-            }
-            Shape::Tuple(ss) => {
-                let fl = FieldLayout::of_shapes(ss.iter());
-                Value::Tuple(ss.iter().zip(fl.locs.iter()).map(|(s, &loc)| decode_loc_unchecked(s, words, loc)).collect())
-            }
-            Shape::Seq { elem, .. } => {
-                let slot = SlotLayout::of(elem);
-                let len = words[0] as usize;
-                Value::Tuple((0..len).map(|i| decode_loc_unchecked(elem, words, slot.loc(1, i))).collect())
-            }
-            Shape::Union(arms) => decode_unchecked(&arms[words[0] as usize], &words[1..]),
-            Shape::Dyn => dynval::lookup_unchecked(words[0]),
-            Shape::Ref(store) => store.thaw_slot(words[0]),
-        }
-    }
-}
-
-fn enc_loc<const SEMANTIC: bool>(s: &Shape, v: &Value, out: &mut [u64], loc: FieldLoc) -> Result<(), Miss> {
-    match loc {
-        FieldLoc::Words(w) => enc::<SEMANTIC>(s, v, &mut out[w..]),
-        FieldLoc::Bits(pos) => {
-            let mut tmp = [0u64];
-            enc::<SEMANTIC>(s, v, &mut tmp)?;
-            pos.set_zeroed(out, tmp[0]);
-            Ok(())
-        }
-    }
-}
-
-unsafe fn decode_loc_unchecked(s: &Shape, words: &[u64], loc: FieldLoc) -> Value {
-    // SAFETY: `loc` selects an active child within `words`, upholding `decode_unchecked`'s contract.
-    unsafe {
-        match loc {
-            FieldLoc::Words(w) => decode_unchecked(s, &words[w..]),
-            FieldLoc::Bits(pos) => {
-                let tmp = [pos.extract(words)];
-                decode_unchecked(s, &tmp)
-            }
-        }
-    }
+    // SAFETY: caller upholds `LayoutNode::decode_unchecked`'s valid-encoding and Dyn publication contract.
+    unsafe { LayoutNode::new_codec(s).decode_unchecked_oneshot(words) }
 }
 
 /// Whether function pairs `ps` have exactly the domain `dom` (in order).
@@ -757,257 +474,240 @@ pub(crate) fn sorted_set(mut es: Vec<Value>) -> Value {
 /// earlier arms first. Fails (with `Miss`) if `v` is not in `s` or `s` has no
 /// finite universe of at most `u64::MAX` values (`cardinality() == None`).
 pub fn rank(s: &Shape, v: &Value) -> Result<u64, Miss> {
-    if s.cardinality().is_none() {
-        let mut m = Miss::new(v);
-        m.path.push_str("<shape has no finite universe>");
-        return Err(m);
-    }
-    rank_finite::<false>(s, v)
+    LayoutNode::new_codec(s).rank(v)
 }
 
 /// Rank of `v` within `s` ignoring function-domain construction witnesses
 /// (for membership/lookup probes against sets and map domains).
 pub fn rank_semantic(s: &Shape, v: &Value) -> Result<u64, Miss> {
-    if s.cardinality().is_none() {
-        let mut m = Miss::new(v);
-        m.path.push_str("<shape has no finite universe>");
-        return Err(m);
-    }
-    rank_finite::<true>(s, v)
-}
-
-/// `rank` for a shape whose cardinality is known to fit in u64.
-fn rank_finite<const SEMANTIC: bool>(s: &Shape, v: &Value) -> Result<u64, Miss> {
-    let Some(v) = force(v) else { return Err(Miss::new(v)) };
-    let v = if SEMANTIC { fit_shape(s, v) } else { v };
-    let v = &*v;
-    Ok(match (s, v) {
-        (Shape::Bool, Value::Bool(b)) => *b as u64,
-        (Shape::Int { lo, hi }, Value::Int(n)) if lo <= n && n <= hi => n.wrapping_sub(*lo) as u64,
-        (Shape::Atom(u), Value::Str(_) | Value::ModelValue(_)) => u.binary_search(v).map_err(|_| Miss::new(v))? as u64,
-        (Shape::Set { elem, max_card }, Value::Set(_) | Value::Interval(..)) => {
-            if !SEMANTIC && matches!(v, Value::Interval(..)) {
-                return Err(Miss::new(v));
-            }
-            if set_len(v).unwrap() > *max_card as u64 {
-                return Err(Miss::new(v));
-            }
-            let n = elem.cardinality().unwrap();
-            let es = set_elems(v).unwrap();
-            let mut ranks = Vec::with_capacity(es.len());
-            for e in es.iter() {
-                ranks.push(rank_finite::<SEMANTIC>(elem, e).map_err(|m| m.under("{}"))?);
-            }
-            if *max_card as u64 >= n {
-                ranks.iter().fold(0u64, |acc, r| acc | (1u64 << r))
-            } else {
-                ranks.sort_unstable();
-                let k = ranks.len() as u64;
-                let mut r: u64 = (0..k).map(|j| binom(n, j).unwrap()).sum();
-                for (i, &c) in ranks.iter().enumerate() {
-                    r += binom(c, i as u64 + 1).unwrap();
-                }
-                r
-            }
-        }
-        (Shape::Fcn { dom, range, witness, key_variants }, Value::Fcn(ps, d)) => {
-            debug_assert!(*witness != FcnWitness::Dynamic && key_variants.is_empty(), "dynamic witness has no finite cardinality");
-            let dom_ok =
-                if SEMANTIC { same_domain(ps, dom) } else { match_fcn_keys_exact(ps.iter().map(|(k, _)| k), dom, key_variants, |_, _| {}) };
-            if !(SEMANTIC || witness.accepts_dom(*d)) || !dom_ok {
-                return Err(Miss::new(v));
-            }
-            let c = range.cardinality().unwrap();
-            let mut r = 0u64;
-            for (k, x) in ps.iter() {
-                r = r * c + rank_finite::<SEMANTIC>(range, x).map_err(|m| m.under(format_args!("[{k}]")))?;
-            }
-            r
-        }
-        (Shape::Map { key, range, max_card, witness }, Value::Fcn(..) | Value::Tuple(_) | Value::Record(_)) => {
-            debug_assert!(*witness != FcnWitness::Dynamic, "dynamic witness has no finite cardinality");
-            if !(SEMANTIC || witness.accepts_map_value(v)) {
-                return Err(Miss::new(v));
-            }
-            let pairs = crate::shape::fcn_pairs(v).expect("function value");
-            if pairs.len() > *max_card {
-                return Err(Miss::new(v));
-            }
-            // Mixed radix over the universe: digit 0 = absent, 1 + rank otherwise.
-            let u = key.cardinality().unwrap();
-            let c = range.cardinality().unwrap() + 1;
-            let mut digits = vec![0u64; u as usize];
-            for (k, x) in pairs {
-                let r = rank_finite::<SEMANTIC>(key, &k).map_err(|m| m.under("DOMAIN"))?;
-                digits[r as usize] = 1 + rank_finite::<SEMANTIC>(range, &x).map_err(|m| m.under(format_args!("[{k}]")))?;
-            }
-            digits.iter().fold(0u64, |acc, d| acc * c + d)
-        }
-        (Shape::Record(fs), Value::Record(vs)) => {
-            if !same_field_names(fs, vs) {
-                return Err(Miss::new(v));
-            }
-            let mut r = 0u64;
-            for (f, x) in fs.iter().zip(vs.iter()) {
-                let c = f.1.cardinality().unwrap();
-                r = r * c + rank_finite::<SEMANTIC>(&f.1, &x.1).map_err(|m| m.under(format_args!(".{}", f.0.as_str())))?;
-            }
-            r
-        }
-        (Shape::Tuple(ss), Value::Tuple(vs)) => {
-            if ss.len() != vs.len() {
-                return Err(Miss::new(v));
-            }
-            let mut r = 0u64;
-            for (i, (s, x)) in ss.iter().zip(vs.iter()).enumerate() {
-                let c = s.cardinality().unwrap();
-                r = r * c + rank_finite::<SEMANTIC>(s, x).map_err(|m| m.under(format_args!("[{}]", i + 1)))?;
-            }
-            r
-        }
-        (Shape::Seq { elem, max_len }, Value::Tuple(vs)) => {
-            if vs.len() > *max_len {
-                return Err(Miss::new(v));
-            }
-            let c = elem.cardinality().unwrap();
-            let shorter: u64 = (0..vs.len()).map(|l| c.pow(l as u32)).sum();
-            let mut m = 0u64;
-            for (i, x) in vs.iter().enumerate() {
-                m = m * c + rank_finite::<SEMANTIC>(elem, x).map_err(|e| e.under(format_args!("[{}]", i + 1)))?;
-            }
-            shorter + m
-        }
-        (Shape::Union(arms), _) => {
-            let i = if SEMANTIC { arm_for_semantic(arms, v) } else { arm_for(arms, v) }.ok_or_else(|| Miss::new(v))?;
-            let off: u64 = arms[..i].iter().map(|a| a.cardinality().unwrap()).sum();
-            off + rank_finite::<SEMANTIC>(&arms[i], v)?
-        }
-        _ => return Err(Miss::new(v)),
-    })
+    LayoutNode::new_codec(s).rank_semantic(v)
 }
 
 /// Inverse of `rank`. Panics if `s` has no finite universe or
 /// `r >= cardinality(s)`.
 pub fn unrank(s: &Shape, r: u64) -> Value {
-    let card = s.cardinality().expect("unrank: shape without finite universe");
-    assert!(r < card, "unrank: rank {r} out of range (cardinality {card})");
-    unrank_finite(s, r)
+    LayoutNode::new_codec(s).unrank(r)
 }
 
-fn unrank_finite(s: &Shape, mut r: u64) -> Value {
-    match s {
-        Shape::Bool => Value::Bool(r != 0),
-        Shape::Int { lo, .. } => Value::Int(lo.wrapping_add(r as i64)),
-        Shape::Atom(u) => u[r as usize].clone(),
-        Shape::Set { elem, max_card } => {
-            let n = elem.cardinality().unwrap();
-            let mut ranks = Vec::new();
-            if *max_card as u64 >= n {
-                while r != 0 {
-                    ranks.push(r.trailing_zeros() as u64);
-                    r &= r - 1;
-                }
-            } else {
-                let mut k = 0u64;
-                loop {
-                    let c = binom(n, k).unwrap();
-                    if r < c {
-                        break;
-                    }
-                    r -= c;
-                    k += 1;
-                }
-                // Combinatorial number system: the i-th largest element rank is
-                // the largest c with C(c, i) <= remaining rank.
-                for i in (1..=k).rev() {
-                    let (mut lo, mut hi) = (i - 1, n - 1);
-                    while lo < hi {
-                        let mid = lo + (hi - lo).div_ceil(2);
-                        if binom(mid, i).unwrap_or(u64::MAX) <= r {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
-                        }
-                    }
-                    r -= binom(lo, i).unwrap();
-                    ranks.push(lo);
-                }
-            }
-            sorted_set(ranks.into_iter().map(|e| unrank_finite(elem, e)).collect())
-        }
-        Shape::Fcn { dom, range, witness, key_variants } => {
-            debug_assert!(key_variants.is_empty(), "unrank: dynamic key variants have no finite universe");
-            let c = range.cardinality().unwrap();
-            let vals = mixed_radix(r, dom.iter().map(|_| (range.as_ref(), c)));
-            let pairs = dom.iter().cloned().zip(vals).collect();
-            match witness {
-                FcnWitness::Enumerated => Value::fcn_with_dom(pairs, FcnDom::Enumerated),
-                FcnWitness::Interval => Value::fcn_with_dom(pairs, FcnDom::Interval),
-                FcnWitness::Dynamic => unreachable!("unrank: dynamic witness has no finite universe"),
-            }
-        }
-        Shape::Record(fs) => {
-            let vals = mixed_radix(r, fs.iter().map(|f| (&f.1, f.1.cardinality().unwrap())));
-            Value::Record(fs.iter().map(|f| f.0).zip(vals).collect())
-        }
-        Shape::Tuple(ss) => Value::Tuple(mixed_radix(r, ss.iter().map(|s| (s, s.cardinality().unwrap()))).into()),
-        Shape::Seq { elem, .. } => {
-            let c = elem.cardinality().unwrap();
-            let mut len = 0usize;
-            loop {
-                let n = c.pow(len as u32);
-                if r < n {
-                    break;
-                }
-                r -= n;
-                len += 1;
-            }
-            Value::Tuple(mixed_radix(r, (0..len).map(|_| (elem.as_ref(), c))).into())
-        }
-        Shape::Union(arms) => {
-            for a in arms.iter() {
-                let c = a.cardinality().unwrap();
-                if r < c {
-                    return unrank_finite(a, r);
-                }
-                r -= c;
-            }
-            unreachable!("unrank: rank out of range")
-        }
-        Shape::Map { key, range, witness, .. } => {
-            let u = key.cardinality().unwrap();
-            let c = range.cardinality().unwrap() + 1;
-            let mut digits = vec![0u64; u as usize];
-            for d in digits.iter_mut().rev() {
-                *d = r % c;
-                r /= c;
-            }
-            let pairs = digits
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| **d > 0)
-                .map(|(k, d)| (unrank_finite(key, k as u64), unrank_finite(range, d - 1)))
-                .collect();
-            match witness {
-                FcnWitness::Enumerated => Value::fcn_with_dom(pairs, FcnDom::Enumerated),
-                FcnWitness::Interval => Value::fcn_over_interval_sorted(pairs),
-                FcnWitness::Dynamic => unreachable!("unrank: dynamic witness has no finite universe"),
-            }
-        }
-        Shape::Never | Shape::Dyn | Shape::Ref(_) => unreachable!("unrank: shape without finite universe"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_value::{FcnDom, Sym};
+
+    #[test]
+    fn codec_and_ranking_pin_scalars_sets_and_fcns() {
+        let mut atoms = vec![Value::model_value("a"), Value::model_value("b")];
+        atoms.sort();
+        let atom_shape = Shape::Atom(Arc::from(atoms));
+
+        // 1. Scalars: Bool, Int, Atom
+        let mut buf = [0u64; 1];
+        encode(&Shape::Bool, &Value::TRUE, &mut buf).unwrap();
+        assert_eq!(buf, [1]);
+        assert_eq!(decode(&Shape::Bool, &buf), Value::TRUE);
+        assert_eq!(rank(&Shape::Bool, &Value::TRUE).unwrap(), 1);
+        assert_eq!(unrank(&Shape::Bool, 1), Value::TRUE);
+
+        let int_s = Shape::Int { lo: -2, hi: 3 };
+        encode(&int_s, &Value::Int(1), &mut buf).unwrap();
+        assert_eq!(buf, [3]);
+        assert_eq!(decode(&int_s, &buf), Value::Int(1));
+        assert_eq!(rank(&int_s, &Value::Int(1)).unwrap(), 3);
+        assert_eq!(unrank(&int_s, 3), Value::Int(1));
+
+        encode(&atom_shape, &Value::model_value("b"), &mut buf).unwrap();
+        assert_eq!(buf, [1]);
+        assert_eq!(decode(&atom_shape, &buf), Value::model_value("b"));
+        assert_eq!(rank(&atom_shape, &Value::model_value("b")).unwrap(), 1);
+        assert_eq!(unrank(&atom_shape, 1), Value::model_value("b"));
+
+        // 2. Bitset Set & Sorted-array Set (large element universe)
+        let bitset_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4 };
+        let set_val = Value::set_from(vec![Value::Int(0), Value::Int(2)]).unwrap();
+        let mut bset = vec![0u64; words(&bitset_s)];
+        encode(&bitset_s, &set_val, &mut bset).unwrap();
+        assert_eq!(bset, vec![0b0101]);
+        assert_eq!(decode(&bitset_s, &bset), set_val);
+        assert_eq!(rank(&bitset_s, &set_val).unwrap(), 0b0101);
+        assert_eq!(unrank(&bitset_s, 0b0101), set_val);
+        // Interval rejected by strict encode/rank, accepted by semantic variants.
+        let iv = Value::Interval(0, 2);
+        assert!(encode(&bitset_s, &iv, &mut bset).is_err());
+        assert!(rank(&bitset_s, &iv).is_err());
+        encode_semantic(&bitset_s, &iv, &mut bset).unwrap();
+        assert_eq!(bset, vec![0b0111]);
+        assert_eq!(rank_semantic(&bitset_s, &iv).unwrap(), 0b0111);
+
+        let sorted_set_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 3 };
+        let sset_val = Value::set_from(vec![Value::Int(10), Value::Int(200)]).unwrap();
+        let mut sset_w = vec![0u64; words(&sorted_set_s)];
+        encode(&sorted_set_s, &sset_val, &mut sset_w).unwrap();
+        assert_eq!(sset_w, vec![2, 10, 200, 0]);
+        assert_eq!(decode(&sorted_set_s, &sset_w), sset_val);
+
+        // 3. Fcn with Dynamic witness (strict vs semantic) & finite Fcn ranking
+        let fcn_dyn = Shape::Fcn {
+            dom: Arc::from([Value::Int(1), Value::Int(2)]),
+            range: Box::new(Shape::Int { lo: 0, hi: 100 }),
+            witness: FcnWitness::Dynamic,
+            key_variants: Arc::from([]),
+        };
+        let f_enum = Value::fcn_with_dom(vec![(Value::Int(1), Value::Int(7)), (Value::Int(2), Value::Int(9))], FcnDom::Enumerated);
+        let f_tup = Value::tuple(vec![Value::Int(7), Value::Int(9)]);
+        let (mut w_enum, mut w_tup, mut w_sem) = (vec![0u64; words(&fcn_dyn)], vec![0u64; words(&fcn_dyn)], vec![0u64; words(&fcn_dyn)]);
+        encode(&fcn_dyn, &f_enum, &mut w_enum).unwrap();
+        encode(&fcn_dyn, &f_tup, &mut w_tup).unwrap();
+        encode_semantic(&fcn_dyn, &f_enum, &mut w_sem).unwrap();
+        assert_ne!(w_enum, w_tup, "strict encode preserves dynamic witness");
+        assert_eq!(w_sem, w_tup, "semantic encode zeroes dynamic witness");
+        assert_eq!(decode(&fcn_dyn, &w_enum), f_enum);
+        assert_eq!(decode(&fcn_dyn, &w_tup), f_tup);
+
+        let fcn_fin = Shape::Fcn {
+            dom: Arc::from([Value::Int(1), Value::Int(2)]),
+            range: Box::new(Shape::Bool),
+            witness: FcnWitness::Enumerated,
+            key_variants: Arc::from([]),
+        };
+        let f_bool = Value::fcn_with_dom(vec![(Value::Int(1), Value::TRUE), (Value::Int(2), Value::FALSE)], FcnDom::Enumerated);
+        assert_eq!(rank(&fcn_fin, &f_bool).unwrap(), 2);
+        assert_eq!(unrank(&fcn_fin, 2), f_bool);
+        assert_eq!(rank_semantic(&fcn_fin, &Value::tuple(vec![Value::TRUE, Value::FALSE])).unwrap(), 2);
     }
-}
 
-/// Decode a mixed-radix number (first digit most significant).
-fn mixed_radix<'a>(mut r: u64, digits: impl DoubleEndedIterator<Item = (&'a Shape, u64)>) -> Vec<Value> {
-    let mut out: Vec<Value> = digits
-        .rev()
-        .map(|(s, c)| {
-            let d = r % c;
-            r /= c;
-            unrank_finite(s, d)
-        })
-        .collect();
-    out.reverse();
-    out
+    #[test]
+    fn codec_and_ranking_pin_maps_compounds_and_unions() {
+        let mut buf = [0u64; 1];
+
+        // 1. MapRepr::Dense & MapRepr::Sorted (plus kw == 0 DOMAIN miss)
+        let dense_map = Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Int { lo: 10, hi: 11 }),
+            max_card: 2,
+            witness: FcnWitness::Enumerated,
+        };
+        assert!(matches!(MapRepr::of(&dense_map), Some(MapRepr::Dense(_))));
+        let dm_val = Value::fcn_with_dom(vec![(Value::Int(2), Value::Int(11))], FcnDom::Enumerated);
+        let mut dm_w = vec![0u64; words(&dense_map)];
+        encode(&dense_map, &dm_val, &mut dm_w).unwrap();
+        assert_eq!(decode(&dense_map, &dm_w), dm_val);
+        let dm_r = rank(&dense_map, &dm_val).unwrap();
+        assert_eq!(dm_r, 2); // digits [0, 2] in base 3
+        assert_eq!(unrank(&dense_map, dm_r), dm_val);
+
+        let sorted_map = Shape::Map {
+            key: Box::new(Shape::Int { lo: 0, hi: 5000 }),
+            range: Box::new(Shape::Int { lo: 0, hi: 5000 }),
+            max_card: 3,
+            witness: FcnWitness::Enumerated,
+        };
+        assert!(matches!(MapRepr::of(&sorted_map), Some(MapRepr::Sorted(_))));
+        let sm_val = Value::fcn_rcd_from_pairs(vec![(Value::Int(100), Value::Int(7)), (Value::Int(5), Value::Int(3))]).unwrap();
+        let mut sm_w = vec![0u64; words(&sorted_map)];
+        encode(&sorted_map, &sm_val, &mut sm_w).unwrap();
+        assert_eq!(sm_w, vec![2, 5, 3, 100, 7, 0, 0]);
+        assert_eq!(decode(&sorted_map, &sm_w), sm_val);
+        assert_eq!(LayoutNode::new(&sorted_map).decode(&sm_w), sm_val);
+
+        let zero_key_sorted_map = Shape::Map {
+            key: Box::new(Shape::Never),
+            range: Box::new(Shape::Int { lo: 0, hi: 10 }),
+            max_card: 2,
+            witness: FcnWitness::Enumerated,
+        };
+        let mut zk_w = vec![0u64; words(&zero_key_sorted_map)];
+        let miss = encode(&zero_key_sorted_map, &sm_val, &mut zk_w).unwrap_err();
+        assert_eq!(miss.path, "DOMAIN");
+        assert_eq!(miss.value, Value::Int(5));
+
+        // 5. Record, Tuple, Seq, Union
+        let rec_s = Shape::Record(Arc::from([(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Int { lo: 0, hi: 2 })]));
+        let rec_v = Value::record(vec![(Sym::new("a"), Value::TRUE), (Sym::new("b"), Value::Int(2))]);
+        let mut rec_w = vec![0u64; words(&rec_s)];
+        encode(&rec_s, &rec_v, &mut rec_w).unwrap();
+        assert_eq!(decode(&rec_s, &rec_w), rec_v);
+        assert_eq!(rank(&rec_s, &rec_v).unwrap(), 5);
+        assert_eq!(unrank(&rec_s, 5), rec_v);
+
+        let seq_s = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 2 };
+        let seq_v = Value::tuple(vec![Value::TRUE, Value::FALSE]);
+        let mut seq_w = vec![0u64; words(&seq_s)];
+        encode(&seq_s, &seq_v, &mut seq_w).unwrap();
+        assert_eq!(decode(&seq_s, &seq_w), seq_v);
+        assert_eq!(rank(&seq_s, &seq_v).unwrap(), 1 + 2 + 2);
+        assert_eq!(unrank(&seq_s, 5), seq_v);
+
+        let union_s = Shape::Bool.join(&Shape::Int { lo: 10, hi: 12 }).join(&sorted_map);
+        let mut u_w = vec![0u64; words(&union_s)];
+        encode(&union_s, &Value::Int(12), &mut u_w).unwrap();
+        assert_eq!(u_w[0], 1);
+        assert_eq!(u_w[1], 2);
+        assert!(u_w[2..].iter().all(|&w| w == 0));
+        assert_eq!(decode(&union_s, &u_w), Value::Int(12));
+        encode(&union_s, &sm_val, &mut u_w).unwrap();
+        assert_eq!(u_w[0], 2);
+        assert_eq!(&u_w[1..], sm_w.as_slice());
+        assert_eq!(decode(&union_s, &u_w), sm_val);
+
+        let fin_union = Shape::Bool.join(&Shape::Int { lo: 10, hi: 12 });
+        assert_eq!(rank(&fin_union, &Value::Int(12)).unwrap(), 4);
+        assert_eq!(unrank(&fin_union, 4), Value::Int(12));
+
+        // 6. Dyn & Ref round trip
+        let dyn_v = Value::Interval(1, 3);
+        encode(&Shape::Dyn, &dyn_v, &mut buf).unwrap();
+        assert_eq!(decode(&Shape::Dyn, &buf), dyn_v);
+
+        let store = crate::store::StoreRef::new(usize::MAX);
+        let ref_s = Shape::Ref(store);
+        encode(&ref_s, &sm_val, &mut buf).unwrap();
+        assert_eq!(decode(&ref_s, &buf), sm_val);
+    }
+
+    #[test]
+    fn oneshot_decode_skips_compound_universe_materialization() {
+        // A 1,024-element compound universe (sequences of length 0..=1023 over {1}):
+        // a sparse bitset set or dense map holding only rank 0 must decode without
+        // materializing the 1,023 absent sequences.
+        let seq_elem = Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 1 }), max_len: 1023 };
+        let sparse_set = Shape::Set { elem: Box::new(seq_elem), max_card: 1 };
+        let empty_seq = Value::tuple(vec![]);
+        let set_val = Value::set_from(vec![empty_seq]).unwrap();
+        let mut set_words = vec![0u64; words(&sparse_set)];
+        encode(&sparse_set, &set_val, &mut set_words).unwrap();
+        assert_eq!(set_words[0], 1);
+        assert!(set_words[1..].iter().all(|&w| w == 0));
+
+        // 1. Direct sparse bitset set: one-shot leaves element universe table uninitialized.
+        let set_node = LayoutNode::new(&sparse_set);
+        assert_eq!(set_node.decode_oneshot(&set_words), set_val);
+        assert!(!set_node.set_elem().unwrap().universe_cache_initialized());
+        assert_eq!(decode(&sparse_set, &set_words), set_val);
+        // SAFETY: `set_words` was produced by `encode` for `sparse_set`.
+        assert_eq!(unsafe { set_node.decode_unchecked_oneshot(&set_words) }, set_val);
+        assert!(!set_node.set_elem().unwrap().universe_cache_initialized());
+        // Control: reusable `LayoutNode::decode` still populates the cache.
+        assert_eq!(set_node.decode(&set_words), set_val);
+        assert!(set_node.set_elem().unwrap().universe_cache_initialized());
+
+        // 2. Sparse dense map with compound keys (1,024-element tuple universe)
+        //    + nested inside a Tuple: one-shot skips universe materialization recursively.
+        let tuple_key = Shape::Tuple(Arc::from([Shape::Int { lo: 1, hi: 32 }, Shape::Int { lo: 1, hi: 32 }]));
+        let sparse_map =
+            Shape::Map { key: Box::new(tuple_key), range: Box::new(Shape::Bool), max_card: 1, witness: FcnWitness::Enumerated };
+        assert!(matches!(MapRepr::of(&sparse_map), Some(MapRepr::Dense(_))));
+        let map_val = Value::fcn_with_dom(vec![(Value::tuple(vec![Value::Int(1), Value::Int(1)]), Value::TRUE)], FcnDom::Enumerated);
+        let nested = Shape::Tuple(Arc::from([sparse_map, sparse_set]));
+        let nested_val = Value::tuple(vec![map_val, set_val]);
+        let mut nested_words = vec![0u64; words(&nested)];
+        encode(&nested, &nested_val, &mut nested_words).unwrap();
+
+        let nested_node = LayoutNode::new(&nested);
+        assert_eq!(nested_node.decode_oneshot(&nested_words), nested_val);
+        assert!(!nested_node.product_child(0).unwrap().map_key_node().unwrap().universe_cache_initialized());
+        assert!(!nested_node.product_child(1).unwrap().set_elem().unwrap().universe_cache_initialized());
+        assert_eq!(decode(&nested, &nested_words), nested_val);
+        // SAFETY: `nested_words` was produced by `encode` for `nested`.
+        assert_eq!(unsafe { decode_unchecked(&nested, &nested_words) }, nested_val);
+    }
 }

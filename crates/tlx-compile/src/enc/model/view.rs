@@ -1,20 +1,43 @@
-//! VIEW fingerprinting plans: zero-copy variable-tuple projection or a
-//! compiled VIEW action into an extended layout slot.
+//! VIEW fingerprinting plans and evaluation: zero-copy variable-tuple
+//! projection or a compiled VIEW action into an extended layout slot, plus
+//! word and `Ref`-digest VIEW fingerprinting on `EncModel`.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
+use tlx_eval::env::Env;
+use tlx_eval::eval::Ctx;
 use tlx_eval::InterpModel;
 use tlx_layout::{Layout, Shape};
+use tlx_native::fp_words;
 use tlx_native::native::{NativeLib, OK};
+use tlx_runtime::ModelError;
 use tlx_sema::hir::DefId;
+use tlx_value::Value;
 
+use super::EncModel;
 use crate::enc::native;
 use crate::exec::fast;
 use crate::ir::{ActionFn, Stmt, Ty};
 use crate::lower::Lowerer;
 use crate::settings::Settings;
 use crate::types::Typing;
+
+thread_local! {
+    /// Scratch buffers of `EncModel::view_fp`: the extended state and the
+    /// VIEW's encoding.
+    static VIEW_BUF: RefCell<(Vec<u64>, Vec<u64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Borrow the thread-local VIEW output scratch buffer (shared with `sym_view`
+/// for direct projected-VIEW canonicalization without nested borrows).
+pub(super) fn with_view_out_buf<R>(f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
+    VIEW_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        f(&mut b.1)
+    })
+}
 
 /// Whether the declared `VIEW` is a bijective full-retention variable tuple
 /// (delegates to `InterpModel::view_is_bijective_tuple`).
@@ -273,5 +296,240 @@ impl CompiledView {
             return ok;
         }
         false
+    }
+}
+
+/// Result of interpreting a `VIEW` expression for fingerprinting.
+#[derive(Debug)]
+pub(super) enum ViewEncoded {
+    /// Encoded in the VIEW shape's layout (`len == node.words()`).
+    Words(Vec<u64>),
+    /// Out-of-layout VIEW in escape mode: hash `[u64::MAX, digest]` directly
+    /// without walking the VIEW shape's `SemFp` or `ProjectionOrbit`.
+    Digest(u64),
+}
+
+impl EncModel {
+    pub(super) fn hash_view_words(&self, v: &CompiledView, words: &[u64]) -> u64 {
+        if let Some(orbit) = &v.orbit {
+            return orbit.fingerprint(words);
+        }
+        match &self.sem {
+            Some(sem) => sem.fp_view(v.result_node(), words),
+            None => fp_words(words),
+        }
+    }
+
+    /// Fingerprint of the VIEW of the state `words`: zero-copy projection for
+    /// variable-tuple VIEWs, otherwise natively, else in the IR executor, else
+    /// in the interpreter (all produce the canonical encoding of the VIEW's
+    /// value).
+    pub(super) fn view_fp(&self, v: &View, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        match v {
+            View::Projected(p) => self.projected_view_fp(p, words, level),
+            View::Compiled(c) => self.compiled_view_fp(c, words, level),
+        }
+    }
+
+    /// Zero-copy fingerprint of a variable-tuple `VIEW` directly from the
+    /// retained variables' word slices, without compiling a `VIEW` action or
+    /// heap-allocating per-state buffers.
+    fn projected_view_fp(&self, p: &ProjectedView, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        if p.spans.len() == 1 && p.ref_offsets.is_empty() && p.witness_vars.is_empty() {
+            let slice = &words[p.spans[0].clone()];
+            if self.paranoid {
+                self.check_projected_view(p, words, level, slice)?;
+            }
+            return Ok(fp_words(slice));
+        }
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let out = &mut b.1;
+            out.clear();
+            if out.capacity() < p.words {
+                out.reserve(p.words - out.len());
+            }
+            for r in &p.spans {
+                out.extend_from_slice(&words[r.clone()]);
+            }
+            if !p.ref_offsets.is_empty() {
+                if let Some(store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {
+                    let pin = store.pin();
+                    for &off in &p.ref_offsets {
+                        out[off] = pin.digest(out[off]);
+                    }
+                }
+            }
+            for &(var, off) in &p.witness_vars {
+                self.layout.node(var).canonicalize_words(&mut out[off..]);
+            }
+            if self.paranoid {
+                self.check_projected_view(p, words, level, out)?;
+            }
+            Ok(fp_words(out))
+        })
+    }
+
+    fn compiled_view_fp(&self, v: &CompiledView, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        let has_store = self.value_store().is_some();
+        let skip_compiled = has_store && Self::transient_fallback();
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let (ext, out) = &mut *b;
+            ext.clear();
+            ext.extend_from_slice(words);
+            ext.resize(v.typing.layout.words, 0);
+            out.clear();
+            if has_store {
+                tlx_layout::store::clear_full_hit();
+            }
+            if !skip_compiled && v.compiled(&self.base, ext, level, out) {
+                if self.paranoid {
+                    self.check_compiled_view(v, words, level, out)?;
+                }
+            } else {
+                if !skip_compiled && has_store && tlx_layout::store::take_full_hit() {
+                    return Err(self.store_full_error());
+                }
+                match self.view_interpreted(v, words, level)? {
+                    ViewEncoded::Words(w) => *out = w,
+                    ViewEncoded::Digest(d) => return Ok(fp_words(&[u64::MAX, d])),
+                }
+            }
+            Ok(self.hash_view_words(v, out))
+        })
+    }
+
+    /// The VIEW fingerprint of decoded values. A VIEW result with `Ref`
+    /// positions is encoded with their semantic digests instead of interning
+    /// the permuted values, producing exactly the canonical words
+    /// `SemFp::fp_view` would hash for the handle encoding.
+    pub(super) fn view_values_fp(&self, v: &View, vals: &[Value], level: u32) -> Result<u64, ModelError> {
+        let v = match v {
+            View::Projected(p) => return self.projected_values_fp(p, vals, self.escape.is_some()),
+            View::Compiled(c) => c,
+        };
+        let digest_refs = self.sem.as_ref().is_some_and(|s| !s.view.is_empty()) && v.orbit.is_none();
+        if !digest_refs {
+            return match self.view_encoded(v, vals, level)? {
+                ViewEncoded::Words(w) => Ok(self.hash_view_words(v, &w)),
+                ViewEncoded::Digest(d) => Ok(fp_words(&[u64::MAX, d])),
+            };
+        }
+        let val = self.view_value(vals, level)?;
+        let node = v.result_node();
+        let mut out = vec![0u64; node.words()];
+        if node.encode_ref_digested(&val, &mut out).is_err() {
+            // The value does not fit its inferred shape (or escape mode is
+            // active): fall back to the ordinary encoder and its conventions.
+            return match self.view_encoded(v, vals, level)? {
+                ViewEncoded::Words(w) => Ok(self.hash_view_words(v, &w)),
+                ViewEncoded::Digest(d) => Ok(fp_words(&[u64::MAX, d])),
+            };
+        }
+        // The `Ref` positions already hold their semantic digests; only the
+        // trailing dynamic witness words remain to be canonicalized.
+        if node.has_dynamic_witness() {
+            node.canonicalize_words(&mut out);
+        }
+        Ok(fp_words(&out))
+    }
+
+    /// Canonical fingerprint of a projected variable-tuple `VIEW` from decoded
+    /// state values. Matches `projected_view_fp` bit-for-bit whenever every
+    /// retained variable fits its inline layout, and avoids interning `Ref`
+    /// handles into the value store. When `allow_outlier` is set (escape mode),
+    /// retained variables that do not fit inline carry their semantic digest in
+    /// a fixed suffix slot (`p.words + idx`).
+    pub(super) fn projected_values_fp(&self, p: &ProjectedView, vals: &[Value], allow_outlier: bool) -> Result<u64, ModelError> {
+        let mut out = vec![0u64; p.words + p.vars.len()];
+        let mut off = 0usize;
+        let mut outlier = false;
+        let store = self.sem.as_ref().and_then(|s| s.store.as_ref());
+        for (idx, &var) in p.vars.iter().enumerate() {
+            let node = self.layout.node(var);
+            let w = node.words();
+            let slot = &mut out[off..off + w];
+            let encoded = if allow_outlier {
+                let ok = node.encode_semantic(&vals[var], slot).is_ok();
+                if ok && !p.ref_offsets.is_empty() {
+                    if let Some(store) = store {
+                        let pin = store.pin();
+                        for &ro in &p.ref_offsets {
+                            if (off..off + w).contains(&ro) {
+                                out[ro] = pin.digest(out[ro]);
+                            }
+                        }
+                    }
+                }
+                ok
+            } else if node.encode_ref_digested(&vals[var], slot).is_ok() {
+                if node.has_dynamic_witness() {
+                    node.canonicalize_words(slot);
+                }
+                true
+            } else {
+                false
+            };
+            if !encoded {
+                if !allow_outlier {
+                    return Err(Self::record_miss(&self.miss, var, vals[var].clone()));
+                }
+                out[off..off + w].fill(0);
+                outlier = true;
+                out[p.words + idx] =
+                    tlx_layout::store::digest_of_value(&vals[var]).map_err(|x| ModelError::new(format!("escape VIEW: {x:?}")))?;
+            }
+            off += w;
+        }
+        if !outlier {
+            out.truncate(p.words);
+        }
+        Ok(fp_words(&out))
+    }
+
+    /// The VIEW's encoding computed by the interpreter; a value that does
+    /// not fit its shape is a layout miss of the VIEW definition (or, in
+    /// escape mode, a semantic encoding or outlier digest).
+    pub(super) fn view_interpreted(&self, v: &CompiledView, words: &[u64], level: u32) -> Result<ViewEncoded, ModelError> {
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        self.view_encoded(v, &vals, level)
+    }
+
+    /// Evaluate the VIEW expression on decoded state `vals`.
+    pub(super) fn view_value(&self, vals: &[Value], level: u32) -> Result<Value, ModelError> {
+        let e = self.base.view_expr().expect("VIEW");
+        self.base.ip.eval(e, &Env::default(), &Ctx::state(vals, level)).and_then(|x| Ok(x.normalize()?)).map_err(|e| {
+            // (A state whose VIEW fails counts as generated.)
+            self.base.count_generated();
+            self.base.error(e)
+        })
+    }
+
+    /// The VIEW of the decoded state `vals`, encoded in the VIEW's shape.
+    /// Shared by `view_interpreted` and the pressure path of `sym_view_fp`.
+    fn view_encoded(&self, v: &CompiledView, vals: &[Value], level: u32) -> Result<ViewEncoded, ModelError> {
+        let val = self.view_value(vals, level)?;
+        let node = v.result_node();
+        let mut out = vec![0u64; node.words()];
+        match node.encode(&val, &mut out) {
+            Ok(()) => Ok(ViewEncoded::Words(out)),
+            Err(m) if m.store_full => Err(self.store_full_error()),
+            Err(_) if self.escape.is_some() => {
+                if node.encode_semantic(&val, &mut out).is_ok() {
+                    Ok(ViewEncoded::Words(out))
+                } else {
+                    tlx_layout::store::digest_of_value(&val)
+                        .map(ViewEncoded::Digest)
+                        .map_err(|x| ModelError::new(format!("escape VIEW: {x:?}")))
+                }
+            }
+            Err(_) => match v.def {
+                Some(def) => Err(Self::record_miss(&self.def_miss, def, val)),
+                None => Err(ModelError::new("internal error: anonymous VIEW value does not fit its inferred shape")),
+            },
+        }
     }
 }

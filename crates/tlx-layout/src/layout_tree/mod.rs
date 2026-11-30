@@ -1,13 +1,13 @@
 //! Precomputed layout trees: a `Shape` compiled once into a `LayoutNode`
-//! that caches, at every node, what the `Shape`-based functions of `layout`
-//! recompute on each call (word sizes and offsets, cardinalities, bitset
-//! universes, ranking tables, union arm offsets).
+//! that caches word sizes and offsets, cardinalities, bitset universes,
+//! ranking tables, and union arm offsets.
 //!
-//! `LayoutNode::encode` / `decode` / `rank` / `unrank` produce exactly the
-//! same results as `layout::encode` / `decode` / `rank` / `unrank` on the
-//! node's shape (see the module docs of `layout` for the representation);
-//! they are used on the host's hot paths (interpreter fallbacks, VIEW,
-//! paranoid checks, trace printing, re-encoding).
+//! `LayoutNode` is the single implementation owner of canonical encoding,
+//! decoding, validation, and finite ranking/unranking (see the module docs
+//! of `layout` for the representation); the free functions in `layout`
+//! delegate directly to `LayoutNode::new(s)`. Precomputed nodes are used on
+//! the host's hot paths (interpreter fallbacks, VIEW, paranoid checks,
+//! trace printing, re-encoding).
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
@@ -162,6 +162,17 @@ enum SetRank {
 
 impl LayoutNode {
     pub fn new(s: &Shape) -> LayoutNode {
+        Self::new_impl::<true>(s)
+    }
+
+    /// Build a `LayoutNode` for one-shot codec/rank/unrank calls (`layout::*`)
+    /// without computing `OrderFacts` (avoids scanning atom universes and
+    /// function domains when ordering queries are never called).
+    pub(crate) fn new_codec(s: &Shape) -> LayoutNode {
+        Self::new_impl::<false>(s)
+    }
+
+    fn new_impl<const WITH_ORDER: bool>(s: &Shape) -> LayoutNode {
         let card = s.cardinality();
         let has_dynamic_witness = s.has_dynamic_witness();
         let (words, kind) = match s {
@@ -172,11 +183,11 @@ impl LayoutNode {
             Shape::Dyn => (1, Kind::Dyn),
             Shape::Ref(store) => (1, Kind::Ref(store.clone())),
             Shape::Set { elem, max_card } => {
-                let elem = Box::new(LayoutNode::new(elem));
+                let elem = Box::new(LayoutNode::new_impl::<WITH_ORDER>(elem));
                 let bitset = elem.card.filter(|&n| n <= MAX_BITSET_UNIVERSE);
                 let words = match bitset {
                     Some(n) => n.div_ceil(64) as usize,
-                    None => 1 + max_card * elem.words,
+                    None => 1usize.saturating_add(max_card.saturating_mul(elem.words)),
                 };
                 let rank = match (card, elem.card) {
                     (Some(_), Some(n)) if *max_card as u64 >= n => SetRank::Mask,
@@ -196,15 +207,15 @@ impl LayoutNode {
             }
             Shape::Fcn { dom, range: range_shape, witness, key_variants } => {
                 let slot = SlotLayout::of(range_shape);
-                let range = Box::new(LayoutNode::new(range_shape));
+                let range = Box::new(LayoutNode::new_impl::<WITH_ORDER>(range_shape));
                 (
                     slot.array_words(dom.len()) + witness.extra_words() + key_variants.len(),
                     Kind::Fcn { dom: dom.clone(), range, slot, witness: *witness, key_variants: key_variants.clone() },
                 )
             }
             Shape::Map { key: key_shape, range: range_shape, max_card, witness } => {
-                let key = Box::new(LayoutNode::new(key_shape));
-                let range = Box::new(LayoutNode::new(range_shape));
+                let key = Box::new(LayoutNode::new_impl::<WITH_ORDER>(key_shape));
+                let range = Box::new(LayoutNode::new_impl::<WITH_ORDER>(range_shape));
                 match dense_map_dims(key_shape, range_shape, *witness) {
                     Some(dims) => {
                         let universe = dims.universe as u64;
@@ -224,17 +235,18 @@ impl LayoutNode {
             }
             Shape::Record(fs) => {
                 let fl = FieldLayout::of_shapes(fs.iter().map(|(_, f)| f));
-                let fields: Box<[_]> = fs.iter().zip(fl.locs.iter()).map(|((k, f), &loc)| (*k, LayoutNode::new(f), loc)).collect();
+                let fields: Box<[_]> =
+                    fs.iter().zip(fl.locs.iter()).map(|((k, f), &loc)| (*k, LayoutNode::new_impl::<WITH_ORDER>(f), loc)).collect();
                 (fl.words, Kind::Record { fields, bit_words: fl.bit_words })
             }
             Shape::Tuple(es) => {
                 let fl = FieldLayout::of_shapes(es.iter());
-                let elems: Box<[_]> = es.iter().zip(fl.locs.iter()).map(|(e, &loc)| (LayoutNode::new(e), loc)).collect();
+                let elems: Box<[_]> = es.iter().zip(fl.locs.iter()).map(|(e, &loc)| (LayoutNode::new_impl::<WITH_ORDER>(e), loc)).collect();
                 (fl.words, Kind::Tuple { elems, bit_words: fl.bit_words })
             }
             Shape::Seq { elem: elem_shape, max_len } => {
                 let slot = SlotLayout::of(elem_shape);
-                let elem = Box::new(LayoutNode::new(elem_shape));
+                let elem = Box::new(LayoutNode::new_impl::<WITH_ORDER>(elem_shape));
                 let shorter = card.map(|_| {
                     let c = elem.card.unwrap();
                     let mut acc = 0u64;
@@ -251,7 +263,7 @@ impl LayoutNode {
                 (1usize.saturating_add(slot.array_words(*max_len)), Kind::Seq { elem, max_len: *max_len, slot, shorter })
             }
             Shape::Union(arms) => {
-                let arms: Box<[LayoutNode]> = arms.iter().map(LayoutNode::new).collect();
+                let arms: Box<[LayoutNode]> = arms.iter().map(LayoutNode::new_impl::<WITH_ORDER>).collect();
                 let words = 1 + arms.iter().map(|a| a.words).max().unwrap_or(0);
                 let base = card.map(|_| {
                     let mut acc = 0u64;
@@ -266,7 +278,18 @@ impl LayoutNode {
                 (words, Kind::Union { arms, base })
             }
         };
-        let order = order::OrderFacts::of(&kind, card);
+        let order = if WITH_ORDER {
+            order::OrderFacts::of(&kind, card)
+        } else {
+            order::OrderFacts {
+                raw_word_order: false,
+                rank_in_tlc_order: false,
+                orbit_cmp_safe: false,
+                orbit_cmp_safe_modulo_ref: false,
+                has_dyn: false,
+                has_ref: false,
+            }
+        };
         LayoutNode { words, card, has_dynamic_witness, order, kind, values: OnceLock::new() }
     }
 
@@ -434,6 +457,23 @@ impl LayoutNode {
             Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => self.unrank_finite(r),
             _ => self.values.get_or_init(|| (0..self.card.unwrap()).map(|i| self.unrank_finite(i)).collect())[r as usize].clone(),
         }
+    }
+
+    /// Decode rank `r` of a bitset/map-key universe: uses the cached table
+    /// when `CACHE_UNIVERSE` is set (reusable `LayoutNode::decode`), or unranks
+    /// only this rank on demand when false (one-shot `layout::decode`).
+    #[inline]
+    fn decode_universe_value<const CACHE_UNIVERSE: bool>(&self, r: u64) -> Value {
+        if CACHE_UNIVERSE {
+            self.universe_value(r)
+        } else {
+            self.unrank_finite(r)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn universe_cache_initialized(&self) -> bool {
+        self.values.get().is_some()
     }
 
     /// The element node of a set shape.
@@ -664,7 +704,7 @@ impl LayoutNode {
                         let kw = dims.key_words;
                         if len > 0 {
                             if kw == 0 {
-                                return Err(Miss::new(v).under("DOMAIN"));
+                                for_each_pair(v, |k, _| Err(Miss::new(k).under("DOMAIN")))?;
                             }
                             let mut buf = vec![0u64; len * ew];
                             let mut i = 0usize;
@@ -758,6 +798,16 @@ impl LayoutNode {
         // SAFETY: validation checks all active Dyn payloads and synchronizes
         // with their writers; other reads use checked Rust indexing.
         unsafe { self.decode_unchecked(words) }
+    }
+
+    /// Decode raw words in one shot, validating every active handle first
+    /// without materializing reusable compound universe tables (used by
+    /// `layout::decode`).
+    pub(crate) fn decode_oneshot(&self, words: &[u64]) -> Value {
+        self.validate_words(words).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: validation checks all active Dyn payloads and synchronizes
+        // with their writers; other reads use checked Rust indexing.
+        unsafe { self.decode_unchecked_oneshot(words) }
     }
 
     /// Validate the word layout, scalar ranges, bitfield padding and every
@@ -973,14 +1023,14 @@ impl LayoutNode {
     }
 
     #[inline]
-    unsafe fn decode_loc_unchecked(&self, words: &[u64], loc: FieldLoc) -> Value {
+    unsafe fn decode_loc_unchecked<const CACHE_UNIVERSE: bool>(&self, words: &[u64], loc: FieldLoc) -> Value {
         // SAFETY: `loc` selects an active child within `words`, upholding `decode_unchecked`'s contract.
         unsafe {
             match loc {
-                FieldLoc::Words(o) => self.decode_unchecked(&words[o..]),
+                FieldLoc::Words(o) => self.decode_unchecked_impl::<CACHE_UNIVERSE>(&words[o..]),
                 FieldLoc::Bits(pos) => {
                     let tmp = [pos.extract(words)];
-                    self.decode_unchecked(&tmp)
+                    self.decode_unchecked_impl::<CACHE_UNIVERSE>(&tmp)
                 }
             }
         }
@@ -992,6 +1042,21 @@ impl LayoutNode {
     /// The words must encode a value of this node's shape. Every Dyn handle
     /// must satisfy `dynval::lookup_unchecked`'s publication contract.
     pub unsafe fn decode_unchecked(&self, words: &[u64]) -> Value {
+        // SAFETY: caller upholds `decode_unchecked`'s valid-encoding and Dyn publication contract.
+        unsafe { self.decode_unchecked_impl::<true>(words) }
+    }
+
+    /// Decode a trusted encoding in one shot without materializing reusable
+    /// compound universe tables (used by `layout::decode_unchecked`).
+    ///
+    /// # Safety
+    /// Same contract as [`Self::decode_unchecked`].
+    pub(crate) unsafe fn decode_unchecked_oneshot(&self, words: &[u64]) -> Value {
+        // SAFETY: caller upholds `decode_unchecked`'s valid-encoding and Dyn publication contract.
+        unsafe { self.decode_unchecked_impl::<false>(words) }
+    }
+
+    unsafe fn decode_unchecked_impl<const CACHE_UNIVERSE: bool>(&self, words: &[u64]) -> Value {
         // SAFETY: child slices use this node's offsets and the caller
         // guarantees all active payloads, including Dyn handles, are valid.
         unsafe {
@@ -1008,13 +1073,13 @@ impl LayoutNode {
                             while bits != 0 {
                                 let b = bits.trailing_zeros() as u64;
                                 bits &= bits - 1;
-                                es.push(elem.universe_value(wi as u64 * 64 + b));
+                                es.push(elem.decode_universe_value::<CACHE_UNIVERSE>(wi as u64 * 64 + b));
                             }
                         }
                     } else {
                         let ew = elem.words;
                         let len = words[0] as usize;
-                        es.extend((0..len).map(|i| elem.decode_unchecked(&words[1 + i * ew..])));
+                        es.extend((0..len).map(|i| elem.decode_unchecked_impl::<CACHE_UNIVERSE>(&words[1 + i * ew..])));
                     }
                     sorted_set(es)
                 }
@@ -1025,7 +1090,7 @@ impl LayoutNode {
                     let pairs: Vec<(Value, Value)> = (0..dom.len())
                         .map(|i| {
                             let key = fcn_key_at(dom, key_variants, &mut kv_slot, i, |slot_i, _| words[kv_base + slot_i] as usize).clone();
-                            (key, range.decode_loc_unchecked(words, slot.loc(0, i)))
+                            (key, range.decode_loc_unchecked::<CACHE_UNIVERSE>(words, slot.loc(0, i)))
                         })
                         .collect();
                     witness.decode_fcn(pairs, || words[payload_words])
@@ -1040,7 +1105,10 @@ impl LayoutNode {
                                 let r = wi as u64 * 64 + m.trailing_zeros() as u64;
                                 m &= m - 1;
                                 if r < *universe {
-                                    pairs.push((key.universe_value(r), range.decode_loc_unchecked(words, dims.slot_loc(r as usize))));
+                                    pairs.push((
+                                        key.decode_universe_value::<CACHE_UNIVERSE>(r),
+                                        range.decode_loc_unchecked::<CACHE_UNIVERSE>(words, dims.slot_loc(r as usize)),
+                                    ));
                                 }
                             }
                         }
@@ -1050,7 +1118,10 @@ impl LayoutNode {
                         let len = words[0] as usize;
                         let mut pairs: Vec<(Value, Value)> = (0..len)
                             .map(|i| {
-                                (key.decode_unchecked(&words[dims.key_offset(i)..]), range.decode_unchecked(&words[dims.val_offset(i)..]))
+                                (
+                                    key.decode_unchecked_impl::<CACHE_UNIVERSE>(&words[dims.key_offset(i)..]),
+                                    range.decode_unchecked_impl::<CACHE_UNIVERSE>(&words[dims.val_offset(i)..]),
+                                )
                             })
                             .collect();
                         if !pairs.windows(2).all(|w| w[0].0 < w[1].0) {
@@ -1059,20 +1130,24 @@ impl LayoutNode {
                         witness.decode_map(pairs, || words[dims.words()])
                     }
                 },
-                Kind::Record { fields: fs, .. } => Value::Record(fs.iter().map(|f| (f.0, f.1.decode_loc_unchecked(words, f.2))).collect()),
-                Kind::Tuple { elems: ss, .. } => Value::Tuple(ss.iter().map(|s| s.0.decode_loc_unchecked(words, s.1)).collect()),
+                Kind::Record { fields: fs, .. } => {
+                    Value::Record(fs.iter().map(|f| (f.0, f.1.decode_loc_unchecked::<CACHE_UNIVERSE>(words, f.2))).collect())
+                }
+                Kind::Tuple { elems: ss, .. } => {
+                    Value::Tuple(ss.iter().map(|s| s.0.decode_loc_unchecked::<CACHE_UNIVERSE>(words, s.1)).collect())
+                }
                 Kind::Seq { elem, slot, .. } => {
                     let len = words[0] as usize;
-                    Value::Tuple((0..len).map(|i| elem.decode_loc_unchecked(words, slot.loc(1, i))).collect())
+                    Value::Tuple((0..len).map(|i| elem.decode_loc_unchecked::<CACHE_UNIVERSE>(words, slot.loc(1, i))).collect())
                 }
-                Kind::Union { arms, .. } => arms[words[0] as usize].decode_unchecked(&words[1..]),
+                Kind::Union { arms, .. } => arms[words[0] as usize].decode_unchecked_impl::<CACHE_UNIVERSE>(&words[1..]),
                 Kind::Dyn => dynval::lookup_unchecked(words[0]),
                 Kind::Ref(store) => store.thaw_slot(words[0]),
             }
         }
     }
 
-    /// Rank of `v` within the finite universe of this shape (as
+    /// Rank of `v` within the finite universe of this shape (see
     /// `layout::rank`).
     pub fn rank(&self, v: &Value) -> Result<u64, Miss> {
         if self.card.is_none() {
@@ -1080,12 +1155,18 @@ impl LayoutNode {
             m.path.push_str("<shape has no finite universe>");
             return Err(m);
         }
-        self.rank_finite(v)
+        self.rank_finite_impl::<false>(v)
     }
 
-    /// `rank` for a shape whose cardinality is known to fit in u64.
-    fn rank_finite(&self, v: &Value) -> Result<u64, Miss> {
-        self.rank_finite_impl::<false>(v)
+    /// Rank of `v` within the finite universe of this shape, ignoring
+    /// function-domain construction witnesses (see `layout::rank_semantic`).
+    pub fn rank_semantic(&self, v: &Value) -> Result<u64, Miss> {
+        if self.card.is_none() {
+            let mut m = Miss::new(v);
+            m.path.push_str("<shape has no finite universe>");
+            return Err(m);
+        }
+        self.rank_finite_impl::<true>(v)
     }
 
     fn rank_finite_impl<const SEMANTIC: bool>(&self, v: &Value) -> Result<u64, Miss> {
