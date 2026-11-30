@@ -74,11 +74,19 @@ counted) and the budget uses `max(accounted, RSS)`.
 
 Details that matter:
 
-- The evaluation caches (interpreter fallback memo and region memo of mixed mode, `exec/memo.rs`) get a
-  quota of budget/8 split over the workers (`cache_mem.rs`); `TLX_MEMO_MB` is the total over all threads.
-  Each thread's table starts at 1024 slots and doubles as it fills (up to `TLX_MEMO_SLOTS`), so a search
-  that memoizes little does not touch a full table per thread. Under pressure the quota is halved and a
-  thread clears its table when it exceeds it.
+- The evaluation caches — the interpreter fallback memo and region memo of mixed mode (`exec/memo.rs`),
+  the interpreter's own memo of constant-level operator applications (`memo.rs`), and its cache of
+  read-only external inputs (`builtins.rs`) — get a quota of budget/8 split over the workers
+  (`cache_mem.rs`); `TLX_MEMO_MB` sizes the mixed-mode tables (the total over all threads). Each
+  mixed-mode table starts at 1024 slots and doubles as it fills (up to `TLX_MEMO_SLOTS`), so a search
+  that memoizes little does not touch a full table per thread. Every cache estimates the bytes it
+  retains and publishes them, so they count against the budget and appear in `-stats`. The
+  interpreter's memo and read-only input cache enforce one shared allowance: an admission is rejected
+  (after dropping the admitting cache) if the `cache_mem` gauge plus the new entry would exceed it.
+  Those two caches publish their exact size on each change, so the check is exact between them; peers
+  such as the mixed-mode tables publish in 1 MiB steps and bound their own admissions by
+  `thread_budget()`. Under pressure the quota is halved and a thread drops a cache that exceeds it on
+  the next access (a hit included).
 - Representative candidates buffered by workers for VIEW/SYMMETRY (design.md §7.3,
   `explore/order/`) are held until the level is resolved, i.e. a whole level of new states. With a
   state codec (compiled tier) each worker keeps them XOR-varint encoded against the previous candidate,

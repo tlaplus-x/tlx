@@ -13,14 +13,15 @@ mod run;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tlx_front::cfg::Config;
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::*;
 use tlx_sema::Program;
-use tlx_value::{Sym, Value};
+use tlx_value::Value;
 
+use crate::builtins::InputCache;
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
 use crate::eval::Ctx;
@@ -112,11 +113,12 @@ pub struct Interp {
     pub(crate) let_cacheable: Vec<bool>,
     /// Values of the `def_const` definitions, computed on first use.
     pub(crate) const_cache: Vec<OnceLock<EResult<Value>>>,
-    /// Single-path read-only external inputs already read, by
-    /// `(builtin, path)`: when `inputs_immutable`, the program never changes
-    /// a file, so a path reads to the same value for the whole run
-    /// (`builtin_values`).
-    pub(crate) input_cache: Mutex<HashMap<(Builtin, Sym), Value>>,
+    /// Read-only external inputs already read, by `(builtin, arguments)`:
+    /// when `inputs_immutable`, the program never changes a file, so the same
+    /// arguments read to the same value for the whole run (`builtin_values`).
+    /// The cache bounds and publishes its bytes with the evaluation caches'
+    /// allowance (`tlx_runtime::cache_mem`).
+    pub(crate) input_cache: RwLock<InputCache>,
     /// No definition or constant of the program can write a file or run a
     /// command (`Builtin::mutates_inputs`), so `Builtin::is_read_only_input`
     /// applications are constant-level and are read once per path.
@@ -332,7 +334,7 @@ impl Interp {
             def_effectful_strict: Vec::new(),
             def_memo: Vec::new(),
             const_cache: Vec::new(),
-            input_cache: Mutex::new(HashMap::new()),
+            input_cache: RwLock::new(InputCache::default()),
             inputs_immutable: false,
             closed_bounds: Default::default(),
             constant_defns,
