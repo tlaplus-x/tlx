@@ -150,27 +150,15 @@ fn prerun_shapes_inner(
         observed: AtomicUsize::new(0),
         last_miss: AtomicUsize::new(0),
         last_miss_at: AtomicU64::new(0),
-        clock_stopped: AtomicBool::new(false),
     };
-    let within = |n: usize| chooser.stop_reason(n, max_states, deadline).is_none();
+    let within = |n: usize| n < max_states && Instant::now() < deadline && !chooser.settled();
+    let mut obs = Observed { watch: Watch::new(base, defs), chosen: None };
     if faithful {
-        // (The faithful pre-run is a one-worker search: a sequential
-        // pre-run.)
-        let obs = Observed::new(Watch::new(base, defs), true);
         let reuse = search.filter(|o| reuse_ok(base, o));
         let continue_on_violation = search.is_some_and(|o| o.continue_on_violation);
         let live = live_makes_strings(base, &strings);
         return faithful_prerun(base, &chooser, obs, max_states, &within, hints, reuse, live, continue_on_violation);
     }
-    // (One thread when volatile builtins run, or for the random walks
-    // after it: the walks follow the sequential pre-run.)
-    let mut threads = budget.workers.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    if budget.walk_depth > 0 || search_is_volatile(base) {
-        threads = 1;
-    }
-    // (Checkpoints: only a sequential BFS, never the random walks of a
-    // simulation.)
-    let mut obs = Observed::new(Watch::new(base, defs), threads <= 1 && budget.walk_depth == 0);
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
     let mut inits = Vec::new();
@@ -186,19 +174,20 @@ fn prerun_shapes_inner(
         // the search starts with them.
         seen.len() < max_states
     })?;
-    // (A checkpoint must hold every initial state.)
-    obs.inits = seen.len();
     // Like the search: every generated state is encoded (so observed), but
     // only states satisfying the CONSTRAINTs are expanded, and transitions
     // violating an ACTION_CONSTRAINT are dropped (their targets observed).
+    // (One thread when volatile builtins run, or for the random walks
+    // after it: the walks follow the sequential pre-run.)
+    let mut threads = budget.workers.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    if budget.walk_depth > 0 || search_is_volatile(base) {
+        threads = 1;
+    }
     let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
     if !errored && budget.walk_depth > 0 {
         random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
     }
     let settled = !errored && chooser.settled() && rest;
-    // (A clock stop is recorded by `within`; an exhausted or errored
-    // pre-run observed all it reports.)
-    let states = if errored { states } else { obs.quantize(&chooser, states, settled) };
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
 }
 
@@ -260,15 +249,13 @@ fn faithful_prerun<'a>(
         let obs = watcher.obs.into_inner().unwrap();
         return Ok(result(&obs.watch, hints, &chooser.bounds, r.stats.distinct as usize, false));
     }
-    let mut obs = watcher.obs.into_inner().unwrap();
+    let obs = watcher.obs.into_inner().unwrap();
     // Settled: the layout settled and the search stopped with states left
     // beyond the next one it would have expanded (as the sequential BFS
     // the pre-run was, which took that one from its queue before it
     // stopped).
     let settled = chooser.settled() && r.stats.left >= 2;
-    // (Not if it exhausted the state space: `chooser` sees no clock stop.)
-    let states = obs.quantize(chooser, r.stats.distinct as usize, settled);
-    Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
+    Ok(result(&obs.watch, hints, &chooser.bounds, r.stats.distinct as usize, settled))
 }
 
 /// Watches the faithful pre-run (`faithful_prerun`).
@@ -309,13 +296,8 @@ impl SearchObserver<State> for Faithful<'_, '_> {
     /// The states the search checks: those it finds, and those outside the
     /// model (CONSTRAINT, ACTION_CONSTRAINT) every time they are generated
     /// (all are encoded by the compiled search).
-    fn on_new_state(&self, s: &State, _fp: u64, depth: u32, _parent: Option<u64>) {
-        let mut obs = self.obs.lock().unwrap();
-        obs.state(self.chooser, &s.vals);
-        if depth <= 1 {
-            // (An initial state: a checkpoint must hold every one of them.)
-            obs.inits = self.chooser.observed.load(Ordering::Relaxed);
-        }
+    fn on_new_state(&self, s: &State, _fp: u64, _depth: u32, _parent: Option<u64>) {
+        self.obs.lock().unwrap().state(self.chooser, &s.vals);
     }
 
     fn stop(&self, init: bool, distinct: u64) -> bool {
@@ -395,53 +377,6 @@ impl<'a> Watch<'a> {
             _ => None,
         };
     }
-
-    /// What was observed so far, for a `Checkpoint`.
-    fn checkpoint(&self, at_states: usize) -> Checkpoint {
-        Checkpoint {
-            at_states,
-            vars: self.vars.clone(),
-            probe: self.probe.obs.clone(),
-            failed: self.probe.failed.clone(),
-            view_parts: self.probe.view_parts.clone(),
-        }
-    }
-
-    /// Drop the observations made after checkpoint `c` (its clock-stopped
-    /// tail). The values of the definitions observed last are not restored:
-    /// they only decide whether such a state fits the layout chosen so far,
-    /// and no state is observed after this.
-    fn restore(&mut self, c: Checkpoint) {
-        self.vars = c.vars;
-        self.probe.obs = c.probe;
-        self.probe.failed = c.failed;
-        self.probe.view_parts = c.view_parts;
-    }
-}
-
-/// The observations of a sequential pre-run at one of the deterministic
-/// state-count milestones (`milestone`): what the pre-run reports when a
-/// clock, not a bound, ends it (see `Observed::quantize`).
-///
-/// A clock stop leaves the pre-run with as many states as the scheduler let
-/// it observe within the time budget. The observed state count feeds
-/// continuous headroom (`tlx-layout`'s `widen_int` and `grow_len`), which
-/// changes the generated model and so the native-code cache slot: small
-/// timing differences make back-to-back runs compile instead of reusing the
-/// cached library. Reporting the latest milestone instead makes the shapes a
-/// function of the state space alone: every run that stops after the same
-/// milestone and before the next one reports the same shapes. The price is
-/// that those shapes come from an earlier prefix of the search — an
-/// under-approximation only: a value outside them is a layout miss, which
-/// widens the layout and resumes.
-struct Checkpoint {
-    /// States observed at the checkpoint (as `Chooser::observed` counts
-    /// them).
-    at_states: usize,
-    vars: Observer,
-    probe: Observer,
-    failed: Vec<bool>,
-    view_parts: Option<(usize, Observer)>,
 }
 
 fn join_into(a: &mut Observer, b: &Observer) {
@@ -468,9 +403,6 @@ struct Chooser<'a> {
     last_miss: AtomicUsize,
     /// When that state was observed (CPU nanoseconds since `start_cpu`).
     last_miss_at: AtomicU64,
-    /// A clock, not a deterministic bound, stopped the pre-run (see
-    /// `stop_reason` and `Checkpoint`).
-    clock_stopped: AtomicBool,
 }
 
 /// A layout that has fit for at least `SETTLE_TIME` of CPU time and at least
@@ -487,50 +419,19 @@ struct Chooser<'a> {
 /// (states observed scale with it).
 const SETTLE_TIME: Duration = Duration::from_millis(50);
 
-/// Why a pre-run's `within` stops it (see `Chooser::stop_reason`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
-    /// A deterministic bound: the state budget or enough states observed.
-    Bound,
-    /// A clock: the wall deadline or `SETTLE_TIME` (`Checkpoint`).
-    Clock,
-}
-
-/// Why the settle rule lets the pre-run stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Settle {
-    /// Not yet.
-    No,
-    /// Deterministically: `n >= (3 * last).max(last + settle)`.
-    States,
-    /// On CPU time: `SETTLE_TIME.max(2 * found)` since the last miss.
-    Clock,
-}
-
-impl Settle {
-    fn settled(self) -> bool {
-        self != Settle::No
-    }
-}
-
 /// The settle rule: whether the pre-run that observed `n` states (the last
 /// one that did not fit the layout chosen from those before it was number
-/// `last`, observed `found` into the pre-run), `now` into it, may stop, and
-/// whether by count or by a clock. Times are CPU times (see `SETTLE_TIME`).
-/// A pure function so that a test can scale them, as a loaded machine does
-/// to wall times.
-fn settle_rule(settle: usize, n: usize, last: usize, found: Duration, now: Duration) -> Settle {
+/// `last`, observed `found` into the pre-run), `now` into it, may stop.
+/// Times are CPU times (see `SETTLE_TIME`). A pure function so that a test
+/// can scale them, as a loaded machine does to wall times.
+fn settle_rule(settle: usize, n: usize, last: usize, found: Duration, now: Duration) -> bool {
     if settle == 0 || n < last + settle / 4 {
-        return Settle::No;
+        return false;
     }
     if n >= (3 * last).max(last + settle) {
-        return Settle::States;
+        return true;
     }
-    if now.saturating_sub(found) >= SETTLE_TIME.max(2 * found) {
-        Settle::Clock
-    } else {
-        Settle::No
-    }
+    now.saturating_sub(found) >= SETTLE_TIME.max(2 * found)
 }
 
 impl Chooser<'_> {
@@ -547,55 +448,9 @@ impl Chooser<'_> {
     }
 
     fn settled(&self) -> bool {
-        self.settle().settled()
-    }
-
-    /// The settle rule's verdict at process CPU time `cpu` into the pre-run
-    /// (see `settle_rule`; a test passes the time explicitly rather than
-    /// relying on how much CPU time the test process has used).
-    fn settle_at(&self, cpu: Duration) -> Settle {
         let (n, last) = (self.observed.load(Ordering::Relaxed), self.last_miss.load(Ordering::Relaxed));
         let found = Duration::from_nanos(self.last_miss_at.load(Ordering::Relaxed));
-        settle_rule(self.settle, n, last, found, cpu)
-    }
-
-    /// The settle rule's verdict at the pre-run's CPU time.
-    fn settle(&self) -> Settle {
-        self.settle_at(self.cpu())
-    }
-
-    /// Whether a clock stopped the pre-run (see `stop_reason`): its
-    /// observations after the last checkpoint depend on scheduling.
-    fn clock_stopped(&self) -> bool {
-        self.clock_stopped.load(Ordering::Relaxed)
-    }
-
-    /// Why the pre-run stops at `n` observed states, if it does: the state
-    /// budget or the settle rule by count (deterministic bounds), or the
-    /// wall deadline or the settle rule by CPU time (clocks, which is
-    /// recorded).
-    fn stop_reason(&self, n: usize, max_states: usize, deadline: Instant) -> Option<Stop> {
-        self.stop_reason_at(n, max_states, deadline, self.cpu())
-    }
-
-    /// `stop_reason` at process CPU time `cpu` into the pre-run (see
-    /// `settle_at`).
-    fn stop_reason_at(&self, n: usize, max_states: usize, deadline: Instant, cpu: Duration) -> Option<Stop> {
-        if n >= max_states {
-            return Some(Stop::Bound);
-        }
-        if Instant::now() >= deadline {
-            self.clock_stopped.store(true, Ordering::Relaxed);
-            return Some(Stop::Clock);
-        }
-        match self.settle_at(cpu) {
-            Settle::No => None,
-            Settle::States => Some(Stop::Bound),
-            Settle::Clock => {
-                self.clock_stopped.store(true, Ordering::Relaxed);
-                Some(Stop::Clock)
-            }
-        }
+        settle_rule(self.settle, n, last, found, self.cpu())
     }
 
     /// Count a state observed by `w` (values `vals`): whether it did not fit
@@ -622,28 +477,9 @@ impl Chooser<'_> {
 struct Observed<'a> {
     watch: Watch<'a>,
     chosen: Option<Chosen>,
-    /// Record deterministic checkpoints (`Checkpoint`): a sequential BFS,
-    /// not a parallel one nor the random walks of a simulation.
-    checkpoints: bool,
-    /// The latest checkpoint.
-    last_checkpoint: Option<Checkpoint>,
-    /// States observed when the last initial state was: a checkpoint must
-    /// hold every initial state.
-    inits: usize,
 }
 
-impl<'a> Observed<'a> {
-    /// An empty observation of `watch` (`checkpoints`: see the field).
-    fn new(watch: Watch<'a>, checkpoints: bool) -> Observed<'a> {
-        Observed { watch, chosen: None, checkpoints, last_checkpoint: None, inits: 0 }
-    }
-
-    /// A worker's observation of one level, from `chosen` (never a
-    /// checkpoint: a level is not observed in a deterministic order).
-    fn worker(watch: Watch<'a>, chosen: Option<Chosen>) -> Observed<'a> {
-        Observed { watch, chosen, checkpoints: false, last_checkpoint: None, inits: 0 }
-    }
-
+impl Observed<'_> {
     /// Observe a state: whether it changed a shape (with `settle`: whether
     /// it did not fit the layout chosen so far, which is then chosen anew).
     fn state(&mut self, chooser: &Chooser, vals: &[Value]) -> bool {
@@ -651,49 +487,8 @@ impl<'a> Observed<'a> {
         if miss && chooser.settle > 0 {
             self.chosen = Some(chooser.choose(&self.watch));
         }
-        if self.checkpoints {
-            let n = chooser.observed.load(Ordering::Relaxed);
-            if milestone(n) {
-                self.last_checkpoint = Some(self.watch.checkpoint(n));
-            }
-        }
         miss
     }
-
-    /// Report the observations of the last deterministic checkpoint instead
-    /// of the clock-stopped tail, returning the number of states to report
-    /// (`states` otherwise). Only when a clock, not a deterministic bound,
-    /// ended the pre-run (`Chooser::clock_stopped`), the checkpoint holds
-    /// every initial state and, if the pre-run settled, the states that
-    /// settled the layout (see `Checkpoint`).
-    fn quantize(&mut self, chooser: &Chooser, states: usize, settled: bool) -> usize {
-        if !self.checkpoints || !chooser.clock_stopped() {
-            return states;
-        }
-        let Some(c) = self.last_checkpoint.take() else { return states };
-        let at = c.at_states;
-        // (The settle rule's own preconditions, `settle_rule`: what settled
-        // the layout must be in the reported prefix.)
-        let before_settling = settled && {
-            let last = chooser.last_miss.load(Ordering::Relaxed);
-            at < last || at < last.saturating_add(chooser.settle / 4)
-        };
-        if at < self.inits || before_settling {
-            return states;
-        }
-        self.watch.restore(c);
-        at
-    }
-}
-
-/// Whether a sequential pre-run has observed exactly `n` states at a
-/// deterministic checkpoint: a power of two, or — from 48 on — the midpoint
-/// to the next one (`3 * 2^(k - 1)`: 48, 96, 192, ...), about 30
-/// checkpoints over the first 10,000 states. The smallest counts are not
-/// quantized (the shapes grow fast there) and the spacing doubles with the
-/// count, as the headroom does.
-fn milestone(n: usize) -> bool {
-    n.is_power_of_two() || (n >= 48 && n.is_multiple_of(3) && (n / 3).is_power_of_two())
 }
 
 /// Whether the search evaluates volatile builtins (`Builtin::is_volatile`:
@@ -897,12 +692,12 @@ fn generation_bfs<'a>(
             let (out, miss, halted) = expand(&tlx_base::par::Abort::new(), obs);
             vec![(out, None, miss, halted)]
         } else if n <= 1 {
-            let mut o = Observed::worker(obs.watch.fresh(), chosen);
+            let mut o = Observed { watch: obs.watch.fresh(), chosen };
             let (out, miss, halted) = expand(&tlx_base::par::Abort::new(), &mut o);
             vec![(out, Some(o.watch), miss, halted)]
         } else {
             let pool = tlx_base::par::Pool { threads: n, stack: tlx_base::par::Stack::Eval };
-            pool.map_owned((0..n).map(|_| Observed::worker(obs.watch.fresh(), chosen.clone())).collect(), |abort, mut o| {
+            pool.map_owned((0..n).map(|_| Observed { watch: obs.watch.fresh(), chosen: chosen.clone() }).collect(), |abort, mut o| {
                 let (out, miss, halted) = expand(abort, &mut o);
                 Ok::<_, std::convert::Infallible>((out, Some(o.watch), miss, halted))
             })
@@ -1019,7 +814,7 @@ fn collect_bounds(base: &InterpModel, e: &hir::Expr, depth: usize, out: &mut Vec
 /// once anyway) and set constructors over them, without nondeterministic or
 /// side-effecting builtins. (Lazy sets such as `SUBSET S` and `[S -> T]` are
 /// not enumerated by evaluating them.)
-pub(super) fn const_set_expr(base: &InterpModel, e: &hir::Expr, depth: usize) -> bool {
+fn const_set_expr(base: &InterpModel, e: &hir::Expr, depth: usize) -> bool {
     use tlx_sema::hir::{ExprKind as H, OpRef};
     let ip = &base.ip;
     if depth > 32 {

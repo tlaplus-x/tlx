@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use tlx_eval::env::{Binding, Env};
 use tlx_eval::strings::StringMakers;
 use tlx_eval::InterpModel;
 use tlx_layout::infer::Hints;
@@ -41,78 +42,302 @@ pub fn hints(base: &InterpModel) -> Hints {
     Hints { atoms, int_ranges, seed: union_seeds(base) }
 }
 
-/// The values each state variable is statically unioned with: for
-/// `v' = v \cup S` (or a chain `v \cup A \cup B`) with a closed `S`, every
-/// value of `S` is in `v`'s shape too. Joined into the observed shape before
-/// the first layout (`Hints::seed`), a message set that starts empty infers
-/// all of its record variants up front instead of missing the layout when a
-/// deeper state first holds one.
+/// The values each state variable is statically assigned or unioned with:
+/// for `v' = v \cup S` (or `v' = S` / `v = S` in `Init`, through conjunctions,
+/// disjunctions, `IF`/`CASE` branches, existential binders, and non-recursive
+/// user `DefKind::Op` helpers with closed arguments), every closed concrete
+/// set `S` is joined into `v`'s shape before the first layout (`Hints::seed`).
+/// Pure guards (e.g. `x \in v \cup ExtraSet`) are never visited.
 fn union_seeds(base: &InterpModel) -> Vec<(usize, Shape)> {
-    use tlx_sema::hir::ExprKind as H;
+    const MAX_STEPS_PER_ROOT: usize = 1024;
     let ip = &base.ip;
     // A constant definition that creates strings must not be evaluated
     // here: the strings it interns would precede the ones `Init` creates
     // (the same reason `reachable_const_values` skips them).
     let strings = StringMakers::typed(ip);
     let mut seeds: Vec<Option<Shape>> = vec![None; ip.prog.vars.len()];
-    let mut stack: Vec<hir::Expr> = vec![base.init_expr().clone()];
-    stack.extend(base.actions().iter().map(|a| a.expr.clone()));
-    while let Some(e) = stack.pop() {
-        if let H::Builtin { op: B::Cup, .. } = &*e.kind {
-            let mut terms = Vec::new();
-            flatten_union(&e, &mut terms);
-            let vars: Vec<usize> = terms
-                .iter()
-                .filter_map(|t| match &*t.kind {
-                    H::Var(v) => Some(v.idx()),
-                    _ => None,
-                })
-                .collect();
-            for var in vars {
-                for t in &terms {
-                    if matches!(&*t.kind, H::Var(_)) || !seed_term(base, &strings, t, 0) {
-                        continue;
-                    }
-                    let Ok(v) = ip.eval(t, &tlx_eval::env::Env::default(), &tlx_eval::eval::Ctx::NONE) else { continue };
-                    let Value::Set(es) = &v else { continue };
-                    if es.len() > 64 || !es.iter().all(|e| concrete(e, 0)) {
-                        continue;
-                    }
-                    let s = Shape::of(&v);
-                    seeds[var] = Some(match seeds[var].take() {
-                        Some(old) => old.join(&s),
-                        None => s,
-                    });
-                }
-            }
-        }
-        tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
+    let mut active = Vec::new();
+    let empty = Env::default();
+    let mut budget = MAX_STEPS_PER_ROOT;
+    collect_assign_seeds(base, &strings, base.init_expr(), &empty, false, &mut active, 0, &mut budget, &mut seeds);
+    for a in base.actions() {
+        let mut budget = MAX_STEPS_PER_ROOT;
+        collect_assign_seeds(base, &strings, &a.expr, &a.env, true, &mut active, 0, &mut budget, &mut seeds);
     }
     seeds.into_iter().enumerate().filter_map(|(i, s)| s.map(|s| (i, s))).collect()
 }
 
+/// Bind each parameter of `def` whose argument is a closed concrete `seed_term`.
+fn bind_closed_args(base: &InterpModel, strings: &StringMakers<'_>, params: &[hir::LocalId], args: &[hir::Expr], env: &Env) -> Env {
+    let ip = &base.ip;
+    let mut bindings = Vec::new();
+    for (&param, arg) in params.iter().zip(args) {
+        if seed_term(base, strings, arg, env, 0) {
+            if let Ok(v) = ip.eval(arg, env, &tlx_eval::eval::Ctx::NONE) {
+                if concrete(&v, 0) {
+                    bindings.push((param, Binding::Val(v)));
+                }
+            }
+        }
+    }
+    if bindings.is_empty() {
+        env.clone()
+    } else {
+        env.bind_all(bindings)
+    }
+}
+
+/// Resolve a non-recursive, non-constant user `DefKind::Op` call target.
+fn resolve_user_op<'a>(
+    ip: &'a tlx_eval::Interp,
+    op: &hir::OpRef,
+    args: &[hir::Expr],
+    active: &[DefId],
+) -> Option<(DefId, &'a hir::Def, &'a hir::Expr)> {
+    use tlx_sema::hir::{DefKind, OpRef};
+    let d = match op {
+        OpRef::Def(d) => Some(*d),
+        OpRef::Const(c) => match ip.const_op_ref(*c) {
+            Some(OpRef::Def(d)) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    let d = ip.redirect_def(d);
+    if active.contains(&d) || ip.is_const_def(d) || ip.has_def_value(d) {
+        return None;
+    }
+    let def = &ip.prog.defs[d.idx()];
+    if def.builtin.is_some() || def.params.len() != args.len() {
+        return None;
+    }
+    let DefKind::Op(body) = &def.kind else { return None };
+    Some((d, def, body))
+}
+
+/// Environments for walking an existential binder `\E x \in S : body`: if `S`
+/// is a small closed concrete set, bind `x` to its elements (capped at 16
+/// combinations, falling back to the first element when larger); an empty `S`
+/// yields no environments; otherwise leave `x` unbound so constant terms in
+/// `body` can still be seeded.
+fn exists_envs(base: &InterpModel, strings: &StringMakers<'_>, bounds: &[hir::Bound], env: &Env) -> Vec<Env> {
+    let mut envs = vec![env.clone()];
+    for b in bounds {
+        let hir::BoundVars::Many(vars) = &b.vars else { continue };
+        let mut next = Vec::new();
+        for cur in envs {
+            if !seed_term(base, strings, &b.set, &cur, 0) {
+                next.push(cur);
+                continue;
+            }
+            let Ok(Value::Set(es)) = base.ip.eval(&b.set, &cur, &tlx_eval::eval::Ctx::NONE) else {
+                next.push(cur);
+                continue;
+            };
+            if es.is_empty() {
+                continue;
+            }
+            if es.len() > 64 || !es.iter().all(|e| concrete(e, 0)) {
+                next.push(cur);
+                continue;
+            }
+            if vars.len() == 1 && next.len().saturating_add(es.len()) <= 16 {
+                for v in es.iter() {
+                    next.push(cur.bind(vars[0], Binding::Val(v.clone())));
+                }
+            } else {
+                let sample = es[0].clone();
+                next.push(cur.bind_all(vars.iter().map(|&id| (id, Binding::Val(sample.clone())))));
+            }
+        }
+        envs = next;
+        if envs.is_empty() {
+            break;
+        }
+    }
+    envs
+}
+
+/// Walk assignment positions in `Init` (`primed == false`) or an action
+/// (`primed == true`), collecting closed set seeds for `v = rhs` / `v' = rhs`.
+#[allow(clippy::too_many_arguments)]
+fn collect_assign_seeds(
+    base: &InterpModel,
+    strings: &StringMakers<'_>,
+    e: &hir::Expr,
+    env: &Env,
+    primed: bool,
+    active: &mut Vec<DefId>,
+    depth: usize,
+    budget: &mut usize,
+    seeds: &mut [Option<Shape>],
+) {
+    use tlx_sema::hir::ExprKind as H;
+    if depth > 16 || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let ip = &base.ip;
+    match &*e.kind {
+        H::And(es) | H::Or(es) => {
+            for c in es {
+                collect_assign_seeds(base, strings, c, env, primed, active, depth + 1, budget, seeds);
+            }
+        }
+        H::If { then, els, .. } => {
+            collect_assign_seeds(base, strings, then, env, primed, active, depth + 1, budget, seeds);
+            collect_assign_seeds(base, strings, els, env, primed, active, depth + 1, budget, seeds);
+        }
+        H::Case { arms, other } => {
+            for (_, body) in arms {
+                collect_assign_seeds(base, strings, body, env, primed, active, depth + 1, budget, seeds);
+            }
+            if let Some(body) = other {
+                collect_assign_seeds(base, strings, body, env, primed, active, depth + 1, budget, seeds);
+            }
+        }
+        H::Let { body, .. } => collect_assign_seeds(base, strings, body, env, primed, active, depth + 1, budget, seeds),
+        H::Quant { kind: hir::QuantKind::Exists, bounds, body } => {
+            for e2 in exists_envs(base, strings, bounds, env) {
+                collect_assign_seeds(base, strings, body, &e2, primed, active, depth + 1, budget, seeds);
+            }
+        }
+        H::BoxAction { action, .. } | H::AngleAction { action, .. } if primed => {
+            collect_assign_seeds(base, strings, action, env, primed, active, depth + 1, budget, seeds);
+        }
+        H::Builtin { op: B::Implies, args } if args.len() == 2 => {
+            collect_assign_seeds(base, strings, &args[1], env, primed, active, depth + 1, budget, seeds);
+        }
+        H::Apply { op, args } => {
+            let Some((d, def, body)) = resolve_user_op(ip, op, args, active) else { return };
+            let call_env = bind_closed_args(base, strings, &def.params, args, env);
+            active.push(d);
+            collect_assign_seeds(base, strings, body, &call_env, primed, active, depth + 1, budget, seeds);
+            active.pop();
+        }
+        H::Builtin { op: B::Eq, args } if args.len() == 2 => {
+            let var = match (primed, &*args[0].kind) {
+                (true, H::Builtin { op: B::Prime, args: p }) if p.len() == 1 => match &*p[0].kind {
+                    H::Var(v) => Some(v.idx()),
+                    _ => None,
+                },
+                (false, H::Var(v)) => Some(v.idx()),
+                _ => None,
+            };
+            if let Some(var) = var {
+                collect_rhs_seeds(base, strings, &args[1], var, env, active, 0, budget, seeds);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract closed concrete set seeds from the right-hand side of an assignment
+/// to `var` (`v' = rhs` or `v = rhs`), walking `\cup` chains, `IF`/`CASE`/`LET`
+/// branches, and non-recursive user helper definitions.
+#[allow(clippy::too_many_arguments)]
+fn collect_rhs_seeds(
+    base: &InterpModel,
+    strings: &StringMakers<'_>,
+    rhs: &hir::Expr,
+    var: usize,
+    env: &Env,
+    active: &mut Vec<DefId>,
+    depth: usize,
+    budget: &mut usize,
+    seeds: &mut [Option<Shape>],
+) {
+    use tlx_sema::hir::ExprKind as H;
+    if depth > 16 || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let ip = &base.ip;
+    match &*rhs.kind {
+        H::Builtin { op: B::Cup, args } => {
+            for a in args {
+                collect_rhs_seeds(base, strings, a, var, env, active, depth + 1, budget, seeds);
+            }
+        }
+        H::If { then, els, .. } => {
+            collect_rhs_seeds(base, strings, then, var, env, active, depth + 1, budget, seeds);
+            collect_rhs_seeds(base, strings, els, var, env, active, depth + 1, budget, seeds);
+        }
+        H::Case { arms, other } => {
+            for (_, body) in arms {
+                collect_rhs_seeds(base, strings, body, var, env, active, depth + 1, budget, seeds);
+            }
+            if let Some(body) = other {
+                collect_rhs_seeds(base, strings, body, var, env, active, depth + 1, budget, seeds);
+            }
+        }
+        H::Let { body, .. } => collect_rhs_seeds(base, strings, body, var, env, active, depth + 1, budget, seeds),
+        _ => {
+            if seed_term(base, strings, rhs, env, 0) {
+                let Ok(v) = ip.eval(rhs, env, &tlx_eval::eval::Ctx::NONE) else { return };
+                let Value::Set(es) = &v else { return };
+                if es.is_empty() || es.len() > 64 || !es.iter().all(|e| concrete(e, 0)) {
+                    return;
+                }
+                let s = Shape::of(&v);
+                seeds[var] = Some(match seeds[var].take() {
+                    Some(old) => old.join(&s),
+                    None => s,
+                });
+                return;
+            }
+            if let H::Apply { op, args } = &*rhs.kind {
+                if let Some((d, def, body)) = resolve_user_op(ip, op, args, active) {
+                    let call_env = bind_closed_args(base, strings, &def.params, args, env);
+                    active.push(d);
+                    collect_rhs_seeds(base, strings, body, var, &call_env, active, depth + 1, budget, seeds);
+                    active.pop();
+                }
+            }
+        }
+    }
+}
+
 /// Whether `e` is a closed value the pre-run can evaluate without side
-/// effects or materializing a lazy set: literals, pure constant definitions,
-/// set/tuple/record literals and arithmetic over them.
-fn seed_term(base: &InterpModel, strings: &StringMakers<'_>, e: &hir::Expr, depth: usize) -> bool {
-    use tlx_sema::hir::{ExprKind as H, OpRef};
+/// effects or materializing a lazy set: literals, closed local bindings, pure
+/// constant definitions, set/tuple/record literals and arithmetic over them.
+fn seed_term(base: &InterpModel, strings: &StringMakers<'_>, e: &hir::Expr, env: &Env, depth: usize) -> bool {
+    use tlx_sema::hir::{DefKind, ExprKind as H, OpRef};
     let ip = &base.ip;
     if depth > 16 {
         return false;
     }
-    fn all<'a>(base: &InterpModel, strings: &StringMakers<'_>, mut es: impl Iterator<Item = &'a hir::Expr>, depth: usize) -> bool {
-        es.all(|x| seed_term(base, strings, x, depth + 1))
+    fn all<'a>(
+        base: &InterpModel,
+        strings: &StringMakers<'_>,
+        mut es: impl Iterator<Item = &'a hir::Expr>,
+        env: &Env,
+        depth: usize,
+    ) -> bool {
+        es.all(|x| seed_term(base, strings, x, env, depth + 1))
     }
     match &*e.kind {
         H::Num(_) | H::Str(_) | H::Bool(_) => true,
+        H::Local(l) => matches!(env.lookup(*l), Some(Binding::Val(_))),
         H::Const(c) => match ip.const_op_ref(*c) {
             None => true,
             Some(OpRef::Def(d)) => seed_def(ip, strings, d),
             Some(_) => false,
         },
-        H::Apply { op: OpRef::Def(d), args } => args.is_empty() && seed_def(ip, strings, *d),
-        H::SetEnum(es) | H::Tuple(es) => all(base, strings, es.iter(), depth),
-        H::Record(fs) => all(base, strings, fs.iter().map(|f| &f.1), depth),
+        H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+            let d = ip.redirect_def(*d);
+            if ip.is_const_def(d) {
+                seed_def(ip, strings, d)
+            } else {
+                let def = &ip.prog.defs[d.idx()];
+                def.builtin.is_none()
+                    && def.params.is_empty()
+                    && !ip.has_def_value(d)
+                    && matches!(&def.kind, DefKind::Op(body) if seed_term(base, strings, body, env, depth + 1))
+            }
+        }
+        H::SetEnum(es) | H::Tuple(es) => all(base, strings, es.iter(), env, depth),
+        H::Record(fs) => all(base, strings, fs.iter().map(|f| &f.1), env, depth),
         H::Apply { op: OpRef::Const(c), args } if args.is_empty() => match ip.const_op_ref(*c) {
             None => true,
             Some(OpRef::Def(d)) => seed_def(ip, strings, d),
@@ -121,7 +346,7 @@ fn seed_term(base: &InterpModel, strings: &StringMakers<'_>, e: &hir::Expr, dept
         H::Builtin { op, args } | H::Apply { op: OpRef::Builtin(op), args } => {
             !ip.is_effectful_builtin(*op)
                 && matches!(op, B::Plus | B::Minus | B::Mul | B::Div | B::Mod | B::Neg | B::Pow | B::Gcd)
-                && all(base, strings, args.iter(), depth)
+                && all(base, strings, args.iter(), env, depth)
         }
         _ => false,
     }
@@ -136,29 +361,17 @@ fn seed_def(ip: &tlx_eval::Interp, strings: &StringMakers<'_>, d: hir::DefId) ->
 }
 
 /// Whether `v` holds no lazy set or function (`Shape::of` would materialize
-/// it) at the given nesting depth.
+/// it) and stays bounded at the given nesting depth.
 fn concrete(v: &Value, depth: usize) -> bool {
     if depth > 6 {
         return false;
     }
     match v {
         Value::LazySet(_) | Value::LazyFcn(_) | Value::Interval(..) => false,
-        Value::Set(es) | Value::Tuple(es) => es.iter().all(|x| concrete(x, depth + 1)),
+        Value::Set(es) | Value::Tuple(es) => es.len() <= 64 && es.iter().all(|x| concrete(x, depth + 1)),
         Value::Record(fs) => fs.iter().all(|(_, x)| concrete(x, depth + 1)),
-        Value::Fcn(ps, _) => ps.iter().all(|(k, x)| concrete(k, depth + 1) && concrete(x, depth + 1)),
+        Value::Fcn(ps, _) => ps.len() <= 64 && ps.iter().all(|(k, x)| concrete(k, depth + 1) && concrete(x, depth + 1)),
         _ => true,
-    }
-}
-
-/// The operands of a `\cup` chain.
-fn flatten_union<'a>(e: &'a hir::Expr, out: &mut Vec<&'a hir::Expr>) {
-    use tlx_sema::hir::ExprKind as H;
-    if let H::Builtin { op: B::Cup, args } = &*e.kind {
-        for a in args {
-            flatten_union(a, out);
-        }
-    } else {
-        out.push(e);
     }
 }
 
