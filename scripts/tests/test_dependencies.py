@@ -606,6 +606,11 @@ class Install(Layout):
 
 
 
+# The retry policy every download must carry: GitHub release assets are served
+# through a short-lived signed URL, so HTTP 618 (jwt:expired) and dropped
+# connections are transient and a fresh request usually succeeds.
+CURL_RETRY = r"--retry \d+ --retry-all-errors --retry-delay \d+ --retry-max-time \d+"
+
 FAKE_LIB = """record() {
   name="$1"; shift
   { printf '%s' "$name"; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >>"$FAKE_LOG"
@@ -769,13 +774,19 @@ class FetchDepsScript(Layout):
         # Staged next to the target (same filesystem) and renamed into place.
         # The URL comes from the declared pin, not from a literal in the script.
         self.assertTrue(any(re.fullmatch(
-            r"curl -sSfL -o \./\.tla2tools\.jar\.\w+ "
+            r"curl -sSfL " + CURL_RETRY + r" -o \./\.tla2tools\.jar\.\w+ "
             + re.escape(dependencies.TLA2TOOLS_PIN["url"]), line)
             for line in argv), argv)
         self.assertTrue(any(re.fullmatch(
-            r"curl -sSfL -o \.community\.\w+/\.modules\.jar\.\w+ "
+            r"curl -sSfL " + CURL_RETRY + r" -o \.community\.\w+/\.modules\.jar\.\w+ "
             + re.escape(dependencies.COMMUNITY_MODULES_PIN["url"]), line)
             for line in argv), argv)
+        # The retry policy is defined once in fetch_url: every download,
+        # including the Apalache and tlapm sources, carries it (HARNESS-01).
+        self.assertTrue(argv, "the fetch must record its downloads")
+        for line in argv:
+            if line.startswith("curl "):
+                self.assertRegex(line, r"^curl -sSfL " + CURL_RETRY + r" -o ")
         self.assertNotIn("releases/latest", "\n".join(argv),
                          "the community download must use the pinned release URL")
         self.assertTrue(any(re.fullmatch(r"git clone -q --depth 1 https://github\.com/tlaplus/Examples\.git "
