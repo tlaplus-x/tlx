@@ -1,0 +1,845 @@
+//! Core action, formula, and expression totality checking for `TotalityChecker`.
+
+mod builtins;
+mod choose;
+mod member;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::super::ordinary_unchanged;
+use super::super::sym_norm::RecOpKind;
+use super::narrow::{extract_local_offset, extract_seq_len_offset};
+use super::shape::*;
+use super::{CheckEnv, ConstInfo, Shape, TotalityChecker, MAX_I32_U32};
+use crate::{builtins::Builtin as B, hir::*};
+
+fn merge_branch_bound_vars(acc: &mut Option<Option<(bool, BTreeSet<VarId>)>>, branch: Option<(bool, BTreeSet<VarId>)>) {
+    match acc {
+        None => *acc = Some(branch),
+        Some(existing) => {
+            if let (Some((p1, a)), Some((p2, b))) = (existing, &branch) {
+                if p1 == p2 {
+                    a.retain(|v| b.contains(v));
+                }
+            }
+        }
+    }
+}
+
+impl<'a> TotalityChecker<'a> {
+    // ---- Action-level vs Value-position totality checking ----
+
+    /// Check top-level `Init` / `Next` action formula.
+    /// Action-level `And`, `Or`, and `Exists` enumerate successors exhaustively (never
+    /// short-circuit across keys), while every guard, non-action formula, and value-position
+    /// expression (`ok' = (\E ...)`, `IF cond`, `~P`, `P => Q`, `\A`, etc.) requires full totality.
+    pub(super) fn check_action_formula(
+        &self,
+        e: &Expr,
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: &mut BTreeSet<VarId>,
+        steps: &mut usize,
+    ) -> bool {
+        if *steps == 0 {
+            return false;
+        }
+        *steps -= 1;
+        match &*e.kind {
+            ExprKind::Bool(_) => true,
+            ExprKind::And(es) => {
+                let mut local_env = env.clone();
+                for item in es {
+                    if !self.check_action_formula(item, allow_prime, &mut local_env, bound_targets, steps) {
+                        return false;
+                    }
+                    self.apply_positive_fact(item, false, &mut local_env);
+                }
+                env.bound_vars = local_env.bound_vars;
+                true
+            }
+            ExprKind::Or(es) => {
+                let mut out_bound = bound_targets.clone();
+                let mut def_bound = None;
+                for item in es {
+                    let mut branch_bound = bound_targets.clone();
+                    let mut branch_env = env.clone();
+                    if !self.check_action_formula(item, allow_prime, &mut branch_env, &mut branch_bound, steps) {
+                        return false;
+                    }
+                    out_bound.extend(branch_bound);
+                    merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
+                }
+                *bound_targets = out_bound;
+                if let Some(db) = def_bound {
+                    env.bound_vars = db;
+                }
+                true
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                let mut local_env = env.clone();
+                for b in bounds {
+                    if self.check_quant_domain(&b.set, allow_prime, false, &local_env, steps).is_none() {
+                        return false;
+                    }
+                    let (elem, _) = self.bound_elem_info(&b.set, false, &local_env);
+                    if self.bind_bound_vars_checked(&b.vars, &b.set, elem, false, &mut local_env).is_none() {
+                        return false;
+                    }
+                }
+                let ok = self.check_action_formula(body, allow_prime, &mut local_env, bound_targets, steps);
+                env.bound_vars = local_env.bound_vars;
+                ok
+            }
+            ExprKind::If { cond, then, els } => {
+                if !self.check_form(cond, allow_prime, false, env, steps) {
+                    return false;
+                }
+                let mut t_env = env.clone();
+                self.apply_positive_fact(cond, false, &mut t_env);
+                let mut t_bound = bound_targets.clone();
+                if !self.check_action_formula(then, allow_prime, &mut t_env, &mut t_bound, steps) {
+                    return false;
+                }
+                let mut e_env = env.clone();
+                self.apply_negative_fact(cond, false, &mut e_env);
+                let mut e_bound = bound_targets.clone();
+                if !self.check_action_formula(els, allow_prime, &mut e_env, &mut e_bound, steps) {
+                    return false;
+                }
+                bound_targets.extend(t_bound);
+                bound_targets.extend(e_bound);
+                t_env.intersect_var_bound(&e_env.bound_vars);
+                env.bound_vars = t_env.bound_vars;
+                true
+            }
+            ExprKind::Case { arms, other } => self.check_action_case(arms, other.as_ref(), allow_prime, env, bound_targets, steps),
+            ExprKind::Builtin { op: B::Unchanged | B::Eq | B::In | B::SubsetEq, .. } => {
+                self.check_action_assign(e, allow_prime, env, bound_targets, steps)
+            }
+            // Any other action guard or leaf formula must be strictly total!
+            _ => self.check_form(e, allow_prime, false, env, steps),
+        }
+    }
+
+    fn check_action_case(
+        &self,
+        arms: &[(Expr, Expr)],
+        other: Option<&Expr>,
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: &mut BTreeSet<VarId>,
+        steps: &mut usize,
+    ) -> bool {
+        let Some(o) = other else { return false };
+        let mut out_bound = bound_targets.clone();
+        let mut def_bound = None;
+        for (c, b) in arms {
+            if !self.check_form(c, allow_prime, false, env, steps) {
+                return false;
+            }
+            let mut arm_bound = bound_targets.clone();
+            let mut arm_env = env.clone();
+            if !self.check_action_formula(b, allow_prime, &mut arm_env, &mut arm_bound, steps) {
+                return false;
+            }
+            out_bound.extend(arm_bound);
+            merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
+        }
+        let mut other_bound = bound_targets.clone();
+        let mut other_env = env.clone();
+        if !self.check_action_formula(o, allow_prime, &mut other_env, &mut other_bound, steps) {
+            return false;
+        }
+        out_bound.extend(other_bound);
+        merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
+        if let Some(db) = def_bound {
+            env.bound_vars = db;
+        }
+        *bound_targets = out_bound;
+        true
+    }
+
+    /// Check `UNCHANGED`, `v(') = rhs`, `v(') \in S`, and `v(') \subseteq S` in action position.
+    /// Matches `Enumerator::assign_eq`/`assign_subseteq`: ONLY an unbound target on the left
+    /// (`args[0]`) assigns `v`/`v'`; RHS is checked before marking `v` bound so self-reads fail.
+    fn check_action_assign(
+        &self,
+        e: &Expr,
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: &mut BTreeSet<VarId>,
+        steps: &mut usize,
+    ) -> bool {
+        let ExprKind::Builtin { op, args } = &*e.kind else {
+            return self.check_form(e, allow_prime, false, env, steps);
+        };
+        match (op, args.as_slice()) {
+            (B::Unchanged, [arg]) if allow_prime => {
+                if ordinary_unchanged(arg) {
+                    let mut frame_vars = BTreeSet::new();
+                    collect_var_frame(arg, &mut frame_vars);
+                    if frame_vars.iter().all(|v| !bound_targets.contains(v)) {
+                        for v in frame_vars {
+                            bound_targets.insert(v);
+                            env.mark_var_bound(v);
+                        }
+                        return true;
+                    }
+                }
+                let Some(s0) = self.check_expr(arg, true, false, env, steps) else { return false };
+                let Some(s1) = self.check_expr(arg, true, true, env, steps) else { return false };
+                shapes_comparable(&s0, &s1) && shape_has_safe_set_cards(&s0, self.groups) && shape_has_safe_set_cards(&s1, self.groups)
+            }
+            (B::Eq, [lhs, rhs]) => {
+                if let Some(v) = target_var(lhs, allow_prime) {
+                    if !bound_targets.contains(&v) {
+                        if self.check_expr(rhs, allow_prime, false, env, steps).is_none() {
+                            return false;
+                        }
+                        bound_targets.insert(v);
+                        env.mark_var_bound(v);
+                        return true;
+                    }
+                }
+                self.check_form(e, allow_prime, false, env, steps)
+            }
+            (B::In, [lhs, rhs]) => {
+                if let Some(v) = target_var(lhs, allow_prime) {
+                    if !bound_targets.contains(&v) {
+                        if self.check_enumerable_set(rhs, allow_prime, false, env, steps).is_none() {
+                            return false;
+                        }
+                        bound_targets.insert(v);
+                        env.mark_var_bound(v);
+                        return true;
+                    }
+                }
+                self.check_form(e, allow_prime, false, env, steps)
+            }
+            (B::SubsetEq, [lhs, rhs]) => {
+                if let Some(v) = target_var(lhs, allow_prime) {
+                    if !bound_targets.contains(&v) {
+                        if self.check_enumerable_set(rhs, allow_prime, false, env, steps).is_none_or(|(_, ca)| ca > 30) {
+                            return false;
+                        }
+                        bound_targets.insert(v);
+                        env.mark_var_bound(v);
+                        return true;
+                    }
+                }
+                self.check_form(e, allow_prime, false, env, steps)
+            }
+            _ => self.check_form(e, allow_prime, false, env, steps),
+        }
+    }
+
+    // ---- Strict Boolean formula & value expression totality ----
+
+    pub(super) fn check_form(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> bool {
+        if *steps == 0 {
+            return false;
+        }
+        *steps -= 1;
+        match &*e.kind {
+            ExprKind::Bool(_) => true,
+            ExprKind::And(es) => {
+                let mut local_env = env.clone();
+                for item in es {
+                    if !self.check_form(item, allow_prime, in_prime, &local_env, steps) {
+                        return false;
+                    }
+                    self.apply_positive_fact(item, in_prime, &mut local_env);
+                }
+                true
+            }
+            ExprKind::Or(es) => {
+                let mut local_env = env.clone();
+                for item in es {
+                    if !self.check_form(item, allow_prime, in_prime, &local_env, steps) {
+                        return false;
+                    }
+                    self.apply_negative_fact(item, in_prime, &mut local_env);
+                }
+                true
+            }
+            ExprKind::If { cond, then, els } => {
+                if !self.check_form(cond, allow_prime, in_prime, env, steps) {
+                    return false;
+                }
+                let mut t_env = env.clone();
+                self.apply_positive_fact(cond, in_prime, &mut t_env);
+                if !self.check_form(then, allow_prime, in_prime, &t_env, steps) {
+                    return false;
+                }
+                let mut e_env = env.clone();
+                self.apply_negative_fact(cond, in_prime, &mut e_env);
+                self.check_form(els, allow_prime, in_prime, &e_env, steps)
+            }
+            ExprKind::Case { arms, other } => {
+                let Some(o) = other else { return false };
+                arms.iter().all(|(c, b)| {
+                    self.check_form(c, allow_prime, in_prime, env, steps) && self.check_form(b, allow_prime, in_prime, env, steps)
+                }) && self.check_form(o, allow_prime, in_prime, env, steps)
+            }
+            ExprKind::Quant { bounds, body, .. } => {
+                let mut local_env = env.clone();
+                for b in bounds {
+                    if self.check_quant_domain(&b.set, allow_prime, in_prime, &local_env, steps).is_none() {
+                        return false;
+                    }
+                    let (elem, _) = self.bound_elem_info(&b.set, in_prime, &local_env);
+                    if self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, &mut local_env).is_none() {
+                        return false;
+                    }
+                }
+                self.check_form(body, allow_prime, in_prime, &local_env, steps)
+            }
+            ExprKind::BoxAction { action, sub } | ExprKind::AngleAction { action, sub } if allow_prime && !in_prime => {
+                if !self.check_form(action, allow_prime, false, env, steps) {
+                    return false;
+                }
+                let Some(s0) = self.check_expr(sub, true, false, env, steps) else { return false };
+                let Some(s1) = self.check_expr(sub, true, true, env, steps) else { return false };
+                shapes_comparable(&s0, &s1) && shape_has_safe_set_cards(&s0, self.groups) && shape_has_safe_set_cards(&s1, self.groups)
+            }
+            ExprKind::Builtin { op, args } => self.check_form_builtin(e, *op, args, allow_prime, in_prime, env, steps),
+            _ => self.check_expr(e, allow_prime, in_prime, env, steps).is_some_and(|s| is_bool_shape(&s)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_form_builtin(
+        &self,
+        e: &Expr,
+        op: B,
+        args: &[Expr],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> bool {
+        match (op, args) {
+            (B::Not, [a]) => self.check_form(a, allow_prime, in_prime, env, steps),
+            (B::Implies, [a, b]) => {
+                if !self.check_form(a, allow_prime, in_prime, env, steps) {
+                    return false;
+                }
+                let mut local_env = env.clone();
+                self.apply_positive_fact(a, in_prime, &mut local_env);
+                self.check_form(b, allow_prime, in_prime, &local_env, steps)
+            }
+            (B::Equiv, [a, b]) => {
+                self.check_form(a, allow_prime, in_prime, env, steps) && self.check_form(b, allow_prime, in_prime, env, steps)
+            }
+            (B::Eq | B::Neq, [a, b]) => {
+                if self.check_age_deadline_cmp(a, b, allow_prime, in_prime, env, steps) {
+                    return true;
+                }
+                let Some(sa) = self.check_expr(a, allow_prime, in_prime, env, steps) else { return false };
+                let Some(sb) = self.check_expr(b, allow_prime, in_prime, env, steps) else { return false };
+                shapes_comparable(&sa, &sb) && shape_has_safe_set_cards(&sa, self.groups) && shape_has_safe_set_cards(&sb, self.groups)
+            }
+            (B::Lt | B::Le | B::Gt | B::Ge, [a, b]) => {
+                if self.check_age_deadline_cmp(a, b, allow_prime, in_prime, env, steps) {
+                    return true;
+                }
+                let Some(sa) = self.check_expr(a, allow_prime, in_prime, env, steps) else { return false };
+                let Some(sb) = self.check_expr(b, allow_prime, in_prime, env, steps) else { return false };
+                is_int_shape(&sa) && is_int_shape(&sb)
+            }
+            (B::In | B::NotIn, [a, s]) => {
+                let Some(sa) = self.check_expr(a, allow_prime, in_prime, env, steps) else { return false };
+                self.check_membership(&sa, s, allow_prime, in_prime, env, steps)
+            }
+            (B::SubsetEq, [a, b]) => {
+                let Some(sa) = self.check_expr(a, allow_prime, in_prime, env, steps) else { return false };
+                let Some(ea) = set_elem_of_shape(&sa) else { return false };
+                shape_has_safe_set_cards(&sa, self.groups) && self.check_membership(&ea, b, allow_prime, in_prime, env, steps)
+            }
+            (B::IsFiniteSet, [s]) => self
+                .check_expr(s, allow_prime, in_prime, env, steps)
+                .is_some_and(|ss| is_finite_set_arg(&ss) && shape_has_safe_set_cards(&ss, self.groups)),
+            (B::IsInjective, [f]) => {
+                let Some(sf) = self.check_expr(f, allow_prime, in_prime, env, steps) else { return false };
+                fn_dom_range(&sf).is_some_and(|(d, r, c)| {
+                    c.is_some_and(|n| n <= MAX_I32_U32)
+                        && shape_self_comparable(&d)
+                        && shape_self_comparable(&r)
+                        && shape_has_safe_set_cards(&d, self.groups)
+                        && shape_has_safe_set_cards(&r, self.groups)
+                })
+            }
+            (B::IsABag | B::BagIn | B::SqSubseteq, _) => self.check_bag_form(op, args, allow_prime, in_prime, env, steps).unwrap_or(false),
+            (B::Unchanged, [a]) if allow_prime && !in_prime => {
+                let Some(s0) = self.check_expr(a, true, false, env, steps) else { return false };
+                let Some(s1) = self.check_expr(a, true, true, env, steps) else { return false };
+                shapes_comparable(&s0, &s1) && shape_has_safe_set_cards(&s0, self.groups) && shape_has_safe_set_cards(&s1, self.groups)
+            }
+            (B::Prime, [a]) if allow_prime && !in_prime => self.check_form(a, allow_prime, true, env, steps),
+            (B::TLCEval, [a]) => self.check_form(a, allow_prime, in_prime, env, steps),
+            (B::Assert, _) => false,
+            _ => self.check_expr(e, allow_prime, in_prime, env, steps).is_some_and(|s| is_bool_shape(&s)),
+        }
+    }
+
+    /// Strict totality check for a value expression, returning its verified `Shape`.
+    /// When any `SymGroupKind::Str` group is active, rejects any expression whose
+    /// verified shape contains an unbounded `Shape::Str { unmoved: None, .. }` so
+    /// unmoved strings remain provably disjoint from moved `Str` keys.
+    pub(super) fn check_expr(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        let shape = self.check_expr_inner(e, allow_prime, in_prime, env, steps)?;
+        if self.has_str_groups() && shape_has_unbounded_str(&shape) {
+            return None;
+        }
+        Some(shape)
+    }
+
+    fn check_expr_inner(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        if *steps == 0 {
+            return None;
+        }
+        *steps -= 1;
+        match &*e.kind {
+            ExprKind::Bool(_) => Some(Shape::Bool),
+            ExprKind::Num(n) => i32::try_from(*n).ok().map(|k| Shape::Int(Some((k, k)))),
+            ExprKind::Str(s) => Some(self.str_atom_shape(s)),
+            ExprKind::CfgLiteral(v) => {
+                let s = self.cfg_value_shape(v);
+                (!shape_contains_top(&s) && shape_self_comparable(&s) && shape_has_safe_set_cards(&s, self.groups)).then_some(s)
+            }
+            ExprKind::Var(v) => {
+                if let Some((tracked_prime, bv)) = &env.bound_vars {
+                    if in_prime == *tracked_prime && !bv.contains(v) {
+                        return None;
+                    }
+                }
+                Some(
+                    env.var_overrides
+                        .get(&(*v, in_prime))
+                        .cloned()
+                        .unwrap_or_else(|| self.var_shapes.get(v.idx()).cloned().unwrap_or(Shape::Top)),
+                )
+            }
+            ExprKind::Local(l) => {
+                if let Some(s) = env.locals.get(l) {
+                    return Some(s.clone());
+                }
+                if self.allow_choose_folds.is_some_and(|fv| fv.contains_key(l)) {
+                    return Some(Shape::Int(None));
+                }
+                None
+            }
+            ExprKind::At => env.at_shape.clone(),
+            ExprKind::Const(c) => match self.consts.get(c)? {
+                ConstInfo::Value(v) => {
+                    let s = self.cfg_value_shape(v);
+                    (!shape_contains_top(&s) && shape_self_comparable(&s) && shape_has_safe_set_cards(&s, self.groups)).then_some(s)
+                }
+                ConstInfo::Builtin(op) => {
+                    let b = Expr::new(ExprKind::Builtin { op: *op, args: vec![] }, e.span);
+                    self.check_expr(&b, false, false, &CheckEnv::default(), steps)
+                }
+                ConstInfo::Subst(def_id) => match &self.program.defs[def_id.idx()].kind {
+                    DefKind::Op(body) => self.check_expr(body, false, false, &CheckEnv::default(), steps),
+                    _ => None,
+                },
+            },
+            ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Quant { .. } => {
+                self.check_form(e, allow_prime, in_prime, env, steps).then_some(Shape::Bool)
+            }
+            ExprKind::Tuple(es) => {
+                let parts = es.iter().map(|x| self.check_expr(x, allow_prime, in_prime, env, steps)).collect::<Option<Vec<_>>>()?;
+                Some(Shape::Tuple(parts))
+            }
+            ExprKind::Record(fs) => {
+                let mut map = BTreeMap::new();
+                for (name, val) in fs {
+                    map.insert(name.clone(), self.check_expr(val, allow_prime, in_prime, env, steps)?);
+                }
+                Some(Shape::Record(map))
+            }
+            ExprKind::Field { record, field } => {
+                let rs = self.check_expr(record, allow_prime, in_prime, env, steps)?;
+                field_of_shape_total(&rs, field)
+            }
+            ExprKind::Choose { vars, set, body } => self.check_choose_expr(vars, set.as_ref(), body, allow_prime, in_prime, env, steps),
+            ExprKind::SetEnum(es) => self.check_set_enum(e, es, allow_prime, in_prime, env, steps),
+            ExprKind::SetFilter { bound, pred } => self.check_set_filter(bound, pred, allow_prime, in_prime, env, steps),
+            ExprKind::SetMap { expr, bounds } => self.check_set_map(expr, bounds, allow_prime, in_prime, env, steps),
+            ExprKind::FnConstruct { bounds, body } => self.check_fn_construct(e, bounds, body, allow_prime, in_prime, env, steps),
+            ExprKind::FnApp { func, args } => {
+                let mut res = self.check_fn_app_base(func, args, allow_prime, in_prime, env, steps)?;
+                for (oe, op, os) in &env.expr_overrides {
+                    if expr_alpha_eq(e, in_prime, oe, *op) {
+                        res = narrow_shape(&res, os);
+                    }
+                }
+                Some(res)
+            }
+            ExprKind::Except { base, updates } => self.check_except_expr(e, base, updates, allow_prime, in_prime, env, steps),
+            ExprKind::If { .. } | ExprKind::Case { .. } => self.check_if_or_case(e, allow_prime, in_prime, env, steps),
+            ExprKind::FnSet { .. } | ExprKind::RecordSet(_) => self.check_fn_or_record_set(e, allow_prime, in_prime, env, steps),
+            ExprKind::Builtin { op, args } => self.check_builtin(e, (*op, args), allow_prime, in_prime, env, steps),
+            ExprKind::Apply { op: OpRef::Def(id), args } => match (self.rec_ops.get(id), args.as_slice()) {
+                (Some(RecOpKind::FixSet), [init, step_lam]) => {
+                    let ExprKind::Lambda { params, body } = &*step_lam.kind else { return None };
+                    let [s_var] = params.as_slice() else { return None };
+                    self.compute_fix_set_bound(init, *s_var, body, allow_prime, in_prime, env, steps).map(|(_, sh)| sh)
+                }
+                (Some(RecOpKind::IterRec), [init, step_lam]) => {
+                    let ExprKind::Lambda { params, body } = &*step_lam.kind else { return None };
+                    let [x_var] = params.as_slice() else { return None };
+                    let ExprKind::If { cond, then, els } = &*body.kind else { return None };
+                    self.compute_iter_rec_info(init, *x_var, cond, then, els, allow_prime, in_prime, env, steps).map(|(_, sh, _)| sh)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn check_if_or_case(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        match &*e.kind {
+            ExprKind::If { cond, then, els } => {
+                if !self.check_form(cond, allow_prime, in_prime, env, steps) {
+                    return None;
+                }
+                let mut t_env = env.clone();
+                self.apply_positive_fact(cond, in_prime, &mut t_env);
+                let a = self.check_expr(then, allow_prime, in_prime, &t_env, steps)?;
+                let mut e_env = env.clone();
+                self.apply_negative_fact(cond, in_prime, &mut e_env);
+                let b = self.check_expr(els, allow_prime, in_prime, &e_env, steps)?;
+                let joined = join_shape(&a, &b);
+                if self.has_int_groups() && shape_contains_top(&joined) {
+                    return None;
+                }
+                Some(joined)
+            }
+            ExprKind::Case { arms, other } => {
+                if other.is_none() {
+                    return self.try_closed_const_shape(e);
+                }
+                let o = other.as_ref()?;
+                let mut acc = self.check_expr(o, allow_prime, in_prime, env, steps)?;
+                for (c, b) in arms {
+                    if !self.check_form(c, allow_prime, in_prime, env, steps) {
+                        return None;
+                    }
+                    let s = self.check_expr(b, allow_prime, in_prime, env, steps)?;
+                    acc = join_shape(&acc, &s);
+                }
+                if self.has_int_groups() && shape_contains_top(&acc) {
+                    return None;
+                }
+                Some(acc)
+            }
+            _ => None,
+        }
+    }
+
+    fn check_fn_or_record_set(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        match &*e.kind {
+            ExprKind::FnSet { domain, range } => {
+                let (d, dc) = self.check_enumerable_set(domain, allow_prime, in_prime, env, steps)?;
+                let (r, rc) = self.check_enumerable_set(range, allow_prime, in_prime, env, steps)?;
+                let exact_dom = self.is_exact_static_set(domain);
+                let card = if dc == 0 || rc <= 1 { Some(1) } else { rc.checked_pow(dc) }.filter(|&v| v <= MAX_I32_U32)?;
+                Some(Shape::Set {
+                    elem: Box::new(Shape::Func { dom: Box::new(d), exact_dom, range: Box::new(r), max_dom: Some(dc) }),
+                    finite: true,
+                    max_card: Some(card),
+                })
+            }
+            ExprKind::RecordSet(fs) => {
+                let mut map = BTreeMap::new();
+                let mut card: Option<u32> = Some(1);
+                for (name, set) in fs {
+                    let (elem, c) = self.check_enumerable_set(set, allow_prime, in_prime, env, steps)?;
+                    map.insert(name.clone(), elem);
+                    card = card.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
+                }
+                let elem = Shape::Record(map);
+                let card = card.or_else(|| shape_universe_size(&elem, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
+                Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(card) })
+            }
+            _ => None,
+        }
+    }
+
+    fn check_set_enum(&self, e: &Expr, es: &[Expr], allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        if let Some(gi) = self.exact_int_group_set_expr(es) {
+            let card = u32::try_from(self.groups[gi].int_keys.len()).ok().filter(|&v| v <= MAX_I32_U32)?;
+            return Some(Shape::Set { elem: Box::new(Shape::IntKey { groups: 1u16 << gi }), finite: true, max_card: Some(card) });
+        }
+        if self.subgroup_generators.is_some() && self.has_int_groups() {
+            if let Some(sh) = self.try_closed_const_shape(e) {
+                if shape_has_int_key(&sh) {
+                    return Some(sh);
+                }
+            }
+        }
+        let mut elem = Shape::Bottom;
+        for x in es {
+            let s = self.check_expr(x, allow_prime, in_prime, env, steps)?;
+            if !shape_has_safe_set_cards(&s, self.groups) {
+                return None;
+            }
+            if !matches!(elem, Shape::Bottom) && !shapes_comparable(&elem, &s) {
+                return None;
+            }
+            elem = join_shape(&elem, &s);
+        }
+        let card = u32::try_from(es.len()).ok().filter(|&v| v <= MAX_I32_U32)?;
+        Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(card) })
+    }
+
+    fn check_set_filter(
+        &self,
+        bound: &Bound,
+        pred: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<Shape> {
+        let (elem, max_card) = self.check_enumerable_set(&bound.set, allow_prime, in_prime, env, steps)?;
+        let mut local_env = env.clone();
+        self.bind_bound_vars_checked(&bound.vars, &bound.set, elem.clone(), in_prime, &mut local_env)?;
+        if !self.check_form(pred, allow_prime, in_prime, &local_env, steps) {
+            return None;
+        }
+        let elem = self.narrow_filter_elem(bound, pred, &elem, in_prime, &self.var_shapes, env);
+        Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(max_card) })
+    }
+
+    fn check_set_map(
+        &self,
+        expr: &Expr,
+        bounds: &[Bound],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<Shape> {
+        let mut local_env = env.clone();
+        let mut card: Option<u32> = Some(1);
+        for b in bounds {
+            let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, &local_env, steps)?;
+            self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, &mut local_env)?;
+            let count = match &b.vars {
+                BoundVars::Many(ids) => ids.len(),
+                BoundVars::Tuple(_) => 1,
+            };
+            for _ in 0..count {
+                card = card.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
+            }
+        }
+        let res = self.check_expr(expr, allow_prime, in_prime, &local_env, steps)?;
+        if !shape_self_comparable(&res) || !shape_has_safe_set_cards(&res, self.groups) {
+            return None;
+        }
+        let card = card.or_else(|| shape_universe_size(&res, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
+        Some(Shape::Set { elem: Box::new(res), finite: true, max_card: Some(card) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_fn_construct(
+        &self,
+        e: &Expr,
+        bounds: &[Bound],
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<Shape> {
+        (|| {
+            let mut local_env = env.clone();
+            let mut doms = Vec::new();
+            let mut max_dom: Option<u32> = Some(1);
+            for b in bounds {
+                let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, &local_env, steps)?;
+                self.bind_bound_vars_checked(&b.vars, &b.set, elem.clone(), in_prime, &mut local_env)?;
+                match &b.vars {
+                    BoundVars::Many(ids) => {
+                        for _ in ids {
+                            doms.push(elem.clone());
+                            max_dom = max_dom.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
+                        }
+                    }
+                    BoundVars::Tuple(_) => {
+                        doms.push(elem);
+                        max_dom = max_dom.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
+                    }
+                }
+            }
+            let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
+            let range = self.check_expr(body, allow_prime, in_prime, &local_env, steps)?;
+            let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
+            let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
+            Some(Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom: Some(max_dom) })
+        })()
+        .or_else(|| self.try_closed_const_shape(e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_except_expr(
+        &self,
+        e: &Expr,
+        base: &Expr,
+        updates: &[(Vec<ExceptKey>, Expr)],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<Shape> {
+        let mut cur = self.check_expr(base, allow_prime, in_prime, env, steps)?;
+        for (ui, (path, rhs)) in updates.iter().enumerate() {
+            let mut step_shape = cur.clone();
+            let mut step_expr: Option<Expr> = Some(base.clone());
+            let mut absent = false;
+            for (step_idx, k) in path.iter().enumerate() {
+                if step_idx > 0 && ui > 0 {
+                    step_expr = None;
+                }
+                match k {
+                    ExceptKey::Field(f) => {
+                        if !absent && !except_field_valid_for(&step_shape) {
+                            return None;
+                        }
+                        step_expr = step_expr.map(|record| Expr::new(ExprKind::Field { record, field: f.clone() }, e.span));
+                    }
+                    ExceptKey::Index(ixs) => {
+                        let mut ix_shapes = Vec::with_capacity(ixs.len());
+                        for ix in ixs {
+                            ix_shapes.push(self.check_expr(ix, allow_prime, in_prime, env, steps)?);
+                        }
+                        if !absent {
+                            let dom_nonempty = ixs.len() == 1
+                                && match (&*ixs[0].kind, step_expr.as_ref()) {
+                                    (ExprKind::Local(l), Some(ce)) => env.local_is_in_dom(*l, ce, in_prime),
+                                    _ => false,
+                                };
+                            let key_shape = if ix_shapes.len() == 1 { ix_shapes.pop().unwrap() } else { Shape::Tuple(ix_shapes) };
+                            if !except_index_valid_for_with_dom_proof(&step_shape, &key_shape, dom_nonempty, self.groups) {
+                                return None;
+                            }
+                            if except_key_provably_absent(&step_shape, &key_shape, self.groups) {
+                                absent = true;
+                            }
+                        }
+                        step_expr = step_expr.map(|func| Expr::new(ExprKind::FnApp { func, args: ixs.clone() }, e.span));
+                    }
+                }
+                if !absent {
+                    step_shape = lookup_except_path(&step_shape, std::slice::from_ref(k));
+                }
+            }
+            // A provably absent key leaves the value unchanged without evaluating `rhs`.
+            if absent {
+                continue;
+            }
+            let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
+            let mut rhs_env = env.clone();
+            rhs_env.enter_except_rhs(old_at);
+            rhs_env.at_is_threshold_counter = !in_prime
+                && !self.threshold_counters.is_empty()
+                && matches!(&*base.kind, ExprKind::Var(v) if self.threshold_counters.contains(v))
+                && matches!(path.as_slice(), [ExceptKey::Index(ixs)] if ixs.len() == 1);
+            let val = self.check_expr(rhs, allow_prime, in_prime, &rhs_env, steps)?;
+            cur = apply_except_shape(&cur, path, &val);
+        }
+        Some(cur)
+    }
+
+    fn check_fn_app_base(
+        &self,
+        func: &Expr,
+        args: &[Expr],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<Shape> {
+        let fs = self.check_expr(func, allow_prime, in_prime, env, steps)?;
+        let arg_shapes = args.iter().map(|a| self.check_expr(a, allow_prime, in_prime, env, steps)).collect::<Option<Vec<_>>>()?;
+        let key_shape = if arg_shapes.len() == 1 { arg_shapes[0].clone() } else { Shape::Tuple(arg_shapes) };
+        if matches!(fs, Shape::Bottom) || matches!(key_shape, Shape::Bottom) {
+            return Some(Shape::Bottom);
+        }
+        if args.len() == 1 {
+            if let ExprKind::Str(field) = &*args[0].kind {
+                if matches!(&fs, Shape::Record(_)) {
+                    return field_of_shape_total(&fs, field);
+                }
+            }
+            // Proven `x \in DOMAIN f` via unified `local_dom` or `proven_in_dom`:
+            let proven_dom = match &*args[0].kind {
+                ExprKind::Local(l) => env.local_is_in_dom(*l, func, in_prime),
+                _ => false,
+            } || env
+                .proven_in_dom
+                .iter()
+                .any(|(k, f, fp)| expr_alpha_eq(&args[0], in_prime, k, *fp) && expr_alpha_eq(func, in_prime, f, *fp));
+            if proven_dom && fnapp_index_valid_for(&fs, &key_shape, self.groups) {
+                if let Some(key) = fn_app_place(func, args, in_prime) {
+                    if let Some(ov) = env.fn_app_overrides.get(&key) {
+                        return Some(ov.clone());
+                    }
+                }
+                if let Some((_, range, _)) = fn_dom_range(&fs) {
+                    return Some(range);
+                }
+            }
+            if let Shape::Tuple(ts) = &fs {
+                if let Shape::Int(Some((lo, hi))) = key_shape {
+                    if lo >= 1 && (hi as usize) <= ts.len() {
+                        let mut out = Shape::Bottom;
+                        for item in &ts[(lo as usize - 1)..(hi as usize)] {
+                            out = join_shape(&out, item);
+                        }
+                        return Some(out);
+                    }
+                }
+                return None;
+            }
+            if let Shape::Seq { elem, min_len, .. } = &fs {
+                if let Shape::Int(Some((lo, hi))) = key_shape {
+                    if lo >= 1 && (hi as u32) <= *min_len {
+                        return Some((**elem).clone());
+                    }
+                }
+                // `seq[Len(seq) + offset]` is in bounds when `offset <= 0` and `min_len + offset >= 1`.
+                if let Some((s, offset)) = extract_seq_len_offset(self, &args[0]) {
+                    if offset <= 0 && i128::from(*min_len) + i128::from(offset) >= 1 && expr_alpha_eq(&s, in_prime, func, in_prime) {
+                        return Some((**elem).clone());
+                    }
+                }
+                // General affine bound `seq[l + offset]` when `1 <= l + offset <= Len(seq)`.
+                if is_int_shape(&key_shape) {
+                    if let Some((l, offset)) = extract_local_offset(self, &args[0]) {
+                        if env.local_seq_index_in_bounds(l, offset, func, in_prime) {
+                            return Some((**elem).clone());
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        // General fixed-domain function application: requires `exact_dom == true` so
+        // dynamic subset domains like `[q \in {r} |-> r]` can NEVER masquerade as `Proc`!
+        if let Shape::Func { dom, exact_dom: true, range, .. } = &fs {
+            if shape_in_exact_domain(&key_shape, dom) && fnapp_index_valid_for(&fs, &key_shape, self.groups) {
+                if let Some(key) = fn_app_place(func, args, in_prime) {
+                    if let Some(ov) = env.fn_app_overrides.get(&key) {
+                        return Some(ov.clone());
+                    }
+                }
+                return Some((**range).clone());
+            }
+        }
+        None
+    }
+}

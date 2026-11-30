@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use super::super::narrow::{guard_proves_nonempty_set, set_lit_contains_empty_set};
 use super::super::shape::*;
 use super::super::{Shape, TotalityChecker};
 use super::branches::{
-    branch_proves_in, eval_const_bool, guards_prove_nonempty_set, guards_prove_not_in, key_in_exact_dom, ActionBranch, VarUpdate,
+    branch_proves_in, eval_branch_bool, guards_prove_nonempty_set, guards_prove_not_in, is_syntactic_subset_of, key_in_exact_dom,
+    unwrap_branch_if, ActionBranch, VarUpdate,
 };
 use super::dag::{eval_dag_strict_on_branch, DagComponent};
 use super::{MAX_DOM_SIZE, MAX_UNIV_SIZE};
@@ -93,30 +95,63 @@ fn classify_grow_set_branch(
     match branch.updates[var].as_ref()? {
         VarUpdate::Unchanged => Some(false),
         VarUpdate::Other => None,
-        VarUpdate::Expr(rhs) => {
-            let var_expr = Expr::new(ExprKind::Var(VarId(var as u32)), rhs.span);
-            if expr_alpha_eq(rhs, false, &var_expr, false) {
-                return Some(false);
-            }
-            let Some(dom_shape) = dom else {
-                let added = extract_cup_added(rhs, &var_expr, false)?;
-                let strict = extract_singleton_elem(added).is_some_and(|e| guards_prove_not_in(&branch.guards, e, &var_expr));
-                return Some(strict);
-            };
-            let ExprKind::Except { base, updates } = &*rhs.kind else { return None };
-            if !expr_alpha_eq(base, false, &var_expr, false) || updates.len() != 1 {
-                return None;
-            }
-            let (path, urhs) = &updates[0];
-            let [ExceptKey::Index(ixs)] = path.as_slice() else { return None };
-            let [key] = ixs.as_slice() else { return None };
-            let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
-            let added = extract_cup_added(urhs, &slot, true)?;
-            let strict = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape)
-                && extract_singleton_elem(added).is_some_and(|e| guards_prove_not_in(&branch.guards, e, &slot));
-            Some(strict)
-        }
+        VarUpdate::Expr(rhs) => classify_grow_set_rhs(checker, var, dom, cur_shapes, branch, rhs),
     }
+}
+
+fn classify_grow_set_rhs(
+    checker: &TotalityChecker<'_>,
+    var: usize,
+    dom: Option<&Shape>,
+    cur_shapes: &[Shape],
+    branch: &ActionBranch,
+    rhs: &Expr,
+) -> Option<bool> {
+    let rhs = unwrap_branch_if(checker, &branch.guards, rhs);
+    if let ExprKind::If { then, els, .. } = &*rhs.kind {
+        let a = classify_grow_set_rhs(checker, var, dom, cur_shapes, branch, then)?;
+        let b = classify_grow_set_rhs(checker, var, dom, cur_shapes, branch, els)?;
+        return Some(a && b);
+    }
+    let var_expr = Expr::new(ExprKind::Var(VarId(var as u32)), rhs.span);
+    if expr_alpha_eq(rhs, false, &var_expr, false) {
+        return Some(false);
+    }
+    let Some(dom_shape) = dom else {
+        return classify_grow_slot_rhs(checker, rhs, &var_expr, false, true, branch);
+    };
+    let ExprKind::Except { base, updates } = &*rhs.kind else { return None };
+    if !expr_alpha_eq(base, false, &var_expr, false) || updates.len() != 1 {
+        return None;
+    }
+    let (path, urhs) = &updates[0];
+    let [ExceptKey::Index(ixs)] = path.as_slice() else { return None };
+    let [key] = ixs.as_slice() else { return None };
+    let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
+    let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
+    classify_grow_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
+}
+
+fn classify_grow_slot_rhs(
+    checker: &TotalityChecker<'_>,
+    rhs: &Expr,
+    slot: &Expr,
+    allow_at: bool,
+    guaranteed_slot: bool,
+    branch: &ActionBranch,
+) -> Option<bool> {
+    let rhs = unwrap_branch_if(checker, &branch.guards, rhs);
+    if (allow_at && matches!(&*rhs.kind, ExprKind::At)) || expr_alpha_eq(rhs, false, slot, false) {
+        return Some(false);
+    }
+    if let ExprKind::If { then, els, .. } = &*rhs.kind {
+        let a = classify_grow_slot_rhs(checker, then, slot, allow_at, guaranteed_slot, branch)?;
+        let b = classify_grow_slot_rhs(checker, els, slot, allow_at, guaranteed_slot, branch)?;
+        return Some(a && b);
+    }
+    let added = extract_cup_added(rhs, slot, allow_at)?;
+    let strict = guaranteed_slot && extract_singleton_elem(added).is_some_and(|e| guards_prove_not_in(&branch.guards, e, slot));
+    Some(strict)
 }
 
 pub(super) fn eval_grow_strict_on_branch(
@@ -287,45 +322,60 @@ pub(super) fn eval_shrink_on_branch(
     match upd {
         VarUpdate::Unchanged => ShrinkEffect::Unchanged,
         VarUpdate::Other => ShrinkEffect::Invalid,
-        VarUpdate::Expr(rhs) => {
-            let var_expr = Expr::new(ExprKind::Var(VarId(sc.var as u32)), rhs.span);
-            if expr_alpha_eq(rhs, false, &var_expr, false) {
+        VarUpdate::Expr(rhs) => eval_shrink_rhs(checker, sc, cur_shapes, branch, rhs),
+    }
+}
+
+fn eval_shrink_rhs(
+    checker: &TotalityChecker<'_>,
+    sc: &ShrinkSetComponent,
+    cur_shapes: &[Shape],
+    branch: &ActionBranch,
+    rhs: &Expr,
+) -> ShrinkEffect {
+    let rhs = unwrap_branch_if(checker, &branch.guards, rhs);
+    let var_expr = Expr::new(ExprKind::Var(VarId(sc.var as u32)), rhs.span);
+    if expr_alpha_eq(rhs, false, &var_expr, false) {
+        return ShrinkEffect::Unchanged;
+    }
+    let Some((dom_shape, _)) = &sc.dom else {
+        return eval_shrink_slot_rhs(checker, rhs, &var_expr, false, true, branch);
+    };
+    if let ExprKind::If { then, els, .. } = &*rhs.kind {
+        return combine_shrink_effects(
+            eval_shrink_rhs(checker, sc, cur_shapes, branch, then),
+            eval_shrink_rhs(checker, sc, cur_shapes, branch, els),
+        );
+    }
+    let ExprKind::Except { base, updates } = &*rhs.kind else {
+        return ShrinkEffect::Invalid;
+    };
+    if !expr_alpha_eq(base, false, &var_expr, false) || updates.len() != 1 {
+        return ShrinkEffect::Invalid;
+    }
+    let (path, urhs) = &updates[0];
+    match (&sc.field, path.as_slice()) {
+        (None, [ExceptKey::Index(ixs)]) => {
+            let [key] = ixs.as_slice() else {
+                return ShrinkEffect::Invalid;
+            };
+            let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
+            let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
+            eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
+        }
+        (Some(fname), [ExceptKey::Index(ixs), ExceptKey::Field(f)]) => {
+            if f != fname {
                 return ShrinkEffect::Unchanged;
             }
-            let Some((dom_shape, _)) = &sc.dom else {
-                return eval_shrink_slot_rhs(checker, rhs, &var_expr, false, true, branch);
-            };
-            let ExprKind::Except { base, updates } = &*rhs.kind else {
+            let [key] = ixs.as_slice() else {
                 return ShrinkEffect::Invalid;
             };
-            if !expr_alpha_eq(base, false, &var_expr, false) || updates.len() != 1 {
-                return ShrinkEffect::Invalid;
-            }
-            let (path, urhs) = &updates[0];
-            match (&sc.field, path.as_slice()) {
-                (None, [ExceptKey::Index(ixs)]) => {
-                    let [key] = ixs.as_slice() else {
-                        return ShrinkEffect::Invalid;
-                    };
-                    let slot = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
-                    let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
-                    eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
-                }
-                (Some(fname), [ExceptKey::Index(ixs), ExceptKey::Field(f)]) => {
-                    if f != fname {
-                        return ShrinkEffect::Unchanged;
-                    }
-                    let [key] = ixs.as_slice() else {
-                        return ShrinkEffect::Invalid;
-                    };
-                    let rec = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
-                    let slot = Expr::new(ExprKind::Field { record: rec, field: fname.clone() }, rhs.span);
-                    let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
-                    eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
-                }
-                _ => ShrinkEffect::Invalid,
-            }
+            let rec = Expr::new(ExprKind::FnApp { func: var_expr, args: vec![key.clone()] }, rhs.span);
+            let slot = Expr::new(ExprKind::Field { record: rec, field: fname.clone() }, rhs.span);
+            let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
+            eval_shrink_slot_rhs(checker, urhs, &slot, true, guaranteed, branch)
         }
+        _ => ShrinkEffect::Invalid,
     }
 }
 
@@ -343,10 +393,10 @@ fn eval_shrink_slot_rhs(
     }
     match &*rhs.kind {
         ExprKind::SetEnum(es) if es.is_empty() => {
-            ShrinkEffect::Shrink { strict: guaranteed_slot && guards_prove_nonempty_set(&branch.guards, slot) }
+            ShrinkEffect::Shrink { strict: guaranteed_slot && guards_prove_nonempty_set(checker, &branch.guards, slot) }
         }
         ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 && is_slot(&args[0]) => {
-            let strict = guaranteed_slot && is_nonempty_subset_of(&args[1], slot, branch);
+            let strict = guaranteed_slot && is_nonempty_subset_of(checker, &args[1], slot, branch);
             ShrinkEffect::Shrink { strict }
         }
         ExprKind::Builtin { op: B::Cup, .. } => {
@@ -357,7 +407,7 @@ fn eval_shrink_slot_rhs(
             }
             ShrinkEffect::Invalid
         }
-        ExprKind::If { cond, then, els } => match eval_const_bool(checker, cond) {
+        ExprKind::If { cond, then, els } => match eval_branch_bool(checker, &branch.guards, cond) {
             Some(true) => eval_shrink_slot_rhs(checker, then, slot, allow_at, guaranteed_slot, branch),
             Some(false) => eval_shrink_slot_rhs(checker, els, slot, allow_at, guaranteed_slot, branch),
             None => combine_shrink_effects(
@@ -382,49 +432,68 @@ fn combine_shrink_effects(a: ShrinkEffect, b: ShrinkEffect) -> ShrinkEffect {
     }
 }
 
-fn is_syntactic_subset_of(sub: &Expr, target: &Expr) -> bool {
-    if expr_alpha_eq(sub, false, target, false) {
-        return true;
-    }
-    match &*sub.kind {
-        ExprKind::SetFilter { bound, .. } => is_syntactic_subset_of(&bound.set, target),
-        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => is_syntactic_subset_of(&args[0], target),
-        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
-            is_syntactic_subset_of(&args[0], target) || is_syntactic_subset_of(&args[1], target)
+/// Extract `(base_set, guaranteed_nonempty)` for a powerset-derived domain `bound_set`
+/// so that every `B \in bound_set` satisfies `B \subseteq base_set`, and whenever
+/// `guaranteed_nonempty` is true, `B # {}` holds directly from the domain.
+///
+/// Unifies `(SUBSET S) \ {{}}`, `{B \in SUBSET S : B # {}}`, `{B \in SUBSET S : Cardinality(B) >= 1}`,
+/// `kSubset(k, S)` (`k >= 1`), and arbitrary combinations with `SetMinus`, `Cap`, and `SetFilter`.
+fn subset_domain_info<'a>(checker: &TotalityChecker<'_>, bound_set: &'a Expr) -> Option<(&'a Expr, bool)> {
+    match &*bound_set.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => subset_domain_info(checker, &args[0]),
+        ExprKind::Builtin { op: B::Subset, args } if args.len() == 1 => Some((&args[0], false)),
+        ExprKind::Builtin { op: B::KSubset, args } if args.len() == 2 => {
+            Some((&args[1], checker.const_exact_i32(&args[0]).is_some_and(|k| k >= 1)))
         }
-        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_syntactic_subset_of(&args[0], target),
-        _ => false,
+        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => {
+            let (base, ne) = subset_domain_info(checker, &args[0])?;
+            Some((base, ne || set_lit_contains_empty_set(&args[1])))
+        }
+        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
+            let a = subset_domain_info(checker, &args[0]);
+            let b = subset_domain_info(checker, &args[1]);
+            match (a, b) {
+                (Some((ba, na)), Some((_, nb))) => Some((ba, na || nb)),
+                (Some(res), None) | (None, Some(res)) => Some(res),
+                (None, None) => None,
+            }
+        }
+        ExprKind::SetFilter { bound, pred } => {
+            let (base, ne) = subset_domain_info(checker, &bound.set)?;
+            let pred_ne = match &bound.vars {
+                BoundVars::Many(ids) => match ids.as_slice() {
+                    [fid] => {
+                        let target = Expr::new(ExprKind::Local(*fid), bound_set.span);
+                        guard_proves_nonempty_set(checker, pred, true, &target, false, false)
+                    }
+                    _ => false,
+                },
+                BoundVars::Tuple(_) => false,
+            };
+            Some((base, ne || pred_ne))
+        }
+        _ => None,
     }
 }
 
-fn is_nonempty_subset_of(sub: &Expr, target: &Expr, branch: &ActionBranch) -> bool {
+fn is_nonempty_subset_of(checker: &TotalityChecker<'_>, sub: &Expr, target: &Expr, branch: &ActionBranch) -> bool {
     // Case 1: `{e}` with `e \in target` in guards or `\E e \in target` locals.
     if let Some(elem) = extract_singleton_elem(sub) {
         if branch_proves_in(branch, elem, target) {
             return true;
         }
     }
-    // Case 2: local `batch` bound in `(SUBSET S) \ {{}}` (or `SUBSET S` with `batch # {}`) where `S \subseteq target`.
+    // Case 2: local `batch` bound in any subset domain over `S \subseteq target` whose domain
+    // or branch guards prove `batch` is non-empty.
     if let ExprKind::Local(l) = &*sub.kind {
         if let Some((_, bound_set, _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
-            if let ExprKind::Builtin { op: B::SetMinus, args } = &*bound_set.kind {
-                if args.len() == 2
-                    && matches!(&*args[1].kind, ExprKind::SetEnum(es) if es.len() == 1 && matches!(&*es[0].kind, ExprKind::SetEnum(inner) if inner.is_empty()))
-                {
-                    if let ExprKind::Builtin { op: B::Subset, args: sa } = &*args[0].kind {
-                        if sa.len() == 1 && is_syntactic_subset_of(&sa[0], target) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            if let ExprKind::Builtin { op: B::Subset, args: sa } = &*bound_set.kind {
-                if sa.len() == 1 && is_syntactic_subset_of(&sa[0], target) && guards_prove_nonempty_set(&branch.guards, sub) {
+            if let Some((base, domain_nonempty)) = subset_domain_info(checker, bound_set) {
+                if is_syntactic_subset_of(base, target) && (domain_nonempty || guards_prove_nonempty_set(checker, &branch.guards, sub)) {
                     return true;
                 }
             }
         }
     }
     // Case 3: direct subset with non-empty guard.
-    is_syntactic_subset_of(sub, target) && guards_prove_nonempty_set(&branch.guards, sub)
+    is_syntactic_subset_of(sub, target) && guards_prove_nonempty_set(checker, &branch.guards, sub)
 }
