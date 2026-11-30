@@ -155,6 +155,7 @@ def digest(value):
 
 # --------------------------------------------------------------- the one key
 
+
 def measurement_key(r):
     """The key a measurement is stored under, as a JSON-ready dict.
 
@@ -196,26 +197,60 @@ def store_stem(r):
     return key_id(measurement_key(r)) or 'legacy-' + r['id']
 
 
-def evidence(r):
-    """How much a row proves about its key, as a comparable tuple.
+def same_revision(a, b, *, base_commit=False):
+    """Whether two spellings name one revision.
 
-    A completed measurement is the key's measurement; among those the newest is
-    the current one (a re-measurement supersedes the run it repeats). A row
-    whose search did not finish is not a measurement of the key but the record
-    of why the key has none, and the strongest such record is the current
-    evidence - except between two timeouts, where the bound that was measured,
-    not the date, states how much the tool needed: 14400 s says more than
-    1800 s of it.
+    One rule for every reader (the store, the cross-release report, the suite
+    history and the cloud receipt): an exact match, or a hexadecimal prefix of at
+    least seven characters on both sides. A `-dirty` suffix names a working tree
+    nobody published, so it matches only an identical spelling - a dirty
+    measurement is never attributed to a release tag or a clean record.
+
+    `base_commit` asks for the commit a dirty tree was built on instead: a cloud
+    receipt and its history are written by one launch, and the receipt pins the
+    commit while the history may append `-dirty` to it. Only that identity
+    comparison may strip the suffix; the prefix bound still applies.
     """
+    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
+        return False
+    if a == b:
+        return True
+    if base_commit:
+        a, b = a.split('-dirty')[0], b.split('-dirty')[0]
+    elif a.endswith('-dirty') or b.endswith('-dirty'):
+        return False
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def evidence_of(result, wall, date, *, count_problems=False, tie=()):
+    """How much one measured run proves, as a comparable tuple.
+
+    The one ordering every reader of measured runs applies: a completed
+    measurement is the run's measurement, a timeout is the record of why there
+    is none (the bound that was measured, not the date, says how much the tool
+    needed: 14400 s says more than 1800 s of it), and a run with count problems
+    or no verdict proves only its date. Among completed runs the newer run is
+    the current one (a re-measurement supersedes the run it repeats); `tie` is
+    the caller's own final tie-break within a tier (the suite's measured
+    minimum, for instance).
+    """
+    if result == 'timeout':
+        tier = (1, wall or 0.0, date or '')
+    elif count_problems:
+        tier = (0, 0.0, date or '')
+    elif result in COMPLETE and wall is not None:
+        tier = (2, 0.0, date or '')
+    else:
+        tier = (0, 0.0, date or '')
+    return tier + tuple(tie)
+
+
+def evidence(r):
+    """How much a stored row proves about its key (`evidence_of` on its fields)."""
     result = (r.get('counts') or {}).get('result')
     wall = (r.get('metrics') or {}).get('wall_s')
-    if result == 'timeout':
-        return (1, wall or 0.0, r.get('date') or '')
-    if (r.get('provenance') or {}).get('count_problems'):
-        return (0, 0.0, r.get('date') or '')
-    if result in COMPLETE and wall:
-        return (2, 0.0, r.get('date') or '')
-    return (0, 0.0, r.get('date') or '')
+    return evidence_of(result, wall, r.get('date') or '',
+                       count_problems=bool((r.get('provenance') or {}).get('count_problems')))
 
 
 def record_of_record(rows):

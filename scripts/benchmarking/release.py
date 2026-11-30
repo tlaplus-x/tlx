@@ -23,18 +23,18 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import statistics
 import subprocess
 import sys
 
 from benchmarking.baselines import historical_match
 from benchmarking.bench_budget import parse_slice
-from benchmarking.bench_records import (eligible, generate, number, optimizations, require_store,
-                                        rss_ratio, unreduced_twin, unreduced_twins)
-from benchmarking.legacy import ingest
-from benchmarking.records import ROOT, load_records, peak_rss
-from cloud.cloud_common import is_verdict_exit, read_receipt, receipt_problem
+from benchmarking.bench_records import (eligible, flagship, generate, latest_rows, number, optimizations,
+                                        require_store, rss_ratio, unreduced_twin, unreduced_twins)
+from benchmarking.legacy import install_history
+from benchmarking.records import ROOT, load_records, peak_rss, same_revision
+from cloud.cloud_common import (bench_results_dir, is_verdict_exit, receipt_names as receipt_dirs,
+                                select_bench_receipt)
 from harness.git import run as run_git
 from tlxlib import geomean
 
@@ -47,20 +47,15 @@ DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_DELTA = 0.05
 # Rows per gains/regressions table.
 DEFAULT_TOP = 8
-# The model families a release is read by first: the external industrial
-# specifications plus the corpus models whose id names Raft, Zab or Mongo
-# (docs/performance.md's flagship cohort).
-FLAGSHIP = ('Raft', 'Zab', 'Mongo')
-# Where cloud_verify.py leaves each launch's result directory and its receipt.
-# bench_suite.BENCH_RESULTS is the same path, but reading it there would import
-# a module of the `bench` cluster (`scripts/check_imports.py`) into this one.
-RESULTS = ('target', 'bench')
+# Where cloud_verify.py leaves each launch's result directory and its receipt
+# has one owner: `cloud.cloud_common.BENCH_RESULTS` / `bench_results_dir`.
 # `bench/history/` is where a runner's raw output lives and is committed beside
 # the rows it produced, so `bench.py report --check` can re-derive them.
 HISTORY = os.path.join('bench', 'history')
 
 
 # ------------------------------------------------------------------ the tags
+
 
 def _git(*args, root=ROOT):
     """Git's standard output, stripped, or None when git refused the request."""
@@ -121,25 +116,8 @@ def head_revision(root=ROOT):
     return sha
 
 
-def same_revision(a, b):
-    """Whether two spellings name one revision, or False when either is unknown.
-
-    The same rule as `bench_suite._same_revision` (which cannot be imported here
-    without joining that module's declared import cycle): an exact match, or a
-    hexadecimal prefix of at least 7 characters on both sides. A `-dirty` record
-    names a working tree nobody published, so it matches nothing but itself - a
-    dirty measurement is never attributed to a release tag (`HARNESS-19`).
-    """
-    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
-        return False
-    if a == b:
-        return True
-    if a.endswith('-dirty') or b.endswith('-dirty'):
-        return False
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
-
-
 # --------------------------------------------------------------- the pairing
+
 
 def release_key(r):
     """The dimensions two cross-release rows must share to be one measurement.
@@ -163,19 +141,15 @@ def _key_order(key):
 
 def _revision_rows(store, revision, instance_type):
     """The eligible `tlx` rows of one revision on the compared machine class."""
-    found = {}
-    for r in store:
-        if r.get('tool') != 'tlx' or not eligible(r):
-            continue
-        if not same_revision(r.get('revision'), revision):
-            continue
-        if (r.get('instance') or {}).get('type') != instance_type:
-            continue
-        key = release_key(r)
-        rank = (r.get('date') or '', r['id'])
-        if key not in found or rank > found[key][0]:
-            found[key] = (rank, r)
-    return {key: row for key, (_, row) in found.items()}
+    rows = [r for r in store
+            if r.get('tool') == 'tlx' and eligible(r)
+            and same_revision(r.get('revision'), revision)
+            and (r.get('instance') or {}).get('type') == instance_type]
+    # The report's latest-row rule (newest `(date, id)` per identity) over this
+    # report's own identity, which also distinguishes input digest and TLC
+    # version; `latest_rows` owns the rule and the eligible gate.
+    return {release_key(r): r for r in latest_rows(
+        rows, key=release_key, order=lambda r: _key_order(release_key(r)))}
 
 
 def _view(r):
@@ -272,6 +246,7 @@ def compare_releases(store, new_rev, prev_rev=None, instance_type=DEFAULT_INSTAN
 
 # --------------------------------------------------------------- the report
 
+
 def _median(values):
     """The median of the measured values, or None when nothing was measured."""
     values = [v for v in values if v]
@@ -326,11 +301,6 @@ def _improved(pairs, ratio, top):
     measured = [p for p in pairs if (p.get(ratio) or 0) > 1]
     measured.sort(key=lambda p: (p[ratio], _key_order(_pair_key(p))), reverse=True)
     return measured[:top]
-
-
-def flagship(model):
-    """Whether a model belongs to the release report's flagship cohort."""
-    return str(model).startswith('ext/') or any(name in str(model) for name in FLAGSHIP)
 
 
 def render_release_report(pairs, *, tag, prev_tag=None, sha=None, prev_sha=None,
@@ -456,6 +426,7 @@ def render_release_report(pairs, *, tag, prev_tag=None, sha=None, prev_sha=None,
 
 # ------------------------------------------------------------- the campaign
 
+
 def history_path(stem, root=ROOT):
     """A free `bench/history/<stem>[-N].json` path.
 
@@ -558,19 +529,14 @@ def campaign_commands(a, tags, head, suite, root=ROOT):
 
 
 def receipt_names(root=ROOT):
-    """The result-directory names under `target/bench/` right now.
+    """The result directories that already exist under `target/bench/`.
 
-    A launch gets a fresh time-stamped directory of its own
-    (`cloud/setup.local_dir`), so the names present before it starts are exactly
-    the earlier invocations' receipts: one of those must never authorize this
-    run (`HARNESS-06`). A resumed campaign re-issues the same command (a 0-missing
-    launch writes no history file, so its name is not taken), and without this
-    the previous no-op's receipt would either double the match or stand in for a
-    run that wrote none.
+    One owner (`cloud_common.receipt_names`): a launch gets a fresh
+    time-stamped directory of its own, so the names present before it starts are
+    exactly the earlier invocations' receipts, and one of those must never
+    authorize this run (`HARNESS-06`).
     """
-    directory = Path(root).joinpath(*RESULTS)
-    return (frozenset(entry.name for entry in directory.iterdir() if entry.is_dir())
-            if directory.is_dir() else frozenset())
+    return receipt_dirs(bench_results_dir(root))
 
 
 def launch_result(head, launch, code, root=ROOT, exclude=()):
@@ -585,32 +551,20 @@ def launch_result(head, launch, code, root=ROOT, exclude=()):
     which is a completed no-op, not a failure. An absent, stale or ambiguous
     receipt authorizes nothing (`HARNESS-06`).
     """
-    directory = Path(root).joinpath(*RESULTS)
-    found = []
-    for entry in sorted(directory.iterdir()) if directory.is_dir() else []:
-        if not entry.is_dir() or entry.name in exclude:
-            continue
-        receipt = read_receipt(str(entry))
-        if receipt is None or receipt_problem(receipt, head, launch['bins'], code) is not None:
-            continue
-        if launch['bench'] not in (receipt.get('bench') or []):
-            continue
-        found.append(entry)
-    if len(found) != 1:
+    path, _, problem = select_bench_receipt(bench_results_dir(root), head, launch['bins'], code,
+                                            bench=[launch['bench']], exclude=exclude)
+    if problem is not None:
         return None, False
-    candidate = found[0] / 'bench' / 'history' / os.path.basename(launch['out'])
+    candidate = Path(path) / 'bench' / 'history' / os.path.basename(launch['out'])
     return (candidate if candidate.is_file() else None), True
 
 
 def record(src, root=ROOT):
-    """Copy a launch's returned history file into `bench/history/` and import it."""
-    root = Path(root)
-    target = root / HISTORY / Path(src).name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if Path(src).resolve() != target.resolve():
-        shutil.copyfile(src, target)
-    ingest(target, root)
-    return target
+    """Copy a launch's returned history file into `bench/history/` and import it.
+
+    The same transaction the suite's `track` uses (`legacy.install_history`).
+    """
+    return install_history(src, root)
 
 
 def run_campaign(head, launches, root=ROOT):
@@ -651,6 +605,7 @@ def run_campaign(head, launches, root=ROOT):
 
 
 # ------------------------------------------------------------------- command
+
 
 def cmd_release(a):
     """`bench.py release`: the comparison, or the campaign that makes it possible."""

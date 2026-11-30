@@ -8,10 +8,11 @@ its import name for exactly that reason) and hidden global state, while an
 import of a test module reverses the production/test direction the audit
 (`benchmarking.bench_suite.commit_range` importing a policy from `test_no_task_ids`) found.
 
-Two rules, both read from the whole AST with function bodies included: the
-repository defers its back-edges into function bodies on purpose (the
-`benchmarking/commands/` passes reach `bench.py`'s shared helpers that way), so
-a check that reads only the module body sees none of them.
+Two rules, both read from the whole AST with function bodies included: a
+deferred import inside a function is still an import edge (the
+`benchmarking/commands/` passes used to reach `bench.py`'s shared helpers that
+way, which is why the check reads function bodies), so a module that hides its
+back-edge in a function must be refused like any other.
 
 1. A non-test module does not import a test module.
 2. The import graph has no cycle outside `ACCEPTED_CYCLES`.
@@ -44,24 +45,6 @@ PACKAGE = "scripts"
 #: temporary wrapper, named by the module that owns it, with what ends the
 #: exemption so the entry cannot outlive the migration it was written for.
 ACCEPTED_CYCLES = (
-    {
-        "owner": "bench",
-        "reason":
-            "the bench program: `scripts/bench.py` is the namespace the subcommand passes in"
-            " `benchmarking/commands/` reach the shared helpers through (`bench.tlx`,"
-            " `bench.mode_args`) and the name a test replaces one at, while `bench_profile.py`,"
-            " `bench_suite.py`, `bench_smoke.py`, `bench_ttfr.py`, `bench_disk.py`, `coverage.py`"
-            " and `benchmarking/cli.py` are still read from the same module",
-        "ends":
-            "when the shared helpers gain a library owner and `scripts/bench.py` deletes its"
-            " re-exports, so no pass, driver or test reaches the entrypoint",
-        "members": frozenset({
-            "bench", "benchmarking.bench_disk", "benchmarking.bench_profile", "benchmarking.bench_smoke", "benchmarking.bench_suite", "benchmarking.bench_ttfr",
-            "benchmarking.cli", "benchmarking.commands.ab", "benchmarking.commands.history",
-            "benchmarking.commands.layout", "benchmarking.commands.run",
-            "benchmarking.commands.scale", "benchmarking.commands.tlcbase", "coverage",
-        }),
-    },
     {
         "owner": "cloud.session",
         "reason":

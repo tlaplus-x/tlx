@@ -2,7 +2,9 @@
 
 from benchmarking import baselines as bench_baselines
 from benchmarking import models as bench_models, machine as bench_machine
-from benchmarking import bench_records
+from benchmarking import bench_records, runner, tlcbase
+from benchmarking.commands import ab as ab_pass, run as run_pass, scale as scale_pass
+from benchmarking.report import compare_runs, counts_check, scale_counts
 import argparse
 import contextlib
 import io
@@ -22,7 +24,7 @@ from benchmarking import bench_disk
 from benchmarking import bench_liveness
 from benchmarking import bench_profile
 from benchmarking import bench_records
-from benchmarking import bench_suite
+from benchmarking import suite_run
 from benchmarking import bench_smoke
 from benchmarking import bench_ttfr
 from types import SimpleNamespace
@@ -85,11 +87,11 @@ class BenchBudget(unittest.TestCase):
                                stats=False, hog=0, interp=False, no_warmup=False)
         result = dict(result='success', distinct=3, generated=4, depth=2,
                       wall_s=1, cpu_s=1, maxrss_mib=1, compatibility=True)
-        with patch.object(bench.os, 'access', return_value=True), \
+        with patch.object(ab_pass.os, 'access', return_value=True), \
              patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
              patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(bench, 'tlx', return_value=result) as run, \
-             patch.object(bench, '_ab_summary') as summary, contextlib.redirect_stdout(io.StringIO()):
+             patch.object(runner, 'tlx', return_value=result) as run, \
+             patch.object(ab_pass, '_ab_summary') as summary, contextlib.redirect_stdout(io.StringIO()):
             bench.cmd_ab(args)
         self.assertEqual(run.call_count, 6)  # two warmups plus two interleaved rounds
         for call in run.call_args_list:
@@ -120,21 +122,21 @@ class BenchBudget(unittest.TestCase):
                    rec('A', '-compile', 8, 'success', 100), rec('A', '-interp', 1, 'success', 7),
                    rec('A', '-compile', 1, 'timeout', 999), rec('B', '-compile', 1, 'success', 20),
                    rec('A', '-compile', 1, 'success', 40, tool='tlc')]
-        with patch.object(bench, 'load_records', return_value=records):
-            self.assertEqual(bench.measured_costs(['A'], 1, '-compile'), {'A': 4})
-            self.assertEqual(bench.measured_costs(['A', 'B'], 1, '-compile'), {'A': 4, 'B': 20})
-            self.assertEqual(bench.measured_costs(['A'], 1, '-interp'), {'A': 7})
-            self.assertEqual(bench.measured_costs(['A'], 8, '-compile'), {'A': 100})
-            self.assertEqual(bench.measured_costs(['A'], 1, '-compile', root='/elsewhere'),
+        with patch.object(ab_pass, 'load_records', return_value=records):
+            self.assertEqual(ab_pass.measured_costs(['A'], 1, '-compile'), {'A': 4})
+            self.assertEqual(ab_pass.measured_costs(['A', 'B'], 1, '-compile'), {'A': 4, 'B': 20})
+            self.assertEqual(ab_pass.measured_costs(['A'], 1, '-interp'), {'A': 7})
+            self.assertEqual(ab_pass.measured_costs(['A'], 8, '-compile'), {'A': 100})
+            self.assertEqual(ab_pass.measured_costs(['A'], 1, '-compile', root='/elsewhere'),
                              {'A': 4})
-            self.assertEqual(bench.measured_costs([], 1, '-compile'), {})
+            self.assertEqual(ab_pass.measured_costs([], 1, '-compile'), {})
 
     def test_warmup_failure_censors_timeouts_and_normal_verdicts_only(self):
         # bpa-abi: an exit-101 panic printed `unknown/None` and looked like a
         # missing performance sample; a crash or a non-timeout unknown must stop
         # the pass, while a censored timeout, a normal verdict and a missing exit
         # on a normal verdict must not.
-        fail = bench._ab_warmup_failure
+        fail = ab_pass._ab_warmup_failure
         self.assertIsNone(fail('M', 'new', {'result': 'timeout', 'wall_s': 5}))
         self.assertIsNone(fail('M', 'new', {'result': 'skipped', 'wall_s': 5}))
         self.assertIsNone(fail('M', 'new', {'result': 'success', 'exit': 0}))
@@ -152,24 +154,24 @@ class BenchBudget(unittest.TestCase):
         # c-m05: a declared backend that a binary's environment does not select
         # would time (and warm) another backend; the pass refuses to start.
         args = self._ab_args(env=['new:TLX_JIT=0'], backend='c')
-        with patch.object(bench.os, 'access', return_value=True), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(ab_pass.os, 'access', return_value=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as caught:
                 bench.cmd_ab(args)
         self.assertIn('old', str(caught.exception))
         self.assertIn('TLX_JIT=0', str(caught.exception))
 
     def test_ab_bin_rev_must_name_a_binary_and_flows_into_the_summary(self):
-        with patch.object(bench.os, 'access', return_value=True), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(ab_pass.os, 'access', return_value=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit):
                 bench.cmd_ab(self._ab_args(bin_rev=['ghost=deadbeef']))
         args = self._ab_args(bin_rev=['new=deadbeef'])
         summary = {'A#old': {'complete': True}, 'A#new': {'complete': True}}
-        with patch.object(bench.os, 'access', return_value=True), \
+        with patch.object(ab_pass.os, 'access', return_value=True), \
              patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
-             patch.object(bench, 'load_records', return_value=[]), \
+             patch.object(ab_pass, 'load_records', return_value=[]), \
              patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(bench, 'tlx', return_value=self._sample()), \
-             patch.object(bench, '_ab_summary', return_value=summary) as reported, \
+             patch.object(runner, 'tlx', return_value=self._sample()), \
+             patch.object(ab_pass, '_ab_summary', return_value=summary) as reported, \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(bench.cmd_ab(args), 0)
         self.assertEqual(reported.call_args.kwargs['bin_revs'], {'new': 'deadbeef'})
@@ -181,12 +183,12 @@ class BenchBudget(unittest.TestCase):
         args = self._ab_args(models='A,B', no_warmup=True)
         summary = {'A#old': {'complete': True}, 'A#new': {'complete': True},
                    'B#old': {'complete': True}, 'B#new': {'complete': False}}
-        with patch.object(bench.os, 'access', return_value=True), \
+        with patch.object(ab_pass.os, 'access', return_value=True), \
              patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}, 'B': {'id': 'B'}}), \
-             patch.object(bench, 'load_records', return_value=[]), \
+             patch.object(ab_pass, 'load_records', return_value=[]), \
              patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(bench, 'tlx', return_value=self._sample()), \
-             patch.object(bench, '_ab_summary', return_value=summary), \
+             patch.object(runner, 'tlx', return_value=self._sample()), \
+             patch.object(ab_pass, '_ab_summary', return_value=summary), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(bench.cmd_ab(args), 1)
         self.assertIn('ab incomplete: B', output.getvalue())
@@ -205,7 +207,7 @@ class BenchBudget(unittest.TestCase):
         with patch.object(bench_machine, 'tla2tools_info', return_value={}), \
              patch.object(bench_baselines, 'find_baseline', return_value=None), \
              contextlib.redirect_stdout(io.StringIO()):
-            returned = bench._ab_summary(args, bins, ['A'], {'A': {'id': 'A'}},
+            returned = ab_pass._ab_summary(args, bins, ['A'], {'A': {'id': 'A'}},
                                          ['-compile', '-workers', '1'], {}, res)
         self.assertEqual(sorted(returned), ['A#new', 'A#old'])
         self.assertTrue(returned['A#old']['complete'])
@@ -213,11 +215,11 @@ class BenchBudget(unittest.TestCase):
 
     def test_ab_warmup_crash_stops_the_pass(self):
         args = self._ab_args()
-        with patch.object(bench.os, 'access', return_value=True), \
+        with patch.object(ab_pass.os, 'access', return_value=True), \
              patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
-             patch.object(bench, 'load_records', return_value=[]), \
+             patch.object(ab_pass, 'load_records', return_value=[]), \
              patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(bench, 'tlx', return_value=self._sample(result='unknown', exit=101,
+             patch.object(runner, 'tlx', return_value=self._sample(result='unknown', exit=101,
                                                                   raw={'output': 'boom\n', 'exit': 101})), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             with self.assertRaises(SystemExit) as caught:
@@ -244,10 +246,10 @@ class BenchBudget(unittest.TestCase):
             now[0] += 10
             return {'result': 'success', 'wall_s': 10, 'distinct': 1, 'cpu_s': 1}
         with patch.object(budget.time, 'monotonic', side_effect=lambda: now[0]), \
-             patch.object(bench_suite, 'measure_once', side_effect=measure) as measured, \
+             patch.object(suite_run, 'measure_once', side_effect=measure) as measured, \
              contextlib.redirect_stdout(io.StringIO()) as output:
             limited = budget.Budget(.5)
-            records = bench_suite.measure_entry(bench, {}, entry, [('new', 'fake')], 3, False, lambda _: 1,
+            records = suite_run.measure_entry({}, entry, [('new', 'fake')], 3, False, lambda _: 1,
                                                 budget=limited, checkpoint=lambda row, samples: checkpoints.append(row))
         self.assertEqual(measured.call_count, 2)  # warmup and round 1 survive
         self.assertEqual(records['new']['walls'], [10])
@@ -264,8 +266,8 @@ class BenchBudget(unittest.TestCase):
             if len(rows) == 2:
                 raise subprocess.TimeoutExpired('fake', 10)
             return {'result': 'success', 'wall_s': 1, 'distinct': 1}
-        with patch.object(bench_suite, 'measure_once', side_effect=run), contextlib.redirect_stdout(io.StringIO()):
-            records = bench_suite.measure_entry(bench, {}, entry, [('new', 'fake')], 3, False, lambda _: 1,
+        with patch.object(suite_run, 'measure_once', side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            records = suite_run.measure_entry({}, entry, [('new', 'fake')], 3, False, lambda _: 1,
                                                 checkpoint=lambda row, _: rows.append(row))
         self.assertEqual([row['result'] for row in rows], ['success', 'success', 'timeout', 'skipped'])
         self.assertEqual(records['new']['walls'], [1, 10])
@@ -355,7 +357,7 @@ class BenchBudget(unittest.TestCase):
         `call` runs the entry with the active budget; `check` asserts the skip
         it must report. Each spawn helper is where the entry starts a child
         (or an expensive build): `bench_ttfr` and `bench_suite`'s TLC passes
-        delegate to `bench.tlx`/`bench._collect_tlc_measured` and are covered
+        delegate to `runner.tlx`/`tlcbase._collect_tlc_measured` and are covered
         through them."""
         exe = os.path.join(tmp, 'tlx')
         Path(exe).write_text('#!/bin/sh\n')
@@ -377,7 +379,7 @@ class BenchBudget(unittest.TestCase):
             entry = {'key': 'A#compile#1', 'model': 'A', 'mode': 'compile', 'workers': 1,
                      'size': 'small', 'timeout_s': 10, 'estimate_s': 1, 'expect': {'result': 'success'}}
             rows = []
-            records = bench_suite.measure_entry(bench, {}, entry, [('new', 'fake')], 3, False, lambda _: 1,
+            records = suite_run.measure_entry({}, entry, [('new', 'fake')], 3, False, lambda _: 1,
                                                 checkpoint=lambda row, _samples: rows.append(row))
             assert rows and all(r['reason'] == 'deadline' for r in rows), rows
             return records['new']
@@ -387,20 +389,20 @@ class BenchBudget(unittest.TestCase):
                                                       repeat=1, timeout=60, out=os.path.join(tmp, 'liveness.json')))
 
         return [
-            ('bench.tlx', [(bench, 'run_proc'), (bench, 'tlx_cmd')], lambda: bench.tlx(model, [], 120), skipped),
-            ('bench._collect_tlc', [(bench, 'run_proc'), (tlc, 'tlc_cmd')], lambda: bench._collect_tlc(model, 1, 120), skipped),
-            ('bench._collect_tlc_measured', [(bench, 'run_proc'), (tlc, 'tlc_cmd')],
-             lambda: bench._collect_tlc_measured(model, 1, 120), skipped),
-            ('bench.cmd_perf', [(bench, 'run_proc'), (bench.subprocess, 'run'), (bench, 'tlx_cmd'), (tlc, 'tlc_cmd')],
+            ('runner.tlx', [(runner, 'run_proc'), (runner, 'tlx_cmd')], lambda: runner.tlx(model, [], 120), skipped),
+            ('runner._collect_tlc', [(runner, 'run_proc'), (tlc, 'tlc_cmd')], lambda: runner._collect_tlc(model, 1, 120), skipped),
+            ('benchmarking.tlcbase._collect_tlc_measured', [(tlcbase, 'run_proc'), (tlc, 'tlc_cmd')],
+             lambda: tlcbase._collect_tlc_measured(model, 1, 120), skipped),
+            ('bench.cmd_perf', [(bench, 'run_proc'), (bench.subprocess, 'run'), (runner, 'tlx_cmd'), (tlc, 'tlc_cmd')],
              perf, self.assertIsNone),
-            ('bench.cmd_perf --tlc', [(bench, 'run_proc'), (bench.subprocess, 'run'), (bench, 'tlx_cmd'), (tlc, 'tlc_cmd')],
+            ('bench.cmd_perf --tlc', [(bench, 'run_proc'), (bench.subprocess, 'run'), (runner, 'tlx_cmd'), (tlc, 'tlc_cmd')],
              lambda: perf(tlc=True), self.assertIsNone),
             ('benchmarking.bench_disk.run_tlx', [(bench_disk, 'run_sampled')], lambda: bench_disk.run_tlx(model, exe, [], 120, {}), skipped),
             ('benchmarking.bench_disk._collect_tlc', [(bench_disk, 'run_sampled'), (tlc, 'tlc_cmd')],
              lambda: bench_disk._collect_tlc(model, 1, 120, 512, 64), skipped),
-            ('benchmarking.bench_profile.run_one', [(bench_profile, 'run_proc'), (bench, 'tlx_cmd')],
+            ('benchmarking.bench_profile.run_one', [(bench_profile, 'run_proc'), (runner, 'tlx_cmd')],
              lambda: bench_profile.run_one(model, [], 120, exe), skipped),
-            ('benchmarking.bench_suite.measure_entry', [(bench_suite, 'measure_once')], suite,
+            ('benchmarking.suite_run.measure_entry', [(suite_run, 'measure_once')], suite,
              lambda r: self.assertEqual(r['result'], 'skipped')),
             ('benchmarking.bench_liveness.probe', [(bench_liveness.subprocess, 'run')],
              lambda: bench_liveness.probe(Path(tmp), 'rev0', 'before'), self.assertIsNone),
@@ -525,67 +527,67 @@ class BenchBudget(unittest.TestCase):
         ref = {'result': 'success', 'distinct': 5}
         ok = {'result': 'success', 'distinct': 5, 'compatibility': True}
         dead = {'result': 'deadlock', 'distinct': 3, 'compatibility': True}
-        self.assertEqual(bench.run_problems([ok, ok, ok], ref, mode='compile', workers=1), [])
-        self.assertEqual(bench.run_problems([ok, dead, ok], ref, mode='compile', workers=1),
+        self.assertEqual(run_pass.run_problems([ok, ok, ok], ref, mode='compile', workers=1), [])
+        self.assertEqual(run_pass.run_problems([ok, dead, ok], ref, mode='compile', workers=1),
                          ['sample 2: result or distinct differs from TLC'])
-        self.assertEqual(bench.run_problems([{**ok, 'distinct': 6}, ok, ok], ref, mode='compile', workers=1),
+        self.assertEqual(run_pass.run_problems([{**ok, 'distinct': 6}, ok, ok], ref, mode='compile', workers=1),
                          ['sample 1: result or distinct differs from TLC'])
-        self.assertEqual(bench.run_problems([ok, ok, dead], ref, mode='compile', workers=1),
+        self.assertEqual(run_pass.run_problems([ok, ok, dead], ref, mode='compile', workers=1),
                          ['result or distinct differs from TLC'])
         # Every sample failing the same way is still one aggregate problem.
-        self.assertEqual(bench.run_problems([dead, dead], ref, mode='compile', workers=1),
+        self.assertEqual(run_pass.run_problems([dead, dead], ref, mode='compile', workers=1),
                          ['result or distinct differs from TLC'])
         # A reduced default-mode sample is the positive case, not a problem.
         reduced = {'result': 'success', 'distinct': 2, 'compatibility': False}
-        self.assertEqual(bench.run_problems([{**reduced, 'distinct': 1}, reduced], ref, mode='default', workers=1), [])
+        self.assertEqual(run_pass.run_problems([{**reduced, 'distinct': 1}, reduced], ref, mode='default', workers=1), [])
 
     def test_scaling_repeats_that_disagree_are_not_a_reduction(self):
         ref = {'1': {'result': 'success', 'distinct': 5}}
         good = {'result': 'success', 'distinct': 5, 'wall_s': 1, 'cpu_s': 1, 'maxrss_mib': 10}
         dead = {**good, 'result': 'deadlock', 'distinct': 3}
-        rec = bench.scale_runs([good, dead, good])
+        rec = scale_pass.scale_runs([good, dead, good])
         self.assertEqual(rec['result'], 'success')  # The aggregate is still the last run's.
         self.assertEqual(rec['walls'], [1, 1, 1])
         self.assertEqual([s['result'] for s in rec['samples']], ['success', 'deadlock', 'success'])
         self.assertEqual(rec['problems'], ["sample 2: result 'deadlock', expected 'success'"])
-        self.assertEqual(bench.scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
+        self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
         # An unfinished repeat neither counts nor fails (the existing gate).
-        rec = bench.scale_runs([{**good, 'result': 'timeout', 'distinct': None}, good])
+        rec = scale_pass.scale_runs([{**good, 'result': 'timeout', 'distinct': None}, good])
         self.assertNotIn('problems', rec)
-        self.assertEqual(bench.scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✓')
+        self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✓')
         # A budget skip has no counts either, so it is not the reference the
         # earlier repeats are held to (and not a disagreement).
-        rec = bench.scale_runs([good, {**good, 'result': 'skipped', 'distinct': None}])
+        rec = scale_pass.scale_runs([good, {**good, 'result': 'skipped', 'distinct': None}])
         self.assertNotIn('problems', rec)
         # A repeat that ended in a checker error is a disagreement, and an error
         # is never the reference of the others.
-        rec = bench.scale_runs([good, {**good, 'result': 'error', 'distinct': None}])
+        rec = scale_pass.scale_runs([good, {**good, 'result': 'error', 'distinct': None}])
         self.assertEqual(rec['problems'], ["sample 2: result 'error', expected 'success'"])
         # Repeats that all fail the same way stay one aggregate failure.
-        rec = bench.scale_runs([dead, dead])
+        rec = scale_pass.scale_runs([dead, dead])
         self.assertNotIn('problems', rec)
-        self.assertEqual(bench.scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
+        self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
         # No finished run at all: nothing to compare, nothing to report.
-        rec = bench.scale_runs([{**good, 'result': 'timeout', 'distinct': None}] * 2)
+        rec = scale_pass.scale_runs([{**good, 'result': 'timeout', 'distinct': None}] * 2)
         self.assertNotIn('problems', rec)
 
     def test_default_reduced_counts_are_not_a_benchmark_failure(self):
         from benchmarking import bench_ttfr
         ref = {'result': 'success', 'distinct': 100}
         reduced = {'result': 'success', 'distinct': 10, 'compatibility': False}
-        self.assertTrue(bench.counts_check(reduced, ref))
+        self.assertTrue(counts_check(reduced, ref))
         self.assertTrue(bench_ttfr.same(reduced, ref, {}))
-        self.assertFalse(bench.counts_check({**reduced, 'compatibility': True}, ref))
+        self.assertFalse(counts_check({**reduced, 'compatibility': True}, ref))
         self.assertFalse(bench_ttfr.same({**reduced, 'compatibility': True}, ref, {}))
-        self.assertFalse(bench.counts_check({**reduced, 'result': 'deadlock'}, ref))
+        self.assertFalse(counts_check({**reduced, 'result': 'deadlock'}, ref))
         entry = {'model': 'A', 'size': 'small', 'mode': 'compile', 'workers': 1, 'expect': ref}
-        self.assertEqual(bench_suite.record_of(entry, [{**reduced, 'wall_s': 1}], [])['count_problems'], [])
-        self.assertEqual(bench.scale_counts({'tlx': {'1': reduced}, 'tlc': {'1': ref}}), '-')
+        self.assertEqual(suite_run.record_of(entry, [{**reduced, 'wall_s': 1}], [])['count_problems'], [])
+        self.assertEqual(scale_counts({'tlx': {'1': reduced}, 'tlc': {'1': ref}}), '-')
         runs = {'A': {'tier': 'small', 'mode': 'default', 'result': 'success', 'walls': [1, 1, 1], 'distinct': 100}}
         changed = {'A': {**runs['A'], 'distinct': 10}}
-        self.assertEqual(bench.compare_runs(runs, changed)['regress'], [])
+        self.assertEqual(compare_runs(runs, changed)['regress'], [])
         changed['A']['result'] = 'deadlock'
-        self.assertEqual(bench.compare_runs(runs, changed)['regress'], ['A'])
+        self.assertEqual(compare_runs(runs, changed)['regress'], ['A'])
 
     def test_scale_runs_aggregate_keeps_the_mode_contract(self):
         # HARNESS-19/-21: the aggregate over repeated runs must carry the last
@@ -593,14 +595,14 @@ class BenchBudget(unittest.TestCase):
         # is later read as a TLC-agreeing one (`scale_counts` '-' vs '✓').
         run = dict(result='success', distinct=10, generated=11, depth=3, wall_s=1.0, cpu_s=1.0,
                    maxrss_mib=1.0, compatibility=False, tier='small')
-        rec = bench.scale_runs([run, {**run, 'wall_s': 2.0}])
+        rec = scale_pass.scale_runs([run, {**run, 'wall_s': 2.0}])
         self.assertIs(rec['compatibility'], False)
         self.assertEqual(rec['tier'], 'small')
         self.assertEqual(rec['walls'], [1.0, 2.0])
         self.assertEqual(rec['result'], 'success')
-        self.assertEqual(bench.scale_counts({'tlx': {'1': rec}, 'tlc': {'1': {'result': 'success', 'distinct': 100}}}), '-')
-        compatible = bench.scale_runs([{**run, 'compatibility': True}])
-        self.assertEqual(bench.scale_counts({'tlx': {'1': compatible}, 'tlc': {'1': {'result': 'success', 'distinct': 10}}}), '✓')
+        self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': {'1': {'result': 'success', 'distinct': 100}}}), '-')
+        compatible = scale_pass.scale_runs([{**run, 'compatibility': True}])
+        self.assertEqual(scale_counts({'tlx': {'1': compatible}, 'tlc': {'1': {'result': 'success', 'distinct': 10}}}), '✓')
 
     def test_ttfr_short_round_trips_the_mode_contract(self):
         # HARNESS-19: `short` feeds the persisted record that a later comparison
@@ -648,7 +650,7 @@ class BenchBudget(unittest.TestCase):
             budget.balance_slices(['a'], 2, lambda _: float('nan'))
         # tlcbase_slices delegates directly to balance_slices.
         ms = {'M1': {'tlc': {'wall_s': 100}}, 'M2': {'tlc': {'wall_s': 60}}, 'M3': {'tlc': {'wall_s': 50}}}
-        self.assertEqual(bench.tlcbase_slices(ms, 2, 1800, [1]), [['M1'], ['M2', 'M3']])
+        self.assertEqual(tlcbase.tlcbase_slices(ms, 2, 1800, [1]), [['M1'], ['M2', 'M3']])
 
 
 if __name__ == '__main__':

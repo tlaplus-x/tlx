@@ -2,17 +2,17 @@
 and one history file's speedups and peak-memory reduction over TLC.
 
 `benchmarking/cli.py` owns the parser and `scripts/bench.py` dispatches; the two
-passes live here (CODE-03), and the records they read are rendered and compared
-by `benchmarking/report.py`. The helpers that stay in the entry point
-(`bench.read_json`, `bench.history_path`, `bench.load_tlc_baseline`,
-`bench.ok_result`) are reached through it, the way the other passes do
-(HARNESS-03).
+passes live here (CODE-03), the records they read are rendered and compared by
+`benchmarking/report.py`, and the history-file helpers come from
+`benchmarking/runner.py` and `benchmarking/tlcbase.py` (HARNESS-03).
 """
 import json, os, sys
 
 from benchmarking import models as bench_models
+from benchmarking import runner
 from benchmarking.records import peak_rss
-from benchmarking.report import TLC_MODE, compare_runs, report_markdown
+from benchmarking.report import TLC_MODE, compare_runs, ok_result, report_markdown
+from benchmarking.tlcbase import load_tlc_baseline
 from tlxlib import geomean
 
 
@@ -23,10 +23,9 @@ def geomean_text(values, unit='×'):
 
 
 def cmd_compare(a):
-    import bench
     histories = []
     for path in (a.a, a.b):
-        with open(bench.history_path(path)) as source:
+        with open(runner.history_path(path)) as source:
             histories.append(json.load(source))
     A, B = histories
     ra, rb = A["runs"], B["runs"]
@@ -64,16 +63,15 @@ def cmd_compare(a):
 
 
 def cmd_history_report(a):
-    import bench
-    h = bench.read_json(bench.history_path(a.history))
+    h = runner.read_json(runner.history_path(a.history))
     runs = h["runs"]
     if a.markdown:
         print("\n".join(report_markdown(h)))
         return
     print(f"{h.get('commit')} ({h.get('date')}) on {h.get('machine')}")
     if a.tlc_baseline:
-        bh, base = bench.load_tlc_baseline(a.tlc_baseline)
-        print(f"TLC side: {os.path.basename(bench.history_path(a.tlc_baseline))} (TLC {bh.get('tla2tools', {}).get('short')} on {bh.get('machine')})")
+        bh, base = load_tlc_baseline(a.tlc_baseline)
+        print(f"TLC side: {os.path.basename(runner.history_path(a.tlc_baseline))} (TLC {bh.get('tla2tools', {}).get('short')} on {bh.get('machine')})")
         tlcs = {k: {"min": r["wall_s"], "cpu": [r.get("cpu_s")], "maxrss_mib": r.get("maxrss_mib"),
                     "tlc_samples": r.get("tlc_samples"), "result": r.get("result")}
                 for k, r in base.items()}
@@ -85,7 +83,7 @@ def cmd_history_report(a):
     rows = []
     for r in runs.values():
         tr = tlcs.get((r["model"], r["workers"]))
-        if r["mode"] == TLC_MODE or not tr or not bench.ok_result(r) or not bench.ok_result(tr):
+        if r["mode"] == TLC_MODE or not tr or not ok_result(r) or not ok_result(tr):
             continue
         cpu = min((c for c in r["cpu"] if c), default=None)
         rows.append((r["tier"], r["model"], r["mode"], r["workers"], tr["min"], r["min"], tr["cpu"][0], cpu,
@@ -119,12 +117,12 @@ def cmd_history_report(a):
         print(f"  {k:<60} TLC {tw:8.2f}s  tlx {xw:8.2f}s  {sp:7.2f}×")
     sc = {}
     for r in runs.values():
-        if r["tier"] == "scaling" and bench.ok_result(r) and not (a.tlc_baseline and r["mode"] == TLC_MODE):
+        if r["tier"] == "scaling" and ok_result(r) and not (a.tlc_baseline and r["mode"] == TLC_MODE):
             sc.setdefault((r["model"], r["mode"]), {})[r["workers"]] = r["min"]
     if a.tlc_baseline:
         for k in {k for k, _ in sc}:
             for (bk, w), tr in tlcs.items():
-                if bk == k and bench.ok_result(tr):
+                if bk == k and ok_result(tr):
                     sc.setdefault((k, TLC_MODE), {})[w] = tr["min"]
     if sc:
         ws = sorted({w for v in sc.values() for w in v})

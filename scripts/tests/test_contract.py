@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import contract
-import bench
+from benchmarking.report import counts_check
 import tlcsuite
 import corpus
 import difftest
@@ -96,14 +96,14 @@ class ContractTests(unittest.TestCase):
     def test_benchmark_non_equivariant_counts(self):
         ref = dict(result='success', distinct=2, workers=1)
         got = dict(result='success', distinct=3, workers=8)
-        self.assertFalse(bench.counts_check(got, ref))
-        self.assertIsNone(bench.counts_check(got, ref, asymmetric_symmetry=True))
-        self.assertFalse(bench.counts_check({**got, 'workers': 1}, ref, asymmetric_symmetry=True))
-        self.assertFalse(bench.counts_check({**got, 'result': 'deadlock'}, ref, asymmetric_symmetry=True))
+        self.assertFalse(counts_check(got, ref))
+        self.assertIsNone(counts_check(got, ref, asymmetric_symmetry=True))
+        self.assertFalse(counts_check({**got, 'workers': 1}, ref, asymmetric_symmetry=True))
+        self.assertFalse(counts_check({**got, 'result': 'deadlock'}, ref, asymmetric_symmetry=True))
         # A reduced search of the default mode: the verdict only.
         reduced = {**got, 'workers': 1, 'optimizations': ['symmetry Permutations(RM) (proven; safety checks only)']}
-        self.assertTrue(bench.counts_check(reduced, ref))
-        self.assertFalse(bench.counts_check({**reduced, 'result': 'deadlock'}, ref))
+        self.assertTrue(counts_check(reduced, ref))
+        self.assertFalse(counts_check({**reduced, 'result': 'deadlock'}, ref))
 
     def test_missing_fields_are_not_claimed_checked(self):
         c = contract.compare({'result': 'error'}, {'result': 'error'})

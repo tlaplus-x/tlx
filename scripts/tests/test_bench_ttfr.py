@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bench
+from benchmarking import runner
 from benchmarking import bench_budget
 from benchmarking import bench_ttfr
 
@@ -127,7 +127,7 @@ class EndToEnd(unittest.TestCase):
         calls = []
 
         def fake_tlx(m, a, timeout, exe=None, env=None, **kw):
-            calls.append({'model': m['id'], 'exe': exe, 'argv': bench.tlx_cmd(m, a, exe),
+            calls.append({'model': m['id'], 'exe': exe, 'argv': runner.tlx_cmd(m, a, exe),
                           'env': sorted(env or {}), 'timeout': timeout})
             outcome = results(m['id'])
             if isinstance(outcome, Exception):
@@ -138,9 +138,9 @@ class EndToEnd(unittest.TestCase):
              patch.object(bench_machine, 'machine_desc', return_value='test machine'), \
              patch.object(bench_machine, 'git_commit', return_value='test-commit'), \
              patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(bench, 'tlc', return_value={'result': 'success', 'wall_s': 1.0}), \
-             patch.object(bench, 'tlx', side_effect=fake_tlx), \
-             patch.object(bench, 'wait_builds'), \
+             patch.object(runner, 'tlc', return_value={'result': 'success', 'wall_s': 1.0}), \
+             patch.object(runner, 'tlx', side_effect=fake_tlx), \
+             patch.object(runner, 'wait_builds'), \
              patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'test'}), \
              patch('benchmarking.bench_records.ingest'), patch('benchmarking.bench_records.generate'), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -152,7 +152,7 @@ class EndToEnd(unittest.TestCase):
         status, h, calls = self.run_ttfr(self.args('A', warm='2'), self.models('A'),
                                          lambda k: {'result': 'success', 'distinct': 100, 'wall_s': 0.5})
         self.assertEqual(status, bench_ttfr.EXIT_OK)
-        self.assertEqual(bench.finish_bench(status), 0)
+        self.assertEqual(runner.finish_bench(status), 0)
         self.assertEqual(h['outcome'], counts(status=0, completed=1))
         self.assertEqual(h['models']['A']['bins']['fake']['cold']['result'], 'success')
         self.assertEqual(len(calls), 3)  # cold plus two warm runs
@@ -163,7 +163,7 @@ class EndToEnd(unittest.TestCase):
     def test_exception_is_never_a_pass_and_keeps_the_file(self):
         status, h, calls = self.run_ttfr(self.args('A'), self.models('A'), lambda k: OSError('boom'))
         self.assertEqual(status, bench_ttfr.EXIT_ERRORS)
-        self.assertEqual(bench.finish_bench(status), 1)
+        self.assertEqual(runner.finish_bench(status), 1)
         self.assertEqual(h['outcome'], counts(status=1, error=1))
         self.assertIn('OSError', h['errors']['A'])
         self.assertEqual(h['models'], {})
@@ -173,19 +173,19 @@ class EndToEnd(unittest.TestCase):
         status, h, calls = self.run_ttfr(self.args('A,B'), self.models('A,B'), results)
         self.assertEqual(status, bench_ttfr.EXIT_ERRORS)
         self.assertEqual(h['outcome'], counts(status=1, completed=1, error=1))
-        self.assertEqual(bench.finish_bench(status), 1)
+        self.assertEqual(runner.finish_bench(status), 1)
 
     def test_all_timeout_is_incomplete_and_never_a_pass(self):
         status, h, calls = self.run_ttfr(self.args('A'), self.models('A'), lambda k: {'result': 'timeout', 'wall_s': 20})
         self.assertEqual(status, bench_ttfr.EXIT_INCOMPLETE)
-        self.assertEqual(bench.finish_bench(status), 2)
+        self.assertEqual(runner.finish_bench(status), 2)
         self.assertEqual(h['outcome'], counts(status=2, timeout=1))
 
     def test_tlc_mismatch_is_its_own_status(self):
         status, h, calls = self.run_ttfr(self.args('A'), self.models('A'),
                                          lambda k: {'result': 'deadlock', 'distinct': 100, 'wall_s': 0.5})
         self.assertEqual(status, bench_ttfr.EXIT_MISMATCH)
-        self.assertEqual(bench.finish_bench(status), 3)
+        self.assertEqual(runner.finish_bench(status), 3)
         self.assertEqual(h['outcome'], counts(status=3, mismatch=1))
         self.assertFalse(h['models']['A']['bins']['fake']['same'])
 
@@ -202,7 +202,7 @@ class EndToEnd(unittest.TestCase):
     def test_no_models_selected_is_never_a_pass(self):
         status, h, calls = self.run_ttfr(self.args('A'), {}, lambda k: dict(SUCCESS))
         self.assertEqual(status, bench_ttfr.EXIT_INCOMPLETE)
-        self.assertEqual(bench.finish_bench(status), 2)
+        self.assertEqual(runner.finish_bench(status), 2)
         self.assertIsNone(h)
         self.assertEqual(calls, [])
 

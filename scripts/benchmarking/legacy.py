@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 
 from benchmarking import machine as bench_machine, models as bench_models
 from benchmarking.baselines import attach_baselines, content_digest, reusable, same_tlc_key, seed_baselines, store_entry
@@ -431,6 +432,24 @@ def migrate(root=ROOT):
                        'Unknown historical revision, date, verdict, TLC version and input digest stay null.',
                        'Minimum-only markdown timings are imported without inventing a verdict; excluded from headlines.']})
     return sorted(out, key=lambda r: r['id'])
+
+
+def install_history(src, root=ROOT, history=None):
+    """Copy a launch's returned history file into `bench/history/` and import it.
+
+    The remote pass wrote it in a result directory fetched back from a cloud
+    instance, so it is evidence of record only once it sits in the checkout the
+    store belongs to. Both the suite's `track` and the release campaign's
+    `record` use this one transaction instead of copying and ingesting on their
+    own (HARNESS-06, HARNESS-18).
+    """
+    root = Path(root)
+    target = Path(history if history is not None else root / 'bench' / 'history') / Path(src).name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if Path(src).resolve() != target.resolve():
+        shutil.copyfile(src, target)
+    ingest(target, root)
+    return target
 
 
 def ingest(path, root=ROOT):

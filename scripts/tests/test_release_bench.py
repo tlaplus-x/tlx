@@ -640,8 +640,9 @@ class Campaign(unittest.TestCase):
 
     def test_a_recorded_launch_imports_its_history_and_regenerates(self):
         directory = self.root / 'target' / 'bench' / 'run1'
+        from benchmarking import legacy
         with patch.object(R.subprocess, 'run', self.writing_receipts(0, [{}])), \
-                patch.object(R, 'ingest') as ingest, patch.object(R, 'generate') as generate, \
+                patch.object(legacy, 'ingest') as ingest, patch.object(R, 'generate') as generate, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(R.run_campaign(self.HEAD, [self.launch()], self.root))
         ingest.assert_called_once_with(self.root / self.OUT, self.root)

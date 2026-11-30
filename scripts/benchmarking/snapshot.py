@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from benchmarking import bench_records, bench_suite
+from benchmarking import bench_records, suite as suite_schema
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ('bench/README.md', 'bench/suite.json', 'bench/report-policy.json',
           'bench/repr-models.toml', 'bench/repr-configs/', 'bench/stress/', 'bench/scaling/')
@@ -38,7 +38,7 @@ def digest(data):
 def check_inputs(root):
     root = Path(root)
     suite = json.loads((root / 'bench/suite.json').read_text())
-    issues = bench_suite.validate_manifest(suite)
+    issues = suite_schema.validate_manifest(suite)
     policy = json.loads((root / 'bench/report-policy.json').read_text())
     if not isinstance(policy.get('ages'), dict) or not isinstance(policy.get('stale_after_revisions'), int):
         issues.append('invalid report policy')
@@ -64,7 +64,7 @@ def check_inputs(root):
 def verify_report(root):
     root = Path(root)
     suite = json.loads((root / 'bench/suite.json').read_text())
-    issues = bench_suite.validate_manifest(suite)
+    issues = suite_schema.validate_manifest(suite)
     if issues:
         raise ValueError('; '.join(issues))
     policy = json.loads((root / 'bench/report-policy.json').read_text())

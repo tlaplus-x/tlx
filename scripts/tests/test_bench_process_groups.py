@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-import bench
+from benchmarking import runner
 from harness import process
 
 
@@ -67,8 +67,8 @@ class BenchmarkProcessGroups(unittest.TestCase):
         # An unrelated child in the caller's process group must survive.
         with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']) as foreign:
             try:
-                with patch.object(bench, 'tlx_cmd', return_value=self.cmd):
-                    result = bench.tlx({'id': 'fixture'}, [], .5, exe=sys.executable, raw=True)
+                with patch.object(runner, 'tlx_cmd', return_value=self.cmd):
+                    result = runner.tlx({'id': 'fixture'}, [], .5, exe=sys.executable, raw=True)
                 self.assertEqual(result['result'], 'timeout')
                 self.assertEqual(result['raw']['exit'], -signal.SIGKILL)
                 self.assertIn('ready', result['raw']['output'])

@@ -27,35 +27,21 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarking import bench_records
-from benchmarking.baselines import historical_match
 from benchmarking.records import load_records, record_path
 
 
 def selection(records):
     """The rows the report is allowed to publish, one per measurement key.
 
-    Mirrors `bench_records.render`: latest by (date, id) per key, over rows
-    that pass `eligible`.
+    The published report's own selection (`bench_records.latest_rows`), so an
+    auditor reads exactly the rows the report read.
     """
-    records = sorted(records, key=lambda r: (r['date'] or '', r['id']))
-    latest = {}
-    for r in records:
-        if bench_records.eligible(r):
-            key = (r['model'], r['mode'], r['workers'], r['instance']['type'], r['instance']['arch'],
-                   tuple(r['category']), tuple(r['configuration'].get('args', [])), r['configuration'].get('cgroup_mib'))
-            latest[key] = r
-    return sorted(latest.values(), key=lambda r: (r['model'], r['mode'], r['workers'],
-                                                  r['instance']['type'] or '', r['id']))
+    return bench_records.latest_rows(records)
 
 
 def paired(rows, by_id):
     """(row, baseline) for every selected row the report pairs with a TLC row."""
-    out = []
-    for r in rows:
-        tc = by_id.get(r.get('baseline'))
-        if tc is not None and historical_match(r, tc):
-            out.append((r, tc))
-    return out
+    return bench_records.paired_rows(rows, by_id)
 
 
 def _samples(r):

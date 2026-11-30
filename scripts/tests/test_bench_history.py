@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import bench
+from benchmarking import runner
+from benchmarking.commands import history as history_pass
 from benchmarking.commands.history import cmd_history_report
 from benchmarking.records import peak_rss
 
@@ -29,10 +30,10 @@ class HistoryReportRSS(unittest.TestCase):
         args = SimpleNamespace(history='h.json', markdown=False, tlc_baseline=baseline, top=10)
         out = io.StringIO()
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(bench, 'read_json', return_value=history))
-            stack.enter_context(patch.object(bench, 'history_path', side_effect=lambda path: path))
+            stack.enter_context(patch.object(runner, 'read_json', return_value=history))
+            stack.enter_context(patch.object(runner, 'history_path', side_effect=lambda path: path))
             if baseline:
-                stack.enter_context(patch.object(bench, 'load_tlc_baseline', return_value=(
+                stack.enter_context(patch.object(history_pass, 'load_tlc_baseline', return_value=(
                     {}, {('M', 1): {'wall_s': 8.0, 'cpu_s': 4.0, 'maxrss_mib': baseline_rss,
                                     'tlc_samples': baseline_samples, 'result': 'success'}})))
             stack.enter_context(contextlib.redirect_stdout(out))

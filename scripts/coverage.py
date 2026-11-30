@@ -144,14 +144,13 @@ def select_models(a):
         sizes = corpus.EXTERNAL_TIERS if a.sizes == 'all' else a.sizes.split(',')
         selected.update((m['id'], m) for m in corpus.external_models(sizes))
     if a.source in ('suite', 'all'):
-        import bench
-        from benchmarking import bench_suite
-        for m in bench_suite.load_manifest()['models']:
+        from benchmarking import suite
+        for m in suite.load_manifest()['models']:
             if a.sizes != 'all' and m['size'] not in a.sizes.split(','):
                 continue
             mid = m['id']
             try:
-                selected[mid] = bench_suite.resolve_model(bench, mid)
+                selected[mid] = suite.resolve_model(mid)
             except (KeyError, ValueError, OSError) as e:
                 selected[mid] = {'id': mid, 'selection_error': str(e)}
     rows = [m for k, m in sorted(selected.items()) if a.filter in k]
@@ -448,7 +447,7 @@ def print_report(report, limit=25):
         print(f"{timing} {r['calls']:12} {len(r['executed_models'])}/{len(r['models'])} {r['operation']} {r['arguments']} -> {r['family']}{paths}")
 
 
-def main(argv=None):
+def main(argv=None, smoke=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--hist', type=int, default=25)
     ap.add_argument('--filter', default='')
@@ -474,9 +473,13 @@ def main(argv=None):
     add_profile_args(ap)
     a = ap.parse_args(argv)
     if a.smoke:
-        from benchmarking import bench_smoke
+        # (The preflight probe is driven by the bench entry point, which passes
+        # its runner in: coverage does not import the bench smoke module back,
+        # or `bench -> bench_smoke -> coverage -> bench_smoke` is a cycle.)
+        if smoke is None:
+            ap.error('--smoke is a benchmark preflight probe; reach it through bench.py')
         a.cmd = 'coverage'
-        return bench_smoke.run(a)
+        return smoke(a)
     if a.view:
         report = store_census(ROOT if not a.out else a.out, filter=a.filter)
         print_report(report, a.hist)

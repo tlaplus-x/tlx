@@ -521,7 +521,7 @@ def parse_plan(plan, bins):
 
 
 def run(a):
-    from bench import build_release
+    from benchmarking.runner import build_release
     release = os.path.join(ROOT, "target", "release", "tlx")
     bins = [b.split("=", 1) for b in a.bin] or [["main", release]]
     if any(os.path.abspath(os.path.join(ROOT, p)) == release for _, p in bins):
@@ -555,7 +555,7 @@ def run_bins(a, bins):
     from benchmarking.models import scale_models
     from benchmarking.machine import machine_desc, git_commit, mem_bytes, tla2tools_info
     from benchmarking.baselines import content_digest
-    from bench import HISTORY
+    from benchmarking import runner
     w = a.workers or os.cpu_count() or 1
     paths = {n: os.path.join(ROOT, p) for n, p in bins}
     envs = {}
@@ -566,7 +566,7 @@ def run_bins(a, bins):
     plan = parse_plan(a.plan, bins)
     refs = {k: int(v) for k, v in (x.split("=", 1) for x in a.ref_mib)}
     ms = scale_models([k.strip() for k in a.models.split(",") if k.strip()])
-    out = a.out or os.path.join(HISTORY, f"disk-{git_commit()}.json")
+    out = a.out or os.path.join(runner.HISTORY, f"disk-{git_commit()}.json")
     h = {}
     if os.path.exists(out):
         with open(out) as stream:

@@ -1,15 +1,13 @@
 """`bench.py layout`: how the compiled state layout spends a run's time.
 
 `benchmarking/cli.py` owns the parser and `scripts/bench.py` dispatches; the
-per-binary layout pass lives here (CODE-03), reaching the shared helpers
-through the entry point module (`bench.tlx`, `bench.read_json`) -- the
-namespace a test patches a pass in through (HARNESS-03: the entry point
-publishes itself under its import name, so that lookup is the running module,
-not a second copy of it).
+per-binary layout pass lives here (CODE-03), reaching the runner from its
+library owner (`benchmarking/runner.py`) instead of the entry point (HARNESS-03).
 """
 import json, os, sys, tempfile, time
 
 from benchmarking import models as bench_models, machine as bench_machine
+from benchmarking import runner
 
 
 LAYOUT_KEYS = ["pre-run", "pre-run states", "restarts (layout miss)", "resumed searches", "restarts from scratch",
@@ -17,7 +15,6 @@ LAYOUT_KEYS = ["pre-run", "pre-run states", "restarts (layout miss)", "resumed s
 
 
 def cmd_layout(a):
-    import bench
     # The pass measures binaries: it reports the layout of each `--bin` and
     # compares every later one with the first, so a run without one has no
     # result and no baseline. Refused before the header, the model resolution
@@ -47,9 +44,9 @@ def cmd_layout(a):
         fd, path = tempfile.mkstemp(prefix="tlx-layout-", suffix=".json")
         os.close(fd)
         try:
-            r = bench.tlx(d[k], args + bench_models.bench_flags(d[k]) + ["-stats", f"json={path}"], a.timeout, exe=exe)
+            r = runner.tlx(d[k], args + bench_models.bench_flags(d[k]) + ["-stats", f"json={path}"], a.timeout, exe=exe)
             try:
-                ph = (bench.read_json(path) or {}).get("phases", {})
+                ph = (runner.read_json(path) or {}).get("phases", {})
             except (OSError, ValueError):
                 ph = {}
         finally:
