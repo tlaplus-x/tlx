@@ -1,8 +1,10 @@
 # Connected symmetry certificates
 
 The automatic symmetry pipeline supports disjoint products of full permutation
-groups (2–7 model values per group, total group order at most 5,040) through three
-connected Lean certificate emitters:
+groups (2–7 model values, opaque strings, or sort-separated position-typed `Int`
+scalarset keys per group, total group order at most 5,040) and constant-stabilizing
+subgroups of the colored constant hypergraph through four connected Lean certificate
+emitters:
 
 1. **`KeyedCertificate.lean` (`phase/keyed/`):**
    - Fixed-domain maps (`[K -> V]`) and mixed fixed-domain maps (`[K \cup Fixed -> V]`)
@@ -30,10 +32,11 @@ connected Lean certificate emitters:
    inductively proved at-most-one active key, projected uniform/constant-value
    `CHOOSE`, and commutative-associative recursive `CHOOSE` integer set-sum folds).
 4. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
-   permutation subgroups (`|G| <= 720`, universe `<= 24` moved `ModelValue` and
-   opaque `String` atoms) deduced from the colored constant hypergraph `Aut(C)`,
-   covering coupled multi-sort mappings (such as `(c1 c2)(k1 k2)` fixing
-   `c1 :> k1 @@ c2 :> k2`) and cyclic/dihedral ring automorphisms (`Z_N`, `D_N`).
+   permutation subgroups (order at most 720, universe at most 24 moved `ModelValue`,
+   opaque `String`, and position-typed `Int` atoms) deduced from the colored constant
+   hypergraph `Aut(C)`, covering coupled multi-sort mappings (such as `(c1 c2)(k1 k2)`
+   fixing `c1 :> k1 @@ c2 :> k2`) and cyclic/dihedral ring automorphisms (`Z_N`,
+   `D_N`, including integer rings).
    Every read constant structure is lifted into Lean `ConstVal` and every
    runtime generator is decidably verified (`generatorsValid consts generators = true`)
    so Lean rejects non-automorphic permutations violating coupled or ring constants.
@@ -74,6 +77,12 @@ connected Lean certificate emitters:
   key-valued map `[Proc -> Proc]`, set-valued map `[Proc -> SUBSET Proc]`, and
   nested matrix `[Proc -> [Proc -> BOOLEAN]]` certified by `EquivSymCertificate`.
   27 concrete states become 7 classes.
+- [IntScalarset.tla](IntScalarset.tla) ([IntScalarset.cfg](IntScalarset.cfg)):
+  sort-separated position-typed `Int` scalarset `Key = {1, 2, 3}` over fixed-domain
+  maps `owner` and `count`. Only the `Value::Int` positions the certified
+  `ScalarsetLayout` marks as `IntKey` permute; every other integer stays fixed, and
+  `EquivSymCertificate` certifies `Permutations(Key)`. 270 concrete states become 52
+  classes.
 - [CfgValueOverride.tla](CfgValueOverride.tla)
   ([CfgValueOverride.cfg](CfgValueOverride.cfg)): `.cfg` value assignments on
   zero-arity definitions (`NoVal = NoVal`, `Slot = {0, 1}`, `Tag = "idle"`) that
@@ -106,6 +115,11 @@ connected Lean certificate emitters:
   the same composition built from variable-group definitions over a set of
   two-key records, outside the keyed rule IR, certified by
   `ErasedEquivCertificate`.
+- [CoupledIntKey.tla](CoupledIntKey.tla) ([CoupledIntKey.cfg](CoupledIntKey.cfg)):
+  coupled `Client`/`Key` mapping `ClientPrimary == c1 :> 1 @@ c2 :> 2` whose
+  constant-stabilizing automorphism subgroup `Aut(Client, Key; order 2)` permutes the
+  model-value client and its position-typed `Int` key together; certified by
+  `SubgroupSymCertificate`. 17 concrete states become 9 classes.
 - [CoupledClientKey.tla](CoupledClientKey.tla)
   ([CoupledClientKey.cfg](CoupledClientKey.cfg)): coupled multi-sort mapping
   `ClientPrimary == c1 :> k1 @@ c2 :> k2 @@ c3 :> k3` whose constant-stabilizing
@@ -133,6 +147,8 @@ cargo build --release
 ./target/release/tlx check proofs/symmetry/ProductSets.tla -compile
 ./target/release/tlx check proofs/symmetry/MultiKeyMsgs.tla -compile
 ./target/release/tlx check proofs/symmetry/KeyValMaps.tla -compile
+./target/release/tlx check proofs/symmetry/IntScalarset.tla -compile
+./target/release/tlx check proofs/symmetry/CoupledIntKey.tla -compile
 ./target/release/tlx check proofs/symmetry/CfgValueOverride.tla -interp
 ./target/release/tlx check proofs/symmetry/FixedAtomSubsets.tla -interp
 ./target/release/tlx check proofs/symmetry/ChooseSym.tla -compile
@@ -159,9 +175,9 @@ correctness axiom is permitted.
 
 For `KeyedCertificate`, the theorem quantifies over key-independent core (`C`),
 fixed-atom (`A`), branch-local (`W`), and payload (`V`) interpretations; for
-`EquivSymCertificate` and `ChooseSymCertificate`, normalized `Init`, `Next`, and
-`INVARIANT` formulas are lowered into closed finite value and formula IRs.
-Across all three, source parsing and HIR lowering, forward domain and totality
+`EquivSymCertificate`, `ChooseSymCertificate`, and `SubgroupSymCertificate`, normalized
+`Init`, `Next`, and `INVARIANT` formulas are lowered into closed finite value and formula
+IRs. Across all four, source parsing and HIR lowering, forward domain and totality
 checking (`sym_totality`), shape bijections, runtime group closure and
 minimum-key representative selection remain trusted. Formal orbit equality is
 not a proof of the Rust minimum-key implementation.

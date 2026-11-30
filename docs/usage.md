@@ -505,7 +505,7 @@ compile: native code (-O2) ready after 0.60s
 | A sub-expression cannot be typed | Boxed value, or a call back into the interpreter. |
 | A value exceeds the inferred shape | Layout miss: widen and resume / restart (at most 16 times, then `Dyn`). |
 | The pre-run fails | All variables are `Dyn`. |
-| `VIEW` together with `SYMMETRY`, or a `SYMMETRY` whose shape cannot be permuted | Fingerprints are computed on values (decoded and evaluated by the interpreter): slower but correct. |
+| `VIEW` together with `SYMMETRY`, or a `SYMMETRY` whose shape cannot be permuted | Fixed-shape `VIEW`/`SYMMETRY` fingerprints are computed directly on encoded words: a bijective variable-tuple `VIEW` reduces to the symmetry orbit fingerprint (`orbit_fp`), and factorized groups of any order use word-level orbit comparison, comparing `Shape::Ref` handles directly without thawing or freezing losing permutation images. Fingerprints fall back to values (decoded and evaluated by the interpreter) only when comparison reaches an unpermutable shape, a handle-bearing `Dyn`/`Ref` value that cannot be ordered on words, an incomparable union arm or a mixed-key map, or when the `VIEW` or permutation plans are not compiled: slower but correct. |
 
 ### 5.5 Environment variables
 
@@ -585,8 +585,12 @@ Many models bind a constant to a set of interchangeable model values (`RM = {r1,
 do not declare the symmetry. Before the search, tlx looks for such sets (a CONSTANT whose cfg
 value is a set of at least two model values, also through a `<-` substitution of a constant
 definition) that the cfg's SYMMETRY does not cover, and tries to prove statically that every
-permutation of them is an automorphism of the checked state graph. A candidate group is applied
-automatically only when it also receives a connected Lean certificate
+permutation of them is an automorphism of the checked state graph. Opaque `String` scalarsets and
+sort-separated position-typed `Int` scalarsets are candidates too (the latter only at positions a
+certified scalarset layout marks), and besides products of full groups the analysis can prove
+constant-stabilizing subgroups of the colored constant hypergraph — coupled multi-sort mappings and
+cyclic/dihedral ring automorphisms, up to order 720 over at most 24 moved atoms. A candidate group
+is applied automatically only when it also receives a connected Lean certificate
 ([section 6.3](#63-automatic-symmetry-in-the-default-mode)). Under `-tlc`, tlx prints a
 suggestion: when the proven group also receives a Lean certificate for default-mode automatic
 symmetry, it notes both options:
@@ -648,9 +652,12 @@ Proven symmetry: define Perms == Permutations(Key) \cup Permutations(Val) \cup P
 
 ### 6.3. Automatic symmetry in the default mode
 
-Automatic symmetry applies a disjoint product of full groups (two to seven model
-values each, total order at most 5,040) when backed by a connected Lean certificate
-(`KeyedCertificate`, `EquivSymCertificate`, or `ChooseSymCertificate`). Each
+Automatic symmetry applies a disjoint product of full groups (two to seven model values, opaque
+strings, or sort-separated position-typed `Int` scalarset keys each, total order at most 5,040) —
+or a constant-stabilizing subgroup of the colored constant hypergraph (coupled multi-sort mappings
+and cyclic/dihedral ring automorphisms, order at most 720 over at most 24 moved atoms) — when
+backed by a connected Lean certificate (`KeyedCertificate`, `EquivSymCertificate`,
+`ChooseSymCertificate`, or `SubgroupSymCertificate`). Each
 application emits standalone Lean before search, without invoking Lean. The
 [certificate coverage](optimization.md#certified-keyed-symmetry) describes
 supported shapes, expressions, and trusted layers. The Rust candidate analysis and
@@ -706,17 +713,22 @@ tlx check Spec.tla -optimize -proofdir proofs/
 ```
 
 - **Rules applied when certified**: unobserved-variable erasure, relative ages, finite histories,
-  phase-dependent fields, sequence lengths, and scalar or fixed-nested ordered allocation with
-  supported immutable-version collection. Concrete state values are retained for execution and
-  counterexample traces; certified unobserved-variable erasure can compose with automatic keyed
-  symmetry (including disjoint products of keyed groups).
+  phase-dependent fields, sequence lengths, scalar or fixed-nested ordered allocation with
+  supported immutable-version collection, and threshold-counter saturation. Concrete state values
+  are retained for execution and counterexample traces; certified unobserved-variable erasure,
+  phase-field masking, and threshold-counter saturation can compose with automatic keyed or
+  equivariant symmetry (`ErasedKeyedCertificate`, `ErasedEquivCertificate`, `FieldSymCertificate`,
+  `ThresholdSymCertificate`) over one shared source model.
 - **Lean certificate output**: every `-optimize` run writes standalone `Optimization.lean` under
   `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
   `~/.cache/tlx/proofs/<hash>/Optimization.lean`, including a no-pass record when no rule applies)
   and prints its path without invoking Lean.
 - **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); skipped when the
-  configuration uses constraints, action or initial properties, `ALIAS`, `_POSSIBLE`,
-  `POSTCONDITION`, temporal properties, or declared `VIEW`/`SYMMETRY`; incompatible with simulation
+  configuration uses temporal properties, `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, declared
+  `VIEW`/`SYMMETRY`, or a constraint/action-property shape the connected `ConstrainedCertificate`
+  cannot lower. State `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and
+  `[][A]_v` action-property conjuncts are accepted when their checks factor through the retained
+  representative. Incompatible with simulation
   (`-simulate`, `-generate`), `-checksymmetry`, `-coverage`, and checkpoints or `-recover` (exit 2).
 
 To export a standalone finite TLA+ abstraction without running model checking, use `tlx optimize`:

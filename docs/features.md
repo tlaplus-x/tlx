@@ -87,7 +87,7 @@ behavior behind them is in [usage.md](usage.md), [scale.md](scale.md) and [desig
 | `-terse` | `Print` does not expand values | unsupported | |
 | `-view` | apply VIEW when printing states | supported | counterexamples and `-dump`, unless an `ALIAS` is configured |
 | `-userFile file` | write user output (`Print`) to a file | unsupported | |
-| `-lncheck default\|final\|seqfinal` (hidden) | when liveness is checked | unsupported | tlx checks only after the search ends (about `final`) |
+| `-lncheck default\|final\|seqfinal` (hidden) | when liveness is checked | unsupported | tlx checks the recorded graph periodically during the search (from `TLX_LIVE_CHECK_FIRST`, default 250,000 expanded states, doubling thereafter) and once after the search; the flag itself is rejected |
 | `-dfid num` | iterative-deepening depth-first search | unsupported | |
 | `-modelcheck` (hidden) | explicitly select BFS (no-op) | unsupported | rejected (BFS is the only mode) |
 | `-debug` | debug output | unsupported | rejected |
@@ -128,7 +128,7 @@ ACTION_CONSTRAINT 2, POSTCONDITION 2.
 | `PROPERTY` / `PROPERTIES`: state-level / action-level `[][A]_v` / temporal (`<>`, `[]<>`, `~>`) | supported | liveness with tableau and SCC; TLC's warnings for state-level formulas are reproduced; split as TLC's SpecProcessor (through LET, operators applied to arguments, bounded `\A`), the parts checked during the search named as TLC names them (innermost definition, `Inv` of `[]Inv`, or the location of a conjunct) |
 | `CONSTRAINT(S)` | supported | counting semantics as TLC |
 | `ACTION_CONSTRAINT(S)` | supported | |
-| `SYMMETRY` | supported | native permutations; the same warning as TLC when used with liveness. Without a declaration, tlx screens sets of model values the cfg binds to constants: under `-tlc` it suggests the declaration; in the default mode it applies a disjoint product of full groups to safety-only runs when a connected Lean certificate is generated ([usage.md](usage.md) sections 6.2, 6.3; `-noautosymmetry` turns it off) |
+| `SYMMETRY` | supported | native permutations; the same warning as TLC when used with liveness. Without a declaration, tlx screens sets of model values the cfg binds to constants: under `-tlc` it suggests the declaration; in the default mode it applies a disjoint product of full groups over model values, opaque `String` scalarsets and sort-separated position-typed `Int` scalarsets, or a constant-hypergraph subgroup (`SubgroupSymCertificate`: coupled multi-sort and ring automorphisms), to safety-only runs when a connected Lean certificate is generated ([usage.md](usage.md) sections 6.2, 6.3; `-noautosymmetry` turns it off) |
 | `VIEW` | supported | VIEW with liveness reproduces TLC's algorithm; lasso counterexamples are only valid "modulo VIEW" (compat.md D-10; TLC's own are too) |
 | `ALIAS` | partial | as TLC normally; when evaluating ALIAS fails TLC prints an `_ALIASEvalError = "..."` field and tlx silently falls back to printing the original state |
 | `POSTCONDITION(S)` | partial | a list, checked in order (the first false one is reported); a constant-level one is an error, as in TLC; in BFS evaluated after normal completion and after `Deadlock` (not after invariant, action or temporal violations, where TLC also evaluates it for use with `CounterExample`), and in `-simulate`/`-generate` also evaluated after non-initial violations and errors |

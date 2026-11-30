@@ -157,7 +157,8 @@ listed by `tiers`. It always retains both configurations, regardless of TLC time
   exercising late layout misses and restart/resume costs beyond the small variant.
 
 Fetch the pinned suite with `python3 scripts/fetch-external.py --repos tlaplus-tests`
-([testing.md](testing.md) section 6.4). Both cases default to compiled mode with one worker.
+([testing.md](testing.md) section 6.4). Both cases run in the default mode (the compiled tier) with
+one worker.
 They are refused on the shared machine: measure them separately on a cloud instance, which is
 where an algorithmic-performance investigation runs:
 
@@ -183,7 +184,7 @@ External corpus ([testing.md](testing.md) section 6.3; ids `ext/<repo>/<name>`):
 `run --external small,medium` selects the
 manifest tiers as bench tiers `ext-<tier>` (`--models` narrows them); `--workers 1,max` and
 `--tlc-workers 1,max` set the worker counts, `--tlc-timeout` TLC's timeout, and `--resume` skips
-runs already in the history file, so several invocations (e.g. `--modes compile` with TLC, then
+runs already in the history file, so several invocations (e.g. `--modes default` with TLC, then
 `--modes interp` with fewer repeats) fill one file. Models without a TLC oracle result are checked
 against the TLC runs of the same file (result kind; distinct states of complete searches).
 A model whose input is a tracked wrapper around a pinned upstream module (`bench/stress/*.tla`) is

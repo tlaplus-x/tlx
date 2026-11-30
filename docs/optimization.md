@@ -53,8 +53,9 @@ negative mutation checks are explicit.
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
 | Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values or opaque strings each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
-| Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
+| Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values, opaque strings, or sort-separated position-typed `Int` scalarsets) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
+| Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed |
 | Projection composed with symmetry | `ErasedKeyedCertificate.lean`, `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified keyed or equivariant symmetry (including disjoint products of full model-value or opaque string groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
 | Declared tuple `VIEW` | `KeyedCertificate.lean`, `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedKeyedCertificate.lean` / `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables, over the exact retained tuple | Enabled in default mode; computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
@@ -282,13 +283,17 @@ projections are insufficient:
 
 Default-mode automatic symmetry (`crates/tlx-cli/src/autosym.rs`) certifies a **disjoint product of
 one or more full permutation groups** (`GroupPerm sizes` acting on the tagged disjoint union
-`Key sizes := \Sigma g, Fin (sizes g)`), where each factor permutes 2 to 7 model values or opaque
-strings of one compatibility class (with opaque string keys strictly disjoint from unmoved string
-literals and record field names) and the product order is at most 5,040 (`AUTOSYM_MAX_ORDER`). After
-`autosym` screens candidate sets, `phase::symmetry_certificate_with_typed_groups` attempts three
-connected certificate generators in order (`KeyedCertificate.lean`, then fallback
-`EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` when `CHOOSE` is used). See
-[proofs/symmetry/README.md](../proofs/symmetry/README.md) for reproduction commands.
+`Key sizes := \Sigma g, Fin (sizes g)`), where each factor permutes 2 to 7 model values, opaque
+strings, or sort-separated position-typed `Int` scalarset keys of one compatibility class (with
+opaque string keys strictly disjoint from unmoved string literals and record field names, and `Int`
+keys only at positions a certified scalarset layout marks), and the product order is at most 5,040
+(`AUTOSYM_MAX_ORDER`). When the scalarset analysis deduces constant-stabilizing subgroups from the
+colored constant hypergraph, `autosym` first tries the bounded `SubgroupSymCertificate`
+(`SUBGROUP_MAX_ORDER = 720`, `SUBGROUP_MAX_UNIVERSE = 24`); otherwise it screens candidate sets and
+`phase::symmetry_certificate_with_typed_groups` attempts three connected certificate generators in
+order (`KeyedCertificate.lean`, then fallback `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean`
+when `CHOOSE` is used). See [proofs/symmetry/README.md](../proofs/symmetry/README.md) for
+reproduction commands.
 
 ### Scope
 
@@ -311,7 +316,7 @@ connected certificate generators in order (`KeyedCertificate.lean`, then fallbac
 - **`EquivSymCertificate.lean` (`phase/equiv_sym/`):** fallback when `KeyedCertificate` declines
   (for example on key-valued maps `[K1 -> K2]`, nested maps, multi-key message records, bounded
   sequences or tuples of keys, general finite sets, set comprehensions, `KSubset`, `IsInjective`,
-  standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll`
+  sort-separated position-typed `Int` scalarsets, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll`
   (and pure `BagsExt` definitions `BagAdd`/`BagRemove`/`BagRemoveAll`/`SumBag`/`ProductBag`),
   commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`
   and recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds over `+`, `*`, `\cup`, `\cap`, `/\`, `\/`, or
@@ -324,6 +329,14 @@ connected certificate generators in order (`KeyedCertificate.lean`, then fallbac
   choices (key-free-value record comprehensions, predicate-pinned `.val`, or inductively proved
   uniform-value message sets), or (3) commutative-associative recursive `CHOOSE` integer set-sum
   folds (`chooseFoldAdd`), while preserving empty-witness `CHOOSE` errors (`EvalOutcome.error`).
+- **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing permutation subgroups
+  (order `<= 720`, universe `<= 24` moved `ModelValue`, opaque `String`, and position-typed `Int`
+  atoms) deduced from the
+  colored constant hypergraph `Aut(C)`, including coupled multi-sort mappings (such as
+  `(c1 c2)(k1 k2)` fixing `c1 :> k1 @@ c2 :> k2`) and cyclic/dihedral ring automorphisms (`Z_N`,
+  `D_N`, including integer rings). Every read constant structure is lifted into Lean `ConstVal`, and the runtime generator
+  list is decidably verified (`generatorsValid consts generators = true`), so Lean rejects
+  permutations that violate coupled or ring constants.
 
 ### Lowered Rule & Lean Certificate
 
@@ -340,18 +353,25 @@ connected certificate generators in order (`KeyedCertificate.lean`, then fallbac
   at-most-one active flags and uniform message payloads) with outcome-preserving `CHOOSE`
   equivariance lemmas over the reachable sub-transition system before lifting to the unrestricted
   safety, counterexample, deadlock, and orbit-key theorems.
+- **`SubgroupSymCertificate.lean`** lowers the read constant structures to `ConstVal`, proves the
+  candidate generators preserve them (`generatorsValid`), and discharges the same quotient
+  obligations for the subgroup's orbit canonicalization.
 
 ### Refusals & Trusted Computing Base (TCB)
 
 - **Refusals:** overlapping or unused groups in a requested product, partial/pinned subgroups,
-  product order above 720, unproved `CHOOSE` dependencies, multi-actor partial record patches that
-  may alias in `KeyedCertificate`, primed non-core reads where unsupported, incomparable slot
-  payloads, temporal properties, a declared verbatim `SYMMETRY`, a user `VIEW` that is not a
-  duplicate-free tuple of state variables (computed or repeated expressions), constraints,
-  action/init properties, aliases, and state-dependent effects. Even forced candidates
-  (`TLX_AUTOSYM_FORCE`) require a connected certificate. When a product subset fails certification
-  within `autosym`'s search budget, `autosym` falls back to the largest-order certifiable disjoint
-  product or singleton subgroup.
+  product order above 5,040 (`AUTOSYM_MAX_ORDER`) or a constant-hypergraph subgroup above 720
+  elements or 24 moved atoms (`SUBGROUP_MAX_ORDER` / `SUBGROUP_MAX_UNIVERSE`), unproved `CHOOSE`
+  dependencies, multi-actor partial record patches that may alias in `KeyedCertificate`, primed
+  non-core reads where unsupported, incomparable slot payloads, temporal properties, a declared
+  verbatim `SYMMETRY`, a user `VIEW` that is not a duplicate-free tuple of state variables
+  (computed or repeated expressions), uncertified constraint or action/init-property shapes (the
+  state `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and `[][A]_v`
+  action-property conjuncts are covered when `ConstrainedCertificate` lowers them and the checks
+  factor through the retained representative), aliases, and state-dependent effects. Even forced
+  candidates (`TLX_AUTOSYM_FORCE`) require a connected certificate. When a product subset fails
+  certification within `autosym`'s search budget, `autosym` falls back to the largest-order
+  certifiable disjoint product or singleton subgroup.
 - **TCB:** parsing and HIR normalization (`SymNormalizer`), forward structural domain inference and
   shape bijection (`phase/domain.rs`), the shared `phase/sym_totality/` gate (which proves totality,
   TLC comparability including typed vs. untyped model values, 32-bit checked-arithmetic bounds, and
