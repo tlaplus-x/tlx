@@ -374,3 +374,50 @@ fn three_binder_outer_guard_is_not_evaluated_before_the_inner_binder_short_circu
         assert!(err.to_string().contains("\\div"), "{name}: unexpected error: {err}");
     }
 }
+
+#[test]
+fn paranoid_mode_evaluates_arena_expressions_via_eval_tree() {
+    let dir = tlx_testkit::TempDir::new("paranoid_oracle");
+    let path = dir.write(
+        "ParanoidOracle.tla",
+        "---- MODULE ParanoidOracle ----\n\
+         EXTENDS Naturals\n\
+         Filter == {x \\in 1..5 : x % 2 = 0}\n\
+         LazyFilter == {x \\in SUBSET {1, 2} : 1 \\in x}\n\
+         Fcn == [x \\in 1..3 |-> x * x]\n\
+         LazyFcn == [x \\in SUBSET {1} |-> x = {1}]\n\
+         Quant == \\A x \\in 1..3, y \\in 1..2 : y > 0 => x + y > 1\n\
+         Except == [[k \\in {1} |-> 2] EXCEPT ![1] = LET a == @ IN a + 5]\n\
+         ====\n",
+    );
+    let load = |paranoid: bool| -> (Arc<Interp>, Vec<Expr>) {
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let bodies = ["Filter", "LazyFilter", "Fcn", "LazyFcn", "Quant", "Except"]
+            .into_iter()
+            .map(|name| {
+                let Some(RootSymbol::Def(def)) = prog.lookup_root(name) else { panic!("{name}") };
+                let DefKind::Op(body) = &prog.defs[def.idx()].kind else { panic!("body") };
+                body.clone()
+            })
+            .collect();
+        let mut ip = Interp::new(prog, Default::default()).unwrap();
+        Arc::get_mut(&mut ip).expect("unique Interp").paranoid = paranoid;
+        (ip, bodies)
+    };
+    let (ip_code, code_bodies) = load(false);
+    let (ip_tree, tree_bodies) = load(true);
+    let env = Env::default();
+    for (e_code, e_tree) in code_bodies.iter().zip(&tree_bodies) {
+        assert!(ip_code.prog.expr_id(e_code).is_some());
+        assert!(ip_tree.prog.expr_id(e_tree).is_some());
+        let v_code = ip_code.eval(e_code, &env, &Ctx::NONE).unwrap();
+        let v_tree = ip_tree.eval(e_tree, &env, &Ctx::NONE).unwrap();
+        assert!(tlx_value::order::eq_tlc(&v_code, &v_tree).unwrap());
+        let c_code = ip_code.eval_cow(e_code, &env, &Ctx::NONE).unwrap();
+        let c_tree = ip_tree.eval_cow(e_tree, &env, &Ctx::NONE).unwrap();
+        assert!(tlx_value::order::eq_tlc(&c_code, &c_tree).unwrap());
+    }
+    assert!(ip_tree.eval_bool(&tree_bodies[4], &env, &Ctx::NONE).unwrap());
+    assert!(ip_code.codes.iter().any(|s| s.get().is_some()), "normal mode compiles arena expressions");
+    assert!(ip_tree.codes.iter().all(|s| s.get().is_none()), "paranoid mode must bypass code.rs and run eval_tree");
+}

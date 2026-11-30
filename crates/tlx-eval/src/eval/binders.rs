@@ -155,7 +155,7 @@ impl Interp {
         Ok((slots, any_empty, has_stream))
     }
 
-    /// `for_each_binding` for three or four single-variable slots over
+    /// `for_each_binding` for two to four single-variable slots over
     /// materialized domains, also handing `f` the odometer position of the
     /// bindings (slot 0, the first variable, fastest). `None` when the bounds
     /// have another shape: decided before any bound set is evaluated, so the
@@ -174,7 +174,7 @@ impl Interp {
             BoundVars::Many(ls) => Some(n + ls.len()),
             BoundVars::Tuple(_) => None,
         });
-        if !matches!(slot_count, Some(3..=Env::FLAT_SLOTS)) {
+        if !matches!(slot_count, Some(2..=Env::FLAT_SLOTS)) {
             return Ok(None);
         }
         let (slots, any_empty, has_stream) = self.binding_slots(bounds, env, cx)?;
@@ -242,14 +242,14 @@ impl Interp {
     }
 }
 
-/// Three or four single-variable slots (`\A x, y, z \in D`): the bindings are
+/// Two to four single-variable slots (`\A x, y \in D`): the bindings are
 /// one flat frame (`bind_all`) whose advancing slots are updated in place via
 /// `Env::rebind_slot`, so a tuple allocates nothing unless `f` retains the
 /// environment (then the frame is rebuilt from the domains). The first
 /// variable varies fastest, matching TLC's `ContextEnumerator`.
 fn for_each_flat_pos(locals: &[LocalId], elems: &[&Elems], env: &Env, f: &mut dyn FnMut(&Env, &[usize]) -> EResult<bool>) -> EResult<bool> {
     let n = locals.len();
-    debug_assert!((3..=Env::FLAT_SLOTS).contains(&n) && locals.len() == elems.len());
+    debug_assert!((2..=Env::FLAT_SLOTS).contains(&n) && locals.len() == elems.len());
     let mut idx = vec![0usize; n];
     let mut env2 = env.bind_all((0..n).map(|k| (locals[k], Binding::Val(elems[k].get(0)))));
     loop {

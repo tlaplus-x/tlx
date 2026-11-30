@@ -64,13 +64,13 @@ struct ActiveGuard {
 const SLOTS: usize = Env::FLAT_SLOTS;
 
 impl Interp {
-    /// The guard plan of `body`, when the quantifier's bindings are three or
+    /// The guard plan of `body`, when the quantifier's bindings are two to
     /// four single-variable slots (the positional flat path) and the body is a
     /// conjunction, or an `=>` whose antecedent is a conjunction or a single
     /// expression, with at least one conjunct that reads only outer binders.
     pub(super) fn quant_guards(&self, bounds: &[Bound], body: &Expr) -> Option<Box<QuantGuards>> {
         let slots = binder_slots(bounds)?;
-        if !(3..=SLOTS).contains(&slots.len()) {
+        if !(2..=SLOTS).contains(&slots.len()) {
             return None;
         }
         let (kind, conjuncts): (GuardKind, &[Expr]) = match &*body.kind {
@@ -188,7 +188,7 @@ impl Interp {
     }
 
     /// The conjuncts of `plan` whose cached value may be reused; `None` when
-    /// the bindings are not three or four single-variable slots or no conjunct
+    /// the bindings are not two to four single-variable slots or no conjunct
     /// is effect-free in the current evaluation.
     ///
     /// The lazy-value check covers the expression, every state variable and
@@ -199,7 +199,7 @@ impl Interp {
     /// `env` yet; `outer_values_are_plain` checks them when an entry is
     /// filled.
     fn active_guards(&self, slots: &[LocalId], plan: &QuantGuards, env: &Env, cx: &Ctx) -> Option<Vec<Option<ActiveGuard>>> {
-        if !(3..=SLOTS).contains(&slots.len()) {
+        if !(2..=SLOTS).contains(&slots.len()) {
             return None;
         }
         // (The state and environment scan is shared by the plan's guards.)
@@ -509,6 +509,40 @@ mod tests {
         // evaluated again.
         assert!(eval(&mut run, &[0, 1, 0]).unwrap());
     }
+
+    #[test]
+    fn two_binder_plan_caches_outer_guard_and_invalidates_when_outer_moves() {
+        let (ip, body) = def_body(
+            "---- MODULE QuantPlan ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE v\n\
+             S == 1..3\n\
+             Inv ==\n\
+                 \\A i \\in S, j \\in S :\n\
+                     /\\ i > 0\n\
+                     /\\ j > 1\n\
+                     => v = v\n\
+             ====\n",
+            "Inv",
+        );
+        let code = ip.code_of(&body).expect("an arena expression");
+        let Node::Quant(_, _, _, Some(plan)) = &code.node else { panic!("expected 2-binder guard plan") };
+        assert_eq!(plan_slots(plan), vec![None, Some(1)]);
+        let ExprKind::Quant { bounds, .. } = &*body.kind else { panic!("quant") };
+        let slots = binder_slots(bounds).expect("two slots");
+        let active = ip.active_guards(&slots, plan, &Env::default(), &Ctx::NONE).expect("active 2-binder guards");
+        assert_eq!(active.iter().map(|g| g.map(|g| g.slot)).collect::<Vec<_>>(), vec![None, Some(1)]);
+
+        // Cache reuses across slot-0 moves and invalidates on slot-1 move.
+        let literal = |b: bool| Code { node: Node::Lit(Value::Bool(b)), span: Span::default() };
+        let cs = [literal(true), literal(true)];
+        let mut run = GuardRun::new(vec![None, Some(ActiveGuard { slot: 1, mask: 2 })], vec![LocalId(0), LocalId(1)]);
+        let eval = |run: &mut GuardRun, pos: &[usize]| ip.exec_conjuncts(&cs, run, pos, &Env::default(), &Ctx::NONE);
+        run.cache.put(1, &[0, 0], false);
+        assert!(!eval(&mut run, &[0, 0]).unwrap());
+        assert!(!eval(&mut run, &[2, 0]).unwrap());
+        assert!(eval(&mut run, &[0, 1]).unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -554,9 +588,9 @@ mod lazy_tests {
         let state = [lazy, Value::Int(0)];
         let cx = Ctx { s0: Some(&state), ..Ctx::NONE };
         reset(&ip, reset_body);
-        let walked = ip.eval(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
+        let walked = ip.eval_tree(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
         reset(&ip, reset_body);
-        let compiled = ip.eval(inv, &Env::default(), &cx).unwrap();
+        let compiled = ip.exec(ip.code_of(inv).expect("arena expr"), &Env::default(), &cx).unwrap();
         assert_eq!(walked, Value::Bool(true));
         assert_eq!(compiled, walked);
     }
@@ -568,9 +602,9 @@ mod lazy_tests {
         let state = [Value::Set(Arc::from([])), Value::Int(0)];
         let cx = Ctx { s0: Some(&state), ..Ctx::NONE };
         reset(&ip, reset_body);
-        let walked = ip.eval(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
+        let walked = ip.eval_tree(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
         reset(&ip, reset_body);
-        let compiled = ip.eval(inv, &Env::default(), &cx).unwrap();
+        let compiled = ip.exec(ip.code_of(inv).expect("arena expr"), &Env::default(), &cx).unwrap();
         assert_eq!(walked, Value::Bool(true));
         assert_eq!(compiled, walked);
     }

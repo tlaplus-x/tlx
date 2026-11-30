@@ -22,8 +22,7 @@ use crate::lazy::{LambdaFcn, RecursiveFcn};
 pub(crate) use context::count_def_eval;
 pub use context::{Ctx, DefCache, MemoSource, StateMemo};
 
-/// Pseudo-local holding the value of `@` inside an EXCEPT update.
-pub(crate) const AT: LocalId = LocalId(u32::MAX);
+pub(crate) use crate::env::AT;
 
 /// TLC passes operator arguments unevaluated (LazyValue). This matters only
 /// when the body can observe the next state (`v'`, `UNCHANGED v`, ENABLED):
@@ -218,12 +217,15 @@ impl Interp {
         }
     }
 
-    /// The value of `e`.
+    /// The value of `e`. Under `TLX_PARANOID=1`, bypasses `code.rs` so
+    /// cross-checks run against the plain `eval_tree` reference walker.
     pub fn eval(self: &Arc<Self>, e: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
-        match self.code_of(e) {
-            Some(c) => self.exec(c, env, cx),
-            None => self.eval_tree(e, env, cx),
+        if !self.paranoid {
+            if let Some(c) = self.code_of(e) {
+                return self.exec(c, env, cx);
+            }
         }
+        self.eval_tree(e, env, cx)
     }
 
     /// `eval` by walking the expression (its subexpressions are evaluated by
@@ -233,8 +235,10 @@ impl Interp {
     }
 
     pub fn eval_bool(self: &Arc<Self>, e: &Expr, env: &Env, cx: &Ctx) -> EResult<bool> {
-        if let Some(c) = self.code_of(e) {
-            return self.exec_bool(c, env, cx);
+        if !self.paranoid {
+            if let Some(c) = self.code_of(e) {
+                return self.exec_bool(c, env, cx);
+            }
         }
         let v = self.eval_tree(e, env, cx)?;
         as_bool(&v, e.span)
@@ -244,8 +248,10 @@ impl Interp {
     /// variable, a bound local, a constant or a part of one of these
     /// (`f[x]`, `r.field`); the same value and errors.
     pub(crate) fn eval_cow<'a>(self: &'a Arc<Self>, e: &'a Expr, env: &'a Env, cx: &Ctx<'a>) -> EResult<Cow<'a>> {
-        if let Some(c) = self.code_of(e) {
-            return self.exec_cow(c, env, cx);
+        if !self.paranoid {
+            if let Some(c) = self.code_of(e) {
+                return self.exec_cow(c, env, cx);
+            }
         }
         match &*e.kind {
             ExprKind::Var(v) => {
@@ -754,19 +760,34 @@ impl Interp {
         EvalError::at(msg, set.span)
     }
 
-    pub(crate) fn set_filter(self: &Arc<Self>, bound: &Bound, pred: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
-        let set = self.eval(&bound.set, env, cx)?;
+    /// `{vars \in set : pred}` shared by `eval_inner` and `code.rs`
+    /// (`Node::SetFilter`). `pred_expr` is retained for lazy filters over
+    /// non-enumerated sets.
+    pub(crate) fn set_filter_in(
+        self: &Arc<Self>,
+        vars: &BoundVars,
+        set: Value,
+        pred_expr: &Expr,
+        env: &Env,
+        cx: &Ctx,
+        mut eval_pred: impl FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<Value> {
         if set.enum_elements().is_none() && !matches!(set, Value::Interval(..)) {
-            return Ok(crate::lazy::lazy_filter(self, &bound.vars, set, pred, env, cx));
+            return Ok(crate::lazy::lazy_filter(self, vars, set, pred_expr, env, cx));
         }
         let mut out = Vec::new();
         for x in Elems::of(&set)? {
-            let env2 = self.bind_bound_vars(&bound.vars, x.clone(), env)?;
-            if self.eval_bool(pred, &env2, cx)? {
+            let env2 = self.bind_bound_vars(vars, x.clone(), env)?;
+            if eval_pred(&env2)? {
                 tlx_value::limits::push(&mut out, x)?;
             }
         }
         Ok(Value::set_enum(out)?)
+    }
+
+    pub(crate) fn set_filter(self: &Arc<Self>, bound: &Bound, pred: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
+        let set = self.eval(&bound.set, env, cx)?;
+        self.set_filter_in(&bound.vars, set, pred, env, cx, |env2| self.eval_bool(pred, env2, cx))
     }
 
     /// The argument domain of each variable of the function binders `bounds`
@@ -784,7 +805,16 @@ impl Interp {
         Ok(sets)
     }
 
-    fn fn_construct(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
+    /// `[bounds |-> body]` shared by `eval_inner`, `def_body`, and `code.rs`
+    /// (`Node::FnConstruct`). `body_expr` is retained for lazy functions.
+    pub(crate) fn fn_construct_in(
+        self: &Arc<Self>,
+        bounds: &[Bound],
+        body_expr: &Expr,
+        env: &Env,
+        cx: &Ctx,
+        mut eval_body: impl FnMut(&Env) -> EResult<Value>,
+    ) -> EResult<Value> {
         let sets = self.bound_sets(bounds, env, cx)?;
         // Like TLC (FcnLambdaValue), the function is built eagerly only when
         // every domain is an enumerated set or interval (Reducible), and it
@@ -792,15 +822,19 @@ impl Interp {
         let plain = sets.iter().all(|s| matches!(s, Value::Set(_) | Value::Interval(..)));
         let domain = fn_domain(sets)?;
         if !plain || cx.keep_lazy {
-            let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body.clone(), domain, env.clone(), cx, plain);
+            let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body_expr.clone(), domain, env.clone(), cx, plain);
             return Ok(Value::LazyFcn(Arc::new(f)));
         }
         let mut pairs = Vec::new();
         for x in ops::enumerate_normalized(&domain)? {
             let env2 = self.bind_fn_args(bounds, &x, env)?;
-            pairs.push((x, self.eval(body, &env2, cx)?));
+            pairs.push((x, eval_body(&env2)?));
         }
         Ok(Value::fcn_over(&domain, pairs)?)
+    }
+
+    fn fn_construct(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
+        self.fn_construct_in(bounds, body, env, cx, |env2| self.eval(body, env2, cx))
     }
 
     /// Bind the variables of a function constructor/definition to argument `x`.

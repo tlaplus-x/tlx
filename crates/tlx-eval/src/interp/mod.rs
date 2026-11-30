@@ -155,6 +155,9 @@ pub struct Interp {
     pub(crate) codes: Box<[OnceLock<crate::code::Code>]>,
     /// Hoisting slots handed out (`code::Node::Hoist`, `code::Node::Shared`).
     pub(crate) hoist_slots: std::sync::atomic::AtomicUsize,
+    /// `TLX_PARANOID=1`: evaluate expressions through the plain reference
+    /// tree-walker (`eval_tree`) instead of `code.rs` fast paths.
+    pub(crate) paranoid: bool,
 }
 
 /// What `TLCGet("spec")` and `TLCGet("action")` report (built by
@@ -338,6 +341,7 @@ impl Interp {
             div_floor,
             codes: (0..prog.arena_len()).map(|_| OnceLock::new()).collect(),
             hoist_slots: Default::default(),
+            paranoid: tlx_base::knobs::Env::process().flag("TLX_PARANOID"),
             prog,
             cfg,
         };
