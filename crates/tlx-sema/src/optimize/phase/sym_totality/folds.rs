@@ -308,7 +308,7 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn is_provably_subset_of(&self, sub: &Expr, sup: &Expr, sub_elem: &Shape, in_prime: bool, env: &CheckEnv) -> bool {
-        if expr_struct_eq(sub, in_prime, sup, in_prime) {
+        if expr_alpha_eq(sub, in_prime, sup, in_prime) {
             return true;
         }
         match &*sub.kind {
@@ -343,7 +343,7 @@ impl<'a> TotalityChecker<'a> {
 
 fn is_subset_of_fn_domain(indices: &Expr, fun: &Expr, in_prime: bool) -> bool {
     match &*indices.kind {
-        ExprKind::Builtin { op: B::Domain, args } if args.len() == 1 => expr_struct_eq(&args[0], in_prime, fun, in_prime),
+        ExprKind::Builtin { op: B::Domain, args } if args.len() == 1 => expr_alpha_eq(&args[0], in_prime, fun, in_prime),
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_subset_of_fn_domain(&args[0], fun, in_prime),
         ExprKind::SetFilter { bound, .. } => is_subset_of_fn_domain(&bound.set, fun, in_prime),
         ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => is_subset_of_fn_domain(&args[0], fun, in_prime),

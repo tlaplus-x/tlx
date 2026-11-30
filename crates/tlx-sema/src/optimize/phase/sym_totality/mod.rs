@@ -22,9 +22,11 @@ mod bags;
 mod check;
 mod folds;
 mod infer;
+mod narrow;
 mod progress;
 mod shape;
 
+use narrow::{discharge_origin_by_elem, discharge_origin_by_set, expr_mentions_free_at, DomOrigin, SeqAffineBound};
 pub(in crate::optimize::phase) use shape::join_shape as join_shape_pub;
 use shape::*;
 
@@ -145,13 +147,12 @@ pub(crate) enum IntBoundHint {
 #[derive(Clone, Default)]
 pub(crate) struct CheckEnv {
     locals: HashMap<LocalId, Shape>,
-    local_dom: HashMap<LocalId, (Expr, bool)>,
-    /// `local_dom_except[l] = (f, in_prime, excl)` means `l \in DOMAIN f \cup {excl}`,
-    /// so `l # excl` promotes `l` into `local_dom` for `f`.
-    local_dom_except: HashMap<LocalId, (Expr, bool, Expr)>,
-    /// `local_seq_margin[l] = (seq, in_prime, margin)` means `1 <= l <= Len(seq) - margin`
-    /// (`margin >= 0`), so `l + c` (`0 <= c <= margin`) is proven in `1..Len(seq)`.
-    local_seq_margin: HashMap<LocalId, (Expr, bool, i32)>,
+    /// Unified domain membership facts `l \in DOMAIN f \cup residuals` refined by
+    /// set subtraction and `l # x` / `l \notin S` guards.
+    local_dom: HashMap<LocalId, Vec<DomOrigin>>,
+    /// Unified affine sequence-index bounds `l + upper_margin <= Len(seq)` (with
+    /// optional constant lower bound `l >= min_val`).
+    seq_bounds: HashMap<LocalId, Vec<SeqAffineBound>>,
     /// Proven `key \in DOMAIN f` facts for arbitrary expressions (not just `Local`).
     proven_in_dom: Vec<(Expr, Expr, bool)>,
     /// Sets statically proven non-empty along the current path (`S # {}`, `e \in S`, `Cardinality(S) > 0`).
@@ -197,23 +198,87 @@ impl CheckEnv {
             None => false,
         }
     }
+
     pub(crate) fn bind_local(&mut self, id: LocalId, shape: Shape, dom_origin: Option<(Expr, bool)>) {
         self.locals.insert(id, shape);
-        self.local_dom_except.remove(&id);
-        self.local_seq_margin.remove(&id);
-        if let Some(d) = dom_origin {
-            self.local_dom.insert(id, d);
+        self.seq_bounds.remove(&id);
+        if let Some((func, in_prime)) = dom_origin {
+            self.local_dom.insert(id, vec![DomOrigin::exact(func, in_prime)]);
         } else {
             self.local_dom.remove(&id);
         }
     }
 
-    pub(super) fn bind_local_seq_margin(&mut self, id: LocalId, seq: Expr, in_prime: bool, margin: i32) {
-        self.local_seq_margin.insert(id, (seq, in_prime, margin));
+    /// Refine a local's shape (and optionally add an exact domain origin) in place
+    /// without discarding existing affine sequence bounds or domain origins.
+    fn refine_local_shape(&mut self, id: LocalId, shape: Shape, origin: Option<(Expr, bool)>) {
+        self.locals.insert(id, shape);
+        if let Some((func, in_prime)) = origin {
+            self.local_dom.entry(id).or_default().push(DomOrigin::exact(func, in_prime));
+        }
     }
 
-    pub(super) fn bind_local_dom_except(&mut self, id: LocalId, func: Expr, in_prime: bool, excl: Expr) {
-        self.local_dom_except.insert(id, (func, in_prime, excl));
+    fn add_dom_origins(&mut self, id: LocalId, origins: Vec<DomOrigin>) {
+        if !origins.is_empty() {
+            self.local_dom.entry(id).or_default().extend(origins);
+        }
+    }
+
+    fn add_seq_bound(&mut self, id: LocalId, bound: SeqAffineBound) {
+        let entry = self.seq_bounds.entry(id).or_default();
+        if let Some(existing) = entry.iter_mut().find(|b| expr_alpha_eq(&b.seq, b.in_prime, &bound.seq, bound.in_prime)) {
+            existing.upper_margin = existing.upper_margin.max(bound.upper_margin);
+            existing.min_val = match (existing.min_val, bound.min_val) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+        } else {
+            entry.push(bound);
+        }
+    }
+
+    fn discharge_dom_elem(&mut self, id: LocalId, excl: &Expr, in_prime: bool) {
+        if let Some(origins) = self.local_dom.get_mut(&id) {
+            for o in origins {
+                discharge_origin_by_elem(o, excl, in_prime);
+            }
+        }
+    }
+
+    fn discharge_dom_set(&mut self, id: LocalId, excl_set: &Expr, in_prime: bool) {
+        if let Some(origins) = self.local_dom.get_mut(&id) {
+            for o in origins {
+                discharge_origin_by_set(o, excl_set, in_prime);
+            }
+        }
+    }
+
+    fn local_is_in_dom(&self, id: LocalId, func: &Expr, in_prime: bool) -> bool {
+        self.local_dom
+            .get(&id)
+            .is_some_and(|os| os.iter().any(|o| o.residuals.is_empty() && expr_alpha_eq(&o.func, o.in_prime, func, in_prime)))
+    }
+
+    fn local_seq_index_in_bounds(&self, id: LocalId, offset: i64, func: &Expr, in_prime: bool) -> bool {
+        let Some(bounds) = self.seq_bounds.get(&id) else {
+            return false;
+        };
+        let shape_lo = match self.locals.get(&id) {
+            Some(Shape::Int(Some((lo, _)))) => Some(i64::from(*lo)),
+            _ => None,
+        };
+        bounds.iter().any(|b| {
+            if !expr_alpha_eq(&b.seq, b.in_prime, func, in_prime) {
+                return false;
+            }
+            let eff_lo = match (shape_lo, b.min_val) {
+                (Some(a), Some(c)) => Some(a.max(c)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            eff_lo.is_some_and(|lo| i128::from(lo) + i128::from(offset) >= 1) && i128::from(offset) <= i128::from(b.upper_margin)
+        })
     }
 
     pub(crate) fn with_local(&self, id: LocalId, shape: Shape) -> Self {
@@ -225,19 +290,48 @@ impl CheckEnv {
     pub(crate) fn unbind_local(&mut self, id: LocalId) {
         self.locals.remove(&id);
         self.local_dom.remove(&id);
-        self.local_dom_except.remove(&id);
-        self.local_seq_margin.remove(&id);
+        self.seq_bounds.remove(&id);
+        for origins in self.local_dom.values_mut() {
+            origins.retain(|o| !o.mentions_local(id));
+        }
+        for bounds in self.seq_bounds.values_mut() {
+            bounds.retain(|b| !mentions_local(&b.seq, id));
+        }
+        self.proven_in_dom.retain(|(k, f, _)| !mentions_local(k, id) && !mentions_local(f, id));
         self.fn_app_overrides.retain(|(_, _, ks), _| !ks.contains(&PlaceKey::Local(id)));
-        self.expr_overrides.retain(|(e, _, _)| !expr_mentions_local(e, id));
-        self.nonempty_sets.retain(|(e, _)| !expr_mentions_local(e, id));
-        self.proven_members.retain(|(e, s, _)| !expr_mentions_local(e, id) && !expr_mentions_local(s, id));
+        self.expr_overrides.retain(|(e, _, _)| !mentions_local(e, id));
+        self.nonempty_sets.retain(|(e, _)| !mentions_local(e, id));
+        self.proven_members.retain(|(e, s, _)| !mentions_local(e, id) && !mentions_local(s, id));
     }
 
     fn bind_var_override(&mut self, v: VarId, primed: bool, shape: Shape) {
         self.var_overrides.insert((v, primed), shape);
     }
 
+    /// Purge all path/domain/bound facts referencing free `EXCEPT`-scoped `@` so facts
+    /// derived for an outer `EXCEPT` update can never alias a nested `EXCEPT`'s `@`.
+    fn purge_free_at_facts(&mut self) {
+        for origins in self.local_dom.values_mut() {
+            origins.retain(|o| !o.mentions_free_at());
+        }
+        for bounds in self.seq_bounds.values_mut() {
+            bounds.retain(|b| !expr_mentions_free_at(&b.seq));
+        }
+        self.proven_in_dom.retain(|(k, f, _)| !expr_mentions_free_at(k) && !expr_mentions_free_at(f));
+        self.nonempty_sets.retain(|(e, _)| !expr_mentions_free_at(e));
+        self.proven_members.retain(|(e, s, _)| !expr_mentions_free_at(e) && !expr_mentions_free_at(s));
+        self.expr_overrides.retain(|(e, _, _)| !expr_mentions_free_at(e));
+    }
+
+    fn enter_except_rhs(&mut self, at_shape: Shape) {
+        self.purge_free_at_facts();
+        self.at_shape = Some(at_shape);
+        self.at_is_threshold_counter = false;
+    }
+
     pub(crate) fn replace_at_shape(&mut self, shape: Option<Shape>) -> Option<Shape> {
+        self.purge_free_at_facts();
+        self.at_is_threshold_counter = false;
         std::mem::replace(&mut self.at_shape, shape)
     }
 }
@@ -1071,7 +1165,7 @@ impl<'a> TotalityChecker<'a> {
         for (ui, (path, rhs)) in updates.iter().enumerate() {
             let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
             let mut rhs_env = env.clone();
-            rhs_env.at_shape = Some(old_at.clone());
+            rhs_env.enter_except_rhs(old_at.clone());
             let val = self.infer_expr(rhs, in_prime, &self.var_shapes, &rhs_env, &mut steps);
             cur = apply_except_shape(&cur, path, &val);
             out.push(old_at);
@@ -1124,48 +1218,6 @@ impl<'a> TotalityChecker<'a> {
         let mut steps = MAX_STEPS;
         let elem = self.set_elem_shape(set, in_prime, env, &mut steps);
         (elem, origin)
-    }
-
-    pub(super) fn seq_margin_of_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> Option<(Expr, bool, i32)> {
-        match &*set.kind {
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.seq_margin_of_set(&args[0], in_prime, env),
-            ExprKind::SetFilter { bound, .. } => self.seq_margin_of_set(&bound.set, in_prime, env),
-            ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 && matches!(&*args[0].kind, ExprKind::Num(1)) => {
-                match &*args[1].kind {
-                    ExprKind::Builtin { op: B::Len, args: la } if la.len() == 1 && self.is_definitely_seq(&la[0], in_prime, env) => {
-                        Some((la[0].clone(), in_prime, 0))
-                    }
-                    ExprKind::Builtin { op: B::Minus, args: ma } if ma.len() == 2 => {
-                        if let ExprKind::Builtin { op: B::Len, args: la } = &*ma[0].kind {
-                            if la.len() == 1 && self.is_definitely_seq(&la[0], in_prime, env) {
-                                if let Some(d) = self.const_exact_i32(&ma[1]).filter(|&d| d >= 0) {
-                                    return Some((la[0].clone(), in_prime, d));
-                                }
-                            }
-                        }
-                        None
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn dom_origin_of_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> Option<(Expr, bool)> {
-        if let Some((seq, sp, _)) = self.seq_margin_of_set(set, in_prime, env) {
-            return Some((seq, sp));
-        }
-        match &*set.kind {
-            ExprKind::Builtin { op: B::Domain | B::BagToSet, args } if args.len() == 1 => Some((args[0].clone(), in_prime)),
-            ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => self.dom_origin_of_set(&args[0], in_prime, env),
-            ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
-                self.dom_origin_of_set(&args[0], in_prime, env).or_else(|| self.dom_origin_of_set(&args[1], in_prime, env))
-            }
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.dom_origin_of_set(&args[0], in_prime, env),
-            ExprKind::SetFilter { bound, .. } => self.dom_origin_of_set(&bound.set, in_prime, env),
-            _ => None,
-        }
     }
 
     pub(crate) fn bag_dom_shape(&self, bag: &Expr, in_prime: bool, env: &CheckEnv) -> Shape {
@@ -1239,20 +1291,8 @@ impl<'a> TotalityChecker<'a> {
 
     pub(crate) fn bind_branch_bounds(&self, bounds: &[Bound], env: &mut CheckEnv) -> Option<()> {
         for b in bounds {
-            let (elem, origin) = self.bound_elem_info(&b.set, false, env);
-            match &b.vars {
-                BoundVars::Many(ids) => {
-                    for &id in ids {
-                        env.bind_local(id, elem.clone(), origin.clone());
-                    }
-                }
-                BoundVars::Tuple(ids) => {
-                    let parts = extract_exact_tuple_arity(&elem, ids.len())?;
-                    for (&id, p) in ids.iter().zip(parts) {
-                        env.bind_local(id, p, None);
-                    }
-                }
-            }
+            let (elem, _) = self.bound_elem_info(&b.set, false, env);
+            self.bind_bound_vars_checked(&b.vars, &b.set, elem, false, env)?;
         }
         Some(())
     }
@@ -1260,12 +1300,12 @@ impl<'a> TotalityChecker<'a> {
     pub(crate) fn bind_step_bounds(&self, bounds: &[Bound], hints: &HashMap<LocalId, IntBoundHint>) -> Option<CheckEnv> {
         let mut env = CheckEnv::default();
         for b in bounds {
-            let (elem, origin) = self.bound_elem_info(&b.set, false, &env);
+            let (elem, _) = self.bound_elem_info(&b.set, false, &env);
             match &b.vars {
                 BoundVars::Many(ids) => {
                     for &id in ids {
                         let s = hints.get(&id).map_or_else(|| elem.clone(), |h| tighten_shape_with_hint(&elem, h));
-                        env.bind_local(id, s, origin.clone());
+                        self.bind_local_from_set(id, &b.set, s, false, &mut env);
                     }
                 }
                 BoundVars::Tuple(ids) => {

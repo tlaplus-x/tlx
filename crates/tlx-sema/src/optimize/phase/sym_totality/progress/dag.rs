@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
-use super::branches::{eval_const_bool, key_in_exact_dom, ActionBranch, VarUpdate};
+use super::branches::{eval_branch_bool, key_in_exact_dom, unwrap_branch_if, ActionBranch, VarUpdate};
 use super::MAX_DOM_SIZE;
 use crate::{builtins::Builtin as B, hir::*};
 
@@ -139,10 +139,11 @@ fn narrow_lit_set_from_expr(checker: &TotalityChecker<'_>, place: &Expr, g: &Exp
     }
 }
 
-/// Collect possible literal post-values of a DAG slot RHS; returns `None` if unrecognized.
-/// `unchanged_marker` signals that a branch leaves the slot unchanged (adds no transition edge).
+/// Collect possible literal post-values of a DAG slot RHS; returns `false` if unrecognized.
+/// `may_be_unchanged` signals that a branch leaves the slot unchanged (adds no transition edge).
 fn collect_dag_rhs_lits(
     checker: &TotalityChecker<'_>,
+    guards: &[Expr],
     e: &Expr,
     unchanged_place: &Expr,
     allow_at: bool,
@@ -158,16 +159,16 @@ fn collect_dag_rhs_lits(
         return true;
     }
     match &*e.kind {
-        ExprKind::If { cond, then, els } => match eval_const_bool(checker, cond) {
-            Some(true) => collect_dag_rhs_lits(checker, then, unchanged_place, allow_at, out, may_be_unchanged),
-            Some(false) => collect_dag_rhs_lits(checker, els, unchanged_place, allow_at, out, may_be_unchanged),
+        ExprKind::If { cond, then, els } => match eval_branch_bool(checker, guards, cond) {
+            Some(true) => collect_dag_rhs_lits(checker, guards, then, unchanged_place, allow_at, out, may_be_unchanged),
+            Some(false) => collect_dag_rhs_lits(checker, guards, els, unchanged_place, allow_at, out, may_be_unchanged),
             None => {
-                collect_dag_rhs_lits(checker, then, unchanged_place, allow_at, out, may_be_unchanged)
-                    && collect_dag_rhs_lits(checker, els, unchanged_place, allow_at, out, may_be_unchanged)
+                collect_dag_rhs_lits(checker, guards, then, unchanged_place, allow_at, out, may_be_unchanged)
+                    && collect_dag_rhs_lits(checker, guards, els, unchanged_place, allow_at, out, may_be_unchanged)
             }
         },
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
-            collect_dag_rhs_lits(checker, &args[0], unchanged_place, allow_at, out, may_be_unchanged)
+            collect_dag_rhs_lits(checker, guards, &args[0], unchanged_place, allow_at, out, may_be_unchanged)
         }
         _ => false,
     }
@@ -192,6 +193,7 @@ fn collect_dag_branch_transitions(
         VarUpdate::Unchanged => Some(Vec::new()),
         VarUpdate::Other => None,
         VarUpdate::Expr(rhs) => {
+            let rhs = unwrap_branch_if(checker, &branch.guards, rhs);
             let var_expr = Expr::new(ExprKind::Var(VarId(var as u32)), rhs.span);
             if expr_alpha_eq(rhs, false, &var_expr, false) {
                 return Some(Vec::new());
@@ -200,7 +202,7 @@ fn collect_dag_branch_transitions(
                 let pre = narrow_lit_set_from_guards(checker, &var_expr, values, &branch.guards);
                 let mut post = BTreeSet::new();
                 let mut may_unch = false;
-                if !collect_dag_rhs_lits(checker, rhs, &var_expr, false, &mut post, &mut may_unch) {
+                if !collect_dag_rhs_lits(checker, &branch.guards, rhs, &var_expr, false, &mut post, &mut may_unch) {
                     return None;
                 }
                 return Some(vec![DagSlotTransition { pre, post, may_be_unchanged: may_unch, guaranteed_slot: true }]);
@@ -214,143 +216,127 @@ fn collect_dag_branch_transitions(
                     let pre = narrow_lit_set_from_guards(checker, &slot, values, &branch.guards);
                     let mut post = BTreeSet::new();
                     let mut may_unch = false;
-                    if !collect_dag_rhs_lits(checker, urhs, &slot, true, &mut post, &mut may_unch) {
+                    if !collect_dag_rhs_lits(checker, &branch.guards, urhs, &slot, true, &mut post, &mut may_unch) {
                         return None;
                     }
                     let guaranteed = key_in_exact_dom(checker, key, cur_shapes, branch, dom_shape);
                     Some(vec![DagSlotTransition { pre, post, may_be_unchanged: may_unch, guaranteed_slot: guaranteed }])
                 }
-                ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
-                    let BoundVars::Many(ids) = &bounds[0].vars else { return None };
-                    let [u] = ids.as_slice() else { return None };
-                    // Verify constructed domain matches `dom_shape`.
-                    let mut env = CheckEnv::default();
-                    for (id, _, sh) in &branch.locals {
-                        env.bind_local(*id, sh.clone(), None);
-                    }
-                    let mut steps = 2000;
-                    let (elem, finite, _) = checker.infer_set_info(&bounds[0].set, false, cur_shapes, &env, &mut steps);
-                    if !finite || !checker.is_exact_static_set(&bounds[0].set) || &elem != dom_shape {
-                        return None;
-                    }
-                    let u_expr = Expr::new(ExprKind::Local(*u), rhs.span);
-                    let u_slot = Expr::new(ExprKind::FnApp { func: var_expr.clone(), args: vec![u_expr.clone()] }, rhs.span);
-                    let mut transitions = Vec::new();
-                    let mut cur = body;
-                    loop {
-                        match &*cur.kind {
-                            _ if expr_alpha_eq(cur, false, &u_slot, false) => break,
-                            ExprKind::If { cond, then, els } => {
-                                if let Some(b) = eval_const_bool(checker, cond) {
-                                    cur = if b { then } else { els };
-                                    continue;
-                                }
-                                // Check `u = k` / `k = u`:
-                                if let ExprKind::Builtin { op: B::Eq, args } = &*cond.kind {
-                                    if args.len() == 2 {
-                                        let key = if matches!(&*args[0].kind, ExprKind::Local(l) if *l == *u) {
-                                            Some(&args[1])
-                                        } else if matches!(&*args[1].kind, ExprKind::Local(l) if *l == *u) {
-                                            Some(&args[0])
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(k) = key {
-                                            if !expr_mentions_local(k, *u) {
-                                                let slot =
-                                                    Expr::new(ExprKind::FnApp { func: var_expr.clone(), args: vec![k.clone()] }, rhs.span);
-                                                let pre = narrow_lit_set_from_guards(checker, &slot, values, &branch.guards);
-                                                let mut post = BTreeSet::new();
-                                                let mut may_unch = false;
-                                                if !collect_dag_rhs_lits(checker, then, &u_slot, false, &mut post, &mut may_unch) {
-                                                    return None;
-                                                }
-                                                let guaranteed =
-                                                    transitions.is_empty() && key_in_exact_dom(checker, k, cur_shapes, branch, dom_shape);
-                                                transitions.push(DagSlotTransition {
-                                                    pre,
-                                                    post,
-                                                    may_be_unchanged: may_unch,
-                                                    guaranteed_slot: guaranteed,
-                                                });
-                                                cur = els;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                                // Check `u \in set_e` (e.g. `u \in newKids`):
-                                if let ExprKind::Builtin { op: B::In, args } = &*cond.kind {
-                                    if args.len() == 2 && matches!(&*args[0].kind, ExprKind::Local(l) if *l == *u) {
-                                        let set_e = unwrap_const_if(checker, &args[1]);
-                                        if matches!(&*set_e.kind, ExprKind::SetEnum(es) if es.is_empty()) {
-                                            cur = els;
-                                            continue;
-                                        }
-                                        let mut pre = values.clone();
-                                        if let ExprKind::SetFilter { bound, pred } = &*set_e.kind {
-                                            if let BoundVars::Many(fids) = &bound.vars {
-                                                if fids.len() == 1 {
-                                                    let f_slot = Expr::new(
-                                                        ExprKind::FnApp {
-                                                            func: var_expr.clone(),
-                                                            args: vec![Expr::new(ExprKind::Local(fids[0]), rhs.span)],
-                                                        },
-                                                        rhs.span,
-                                                    );
-                                                    narrow_lit_set_from_expr(checker, &f_slot, pred, true, &mut pre);
-                                                }
-                                            }
-                                        }
-                                        let mut post = BTreeSet::new();
-                                        let mut may_unch = false;
-                                        if !collect_dag_rhs_lits(checker, then, &u_slot, false, &mut post, &mut may_unch) {
-                                            return None;
-                                        }
-                                        transitions.push(DagSlotTransition {
-                                            pre,
-                                            post,
-                                            may_be_unchanged: may_unch,
-                                            guaranteed_slot: false,
-                                        });
-                                        cur = els;
-                                        continue;
-                                    }
-                                }
-                                // Generic conservative fallback: any value in `values` may transition to `then`.
-                                let mut post = BTreeSet::new();
-                                let mut may_unch = false;
-                                if !collect_dag_rhs_lits(checker, then, &u_slot, false, &mut post, &mut may_unch) {
-                                    return None;
-                                }
-                                transitions.push(DagSlotTransition {
-                                    pre: values.clone(),
-                                    post,
-                                    may_be_unchanged: may_unch,
-                                    guaranteed_slot: false,
-                                });
-                                cur = els;
-                            }
-                            _ => return None,
-                        }
-                    }
-                    Some(transitions)
-                }
+                ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => collect_fn_construct_dag_transitions(
+                    checker, &var_expr, rhs.span, &bounds[0], body, dom_shape, values, cur_shapes, branch,
+                ),
                 _ => None,
             }
         }
     }
 }
 
-fn unwrap_const_if<'a>(checker: &TotalityChecker<'_>, mut e: &'a Expr) -> &'a Expr {
-    while let ExprKind::If { cond, then, els } = &*e.kind {
-        match eval_const_bool(checker, cond) {
-            Some(true) => e = then,
-            Some(false) => e = els,
-            None => break,
+#[allow(clippy::too_many_arguments)]
+fn collect_fn_construct_dag_transitions(
+    checker: &TotalityChecker<'_>,
+    var_expr: &Expr,
+    span: crate::hir::Span,
+    bound: &Bound,
+    body: &Expr,
+    dom_shape: &Shape,
+    values: &BTreeSet<LitVal>,
+    cur_shapes: &[Shape],
+    branch: &ActionBranch,
+) -> Option<Vec<DagSlotTransition>> {
+    let BoundVars::Many(ids) = &bound.vars else { return None };
+    let [u] = ids.as_slice() else { return None };
+    // Verify constructed domain matches `dom_shape`.
+    let mut env = CheckEnv::default();
+    for (id, _, sh) in &branch.locals {
+        env.bind_local(*id, sh.clone(), None);
+    }
+    let mut steps = 2000;
+    let (elem, finite, _) = checker.infer_set_info(&bound.set, false, cur_shapes, &env, &mut steps);
+    if !finite || !checker.is_exact_static_set(&bound.set) || &elem != dom_shape {
+        return None;
+    }
+    let u_expr = Expr::new(ExprKind::Local(*u), span);
+    let u_slot = Expr::new(ExprKind::FnApp { func: var_expr.clone(), args: vec![u_expr] }, span);
+    let mut transitions = Vec::new();
+    let mut cur = body;
+    loop {
+        match &*cur.kind {
+            _ if expr_alpha_eq(cur, false, &u_slot, false) => break,
+            ExprKind::If { cond, then, els } => {
+                if let Some(b) = eval_branch_bool(checker, &branch.guards, cond) {
+                    cur = if b { then } else { els };
+                    continue;
+                }
+                // Check `u = k` / `k = u`:
+                if let ExprKind::Builtin { op: B::Eq, args } = &*cond.kind {
+                    if args.len() == 2 {
+                        let key = if matches!(&*args[0].kind, ExprKind::Local(l) if *l == *u) {
+                            Some(&args[1])
+                        } else if matches!(&*args[1].kind, ExprKind::Local(l) if *l == *u) {
+                            Some(&args[0])
+                        } else {
+                            None
+                        };
+                        if let Some(k) = key {
+                            if !mentions_local(k, *u) {
+                                let slot = Expr::new(ExprKind::FnApp { func: var_expr.clone(), args: vec![k.clone()] }, span);
+                                let pre = narrow_lit_set_from_guards(checker, &slot, values, &branch.guards);
+                                let mut post = BTreeSet::new();
+                                let mut may_unch = false;
+                                if !collect_dag_rhs_lits(checker, &branch.guards, then, &u_slot, false, &mut post, &mut may_unch) {
+                                    return None;
+                                }
+                                let guaranteed = transitions.is_empty() && key_in_exact_dom(checker, k, cur_shapes, branch, dom_shape);
+                                transitions.push(DagSlotTransition { pre, post, may_be_unchanged: may_unch, guaranteed_slot: guaranteed });
+                                cur = els;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Check `u \in set_e`:
+                if let ExprKind::Builtin { op: B::In, args } = &*cond.kind {
+                    if args.len() == 2 && matches!(&*args[0].kind, ExprKind::Local(l) if *l == *u) {
+                        let set_e = unwrap_branch_if(checker, &branch.guards, &args[1]);
+                        if matches!(&*set_e.kind, ExprKind::SetEnum(es) if es.is_empty()) {
+                            cur = els;
+                            continue;
+                        }
+                        let mut pre = values.clone();
+                        if let ExprKind::SetFilter { bound: fbound, pred } = &*set_e.kind {
+                            if let BoundVars::Many(fids) = &fbound.vars {
+                                if fids.len() == 1 {
+                                    let f_slot = Expr::new(
+                                        ExprKind::FnApp { func: var_expr.clone(), args: vec![Expr::new(ExprKind::Local(fids[0]), span)] },
+                                        span,
+                                    );
+                                    narrow_lit_set_from_expr(checker, &f_slot, pred, true, &mut pre);
+                                }
+                            }
+                        }
+                        let mut post = BTreeSet::new();
+                        let mut may_unch = false;
+                        if !collect_dag_rhs_lits(checker, &branch.guards, then, &u_slot, false, &mut post, &mut may_unch) {
+                            return None;
+                        }
+                        transitions.push(DagSlotTransition { pre, post, may_be_unchanged: may_unch, guaranteed_slot: false });
+                        cur = els;
+                        continue;
+                    }
+                }
+                // Generic conservative fallback: any value in `values` may transition to `then`.
+                let mut post = BTreeSet::new();
+                let mut may_unch = false;
+                if !collect_dag_rhs_lits(checker, &branch.guards, then, &u_slot, false, &mut post, &mut may_unch) {
+                    return None;
+                }
+                transitions.push(DagSlotTransition { pre: values.clone(), post, may_be_unchanged: may_unch, guaranteed_slot: false });
+                cur = els;
+            }
+            _ => return None,
         }
     }
-    e
+    Some(transitions)
 }
 
 pub(super) fn find_dag_components(checker: &TotalityChecker<'_>, cur_shapes: &[Shape], branches: &[ActionBranch]) -> Vec<DagComponent> {

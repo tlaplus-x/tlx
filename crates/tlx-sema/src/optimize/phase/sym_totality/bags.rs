@@ -216,32 +216,6 @@ fn is_a_bag_arg_total(s: &Shape, groups: &[GroupInfo]) -> bool {
     }
 }
 
-/// Extract `(f, excluded_expr)` when `set` is `DOMAIN f \cup {x}` or `{x} \cup DOMAIN f`
-/// (as in `BagsExt!BagAdd`), allowing `e # x` to prove `e \in DOMAIN f`.
-pub(super) fn dom_cup_singleton(set: &Expr) -> Option<(&Expr, &Expr)> {
-    fn unwrap_dom(e: &Expr) -> Option<&Expr> {
-        match &*e.kind {
-            ExprKind::Builtin { op: B::Domain | B::BagToSet, args } if args.len() == 1 => Some(&args[0]),
-            _ => None,
-        }
-    }
-    fn unwrap_single(e: &Expr) -> Option<&Expr> {
-        match &*e.kind {
-            ExprKind::SetEnum(es) if es.len() == 1 => Some(&es[0]),
-            _ => None,
-        }
-    }
-    let ExprKind::Builtin { op: B::Cup, args } = &*set.kind else { return None };
-    let [a, b] = args.as_slice() else { return None };
-    if let (Some(f), Some(x)) = (unwrap_dom(a), unwrap_single(b)) {
-        return Some((f, x));
-    }
-    if let (Some(x), Some(f)) = (unwrap_single(a), unwrap_dom(b)) {
-        return Some((f, x));
-    }
-    None
-}
-
 impl<'a> TotalityChecker<'a> {
     pub(super) fn infer_bag_builtin(
         &self,

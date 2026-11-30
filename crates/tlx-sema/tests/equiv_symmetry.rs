@@ -2781,3 +2781,287 @@ Inv == x \in KeyEntries
         .expect("symmetry_projection_certificate_with_typed_groups should certify Str groups via ErasedKeyed");
     assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
 }
+
+#[test]
+fn generalized_nonempty_subsets_symmetric_choose_affine_seq_and_dom_refinement() {
+    let group = &[vec!["p1".into(), "p2".into(), "p3".into()]];
+    let cfg = "CONSTANTS Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    // 1. Unified non-empty subset batch shrinking across equivalent TLA+ spellings.
+    for (name, next_body) in [
+        ("BatchSetMinus", r#"\E B \in (SUBSET pending) \ {{}} : pending' = pending \ B /\ clock' = clock + 1"#),
+        ("BatchFilterNeq", r#"\E B \in {X \in SUBSET pending : X # {}} : pending' = pending \ B /\ clock' = clock + 1"#),
+        ("BatchFilterCardGe1", r#"\E B \in {X \in SUBSET pending : Cardinality(X) >= 1} : pending' = pending \ B /\ clock' = clock + 1"#),
+        ("BatchGuardNeq", r#"\E B \in SUBSET pending : B # {} /\ pending' = pending \ B /\ clock' = clock + 1"#),
+        ("BatchGuardCardGt0", r#"\E B \in SUBSET pending : Cardinality(B) > 0 /\ pending' = pending \ B /\ clock' = clock + 1"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nCONSTANTS Proc\nVARIABLES pending, clock\n\
+             Init == pending = Proc /\\ clock = 1\n\
+             Next == {next_body}\n\
+             Inv == clock * 2 >= 2\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify bounded batch progress");
+    }
+
+    // Negative: filter permitting empty subset (`Cardinality(X) >= 0`) must refuse.
+    let bad_batch = r#"---- MODULE BatchFilterEmptyAllowed ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES pending, clock
+Init == pending = Proc /\ clock = 1
+Next == \E B \in {X \in SUBSET pending : Cardinality(X) >= 0} : pending' = pending \ B /\ clock' = clock + 1
+Inv == clock * 2 >= 2
+====
+"#;
+    assert!(
+        certify_equiv_direct("BatchFilterEmptyAllowed", bad_batch, cfg, group).is_none(),
+        "batch filter permitting empty set must refuse"
+    );
+
+    // 2. Symmetric extremum CHOOSE (both `(x, u)` and `(u, x)` directions, reflexive guards, negated exists)
+    //    and non-empty filtered-subset CHOOSE.
+    for (name, inv_body) in [
+        ("ChooseArgMinRev", r#"(CHOOSE x \in 1..3 : \A u \in 1..3 : f[u] >= f[x]) \in 1..3"#),
+        ("ChooseArgMaxRev", r#"(CHOOSE x \in 1..3 : \A u \in 1..3 : f[u] <= f[x]) \in 1..3"#),
+        ("ChooseArgMinGuarded", r#"(CHOOSE x \in 1..3 : \A u \in 1..3 : u # x => f[u] >= f[x]) \in 1..3"#),
+        ("ChooseArgMinNegExists", r#"(CHOOSE x \in 1..3 : ~(\E u \in 1..3 : f[u] < f[x])) \in 1..3"#),
+        ("ChooseFromNonemptyFilter", r#"\A B \in {X \in SUBSET (1..3) : X # {}} : (CHOOSE x \in B : TRUE) \in 1..3"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLES p, f\n\
+             Init == p \\in Proc /\\ f \\in [1..3 -> 0..2]\n\
+             Next == p' \\in Proc /\\ f' = f\n\
+             Inv == {inv_body}\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify");
+    }
+
+    // Negative: strict `<` / `>` extremum CHOOSE fails on ties and must refuse.
+    for (name, inv_body) in [
+        ("ChooseStrictGt", r#"(CHOOSE x \in 1..3 : \A u \in 1..3 : f[u] > f[x]) \in 1..3"#),
+        ("ChooseStrictGuardedGt", r#"(CHOOSE x \in 1..3 : \A u \in 1..3 : u # x => f[u] > f[x]) \in 1..3"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLES p, f\n\
+             Init == p \\in Proc /\\ f \\in [1..3 -> 0..2]\n\
+             Next == p' \\in Proc /\\ f' = f\n\
+             Inv == {inv_body}\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_none(), "{name} must refuse");
+    }
+
+    // 3. General affine sequence-length bounds (positive & negative).
+    for (name, inv_body) in [
+        ("SeqShiftDown2", r#"\A l \in 2..Len(seq) : seq[l - 1] \in Proc"#),
+        ("SeqShiftDown3", r#"\A l \in 3..Len(seq) : seq[l - 2] \in Proc"#),
+        ("SeqGuardLtLen", r#"\A l \in 1..Len(seq) : l < Len(seq) => seq[l + 1] \in Proc"#),
+        ("SeqGuardGt1", r#"\A l \in 1..Len(seq) : l > 1 => seq[l - 1] \in Proc"#),
+        ("SeqFnConstructShift", r#"DOMAIN [l \in 2..Len(seq) |-> seq[l - 1]] = 2..Len(seq)"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nCONSTANTS Proc\nVARIABLES seq\n\
+             Init == seq = <<>>\n\
+             Next == (Len(seq) < 3 /\\ \\E p \\in Proc : seq' = Append(seq, p)) \\/ (Len(seq) > 0 /\\ seq' = Tail(seq))\n\
+             Inv == {inv_body}\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify");
+    }
+
+    // Negative: out-of-bounds sequence indexing must still be rejected.
+    for (name, inv_body) in [
+        ("SeqOobPlus1", r#"\A l \in 1..Len(seq) : seq[l + 1] \in Proc"#),
+        ("SeqOobMinus1", r#"\A l \in 1..Len(seq) : seq[l - 1] \in Proc"#),
+        ("SeqOobMinus2From2", r#"\A l \in 2..Len(seq) : seq[l - 2] \in Proc"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nCONSTANTS Proc\nVARIABLES seq\n\
+             Init == seq = <<>>\n\
+             Next == (Len(seq) < 3 /\\ \\E p \\in Proc : seq' = Append(seq, p)) \\/ (Len(seq) > 0 /\\ seq' = Tail(seq))\n\
+             Inv == {inv_body}\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_none(), "{name} must refuse out-of-bounds index");
+    }
+
+    // 4. Unified refined-domain set subtraction (`Dom \ Excl` refined by `l # x` and `l \notin S`).
+    for (name, inv_body) in [
+        (
+            "DomUnionTwoElems",
+            r#"\A a, b \in Proc : DOMAIN [k \in (DOMAIN f \cup {a, b}) |-> IF k = a \/ k = b THEN 0 ELSE f[k]] = DOMAIN f \cup {a, b}"#,
+        ),
+        (
+            "DomUnionTwoFuncs",
+            r#"DOMAIN [k \in (DOMAIN f \cup DOMAIN g) |-> IF k \in DOMAIN g THEN g[k] ELSE f[k]] = DOMAIN f \cup DOMAIN g"#,
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLES s1, s2, f, g\n\
+             Init == s1 \\in SUBSET Proc /\\ s2 \\in SUBSET Proc /\\ f = [p \\in s1 |-> 1] /\\ g = [p \\in s2 |-> 2]\n\
+             Next == UNCHANGED <<s1, s2, f, g>>\n\
+             Inv == {inv_body}\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify");
+    }
+
+    // Negative: missing guard for `b` in `DOMAIN f \cup {a, b}` must refuse.
+    let bad_dom_union = r#"---- MODULE DomUnionMissingGuard ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES s1, f
+Init == s1 \in SUBSET Proc /\ f = [p \in s1 |-> 1]
+Next == UNCHANGED <<s1, f>>
+Inv == \A a, b \in Proc : DOMAIN [k \in (DOMAIN f \cup {a, b}) |-> IF k = a THEN 0 ELSE f[k]] = DOMAIN f \cup {a, b}
+====
+"#;
+    assert!(
+        certify_equiv_direct("DomUnionMissingGuard", bad_dom_union, cfg, group).is_none(),
+        "undischarged residual in domain union must refuse"
+    );
+
+    // 5. General branch-scoped IF splitting beyond two conditions (previously clipped by `.take(2)`).
+    let three_if_progress = r#"---- MODULE ThreeIfProgress ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES p, c1, c2, c3, phase, pending, clock
+Init == p \in Proc /\ c1 \in BOOLEAN /\ c2 \in BOOLEAN /\ c3 \in BOOLEAN /\ phase = "A" /\ pending = Proc /\ clock = 1
+Next ==
+  \E b \in {X \in SUBSET pending : X # {}} :
+    /\ phase = "A"
+    /\ phase' = IF c1 THEN "B" ELSE IF c2 THEN "B" ELSE IF c3 THEN "B" ELSE "A"
+    /\ pending' = IF c1 THEN pending ELSE IF c2 THEN pending ELSE IF c3 THEN pending ELSE pending \ b
+    /\ clock' = clock + 1
+    /\ UNCHANGED <<p, c1, c2, c3>>
+Inv == clock * 2 >= 2
+====
+"#;
+    assert!(
+        certify_equiv_direct("ThreeIfProgress", three_if_progress, cfg, group).is_some(),
+        "three shared IF conditions should split cleanly without a hardcoded 2-condition cap"
+    );
+
+    // 6. Nested EXCEPT `@` scoping: outer `@` domain, affine seq, and non-emptiness facts
+    //    must never alias an inner EXCEPT's `@`, while single-level EXCEPT still certifies.
+    let nested_except_dom = r#"---- MODULE NestedExceptAtDom ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES keys, f, g
+A == [v |-> f]
+B == [v |-> g]
+Init == keys \in SUBSET Proc /\ f = [p \in Proc |-> 1] /\ g = [p \in keys |-> 1]
+Next == UNCHANGED <<keys, f, g>>
+Inv == [A EXCEPT !.v = [k \in DOMAIN @ |-> [B EXCEPT !.v = @[k]]]] = [v |-> [k \in Proc |-> [v |-> 1]]]
+====
+"#;
+    assert!(
+        certify_equiv_direct("NestedExceptAtDom", nested_except_dom, cfg, group).is_none(),
+        "nested EXCEPT must not reuse outer @ domain proof for inner @ lookup"
+    );
+
+    let single_except_dom = r#"---- MODULE SingleExceptAtDom ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES keys, f, g
+A == [v |-> f]
+Init == keys \in SUBSET Proc /\ f = [p \in Proc |-> 1] /\ g = [p \in keys |-> 1]
+Next == UNCHANGED <<keys, f, g>>
+Inv == [A EXCEPT !.v = [k \in DOMAIN @ |-> @[k]]] = [v |-> [k \in Proc |-> 1]]
+====
+"#;
+    assert!(
+        certify_equiv_direct("SingleExceptAtDom", single_except_dom, cfg, group).is_some(),
+        "single-level EXCEPT referencing its own @ domain must certify"
+    );
+
+    let nested_except_seq = r#"---- MODULE NestedExceptAtSeq ----
+EXTENDS Naturals, Sequences
+CONSTANTS Proc
+VARIABLES s1, s2
+A == [s |-> s1]
+B == [s |-> s2]
+Init == \E p \in Proc : s1 = <<p, p>> /\ s2 = <<>>
+Next == UNCHANGED <<s1, s2>>
+Inv == [A EXCEPT !.s = [i \in 2..Len(@) |-> [B EXCEPT !.s = @[i - 1]]]] = [s |-> [i \in 2..2 |-> [s |-> s1[1]]]]
+====
+"#;
+    assert!(
+        certify_equiv_direct("NestedExceptAtSeq", nested_except_seq, cfg, group).is_none(),
+        "nested EXCEPT must not reuse outer @ affine sequence bound for inner @"
+    );
+
+    let nested_except_nonempty = r#"---- MODULE NestedExceptAtNonEmpty ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES keys, s1, s2
+A == [s |-> s1]
+B == [s |-> s2]
+Init == keys \in SUBSET Proc /\ s1 = Proc /\ s2 = keys
+Next == UNCHANGED <<keys, s1, s2>>
+Inv == [A EXCEPT !.s = IF @ # {} THEN [B EXCEPT !.s = CHOOSE x \in @ : TRUE] ELSE [s |-> 0]].s # 1
+====
+"#;
+    assert!(
+        certify_equiv_direct("NestedExceptAtNonEmpty", nested_except_nonempty, cfg, group).is_none(),
+        "nested EXCEPT must not reuse outer @ non-emptiness guard for inner @ CHOOSE"
+    );
+
+    // 7. Conditional grow-set progress updates across RHS-level IF, action-level IF, flipped
+    //    condition polarity, idempotent union, and map-of-sets EXCEPT spellings.
+    for (name, next_body) in [
+        (
+            "CondGrowRhsIf",
+            r#"\E p \in Proc : /\ seen' = (IF p \notin seen THEN seen \cup {p} ELSE seen) /\ clock' = (IF p \notin seen THEN clock + 1 ELSE clock)"#,
+        ),
+        (
+            "CondGrowActionIf",
+            r#"\E p \in Proc : IF p \notin seen THEN (seen' = seen \cup {p} /\ clock' = clock + 1) ELSE UNCHANGED <<seen, clock>>"#,
+        ),
+        (
+            "CondGrowFlippedIf",
+            r#"\E p \in Proc : /\ seen' = (IF p \in seen THEN seen ELSE seen \cup {p}) /\ clock' = (IF p \in seen THEN clock ELSE clock + 1)"#,
+        ),
+        ("CondGrowIdempotentCup", r#"\E p \in Proc : /\ seen' = seen \cup {p} /\ clock' = (IF p \notin seen THEN clock + 1 ELSE clock)"#),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLES seen, clock\n\
+             Init == seen = {{}} /\\ clock = 1\n\
+             Next == {next_body}\n\
+             Inv == clock * 2 >= 2\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify bounded grow-set progress");
+    }
+
+    // Negative: clock incrementing even on the `p \in seen` no-op branch is unbounded and must refuse.
+    let bad_cond_grow = r#"---- MODULE CondGrowUnboundedClock ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES seen, clock
+Init == seen = {} /\ clock = 1
+Next == \E p \in Proc : seen' = (IF p \notin seen THEN seen \cup {p} ELSE seen) /\ clock' = clock + 1
+Inv == clock * 2 >= 2
+====
+"#;
+    assert!(
+        certify_equiv_direct("CondGrowUnboundedClock", bad_cond_grow, cfg, group).is_none(),
+        "clock incrementing when seen does not strictly grow must refuse"
+    );
+
+    // Map-of-sets conditional grow-set (both EXCEPT-inner IF and outer IF).
+    for (name, next_body) in [
+        (
+            "CondGrowMapInnerIf",
+            r#"\E k \in 1..2, p \in Proc : /\ seen' = [seen EXCEPT ![k] = IF p \notin seen[k] THEN @ \cup {p} ELSE @] /\ clock' = (IF p \notin seen[k] THEN clock + 1 ELSE clock)"#,
+        ),
+        (
+            "CondGrowMapOuterIf",
+            r#"\E k \in 1..2, p \in Proc : /\ seen' = (IF p \notin seen[k] THEN [seen EXCEPT ![k] = @ \cup {p}] ELSE seen) /\ clock' = (IF p \notin seen[k] THEN clock + 1 ELSE clock)"#,
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLES seen, clock\n\
+             Init == seen = [k \\in 1..2 |-> {{}}] /\\ clock = 1\n\
+             Next == {next_body}\n\
+             Inv == clock * 2 >= 2\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify map-of-sets conditional grow-set");
+    }
+}

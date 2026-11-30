@@ -1,8 +1,9 @@
-//! Action branch decomposition, shared-`IF` refinement, and pre-state guard queries.
+//! Action branch decomposition, branch-scoped `IF` case splitting, and pre-state guard queries.
 
 use std::collections::BTreeSet;
 
 use super::super::super::ordinary_unchanged;
+use super::super::narrow::{guard_proves_nonempty_set, is_empty_set_lit};
 use super::super::shape::*;
 use super::super::{CheckEnv, Shape, TotalityChecker};
 use super::dag::{extract_finite_lit_domain, extract_lit};
@@ -25,7 +26,7 @@ pub(super) struct ActionBranch {
     pub(super) updates: Vec<Option<VarUpdate>>,
 }
 
-// ---- Constant boolean evaluation & branch decomposition ----
+// ---- Constant & branch-guard boolean evaluation ----
 
 pub(super) fn eval_const_bool(checker: &TotalityChecker<'_>, e: &Expr) -> Option<bool> {
     match &*e.kind {
@@ -78,53 +79,232 @@ fn negate_expr(e: &Expr) -> Expr {
         ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => args[0].clone(),
         ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => Expr::new(ExprKind::Builtin { op: B::Neq, args: args.clone() }, e.span),
         ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => Expr::new(ExprKind::Builtin { op: B::Eq, args: args.clone() }, e.span),
+        ExprKind::Builtin { op: B::In, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::NotIn, args: args.clone() }, e.span)
+        }
+        ExprKind::Builtin { op: B::NotIn, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::In, args: args.clone() }, e.span)
+        }
         _ => Expr::new(ExprKind::Builtin { op: B::Not, args: vec![e.clone()] }, e.span),
     }
 }
 
-fn push_guard(checker: &TotalityChecker<'_>, branch: &mut ActionBranch, g: Expr) -> bool {
-    match eval_const_bool(checker, &g) {
-        Some(false) => return false,
-        Some(true) => return true,
-        None => {}
+/// Normalize and append a guard with truth polarity `positive` (`true` = `g`, `false` = `~g`),
+/// folding constant operands and splitting propositional conjunctions / De Morgan duals.
+/// Returns `false` if the guard is statically contradictory.
+fn push_guard_pol(checker: &TotalityChecker<'_>, branch: &mut ActionBranch, g: Expr, positive: bool) -> bool {
+    if let Some(val) = eval_const_bool(checker, &g) {
+        return val == positive;
     }
     match &*g.kind {
-        ExprKind::And(es) => {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => push_guard_pol(checker, branch, args[0].clone(), positive),
+        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => push_guard_pol(checker, branch, args[0].clone(), !positive),
+        ExprKind::And(es) if positive => es.iter().all(|item| push_guard_pol(checker, branch, item.clone(), true)),
+        ExprKind::Or(es) if !positive => es.iter().all(|item| push_guard_pol(checker, branch, item.clone(), false)),
+        // Symmetric constant-operand pruning for `Or` (positive) and `~And` (negative):
+        ExprKind::Or(es) if positive => {
+            let mut rem = Vec::new();
             for item in es {
-                if !push_guard(checker, branch, item.clone()) {
-                    return false;
+                match eval_const_bool(checker, item) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => rem.push(item),
                 }
             }
-            true
+            match rem.as_slice() {
+                [] => false,
+                [only] => push_guard_pol(checker, branch, (*only).clone(), true),
+                _ => {
+                    branch.guards.push(g);
+                    true
+                }
+            }
         }
-        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
-            if let ExprKind::Or(es) = &*args[0].kind {
-                for item in es {
-                    if !push_guard(checker, branch, negate_expr(item)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            // Simplify `~(TRUE /\ P)` to `~P`.
-            if let ExprKind::And(es) = &*args[0].kind {
-                let non_true: Vec<&Expr> = es.iter().filter(|x| eval_const_bool(checker, x) != Some(true)).collect();
-                if non_true.is_empty() {
-                    return false;
-                }
-                if non_true.len() == 1 {
-                    return push_guard(checker, branch, negate_expr(non_true[0]));
+        ExprKind::And(es) if !positive => {
+            let mut rem = Vec::new();
+            for item in es {
+                match eval_const_bool(checker, item) {
+                    Some(false) => return true,
+                    Some(true) => {}
+                    None => rem.push(item),
                 }
             }
-            branch.guards.push(g);
-            true
+            match rem.as_slice() {
+                [] => false,
+                [only] => push_guard_pol(checker, branch, (*only).clone(), false),
+                _ => {
+                    branch.guards.push(negate_expr(&g));
+                    true
+                }
+            }
+        }
+        ExprKind::Builtin { op: B::Implies, args } if !positive && args.len() == 2 => {
+            push_guard_pol(checker, branch, args[0].clone(), true) && push_guard_pol(checker, branch, args[1].clone(), false)
         }
         _ => {
-            branch.guards.push(g);
+            branch.guards.push(if positive { g } else { negate_expr(&g) });
             true
         }
     }
 }
+
+/// Evaluate a boolean expression against constant values and pre-state `guards`.
+pub(super) fn eval_branch_bool(checker: &TotalityChecker<'_>, guards: &[Expr], expr: &Expr) -> Option<bool> {
+    eval_branch_bool_rec(checker, guards, expr, 0)
+}
+
+fn eval_branch_bool_rec(checker: &TotalityChecker<'_>, guards: &[Expr], expr: &Expr, depth: usize) -> Option<bool> {
+    if depth >= 16 {
+        return None;
+    }
+    if let Some(b) = eval_const_bool(checker, expr) {
+        return Some(b);
+    }
+    if let Some(direct) = guards_match_expr(guards, expr) {
+        return Some(direct);
+    }
+    match &*expr.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => eval_branch_bool_rec(checker, guards, &args[0], depth + 1),
+        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => eval_branch_bool_rec(checker, guards, &args[0], depth + 1).map(|b| !b),
+        ExprKind::And(es) => {
+            let mut all_true = true;
+            for item in es {
+                match eval_branch_bool_rec(checker, guards, item, depth + 1) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_true = false,
+                }
+            }
+            all_true.then_some(true)
+        }
+        ExprKind::Or(es) => {
+            let mut all_false = true;
+            for item in es {
+                match eval_branch_bool_rec(checker, guards, item, depth + 1) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => all_false = false,
+                }
+            }
+            all_false.then_some(false)
+        }
+        ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 => match eval_branch_bool_rec(checker, guards, &args[0], depth + 1) {
+            Some(false) => Some(true),
+            Some(true) => eval_branch_bool_rec(checker, guards, &args[1], depth + 1),
+            None => (eval_branch_bool_rec(checker, guards, &args[1], depth + 1) == Some(true)).then_some(true),
+        },
+        ExprKind::Builtin { op: op @ (B::Eq | B::Neq), args } if args.len() == 2 => {
+            let eq_val = eval_eq_with_guards(checker, guards, &args[0], &args[1])?;
+            Some(if *op == B::Eq { eq_val } else { !eq_val })
+        }
+        ExprKind::Builtin { op: op @ (B::In | B::NotIn), args } if args.len() == 2 => {
+            if guards_prove_in(guards, &args[0], &args[1]) {
+                Some(*op == B::In)
+            } else if guards_prove_not_in(guards, &args[0], &args[1]) {
+                Some(*op == B::NotIn)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Peel `TLCEval` wrappers and resolve `IF` conditions whose truth value is
+/// established by constants or `guards`.
+pub(super) fn unwrap_branch_if<'a>(checker: &TotalityChecker<'_>, guards: &[Expr], mut e: &'a Expr) -> &'a Expr {
+    loop {
+        match &*e.kind {
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
+            ExprKind::If { cond, then, els } => match eval_branch_bool(checker, guards, cond) {
+                Some(true) => e = then,
+                Some(false) => e = els,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    e
+}
+
+fn guards_match_expr(guards: &[Expr], expr: &Expr) -> Option<bool> {
+    let neg = negate_expr(expr);
+    for g in guards {
+        if expr_alpha_eq(g, false, expr, false) {
+            return Some(true);
+        }
+        if expr_alpha_eq(g, false, &neg, false) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn eval_eq_with_guards(checker: &TotalityChecker<'_>, guards: &[Expr], a: &Expr, b: &Expr) -> Option<bool> {
+    let pair_matches = |x: &Expr, y: &Expr| {
+        (expr_alpha_eq(x, false, a, false) && expr_alpha_eq(y, false, b, false))
+            || (expr_alpha_eq(x, false, b, false) && expr_alpha_eq(y, false, a, false))
+    };
+    for g in guards {
+        match &*g.kind {
+            ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 && pair_matches(&args[0], &args[1]) => return Some(true),
+            ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 && pair_matches(&args[0], &args[1]) => return Some(false),
+            ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => match &*args[0].kind {
+                ExprKind::Builtin { op: B::Eq, args: ea } if ea.len() == 2 && pair_matches(&ea[0], &ea[1]) => return Some(false),
+                ExprKind::Builtin { op: B::Neq, args: ea } if ea.len() == 2 && pair_matches(&ea[0], &ea[1]) => return Some(true),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let set_side = if is_empty_set_lit(b) {
+        Some(a)
+    } else if is_empty_set_lit(a) {
+        Some(b)
+    } else {
+        None
+    };
+    if let Some(s) = set_side {
+        if expr_is_provably_empty_set(guards, s) {
+            return Some(true);
+        }
+        if guards_prove_nonempty_set(checker, guards, s) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// True iff `set` is statically guaranteed empty under `guards`
+/// (recursively propagating emptiness through `SetMinus`, `Cap`, `SetFilter`, `TLCEval`).
+fn expr_is_provably_empty_set(guards: &[Expr], set: &Expr) -> bool {
+    if is_empty_set_lit(set) || guards_prove_empty_set(guards, set) {
+        return true;
+    }
+    match &*set.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => expr_is_provably_empty_set(guards, &args[0]),
+        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => expr_is_provably_empty_set(guards, &args[0]),
+        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
+            expr_is_provably_empty_set(guards, &args[0]) || expr_is_provably_empty_set(guards, &args[1])
+        }
+        ExprKind::SetFilter { bound, .. } => expr_is_provably_empty_set(guards, &bound.set),
+        _ => false,
+    }
+}
+
+fn guards_prove_empty_set(guards: &[Expr], set: &Expr) -> bool {
+    guards.iter().any(|g| {
+        matches!(
+            &*g.kind,
+            ExprKind::Builtin { op: B::Eq, args }
+                if args.len() == 2
+                    && ((expr_alpha_eq(&args[0], false, set, false) && is_empty_set_lit(&args[1]))
+                        || (expr_alpha_eq(&args[1], false, set, false) && is_empty_set_lit(&args[0])))
+        )
+    })
+}
+
+// ---- Action branch decomposition ----
 
 pub(super) fn collect_action_branches(checker: &TotalityChecker<'_>, next: &Expr, cur_shapes: &[Shape]) -> Option<Vec<ActionBranch>> {
     let n = checker.program.vars.len();
@@ -136,6 +316,20 @@ pub(super) fn collect_action_branches(checker: &TotalityChecker<'_>, next: &Expr
         return None;
     }
     Some(out)
+}
+
+fn apply_unchanged_frame(sub: &Expr, branch: &mut ActionBranch) -> Option<()> {
+    if !ordinary_unchanged(sub) {
+        return None;
+    }
+    let mut frame = BTreeSet::new();
+    collect_var_frame(sub, &mut frame);
+    for v in frame {
+        if branch.updates[v.idx()].is_none() {
+            branch.updates[v.idx()] = Some(VarUpdate::Unchanged);
+        }
+    }
+    Some(())
 }
 
 fn split_action(
@@ -182,16 +376,16 @@ fn split_action(
             Some(())
         }
         ExprKind::If { cond, then, els } => {
-            match eval_const_bool(checker, cond) {
+            match eval_branch_bool(checker, &branch.guards, cond) {
                 Some(true) => return split_action(checker, then, branch, cur_shapes, out),
                 Some(false) => return split_action(checker, els, branch, cur_shapes, out),
                 None => {}
             }
             let mut t_branch = branch.clone();
-            if push_guard(checker, &mut t_branch, cond.clone()) {
+            if push_guard_pol(checker, &mut t_branch, cond.clone(), true) {
                 split_action(checker, then, t_branch, cur_shapes, out)?;
             }
-            if push_guard(checker, &mut branch, negate_expr(cond)) {
+            if push_guard_pol(checker, &mut branch, cond.clone(), false) {
                 split_action(checker, els, branch, cur_shapes, out)?;
             }
             Some(())
@@ -199,7 +393,7 @@ fn split_action(
         ExprKind::Case { arms, other } => {
             for (cond, body) in arms {
                 let mut arm_branch = branch.clone();
-                if push_guard(checker, &mut arm_branch, cond.clone()) {
+                if push_guard_pol(checker, &mut arm_branch, cond.clone(), true) {
                     split_action(checker, body, arm_branch, cur_shapes, out)?;
                 }
             }
@@ -211,96 +405,62 @@ fn split_action(
         ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => split_exists_bounds(checker, bounds, body, branch, cur_shapes, out),
         ExprKind::BoxAction { action, sub } => {
             split_action(checker, action, branch.clone(), cur_shapes, out)?;
-            if ordinary_unchanged(sub) {
-                let mut frame = BTreeSet::new();
-                collect_var_frame(sub, &mut frame);
-                for v in frame {
-                    if branch.updates[v.idx()].is_none() {
-                        branch.updates[v.idx()] = Some(VarUpdate::Unchanged);
-                    }
-                }
-                out.push(branch);
-                Some(())
-            } else {
-                None
-            }
+            apply_unchanged_frame(sub, &mut branch)?;
+            out.push(branch);
+            Some(())
         }
         ExprKind::AngleAction { action, .. } => split_action(checker, action, branch, cur_shapes, out),
         ExprKind::Builtin { op: B::Unchanged, args } if args.len() == 1 => {
-            if ordinary_unchanged(&args[0]) {
-                let mut frame = BTreeSet::new();
-                collect_var_frame(&args[0], &mut frame);
-                for v in frame {
-                    if branch.updates[v.idx()].is_none() {
-                        branch.updates[v.idx()] = Some(VarUpdate::Unchanged);
-                    }
-                }
-                out.push(branch);
-                Some(())
-            } else {
-                None
-            }
-        }
-        ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
-            if let Some(v) = target_var(&args[0], true) {
-                if branch.updates[v.idx()].is_none() {
-                    if expr_mentions_prime(&args[1]) {
-                        branch.updates[v.idx()] = Some(VarUpdate::Other);
-                    } else {
-                        branch.updates[v.idx()] = Some(VarUpdate::Expr(args[1].clone()));
-                    }
-                    out.push(branch);
-                    return Some(());
-                }
-            }
-            if expr_mentions_prime(e) {
-                return None;
-            }
-            if push_guard(checker, &mut branch, e.clone()) {
-                out.push(branch);
-            }
+            apply_unchanged_frame(&args[0], &mut branch)?;
+            out.push(branch);
             Some(())
         }
-        ExprKind::Builtin { op: B::In | B::SubsetEq, args } if args.len() == 2 => {
-            if let Some(v) = target_var(&args[0], true) {
-                if branch.updates[v.idx()].is_none() {
-                    if expr_mentions_prime(&args[1]) {
-                        return None;
-                    }
-                    branch.updates[v.idx()] = Some(VarUpdate::Other);
-                    out.push(branch);
-                    return Some(());
-                }
-            }
-            if expr_mentions_prime(e) {
-                return None;
-            }
-            if push_guard(checker, &mut branch, e.clone()) {
-                out.push(branch);
-            }
-            Some(())
-        }
+        ExprKind::Builtin { op: B::Eq | B::In | B::SubsetEq, .. } => split_action_leaf_assign(checker, e, branch, out),
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => split_action(checker, &args[0], branch, cur_shapes, out),
-        ExprKind::Builtin { op: B::Compose | B::Implies, .. } | ExprKind::Let { .. } | ExprKind::Apply { .. } => {
-            if expr_mentions_prime(e) {
-                None
-            } else {
-                if push_guard(checker, &mut branch, e.clone()) {
-                    out.push(branch);
-                }
-                Some(())
-            }
-        }
         _ => {
             if expr_mentions_prime(e) {
                 return None;
             }
-            if push_guard(checker, &mut branch, e.clone()) {
+            if push_guard_pol(checker, &mut branch, e.clone(), true) {
                 out.push(branch);
             }
             Some(())
         }
     }
+}
+
+fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch: ActionBranch, out: &mut Vec<ActionBranch>) -> Option<()> {
+    let ExprKind::Builtin { op, args } = &*e.kind else { return None };
+    if args.len() == 2 {
+        if let Some(v) = target_var(&args[0], true) {
+            if branch.updates[v.idx()].is_none() {
+                match op {
+                    B::Eq => {
+                        branch.updates[v.idx()] =
+                            Some(if expr_mentions_prime(&args[1]) { VarUpdate::Other } else { VarUpdate::Expr(args[1].clone()) });
+                        out.push(branch);
+                        return Some(());
+                    }
+                    B::In | B::SubsetEq => {
+                        if expr_mentions_prime(&args[1]) {
+                            return None;
+                        }
+                        branch.updates[v.idx()] = Some(VarUpdate::Other);
+                        out.push(branch);
+                        return Some(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if expr_mentions_prime(e) {
+        return None;
+    }
+    if push_guard_pol(checker, &mut branch, e.clone(), true) {
+        out.push(branch);
+    }
+    Some(())
 }
 
 fn split_exists_bounds(
@@ -331,16 +491,16 @@ fn split_bound_set_ifs(
     out: &mut Vec<ActionBranch>,
 ) -> Option<()> {
     if let ExprKind::If { cond, then, els } = &*set.kind {
-        match eval_const_bool(checker, cond) {
+        match eval_branch_bool(checker, &branch.guards, cond) {
             Some(true) => return split_bound_set_ifs(checker, vars, then, rest, body, branch, cur_shapes, out),
             Some(false) => return split_bound_set_ifs(checker, vars, els, rest, body, branch, cur_shapes, out),
             None => {}
         }
         let mut t_branch = branch.clone();
-        if push_guard(checker, &mut t_branch, cond.clone()) {
+        if push_guard_pol(checker, &mut t_branch, cond.clone(), true) {
             split_bound_set_ifs(checker, vars, then, rest, body, t_branch, cur_shapes, out)?;
         }
-        if push_guard(checker, &mut branch, negate_expr(cond)) {
+        if push_guard_pol(checker, &mut branch, cond.clone(), false) {
             split_bound_set_ifs(checker, vars, els, rest, body, branch, cur_shapes, out)?;
         }
         return Some(());
@@ -386,51 +546,74 @@ fn expr_mentions_prime(e: &Expr) -> bool {
     found
 }
 
-// ---- Shared IF splitting inside branch updates ----
+// ---- General branch-scoped IF case splitting (guard-only, zero AST mutation) ----
 
 pub(super) fn refine_branches_on_shared_ifs(
     checker: &TotalityChecker<'_>,
     branches: &[ActionBranch],
     cur_shapes: &[Shape],
+    cand_vars: &[usize],
 ) -> Vec<ActionBranch> {
     let mut out = Vec::new();
-    for b in branches {
+    for (branch_idx, b) in branches.iter().enumerate() {
+        let remaining = branches.len() - 1 - branch_idx;
         let branch_locals: Vec<LocalId> = b.locals.iter().map(|(id, _, _)| *id).collect();
-        let mut conds: Vec<Expr> = Vec::new();
+        // Collect distinct branch-scoped `IF` conditions across all potential and candidate-variable updates,
+        // counting how many distinct updates reference each condition so shared conditions split first
+        // within the `MAX_BRANCHES` budget.
+        let mut conds: Vec<(Expr, usize)> = Vec::new();
         for (vi, upd) in b.updates.iter().enumerate() {
             let Some(VarUpdate::Expr(rhs)) = upd else { continue };
-            if !is_potential_candidate_shape(&cur_shapes[vi]) {
+            if !cand_vars.contains(&vi) && !is_potential_candidate_shape(&cur_shapes[vi]) {
                 continue;
             }
-            collect_update_if_conds(checker, rhs, &branch_locals, &mut conds);
-            if conds.len() >= 2 {
-                break;
+            let mut per_var: Vec<Expr> = Vec::new();
+            collect_branch_scoped_if_conds(checker, rhs, &branch_locals, &mut per_var);
+            for c in per_var {
+                if let Some((_, count)) = conds.iter_mut().find(|(existing, _)| expr_alpha_eq(existing, false, &c, false)) {
+                    *count += 1;
+                } else {
+                    conds.push((c, 1));
+                }
             }
         }
         if conds.is_empty() {
             out.push(b.clone());
             continue;
         }
+        // Prioritize conditions shared across multiple candidate updates (stable sort preserves encounter order).
+        conds.sort_by(|a, b| b.1.cmp(&a.1));
+
         let mut active = vec![b.clone()];
-        for c in conds.into_iter().take(2) {
+        for (c, _) in conds {
             let mut next = Vec::new();
-            for ab in active {
-                if guard_proves_true(checker, &ab.guards, &c) {
-                    next.push(simplify_branch_cond(&ab, &c, true));
-                } else if guard_proves_true(checker, &ab.guards, &negate_expr(&c)) {
-                    next.push(simplify_branch_cond(&ab, &c, false));
-                } else {
-                    let mut tb = simplify_branch_cond(&ab, &c, true);
-                    if push_guard(checker, &mut tb, c.clone()) {
-                        next.push(tb);
-                    }
-                    let mut fb = simplify_branch_cond(&ab, &c, false);
-                    if push_guard(checker, &mut fb, negate_expr(&c)) {
-                        next.push(fb);
-                    }
+            let mut budget_hit = false;
+            for (idx, ab) in active.iter().enumerate() {
+                if eval_branch_bool(checker, &ab.guards, &c).is_some() {
+                    next.push(ab.clone());
+                    continue;
+                }
+                let untouched = active.len() - 1 - idx;
+                if out.len() + next.len() + remaining + untouched + 2 > MAX_BRANCHES {
+                    budget_hit = true;
+                    break;
+                }
+                let mut tb = ab.clone();
+                if push_guard_pol(checker, &mut tb, c.clone(), true) {
+                    next.push(tb);
+                }
+                let mut fb = ab.clone();
+                if push_guard_pol(checker, &mut fb, c.clone(), false) {
+                    next.push(fb);
                 }
             }
+            if budget_hit {
+                break;
+            }
             active = next;
+            if active.is_empty() {
+                break;
+            }
         }
         out.extend(active);
     }
@@ -443,7 +626,10 @@ fn is_potential_candidate_shape(s: &Shape) -> bool {
         || matches!(
             s,
             Shape::Func { exact_dom: true, range, max_dom: Some(d), .. }
-                if *d <= MAX_DOM_SIZE && (extract_finite_lit_domain(range).is_some() || matches!(&**range, Shape::Set { finite: true, .. }))
+                if *d <= MAX_DOM_SIZE
+                    && (extract_finite_lit_domain(range).is_some()
+                        || matches!(&**range, Shape::Set { finite: true, .. })
+                        || matches!(&**range, Shape::Record(fs) if fs.values().any(|v| matches!(v, Shape::Set { finite: true, .. }))))
         )
 }
 
@@ -532,137 +718,37 @@ fn expr_is_branch_scoped_rec(e: &Expr, branch_locals: &[LocalId], bound: &mut Ve
     }
 }
 
-fn collect_update_if_conds(checker: &TotalityChecker<'_>, e: &Expr, branch_locals: &[LocalId], out: &mut Vec<Expr>) {
-    let push_unique = |c: &Expr, out: &mut Vec<Expr>| {
-        if out.len() < 2
-            && eval_const_bool(checker, c).is_none()
-            && expr_is_branch_scoped(c, branch_locals)
-            && !out.iter().any(|x| expr_alpha_eq(x, false, c, false))
+/// Recursively collect all distinct branch-scoped `IF` conditions appearing inside an update RHS.
+fn collect_branch_scoped_if_conds(checker: &TotalityChecker<'_>, e: &Expr, branch_locals: &[LocalId], out: &mut Vec<Expr>) {
+    let mut budget = 256usize;
+    collect_if_conds_rec(checker, e, branch_locals, out, &mut budget);
+}
+
+fn collect_if_conds_rec(checker: &TotalityChecker<'_>, e: &Expr, branch_locals: &[LocalId], out: &mut Vec<Expr>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    if let ExprKind::If { cond, then, els } = &*e.kind {
+        if eval_const_bool(checker, cond).is_none()
+            && expr_is_branch_scoped(cond, branch_locals)
+            && !out.iter().any(|x| expr_alpha_eq(x, false, cond, false))
         {
-            out.push(c.clone());
+            out.push(cond.clone());
         }
-    };
-    match &*e.kind {
-        ExprKind::If { cond, .. } => push_unique(cond, out),
-        ExprKind::Except { updates, .. } => {
-            for (_, rhs) in updates {
-                if let ExprKind::If { cond, .. } = &*rhs.kind {
-                    push_unique(cond, out);
-                }
-            }
-        }
-        ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
-            if let BoundVars::Many(ids) = &bounds[0].vars {
-                if ids.len() == 1 {
-                    let mut cur = body;
-                    while let ExprKind::If { cond, then, els } = &*cur.kind {
-                        push_unique(cond, out);
-                        if let ExprKind::If { cond: inner_c, .. } = &*then.kind {
-                            push_unique(inner_c, out);
-                        }
-                        cur = els;
-                    }
-                }
-            }
-        }
-        _ => {}
+        collect_if_conds_rec(checker, then, branch_locals, out, budget);
+        collect_if_conds_rec(checker, els, branch_locals, out, budget);
+        return;
     }
-}
-
-fn simplify_branch_cond(branch: &ActionBranch, cond: &Expr, val: bool) -> ActionBranch {
-    let mut out = branch.clone();
-    for upd in &mut out.updates {
-        if let Some(VarUpdate::Expr(rhs)) = upd {
-            *rhs = replace_if_cond(rhs, cond, val);
-        }
-    }
-    out
-}
-
-fn replace_if_cond(e: &Expr, cond: &Expr, val: bool) -> Expr {
-    if let ExprKind::If { cond: c, then, els } = &*e.kind {
-        if expr_alpha_eq(c, false, cond, false) {
-            return if val { replace_if_cond(then, cond, val) } else { replace_if_cond(els, cond, val) };
-        }
-    }
-    let mut out = e.clone();
-    crate::visit::children_mut(&mut out, &mut |child| {
-        *child = replace_if_cond(child, cond, val);
+    crate::visit::children(e, &mut |child| {
+        collect_if_conds_rec(checker, child, branch_locals, out, budget);
     });
-    out
 }
 
-fn guard_proves_true(checker: &TotalityChecker<'_>, guards: &[Expr], expr: &Expr) -> bool {
-    if eval_const_bool(checker, expr) == Some(true) {
-        return true;
-    }
-    if guards.iter().any(|g| expr_alpha_eq(g, false, expr, false)) {
-        return true;
-    }
-    match &*expr.kind {
-        ExprKind::Or(ds) => ds.iter().any(|d| guard_proves_true(checker, guards, d)),
-        ExprKind::And(cs) => cs.iter().all(|c| guard_proves_true(checker, guards, c)),
-        ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
-            // `S \ T = {}` holds whenever `S = {}` is proved in `guards`.
-            let is_emp = |x: &Expr| matches!(&*x.kind, ExprKind::SetEnum(es) if es.is_empty());
-            let target = if is_emp(&args[1]) {
-                Some(&args[0])
-            } else if is_emp(&args[0]) {
-                Some(&args[1])
-            } else {
-                None
-            };
-            if let Some(t) = target {
-                if let ExprKind::Builtin { op: B::SetMinus, args: sa } = &*t.kind {
-                    if sa.len() == 2 {
-                        return guards_prove_empty_set(guards, &sa[0]);
-                    }
-                }
-            }
-            false
-        }
-        ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => {
-            let neg = Expr::new(
-                ExprKind::Builtin { op: B::Not, args: vec![Expr::new(ExprKind::Builtin { op: B::Eq, args: args.clone() }, expr.span)] },
-                expr.span,
-            );
-            let swapped = Expr::new(ExprKind::Builtin { op: B::Neq, args: vec![args[1].clone(), args[0].clone()] }, expr.span);
-            guards.iter().any(|g| expr_alpha_eq(g, false, &neg, false) || expr_alpha_eq(g, false, &swapped, false))
-        }
-        _ => false,
-    }
-}
+// ---- Pre-state guard queries ----
 
-fn guards_prove_empty_set(guards: &[Expr], set: &Expr) -> bool {
-    let is_emp = |x: &Expr| matches!(&*x.kind, ExprKind::SetEnum(es) if es.is_empty());
-    guards.iter().any(|g| {
-        matches!(
-            &*g.kind,
-            ExprKind::Builtin { op: B::Eq, args }
-                if args.len() == 2
-                    && ((expr_alpha_eq(&args[0], false, set, false) && is_emp(&args[1]))
-                        || (expr_alpha_eq(&args[1], false, set, false) && is_emp(&args[0])))
-        )
-    })
-}
-
-pub(super) fn guards_prove_nonempty_set(guards: &[Expr], set: &Expr) -> bool {
-    let is_emp = |x: &Expr| matches!(&*x.kind, ExprKind::SetEnum(es) if es.is_empty());
-    guards.iter().any(|g| match &*g.kind {
-        ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => {
-            (expr_alpha_eq(&args[0], false, set, false) && is_emp(&args[1]))
-                || (expr_alpha_eq(&args[1], false, set, false) && is_emp(&args[0]))
-        }
-        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => matches!(
-            &*args[0].kind,
-            ExprKind::Builtin { op: B::Eq, args: ea }
-                if ea.len() == 2
-                    && ((expr_alpha_eq(&ea[0], false, set, false) && is_emp(&ea[1]))
-                        || (expr_alpha_eq(&ea[1], false, set, false) && is_emp(&ea[0])))
-        ),
-        ExprKind::Builtin { op: B::In, args } if args.len() == 2 => expr_alpha_eq(&args[1], false, set, false),
-        _ => false,
-    })
+pub(super) fn guards_prove_nonempty_set(checker: &TotalityChecker<'_>, guards: &[Expr], set: &Expr) -> bool {
+    guards.iter().any(|g| guard_proves_nonempty_set(checker, g, true, set, false, false))
 }
 
 pub(super) fn key_in_exact_dom(
@@ -705,13 +791,28 @@ pub(super) fn guards_prove_in(guards: &[Expr], elem: &Expr, set: &Expr) -> bool 
     })
 }
 
+pub(super) fn is_syntactic_subset_of(sub: &Expr, target: &Expr) -> bool {
+    if expr_alpha_eq(sub, false, target, false) {
+        return true;
+    }
+    match &*sub.kind {
+        ExprKind::SetFilter { bound, .. } => is_syntactic_subset_of(&bound.set, target),
+        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => is_syntactic_subset_of(&args[0], target),
+        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
+            is_syntactic_subset_of(&args[0], target) || is_syntactic_subset_of(&args[1], target)
+        }
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_syntactic_subset_of(&args[0], target),
+        _ => false,
+    }
+}
+
 pub(super) fn branch_proves_in(branch: &ActionBranch, elem: &Expr, set: &Expr) -> bool {
     if guards_prove_in(&branch.guards, elem, set) {
         return true;
     }
     if let ExprKind::Local(l) = &*elem.kind {
         if let Some((_, bound_set, _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
-            if expr_alpha_eq(bound_set, false, set, false) {
+            if is_syntactic_subset_of(bound_set, set) {
                 return true;
             }
         }
