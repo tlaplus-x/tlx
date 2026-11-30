@@ -551,7 +551,7 @@ impl<'c> Compiler<'c> {
             },
             ExprKind::ConstWords(w) => self.const_words(w.clone()),
             ExprKind::Fail(msg) => return self.fail(ty, msg.clone()),
-            ExprKind::ConstElems { .. } | ExprKind::IntRange(..) | ExprKind::Subsets(_) | ExprKind::OrderedSet { .. } => {
+            ExprKind::ConstElems { .. } | ExprKind::IntRange(..) | ExprKind::Subsets { .. } | ExprKind::OrderedSet { .. } => {
                 return self.fail(ty, "internal: iteration source evaluated as a value".into())
             }
             ExprKind::Var(i) => {

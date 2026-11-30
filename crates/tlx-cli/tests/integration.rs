@@ -34,6 +34,7 @@ mod equiv_bags;
 mod equiv_folds;
 mod equiv_soundness;
 mod escape;
+mod exists_elision;
 mod fpset_full;
 mod history_projection;
 mod java_only;
@@ -101,6 +102,7 @@ fn all_test_files_registered() {
         "equiv_folds",
         "equiv_soundness",
         "escape",
+        "exists_elision",
         "fpset_full",
         "history_projection",
         "integration",

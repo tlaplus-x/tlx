@@ -534,7 +534,7 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         | K::Rank(_)
         | K::SeqLen(_)
         | K::IntRange(..)
-        | K::Subsets(_)
+        | K::Subsets { .. }
         | K::MapGet { .. }
         | K::MapMerge(..)
         | K::SortedMapGet { .. }

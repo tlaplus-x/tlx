@@ -253,6 +253,7 @@ impl CompiledView {
         let at = ext.offsets[var]..ext.words;
         let ip = base.ip.clone();
         let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(ext, &def_shapes));
+        lw.set_compatibility(base.compatibility);
         let action = lw.lower_value_action("VIEW", base.view_expr()?, var)?;
         let typing = lw.into_typing();
         let native = if settings.no_native { None } else { native::build_view(&typing, &action, settings, notes) };

@@ -116,7 +116,7 @@ fn combinations() {
 
     // Streaming early-stop on 2^31 combinations without allocating them all.
     let mut head = Vec::new();
-    let completed = try_for_each_combination::<()>(31, |idx| {
+    let completed = try_for_each_combination::<()>(31, 0, u32::MAX, |idx| {
         head.push(idx.to_vec());
         Ok(head.len() < 3)
     })
@@ -126,7 +126,7 @@ fn combinations() {
 
     // Error propagation stops immediately.
     let mut steps = 0;
-    let err = try_for_each_combination(31, |_| {
+    let err = try_for_each_combination(31, 0, u32::MAX, |_| {
         steps += 1;
         if steps == 2 {
             Err("boom")
@@ -136,4 +136,23 @@ fn combinations() {
     });
     assert_eq!(err, Err("boom"));
     assert_eq!(steps, 2);
+
+    // A lower bound skips the smaller sizes but keeps the same order.
+    let mut lower = Vec::new();
+    try_for_each_combination::<()>(3, 2, u32::MAX, |idx| {
+        lower.push(idx.to_vec());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(lower, [vec![0, 1], vec![0, 2], vec![1, 2], vec![0, 1, 2]]);
+    // A bound above the domain enumerates nothing.
+    assert!(try_for_each_combination::<()>(2, 3, u32::MAX, |_| Ok(true)).unwrap());
+    // An upper bound stops at that size.
+    let mut upper = Vec::new();
+    try_for_each_combination::<()>(3, 0, 1, |idx| {
+        upper.push(idx.to_vec());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(upper, [vec![], vec![0], vec![1], vec![2]]);
 }

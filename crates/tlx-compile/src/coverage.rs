@@ -64,7 +64,7 @@ pub(crate) fn node_class(e: &Expr) -> &'static str {
                 ExprKind::Const(_)
                     | ExprKind::ConstElems { .. }
                     | ExprKind::IntRange(..)
-                    | ExprKind::Subsets(_)
+                    | ExprKind::Subsets { .. }
                     | ExprKind::OrderedSet { .. }
                     | ExprKind::SortedMapKeys { .. }
             ) =>

@@ -24,7 +24,7 @@ fn native_operand_classification_preserves_boxed_boundaries() {
     for kind in [
         ExprKind::ConstElems { elem: 0, words: Arc::from([0]), count: 1 },
         ExprKind::IntRange(int.clone(), int.clone()),
-        ExprKind::Subsets(Expr::new(Ty::Enc(0), ExprKind::ConstWords(Arc::from([1])))),
+        ExprKind::Subsets { set: Expr::new(Ty::Enc(0), ExprKind::ConstWords(Arc::from([1]))), min_card: 0, max_card: u32::MAX },
     ] {
         let set = Expr::new(Ty::Val, kind);
         let quantifier = Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set, body: condition.clone() });

@@ -121,7 +121,7 @@ impl Interp {
     /// whether any domain is empty and whether one is streamed. Every domain is
     /// evaluated in left-to-right source order before the product is iterated,
     /// matching TLC's Tool.contexts.
-    fn binding_slots<'b>(
+    pub(crate) fn binding_slots<'b>(
         self: &Arc<Self>,
         bounds: &'b [Bound],
         env: &Env,

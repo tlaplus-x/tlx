@@ -426,7 +426,7 @@ impl Lowerer<'_> {
     /// `SUBSET s` of an encoded bitset `s` as an iteration source of
     /// bitsets of `s`'s shape (in TLC's order if the encoded order of the
     /// elements is TLC's order).
-    fn subsets_source(&mut self, set: &Expr, pure: bool) -> Option<(Expr, Ty)> {
+    pub(super) fn subsets_source(&mut self, set: &Expr, pure: bool) -> Option<(Expr, Ty)> {
         let ExprKind::ValOp { op: B::Subset, args } = &*set.kind else { return None };
         if self.ip.is_builtin_overridden(B::Subset) {
             return None;
@@ -441,7 +441,7 @@ impl Lowerer<'_> {
             return None;
         }
         let ty = base.ty;
-        Some((Expr::new(Ty::Val, ExprKind::Subsets(base)), ty))
+        Some((Expr::new(Ty::Val, ExprKind::Subsets { set: base, min_card: 0, max_card: u32::MAX }), ty))
     }
 
     /// `{x \in S : P}` over an encoded `S` (not a bitset of composites).

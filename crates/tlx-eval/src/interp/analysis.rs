@@ -691,6 +691,61 @@ impl Interp {
         ok
     }
 
+    /// Whether `e` is statically a materialized, finite, non-streamed set:
+    /// a set literal, an interval, a cfg-bound set value, or a constant-level
+    /// definition resolving to one. Anything not proven finite here (a state
+    /// variable, a lazy filter, a `SUBSET`/`kSubset` value, a function
+    /// application) may stream or be lazily materialized at runtime, so
+    /// unused-binder elision must retain it: both tiers then enumerate the
+    /// domain exactly as TLC does.
+    pub fn bound_is_static_finite(&self, e: &Expr) -> bool {
+        self.static_finite(e, &mut std::collections::HashSet::new(), 0)
+    }
+
+    fn static_finite(&self, e: &Expr, seen: &mut std::collections::HashSet<DefId>, depth: usize) -> bool {
+        use tlx_value::ops::BoundKind;
+        if depth > 8 {
+            return false;
+        }
+        match &*e.kind {
+            ExprKind::SetEnum(_) => true,
+            ExprKind::Builtin { op: B::DotDot, .. } | ExprKind::Apply { op: OpRef::Builtin(B::DotDot), .. } => true,
+            ExprKind::Builtin { op: B::Subset | B::KSubset, .. } | ExprKind::Apply { op: OpRef::Builtin(B::Subset | B::KSubset), .. } => {
+                false
+            }
+            ExprKind::Const(c) => match &self.consts[c.idx()] {
+                Some(ConstVal::Value(v)) => v.is_set() && tlx_value::ops::bound_kind(v) != BoundKind::Stream,
+                Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => self.static_finite_def(*d, seen, depth),
+                _ => false,
+            },
+            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => self.static_finite_def(*d, seen, depth),
+            ExprKind::Apply { op: OpRef::Const(c), args } if args.is_empty() => match self.const_op_ref(*c) {
+                Some(OpRef::Def(d)) => self.static_finite_def(d, seen, depth),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn static_finite_def(&self, d: DefId, seen: &mut std::collections::HashSet<DefId>, depth: usize) -> bool {
+        use tlx_value::ops::BoundKind;
+        let d = self.redirect_def(d);
+        if !seen.insert(d) {
+            return false;
+        }
+        if let Some(v) = self.def_value.get(&d) {
+            return v.is_set() && tlx_value::ops::bound_kind(v) != BoundKind::Stream;
+        }
+        let def = &self.prog.defs[d.idx()];
+        if !def.params.is_empty() || !self.def_const[d.idx()] {
+            return false;
+        }
+        match &def.kind {
+            DefKind::Op(b) => self.static_finite(b, seen, depth + 1),
+            DefKind::Fn { .. } | DefKind::Pending => false,
+        }
+    }
+
     /// Whether `e`, in `env`, is strictly deterministic and effect-free across
     /// user-defined operators (via `def_effectful_strict`, which also tracks
     /// volatile builtins inside `def_const` and `builtin_override`s). Permits

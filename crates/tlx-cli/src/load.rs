@@ -161,7 +161,10 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
     }
     // (The seed is set first: building the model may evaluate constant
     // definitions, which TLC evaluates at startup with the seeded stream.)
-    let ip = Interp::new(prog, cfg).inspect(|ip| ip.set_seed(seed));
+    let ip = Interp::new(prog, cfg).inspect(|ip| {
+        ip.set_seed(seed);
+        ip.set_compatibility(a.tlc);
+    });
     if let Ok(ip) = &ip {
         if let Err((c, d, msg)) = ip.check_constant_substitutions() {
             out::error(

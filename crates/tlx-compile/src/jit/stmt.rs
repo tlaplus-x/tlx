@@ -467,14 +467,16 @@ impl Gen<'_, '_, '_> {
             let (lo, hi) = (self.int_expr(lo)?, self.int_expr(hi)?);
             return self.for_range(lo, hi, true, &mut |g, i| g.with_temp(bind, i, |g| body(g)));
         }
-        if let ExprKind::Subsets(x) = &*set.kind {
+        if let ExprKind::Subsets { set: x, min_card, max_card } = &*set.kind {
             let Ty::Enc(sid) = x.ty else { return no("subsets of a boxed set") };
             let n = self.cx.ty.words(sid) as usize;
             let s = self.expr(x)?;
             let it = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, super::rt::SUBSETS_ITER_BYTES, 3));
             let itp = self.b.ins().stack_addr(I64, it, 0);
             let nw = self.iconst(n as i64);
-            let ok = self.call_rt(super::rt::subsets_init as *const u8, &[itp, s, nw]);
+            let min = self.iconst(i64::from(*min_card));
+            let max = if *max_card == u32::MAX { self.iconst(i64::MAX) } else { self.iconst(i64::from(*max_card)) };
+            let ok = self.call_rt(super::rt::subsets_init as *const u8, &[itp, s, nw, min, max]);
             self.check(ok);
             let t = self.buf(n);
             let (head, blk, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());

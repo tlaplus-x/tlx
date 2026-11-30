@@ -129,13 +129,15 @@ impl Renaming<'_> {
             (ConstWords(x), ConstWords(y)) => x == y,
             (Var(x), Var(y)) | (NextVar(x), NextVar(y)) => x == y,
             (Temp(x), Temp(y)) => self.temp(*x, *y),
+            (Subsets { set: x, min_card: a, max_card: b }, Subsets { set: y, min_card: c, max_card: d }) => {
+                a == c && b == d && self.expr(x, y)
+            }
             (Not(x), Not(y))
             | (Neg(x), Neg(y))
             | (Convert(x), Convert(y))
             | (BitCard(x), BitCard(y))
             | (Rank(x), Rank(y))
             | (SeqLen(x), SeqLen(y))
-            | (Subsets(x), Subsets(y))
             | (SortedMapDom(x), SortedMapDom(y)) => self.expr(x, y),
             (And(xs), And(ys)) | (Or(xs), Or(ys)) | (Concat(xs), Concat(ys)) | (BitSet(xs), BitSet(ys)) | (Tuple(xs), Tuple(ys)) => {
                 self.all(xs, ys)
@@ -299,7 +301,7 @@ impl Renaming<'_> {
                 | UnionFieldInt { .. }
                 | ConstElems { .. }
                 | IntRange(..)
-                | Subsets(_)
+                | Subsets { .. }
                 | Fail(_)
                 | Filter { .. }
                 | MapSet { .. }

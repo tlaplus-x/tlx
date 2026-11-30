@@ -11,6 +11,12 @@ use tlx_value::Value;
 #[derive(Clone, Default)]
 pub struct Env(Option<Arc<Frame<[Slot]>>>);
 
+impl Env {
+    /// A shared empty environment (for syntax-only traversal of operator
+    /// bodies whose parameters are bound elsewhere).
+    pub(crate) const EMPTY: Env = Env(None);
+}
+
 /// Bindings made together (`Env::bind_all`: a call's parameters, a tuple
 /// binder's variables, a LET's caches) in one allocation, the innermost
 /// last; a single binding is a frame of one.

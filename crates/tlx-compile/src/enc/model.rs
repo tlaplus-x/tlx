@@ -260,6 +260,7 @@ impl EncModel {
         let lowering_start = std::time::Instant::now();
         let ip = base.ip.clone();
         let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(layout.clone(), &def_shapes));
+        lw.set_compatibility(base.compatibility);
         let mut notes = Vec::new();
         let live = &base.live;
         let total_invariants = base.invariant_exprs().len()

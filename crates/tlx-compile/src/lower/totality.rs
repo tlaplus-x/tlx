@@ -242,7 +242,7 @@ impl Lowerer<'_> {
                     && self.total_int_range(lo, ctx).is_some()
                     && self.total_int_range(hi, ctx).is_some()
             }
-            ExprKind::Subsets(s) => {
+            ExprKind::Subsets { set: s, .. } => {
                 matches!(self.shape_of(s.ty), Some(Shape::Set { elem, .. }) if elem.cardinality().is_some_and(|c| c <= 24))
                     && self.total_filter_predicate_in(s, ctx)
             }

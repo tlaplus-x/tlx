@@ -11,6 +11,7 @@ pub mod env;
 pub mod error;
 pub mod eval;
 mod except;
+mod exists_subset;
 pub mod interp;
 mod java_order;
 mod lazy;
