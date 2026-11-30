@@ -245,6 +245,7 @@ pub(super) fn render_subgroup(
     };
 
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    out.push_str(include_str!("../../OrbitQuotient.lean"));
     out.push_str(include_str!("../../SubgroupSymCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedSubgroupSymmetry\n");
     out.push_str(

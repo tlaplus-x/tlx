@@ -1,7 +1,89 @@
-//! Emit finite liveness obligations and the same branch's concrete transfers.
-use super::{conjunction, Case, Emitter, Seed};
-use crate::optimize::lean::literal;
+//! Emit finite liveness obligations and the same branch's concrete transfers,
+//! plus shared Lean finite-table emitters reused by `liveness/sym/output.rs`.
 use std::fmt::Write;
+
+use super::super::{Analysis, Atom, Slot};
+use super::{conjunction, Case, Emitter, LivenessCase, Seed};
+use crate::optimize::lean::literal;
+
+#[derive(Clone, Copy)]
+pub(in crate::optimize::phase::liveness) struct TableTypes<'a> {
+    pub(in crate::optimize::phase::liveness) phase: &'a str,
+    pub(in crate::optimize::phase::liveness) field: &'a str,
+    pub(in crate::optimize::phase::liveness) branch: &'a str,
+}
+
+/// Render the shared finite liveness & step tables (`live`, `source`, `target`,
+/// `readsActor`, `readsGlobal`, `writes`, `observed`) for both `FieldRule` and
+/// `FieldSymRule`.
+pub(in crate::optimize::phase::liveness) fn write_liveness_tables<C: LivenessCase>(
+    out: &mut String,
+    a: &Analysis<'_>,
+    fields: &[Slot],
+    phases: &[Atom],
+    cases: &[C],
+    observed: &[Vec<bool>],
+    tys: TableTypes<'_>,
+) {
+    let TableTypes { phase, field, branch } = tys;
+    writeln!(out, "def live (p : {phase}) (f : {field}) : Bool :=\n  match p.val, f.val with").unwrap();
+    for (pi, p) in phases.iter().enumerate() {
+        for (fi, slot) in fields.iter().enumerate() {
+            if a.live[slot].contains(p) {
+                writeln!(out, "  | {pi}, {fi} => true").unwrap();
+            }
+        }
+    }
+    out.push_str("  | _, _ => false\n");
+
+    for (name, get_phase) in [("source", C::source as fn(&C) -> usize), ("target", C::target as fn(&C) -> usize)] {
+        writeln!(out, "def {name} (b : {branch}) : {phase} :=\n  match b.val with").unwrap();
+        for (bi, c) in cases.iter().enumerate() {
+            writeln!(out, "  | {bi} => ⟨{}, by decide⟩", get_phase(c)).unwrap();
+        }
+        out.push_str("  | _ => ⟨0, by decide⟩\n");
+    }
+
+    for name in ["readsActor", "readsGlobal", "writes"] {
+        writeln!(out, "def {name} (b : {branch}) (f : {field}) : Bool :=\n  match b.val, f.val with").unwrap();
+        for (bi, c) in cases.iter().enumerate() {
+            for fi in 0..fields.len() {
+                let value = match name {
+                    "readsActor" => c.reads().actor[fi],
+                    "readsGlobal" => c.reads().global[fi],
+                    _ => c.writes_field(fi),
+                };
+                if value {
+                    writeln!(out, "  | {bi}, {fi} => true").unwrap();
+                }
+            }
+        }
+        out.push_str("  | _, _ => false\n");
+    }
+
+    writeln!(out, "def observed (p : {phase}) (f : {field}) : Bool :=\n  match p.val, f.val with").unwrap();
+    for (pi, row) in observed.iter().enumerate() {
+        for (fi, &o) in row.iter().enumerate() {
+            if o {
+                writeln!(out, "  | {pi}, {fi} => true").unwrap();
+            }
+        }
+    }
+    out.push_str("  | _, _ => false\n");
+}
+
+/// Render `seedPhase : Branch → Phase` shared by `FieldRule` and `FieldSymRule`.
+pub(in crate::optimize::phase::liveness) fn write_seed_phase_table(
+    out: &mut String,
+    seed_phases: impl IntoIterator<Item = usize>,
+    tys: TableTypes<'_>,
+) {
+    writeln!(out, "def seedPhase (b : {}) : {} :=\n  match b.val with", tys.branch, tys.phase).unwrap();
+    for (bi, p) in seed_phases.into_iter().enumerate() {
+        writeln!(out, "  | {bi} => ⟨{p}, by decide⟩").unwrap();
+    }
+    out.push_str("  | _ => ⟨0, by decide⟩\n");
+}
 
 impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)] // combines seed/step liveness tables and state-level check vectors in one emitter pass
@@ -48,11 +130,12 @@ impl Emitter<'_, '_> {
             )
             .unwrap();
         }
-        self.tables(&mut out, &cases, &observed);
+        let tys = TableTypes { phase: "Phase", field: "Field", branch: "BranchId" };
+        write_liveness_tables(&mut out, self.a, &self.fields, &self.phases, &cases, &observed, tys);
         out.push_str("-- C excludes the projected control/companion slots; inputs contain only recorded reads.\n-- Source lowering, domains, totality, leaf interpretation and runtime remain trusted.\nstructure Semantics (C V W : Type) where\n  missing : Field → V\n  initial : Nat → C → W → Prop\n  seedValue : Nat → C → W → Key → V\n  actor : Nat → W → Key\n  test : Nat → C → C → W → (Key → Phase) → (Key → Field → V) → Prop\n  value : Nat → C → C → W → (Key → Phase) → (Key → Field → V) → V\n  observe : Nat → C → (Key → Phase) → (Key → Field → V) → Prop\n  actionTest : Nat → C → C → (Key → Phase) → (Key → Phase) → (Key → Field → V) → (Key → Field → V) → Prop\n");
         let params = "{C V W : Type} (sem : Semantics C V W)";
         writeln!(out, "variable {params}").unwrap();
-        self.seeds(&mut out, params, &seeds);
+        self.seeds(&mut out, params, &seeds, tys);
         self.steps(&mut out, params, &cases);
         writeln!(out, "def observe {params} (c : C) (p : Key → Phase) (input : Key → Field → V) : Prop := {}", conjunction(&observations))
             .unwrap();
@@ -89,61 +172,13 @@ impl Emitter<'_, '_> {
         super::super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedField", constrained, false, false)
     }
 
-    fn tables(&self, out: &mut String, cases: &[Case], observed: &[Vec<bool>]) {
-        out.push_str("def live (p : Phase) (f : Field) : Bool :=\n  match p.val with\n");
-        for (i, p) in self.phases.iter().enumerate() {
-            writeln!(out, "  | {i} => match f.val with").unwrap();
-            for (j, f) in self.fields.iter().enumerate() {
-                writeln!(out, "    | {j} => {}", self.a.live[f].contains(p)).unwrap();
-            }
-            out.push_str("    | _ => false\n");
-        }
-        out.push_str("  | _ => false\n");
-        for name in ["source", "target"] {
-            writeln!(out, "def {name} (b : BranchId) : Phase :=\n  match b.val with").unwrap();
-            for (i, c) in cases.iter().enumerate() {
-                writeln!(out, "  | {i} => ⟨{}, by decide⟩", if name == "source" { c.source } else { c.target }).unwrap();
-            }
-            out.push_str("  | _ => ⟨0, by decide⟩\n");
-        }
-        for name in ["readsActor", "readsGlobal", "writes"] {
-            writeln!(out, "def {name} (b : BranchId) (f : Field) : Bool :=\n  match b.val with").unwrap();
-            for (i, c) in cases.iter().enumerate() {
-                writeln!(out, "  | {i} => match f.val with").unwrap();
-                for f in 0..self.fields.len() {
-                    let value = match name {
-                        "readsActor" => c.reads.actor[f],
-                        "readsGlobal" => c.reads.global[f],
-                        _ => c.values[f].is_some(),
-                    };
-                    writeln!(out, "    | {f} => {value}").unwrap();
-                }
-                out.push_str("    | _ => false\n");
-            }
-            out.push_str("  | _ => false\n");
-        }
-        out.push_str("def observed (p : Phase) (f : Field) : Bool :=\n  match p.val with\n");
-        for (i, row) in observed.iter().enumerate() {
-            writeln!(out, "  | {i} => match f.val with").unwrap();
-            for (j, &v) in row.iter().enumerate() {
-                writeln!(out, "    | {j} => {v}").unwrap();
-            }
-            out.push_str("    | _ => false\n");
-        }
-        out.push_str("  | _ => false\n");
-    }
-
-    fn seeds(&self, out: &mut String, params: &str, seeds: &[Seed]) {
+    fn seeds(&self, out: &mut String, params: &str, seeds: &[Seed], tys: TableTypes<'_>) {
         writeln!(out, "def initial {params} (c : C) (choice : BranchId × W) : Prop :=\n  match choice.1.val with").unwrap();
         for (i, s) in seeds.iter().enumerate() {
             writeln!(out, "  | {i} => {}", s.guard).unwrap();
         }
         out.push_str("  | _ => False\n");
-        out.push_str("def seedPhase (b : BranchId) : Phase :=\n  match b.val with\n");
-        for (i, s) in seeds.iter().enumerate() {
-            writeln!(out, "  | {i} => ⟨{}, by decide⟩", s.phase).unwrap();
-        }
-        out.push_str("  | _ => ⟨0, by decide⟩\n");
+        write_seed_phase_table(out, seeds.iter().map(|s| s.phase), tys);
         writeln!(out, "def seedValue {params} (c : C) (choice : BranchId × W) (k : Key) (f : Field) : V :=\n  match choice.1.val with")
             .unwrap();
         for (i, s) in seeds.iter().enumerate() {

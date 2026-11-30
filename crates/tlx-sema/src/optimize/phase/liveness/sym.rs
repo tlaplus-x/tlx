@@ -28,18 +28,8 @@ use super::super::{
     sym_norm::{desugar_except_at, SymNormalizer},
     sym_totality, Branch, CheckSpec, SymGroup,
 };
+use super::lean::{LivenessCase, Reads};
 use super::{control_candidates, derive_analysis, Analysis, Control, Slot};
-
-pub(super) struct Reads {
-    pub(super) actor: Vec<bool>,
-    pub(super) global: Vec<bool>,
-}
-
-impl Reads {
-    pub(super) fn new(n: usize) -> Self {
-        Self { actor: vec![false; n], global: vec![false; n] }
-    }
-}
 
 pub(super) struct SeedData {
     pub(super) bounds: Vec<String>,
@@ -57,6 +47,21 @@ pub(super) struct StepCase {
     pub(super) bounds: Vec<String>,
     pub(super) guard: String,
     pub(super) values: Vec<String>,
+}
+
+impl LivenessCase for StepCase {
+    fn source(&self) -> usize {
+        self.source
+    }
+    fn target(&self) -> usize {
+        self.target
+    }
+    fn reads(&self) -> &Reads {
+        &self.reads
+    }
+    fn writes_field(&self, f: usize) -> bool {
+        self.writes[f]
+    }
 }
 
 /// Certify phase-dependent field masking followed by generic equivariant

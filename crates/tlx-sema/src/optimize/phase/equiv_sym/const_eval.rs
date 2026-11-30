@@ -81,19 +81,19 @@ impl ConstVal {
     /// interning key-free atoms via `atom_id`.
     pub(in crate::optimize::phase) fn to_lean(&self, atom_id: &mut impl FnMut(AtomKey) -> usize) -> String {
         match self {
-            Self::Atom(a) => format!("(ConstVal.atom {})", atom_id(a.clone())),
-            Self::Key(g, i) => format!("(ConstVal.key ⟨⟨{g}, by decide⟩, ⟨{i}, by decide⟩⟩)"),
+            Self::Atom(a) => format!("(RawVal.atom (ConstAtom.id {}))", atom_id(a.clone())),
+            Self::Key(g, i) => format!("(RawVal.key ⟨⟨{g}, by decide⟩, ⟨{i}, by decide⟩⟩)"),
             Self::Seq(xs) => {
                 let items: Vec<String> = xs.iter().map(|x| x.to_lean(atom_id)).collect();
-                format!("(ConstVal.seq [{}])", items.join(", "))
+                format!("(RawVal.seq [{}])", items.join(", "))
             }
             Self::Set(xs) => {
                 let items: Vec<String> = xs.iter().map(|x| x.to_lean(atom_id)).collect();
-                format!("(ConstVal.set [{}])", items.join(", "))
+                format!("(RawVal.set [{}])", items.join(", "))
             }
             Self::Fn(ps) => {
                 let items: Vec<String> = ps.iter().map(|(k, v)| format!("({}, {})", k.to_lean(atom_id), v.to_lean(atom_id))).collect();
-                format!("(ConstVal.fn [{}])", items.join(", "))
+                format!("(RawVal.fn [{}])", items.join(", "))
             }
         }
     }

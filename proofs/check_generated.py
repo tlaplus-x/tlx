@@ -468,11 +468,11 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
                 ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
             ] if namespace in {"GeneratedEquivSymmetry", "GeneratedErasedEquivSymmetry"} else [
-                ("consts.all (fun c => constEqb (c.rename p) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
-                ("| .inr i => (consts[i]).toVal ops", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
+                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+                ("| .inr i => ConstVal.toVal ops (consts[i])", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
                 ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
-                ("next a b := ∃ s t, project consts s = a ∧ m.concrete.next s t ∧ project consts t = b", "next a b := False ∧ ∃ s t, project consts s = a ∧ m.concrete.next s t ∧ project consts t = b", "discarded subgroup quotient successors"),
-                ("initial a := ∃ s, m.concrete.initial s ∧ project consts s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project consts s = a", "discarded subgroup quotient initialization"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded subgroup quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded subgroup quotient initialization"),
             ] if namespace == "GeneratedSubgroupSymmetry" else [
                 ("fun i => p.toFun (keys i)", "fun i => keys i", "failed to rename bound keys"),
                 ("fun m k => r m (p.invFun k)", "fun m k => r m k", "failed to permute map keys"),
