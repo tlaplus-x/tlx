@@ -624,11 +624,13 @@ fn randomized_round_trip() {
 #[test]
 fn int_widening() {
     assert_eq!(widen_int(0, 0), (0, 2));
-    assert_eq!(widen_int(1, 3), (0, 5));
-    assert_eq!(widen_int(10, 30), (0, 40));
+    assert_eq!(widen_int(1, 3), (0, 6));
+    assert_eq!(widen_int(10, 30), (0, 48));
     assert_eq!(widen_int(-4, 4), (-8, 8));
-    assert_eq!(widen_int(-3, -1), (-5, 0));
+    assert_eq!(widen_int(-3, -1), (-6, 0));
     assert_eq!(widen_int(0, i32::MAX as i64), (0, i32::MAX as i64));
+    assert_eq!(widen_int(0, 612), (0, 1024));
+    assert_eq!(widen_int(0, 625), (0, 1024));
 }
 
 #[test]
@@ -641,7 +643,7 @@ fn observer_finalize() {
     assert_eq!(obs.shapes[2], sseq(sint(1, 1), 1));
     let hints = Hints { atoms: vec![mv("c"), st("z"), mv("a")], ..Default::default() };
     let f = obs.finalize(&hints);
-    assert_eq!(f[0], sint(0, 5));
+    assert_eq!(f[0], sint(0, 6));
     // Universe {a, b, c}: max_card min(max(4, 4), 3) = 3.
     assert_eq!(f[1], sset(satom(vec![mv("a"), mv("b"), mv("c")]), 3));
     assert_eq!(f[2], sseq(sint(0, 3), 3));
@@ -656,11 +658,31 @@ fn observer_finalize() {
 }
 
 #[test]
+fn nearby_observed_maxima_and_lengths_finalize_identically() {
+    let run = |max_n: usize| {
+        let mut obs = Observer::new(3);
+        obs.observe(&[int(0), tup(vec![]), set(vec![])]);
+        obs.observe(&[
+            int(max_n as i64),
+            tup((0..max_n).map(|i| int(i as i64)).collect()),
+            set((0..max_n).map(|i| int(i as i64)).collect()),
+        ]);
+        obs.finalize(&Hints::default())
+    };
+    let a = run(612);
+    let b = run(625);
+    assert_eq!(a, b);
+    assert_eq!(a[0], sint(0, 1024));
+    assert_eq!(a[1], sseq(sint(0, 1024), 1536));
+    assert_eq!(a[2], sset(sint(0, 1024), 1025));
+}
+
+#[test]
 fn widen_after_miss() {
     // Only the changed parts get headroom.
     let s = stup(vec![sint(0, 5), sseq(Shape::Bool, 2)]);
     let w = widen(&s, &tup(vec![int(9), tup(vec![Value::TRUE])]));
-    assert_eq!(w, stup(vec![sint(0, 13), sseq(Shape::Bool, 2)]));
+    assert_eq!(w, stup(vec![sint(0, 16), sseq(Shape::Bool, 2)]));
     let w = widen(&s, &tup(vec![int(1), tup(vec![Value::TRUE; 3])]));
     assert_eq!(w, stup(vec![sint(0, 5), sseq(Shape::Bool, 6)]));
     // Kind change: tuple -> seq.
@@ -677,14 +699,14 @@ fn widen_after_miss() {
     let w = widen(&sset(sint(0, 9999), 1), &set(vec![int(1), int(2)]));
     assert_eq!(w, sset(sint(0, 9999), 4));
     let w = widen(&sset(sint(0, 9), 10), &set(vec![int(1), int(5000)]));
-    assert_eq!(w, sset(sint(0, 7500), 4));
+    assert_eq!(w, sset(sint(0, 8192), 4));
     // A cardinality that grew past a settled bound doubles too: a set that
     // keeps growing with the depth (MultiPaxos_MC's `msgs`) would otherwise
     // miss again later, in a larger search (see `infer.rs::grow_len`).
     let w = widen(&sset(sint(0, 9999), 24), &set((0..25).map(int).collect()));
-    assert_eq!(w, sset(sint(0, 9999), 50));
+    assert_eq!(w, sset(sint(0, 9999), 64));
     let w = widen(&sset(sint(0, 9999), 6), &set((0..7).map(int).collect()));
-    assert_eq!(w, sset(sint(0, 9999), 14));
+    assert_eq!(w, sset(sint(0, 9999), 16));
     // Inside a set element the cardinality sizes the enclosing universe.
     let w = widen(&sset(sset(sint(0, 9), 1), 1), &set(vec![set(vec![int(1), int(2)])]));
     // (The outer bitset admits every subset of its 386 elements.)
@@ -716,13 +738,13 @@ fn repeated_misses_converge() {
     // Integers in value positions grow by span * 4^prior; set elements
     // (encoding size) only get the usual headroom.
     assert_eq!(widen_repeated(&sint(0, 10), &int(11), &hints, 0), sint(0, 16));
-    // (0..11 + 11 * 4 = 0..55, + 27 headroom; 0..11 + 11 * 16 = 0..187, + 93.)
-    assert_eq!(widen_repeated(&sint(0, 10), &int(11), &hints, 1), sint(0, 82));
-    assert_eq!(widen_repeated(&sint(0, 10), &int(11), &hints, 2), sint(0, 280));
-    assert_eq!(widen_repeated(&sseq(sint(0, 10), 2), &tup(vec![int(11)]), &hints, 1), sseq(sint(0, 82), 2));
+    // (0..11 + 11 * 4 = 0..55, + 27 -> 82 -> 96; 0..11 + 11 * 16 = 0..187, + 93 -> 280 -> 384.)
+    assert_eq!(widen_repeated(&sint(0, 10), &int(11), &hints, 1), sint(0, 96));
+    assert_eq!(widen_repeated(&sint(0, 10), &int(11), &hints, 2), sint(0, 384));
+    assert_eq!(widen_repeated(&sseq(sint(0, 10), 2), &tup(vec![int(11)]), &hints, 1), sseq(sint(0, 96), 2));
     assert_eq!(widen_repeated(&sset(sint(0, 10), 2), &set(vec![int(11)]), &hints, 1), sset(sint(0, 16), 17));
-    // Only the side that grew: -11..0 - 44 = -55..0, then the headroom.
-    assert_eq!(widen_repeated(&sint(-10, 0), &int(-11), &hints, 1), sint(-82, 27));
+    // Only the side that grew: -11..0 - 44 = -55..0, then the headroom (-82..27 -> -96..32).
+    assert_eq!(widen_repeated(&sint(-10, 0), &int(-11), &hints, 1), sint(-96, 32));
 }
 
 #[test]

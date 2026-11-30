@@ -2,12 +2,13 @@
 //!
 //! Headroom policy (applied by `Observer::finalize` to every node, and by
 //! `widen` to the nodes that a miss changed):
-//! - integer ranges: see `widen_int` (include 0, pad by max(2, 50%));
-//! - set `max_card` and sequence `max_len`: `max(2n, n + 2)` (a set's
-//!   `max_card` is capped at the size of its element universe, when finite);
-//!   a bitset-encoded set that is not part of a set element admits every
-//!   subset of its universe (see `set_headroom`); a bound that a miss grew
-//!   gets the same (see `grow_len`);
+//! - integer ranges: see `widen_int` (include 0, pad by max(2, 50%), rounded
+//!   up to geometric steps `2^k` and `3 * 2^(k - 1)` for layout stability);
+//! - set `max_card` and sequence `max_len`: `max(2n, n + 2)` rounded up to the
+//!   same geometric steps (a set's `max_card` is capped at the size of its
+//!   element universe, when finite); a bitset-encoded set that is not part of a
+//!   set element admits every subset of its universe (see `set_headroom`); a
+//!   bound that a miss grew gets the same (see `grow_len`);
 //! - atom universes: extended with the hint atoms of the same kind
 //!   (`finalize` only); a typed model value (`T_x`) is only extended with
 //!   hint model values of its own TLC type (see `extend_atoms`).
@@ -292,21 +293,66 @@ fn escalate(old: &Shape, new: &Shape, hints: &Hints, prior: u32, value: bool) ->
     }
 }
 
+/// Round `v` up to the nearest geometric step: `0`, `1`, a power of two `2^k`,
+/// or a midpoint `3 * 2^(k - 1)` (`2, 3, 4, 6, 8, 12, 16, 24, 32, 48, ...`).
+/// Saturates at `u64::MAX` if the next step would overflow.
+///
+/// Quantizing padded bounds to geometric buckets keeps inferred layouts (and
+/// thus native-code cache keys) stable across small timing-induced jitter in
+/// pre-run observation counts on sequential, parallel, simulation, and
+/// layout-miss paths without discarding any observed shapes.
+fn round_up_geo_u64(v: u64) -> u64 {
+    if v <= 3 {
+        return v;
+    }
+    let p = 1u64 << (63 - v.leading_zeros());
+    if v == p {
+        return p;
+    }
+    let mid = p + (p >> 1);
+    if v <= mid {
+        mid
+    } else {
+        p.saturating_mul(2)
+    }
+}
+
+/// `round_up_geo_u64` for `usize` capacities (`grow_len`).
+fn round_up_geo_usize(v: usize) -> usize {
+    usize::try_from(round_up_geo_u64(v as u64)).unwrap_or(usize::MAX)
+}
+
 /// Headroom for an observed integer range `lo..=hi`: the range is extended
 /// to include 0; the upper bound is padded by `max(2, (hi - lo) / 2)` unless
 /// the range is negative (then it becomes 0), and the lower bound is padded
 /// likewise only if it is negative (a non-negative range stays non-negative;
-/// `{0}` grows upwards). The result is clamped to the 32-bit range of TLC
-/// integers (never narrower than the input).
+/// `{0}` grows upwards). Padded magnitudes are rounded up to deterministic
+/// geometric steps (`2^k` and `3 * 2^(k - 1)`), and the result is clamped to
+/// the 32-bit range of TLC integers (never narrower than the input).
 pub fn widen_int(lo: i64, hi: i64) -> (i64, i64) {
     let pad = ((hi.saturating_sub(lo)) / 2).max(2);
-    let nlo = if lo >= 0 { 0 } else { lo.saturating_sub(pad).max(i32::MIN as i64).min(lo) };
-    let nhi = if hi < 0 { 0 } else { hi.saturating_add(pad).min(i32::MAX as i64).max(hi) };
+    let nlo = if lo >= 0 {
+        0
+    } else {
+        let raw = lo.saturating_sub(pad);
+        let rmag = round_up_geo_u64(raw.unsigned_abs());
+        let clamped = if rmag >= (i32::MIN as i64).unsigned_abs() { i32::MIN as i64 } else { -(rmag as i64) };
+        clamped.min(lo)
+    };
+    let nhi = if hi < 0 {
+        0
+    } else {
+        let raw = hi.saturating_add(pad);
+        let rmag = round_up_geo_u64(raw as u64);
+        let clamped = if rmag >= i32::MAX as u64 { i32::MAX as i64 } else { rmag as i64 };
+        clamped.max(hi)
+    };
     (nlo, nhi)
 }
 
 /// Headroom for a cardinality (or sequence length) `n`, both for an
-/// observation and for a bound that a layout miss grew.
+/// observation and for a bound that a layout miss grew: `max(2n, n + 2)`
+/// rounded up to geometric steps (`2^k` and `3 * 2^(k - 1)`).
 ///
 /// After a miss, a smaller step (`n` plus a quarter, at least 4) was tried:
 /// it shrinks layouts that overshoot when the missing value is a rare deep
@@ -320,7 +366,7 @@ pub fn widen_int(lo: i64, hi: i64) -> (i64, i64) {
 /// bound that overshoots costs a few words per state; one that undershoots
 /// can cost the whole search so far.
 fn grow_len(n: usize) -> usize {
-    n.saturating_mul(2).max(n.saturating_add(2))
+    round_up_geo_usize(n.saturating_mul(2).max(n.saturating_add(2)))
 }
 
 /// Headroom for a set of `max_card` elements. A set encoded as a bitset
@@ -1198,5 +1244,82 @@ mod tests {
         let Shape::Set { elem: elem12, .. } = finalized12 else { panic!("expected outer set") };
         let Shape::Set { max_card: max_card12, .. } = &**elem12 else { panic!("expected inner set") };
         assert_eq!(*max_card12, 4);
+    }
+
+    #[test]
+    fn geometric_rounding_stabilizes_nearby_bounds_and_preserves_invariants() {
+        // Exact geometric ladder: 0, 1, 2^k, and 3 * 2^(k - 1).
+        let expected = [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 6),
+            (6, 6),
+            (7, 8),
+            (8, 8),
+            (9, 12),
+            (12, 12),
+            (13, 16),
+            (16, 16),
+            (17, 24),
+            (48, 48),
+            (49, 64),
+            (918, 1024),
+            (937, 1024),
+            (1224, 1536),
+            (1250, 1536),
+        ];
+        for (input, want) in expected {
+            assert_eq!(round_up_geo_u64(input), want, "round_up_geo_u64({input})");
+            assert_eq!(round_up_geo_usize(input as usize), want as usize, "round_up_geo_usize({input})");
+        }
+        assert_eq!(round_up_geo_u64(u64::MAX), u64::MAX);
+        assert_eq!(round_up_geo_u64((1u64 << 63) + 1), (1u64 << 63) + (1u64 << 62));
+        assert_eq!(round_up_geo_usize(usize::MAX), usize::MAX);
+
+        // Nearby observed maxima (e.g. 612 vs 625) map to identical headroom.
+        assert_eq!(widen_int(0, 612), (0, 1024));
+        assert_eq!(widen_int(0, 625), (0, 1024));
+        assert_eq!(grow_len(612), 1536);
+        assert_eq!(grow_len(625), 1536);
+
+        // 0-inclusion, sign discipline, i32 clamping, and never narrowing inputs.
+        assert_eq!(widen_int(0, 0), (0, 2));
+        assert_eq!(widen_int(-612, -1), (-1024, 0));
+        assert_eq!(widen_int(-625, -1), (-1024, 0));
+        assert_eq!(widen_int(0, 1_500_000_000), (0, i32::MAX as i64));
+        assert_eq!(widen_int(-1_500_000_000, -1), (i32::MIN as i64, 0));
+        assert_eq!(widen_int(-1_500_000_000, 0), (i32::MIN as i64, 805_306_368));
+        assert_eq!(widen_int(0, i64::MAX), (0, i64::MAX));
+        assert_eq!(widen_int(i64::MIN, 0), (i64::MIN, i32::MAX as i64));
+        assert_eq!(grow_len(usize::MAX), usize::MAX);
+
+        // Monotonicity over nested ranges.
+        let pts = [-1000, -100, -5, -1, 0, 1, 5, 100, 612, 625, 1000];
+        for &lo in &pts {
+            for &hi in &pts {
+                if lo > hi {
+                    continue;
+                }
+                let (nlo, nhi) = widen_int(lo, hi);
+                assert!(nlo <= lo && nlo <= 0, "widen_int({lo}, {hi}) = ({nlo}, {nhi})");
+                assert!(nhi >= hi && nhi >= 0, "widen_int({lo}, {hi}) = ({nlo}, {nhi})");
+                if lo >= 0 {
+                    assert_eq!(nlo, 0);
+                }
+                if hi < 0 {
+                    assert_eq!(nhi, 0);
+                }
+            }
+        }
+        let mut prev = 0;
+        for n in 0..=2000 {
+            let g = grow_len(n);
+            assert!(g >= (2 * n).max(n + 2), "grow_len({n}) = {g}");
+            assert!(g >= prev, "grow_len not monotone at {n}: {g} < {prev}");
+            prev = g;
+        }
     }
 }

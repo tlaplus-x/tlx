@@ -640,7 +640,10 @@ impl Speculation {
                     return true;
                 }
                 let old = self.shapes[var].clone();
-                self.shapes[var] = in_slot(slot, || atom_orbits(base).close(&widen_repeated(&old, &v, &self.hints, self.misses[var] - 1)));
+                let layout = var_scalarset_layout(base, var);
+                self.shapes[var] = in_slot(slot, || {
+                    atom_orbits(base).close_with_layout(&widen_repeated(&old, &v, &self.hints, self.misses[var] - 1), layout)
+                });
                 if tlx_layout::decisions::on() {
                     let what = format!("miss {} (value {v}): {} -> {}", self.misses[var], summary(&old), summary(&self.shapes[var]));
                     note_for(slot, what);
@@ -964,6 +967,10 @@ fn atom_orbits(base: &InterpModel) -> AtomOrbits {
     }
 }
 
+fn var_scalarset_layout(base: &InterpModel, var: usize) -> &tlx_value::ScalarsetLayout {
+    base.scalarset_layouts().and_then(|ls| ls.get(var)).unwrap_or(&tlx_value::ScalarsetLayout::Plain)
+}
+
 /// The shapes of the variables and of the materialized definitions (among
 /// the candidates `cands`) from pre-run result `p`.
 fn layouts(base: &InterpModel, cands: &[DefId], p: Prerun, orbits: &AtomOrbits) -> (Vec<Shape>, Vec<(DefId, Shape)>, Vec<String>) {
@@ -976,11 +983,8 @@ fn layouts(base: &InterpModel, cands: &[DefId], p: Prerun, orbits: &AtomOrbits) 
             (!has_dyn(&shape) || (view == Some(d) && super::speculate::view_allows_dyn(base, d, &shape))).then_some((d, shape))
         })
         .collect();
-    let scalar_layouts = base.scalarset_layouts();
-    let var_layout =
-        |v: usize| -> &tlx_value::ScalarsetLayout { scalar_layouts.and_then(|ls| ls.get(v)).unwrap_or(&tlx_value::ScalarsetLayout::Plain) };
-    let shapes = p.shapes.iter().enumerate().map(|(v, s)| orbits.close_with_layout(s, var_layout(v))).collect();
-    let bounded = p.bounded.iter().map(|(v, s)| (*v, orbits.close_with_layout(s, var_layout(*v)))).collect();
+    let shapes = p.shapes.iter().enumerate().map(|(v, s)| orbits.close_with_layout(s, var_scalarset_layout(base, v))).collect();
+    let bounded = p.bounded.iter().map(|(v, s)| (*v, orbits.close_with_layout(s, var_scalarset_layout(base, *v)))).collect();
     with_bounds(base, shapes, defs, bounded)
 }
 
@@ -1055,6 +1059,69 @@ Next == \E s \in Server : msg' = [dest |-> s, sent |-> TRUE]",
         let reference = tlx_runtime::explore(&*base, &opts);
         let compiled = tlx_runtime::explore(&model, &opts);
         assert!(matches!(reference.outcome, Outcome::Ok));
+        assert!(matches!(compiled.outcome, Outcome::Ok), "{:?}", compiled.outcome);
+        assert_eq!(reference.stats.distinct, 2);
+        assert_eq!((compiled.stats.generated, compiled.stats.distinct), (reference.stats.generated, reference.stats.distinct));
+    }
+
+    #[test]
+    fn int_scalarset_orbit_closure_survives_layout_miss_restart() {
+        use std::collections::HashMap;
+        use tlx_value::{ScalarsetLayout, SymAtom, Value};
+
+        let src = tlx_testkit::module(
+            "IntOrbitRestart",
+            r#"EXTENDS Naturals
+CONSTANT Key
+VARIABLES phase, held
+Init == phase = 0 /\ held = "none"
+Next ==
+  \/ (phase = 0 /\ \E k \in Key : phase' = 1 /\ held' = k)
+  \/ (phase = 1 /\ \E k \in Key : phase' = 1 /\ held' = k)
+"#,
+        );
+        let cfg = "CONSTANT Key = {10, 20, 300}\nINIT Init\nNEXT Next\n";
+        let mut base = tlx_testkit::spec::load(&src, cfg);
+        let swap = |a: i32, b: i32| HashMap::from([(SymAtom::Int(a), Value::Int(b as i64)), (SymAtom::Int(b), Value::Int(a as i64))]);
+        base.apply_symmetry_with_layout(vec![swap(10, 20), swap(20, 300)], Some(vec![ScalarsetLayout::Plain, ScalarsetLayout::IntKey]))
+            .unwrap();
+        let base = Arc::new(base);
+        let settings = Settings { paranoid: true, ..Settings::global().clone() };
+        let opts = Options { workers: 1, ..Options::default() };
+
+        // Start with the 1-state layout where `held` has only observed "none"
+        // and no `Int` scalarset keys yet, so the first transition to `k = 10`
+        // triggers a layout miss on `held`.
+        let mut spec = Speculation {
+            hints: Hints::default(),
+            shapes: vec![Shape::Int { lo: 0, hi: 2 }, Shape::Atom(Arc::from([Value::str("none")]))],
+            def_shapes: Vec::new(),
+            misses: vec![0, 0],
+            def_misses: Vec::new(),
+            fallback: false,
+            store: None,
+            store_all: false,
+            cache: super::super::cache::CompileCache::default(),
+            closed: None,
+            closure_refuted: false,
+        };
+        let m0 = spec.model(&base, &settings, 0);
+        let r0 = tlx_runtime::explore(&m0, &opts);
+        assert!(matches!(&r0.outcome, Outcome::Error(e) if e.is_layout_miss()), "{:?}", r0.outcome);
+        assert!(spec.after_run(&m0, &r0, 0, 5), "expected restart after layout miss on held");
+
+        // Without `close_with_layout(..., var_scalarset_layout(base, var))`,
+        // widening on `10` stops at `0..=12` and omits `20` and `300`.
+        for key in [10i64, 20, 300] {
+            assert!(spec.shapes[1].contains(&Value::Int(key)), "widened IntKey shape lost orbit closure for {key}: {:?}", spec.shapes[1]);
+        }
+        assert!(spec.shapes[1].contains(&Value::str("none")));
+
+        let m1 = spec.model(&base, &settings, 1);
+        assert!(m1.notes.iter().any(|n| n == "symmetry: permuting encodings"), "{:?}", m1.notes);
+        let reference = tlx_runtime::explore(&*base, &opts);
+        let compiled = tlx_runtime::explore(&m1, &opts);
+        assert!(matches!(reference.outcome, Outcome::Ok), "{:?}", reference.outcome);
         assert!(matches!(compiled.outcome, Outcome::Ok), "{:?}", compiled.outcome);
         assert_eq!(reference.stats.distinct, 2);
         assert_eq!((compiled.stats.generated, compiled.stats.distinct), (reference.stats.generated, reference.stats.distinct));

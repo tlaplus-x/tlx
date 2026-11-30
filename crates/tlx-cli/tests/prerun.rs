@@ -235,3 +235,87 @@ fn static_union_arms_avoid_layout_misses_after_a_shallow_prerun() {
     assert!(!out.contains("layout miss"), "the seeded shape missed a record arm:\n{out}");
     assert!(out.contains("10 distinct states found"), "{out}");
 }
+
+/// Nearby pre-run state counts (`613` vs `626`, observing max `n = 612` vs `625`
+/// and `Len(q) = 613` vs `626`) round to the same geometric headroom bucket and
+/// reuse the cached native C library on both 1-worker and multi-worker runs.
+const GEO_CACHE_SPEC: &str = r#"---- MODULE GeoCache ----
+EXTENDS Naturals, Sequences
+VARIABLES n, q
+Init == n = 0 /\ q = <<0>>
+Next == n < 640 /\ n' = n + 1 /\ q' = Append(q, n')
+====
+"#;
+
+#[test]
+fn geometric_headroom_hits_native_cache_across_nearby_prerun_counts() {
+    let dir = tlx_testkit::TempDir::with_spec("prerun-geo", GEO_CACHE_SPEC, "INIT Init\nNEXT Next\n");
+    let cache = dir.join("cache");
+    let cache_slots = || -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().file_name()).collect();
+        entries.sort();
+        entries
+    };
+    let run = |workers: &str, prerun: &str| {
+        tlx_testkit::tlx!()
+            .args(["check", "GeoCache.tla", "-config", "GeoCache.cfg", "-compile", "-deadlock", "-stats", "-workers", workers])
+            .env("TLX_PRERUN", prerun)
+            .env("TLX_PRERUN_SETTLE", "0")
+            .env("TLX_PRERUN_MS", "60000")
+            .env("TLX_NATIVE_SYNC", "1")
+            .env("TLX_CACHE", &cache)
+            .dir(&dir)
+            .run()
+    };
+    let seed = run("1", "613");
+    let seed_text = seed.text();
+    assert_eq!(seed.code, 0, "{seed_text}");
+    assert!(seed_text.contains("641 distinct states found"), "{seed_text}");
+    assert!(!seed_text.contains("layout miss"), "{seed_text}");
+    let slots = cache_slots();
+    assert_eq!(slots.len(), 1, "expected 1 cached native build after seed run: {slots:?}\n{seed_text}");
+
+    for workers in ["1", "4"] {
+        let hit = run(workers, "626");
+        let text = hit.text();
+        assert_eq!(hit.code, 0, "-workers {workers}:\n{text}");
+        assert!(text.contains("641 distinct states found"), "-workers {workers}:\n{text}");
+        assert!(
+            text.lines().any(|l| l.contains("C build -O2 cache") && l.contains("hit")),
+            "expected C-cache hit for -workers {workers}:\n{text}"
+        );
+        assert_eq!(cache_slots(), slots, "unexpected new cache slot for -workers {workers}");
+        assert!(!text.contains("layout miss"), "-workers {workers}:\n{text}");
+    }
+}
+
+/// A `Union` record arm discovered after state 512 right before a wall-clock
+/// pre-run stop is preserved into the initial compiled layout (no layout miss).
+const LATE_ARM_SPEC: &str = r#"---- MODULE LateArm ----
+EXTENDS Naturals, FiniteSets
+VARIABLES n, msg
+Init == n = 0 /\ msg = [early |-> 0]
+Next ==
+  /\ n < 552
+  /\ n' = n + 1
+  /\ msg' = IF n' = 550 THEN [late |-> 1] ELSE [early |-> n']
+  /\ (n' <= 550 \/ Cardinality({x \in 1..500000 : x > 0}) > 0)
+====
+"#;
+
+#[test]
+fn clock_stopped_prerun_retains_late_union_arm_end_to_end() {
+    let dir = tlx_testkit::TempDir::with_spec("prerun-late-arm", LATE_ARM_SPEC, "INIT Init\nNEXT Next\n");
+    let out = tlx_testkit::tlx!()
+        .args(["check", "LateArm.tla", "-config", "LateArm.cfg", "-compile", "-deadlock", "-workers", "1"])
+        .env("TLX_PRERUN", "700")
+        .env("TLX_PRERUN_SETTLE", "0")
+        .env("TLX_PRERUN_MS", "120")
+        .dir(&dir)
+        .run();
+    let text = out.text();
+    assert_eq!(out.code, 0, "{text}");
+    assert!(text.contains("compile: pre-run:"), "{text}");
+    assert!(!text.contains("layout miss"), "late Union arm was discarded and caused a layout miss:\n{text}");
+    assert!(text.contains("553 distinct states found"), "{text}");
+}
