@@ -608,6 +608,38 @@ impl Lowerer<'_> {
         found
     }
 
+    /// `volatile_expr`, also inspecting `LET` definition bodies and their
+    /// bound domains (which the generic visitor does not visit). Used where a
+    /// transformation multiplies or removes an expression's evaluations.
+    pub(super) fn hir_volatile(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        if self.volatile_expr(e, env) {
+            return true;
+        }
+        let mut found = false;
+        if let H::Let { defs, .. } = &*e.kind {
+            for d in defs {
+                match &self.ip.prog.defs[d.idx()].kind {
+                    DefKind::Op(b) => found |= self.hir_volatile(b, env, depth + 1),
+                    DefKind::Fn { bounds, body } => {
+                        found |=
+                            bounds.iter().any(|b| self.hir_volatile(&b.set, env, depth + 1)) || self.hir_volatile(body, env, depth + 1);
+                    }
+                    DefKind::Pending => return true,
+                }
+            }
+        }
+        // Ordinary expression children do not consume the expansion budget
+        // (the interpreter's effect walk preserves it too); only LET
+        // definition bodies and bound domains above do.
+        if !found {
+            tlx_sema::visit::children(e, &mut |c| found = found || self.hir_volatile(c, env, depth));
+        }
+        found
+    }
+
     /// `expr_volatile`, not counting output (Print/PrintT, see
     /// `Builtin::is_output`): through definitions whose only effect is
     /// output (`seen`: the definitions already looked at).

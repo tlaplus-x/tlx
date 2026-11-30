@@ -296,7 +296,7 @@ pub fn next_combination(idx: &mut [u32], n: u32) -> bool {
 /// Call `f` on the index sets of the subsets of `0..n`, by size, then in
 /// lexicographic order (the order of `SUBSET`).
 pub fn for_each_combination(n: u32, mut f: impl FnMut(&[u32])) {
-    let _ = try_for_each_combination(n, |idx| {
+    let _ = try_for_each_combination(n, 0, u32::MAX, |idx| {
         f(idx);
         Ok::<_, std::convert::Infallible>(true)
     });
@@ -304,9 +304,10 @@ pub fn for_each_combination(n: u32, mut f: impl FnMut(&[u32])) {
 
 /// Fallible, early-stopping version of [`for_each_combination`]: yields each
 /// combination on demand and stops as soon as `f` returns `Ok(false)` (then
-/// returning `Ok(false)`) or `Err(e)`.
-pub fn try_for_each_combination<E>(n: u32, mut f: impl FnMut(&[u32]) -> Result<bool, E>) -> Result<bool, E> {
-    for k in 0..=n {
+/// returning `Ok(false)`) or `Err(e)`. Only the sizes in
+/// `min_card..=max_card` are visited (a `SUBSET` binder's necessary bounds).
+pub fn try_for_each_combination<E>(n: u32, min_card: u32, max_card: u32, mut f: impl FnMut(&[u32]) -> Result<bool, E>) -> Result<bool, E> {
+    for k in min_card..=n.min(max_card) {
         let mut idx: Vec<u32> = (0..k).collect();
         loop {
             if !f(&idx)? {

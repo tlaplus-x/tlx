@@ -129,9 +129,15 @@ impl<'a> Check<'a> {
                 require(w.checked_mul(*count as usize) == Some(data.len()), "constant iteration width/count mismatch")?;
                 Ok(Ty::Enc(*elem))
             }
-            ExprKind::Subsets(x) => {
+            ExprKind::Subsets { set: x, min_card, max_card } => {
                 self.expr(x)?;
                 self.bitset(x.ty)?;
+                // A lower bound above the element universe is a valid, empty
+                // range: every backend's loop then yields no subset (a quorum
+                // larger than the base cannot be formed).
+                if min_card > max_card {
+                    return Err("SUBSET lower bound exceeds its upper bound".into());
+                }
                 Ok(x.ty)
             }
             ExprKind::RefElems(x) => {
@@ -837,7 +843,7 @@ impl<'a> Check<'a> {
                 Ok(())
             }
             Fail(_) => Ok(()),
-            ConstElems { .. } | IntRange(..) | Subsets(_) | OrderedSet { .. } | SortedMapKeys { .. } => {
+            ConstElems { .. } | IntRange(..) | Subsets { .. } | OrderedSet { .. } | SortedMapKeys { .. } => {
                 Err("iteration source used as a value".into())
             }
         }

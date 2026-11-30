@@ -356,20 +356,22 @@ pub struct SubsetsIter {
     idx: [u32; 64],
     n: u32,
     k: u32,
+    max: u32,
     /// 0: before the first subset of size k; 1: inside.
     started: u32,
 }
 
 pub const SUBSETS_ITER_BYTES: u32 = std::mem::size_of::<SubsetsIter>() as u32;
 
-/// Start iterating over the subsets of the `nwords`-word bitset `s` (0 if
-/// it has more than 24 elements: runtime error, as in C).
-pub extern "C" fn subsets_init(it: i64, s: i64, nwords: i64) -> i64 {
+/// Start iterating over the subsets of the `nwords`-word bitset `s`, bounded
+/// to the sizes in `min_card..=max_card` (0 if it has more than 24 elements:
+/// runtime error, as in C).
+pub extern "C" fn subsets_init(it: i64, s: i64, nwords: i64, min_card: i64, max_card: i64) -> i64 {
     let it = it as *mut SubsetsIter;
     // SAFETY: generated code supplies an aligned, exclusively writable
     // SubsetsIter-sized stack slot, disjoint from s. It starts uninitialized:
     // write every field before creating a reference (not just n/k/started).
-    unsafe { it.write(SubsetsIter { ranks: [0; 64], idx: [0; 64], n: 0, k: 0, started: 0 }) };
+    unsafe { it.write(SubsetsIter { ranks: [0; 64], idx: [0; 64], n: 0, k: 0, max: 0, started: 0 }) };
     // SAFETY: the full slot was initialized above and remains exclusively
     // borrowed for this call; no pointer escapes the generated stack frame.
     let it = unsafe { &mut *it };
@@ -386,7 +388,8 @@ pub extern "C" fn subsets_init(it: i64, s: i64, nwords: i64) -> i64 {
             b &= b - 1;
         }
     }
-    it.k = 0;
+    it.k = min_card.max(0) as u32;
+    it.max = u32::try_from(max_card).unwrap_or(u32::MAX);
     it.started = 0;
     1
 }
@@ -397,7 +400,7 @@ pub extern "C" fn subsets_next(it: i64, out: i64, nwords: i64) -> i64 {
     // successful subsets_init call with the same nwords; it does not alias out.
     let it = unsafe { &mut *(it as *mut SubsetsIter) };
     loop {
-        if it.k > it.n {
+        if it.k > it.n || it.k > it.max {
             return 0;
         }
         let k = it.k as usize;
@@ -490,12 +493,13 @@ mod tests {
     fn subsets_init_initializes_the_entire_slot() {
         // Poison an initialized slot so a partial initializer fails
         // deterministically, without reading uninitialized memory in the test.
-        let mut slot = SubsetsIter { ranks: [u32::MAX; 64], idx: [u32::MAX; 64], n: u32::MAX, k: u32::MAX, started: u32::MAX };
+        let mut slot =
+            SubsetsIter { ranks: [u32::MAX; 64], idx: [u32::MAX; 64], n: u32::MAX, k: u32::MAX, max: u32::MAX, started: u32::MAX };
         let empty = [0u64];
-        assert_eq!(subsets_init(std::ptr::addr_of_mut!(slot) as i64, empty.as_ptr() as i64, 1), 1);
+        assert_eq!(subsets_init(std::ptr::addr_of_mut!(slot) as i64, empty.as_ptr() as i64, 1, 0, i64::MAX), 1);
         assert_eq!(slot.ranks, [0; 64]);
         assert_eq!(slot.idx, [0; 64]);
-        assert_eq!((slot.n, slot.k, slot.started), (0, 0, 0));
+        assert_eq!((slot.n, slot.k, slot.max, slot.started), (0, 0, u32::MAX, 0));
         let mut out = [u64::MAX];
         assert_eq!(subsets_next(std::ptr::addr_of_mut!(slot) as i64, out.as_mut_ptr() as i64, 1), 1);
         assert_eq!(out, [0]);
@@ -573,7 +577,7 @@ mod tests {
         let mut it = MaybeUninit::<SubsetsIter>::uninit();
         let bitset = [0b101001u64];
         let ip = it.as_mut_ptr() as i64;
-        assert_eq!(subsets_init(ip, bitset.as_ptr() as i64, 1), 1);
+        assert_eq!(subsets_init(ip, bitset.as_ptr() as i64, 1, 0, i64::MAX), 1);
         for expected in [0u64, 1, 8, 32, 9, 33, 40, 41] {
             let mut out = MaybeUninit::<u64>::uninit();
             assert_eq!(subsets_next(ip, out.as_mut_ptr() as i64, 1), 1);
@@ -583,6 +587,30 @@ mod tests {
         let mut untouched = u64::MAX;
         assert_eq!(subsets_next(ip, std::ptr::addr_of_mut!(untouched) as i64, 1), 0);
         assert_eq!(untouched, u64::MAX);
+
+        // A lower bound starts at that size and keeps `SUBSET` order.
+        let mut it = MaybeUninit::<SubsetsIter>::uninit();
+        let ip = it.as_mut_ptr() as i64;
+        assert_eq!(subsets_init(ip, bitset.as_ptr() as i64, 1, 2, i64::MAX), 1);
+        for expected in [9u64, 33, 40, 41] {
+            let mut out = MaybeUninit::<u64>::uninit();
+            assert_eq!(subsets_next(ip, out.as_mut_ptr() as i64, 1), 1);
+            assert_eq!(unsafe { out.assume_init() }, expected);
+        }
+        assert_eq!(subsets_next(ip, std::ptr::addr_of_mut!(untouched) as i64, 1), 0);
+        // A bound above the universe yields no subset at all.
+        assert_eq!(subsets_init(ip, bitset.as_ptr() as i64, 1, 4, i64::MAX), 1);
+        let mut out = 0u64;
+        assert_eq!(subsets_next(ip, std::ptr::addr_of_mut!(out) as i64, 1), 0);
+
+        // An upper bound stops after that size.
+        assert_eq!(subsets_init(ip, bitset.as_ptr() as i64, 1, 0, 1), 1);
+        for expected in [0u64, 1, 8, 32] {
+            let mut out = MaybeUninit::<u64>::uninit();
+            assert_eq!(subsets_next(ip, out.as_mut_ptr() as i64, 1), 1);
+            assert_eq!(unsafe { out.assume_init() }, expected);
+        }
+        assert_eq!(subsets_next(ip, std::ptr::addr_of_mut!(out) as i64, 1), 0);
     }
 
     #[test]

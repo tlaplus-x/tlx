@@ -1244,7 +1244,7 @@ pub fn expr_kinds(e: &Expr, out: &mut BTreeSet<&'static str>) {
         OrderedSet { .. } => "OrderedSet",
         ConstElems { .. } => "ConstElems",
         IntRange(..) => "IntRange",
-        Subsets(_) => "Subsets",
+        Subsets { .. } => "Subsets",
         Fail(_) => "Fail",
         Filter { .. } => "Filter",
         MapSet { .. } => "MapSet",

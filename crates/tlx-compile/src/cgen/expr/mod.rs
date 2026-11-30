@@ -95,7 +95,7 @@ impl CGen<'_> {
             ExprKind::ConstWords(w) => self.static_words(w),
             ExprKind::ConstElems { .. }
             | ExprKind::IntRange(..)
-            | ExprKind::Subsets(_)
+            | ExprKind::Subsets { .. }
             | ExprKind::OrderedSet { .. }
             | ExprKind::SortedMapKeys { .. } => return no("iteration source outside iteration"),
             ExprKind::Call { func, args } => {

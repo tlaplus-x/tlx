@@ -135,6 +135,9 @@ pub struct Interp {
     pub(crate) before_model: std::sync::atomic::AtomicBool,
     /// TLC binds `\div` per module: floor division only if Integers is loaded.
     pub(crate) div_floor: bool,
+    /// `-tlc`: keep the exact generated counts of the source quantifiers (no
+    /// default-mode existential binder elision in action splitting).
+    compatibility: std::sync::atomic::AtomicBool,
     /// Standard-module operators overridden by the cfg (`Seq <- LimitedSeq`):
     /// uses of the native builtin are routed to the overridden definition.
     /// Few entries, looked up on every builtin application: a linear scan
@@ -281,6 +284,9 @@ thread_local! {
     /// Evaluations on this thread have no lasting side effects (see
     /// `Interp::without_effects`).
     static DRY: Cell<bool> = const { Cell::new(false) };
+    /// Evaluations on this thread are the observational reference of a
+    /// paranoid comparison (see `Interp::without_effects`).
+    static REFERENCE: Cell<bool> = const { Cell::new(false) };
     /// Print/PrintT output of this thread is held back (see
     /// `Interp::hold_output`), and the lines held.
     static HOLDING: Cell<bool> = const { Cell::new(false) };
@@ -311,6 +317,7 @@ impl Interp {
             consts,
             def_value,
             def_redirect,
+            compatibility: Default::default(),
             def_const: Vec::new(),
             def_recursive_fn: Vec::new(),
             def_recursive: Vec::new(),
@@ -408,6 +415,23 @@ impl Interp {
     }
 
     /// Whether the cfg assigns a value to definition `d` (`Def = v`).
+    /// Set TLC compatibility mode (`-tlc`) before the model splits its
+    /// actions.
+    pub fn set_compatibility(&self, compatibility: bool) {
+        self.compatibility.store(compatibility, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this thread is the observational reference of a paranoid
+    /// cross-check: the executable existential guard optimizations are off.
+    pub fn is_reference_eval(&self) -> bool {
+        run::reference_eval()
+    }
+
+    /// Whether TLC compatibility mode is on.
+    pub(crate) fn compatibility(&self) -> bool {
+        self.compatibility.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn has_def_value(&self, d: DefId) -> bool {
         self.def_value.contains_key(&d)
     }

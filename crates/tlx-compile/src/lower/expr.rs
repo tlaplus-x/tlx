@@ -1129,16 +1129,7 @@ fn contains_interp(e: &Expr) -> bool {
 /// Number of references to local `l` in `e`, including the bodies of the
 /// LET definitions of `e` (each lowered where it is applied).
 pub(super) fn local_uses(prog: &tlx_sema::Program, e: &hir::Expr, l: LocalId) -> usize {
-    let mut n = matches!(&*e.kind, H::Local(x) if *x == l) as usize;
-    if let H::Let { defs, .. } = &*e.kind {
-        for d in defs {
-            if let DefKind::Op(b) = &prog.defs[d.idx()].kind {
-                n += local_uses(prog, b, l);
-            }
-        }
-    }
-    tlx_sema::visit::children(e, &mut |c| n += local_uses(prog, c, l));
-    n
+    tlx_sema::visit::local_uses(prog, e, l)
 }
 
 /// The LET definitions in `e`.

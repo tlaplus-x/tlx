@@ -395,9 +395,9 @@ impl CGen<'_> {
             let (lo, hi) = (self.int_expr(lo)?, self.int_expr(hi)?);
             return Ok(format!("{pad}for (int64_t {t} = {lo}, {t}_hi = {hi}; {t} <= {t}_hi; {t}++) {{\n{body}{pad}}}\n"));
         }
-        if let ExprKind::Subsets(x) = &*set.kind {
+        if let ExprKind::Subsets { set: x, min_card, max_card } = &*set.kind {
             // Ranks of the elements, then each k-combination of them in
-            // lexicographic order, for k = 0..n.
+            // lexicographic order, for the sizes in min_card..=max_card.
             let Ty::Enc(sid) = x.ty else { return no("subsets of a boxed set") };
             let n = self.words(sid);
             let s = self.expr(x)?;
@@ -405,7 +405,8 @@ impl CGen<'_> {
             let mut out = String::new();
             writeln!(out, "{pad}{{ const uint64_t *ssS{k} = {s}; uint32_t ssRK{k}[64]; uint32_t ssn{k} = 0;").unwrap();
             writeln!(out, "{pad}for (uint32_t ssw{k} = 0; ssw{k} < {n}; ssw{k}++) {{ uint64_t ssB{k} = ssS{k}[ssw{k}]; while (ssB{k}) {{ if (ssn{k} == 24) return TLX_ERR; ssRK{k}[ssn{k}++] = ssw{k} * 64 + (uint32_t)__builtin_ctzll(ssB{k}); ssB{k} &= ssB{k} - 1; }} }}").unwrap();
-            writeln!(out, "{pad}for (uint32_t ssk{k} = 0; ssk{k} <= ssn{k}; ssk{k}++) {{ uint32_t ssI{k}[64]; for (uint32_t ssj{k} = 0; ssj{k} < ssk{k}; ssj{k}++) ssI{k}[ssj{k}] = ssj{k};").unwrap();
+            let hi = if *max_card == u32::MAX { format!("ssn{k}") } else { format!("({max_card} < ssn{k} ? {max_card} : ssn{k})") };
+            writeln!(out, "{pad}for (uint32_t ssk{k} = {min_card}; ssk{k} <= {hi}; ssk{k}++) {{ uint32_t ssI{k}[64]; for (uint32_t ssj{k} = 0; ssj{k} < ssk{k}; ssj{k}++) ssI{k}[ssj{k}] = ssj{k};").unwrap();
             writeln!(out, "{pad}for (;;) {{ uint64_t ssT{k}[{n}] = {{0}}; for (uint32_t ssj{k} = 0; ssj{k} < ssk{k}; ssj{k}++) ssT{k}[ssRK{k}[ssI{k}[ssj{k}]] / 64] |= 1ULL << (ssRK{k}[ssI{k}[ssj{k}]] % 64);").unwrap();
             writeln!(out, "{pad}  const uint64_t *{t} = ssT{k};").unwrap();
             out.push_str(body);

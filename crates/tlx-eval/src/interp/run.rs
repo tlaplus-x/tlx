@@ -30,6 +30,24 @@ pub(super) struct DryEval<'a> {
     was_dry: bool,
 }
 
+/// Marks evaluations on this thread as the observational reference of the
+/// paranoid cross-check: the executable existential-guard optimizations are
+/// disabled so the comparison is against plain element/subset enumeration
+/// (both preserve multiplicity, so duplicate policy is unchanged).
+struct ReferenceEval(bool);
+
+impl ReferenceEval {
+    fn new() -> Self {
+        ReferenceEval(super::REFERENCE.replace(true))
+    }
+}
+
+impl Drop for ReferenceEval {
+    fn drop(&mut self) {
+        super::REFERENCE.set(self.0);
+    }
+}
+
 impl<'a> DryEval<'a> {
     pub(super) fn new(interp: &'a Interp) -> Self {
         let me = std::thread::current().id();
@@ -381,6 +399,7 @@ impl Interp {
     /// interpreter evaluations, which repeat the compiled ones). IOExec
     /// still runs (neither recorded nor owed). Restoration also runs during unwinding.
     pub fn without_effects<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _reference = ReferenceEval::new();
         let _scope = DryEval::new(self);
         f()
     }
@@ -539,6 +558,12 @@ impl Interp {
             regs.insert(i, v);
         })
     }
+}
+
+/// Whether this thread is running the observational reference pass (see
+/// `Interp::without_effects`): executable guard optimizations are skipped.
+pub(crate) fn reference_eval() -> bool {
+    super::REFERENCE.get()
 }
 
 #[cfg(test)]

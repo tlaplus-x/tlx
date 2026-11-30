@@ -64,7 +64,9 @@ pub fn is_boxed(e: &Expr) -> bool {
         K::Interp { .. } | K::ValOp { .. } | K::Apply(..) | K::ValField(..) | K::Tuple(_) => true,
         K::Convert(x) => x.ty == Ty::Val || e.ty == Ty::Val,
         K::Eq(a, _) => a.ty == Ty::Val,
-        K::ConstElems { .. } | K::IntRange(..) | K::Subsets(_) | K::OrderedSet { .. } | K::SortedMapKeys { .. } | K::RefElems(_) => false,
+        K::ConstElems { .. } | K::IntRange(..) | K::Subsets { .. } | K::OrderedSet { .. } | K::SortedMapKeys { .. } | K::RefElems(_) => {
+            false
+        }
         _ => e.ty == Ty::Val && !is_leaf(e),
     }
 }
@@ -188,7 +190,7 @@ fn typed_invariant(e: &Expr) -> bool {
     fn clean(e: &Expr, costly: &mut bool) -> bool {
         use ExprKind as K;
         let iter_source =
-            matches!(&*e.kind, K::ConstElems { .. } | K::IntRange(..) | K::Subsets(_) | K::OrderedSet { .. } | K::SortedMapKeys { .. });
+            matches!(&*e.kind, K::ConstElems { .. } | K::IntRange(..) | K::Subsets { .. } | K::OrderedSet { .. } | K::SortedMapKeys { .. });
         if (!iter_source && e.ty == Ty::Val) || is_boxed(e) || matches!(&*e.kind, K::Enabled(_)) {
             return false;
         }
@@ -683,7 +685,9 @@ impl Lowerer<'_> {
                 // a temp. Share their value operand, retaining the source
                 // wrapper for both the nonempty guard and the loop.
                 let value = match &mut *src.kind {
-                    ExprKind::Subsets(base) | ExprKind::OrderedSet { set: base, .. } | ExprKind::SortedMapKeys { map: base, .. } => base,
+                    ExprKind::Subsets { set: base, .. }
+                    | ExprKind::OrderedSet { set: base, .. }
+                    | ExprKind::SortedMapKeys { map: base, .. } => base,
                     _ => src,
                 };
                 if !is_trivial(value) {

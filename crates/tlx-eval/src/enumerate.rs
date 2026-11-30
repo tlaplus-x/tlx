@@ -27,7 +27,7 @@ use tlx_value::Value;
 
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
-use crate::eval::{Ctx, DefCache, StateMemo};
+use crate::eval::{BoundElems, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
 
 /// The evaluation context over a partial target state `s1`: Init when there
@@ -507,6 +507,58 @@ impl Interp {
         out
     }
 
+    /// The bounds to expand for action splitting: a constant non-empty
+    /// single-variable binder the body (and every later bound set) never
+    /// reads is dropped in the default mode. TLC expands it into a duplicate
+    /// of the same action per element (`c1cs`'s unused `sndr \in Proc`);
+    /// dropping it keeps every successor and error but not the duplicate
+    /// generated transitions, which only `-tlc` requires. `None` keeps the
+    /// whole existential unsplit (an empty or unevaluable dropped domain:
+    /// the enumerator then evaluates it exactly as TLC does).
+    fn split_bounds(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env) -> Option<Vec<Bound>> {
+        // Dropping a binder runs the body (and the action's effects) once per
+        // remaining binding instead of once per element: only duplicate
+        // effect-free evaluations may be removed. Bound domains are evaluated
+        // during the probe, so they must be effect-free too (the all-domain
+        // check `Enumerator::exists` applies).
+        if has_effects(self, body, env, 0) || bounds.iter().any(|b| domain_has_effects(self, b, env)) {
+            return Some(bounds.to_vec());
+        }
+        let mut kept = Vec::with_capacity(bounds.len());
+        for (i, b) in bounds.iter().enumerate() {
+            let unused = match &b.vars {
+                BoundVars::Many(ls) if ls.len() == 1 => {
+                    let l = ls[0];
+                    !expr_uses(&self.prog, body, l) && !bounds[i + 1..].iter().any(|later| expr_uses(&self.prog, &later.set, l))
+                }
+                _ => false,
+            };
+            if unused {
+                // Retain a domain not statically known to be a materialized
+                // finite set: it could stream (`SUBSET`) or raise on a later
+                // element while materializing.
+                if !self.bound_is_static_finite(&b.set) {
+                    return None;
+                }
+                // Use the quantifier's own domain-enumeration rules (including
+                // `-maxSetSize` materialization errors) rather than a bare
+                // cardinality: dropping the binder must not hide a domain error.
+                match self.bound_elems(&b.set, env, &Ctx::NONE).ok()? {
+                    BoundElems::Elems(mut elems) => {
+                        elems.next()?;
+                    }
+                    // Not reachable for a statically finite domain, but a
+                    // streamed value can never be validated by a bounded
+                    // probe: retain the binder.
+                    BoundElems::Stream(_) => return None,
+                }
+            } else {
+                kept.push(b.clone());
+            }
+        }
+        Some(kept)
+    }
+
     fn split(self: &Arc<Self>, e: &Expr, env: &Env, name: Arc<str>, def: Option<DefId>, out: &mut Vec<Action>) {
         let leaf = |out: &mut Vec<Action>, name, def| out.push(Action { name, expr: e.clone(), env: env.clone(), def, at: None });
         match &*e.kind {
@@ -516,16 +568,29 @@ impl Interp {
                 }
             }
             ExprKind::Let { body, .. } => self.split(body, env, name, def, out),
-            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => match self.collect_split_bindings(bounds, env) {
-                // (TLC keeps an existential over an empty or non-materializable
-                // set as a single unsplit action.)
-                Some(envs) if !envs.is_empty() => {
-                    for env2 in envs {
-                        self.split(body, &env2, name.clone(), def, out);
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                let kept = if self.compatibility() {
+                    bounds.clone()
+                } else {
+                    match self.split_bounds(bounds, body, env) {
+                        Some(kept) => kept,
+                        None => {
+                            leaf(out, name, def);
+                            return;
+                        }
                     }
+                };
+                match self.collect_split_bindings(&kept, env) {
+                    // (TLC keeps an existential over an empty or non-materializable
+                    // set as a single unsplit action.)
+                    Some(envs) if !envs.is_empty() => {
+                        for env2 in envs {
+                            self.split(body, &env2, name.clone(), def, out);
+                        }
+                    }
+                    _ => leaf(out, name, def),
                 }
-                _ => leaf(out, name, def),
-            },
+            }
             ExprKind::Apply { op: OpRef::Def(d), args } => match self.expand_for_split(*d, args, env) {
                 Some((def_name, body, env2)) => {
                     let d2 = self.redirect_def(*d);
@@ -730,4 +795,119 @@ pub(super) fn partial_successors_for(
         en.run(e, env)?;
     }
     Ok((!over).then_some(out))
+}
+
+/// Whether `l` occurs syntactically in `e` (LET definition bodies and bound
+/// domains included; a pending definition counts as a use).
+fn expr_uses(prog: &tlx_sema::Program, e: &Expr, l: LocalId) -> bool {
+    tlx_sema::visit::local_uses(prog, e, l) > 0
+}
+
+/// Whether evaluating `e` can observe or change ambient evaluation state
+/// (TLC's registers, external inputs, randomness, printing). Such an
+/// expression must be evaluated once per binder, so a binder may not be
+/// elided.
+fn has_effects(ip: &Interp, e: &Expr, env: &Env, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    match &*e.kind {
+        ExprKind::Builtin { op, .. } => {
+            if builtin_effectful(ip, *op) {
+                return true;
+            }
+        }
+        ExprKind::Apply { op, .. } => {
+            if op_effectful(ip, *op) {
+                return true;
+            }
+        }
+        ExprKind::OpArg(OpRef::Builtin(op)) => {
+            if builtin_effectful(ip, *op) {
+                return true;
+            }
+        }
+        ExprKind::OpArg(op) => return op_effectful(ip, *op),
+        ExprKind::Local(l) => {
+            if let Some(b) = env.lookup(*l) {
+                if let Some((a, aenv)) = b.by_name(&ip.prog) {
+                    return has_effects(ip, a, aenv, depth + 1);
+                }
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            for d in defs {
+                match &ip.prog.defs[d.idx()].kind {
+                    DefKind::Op(b) => {
+                        if has_effects(ip, b, env, depth + 1) {
+                            return true;
+                        }
+                    }
+                    DefKind::Fn { bounds, body } => {
+                        if bounds.iter().any(|b| has_effects(ip, &b.set, env, depth + 1)) || has_effects(ip, body, env, depth + 1) {
+                            return true;
+                        }
+                    }
+                    DefKind::Pending => return true,
+                }
+            }
+            // The `IN` body is an ordinary structural edge: it does not
+            // expand a definition, so it must not consume the budget (the
+            // compiled tier visits it at the current depth too). Only the
+            // definition bodies and bound domains above expand.
+            return has_effects(ip, body, env, depth);
+        }
+        _ => {}
+    }
+    let mut found = false;
+    tlx_sema::visit::children(e, &mut |c| {
+        if !found {
+            found = has_effects(ip, c, env, depth);
+        }
+    });
+    found
+}
+
+/// `has_effects` for an application target: a definition, a builtin possibly
+/// replaced by a cfg definition, or a constant bound to either. An unknown
+/// target may have effects.
+fn op_effectful(ip: &Interp, op: OpRef) -> bool {
+    match op {
+        OpRef::Def(d) => ip.def_effectful(ip.redirect_def(d)),
+        OpRef::Builtin(b) => builtin_effectful(ip, b),
+        OpRef::Const(c) => match ip.const_op_ref(c) {
+            Some(op) => op_effectful(ip, op),
+            None => true,
+        },
+        OpRef::Param(_) => true,
+    }
+}
+
+/// A builtin's effectfulness, resolving a cfg definition that replaces it.
+fn builtin_effectful(ip: &Interp, b: B) -> bool {
+    match ip.builtin_override(b) {
+        Some(d) => ip.def_effectful(d),
+        None => ip.is_effectful_builtin(b),
+    }
+}
+
+/// Whether the pending conjuncts of `k` can observe or change ambient state.
+fn cont_has_effects(ip: &Interp, k: &Cont<'_>) -> bool {
+    let mut cur = *k;
+    while let Some((item, rest)) = cur.next() {
+        let expr = match item {
+            Item::Expr(e, env) | Item::MustChange(e, env) | Item::Unchanged(e, env) => has_effects(ip, e, env, 0),
+        };
+        if expr {
+            return true;
+        }
+        cur = rest;
+    }
+    false
+}
+
+/// Whether a binder domain is evaluated without ambient effects (so an
+/// elision check may evaluate it once more without changing a run).
+fn domain_has_effects(ip: &Interp, b: &Bound, env: &Env) -> bool {
+    has_effects(ip, &b.set, env, 0)
 }

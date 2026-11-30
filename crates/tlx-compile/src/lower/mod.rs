@@ -38,6 +38,7 @@
 //! keep it stable when moving code around.
 
 mod analysis;
+mod binder_narrow;
 mod binders;
 mod calls;
 mod choose;
@@ -248,6 +249,9 @@ pub struct Lowerer<'a> {
     /// Shape boxed regions (R3 folding, R9 widening and hoisting; see
     /// `regions`); tests turn it off.
     pub regions: bool,
+    /// `-tlc`: TLC compatibility mode. Unused existential binders are only
+    /// elided in the default mode (they change generated transition counts).
+    compatibility: bool,
 }
 
 // The frame-scoped fields are read and written as `self.<field>`, so that
@@ -285,7 +289,13 @@ impl<'a> Lowerer<'a> {
             count_branches: false,
             count_stack: Vec::new(),
             regions: true,
+            compatibility: false,
         }
+    }
+
+    /// Set TLC compatibility mode (`-tlc`).
+    pub(crate) fn set_compatibility(&mut self, compatibility: bool) {
+        self.compatibility = compatibility;
     }
 
     /// The typing, with the shapes and functions registered while lowering.

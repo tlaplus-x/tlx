@@ -645,6 +645,95 @@ fn hetero_records() {
     run(&HETERO_RECORDS);
 }
 
+/// Existential binder narrowing: the compiled tier pushes a leading element
+/// guard into a powerset bound (`SUBSET {e \in base : P(e)}`) and lowers a
+/// necessary cardinality lower bound into the subsets enumeration. The diff
+/// harness compares every successor, error and bailout with the interpreter.
+const EXISTS_NARROW: Case = Case {
+    name: "ExistsNarrow",
+    body: r#"EXTENDS Naturals, FiniteSets
+VARIABLES x, base
+Init == x = {} /\ base = {1, 2, 3, 4, 5, 6, 7}
+IsQuorum(Q) == Cardinality(Q) >= 3
+Delivery ==
+  \E E \in SUBSET base :
+    /\ \A b \in E : b > 2
+    /\ x' = E
+    /\ base' = base
+CardLower ==
+  \E E \in SUBSET base :
+    /\ Cardinality(E) >= 3
+    /\ x' = E
+    /\ base' = base
+CardAndFilter ==
+  \E E \in SUBSET base :
+    /\ Cardinality(E) >= 2
+    /\ \A b \in E : b > 2
+    /\ x' = E
+    /\ base' = base
+CardUpper ==
+  \E E \in SUBSET base :
+    /\ Cardinality(E) <= 4
+    /\ \A b \in E : b > 2
+    /\ x' = E
+    /\ base' = base
+ImageLower ==
+  \E E \in SUBSET base :
+    /\ Cardinality({b : b \in E}) >= 3
+    /\ x' = E
+    /\ base' = base
+QuorumHelper ==
+  \E E \in SUBSET base :
+    /\ IsQuorum({b : b \in E})
+    /\ x' = E
+    /\ base' = base
+CardImage ==
+  \E E \in SUBSET base :
+    /\ Cardinality({0 : b \in E}) = 1
+    /\ x' = E
+    /\ base' = base
+OverUniverse ==
+  \E E \in SUBSET base :
+    /\ Cardinality(E) >= 9
+    /\ x' = E
+    /\ base' = base
+Plain ==
+  \E E \in SUBSET base :
+    /\ base = base
+    /\ \A b \in E : b > 2
+    /\ x' = E
+    /\ base' = base
+Next == Delivery \/ CardLower \/ CardAndFilter \/ CardUpper \/ ImageLower \/ QuorumHelper \/ CardImage \/ OverUniverse \/ Plain
+"#,
+    cfg: CFG,
+    shapes: None,
+    not_native: &[],
+};
+
+/// A guard before the existential keeps it out of action splitting, so the
+/// runtime/lowering paths must elide the unused `sndr` binder there: TLC would
+/// run the body once per sender with identical successors.
+const GUARDED_ELIDE: Case = Case {
+    name: "GuardedElide",
+    body: r#"EXTENDS Integers, FiniteSets
+CONSTANT Proc, Msg
+VARIABLES pc, bcastMsg, rcvdMsg
+Init == pc = "RUN" /\ bcastMsg = {1, 3, 5} /\ rcvdMsg = {}
+Receive ==
+  pc # "STOP"
+  /\ \E sndr \in Proc, msg \in Msg :
+    /\ msg \in bcastMsg
+    /\ msg \notin rcvdMsg
+    /\ rcvdMsg' = rcvdMsg \cup {msg}
+    /\ bcastMsg' = bcastMsg
+    /\ pc' = pc
+Next == Receive
+"#,
+    cfg: "CONSTANT Proc = {1, 2, 3, 4}\nCONSTANT Msg = {1, 2, 3, 4, 5, 6}\nINIT Init\nNEXT Next\n",
+    shapes: None,
+    not_native: &[],
+};
+
 const ALL: &[&Case] = &[
     &HETERO_RECORDS,
     &SCALARS,
@@ -665,11 +754,104 @@ const ALL: &[&Case] = &[
     &BOUND_SETS,
     &TUPLE_UNIONS,
     &SET_FIELDS,
+    &EXISTS_NARROW,
+    &GUARDED_ELIDE,
 ];
 
 #[test]
 fn set_fields() {
     run(&SET_FIELDS);
+}
+
+#[test]
+fn exists_narrow() {
+    run(&EXISTS_NARROW);
+}
+
+#[test]
+fn guarded_elide() {
+    run(&GUARDED_ELIDE);
+}
+
+/// The narrowing must actually fire: `Delivery` enumerates subsets of the
+/// filtered base, `CardLower` starts at cardinality 3, `CardAndFilter` does
+/// both, and an unrecognized leading conjunct (`Plain`) leaves the powerset
+/// alone.
+#[test]
+fn exists_binders_narrow_the_subsets_enumeration() {
+    use tlx_compile::ir::{ExprKind, Stmt};
+    fn sets(s: &Stmt, out: &mut Vec<ExprKind>) {
+        match s {
+            Stmt::Branches(bs) => bs.iter().for_each(|b| sets(b, out)),
+            Stmt::Guard { cond, then } => {
+                out.push(cond.kind.as_ref().clone());
+                sets(then, out);
+            }
+            Stmt::If { cond, then, els } => {
+                out.push(cond.kind.as_ref().clone());
+                sets(then, out);
+                sets(els, out);
+            }
+            Stmt::Then { first, paths } => {
+                sets(first, out);
+                paths.iter().for_each(|p| sets(&p.rest, out));
+            }
+            Stmt::Let { value, body, .. } => {
+                out.push(value.kind.as_ref().clone());
+                sets(body, out);
+            }
+            Stmt::ForEach { set, body, .. } => {
+                out.push(set.kind.as_ref().clone());
+                sets(body, out);
+            }
+            Stmt::Assign { value, body, .. } => {
+                out.push(value.kind.as_ref().clone());
+                sets(body, out);
+            }
+            Stmt::Repeat { set, body, rest, .. } => {
+                out.push(set.kind.as_ref().clone());
+                sets(body, out);
+                sets(rest, out);
+            }
+            Stmt::Compose { first, second, paths, .. } => {
+                sets(first, out);
+                sets(second, out);
+                paths.iter().for_each(|p| sets(&p.rest, out));
+            }
+            Stmt::Stop | Stmt::Emit | Stmt::Error(_) | Stmt::Count(_) => {}
+        }
+    }
+    fn subsets(s: &Stmt) -> Vec<(u32, u32, bool)> {
+        let mut kinds = Vec::new();
+        sets(s, &mut kinds);
+        kinds
+            .into_iter()
+            .filter_map(|k| match k {
+                ExprKind::Subsets { set, min_card, max_card } => Some((min_card, max_card, matches!(&*set.kind, ExprKind::Filter { .. }))),
+                _ => None,
+            })
+            .collect()
+    }
+    let src = module(EXISTS_NARROW.name, EXISTS_NARROW.body);
+    let h = Harness::new(&src, CFG);
+    let mut found = std::collections::BTreeMap::new();
+    for (i, a) in h.actions.iter().enumerate() {
+        if let Some(a) = a {
+            found.insert(h.base.actions()[i].name.to_string(), subsets(&a.body));
+        }
+    }
+    eprintln!("LAYOUT {:?}", h.layout.vars);
+    assert_eq!(found["Delivery"], [(0, u32::MAX, true)], "element guard pushed into the SUBSET base: {found:?}");
+    assert_eq!(found["CardLower"], [(3, u32::MAX, false)], "cardinality lower bound only: {found:?}");
+    assert_eq!(found["CardAndFilter"], [(2, u32::MAX, true)], "both narrowings: {found:?}");
+    assert_eq!(found["CardUpper"], [(0, 4, true)], "cardinality upper bound with the element guard: {found:?}");
+    assert_eq!(found["ImageLower"], [(3, u32::MAX, false)], "image cardinality bound: {found:?}");
+    assert_eq!(found["QuorumHelper"], [(3, u32::MAX, false)], "image bound through a helper: {found:?}");
+    // An image's `= k` transfers only `|E| >= k`: all nonempty subsets pass.
+    assert_eq!(found["CardImage"], [(1, u32::MAX, false)], "non-injective image keeps the upper sizes: {found:?}");
+    // A lower bound above the element universe is a valid, empty range.
+    assert_eq!(found["OverUniverse"], [(9, u32::MAX, false)], "quorum above the universe: {found:?}");
+    assert_eq!(found["Plain"], [(0, u32::MAX, false)], "the unrecognized leading conjunct must keep the powerset: {found:?}");
 }
 
 #[test]

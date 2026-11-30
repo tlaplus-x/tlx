@@ -40,10 +40,14 @@ use crate::interp::{ConstVal, Interp};
 /// Maximum base size for per-element constraint probing (`\A e \in E : Q(e)`,
 /// `E \subseteq T`, membership comparability). Keeps up-front probing bounded
 /// when a caller may stop early on a huge base set.
-const MAX_PROBE_BASE: usize = 4096;
+pub(crate) const MAX_PROBE_BASE: usize = 4096;
+
+/// Maximum base size whose image values are probed pairwise for
+/// comparability (image cardinality narrowing).
+const MAX_IMAGE_PROBE: usize = 256;
 
 /// Maximum depth when peeling pure top-level operator aliases.
-const MAX_EXPAND: usize = 8;
+pub(crate) const MAX_EXPAND: usize = 8;
 
 /// Maximum depth when scanning a captured value for lazy callables that could
 /// hide side effects.
@@ -77,7 +81,7 @@ impl ActionNarrowing {
 /// (`{E \in SUBSET B : P(E)}`) or an unassigned primed state variable in a
 /// next-state action (`v' \in SUBSET U /\ L \subseteq v' /\ ...`).
 #[derive(Clone, Copy)]
-enum Target<'a> {
+pub(crate) enum Target<'a> {
     Local(LocalId),
     PrimedVar { var: VarId, s1: &'a [Option<Value>] },
 }
@@ -154,7 +158,7 @@ enum Step {
 }
 
 #[derive(Clone, Copy)]
-enum CardOp {
+pub(crate) enum CardOp {
     Eq,
     Neq,
     Lt,
@@ -176,7 +180,7 @@ impl CardOp {
     }
 }
 
-enum Constraint {
+pub(crate) enum Constraint {
     /// `\A v \in E : body` (`negate = false`) or `~(\E v \in E : body)` (`negate = true`).
     ForallElem { vars: BoundVars, body: Expr, negate: bool },
     /// `E \subseteq rhs`.
@@ -189,6 +193,10 @@ enum Constraint {
     Disjoint { other: Expr, var_on_left: bool },
     /// `Cardinality(E) <op> rhs`.
     CardCmp { op: CardOp, rhs: Expr },
+    /// `Cardinality({expr : v \in E}) <op> rhs`: `|{expr : v \in E}| <= |E|`,
+    /// so a lower bound on the image's size is one on `E`'s size (the
+    /// prototype's quorum check `Cardinality({Node(v) : v \in E}) >= k`).
+    ImageCard { vars: BoundVars, expr: Expr, op: CardOp, rhs: Expr },
     /// `Cardinality(E) \in set`.
     CardIn { set: Expr },
     /// `E = {}` (`empty = true`) or `E /= {}` (`empty = false`).
@@ -196,19 +204,19 @@ enum Constraint {
 }
 
 /// Narrowed subset search space `(required, optional, min_card..=max_card)`.
-struct CandidateState {
-    required: Vec<usize>,
-    optional: Vec<usize>,
-    min_card: usize,
-    max_card: usize,
+pub(crate) struct CandidateState {
+    pub(crate) required: Vec<usize>,
+    pub(crate) optional: Vec<usize>,
+    pub(crate) min_card: usize,
+    pub(crate) max_card: usize,
 }
 
 impl CandidateState {
-    fn new(base_len: usize) -> Self {
+    pub(crate) fn new(base_len: usize) -> Self {
         Self { required: Vec::new(), optional: (0..base_len).collect(), min_card: 0, max_card: base_len }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.min_card > self.max_card || self.max_card < self.required.len() || self.min_card > self.max_possible_card()
     }
 
@@ -219,7 +227,7 @@ impl CandidateState {
     /// Tighten invariants: if `max_card == required.len()`, no optional element
     /// can ever be chosen; if `min_card == max_possible_card()`, every optional
     /// element must be chosen.
-    fn canonicalize(&mut self) {
+    pub(crate) fn canonicalize(&mut self) {
         if self.is_empty() {
             self.min_card = 1;
             self.max_card = 0;
@@ -284,7 +292,7 @@ impl CandidateState {
     }
 }
 
-enum Applied {
+pub(crate) enum Applied {
     /// Constraint proved total/error-free on the current candidate space and
     /// completely enforced by the updated `CandidateState`.
     Consumed,
@@ -497,8 +505,21 @@ fn is_primed_var_expr(ip: &Interp, e: &Expr, var: VarId, env: &Env, depth: usize
 
 fn is_target_expr(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> bool {
     match target {
-        Target::Local(l) => is_target_var(e, l),
+        Target::Local(l) => is_target_local(ip, e, l, env, 0),
         Target::PrimedVar { var, .. } => is_primed_var_expr(ip, e, var, env, 0),
+    }
+}
+
+/// Whether `e` is the subset bound local `l`, following call-by-name bindings
+/// (`Q` a parameter bound to the argument expression `E`).
+fn is_target_local(ip: &Interp, e: &Expr, l: LocalId, env: &Env, depth: usize) -> bool {
+    if depth > MAX_EXPAND {
+        return false;
+    }
+    match &*e.kind {
+        H::Local(m) if *m == l => true,
+        H::Local(m) => env.lookup(*m).and_then(|b| b.by_name(&ip.prog)).is_some_and(|(a, aenv)| is_target_local(ip, a, l, aenv, depth + 1)),
+        _ => false,
     }
 }
 
@@ -520,6 +541,63 @@ fn is_cardinality_of(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> bo
         }
         _ => false,
     }
+}
+
+/// The set map `{expr : vars \in E}` whose cardinality `e` computes, when `E`
+/// is the target: `|{expr : v \in E}| <= |E|`, so lower bounds transfer.
+fn cardinality_image_of(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env, depth: usize) -> Option<(BoundVars, Expr)> {
+    if depth > MAX_EXPAND || ip.builtin_override(B::Cardinality).is_some() {
+        return None;
+    }
+    let (arg, arg_env) = match &*e.kind {
+        H::Builtin { op: B::Cardinality, args } | H::Apply { op: OpRef::Builtin(B::Cardinality), args } if args.len() == 1 => {
+            (&args[0], env)
+        }
+        H::Apply { op: OpRef::Def(d), args } if args.len() == 1 => {
+            let rd = ip.redirect_def(*d);
+            if ip.def_value.contains_key(&rd) || ip.prog.defs[rd.idx()].builtin != Some(B::Cardinality) {
+                return None;
+            }
+            (&args[0], env)
+        }
+        H::Local(l) => {
+            let (a, aenv) = env.lookup(*l)?.by_name(&ip.prog)?;
+            return cardinality_image_of(ip, a, target, aenv, depth + 1);
+        }
+        _ => return None,
+    };
+    let (map, map_env) = resolve_alias(ip, arg, arg_env, depth + 1)?;
+    let H::SetMap { expr, bounds } = &*map.kind else { return None };
+    let [b] = bounds.as_slice() else { return None };
+    if is_target_expr(ip, &b.set, target, map_env) && is_single_elem_binder(&b.vars) && is_pure_independent(ip, expr, target, map_env) {
+        return Some((b.vars.clone(), expr.clone()));
+    }
+    None
+}
+
+/// Resolve `e` through call-by-name bindings and plain 0-ary operator aliases
+/// for syntactic recognition; the returned environment is `e`'s.
+fn resolve_alias<'a>(ip: &'a Interp, e: &'a Expr, env: &'a Env, _depth: usize) -> Option<(&'a Expr, &'a Env)> {
+    let mut e = e;
+    let mut env = env;
+    for _ in 0..=MAX_EXPAND {
+        match &*e.kind {
+            H::Local(l) => match env.lookup(*l)?.by_name(&ip.prog) {
+                Some((a, aenv)) => {
+                    e = a;
+                    env = aenv;
+                }
+                None => return None,
+            },
+            H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                let (_, body) = ip.plain_op_body(*d)?;
+                e = body;
+                env = &crate::env::Env::EMPTY;
+            }
+            _ => return Some((e, env)),
+        }
+    }
+    None
 }
 
 fn builtin_op<'a>(ip: &Interp, e: &'a Expr) -> Option<(B, &'a [Expr])> {
@@ -602,7 +680,7 @@ fn is_pure_independent(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> 
     }
 }
 
-fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> Option<Constraint> {
+pub(crate) fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> Option<Constraint> {
     // `\A v \in E : Q(v)`
     if let H::Quant { kind: QuantKind::Forall, bounds, body } = &*e.kind {
         if let [b] = bounds.as_slice() {
@@ -709,6 +787,18 @@ fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) ->
                 Some(Constraint::CardCmp { op: cmp, rhs: rhs.clone() })
             } else if is_cardinality_of(ip, rhs, target, env) && is_pure_independent(ip, lhs, target, env) {
                 Some(Constraint::CardCmp { op: cmp.flip(), rhs: lhs.clone() })
+            } else if let Some((vars, expr)) = cardinality_image_of(ip, lhs, target, env, 0) {
+                if is_pure_independent(ip, rhs, target, env) {
+                    Some(Constraint::ImageCard { vars, expr, op: cmp, rhs: rhs.clone() })
+                } else {
+                    None
+                }
+            } else if let Some((vars, expr)) = cardinality_image_of(ip, rhs, target, env, 0) {
+                if is_pure_independent(ip, lhs, target, env) {
+                    Some(Constraint::ImageCard { vars, expr, op: cmp.flip(), rhs: lhs.clone() })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -909,7 +999,7 @@ pub(crate) fn value_has_lazy_callable(v: &Value, depth: usize) -> bool {
 
 /// Apply one prefix constraint to `state` if it is provably total and
 /// error-free over the entire current candidate space.
-fn apply_constraint(
+pub(crate) fn apply_constraint(
     c: &Constraint,
     ip: &Arc<Interp>,
     env: &Env,
@@ -1052,6 +1142,50 @@ fn apply_constraint(
             }
             let Ok(Value::Int(k)) = ip.eval(rhs, env, cx) else { return Applied::Stop };
             apply_card_cmp(*op, k as i128, state)
+        }
+        Constraint::ImageCard { vars, expr, op, rhs } => {
+            // `|{expr : v \in E}| <= |E|`: only lower bounds on the image
+            // bound `E`'s size. The comparison itself stays a residual (the
+            // bound is necessary, not sufficient), so the caller keeps
+            // evaluating the original body.
+            let bound = match op {
+                CardOp::Ge => CardOp::Ge,
+                CardOp::Gt => CardOp::Gt,
+                CardOp::Eq => CardOp::Ge,
+                _ => return Applied::Stop,
+            };
+            if expr_reads_lazy_callable(ip, expr, env, cx) {
+                return Applied::Stop;
+            }
+            let Ok(Value::Int(k)) = ip.eval(rhs, env, cx) else { return Applied::Stop };
+            // Building `{f(e) : e \in E}` for any subset of `base` must be
+            // error-free: `-maxSetSize` bounds the constructed set, and its
+            // normalization compares the image elements (mixed kinds raise).
+            // The checked subset of `base` here is a superset of every image.
+            if base.len() as i64 > tlx_value::limits::growth_limit() || base.len() > MAX_IMAGE_PROBE {
+                return Applied::Stop;
+            }
+            let mut image = Vec::with_capacity(base.len());
+            for &idx in state.required.iter().chain(&state.optional) {
+                let v = base.get(idx);
+                if value_has_lazy_callable(&v, 0) {
+                    return Applied::Stop;
+                }
+                let Ok(env2) = ip.bind_bound_vars(vars, v.into_owned(), env) else { return Applied::Stop };
+                match ip.eval(expr, &env2, cx) {
+                    Ok(x) if !value_has_lazy_callable(&x, 0) => image.push(x),
+                    _ => return Applied::Stop,
+                }
+            }
+            for (i, a) in image.iter().enumerate() {
+                for b in &image[i + 1..] {
+                    if order::cmp_tlc(a, b).is_err() {
+                        return Applied::Stop;
+                    }
+                }
+            }
+            apply_card_cmp(bound, k as i128, state);
+            Applied::TightenedKeepResidual
         }
         Constraint::CardIn { set } => {
             if expr_reads_lazy_callable(ip, set, env, cx) {

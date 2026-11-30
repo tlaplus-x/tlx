@@ -14,6 +14,7 @@ use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, BoundVars, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
 use tlx_value::Value;
 
+use super::binder_narrow::BoundNarrow;
 use super::*;
 
 /// Shared upfront-hoisting and empty-product guard state for multi-bound
@@ -172,8 +173,9 @@ impl Lowerer<'_> {
                 if self.some_bound_empty(bounds, env) {
                     return Ok(Stmt::Stop);
                 }
-                let (env2, wrap) = self.bind_bounds(bounds, env, st)?;
-                let inner = self.go(body, &env2, k, st)?;
+                let (narrow, body) = self.narrow_exists(bounds, body, env, st, k)?;
+                let (env2, wrap) = self.bind_bounds(bounds, env, st, &narrow)?;
+                let inner = self.go(&body, &env2, k, st)?;
                 Ok(wrap(inner))
             }
             H::Quant { kind: QuantKind::Forall, bounds, body } => self.go_forall(e, bounds, body, env, k, st),
@@ -709,7 +711,7 @@ impl Lowerer<'_> {
             }
             ExprKind::IntRange(_, _)
             | ExprKind::ConstElems { .. }
-            | ExprKind::Subsets(_)
+            | ExprKind::Subsets { .. }
             | ExprKind::OrderedSet { .. }
             | ExprKind::SortedMapKeys { .. }
             | ExprKind::RefElems(_) => true,
@@ -722,7 +724,7 @@ impl Lowerer<'_> {
     pub(super) fn bound_may_stream(&self, set: &Expr) -> bool {
         match &*set.kind {
             ExprKind::Const(v) => tlx_value::ops::bound_kind(v) == tlx_value::ops::BoundKind::Stream,
-            ExprKind::Subsets(_) => true,
+            ExprKind::Subsets { .. } => true,
             _ => !self.bound_is_valid_set(set),
         }
     }
@@ -741,10 +743,10 @@ impl Lowerer<'_> {
                 upfront.extend(b2);
                 Expr::new(Ty::Val, ExprKind::IntRange(lo, hi))
             }
-            ExprKind::Subsets(x) => {
+            ExprKind::Subsets { set: x, min_card, max_card } => {
                 let (x, b) = self.share(x.clone());
                 upfront.extend(b);
-                Expr::new(set.ty, ExprKind::Subsets(x))
+                Expr::new(set.ty, ExprKind::Subsets { set: x, min_card: *min_card, max_card: *max_card })
             }
             ExprKind::OrderedSet { set: inner, plan } => {
                 let (inner, b) = self.share(inner.clone());
@@ -803,15 +805,45 @@ impl Lowerer<'_> {
         s
     }
 
-    fn bind_bounds(&mut self, bounds: &[hir::Bound], env: &LEnv, st: &St) -> LResult<(LEnv, Box<dyn FnOnce(Stmt) -> Stmt>)> {
+    fn bind_bounds(
+        &mut self,
+        bounds: &[hir::Bound],
+        env: &LEnv,
+        st: &St,
+        narrow: &[BoundNarrow],
+    ) -> LResult<(LEnv, Box<dyn FnOnce(Stmt) -> Stmt>)> {
         // (temp, set, tuple binder check) per enumerated slot, in binding order.
         let mut slots: Vec<(Temp, Expr, Option<Expr>)> = Vec::new();
         let mut env2 = env.clone();
+        // The raw set (for tuple binders), the typed iteration source, and
+        // its element type, per bound.
         let sets: Vec<(Expr, Expr, Ty)> = bounds
             .iter()
-            .map(|b| {
-                let raw = self.action_iter_set_expr(&b.set, env, st);
-                let (typed, ety) = self.typed_iter(raw.clone());
+            .zip(narrow)
+            .map(|(b, n)| {
+                let (raw, typed, ety) = match &n.source {
+                    Some((source, ety)) => (source.clone(), source.clone(), *ety),
+                    None => {
+                        let raw = self.action_iter_set_expr(&b.set, env, st);
+                        let (typed, ety) = self.typed_iter(raw.clone());
+                        (raw, typed, ety)
+                    }
+                };
+                let typed = match &*typed.kind {
+                    ExprKind::Subsets { set, min_card, max_card }
+                        if (n.min_card > 0 && n.min_card > *min_card) || (n.max_card < *max_card) =>
+                    {
+                        Expr::new(
+                            typed.ty,
+                            ExprKind::Subsets {
+                                set: set.clone(),
+                                min_card: (*min_card).max(n.min_card),
+                                max_card: (*max_card).min(n.max_card),
+                            },
+                        )
+                    }
+                    _ => typed,
+                };
                 (raw, typed, ety)
             })
             .collect();
@@ -823,8 +855,54 @@ impl Lowerer<'_> {
         // empty branch).
         let check_empty = multi && sets.iter().any(|(_, s, _)| self.bound_may_stream(s));
         let mut guards = BoundGuards::new(multi, check_empty);
+        // A dropped binder runs the body once instead of once per element, so
+        // every bound domain is validated first, in binding order (as
+        // `binding_slots` does): an error in a later domain is observable even
+        // when an earlier domain is empty, and an empty domain prunes the
+        // whole existential. The probes stop at the first element, which
+        // validates a streamed base in O(base).
+        // A binder may only be dropped when its domain is statically a
+        // materialized finite set (the same rule the interpreter applies): a
+        // streamed or lazily materialized domain cannot be validated by a
+        // bounded probe, and an exhaustive validation of a powerset is
+        // exponential. The whole unused prefix shares one decision: if any
+        // candidate domain is not statically finite, none of the prefix is
+        // dropped (a per-binder decision would elide a different multiset of
+        // bindings than the interpreter).
+        let mut elide_flags: Vec<bool> = narrow.iter().map(|n| n.elide).collect();
+        let prefix_len = elide_flags.iter().take_while(|&&e| e).count();
+        if prefix_len > 0 && !bounds[..prefix_len].iter().all(|b| self.ip.bound_is_static_finite(&b.set)) {
+            elide_flags[..prefix_len].fill(false);
+        }
+        let elide = elide_flags.iter().any(|&e| e);
         for (idx, (b, (raw, tset, ety))) in bounds.iter().zip(sets).enumerate() {
             let is_last = idx + 1 == bounds.len();
+            if elide {
+                let dummy = self.iter_temp(ety, &tset);
+                let chk = self.temp(Ty::Bool);
+                // A dropped binder must both validate the whole domain (not
+                // just its first element, so a later element's error is not
+                // hidden) and be non-empty (an empty domain yields no
+                // successor). A kept binder only needs the bounded probe that
+                // validates a streamed base and preserves the empty-product
+                // order.
+                let probe = if elide_flags[idx] {
+                    Expr::new(
+                        Ty::Bool,
+                        ExprKind::And(vec![
+                            Expr::new(Ty::Bool, ExprKind::Forall { bind: dummy, set: tset.clone(), body: bool_lit(true) }),
+                            Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: tset.clone(), body: bool_lit(true) }),
+                        ]),
+                    )
+                } else {
+                    Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: tset.clone(), body: bool_lit(true) })
+                };
+                guards.upfront.push((chk, probe));
+                guards.earlier_guards.push(temp_ref(Ty::Bool, chk));
+            }
+            if elide_flags[idx] {
+                continue;
+            }
             match &b.vars {
                 BoundVars::Many(ls) => {
                     let set = self.hoist_bound_set(tset, ety, is_last, &mut guards);
@@ -1370,4 +1448,20 @@ fn native_path_count(e: &Expr) -> bool {
     let mut ok = true;
     e.for_each_child(&mut |c| ok = ok && native_path_count(c));
     ok
+}
+
+/// Whether a pending conjunct can observe or change ambient evaluation state.
+/// Dropping a binder multiplies the pending conjuncts' evaluations, so an
+/// effectful continuation forbids the elision.
+pub(super) fn cont_volatile(lw: &Lowerer<'_>, k: &Cont) -> bool {
+    match &k.0 {
+        None => false,
+        Some(node) => {
+            let here = match &node.0 {
+                Item::Expr(e, env) | Item::MustChange(e, env) => lw.hir_volatile(e, env, 0),
+                Item::Count(_) => false,
+            };
+            here || cont_volatile(lw, &node.1)
+        }
+    }
 }

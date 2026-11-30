@@ -401,10 +401,15 @@ pub enum ExprKind {
     /// The integers `lo..hi` (both `Ty::Int`); only used as an iteration
     /// source, binding unboxed integers.
     IntRange(Expr, Expr),
-    /// The subsets of the encoded bitset `x` (bitsets of `x`'s shape), by
+    /// The subsets of the encoded bitset `set` (bitsets of `set`'s shape), by
     /// size, then lexicographically by element rank (TLC's order for
-    /// `SUBSET`); only used as an iteration source.
-    Subsets(Expr),
+    /// `SUBSET`), restricted to the sizes in `min_card..=max_card` (a
+    /// quorum's necessary bounds); only used as an iteration source.
+    Subsets {
+        set: Expr,
+        min_card: u32,
+        max_card: u32,
+    },
     /// A runtime error (the compiled evaluation bails out to the interpreter,
     /// which reports it exactly).
     Fail(Arc<str>),
@@ -764,7 +769,7 @@ impl Expr {
                 &*self.kind,
                 ExprKind::ConstElems { .. }
                     | ExprKind::IntRange(..)
-                    | ExprKind::Subsets(_)
+                    | ExprKind::Subsets { .. }
                     | ExprKind::OrderedSet { .. }
                     | ExprKind::SortedMapKeys { .. }
                     | ExprKind::RefElems(_)
@@ -779,7 +784,7 @@ impl Expr {
             Not(x)
             | Neg(x)
             | Convert(x)
-            | Subsets(x)
+            | Subsets { set: x, .. }
             | BitCard(x)
             | Rank(x)
             | SeqLen(x)
@@ -902,7 +907,7 @@ impl Expr {
             Not(x)
             | Neg(x)
             | Convert(x)
-            | Subsets(x)
+            | Subsets { set: x, .. }
             | BitCard(x)
             | Rank(x)
             | SeqLen(x)

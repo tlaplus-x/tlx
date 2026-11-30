@@ -115,6 +115,8 @@ pub(crate) enum Src {
     Subsets {
         set: LocF,
         n: usize,
+        min_card: u32,
+        max_card: u32,
     },
     Bits {
         set: LocF,
@@ -228,7 +230,7 @@ impl Src {
                 }
                 Ok(true)
             }
-            Src::Subsets { set, n } => {
+            Src::Subsets { set, n, min_card, max_card } => {
                 let Slot::W(off, _) = bind else { return bind_mismatch() };
                 let l = set.at(fx)?;
                 let ranks: Vec<usize> = super::super::words::bit_ranks(fx.get(l, *n)).collect();
@@ -237,7 +239,7 @@ impl Src {
                 if ranks.len() > 24 {
                     return Err(EvalError::new("too many subsets for compiled iteration"));
                 }
-                try_for_each_combination(ranks.len() as u32, |idx| {
+                try_for_each_combination(ranks.len() as u32, *min_card, *max_card, |idx| {
                     fx.fr.w[off..off + n].fill(0);
                     for &i in idx {
                         let r = ranks[i as usize];
@@ -460,9 +462,9 @@ impl Compiler<'_> {
                 let store = super::expr::refs_store(self)?;
                 Src::Refs { set: self.enc(x)?.0, store }
             }
-            ExprKind::Subsets(x) => {
+            ExprKind::Subsets { set: x, min_card, max_card } => {
                 let (s, n) = self.enc(x)?;
-                Src::Subsets { set: s, n }
+                Src::Subsets { set: s, n, min_card: *min_card, max_card: *max_card }
             }
             ExprKind::SortedMapKeys { map, plan } => {
                 let Ty::Enc(sid) = map.ty else { return Err("sorted map keys of boxed value".into()) };

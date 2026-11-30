@@ -141,3 +141,28 @@ pub fn subst_locals(e: &mut Expr, map: &HashMap<LocalId, Expr>) {
     }
     children_mut(e, &mut |c| subst_locals(c, map));
 }
+
+/// Number of syntactic occurrences of local `l` in `e`, including the bodies
+/// and bound domains of `LET` definitions (which `children` does not visit)
+/// and conservatively counting a pending (unresolved) definition as one use.
+/// Every binding site has a unique `LocalId`, so a syntactic count is exact
+/// for a captured enclosing binder.
+pub fn local_uses(prog: &crate::Program, e: &Expr, l: LocalId) -> usize {
+    let mut n = matches!(&*e.kind, ExprKind::Local(x) if *x == l) as usize;
+    if let ExprKind::Let { defs, .. } = &*e.kind {
+        for d in defs {
+            match &prog.defs[d.idx()].kind {
+                DefKind::Op(b) => n += local_uses(prog, b, l),
+                // A LET function's body and its bound domains can capture an
+                // enclosing binder.
+                DefKind::Fn { bounds, body } => {
+                    n += bounds.iter().map(|b| local_uses(prog, &b.set, l)).sum::<usize>() + local_uses(prog, body, l);
+                }
+                // An unresolved body may use anything.
+                DefKind::Pending => n += 1,
+            }
+        }
+    }
+    children(e, &mut |c| n += local_uses(prog, c, l));
+    n
+}
