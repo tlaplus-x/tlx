@@ -956,7 +956,8 @@ impl Interp {
             if let Some(cap) = empty_cap_operands(&ab[0], &ab[1]) {
                 let s = self.exec_cow(&cap[0], env, cx)?;
                 let t = self.exec_cow(&cap[1], env, cx)?;
-                if let Some(disjoint) = sets_disjoint_fast(&s, &t) {
+                if let (Value::Set(a), Value::Set(b)) = (&*s, &*t) {
+                    let disjoint = ops::sets_disjoint(a, b)?;
                     return Ok(if op == B::Eq { disjoint } else { !disjoint });
                 }
                 let inter = self.builtin2(B::Cap, &s, &t)?;
@@ -1167,26 +1168,4 @@ fn empty_cap_operands<'a>(a: &'a Code, b: &'a Code) -> Option<&'a [Code; 2]> {
         (_, Node::Bin(B::Cap, xy)) if is_empty_set(a) => Some(xy),
         _ => None,
     }
-}
-
-/// Fast allocation-free `s \cap t = {}` check for materialized `Value::Set`s
-/// that cannot error on element comparison (empty sets, or sorted integer sets).
-fn sets_disjoint_fast(s: &Value, t: &Value) -> Option<bool> {
-    let (Value::Set(a), Value::Set(b)) = (s, t) else { return None };
-    if a.is_empty() || b.is_empty() {
-        return Some(true);
-    }
-    if !a.iter().all(|v| matches!(v, Value::Int(_))) || !b.iter().all(|v| matches!(v, Value::Int(_))) {
-        return None;
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let (Value::Int(x), Value::Int(y)) = (&a[i], &b[j]) else { unreachable!() };
-        match x.cmp(y) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => return Some(false),
-        }
-    }
-    Some(true)
 }

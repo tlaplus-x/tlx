@@ -307,13 +307,38 @@ Inv == ok
 
     // Incompatible element types and non-set operands with a non-empty set must still error.
     let err_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    for (name, expr) in
-        [("CapTypeErr", "{1} \\cap {\"a\"} = {}"), ("CapNonSetLhs", "1 \\cap {1} = {}"), ("CapNonSetRhs", "{1} \\cap 1 = {}")]
-    {
-        let err_body = format!("EXTENDS Integers\nVARIABLE x\nInit == x = ({expr})\nNext == UNCHANGED x\n");
-        let outcome = run_model(name, &err_body, err_cfg).unwrap();
+    for (name, expr) in [
+        ("CapTypeErr", "{1} \\cap {\"a\"} = {}"),
+        ("CapMixedMvErr", "{m1, 1} \\cap {m1, \"a\"} = {}"),
+        ("CapRecFieldErr", "{[a |-> 1, b |-> 1], [a |-> 2, b |-> 1]} \\cap {[a |-> 1, b |-> 1], [a |-> 2, b |-> \"x\"]} = {}"),
+        ("CapNonSetLhs", "1 \\cap {1} = {}"),
+        ("CapNonSetRhs", "{1} \\cap 1 = {}"),
+    ] {
+        let err_body = format!("EXTENDS Integers\nCONSTANT m1\nVARIABLE x\nInit == x = ({expr})\nNext == UNCHANGED x\n");
+        let err_cfg_mv = format!("CONSTANT m1 = m1\n{err_cfg}");
+        let outcome = run_model(name, &err_body, &err_cfg_mv).unwrap();
         assert!(matches!(outcome, Outcome::Error(_)), "{name}: expected Error, got {outcome:?}");
     }
+
+    // Non-Int sets (`ModelValue`, `Str`, `Record`) exercise `ops::sets_disjoint` directly.
+    let non_int_body = "\
+EXTENDS Integers
+CONSTANTS m1, m2, m3
+VARIABLE ok
+Init == ok = (
+    /\\ ({m1, m2} \\cap {m3} = {})
+    /\\ ({} # ({m1, m2} \\cap {m2, m3}))
+    /\\ ({\"a\", \"c\"} \\cap {\"b\", \"d\"} = {})
+    /\\ ({\"a\", \"c\"} \\cap {\"c\", \"d\"} # {})
+    /\\ ({[k |-> m1, v |-> 1]} \\cap {[k |-> m2, v |-> 1]} = {})
+    /\\ ({[k |-> m1, v |-> 1]} \\cap {[k |-> m1, v |-> 1]} # {})
+)
+Next == UNCHANGED ok
+Inv == ok
+";
+    let non_int_cfg = "CONSTANTS m1 = m1 m2 = m2 m3 = m3\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let outcome = run_model("CapDisjointAllTypes", non_int_body, non_int_cfg).unwrap();
+    assert!(matches!(outcome, Outcome::Ok), "expected Ok, got {outcome:?}");
 }
 
 #[test]

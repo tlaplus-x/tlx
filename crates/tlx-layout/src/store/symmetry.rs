@@ -7,19 +7,22 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use tlx_base::hash::fmix64;
-use tlx_value::plan::FunctionComparison;
 use tlx_value::{Sym, SymAtom, Value};
 
 use super::ops::RefOpError;
-use super::order::{cmp_tlc_pin, comparison_kind, eq_tlc_pin, interval_len, view, Fn as StoreFn, View};
-use super::{int_handle, is_immediate, model_value_handle, str_handle, tag, Body, StorePin, TAG_BOOL, TAG_INT, TAG_MODEL_VALUE, TAG_STR};
+use super::order::{cmp_tlc_mapped_pin, eq_tlc_pin};
+use super::{int_handle, is_immediate, tag, Body, StorePin, TAG_BOOL, TAG_INT, TAG_MODEL_VALUE, TAG_STR};
 use crate::permute::FactorGroupSpec;
-use crate::scalar;
 
 type R<T> = Result<T, RefOpError>;
 
 /// Atom permutation mapping a moved `SymAtom` to its image (`None` when fixed).
 pub trait AtomMap {
+    /// Compile-time constant: `true` iff every value of this type is
+    /// unconditionally the identity map (lets monomorphized comparators drop
+    /// permutation and re-sorting paths completely).
+    const ALWAYS_IDENTITY: bool = false;
+
     fn is_identity(&self) -> bool;
     fn map_sym(&self, atom: SymAtom) -> Option<SymAtom>;
     fn eq_map(&self, other: &Self) -> bool;
@@ -30,6 +33,8 @@ pub trait AtomMap {
 pub struct IdentityAtomMap;
 
 impl AtomMap for IdentityAtomMap {
+    const ALWAYS_IDENTITY: bool = true;
+
     #[inline]
     fn is_identity(&self) -> bool {
         true
@@ -74,11 +79,7 @@ impl AtomMap for FactorAtomMap<'_> {
 
     #[inline]
     fn map_sym(&self, atom: SymAtom) -> Option<SymAtom> {
-        let img = self.img?;
-        let (g, k) = self.fg.lookup(atom)?;
-        let f = &self.fg.factors[g];
-        let t = img[f.offset + k] as usize;
-        (t != k).then_some(f.keys[t])
+        self.fg.map_sym(atom, self.img?)
     }
 
     #[inline]
@@ -391,378 +392,11 @@ pub fn is_orbit_cmp_safe_pin(s: &StorePin<'_>, h: u64, is_moved: &impl Fn(SymAto
 // Allocation-free permuted TLC comparison on pinned Store handles
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn map_immediate<M: AtomMap>(h: u64, p: &M) -> R<u64> {
-    if p.is_identity() {
-        return Ok(h);
-    }
-    match tag(h) {
-        TAG_MODEL_VALUE => {
-            let sym = super::symbol(h).ok_or(RefOpError::Eval)?;
-            Ok(match p.map_sym(SymAtom::Model(sym)) {
-                Some(SymAtom::Model(img)) => model_value_handle(img),
-                Some(SymAtom::Str(img)) => str_handle(img),
-                Some(SymAtom::Int(_)) => return Err(RefOpError::Eval),
-                None => h,
-            })
-        }
-        TAG_STR => {
-            let sym = super::symbol(h).ok_or(RefOpError::Eval)?;
-            Ok(match p.map_sym(SymAtom::Str(sym)) {
-                Some(SymAtom::Str(img)) => str_handle(img),
-                Some(SymAtom::Model(img)) => model_value_handle(img),
-                Some(SymAtom::Int(_)) => return Err(RefOpError::Eval),
-                None => h,
-            })
-        }
-        _ => Ok(h),
-    }
-}
-
-#[inline]
-fn cmp_mv_imm(a: u64, b: u64) -> R<Ordering> {
-    match (tag(a) == TAG_MODEL_VALUE, tag(b) == TAG_MODEL_VALUE) {
-        (true, true) => {
-            let ma = super::symbol(a).ok_or(RefOpError::Eval)?;
-            let mb = super::symbol(b).ok_or(RefOpError::Eval)?;
-            if let (Some(ta), Some(tb)) = (ma.model_value_type(), mb.model_value_type()) {
-                if ta != tb {
-                    return Err(RefOpError::Eval);
-                }
-            }
-            Ok(ma.cmp(&mb))
-        }
-        (true, false) => {
-            let ma = super::symbol(a).ok_or(RefOpError::Eval)?;
-            if ma.model_value_type().is_some() {
-                Err(RefOpError::Eval)
-            } else {
-                Ok(Ordering::Less)
-            }
-        }
-        (false, true) => {
-            let mb = super::symbol(b).ok_or(RefOpError::Eval)?;
-            if mb.model_value_type().is_some() {
-                Err(RefOpError::Eval)
-            } else {
-                Ok(Ordering::Greater)
-            }
-        }
-        (false, false) => unreachable!("at least one side is a model value"),
-    }
-}
-
 /// Compare `pa(a)` and `pb(b)` in exact TLC value order (`order::cmp_tlc`)
 /// directly on pinned `Store` handles without freezing permuted images into
 /// the store or thawing into heap `Value`s.
 pub fn cmp_tlc_permuted_pin<M: AtomMap>(s: &StorePin<'_>, a: u64, pa: &M, b: u64, pb: &M) -> R<Ordering> {
-    cmp_tlc_opt_pin(s, a, Some(pa), b, Some(pb))
-}
-
-fn opt_is_identity<M: AtomMap>(p: Option<&M>) -> bool {
-    p.is_none_or(AtomMap::is_identity)
-}
-
-fn opt_eq_map<M: AtomMap>(a: Option<&M>, b: Option<&M>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x.eq_map(y),
-        (Some(m), None) | (None, Some(m)) => m.is_identity(),
-    }
-}
-
-fn map_immediate_opt<M: AtomMap>(h: u64, p: Option<&M>) -> R<u64> {
-    match p {
-        Some(m) => map_immediate(h, m),
-        None => Ok(h),
-    }
-}
-
-fn cmp_tlc_opt_pin<M: AtomMap>(s: &StorePin<'_>, a: u64, pa: Option<&M>, b: u64, pb: Option<&M>) -> R<Ordering> {
-    if !s.is_valid(a) || !s.is_valid(b) {
-        return Err(RefOpError::Eval);
-    }
-    if a == b && opt_eq_map(pa, pb) {
-        return Ok(Ordering::Equal);
-    }
-    if opt_is_identity(pa) && opt_is_identity(pb) {
-        return cmp_tlc_pin(s, a, b);
-    }
-    let a = map_immediate_opt(a, pa)?;
-    let b = map_immediate_opt(b, pb)?;
-    if a == b && is_immediate(a) {
-        return Ok(Ordering::Equal);
-    }
-    match (tag(a), tag(b)) {
-        (TAG_INT, TAG_INT) => return Ok((a as i64 >> scalar::TAG_BITS).cmp(&(b as i64 >> scalar::TAG_BITS))),
-        (TAG_STR, TAG_STR) | (TAG_BOOL, TAG_BOOL) => return Ok((a >> scalar::TAG_BITS).cmp(&(b >> scalar::TAG_BITS))),
-        _ => {}
-    }
-    if tag(a) == TAG_MODEL_VALUE || tag(b) == TAG_MODEL_VALUE {
-        return cmp_mv_imm(a, b);
-    }
-    if is_immediate(a) && is_immediate(b) {
-        return Err(RefOpError::Eval);
-    }
-    match (view(s, a), view(s, b)) {
-        (View::BigInt(x), View::BigInt(y)) => Ok(x.cmp(&y)),
-        (View::BigInt(x), View::Imm(y)) if tag(y) == TAG_INT => Ok(x.cmp(&(y as i64 >> scalar::TAG_BITS))),
-        (View::Imm(x), View::BigInt(y)) if tag(x) == TAG_INT => Ok((x as i64 >> scalar::TAG_BITS).cmp(&y)),
-        (View::Interval(l1, h1), View::Interval(l2, h2)) => {
-            let (n1, n2) = (interval_len(l1, h1), interval_len(l2, h2));
-            if n1 != n2 || n1 == 0 {
-                return Ok(n1.cmp(&n2));
-            }
-            Ok(l1.cmp(&l2))
-        }
-        (View::Set(x), View::Set(y)) => cmp_sets_permuted(s, x, pa, y, pb),
-        (View::Set(x), View::Interval(lo, hi)) => cmp_set_interval_permuted(s, x, pa, lo, hi, true),
-        (View::Interval(lo, hi), View::Set(y)) => cmp_set_interval_permuted(s, y, pb, lo, hi, false),
-        (View::Fn(fx), View::Fn(fy)) => cmp_fns_permuted(s, fx, pa, fy, pb),
-        _ => Err(RefOpError::Eval),
-    }
-}
-
-fn cmp_with_int_permuted<M: AtomMap>(s: &StorePin<'_>, h: u64, p: Option<&M>, v: i64, h_left: bool) -> R<Ordering> {
-    let h = map_immediate_opt(h, p)?;
-    if let Some(vh) = int_handle(v) {
-        return if h_left { cmp_tlc_pin(s, h, vh) } else { cmp_tlc_pin(s, vh, h) };
-    }
-    if tag(h) == TAG_INT {
-        let x = (h as i64) >> scalar::TAG_BITS;
-        return Ok(if h_left { x.cmp(&v) } else { v.cmp(&x) });
-    }
-    if let Some(Body::Int(x)) = s.node(h).map(|n| &n.body) {
-        return Ok(if h_left { x.cmp(&v) } else { v.cmp(x) });
-    }
-    if tag(h) == TAG_MODEL_VALUE {
-        let sym = super::symbol(h).ok_or(RefOpError::Eval)?;
-        if sym.model_value_type().is_some() {
-            return Err(RefOpError::Eval);
-        }
-        return Ok(if h_left { Ordering::Less } else { Ordering::Greater });
-    }
-    Err(RefOpError::Eval)
-}
-
-/// Fallible bottom-up merge sort (insertion sort for `n <= 16`) ordering `buf`
-/// by `cmp_tlc_opt_pin(s, u, p, v, p)`.
-fn sort_handles_tlc<M: AtomMap>(s: &StorePin<'_>, buf: &mut [u64], p: Option<&M>) -> R<()> {
-    let n = buf.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    if n <= 16 {
-        for i in 1..n {
-            let cur = buf[i];
-            let mut j = i;
-            while j > 0 && cmp_tlc_opt_pin(s, cur, p, buf[j - 1], p)? == Ordering::Less {
-                buf[j] = buf[j - 1];
-                j -= 1;
-            }
-            buf[j] = cur;
-        }
-        return Ok(());
-    }
-    let mut aux = vec![0u64; n];
-    let mut width = 1usize;
-    while width < n {
-        let mut lo = 0usize;
-        while lo < n {
-            let mid = (lo + width).min(n);
-            let hi = (lo + 2 * width).min(n);
-            let (mut i, mut j, mut k) = (lo, mid, lo);
-            while i < mid && j < hi {
-                if cmp_tlc_opt_pin(s, buf[i], p, buf[j], p)? != Ordering::Greater {
-                    aux[k] = buf[i];
-                    i += 1;
-                } else {
-                    aux[k] = buf[j];
-                    j += 1;
-                }
-                k += 1;
-            }
-            if i < mid {
-                aux[k..hi].copy_from_slice(&buf[i..mid]);
-            } else if j < hi {
-                aux[k..hi].copy_from_slice(&buf[j..hi]);
-            }
-            buf[lo..hi].copy_from_slice(&aux[lo..hi]);
-            lo = hi;
-        }
-        width *= 2;
-    }
-    Ok(())
-}
-
-fn cmp_sets_permuted<M: AtomMap>(s: &StorePin<'_>, x: &[u64], pa: Option<&M>, y: &[u64], pb: Option<&M>) -> R<Ordering> {
-    let c = x.len().cmp(&y.len());
-    if c != Ordering::Equal || x.is_empty() {
-        return Ok(c);
-    }
-    let n = x.len();
-    if n == 1 {
-        return cmp_tlc_opt_pin(s, x[0], pa, y[0], pb);
-    }
-    let mut xs_inline = [0u64; 16];
-    let mut ys_inline = [0u64; 16];
-    let mut xs_heap = Vec::new();
-    let mut ys_heap = Vec::new();
-    let sx: &[u64] = if opt_is_identity(pa) {
-        x
-    } else if n <= 16 {
-        xs_inline[..n].copy_from_slice(x);
-        sort_handles_tlc(s, &mut xs_inline[..n], pa)?;
-        &xs_inline[..n]
-    } else {
-        xs_heap.extend_from_slice(x);
-        sort_handles_tlc(s, &mut xs_heap, pa)?;
-        &xs_heap
-    };
-    let sy: &[u64] = if opt_is_identity(pb) {
-        y
-    } else if n <= 16 {
-        ys_inline[..n].copy_from_slice(y);
-        sort_handles_tlc(s, &mut ys_inline[..n], pb)?;
-        &ys_inline[..n]
-    } else {
-        ys_heap.extend_from_slice(y);
-        sort_handles_tlc(s, &mut ys_heap, pb)?;
-        &ys_heap
-    };
-    for (&u, &v) in sx.iter().zip(sy.iter()) {
-        let c = cmp_tlc_opt_pin(s, u, pa, v, pb)?;
-        if c != Ordering::Equal {
-            return Ok(c);
-        }
-    }
-    Ok(Ordering::Equal)
-}
-
-fn cmp_set_interval_permuted<M: AtomMap>(s: &StorePin<'_>, es: &[u64], p: Option<&M>, lo: i64, hi: i64, set_left: bool) -> R<Ordering> {
-    let n = interval_len(lo, hi);
-    let c = if set_left { es.len().cmp(&n) } else { n.cmp(&es.len()) };
-    if c != Ordering::Equal || n == 0 {
-        return Ok(c);
-    }
-    let mut inline = [0u64; 16];
-    let mut heap = Vec::new();
-    let sorted: &[u64] = if opt_is_identity(p) {
-        es
-    } else if es.len() <= 16 {
-        inline[..es.len()].copy_from_slice(es);
-        sort_handles_tlc(s, &mut inline[..es.len()], p)?;
-        &inline[..es.len()]
-    } else {
-        heap.extend_from_slice(es);
-        sort_handles_tlc(s, &mut heap, p)?;
-        &heap
-    };
-    for (&h, v) in sorted.iter().zip(lo..=hi) {
-        let c = cmp_with_int_permuted(s, h, p, v, set_left)?;
-        if c != Ordering::Equal {
-            return Ok(c);
-        }
-    }
-    Ok(Ordering::Equal)
-}
-
-fn permute_thawed<M: AtomMap>(s: &StorePin<'_>, h: u64, p: Option<&M>) -> Value {
-    let v = s.thaw(h);
-    let Some(m) = p else {
-        return v;
-    };
-    if m.is_identity() {
-        return v;
-    }
-    tlx_value::ops::permute_shared(&v, &|atom| m.map_sym(atom).map(SymAtom::to_value)).ok().flatten().unwrap_or(v)
-}
-
-/// D-31 domain-key comparison under optional permutations `pa` and `pb`.
-fn domain_cmp_permuted<M: AtomMap>(s: &StorePin<'_>, a: u64, pa: Option<&M>, b: u64, pb: Option<&M>) -> Ordering {
-    let (ka, kb) = (comparison_kind(s, a), comparison_kind(s, b));
-    if ka != kb {
-        return ka.cmp(&kb);
-    }
-    cmp_tlc_opt_pin(s, a, pa, b, pb).unwrap_or_else(|_| permute_thawed(s, a, pa).cmp(&permute_thawed(s, b, pb)))
-}
-
-fn cmp_fns_permuted<M: AtomMap>(s: &StorePin<'_>, fx: StoreFn<'_>, pa: Option<&M>, fy: StoreFn<'_>, pb: Option<&M>) -> R<Ordering> {
-    match (fx, fy) {
-        (StoreFn::Tuple(t), StoreFn::Tuple(u)) => {
-            let c = t.len().cmp(&u.len());
-            if c != Ordering::Equal {
-                return Ok(c);
-            }
-            for (&a, &b) in t.iter().zip(u.iter()) {
-                let c = cmp_tlc_opt_pin(s, a, pa, b, pb)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (StoreFn::Record(r), StoreFn::Record(q)) => {
-            let c = r.len().cmp(&q.len());
-            if c != Ordering::Equal {
-                return Ok(c);
-            }
-            for (x, y) in r.iter().zip(q.iter()) {
-                let c = x.0.cmp(&y.0);
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            for (x, y) in r.iter().zip(q.iter()) {
-                let c = cmp_tlc_opt_pin(s, x.1, pa, y.1, pb)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (StoreFn::Record(r), StoreFn::Tuple([])) => Ok(r.len().cmp(&0)),
-        _ => {
-            let plan = FunctionComparison::new(fx.len(), fy.len(), matches!(fx, StoreFn::Tuple(_)), matches!(fy, StoreFn::Tuple(_)));
-            if plan.length_order != Ordering::Equal {
-                return Ok(plan.length_order);
-            }
-            let ord_x = match fx {
-                StoreFn::Fcn(kx, _) if !opt_is_identity(pa) => {
-                    let mut ord: Vec<usize> = (0..kx.len()).collect();
-                    ord.sort_unstable_by(|&i, &j| domain_cmp_permuted(s, kx[i], pa, kx[j], pa));
-                    Some(ord)
-                }
-                _ => None,
-            };
-            let ord_y = match fy {
-                StoreFn::Fcn(ky, _) if !opt_is_identity(pb) => {
-                    let mut ord: Vec<usize> = (0..ky.len()).collect();
-                    ord.sort_unstable_by(|&i, &j| domain_cmp_permuted(s, ky[i], pb, ky[j], pb));
-                    Some(ord)
-                }
-                _ => None,
-            };
-            let ix = |i: usize| ord_x.as_ref().map_or(i, |o| o[i]);
-            let iy = |i: usize| ord_y.as_ref().map_or(i, |o| o[i]);
-            // Record field names and Tuple indices never permute; only Fcn keys do.
-            let ka_map = if matches!(fx, StoreFn::Fcn(..)) { pa } else { None };
-            let kb_map = if matches!(fy, StoreFn::Fcn(..)) { pb } else { None };
-            for i in plan.domains {
-                let c = domain_cmp_permuted(s, fx.key(ix(i)), ka_map, fy.key(iy(i)), kb_map);
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            for i in plan.values {
-                let c = cmp_tlc_opt_pin(s, fx.val(ix(i)), pa, fy.val(iy(i)), pb)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-    }
+    cmp_tlc_mapped_pin(s, a, pa, b, pb, pa.eq_map(pb))
 }
 
 #[cfg(test)]
@@ -896,5 +530,120 @@ mod tests {
         let facts = handle_orbit_facts_pin(&pin, 1, h_bag, &is_moved);
         assert!(facts.orbit_cmp_safe && facts.has_moved);
         assert_eq!(handle_orbit_facts_pin(&pin, 1, h_bag, &is_moved), facts);
+    }
+
+    #[test]
+    fn cmp_tlc_pin_and_permuted_pin_parity_across_all_atom_maps_and_alias_record() {
+        let store = Store::new(usize::MAX);
+        let mut mv_keys = [Sym::new("pr_m1"), Sym::new("pr_m2")];
+        mv_keys.sort_unstable();
+        let mut str_keys = [Sym::new("pr_fa"), Sym::new("pr_fb")];
+        str_keys.sort_unstable();
+        let mv_atoms: Vec<SymAtom> = mv_keys.iter().copied().map(SymAtom::Model).collect();
+        let str_atoms: Vec<SymAtom> = str_keys.iter().copied().map(SymAtom::Str).collect();
+        let fg = FactorGroupSpec::new(&[&mv_atoms, &str_atoms]);
+
+        let m1 = Value::ModelValue(mv_keys[0]);
+        let m2 = Value::ModelValue(mv_keys[1]);
+        let fa = str_keys[0];
+        let fb = str_keys[1];
+        let big = Value::Int(1i64 << 61);
+
+        let rec = Value::record(vec![(fa, m1.clone()), (fb, m2.clone())]);
+        let alias_rec_fcn = Value::fcn_rcd_from_pairs(vec![(Value::Str(fa), m1.clone()), (Value::Str(fb), m2.clone())]).unwrap();
+        let alias_rec_swapped = Value::fcn_rcd_from_pairs(vec![(Value::Str(fa), m2.clone()), (Value::Str(fb), m1.clone())]).unwrap();
+        let mv_fcn = Value::fcn_rcd_from_pairs(vec![(m1.clone(), Value::Int(1)), (m2.clone(), Value::Int(2))]).unwrap();
+        let vals = vec![
+            m1.clone(),
+            m2.clone(),
+            mv("a_typed1"),
+            mv("a_typed2"),
+            mv("b_typed1"),
+            Value::Bool(false),
+            Value::Int(1),
+            big.clone(),
+            Value::Str(fa),
+            Value::Str(fb),
+            Value::Interval(1, 2),
+            Value::set_from(vec![Value::Int(1), Value::Int(2)]).unwrap(),
+            Value::set_from(vec![m1.clone(), m2.clone()]).unwrap(),
+            Value::set_from(vec![Value::Str(fa), Value::Str(fb)]).unwrap(),
+            Value::tuple(vec![]),
+            Value::empty_fcn(),
+            Value::tuple(vec![m1.clone(), Value::Int(2)]),
+            rec,
+            alias_rec_fcn,
+            alias_rec_swapped,
+            mv_fcn,
+        ];
+        let handles: Vec<u64> = vals.iter().map(|v| store.freeze(v).unwrap()).collect();
+
+        // 1. IdentityAtomMap and cmp_tlc_pin exact parity across all pairs.
+        let before_nodes = store.stats().nodes;
+        let pin = store.pin();
+        for (i, a) in vals.iter().enumerate() {
+            for (j, b) in vals.iter().enumerate() {
+                let want = order::cmp_tlc(a, b).ok();
+                assert_eq!(super::super::order::cmp_tlc_pin(&pin, handles[i], handles[j]).ok(), want, "cmp_tlc_pin: {a} vs {b}");
+                assert_eq!(
+                    cmp_tlc_permuted_pin(&pin, handles[i], &IdentityAtomMap, handles[j], &IdentityAtomMap).ok(),
+                    want,
+                    "IdentityAtomMap: {a} vs {b}"
+                );
+            }
+        }
+
+        // 2. FactorAtomMap swapping both ModelValue and Str (exercising Alias::Record keys).
+        let id_img = fg.identity_img();
+        let swap_mv = vec![1, 0, 0, 1];
+        let swap_str = vec![0, 1, 1, 0];
+        let swap_both = vec![1, 0, 1, 0];
+        let factor_imgs = [None, Some(id_img.as_slice()), Some(swap_mv.as_slice()), Some(swap_str.as_slice()), Some(swap_both.as_slice())];
+        for (i, a) in vals.iter().enumerate() {
+            for (j, b) in vals.iter().enumerate() {
+                for &ia in &factor_imgs {
+                    let pa = ia.map_or_else(|| FactorAtomMap::identity(&fg), |img| FactorAtomMap::new(&fg, img));
+                    let va = ia.map_or_else(|| a.clone(), |img| ops::permute(a, &|m| fg.map_atom(m, img).cloned()).unwrap());
+                    for &ib in &factor_imgs {
+                        let pb = ib.map_or_else(|| FactorAtomMap::identity(&fg), |img| FactorAtomMap::new(&fg, img));
+                        let vb = ib.map_or_else(|| b.clone(), |img| ops::permute(b, &|m| fg.map_atom(m, img).cloned()).unwrap());
+                        assert_eq!(
+                            cmp_tlc_permuted_pin(&pin, handles[i], &pa, handles[j], &pb).ok(),
+                            order::cmp_tlc(&va, &vb).ok(),
+                            "FactorAtomMap: {a} ({ia:?}) vs {b} ({ib:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. ExplicitAtomMap (identity, swap mv, swap str, and cross-kind Model <-> Str).
+        let exp_id = ExplicitAtomMap::identity();
+        let perm_mv: HashMap<SymAtom, Value> = HashMap::from([(mv_atoms[0], m2.clone()), (mv_atoms[1], m1.clone())]);
+        let perm_str: HashMap<SymAtom, Value> = HashMap::from([(str_atoms[0], Value::Str(fb)), (str_atoms[1], Value::Str(fa))]);
+        let perm_cross: HashMap<SymAtom, Value> = HashMap::from([(str_atoms[0], m1.clone()), (mv_atoms[0], Value::Str(fa))]);
+        let exp_maps = [
+            (&exp_id, None),
+            (&ExplicitAtomMap::try_from_perm(&perm_mv, 1).unwrap(), Some(&perm_mv)),
+            (&ExplicitAtomMap::try_from_perm(&perm_str, 2).unwrap(), Some(&perm_str)),
+            (&ExplicitAtomMap::try_from_perm(&perm_cross, 3).unwrap(), Some(&perm_cross)),
+        ];
+        for (i, a) in vals.iter().enumerate() {
+            for (j, b) in vals.iter().enumerate() {
+                for &(pa, ma) in &exp_maps {
+                    let va = ma.map_or_else(|| a.clone(), |m| ops::permute(a, &|k| m.get(&k).cloned()).unwrap());
+                    for &(pb, mb) in &exp_maps {
+                        let vb = mb.map_or_else(|| b.clone(), |m| ops::permute(b, &|k| m.get(&k).cloned()).unwrap());
+                        assert_eq!(
+                            cmp_tlc_permuted_pin(&pin, handles[i], pa, handles[j], pb).ok(),
+                            order::cmp_tlc(&va, &vb).ok(),
+                            "ExplicitAtomMap: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+        drop(pin);
+        assert_eq!(store.stats().nodes, before_nodes, "comparisons must allocate 0 store nodes");
     }
 }

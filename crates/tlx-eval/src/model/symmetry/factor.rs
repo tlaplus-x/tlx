@@ -2,13 +2,13 @@
 //! `prod_g Sym(K_g)`.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
 
 use tlx_base::partition::{FactorLayout, Partition, INLINE_KEYS};
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{DefKind, Expr, ExprKind, OpRef};
-use tlx_value::{ops, SymAtom, Value};
+use tlx_value::{ops, FactorGroupSpec, SymAtom, Value};
 
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
@@ -311,31 +311,23 @@ impl UnionFind {
     }
 }
 
-/// One full symmetric-group factor `Sym(K_g)` over `keys` sorted strictly
-/// ascending in TLC order (`SymAtom::cmp`).
-#[derive(Clone)]
-pub(super) struct Factor {
-    pub(super) keys: Vec<SymAtom>,
-    /// Pre-built atom values matching `keys` so `PermMap::get`
-    /// returns `&Value` with zero allocation.
-    pub(super) values: Vec<Value>,
-    /// Start offset of this factor in flat per-key arrays (`Partition`, tables).
-    pub(super) offset: usize,
-}
-
 /// A disjoint product of full symmetric groups `prod_g Sym(K_g)`.
 #[derive(Clone)]
 pub(super) struct FactorizedGroup {
-    pub(super) factors: Vec<Factor>,
-    /// Sorted by `sym.compact_key()` for fast lookup: `(sym_id, factor_idx, key_idx)`.
-    key_index: Vec<(u64, u16, u16)>,
-    min_id: u64,
-    max_id: u64,
-    pub(super) total_keys: usize,
+    pub(super) spec: Arc<FactorGroupSpec>,
     /// Exact group order `prod_g |K_g|!`, saturating at `u128::MAX`.
     pub(super) order: u128,
     /// Original presentation for exact TLC fallible-comparison walk order.
     fallback: FallbackOrder,
+}
+
+impl Deref for FactorizedGroup {
+    type Target = FactorGroupSpec;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.spec
+    }
 }
 
 impl FactorizedGroup {
@@ -348,27 +340,9 @@ impl FactorizedGroup {
         if let Some(keys) = raw_factors.iter().find(|keys| keys.len() > usize::from(u16::MAX)) {
             return Err(EvalError::new(format!("SYMMETRY factor has {} model values, exceeding the limit of 65535", keys.len())));
         }
-        let mut factors = Vec::with_capacity(raw_factors.len());
-        let mut key_index = Vec::new();
-        let mut offset = 0usize;
-        let mut order: u128 = 1;
-        for (g, keys) in raw_factors.into_iter().enumerate() {
-            debug_assert!(keys.len() >= 2);
-            for k in 2..=(keys.len() as u128) {
-                order = order.saturating_mul(k);
-            }
-            for (k, &s) in keys.iter().enumerate() {
-                key_index.push((s.compact_key(), g as u16, k as u16));
-            }
-            let values = keys.iter().copied().map(SymAtom::to_value).collect();
-            let len = keys.len();
-            factors.push(Factor { keys, values, offset });
-            offset += len;
-        }
-        key_index.sort_unstable_by_key(|&(id, _, _)| id);
-        let min_id = key_index.first().map_or(u64::MAX, |&(id, _, _)| id);
-        let max_id = key_index.last().map_or(0, |&(id, _, _)| id);
-        Ok(FactorizedGroup { factors, key_index, min_id, max_id, total_keys: offset, order, fallback })
+        let spec = Arc::new(FactorGroupSpec::from_factors(&raw_factors));
+        let order = spec.order();
+        Ok(FactorizedGroup { spec, order, fallback })
     }
 
     /// Encode a single `Perm` into this group's flat image table.
@@ -385,40 +359,8 @@ impl FactorizedGroup {
         img
     }
 
-    pub(super) fn identity_img(&self) -> Vec<u16> {
-        let mut img = vec![0u16; self.total_keys];
-        for f in &self.factors {
-            for i in 0..f.keys.len() {
-                img[f.offset + i] = i as u16;
-            }
-        }
-        img
-    }
-
     pub(super) fn set_fallback(&mut self, fallback: FallbackOrder) {
         self.fallback = fallback;
-    }
-
-    #[inline]
-    pub(super) fn lookup(&self, m: SymAtom) -> Option<(usize, usize)> {
-        let id = m.compact_key();
-        if id < self.min_id || id > self.max_id {
-            return None;
-        }
-        if self.key_index.len() <= 8 {
-            for &(k, g, ki) in &self.key_index {
-                if k == id {
-                    return Some((g as usize, ki as usize));
-                }
-                if k > id {
-                    return None;
-                }
-            }
-            return None;
-        }
-        let idx = self.key_index.binary_search_by_key(&id, |&(k, _, _)| k).ok()?;
-        let (_, g, k) = self.key_index[idx];
-        Some((g as usize, k as usize))
     }
 
     /// Materialize all `order - 1` non-identity `Perm`s in exact mixed-radix
@@ -756,17 +698,16 @@ fn lehmer_rank(img: &[u16]) -> usize {
 impl FactorLayout for FactorizedGroup {
     #[inline]
     fn total_keys(&self) -> usize {
-        self.total_keys
+        self.spec.total_keys()
     }
 
     #[inline]
     fn num_factors(&self) -> usize {
-        self.factors.len()
+        self.spec.num_factors()
     }
 
     #[inline]
     fn factor_range(&self, g: usize) -> (usize, usize) {
-        let f = &self.factors[g];
-        (f.offset, f.keys.len())
+        self.spec.factor_range(g)
     }
 }

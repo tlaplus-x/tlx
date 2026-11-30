@@ -8,6 +8,7 @@
 //! (cyclic, alternating, diagonal, non-bijective, or mixed model-value types)
 //! retain the explicit `Vec<FastPerm>` fallback.
 
+mod bag_cache;
 mod factor;
 mod refine;
 #[cfg(test)]
@@ -19,15 +20,20 @@ use std::sync::{Arc, OnceLock};
 
 use tlx_base::partition::{Partition, INLINE_KEYS};
 use tlx_value::order::{cmp_tlc, try_total_cmp};
-use tlx_value::{ops, ScalarsetLayout, Sym, SymAtom, Value};
+#[cfg(test)]
+use tlx_value::Sym;
+use tlx_value::{ops, ScalarsetLayout, SymAtom, Value};
 
 use crate::error::{EResult, EvalError};
 
+use bag_cache::{narrow_explicit_candidates, BagCache};
 pub(in crate::model) use factor::symmetry_group;
 use factor::{recognize_disjoint_factors, FactorizedGroup, FallbackOrder};
+#[cfg(test)]
+use refine::branch_general_value;
 use refine::{
-    branch_general_value, has_any_moved_atom, is_orbit_cmp_safe, is_orbit_cmp_safe_by, minimize_across_candidates, refine_deterministic,
-    DetOutcome, FactorScratch,
+    has_any_moved_atom, is_orbit_cmp_safe, is_orbit_cmp_safe_by, minimize_across_candidates, refine_deterministic, DetOutcome,
+    FactorScratch,
 };
 
 /// A permutation of model values: maps each moved model value to its image
@@ -176,12 +182,7 @@ impl<'a> PermMap<'a> {
         match self {
             PermMap::Id => None,
             PermMap::Fast(p) => p.get(m),
-            PermMap::Table(fg, img) => {
-                let (g, k) = fg.lookup(m)?;
-                let f = &fg.factors[g];
-                let t = img[f.offset + k] as usize;
-                (t != k).then_some(&f.values[t])
-            }
+            PermMap::Table(fg, img) => fg.map_atom(m, img),
         }
     }
 
@@ -619,7 +620,7 @@ impl Group {
     /// product of full symmetric groups `S_{n_1} x ... x S_{n_k}`.
     pub(super) fn symmetry_factors(&self) -> Option<Vec<&[SymAtom]>> {
         match &self.kind {
-            GroupKind::Factorized(fg) => Some(fg.factors.iter().map(|f| f.keys.as_slice()).collect()),
+            GroupKind::Factorized(fg) => Some(fg.factors.iter().map(|f| f.keys.as_ref()).collect()),
             _ => None,
         }
     }
@@ -674,8 +675,8 @@ impl Group {
         self.choose_perm(vals, order, CmpMode::Tlc, false)
     }
 
-    /// Like `least_perm`, with VIEW's fixed variable order enabling first-variable
-    /// record-key bag caching.
+    /// Like `least_perm`, with VIEW's fixed variable order enabling
+    /// record-key bag caching at any variable position.
     pub(super) fn least_view_perm(&self, vals: &mut StateVals, order: &[usize]) -> EResult<Option<ChosenPerm<'_>>> {
         self.choose_perm(vals, order, CmpMode::Tlc, true)
     }
@@ -763,7 +764,9 @@ impl Group {
     pub(super) fn least_perm_index(&self, vals: &mut StateVals, order: &[usize], cache_bags: bool) -> EResult<Option<usize>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Explicit { perms, moved, .. } => self.choose_explicit(perms, moved, vals, order, cache_bags),
+            GroupKind::Explicit { perms, moved, kind_preserving, .. } => {
+                self.choose_explicit(perms, moved, *kind_preserving, vals, order, cache_bags)
+            }
             GroupKind::Factorized(fg) => match self.choose_factorized(fg, vals, order, CmpMode::Tlc, cache_bags, |win| fg.rank_of(win))? {
                 FactorChoice::Done(rank) => Ok(rank.flatten()),
                 FactorChoice::FallbackOrdered => {
@@ -776,9 +779,9 @@ impl Group {
     fn choose_perm(&self, vals: &mut StateVals, order: &[usize], mode: CmpMode, cache_bags: bool) -> EResult<Option<ChosenPerm<'_>>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Explicit { perms, moved, .. } => {
+            GroupKind::Explicit { perms, moved, kind_preserving, .. } => {
                 debug_assert!(mode == CmpMode::Tlc);
-                Ok(self.choose_explicit(perms, moved, vals, order, cache_bags)?.map(|i| ChosenPerm::borrowed(&perms[i])))
+                Ok(self.choose_explicit(perms, moved, *kind_preserving, vals, order, cache_bags)?.map(|i| ChosenPerm::borrowed(&perms[i])))
             }
             GroupKind::Factorized(fg) => match self.choose_factorized(fg, vals, order, mode, cache_bags, |win| fg.to_chosen_perm(win))? {
                 FactorChoice::Done(p) => Ok(p),
@@ -807,19 +810,22 @@ impl Group {
 
             let mut cands: Option<Vec<Partition>> = None;
 
-            for (idx, &var) in order.iter().enumerate() {
+            for &var in order {
                 let layout = self.var_layout(var);
-                if let Some(cs) = &cands {
-                    if cs.len() == 1 && cs[0].is_complete() {
-                        break;
+                if let Some(cs) = &mut cands {
+                    if cs.len() == 1 {
+                        let only = cs.pop().unwrap();
+                        cands = None;
+                        *part = only;
+                    } else {
+                        let v = vals.get(var);
+                        if check_cmp_safe && !is_orbit_cmp_safe(v, layout, fg) {
+                            return Ok(FactorChoice::FallbackOrdered);
+                        }
+                        let next = minimize_across_candidates(fg, cands.take().unwrap(), v, layout, mode)?;
+                        cands = Some(next);
+                        continue;
                     }
-                    let v = vals.get(var);
-                    if check_cmp_safe && !is_orbit_cmp_safe(v, layout, fg) {
-                        return Ok(FactorChoice::FallbackOrdered);
-                    }
-                    let next = minimize_across_candidates(fg, cands.take().unwrap(), v, layout, mode)?;
-                    cands = Some(next);
-                    continue;
                 }
                 if part.is_complete() {
                     break;
@@ -829,14 +835,13 @@ impl Group {
                     return Ok(FactorChoice::FallbackOrdered);
                 }
                 if cache_bags
-                    && idx == 0
                     && mode == CmpMode::Tlc
                     && fg.order >= 6
                     && !layout.has_int_key()
                     && is_record_key_bag(v)
                     && has_any_moved_atom(v, layout, fg)
                 {
-                    let cached = bags.factor_candidates(self.id, fg, v)?;
+                    let cached = bags.factor_candidates(self.id, var, part, fg, v)?;
                     cands = Some(cached.to_vec());
                     continue;
                 }
@@ -879,6 +884,7 @@ impl Group {
         &self,
         perms: &[FastPerm],
         moved: &[u64],
+        kind_preserving: bool,
         vals: &mut StateVals,
         order: &[usize],
         cache_bags: bool,
@@ -888,30 +894,47 @@ impl Group {
             let LeastBuf { support, key, seen, orders, bags, .. } = &mut *b;
             support.clear();
             let dedup = !collect_support(moved, vals, order, self.var_layouts(), support);
-            if let Some((&first, rest)) = order.split_first() {
-                let v = vals.get(first);
-                if cache_bags && !dedup && perms.len() >= 5 && !self.var_layout(first).has_int_key() && is_record_key_bag(v) {
-                    let candidates = bags.explicit_candidates(self.id, perms, v)?;
-                    let mut best = candidates[0];
-                    orders.clear();
-                    orders.resize_with(vals.len(), || None);
-                    'candidate: for &pi in &candidates[1..] {
-                        let p = pi.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
-                        let q = best.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
-                        for &i in rest {
-                            let v = vals.get(i);
-                            match cmp_images_with_mode(CmpMode::Tlc, p, v, q, v, self.var_layout(i), &mut orders[i])? {
-                                Ordering::Greater => continue 'candidate,
-                                Ordering::Equal => {}
-                                Ordering::Less => {
-                                    best = pi;
-                                    orders.iter_mut().for_each(|o| *o = None);
-                                    continue 'candidate;
-                                }
-                            }
-                        }
+            if cache_bags && !dedup && kind_preserving && perms.len() >= 5 {
+                let is_moved = |a: SymAtom| moved.binary_search(&a.compact_key()).is_ok();
+                let bag_pos = order.iter().enumerate().find_map(|(pos, &var)| {
+                    let layout = self.var_layout(var);
+                    if layout.has_int_key() {
+                        return None;
                     }
-                    return Ok(best);
+                    let v = vals.get(var);
+                    (is_record_key_bag(v) && has_moved_atom_by(v, layout, &is_moved)).then_some((pos, var))
+                });
+                if let Some((pos, bag_var)) = bag_pos {
+                    // Candidate reordering across variables is only sound when every
+                    // variable in `order` is orbit-comparison-safe; otherwise an early
+                    // tying permutation could trigger a suffix comparison error in the
+                    // ordered walk that a later strictly-smaller bag winner would hide.
+                    if order.iter().all(|&var| is_orbit_cmp_safe_by(vals.get(var), self.var_layout(var), &is_moved)) {
+                        let prefix = &order[..pos];
+                        let suffix = &order[pos + 1..];
+                        let mut cands: Option<Vec<Option<usize>>> = None;
+                        for &var in prefix {
+                            let layout = self.var_layout(var);
+                            let v = vals.get(var);
+                            if !has_moved_atom_by(v, layout, &is_moved) {
+                                continue;
+                            }
+                            let next = match &cands {
+                                Some(cur) => narrow_explicit_candidates(perms, cur, v, layout)?,
+                                None => {
+                                    let all: Vec<Option<usize>> = std::iter::once(None).chain((0..perms.len()).map(Some)).collect();
+                                    narrow_explicit_candidates(perms, &all, v, layout)?
+                                }
+                            };
+                            if next.len() == 1 {
+                                return Ok(next[0]);
+                            }
+                            cands = Some(next);
+                        }
+                        let v = vals.get(bag_var);
+                        let candidates = bags.explicit_candidates(self.id, bag_var, cands.as_deref(), perms, v)?;
+                        return break_explicit_ties(self, perms, &candidates, vals, suffix, orders);
+                    }
                 }
             }
             seen.clear();
@@ -1107,148 +1130,42 @@ impl<'a> StateVals<'a> {
     }
 }
 
-/// Cached minimal candidates for a first-variable record-key bag under VIEW.
-enum BagCandidates {
-    Explicit(Arc<[Option<usize>]>),
-    Factorized(Arc<[Partition]>),
+/// Whether `v` contains any symmetry atom moved by `is_moved` (or is lazy).
+fn has_moved_atom_by(v: &Value, layout: &ScalarsetLayout, is_moved: &impl Fn(SymAtom) -> bool) -> bool {
+    tlx_value::orbit_cmp::has_any_moved_atom_with_layout(v, layout, is_moved)
 }
 
-struct BagEntry {
-    group: u64,
-    bag: Arc<[(Value, Value)]>,
-    candidates: BagCandidates,
-    bytes: usize,
-}
-
-#[derive(Default)]
-struct BagCache {
-    slots: Vec<Option<BagEntry>>,
-    bytes: usize,
-    published: tlx_runtime::cache_mem::Published,
-}
-
-impl BagCache {
-    const SLOTS: usize = 1024;
-
-    fn budget_and_slot(&mut self, group_id: u64, bag: &Arc<[(Value, Value)]>) -> (usize, usize) {
-        let budget = (tlx_runtime::cache_mem::share() / 8).min(4 << 20);
-        if self.bytes > budget {
-            self.slots.clear();
-            self.bytes = 0;
-            self.published.update(0);
-        }
-        let hash = tlx_base::hash::fmix64(Arc::as_ptr(bag) as *const () as usize as u64 ^ group_id.rotate_left(17));
-        let slot = hash as usize & (Self::SLOTS - 1);
-        (budget, slot)
+fn break_explicit_ties(
+    group: &Group,
+    perms: &[FastPerm],
+    candidates: &[Option<usize>],
+    vals: &mut StateVals,
+    suffix: &[usize],
+    orders: &mut Vec<Option<ImageOrder>>,
+) -> EResult<Option<usize>> {
+    let mut best = candidates[0];
+    if candidates.len() <= 1 || suffix.is_empty() {
+        return Ok(best);
     }
-
-    fn insert(&mut self, slot: usize, budget: usize, group_id: u64, bag: &Arc<[(Value, Value)]>, value: &Value, candidates: BagCandidates) {
-        let cand_bytes = match &candidates {
-            BagCandidates::Explicit(c) => std::mem::size_of_val(&**c),
-            BagCandidates::Factorized(c) => {
-                std::mem::size_of_val(&**c).saturating_add(c.iter().map(Partition::heap_bytes).fold(0usize, usize::saturating_add))
-            }
-        };
-        let bytes = retained_bytes(value, budget).saturating_add(cand_bytes);
-        let table_bytes = Self::SLOTS * std::mem::size_of::<Option<BagEntry>>();
-        if bytes.saturating_add(table_bytes) <= budget {
-            if self.slots.is_empty() {
-                self.slots.resize_with(Self::SLOTS, || None);
-                self.bytes = table_bytes;
-            }
-            let old = self.slots[slot].take().map_or(0, |e| e.bytes);
-            self.bytes -= old;
-            if self.bytes.saturating_add(bytes) > budget {
-                self.slots.iter_mut().for_each(|e| *e = None);
-                self.bytes = table_bytes;
-            }
-            self.slots[slot] = Some(BagEntry { group: group_id, bag: bag.clone(), candidates, bytes });
-            self.bytes += bytes;
-            self.published.update(self.bytes);
-        }
-    }
-
-    fn explicit_candidates(&mut self, group_id: u64, perms: &[FastPerm], value: &Value) -> EResult<Arc<[Option<usize>]>> {
-        let Value::Fcn(bag, _) = value else { unreachable!("record-key bag") };
-        let (budget, slot) = self.budget_and_slot(group_id, bag);
-        if let Some(Some(e)) = self.slots.get(slot) {
-            if e.group == group_id && Arc::ptr_eq(&e.bag, bag) {
-                if let BagCandidates::Explicit(c) = &e.candidates {
-                    return Ok(c.clone());
-                }
-            }
-        }
-        let mut candidates = vec![None];
-        let mut best = None;
-        let mut order = None;
-        for (i, p) in perms.iter().enumerate() {
-            let q = best.map_or(PermMap::Id, |bi: usize| PermMap::Fast(&perms[bi]));
-            match cmp_images_with_mode(CmpMode::Tlc, PermMap::Fast(p), value, q, value, &ScalarsetLayout::Plain, &mut order)? {
-                Ordering::Greater => {}
-                Ordering::Equal => candidates.push(Some(i)),
+    orders.clear();
+    orders.resize_with(vals.len(), || None);
+    'candidate: for &pi in &candidates[1..] {
+        let p = pi.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
+        let q = best.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
+        for &i in suffix {
+            let v = vals.get(i);
+            match cmp_images_with_mode(CmpMode::Tlc, p, v, q, v, group.var_layout(i), &mut orders[i])? {
+                Ordering::Greater => continue 'candidate,
+                Ordering::Equal => {}
                 Ordering::Less => {
-                    candidates.clear();
-                    candidates.push(Some(i));
-                    best = Some(i);
-                    order = None;
+                    best = pi;
+                    orders.iter_mut().for_each(|o| *o = None);
+                    continue 'candidate;
                 }
             }
         }
-        let candidates: Arc<[Option<usize>]> = candidates.into();
-        self.insert(slot, budget, group_id, bag, value, BagCandidates::Explicit(candidates.clone()));
-        Ok(candidates)
     }
-
-    fn factor_candidates(&mut self, group_id: u64, fg: &FactorizedGroup, value: &Value) -> EResult<Arc<[Partition]>> {
-        let Value::Fcn(bag, _) = value else { unreachable!("record-key bag") };
-        let (budget, slot) = self.budget_and_slot(group_id, bag);
-        if let Some(Some(e)) = self.slots.get(slot) {
-            if e.group == group_id && Arc::ptr_eq(&e.bag, bag) {
-                if let BagCandidates::Factorized(c) = &e.candidates {
-                    return Ok(c.clone());
-                }
-            }
-        }
-        let mut part = Partition::default();
-        part.reset(fg);
-        let parts = branch_general_value(fg, part, value, &ScalarsetLayout::Plain, CmpMode::Tlc)?;
-        let candidates: Arc<[Partition]> = parts.into();
-        self.insert(slot, budget, group_id, bag, value, BagCandidates::Factorized(candidates.clone()));
-        Ok(candidates)
-    }
-}
-
-fn retained_bytes(v: &Value, cap: usize) -> usize {
-    let mut bytes = std::mem::size_of::<Value>();
-    match v {
-        Value::Tuple(es) | Value::Set(es) => {
-            for e in es.iter() {
-                bytes = bytes.saturating_add(retained_bytes(e, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::Record(fs) => {
-            for (_, e) in fs.iter() {
-                bytes = bytes.saturating_add(std::mem::size_of::<Sym>() + retained_bytes(e, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::Fcn(ps, _) => {
-            for (k, v) in ps.iter() {
-                bytes = bytes.saturating_add(retained_bytes(k, cap)).saturating_add(retained_bytes(v, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::LazySet(_) | Value::LazyFcn(_) => return cap.saturating_add(1),
-        _ => {}
-    }
-    bytes
+    Ok(best)
 }
 
 #[derive(Default)]

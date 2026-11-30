@@ -376,5 +376,20 @@ mod tests {
         });
         assert!(res.is_continue());
         assert_eq!(seen, vec![SymAtom::Str(key_sym), SymAtom::Int(1), SymAtom::Str(ts_sym)]);
+
+        // Unchanged values share without rebuilding (`None`), while record-layout `Fcn`
+        // and `Union`-wrapped `LazySet` follow the unified layout policy cleanly.
+        assert_eq!(crate::ops::permute_shared(&rec, &lookup).unwrap(), None);
+        assert_eq!(
+            crate::ops::permute_shared_with_layout(&fcn_as_rec, &rec_layout, &lookup).unwrap(),
+            Some(Value::Fcn(
+                std::sync::Arc::from(vec![(Value::Str(key_sym), Value::Int(2)), (Value::Str(ts_sym), Value::Int(99))]),
+                crate::FcnDom::Enumerated,
+            ))
+        );
+        let lazy_set = Value::LazySet(std::sync::Arc::new(crate::LazySet::Enum(vec![Value::Int(1)])));
+        let union_set =
+            ScalarsetLayout::Union(Box::new([ScalarsetLayout::Set(Box::new(ScalarsetLayout::IntKey)), ScalarsetLayout::IntKey]));
+        assert_eq!(permute_with_layout(&lazy_set, &union_set, &lookup).unwrap(), Value::set_from(vec![Value::Int(2)]).unwrap(),);
     }
 }

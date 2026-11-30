@@ -17,6 +17,7 @@
 
 pub mod arith;
 pub mod error;
+pub mod factor_group;
 pub mod fingerprint;
 pub mod fmt;
 pub mod intern;
@@ -32,6 +33,7 @@ pub mod ser;
 pub mod value;
 
 pub use error::{ValueError, ValueErrorKind};
+pub use factor_group::{FactorDesc, FactorGroupSpec};
 pub use intern::Sym;
 pub use lazy::{CustomSet, LazyFcn, LazySet};
 pub use scalarset::ScalarsetLayout;

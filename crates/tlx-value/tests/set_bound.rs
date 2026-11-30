@@ -669,3 +669,28 @@ fn powerset_of_compositional_base_over_lazy_filter_reports_overflow_without_coll
         assert!(!e.to_string().contains("too many elements"), "{e}");
     }
 }
+
+#[test]
+fn sets_disjoint_respects_intersection_growth_limit() {
+    let _b = Bound::new(10);
+    // A literal of 11 distinct strings is valid (preallocated), while `S \cap S`
+    // grows a result set and fails on element 11 under `-maxSetSize 10`.
+    let eleven = Value::set_literal((0..11).map(|i| Value::str(&format!("s{i:02}"))).collect()).unwrap();
+    let ten_overlap = Value::set_literal((0..10).map(|i| Value::str(&format!("s{i:02}"))).chain([Value::str("other")]).collect()).unwrap();
+    let disjoint = Value::set_literal((11..22).map(|i| Value::str(&format!("s{i:02}"))).collect()).unwrap();
+
+    let Value::Set(a) = &eleven else { unreachable!() };
+    let Value::Set(b_ten) = &ten_overlap else { unreachable!() };
+    let Value::Set(b_disj) = &disjoint else { unreachable!() };
+
+    let err_disj = ops::sets_disjoint(a, a).unwrap_err().to_string();
+    let err_cap = ops::intersect(&eleven, &eleven).unwrap_err().to_string();
+    assert_eq!(err_disj, too_many(10));
+    assert_eq!(err_disj, err_cap);
+
+    // 10 common elements fit the growth limit; 0 common elements are disjoint.
+    assert!(!ops::sets_disjoint(a, b_ten).unwrap());
+    assert_ne!(ops::intersect(&eleven, &ten_overlap).unwrap(), Value::empty_set());
+    assert!(ops::sets_disjoint(a, b_disj).unwrap());
+    assert_eq!(ops::intersect(&eleven, &disjoint).unwrap(), Value::empty_set());
+}

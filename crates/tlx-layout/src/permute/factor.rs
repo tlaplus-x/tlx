@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tlx_base::partition::FactorLayout;
+pub use tlx_value::{FactorDesc, FactorGroupSpec};
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::explicit::{sort_elems, sort_entries};
@@ -16,120 +16,6 @@ use crate::layout::{
 };
 use crate::shape::{binom, FcnWitness};
 use crate::Shape;
-
-/// One full symmetric-group factor `Sym(K_g)` over `keys` sorted strictly
-/// ascending in TLC order (`SymAtom::cmp`).
-#[derive(Clone, Debug)]
-pub struct FactorDesc {
-    pub keys: Box<[SymAtom]>,
-    /// Pre-built `Value::ModelValue(k)` matching `keys` for zero-alloc lookup.
-    pub values: Box<[Value]>,
-    /// Start offset of this factor in flat per-key target-index tables (`img`).
-    pub offset: usize,
-}
-
-/// Read-only descriptor of a disjoint product `S_{n_1} x ... x S_{n_k}` used to
-/// compile and apply per-variable [`FactorPlan`]s without materializing `|G|`
-/// explicit permutation tables.
-#[derive(Clone, Debug)]
-pub struct FactorGroupSpec {
-    pub factors: Box<[FactorDesc]>,
-    /// Sorted by `sym.compact_key()`: `(sym_id, factor_idx, key_idx)`.
-    key_index: Box<[(u64, u16, u16)]>,
-    min_id: u64,
-    max_id: u64,
-    pub total_keys: usize,
-}
-
-impl FactorGroupSpec {
-    /// Build a factorized group descriptor from per-factor sorted `SymAtom` slices.
-    pub fn new(raw_factors: &[&[SymAtom]]) -> Self {
-        let mut factors = Vec::with_capacity(raw_factors.len());
-        let mut key_index = Vec::new();
-        let mut offset = 0usize;
-        for (g, &keys) in raw_factors.iter().enumerate() {
-            debug_assert!(keys.len() >= 2);
-            debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
-            for (k, &s) in keys.iter().enumerate() {
-                key_index.push((s.compact_key(), g as u16, k as u16));
-            }
-            let values: Box<[Value]> = keys.iter().copied().map(SymAtom::to_value).collect();
-            factors.push(FactorDesc { keys: keys.into(), values, offset });
-            offset += keys.len();
-        }
-        key_index.sort_unstable_by_key(|&(id, _, _)| id);
-        let min_id = key_index.first().map_or(u64::MAX, |&(id, _, _)| id);
-        let max_id = key_index.last().map_or(0, |&(id, _, _)| id);
-        Self { factors: factors.into(), key_index: key_index.into(), min_id, max_id, total_keys: offset }
-    }
-
-    #[inline]
-    pub fn lookup(&self, m: SymAtom) -> Option<(usize, usize)> {
-        let id = m.compact_key();
-        if id < self.min_id || id > self.max_id {
-            return None;
-        }
-        if self.key_index.len() <= 8 {
-            for &(k, g, ki) in self.key_index.iter() {
-                if k == id {
-                    return Some((g as usize, ki as usize));
-                }
-                if k > id {
-                    return None;
-                }
-            }
-            return None;
-        }
-        let idx = self.key_index.binary_search_by_key(&id, |&(k, _, _)| k).ok()?;
-        let (_, g, k) = self.key_index[idx];
-        Some((g as usize, k as usize))
-    }
-
-    /// Fill `dst[..self.total_keys]` with the identity target-index table.
-    #[inline]
-    pub fn fill_identity_img(&self, dst: &mut [u16]) {
-        for f in self.factors.iter() {
-            let off = f.offset;
-            for i in 0..f.keys.len() {
-                dst[off + i] = i as u16;
-            }
-        }
-    }
-
-    pub fn identity_img(&self) -> Vec<u16> {
-        let mut img = vec![0u16; self.total_keys];
-        self.fill_identity_img(&mut img);
-        img
-    }
-
-    /// Image of model value `m` under flat image table `img`, or `None` when
-    /// fixed (for `tlx_value::ops::permute_shared`).
-    #[inline]
-    pub fn map_atom(&self, m: SymAtom, img: &[u16]) -> Option<&Value> {
-        let (g, k) = self.lookup(m)?;
-        let f = &self.factors[g];
-        let t = img[f.offset + k] as usize;
-        (t != k).then_some(&f.values[t])
-    }
-}
-
-impl FactorLayout for FactorGroupSpec {
-    #[inline]
-    fn total_keys(&self) -> usize {
-        self.total_keys
-    }
-
-    #[inline]
-    fn num_factors(&self) -> usize {
-        self.factors.len()
-    }
-
-    #[inline]
-    fn factor_range(&self, g: usize) -> (usize, usize) {
-        let f = &self.factors[g];
-        (f.offset, f.keys.len())
-    }
-}
 
 /// Compiled atom-code mapping for `Shape::Atom(u)` under a [`FactorGroupSpec`].
 #[derive(Clone, Debug)]

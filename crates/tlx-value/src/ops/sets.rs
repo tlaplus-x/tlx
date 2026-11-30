@@ -372,6 +372,49 @@ pub fn intersect(s: &Value, t: &Value) -> Result<Value> {
     Ok(lazy(LazySet::Cap(s.clone(), t.clone())))
 }
 
+/// Allocation-free disjointness check for two normalized sorted `Value::Set`
+/// element slices (`a \cap b = {}`), preserving `ops::intersect`'s exact
+/// comparability errors and `-maxSetSize` growth limit.
+pub fn sets_disjoint(a: &[Value], b: &[Value]) -> Result<bool> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(true);
+    }
+    let limit = crate::limits::growth_limit();
+    // Fast O(|a| + |b|) two-pointer merge with O(1) early exit when:
+    // 1. `min(|a|, |b|) <= growth_limit()` so the intersection cannot exceed
+    //    `-maxSetSize`; and
+    // 2. Both slices start with the same non-ModelValue scalar kind (`Int`,
+    //    `Str`, or `Bool`). Since untyped `ModelValue`s sort strictly before
+    //    every non-model value, starting with `Int`/`Str`/`Bool` proves in O(1)
+    //    that every element of both normalized slices has that same scalar kind,
+    //    so `cmp_tlc` is a total order that cannot error regardless of probe order.
+    if (a.len().min(b.len()) as i64) <= limit
+        && matches!((&a[0], &b[0]), (Value::Int(_), Value::Int(_)) | (Value::Str(_), Value::Str(_)) | (Value::Bool(_), Value::Bool(_)))
+    {
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            match cmp_tlc(&a[i], &b[j])? {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => return Ok(false),
+            }
+        }
+        return Ok(true);
+    }
+    // General allocation-free fallback: preserves `ops::intersect`'s exact
+    // binary-search membership probe order and `-maxSetSize` growth-limit check.
+    let mut kept: i64 = 0;
+    for e in a {
+        if super::member::member_in_slice(e, b)? {
+            if kept >= limit {
+                return Err(crate::limits::too_many_elements());
+            }
+            kept += 1;
+        }
+    }
+    Ok(kept == 0)
+}
+
 /// `s \ t` (eager when `s` is an enumerated set / interval).
 ///
 /// Like TLC (`Reducible.diff`), `t` is only used through membership tests.
@@ -610,4 +653,76 @@ pub fn record_set(mut fields: Vec<(Sym, Value)>) -> Result<Value> {
 /// `lo..hi`
 pub fn interval(lo: i64, hi: i64) -> Value {
     Value::Interval(lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_of(vs: Vec<Value>) -> Value {
+        Value::set_from(vs).unwrap()
+    }
+
+    fn rec(a: Value, b: Value) -> Value {
+        Value::record(vec![(Sym::new("a"), a), (Sym::new("b"), b)])
+    }
+
+    fn assert_disjoint_matches_cap(s: &Value, t: &Value) {
+        let (Value::Set(a), Value::Set(b)) = (s, t) else { panic!("expected normalized sets") };
+        let got = sets_disjoint(a, b);
+        let want = intersect(s, t).map(|inter| inter == Value::empty_set());
+        assert_eq!(got.is_ok(), want.is_ok(), "error parity mismatch for {s} \\cap {t}: got={got:?}, want={want:?}");
+        if let (Ok(g), Ok(w)) = (got, want) {
+            assert_eq!(g, w, "value mismatch for {s} \\cap {t}");
+        }
+    }
+
+    #[test]
+    fn sets_disjoint_matches_intersect_empty_across_types_and_errors() {
+        let m1 = Value::model_value("dj_m1");
+        let m2 = Value::model_value("dj_m2");
+        let m3 = Value::model_value("dj_m3");
+        let ta1 = Value::model_value("a_dj1");
+        let ta2 = Value::model_value("a_dj2");
+        let tb1 = Value::model_value("b_dj1");
+
+        let sets = vec![
+            Value::empty_set(),
+            set_of(vec![Value::Int(1), Value::Int(3), Value::Int(5)]),
+            set_of(vec![Value::Int(2), Value::Int(4), Value::Int(6)]),
+            set_of(vec![Value::Int(1), Value::Int(2)]),
+            set_of(vec![Value::Int(5), Value::Int(7)]),
+            set_of(vec![m1.clone(), m2.clone()]),
+            set_of(vec![m2.clone(), m3.clone()]),
+            set_of(vec![m3.clone()]),
+            set_of(vec![ta1.clone(), ta2.clone()]),
+            set_of(vec![ta2.clone()]),
+            set_of(vec![tb1.clone()]),
+            set_of(vec![Value::str("alpha"), Value::str("gamma")]),
+            set_of(vec![Value::str("beta"), Value::str("delta")]),
+            set_of(vec![Value::str("gamma"), Value::str("zeta")]),
+            set_of(vec![rec(Value::Int(1), Value::str("x")), rec(Value::Int(3), Value::str("z"))]),
+            set_of(vec![rec(Value::Int(2), Value::str("y")), rec(Value::Int(3), Value::str("z"))]),
+            set_of(vec![rec(Value::Int(1), Value::str("x")), rec(Value::Int(2), Value::Int(9))]),
+            set_of(vec![rec(Value::Int(1), Value::str("x")), rec(Value::Int(2), Value::str("bad"))]),
+            // Untyped model value mixed with incomparable non-model values after a shared prefix:
+            set_of(vec![m1.clone(), Value::Int(1)]),
+            set_of(vec![m1.clone(), Value::str("x")]),
+            set_of(vec![m2.clone(), Value::str("x")]),
+            // Typed model value ordered before an untyped model value mixed with a non-model value
+            // (binary-search midpoint probe order differs from linear merge):
+            set_of(vec![Value::model_value("a_review")]),
+            set_of(vec![Value::model_value("reviewuntyped"), Value::Int(1)]),
+            set_of(vec![Value::model_value("a_review"), Value::model_value("reviewuntyped")]),
+            set_of(vec![Value::model_value("z_review")]),
+            set_of(vec![Value::Int(1)]),
+            set_of(vec![Value::Bool(false)]),
+        ];
+
+        for s in &sets {
+            for t in &sets {
+                assert_disjoint_matches_cap(s, t);
+            }
+        }
+    }
 }

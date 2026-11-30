@@ -177,7 +177,7 @@ fn nonidentity_bag_minima_are_decided_by_the_second_variable() {
     let (g, atoms) = explicit_group();
     let GroupKind::Explicit { perms, .. } = &g.kind else { unreachable!() };
     let net = bag(&[atoms[1], atoms[2], atoms[0]]);
-    let candidates = BagCache::default().explicit_candidates(g.id, perms, &net).unwrap();
+    let candidates = BagCache::default().explicit_candidates(g.id, 0, None, perms, &net).unwrap();
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(Option::is_some), "identity must lose on the first variable");
     let mut winners = Vec::new();
@@ -317,6 +317,109 @@ fn repeated_record_bag_reuses_permutation_comparisons() {
     fg.least_view_perm(&mut StateVals::Given(&vals2), &[0, 1, 2]).unwrap();
     let f_warm = CMP_CALLS.with(|n| n.get());
     assert!(f_warm * 3 < f_cold, "repeated bag comparisons (factorized): cold={f_cold}, warm={f_warm}");
+}
+
+#[test]
+fn bag_cache_accelerates_non_first_variable_positions() {
+    // S_4 over 4 servers: even after an earlier variable pins 1 atom (leaving 3! = 6
+    // permutations), the record-key bag at idx > 0 still benefits from BagCache.
+    let mut s4 = [Sym::new("bc_s0"), Sym::new("bc_s1"), Sym::new("bc_s2"), Sym::new("bc_s3")];
+    s4.sort_unstable();
+    let fg = Group::from_generators(adjacent_transpositions(&s4)).unwrap();
+    assert!(matches!(fg.kind, GroupKind::Factorized(_)));
+    let eg = Group::explicit(fg.symmetry_maps().to_vec());
+    let GroupKind::Explicit { perms, .. } = &eg.kind else { unreachable!() };
+
+    let field_src = Sym::new("src");
+    let field_dst = Sym::new("dst");
+    let net = Value::fcn_from_pairs(vec![
+        (Value::record(vec![(field_src, Value::ModelValue(s4[1])), (field_dst, Value::ModelValue(s4[2]))]), Value::Int(1)),
+        (Value::record(vec![(field_src, Value::ModelValue(s4[2])), (field_dst, Value::ModelValue(s4[3]))]), Value::Int(2)),
+        (Value::record(vec![(field_src, Value::ModelValue(s4[3])), (field_dst, Value::ModelValue(s4[1]))]), Value::Int(1)),
+    ])
+    .unwrap();
+    let all = Value::set_from(s4.iter().copied().map(Value::ModelValue).collect()).unwrap();
+
+    // 1. Bag at idx = 2 after invariant scalar and tuple prefix variables.
+    let order_inv = [0, 1, 2, 3, 4];
+    let inv_vals1 =
+        [Value::Int(7), Value::tuple(vec![Value::Bool(true), Value::Int(3)]), net.clone(), Value::ModelValue(s4[1]), all.clone()];
+    let inv_vals2 =
+        [Value::Int(7), Value::tuple(vec![Value::Bool(true), Value::Int(3)]), net.clone(), Value::ModelValue(s4[2]), all.clone()];
+
+    for (label, grp) in [("explicit", &eg), ("factorized", &fg)] {
+        CMP_CALLS.with(|n| n.set(0));
+        let p1 = grp.least_view_perm(&mut StateVals::Given(&inv_vals1), &order_inv).unwrap();
+        let cold = CMP_CALLS.with(|n| n.replace(0));
+        assert_eq!(apply_chosen(p1, &inv_vals1), brute_image(perms, &inv_vals1, &order_inv).unwrap(), "{label} inv cold");
+
+        let p2 = grp.least_view_perm(&mut StateVals::Given(&inv_vals2), &order_inv).unwrap();
+        let warm = CMP_CALLS.with(|n| n.get());
+        assert_eq!(apply_chosen(p2, &inv_vals2), brute_image(perms, &inv_vals2, &order_inv).unwrap(), "{label} inv warm");
+        assert!(warm * 3 < cold, "{label} bag at idx=2 after invariant prefix must hit cache: cold={cold}, warm={warm}");
+    }
+
+    // 2. Bag at idx = 1 AFTER a symmetry-moving `leader` variable that constrains the
+    //    partition / candidate subset: must hit cache when `(leader, bag)` repeats and
+    //    must NOT cross-contaminate when `leader` changes.
+    let order_moved = [0, 1, 2, 3];
+    let mov_a1 = [Value::ModelValue(s4[1]), net.clone(), Value::ModelValue(s4[2]), all.clone()];
+    let mov_a2 = [Value::ModelValue(s4[1]), net.clone(), Value::ModelValue(s4[3]), all.clone()];
+    let mov_b = [Value::ModelValue(s4[0]), net.clone(), Value::ModelValue(s4[3]), all.clone()];
+
+    for (label, grp) in [("explicit", &eg), ("factorized", &fg)] {
+        CMP_CALLS.with(|n| n.set(0));
+        let p1 = grp.least_view_perm(&mut StateVals::Given(&mov_a1), &order_moved).unwrap();
+        let cold = CMP_CALLS.with(|n| n.replace(0));
+        assert_eq!(apply_chosen(p1, &mov_a1), brute_image(perms, &mov_a1, &order_moved).unwrap(), "{label} moved cold");
+
+        let p2 = grp.least_view_perm(&mut StateVals::Given(&mov_a2), &order_moved).unwrap();
+        let warm = CMP_CALLS.with(|n| n.get());
+        assert_eq!(apply_chosen(p2, &mov_a2), brute_image(perms, &mov_a2, &order_moved).unwrap(), "{label} moved warm");
+        assert!(warm < cold, "{label} bag at idx=1 after moving prefix must hit cache: cold={cold}, warm={warm}");
+
+        // Changing `leader` with the exact same `net` Arc must compute the new constrained optimum.
+        let p3 = grp.least_view_perm(&mut StateVals::Given(&mov_b), &order_moved).unwrap();
+        assert_eq!(apply_chosen(p3, &mov_b), brute_image(perms, &mov_b, &order_moved).unwrap(), "{label} moved changed prefix");
+    }
+}
+
+#[test]
+fn view_bag_cache_preserves_suffix_comparison_error_on_explicit_group() {
+    let mut atoms = [Sym::new("d5_a0"), Sym::new("d5_a1"), Sym::new("d5_a2"), Sym::new("d5_a3"), Sym::new("d5_a4")];
+    atoms.sort_unstable();
+    let mk_perm = |img: [usize; 5]| -> Perm {
+        atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (i != img[i]).then_some((SymAtom::Model(s), Value::ModelValue(atoms[img[i]]))))
+            .collect()
+    };
+    let g = Group::from_generators(vec![mk_perm([4, 3, 2, 1, 0]), mk_perm([1, 2, 3, 4, 0])]).unwrap();
+    assert!(matches!(g.kind, GroupKind::Explicit { .. }));
+
+    let bag = Value::fcn_from_pairs(vec![(Value::record(vec![(Sym::new("src"), Value::ModelValue(atoms[2]))]), Value::Int(1))]).unwrap();
+    let suffix = Value::fcn_from_pairs(vec![
+        (Value::ModelValue(atoms[0]), Value::Int(0)),
+        (Value::ModelValue(atoms[1]), Value::Int(1)),
+        (Value::ModelValue(atoms[2]), Value::Int(0)),
+        (Value::ModelValue(atoms[3]), Value::Int(2)),
+        (Value::ModelValue(atoms[4]), Value::str("x")),
+    ])
+    .unwrap();
+
+    // Both with an invariant prefix (`TRUE`, bag at idx=1) and directly at idx=0,
+    // the reflection ties identity on the bag and fails comparing `0` with `"x"` in the suffix.
+    let vals = [Value::TRUE, bag, suffix];
+    for order in [&[0, 1, 2][..], &[1, 2][..]] {
+        let uncached = g.least_perm_index(&mut StateVals::Given(&vals), order, false).unwrap_err();
+        let cached = g.least_perm_index(&mut StateVals::Given(&vals), order, true).unwrap_err();
+        let view = g.least_view_perm(&mut StateVals::Given(&vals), order).err().expect("least_view_perm must error");
+        assert_eq!(cached.kind, uncached.kind);
+        assert_eq!(cached.message, uncached.message);
+        assert_eq!(view.kind, uncached.kind);
+        assert_eq!(view.message, uncached.message);
+    }
 }
 
 #[test]
