@@ -1,5 +1,10 @@
 use super::*;
 
+/// Word 0 of a pattern (the empty pattern sorts to no words).
+fn word0(b: &Bits) -> u64 {
+    b.words().first().copied().unwrap_or(0)
+}
+
 /// States are numbers; state atom 0: even; action atom 0: `t = s + 1`.
 struct Parity;
 
@@ -59,7 +64,7 @@ fn records_to_csr() {
         (0..g.degree(s))
             .map(|i| {
                 let (t, p) = g.edge_info(s, i);
-                (t, g.action_pats[p as usize][0])
+                (t, word0(&g.action_pats[p as usize]))
             })
             .collect::<Vec<_>>()
     };
@@ -68,7 +73,7 @@ fn records_to_csr() {
     // State 0: even, and its step to 1 increments; state 1: neither
     // (its steps go back; the stuttering one does not increment).
     assert!(matches!(g.state_pat, Ids::U8(_)));
-    let sp = |i: usize| g.state_pats[g.state_pat.get(i) as usize][0];
+    let sp = |i: usize| word0(&g.state_pats[g.state_pat.get(i) as usize]);
     assert_eq!((sp(0), sp(1)), (0b11, 0b00));
     // Patterns are stored once.
     assert_eq!(g.action_pats.len(), 2);
@@ -85,7 +90,7 @@ fn cut_steps_count_for_enabled() {
     assert!(g.tgt.is_empty());
     assert_eq!(g.degree(0), 1);
     assert_eq!(g.edge_info(0, 0).0, 0);
-    assert_eq!(g.state_pats[g.state_pat.get(0) as usize][0], 0b11);
+    assert_eq!(word0(&g.state_pats[g.state_pat.get(0) as usize]), 0b11);
 }
 
 #[test]
@@ -187,7 +192,7 @@ fn atoms_decided_by_actions() {
         (0..g.degree(s))
             .map(|i| {
                 let (t, p) = g.edge_info(s, i);
-                (t, g.action_pats[p as usize][0])
+                (t, word0(&g.action_pats[p as usize]))
             })
             .collect::<Vec<_>>()
     };
@@ -251,7 +256,7 @@ fn spilled_records_give_the_same_graph() {
         (&a.init, a.fps.as_slice(), &a.off, &a.tgt, &a.edge_pat, &a.state_pat, a.stutter),
         (&b.init, b.fps.as_slice(), &b.off, &b.tgt, &b.edge_pat, &b.state_pat, b.stutter)
     );
-    assert_eq!((a.state_pats, a.action_pats), (b.state_pats, b.action_pats));
+    assert_eq!((&a.state_pats, &a.action_pats), (&b.state_pats, &b.action_pats));
     spill.wait_for_writes();
     spill.wait_for_reads();
     assert!(spill.counters().read > 0 && spill.error().is_none());
@@ -306,7 +311,7 @@ fn varying_stutter_patterns_fall_back_to_explicit() {
     let g = build_mem(vec![w]).expect("complete");
     assert_eq!(g.stutter, Stutter::Explicit);
     assert_eq!(g.tgt, vec![1, 0, 0, 1]);
-    let stut_bit = |s: u32| g.action_pats[g.edge_info(s, g.degree(s) - 1).1 as usize][0];
+    let stut_bit = |s: u32| word0(&g.action_pats[g.edge_info(s, g.degree(s) - 1).1 as usize]);
     assert_eq!((stut_bit(0), stut_bit(1)), (1, 0));
 }
 
@@ -473,7 +478,7 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
         let disk = build(vec![w], &spill, false, true).unwrap().expect("empty edges");
         assert!(disk.tgt.is_empty() && disk.edge_pat.is_empty());
         assert_eq!(disk.degree(0), 1);
-        assert_eq!(disk.state_pats[disk.state_pat.get(0) as usize][0], 0b11);
+        assert_eq!(word0(&disk.state_pats[disk.state_pat.get(0) as usize]), 0b11);
         drop(disk);
 
         let mk_partial = || {

@@ -37,8 +37,9 @@ impl Periodic {
     pub(super) fn check<M: Model>(&self, shared: &Shared<'_, M>) {
         self.next.store(self.expanded.load(Ordering::Relaxed).saturating_mul(2), Ordering::Relaxed);
         let budget = shared.opts.maxmem;
+        let Some(atoms) = shared.live_atoms else { return };
         let mut pre_edges = shared.live_pre_edges.lock();
-        if matches!(*pre_edges, PreEdges::Failed) {
+        if matches!(*pre_edges, PreEdges::Failed(_)) {
             return;
         }
         if matches!(*pre_edges, PreEdges::Pending) {
@@ -47,7 +48,6 @@ impl Periodic {
                 if budget != usize::MAX && crate::mem::live_base() >= budget {
                     return;
                 }
-                let atoms = shared.live_atoms.unwrap();
                 let t0 = Instant::now();
                 let n = pre.iter().map(|p| p.len()).sum::<usize>();
                 match record_archived_live(shared, atoms, &pre) {
@@ -72,7 +72,7 @@ impl Periodic {
                         } else if e.is_store_full() {
                             shared.fail(Outcome::Error(e), NO_PARENT);
                         } else {
-                            *pre_edges = PreEdges::Failed;
+                            *pre_edges = PreEdges::Failed(e);
                         }
                         return;
                     }
@@ -114,7 +114,7 @@ impl Periodic {
             }
         };
         let guard = crate::mem::RssGuard::periodic(budget, base, graph.anon_bytes());
-        let input = shared.live_atoms.unwrap().live_input().unwrap();
+        let Some(input) = atoms.live_input() else { return };
         crate::stats::add_count("liveness: periodic checks", 1);
         match recorded::scan(&input, graph, shared.slots.len(), guard, &shared.opts.spill) {
             Ok(Some(witness)) => {

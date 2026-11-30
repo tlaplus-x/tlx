@@ -20,12 +20,12 @@
 //! and the same bits), so the liveness checker, which numbers its product
 //! nodes in BFS order from the initial states, finds the same counterexample.
 
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 use tlx_base::hash::{FpMap, Interner};
 
-pub use tlx_live::{Ids, Offsets, SliceBuf, Stutter};
+pub use tlx_live::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 
 use crate::io::{IoError, MappedArrayBuilder, MappedSlice, MappedWriter, Plain, Spill, SpillMode, SpillVec};
 use crate::model::{ErrorKind, ModelError};
@@ -262,31 +262,33 @@ impl ActionMasks {
     }
 }
 
-/// The behavior graph recorded during a search, in CSR form.
+/// The behavior graph recorded during a search: the CSR topology, state and
+/// action patterns (all owned by [`Csr`]), and the node fingerprints, which
+/// may be streamed to disk because only a counterexample lasso reads them.
 #[derive(Debug, Default)]
 pub struct LiveGraph {
-    /// The initial states (node ids), in the order they were generated.
-    pub init: Vec<u32>,
     /// The fingerprint of each node (in memory or streamed to disk).
     pub fps: Fps,
-    /// The explicit edges of node `i` are at positions `off[i]..off[i + 1]`.
-    pub off: Offsets,
-    /// The target of each explicit edge. The edges of a state are its
-    /// successors in the model in the order they were generated, followed by
-    /// the stuttering self-loop (stored explicitly only when `stutter` is
-    /// [`Stutter::Explicit`]).
-    pub tgt: SliceBuf<u32>,
-    /// The action-atom pattern (index into `action_pats`) of each explicit edge.
-    pub edge_pat: Ids,
-    /// The state-atom pattern (index into `state_pats`) of each node.
-    pub state_pat: Ids,
-    pub state_pats: Vec<Box<[u64]>>,
-    pub action_pats: Vec<Box<[u64]>>,
-    /// Whether each non-sink node's trailing stuttering self-loop is implicit.
-    pub stutter: Stutter,
+    /// The CSR graph: initial states, adjacency, interned atom patterns.
+    pub csr: Csr,
+}
+
+impl Deref for LiveGraph {
+    type Target = Csr;
+
+    fn deref(&self) -> &Csr {
+        &self.csr
+    }
+}
+
+impl DerefMut for LiveGraph {
+    fn deref_mut(&mut self) -> &mut Csr {
+        &mut self.csr
+    }
 }
 
 impl LiveGraph {
+    /// The number of nodes: one fingerprint each (equal to `Csr::len`).
     pub fn len(&self) -> usize {
         self.fps.len()
     }
@@ -295,64 +297,16 @@ impl LiveGraph {
         self.fps.is_empty()
     }
 
-    /// Action-pattern id of node `s`'s implicit trailing stuttering self-loop,
-    /// if any.
-    #[inline]
-    pub fn implicit_stutter(&self, s: u32) -> Option<u32> {
-        match self.stutter {
-            Stutter::Implicit { nodes, pat } if s < nodes => Some(pat),
-            _ => None,
-        }
-    }
-
-    /// Total number of logical edges (explicit plus implicit stuttering).
-    pub fn edge_count(&self) -> usize {
-        let extra = match self.stutter {
-            Stutter::Explicit => 0,
-            Stutter::Implicit { nodes, .. } => nodes as usize,
-        };
-        self.tgt.len() + extra
-    }
-
-    /// Logical out-degree of node `s` (including any implicit stuttering step).
-    #[inline]
-    pub fn degree(&self, s: u32) -> usize {
-        self.off.range(s as usize).len() + usize::from(self.implicit_stutter(s).is_some())
-    }
-
-    /// Edge `i` of node `s`: its target node id and action-pattern id.
-    #[inline]
-    pub fn edge_info(&self, s: u32, i: usize) -> (u32, u32) {
-        let r = self.off.range(s as usize);
-        let explicit = r.end - r.start;
-        if i < explicit {
-            let e = r.start + i;
-            (self.tgt[e], self.edge_pat.get(e))
-        } else {
-            debug_assert_eq!(i, explicit);
-            let pat = self.implicit_stutter(s).expect("edge index out of bounds");
-            (s, pat)
-        }
-    }
-
     /// Anonymous heap memory held (bytes; excludes disk-spilled `fps` and
     /// file-backed `SliceBuf::Mapped` edge arrays).
     pub fn anon_bytes(&self) -> usize {
-        let pats = |p: &Vec<Box<[u64]>>| p.capacity() * 16 + p.iter().map(|b| b.len() * 8).sum::<usize>();
-        self.init.capacity() * 4
-            + self.fps.bytes()
-            + self.off.bytes()
-            + self.tgt.anon_bytes()
-            + self.edge_pat.anon_bytes()
-            + self.state_pat.anon_bytes()
-            + pats(&self.state_pats)
-            + pats(&self.action_pats)
+        self.fps.bytes() + self.csr.anon_bytes()
     }
 
     /// File-backed mapped bytes held by `tgt`, `edge_pat`, and `state_pat`
     /// (`0` when fully in-memory).
     pub fn mapped_bytes(&self) -> usize {
-        self.tgt.mapped_bytes() + self.edge_pat.mapped_bytes() + self.state_pat.mapped_bytes()
+        self.csr.mapped_bytes()
     }
 
     /// The anonymous heap memory held (for `-stats` and `RssGuard`).
@@ -1044,16 +998,19 @@ pub(super) fn build_graph<S>(
     else {
         return Ok(None);
     };
+    let bits = |pats: Vec<Box<[u64]>>| pats.into_iter().map(Bits::from_boxed_words).collect();
     Ok(Some(LiveGraph {
-        init,
         fps,
-        off,
-        tgt,
-        edge_pat,
-        state_pat,
-        state_pats: states.pats.into_values(),
-        action_pats: actions.pats.into_values(),
-        stutter,
+        csr: Csr {
+            init,
+            off,
+            tgt,
+            edge_pat,
+            state_pat,
+            state_pats: bits(states.pats.into_values()),
+            action_pats: bits(actions.pats.into_values()),
+            stutter,
+        },
     }))
 }
 

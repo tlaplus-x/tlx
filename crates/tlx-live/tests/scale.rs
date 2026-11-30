@@ -445,10 +445,11 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     assert_eq!(dense_stats.parts, 2);
     assert!(dense_peak > n * 4, "expected promotion peak above dense table size ({}), got {dense_peak}", n * 4);
 
-    // Serial tight budget: below the transient `sparse + dense` promotion peak,
-    // above the final `Sparse` footprint. Promotion is declined cleanly and
-    // produces the exact same counterexample.
-    let tight = dense_peak - 300 * 1024;
+    // Serial tight budget: below the transient `sparse + dense` promotion peak
+    // but above every sparse-growth peak (a sparse resize now charges its own
+    // transient high-water mark). Promotion is declined cleanly and produces
+    // the exact same counterexample.
+    let tight = dense_peak - 64 * 1024;
     let mut declined = false;
     let mut sparse_peak = 0usize;
     let got_serial = check_lasso_csr_stats(
@@ -473,14 +474,22 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     assert!(sparse_peak < dense_peak, "sparse peak {sparse_peak} should be below dense promotion peak {dense_peak}");
     assert_eq!(got_serial, expected);
 
-    // Parallel execution with two parts: budget fits both parts in Sparse
+    // Parallel execution with two parts: budget fits both parts' sparse growth
     // concurrently and refuses concurrent promotion peaks without poisoning
     // sibling workers.
-    for limit in [tight, sparse_peak * 2 + 128 * 1024] {
-        let got_par = check_lasso_csr_stats(&csr, &prop, &[], 2, &mut |_, _, bytes| bytes <= limit, &mut CheckStats::default())
-            .expect("parallel sparse completion under tight budget")
-            .expect_err("same counterexample");
-        assert_eq!(got_par, expected);
+    let limit = sparse_peak * 2 + 256 * 1024;
+    let got_par = check_lasso_csr_stats(&csr, &prop, &[], 2, &mut |_, _, bytes| bytes <= limit, &mut CheckStats::default())
+        .expect("parallel sparse completion under tight budget")
+        .expect_err("same counterexample");
+    assert_eq!(got_par, expected);
+
+    // A budget that refuses the first mandatory sparse growth must stop the
+    // serial and the parallel search alike. A parallel refusal that only
+    // abandons one worker's part (without setting the shared stop flag) used
+    // to be reported as a completed search, i.e. as "property holds".
+    for threads in [1, 2] {
+        let refused = check_lasso_csr_stats(&csr, &prop, &[], threads, &mut |_, _, bytes| bytes <= 65_536, &mut CheckStats::default());
+        assert!(refused.is_err(), "{threads} workers: a refused mandatory growth must report Exhausted");
     }
 }
 

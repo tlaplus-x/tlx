@@ -108,9 +108,9 @@ fn compacted_metadata_sizes_and_gauge_accounting() {
             let key = (i, i % 17);
             best.insert_new(fp, key, pack_key(key));
         }
-        let buckets = (best.packed.capacity() + 1).next_power_of_two();
-        let expected_packed = buckets * (std::mem::size_of::<(u64, u64)>() + 1) + 16;
-        let old_unpacked = buckets * (std::mem::size_of::<(u64, Key)>() + 1) + 16;
+        let capacity = best.packed.capacity();
+        let expected_packed = tlx_base::hash::hash_table_bytes::<(u64, u64)>(capacity);
+        let old_unpacked = tlx_base::hash::hash_table_bytes::<(u64, Key)>(capacity);
         assert_eq!(best.bytes(), expected_packed);
         assert!(expected_packed < old_unpacked, "packed best shard must be strictly smaller than 16 B values");
         order.best_parts[s].set(order.gauge(), best.bytes());

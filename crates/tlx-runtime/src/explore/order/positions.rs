@@ -16,14 +16,10 @@ use crate::mem::{Gauge, Part};
 /// that parent lives in `Counts::overflow`.
 const COUNT_OVERFLOW: u32 = u32::MAX;
 
-/// std's Swiss table: power-of-two buckets, one control byte per bucket,
-/// and a control group. Include empty reserved buckets, not just entries.
+/// std's Swiss table: power-of-two buckets with a control byte each; its
+/// reported capacity already accounts for the 7/8 load factor.
 pub(super) fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
-    if map.capacity() == 0 {
-        return 0;
-    }
-    let buckets = (map.capacity() + 1).next_power_of_two();
-    buckets * (std::mem::size_of::<(K, V)>() + 1) + 16
+    tlx_base::hash::hash_table_bytes::<(K, V)>(map.capacity())
 }
 
 /// Charge allocations until their last owner releases them, including old

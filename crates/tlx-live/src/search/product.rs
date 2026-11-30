@@ -116,12 +116,31 @@ impl<'a, G: GraphView> Product<'a, G> {
     fn add<B: Budget + ?Sized>(&mut self, map: &mut NodeMap, s: u32, q: u32, parent: (u32, u32), dist: u32, budget: &mut B) -> Option<u32> {
         let id = self.st.len() as u32;
         let mut promoted = false;
-        let (w, fresh) = map.get_or_insert(s, self.info.slot[q as usize], id, |peak_map, cur_map| {
-            let ok = budget.try_peak(self.st.len(), self.tgt.len(), self.bytes_with_map(peak_map), self.bytes_with_map(cur_map));
-            promoted = ok;
-            ok
-        });
-        if promoted {
+        let (w, fresh, resized) = {
+            let product = &*self;
+            let mut growth = |peak_map: usize, cur_map: usize, promotion: bool| {
+                if promotion {
+                    // Speculative: declining it keeps the map sparse without
+                    // stopping the search.
+                    let ok = budget.try_peak(
+                        product.st.len(),
+                        product.tgt.len(),
+                        product.bytes_with_map(peak_map),
+                        product.bytes_with_map(cur_map),
+                    );
+                    promoted = ok;
+                    ok
+                } else {
+                    // Mandatory: the table must rehash to insert the node. A
+                    // refusal stops construction (and sets the shared stop flag
+                    // of a parallel search) instead of looking like a finished
+                    // part.
+                    budget.check(product.st.len(), product.tgt.len(), product.bytes_with_map(peak_map))
+                }
+            };
+            map.get_or_insert(s, self.info.slot[q as usize], id, &mut growth)?
+        };
+        if promoted || resized {
             budget.settle(self.bytes(map));
         }
         if fresh {

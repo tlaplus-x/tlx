@@ -433,7 +433,11 @@ fn live_graph_of<'m, M: Model>(
             drop(pre);
             edges.extend(recs);
         }
-        PreEdges::Pending | PreEdges::Failed => {
+        // The periodic check already tried (and failed) to record these
+        // states' edges: report its exact error instead of expanding the
+        // archived pre-resume states a second time.
+        PreEdges::Failed(e) => return Err(LiveStop::Atom(e)),
+        PreEdges::Pending => {
             if !pre.is_empty() {
                 let t0 = Instant::now();
                 let n = pre.iter().map(|p| p.len()).sum::<usize>();
@@ -482,4 +486,63 @@ enum LiveStop {
     Io(IoError),
     /// An atom failed on a state of the levels before the resume point.
     Atom(ModelError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::Task;
+
+    /// `live_graph_of` must not expand the archived pre-resume states when the
+    /// periodic check already failed to record their edges.
+    struct NoModel;
+
+    impl Model for NoModel {
+        type State = u32;
+        crate::model_without_checks!();
+        fn init_states(&self, _out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+            unreachable!("no state is generated")
+        }
+        fn successors(&self, _s: &u32, _out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+            unreachable!("no state is expanded")
+        }
+        fn fingerprint(&self, _s: &u32) -> u64 {
+            unreachable!("no state is fingerprinted")
+        }
+        fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+            unreachable!("no state is checked")
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, _s: &u32) -> String {
+            unreachable!("no state is rendered")
+        }
+    }
+
+    struct NoAtoms;
+
+    impl AtomBits<u32> for NoAtoms {
+        fn state(&self, _s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            panic!("archived pre states must not be re-evaluated at finish")
+        }
+        fn action(&self, _s: &u32, _t: &u32) -> Result<Vec<u64>, ModelError> {
+            panic!("archived pre edges must not be re-evaluated at finish")
+        }
+    }
+
+    #[test]
+    fn failed_pre_edges_surface_without_reevaluating_archived_states() {
+        let err = ModelError::new("atom failed during the periodic check");
+        let pre = vec![Pre::Tasks(vec![Task { state: 0u32, log: 0, depth: 0 }])];
+        let got = live_graph_of(&NoModel, &NoAtoms, Vec::new(), pre, PreEdges::Failed(err.clone()), 1, &Options::default(), false, &[]);
+        match got {
+            Err(LiveStop::Atom(e)) => assert_eq!(e, err, "the periodic check's error is reported once"),
+            Err(LiveStop::Io(_)) => panic!("expected the retained atom error, got an IO error"),
+            Ok(_) => panic!("expected the retained PreEdges error"),
+        }
+    }
 }
