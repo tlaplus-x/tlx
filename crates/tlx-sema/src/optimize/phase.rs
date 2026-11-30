@@ -10,6 +10,7 @@
 mod age;
 mod branch;
 mod cert;
+mod cfg_override;
 mod choose_sym;
 mod const_subst;
 mod domain;
@@ -60,14 +61,13 @@ pub(in crate::optimize::phase) use branch::{
     unchanged, variable, Branch, BranchBindings,
 };
 pub(in crate::optimize::phase) use cert::OpenCert;
-pub(in crate::optimize::phase) use const_subst::{
-    attach_const_subst_obligation, canonical_expr_repr, cfg_def_redirects, cfg_value_repr, resolve_const_subst_chain,
-    resolve_const_subst_name, resolve_const_subst_target, resolve_override_name, syntactic_expr_repr, AppliedOverride, CfgRedirects,
-    ConstSubstTarget, OverrideObligations,
+pub(in crate::optimize::phase) use cfg_override::{
+    cfg_def_redirects, resolve_const_subst_chain, resolve_const_subst_name, resolve_const_subst_target, resolve_override_name,
+    CfgOverrideResolver, CfgRedirects, ConstSubstTarget,
 };
 pub(in crate::optimize::phase) use hir_util::{
-    atom_nat, collect_unchanged_excluding, expr_alpha_eq, expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_local,
-    mentions_var, mentions_var_where, mentions_vars, ordinary_unchanged,
+    atom_nat, collect_unchanged_excluding, def_body, def_is_recursive, expr_alpha_eq, expr_alpha_eq_with_locals, expr_structurally_eq,
+    max_local, mentions_local, mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged,
 };
 pub(in crate::optimize::phase) use spec::{model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
 

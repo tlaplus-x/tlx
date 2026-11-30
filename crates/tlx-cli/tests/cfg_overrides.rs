@@ -275,7 +275,7 @@ Inv == \A n \in Nodes : state[n] <= Limit + 1
             .collect::<Vec<_>>()
             .join("\n");
         if tier != "baseline" {
-            assert!(cert.contains("def_subst_model_slice"), "{tier}: override obligation missing");
+            assert!(cert.contains("theorem certificate_with_overrides"), "{tier}: override obligation missing");
         }
     }
     let distinct = |tier: &str| {

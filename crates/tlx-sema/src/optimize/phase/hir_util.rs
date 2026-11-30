@@ -8,10 +8,12 @@
 //! them (for example the `independent` rules of the age, threshold and nested
 //! ordered emitters).
 
+use std::collections::HashSet;
+
 use super::domain::{Atom, Domains};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
-use crate::visit;
+use crate::{visit, Program};
 
 /// True for an `UNCHANGED` argument that is a bare variable or a tuple of such
 /// frames. Any computed expression makes `UNCHANGED` a guard rather than a
@@ -112,6 +114,71 @@ pub(in crate::optimize::phase) fn max_local(e: &Expr) -> u32 {
     max
 }
 
+/// First fresh `LocalId` strictly above both `program.locals` and every local
+/// referenced or bound inside `exprs`, preventing capture when re-normalizing
+/// an expression that already contains caller-allocated locals.
+pub(in crate::optimize::phase) fn next_fresh_local(program: &Program, exprs: &[Expr]) -> u32 {
+    exprs.iter().map(max_local).fold(program.locals.len() as u32, |acc, m| acc.max(m.saturating_add(1)))
+}
+
+/// Expand a definition's body into a single HIR expression (`DefKind::Fn`
+/// becomes `ExprKind::FnConstruct`), returning `None` for `DefKind::Pending`.
+pub(in crate::optimize::phase) fn def_body(d: &Def) -> Option<Expr> {
+    match &d.kind {
+        DefKind::Op(body) => Some(body.clone()),
+        DefKind::Fn { bounds, body } => Some(Expr::new(ExprKind::FnConstruct { bounds: bounds.clone(), body: body.clone() }, d.span)),
+        DefKind::Pending => None,
+    }
+}
+
+/// Visit every [`DefId`] referenced by `e` (direct calls, operator arguments,
+/// and `LET`-bound definitions).
+pub(in crate::optimize::phase) fn collect_def_callees(e: &Expr, f: &mut impl FnMut(DefId)) {
+    match &*e.kind {
+        ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => f(*d),
+        ExprKind::Let { defs, .. } => defs.iter().for_each(|d| f(*d)),
+        _ => {}
+    }
+    visit::children(e, &mut |c| collect_def_callees(c, f));
+}
+
+/// Whether `root` is (directly or transitively) recursive. Unresolved
+/// (`DefKind::Pending`) bodies and an exhausted work budget count as recursive
+/// so callers fail closed.
+pub(in crate::optimize::phase) fn def_is_recursive(program: &Program, root: DefId) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    let mut work = 10_000usize;
+    while let Some(d) = stack.pop() {
+        if work == 0 {
+            return true;
+        }
+        work -= 1;
+        let mut reaches_root = false;
+        let mut push_callee = |c: DefId| {
+            if c == root {
+                reaches_root = true;
+            } else if seen.insert(c) {
+                stack.push(c);
+            }
+        };
+        match &program.defs[d.idx()].kind {
+            DefKind::Op(body) => collect_def_callees(body, &mut push_callee),
+            DefKind::Fn { bounds, body } => {
+                for b in bounds {
+                    collect_def_callees(&b.set, &mut push_callee);
+                }
+                collect_def_callees(body, &mut push_callee);
+            }
+            DefKind::Pending => return true,
+        }
+        if reaches_root {
+            return true;
+        }
+    }
+    false
+}
+
 /// A natural-number scalar atom in `0..=i32::MAX`, if `domains` proves one.
 pub(in crate::optimize::phase) fn atom_nat(domains: &Domains, e: &Expr) -> Option<i128> {
     let Atom::Num(n) = domains.atom_value(e)? else { return None };
@@ -119,8 +186,8 @@ pub(in crate::optimize::phase) fn atom_nat(domains: &Domains, e: &Expr) -> Optio
 }
 
 /// Whether `a` and `b` are structurally identical over the scalar, tuple,
-/// set-enumeration, field, function-application and builtin applications that
-/// the threshold-counter passes compare.
+/// set-enumeration, field, function-application and builtin applications
+/// compared by the threshold-counter and `sym_norm` passes.
 pub(in crate::optimize::phase) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
     match (&*a.kind, &*b.kind) {
         (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
@@ -129,6 +196,7 @@ pub(in crate::optimize::phase) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bo
         (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
         (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
         (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+        (ExprKind::CfgLiteral(x), ExprKind::CfgLiteral(y)) => x == y,
         (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) | (ExprKind::SetEnum(xs), ExprKind::SetEnum(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| expr_structurally_eq(x, y))
         }
@@ -197,6 +265,7 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
         (ExprKind::Decimal(d1), ExprKind::Decimal(d2)) => d1 == d2,
         (ExprKind::Str(s1), ExprKind::Str(s2)) => s1 == s2,
         (ExprKind::Bool(b1), ExprKind::Bool(b2)) => b1 == b2,
+        (ExprKind::CfgLiteral(v1), ExprKind::CfgLiteral(v2)) => v1 == v2,
         (ExprKind::At, ExprKind::At) => true,
         (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => {
             f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, map, budget)
@@ -442,5 +511,40 @@ mod tests {
         assert!(expr_alpha_eq(&fn1, &fn2));
         assert!(!expr_alpha_eq(&local(1), &local(9)));
         assert!(expr_alpha_eq_with_locals(&local(1), &local(9), &[(LocalId(1), LocalId(9))]));
+    }
+
+    #[test]
+    fn def_is_recursive_detects_direct_mutual_fn_bound_and_let_cycles() {
+        let tla = r#"---- MODULE RecCheck ----
+EXTENDS Naturals
+VARIABLE x
+Leaf == 1
+RECURSIVE Direct(_)
+Direct(n) == IF n = 0 THEN 0 ELSE Direct(n - 1)
+RECURSIVE MutA(_), MutB(_)
+MutA(n) == IF n = 0 THEN 0 ELSE MutB(n - 1)
+MutB(n) == MutA(n)
+RECURSIVE ViaLet(_)
+ViaLet(n) == LET Helper == ViaLet(0) IN IF n = 0 THEN 0 ELSE Helper
+FnBound[a \in {Leaf}] == a
+RecFn[a \in {0}] == RecFn[0]
+Init == x = Leaf
+Next == x' = x
+====
+"#;
+        let dir = tlx_testkit::TempDir::with_spec("rec-check", tla, "INIT Init\nNEXT Next\n");
+        let mut p = Program::load(&dir.join("RecCheck.tla"), &[]).unwrap();
+        p.resolve_all_root();
+        let def_id = |name: &str| {
+            let Some(RootSymbol::Def(id)) = p.lookup_resolved_root(name) else { panic!("missing {name}") };
+            id
+        };
+        assert!(!def_is_recursive(&p, def_id("Leaf")));
+        assert!(!def_is_recursive(&p, def_id("FnBound")));
+        assert!(def_is_recursive(&p, def_id("Direct")));
+        assert!(def_is_recursive(&p, def_id("MutA")));
+        assert!(def_is_recursive(&p, def_id("MutB")));
+        assert!(def_is_recursive(&p, def_id("ViaLet")));
+        assert!(def_is_recursive(&p, def_id("RecFn")));
     }
 }

@@ -316,12 +316,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         raise RuntimeError(f"{path}: mismatched constSubstDeclared/constSubstExpanded declarations")
     has_def_declared = has_decl_line(gen_block, "def defSubstDeclared (i : Fin DefSubstCount) : String :=")
     has_def_canonical = has_decl_line(gen_block, "def defSubstAppliedCanonical (i : Fin DefSubstCount) : String :=")
-    has_def_applied = has_decl_line(gen_block, "def defSubstApplied (i : Fin DefSubstCount) : String :=")
-    has_def_model = has_decl_line(gen_block, "def defSubstModelHIR (i : Fin DefSubstCount) : String :=")
-    has_def_prefix = has_decl_line(gen_block, "def defSubstModelPrefix (i : Fin DefSubstCount) : String :=")
-    has_def_suffix = has_decl_line(gen_block, "def defSubstModelSuffix (i : Fin DefSubstCount) : String :=")
-    if len({has_def_declared, has_def_canonical, has_def_applied, has_def_model, has_def_prefix, has_def_suffix}) != 1:
-        raise RuntimeError(f"{path}: mismatched definition-override tables")
+    if has_def_declared != has_def_canonical:
+        raise RuntimeError(f"{path}: mismatched defSubstDeclared/defSubstAppliedCanonical declarations")
 
     theorems = THEOREMS | ({"runtime_key_equivalent"} if namespace in {"GeneratedOrdered", "GeneratedNested", "GeneratedLive"} else set())
     if namespace in {
@@ -365,12 +361,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"const_subst_bindings_match", "const_subst_sound"}
         if is_constrained:
             theorems |= {"const_subst_constrained_sound"}
-    if has_def_applied:
+    if has_def_declared:
         count = int(re.search(r"abbrev DefSubstCount : Nat := (\d+)", gen_block)[1])
         if count == 0:
             raise RuntimeError(f"{path}: empty override obligation")
-        theorems |= {f"def_subst_model_slice_{i}" for i in range(count)}
-        theorems |= {"def_subst_bindings_match", "certificate_with_overrides"}
+        theorems |= {"def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"}
+        if is_constrained:
+            theorems |= {"def_subst_constrained_sound"}
 
     axioms = check_positive(lean, path, namespace, theorems, lean_pool) if run_positive else None
     mutated_sources = []
@@ -762,20 +759,21 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: '  (hModel : sys (fun _ => eval "") = before sem) :',
                     "disconnected constant substitution model expansion",
                 )
-            if has_def_applied:
+            if has_def_declared:
                 for fn, label in (
                     ("defSubstDeclared", "mismatched declared override expansion"),
                     ("defSubstAppliedCanonical", "mismatched canonical applied expansion"),
-                    ("defSubstApplied", "mismatched applied override expansion"),
-                    ("defSubstModelHIR", "mismatched model formula record"),
-                    ("defSubstModelPrefix", "mismatched model formula prefix"),
-                    ("defSubstModelSuffix", "mismatched model formula suffix"),
                 ):
                     add_gen_decl_mutation(
                         rf'^(def {fn} \(i : Fin DefSubstCount\) : String :=\n(?:  .*\n)*?  *if i\.val = 0 then )"((?:[^"\\]|\\.)*)"( else "")$',
                         lambda m: f'{m.group(1)}"{m.group(2)}_mismatch"{m.group(3)}',
                         label,
                     )
+                add_gen_decl_mutation(
+                    r"^  \(hModel : sys \(fun i => eval \(defSubstAppliedCanonical i\)\) = before sem\) :$",
+                    lambda _: '  (hModel : sys (fun _ => eval "") = before sem) :',
+                    "disconnected definition override model expansion",
+                )
 
     return namespace, theorems, axioms, mutated_sources
 
@@ -936,7 +934,7 @@ def generate_default_certificates(tlx, workdir):
     missing = set(SUPPORTED_NAMESPACES) - covered
     if missing:
         raise RuntimeError(f"default certificate suite does not cover namespaces: {sorted(missing)}")
-    if not any("def defSubstApplied" in cert.read_text() for cert in generated):
+    if not any("def defSubstAppliedCanonical" in cert.read_text() for cert in generated):
         raise RuntimeError("default certificate suite does not exercise a .cfg override obligation")
     return generated
 

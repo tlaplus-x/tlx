@@ -195,13 +195,11 @@ equivariant symmetry lowering: the configured literal is spliced in at every use
 in the same obligation. State projections keep refusing `Def = value` bindings. A pure, non-recursive,
 arity-preserving definition override (`Timeout <- MCTimeout`, a parameterized
 `CONSTANT C(_, _) <- Def`, a chain, or a builtin definition) is applied by the certified lowering;
-every applied use site is recorded and located at its own occurrence inside the syntactic HIR of
-the normalized model formula (`defSubstModelHIR`, a bounded window around that occurrence);
-`def_subst_bindings_match` checks the declared expansion, the `rfl`-checked slices prove the
-decomposition, and the concrete system is guarded by their conjunction so
-`certificate`/`certificate_with_overrides` consume it. Recursive replacement
-targets and composed constrained emitters refuse overrides rather than emit an unguarded
-certificate. A `.cfg` set of `k`-subsets over a symmetric group may also mix key-free fixed atoms
+every applied use site is recorded as its alpha-canonical HIR (`defSubstAppliedCanonical`) and
+cross-checked against an independent `.cfg` re-derivation (`defSubstDeclared`), with
+`def_subst_bindings_match`, `def_subst_sound` / `def_subst_constrained_sound`, and
+`certificate_with_overrides` emitted structurally across standalone and composed constrained
+certificates alike. Recursive replacement targets stay refused. A `.cfg` set of `k`-subsets over a symmetric group may also mix key-free fixed atoms
 (`{{a1, a2, fa1}, {a1, a3, fa1}, {a2, a3, fa1}, {a1, a2, a3}}`): each fixed-atom stratum must be
 the exact union of the group's `k`-subsets, and the lowering emits
 `{Q \cup F : Q \in SUBSET G, |Q| \in K}` unions, so fixed atoms no longer force a plain

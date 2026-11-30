@@ -1,334 +1,22 @@
-//! `.cfg` substitution resolution (constants and definition overrides), the shared
-//! redirect table, the canonical/syntactic HIR writers, and the Lean obligations
-//! that connect declared substitutions to the generated model.
+//! Alpha-canonical HIR formatting and structured Lean obligation rendering for
+//! `.cfg` constant substitutions and definition/value/builtin overrides.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use tlx_front::cfg::{CfgValue, Config, ConstBinding};
+use tlx_front::cfg::{CfgValue, Config};
 
-use crate::hir::{Bound, BoundVars, ConstId, DefId, DefKind, ExceptKey, Expr, ExprKind, LocalId, OpRef, RootSymbol, Span};
-
-const MAX_REDIRECT_WORK: usize = 100_000;
-use crate::{builtins::Builtin as B, Program};
+use crate::hir::{Bound, BoundVars, ConstId, ExceptKey, Expr, ExprKind, LocalId};
+use crate::Program;
 
 use super::cert::OpenCert;
-
-/// Resolved target of a zero-arity `CONSTANT C <- target` `.cfg` substitution.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::optimize::phase) enum ConstSubstTarget {
-    PureBuiltin(B, Span),
-    Def(DefId),
-    Const(ConstId),
-}
-
-/// The `.cfg` definition overrides a certified normalization must apply,
-/// mirroring `bind_cfg` (`tlx-eval/src/interp/cfg.rs`): `F <- G` replaces every
-/// definition SANY represents by `F`'s node (the copies of an `INSTANCE`d
-/// module, but not an `I!F` entry node of its own, docs/compat.md D-23).
-///
-/// Every value is a *terminal* replacement: chains are followed the way
-/// `Interp::redirect_def` follows them, cycles are rejected, and the terminal
-/// definition's arity must equal the replaced definition's, so a call of the
-/// replaced operator can be spliced without changing arity. Returns `None` for
-/// any binding the certified path refuses: module-scoped overrides, unresolved
-/// symbols, arity mismatches, redirect cycles, or impure replacement bodies.
-pub(crate) struct CfgRedirects {
-    /// Root definitions replaced by `F <- G` (all copies SANY shares).
-    pub defs: HashMap<DefId, DefId>,
-    /// Builtin operators replaced through the root definition that carries
-    /// them. HIR references to such an operator are `ExprKind::Builtin` /
-    /// `OpRef::Builtin` nodes without a definition id, so the replacement has
-    /// to be applied by operator as well as by node.
-    pub builtins: HashMap<crate::builtins::Builtin, (DefId, DefId)>,
-    /// Zero-arity root definitions replaced by a configured literal
-    /// (`Def = value`), keyed by every copy the runtime binds. A zero-arity use
-    /// of such a definition evaluates to the literal, never to its source body.
-    pub values: HashMap<DefId, Arc<CfgValue>>,
-}
-
-impl CfgRedirects {
-    /// The configured literal a zero-arity use of `id` evaluates to, preferring
-    /// the definition itself over the terminal of a `<-` redirect the way
-    /// `Interp::call_def` (`tlx-eval/src/eval.rs`) looks it up, together with
-    /// the definition that carries the binding.
-    pub(super) fn value_of(&self, id: DefId) -> Option<(DefId, &Arc<CfgValue>)> {
-        if let Some(v) = self.values.get(&id) {
-            return Some((id, v));
-        }
-        let target = *self.defs.get(&id)?;
-        self.values.get(&target).map(|v| (target, v))
-    }
-
-    /// Whether a call of `id` runs a configured replacement instead of the
-    /// definition's own body, so a syntactic rewrite of that body (`CHOOSE` or
-    /// sum folds, opaque recursive walks) must not intercept it.
-    pub(super) fn replaces_body(&self, id: DefId) -> bool {
-        self.defs.contains_key(&id) || self.value_of(id).is_some()
-    }
-}
-
-/// DefIds called by an HIR expression (definitions, `LET` bodies, and operator
-/// arguments). Used to reject recursive replacement targets: the certified
-/// lowering never keeps a recursive override in the rule-IR model.
-fn collect_def_calls(e: &Expr, f: &mut impl FnMut(DefId)) {
-    match &*e.kind {
-        ExprKind::Apply { op: OpRef::Def(d), .. } => f(*d),
-        ExprKind::OpArg(OpRef::Def(d)) => f(*d),
-        ExprKind::Let { defs, .. } => defs.iter().for_each(|d| f(*d)),
-        _ => {}
-    }
-    crate::visit::children(e, &mut |c| collect_def_calls(c, f));
-}
-
-/// Whether `root` is (transitively) recursive. Unresolved bodies and an
-/// exhausted work budget count as recursive, so the caller fails closed.
-fn def_is_recursive(program: &Program, root: DefId) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    let mut work = 10_000usize;
-    while let Some(d) = stack.pop() {
-        if work == 0 {
-            return true;
-        }
-        work -= 1;
-        let def = match &program.defs[d.idx()].kind {
-            DefKind::Op(b) => b,
-            DefKind::Fn { bounds, body } => {
-                for b in bounds {
-                    let mut found = false;
-                    collect_def_calls(&b.set, &mut |c| {
-                        if c == root {
-                            found = true;
-                        }
-                    });
-                    if found {
-                        return true;
-                    }
-                }
-                body
-            }
-            DefKind::Pending => return true,
-        };
-        let mut callees = Vec::new();
-        collect_def_calls(def, &mut |c| callees.push(c));
-        for c in callees {
-            if c == root {
-                return true;
-            }
-            if seen.insert(c) {
-                stack.push(c);
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRedirects> {
-    use crate::builtins::Effect;
-    let mut raw: HashMap<DefId, DefId> = HashMap::new();
-    let mut builtin_raw: HashMap<crate::builtins::Builtin, (DefId, DefId)> = HashMap::new();
-    let mut values: HashMap<DefId, Arc<CfgValue>> = HashMap::new();
-    for b in &cfg.constants {
-        let ConstBinding::Subst { name, op, module } = b else { continue };
-        if module.is_some() {
-            return None;
-        }
-        let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
-        let Some(RootSymbol::Def(target)) = program.lookup_resolved_root(op) else { return None };
-        if let Some(op) = program.defs[lhs.idx()].builtin {
-            if builtin_raw.insert(op, (lhs, target)).is_some() {
-                return None;
-            }
-        }
-        for d in program.resolved_def_copies(lhs)? {
-            match raw.insert(d, target) {
-                // Two bindings of the same node must agree (`last wins` would
-                // hide the earlier body from this analysis).
-                Some(prev) if prev != target => return None,
-                _ => {}
-            }
-        }
-    }
-    // `Def = value`: the runtime binds the literal to the OpDefNode every copy
-    // shares (`bind_cfg` -> `bind_value`), so a zero-arity use evaluates to the
-    // literal instead of the source body. A definition bound both ways is
-    // ambiguous (`def_value` and `def_redirect` are separate maps in
-    // `bind_cfg`); the certified path refuses it rather than guess.
-    for b in &cfg.constants {
-        let ConstBinding::Value { name, value, module } = b else { continue };
-        if module.is_some() {
-            return None;
-        }
-        let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
-        // A standard-module builtin definition (`Nat`, `Int`, `EmptyBag`, ...)
-        // is referenced as `ExprKind::Builtin`, not `Apply{Def}`, so this
-        // lowering could not splice the literal in and would silently certify
-        // the un-overridden builtin. Refuse rather than certify the wrong model.
-        if program.defs[lhs.idx()].builtin.is_some() || !program.defs[lhs.idx()].params.is_empty() {
-            return None;
-        }
-        let value = Arc::new(value.clone());
-        for d in program.resolved_def_copies(lhs)? {
-            if raw.contains_key(&d) {
-                return None;
-            }
-            match values.insert(d, value.clone()) {
-                Some(prev) if *prev != *value => return None,
-                _ => {}
-            }
-        }
-    }
-    let mut out: HashMap<DefId, DefId> = HashMap::with_capacity(raw.len());
-    for &lhs in raw.keys() {
-        let mut cur = lhs;
-        let mut seen = vec![lhs];
-        while let Some(&next) = raw.get(&cur) {
-            if seen.contains(&next) {
-                return None;
-            }
-            seen.push(next);
-            cur = next;
-        }
-        let terminal = &program.defs[cur.idx()];
-        if terminal.params.len() != program.defs[lhs.idx()].params.len() {
-            return None;
-        }
-        if let Some(op) = terminal.builtin {
-            if op.metadata().effect != Effect::Pure {
-                return None;
-            }
-        }
-        out.insert(lhs, cur);
-    }
-    let resolved = CfgRedirects { defs: out, builtins: builtin_raw, values };
-    let mut budget = MAX_REDIRECT_WORK;
-    if !resolved.defs.values().all(|&target| super::sym_totality::def_is_pure(program, cfg, &resolved, target, &mut budget)) {
-        return None;
-    }
-    for (op, &(_, target)) in &resolved.builtins {
-        let arity = op.metadata().arity;
-        // A variadic builtin, or one used at a different arity, cannot be
-        // spliced for a call site without changing its meaning.
-        if arity < 0 || program.defs[target.idx()].params.len() != arity as usize {
-            return None;
-        }
-        if op.metadata().effect != Effect::Pure {
-            return None;
-        }
-    }
-    // A value-overridden body never runs, so only a redirect into a body that
-    // does run can reintroduce a recursive replacement target.
-    if resolved.defs.values().any(|&target| !resolved.values.contains_key(&target) && def_is_recursive(program, target)) {
-        return None;
-    }
-    Some(resolved)
-}
-
-/// Resolve the RHS symbol name of a `.cfg` `<-` substitution into something a
-/// normalizer can splice: a pure builtin, a non-`LET` root definition of any
-/// arity, or a zero-arity constant. Arity agreement with the replaced symbol is
-/// the caller's check; an operator itself is not a value here.
-pub(in crate::optimize::phase) fn resolve_override_name(program: &Program, target: &str) -> Option<ConstSubstTarget> {
-    match program.lookup_resolved_root(target)? {
-        RootSymbol::Def(did) => {
-            let d = &program.defs[did.idx()];
-            if program.def_is_let(did) {
-                return None;
-            }
-            if let Some(op) = d.builtin {
-                (op.metadata().effect == crate::builtins::Effect::Pure).then_some(ConstSubstTarget::PureBuiltin(op, d.span))
-            } else {
-                Some(ConstSubstTarget::Def(did))
-            }
-        }
-        RootSymbol::Const(other) if program.consts[other.idx()].arity == 0 => Some(ConstSubstTarget::Const(other)),
-        _ => None,
-    }
-}
-
-/// Resolve a `.cfg` substitution RHS symbol name into a pure zero-arity builtin,
-/// non-`LET` zero-arity root definition, or zero-arity constant.
-pub(in crate::optimize::phase) fn resolve_const_subst_name(program: &Program, target: &str) -> Option<ConstSubstTarget> {
-    match resolve_override_name(program, target)? {
-        ConstSubstTarget::Def(did) if !program.defs[did.idx()].params.is_empty() => None,
-        target => Some(target),
-    }
-}
-
-/// One `.cfg` definition or parameterized-constant override the normalizer
-/// actually applied while lowering: the replaced root name, its configured
-/// replacement name, the concrete argument tuple, the canonical HIR of the
-/// expansion (checked against the declaration), and the same expansion printed
-/// with local ids verbatim (so it can be located inside a normalized model
-/// formula and connected to the generated system).
-pub(in crate::optimize::phase) struct OverrideObligations<'a> {
-    pub applied: &'a [AppliedOverride],
-    pub model_hirs: &'a [String],
-}
-
-pub(in crate::optimize::phase) struct AppliedOverride {
-    pub name: String,
-    pub target: String,
-    pub args: Vec<Expr>,
-    pub applied: String,
-    pub applied_syntax: String,
-}
-
-/// Resolve a zero-arity constant's last `.cfg` substitution target.
-pub(in crate::optimize::phase) fn resolve_const_subst_target(program: &Program, cfg: &Config, c: ConstId) -> Option<ConstSubstTarget> {
-    if program.consts[c.idx()].arity != 0 {
-        return None;
-    }
-    let target = cfg.last_constant_subst(&program.consts[c.idx()].name)?;
-    resolve_const_subst_name(program, target)
-}
-
-/// Follow a chain of zero-arity `CONSTANT C <- C2 <- ...` substitutions until a
-/// terminal `PureBuiltin`, `Def`, or un-substituted `Const`, rejecting cycles.
-pub(in crate::optimize::phase) fn resolve_const_subst_chain(
-    program: &Program,
-    cfg: &Config,
-    c: ConstId,
-) -> Option<(Vec<ConstId>, ConstSubstTarget)> {
-    let mut seen = vec![c];
-    let mut cur = c;
-    loop {
-        match resolve_const_subst_target(program, cfg, cur)? {
-            ConstSubstTarget::Const(other) => {
-                if seen.contains(&other) {
-                    return None;
-                }
-                seen.push(other);
-                if cfg.last_constant_subst(&program.consts[other.idx()].name).is_some() {
-                    cur = other;
-                } else {
-                    return Some((seen, ConstSubstTarget::Const(other)));
-                }
-            }
-            terminal => return Some((seen, terminal)),
-        }
-    }
-}
+pub(crate) use super::cfg_override::cfg_def_redirects;
+use super::cfg_override::AppliedOverride;
 
 const MAX_CANON_WORK: usize = 100_000;
 const MAX_CANON_BYTES: usize = 1_000_000;
 const MAX_CANON_DEPTH: usize = 128;
 const MAX_CERT_CONST_SUBSTS: usize = 1024;
-/// Context bytes recorded around an applied override use site. The Lean
-/// certificate proves the decomposition of this window by `rfl`; a whole
-/// normalized model formula (megabytes for large specifications) is not
-/// something the kernel can elaborate as a string equality.
-const MAX_OVERRIDE_MODEL_WINDOW: usize = 400;
-
-/// The nearest `byte` index at or after `at` that is a character boundary.
-fn char_boundary(s: &str, at: usize) -> usize {
-    let mut at = at.min(s.len());
-    while at < s.len() && !s.is_char_boundary(at) {
-        at += 1;
-    }
-    at
-}
 
 struct CanonWriter<'a> {
     program: &'a Program,
@@ -336,11 +24,6 @@ struct CanonWriter<'a> {
     work: usize,
     max_bytes: usize,
     out: String,
-    /// Print local ids verbatim instead of alpha-renaming them. A normalized
-    /// model formula then contains the exact text of an expansion recorded at
-    /// an inner use site (same local ids), so a `++` decomposition can be
-    /// checked by `rfl`.
-    syntactic: bool,
 }
 
 impl<'a> CanonWriter<'a> {
@@ -360,14 +43,10 @@ impl<'a> CanonWriter<'a> {
         Some(())
     }
 
-    fn register_locals(&mut self, ls: &[LocalId], locals: &mut std::collections::HashMap<LocalId, usize>) -> Option<()> {
+    fn register_locals(&mut self, ls: &[LocalId], locals: &mut HashMap<LocalId, usize>) -> Option<()> {
         for (j, l) in ls.iter().enumerate() {
             if j > 0 {
                 self.push_char(',')?;
-            }
-            if self.syntactic {
-                self.push(&format!("Local({})", l.0))?;
-                continue;
             }
             let id = self.next_id;
             self.next_id += 1;
@@ -377,20 +56,7 @@ impl<'a> CanonWriter<'a> {
         Some(())
     }
 
-    fn fmt_opref(&mut self, op: &OpRef) -> Option<()> {
-        match op {
-            OpRef::Def(d) => self.push(&format!("Def({})", d.0)),
-            OpRef::Const(c) => self.push(&format!("Const({})", c.0)),
-            OpRef::Param(l) => self.push(&format!("Param({})", l.0)),
-            OpRef::Builtin(b) => self.push(&format!("Builtin({b:?})")),
-        }
-    }
-
-    fn fmt_opt_expr(&mut self, e: &Expr, locals: &mut std::collections::HashMap<LocalId, usize>, depth: usize) -> Option<()> {
-        self.fmt_expr(e, locals, depth)
-    }
-
-    fn fmt_bound_vars(&mut self, vars: &BoundVars, locals: &mut std::collections::HashMap<LocalId, usize>) -> Option<()> {
+    fn fmt_bound_vars(&mut self, vars: &BoundVars, locals: &mut HashMap<LocalId, usize>) -> Option<()> {
         let (tag, ls) = match vars {
             BoundVars::Many(ls) => ("Many(", ls.as_slice()),
             BoundVars::Tuple(ls) => ("Tuple(", ls.as_slice()),
@@ -400,7 +66,7 @@ impl<'a> CanonWriter<'a> {
         self.push_char(')')
     }
 
-    fn fmt_bounds(&mut self, bounds: &[Bound], locals: &mut std::collections::HashMap<LocalId, usize>, depth: usize) -> Option<()> {
+    fn fmt_bounds(&mut self, bounds: &[Bound], locals: &mut HashMap<LocalId, usize>, depth: usize) -> Option<()> {
         self.push_char('[')?;
         for (i, b) in bounds.iter().enumerate() {
             if i > 0 {
@@ -413,13 +79,7 @@ impl<'a> CanonWriter<'a> {
         self.push_char(']')
     }
 
-    fn fmt_expr_list(
-        &mut self,
-        tag: &str,
-        es: &[Expr],
-        locals: &mut std::collections::HashMap<LocalId, usize>,
-        depth: usize,
-    ) -> Option<()> {
+    fn fmt_expr_list(&mut self, tag: &str, es: &[Expr], locals: &mut HashMap<LocalId, usize>, depth: usize) -> Option<()> {
         self.push(tag)?;
         self.push_char('(')?;
         for (i, x) in es.iter().enumerate() {
@@ -431,13 +91,7 @@ impl<'a> CanonWriter<'a> {
         self.push_char(')')
     }
 
-    fn fmt_field_list(
-        &mut self,
-        tag: &str,
-        fs: &[(std::sync::Arc<str>, Expr)],
-        locals: &mut std::collections::HashMap<LocalId, usize>,
-        depth: usize,
-    ) -> Option<()> {
+    fn fmt_field_list(&mut self, tag: &str, fs: &[(Arc<str>, Expr)], locals: &mut HashMap<LocalId, usize>, depth: usize) -> Option<()> {
         self.push(tag)?;
         self.push_char('(')?;
         for (i, (k, v)) in fs.iter().enumerate() {
@@ -456,7 +110,7 @@ impl<'a> CanonWriter<'a> {
         prefix: &str,
         bounds: &[Bound],
         body: &Expr,
-        locals: &std::collections::HashMap<LocalId, usize>,
+        locals: &HashMap<LocalId, usize>,
         depth: usize,
     ) -> Option<()> {
         let mut inner = locals.clone();
@@ -471,7 +125,7 @@ impl<'a> CanonWriter<'a> {
         &mut self,
         base: &Expr,
         updates: &[(Vec<ExceptKey>, Expr)],
-        locals: &mut std::collections::HashMap<LocalId, usize>,
+        locals: &mut HashMap<LocalId, usize>,
         depth: usize,
     ) -> Option<()> {
         self.push("Except(")?;
@@ -500,7 +154,7 @@ impl<'a> CanonWriter<'a> {
         self.push_char(')')
     }
 
-    fn fmt_expr(&mut self, e: &Expr, locals: &mut std::collections::HashMap<LocalId, usize>, depth: usize) -> Option<()> {
+    fn fmt_expr(&mut self, e: &Expr, locals: &mut HashMap<LocalId, usize>, depth: usize) -> Option<()> {
         if self.work == 0 || depth >= MAX_CANON_DEPTH {
             return None;
         }
@@ -513,17 +167,12 @@ impl<'a> CanonWriter<'a> {
             ExprKind::Decimal(s) => self.push(&format!("Dec({s:?})")),
             ExprKind::Var(v) => self.push(&format!("Var({})", self.program.vars[v.idx()].name)),
             ExprKind::Const(c) => self.push(&format!("Const({})", self.program.consts[c.idx()].name)),
-            ExprKind::Local(l) => {
-                if self.syntactic {
-                    return self.push(&format!("Local({})", l.0));
-                }
-                match locals.get(l) {
-                    Some(&id) => self.push(&format!("Local({id})")),
-                    // An argument the caller expanded in its own scope: keep its
-                    // identity so distinct free arguments never canonicalize alike.
-                    None => self.push(&format!("Free({})", l.0)),
-                }
-            }
+            ExprKind::Local(l) => match locals.get(l) {
+                Some(&id) => self.push(&format!("Local({id})")),
+                // An argument the caller expanded in its own scope: keep its
+                // identity so distinct free arguments never canonicalize alike.
+                None => self.push(&format!("Free({})", l.0)),
+            },
             ExprKind::At => self.push("At"),
             ExprKind::And(es) => self.fmt_expr_list("And", es, locals, depth),
             ExprKind::Or(es) => self.fmt_expr_list("Or", es, locals, depth),
@@ -604,72 +253,6 @@ impl<'a> CanonWriter<'a> {
             ExprKind::Except { base, updates } => self.fmt_except(base, updates, locals, depth),
             ExprKind::BoxAction { action, sub } => self.fmt_expr_list("BoxAction", &[action.clone(), sub.clone()], locals, depth),
             ExprKind::AngleAction { action, sub } => self.fmt_expr_list("AngleAction", &[action.clone(), sub.clone()], locals, depth),
-            ExprKind::Apply { op, args } if self.syntactic => {
-                self.push("Apply(")?;
-                self.fmt_opref(op)?;
-                for a in args {
-                    self.push_char(',')?;
-                    self.fmt_expr(a, locals, depth + 1)?;
-                }
-                self.push_char(')')
-            }
-            ExprKind::OpArg(op) if self.syntactic => {
-                self.push("OpArg(")?;
-                self.fmt_opref(op)?;
-                self.push_char(')')
-            }
-            ExprKind::InstVar { slot, subst } if self.syntactic => {
-                self.push(&format!("InstVar({slot},"))?;
-                self.fmt_expr(subst, locals, depth + 1)?;
-                self.push_char(')')
-            }
-            ExprKind::Let { defs, body } if self.syntactic => {
-                self.push("Let([")?;
-                for (j, &d) in defs.iter().enumerate() {
-                    if j > 0 {
-                        self.push_char(',')?;
-                    }
-                    self.push(&format!("Def({}):", d.0))?;
-                    let def = &self.program.defs[d.idx()];
-                    match &def.kind {
-                        DefKind::Op(b) => self.fmt_opt_expr(b, locals, depth + 1)?,
-                        DefKind::Fn { bounds, body } => {
-                            self.push("Fn(")?;
-                            self.fmt_bounds(bounds, locals, depth + 1)?;
-                            self.push_char(',')?;
-                            self.fmt_expr(body, locals, depth + 1)?;
-                            self.push_char(')')?;
-                        }
-                        DefKind::Pending => return None,
-                    }
-                }
-                self.push("],")?;
-                self.fmt_expr(body, locals, depth + 1)?;
-                self.push_char(')')
-            }
-            ExprKind::QuantUnbounded { kind, vars, body } | ExprKind::TemporalQuant { kind, vars, body } if self.syntactic => {
-                self.push(&format!("Unbounded({kind:?},["))?;
-                for (j, l) in vars.iter().enumerate() {
-                    if j > 0 {
-                        self.push_char(',')?;
-                    }
-                    self.push(&format!("Local({})", l.0))?;
-                }
-                self.push("],")?;
-                self.fmt_expr(body, locals, depth + 1)?;
-                self.push_char(')')
-            }
-            ExprKind::Fairness { kind, sub, action, enabled } if self.syntactic => {
-                self.push(&format!("Fairness({kind:?},"))?;
-                self.fmt_expr(action, locals, depth + 1)?;
-                self.push_char(',')?;
-                self.fmt_expr(sub, locals, depth + 1)?;
-                if let Some(e) = enabled {
-                    self.push_char(',')?;
-                    self.fmt_expr(e, locals, depth + 1)?;
-                }
-                self.push_char(')')
-            }
             ExprKind::InstVar { .. }
             | ExprKind::Apply { .. }
             | ExprKind::OpArg(_)
@@ -682,12 +265,10 @@ impl<'a> CanonWriter<'a> {
 }
 
 /// Deterministic, span-free representation of a `.cfg` constant value: the text
-/// a [`crate::hir::ExprKind::CfgLiteral`] leaf contributes to the canonical and
-/// syntactic HIR of a normalized formula, and the declaration an independent
-/// re-derivation of a `.cfg` `Def = value` binding has to reproduce.
-pub(in crate::optimize::phase) fn cfg_value_repr(v: &tlx_front::cfg::CfgValue) -> String {
+/// a [`crate::hir::ExprKind::CfgLiteral`] leaf contributes to canonical HIR and
+/// the declaration an independent re-derivation of a `Def = value` binding reproduces.
+pub(super) fn cfg_value_repr(v: &CfgValue) -> String {
     use std::fmt::Write;
-    use tlx_front::cfg::CfgValue;
     fn write(out: &mut String, v: &CfgValue) {
         match v {
             CfgValue::Int(n) => write!(out, "Int({n})").unwrap(),
@@ -714,27 +295,16 @@ pub(in crate::optimize::phase) fn cfg_value_repr(v: &tlx_front::cfg::CfgValue) -
 }
 
 /// Alpha-canonical, span-free, bounded representation of a normalized HIR
-/// expression, used to connect declared `.cfg` constant substitutions to the
-/// exact normalized expansion spliced into an emitted certificate.
-pub(in crate::optimize::phase) fn canonical_expr_repr(program: &Program, e: &Expr) -> Option<String> {
+/// expression, used to connect declared `.cfg` substitutions/overrides to the
+/// exact normalized expansions recorded by the lowering.
+pub(super) fn canonical_expr_repr(program: &Program, e: &Expr) -> Option<String> {
     canonical_expr_repr_with_limits(program, e, MAX_CANON_WORK, MAX_CANON_BYTES)
 }
 
 fn canonical_expr_repr_with_limits(program: &Program, e: &Expr, work: usize, max_bytes: usize) -> Option<String> {
-    expr_repr_with_limits(program, e, work, max_bytes, false)
-}
-
-fn expr_repr_with_limits(program: &Program, e: &Expr, work: usize, max_bytes: usize, syntactic: bool) -> Option<String> {
-    let mut w = CanonWriter { program, next_id: 0, work, max_bytes, out: String::new(), syntactic };
-    w.fmt_expr(e, &mut std::collections::HashMap::new(), 0)?;
+    let mut w = CanonWriter { program, next_id: 0, work, max_bytes, out: String::new() };
+    w.fmt_expr(e, &mut HashMap::new(), 0)?;
     Some(w.out)
-}
-
-/// Span-free syntactic representation of a normalized HIR expression: local ids
-/// are printed verbatim, so the text of a subexpression recorded at an override
-/// use site occurs verbatim inside the normalized model formula that contains it.
-pub(in crate::optimize::phase) fn syntactic_expr_repr(program: &Program, e: &Expr) -> Option<String> {
-    expr_repr_with_limits(program, e, MAX_CANON_WORK, MAX_CANON_BYTES, true)
 }
 
 fn write_const_subst_tree(body: &mut String, vals: &[&str], lo: usize, hi: usize, indent: usize) {
@@ -757,276 +327,199 @@ fn write_const_subst_fn(body: &mut String, count: &str, fn_name: &str, vals: &[&
     write_const_subst_tree(body, vals, 0, vals.len(), 2);
 }
 
-/// When zero-arity `CONSTANT C <- target` substitutions were actually expanded
-/// by the normalizer into the emitted model, independently compute each declared
-/// binding's canonical HIR from `cfg` + `program`, verify it matches the
-/// normalizer's recorded expansion (failing closed `None` on any mismatch or
-/// unsupported binding count), append the Lean binding-agreement and
-/// premise-free certificate-lifting theorems, and close `TlxOptimization.<namespace>` once.
-pub(in crate::optimize::phase) fn attach_const_subst_obligation(
+fn write_subst_lifting_theorems(
+    body: &mut String,
+    prefix: &str,
+    val_ty: &str,
+    count: &str,
+    declared_fn: &str,
+    applied_fn: &str,
+    constrained: bool,
+) {
+    use std::fmt::Write;
+    writeln!(
+        body,
+        "theorem {prefix}_bindings_match :\n\
+         \x20 ∀ i : Fin {count}, {declared_fn} i = {applied_fn} i := by\n\
+         \x20 intro i; rfl\n\
+         theorem {prefix}_sound {{{val_ty} : Type}}\n\
+         \x20 (eval : String → {val_ty})\n\
+         \x20 (sys : (Fin {count} → {val_ty}) → System _)\n\
+         \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = before sem) :\n\
+         \x20 Certificate (sys (fun i => eval ({declared_fn} i))) (after sem) (project sem) :=\n\
+         \x20 const_subst_certificate sys (after sem) (project sem)\n\
+         \x20   (fun i => eval ({declared_fn} i))\n\
+         \x20   (fun i => eval ({applied_fn} i))\n\
+         \x20   (fun i => congrArg eval ({prefix}_bindings_match i))\n\
+         \x20   (hModel ▸ certificate sem)\n\
+         #print axioms {prefix}_bindings_match\n\
+         #print axioms {prefix}_sound"
+    )
+    .unwrap();
+    if constrained {
+        writeln!(
+            body,
+            "theorem {prefix}_constrained_sound {{{val_ty} : Type}}\n\
+             \x20 (eval : String → {val_ty})\n\
+             \x20 (sys : (Fin {count} → {val_ty}) → ConstrainedSystem _)\n\
+             \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = constrainedBefore sem) :\n\
+             \x20 ConstrainedCertificate (sys (fun i => eval ({declared_fn} i))) (constrainedAfter sem) (project sem) :=\n\
+             \x20 const_subst_constrained_certificate sys (constrainedAfter sem) (project sem)\n\
+             \x20   (fun i => eval ({declared_fn} i))\n\
+             \x20   (fun i => eval ({applied_fn} i))\n\
+             \x20   (fun i => congrArg eval ({prefix}_bindings_match i))\n\
+             \x20   (hModel ▸ constrained_certificate sem)\n\
+             #print axioms {prefix}_constrained_sound"
+        )
+        .unwrap();
+    }
+}
+
+struct OverrideRow {
+    name: String,
+    target: String,
+    args_key: Vec<String>,
+    declared: String,
+    applied_canonical: String,
+}
+
+fn validate_override_rows(
+    program: &Program,
+    applied_overrides: &[AppliedOverride],
+    declare_override: impl Fn(&str, &[Expr]) -> Option<String>,
+) -> Option<Vec<OverrideRow>> {
+    if applied_overrides.len() > MAX_CERT_CONST_SUBSTS {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(applied_overrides.len());
+    let mut seen: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    for o in applied_overrides {
+        let declared = declare_override(&o.name, &o.args)?;
+        if declared != o.applied || o.applied.is_empty() {
+            return None;
+        }
+        let args_key = o.args.iter().map(|a| canonical_expr_repr(program, a)).collect::<Option<Vec<_>>>()?;
+        if !seen.insert((o.name.clone(), args_key.clone())) {
+            continue;
+        }
+        rows.push(OverrideRow { name: o.name.clone(), target: o.target.clone(), args_key, declared, applied_canonical: o.applied.clone() });
+    }
+    rows.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.args_key.cmp(&b.args_key))
+            .then_with(|| a.applied_canonical.cmp(&b.applied_canonical))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Some(rows)
+}
+
+fn validate_const_subst_rows(
     program: &Program,
     cfg: &Config,
-    expanded_substs: &std::collections::BTreeMap<ConstId, String>,
-    overrides: &OverrideObligations<'_>,
+    expanded_substs: &BTreeMap<ConstId, String>,
+    declare: impl Fn(ConstId) -> Option<String>,
+) -> Option<Vec<(String, String, String, String)>> {
+    if expanded_substs.len() > MAX_CERT_CONST_SUBSTS {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(expanded_substs.len());
+    for (&cid, expanded_hir) in expanded_substs {
+        let name = program.consts[cid.idx()].name.to_string();
+        let target = cfg.last_constant_subst(&name)?.to_string();
+        let declared_hir = declare(cid)?;
+        if &declared_hir != expanded_hir {
+            return None;
+        }
+        entries.push((name, target, declared_hir, expanded_hir.clone()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
+}
+
+fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], constrained: bool) {
+    use std::fmt::Write;
+    writeln!(out, "abbrev DefSubstCount : Nat := {}", rows.len()).unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    let targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
+    let declared: Vec<&str> = rows.iter().map(|r| r.declared.as_str()).collect();
+    let applied: Vec<&str> = rows.iter().map(|r| r.applied_canonical.as_str()).collect();
+    write_const_subst_fn(out, "DefSubstCount", "defSubstName", &names);
+    write_const_subst_fn(out, "DefSubstCount", "defSubstTarget", &targets);
+    write_const_subst_fn(out, "DefSubstCount", "defSubstDeclared", &declared);
+    write_const_subst_fn(out, "DefSubstCount", "defSubstAppliedCanonical", &applied);
+    write_subst_lifting_theorems(out, "def_subst", "DefVal", "DefSubstCount", "defSubstDeclared", "defSubstAppliedCanonical", constrained);
+    out.push_str(
+        "theorem certificate_with_overrides :\n\
+         \x20 Certificate (before sem) (after sem) (project sem) ∧\n",
+    );
+    if constrained {
+        out.push_str("  ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) ∧\n");
+    }
+    out.push_str(
+        "  (∀ i : Fin DefSubstCount, defSubstDeclared i = defSubstAppliedCanonical i) :=\n\
+         \x20 ⟨certificate sem",
+    );
+    if constrained {
+        out.push_str(", constrained_certificate sem");
+    }
+    out.push_str(", def_subst_bindings_match⟩\n#print axioms certificate_with_overrides\n");
+}
+
+fn write_const_subst_obligations(out: &mut String, entries: &[(String, String, String, String)], constrained: bool) {
+    use std::fmt::Write;
+    writeln!(out, "abbrev ConstSubstCount : Nat := {}", entries.len()).unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+    let targets: Vec<&str> = entries.iter().map(|e| e.1.as_str()).collect();
+    let declared: Vec<&str> = entries.iter().map(|e| e.2.as_str()).collect();
+    let expanded: Vec<&str> = entries.iter().map(|e| e.3.as_str()).collect();
+    write_const_subst_fn(out, "ConstSubstCount", "constSubstConst", &names);
+    write_const_subst_fn(out, "ConstSubstCount", "constSubstTarget", &targets);
+    write_const_subst_fn(out, "ConstSubstCount", "constSubstDeclared", &declared);
+    write_const_subst_fn(out, "ConstSubstCount", "constSubstExpanded", &expanded);
+    write_subst_lifting_theorems(
+        out,
+        "const_subst",
+        "ConstVal",
+        "ConstSubstCount",
+        "constSubstDeclared",
+        "constSubstExpanded",
+        constrained,
+    );
+}
+
+/// Independently validate every recorded `.cfg` constant substitution and
+/// definition/value/builtin override against `cfg` + `program` (failing closed
+/// `None` on any mismatch, unresolved binding, or over-cap site count), append
+/// the structured Lean obligations via [`OpenCert::finish`], and close
+/// `TlxOptimization.<namespace>` once.
+pub(super) fn attach_const_subst_obligation(
+    program: &Program,
+    cfg: &Config,
+    expanded_substs: &BTreeMap<ConstId, String>,
+    applied_overrides: &[AppliedOverride],
     declare: impl Fn(ConstId) -> Option<String>,
     declare_override: impl Fn(&str, &[Expr]) -> Option<String>,
     cert: OpenCert,
 ) -> Option<String> {
-    use std::fmt::Write;
-    let OpenCert { mut body, namespace, constrained } = cert;
-    if expanded_substs.len() > MAX_CERT_CONST_SUBSTS || overrides.applied.len() > MAX_CERT_CONST_SUBSTS {
-        return None;
-    }
-    let model_hirs = overrides.model_hirs;
-    if !overrides.applied.is_empty() {
-        struct Row {
-            name: String,
-            target: String,
-            declared: String,
-            applied_canonical: String,
-            applied: String,
-            model: String,
-            prefix: String,
-            suffix: String,
+    let override_rows = validate_override_rows(program, applied_overrides, declare_override)?;
+    let const_rows = validate_const_subst_rows(program, cfg, expanded_substs, declare)?;
+    Some(cert.finish(|out, constrained| {
+        if !override_rows.is_empty() {
+            write_def_subst_obligations(out, &override_rows, constrained);
         }
-        // The expansion the lowering spliced must be the configured declaration
-        // (`def_subst_bindings_match`), and it must occur at its own use site in
-        // a normalized model formula. `defSubstModelHIR` is that formula; the
-        // guarded systems below consume `overrideGuard`, so a changed table
-        // changes the concrete system or breaks its proof.
-        let mut rows: Vec<Row> = Vec::new();
-        let mut seen: std::collections::BTreeSet<(String, Vec<String>)> = std::collections::BTreeSet::new();
-        let mut occurrences: std::collections::HashMap<(usize, String), usize> = std::collections::HashMap::new();
-        for o in overrides.applied {
-            let declared = declare_override(&o.name, &o.args)?;
-            if declared != o.applied || o.applied_syntax.is_empty() {
-                return None;
-            }
-            let key = (o.name.clone(), o.args.iter().map(|a| canonical_expr_repr(program, a)).collect::<Option<Vec<_>>>()?);
-            if !seen.insert(key) {
-                continue;
-            }
-            let (model, prefix, suffix) = model_hirs.iter().enumerate().find_map(|(mi, m)| {
-                let seen = occurrences.entry((mi, o.applied_syntax.clone())).or_insert(0);
-                let at = m.match_indices(o.applied_syntax.as_str()).nth(*seen).map(|(at, _)| at)?;
-                *seen += 1;
-                // Record the expansion inside a bounded window of the model
-                // formula: a whole normalized formula can be megabytes, and the
-                // `rfl` decomposition is checked by the Lean kernel, which
-                // cannot elaborate a multi-kilobyte string equality. The window
-                // still pins the exact use site, with up to
-                // `MAX_OVERRIDE_MODEL_WINDOW` bytes of context on each side.
-                let lo = char_boundary(m, at.saturating_sub(MAX_OVERRIDE_MODEL_WINDOW));
-                let hi = char_boundary(m, (at + o.applied_syntax.len() + MAX_OVERRIDE_MODEL_WINDOW).min(m.len()));
-                Some((m[lo..hi].to_string(), m[lo..at].to_string(), m[at + o.applied_syntax.len()..hi].to_string()))
-            })?;
-            rows.push(Row {
-                name: o.name.clone(),
-                target: o.target.clone(),
-                declared,
-                applied_canonical: o.applied.clone(),
-                applied: o.applied_syntax.clone(),
-                model,
-                prefix,
-                suffix,
-            });
+        if !const_rows.is_empty() {
+            write_const_subst_obligations(out, &const_rows, constrained);
         }
-        rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.applied.cmp(&b.applied)));
-        // A composed constrained certificate keeps separate stage systems; the
-        // guard would need one equality per stage. Refuse overrides there rather
-        // than emit an unguarded constrained certificate.
-        if constrained && body.contains("def constrainedIntermediate := ") {
-            return None;
-        }
-        let mut header = String::new();
-        header.push_str("set_option maxRecDepth 100000\n");
-        writeln!(header, "abbrev DefSubstCount : Nat := {}", rows.len()).unwrap();
-        write_const_subst_fn(&mut header, "DefSubstCount", "defSubstName", &rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>());
-        write_const_subst_fn(&mut header, "DefSubstCount", "defSubstTarget", &rows.iter().map(|r| r.target.as_str()).collect::<Vec<_>>());
-        write_const_subst_fn(
-            &mut header,
-            "DefSubstCount",
-            "defSubstDeclared",
-            &rows.iter().map(|r| r.declared.as_str()).collect::<Vec<_>>(),
-        );
-        write_const_subst_fn(
-            &mut header,
-            "DefSubstCount",
-            "defSubstAppliedCanonical",
-            &rows.iter().map(|r| r.applied_canonical.as_str()).collect::<Vec<_>>(),
-        );
-        write_const_subst_fn(&mut header, "DefSubstCount", "defSubstApplied", &rows.iter().map(|r| r.applied.as_str()).collect::<Vec<_>>());
-        write_const_subst_fn(&mut header, "DefSubstCount", "defSubstModelHIR", &rows.iter().map(|r| r.model.as_str()).collect::<Vec<_>>());
-        write_const_subst_fn(
-            &mut header,
-            "DefSubstCount",
-            "defSubstModelPrefix",
-            &rows.iter().map(|r| r.prefix.as_str()).collect::<Vec<_>>(),
-        );
-        write_const_subst_fn(
-            &mut header,
-            "DefSubstCount",
-            "defSubstModelSuffix",
-            &rows.iter().map(|r| r.suffix.as_str()).collect::<Vec<_>>(),
-        );
-        header.push_str(
-            "theorem def_subst_bindings_match :\n\
-             \x20 ∀ i : Fin DefSubstCount, defSubstDeclared i = defSubstAppliedCanonical i := by\n\
-             \x20 intro i; rfl\n\
-             def overrideEmpty (S : Type) : System S :=\n\
-             \x20 { initial := fun _ => False, next := fun _ _ => False, safe := fun _ => True }\n\
-             def overrideEmptyConstrained (S : Type) : ConstrainedSystem S :=\n\
-             \x20 { toSystem := overrideEmpty S, initSafe := fun _ => True, constraint := fun _ => True,\n\
-             \x20   actionConstraint := fun _ _ => True, actionSafe := fun _ _ => True }\n\
-             def overrideGuard : Prop :=\n",
-        );
-        for (i, _) in rows.iter().enumerate() {
-            let ix = format!("⟨{i}, by decide⟩");
-            writeln!(
-                header,
-                "  (defSubstDeclared {ix} = defSubstAppliedCanonical {ix}) ∧\n  (defSubstModelHIR {ix} = defSubstModelPrefix {ix} ++ defSubstApplied {ix} ++ defSubstModelSuffix {ix}){}",
-                if i + 1 < rows.len() { " ∧" } else { "" }
-            )
-            .unwrap();
-        }
-        for (i, _) in rows.iter().enumerate() {
-            let ix = format!("⟨{i}, by decide⟩");
-            writeln!(header, "set_option maxRecDepth 100000 in").unwrap();
-            writeln!(header, "theorem def_subst_model_slice_{i} :").unwrap();
-            writeln!(
-                header,
-                "  defSubstModelHIR {ix} = defSubstModelPrefix {ix} ++ defSubstApplied {ix} ++ defSubstModelSuffix {ix} := by"
-            )
-            .unwrap();
-            writeln!(header, "  rfl").unwrap();
-            writeln!(header, "#print axioms def_subst_model_slice_{i}").unwrap();
-        }
-        header.push_str("instance overrideGuardDecidable : Decidable overrideGuard := by\n  unfold overrideGuard\n  infer_instance\n");
-        header.push_str("set_option maxRecDepth 100000 in\ntheorem override_consistent : overrideGuard :=\n  ⟨");
-        for i in 0..rows.len() * 2 {
-            if i > 0 {
-                header.push_str(", ");
-            }
-            header.push_str("by rfl");
-        }
-        header.push_str("⟩\n#print axioms def_subst_bindings_match\n");
-        // Guard the ordinary concrete system, then rewrite its certificate.
-        let pos = body.find("def before := ")?;
-        body.insert_str(pos, &header);
-        let pos = body.find("def before := ")?;
-        let line_end = pos + body[pos..].find('\n')?;
-        let rhs = body[pos + "def before := ".len()..line_end].trim().to_string();
-        body.replace_range(
-            pos..line_end,
-            &format!("set_option maxRecDepth 100000 in\ndef before := if overrideGuard then {rhs} else overrideEmpty _"),
-        );
-        let before_key = "theorem certificate : Certificate (before sem) (after sem) (project sem) :=";
-        let header_at = body.find(before_key)?;
-        body.insert_str(header_at, "set_option maxRecDepth 100000 in\n");
-        let pos = body.find(before_key)? + before_key.len();
-        let next = body[pos..].find("\ntheorem ")? + pos;
-        let proof = body[pos..next].trim().to_string();
-        body.replace_range(
-            pos..next,
-            &format!(" by\n  have h : overrideGuard := override_consistent\n  unfold before\n  rw [ite_eq_left h]\n  exact {proof}\n"),
-        );
-        if constrained {
-            let key = "def constrainedBefore := ";
-            let pos = body.find(key)?;
-            let line_end = pos + body[pos..].find('\n')?;
-            let rhs = body[pos + key.len()..line_end].trim().to_string();
-            body.replace_range(
-                pos..line_end,
-                &format!("set_option maxRecDepth 100000 in\ndef constrainedBefore := if overrideGuard then {rhs} else overrideEmptyConstrained _"),
-            );
-            let before_key = "theorem constrained_certificate :\n  ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=";
-            let header_at = body.find(before_key)?;
-            body.insert_str(header_at, "set_option maxRecDepth 100000 in\n");
-            let pos = body.find(before_key)? + before_key.len();
-            let next = body[pos..].find("\ntheorem ")? + pos;
-            let proof = body[pos..next].trim().to_string();
-            body.replace_range(
-                pos..next,
-                &format!(" by\n  have h : overrideGuard := override_consistent\n  unfold constrainedBefore\n  rw [ite_eq_left h]\n  exact {proof}\n"),
-            );
-        }
-        body.push_str("set_option maxRecDepth 100000 in\ntheorem certificate_with_overrides :\n  Certificate (before sem) (after sem) (project sem) ∧\n");
-        if constrained {
-            body.push_str("  ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) ∧\n");
-        }
-        body.push_str("  overrideGuard :=\n  ⟨certificate sem");
-        if constrained {
-            body.push_str(", constrained_certificate sem");
-        }
-        body.push_str(", override_consistent⟩\n#print axioms certificate_with_overrides\n");
-    }
-    if !expanded_substs.is_empty() {
-        let mut entries: Vec<(String, String, String, String)> = Vec::with_capacity(expanded_substs.len());
-        for (&cid, expanded_hir) in expanded_substs {
-            let name = program.consts[cid.idx()].name.to_string();
-            let target = cfg.last_constant_subst(&name)?.to_string();
-            let declared_hir = declare(cid)?;
-            if &declared_hir != expanded_hir {
-                return None;
-            }
-            entries.push((name, target, declared_hir, expanded_hir.clone()));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-        writeln!(body, "abbrev ConstSubstCount : Nat := {}", entries.len()).unwrap();
-        let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
-        let targets: Vec<&str> = entries.iter().map(|e| e.1.as_str()).collect();
-        let declared: Vec<&str> = entries.iter().map(|e| e.2.as_str()).collect();
-        let expanded: Vec<&str> = entries.iter().map(|e| e.3.as_str()).collect();
-        write_const_subst_fn(&mut body, "ConstSubstCount", "constSubstConst", &names);
-        write_const_subst_fn(&mut body, "ConstSubstCount", "constSubstTarget", &targets);
-        write_const_subst_fn(&mut body, "ConstSubstCount", "constSubstDeclared", &declared);
-        write_const_subst_fn(&mut body, "ConstSubstCount", "constSubstExpanded", &expanded);
-        body.push_str(
-            "theorem const_subst_bindings_match :\n\
-             \x20 ∀ i : Fin ConstSubstCount, constSubstDeclared i = constSubstExpanded i := by\n\
-             \x20 intro i; rfl\n",
-        );
-        body.push_str(
-            "theorem const_subst_sound {ConstVal : Type}\n\
-             \x20 (eval : String → ConstVal)\n\
-             \x20 (sys : (Fin ConstSubstCount → ConstVal) → System _)\n\
-             \x20 (hModel : sys (fun i => eval (constSubstExpanded i)) = before sem) :\n\
-             \x20 Certificate (sys (fun i => eval (constSubstDeclared i))) (after sem) (project sem) :=\n\
-             \x20 const_subst_certificate sys (after sem) (project sem)\n\
-             \x20   (fun i => eval (constSubstDeclared i))\n\
-             \x20   (fun i => eval (constSubstExpanded i))\n\
-             \x20   (fun i => congrArg eval (const_subst_bindings_match i))\n\
-             \x20   (hModel ▸ certificate sem)\n\
-             #print axioms const_subst_bindings_match\n\
-             #print axioms const_subst_sound\n",
-        );
-        if constrained {
-            body.push_str(
-                "theorem const_subst_constrained_sound {ConstVal : Type}\n\
-                 \x20 (eval : String → ConstVal)\n\
-                 \x20 (sys : (Fin ConstSubstCount → ConstVal) → ConstrainedSystem _)\n\
-                 \x20 (hModel : sys (fun i => eval (constSubstExpanded i)) = constrainedBefore sem) :\n\
-                 \x20 ConstrainedCertificate (sys (fun i => eval (constSubstDeclared i))) (constrainedAfter sem) (project sem) :=\n\
-                 \x20 const_subst_constrained_certificate sys (constrainedAfter sem) (project sem)\n\
-                 \x20   (fun i => eval (constSubstDeclared i))\n\
-                 \x20   (fun i => eval (constSubstExpanded i))\n\
-                 \x20   (fun i => congrArg eval (const_subst_bindings_match i))\n\
-                 \x20   (hModel ▸ constrained_certificate sem)\n\
-                 #print axioms const_subst_constrained_sound\n",
-            );
-        }
-    }
-    writeln!(body, "end\nend TlxOptimization.{namespace}").unwrap();
-    Some(body)
+    }))
 }
 
 #[cfg(test)]
 mod const_subst_tests {
     use super::*;
-    use crate::hir::{DefKind, OpRef};
+    use crate::builtins::Builtin as B;
+    use crate::hir::{DefKind, OpRef, Span};
     use crate::optimize::phase::{normalize, SymNormalizer};
-    use std::collections::BTreeMap;
     use tlx_front::cfg::parse_cfg;
 
     #[test]
@@ -1045,7 +538,7 @@ mod const_subst_tests {
             &program,
             &cfg,
             &good,
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
             |_, _| None,
             dummy_cert.clone(),
@@ -1064,7 +557,7 @@ mod const_subst_tests {
             &program,
             &cfg,
             &good,
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
             |_, _| None,
             constrained_cert,
@@ -1079,10 +572,75 @@ mod const_subst_tests {
             &program,
             &cfg,
             &bad,
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
             |_, _| None,
             dummy_cert,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn attach_override_obligation_rejects_mismatched_and_over_cap_and_accepts_composed_constrained() {
+        let tla = "---- MODULE OverrideMismatch ----\nVARIABLE x\nOrig == 1\nRepl == 2\nInit == x = Orig\nNext == x' = x\n====\n";
+        let cfg_src = "INIT Init\nNEXT Next\nCONSTANT Orig <- Repl\n";
+        let dir = tlx_testkit::TempDir::with_spec("override-mismatch", tla, cfg_src);
+        let program = Program::load(&dir.join("OverrideMismatch.tla"), &[]).unwrap();
+        let cfg = parse_cfg(cfg_src).unwrap();
+        let composed_constrained = OpenCert::new_composed(
+            "namespace TlxOptimization.GeneratedFieldSymmetry\n".to_owned(),
+            "",
+            "GeneratedFieldSymmetry",
+            true,
+            "field",
+            "fieldProject",
+        );
+
+        let good_override = AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() };
+        let emitted = attach_const_subst_obligation(
+            &program,
+            &cfg,
+            &BTreeMap::new(),
+            std::slice::from_ref(&good_override),
+            |_| None,
+            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            composed_constrained.clone(),
+        )
+        .expect("composed constrained certificate with matching override must succeed");
+        assert!(emitted.contains("def constrainedIntermediate := (model sem).constrainedIntermediate"));
+        assert!(emitted.contains("theorem def_subst_bindings_match"));
+        assert!(emitted.contains("theorem def_subst_sound"));
+        assert!(emitted.contains("theorem def_subst_constrained_sound"));
+        assert!(emitted.contains("theorem certificate_with_overrides"));
+        assert!(!emitted.contains("defSubstModelHIR"));
+        assert!(!emitted.contains("def_subst_model_slice"));
+        assert!(emitted.ends_with("end\nend TlxOptimization.GeneratedFieldSymmetry\n"));
+
+        // Mismatched applied override (`Num(1)` vs declared `Num(2)`) MUST fail closed.
+        let bad_override = AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(1)".into() };
+        assert!(attach_const_subst_obligation(
+            &program,
+            &cfg,
+            &BTreeMap::new(),
+            &[bad_override],
+            |_| None,
+            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            composed_constrained.clone(),
+        )
+        .is_none());
+
+        // Over-cap override site list (`MAX_CERT_CONST_SUBSTS + 1`) MUST fail closed.
+        let over_cap: Vec<AppliedOverride> = (0..=MAX_CERT_CONST_SUBSTS)
+            .map(|_| AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() })
+            .collect();
+        assert!(attach_const_subst_obligation(
+            &program,
+            &cfg,
+            &BTreeMap::new(),
+            &over_cap,
+            |_| None,
+            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            composed_constrained,
         )
         .is_none());
     }
@@ -1136,7 +694,7 @@ Next == x' = x
             &program,
             &cm,
             &BTreeMap::from([(cid, repr_tuple.clone())]),
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
             |_, _| None,
             dummy_cert.clone(),
@@ -1146,7 +704,7 @@ Next == x' = x
             &program,
             &ct,
             &BTreeMap::from([(cid, repr_many.clone())]),
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &ct, c),
             |_, _| None,
             dummy_cert.clone(),
@@ -1160,7 +718,7 @@ Next == x' = x
             &program,
             &cm,
             &BTreeMap::from([(did, "SetEnum()".to_owned())]),
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
             |_, _| None,
             dummy_cert,
@@ -1267,7 +825,7 @@ Next == x' = x
             &program,
             &cfg,
             &at_cap,
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
             |_, _| None,
             cert.clone(),
@@ -1280,7 +838,7 @@ Next == x' = x
             &program,
             &cfg,
             &over_cap,
-            &OverrideObligations { applied: &[], model_hirs: &[] },
+            &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
             |_, _| None,
             cert,

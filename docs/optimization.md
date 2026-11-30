@@ -67,18 +67,15 @@ applies the pure, non-recursive, arity-preserving **definition overrides** the r
 `Def <- OtherDef` (including builtin definitions such as `Nat <- BoundedNat`), parameterized
 `CONSTANT C(_, ...) <- Def`, and chains `A <- B <- C` (resolved to the terminal definition, cycles
 refused). The opaque recursive dependency walk used by the projection rules follows the same
-redirects, so an override cannot hide a live variable. Each applied use site is recorded as a
-`defSubstApplied` expansion and located at its own occurrence in the syntactic HIR of the
-normalized model formula that the certificate lowers (`defSubstModelHIR`, with
-`defSubstModelPrefix`/`Suffix`): a bounded window of at most 400 bytes of context on each side,
-so the kernel's `rfl` check stays feasible for specifications whose normalized formulas are
-megabytes. Lean checks the declared-vs-applied equality
-(`def_subst_bindings_match`) and the exact `++` decomposition by `rfl`
-(`def_subst_model_slice_<i>`); the concrete system is guarded by their conjunction
-(`before := if overrideGuard then <model> else <empty>`) and `override_consistent` discharges the
-guard, so `certificate` and the generated `certificate_with_overrides` theorem consume the override
-records rather than sitting next to them. A declared expansion that the lowering did not apply, one
-that does not occur in the normalized model, or a recursive replacement target refuses
+redirects, so an override cannot hide a live variable. Each applied use site is recorded as an
+alpha-canonical `defSubstAppliedCanonical` expansion and cross-checked against an independent
+re-derivation from `.cfg` (`defSubstDeclared`): Lean checks their equality
+(`def_subst_bindings_match`), lifts both the ordinary and constrained certificates across the
+binding equality via `const_subst_certificate` / `const_subst_constrained_certificate`
+(`def_subst_sound` / `def_subst_constrained_sound`), and bundles them in
+`certificate_with_overrides` (including composed constrained certificates such as
+`GeneratedFieldSymmetry` and `GeneratedThresholdSymmetry`). A declared expansion that mismatches
+what the lowering applied, a cyclic override, or a recursive replacement target refuses
 certification. A zero-arity definition the configuration assigns a literal (`Def = value`) is
 lowered the same way by the equivariant symmetry emitter: the runtime binds the literal to the
 OpDefNode every copy shares, so the certified normalization splices it in as a configured-value
