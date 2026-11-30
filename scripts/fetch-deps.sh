@@ -30,6 +30,17 @@ deps() { python3 "$root/scripts/dependencies.py" "$@"; }
 mkdir -p third_party
 cd third_party
 
+# fetch_url URL FILE: download a URL into FILE, retrying transient failures.
+# GitHub serves release assets through a short-lived signed URL, so a request
+# can fail with HTTP 618 (jwt:expired) or a dropped connection and succeed on a
+# fresh attempt; retry those instead of failing the whole fetch (a sanitizers
+# run once died on 618 for the CommunityModules asset). --retry-all-errors
+# covers non-standard statuses such as 618 that --retry alone ignores.
+fetch_url() {
+  curl -sSfL --retry 5 --retry-all-errors --retry-delay 2 --retry-max-time 120 \
+    -o "$2" "$1"
+}
+
 # download URL FILE: stage in the target directory, require a non-empty body,
 # then publish with one rename; FILE is untouched unless the body is complete.
 download() {
@@ -37,7 +48,7 @@ download() {
   if [ -e "$file" ]; then return 0; fi
   mkdir -p "$(dirname "$file")"
   tmp="$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")"
-  if ! curl -sSfL -o "$tmp" "$url" || [ ! -s "$tmp" ]; then
+  if ! fetch_url "$url" "$tmp" || [ ! -s "$tmp" ]; then
     rm -f "$tmp"
     echo "fetch-deps: failed or empty download: $url" >&2
     return 1
@@ -74,7 +85,7 @@ tla2tools() {
   fi
   url="$(deps pin url)"
   tmp="$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")"
-  if ! curl -sSfL -o "$tmp" "$url" || [ ! -s "$tmp" ]; then
+  if ! fetch_url "$url" "$tmp" || [ ! -s "$tmp" ]; then
     rm -f "$tmp"
     echo "fetch-deps: failed or empty download: $url" >&2
     return 1
