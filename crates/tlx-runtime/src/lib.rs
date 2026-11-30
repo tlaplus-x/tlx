@@ -10,6 +10,7 @@ pub mod liveness;
 pub mod mem;
 pub mod model;
 pub mod queue;
+mod replay;
 pub mod simulate;
 mod size;
 pub mod stats;

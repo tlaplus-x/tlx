@@ -16,7 +16,7 @@ use super::{
 use crate::explore::history::Shard;
 use crate::explore::resume::BaseCounters;
 use crate::explore::worker::WorkerState;
-use crate::explore::{Outcome, Shared, UnarchivedState};
+use crate::explore::{Shared, UnarchivedState};
 use crate::io::durable::DirCommit;
 use crate::io::{checkpoint_dirs, Spill};
 use crate::model::Model;
@@ -297,11 +297,7 @@ impl<M: Model> Shared<'_, M> {
             .lock()
             .iter()
             .filter_map(|rec| {
-                let (kind, name) = match &rec.outcome {
-                    Outcome::InvariantViolated(n) => (0u8, n.clone()),
-                    Outcome::ActionPropertyViolated(n) => (1u8, n.clone()),
-                    _ => return None,
-                };
+                let (kind, name) = ManifestContinued::from_outcome(&rec.outcome)?;
                 let (words, fp) = match (&rec.unarchived, archive, codec) {
                     (Some(UnarchivedState::Words { words, fp, .. }), true, Some(cd)) => {
                         (cd.checkpoint_words(words, &mut ck_buf).to_vec(), *fp)
@@ -310,7 +306,7 @@ impl<M: Model> Shared<'_, M> {
                 };
                 Some(ManifestContinued {
                     kind,
-                    name,
+                    name: name.to_string(),
                     at: rec.at,
                     expand_level: rec.expand_level,
                     in_init: rec.in_init,

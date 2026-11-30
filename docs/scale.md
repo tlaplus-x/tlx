@@ -131,7 +131,7 @@ Details that matter:
 
 ### 2.3 Pressure stages
 
-`relieve` (`explore/mod.rs`) runs once at the start of the search and then every 50 ms from the monitor.
+`relieve` (`explore/relief.rs`) runs once at the start of the search and then every 50 ms from the monitor.
 When over budget, the stages are applied in this order, at most one more stage per cycle, so that the next
 RSS sample shows the effect of the previous one. Before escalating, `relieve` and fingerprint-set
 growth drain idle queue segment buffers and resample memory after returning it to the allocator:
@@ -153,7 +153,7 @@ the next sample, because spilling is done by the workers on their next tick and 
 liveness edge records cannot be freed by dropping the archive.
 
 Once stages 1–4 are all active (including while queue segments are already spilling) and usage remains
-over budget, `relieve` applies two last-resort actions (`explore/mod.rs`, `explore/safepoint.rs`):
+over budget, `relieve` applies two last-resort actions (`explore/relief.rs`, `explore/safepoint.rs`):
 
 - **Drop the disk-backed old table (`SP_DROP_OLD`).** If the fingerprint set has rotated to disk and still
   holds `old_bytes() > 0` (the read-only in-memory copy of its newest disk run), `relieve` sets

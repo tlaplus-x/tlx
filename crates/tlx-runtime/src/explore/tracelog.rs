@@ -167,9 +167,7 @@ fn collect_replay<S>(
     extra_traces: &[ContinuedViolation<S>],
     extra: &[&S],
 ) -> bool {
-    let mut tls = Vec::new();
-    gc.take_thread_roots(&mut tls);
-    gc.collect(&mut |mark| {
+    crate::replay::collect_roots_with_tls(gc, &mut |mark| {
         for step in trace {
             gc.mark_state(&step.state, mark);
         }
@@ -184,12 +182,7 @@ fn collect_replay<S>(
         for s in extra {
             gc.mark_state(s, mark);
         }
-        for &h in &tls {
-            mark(h);
-        }
-        Ok(())
     })
-    .is_ok()
 }
 
 /// Run a GC-aware predicate check during trace replay, reclaiming transient
@@ -209,7 +202,8 @@ fn replay_pred<S, T>(
     }
 }
 
-/// Re-execute a chain whose fingerprints identify concrete states.
+/// Re-execute a chain whose fingerprints identify concrete states, sharing the
+/// post-search replay driver with liveness lasso replay.
 fn replay<M: Model>(
     model: &M,
     fps: &[u64],
@@ -219,86 +213,55 @@ fn replay<M: Model>(
     let Some((&first, rest)) = fps.split_first() else {
         return TraceBuild::Unavailable;
     };
-    let mut found = None;
-    // (An error in a later initial state does not matter: the search
-    // stopped at the first failure, see `init_phase`.)
-    if let Some(gc) = store_gc {
-        let res = model.init_states_gc(&mut |ev| match ev {
-            GcEvent::Emit(s, _) => {
-                if found.is_none() && model.fingerprint(&s) == first {
-                    found = Some(s);
+    let mut accept =
+        |s: M::State, _action: u32, _collect: &mut dyn FnMut(&[&M::State]) -> bool| Ok((model.fingerprint(&s) == first).then_some(s));
+    let mut retained = |mark: &mut dyn FnMut(u64)| {
+        if let Some(gc) = store_gc {
+            for cv in extra_traces {
+                for step in &cv.trace {
+                    gc.mark_state(&step.state, mark);
                 }
-                found.is_none()
-            }
-            GcEvent::Collect { .. } => {
-                let extra: Vec<&M::State> = found.iter().collect();
-                collect_replay(gc, &[], &[], extra_traces, &extra)
-            }
-        });
-        if let Err(e) = res {
-            if e.is_store_full() {
-                return TraceBuild::StoreFull(e);
             }
         }
-    } else {
-        let _ = model.init_states(&mut |s| {
-            if found.is_none() && model.fingerprint(&s) == first {
-                found = Some(s);
-            }
-        });
+    };
+    // (An error in a later initial state does not matter: the search stopped
+    // at the first failure, see `init_phase`.)
+    let found = match crate::replay::find_init_state(model, store_gc, &mut retained, &mut accept) {
+        Ok(found) => found,
+        Err(e) if e.is_store_full() => return TraceBuild::StoreFull(e),
+        Err(_) => return TraceBuild::Unavailable,
+    };
+    if let Some(e) = found.error {
+        if e.is_store_full() {
+            return TraceBuild::StoreFull(e);
+        }
     }
-    let Some(first_state) = found else {
+    let Some(first_state) = found.item else {
         return TraceBuild::Unavailable;
     };
     let mut trace = vec![TraceStep { state: first_state, action: None }];
     for &fp in rest {
-        let mut next = None;
-        if let Some(gc) = store_gc {
-            if gc.needs_gc() {
-                collect_replay(gc, &trace, &[], extra_traces, &[]);
-            }
-            let prev = &trace.last().unwrap().state;
-            for a in 0..model.action_names().len() as u32 {
-                let go = match model.action_successors_gc(prev, a, &mut |ev| match ev {
-                    GcEvent::Emit(t, act) => {
-                        if model.fingerprint(&t) == fp {
-                            next = Some((t, act));
-                            return false;
-                        }
-                        true
+        let prev = &trace.last().unwrap().state;
+        let mut retained = |mark: &mut dyn FnMut(u64)| {
+            if let Some(gc) = store_gc {
+                for step in &trace {
+                    gc.mark_state(&step.state, mark);
+                }
+                for cv in extra_traces {
+                    for step in &cv.trace {
+                        gc.mark_state(&step.state, mark);
                     }
-                    GcEvent::Collect { .. } => {
-                        let extra: Vec<&M::State> = next.as_ref().map(|(s, _)| s).into_iter().collect();
-                        collect_replay(gc, &trace, &[], extra_traces, &extra)
-                    }
-                }) {
-                    Ok(go) => go,
-                    Err(e) if e.is_store_full() => return TraceBuild::StoreFull(e),
-                    Err(_) => return TraceBuild::Unavailable,
-                };
-                if !go {
-                    break;
                 }
             }
-        } else {
-            let prev = &trace.last().unwrap().state;
-            if model
-                .successors(prev, &mut |t, a| {
-                    if model.fingerprint(&t) == fp {
-                        next = Some((t, a));
-                        return false;
-                    }
-                    true
-                })
-                .is_err()
-            {
-                return TraceBuild::Unavailable;
-            }
-        }
-        let Some((t, a)) = next else {
-            return TraceBuild::Unavailable;
         };
-        trace.push(TraceStep { state: t, action: Some(a) });
+        let mut accept =
+            |t: M::State, _action: u32, _collect: &mut dyn FnMut(&[&M::State]) -> bool| Ok((model.fingerprint(&t) == fp).then_some(t));
+        match crate::replay::find_next_state(model, prev, store_gc, &mut retained, &mut accept) {
+            Ok(Some((t, a))) => trace.push(TraceStep { state: t, action: Some(a) }),
+            Ok(None) => return TraceBuild::Unavailable,
+            Err(e) if e.is_store_full() => return TraceBuild::StoreFull(e),
+            Err(_) => return TraceBuild::Unavailable,
+        }
     }
     TraceBuild::Rebuilt(Rebuilt { trace, complete: true })
 }

@@ -19,13 +19,14 @@ use super::frontier::{Frontier, Local};
 use super::history::History;
 use super::levels::Levels;
 use super::order::Order;
+use super::relief::budget_monitor;
 use super::resume::{resume_phase, BaseCounters, Retention};
 use super::safepoint::Safepoint;
 use super::tracelog::TraceLog;
 use super::worker::{run_worker, Slot, WorkerOut};
 use super::{
-    abort_on_panic, budget_monitor, coverage, fp_set, init_phase, join_all, progress_monitor, InitResult, Options, Outcome, ParkedRoots,
-    PathTable, SearchObserver, Shared, Start, Stats, NO_PARENT,
+    abort_on_panic, coverage, fp_set, init_phase, join_all, progress_monitor, InitResult, Options, Outcome, ParkedRoots, PathTable,
+    SearchObserver, Shared, Start, Stats, NO_PARENT,
 };
 use crate::cache_mem;
 use crate::io::SpillMode;

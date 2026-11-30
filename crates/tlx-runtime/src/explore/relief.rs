@@ -1,0 +1,637 @@
+//! Memory-pressure relief and fingerprint-set growth (docs/scale.md §5, §9).
+//!
+//! The search's components give memory back in the order of `crate::mem`: the
+//! archive, the evaluation caches, the trace logs and liveness edges, the
+//! frontier and its representatives' candidates, and finally the fingerprint
+//! set (grow, rotate to disk, or drop its old table). The budget monitor
+//! applies the stages every 50 ms, and the initial phase applies them as it
+//! generates states. `grow_seen` and `insert_exclusive` make room in the seen
+//! set at a safepoint or while no worker runs.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::frontier::Local;
+use super::safepoint::Crew;
+use super::tracelog::TraceLog;
+use super::{Failure, Outcome, Shared, NO_PARENT, SP_DROP_OLD, SP_STORE_GC};
+use crate::cache_mem;
+use crate::fpset::{FpSet, Full};
+use crate::io::SpillMode;
+use crate::mem::{Component, Gauge, Stage};
+use crate::model::Model;
+
+/// A fingerprint set growing from at least this many home slots at a
+/// safepoint of fewer workers than the search has is rehashed by as many
+/// threads as the search has workers (`Shared::grow_seen`).
+const GROW_HELPERS_FROM: usize = 1 << 20;
+
+/// The smallest table of a fingerprint set that rotates to disk under
+/// memory pressure (512 KiB; less only if its limit is less, as with
+/// `-spill always`): smaller tables would rotate too often.
+const ROTATE_MIN_SLOTS: usize = 1 << 16;
+
+/// The tables of a fingerprint set that rotates to disk get at least this
+/// share of the memory budget (1/4).
+const TABLES_SHARE: usize = 4;
+
+impl<M: Model> Shared<'_, M> {
+    /// Make room in the seen set (at a safepoint: `crew`; or while no
+    /// worker runs: None) within the memory budget, once its table reached
+    /// its high watermark: grow it twice as large if the replacement table
+    /// and bounded rehash chunk slack fit, else, after the earlier stages
+    /// of memory pressure, grow into the remaining budget if that adds at
+    /// least an eighth more slots, else stage 5: rotate it to disk
+    /// (`rotate_seen`), or without a disk tier stop growing and fill up to
+    /// its hard limit. A set that rotated rotates from then on. Also
+    /// installs a finished merge of the disk tier's runs.
+    pub(super) fn grow_seen(&self, crew: Option<&Crew<'_>>) {
+        let seen = &self.seen;
+        // SAFETY: every active worker is parked (or none runs), the
+        // others hold no reference into the set.
+        unsafe { seen.install_merge(false) };
+        if !seen.at_high() {
+            return;
+        }
+        // A large table changed at a safepoint with fewer workers than the
+        // search's (in a narrow level expanded by one worker, the others
+        // wait at the level barrier; or before the workers start): rehashed
+        // or written by as many threads.
+        let threads =
+            if crew.map_or(0, |c| c.size()) < self.slots.len() && seen.slots() >= GROW_HELPERS_FROM { self.slots.len() } else { 0 };
+        if seen.spilling() {
+            if seen.rotatable() {
+                self.rotate_seen(crew, threads);
+            }
+            return;
+        }
+        let parts = crew.map_or(1, |c| c.size()).max(threads).max(1);
+        let mut slots = seen.next_slots();
+        if self.budget.limited() {
+            let old = seen.bytes();
+            let peak = seen.grow_peak_bytes(slots, parts);
+            // The memory left for the fingerprint set.
+            let room = |others: usize| self.budget.total().saturating_sub(others);
+            let mut others = self.budget.used(self.accounted()).saturating_sub(old);
+            if peak > room(others) {
+                let freed = self.frontier.queue_mem().clear_pool();
+                if freed > 0 || self.budget.stage() != Stage::None {
+                    crate::mem::purge();
+                }
+                self.budget.sample();
+                others = self.budget.used(self.accounted()).saturating_sub(old);
+            }
+            if peak > room(others) {
+                // Pressure: the earlier stages first.
+                if let Some(order) = &self.order {
+                    order.shrink();
+                }
+                if self.relieve_archive() {
+                    // (Written out by the workers after the safepoint; a
+                    // dropped archive frees nothing that the blocks kept
+                    // for the liveness edges of a resumed search share.)
+                    if self.frontier.archive_spilling() || self.live_pre.lock().is_empty() {
+                        others = others.saturating_sub(self.budget.meters().bytes(Component::Archive));
+                    }
+                    self.budget.reach(Stage::Archive);
+                }
+                if peak > room(others) && self.start_spilling(true) {
+                    // (The workers write their logs out as soon as the
+                    // safepoint ends.)
+                    others = others.saturating_sub(self.log_bytes());
+                }
+                if peak > room(others) {
+                    self.frontier.squeeze(true);
+                    self.spill_candidates();
+                    self.budget.reach(Stage::Frontier);
+                    if self.spill_frontier() {
+                        others = others.saturating_sub(self.budget.meters().bytes(Component::Frontier));
+                    }
+                }
+                if peak > room(others) {
+                    let fit = seen.grow_fit_slots(room(others), parts);
+                    let n = seen.slots();
+                    if fit >= n + n / 8 && seen.grow_peak_bytes(fit, parts) <= room(others) {
+                        slots = fit;
+                        if !seen.rotatable() {
+                            seen.cap(slots);
+                        }
+                    } else {
+                        self.budget.reach(Stage::FpSet);
+                        if seen.rotatable() {
+                            self.rotate_seen(crew, threads);
+                            return;
+                        }
+                        slots = n;
+                        seen.cap(slots);
+                    }
+                }
+            }
+        }
+        if slots <= seen.slots() && seen.rotatable() {
+            // (At its limit, the budget aside: `-spill always`.)
+            self.rotate_seen(crew, threads);
+            return;
+        }
+        // SAFETY: every active worker is parked, the others hold no
+        // reference into the set; other threads only read its length.
+        unsafe { seen.grow_to(crew, threads, slots) };
+    }
+
+    /// Stage 5 of memory pressure with the disk tier: rotate the seen set's
+    /// table to disk (see `fpset`). The tables (the one that becomes the
+    /// old table, and the new one) share the room the budget leaves (at
+    /// least `1 / TABLES_SHARE` of the budget, whatever the other
+    /// components hold): the new table gets half of it if the old one fits
+    /// beside, else what is
+    /// left beside the old one if that is at least a quarter of the room,
+    /// else (the old table is then dropped) half of it; at least
+    /// `ROTATE_MIN_SLOTS` (or the set's limit, if less), at most the limit.
+    /// An IO error stops the search.
+    fn rotate_seen(&self, crew: Option<&Crew<'_>>, threads: usize) {
+        let freed = self.frontier.queue_mem().clear_pool();
+        if freed > 0 && self.budget.limited() {
+            crate::mem::purge();
+            self.budget.sample();
+        }
+        let seen = &self.seen;
+        let limit = seen.limit();
+        let floor = ROTATE_MIN_SLOTS.min(limit);
+        let cur = seen.slots();
+        let (slots, keep) = if self.budget.limited() {
+            let others = self.budget.used(self.accounted()).saturating_sub(seen.bytes());
+            // (The runs' Bloom filters and indexes stay; the next run's
+            // come. The other components gave back what they could: the
+            // tables get at least a quarter of the budget, else most
+            // lookups would go to disk.)
+            let total = self.budget.total();
+            let room = total.saturating_sub(others + seen.index_bytes() + seen.next_run_bytes()).max(total / TABLES_SHARE);
+            let cur_bytes = seen.table_bytes_now();
+            let of = FpSet::slots_for_bytes;
+            let half = of(room / 2).clamp(floor, limit.max(floor));
+            let beside = of(room.saturating_sub(cur_bytes));
+            if cur_bytes + FpSet::table_bytes(half) <= room {
+                (half, true)
+            } else if beside >= floor.max(half / 2) {
+                (beside.min(limit.max(floor)), true)
+            } else {
+                (half, false)
+            }
+        } else {
+            (cur.clamp(floor, limit.max(floor)), true)
+        };
+        // SAFETY: every active worker is parked (or none runs), the others
+        // hold no reference into the set; other threads only read its length.
+        if let Err(e) = unsafe { seen.rotate(crew, threads, slots, keep) } {
+            self.fail(Outcome::Io(e.0), NO_PARENT);
+        }
+    }
+
+    /// Insert `fp` into the seen set while no worker runs (initial states,
+    /// resuming), making room in it as a safepoint would (`grow_seen`).
+    /// Err: it is full (or its disk tier failed).
+    pub(super) fn insert_exclusive(&self, fp: u64) -> Result<bool, Full> {
+        let seen = &self.seen;
+        loop {
+            let mut high = false;
+            match seen.insert(fp, &mut 0, || high = true) {
+                Ok(new) => {
+                    if high {
+                        self.grow_seen(None);
+                    }
+                    return Ok(new);
+                }
+                Err(Full) => {
+                    let epoch = seen.epoch();
+                    if seen.can_make_room() {
+                        self.grow_seen(None);
+                    }
+                    if seen.epoch() == epoch {
+                        return Err(Full);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stage 1 of memory pressure for the archive: its segments go to disk
+    /// (if its states are encoded and the disk may be used), else it is
+    /// dropped (every worker drops its part at its next check). Whether
+    /// this happened now.
+    pub(super) fn relieve_archive(&self) -> bool {
+        let r = &self.retention;
+        if !r.on || r.off() || self.frontier.archive_spilling() {
+            return false;
+        }
+        if self.frontier.spill_archive() {
+            return true;
+        }
+        if r.drop_archive() {
+            self.clear_continued_unarchived();
+            return true;
+        }
+        false
+    }
+
+    /// Register the components' gauges with the budget.
+    pub(super) fn with_meters(mut self) -> Self {
+        let b = &mut self.budget;
+        b.register(Component::FpSet, self.seen.gauge().clone());
+        b.register(Component::Archive, self.frontier.archive_mem().clone());
+        b.register(Component::Frontier, self.frontier.queue_mem().clone());
+        b.register(Component::Caches, Arc::new(cache_mem::gauge()));
+        if let Some(o) = &self.order {
+            b.register(Component::Candidates, o.gauge().clone());
+        }
+        // (The workers publish their parts, see `Slot`.)
+        b.register(Component::TraceLogs, Arc::new(Gauge::new()));
+        b.register(Component::LiveEdges, Arc::new(Gauge::new()));
+        self
+    }
+
+    /// The memory the components of the search account for (bytes).
+    pub(super) fn accounted(&self) -> usize {
+        self.budget.accounted()
+    }
+
+    /// Stage 4 of memory pressure, after compressing: the queue's segments
+    /// go to disk (the workers write the next level out, the current one
+    /// goes now). Whether they do.
+    fn spill_frontier(&self) -> bool {
+        let f = &self.frontier;
+        if f.queue_spilling() || f.spill_queue(true) {
+            f.spill_tail();
+            return true;
+        }
+        false
+    }
+
+    /// Stage 4 of memory pressure: the workers write the full segments of
+    /// their representatives' candidates (VIEW/SYMMETRY, a whole level of
+    /// new states) to disk from now on. Whether this started now.
+    fn spill_candidates(&self) -> bool {
+        self.opts.spill.enabled() && self.order.as_ref().is_some_and(|o| o.spill(true))
+    }
+
+    /// The memory of the workers' trace logs and liveness edges (bytes).
+    fn log_bytes(&self) -> usize {
+        let m = self.budget.meters();
+        m.bytes(Component::TraceLogs) + m.bytes(Component::LiveEdges)
+    }
+
+    /// Stages 2 and 3 of memory pressure: the trace logs, then (`both`, or
+    /// if they are spilled already) the liveness edges go to disk. Whether
+    /// a stage started (false if both had, or the disk may not be used).
+    fn start_spilling(&self, both: bool) -> bool {
+        if !self.opts.spill.enabled() {
+            return false;
+        }
+        let mut started = false;
+        if !self.spill_logs.swap(true, Ordering::Relaxed) {
+            self.budget.reach(Stage::TraceLog);
+            started = true;
+            if !both {
+                return true;
+            }
+        }
+        if self.live_atoms.is_some() && !self.spill_edges.swap(true, Ordering::Relaxed) {
+            self.budget.reach(Stage::LiveEdges);
+            started = true;
+        }
+        started
+    }
+
+    /// Apply the memory budget (at the start of the search, then on the
+    /// monitor thread): over budget, the components give memory back in
+    /// the order of `crate::mem` (the fingerprint set's stage applies when
+    /// it grows).
+    pub(super) fn relieve(&self) {
+        if self.store_gc.is_some_and(|gc| gc.needs_gc()) {
+            self.control().request(SP_STORE_GC);
+        }
+        let b = &self.budget;
+        if !b.limited() {
+            return;
+        }
+        if b.stage() != Stage::None {
+            // Under pressure, what the components wrote to disk or dropped
+            // is freed to the allocator: have it return that to the OS, so
+            // that the resident memory shows it (the budget counts at least
+            // the resident memory).
+            crate::mem::purge();
+        }
+        b.sample();
+        let mut used = b.used(self.accounted());
+        let total = b.total();
+        if used > total {
+            let freed = self.frontier.queue_mem().clear_pool();
+            if freed > 0 || b.stage() == Stage::None {
+                // Return idle buffers and, before the first stage, other
+                // allocator-retained memory before escalating to disk.
+                crate::mem::purge();
+                b.sample();
+                used = b.used(self.accounted());
+            }
+        }
+        if used <= total {
+            // (Some slack before compressing, and spilling, no more.)
+            if used < total / 8 * 7 && self.opts.spill.mode() != SpillMode::Always {
+                if self.frontier.squeezed() {
+                    self.frontier.squeeze(false);
+                    self.frontier.spill_queue(false);
+                }
+                // (As the queue: candidates already on disk stay there.)
+                if let Some(o) = &self.order {
+                    o.spill(false);
+                }
+            }
+            return;
+        }
+        if self.relieve_archive() {
+            // (The next period sees what this freed: the workers write the
+            // archive out at their next tick, and segments it shares with
+            // other blocks, e.g. those kept for the liveness edges of a
+            // resumed search, stay.)
+            b.reach(Stage::Archive);
+            return;
+        }
+        // The evaluation caches (memo tables) give back half their
+        // allowance (with the archive's stage: they are only caches).
+        let caches = b.meters().bytes(Component::Caches);
+        if caches > 0 && cache_mem::shrink() {
+            b.reach(Stage::Archive);
+            if used.saturating_sub(caches / 2) <= total {
+                return;
+            }
+        }
+        // Stages 2 and 3: the logs to disk, one stage per period of the
+        // monitor (so that the next one sees the effect). Without the disk,
+        // they are only recorded.
+        if self.opts.spill.enabled() {
+            if self.start_spilling(false) {
+                return;
+            }
+        } else {
+            b.reach(if self.live_atoms.is_some() { Stage::LiveEdges } else { Stage::TraceLog });
+        }
+        // Stage 4: the queue's new blocks are compressed, and the
+        // representatives' candidates (VIEW/SYMMETRY) go to disk; if that is
+        // not enough (the next period), the queue's segments go to disk.
+        b.reach(Stage::Frontier);
+        if let Some(o) = &self.order {
+            o.shrink();
+        }
+        if self.spill_candidates() {
+            return;
+        }
+        if !self.frontier.squeezed() {
+            self.frontier.squeeze(true);
+            return;
+        }
+        let already_spilling = self.frontier.queue_spilling();
+        if self.spill_frontier() && !already_spilling {
+            return;
+        }
+        // Every stage is reached: what is left over budget the components
+        // cannot write out (the representatives' candidates of a wide
+        // level, say). The fingerprint set's old table is only a cache of
+        // its run on disk: it goes, at the next safepoint.
+        if self.seen.old_bytes() > 0 {
+            self.control().request(SP_DROP_OLD);
+        }
+        // Near the memory the process can have, the kernel would kill it:
+        // stop instead, keeping the last checkpoint to recover with more.
+        if let Some(mut why) = over_ceiling(used, total, crate::mem::physical_bytes()) {
+            if self.opts.checkpoint.as_ref().is_some_and(|c| c.keep_last()) {
+                why.push_str(", recovering the last checkpoint, which is kept");
+            }
+            self.fail(Outcome::Io(why), NO_PARENT);
+        }
+    }
+}
+
+/// Apply the memory budget while the initial states are generated (on this
+/// thread: the budget monitor starts with the workers), so that many
+/// initial states are subject to the pressure stages as the states of a
+/// level are: the queued ones are compressed and go to disk, and so do the
+/// full blocks of their trace log. A failure if a write failed.
+pub(super) fn init_relieve<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::State>, log: &mut TraceLog) -> Option<Failure> {
+    shared.relieve();
+    seed.spill();
+    let spill = &shared.opts.spill;
+    if shared.spill_logs.load(Ordering::Relaxed) {
+        if let Err(e) = log.spill(spill, false) {
+            return Some((Outcome::Io(e.0), NO_PARENT));
+        }
+    }
+    spill.error().map(|e| (Outcome::Io(e.0), NO_PARENT))
+}
+
+/// Why a search over its budget `total` stops, holding `used` bytes of the
+/// `limit` the process can have (its control group's, else the machine's):
+/// within a margin of it (1/16, at least 2 GiB, capped at 1/4 for limits
+/// under 8 GiB: memory grows between the budget's looks every 50 ms), the
+/// kernel would kill the process next.
+fn over_ceiling(used: usize, total: usize, limit: usize) -> Option<String> {
+    const MIB: usize = 1 << 20;
+    let margin = (limit / 16).max(2 << 30).min(limit / 4);
+    if used <= total || used < limit.saturating_sub(margin) {
+        return None;
+    }
+    Some(format!(
+        "out of memory: the process holds {} MiB, within {} MiB of the {} MiB it can have, past its budget of {} MiB (-maxmem); \
+         what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory",
+        used / MIB,
+        margin / MIB,
+        limit / MIB,
+        total / MIB
+    ))
+}
+
+/// Apply the memory budget every 50 ms (`Shared::relieve`) until `done`.
+pub(super) fn budget_monitor<M: Model>(shared: &Shared<'_, M>, done: &tlx_base::par::Done) {
+    tlx_base::par::every(Duration::from_millis(50), done, || shared.relieve());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::explore::frontier::Task;
+    use crate::explore::{run, Options, Start};
+    use crate::fpset::FpConfig;
+    use crate::io::{Spill, SpillConfig};
+    use crate::model::{Caps, ModelError, StateFormat};
+    use crate::queue::StateCodec;
+    use std::time::Instant;
+
+    struct DummyModel;
+    impl StateCodec<u64> for DummyModel {
+        fn words(&self) -> usize {
+            1
+        }
+        fn encode(&self, s: &u64, out: &mut [u64]) -> u64 {
+            out[0] = *s;
+            *s
+        }
+        fn decode(&self, w: &[u64], _depth: u32, _fp: u64) -> u64 {
+            w[0]
+        }
+    }
+    impl Model for DummyModel {
+        type State = u64;
+        crate::model_without_checks!();
+        fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+            out(1);
+            Ok(())
+        }
+        fn successors(&self, _s: &u64, _out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn fingerprint(&self, s: &u64) -> u64 {
+            *s
+        }
+        fn check_invariants(&self, _s: &u64) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, s: &u64) -> String {
+            s.to_string()
+        }
+        fn caps(&self) -> Caps<'_, u64> {
+            Caps { format: Some(StateFormat::Words(self)), ..Default::default() }
+        }
+    }
+
+    #[test]
+    fn pressure_drains_idle_queue_segments() {
+        for growth in [false, true] {
+            let opts = Options {
+                workers: 1,
+                maxmem: 1,
+                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw, compress_above: 0 },
+                fp: FpConfig::growing(4096).with_initial(1024),
+                spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+                ..Default::default()
+            };
+            let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+            let shared = &r.shared;
+            {
+                let mut local = shared.frontier.local(0, false);
+                for state in 1..=400 {
+                    local.push_new(Task { state, log: state, depth: 1 });
+                }
+                local.advance();
+                let mut count = 0;
+                while local.pop().is_some() {
+                    count += 1;
+                }
+                assert_eq!(count, 400);
+            }
+            assert!(shared.frontier.queue_mem().bytes() > 0, "idle buffers remain charged");
+            if growth {
+                let mut probes = 0;
+                for fp in 1..=shared.seen.slots() as u64 {
+                    if shared.seen.at_high() {
+                        break;
+                    }
+                    shared.seen.insert(fp, &mut probes, || {}).unwrap();
+                }
+                assert!(shared.seen.at_high());
+                shared.grow_seen(None);
+            } else {
+                shared.relieve();
+            }
+            assert_eq!(shared.frontier.queue_mem().bytes(), 0, "growth={growth}");
+        }
+    }
+
+    #[test]
+    fn first_rotation_at_slot_limit_drains_idle_queue_segments() {
+        for maxmem in [0, 1 << 30] {
+            let dir = tlx_testkit::TempDir::new("rotation-queue-pool");
+            let opts = Options {
+                workers: 1,
+                maxmem,
+                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw, compress_above: 0 },
+                fp: FpConfig::growing(1024).with_initial(1024),
+                spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+                ..Default::default()
+            };
+            let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+            let shared = &r.shared;
+            {
+                let mut local = shared.frontier.local(0, false);
+                for state in 1..=400 {
+                    local.push_new(Task { state, log: state, depth: 1 });
+                }
+                local.advance();
+                while local.pop().is_some() {}
+            }
+            assert!(shared.frontier.queue_mem().bytes() > 0);
+            let mut probes = 0;
+            for fp in 1..=shared.seen.slots() as u64 {
+                if shared.seen.at_high() {
+                    break;
+                }
+                shared.seen.insert(fp, &mut probes, || {}).unwrap();
+            }
+            assert!(shared.seen.at_high());
+            assert_eq!(shared.seen.next_slots(), shared.seen.slots());
+            assert!(!shared.seen.spilling(), "first rotation has not happened yet");
+            shared.budget.sample();
+            shared.grow_seen(None);
+            assert!(shared.seen.spilling(), "the slot limit triggers the first rotation");
+            assert_eq!(shared.frontier.queue_mem().bytes(), 0);
+            drop(r);
+            opts.spill.wait_for_writes();
+            opts.spill.wait_for_reads();
+        }
+    }
+
+    #[test]
+    fn ceilings() {
+        const G: usize = 1 << 30;
+        // RS_pack_zombie2: 58 GiB held of 58.5, past a 46.8 GiB budget.
+        let why = over_ceiling(58 * G, 46 * G, 58 * G + G / 2).expect("stops");
+        assert!(why.starts_with("out of memory: the process holds 59392 MiB, within 3744 MiB of the 59904 MiB"), "{why}");
+        // Within budget, or with room left before the margin: it goes on.
+        assert_eq!(over_ceiling(58 * G, 59 * G, 58 * G + G / 2), None);
+        assert_eq!(over_ceiling(54 * G, 46 * G, 58 * G + G / 2), None);
+        // A small limit keeps a margin of 2 GiB down to 8 GiB, and 1/4 below.
+        assert!(over_ceiling(7 * G, 6 * G, 8 * G).is_some());
+        assert_eq!(over_ceiling(6 * G - 1, 5 * G, 8 * G), None);
+        assert_eq!(over_ceiling(G, G / 2, 2 * G), None);
+        let small = over_ceiling(3 * G / 2, G, 2 * G).expect("stops at 3/4 of 2 GiB");
+        assert!(small.contains("within 512 MiB of the 2048 MiB"), "{small}");
+    }
+
+    /// Regression test: once queue spilling is already active, `relieve` must
+    /// not return early before requesting `SP_DROP_OLD`.
+    #[test]
+    fn relieve_requests_drop_old_while_frontier_spills() {
+        let dir = tlx_testkit::TempDir::new("relieve-drop-old");
+        let opts = Options {
+            workers: 1,
+            maxmem: 512 << 10,
+            fp: FpConfig::default().with_disk_slots(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        let shared = &r.shared;
+        assert!(shared.frontier.queue_spilling());
+        shared.rotate_seen(None, 1);
+        assert!(shared.seen.old_bytes() > 0, "rotation kept the old table");
+        shared.relieve();
+        assert_ne!(shared.control().requests() & SP_DROP_OLD, 0, "relieve must request SP_DROP_OLD even while frontier spills");
+        drop(r);
+        opts.spill.wait_for_writes();
+        opts.spill.wait_for_reads();
+    }
+}

@@ -4,16 +4,51 @@ use tlx_value::ser::{Reader, Writer};
 
 use super::Segments;
 use crate::explore::resume::BaseCounters;
-use crate::explore::{OutdegreeHist, OUTDEGREE_BUCKETS};
+use crate::explore::{Outcome, OutdegreeHist, OUTDEGREE_BUCKETS};
 
 /// The version of the manifest's contents.
 const VERSION: u64 = 5;
 
+/// The wire tag of a checkpointed invariant violation (`-continue`).
+pub(super) const CONTINUED_INVARIANT: u8 = 0;
+
+/// The wire tag of a checkpointed action-property violation (`-continue`).
+pub(super) const CONTINUED_ACTION_PROP: u8 = 1;
+
+// The manifest's `ManifestContinued.kind` tags must stay distinct (`ARCH-07`).
+const _: () = assert!(CONTINUED_INVARIANT != CONTINUED_ACTION_PROP);
+
+/// The kind of a continued violation (`-continue`) recorded before the
+/// checkpoint: its tag is part of the manifest's wire format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContinuedKind {
+    Invariant,
+    ActionProperty,
+}
+
+impl ContinuedKind {
+    /// The manifest tag of this kind.
+    pub(super) fn to_tag(self) -> u8 {
+        match self {
+            ContinuedKind::Invariant => CONTINUED_INVARIANT,
+            ContinuedKind::ActionProperty => CONTINUED_ACTION_PROP,
+        }
+    }
+
+    /// The kind of manifest tag `tag`, or `None` if it is not one.
+    pub(super) fn from_tag(tag: u8) -> Option<ContinuedKind> {
+        match tag {
+            CONTINUED_INVARIANT => Some(ContinuedKind::Invariant),
+            CONTINUED_ACTION_PROP => Some(ContinuedKind::ActionProperty),
+            _ => None,
+        }
+    }
+}
+
 /// A continued violation (`-continue`) recorded before the checkpoint.
 #[derive(Clone, Debug)]
 pub(super) struct ManifestContinued {
-    /// 0 = InvariantViolated, 1 = ActionPropertyViolated.
-    pub(super) kind: u8,
+    pub(super) kind: ContinuedKind,
     pub(super) name: String,
     pub(super) at: u64,
     pub(super) expand_level: u32,
@@ -23,6 +58,26 @@ pub(super) struct ManifestContinued {
     /// archived, archive disabled, or object-format model).
     pub(super) words: Vec<u64>,
     pub(super) fp: u64,
+}
+
+impl ManifestContinued {
+    /// The kind and name of the `-continue` violation `outcome` records, or
+    /// `None` if a checkpoint does not keep that outcome.
+    pub(super) fn from_outcome(outcome: &Outcome) -> Option<(ContinuedKind, &str)> {
+        Some(match outcome {
+            Outcome::InvariantViolated(name) => (ContinuedKind::Invariant, name),
+            Outcome::ActionPropertyViolated(name) => (ContinuedKind::ActionProperty, name),
+            _ => return None,
+        })
+    }
+
+    /// The `-continue` violation this manifest entry records.
+    pub(super) fn outcome(&self) -> Outcome {
+        match self.kind {
+            ContinuedKind::Invariant => Outcome::InvariantViolated(self.name.clone()),
+            ContinuedKind::ActionProperty => Outcome::ActionPropertyViolated(self.name.clone()),
+        }
+    }
 }
 
 /// A file of the seen set's fingerprints (ascending).
@@ -151,7 +206,7 @@ impl Manifest {
         w.uvar(u64::from(self.pre_level));
         w.usize(self.continued.len());
         for c in &self.continued {
-            w.u8(c.kind);
+            w.u8(c.kind.to_tag());
             w.str(&c.name);
             w.uvar(c.at);
             w.uvar(u64::from(c.expand_level));
@@ -242,10 +297,8 @@ impl Manifest {
         let n = r.count(8).map_err(e)?;
         let mut continued = Vec::with_capacity(n);
         for _ in 0..n {
-            let kind = r.u8().map_err(e)?;
-            if kind > 1 {
-                return Err(format!("corrupt manifest: unknown continued violation kind {kind}"));
-            }
+            let tag = r.u8().map_err(e)?;
+            let kind = ContinuedKind::from_tag(tag).ok_or_else(|| format!("corrupt manifest: unknown continued violation kind {tag}"))?;
             let name = r.str().map_err(e)?.to_string();
             let at = r.uvar().map_err(e)?;
             let expand_level = small(r.uvar().map_err(e)?)?;
@@ -290,5 +343,111 @@ impl Manifest {
             main,
             continued,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(continued: Vec<ManifestContinued>) -> Manifest {
+        Manifest {
+            number: 7,
+            identity: vec![("Model.tla".into(), "hash".into())],
+            workers: 2,
+            shards: 3,
+            level: 4,
+            base: BaseCounters {
+                init_generated: 1,
+                init_distinct: 1,
+                generated_after_init: 9,
+                depth: 4,
+                outdegree: OutdegreeHist::new(),
+                coverage: vec![2, 3],
+            },
+            distinct: 10,
+            queued: 5,
+            ordered: true,
+            archive: true,
+            edges: false,
+            pre_level: 2,
+            words: 8,
+            fp_sections: vec![FpSection { name: "fp-0".into(), count: 10, joined: false }],
+            queue_files: vec!["queue-0".into()],
+            streams: vec![("trace-0".into(), vec![("trace-0-0".into(), 3)])],
+            files: vec![("MANIFEST".into(), 100)],
+            model_files: vec!["model-state".into()],
+            snapshots: vec![vec![1, 2, 3]],
+            main: vec![4, 5],
+            continued,
+        }
+    }
+
+    fn continued(kind: ContinuedKind, name: &str) -> ManifestContinued {
+        ManifestContinued {
+            kind,
+            name: name.into(),
+            at: 12,
+            expand_level: 3,
+            in_init: false,
+            state_depth: 4,
+            words: vec![1, 2],
+            fp: 0xFEED,
+        }
+    }
+
+    /// Both continued-violation kinds keep their wire tags, and the manifest
+    /// round-trips around them.
+    #[test]
+    fn continued_kinds_round_trip_their_wire_tags() {
+        for (outcome, tag) in [
+            (Outcome::InvariantViolated("Inv".into()), CONTINUED_INVARIANT),
+            (Outcome::ActionPropertyViolated("Prop".into()), CONTINUED_ACTION_PROP),
+        ] {
+            let (kind, name) = ManifestContinued::from_outcome(&outcome).expect("a continued violation");
+            assert_eq!(kind.to_tag(), tag);
+            let c = continued(kind, name);
+            assert_eq!(c.outcome(), outcome);
+            let m = manifest(vec![c]);
+            let encoded = m.encode();
+            let decoded = Manifest::decode(&encoded).expect("decodes");
+            assert_eq!(decoded.continued.len(), 1);
+            let c = &decoded.continued[0];
+            assert_eq!(c.kind, kind);
+            assert_eq!(c.outcome(), outcome);
+            assert_eq!((c.at, c.expand_level, c.in_init, c.state_depth, c.fp), (12, 3, false, 4, 0xFEED));
+            assert_eq!(c.words, vec![1, 2]);
+            assert_eq!((decoded.number, decoded.workers), (7, 2));
+            assert_eq!((decoded.level, decoded.distinct, decoded.queued), (4, 10, 5));
+            assert_eq!(decoded.words, 8);
+            assert!(decoded.ordered && decoded.archive && !decoded.edges);
+            assert_eq!(decoded.pre_level, 2);
+            assert_eq!(decoded.base.generated_after_init, 9);
+            assert_eq!(decoded.base.coverage, vec![2, 3]);
+        }
+    }
+
+    /// Unknown kind tags are refused: the manifest format is a checked wire
+    /// contract (`CODE-21`), not a permissive one.
+    #[test]
+    fn continued_kind_rejects_unknown_tags() {
+        assert_eq!(ContinuedKind::from_tag(2), None);
+        assert_eq!(ContinuedKind::from_tag(0xFF), None);
+
+        let encoded = manifest(vec![continued(ContinuedKind::Invariant, "CONTINUED-MARK")]).encode();
+        // `w.str` writes the one-byte length and then the bytes; the kind is
+        // the single byte before it.
+        let name = encoded.windows(14).position(|w| w == b"CONTINUED-MARK").expect("the name is in the encoded manifest");
+        assert_eq!(encoded[name - 1], 14, "a one-byte string length");
+        assert_eq!(encoded[name - 2], CONTINUED_INVARIANT);
+        for (tag, text) in [(2u8, "kind 2"), (0xFF, "kind 255")] {
+            let mut corrupt = encoded.clone();
+            corrupt[name - 2] = tag;
+            let err = match Manifest::decode(&corrupt) {
+                Ok(_) => panic!("an unknown kind tag was accepted"),
+                Err(e) => e,
+            };
+            assert!(err.contains(text), "{err}");
+        }
     }
 }
