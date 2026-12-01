@@ -43,8 +43,7 @@ pub(super) struct Run<'m, M: Model> {
     pub(super) shared: Shared<'m, M>,
     /// The statistics of the run (empty until the phases fill them).
     pub(super) stats: Stats,
-    /// The memory the components accounted for before the first state was
-    /// expanded (`stats::levels_snapshot`).
+    /// The units per depth before the search started (`stats::levels_snapshot`).
     pub(super) levels0: Vec<u64>,
     /// The archive retains the states the search is done with
     /// (`Retention`): the workers take their parts with it.
@@ -164,8 +163,7 @@ pub(super) fn prepare<'m, M: Model>(
         mid_task_parked: AtomicUsize::new(0),
         store_gc_epoch: AtomicU64::new(0),
         store_gc_drop_archive: AtomicBool::new(false),
-    }
-    .with_meters();
+    };
 
     // Record worker concurrency and clear prior pressure shrink steps.
     if !quiet {

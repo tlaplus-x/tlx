@@ -6,6 +6,7 @@
 //! formats of `codec`). `Mem`, `Charge` and `Segment` account for the bytes
 //! they hold, which the queue and the archive share.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -13,7 +14,6 @@ use parking_lot::Mutex;
 use super::codec::{self, XorPrev};
 use super::seg::{self, Seg};
 use crate::io::IoError;
-use crate::mem::{Gauge, Meter};
 
 /// A borrowed state yielded during safepoint root scanning: either an object
 /// state or its decoded encoding words.
@@ -36,7 +36,8 @@ pub(crate) const BLOCK: usize = 256;
 /// and the buffers of full-size segments no longer used.
 #[derive(Default)]
 pub(crate) struct Mem {
-    gauge: Gauge,
+    bytes: AtomicUsize,
+    peak: AtomicUsize,
     /// Free segment buffers (of capacity `seg_bytes`): reused rather than
     /// freed and allocated again (which costs page faults and `madvise`).
     pool: Mutex<Vec<Vec<u8>>>,
@@ -55,22 +56,25 @@ impl Mem {
         Arc::new(Mem { seg_bytes, pool_max: if pool { POOL_MAX } else { 0 }, ..Mem::default() })
     }
 
+    #[inline]
     fn add(&self, n: usize) {
-        self.gauge.add(n);
+        let b = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
+        self.peak.fetch_max(b, Ordering::Relaxed);
     }
 
+    #[inline]
     fn sub(&self, n: usize) {
-        self.gauge.sub(n);
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
     }
 
     /// The bytes held now.
     pub(crate) fn bytes(&self) -> usize {
-        self.gauge.bytes()
+        self.bytes.load(Ordering::Relaxed)
     }
 
     /// The most bytes held at a time.
     pub(crate) fn peak(&self) -> usize {
-        self.gauge.peak()
+        self.peak.load(Ordering::Relaxed)
     }
 
     /// An empty segment buffer of capacity `seg_bytes`, if one is free.
@@ -87,12 +91,6 @@ impl Mem {
         pool.clear();
         self.sub(bytes);
         bytes
-    }
-}
-
-impl Meter for Mem {
-    fn gauge(&self) -> &Gauge {
-        &self.gauge
     }
 }
 

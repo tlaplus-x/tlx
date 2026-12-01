@@ -515,7 +515,7 @@ fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                         if shared.budget.limited() {
                             shared.budget.sample();
                         }
-                        let other = shared.budget.used(shared.accounted());
+                        let other = shared.budget.used();
                         let room = total.saturating_sub(other);
                         let cfg = SortConfig::for_budget(format, total, room, shared.opts.queue.seg_bytes, shared.opts.spill.mode());
                         sorter.insert(QueueSorter::new(cfg, &shared.opts.spill))
@@ -524,7 +524,7 @@ fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                 if s.can_spill() && shared.budget.limited() {
                     shared.budget.sample();
                     let total = shared.budget.total();
-                    let other = shared.budget.used(shared.accounted()).saturating_sub(s.buffered_bytes());
+                    let other = shared.budget.used().saturating_sub(s.buffered_bytes());
                     if other >= total {
                         shared.relieve();
                         seed.spill();
@@ -664,7 +664,7 @@ fn relieve_and_spill<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, 
     shared.relieve();
     if shared.budget.limited() && shared.opts.spill.enabled() && shared.frontier.words() > 0 {
         for _ in 0..5 {
-            if shared.frontier.queue_spilling() || shared.budget.used(shared.accounted()) <= shared.budget.total() {
+            if shared.frontier.queue_spilling() || shared.budget.used() <= shared.budget.total() {
                 break;
             }
             shared.relieve();

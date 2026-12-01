@@ -5,16 +5,18 @@ pressure stages, safepoints, the fingerprint set and its disk tier, the state qu
 layout-miss resume, the trace log, the liveness edge log, checkpoint/recover and the disk I/O layer.
 It expands design.md §7.2 (fingerprint set), design.md §7.3 (exploration) and design.md §7.7 (memory and
 disk). Flags and `TLX_*` variables are defined in [configuration.md](configuration.md); this document
-only explains what they do to the design. Code lives in `crates/tlx-runtime` (`mem.rs`, `cache_mem.rs`,
-`fpset/`, `queue/`, `io/`, `explore/`).
+only explains what they do to the design. Code lives in `crates/tlx-base/src/heap.rs` (process-wide live-heap
+and anonymous-`mmap` tracking) and `crates/tlx-runtime` (`mem.rs`, `cache_mem.rs`, `fpset/`, `queue/`, `io/`,
+`explore/`).
 
 ## 1. Summary
 
-- **One budget.** `-maxmem` (default: half of physical memory) covers the fingerprint set, the state
-  queue, the trace log, the archive used for layout-miss resume, the liveness edge log, evaluation
-  caches and the VIEW/SYMMETRY candidate buffers. Each component counts its bytes in a `mem::Gauge`
-  registered with `MemBudget`; when the total is over budget, components are written to disk in a fixed
-  order (§2.3). When everything fits, no directory is created and nothing is written.
+- **One budget.** `-maxmem` (default: half of physical memory) covers the whole process: the fingerprint set,
+  the state queue, the trace log, the archive used for layout-miss resume, the liveness edge log, evaluation
+  and compiler caches, VIEW/SYMMETRY candidate buffers, and interpreter/native allocations. `MemBudget` drives
+  pressure from global live heap and anonymous-`mmap` tracking (`tlx_base::heap::live_allocated_bytes()`)
+  paired with a 50 ms OS RSS sample; when usage exceeds the budget, components shrink or write to disk in a
+  fixed order (§2.3). When everything fits, no directory is created and nothing is written.
 - **Safepoints** (§3) give a moment when no worker uses a shared structure; table growth, spilling and
   checkpoints run there.
 - **Fingerprint set** (§4): one lock-free open-addressing table, grown in place; when it no longer fits,
@@ -59,73 +61,78 @@ Environment aliases and test knobs (`TLX_MAXMEM`, `TLX_SPILL`, `TLX_METADIR`, `T
 is a fixed fraction of physical memory, not "what is free now": a limit that moves with other processes
 would make the point at which a run reports "fingerprint set full" irreproducible.
 
-### 2.2 Accounting (`MemBudget`, `mem::Gauge`)
+### 2.2 Global accounting (`MemBudget`, `tlx_base::heap`)
 
-`MemBudget` (`mem.rs`) holds the budget, the last sampled resident memory, the highest pressure stage
-reached and a registry of gauges, one per `mem::Component`: archive, evaluation caches, trace logs,
-liveness edge logs, frontier, representative candidates, fingerprint set. Accounting is per segment or
-table (1 MiB segment allocation/release, table growth), or published by the owner every 1024 states, so
-the hot path has no atomics. `accounted()` is the sum of the gauges.
+Global memory tracking requires no per-component byte gauges or `Value` size walkers:
 
-Uncontrolled memory (interpreter values, the Dyn interner, the C library, the pre-run) is not estimated
-separately. A monitor thread samples the process every 50 ms (macOS `ri_phys_footprint` from
-`proc_pid_rusage`; Linux anonymous resident memory, `statm` resident minus shared, so code pages are not
-counted) and the budget uses `max(accounted, RSS)`.
+- **Counting `GlobalAlloc` + anonymous `mmap` counter (`tlx_base::heap`).** The `tlx` binary wraps
+  `mimalloc::MiMalloc` in `CountingAlloc<MiMalloc>` (`crates/tlx-cli/src/process.rs`) and routes
+  `tree-sitter`'s C allocator hooks through mimalloc + `mi_usable_size`. Each thread accumulates small
+  allocation/free deltas in a `thread_local!` `Cell<isize>` (`TLS_SLACK = 256 KiB`) with zero atomics on the
+  hot path, flushing into `LIVE_HEAP_BYTES` on threshold crossings and on thread exit (bypassing the
+  thread-local buffer once TLS teardown begins so late destructor frees cancel cleanly to zero). Direct
+  anonymous `mmap` regions outside `GlobalAlloc` (`FpSet` tables `>= 1 MiB` and overflow arenas) report
+  committed bytes disjointly in `ANON_MMAP_BYTES`; `live_allocated_bytes()` returns their sum.
+  `CountingAlloc` never returns null to enforce soft `-maxmem` limits (which would trigger Rust's
+  `handle_alloc_error` abort instead of staged disk spilling).
+- **`MemBudget` (`mem.rs`) and OS RSS backstop.** `MemBudget` holds the budget, the highest observed usage
+  (`used_peak`), the last sampled OS resident memory (`rss_bytes()`: macOS `ri_phys_footprint` from
+  `proc_pid_rusage`; Linux anonymous resident memory, `/proc/self/statm` resident minus shared, excluding
+  file-backed code pages), and the highest pressure stage reached. Every 50 ms the monitor thread calls
+  `sample()` (flushing the thread's delta and refreshing `rss_bytes()`); `used()` returns `0` before the
+  first `sample()` and `live_allocated_bytes().max(self.rss())` thereafter. Standalone library test binaries
+  without `CountingAlloc` automatically fall back to OS RSS.
 
 Details that matter:
 
-- The evaluation caches — the interpreter fallback memo and region memo of mixed mode (`exec/memo.rs`),
-  the interpreter's own memo of constant-level operator applications (`memo.rs`), and its cache of
-  read-only external inputs (`builtins.rs`) — get a quota of budget/8 split over the workers
-  (`cache_mem.rs`); `TLX_MEMO_MB` sizes the mixed-mode tables (the total over all threads). Each
-  mixed-mode table starts at 1024 slots and doubles as it fills (up to `TLX_MEMO_SLOTS`), so a search
-  that memoizes little does not touch a full table per thread. Every cache estimates the bytes it
-  retains and publishes them, so they count against the budget and appear in `-stats`. The
-  interpreter's memo and read-only input cache enforce one shared allowance: an admission is rejected
-  (after dropping the admitting cache) if the `cache_mem` gauge plus the new entry would exceed it.
-  Those two caches publish their exact size on each change, so the check is exact between them; peers
-  such as the mixed-mode tables publish in 1 MiB steps and bound their own admissions by
-  `thread_budget()`. Under pressure the quota is halved and a thread drops a cache that exceeds it on
-  the next access (a hit included).
-- Representative candidates buffered by workers for VIEW/SYMMETRY (design.md §7.3,
-  `explore/order/`) are held until the level is resolved, i.e. a whole level of new states. With a
-  state codec (compiled tier) each worker keeps them XOR-varint encoded against the previous candidate,
-  as the queue's blocks are, in segments of whole records (`TLX_SEG_BYTES`) together with what only a
-  kept candidate needs (parent log entry as the record's log reference, action and depth as varints),
-  and decodes them in offer order when resolving (`order/store.rs`); from stage 4 on, while over budget
-  (as the queue: no more below 7/8 of it), the full segments go to disk and resolving reads them back
-  with read-ahead. In memory stay compacted metadata: 20 B per candidate in SoA vectors (packed 8 B key,
-  4 B record index, 8 B fingerprint, with a cold overflow side table when `(parent_pos, succ_idx)` exceeds
-  the inline `(40, 24)` bit range), 8 B packed values in the sharded `Order::best` tables (plus a cold
-  overflow map per shard), 8 B per state in `Table` (`(u32, u32)`, widening to `(u64, u64)` above `u32::MAX`),
-  4 B per parent in `Counts` (`AtomicU32`, with an overflow map), and 4 B per kept candidate in `resolve`
-  ranks (`Vec<u32>`, widening to `Vec<u64>` above `u32::MAX`). Resolving queues the whole next level at once
-  and offers its segments to the disk every 1024 states, as expanding does. The interpreter keeps the state
-  objects. The gauge tracks reserved capacities as they grow, including candidate metadata, encoded buffers
-  and codec scratch, the sharded best-key tables, BFS positions/counts (until their last reader releases them),
-  and resolve indices, ranks and output tables. To avoid stacking previous-level and next-level metadata across
-  level boundaries, workers drop their parent-level `Positions` and `NewClasses` references as soon as
-  expansion finishes and `Order` releases `NewClasses` (plus parent-level `Positions` whenever layout-miss
-  resume archiving is inactive) before resolution begins; resolution then runs in two phases separated by a
-  barrier on parallel levels (sequentially on solo narrow levels), first filtering each worker's candidates
-  against `Order::best`, next releasing every `Order::best` shard's backing table, and only then allocating
-  sort indices, ranks, and next-level `Table`s while decoding and enqueuing kept representatives. At level
-  advance, old `Positions` (when kept for layout-miss resume) and `Counts` are released before next-level
-  `Positions`, `Counts`, and `NewClasses` are allocated. Clearing a worker's candidate buffers keeps their
-  capacity charged in normal mode; under pressure workers shrink `CandBuf` right after candidate filtering and
-  shrink empty candidate buffers at level boundaries. In-place unstable sorting allocates no additional sort
-  workspace. Interpreted states' heap data is
-  covered by RSS. (Historical baseline before metadata compaction on MultiPaxos_MC with 8 workers: the widest
-  level, 4M states of 335 words, took about 40 GiB as objects, beyond the default budget, and about 1.1 GiB
-  encoded. With `-maxmem 400M` the candidates still peaked at 1.5 GB, and a 16-worker run in a control
-  group of 1.7 GiB was killed; with spilled segments, the earlier 24-byte metadata and the next level spilled
-  while resolving, the candidates peaked at 0.56 GB and the process at 1.1 GB instead of 2.0 GB.)
-- Allocator behavior counts: the global allocator is mimalloc, which returns freed pages after a delay.
-  After a pressure stage was reached the monitor calls `mem::purge` (`mi_collect(true)`) before each
-  sample; default runs never call it. On Linux, transparent huge pages are disabled when `-maxmem` is
-  below 512 MiB + 64 MiB per worker (`TLX_THP`), because they add several MiB per worker. Fingerprint tables
-  of 1 MiB and more are anonymous `mmap`s (`madvise(MADV_HUGEPAGE)` on Linux), so unused pages stay
-  non-resident and are returned to the system at once on drop. tree-sitter allocates through mimalloc too.
+- **Evaluation and compiler caches (`cache_mem.rs`).** Rather than estimating retained bytes per entry,
+  caches coordinate under Stage 1 pressure through two lightweight mechanisms:
+  - *Pressure-epoch bus (thread-local caches):* the mixed-mode fallback and region memo tables
+    (`tlx-compile/src/exec/memo.rs`, sized by `TLX_MEMO_MB` and `TLX_MEMO_SLOTS`, starting at 1024 slots and
+    doubling as they fill), the interpreter's constant-operator memo (`tlx-eval/src/memo.rs`), and the
+    symmetry bag cache (`tlx-eval/src/model/symmetry/bag_cache.rs`) poll `cache_mem::epoch()` with one
+    relaxed atomic load and signal non-empty state once via `cache_mem::mark_populated()`. When Stage 1
+    advances the epoch and `cache_mem::shrink_shift()`, the next access clears the table and halves its
+    per-thread cap (down to `cache_mem::MIN_BUDGET` = 1 MiB for mixed-mode tables, or entry minimums for
+    entry-capped caches).
+  - *`Shrinker` registry (shared `Sync` caches):* shared caches such as `Interp`'s read-only external-input
+    cache (`tlx-eval/src/builtins.rs`) register a `Weak<dyn cache_mem::Shrinker>` via
+    `cache_mem::register_shrinker` (unregistered automatically by `ShrinkerGuard` on drop) so
+    `cache_mem::shrink()` clears them synchronously.
+- **Representative candidates (`explore/order/`).** Buffered by workers for VIEW/SYMMETRY (design.md §7.3)
+  until the level is resolved, i.e. a whole level of new states. With a state codec (compiled tier) each
+  worker keeps them XOR-varint encoded against the previous candidate, as the queue's blocks are, in
+  segments of whole records (`TLX_SEG_BYTES`) together with what only a kept candidate needs (parent log
+  entry as the record's log reference, action and depth as varints), and decodes them in offer order when
+  resolving (`order/store.rs`); from stage 4 on, while over budget (as the queue: no more below 7/8 of it),
+  the full segments go to disk and resolving reads them back with read-ahead. In memory stay compacted
+  metadata: 20 B per candidate in SoA vectors (packed 8 B key, 4 B record index, 8 B fingerprint, with a
+  cold overflow side table when `(parent_pos, succ_idx)` exceeds the inline `(40, 24)` bit range), 8 B packed
+  values in the sharded `Order::best` tables (plus a cold overflow map per shard), 8 B per state in `Table`
+  (`(u32, u32)`, widening to `(u64, u64)` above `u32::MAX`), 4 B per parent in `Counts` (`AtomicU32`, with
+  an overflow map), and 4 B per kept candidate in `resolve` ranks (`Vec<u32>`, widening to `Vec<u64>` above
+  `u32::MAX`). Resolving queues the whole next level at once and offers its segments to the disk every 1024
+  states, as expanding does. The interpreter keeps the state objects. All candidate metadata, encoded
+  buffers, codec scratch, sharded best-key tables, BFS positions/counts, and resolve workspace are tracked
+  globally through `CountingAlloc` (with OS RSS fallback). To avoid stacking previous-level and next-level
+  metadata across level boundaries, workers drop their parent-level `Positions` and `NewClasses` references
+  as soon as expansion finishes and `Order` releases `NewClasses` (plus parent-level `Positions` whenever
+  layout-miss resume archiving is inactive) before resolution begins; resolution then runs in two phases
+  separated by a barrier on parallel levels (sequentially on solo narrow levels), first filtering each
+  worker's candidates against `Order::best`, next releasing every `Order::best` shard's backing table, and
+  only then allocating sort indices, ranks, and next-level `Table`s while decoding and enqueuing kept
+  representatives. At level advance, old `Positions` (when kept for layout-miss resume) and `Counts` are
+  released before next-level `Positions`, `Counts`, and `NewClasses` are allocated. Under pressure workers
+  shrink `CandBuf` right after candidate filtering and shrink empty candidate buffers at level boundaries.
+  In-place unstable sorting allocates no additional sort workspace.
+- **Allocator behavior.** The global allocator is mimalloc wrapped in `CountingAlloc`, with a 100 s purge
+  delay (`MIMALLOC_PURGE_DELAY = 100_000` ms) to avoid repeated decommit and refault overhead during
+  allocation-heavy runs. When usage exceeds `-maxmem`, `relieve` and `grow_seen` drain idle queue segment
+  buffers and call `mem::purge` (`mi_collect(true)`) before resampling so OS RSS reflects freed memory before
+  escalating pressure stages; within-budget runs never call `mem::purge`. On Linux, transparent huge pages
+  are disabled when `-maxmem` is below 512 MiB + 64 MiB per worker (`TLX_THP`), because they add several MiB
+  per worker. Fingerprint tables of 1 MiB and more are anonymous `mmap`s (`madvise(MADV_HUGEPAGE)` on Linux),
+  so unused pages stay non-resident and are returned to the system at once on drop.
 - During initial-state generation (before the monitor starts) `init_relieve` runs the pressure logic every
   16384 new initial states and hands queued segments and full trace-log blocks to the disk.
 
@@ -133,24 +140,25 @@ Details that matter:
 
 `relieve` (`explore/relief.rs`) runs once at the start of the search and then every 50 ms from the monitor.
 When over budget, the stages are applied in this order, at most one more stage per cycle, so that the next
-RSS sample shows the effect of the previous one. Before escalating, `relieve` and fingerprint-set
-growth drain idle queue segment buffers and resample memory after returning it to the allocator:
+sample shows the effect of the previous one. Before escalating, `relieve` and fingerprint-set growth drain
+idle queue segment buffers and resample memory after returning them to the allocator:
 
 | Stage | Component | Action | Why this order |
 |---|---|---|---|
-| 1 | Archive (levels kept for layout-miss resume) and evaluation caches | Spill archive to disk (dropped if `-spill off` or the archive holds interpreter objects); halve the per-thread memo cache allowance via `cache_mem::shrink()` (down to `MIN_SHARE` = 1 MiB; threads clear their tables when they next exceed it, and `relieve` returns for the cycle if halving the current cache bytes brings usage within budget) | Used only on a layout miss, or recomputable caches |
+| 1 | Archive (levels kept for layout-miss resume) and evaluation/compiler caches | Spill archive to disk (dropped if `-spill off` or the archive holds interpreter objects); invoke `cache_mem::shrink()` to clear registered shared `Shrinker`s and advance `CACHE_EPOCH` / `SHRINK_SHIFT` so thread-local caches clear and halve their caps (yielding at most one monitor period per over-budget episode so continuous cache repopulation cannot starve Stages 2–5) | Used only on a layout miss, or recomputable caches |
 | 2 | Trace log | Full blocks to disk | Never read on the success path |
 | 3 | Liveness edge log | Full blocks to disk | Read once, sequentially, after the search |
-| 4 | Frontier, representatives' candidates | Compress new blocks and write the candidates' full segments to disk (VIEW/SYMMETRY with several workers); next cycle still over, spill queue segments (back to normal below 7/8 of budget; with `-spill off` only compress) | Sequential write, sequential read-ahead |
+| 4 | Frontier, representatives' candidates | Compress new blocks, shrink candidate buffers, and write the candidates' full segments to disk (VIEW/SYMMETRY with several workers); next cycle still over, spill queue segments (back to normal below 7/8 of budget; with `-spill off` only compress) | Sequential write, sequential read-ahead |
 | 5 | Fingerprint set | Stop growing; rotate full tables into disk runs (§4.2) | Slowest, so last |
 
-Stage 5 is decided at growth time in `grow_seen` (inside a safepoint): if the replacement table and
-bounded rehash chunk slack do not fit in "budget minus other components", it first applies stages 1-4, then
-grows into whatever room remains if that adds at least an eighth more slots, and otherwise enters stage 5
-(rotating to disk, or capping the table there with `-spill off`). After a hard stop, `-fpmem`
-runs say "rerun with a larger -fpmem", others "-maxmem". Stage 1 does not credit the archive bytes until
-the next sample, because spilling is done by the workers on their next tick and segments shared with
-liveness edge records cannot be freed by dropping the archive.
+Stage 5 is decided at growth time in `grow_seen` (inside a safepoint): using `FpSet::bytes()` and the
+pre-allocation peak estimate `FpSet::grow_peak_bytes`, if the replacement table and bounded rehash chunk
+slack do not fit in `budget - (used - seen.bytes())`, it first applies stages 1–4 (crediting archive or
+frontier segment bytes from `queue::Mem::bytes()` when their spilling first activates at the safepoint,
+except when dropping an archive whose segments remain shared with pre-resume liveness edges), then grows
+into whatever room remains if that adds at least an eighth more slots, and otherwise enters stage 5 (rotating
+to disk, or capping the table there with `-spill off`). After a hard stop, `-fpmem` runs say "rerun with a
+larger -fpmem", others "-maxmem".
 
 Once stages 1–4 are all active (including while queue segments are already spilling) and usage remains
 over budget, `relieve` applies two last-resort actions (`explore/relief.rs`, `explore/safepoint.rs`):
@@ -160,25 +168,31 @@ over budget, `relieve` applies two last-resort actions (`explore/relief.rs`, `ex
   `SP_DROP_OLD` on the safepoint control word so `serve_safepoint` calls `FpSet::drop_old()` at the next
   safepoint.
 - **Checkpoint-preserving ceiling stop (`over_ceiling`).** If unspillable memory (such as wide-level
-  VIEW/SYMMETRY candidates or interpreter state objects) keeps `used` above `-maxmem` and within
+  VIEW/SYMMETRY candidates or interpreter state objects) keeps sampled OS RSS (`budget.rss()`, not logical
+  allocations which may include untouched anonymous `mmap` pages) above `-maxmem` and within
   `max(limit / 16, 2 GiB).min(limit / 4)` of `mem::physical_bytes()` (the cgroup or machine limit),
   `over_ceiling` stops the search with `Outcome::Io` (`out of memory: ...`, exit 255) before the kernel
   kills the process. When a checkpoint has already been committed, `Checkpointer::keep_last` preserves it
   on exit (`recovering the last checkpoint, which is kept`) so the run can resume with `-recover` under a
   larger memory limit.
 
-`-stats` prints each component's current and peak bytes, the RSS peak, `budget (-maxmem)` and
-`budget pressure stage`.
+`-stats` prints `live allocated / RSS at search end`, `live allocated / RSS peak (sampled)`, peak sizes of
+the fingerprint set, trace log, frontier, and archive, `budget (-maxmem)`, and `budget pressure stage`.
 
 ### 2.4 Liveness after the search
 
 The CSR behavior graph is built after the search structures (fingerprint set, queue, archive, trace log)
 have been released. Before building, the size of the CSR and the fp-to-id index is estimated from the edge
-log; if resident memory plus the estimate exceeds the limit, liveness ends with
+log (`edges::build_bytes`, selecting streaming CSR via `edges::should_stream_csr` when in-memory CSR would
+exceed the limit or half the budget); if `base + estimate` exceeds the limit, liveness ends with
 `liveness needs more memory: ...` (a resource error, exit 255, like a full fingerprint set). The product
-graph, the fallback re-exploration and the VIEW/SYMMETRY path check resident memory periodically
-(`mem::RssGuard`). The limit counts only what liveness adds: it first purges the allocator, takes the
-resident memory then as `base` (`mem::live_base`) and allows `max(budget, base + budget/4)`
+graph, the fallback re-exploration and the VIEW/SYMMETRY path enforce the budget through `mem::RssGuard`:
+when `CountingAlloc` tracking is active, `mem::live_base` flushes the calling thread's delta and reads
+`tlx_base::heap::live_allocated_bytes()` without calling `mem::purge` or `/proc/self/statm`, and
+`RssGuard::check` reads `live_allocated_bytes()` with two relaxed atomic loads (flushing the calling thread's
+`TLS_SLACK` only within 256 KiB of `limit`); when tracking is inactive (standalone library test binaries),
+both fall back to `mem::purge` + `rss_bytes()`. The limit counts only what liveness adds: it takes the
+baseline at liveness start as `base` (`mem::live_base`) and allows `max(budget, base + budget/4)`
 (`mem::live_limit`), plus `LIVE_RSS_SLACK` (8 MiB) for first-touch pages. Without this, small budgets
 failed on process baseline memory that has nothing to do with the graph. Edge-log pattern ids are stored as
 `u8`/`u16`/`u32` by the number of distinct patterns (`tlx_live::Ids`), and CSR edge offsets (`LiveGraph.off`,
@@ -252,8 +266,8 @@ barrier is one such moment but a level can take minutes, so there are mid-level 
   low-bit `fastrange` quotienting in 64-byte cache lines (`fpset/table.rs`: 10 slots/line = 6.4 B/slot),
   storing only the inline probe displacement and low fingerprint bits while recovering the high bits from
   the home bucket, with wait-free O(1) helping for in-flight publications and a lock-free segmented
-  overflow array (charged live to the set's memory gauge and capped under `-fpmem`) for rare large probe
-  displacements.
+  overflow array (counted in `FpSet::bytes()` and `tlx_base::heap::anon_mmap_bytes()`, and capped under
+  `-fpmem`) for rare large probe displacements.
 - **Placement by high bits**: `home = (fp * nslots) >> 64` (fastrange). The table is monotone in the
   fingerprint, hence approximately sorted (only probe clusters are unordered), its size need not be a power
   of two (it can fill the budget exactly), and shards are contiguous ranges. Fingerprints are uniform in all
@@ -395,11 +409,11 @@ descheduled worker then costs at most one batch of work at the barrier instead o
 256 states of an XOR block (which cannot be split: its records are coded against the previous one). A batch
 is at most 32 states, never more than half of what is left, and at most 64 KiB of decoded states, so the
 rest of a staged block stays stealable and a wide state (a few KiB to tens of KiB) is taken alone, into
-the buffer a worker recycles after each expansion: a batch is not charged to the queue's memory, and the
-block is charged for its encoded records. A batch takes the slot's lock once, and a slot with nothing left
+the buffer a worker recycles after each expansion: a batch is not counted in `queue::Mem`, and the
+block is counted for its encoded records. A batch takes the slot's lock once, and a slot with nothing left
 is recognised by the states counted at it, without a lock. A block claimed earlier in a level stays private, which keeps the steady
 state free of locking, and a narrow level expanded by one worker alone (its peers wait at the barrier,
-`levels.rs`) stages nothing at all. The states are decoded lazily: an object block stays charged while
+`levels.rs`) stages nothing at all. The states are decoded lazily: an object block stays counted in `queue::Mem` while
 staged, and a compressed block is moved to the archive of the worker that claimed it, whole, once its
 records are read (before that worker arrives at the barrier); whoever expands one of its states, its worker
 or a thief, does not archive the state one by one (`Local::retire`). A block claimed at the moment another
@@ -407,7 +421,8 @@ worker gives up (its claim is in flight, not yet staged) can stay with its worke
 work at the barrier, as before.
 
 Segment buffers are pooled (at most 64) to avoid page-fault and `madvise` costs. Their retained capacity
-stays charged to the frontier budget until reused or freed; memory pressure drains the idle pool before
+stays counted in `queue::Mem` (the queue-private segment counter driving compression thresholds, async-spill
+write backpressure, and `TLX_RETAIN_MB`) until reused or freed; memory pressure drains the idle pool before
 spilling. `LiveStats::queue` is unexpanded states of the current level plus the next level; the states left in
 a staged block are counted at its slot, by whoever takes them, so a worker that steals them keeps the count
 exact (and publishing a worker's own count takes no lock).
@@ -644,8 +659,9 @@ checkpoint is kept (`DirHold::keep`).
   With BFS positions and several workers they are queued in the order read and `Positions::of_places`
   gives each its recorded position (a state's position is looked up by its trace-log entry, not by its
   place in the queue); with one worker, whose order of expansion is BFS order, they are reordered by
-  position before queueing using a bounded external merge-sort (`explore/checkpoint/sort.rs`) charged to
-  the frontier gauge: states are buffered compactly (delta-XOR varints relative to each run's first state
+  position before queueing using a bounded external merge-sort (`explore/checkpoint/sort.rs`) sized against
+  remaining `MemBudget` headroom (subtracting `QueueSorter::buffered_bytes()` from `MemBudget::used()` so
+  the sorter does not starve itself): states are buffered compactly (delta-XOR varints relative to each run's first state
   for encoded models, raw serialized payloads otherwise, with oversized serialized payloads stored
   out-of-line as external `BlockRef`s in a page-aligned `recover-ext-<n>.spill` store) with a 16-byte
   `(position, offset)` index sorted in place, flushing sorted runs with page-aligned chunks and on-disk

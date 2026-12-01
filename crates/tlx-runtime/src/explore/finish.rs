@@ -23,7 +23,7 @@ use super::{
 };
 use crate::io::IoError;
 use crate::live;
-use crate::mem::{Component, Stage};
+use crate::mem::Stage;
 use crate::model::{Model, ModelError};
 use crate::stats;
 
@@ -318,21 +318,23 @@ fn search_memory<'m, M: Model>(
     outs: &[WorkerOut<'m, M::State>],
 ) -> Option<stats::SearchMem> {
     let on = stats::on() && !shared.quiet;
-    let meters = shared.budget.meters();
-    let archive_peak = meters.peak(Component::Archive);
+    let archive_peak = shared.frontier.archive_mem().peak();
     if let (Some(_), true) = (&shared.order, on) {
         stats::set("representative order (VIEW/SYMMETRY)", stats::Metric::Text("active".into()));
     }
-    on.then(|| stats::SearchMem {
-        levels0,
-        accounted: (shared.accounted(), shared.budget.accounted_peak()),
-        queue_peak: shared.frontier.peak_bytes(),
-        log_entries: logs.iter().map(|l| l.len()).sum(),
-        log_bytes: logs.iter().map(|l| l.bytes()).sum(),
-        archived: (!shared.retention.off()).then(|| outs.iter().filter_map(|o| o.archive.as_ref()).flatten().map(|b| b.len()).sum()),
-        archive_peak,
-        retaining: shared.retention.on,
-        budget: shared.budget.limited().then(|| (shared.budget.total(), shared.budget.stage())),
+    on.then(|| {
+        shared.budget.sample();
+        stats::SearchMem {
+            levels0,
+            used: (shared.budget.used(), shared.budget.used_peak()),
+            queue_peak: shared.frontier.peak_bytes(),
+            log_entries: logs.iter().map(|l| l.len()).sum(),
+            log_bytes: logs.iter().map(|l| l.bytes()).sum(),
+            archived: (!shared.retention.off()).then(|| outs.iter().filter_map(|o| o.archive.as_ref()).flatten().map(|b| b.len()).sum()),
+            archive_peak,
+            retaining: shared.retention.on,
+            budget: shared.budget.limited().then(|| (shared.budget.total(), shared.budget.stage())),
+        }
     })
 }
 
