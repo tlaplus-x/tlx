@@ -15,7 +15,6 @@ use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, Sha
 use crate::fpset::Full;
 use crate::io::{IoError, SpillMode};
 use crate::live;
-use crate::mem::{Component, Part};
 use crate::model::{Model, ModelError};
 use crate::queue::Block;
 use crate::stats::{self, T};
@@ -27,11 +26,6 @@ use crate::stats::{self, T};
 pub(super) struct Slot {
     pub(super) generated: AtomicU64,
     pub(super) max_depth: AtomicU64,
-    /// The memory of the worker's trace log and liveness edges (bytes;
-    /// its parts of the budget's gauges, updated every `TICK` states
-    /// expanded).
-    pub(super) log_bytes: Part,
-    pub(super) edge_bytes: Part,
     /// Counting coverage (`Options::coverage`): per action, the successors
     /// it generated and the new states it found (`coverage::generated_at`);
     /// empty otherwise.
@@ -284,19 +278,14 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     }
 
     /// Every `TICK` states: spill the full blocks of the trace log and the
-    /// liveness edges if asked to (stages 2 and 3 of memory pressure),
-    /// publish their memory, check the archive.
+    /// liveness edges if asked to (stages 2 and 3 of memory pressure) and
+    /// check the archive.
     #[cold]
     #[inline(never)]
     fn tick(&mut self) {
         self.local.spill();
         self.spill_logs(false);
         self.spill_candidates();
-        let m = self.shared.budget.meters();
-        self.slot.log_bytes.set(m.gauge(Component::TraceLogs), self.shard.log.bytes());
-        if let Some(e) = &self.shard.edges {
-            self.slot.edge_bytes.set(m.gauge(Component::LiveEdges), e.bytes());
-        }
         self.check_archive();
     }
 
@@ -1086,7 +1075,6 @@ fn run_worker_in<'s, 'm, M: Model>(
     if shared.retention.on {
         shared.model.caps().worker_end();
     }
-    w.slot.log_bytes.set(shared.budget.meters().gauge(Component::TraceLogs), w.shard.log.bytes());
     if shared.quiet {
         // (Only what the evaluation counted, as on the thread that called
         // the search.)

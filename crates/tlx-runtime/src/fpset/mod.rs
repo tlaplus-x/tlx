@@ -66,7 +66,6 @@ use self::disk::{assemble, Disk, PieceWriter, Run, BLOCK_FPS};
 use self::table::{Table, COMPACT48_MIN_SLOTS};
 use crate::explore::safepoint::Crew;
 use crate::io::{BlockStore, IoError, Spill};
-use crate::mem::{Gauge, Part};
 use tlx_base::padded::Padded;
 
 pub use self::disk::DiskStats;
@@ -241,11 +240,6 @@ pub struct FpSet {
     /// Rotations: their number (also in `Disk`, here for `epoch`) and time.
     rotations: AtomicU64,
     rotate_ns: AtomicU64,
-    /// The memory of the set (`bytes`), for the memory budget: its tables
-    /// and runs (published by `account` whenever they change), and a merge
-    /// in progress (by the disk tier).
-    mem: Arc<Gauge>,
-    tables: Part,
     /// The memory of the old table (published by `account`, so other
     /// threads like the budget monitor can read it without racing on
     /// `disk`).
@@ -291,9 +285,8 @@ fn norm(fp: u64) -> u64 {
 impl FpSet {
     /// A set of size `config`.
     pub fn with_config(config: FpConfig) -> FpSet {
-        let mem = Arc::new(Gauge::new());
         let ovf_cap = config.overflow_cap.unwrap_or(usize::MAX);
-        let t = Table::new(config.initial.max(MIN_SLOTS), 0, mem.clone(), ovf_cap);
+        let t = Table::new(config.initial.max(MIN_SLOTS), 0, ovf_cap);
         let peak = t.bytes();
         let s = FpSet {
             limit: AtomicUsize::new(config.limit.max(t.n)),
@@ -307,8 +300,6 @@ impl FpSet {
             spill: None,
             rotations: AtomicU64::new(0),
             rotate_ns: AtomicU64::new(0),
-            mem,
-            tables: Part::default(),
             old_bytes: AtomicUsize::new(0),
             old_mapped_bytes: AtomicUsize::new(0),
             mapped_tables: AtomicUsize::new(0),
@@ -632,7 +623,7 @@ impl FpSet {
         let len = old.slot_len();
         let unit_slots = old.rehash_unit_slots(self.shards);
         let parts = crew.map_or(1, |c| c.size()).max(threads).max(1);
-        let new = Table::new(slots, old.base, self.mem.clone(), usize::MAX);
+        let new = Table::new(slots, old.base, usize::MAX);
         self.peak_bytes.fetch_max(self.grow_tables_peak(new.array_bytes_now(), parts).saturating_add(self.disk_bytes()), Ordering::Relaxed);
         if old.is_mapped() && len > unit_slots {
             let units = len.div_ceil(unit_slots);
@@ -693,7 +684,7 @@ impl FpSet {
         let store = match self.disk() {
             Some(d) => d.store.clone(),
             None => {
-                let d = Disk::new(spill.store_cached("fpset")?, self.mem.clone());
+                let d = Disk::new(spill.store_cached("fpset")?);
                 let store = d.store.clone();
                 // SAFETY: exclusive access (this function's contract).
                 unsafe { *self.disk.get() = Some(Box::new(d)) };
@@ -707,9 +698,7 @@ impl FpSet {
         unsafe { self.drop_old() };
         self.peak_bytes.fetch_max(t.bytes() + self.disk_bytes() + run.bytes(), Ordering::Relaxed);
         // SAFETY: exclusive access; `t` is not used any more.
-        let table = unsafe {
-            std::mem::replace(&mut *self.table.0.get(), Table::new(slots.max(MIN_SLOTS), self.len(), self.mem.clone(), usize::MAX))
-        };
+        let table = unsafe { std::mem::replace(&mut *self.table.0.get(), Table::new(slots.max(MIN_SLOTS), self.len(), usize::MAX)) };
         let old_mapped = if keep { table.mapped_array_bytes() } else { 0 };
         // SAFETY: exclusive access.
         unsafe { self.disk_mut() }.expect("the disk tier").add(run, keep.then_some(table));
@@ -727,6 +716,7 @@ impl FpSet {
     /// # Safety
     /// As `grow`.
     pub unsafe fn install_merge(&self, wait: bool) {
+        self.peak_bytes.fetch_max(self.bytes(), Ordering::Relaxed);
         // SAFETY: this function's contract.
         if let Some(d) = unsafe { self.disk_mut() } {
             d.install_merge(wait);
@@ -740,6 +730,7 @@ impl FpSet {
     /// # Safety
     /// As `grow`.
     pub unsafe fn drop_old(&self) {
+        self.peak_bytes.fetch_max(self.bytes(), Ordering::Relaxed);
         // SAFETY: this function's contract.
         if let Some(d) = unsafe { self.disk_mut() } {
             d.drop_old();
@@ -748,15 +739,13 @@ impl FpSet {
         }
     }
 
-    /// Publish the memory of the table arrays and runs (after they changed,
-    /// with exclusive access). Displacement-overflow segments charge `self.mem`
-    /// and `tlx_base::heap::anon_mmap_bytes` directly as they are allocated
-    /// and dropped, so they are excluded here.
+    /// Publish the old table size and synchronize mapped slot-array bytes with
+    /// `tlx_base::heap::anon_mmap_bytes` (after tables changed, with exclusive
+    /// access). Displacement-overflow segments report their own anonymous
+    /// `mmap` regions directly on allocation and drop.
     fn account(&self) {
         let old = self.disk().map_or(0, Disk::old_bytes);
         self.old_bytes.store(old, Ordering::Relaxed);
-        let old_array = self.disk().map_or(0, Disk::old_array_bytes);
-        self.tables.set(&self.mem, self.table().array_bytes_now() + old_array + self.disk().map_or(0, Disk::runs_bytes));
         let mapped = self.table().mapped_array_bytes() + self.old_mapped_bytes.load(Ordering::Relaxed);
         let prev = self.mapped_tables.swap(mapped, Ordering::Relaxed);
         if mapped >= prev {
@@ -764,11 +753,6 @@ impl FpSet {
         } else {
             tlx_base::heap::sub_anon_mmap(prev - mapped);
         }
-    }
-
-    /// The gauge of the set's memory (`bytes`, as published).
-    pub fn gauge(&self) -> &Arc<Gauge> {
-        &self.mem
     }
 
     /// The memory of the old table, the Bloom filters and indexes of the
@@ -840,7 +824,7 @@ impl FpSet {
     /// tables; with the disk tier, both tables and its indexes; includes live
     /// displacement-overflow segment allocations).
     pub fn peak_bytes(&self) -> usize {
-        self.peak_bytes.load(Ordering::Relaxed).max(self.mem.peak())
+        self.peak_bytes.load(Ordering::Relaxed).max(self.bytes())
     }
 
     /// The number of times the table grew, and the time it took.
@@ -936,7 +920,7 @@ impl FpSet {
         assert!(self.takes_runs(), "add_run: a set without a disk tier, or with a table not empty");
         let spill = self.spill.as_ref().expect("a disk tier");
         if self.disk().is_none() {
-            let d = Disk::new(spill.store_cached("fpset").map_err(|e| e.0)?, self.mem.clone());
+            let d = Disk::new(spill.store_cached("fpset").map_err(|e| e.0)?);
             // SAFETY: exclusive access (this function's contract).
             unsafe { *self.disk.get() = Some(Box::new(d)) };
         }
@@ -964,7 +948,7 @@ impl FpSet {
         // (The empty table takes the inserts after these entries.)
         let slots = self.table().n;
         // SAFETY: exclusive access; the old table is empty and not used any more.
-        unsafe { *self.table.0.get() = Table::new(slots, self.len(), self.mem.clone(), usize::MAX) };
+        unsafe { *self.table.0.get() = Table::new(slots, self.len(), usize::MAX) };
         // SAFETY: exclusive access.
         unsafe { self.disk_mut() }.expect("the disk tier").add_loaded(run);
         self.account();
@@ -1128,14 +1112,13 @@ mod anon_mmap_tests {
         assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline, "FpSet drop leaked anon_mmap bytes");
 
         // Also exercise mapped Overflow (Fixed and Segmented) in isolation.
-        let mem = Arc::new(Gauge::new());
         {
-            let ovf_fixed = overflow::Overflow::new(mem.clone(), 64 << 10);
+            let ovf_fixed = overflow::Overflow::new(64 << 10);
             assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline);
             ovf_fixed.try_push(1).unwrap();
             #[cfg(unix)]
             assert!(tlx_base::heap::anon_mmap_bytes() > baseline);
-            let ovf_seg = overflow::Overflow::new(mem.clone(), usize::MAX);
+            let ovf_seg = overflow::Overflow::new(usize::MAX);
             ovf_seg.try_push(2).unwrap();
             #[cfg(unix)]
             assert!(tlx_base::heap::anon_mmap_bytes() >= baseline + (16 << 10));

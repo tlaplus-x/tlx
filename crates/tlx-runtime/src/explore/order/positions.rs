@@ -2,7 +2,6 @@
 //! per-level new-class bit filter (`NewClasses`), per-worker position tables
 //! (`Table`), and level-wide BFS positions (`Positions`).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -10,42 +9,10 @@ use parking_lot::Mutex;
 use tlx_base::hash::FxMap;
 
 use super::super::tracelog::{split_log_ref, LogRef};
-use crate::mem::{Gauge, Part};
 
 /// Sentinel value in `Counts::values` indicating the exact `u64` count for
 /// that parent lives in `Counts::overflow`.
 const COUNT_OVERFLOW: u32 = u32::MAX;
-
-/// std's Swiss table: power-of-two buckets with a control byte each; its
-/// reported capacity already accounts for the 7/8 load factor.
-pub(super) fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
-    tlx_base::hash::hash_table_bytes::<(K, V)>(map.capacity())
-}
-
-/// Charge allocations until their last owner releases them, including old
-/// position tables still read by workers after a level changes.
-#[derive(Default)]
-pub(super) struct Charge(Mutex<Option<(Arc<Gauge>, Part)>>);
-
-impl Charge {
-    pub(super) fn set(&self, gauge: &Arc<Gauge>, bytes: usize) {
-        let mut charge = self.0.lock();
-        if charge.as_ref().is_some_and(|(g, _)| !Arc::ptr_eq(g, gauge)) {
-            let (g, part) = charge.take().expect("old search account");
-            part.set(&g, 0);
-        }
-        let (g, part) = charge.get_or_insert_with(|| (gauge.clone(), Part::default()));
-        part.set(g, bytes);
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        if let Some((g, part)) = self.0.get_mut() {
-            part.set(g, 0);
-        }
-    }
-}
 
 /// Per-parent count of kept successors in the level being resolved: 4 B per
 /// parent in the common case (`< u32::MAX`), with a cold `u64` overflow map
@@ -53,11 +20,10 @@ impl Drop for Charge {
 pub(super) struct Counts {
     values: Box<[AtomicU32]>,
     overflow: Mutex<Option<Box<FxMap<usize, u64>>>>,
-    charge: Charge,
 }
 
 impl Counts {
-    pub(super) fn zeros(n: u64, gauge: &Arc<Gauge>) -> Arc<Counts> {
+    pub(super) fn zeros(n: u64) -> Arc<Counts> {
         let n = usize::try_from(n).expect("level size fits in usize");
         // (Zeroed memory from the allocator: pages are cleared when touched.)
         let zeros: Box<[u32]> = vec![0u32; n].into_boxed_slice();
@@ -68,31 +34,28 @@ impl Counts {
         // SAFETY: AtomicU32 has the size and alignment of u32 (checked above)
         // and the same in-memory representation; the box is uniquely owned.
         let values: Box<[AtomicU32]> = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU32]) };
-        let counts = Arc::new(Counts { values, overflow: Mutex::new(None), charge: Charge::default() });
-        counts.account(gauge);
-        counts
+        Arc::new(Counts { values, overflow: Mutex::new(None) })
     }
 
     /// Record the number of kept successors for `parent` (called at most once
     /// per parent during a level's `resolve`).
     #[inline]
-    pub(super) fn store(&self, parent: usize, count: u64, gauge: &Arc<Gauge>) {
+    pub(super) fn store(&self, parent: usize, count: u64) {
         if count < COUNT_OVERFLOW as u64 {
             self.values[parent].store(count as u32, Ordering::Relaxed);
         } else {
-            self.store_overflow(parent, count, gauge);
+            self.store_overflow(parent, count);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn store_overflow(&self, parent: usize, count: u64, gauge: &Arc<Gauge>) {
+    fn store_overflow(&self, parent: usize, count: u64) {
         {
             let mut ov = self.overflow.lock();
             ov.get_or_insert_with(Default::default).insert(parent, count);
         }
         self.values[parent].store(COUNT_OVERFLOW, Ordering::Relaxed);
-        self.account(gauge);
     }
 
     /// Reconstruct exact `u64` prefix sums `(first, total_len)` after every
@@ -111,17 +74,6 @@ impl Counts {
         (first.into_boxed_slice(), len)
     }
 
-    fn account(&self, gauge: &Arc<Gauge>) {
-        let ov_bytes = self.overflow.lock().as_ref().map_or(0, |m| std::mem::size_of::<FxMap<usize, u64>>() + map_bytes(m));
-        self.charge.set(
-            gauge,
-            std::mem::size_of::<Counts>()
-                + 2 * std::mem::size_of::<usize>()
-                + self.values.len() * std::mem::size_of::<AtomicU32>()
-                + ov_bytes,
-        );
-    }
-
     #[cfg(test)]
     pub(super) fn get(&self, parent: usize) -> u64 {
         let v = self.values[parent].load(Ordering::Relaxed);
@@ -130,6 +82,11 @@ impl Counts {
         } else {
             v as u64
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_overflow(&self) -> bool {
+        self.overflow.lock().is_some()
     }
 }
 
@@ -143,7 +100,6 @@ impl Counts {
 /// decides).
 pub(super) struct NewClasses {
     pub(super) words: Box<[AtomicU64]>,
-    _charge: Charge,
 }
 
 impl NewClasses {
@@ -151,7 +107,7 @@ impl NewClasses {
     /// states: about 16 bits per state (a level has rarely more new
     /// classes than twice the previous one's states), within 2^12..2^28
     /// bits.
-    pub(super) fn new(states: u64, gauge: &Arc<Gauge>) -> NewClasses {
+    pub(super) fn new(states: u64) -> NewClasses {
         let words = (states.saturating_mul(16) / 64).clamp(1 << 6, 1 << 22).next_power_of_two() as usize;
         // (Zeroed memory from the allocator: pages are cleared when touched.)
         let zeros: Box<[u64]> = vec![0u64; words].into_boxed_slice();
@@ -159,9 +115,7 @@ impl NewClasses {
         // SAFETY: AtomicU64 has the size and alignment of u64 (checked above)
         // and the same in-memory representation; the box is uniquely owned.
         let words: Box<[AtomicU64]> = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        let charge = Charge::default();
-        charge.set(gauge, std::mem::size_of::<NewClasses>() + words.len() * 8);
-        NewClasses { words, _charge: charge }
+        NewClasses { words }
     }
 
     #[inline]
@@ -265,13 +219,6 @@ impl TableEntries {
         }
     }
 
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            TableEntries::Narrow(v) => v.capacity() * std::mem::size_of::<(u32, u32)>(),
-            TableEntries::Wide(v) => v.capacity() * std::mem::size_of::<(u64, u64)>(),
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn is_wide(&self) -> bool {
         matches!(self, TableEntries::Wide(_))
@@ -285,16 +232,11 @@ impl TableEntries {
 pub(in crate::explore) struct Table {
     start: usize,
     entries: TableEntries,
-    charge: Charge,
 }
 
 impl Table {
-    pub(super) fn new(start: usize, entries: TableEntries, charge: Charge) -> Table {
-        Table { start, entries, charge }
-    }
-
-    pub(super) fn account(&self, gauge: &Arc<Gauge>) {
-        self.charge.set(gauge, std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + self.entries.bytes());
+    pub(super) fn new(start: usize, entries: TableEntries) -> Table {
+        Table { start, entries }
     }
 }
 
@@ -307,12 +249,11 @@ pub struct Positions {
     first: Box<[u64]>,
     /// The number of states of the level.
     pub(super) len: u64,
-    charge: Charge,
 }
 
 impl Positions {
     pub(super) fn from_parts(tables: Vec<Option<Arc<Table>>>, first: Box<[u64]>, len: u64) -> Positions {
-        Positions { tables, first, len, charge: Charge::default() }
+        Positions { tables, first, len }
     }
 
     /// The positions of the states logged at `refs`, in this order (initial
@@ -351,7 +292,7 @@ impl Positions {
         for &(lo, hi, max_j) in &span {
             tables.push((lo < hi).then(|| {
                 let wide = max_j > u32::MAX as u64;
-                Table::new(lo, TableEntries::zeroed(hi - lo, wide), Charge::default())
+                Table::new(lo, TableEntries::zeroed(hi - lo, wide))
             }));
         }
         for (r, j) in places {
@@ -359,25 +300,12 @@ impl Positions {
             let t = tables[w].as_mut().expect("a table");
             t.entries.set(i - t.start, 0, j);
         }
-        Positions {
-            tables: tables.into_iter().map(|t| t.map(Arc::new)).collect(),
-            first: Box::new([0]),
-            len: len as u64,
-            charge: Charge::default(),
-        }
+        Positions { tables: tables.into_iter().map(|t| t.map(Arc::new)).collect(), first: Box::new([0]), len: len as u64 }
     }
 
-    pub(super) fn account(&self, gauge: &Arc<Gauge>) {
-        self.charge.set(
-            gauge,
-            std::mem::size_of::<Self>()
-                + 2 * std::mem::size_of::<usize>()
-                + self.tables.capacity() * std::mem::size_of::<Option<Arc<Table>>>()
-                + self.first.len() * 8,
-        );
-        for table in self.tables.iter().flatten() {
-            table.account(gauge);
-        }
+    #[cfg(test)]
+    pub(super) fn is_narrow(&self) -> bool {
+        self.tables.iter().flatten().all(|t| !t.entries.is_wide())
     }
 
     /// The position of the state of the level logged at `log`.

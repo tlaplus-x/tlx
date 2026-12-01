@@ -309,8 +309,8 @@ fn keep_resume<'m, M: Model>(
 
 /// The memory the search reports (the `-stats` memory block): the peaks of
 /// its components and the archive it retained. None if this is not the run's
-/// own search, or the statistics are off. Also reports the peak of the
-/// representatives' candidates, which the memory block itself does not name.
+/// own search, or the statistics are off. Also records when multi-worker
+/// representative ordering (`Order`) was active.
 fn search_memory<'m, M: Model>(
     shared: &Shared<'m, M>,
     levels0: Vec<u64>,
@@ -321,10 +321,7 @@ fn search_memory<'m, M: Model>(
     let meters = shared.budget.meters();
     let archive_peak = meters.peak(Component::Archive);
     if let (Some(_), true) = (&shared.order, on) {
-        stats::set(
-            &format!("{}representative candidates (VIEW/SYMMETRY, peak)", stats::MEMORY),
-            stats::Metric::Bytes(meters.peak(Component::Candidates) as u64),
-        );
+        stats::set("representative order (VIEW/SYMMETRY)", stats::Metric::Text("active".into()));
     }
     on.then(|| stats::SearchMem {
         levels0,

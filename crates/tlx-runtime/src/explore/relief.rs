@@ -9,7 +9,6 @@
 //! set at a safepoint or while no worker runs.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::frontier::Local;
@@ -19,7 +18,7 @@ use super::{Failure, Outcome, Shared, NO_PARENT, SP_DROP_OLD, SP_STORE_GC};
 use crate::cache_mem;
 use crate::fpset::{FpSet, Full};
 use crate::io::SpillMode;
-use crate::mem::{Component, Gauge, Stage};
+use crate::mem::{Component, Stage};
 use crate::model::Model;
 
 /// A fingerprint set growing from at least this many home slots at a
@@ -96,10 +95,10 @@ impl<M: Model> Shared<'_, M> {
                     }
                     self.budget.reach(Stage::Archive);
                 }
-                if peak > room(others) && self.start_spilling(true) {
+                if peak > room(others) {
                     // (The workers write their logs out as soon as the
                     // safepoint ends.)
-                    others = others.saturating_sub(self.log_bytes());
+                    let _ = self.start_spilling(true);
                 }
                 if peak > room(others) {
                     self.frontier.squeeze(true);
@@ -237,15 +236,8 @@ impl<M: Model> Shared<'_, M> {
     /// Register the components' gauges with the budget.
     pub(super) fn with_meters(mut self) -> Self {
         let b = &mut self.budget;
-        b.register(Component::FpSet, self.seen.gauge().clone());
         b.register(Component::Archive, self.frontier.archive_mem().clone());
         b.register(Component::Frontier, self.frontier.queue_mem().clone());
-        if let Some(o) = &self.order {
-            b.register(Component::Candidates, o.gauge().clone());
-        }
-        // (The workers publish their parts, see `Slot`.)
-        b.register(Component::TraceLogs, Arc::new(Gauge::new()));
-        b.register(Component::LiveEdges, Arc::new(Gauge::new()));
         self
     }
 
@@ -271,12 +263,6 @@ impl<M: Model> Shared<'_, M> {
     /// new states) to disk from now on. Whether this started now.
     fn spill_candidates(&self) -> bool {
         self.opts.spill.enabled() && self.order.as_ref().is_some_and(|o| o.spill(true))
-    }
-
-    /// The memory of the workers' trace logs and liveness edges (bytes).
-    fn log_bytes(&self) -> usize {
-        let m = self.budget.meters();
-        m.bytes(Component::TraceLogs) + m.bytes(Component::LiveEdges)
     }
 
     /// Stages 2 and 3 of memory pressure: the trace logs, then (`both`, or
@@ -636,7 +622,7 @@ mod tests {
     #[test]
     fn continuous_cache_churn_does_not_starve_escalation() {
         use std::sync::atomic::AtomicUsize;
-        use std::sync::Weak;
+        use std::sync::{Arc, Weak};
 
         struct AlwaysChurning(AtomicUsize);
         impl cache_mem::Shrinker for AlwaysChurning {

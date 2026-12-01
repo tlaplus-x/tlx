@@ -78,7 +78,7 @@ use tlx_base::hash::{FxMap, IdMap as FpMap};
 use tlx_base::padded::Padded;
 
 pub use positions::Positions;
-use positions::{map_bytes, Charge, Counts, NewClasses, Table, TableEntries};
+use positions::{Counts, NewClasses, Table, TableEntries};
 pub(super) use store::CandStore;
 use store::Meta;
 
@@ -88,7 +88,6 @@ use super::tracelog::NO_PARENT;
 use super::worker::{edge_error, WorkerState};
 use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, SP_GROW};
 use crate::fpset::Full;
-use crate::mem::{Gauge, Part};
 use crate::model::Model;
 use crate::queue::StateCodec;
 use crate::stats::{self, T};
@@ -217,10 +216,6 @@ impl BestShard {
         self.packed = FpMap::default();
         self.overflow = None;
     }
-
-    fn bytes(&self) -> usize {
-        map_bytes(&self.packed) + self.overflow.as_ref().map_or(0, |ov| std::mem::size_of::<FpMap<Key>>() + map_bytes(ov))
-    }
 }
 
 /// The shared state of the choice of representatives (see the module).
@@ -238,11 +233,6 @@ pub(super) struct Order {
     counts: Mutex<Option<Arc<Counts>>>,
     /// Per worker, its table of the states of the next level.
     next: Mutex<Vec<Option<Arc<Table>>>>,
-    /// The memory of the candidates buffered by the workers (bytes, and
-    /// the most at a time, for the memory budget and `-stats`), and each
-    /// worker's capacity and shared metadata (updated on allocation).
-    cand_bytes: Arc<Gauge>,
-    best_parts: Box<[Part]>,
     shrink: std::sync::atomic::AtomicBool,
     /// Memory pressure: the workers write their full segments of
     /// candidates to disk (`CandStore`), while over the budget.
@@ -252,30 +242,16 @@ pub(super) struct Order {
 
 impl Order {
     pub(super) fn new(workers: usize) -> Order {
-        let gauge = Arc::new(Gauge::new());
-        gauge.add(
-            std::mem::size_of::<Order>()
-                + SHARDS * (std::mem::size_of::<Padded<Mutex<BestShard>>>() + std::mem::size_of::<Part>())
-                + workers * std::mem::size_of::<Option<Arc<Table>>>(),
-        );
         Order {
             best: (0..SHARDS).map(|_| Padded(Mutex::new(BestShard::default()))).collect(),
             new: Mutex::new(None),
             current: Mutex::new(None),
             counts: Mutex::new(None),
             next: Mutex::new(vec![None; workers]),
-            cand_bytes: gauge,
-            best_parts: (0..SHARDS).map(|_| Part::default()).collect(),
             shrink: std::sync::atomic::AtomicBool::new(false),
             spill: std::sync::atomic::AtomicBool::new(false),
             workers,
         }
-    }
-
-    /// The memory of the candidates buffered by the workers (bytes, as
-    /// published; for the memory budget's registry).
-    pub(super) fn gauge(&self) -> &Arc<Gauge> {
-        &self.cand_bytes
     }
 
     pub(super) fn shrink(&self) {
@@ -300,9 +276,8 @@ impl Order {
     /// Start with the states of the first level at `positions` (before the
     /// workers start).
     pub(super) fn start(&self, positions: Arc<Positions>) {
-        positions.account(&self.cand_bytes);
-        *self.counts.lock() = Some(Counts::zeros(positions.len, &self.cand_bytes));
-        *self.new.lock() = Some(Arc::new(NewClasses::new(positions.len, &self.cand_bytes)));
+        *self.counts.lock() = Some(Counts::zeros(positions.len));
+        *self.new.lock() = Some(Arc::new(NewClasses::new(positions.len)));
         *self.current.lock() = Some(positions);
     }
 
@@ -322,17 +297,16 @@ impl Order {
         }
     }
 
-    /// Release every `Order::best` shard's backing table and zero its gauge
-    /// charge once all workers have finished `filter_candidates`, before
-    /// `resolve_kept` allocates next-level tables. Idempotent.
+    /// Release every `Order::best` shard's backing table once all workers have
+    /// finished `filter_candidates`, before `resolve_kept` allocates
+    /// next-level tables. Idempotent.
     pub(super) fn clear_best(&self) {
-        for (i, b) in self.best.iter().enumerate() {
+        for b in self.best.iter() {
             let mut b = b.lock();
             if b.is_empty_and_unallocated() {
                 continue;
             }
             b.clear();
-            self.best_parts[i].set(&self.cand_bytes, 0);
         }
     }
 
@@ -358,10 +332,9 @@ impl Order {
         let (first, len) = counts.take().map_or_else(|| (Box::from([]), 0), |c| c.prefix_sums());
         let tables = std::mem::replace(&mut *self.next.lock(), vec![None; self.workers]);
         let positions = Arc::new(Positions::from_parts(tables, first, len));
-        positions.account(&self.cand_bytes);
         *self.current.lock() = Some(positions);
-        *counts = Some(Counts::zeros(len, &self.cand_bytes));
-        *self.new.lock() = Some(Arc::new(NewClasses::new(len, &self.cand_bytes)));
+        *counts = Some(Counts::zeros(len));
+        *self.new.lock() = Some(Arc::new(NewClasses::new(len)));
         self.clear_best();
     }
 }
@@ -495,13 +468,6 @@ impl CandBuf {
             ov.shrink_to_fit();
         }
     }
-
-    fn bytes(&self) -> usize {
-        self.keys.capacity() * std::mem::size_of::<u64>()
-            + self.ats.capacity() * std::mem::size_of::<u32>()
-            + self.fps.capacity() * std::mem::size_of::<u64>()
-            + self.overflow.as_ref().map_or(0, |ov| std::mem::size_of::<FxMap<usize, Key>>() + map_bytes(ov))
-    }
 }
 
 /// Per-kept-candidate rank among its parent's kept successors: 4 B/cand in the
@@ -550,23 +516,15 @@ impl Ranks {
         }
     }
 
-    fn bytes(&self) -> usize {
-        match self {
-            Ranks::Narrow(v) => v.capacity() * std::mem::size_of::<u32>(),
-            Ranks::Wide(v) => v.capacity() * std::mem::size_of::<u64>(),
-        }
+    #[cfg(test)]
+    fn is_wide(&self) -> bool {
+        matches!(self, Ranks::Wide(_))
     }
 }
 
 /// Compute per-parent ranks, store per-parent kept counts, update outdegree
 /// histograms, and return `(ranks, wide_table)` for `resolve`.
-fn rank_and_count_kept(
-    cands: &CandBuf,
-    counts: &Counts,
-    outdegree: &mut OutdegreeHist,
-    gauge: &Arc<Gauge>,
-    scratch: &Charge,
-) -> (Ranks, bool) {
+fn rank_and_count_kept(cands: &CandBuf, counts: &Counts, outdegree: &mut OutdegreeHist) -> (Ranks, bool) {
     let n = u32::try_from(cands.len()).expect("candidate count fits in u32");
     let mut by_key: Vec<u32> = (0..n).collect();
     // Unstable sorting is in place (no auxiliary allocation).
@@ -576,7 +534,6 @@ fn rank_and_count_kept(
         by_key.sort_unstable_by_key(|&i| cands.keys[i as usize]);
     }
     let mut ranks = Ranks::new(cands.len());
-    scratch.set(gauge, by_key.capacity() * std::mem::size_of::<u32>() + ranks.bytes());
     let mut k = 0u64;
     let mut prev_pos = 0u64;
     let mut max_pos = 0u64;
@@ -589,15 +546,10 @@ fn rank_and_count_kept(
         max_pos = max_pos.max(pos);
         max_rank = max_rank.max(k);
         if by_key.get(j + 1).is_none_or(|&next| cands.pos_at(next as usize) != pos) {
-            counts.store(pos as usize, k + 1, gauge);
+            counts.store(pos as usize, k + 1);
             outdegree.replace(0, k + 1);
         }
     }
-    if matches!(ranks, Ranks::Wide(_)) {
-        scratch.set(gauge, by_key.capacity() * std::mem::size_of::<u32>() + ranks.bytes());
-    }
-    drop(by_key);
-    scratch.set(gauge, ranks.bytes());
     (ranks, max_pos > u32::MAX as u64 || max_rank > u32::MAX as u64)
 }
 
@@ -620,10 +572,6 @@ pub(super) struct OrderLocal<'m, S> {
     /// entry: the parents of the buffered candidates. Filled only when the
     /// observer asks for the parent fingerprint (`-difftrace`).
     parent_fps: std::collections::HashMap<u64, u64>,
-    /// Separate charges for `cands` and `store` so `filter_candidates` can
-    /// update `cands` while `store` is deposited in `Shared::gc_roots`.
-    cands_charge: Charge,
-    store_charge: Charge,
 }
 
 impl<'m, S> OrderLocal<'m, S> {
@@ -638,14 +586,7 @@ impl<'m, S> OrderLocal<'m, S> {
             cands: CandBuf::default(),
             store: CandStore::new(codec, seg_bytes),
             parent_fps: std::collections::HashMap::new(),
-            cands_charge: Charge::default(),
-            store_charge: Charge::default(),
         }
-    }
-
-    fn account(&self, gauge: &Arc<Gauge>) {
-        self.cands_charge.set(gauge, self.cands.bytes());
-        self.store_charge.set(gauge, self.store.bytes());
     }
 
     pub(super) fn take_store(&mut self) -> CandStore<'m, S> {
@@ -668,7 +609,6 @@ impl<M: Model> WorkerState<'_, '_, M> {
                 o.cands.shrink_to_fit();
                 o.store.shrink();
             }
-            o.account(&order.cand_bytes);
         }
     }
 
@@ -682,16 +622,14 @@ impl<M: Model> WorkerState<'_, '_, M> {
     }
 
     /// Under memory pressure (`Order::spill`, every `TICK` states): write
-    /// the full segments of the candidates to disk and publish their
-    /// memory. An IO error stops the search.
+    /// the full segments of the candidates to disk. An IO error stops the
+    /// search.
     pub(super) fn spill_candidates(&mut self) {
         let (Some(o), Some(order)) = (&mut self.order, &self.shared.order) else { return };
         if !order.spilling() {
             return;
         }
-        let r = o.store.spill(&self.shared.opts.spill);
-        o.store_charge.set(&order.cand_bytes, o.store.bytes());
-        if let Err(e) = r {
+        if let Err(e) = o.store.spill(&self.shared.opts.spill) {
             self.shared.fail(Outcome::Io(e.0), NO_PARENT);
         }
     }
@@ -741,19 +679,12 @@ impl<M: Model> WorkerState<'_, '_, M> {
             // an earlier level.)
             let mut best = order.best[s].lock();
             if let Some(less) = best.update_if_less(fp, key, packed_key) {
-                if less && packed_key == OVERFLOW_KEY {
-                    order.best_parts[s].set(&order.cand_bytes, best.bytes());
-                }
                 break less;
             }
             new.mark(fp);
             match if STATS { stats::fp_insert(seen, self.me, fp, high) } else { seen.insert_by(self.me, fp, &mut 0, high) } {
                 Ok(true) => {
-                    let capacity = best.packed.capacity();
                     best.insert_new(fp, key, packed_key);
-                    if best.packed.capacity() != capacity || packed_key == OVERFLOW_KEY {
-                        order.best_parts[s].set(&order.cand_bytes, best.bytes());
-                    }
                     break true;
                 }
                 Ok(false) => break false,
@@ -774,18 +705,8 @@ impl<M: Model> WorkerState<'_, '_, M> {
             }
         };
         if keep {
-            let before_store = o.store.bytes();
-            let before_cands = o.cands.bytes();
             let at = o.store.push(t, fp, Meta { parent: task.log, depth: task.depth + 1, action });
             o.cands.push(key, at, fp);
-            let after_store = o.store.bytes();
-            if after_store != before_store {
-                o.store_charge.set(&order.cand_bytes, after_store);
-            }
-            let after_cands = o.cands.bytes();
-            if after_cands != before_cands {
-                o.cands_charge.set(&order.cand_bytes, after_cands);
-            }
         }
         Ok(())
     }
@@ -798,11 +719,8 @@ impl<M: Model> WorkerState<'_, '_, M> {
         let (Some(o), Some(order)) = (&mut self.order, &self.shared.order) else { return };
         o.cands.retain_best(order);
         if order.shrinking() {
-            let before = o.cands.bytes();
             o.cands.shrink_to_fit();
-            stats::add_count("representative buffer bytes reclaimed", before.saturating_sub(o.cands.bytes()) as u64);
         }
-        o.cands_charge.set(&order.cand_bytes, o.cands.bytes());
     }
 
     /// Phase 2 of representative resolution (after `Order::clear_best()` has
@@ -812,7 +730,6 @@ impl<M: Model> WorkerState<'_, '_, M> {
     pub(super) fn resolve_kept(&mut self) {
         let shared = self.shared;
         let (Some(o), Some(order)) = (&mut self.order, &shared.order) else { return };
-        o.account(&order.cand_bytes);
         // (Both are put back below, their buffers kept for the next level.)
         let mut cands = std::mem::take(&mut o.cands);
         let counts = o.counts.take().expect("level counts active");
@@ -822,14 +739,11 @@ impl<M: Model> WorkerState<'_, '_, M> {
         // candidates are visited by key (as by one worker); their states,
         // which are visited in the order they were offered below, do not
         // take part.
-        let scratch = Charge::default();
-        let (ranks, wide_table) = rank_and_count_kept(&cands, &counts, &mut self.outdegree, &order.cand_bytes, &scratch);
+        let (ranks, wide_table) = rank_and_count_kept(&cands, &counts, &mut self.outdegree);
         drop(counts);
         let model = shared.model;
         let start = self.shard.log.len();
         let mut entries = TableEntries::with_capacity(cands.len(), wide_table);
-        let table_charge = Charge::default();
-        table_charge.set(&order.cand_bytes, entries.bytes());
         for i in 0..cands.len() {
             if shared.store_gc.is_some() {
                 if shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
@@ -934,23 +848,18 @@ impl<M: Model> WorkerState<'_, '_, M> {
             }
         }
         drop(ranks);
-        drop(scratch);
         store.clear();
         cands.clear();
         if order.shrinking() {
-            let before = store.bytes() + cands.bytes();
             store.shrink();
             cands.shrink_to_fit();
-            stats::add_count("representative buffer bytes reclaimed", before.saturating_sub(store.bytes() + cands.bytes()) as u64);
         }
         if let Some(o) = &mut self.order {
             o.cands = cands;
             o.store = store;
             o.parent_fps.clear();
-            o.account(&order.cand_bytes);
         }
-        let table = Arc::new(Table::new(start, entries, table_charge));
-        table.account(&order.cand_bytes);
+        let table = Arc::new(Table::new(start, entries));
         order.next.lock()[self.me] = Some(table);
     }
 }

@@ -38,7 +38,6 @@ use tlx_base::par::OneShot;
 use super::bloom::Bloom;
 use super::Table;
 use crate::io::{as_bytes, as_bytes_mut, BlockRef, BlockStore, IoError, Mapping, PAGE};
-use crate::mem::Gauge;
 
 /// Fingerprints of a page of a run.
 pub(super) const PAGE_FPS: usize = PAGE / 8;
@@ -306,19 +305,14 @@ struct MergeOut {
     asked: AtomicBool,
     /// Stop as soon as possible (the set is dropped).
     cancel: AtomicBool,
-    /// The memory the merge holds (its Bloom filter, index, buffers),
-    /// also counted in the set's gauge from the start of the merge until
-    /// it is installed or dropped (`Disk::end_merge`).
+    /// The memory the merge holds (its Bloom filter, index, buffers).
     bytes: AtomicUsize,
-    mem: Arc<Gauge>,
 }
 
 /// The disk tier (see the module doc). Changed only with exclusive access
 /// to the set, except its counters and the merge's state.
 pub(super) struct Disk {
     pub(super) store: Arc<BlockStore>,
-    /// The set's gauge (for the memory of merges).
-    mem: Arc<Gauge>,
     /// The table before the current one (read-only), a copy of `newest`.
     old: Option<Table>,
     newest: Option<Arc<Run>>,
@@ -351,12 +345,10 @@ pub struct DiskStats {
 }
 
 impl Disk {
-    /// The disk tier in `store`; the memory of its merges counts in `mem`
-    /// (the set's gauge; the rest the set counts itself, `FpSet::account`).
-    pub(super) fn new(store: Arc<BlockStore>, mem: Arc<Gauge>) -> Disk {
+    /// The disk tier in `store`.
+    pub(super) fn new(store: Arc<BlockStore>) -> Disk {
         Disk {
             store,
-            mem,
             old: None,
             newest: None,
             runs: Vec::new(),
@@ -452,12 +444,6 @@ impl Disk {
         self.old.as_ref().map_or(0, Table::bytes)
     }
 
-    /// The slot-array bytes of the old table (excluding overflow segments,
-    /// which charge `mem` directly).
-    pub(super) fn old_array_bytes(&self) -> usize {
-        self.old.as_ref().map_or(0, Table::array_bytes_now)
-    }
-
     /// The memory of the Bloom filters and indexes (and of a merge in
     /// progress).
     pub(super) fn index_bytes(&self) -> usize {
@@ -465,13 +451,8 @@ impl Disk {
     }
 
     /// The memory of the Bloom filters and indexes of the runs.
-    pub(super) fn runs_bytes(&self) -> usize {
+    fn runs_bytes(&self) -> usize {
         self.runs.iter().chain(&self.newest).map(|r| r.bytes()).sum::<usize>()
-    }
-
-    /// A merge's thread has ended (joined): its memory goes from the gauge.
-    fn end_merge(&self, m: &Merge) {
-        self.mem.sub(m.out.bytes.load(Ordering::Relaxed));
     }
 
     pub(super) fn stats(&self) -> DiskStats {
@@ -506,7 +487,6 @@ impl Disk {
             if let Some(h) = m.handle.take() {
                 let _ = h.join();
             }
-            self.end_merge(&m);
             match m.out.result.try_take() {
                 Some(Ok(run)) => {
                     self.runs.retain(|r| !m.inputs.iter().any(|i| Arc::ptr_eq(i, r)));
@@ -539,7 +519,6 @@ impl Disk {
             asked: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             bytes: AtomicUsize::new(0),
-            mem: self.mem.clone(),
         });
         let (ins, o, store) = (inputs.clone(), out.clone(), self.store.clone());
         let handle = tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-fpset-merge".into()), move || {
@@ -562,7 +541,6 @@ impl Drop for Disk {
             if let Some(h) = m.handle.take() {
                 let _ = h.join();
             }
-            self.end_merge(&m);
         }
     }
 }
@@ -573,7 +551,6 @@ fn merge(store: Arc<BlockStore>, inputs: &[Arc<Run>], out: &MergeOut) -> Result<
     let bloom = Bloom::new(total as usize);
     let bytes = Run::bytes_for(total as usize) + (inputs.len() + 1) * BLOCK_FPS * 8;
     out.bytes.store(bytes, Ordering::Relaxed);
-    out.mem.add(bytes);
     struct Cursor<'r> {
         run: &'r Run,
         block: usize,
