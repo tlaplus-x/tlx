@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-const CAND_STATS_KEY: &str = "representative candidates (VIEW/SYMMETRY, peak)";
+const ORDER_STATS_KEY: &str = "representative order (VIEW/SYMMETRY)";
 
 fn run_spec(name: &str, tla: &str, cfg: &str, args: &[&str], env: &[(&str, &str)]) -> tlx_testkit::cli::Run {
     let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg);
@@ -58,11 +58,7 @@ fn certified_autosym_skips_order_preserves_counts_replay_and_coverage() {
         assert_eq!(four.code, 0, "{tier} 4w: {}", four.text());
         assert_eq!(distinct_line(&four.stdout), distinct_line(&one.stdout), "{tier} distinct mismatch");
         assert_eq!(depth_line(&four.stdout), depth_line(&one.stdout), "{tier} depth mismatch");
-        assert!(
-            !four.text().contains(CAND_STATS_KEY),
-            "{tier} 4w certified autosym must bypass Order (0 B Component::Candidates):\n{}",
-            four.text()
-        );
+        assert!(!four.text().contains(ORDER_STATS_KEY), "{tier} 4w certified autosym must bypass Order:\n{}", four.text());
 
         // Counterexample replay (`replay_classes`) still lifts a genuine concrete trace.
         let one_bad = run_spec("AutoSym", AUTOSYM_SPEC, bad_cfg, &[tier, "-workers", "1"], env);
@@ -70,14 +66,14 @@ fn certified_autosym_skips_order_preserves_counts_replay_and_coverage() {
         assert_eq!(one_bad.code, 12, "{tier} 1w bad: {}", one_bad.text());
         assert_eq!(four_bad.code, 12, "{tier} 4w bad: {}", four_bad.text());
         assert!(four_bad.stdout.contains("Error: Invariant Bad is violated."), "{}", four_bad.text());
-        assert!(!four_bad.text().contains(CAND_STATS_KEY), "{}", four_bad.text());
+        assert!(!four_bad.text().contains(ORDER_STATS_KEY), "{}", four_bad.text());
         assert_eq!(trace_state_count(&four_bad.stdout), trace_state_count(&one_bad.stdout), "{tier} trace len");
         assert!(trace_state_count(&four_bad.stdout) > 1, "expected concrete trace:\n{}", four_bad.text());
 
         // `-coverage` still retains Order on multi-worker runs.
         let cov = run_spec("AutoSym", AUTOSYM_SPEC, ok_cfg, &[tier, "-workers", "4", "-coverage", "1", "-stats"], env);
         assert_eq!(cov.code, 0, "{tier} 4w coverage: {}", cov.text());
-        assert!(cov.text().contains(CAND_STATS_KEY), "{tier} 4w -coverage must retain Order:\n{}", cov.text());
+        assert!(cov.text().contains(ORDER_STATS_KEY), "{tier} 4w -coverage must retain Order:\n{}", cov.text());
     }
 }
 
@@ -106,11 +102,11 @@ fn certified_augmented_symmetry_skips_order_while_tlc_retains_it() {
         assert!(four.stdout.contains("certificate generated"), "{tier} 4w: {}", four.text());
         assert_eq!(distinct_line(&four.stdout), distinct_line(&one.stdout));
         assert_eq!(depth_line(&four.stdout), depth_line(&one.stdout));
-        assert!(!four.text().contains(CAND_STATS_KEY), "{tier} 4w certified superset symmetry must bypass Order:\n{}", four.text());
+        assert!(!four.text().contains(ORDER_STATS_KEY), "{tier} 4w certified superset symmetry must bypass Order:\n{}", four.text());
 
         let tlc = run_spec("Augment", AUGMENT_SPEC, cfg, &[tier, "-tlc", "-workers", "4", "-stats"], env);
         assert_eq!(tlc.code, 0, "{tier} 4w -tlc: {}", tlc.text());
-        assert!(tlc.text().contains(CAND_STATS_KEY), "{tier} 4w -tlc must retain Order:\n{}", tlc.text());
+        assert!(tlc.text().contains(ORDER_STATS_KEY), "{tier} 4w -tlc must retain Order:\n{}", tlc.text());
     }
 }
 
@@ -138,12 +134,12 @@ fn certified_optimize_projection_skips_order_and_replays_counterexamples() {
         assert!(four.stdout.contains("unobserved-state-projection"), "{tier} 4w: {}", four.text());
         assert_eq!(distinct_line(&four.stdout), distinct_line(&one.stdout));
         assert_eq!(depth_line(&four.stdout), depth_line(&one.stdout));
-        assert!(!four.text().contains(CAND_STATS_KEY), "{tier} 4w certified -optimize projection must bypass Order:\n{}", four.text());
+        assert!(!four.text().contains(ORDER_STATS_KEY), "{tier} 4w certified -optimize projection must bypass Order:\n{}", four.text());
 
         let bad = run_spec("OptProj", OPTIMIZE_SPEC, bad_cfg, &[tier, "-optimize", "-workers", "4", "-stats"], env);
         assert_eq!(bad.code, 12, "{tier} 4w bad: {}", bad.text());
         assert!(bad.stdout.contains("Error: Invariant Bad is violated."), "{}", bad.text());
-        assert!(!bad.text().contains(CAND_STATS_KEY), "{}", bad.text());
+        assert!(!bad.text().contains(ORDER_STATS_KEY), "{}", bad.text());
         assert_eq!(trace_state_count(&bad.stdout), 6, "expected 6-state trace:\n{}", bad.text());
     }
 }
@@ -177,12 +173,12 @@ fn certified_tuple_views_skip_order_while_computed_view_retains_it() {
             assert!(four.stdout.contains("certificate generated"), "{tier} {label} 4w: {}", four.text());
             assert_eq!(distinct_line(&four.stdout), distinct_line(&one.stdout));
             assert_eq!(depth_line(&four.stdout), depth_line(&one.stdout));
-            assert!(!four.text().contains(CAND_STATS_KEY), "{tier} {label} 4w certified tuple VIEW must bypass Order:\n{}", four.text());
+            assert!(!four.text().contains(ORDER_STATS_KEY), "{tier} {label} 4w certified tuple VIEW must bypass Order:\n{}", four.text());
         }
 
         let comp = run_spec("TupleView", TUPLE_VIEW_SPEC, comp_cfg, &[tier, "-workers", "4", "-stats"], env);
         assert_eq!(comp.code, 0, "{tier} computed 4w: {}", comp.text());
-        assert!(comp.text().contains(CAND_STATS_KEY), "{tier} 4w uncertified computed VIEW must retain Order:\n{}", comp.text());
+        assert!(comp.text().contains(ORDER_STATS_KEY), "{tier} 4w uncertified computed VIEW must retain Order:\n{}", comp.text());
     }
 }
 
@@ -210,6 +206,6 @@ fn uncertified_asymmetric_cfg_symmetry_retains_order() {
         assert_eq!(four.code, 0, "{tier} 4w: {}", four.text());
         assert_eq!(distinct_line(&four.stdout), distinct_line(&one.stdout));
         assert_eq!(depth_line(&four.stdout), depth_line(&one.stdout));
-        assert!(four.text().contains(CAND_STATS_KEY), "{tier} 4w uncertified .cfg SYMMETRY must retain Order:\n{}", four.text());
+        assert!(four.text().contains(ORDER_STATS_KEY), "{tier} 4w uncertified .cfg SYMMETRY must retain Order:\n{}", four.text());
     }
 }

@@ -2,14 +2,14 @@
 //!
 //! Entries whose linear-probe displacement reaches `d_inline_max` store their
 //! exact 64-bit fingerprint here and keep the 32-bit index in the slot's `lo`
-//! word. All allocations are demand-zero and charged directly to the owning
-//! `FpSet`'s `Gauge`:
+//! word. All allocations are demand-zero and anonymous `mmap` regions are
+//! reported to `tlx_base::heap::anon_mmap_bytes`:
 //!
 //! - Fixed-cap tables (`max_bytes < usize::MAX`, `-fpmem`): reserve a single
 //!   demand-zero mapping of `max_bytes` bytes up front and bound pushes by an
-//!   atomic index check (`idx < cap`), charging the gauge in `CHARGE_STEP`
-//!   increments as slots are claimed. Racing writers never allocate candidate
-//!   buffers.
+//!   atomic index check (`idx < cap`), charging committed bytes in
+//!   `CHARGE_STEP` increments as slots are claimed. Racing writers never
+//!   allocate candidate buffers.
 //! - Growing tables (`max_bytes == usize::MAX`): grow geometrically in
 //!   segments (`8 KiB, 8 KiB, 16 KiB, ...`) backed by demand-zero anonymous
 //!   `mmap` so losing CAS contenders unmap without touching or materializing
@@ -18,16 +18,13 @@
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-
-use crate::mem::Gauge;
 
 /// First segment size (`1024` `u64`s = `8 KiB`) and segment count (`4G`
 /// capacity) of the segmented overflow store.
 const OVF_FIRST_SHIFT: u32 = 10;
 const OVF_SEGS: usize = 23;
 
-/// Gauge accounting step (`8 KiB`) for fixed-cap demand-zero overflow storage.
+/// Byte accounting step (`8 KiB`) for fixed-cap demand-zero overflow storage.
 const CHARGE_STEP: usize = 8 << 10;
 
 pub(super) fn page_size() -> usize {
@@ -106,7 +103,6 @@ enum Backing {
 /// Lock-free append-only store of full 64-bit overflow fingerprints.
 pub(super) struct Overflow {
     len: AtomicUsize,
-    mem: Arc<Gauge>,
     backing: Backing,
 }
 
@@ -117,7 +113,7 @@ unsafe impl Send for Overflow {}
 unsafe impl Sync for Overflow {}
 
 impl Overflow {
-    pub(super) fn new(mem: Arc<Gauge>, max_bytes: usize) -> Overflow {
+    pub(super) fn new(max_bytes: usize) -> Overflow {
         let backing = if max_bytes < usize::MAX {
             let cap = (max_bytes / 8).min(u32::MAX as usize);
             if cap == 0 {
@@ -133,7 +129,7 @@ impl Overflow {
                 seg_mapped: std::array::from_fn(|_| AtomicBool::new(false)),
             }
         };
-        Overflow { len: AtomicUsize::new(0), mem, backing }
+        Overflow { len: AtomicUsize::new(0), backing }
     }
 
     #[inline]
@@ -194,7 +190,6 @@ impl Overflow {
             Ok(_) => {
                 seg_mapped[s].store(mapped, Ordering::Relaxed);
                 alloc_bytes.fetch_add(seg_bytes, Ordering::Relaxed);
-                self.mem.add(seg_bytes);
                 if mapped {
                     tlx_base::heap::add_anon_mmap(alloc_len);
                 }
@@ -230,7 +225,6 @@ impl Overflow {
                     match charged_bytes.compare_exchange_weak(cur, need, Ordering::Relaxed, Ordering::Relaxed) {
                         Ok(_) => {
                             let delta = need - cur;
-                            self.mem.add(delta);
                             if *mapped {
                                 tlx_base::heap::add_anon_mmap(delta);
                             }
@@ -318,11 +312,8 @@ impl Drop for Overflow {
         match &mut self.backing {
             Backing::Fixed { ptr, alloc_len, mapped, charged_bytes, .. } => {
                 let charged = *charged_bytes.get_mut();
-                if charged > 0 {
-                    self.mem.sub(charged);
-                    if *mapped {
-                        tlx_base::heap::sub_anon_mmap(charged);
-                    }
+                if charged > 0 && *mapped {
+                    tlx_base::heap::sub_anon_mmap(charged);
                 }
                 if *alloc_len > 0 {
                     // SAFETY: `&mut self` guarantees exclusive drop of the
@@ -330,11 +321,7 @@ impl Drop for Overflow {
                     unsafe { free_demand_zero(*ptr, *alloc_len, *mapped) };
                 }
             }
-            Backing::Segmented { alloc_bytes, segs, seg_mapped } => {
-                let bytes = *alloc_bytes.get_mut();
-                if bytes > 0 {
-                    self.mem.sub(bytes);
-                }
+            Backing::Segmented { segs, seg_mapped, .. } => {
                 for s in 0..OVF_SEGS {
                     let p = *segs[s].get_mut();
                     if let Some(ptr) = NonNull::new(p) {

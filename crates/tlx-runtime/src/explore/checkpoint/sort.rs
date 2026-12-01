@@ -10,7 +10,7 @@
 //! varints relative to the run's first state, serialized states as raw
 //! `Persist` payloads (with oversized payloads stored out-of-line as external
 //! `BlockRef`s once spilling is active) — with a 16-byte `(pos, off)` index
-//! sorted in place. All buffer memory is charged to `Component::Frontier`.
+//! sorted in place.
 //!
 //! When the buffer reaches its share of `MemBudget` (or under `-spill always`),
 //! the sorted run is written in page-aligned sequential XOR-varint or raw
@@ -37,7 +37,6 @@ use std::sync::Arc;
 use tlx_base::bytes::{get_uvar_trusted, put_uvar, unzigzag, zigzag};
 
 use crate::io::{BlockRef, BlockStore, Spill, SpillMode, PAGE};
-use crate::mem::{Gauge, Part};
 use crate::queue::codec::{self, XorPrev};
 
 /// Maximum fan-in per compaction or merge pass. Keeps live per-run spill files
@@ -249,12 +248,6 @@ impl BlockTreeWriter {
         }
     }
 
-    fn bytes(&self) -> usize {
-        self.levels.iter().map(Vec::capacity).sum::<usize>()
-            + self.levels.capacity() * std::mem::size_of::<Vec<u8>>()
-            + self.counts.capacity() * std::mem::size_of::<u32>()
-    }
-
     fn push_data_block(&mut self, block: BlockRef) -> Result<(), String> {
         self.max_block_bytes = self.max_block_bytes.max(block.len);
         self.push_at_level(0, block)
@@ -334,10 +327,6 @@ impl IndexFrame {
         let left = u32::from_le_bytes(data[..4].try_into().expect("4 bytes"));
         Ok(IndexFrame { block, data, at: 4, left, level })
     }
-
-    fn bytes(&self) -> usize {
-        self.block.sums_bytes() + self.data.capacity()
-    }
 }
 
 /// Streams level-0 data `BlockRef`s out of a [`BlockTree`] using `O(height)`
@@ -356,12 +345,6 @@ impl BlockTreeReader {
         let mut frames = Vec::with_capacity(tree.height as usize);
         frames.push(IndexFrame::open(store, tree.root, tree.height)?);
         Ok(BlockTreeReader { single: None, frames, height: tree.height })
-    }
-
-    fn bytes(&self) -> usize {
-        self.single.as_ref().map_or(0, BlockRef::sums_bytes)
-            + self.frames.iter().map(IndexFrame::bytes).sum::<usize>()
-            + self.frames.capacity() * std::mem::size_of::<IndexFrame>()
     }
 
     fn next_block(&mut self, store: &BlockStore) -> Result<Option<BlockRef>, String> {
@@ -413,8 +396,6 @@ impl Run {
 pub(super) struct QueueSorter<'a> {
     cfg: SortConfig,
     spill: &'a Spill,
-    gauge: &'a Gauge,
-    charge: Part,
     /// Page-aligned store for oversized externalized `SortFormat::Bytes` payloads.
     ext_store: Option<Arc<BlockStore>>,
     runs: Vec<Run>,
@@ -425,20 +406,12 @@ pub(super) struct QueueSorter<'a> {
     scratch: Vec<u64>,
 }
 
-impl Drop for QueueSorter<'_> {
-    fn drop(&mut self) {
-        self.charge.set(self.gauge, 0);
-    }
-}
-
 impl<'a> QueueSorter<'a> {
-    pub(super) fn new(cfg: SortConfig, spill: &'a Spill, gauge: &'a Gauge) -> QueueSorter<'a> {
+    pub(super) fn new(cfg: SortConfig, spill: &'a Spill) -> QueueSorter<'a> {
         let w = cfg.format.num_words();
-        let sorter = QueueSorter {
+        QueueSorter {
             cfg,
             spill,
-            gauge,
-            charge: Part::default(),
             ext_store: None,
             runs: Vec::new(),
             base: XorPrev::new(w),
@@ -446,9 +419,7 @@ impl<'a> QueueSorter<'a> {
             buf: Vec::new(),
             entries: Vec::new(),
             scratch: vec![0; w],
-        };
-        sorter.update_charge(0);
-        sorter
+        }
     }
 
     pub(super) fn format(&self) -> SortFormat {
@@ -459,8 +430,9 @@ impl<'a> QueueSorter<'a> {
         self.cfg.can_spill
     }
 
-    pub(super) fn charged_bytes(&self) -> usize {
-        self.charge.get()
+    /// In-memory buffer and run-metadata bytes currently held by this sorter.
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.run_buf_bytes() + self.runs_meta_bytes()
     }
 
     fn ensure_ext_store(&mut self) -> Result<Arc<BlockStore>, String> {
@@ -485,13 +457,9 @@ impl<'a> QueueSorter<'a> {
     }
 
     fn append_entry(&mut self, pos: u64, encode: impl FnOnce(&mut Vec<u8>, &XorPrev)) {
-        let prev_cap = self.buf.capacity() + self.entries.capacity();
         let off = self.buf.len();
         encode(&mut self.buf, &self.base);
         self.entries.push(Entry { pos, off });
-        if self.buf.capacity() + self.entries.capacity() != prev_cap {
-            self.update_charge(0);
-        }
     }
 
     /// Buffer an encoded state (`SortFormat::Words`).
@@ -575,11 +543,9 @@ impl<'a> QueueSorter<'a> {
                             (log, fp, BufBytes::External(bref)) => {
                                 let store = self.ext_store.as_ref().expect("external payload has a store");
                                 let (data, len) = read_external(store, &bref)?;
-                                self.update_charge(data.capacity());
                                 let res = emit(Record::Bytes { pos: e.pos, log, fp, payload: &data[8..8 + len] });
                                 store.delete_reclaimable(bref);
                                 drop(data);
-                                self.update_charge(0);
                                 res?;
                             }
                         }
@@ -598,7 +564,6 @@ impl<'a> QueueSorter<'a> {
         self.entries = Vec::new();
         self.base.words = Vec::new();
         self.scratch = Vec::new();
-        self.update_charge(0);
 
         // Multi-pass reduction while the remaining runs exceed the merge budget
         // (or the `MAX_MERGE_WAY` cap), sizing each batch by the runs' actual
@@ -617,17 +582,15 @@ impl<'a> QueueSorter<'a> {
 
         let ext_store = self.ext_store.clone();
         let batch = std::mem::take(&mut self.runs);
-        merge_runs(self.cfg.format, batch, self.gauge, &self.charge, 0, |rec, extra| match rec {
+        merge_runs(self.cfg.format, batch, |rec| match rec {
             MergeRecord::Words { pos, log, fp, words } => emit(Record::Words { pos, log, fp, words }),
             MergeRecord::BytesInline { pos, log, fp, payload } => emit(Record::Bytes { pos, log, fp, payload }),
             MergeRecord::BytesExternal { pos, log, fp, bref } => {
                 let store = ext_store.as_ref().expect("external payload has a store");
                 let (data, len) = read_external(store, &bref)?;
-                self.charge.set(self.gauge, extra + data.capacity());
                 let res = emit(Record::Bytes { pos, log, fp, payload: &data[8..8 + len] });
                 store.delete_reclaimable(bref);
                 drop(data);
-                self.charge.set(self.gauge, extra);
                 res
             }
         })
@@ -668,9 +631,7 @@ impl<'a> QueueSorter<'a> {
                 }
             }
         }
-        let writer_bytes = writer.bytes();
         let maybe_run = writer.finish(0)?;
-        self.update_charge(writer_bytes);
         if let Some(run) = maybe_run {
             self.runs.push(run);
         }
@@ -682,7 +643,6 @@ impl<'a> QueueSorter<'a> {
             self.buf = Vec::new();
             self.entries = Vec::new();
         }
-        self.update_charge(0);
         if compact {
             self.compact_tiers()?;
         }
@@ -723,22 +683,19 @@ impl<'a> QueueSorter<'a> {
 
     fn merge_to_run(&mut self, batch: Vec<Run>, tier: u8) -> Result<(), String> {
         let store = self.spill.store("recover-run").map_err(|e| e.0)?;
-        let base = self.run_buf_bytes() + self.runs_meta_bytes();
         let mut writer =
             RunWriter::new(store, self.spill, &mut self.ext_store, self.cfg.format, self.cfg.chunk_bytes, self.cfg.external_threshold());
-        merge_runs(self.cfg.format, batch, self.gauge, &self.charge, base, |rec, extra| {
+        merge_runs(self.cfg.format, batch, |rec| {
             match rec {
                 MergeRecord::Words { pos, log, fp, words } => writer.push_words(pos, log, fp, words)?,
                 MergeRecord::BytesInline { pos, log, fp, payload } => writer.push_bytes_inline(pos, log, fp, payload)?,
                 MergeRecord::BytesExternal { pos, log, fp, bref } => writer.push_bytes_external(pos, log, fp, &bref)?,
             }
-            self.charge.set(self.gauge, base + extra + writer.bytes());
             Ok(())
         })?;
         if let Some(merged) = writer.finish(tier)? {
             self.runs.push(merged);
         }
-        self.update_charge(0);
         Ok(())
     }
 
@@ -756,10 +713,6 @@ impl<'a> QueueSorter<'a> {
 
     fn runs_meta_bytes(&self) -> usize {
         self.runs.capacity() * std::mem::size_of::<Run>() + self.runs.iter().map(|r| r.tree.root.sums_bytes()).sum::<usize>()
-    }
-
-    fn update_charge(&self, extra: usize) {
-        self.charge.set(self.gauge, self.run_buf_bytes() + self.runs_meta_bytes() + extra);
     }
 }
 
@@ -904,10 +857,6 @@ impl<'a> RunWriter<'a> {
             tree,
             total: 0,
         }
-    }
-
-    fn bytes(&self) -> usize {
-        self.buf.capacity() + self.prev.words.capacity() * 8 + self.tree.bytes()
     }
 
     fn begin_block(&mut self) {
@@ -1058,18 +1007,6 @@ impl RunReader {
         }
     }
 
-    fn bytes(&self) -> usize {
-        let ext = match &self.payload {
-            ReaderPayload::External(Some(b)) => b.sums_bytes(),
-            _ => 0,
-        };
-        self.chunk.capacity()
-            + self.prev.words.capacity() * 8
-            + self.tree.bytes()
-            + self.current_block.as_ref().map_or(0, BlockRef::sums_bytes)
-            + ext
-    }
-
     fn take_current(&mut self) -> MergeRecord<'_> {
         match self.format {
             SortFormat::Words(_) => MergeRecord::Words { pos: self.pos, log: self.log, fp: self.fp, words: &self.prev.words },
@@ -1158,54 +1095,31 @@ impl PartialOrd for HeapItem {
     }
 }
 
-/// K-way merge `batch` of sorted runs, invoking `on_record(record, merge_bytes)`
-/// for each record in ascending `pos` order. Exhausted run readers are dropped
+/// K-way merge `batch` of sorted runs, invoking `on_record(record)` for each
+/// record in ascending `pos` order. Exhausted run readers are dropped
 /// immediately so their underlying spill files are unlinked without waiting for
 /// the rest of the batch.
-fn merge_runs(
-    format: SortFormat,
-    batch: Vec<Run>,
-    gauge: &Gauge,
-    charge: &Part,
-    base_bytes: usize,
-    mut on_record: impl FnMut(MergeRecord<'_>, usize) -> Result<(), String>,
-) -> Result<(), String> {
+fn merge_runs(format: SortFormat, batch: Vec<Run>, mut on_record: impl FnMut(MergeRecord<'_>) -> Result<(), String>) -> Result<(), String> {
     let mut readers: Vec<Option<RunReader>> = Vec::with_capacity(batch.len());
     let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(batch.len());
-    let mut readers_bytes = 0usize;
     for run in batch {
         if let Some(r) = RunReader::open(format, run)? {
             let idx = readers.len();
-            readers_bytes += r.bytes();
             heap.push(HeapItem { pos: r.pos, run: idx });
             readers.push(Some(r));
         }
     }
-    let heap_bytes = heap.capacity() * std::mem::size_of::<HeapItem>();
-    charge.set(gauge, base_bytes + readers_bytes + heap_bytes);
 
     while let Some(HeapItem { run, .. }) = heap.pop() {
         let reader = readers[run].as_mut().expect("live reader in heap");
-        let before = reader.bytes();
-        let extra = readers_bytes + heap_bytes;
-        on_record(reader.take_current(), extra)?;
-        let more = reader.advance()?;
-        let after = if more {
-            let pos = reader.pos;
-            let bytes = reader.bytes();
-            heap.push(HeapItem { pos, run });
-            bytes
+        on_record(reader.take_current())?;
+        if reader.advance()? {
+            heap.push(HeapItem { pos: reader.pos, run });
         } else {
             // Drop the exhausted reader immediately so its run file is unlinked.
             readers[run] = None;
-            0
-        };
-        if after != before {
-            readers_bytes = readers_bytes.saturating_sub(before).saturating_add(after);
-            charge.set(gauge, base_bytes + readers_bytes + heap_bytes);
         }
     }
-    charge.set(gauge, base_bytes);
     Ok(())
 }
 

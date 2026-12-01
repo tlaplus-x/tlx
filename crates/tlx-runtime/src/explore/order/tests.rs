@@ -3,20 +3,6 @@ use super::store::Words3;
 use super::*;
 
 #[test]
-fn bfs_metadata_stays_accounted_while_workers_hold_old_positions() {
-    let order = Order::new(2);
-    let baseline = order.gauge().bytes();
-    order.start(Arc::new(Positions::of_seq(&[0, 1, 2])));
-    let before = order.gauge().bytes();
-    assert!(before >= baseline + 3 * 8 + 3 * 4, "positions and counts must be registered");
-    let old = order.current();
-    order.advance();
-    let held = order.gauge().bytes();
-    drop(old);
-    assert!(order.gauge().bytes() < held, "old positions stay charged until their last reader leaves");
-}
-
-#[test]
 fn recovered_positions_follow_their_entries_not_the_order_read() {
     // A level read from a checkpoint in worker order, its BFS positions
     // recorded: the same positions as the level queued in BFS order.
@@ -42,38 +28,25 @@ fn recovered_positions_must_cover_the_level_once() {
 }
 
 #[test]
-fn resumed_positions_move_to_the_new_search_registry() {
-    let positions = Arc::new(Positions::of_seq(&[0, 1, 2]));
-    let old = Order::new(2);
-    old.start(positions.clone());
-    let expected = old.gauge().bytes();
-    let new = Order::new(2);
-    new.start(positions);
-    assert_eq!(new.gauge().bytes(), expected);
-}
-
-#[test]
-fn cleared_candidates_keep_capacity_charged_until_pressure_reclaims_it() {
-    let order = Order::new(2);
+fn cleared_candidates_keep_capacity_until_pressure_reclaims_it() {
     let codec = Words3;
     let mut local = OrderLocal::new(Some(&codec), 1 << 20);
-    let baseline = order.gauge().bytes();
     for i in 0..5000 {
         let at = local.store.push(vec![i, i * 2, i * 3], i, Meta { parent: 0, depth: 1, action: 0 });
         local.cands.push((i, 0), at, i);
     }
-    local.account(order.gauge());
-    let full = order.gauge().bytes();
+    let full_cands_cap = local.cands.keys.capacity();
+    let full_store_cap = local.store.cur_capacity();
+    assert!(full_cands_cap >= 5000);
+    assert!(full_store_cap > 0);
     local.cands.clear();
     local.store.clear();
-    local.account(order.gauge());
-    assert_eq!(order.gauge().bytes(), full);
+    assert_eq!(local.cands.keys.capacity(), full_cands_cap);
+    assert_eq!(local.store.cur_capacity(), full_store_cap);
     local.cands.shrink_to_fit();
     local.store.shrink();
-    local.account(order.gauge());
-    assert!(order.gauge().bytes() < baseline + 1024);
-    drop(local);
-    assert_eq!(order.gauge().bytes(), baseline);
+    assert_eq!(local.cands.keys.capacity(), 0);
+    assert_eq!(local.store.cur_capacity(), 0);
 }
 
 /// A class's bit is set by `mark` and stays set; another class's bit is
@@ -81,25 +54,21 @@ fn cleared_candidates_keep_capacity_charged_until_pressure_reclaims_it() {
 /// the level's states within its bounds.
 #[test]
 fn new_classes_filter() {
-    let gauge = Arc::new(Gauge::new());
-    let f = NewClasses::new(1000, &gauge);
+    let f = NewClasses::new(1000);
     assert_eq!(f.words.len(), 256);
     let (a, b) = (0x1234_5678_9abc_def0u64, 0x0fed_cba9_8765_4321u64);
     assert!(!f.may_hold(a) && !f.may_hold(b));
     f.mark(a);
     f.mark(a);
     assert!(f.may_hold(a) && !f.may_hold(b));
-    assert_eq!(NewClasses::new(0, &gauge).words.len(), 1 << 6);
-    assert_eq!(NewClasses::new(u64::MAX, &gauge).words.len(), 1 << 22);
-    assert!(gauge.bytes() >= 256 * 8);
-    drop(f);
+    assert_eq!(NewClasses::new(0).words.len(), 1 << 6);
+    assert_eq!(NewClasses::new(u64::MAX).words.len(), 1 << 22);
 }
 
 #[test]
-fn compacted_metadata_sizes_and_gauge_accounting() {
+fn compacted_metadata_representations() {
     // 1. Order::best packs values into 8 B u64 instead of 16 B (u64, u64).
     let order = Order::new(2);
-    let best_base = order.gauge().bytes();
     {
         let s = shard(1);
         let mut best = order.best[s].lock();
@@ -108,49 +77,31 @@ fn compacted_metadata_sizes_and_gauge_accounting() {
             let key = (i, i % 17);
             best.insert_new(fp, key, pack_key(key));
         }
-        let capacity = best.packed.capacity();
-        let expected_packed = tlx_base::hash::hash_table_bytes::<(u64, u64)>(capacity);
-        let old_unpacked = tlx_base::hash::hash_table_bytes::<(u64, Key)>(capacity);
-        assert_eq!(best.bytes(), expected_packed);
-        assert!(expected_packed < old_unpacked, "packed best shard must be strictly smaller than 16 B values");
-        order.best_parts[s].set(order.gauge(), best.bytes());
+        assert!(best.overflow.is_none(), "in-range keys must not allocate overflow map");
+        assert!(std::mem::size_of::<u64>() < std::mem::size_of::<Key>());
     }
-    assert!(order.gauge().bytes() > best_base);
 
-    // 2. OrderLocal CandBuf uses 20 B/cand (8 + 4 + 8) vs 24 B/cand before.
+    // 2. OrderLocal CandBuf uses 20 B/cand (8 + 4 + 8) with no overflow map.
     let mut cands = CandBuf::default();
     let n = 4096usize;
     for i in 0..n as u64 {
         cands.push((i, 3), i as u32, i);
     }
-    assert_eq!(cands.bytes(), cands.keys.capacity() * 8 + cands.ats.capacity() * 4 + cands.fps.capacity() * 8);
+    assert!(!cands.has_overflow());
     assert_eq!(cands.keys.capacity(), n);
     assert_eq!(cands.ats.capacity(), n);
     assert_eq!(cands.fps.capacity(), n);
-    assert_eq!(cands.bytes(), n * 20);
 
-    // 3. Narrow Table (8 B/state), Counts (4 B/parent), and Ranks (4 B/cand)
-    //    are accurately charged to the gauge.
-    let gauge = Arc::new(Gauge::new());
+    // 3. Narrow Table (8 B/state), Counts (4 B/parent), and Ranks (4 B/cand).
     let refs: Vec<LogRef> = (0..n).map(|i| log_ref(0, i)).collect();
     let positions = Positions::of_seq(&refs);
-    positions.account(&gauge);
-    let pos_bytes = gauge.bytes();
-    let expected_table_entries = n * 8;
-    let old_table_entries = n * 16;
-    assert!(pos_bytes >= expected_table_entries);
-    assert!(pos_bytes < old_table_entries, "narrow Table must stay near 8 B/state, got {pos_bytes}");
+    assert!(positions.is_narrow(), "in-range positions must stay narrow");
 
-    let counts_gauge = Arc::new(Gauge::new());
-    let counts = Counts::zeros(n as u64, &counts_gauge);
-    let counts_bytes = counts_gauge.bytes();
-    assert!(counts_bytes >= n * 4);
-    assert!(counts_bytes < n * 8, "narrow Counts must stay near 4 B/parent, got {counts_bytes}");
-    drop(counts);
-    assert_eq!(counts_gauge.bytes(), 0);
+    let counts = Counts::zeros(n as u64);
+    assert!(!counts.has_overflow());
 
     let ranks = Ranks::new(n);
-    assert_eq!(ranks.bytes(), n * 4);
+    assert!(!ranks.is_wide());
 }
 
 #[test]
@@ -239,7 +190,6 @@ fn cand_buf_overflow_retain_and_sort_order() {
         if best.update_if_less(fp, key, p).is_none() {
             best.insert_new(fp, key, p);
         }
-        order.best_parts[s].set(order.gauge(), best.bytes());
     };
 
     // Offer losing + winning candidates across inline and overflow keys.
@@ -280,15 +230,13 @@ fn cand_buf_overflow_retain_and_sort_order() {
     for (i, &k) in mixed_keys.iter().enumerate() {
         mixed.push(k, i as u32, 200 + i as u64);
     }
-    let gauge = Arc::new(Gauge::new());
-    let counts = Counts::zeros(7, &gauge);
+    let counts = Counts::zeros(7);
     let mut outdegree = OutdegreeHist::new();
     // Parents 4, 5, 6 are initially recorded with outdegree 0 during expansion.
     for _ in 0..3 {
         outdegree.add(0);
     }
-    let scratch = Charge::default();
-    let (ranks, wide_table) = rank_and_count_kept(&mixed, &counts, &mut outdegree, &gauge, &scratch);
+    let (ranks, wide_table) = rank_and_count_kept(&mixed, &counts, &mut outdegree);
     assert!(!wide_table);
     assert_eq!(counts.get(4), 1);
     assert_eq!(counts.get(5), 3);
@@ -301,7 +249,7 @@ fn cand_buf_overflow_retain_and_sort_order() {
     }
     let (first, len) = counts.prefix_sums();
     assert_eq!(len, 5);
-    let table = Arc::new(Table::new(0, table_entries, Charge::default()));
+    let table = Arc::new(Table::new(0, table_entries));
     let positions = Positions::from_parts(vec![Some(table)], first, len);
     // Expected BFS positions matching sorted order:
     // (4, 9) -> 0, (5, 2) -> 1, (5, big_idx) -> 2, (5, huge_idx) -> 3, (6, 0) -> 4
@@ -316,17 +264,17 @@ fn cand_buf_overflow_retain_and_sort_order() {
 fn wide_table_ranks_and_counts_fallback() {
     // 1. Ranks widens cleanly when a rank reaches u32::MAX or above.
     let mut ranks = Ranks::new(3);
-    assert_eq!(ranks.bytes(), 3 * 4);
+    assert!(!ranks.is_wide());
     ranks.set(0, 7);
     ranks.set(1, u32::MAX as u64);
     assert_eq!(ranks.get(0), 7);
     assert_eq!(ranks.get(1), u32::MAX as u64);
-    assert_eq!(ranks.bytes(), 3 * 4);
+    assert!(!ranks.is_wide());
     ranks.set(2, (u32::MAX as u64) + 1);
     assert_eq!(ranks.get(0), 7);
     assert_eq!(ranks.get(1), u32::MAX as u64);
     assert_eq!(ranks.get(2), (u32::MAX as u64) + 1);
-    assert_eq!(ranks.bytes(), 3 * 8);
+    assert!(ranks.is_wide());
 
     // 2. TableEntries widens dynamically on push/set and serves Positions::pos.
     let wide_rank = (u32::MAX as u64) + 99;
@@ -338,13 +286,10 @@ fn wide_table_ranks_and_counts_fallback() {
     assert_eq!(entries.get(0), (0, 5));
     assert_eq!(entries.get(1), (1, wide_rank));
 
-    let gauge = Arc::new(Gauge::new());
-    let table = Arc::new(Table::new(10, entries, Charge::default()));
+    let table = Arc::new(Table::new(10, entries));
     let positions = Positions::from_parts(vec![Some(table)], Box::new([0, 100]), 2);
-    positions.account(&gauge);
     assert_eq!(positions.pos(log_ref(0, 10)), 5);
     assert_eq!(positions.pos(log_ref(0, 11)), 100 + wide_rank);
-    assert!(gauge.bytes() >= 4 * 16);
 
     // TableEntries::set also widens cleanly when parent_pos > u32::MAX.
     let mut z = TableEntries::zeroed(2, false);
@@ -355,15 +300,13 @@ fn wide_table_ranks_and_counts_fallback() {
     assert_eq!(z.get(1), ((u32::MAX as u64) + 1, 42));
 
     // 3. Counts handles u32::MAX - 1 inline and >= u32::MAX via overflow map.
-    let counts_gauge = Arc::new(Gauge::new());
-    let counts = Counts::zeros(4, &counts_gauge);
-    let base_counts_bytes = counts_gauge.bytes();
-    counts.store(0, 3, &counts_gauge);
-    counts.store(1, (u32::MAX - 1) as u64, &counts_gauge);
-    assert_eq!(counts_gauge.bytes(), base_counts_bytes);
-    counts.store(2, u32::MAX as u64, &counts_gauge);
-    counts.store(3, (u32::MAX as u64) + 42, &counts_gauge);
-    assert!(counts_gauge.bytes() > base_counts_bytes);
+    let counts = Counts::zeros(4);
+    counts.store(0, 3);
+    counts.store(1, (u32::MAX - 1) as u64);
+    assert!(!counts.has_overflow());
+    counts.store(2, u32::MAX as u64);
+    counts.store(3, (u32::MAX as u64) + 42);
+    assert!(counts.has_overflow());
 
     assert_eq!(counts.get(0), 3);
     assert_eq!(counts.get(1), (u32::MAX - 1) as u64);
@@ -379,13 +322,12 @@ fn wide_table_ranks_and_counts_fallback() {
 
 /// Deterministic verification that releasing `NewClasses`, worker `Positions`
 /// (+ `Order::current` when non-resumable) after expansion and releasing
-/// `Order::best` shards after candidate filtering prevents stacking previous-
-/// level metadata on top of `by_key` + `Ranks` + next-level `Table`s in both
-/// normal and `order.shrink()` pressure modes.
+/// `Order::best` shards after candidate filtering drops previous-level
+/// metadata before `resolve_kept` allocates next-level tables, in both normal
+/// and `order.shrink()` pressure modes.
 #[test]
-fn early_release_eliminates_resolve_overlap_peak() {
+fn early_release_drops_metadata_before_resolve() {
     let (parents, classes): (usize, u64) = if cfg!(miri) { (66, 128) } else { (2050, 4096) };
-    let min_new_classes_bytes = ((parents as u64).saturating_mul(16) / 64).clamp(1 << 6, 1 << 22).next_power_of_two() as usize * 8;
     for shrinking in [false, true] {
         for release_current in [true, false] {
             let order = Order::new(2);
@@ -422,7 +364,6 @@ fn early_release_eliminates_resolve_overlap_peak() {
                             true
                         }
                     };
-                    order.best_parts[s].set(order.gauge(), best.bytes());
                     drop(best);
                     assert!(won);
                     let w = (parent_pos % 2) as usize;
@@ -431,16 +372,10 @@ fn early_release_eliminates_resolve_overlap_peak() {
                     locals[w].cands.push(key, at, fp);
                 }
             }
-            for loc in &locals {
-                loc.account(order.gauge());
-            }
 
-            // Measure exact component sizes at the end of expansion.
-            let expand_bytes = order.gauge().bytes();
-            let best_bytes: usize = order.best.iter().map(|b| b.lock().bytes()).sum();
-            assert!(best_bytes > 0);
-            let cands_bytes_before: usize = locals.iter().map(|l| l.cands.bytes()).sum();
-            assert!(cands_bytes_before >= (classes as usize) * 3 * 20);
+            assert!(order.best.iter().any(|b| !b.lock().is_empty_and_unallocated()));
+            let cands_cap_before: usize = locals.iter().map(|l| l.cands.keys.capacity()).sum();
+            assert!(cands_cap_before >= (classes as usize) * 3);
 
             // Step 1: post-expansion release (workers drop positions/new, leader
             // calls release_after_expand).
@@ -449,15 +384,11 @@ fn early_release_eliminates_resolve_overlap_peak() {
                 loc.new = None;
             }
             order.release_after_expand(release_current);
-            let after_expand_release = order.gauge().bytes();
-            assert!(after_expand_release < expand_bytes, "NewClasses (and non-resumable Positions) must drop right after expand");
-            let released_after_expand = expand_bytes - after_expand_release;
+            assert!(order.new.lock().is_none(), "NewClasses must drop right after expand");
             if release_current {
-                // Both NewClasses and parent Positions (parents * 8 B + first) released.
-                assert!(released_after_expand >= parents * 8 + min_new_classes_bytes);
+                assert!(order.current.lock().is_none(), "non-resumable parent Positions must drop right after expand");
             } else {
                 // Only NewClasses released; Order::current remains readable for layout-miss resume.
-                assert!(released_after_expand >= min_new_classes_bytes);
                 assert_eq!(order.current().pos(parent_refs[42]), 42);
             }
 
@@ -467,71 +398,43 @@ fn early_release_eliminates_resolve_overlap_peak() {
                 if order.shrinking() {
                     loc.cands.shrink_to_fit();
                 }
-                loc.cands_charge.set(order.gauge(), loc.cands.bytes());
             }
-            let cands_bytes_after: usize = locals.iter().map(|l| l.cands.bytes()).sum();
+            let cands_cap_after: usize = locals.iter().map(|l| l.cands.keys.capacity()).sum();
             if shrinking {
-                assert!(cands_bytes_after < cands_bytes_before, "shrink mode must reclaim losing candidate capacity before resolve_kept");
+                assert!(cands_cap_after < cands_cap_before, "shrink mode must reclaim losing candidate capacity before resolve_kept");
             } else {
-                assert_eq!(cands_bytes_after, cands_bytes_before, "normal mode keeps CandBuf capacity across levels");
+                assert_eq!(cands_cap_after, cands_cap_before, "normal mode keeps CandBuf capacity across levels");
             }
             order.clear_best();
             // Idempotent second call.
             order.clear_best();
-            assert_eq!(order.best.iter().map(|b| b.lock().bytes()).sum::<usize>(), 0);
-
-            let after_clear_best = order.gauge().bytes();
-            let expected_drop = best_bytes + (cands_bytes_before - cands_bytes_after);
-            assert_eq!(after_expand_release - after_clear_best, expected_drop);
+            assert!(order.best.iter().all(|b| b.lock().is_empty_and_unallocated()));
 
             // Step 3: resolve_kept allocations (by_key + Ranks + TableEntries) run
-            // concurrently across both workers while Order::best is already 0 B.
+            // while Order::best and NewClasses are already released.
             let mut outdegrees = [OutdegreeHist::new(), OutdegreeHist::new()];
             for p in 0..parents {
                 outdegrees[p % 2].add(0);
             }
-            let mut resolve_alloc_peak = 0usize;
             let mut held_tables = Vec::new();
             let mut kept_total = 0usize;
             for (w, loc) in locals.iter_mut().enumerate() {
                 let counts = loc.counts.take().expect("counts");
-                let scratch = Charge::default();
-                let (ranks, wide) = rank_and_count_kept(&loc.cands, &counts, &mut outdegrees[w], order.gauge(), &scratch);
+                let (ranks, wide) = rank_and_count_kept(&loc.cands, &counts, &mut outdegrees[w]);
                 let mut entries = TableEntries::with_capacity(loc.cands.len(), wide);
-                let table_charge = Charge::default();
-                table_charge.set(order.gauge(), entries.bytes());
                 for i in 0..loc.cands.len() {
                     entries.push(loc.cands.pos_at(i), ranks.get(i));
                 }
                 kept_total += loc.cands.len();
-                resolve_alloc_peak += loc.cands.len() * 4 + ranks.bytes() + entries.bytes();
-                let cur = order.gauge().bytes();
-                // Current live bytes during resolve_kept must never include Order::best
-                // or NewClasses (or parent Positions when non-resumable).
-                assert!(
-                    cur <= after_clear_best + resolve_alloc_peak + 1024,
-                    "shrinking={shrinking} release_current={release_current}: cur={cur} after_clear_best={after_clear_best} resolve_alloc={resolve_alloc_peak}"
-                );
                 drop(ranks);
-                drop(scratch);
                 drop(counts);
-                let table = Arc::new(Table::new(0, entries, table_charge));
-                table.account(order.gauge());
+                let table = Arc::new(Table::new(0, entries));
                 held_tables.push((w, table));
             }
             assert_eq!(kept_total, classes as usize);
             for (w, table) in held_tables {
                 order.next.lock()[w] = Some(table);
             }
-
-            // Overall gauge peak must stay strictly below the old stacked peak
-            // (`expand_bytes + resolve_alloc_peak`), proving no level-boundary overlap.
-            let stacked_without_early_release = expand_bytes + resolve_alloc_peak;
-            assert!(
-                order.gauge().peak() < stacked_without_early_release,
-                "shrinking={shrinking} release_current={release_current}: peak={} must beat stacked={stacked_without_early_release}",
-                order.gauge().peak()
-            );
 
             // Step 4: advance installs the next level cleanly and drops old current/counts.
             order.advance();

@@ -23,12 +23,11 @@
 //!
 //! Rare probe displacements `d >= d_inline_max` store the overflow tag in `hi`
 //! and an index into `Overflow` (a lock-free segmented `u64` array, empty until
-//! needed, charged directly to the set's memory gauge and optionally capped).
+//! needed and optionally capped).
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
 
 use tlx_base::padded::Padded;
 
@@ -36,7 +35,6 @@ use super::count::SLACK;
 use super::overflow::{page_size, Overflow};
 use super::{HARD_DEN, HARD_NUM, HIGH_DEN, HIGH_NUM, OVERFLOW};
 use crate::io::IoError;
-use crate::mem::Gauge;
 
 /// Tables of at least this many bytes are mapped from the OS directly so
 /// untouched pages stay non-resident and completed chunks can be released
@@ -457,7 +455,7 @@ impl Compact {
         Self::tag_params(quot.low_bits).4
     }
 
-    fn new(n: usize, len: usize, mem: Arc<Gauge>, max_overflow_bytes: usize) -> Compact {
+    fn new(n: usize, len: usize, max_overflow_bytes: usize) -> Compact {
         let quot = Quotient::new(n);
         let (q_hi_bits, q_hi_mask, tag_base, d_max_tag, d_inline_max) = Self::tag_params(quot.low_bits);
         let lines = len.div_ceil(SLOTS_48);
@@ -473,7 +471,7 @@ impl Compact {
             tag_base,
             d_max_tag,
             d_inline_max,
-            overflow: Box::new(Overflow::new(mem, max_overflow_bytes)),
+            overflow: Box::new(Overflow::new(max_overflow_bytes)),
             #[cfg(test)]
             pause_active: AtomicBool::new(false),
             #[cfg(test)]
@@ -1137,10 +1135,10 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(n: usize, base: usize, mem: Arc<Gauge>, max_overflow_bytes: usize) -> Table {
+    pub(super) fn new(n: usize, base: usize, max_overflow_bytes: usize) -> Table {
         let len = n.checked_add(OVERFLOW).expect("fingerprint set too large");
         let storage = if n >= COMPACT48_MIN_SLOTS {
-            Storage::Compact48(Compact::new(n, len, mem, max_overflow_bytes))
+            Storage::Compact48(Compact::new(n, len, max_overflow_bytes))
         } else {
             Storage::Raw64(Raw64::new(n, len))
         };
@@ -1227,8 +1225,7 @@ impl Table {
         }
     }
 
-    /// Bytes of the slot array alone (excluding `Overflow`, which charges the
-    /// set's gauge directly).
+    /// Bytes of the slot array alone (excluding `Overflow`).
     pub(super) fn array_bytes_now(&self) -> usize {
         self.buf().layout.size()
     }

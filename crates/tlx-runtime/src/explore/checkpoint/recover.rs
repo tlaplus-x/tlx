@@ -19,7 +19,6 @@ use crate::explore::resume::{BaseCounters, Pre};
 use crate::explore::tracelog::{TraceLog, NO_PARENT};
 use crate::explore::{fp_set_full, ContinuedRecord, InitResult, Outcome, Shared, Stats, UnarchivedState};
 use crate::io::checkpoint_dirs;
-use crate::mem::Component;
 use crate::model::Model;
 use crate::queue::codec::{get_xor, XorPrev};
 
@@ -460,10 +459,10 @@ fn skip_records(c: &[u8], mut at: usize, k: u64, words: bool, num_words: usize, 
 /// budget as it grows (`relieve`, as for the archive).
 ///
 /// With one worker, whose order of expansion is BFS order, positioned states
-/// are reordered by [`QueueSorter`] (compact delta-XOR or raw byte runs
-/// charged to `Component::Frontier`, spilling sorted runs to a temporary
-/// `BlockStore` under memory pressure or `-spill always`) before being pushed
-/// into `seed` under `relieve` and `seed.spill()`.
+/// are reordered by [`QueueSorter`] (compact delta-XOR or raw byte runs,
+/// spilling sorted runs to a temporary `BlockStore` under memory pressure or
+/// `-spill always`) before being pushed into `seed` under `relieve` and
+/// `seed.spill()`.
 fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::State>, rec: &Recovery) -> Result<(), String> {
     let model = shared.model;
     let m = &rec.m;
@@ -477,7 +476,6 @@ fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
     // order (choosing representatives): by the order read, else as recorded.
     let mut places: Vec<(u64, u64)> = Vec::new();
     let ordered = shared.order.is_some();
-    let frontier_gauge = shared.budget.meters().gauge(Component::Frontier);
     let mut n = 0u64;
     for name in &m.queue_files {
         let mut f = rec.input(name, K_QUEUE)?;
@@ -520,13 +518,13 @@ fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                         let other = shared.budget.used(shared.accounted());
                         let room = total.saturating_sub(other);
                         let cfg = SortConfig::for_budget(format, total, room, shared.opts.queue.seg_bytes, shared.opts.spill.mode());
-                        sorter.insert(QueueSorter::new(cfg, &shared.opts.spill, frontier_gauge))
+                        sorter.insert(QueueSorter::new(cfg, &shared.opts.spill))
                     }
                 };
                 if s.can_spill() && shared.budget.limited() {
                     shared.budget.sample();
                     let total = shared.budget.total();
-                    let other = shared.budget.used(shared.accounted()).saturating_sub(s.charged_bytes());
+                    let other = shared.budget.used(shared.accounted()).saturating_sub(s.buffered_bytes());
                     if other >= total {
                         shared.relieve();
                         seed.spill();

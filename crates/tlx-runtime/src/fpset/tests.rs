@@ -170,7 +170,6 @@ fn grow_serially_up_to_the_limit() {
     assert!(!s.contains(fp(full)));
     // 1024 -> 2048 -> 4096 -> 5000 slots: the largest pair is the last.
     assert_eq!(s.peak_bytes(), (4096 + 5000 + 2 * OVERFLOW) * 8);
-    assert_eq!(s.gauge().bytes(), s.bytes());
 }
 
 /// Growing with threads of its own (no crew, or a crew smaller than
@@ -366,8 +365,6 @@ fn rotating_to_disk_matches_a_hash_set() {
     assert!(s.slots() <= 2048);
     // SAFETY: single-threaded.
     unsafe { s.install_merge(true) };
-    // (The gauge counts what the set holds: tables, runs, no merge.)
-    assert_eq!(s.gauge().bytes(), s.bytes());
     assert!(reference.iter().all(|&f| s.contains(f)));
     assert!(!s.contains(fp(1 << 40)));
     // Everything is on disk or in the table; runs are disjoint.
@@ -475,7 +472,6 @@ fn sections_rebuild_the_set() {
         assert_eq!(r.disk_stats().is_some(), runs);
         // SAFETY: single-threaded.
         unsafe { r.install_merge(true) };
-        assert_eq!(r.gauge().bytes(), r.bytes(), "runs {runs}");
     }
     // Ascending fingerprints over the whole range, into a reserved
     // table: about one probe each.
@@ -519,7 +515,6 @@ fn rotating_without_the_old_table() {
     assert!(reference.iter().all(|&f| s.contains(f)));
     // SAFETY: single-threaded.
     unsafe { s.install_merge(true) };
-    assert_eq!(s.gauge().bytes(), s.bytes());
 }
 
 /// A large table written by many threads (many ranges of slots, whose
@@ -792,7 +787,6 @@ fn compact_tiers_round_trip_boundaries_collisions_and_overflow() {
     }
     assert!(s.table().overflow_bytes() > 0, "cluster of 400 must exercise Overflow");
     assert_eq!(s.len(), expected.len());
-    assert_eq!(s.gauge().bytes(), s.bytes(), "gauge must include live overflow allocations");
 
     // Near-collision absent fingerprints sharing `(home, q_hi)` in both inline
     // and overflow positions must never false-positive.
@@ -834,7 +828,6 @@ fn compact_tiers_round_trip_boundaries_collisions_and_overflow() {
     // SAFETY: single-threaded.
     assert!(unsafe { s.grow_to(None, 4, 4_600_003) });
     assert_eq!((s.slots(), s.len()), (4_600_003, expected.len()));
-    assert_eq!(s.gauge().bytes(), s.bytes(), "gauge must release old overflow after grow");
     assert!(expected.iter().all(|&x| s.contains(x)));
 
     // Rotate to disk (`fpset/disk.rs`) and verify exact 64-bit run contents + lookups.
@@ -851,7 +844,6 @@ fn compact_tiers_round_trip_boundaries_collisions_and_overflow() {
     // Drop the read-only old table so lookups hit the disk run directly.
     // SAFETY: single-threaded.
     unsafe { s.drop_old() };
-    assert_eq!(s.gauge().bytes(), s.bytes());
     assert!(expected.iter().all(|&x| s.contains(x) && s.try_insert(x) == Ok(false)));
 
     // Also verify large `Compact48` (`n > 2^28`, lazy anonymous `mmap` faults
@@ -997,11 +989,11 @@ fn paused_claiming_worker_does_not_block_other_workers() {
 }
 
 /// Fixed `-fpmem` tables enforce their byte limit (including compact overflow
-/// headroom), and `Overflow` segments charge the registered `Gauge` and
-/// `peak_bytes` immediately as they are allocated and freed (before safepoints).
+/// headroom), and `Overflow` segments reflect in `bytes()` and `peak_bytes()`
+/// immediately as they are allocated and freed (before safepoints).
 #[cfg_attr(miri, ignore)]
 #[test]
-fn fixed_mib_cap_and_live_overflow_gauge() {
+fn fixed_mib_cap_and_live_overflow_bytes() {
     // 1. `fixed_mib(7)` stays strictly within 7 MiB + fixed probe tail.
     let s7 = FpSet::with_config(FpConfig::fixed_mib(7));
     let max7 = (7 << 20) + super::table::Table::probe_tail_bytes(s7.slots());
@@ -1010,7 +1002,6 @@ fn fixed_mib_cap_and_live_overflow_gauge() {
         let _ = s7.try_insert(rng.next_u64());
     }
     assert!(s7.bytes() <= max7, "fixed_mib(7) bytes {} > {max7}", s7.bytes());
-    assert_eq!(s7.gauge().bytes(), s7.bytes());
     assert!(s7.peak_bytes() >= s7.bytes());
 
     // 2. `fixed_mib(14)` (`Compact48`) enforces its overflow cap under heavy
@@ -1038,26 +1029,24 @@ fn fixed_mib_cap_and_live_overflow_gauge() {
     let _ = base14;
     assert!(saw_full, "clustered inserts must hit fixed_mib(14) overflow cap");
     assert!(s14.bytes() <= max14, "fixed_mib(14) bytes {} > {max14}", s14.bytes());
-    assert_eq!(s14.gauge().bytes(), s14.bytes(), "live gauge must match table bytes");
     assert!(s14.peak_bytes() >= s14.bytes());
 
-    // 3. Growing `Compact48`: overflow segments charge gauge live BEFORE any
-    //    safepoint, and release on grow.
+    // 3. Growing `Compact48`: overflow segments reflect in `bytes()` and
+    //    `peak_bytes()` live BEFORE any safepoint, and release on grow.
     let n = super::table::COMPACT48_MIN_SLOTS;
     let sg = FpSet::with_config(FpConfig::growing(n * 2).with_initial(n));
-    let initial_gauge = sg.gauge().bytes();
-    assert_eq!(initial_gauge, sg.bytes());
+    let initial_bytes = sg.bytes();
     let bucket_base = ((((n / 2) as u128) << 64).div_ceil(n as u128)) as u64;
     for j in 0..2_200u64 {
         assert_eq!(sg.try_insert(bucket_base + j), Ok(true));
     }
     let ovf = sg.table().overflow_bytes();
     assert!(ovf >= 32_768, "expected multiple overflow segments, got {ovf}");
-    assert_eq!(sg.gauge().bytes(), initial_gauge + ovf, "gauge must reflect overflow before safepoint");
-    assert!(sg.peak_bytes() >= initial_gauge + ovf, "peak_bytes must reflect live overflow");
+    assert_eq!(sg.bytes(), initial_bytes + ovf, "bytes() must reflect overflow before safepoint");
+    assert!(sg.peak_bytes() >= initial_bytes + ovf, "peak_bytes must reflect live overflow");
     // SAFETY: single-threaded.
     assert!(unsafe { sg.grow_to(None, 2, n * 2) });
-    assert_eq!(sg.gauge().bytes(), sg.bytes(), "gauge must release old overflow after grow");
+    assert_eq!(sg.bytes(), sg.table_bytes_now());
 }
 
 /// Growth admission (`grow_peak_bytes`), fitted sizing (`grow_fit_slots`), and
@@ -1118,7 +1107,6 @@ fn grow_admission_tier_crossing_large_workers_and_dest_overflow() {
         s_ovf.bytes(),
         s_ovf.table().overflow_bytes()
     );
-    assert_eq!(s_ovf.gauge().bytes(), s_ovf.bytes());
 }
 
 /// `-fpbits` controls work-unit granularity on mapped `grow_to` while keeping
@@ -1174,20 +1162,17 @@ fn concurrent_overflow_displacements_across_segments() {
     assert_eq!(s.len(), count as usize);
     // > 2,048 overflow entries spans segments 0 (1024), 1 (1024) and 2 (2048).
     assert!(s.table().overflow_bytes() >= (1024 + 1024 + 2048) * 8);
-    assert_eq!(s.gauge().bytes(), s.bytes());
     for k in 0..count {
         assert!(s.contains(base + k * 2));
         assert!(!s.contains(base + k * 2 + 1));
     }
     // SAFETY: single-threaded after scope ends.
     assert!(unsafe { s.grow(None) });
-    assert_eq!(s.gauge().bytes(), s.bytes());
     for k in 0..count {
         assert!(s.contains(base + k * 2));
     }
     // SAFETY: single-threaded.
     unsafe { s.rotate(None, 4, MIN_SLOTS, false) }.unwrap();
-    assert_eq!(s.gauge().bytes(), s.bytes());
     for k in 0..count {
         assert!(s.contains(base + k * 2));
     }
@@ -1242,12 +1227,11 @@ fn chunked_grow_bounds_peak_bytes_and_reclaims_chunks() {
     // makes a released chunk observable without a physical-page query.
     #[cfg(target_os = "linux")]
     {
-        let g = Arc::new(Gauge::new());
-        let old = super::table::Table::new(initial, 0, g.clone(), usize::MAX);
+        let old = super::table::Table::new(initial, 0, usize::MAX);
         for i in 0..fill {
             old.place(norm(fp(i + 1)));
         }
-        let new = super::table::Table::new(target, 0, g, usize::MAX);
+        let new = super::table::Table::new(target, 0, usize::MAX);
         let chunk = old.rehash_chunk_slots();
         let len = old.slot_len();
         let chunks: Vec<(usize, usize)> = (0..len.div_ceil(chunk)).map(|c| (c * chunk, ((c + 1) * chunk).min(len))).collect();
@@ -1294,10 +1278,9 @@ fn chunked_grow_bounds_peak_bytes_and_reclaims_chunks() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn mapped_tables_are_chunk_aligned() {
-    let g = Arc::new(Gauge::new());
     for slots in [1usize << 20, (1 << 20) + 1, (4 << 20) + 1, (8 << 20) + 4_096] {
         for _ in 0..8 {
-            let t = super::table::Table::new(slots, 0, g.clone(), usize::MAX);
+            let t = super::table::Table::new(slots, 0, usize::MAX);
             assert!(t.is_mapped(), "{slots}-slot table should be mapped");
             assert_eq!(t.buffer_addr() % super::table::REHASH_CHUNK_BYTES, 0, "{slots}-slot table base is not chunk-aligned");
         }
@@ -1344,7 +1327,6 @@ fn large_fixed_mib_and_interior_cluster_grow_overflow() {
         }
         assert_eq!(s.len(), 64);
         assert!(s.bytes() <= max_bytes, "fixed_mib({mib}) bytes {} > {max_bytes}", s.bytes());
-        assert_eq!(s.gauge().bytes(), s.bytes());
     }
 
     // 1. Increasing `-fpmem` across compact tier transitions (51 -> 52 MiB,
@@ -1360,7 +1342,6 @@ fn large_fixed_mib_and_interior_cluster_grow_overflow() {
         }
         assert_eq!(s.len(), 512 * 200);
         assert!(s.bytes() <= max_bytes, "fixed_mib({mib}) bytes {} > {max_bytes}", s.bytes());
-        assert_eq!(s.gauge().bytes(), s.bytes());
     }
     for mib in [51usize, 52usize] {
         let s = FpSet::with_config(FpConfig::fixed_mib(mib));
@@ -1368,7 +1349,6 @@ fn large_fixed_mib_and_interior_cluster_grow_overflow() {
             assert_eq!(s.try_insert(k), Ok(true), "fixed_mib({mib}) failed at sequential key {k}");
         }
         assert_eq!(s.len(), 35_000);
-        assert_eq!(s.gauge().bytes(), s.bytes());
     }
     for mib in [3072usize, 4096usize] {
         let s = FpSet::with_config(FpConfig::fixed_mib(mib));
@@ -1378,7 +1358,6 @@ fn large_fixed_mib_and_interior_cluster_grow_overflow() {
         }
         assert_eq!(s.len(), 8_000);
         assert!(s.bytes() <= max_bytes, "fixed_mib({mib}) bytes {} > {max_bytes}", s.bytes());
-        assert_eq!(s.gauge().bytes(), s.bytes());
         for k in [1u64, 4_096, 7_679, 7_680, 8_000] {
             assert!(s.contains(k));
         }
@@ -1404,7 +1383,6 @@ fn large_fixed_mib_and_interior_cluster_grow_overflow() {
     assert_eq!(s.len(), 10_000);
     assert!(s.table().overflow_bytes() >= 32_768, "expected destination overflow >= 32 KiB, got {}", s.table().overflow_bytes());
     assert!(pred_ovf >= s.table().overflow_bytes(), "predicted {pred_ovf} < actual {}", s.table().overflow_bytes());
-    assert_eq!(s.gauge().bytes(), s.bytes());
     for k in [0u64, 4_096, 7_679, 7_680, 9_999] {
         assert!(s.contains(start + k));
     }
@@ -1421,7 +1399,6 @@ fn fixed_overflow_is_demand_zero_and_capped_under_contention() {
     #[cfg(target_os = "linux")]
     assert_eq!(s.table().overflow_fixed_resident_bytes(), 0, "fixed overflow mapping must start demand-zero");
     assert_eq!(s.table().overflow_bytes(), 0);
-    assert_eq!(s.gauge().bytes(), s.bytes());
 
     let saw_full = AtomicBool::new(false);
     std::thread::scope(|sc| {
@@ -1443,6 +1420,5 @@ fn fixed_overflow_is_demand_zero_and_capped_under_contention() {
     });
     assert!(saw_full.load(Ordering::Relaxed), "concurrent overflow must hit fixed_mib(14) cap");
     assert!(s.bytes() <= max_bytes, "bytes {} exceeded fixed cap {max_bytes}", s.bytes());
-    assert_eq!(s.gauge().bytes(), s.bytes());
     assert!(s.peak_bytes() >= s.bytes());
 }

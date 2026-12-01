@@ -291,29 +291,11 @@ impl<'m, S> CandStore<'m, S> {
         }
     }
 
-    /// The memory of the store (bytes, for the memory budget): segments in
-    /// memory, also while being written.
-    pub(super) fn bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn cur_capacity(&self) -> usize {
         match self {
-            CandStore::Words(w) => {
-                let segs: usize = w
-                    .segs
-                    .iter()
-                    .map(|s| match s {
-                        CandSeg::Mem(v) => v.capacity(),
-                        CandSeg::Pending(_) => w.seg_bytes,
-                        CandSeg::Disk(_) => 0,
-                    })
-                    .sum();
-                std::mem::size_of::<Words<'_, S>>()
-                    + segs
-                    + w.cur.capacity()
-                    + w.rd.capacity()
-                    + w.ahead.as_ref().map_or(0, |_| w.seg_bytes)
-                    + w.segs.capacity() * std::mem::size_of::<CandSeg>()
-                    + 8 * (w.scratch.capacity() + w.enc.words.capacity() + w.dec.words.capacity())
-            }
-            CandStore::Objects(v) => v.capacity() * std::mem::size_of::<Option<(S, Meta)>>(),
+            CandStore::Words(w) => w.cur.capacity() + w.rd.capacity(),
+            CandStore::Objects(v) => v.capacity(),
         }
     }
 

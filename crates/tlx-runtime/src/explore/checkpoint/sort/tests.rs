@@ -29,9 +29,8 @@ fn no_punch_recovery_bounds_dead_interval_metadata() {
             no_punch: true,
             ..Default::default()
         });
-        let gauge = Gauge::new();
         let cfg = SortConfig::for_budget(SortFormat::Bytes, 1 << 20, 1 << 20, 4096, SpillMode::Always);
-        let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+        let mut sorter = QueueSorter::new(cfg, &spill);
         for i in 0..n / 2 {
             for pos in [i, n / 2 + i] {
                 sorter.push_bytes(pos, pos, pos, &[1; 3000]).unwrap();
@@ -100,10 +99,11 @@ fn words_in_memory_and_multipass_disk_merge() {
             let scratch = tlx_testkit::TempDir::new(&format!("sort-words-{name}-w{w}"));
             let dir = scratch.child_path("spill");
             let spill = Spill::new(SpillConfig { mode, dir: Some(dir), ..Default::default() });
-            let gauge = Gauge::new();
-            let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+            let mut sorter = QueueSorter::new(cfg, &spill);
+            let mut peak_buf = 0usize;
             for &(pos, log, fp, ref words) in &input {
                 sorter.push_words(pos, log, fp, words).unwrap();
+                peak_buf = peak_buf.max(sorter.buffered_bytes());
             }
             let mut got = Vec::with_capacity(n);
             sorter
@@ -114,14 +114,13 @@ fn words_in_memory_and_multipass_disk_merge() {
                 })
                 .unwrap();
             assert_eq!(got, want, "{name} w={w}");
-            assert_eq!(gauge.bytes(), 0, "{name} w={w}: gauge leaked");
             assert_eq!(spill.counters().used, 0, "{name} w={w}: disk leaked");
             if mode == SpillMode::Off {
                 assert_eq!(spill.counters().written, 0, "{name} w={w}: spilled when off");
             }
             if name == "forced-multipass" {
                 assert!(spill.counters().written > 0, "expected spilled runs");
-                assert!(gauge.peak() < 64 << 10, "peak {} too high", gauge.peak());
+                assert!(peak_buf < 64 << 10, "buffered peak {peak_buf} too high");
             }
         }
     }
@@ -160,8 +159,7 @@ fn bytes_in_memory_and_multipass_disk_merge() {
         let scratch = tlx_testkit::TempDir::new(&format!("sort-bytes-{name}"));
         let dir = scratch.child_path("spill");
         let spill = Spill::new(SpillConfig { mode, dir: Some(dir), ..Default::default() });
-        let gauge = Gauge::new();
-        let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+        let mut sorter = QueueSorter::new(cfg, &spill);
         for &(pos, log, fp, ref payload) in &input {
             sorter.push_bytes(pos, log, fp, payload).unwrap();
         }
@@ -174,15 +172,15 @@ fn bytes_in_memory_and_multipass_disk_merge() {
             })
             .unwrap();
         assert_eq!(got, want, "{name}");
-        assert_eq!(gauge.bytes(), 0, "{name}: gauge leaked");
         assert_eq!(spill.counters().used, 0, "{name}: disk leaked");
     }
 }
 
 /// Regression for oversized serialized payloads across multiple runs:
 /// fifteen 1 MiB payloads under a 1 MiB merge budget (with `SpillMode::Always`
-/// and with `SpillMode::Auto`) must keep peak memory near a single payload
-/// rather than loading one 1 MiB block per run simultaneously.
+/// and with `SpillMode::Auto`) must externalize oversized payloads and keep
+/// buffered run/index memory bounded rather than holding multiple 1 MiB blocks
+/// simultaneously.
 #[test]
 fn oversized_records_across_multiple_runs_stay_within_budget() {
     const PAYLOAD_BYTES: usize = 1 << 20;
@@ -199,7 +197,6 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
         let scratch = tlx_testkit::TempDir::new(&format!("sort-oversized-{label}"));
         let dir = scratch.child_path("spill");
         let spill = Spill::new(SpillConfig { mode, dir: Some(dir), ..Default::default() });
-        let gauge = Gauge::new();
         let cfg = SortConfig {
             format: SortFormat::Bytes,
             run_limit,
@@ -208,13 +205,19 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
             force_spill: mode == SpillMode::Always,
             can_spill: true,
         };
-        let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+        let mut sorter = QueueSorter::new(cfg, &spill);
         let mut payload = vec![0u8; PAYLOAD_BYTES];
+        let mut peak_buf = 0usize;
         for &pos in &order {
             payload.fill((pos as u8).wrapping_mul(17).wrapping_add(3));
             payload[..8].copy_from_slice(&pos.to_le_bytes());
             sorter.push_bytes(pos, pos * 11, pos ^ 0xA5A5_5A5A, &payload).unwrap();
+            peak_buf = peak_buf.max(sorter.buffered_bytes());
         }
+        assert!(sorter.ext_store.is_some(), "{label}: oversized payloads must be externalized");
+        // Buffered run/index memory stays well below a single 1 MiB payload,
+        // never accumulating `COUNT * 1 MiB` (15 MiB) in RAM.
+        assert!(peak_buf < (1 << 20), "{label}: buffered peak {peak_buf} bytes exceeded 1 MiB for {COUNT}x1 MiB payloads");
         let mut seen = 0u64;
         sorter
             .finish(|rec| {
@@ -230,11 +233,7 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
             })
             .unwrap();
         assert_eq!(seen, COUNT as u64);
-        assert_eq!(gauge.bytes(), 0, "{label}: gauge leaked");
         assert_eq!(spill.counters().used, 0, "{label}: disk leaked");
-        // Peak memory must stay bounded near a single 1 MiB payload plus
-        // small run/index buffers, never `COUNT * 1 MiB` (15 MiB).
-        assert!(gauge.peak() < (2 << 20), "{label}: peak {} bytes exceeded 2 MiB for {COUNT}x1 MiB payloads", gauge.peak());
     }
 
     // Also verify oversized `Words` records select merge batches using
@@ -245,7 +244,6 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
     let scratch = tlx_testkit::TempDir::new("sort-oversized-words");
     let dir = scratch.child_path("spill");
     let spill = Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir), ..Default::default() });
-    let gauge = Gauge::new();
     let cfg = SortConfig {
         format: SortFormat::Words(w),
         run_limit: 4096,
@@ -254,13 +252,21 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
         force_spill: true,
         can_spill: true,
     };
-    let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+    let mut sorter = QueueSorter::new(cfg, &spill);
     let mut words = vec![0u64; w];
+    let mut peak_buf = 0usize;
     for &pos in &worder {
         for (i, slot) in words.iter_mut().enumerate() {
             *slot = (pos + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         }
         sorter.push_words(pos, pos, pos * 3, &words).unwrap();
+        peak_buf = peak_buf.max(sorter.buffered_bytes());
+    }
+    assert!(peak_buf < 160 << 10, "words oversized buffered peak {peak_buf} bytes too high");
+    if sorter.runs.len() > 2 {
+        let batch_k = pick_batch_len(&sorter.runs, cfg.format, cfg.merge_budget, sorter.writer_reserve());
+        let batch_readers: usize = sorter.runs[..batch_k].iter().map(|r| r.reader_bytes(cfg.format)).sum();
+        assert!(batch_readers < 160 << 10, "oversized merge batch {batch_k} readers {batch_readers} too high");
     }
     let mut seen = 0u64;
     sorter
@@ -273,11 +279,7 @@ fn oversized_records_across_multiple_runs_stay_within_budget() {
         })
         .unwrap();
     assert_eq!(seen, 16);
-    assert_eq!(gauge.bytes(), 0);
     assert_eq!(spill.counters().used, 0);
-    // Opening all 16 oversized ~20 KiB blocks at once would exceed 320 KiB;
-    // actual-block-size batch selection keeps peak well below that.
-    assert!(gauge.peak() < 160 << 10, "words oversized peak {} bytes too high", gauge.peak());
 }
 
 /// Total OS-allocated disk bytes across all live `*.spill` files in `dir`.
@@ -400,7 +402,6 @@ fn scaling_level_size_at_fixed_budget_bounds_metadata_and_rewrites() {
         let dir = scratch.child_path("spill");
         let spill =
             Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir.clone()), maxdisk: Some(disk_limit), ..Default::default() });
-        let gauge = Gauge::new();
         let cfg = SortConfig {
             format: SortFormat::Bytes,
             run_limit: 4096,
@@ -412,13 +413,15 @@ fn scaling_level_size_at_fixed_budget_bounds_metadata_and_rewrites() {
         let mut order: Vec<u64> = (0..n as u64).collect();
         shuffle(&mut rng, &mut order);
 
-        let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+        let mut sorter = QueueSorter::new(cfg, &spill);
         let mut payload = [0u8; 96];
+        let mut peak_buf = 0usize;
         let mut peak_alloc_ingest = 0u64;
         for (idx, &pos) in order.iter().enumerate() {
             payload[..8].copy_from_slice(&pos.to_le_bytes());
             payload[8..16].copy_from_slice(&pos.wrapping_mul(31).to_le_bytes());
             sorter.push_bytes(pos, pos * 7, pos ^ 0x55AA, &payload).unwrap();
+            peak_buf = peak_buf.max(sorter.buffered_bytes());
             if idx % 256 == 255 {
                 peak_alloc_ingest = peak_alloc_ingest.max(allocated_spill_bytes(&dir));
             }
@@ -441,7 +444,6 @@ fn scaling_level_size_at_fixed_budget_bounds_metadata_and_rewrites() {
             })
             .unwrap();
         assert_eq!(seen, n as u64);
-        assert_eq!(gauge.bytes(), 0);
         assert_eq!(spill.counters().used, 0);
         assert_eq!(allocated_spill_bytes(&dir), 0, "n={n}: spill files left allocated after finish");
         let peak_alloc = peak_alloc_ingest.max(peak_alloc_merge);
@@ -453,14 +455,14 @@ fn scaling_level_size_at_fixed_budget_bounds_metadata_and_rewrites() {
         if n == 32_000 {
             assert!(pre_merge_alloc > (2 << 20), "expected live spill files before final merge, got {pre_merge_alloc}");
         }
-        peaks.push(gauge.peak());
+        peaks.push(peak_buf);
         written_per_rec.push(spill.counters().written as f64 / n as f64);
     }
 
     // Across a 64x increase in total data under a fixed 16 KiB merge budget,
-    // peak gauge memory stays tightly bounded (no linear growth of BlockRef
-    // arrays in RAM).
-    assert!(peaks[3] < 64 << 10, "peak memory grew with level size: {peaks:?}");
+    // buffered run + metadata memory stays tightly bounded (no linear growth
+    // of BlockRef arrays in RAM).
+    assert!(peaks[3] < 64 << 10, "peak buffered memory grew with level size: {peaks:?}");
     // Bytes written per record grows logarithmically with N, nowhere near
     // the ~64x jump of an O(N^2) rewrite loop.
     assert!(written_per_rec[3] < written_per_rec[0] * 3.5, "rewrite amplification grew super-logarithmically: {written_per_rec:?}");
@@ -497,8 +499,7 @@ fn scaling_without_hole_punch_enforces_quota_and_reclaims_on_unlink() {
         no_punch: true,
         ..Default::default()
     });
-    let gauge_tight = Gauge::new();
-    let mut sorter = QueueSorter::new(cfg, &spill_tight, &gauge_tight);
+    let mut sorter = QueueSorter::new(cfg, &spill_tight);
     let mut payload = [0u8; 96];
     let mut peak_alloc = 0u64;
     let mut err = None;
@@ -523,7 +524,6 @@ fn scaling_without_hole_punch_enforces_quota_and_reclaims_on_unlink() {
     assert!(err.as_deref().is_some_and(|e| e.contains("-maxdisk")), "expected -maxdisk rejection without hole punching, got {err:?}");
     assert!(peak_alloc <= tight, "allocated disk {peak_alloc} exceeded {tight} before rejection");
     assert!(spill_tight.counters().peak <= tight);
-    assert_eq!(gauge_tight.bytes(), 0);
     assert_eq!(spill_tight.counters().used, 0);
     assert_eq!(allocated_spill_bytes(&dir_tight), 0, "spill files leaked after no-punch -maxdisk error");
 
@@ -540,8 +540,7 @@ fn scaling_without_hole_punch_enforces_quota_and_reclaims_on_unlink() {
         no_punch: true,
         ..Default::default()
     });
-    let gauge_roomy = Gauge::new();
-    let mut sorter = QueueSorter::new(cfg, &spill_roomy, &gauge_roomy);
+    let mut sorter = QueueSorter::new(cfg, &spill_roomy);
     let mut peak_alloc = 0u64;
     for (idx, &pos) in order.iter().enumerate() {
         payload[..8].copy_from_slice(&pos.to_le_bytes());
@@ -569,7 +568,6 @@ fn scaling_without_hole_punch_enforces_quota_and_reclaims_on_unlink() {
     assert!(pre_merge > (2 << 20), "expected live spill files before final merge, got {pre_merge}");
     assert!(peak_alloc <= roomy, "no-punch allocated disk {peak_alloc} exceeded {roomy}");
     assert!(spill_roomy.counters().peak <= roomy);
-    assert_eq!(gauge_roomy.bytes(), 0);
     assert_eq!(spill_roomy.counters().used, 0);
     assert_eq!(allocated_spill_bytes(&dir_roomy), 0, "spill files leaked after no-punch finish");
 }
@@ -581,7 +579,6 @@ fn maxdisk_quota_bounds_allocated_bytes_and_cleans_up_on_error() {
     let dir = scratch.child_path("spill");
     let spill =
         Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir.clone()), maxdisk: Some(DISK_LIMIT), ..Default::default() });
-    let gauge = Gauge::new();
     let cfg = SortConfig {
         format: SortFormat::Bytes,
         run_limit: 4096,
@@ -590,7 +587,7 @@ fn maxdisk_quota_bounds_allocated_bytes_and_cleans_up_on_error() {
         force_spill: true,
         can_spill: true,
     };
-    let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+    let mut sorter = QueueSorter::new(cfg, &spill);
     let payload = [0xA5u8; 96];
     let mut peak_alloc = 0u64;
     let mut err = None;
@@ -606,17 +603,15 @@ fn maxdisk_quota_bounds_allocated_bytes_and_cleans_up_on_error() {
     let err = err.or_else(|| sorter.finish(|_| Ok(())).err());
     assert!(err.as_deref().is_some_and(|e| e.contains("-maxdisk")), "expected -maxdisk error, got {err:?}");
     assert!(peak_alloc <= DISK_LIMIT, "allocated disk {peak_alloc} exceeded -maxdisk {DISK_LIMIT}");
-    assert_eq!(gauge.bytes(), 0);
     assert_eq!(spill.counters().used, 0);
     assert_eq!(allocated_spill_bytes(&dir), 0, "spill files leaked after -maxdisk error");
 }
 
 #[test]
-fn io_failure_cleans_up_gauge_and_store() {
+fn io_failure_cleans_up_store() {
     let scratch = tlx_testkit::TempDir::new("sort-io-fail");
     let dir = scratch.child_path("spill");
     let spill = Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir), fail_after: Some(512), ..Default::default() });
-    let gauge = Gauge::new();
     let cfg = SortConfig {
         format: SortFormat::Words(4),
         run_limit: 1024,
@@ -625,7 +620,7 @@ fn io_failure_cleans_up_gauge_and_store() {
         force_spill: true,
         can_spill: true,
     };
-    let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+    let mut sorter = QueueSorter::new(cfg, &spill);
     let mut err = None;
     for pos in 0..200u64 {
         if let Err(e) = sorter.push_words(pos, pos, pos * 7, &[pos, pos + 1, pos + 2, pos + 3]) {
@@ -635,7 +630,6 @@ fn io_failure_cleans_up_gauge_and_store() {
     }
     let err = err.or_else(|| sorter.finish(|_| Ok(())).err());
     assert!(err.is_some_and(|e| e.contains("fail_after")), "expected injected IO error");
-    assert_eq!(gauge.bytes(), 0, "gauge must return to zero on error");
     assert_eq!(spill.counters().used, 0, "disk accounting must return to zero on error");
 }
 
@@ -643,12 +637,10 @@ fn io_failure_cleans_up_gauge_and_store() {
 fn empty_and_just_flushed_sorters_finish_cleanly() {
     let scratch = tlx_testkit::TempDir::new("sort-empty-flushed");
     let spill = Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(scratch.child_path("spill")), ..Default::default() });
-    let gauge = Gauge::new();
     let cfg = SortConfig::for_budget(SortFormat::Words(2), 1 << 20, 1 << 20, 4096, SpillMode::Auto);
-    QueueSorter::new(cfg, &spill, &gauge).finish(|_| panic!("unexpected record")).unwrap();
-    assert_eq!(gauge.bytes(), 0);
+    QueueSorter::new(cfg, &spill).finish(|_| panic!("unexpected record")).unwrap();
 
-    let mut sorter = QueueSorter::new(cfg, &spill, &gauge);
+    let mut sorter = QueueSorter::new(cfg, &spill);
     sorter.push_words(1, 10, 100, &[1, 2]).unwrap();
     sorter.push_words(0, 20, 200, &[3, 4]).unwrap();
     sorter.refresh_budget(1 << 20, 0, 4096).unwrap();
@@ -663,6 +655,5 @@ fn empty_and_just_flushed_sorters_finish_cleanly() {
         })
         .unwrap();
     assert_eq!(got, vec![(0, 20), (1, 10)]);
-    assert_eq!(gauge.bytes(), 0);
     assert_eq!(spill.counters().used, 0);
 }

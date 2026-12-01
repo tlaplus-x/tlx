@@ -108,24 +108,15 @@ impl Meter for &'static Gauge {
     }
 }
 
-/// The components of a search that account for their memory (in the
-/// order of the pressure stages that relieve them, see the module doc).
+/// The components of a search that still register gauges with `MemBudget`
+/// (`Archive` and `Frontier`; remaining search structures are tracked globally
+/// through `tlx_base::heap::live_allocated_bytes()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Component {
     /// The archive of expanded states (stage 1).
     Archive,
-    /// The workers' trace logs (stage 2).
-    TraceLogs,
-    /// The workers' liveness edge logs (stage 3).
-    LiveEdges,
     /// The frontier's queue (stage 4).
     Frontier,
-    /// The representatives' candidates buffered by the workers (VIEW,
-    /// SYMMETRY: until the end of their level).
-    Candidates,
-    /// The fingerprint set: its table, old table, the Bloom filters and
-    /// indexes of its runs, a merge in progress (stage 5).
-    FpSet,
 }
 
 /// The gauges of the components (`MemBudget::register`): one per
@@ -741,12 +732,14 @@ mod tests {
         ARCHIVE.add(7);
         assert_eq!(b.accounted(), (1 << 20) + 7);
         assert_eq!(b.meters().bytes(Component::Frontier), 1 << 20);
-        assert_eq!(b.meters().bytes(Component::TraceLogs), 0);
+        assert_eq!(b.meters().bytes(Component::Archive), 7);
         assert_eq!(b.meters().gauge(Component::Archive).peak(), 7);
         queue.sub(1 << 20);
         assert_eq!(b.accounted(), 7);
-        assert_eq!((b.meters().peak(Component::Frontier), b.meters().peak(Component::FpSet)), (1 << 20, 0));
+        assert_eq!((b.meters().peak(Component::Frontier), b.meters().peak(Component::Archive)), (1 << 20, 7));
         assert_eq!(b.used(b.accounted()), 7);
+        let empty = Registry::default();
+        assert_eq!((empty.bytes(Component::Archive), empty.peak(Component::Frontier)), (0, 0));
     }
 
     #[test]

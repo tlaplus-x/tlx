@@ -281,7 +281,6 @@ pub(super) fn workers<'m, M: Model>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::Component;
     use crate::model::ModelError;
 
     struct StubModel {
@@ -329,16 +328,13 @@ mod tests {
         let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
         let run = prepare(&equivariant, &base_opts, &Start::Init, None, None, now);
         assert!(run.shared.order.is_none(), "certified equivariant model must bypass Order");
-        assert_eq!(run.shared.budget.meters().peak(Component::Candidates), 0);
 
         let cov_opts = Options { coverage: true, ..base_opts.clone() };
         let run_cov = prepare(&equivariant, &cov_opts, &Start::Init, None, None, now);
         assert!(run_cov.shared.order.is_some(), "-coverage must retain Order even when representative_order is false");
-        assert!(run_cov.shared.budget.meters().peak(Component::Candidates) > 0);
 
         let uncertified = StubModel { coarse: true, rep_order: true };
         let run_uncert = prepare(&uncertified, &base_opts, &Start::Init, None, None, now);
         assert!(run_uncert.shared.order.is_some(), "representative_order == true must construct Order");
-        assert!(run_uncert.shared.budget.meters().peak(Component::Candidates) > 0);
     }
 }
