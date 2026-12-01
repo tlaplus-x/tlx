@@ -11,7 +11,7 @@ mod folds;
 mod permutations;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
@@ -21,7 +21,6 @@ use crate::env::{Env, OpVal};
 use crate::error::{EResult, EvalError};
 use crate::eval::{as_bool, Ctx};
 use crate::interp::Interp;
-use crate::memo::CacheBudget;
 
 /// The Java methods of TLC's overrides whose failures `java_override`
 /// reports (`Method.toString`).
@@ -146,18 +145,14 @@ pub(crate) fn builtin1(op: B, a: &Value) -> EResult<Value> {
 ///
 /// The whole run reads (the workers share one `Interp`) and only a miss
 /// inserts, so an `RwLock` keeps readers from serializing on each other. The
-/// cache bounds and publishes its approximate heap bytes with the evaluation
-/// caches' allowance (`tlx_runtime::cache_mem`): an entry that would not fit
-/// is not cached at all, and the whole cache (with its bucket allocation) is
-/// dropped when an access finds it over the allowance, which the budget
-/// halves under memory pressure.
+/// cache is registered as a `tlx_runtime::cache_mem::Shrinker` on `Interp`, so
+/// Stage 1 memory pressure clears its entries and drops its bucket allocation
+/// synchronously even when no worker calls a reader builtin again.
 #[derive(Default)]
-pub(crate) struct InputCache {
-    entries: HashMap<InputKey, Value>,
-    /// The cache's bytes and its policy against the evaluation caches' shared
-    /// allowance (`CacheBudget`).
-    budget: CacheBudget,
-}
+pub(crate) struct InputCache(RwLock<HashMap<InputKey, Value>>);
+
+/// Steady-state cap on cached read-only external inputs per `Interp`.
+const MAX_INPUT_ENTRIES: usize = 64;
 
 /// One argument of a cacheable read-only input: a string, or a sequence of
 /// strings (`CSVRead`'s columns). Any other shape is not a value a read can
@@ -195,77 +190,49 @@ fn input_key(op: B, args: &[Value]) -> Option<InputKey> {
     Some((op, key.into_boxed_slice()))
 }
 
-/// The result of a read-only input cache probe.
-enum InputLookup {
-    Hit(Value),
-    Miss,
-    /// The allowance no longer covers the cache: it must be dropped before
-    /// the caller reads again (and the probe is not served).
-    OverBudget,
-}
-
 impl InputCache {
-    /// The value cached for `key` (a read-only input's arguments), unless the
-    /// current allowance no longer covers the cache (then `OverBudget`: a
-    /// shrunken allowance is enforced on the next access, including a hit).
-    fn get(&self, key: &InputKey) -> InputLookup {
-        if self.budget.must_evict() {
-            return InputLookup::OverBudget;
-        }
-        match self.entries.get(key) {
-            Some(v) => InputLookup::Hit(v.clone()),
-            None => InputLookup::Miss,
-        }
+    /// The value cached for `key` (a read-only input's arguments), if present.
+    fn get(&self, key: &InputKey) -> Option<Value> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
     }
 
-    /// Cache the successful read `v` of `key` when the shared budget admits it
-    /// (dropping the cache's buckets first when needed).
+    /// Cache the successful read `v` of `key` within `MAX_INPUT_ENTRIES`.
     ///
     /// Workers that missed the same key read the file concurrently and reach
-    /// this point in turn under the write lock: the first one charges the
-    /// entry, the others find it present and must not charge it again (the
-    /// file I/O stayed outside the lock).
-    fn insert(&mut self, key: InputKey, v: &Value) {
-        self.enforce();
-        if self.entries.contains_key(&key) {
+    /// this point in turn under the write lock: the first one inserts the
+    /// entry, the others find it present and return without churn.
+    fn insert(&self, key: InputKey, v: &Value) {
+        let mut entries = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if entries.contains_key(&key) {
             return;
         }
-        let bytes = entry_bytes(&key, v, self.budget.cap());
-        let InputCache { entries, budget } = self;
-        if budget.admit(bytes, || *entries = HashMap::new()) {
-            entries.insert(key, v.clone());
+        if entries.len() >= MAX_INPUT_ENTRIES {
+            *entries = HashMap::new();
         }
+        entries.insert(key, v.clone());
     }
 
-    /// Drop every entry and its bucket allocation when the allowance no longer
-    /// covers it.
-    fn enforce(&mut self) {
-        if self.budget.must_evict() {
-            self.clear();
+    /// Drop every entry and its bucket allocation. Returns `true` if any
+    /// entries were dropped.
+    fn clear(&self) -> bool {
+        let mut entries = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let had = !entries.is_empty();
+        if had || entries.capacity() > 0 {
+            *entries = HashMap::new();
         }
+        had
     }
 
-    /// Drop every entry and its bucket allocation.
-    fn clear(&mut self) {
-        self.entries = HashMap::new();
-        self.budget.cleared();
+    /// Current backing bucket capacity (for tests).
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).capacity()
     }
 }
 
-/// The approximate heap bytes of an input-cache entry: its key and the read
-/// result. An input can be large, so the estimate may walk up to the whole
-/// allowance.
-fn entry_bytes(key: &InputKey, v: &Value, cap: usize) -> usize {
-    const ENTRY: usize = 64;
-    let keys: usize = key
-        .1
-        .iter()
-        .map(|a| match a {
-            InputArg::Str(_) => 8,
-            InputArg::Strs(s) => 8 + s.len() * std::mem::size_of::<Sym>(),
-        })
-        .sum();
-    ENTRY + keys + crate::memo::approx_bytes(v, cap)
+impl tlx_runtime::cache_mem::Shrinker for InputCache {
+    fn shrink(&self) -> bool {
+        self.clear()
+    }
 }
 
 impl Interp {
@@ -433,16 +400,8 @@ impl Interp {
         // part of the key, so its three arguments are covered too.
         let input = if op.is_read_only_input() && self.inputs_immutable() { input_key(op, a) } else { None };
         if let Some(key) = &input {
-            let over = {
-                let cache = self.input_cache.read().unwrap();
-                match cache.get(key) {
-                    InputLookup::Hit(v) => return Ok(v),
-                    InputLookup::Miss => false,
-                    InputLookup::OverBudget => true,
-                }
-            };
-            if over {
-                self.input_cache.write().unwrap().enforce();
+            if let Some(v) = self.input_cache.get(key) {
+                return Ok(v);
             }
         }
         let r: EResult<Value> = (|| {
@@ -703,7 +662,7 @@ impl Interp {
         let r = r.map_err(|e| e.with_span(span));
         // (A failed read is reported again on every evaluation.)
         if let (Some(key), Ok(v)) = (input, &r) {
-            self.input_cache.write().unwrap().insert(key, v);
+            self.input_cache.insert(key, v);
         }
         r
     }
@@ -1269,30 +1228,34 @@ mod tests {
 
     #[test]
     fn clearing_releases_the_bucket_allocation() {
-        let mut cache = InputCache::default();
-        for i in 0..1024 {
-            let key = (B::CsvRecords, Box::from([InputArg::Str(Sym::new(&format!("p{i}")))]));
-            cache.entries.insert(key, Value::Int(0));
+        let cache = InputCache::default();
+        {
+            let mut entries = cache.0.write().unwrap();
+            for i in 0..1024 {
+                let key = (B::CsvRecords, Box::from([InputArg::Str(Sym::new(&format!("p{i}")))]));
+                entries.insert(key, Value::Int(0));
+            }
         }
-        assert!(cache.entries.capacity() >= 1024);
-        cache.clear();
-        assert_eq!(cache.entries.capacity(), 0, "clear drops the bucket allocation");
-        assert_eq!(cache.budget.bytes(), 0);
+        assert!(cache.capacity() >= 1024);
+        assert!(cache.clear());
+        assert_eq!(cache.capacity(), 0, "clear drops the bucket allocation");
+        assert!(!cache.clear(), "clearing an already-empty cache returns false");
     }
 
     #[test]
-    fn a_repeated_key_is_charged_once() {
-        // Simulates two workers that missed the same key and reach the write
-        // lock in turn: the second completed miss must not charge it again.
-        let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cache = InputCache::default();
+    fn repeated_key_is_deduplicated_and_cap_bounds_entries() {
+        let cache = InputCache::default();
         let key = (B::CsvRecords, Box::from([InputArg::Str(Sym::new("concurrent.csv"))]));
-        let value = Value::tuple((0..1000).map(Value::Int).collect());
-        cache.insert(key.clone(), &value);
-        let first = (cache.entries.len(), cache.budget.bytes());
-        assert!(first.0 == 1 && first.1 > 0, "the first miss charged the entry");
-        cache.insert(key, &value);
-        assert_eq!((cache.entries.len(), cache.budget.bytes()), first, "a repeated key is charged once");
-        cache.clear();
+        cache.insert(key.clone(), &Value::Int(1));
+        cache.insert(key.clone(), &Value::Int(2));
+        assert_eq!(cache.0.read().unwrap().len(), 1);
+        assert_eq!(cache.get(&key), Some(Value::Int(1)), "concurrent duplicate keeps first entry");
+
+        // Filling past MAX_INPUT_ENTRIES clears the table before inserting the next key.
+        for i in 0..MAX_INPUT_ENTRIES {
+            let k = (B::CsvRecords, Box::from([InputArg::Str(Sym::new(&format!("cap_{i}.csv")))]));
+            cache.insert(k, &Value::Int(i as i64));
+        }
+        assert_eq!(cache.0.read().unwrap().len(), 1, "exceeding MAX_INPUT_ENTRIES clears before insert");
     }
 }

@@ -1,34 +1,28 @@
 //! Memory-pressure coordination for evaluation and compiler caches
 //! (`docs/scale.md §2`).
 //!
-//! Supports two complementary mechanisms during the Stage 1 -> Stage 2
-//! transition:
-//! - **Pressure-epoch & `Shrinker` bus:** thread-local caches poll [`epoch`]
-//!   with one relaxed atomic load and drop their entries when it advances,
-//!   signaling non-empty state once via [`mark_populated`]; shared `Sync`
-//!   caches register a [`Weak<dyn Shrinker>`] via [`register_shrinker`] whose
-//!   [`ShrinkerGuard`] unregisters on `Drop`.
-//! - **Legacy allowance & `Published` gauge** (retired once all caches migrate
-//!   onto `epoch` / `Shrinker`).
+//! Coordinates two complementary reclamation mechanisms:
+//! - **Pressure-epoch bus (thread-local caches):** caches poll [`epoch`] with
+//!   one relaxed atomic load and drop/shrink their tables when it advances,
+//!   halving per-thread caps via [`shrink_shift`] and signaling non-empty
+//!   state once via [`mark_populated`].
+//! - **`Shrinker` registry (shared `Sync` caches):** caches register a
+//!   [`Weak<dyn Shrinker>`] via [`register_shrinker`] to be cleared
+//!   synchronously by [`shrink`], with RAII unregistration on
+//!   [`ShrinkerGuard`] drop.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
-use crate::mem::Gauge;
-
-/// The bytes each thread's caches may hold (`usize::MAX`: no limit but
-/// their own).
-static SHARE: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The threads the allowance is shared by.
+/// The worker threads of the active search (1 before any).
 static THREADS: AtomicUsize = AtomicUsize::new(1);
-/// The bytes held by the caches of all threads (as published), and the
-/// most held at a time.
-static GAUGE: Gauge = Gauge::new();
 
 /// Monotonic pressure-shrink generation polled by thread-local caches.
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Number of Stage 1 pressure shrink steps since the last [`reset_pressure`].
+static SHRINK_SHIFT: AtomicU32 = AtomicU32::new(0);
 /// Set once when an empty thread-local cache inserts an entry; cleared on
 /// [`shrink`].
 static NON_EMPTY: AtomicBool = AtomicBool::new(false);
@@ -40,11 +34,9 @@ static SHRINKER_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Shared `Sync` caches invoked synchronously by [`shrink`].
 static SHRINKERS: Mutex<Vec<(u64, Weak<dyn Shrinker>)>> = Mutex::new(Vec::new());
 
-/// The least share of a thread (a smaller cache is not worth keeping).
-pub const MIN_SHARE: usize = 1 << 20;
-
-/// The part of a search's memory budget that the caches may hold.
-pub const BUDGET_FRACTION: usize = 8;
+/// Floor for per-thread byte-bounded caches under Stage 1 memory pressure
+/// (a smaller table is not worth keeping).
+pub const MIN_BUDGET: usize = 1 << 20;
 
 /// A shared (`Sync`) cache that can drop its entries synchronously under
 /// Stage 1 memory pressure.
@@ -78,10 +70,34 @@ pub fn register_shrinker(s: Weak<dyn Shrinker>) -> ShrinkerGuard {
     ShrinkerGuard(id)
 }
 
+/// Record the number of worker threads sharing per-thread cache budgets.
+#[inline]
+pub fn set_threads(threads: usize) {
+    THREADS.store(threads.max(1), Ordering::Relaxed);
+}
+
+/// The worker threads of the last search (1 before any).
+#[inline]
+pub fn threads() -> usize {
+    THREADS.load(Ordering::Relaxed)
+}
+
+/// Reset the Stage 1 pressure shrink shift to 0 at the start of a new search.
+#[inline]
+pub fn reset_pressure() {
+    SHRINK_SHIFT.store(0, Ordering::Relaxed);
+}
+
 /// Monotonic pressure epoch polled by thread-local caches.
 #[inline]
 pub fn epoch() -> u64 {
     CACHE_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Number of Stage 1 pressure shrink steps since the last [`reset_pressure`].
+#[inline]
+pub fn shrink_shift() -> u32 {
+    SHRINK_SHIFT.load(Ordering::Relaxed)
 }
 
 /// Record that at least one thread-local cache has become non-empty.
@@ -97,31 +113,10 @@ pub fn has_populated() -> bool {
     NON_EMPTY.load(Ordering::Relaxed) || SHRINKER_COUNT.load(Ordering::Relaxed) > 0
 }
 
-/// Share `total` bytes among `threads` threads (`usize::MAX`: no limit).
-pub fn set_allowance(total: usize, threads: usize) {
-    let threads = threads.max(1);
-    THREADS.store(threads, Ordering::Relaxed);
-    let share = if total == usize::MAX { usize::MAX } else { (total / threads).max(MIN_SHARE) };
-    SHARE.store(share, Ordering::Relaxed);
-}
-
-/// The bytes the calling thread's caches may hold.
-#[inline]
-pub fn share() -> usize {
-    SHARE.load(Ordering::Relaxed)
-}
-
-/// The threads the allowance is shared by (those of the last search; 1
-/// before any).
-#[inline]
-pub fn threads() -> usize {
-    THREADS.load(Ordering::Relaxed)
-}
-
 /// Shrink caches under Stage 1 memory pressure: drains `NON_EMPTY`, invokes all
-/// live registered [`Shrinker`]s (pruning dead `Weak`s), halves the legacy
-/// allowance, and advances [`epoch`] when any cache work shrank. Returns
-/// whether any cache work shrank.
+/// live registered [`Shrinker`]s (pruning dead `Weak`s), and increments
+/// [`shrink_shift`] and [`epoch`] when any cache work shrank. Returns whether
+/// any cache work shrank.
 pub fn shrink() -> bool {
     let had_tls = NON_EMPTY.swap(false, Ordering::Relaxed);
 
@@ -150,57 +145,12 @@ pub fn shrink() -> bool {
         }
     }
 
-    let cur = SHARE.load(Ordering::Relaxed);
-    let cur = if cur == usize::MAX { (GAUGE.bytes() / THREADS.load(Ordering::Relaxed)).max(MIN_SHARE) } else { cur };
-    let next = (cur / 2).max(MIN_SHARE);
-    SHARE.store(next, Ordering::Relaxed);
-    let share_shrank = next < cur;
-
-    if had_tls || had_sync || share_shrank {
+    if had_tls || had_sync {
+        let _ = SHRINK_SHIFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(s.saturating_add(1)));
         CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
         true
     } else {
         false
-    }
-}
-
-/// The allowance of all threads (bytes; `usize::MAX`: none).
-pub fn allowance() -> usize {
-    SHARE.load(Ordering::Relaxed).saturating_mul(THREADS.load(Ordering::Relaxed))
-}
-
-/// The bytes held by the caches of all threads (as published by their
-/// `Published`), and the most held at a time.
-pub fn gauge() -> &'static Gauge {
-    &GAUGE
-}
-
-/// What a thread's cache has published of its size: it publishes when the
-/// size moved by more than `STEP` since. (Its part of the gauge, as a
-/// `mem::Part`, but owned by its thread and published in steps.)
-#[derive(Default)]
-pub struct Published(usize);
-
-impl Published {
-    const STEP: usize = 1 << 20;
-
-    /// The cache now holds `bytes`.
-    #[inline]
-    pub fn update(&mut self, bytes: usize) {
-        if bytes.abs_diff(self.0) >= Self::STEP || (bytes == 0 && self.0 != 0) {
-            if bytes >= self.0 {
-                GAUGE.add(bytes - self.0);
-            } else {
-                GAUGE.sub(self.0 - bytes);
-            }
-            self.0 = bytes;
-        }
-    }
-}
-
-impl Drop for Published {
-    fn drop(&mut self) {
-        GAUGE.sub(self.0);
     }
 }
 
@@ -219,7 +169,8 @@ pub(crate) mod test_util {
         NON_EMPTY.store(false, Ordering::Relaxed);
         SHRINKERS.lock().clear();
         SHRINKER_COUNT.store(0, Ordering::Relaxed);
-        set_allowance(usize::MAX, 1);
+        set_threads(1);
+        reset_pressure();
         TestGuard(g)
     }
 
@@ -228,7 +179,8 @@ pub(crate) mod test_util {
             NON_EMPTY.store(false, Ordering::Relaxed);
             SHRINKERS.lock().clear();
             SHRINKER_COUNT.store(0, Ordering::Relaxed);
-            set_allowance(usize::MAX, 1);
+            set_threads(1);
+            reset_pressure();
         }
     }
 }
@@ -257,32 +209,29 @@ mod tests {
     }
 
     #[test]
-    fn shares_and_publishing() {
+    fn threads_and_pressure_shift_reset() {
         let _g = test_guard();
-        set_allowance(64 << 20, 8);
-        assert_eq!(share(), 8 << 20);
-        assert_eq!(allowance(), 64 << 20);
+        assert_eq!(threads(), 1);
+        set_threads(0);
+        assert_eq!(threads(), 1, "thread count floors at 1");
+        set_threads(8);
+        assert_eq!(threads(), 8);
+
+        assert_eq!(shrink_shift(), 0);
+        mark_populated();
         assert!(shrink());
-        assert_eq!(share(), 4 << 20);
-        set_allowance(1 << 20, 8);
-        assert_eq!(share(), MIN_SHARE);
-        assert!(!shrink());
-        let before = gauge().bytes();
-        {
-            let mut p = Published::default();
-            p.update(1000);
-            assert_eq!(gauge().bytes(), before);
-            p.update(3 << 20);
-            assert!(gauge().bytes() >= before + (3 << 20));
-        }
-        set_allowance(usize::MAX, 1);
-        assert_eq!(share(), usize::MAX);
+        assert_eq!(shrink_shift(), 1);
+        mark_populated();
+        assert!(shrink());
+        assert_eq!(shrink_shift(), 2);
+
+        reset_pressure();
+        assert_eq!(shrink_shift(), 0);
     }
 
     #[test]
     fn shrinker_registration_advances_epoch_and_unregisters_cleanly() {
         let _g = test_guard();
-        set_allowance(MIN_SHARE, 1);
         let s = MockShrinker::new(true);
         let guard = register_shrinker(Arc::downgrade(&s) as Weak<dyn Shrinker>);
         assert!(has_populated());
@@ -292,12 +241,14 @@ mod tests {
         assert!(shrink(), "populated shrinker must trigger shrink");
         assert_eq!(s.calls.load(Ordering::Relaxed), 1);
         assert_eq!(epoch(), e0 + 1);
+        assert_eq!(shrink_shift(), 1);
 
         // Now empty: a second shrink invokes the shrinker, gets false, and does
-        // not advance the epoch.
-        assert!(!shrink(), "already-empty shrinker at MIN_SHARE must return false");
+        // not advance the epoch or shrink shift.
+        assert!(!shrink(), "already-empty shrinker must return false");
         assert_eq!(s.calls.load(Ordering::Relaxed), 2);
         assert_eq!(epoch(), e0 + 1);
+        assert_eq!(shrink_shift(), 1);
 
         // Dropping ShrinkerGuard removes the entry immediately.
         drop(guard);
@@ -321,19 +272,21 @@ mod tests {
     #[test]
     fn empty_caches_return_false_and_mark_populated_advances_epoch() {
         let _g = test_guard();
-        set_allowance(MIN_SHARE, 1);
         assert!(!has_populated());
         let e0 = epoch();
         assert!(!shrink());
         assert_eq!(epoch(), e0);
+        assert_eq!(shrink_shift(), 0);
 
-        // Populated TLS cache advances epoch once and clears NON_EMPTY.
+        // Populated TLS cache advances epoch and shift once and clears NON_EMPTY.
         mark_populated();
         assert!(has_populated());
         assert!(shrink());
         assert_eq!(epoch(), e0 + 1);
+        assert_eq!(shrink_shift(), 1);
         assert!(!has_populated());
         assert!(!shrink());
         assert_eq!(epoch(), e0 + 1);
+        assert_eq!(shrink_shift(), 1);
     }
 }

@@ -16,7 +16,7 @@ pub(crate) use analysis::PrimedVarPolicy;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tlx_front::cfg::Config;
 use tlx_sema::builtins::Builtin;
@@ -119,9 +119,11 @@ pub struct Interp {
     /// Read-only external inputs already read, by `(builtin, arguments)`:
     /// when `inputs_immutable`, the program never changes a file, so the same
     /// arguments read to the same value for the whole run (`builtin_values`).
-    /// The cache bounds and publishes its bytes with the evaluation caches'
-    /// allowance (`tlx_runtime::cache_mem`).
-    pub(crate) input_cache: RwLock<InputCache>,
+    /// Registered with `tlx_runtime::cache_mem` so Stage 1 memory pressure
+    /// clears it synchronously even when idle.
+    pub(crate) input_cache: Arc<InputCache>,
+    /// RAII unregistration handle for `input_cache`'s `Shrinker`.
+    _input_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
     /// No definition or constant of the program can write a file or run a
     /// command (`Builtin::mutates_inputs`), so `Builtin::is_read_only_input`
     /// applications are constant-level and are read once per path.
@@ -315,6 +317,9 @@ impl Interp {
             def_value.keys().chain(def_redirect.keys()).filter_map(|d| prog.defs[d.idx()].builtin.map(|b| (b, *d))).collect();
         let def_value = DefTable::new(prog.defs.len(), def_value);
         let def_redirect = DefTable::new(prog.defs.len(), def_redirect);
+        let input_cache = Arc::new(InputCache::default());
+        let input_shrinker =
+            tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&input_cache) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
         let mut ip = Interp {
             uid: local::fresh_uid(),
             syms: local::SymTable::new(&prog),
@@ -344,7 +349,8 @@ impl Interp {
             def_effectful_strict: Vec::new(),
             def_memo: Vec::new(),
             const_cache: Vec::new(),
-            input_cache: RwLock::new(InputCache::default()),
+            input_cache,
+            _input_shrinker: input_shrinker,
             inputs_immutable: false,
             closed_bounds: Default::default(),
             constant_defns,
@@ -506,6 +512,12 @@ impl Interp {
     /// it is constant-level and is read once per path.
     pub fn inputs_immutable(&self) -> bool {
         self.inputs_immutable
+    }
+
+    /// Backing `HashMap` capacity of the read-only input cache (for tests).
+    #[doc(hidden)]
+    pub fn input_cache_capacity(&self) -> usize {
+        self.input_cache.capacity()
     }
 
     /// 0-ary constant-level definition whose value is already computed (and

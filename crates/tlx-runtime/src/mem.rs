@@ -17,7 +17,7 @@
 //! `-spill off` stages 2 and 3 only record that they were reached):
 //!
 //! 1. the archive is spilled (or dropped when disk is disabled), and the
-//!    evaluation caches' allowance is halved (`crate::cache_mem`);
+//!    evaluation/compiler caches are cleared and shrunk (`crate::cache_mem`);
 //! 2. the trace logs are written to disk (`crate::io`);
 //! 3. the liveness edge logs are written to disk;
 //! 4. the frontier compresses its new blocks whatever its size;
@@ -114,8 +114,6 @@ impl Meter for &'static Gauge {
 pub enum Component {
     /// The archive of expanded states (stage 1).
     Archive,
-    /// The evaluation caches of all threads (`crate::cache_mem`; stage 1).
-    Caches,
     /// The workers' trace logs (stage 2).
     TraceLogs,
     /// The workers' liveness edge logs (stage 3).
@@ -182,7 +180,7 @@ pub enum Stage {
     /// Within the budget.
     None = 0,
     /// The archive (for resuming after a layout miss) was dropped, or the
-    /// evaluation caches' allowance halved.
+    /// evaluation/compiler caches were shrunk.
     Archive = 1,
     /// The trace logs are spilled to disk (or would be, with `-spill off`).
     TraceLog = 2,
@@ -734,17 +732,17 @@ mod tests {
 
     #[test]
     fn registry() {
-        static CACHES: Gauge = Gauge::new();
+        static ARCHIVE: Gauge = Gauge::new();
         let mut b = MemBudget::new(1 << 30);
         let queue = Arc::new(Gauge::new());
         b.register(Component::Frontier, queue.clone());
-        b.register(Component::Caches, Arc::new(&CACHES));
+        b.register(Component::Archive, Arc::new(&ARCHIVE));
         queue.add(1 << 20);
-        CACHES.add(7);
+        ARCHIVE.add(7);
         assert_eq!(b.accounted(), (1 << 20) + 7);
         assert_eq!(b.meters().bytes(Component::Frontier), 1 << 20);
         assert_eq!(b.meters().bytes(Component::TraceLogs), 0);
-        assert_eq!(b.meters().gauge(Component::Caches).peak(), 7);
+        assert_eq!(b.meters().gauge(Component::Archive).peak(), 7);
         queue.sub(1 << 20);
         assert_eq!(b.accounted(), 7);
         assert_eq!((b.meters().peak(Component::Frontier), b.meters().peak(Component::FpSet)), (1 << 20, 0));

@@ -200,8 +200,9 @@ pub fn simulate<'a, M: Model>(
 ) -> Report<M::State> {
     let start = Instant::now();
     crate::stats::set_names(model.action_names(), model.invariant_names(), model.action_property_names());
-    // (No memory budget: the workers share the evaluation caches' own.)
-    crate::cache_mem::set_allowance(usize::MAX, opts.workers);
+    // (No memory budget: record worker concurrency and reset cache pressure.)
+    crate::cache_mem::set_threads(opts.workers);
+    crate::cache_mem::reset_pressure();
     let mut stats = Stats::default();
     let fail_init = |stats: Stats, outcome: Outcome, trace: Vec<TraceStep<M::State>>| Report {
         stats,

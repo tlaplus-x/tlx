@@ -21,10 +21,9 @@ use super::worker::WorkerOut;
 use super::{
     ContinuedRecord, ContinuedViolation, Failure, Options, Outcome, OutdegreeHist, PreEdges, Report, ResumePoint, Shared, Stats, TraceStep,
 };
-use crate::cache_mem;
 use crate::io::IoError;
 use crate::live;
-use crate::mem::{Component, Registry, Stage};
+use crate::mem::{Component, Stage};
 use crate::model::{Model, ModelError};
 use crate::stats;
 
@@ -105,7 +104,6 @@ pub(super) fn finalize<'m, M: Model>(
         && extra == 0
         && outs.iter().all(|o| o.archive.is_some());
     let logs_spilled: usize = logs.iter().map(|l| l.spilled_blocks()).sum();
-    let meters = shared.budget.meters();
     let frontier_peak = shared.frontier.peak_bytes().0;
     let mem = search_memory(&shared, levels0, &logs, &outs);
     let mut continued_records = std::mem::take(&mut *shared.continued.lock());
@@ -123,7 +121,7 @@ pub(super) fn finalize<'m, M: Model>(
     }
     let trace_store_full = primary_store_full || cont_store_full;
     let resume = resumable.then(|| keep_resume(&shared, &stats, &base_outdegree, opts, logs, outs, continued_records));
-    report_memory(&shared, meters, mem, resume.is_some(), logs_spilled);
+    report_memory(&shared, mem, resume.is_some(), logs_spilled);
     // The search ended (it was not killed): its checkpoint goes, unless the
     // model stopped on a recoverable resource limit (e.g. value-store budget),
     // trace reconstruction exhausted the store, the search is restarting after
@@ -342,16 +340,9 @@ fn search_memory<'m, M: Model>(
 }
 
 /// Report the memory and disk use of the search in the run's statistics
-/// (`stats::search_done`): the fingerprint set and its disk tier, the spill
-/// layer, and the evaluation caches. Nothing if `mem` is None (the search
-/// has no memory report).
-fn report_memory<'m, M: Model>(
-    shared: &Shared<'m, M>,
-    meters: &Registry,
-    mem: Option<stats::SearchMem>,
-    kept_resume: bool,
-    logs_spilled: usize,
-) {
+/// (`stats::search_done`): the fingerprint set and its disk tier, and the
+/// spill layer. Nothing if `mem` is None (the search has no memory report).
+fn report_memory<'m, M: Model>(shared: &Shared<'m, M>, mem: Option<stats::SearchMem>, kept_resume: bool, logs_spilled: usize) {
     let Some(mem) = mem else {
         return;
     };
@@ -364,16 +355,6 @@ fn report_memory<'m, M: Model>(
     if c.blocks > 0 {
         let (queue_segs, archive_segs) = shared.frontier.spilled_segments();
         stats::spill_done(c.written, c.read, c.peak, c.blocks, logs_spilled, queue_segs, archive_segs);
-    }
-    let peak = meters.peak(Component::Caches);
-    if peak > 0 {
-        stats::set(&format!("{}memo tables (all threads; peak)", stats::MEMORY), stats::Metric::Bytes(peak as u64));
-        if cache_mem::share() != usize::MAX {
-            stats::set(
-                &format!("{}evaluation caches: allowance per thread (-maxmem / 8 / workers)", stats::MEMORY),
-                stats::Metric::Bytes(cache_mem::share() as u64),
-            );
-        }
     }
 }
 

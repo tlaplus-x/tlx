@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use tlx_base::partition::Partition;
-use tlx_value::{ScalarsetLayout, Sym, Value};
+use tlx_value::{ScalarsetLayout, Value};
 
 use crate::error::EResult;
 
@@ -98,18 +98,20 @@ struct BagEntry {
     var: usize,
     bag: Arc<[(Value, Value)]>,
     candidates: BagCandidates,
-    bytes: usize,
 }
 
 #[derive(Default)]
 pub(super) struct BagCache {
     slots: Vec<Option<Box<BagEntry>>>,
-    bytes: usize,
-    published: tlx_runtime::cache_mem::Published,
+    epoch: u64,
 }
 
 impl BagCache {
     const SLOTS: usize = 1024;
+    /// O(1) top-level bag pair cap for admission (no recursive `Value` walk).
+    const MAX_BAG_PAIRS: usize = 4096;
+    /// Cap on candidate metadata bytes per cached entry.
+    const MAX_CAND_BYTES: usize = 64 << 10;
 
     fn slot_index(group_id: u64, var: usize, bag: &Arc<[(Value, Value)]>, ctx_hash: u64) -> usize {
         let hash = tlx_base::hash::fmix64(
@@ -118,31 +120,20 @@ impl BagCache {
         hash as usize & (Self::SLOTS - 1)
     }
 
-    fn enforce_budget(&mut self, budget: usize) {
-        if self.bytes > budget {
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
             self.slots = Vec::new();
-            self.bytes = 0;
-            self.published.update(0);
+            self.epoch = cur;
         }
     }
 
-    fn budget_and_slot(&mut self, group_id: u64, var: usize, bag: &Arc<[(Value, Value)]>, ctx_hash: u64) -> (usize, usize) {
-        let budget = (tlx_runtime::cache_mem::share() / 8).min(4 << 20);
-        self.enforce_budget(budget);
-        (budget, Self::slot_index(group_id, var, bag, ctx_hash))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert(
-        &mut self,
-        slot: usize,
-        budget: usize,
-        group_id: u64,
-        var: usize,
-        bag: &Arc<[(Value, Value)]>,
-        value: &Value,
-        candidates: BagCandidates,
-    ) {
+    fn insert(&mut self, slot: usize, group_id: u64, var: usize, bag: &Arc<[(Value, Value)]>, candidates: BagCandidates) {
+        self.sync_epoch();
+        if bag.len() > Self::MAX_BAG_PAIRS {
+            return;
+        }
         let cand_bytes = match &candidates {
             BagCandidates::Explicit { input, output } => {
                 input.as_deref().map_or(0, std::mem::size_of_val).saturating_add(std::mem::size_of_val(&**output))
@@ -152,23 +143,14 @@ impl BagCache {
                 .saturating_add(std::mem::size_of_val(&**output))
                 .saturating_add(output.iter().map(Partition::heap_bytes).fold(0usize, usize::saturating_add)),
         };
-        let bytes = std::mem::size_of::<BagEntry>().saturating_add(retained_bytes(value, budget)).saturating_add(cand_bytes);
-        let table_bytes = Self::SLOTS * std::mem::size_of::<Option<Box<BagEntry>>>();
-        if bytes.saturating_add(table_bytes) <= budget {
-            if self.slots.is_empty() {
-                self.slots.resize_with(Self::SLOTS, || None);
-                self.bytes = table_bytes;
-            }
-            let old = self.slots[slot].take().map_or(0, |e| e.bytes);
-            self.bytes -= old;
-            if self.bytes.saturating_add(bytes) > budget {
-                self.slots.iter_mut().for_each(|e| *e = None);
-                self.bytes = table_bytes;
-            }
-            self.slots[slot] = Some(Box::new(BagEntry { group: group_id, var, bag: bag.clone(), candidates, bytes }));
-            self.bytes += bytes;
-            self.published.update(self.bytes);
+        if cand_bytes > Self::MAX_CAND_BYTES {
+            return;
         }
+        if self.slots.is_empty() {
+            self.slots.resize_with(Self::SLOTS, || None);
+            tlx_runtime::cache_mem::mark_populated();
+        }
+        self.slots[slot] = Some(Box::new(BagEntry { group: group_id, var, bag: bag.clone(), candidates }));
     }
 
     pub(super) fn explicit_candidates(
@@ -180,8 +162,8 @@ impl BagCache {
         value: &Value,
     ) -> EResult<Arc<[Option<usize>]>> {
         let Value::Fcn(bag, _) = value else { unreachable!("record-key bag") };
-        let ctx_hash = hash_subset(subset);
-        let (budget, slot) = self.budget_and_slot(group_id, var, bag, ctx_hash);
+        self.sync_epoch();
+        let slot = Self::slot_index(group_id, var, bag, hash_subset(subset));
         if let Some(Some(e)) = self.slots.get(slot) {
             if e.group == group_id && e.var == var && Arc::ptr_eq(&e.bag, bag) {
                 if let BagCandidates::Explicit { input, output } = &e.candidates {
@@ -197,7 +179,7 @@ impl BagCache {
         };
         let output: Arc<[Option<usize>]> = candidates.into();
         let entry = BagCandidates::Explicit { input: subset.map(Box::from), output: output.clone() };
-        self.insert(slot, budget, group_id, var, bag, value, entry);
+        self.insert(slot, group_id, var, bag, entry);
         Ok(output)
     }
 
@@ -210,8 +192,8 @@ impl BagCache {
         value: &Value,
     ) -> EResult<Arc<[Partition]>> {
         let Value::Fcn(bag, _) = value else { unreachable!("record-key bag") };
-        let ctx_hash = hash_partition(part);
-        let (budget, slot) = self.budget_and_slot(group_id, var, bag, ctx_hash);
+        self.sync_epoch();
+        let slot = Self::slot_index(group_id, var, bag, hash_partition(part));
         if let Some(Some(e)) = self.slots.get(slot) {
             if e.group == group_id && e.var == var && Arc::ptr_eq(&e.bag, bag) {
                 if let BagCandidates::Factorized { input, output } = &e.candidates {
@@ -224,52 +206,20 @@ impl BagCache {
         let parts = branch_general_value(fg, part.clone(), value, &ScalarsetLayout::Plain, CmpMode::Tlc)?;
         let output: Arc<[Partition]> = parts.into();
         let entry = BagCandidates::Factorized { input: part.clone(), output: output.clone() };
-        self.insert(slot, budget, group_id, var, bag, value, entry);
+        self.insert(slot, group_id, var, bag, entry);
         Ok(output)
     }
-}
-
-fn retained_bytes(v: &Value, cap: usize) -> usize {
-    let mut bytes = std::mem::size_of::<Value>();
-    match v {
-        Value::Tuple(es) | Value::Set(es) => {
-            for e in es.iter() {
-                bytes = bytes.saturating_add(retained_bytes(e, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::Record(fs) => {
-            for (_, e) in fs.iter() {
-                bytes = bytes.saturating_add(std::mem::size_of::<Sym>() + retained_bytes(e, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::Fcn(ps, _) => {
-            for (k, v) in ps.iter() {
-                bytes = bytes.saturating_add(retained_bytes(k, cap)).saturating_add(retained_bytes(v, cap));
-                if bytes > cap {
-                    break;
-                }
-            }
-        }
-        Value::LazySet(_) | Value::LazyFcn(_) => return cap.saturating_add(1),
-        _ => {}
-    }
-    bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::symmetry::factor::FallbackOrder;
-    use tlx_value::SymAtom;
+    use tlx_value::{Sym, SymAtom};
 
     #[test]
-    fn budget_eviction_releases_slot_capacity_and_table_fits_min_share() {
+    fn pressure_shrink_drops_backing_slots_on_next_lookup() {
+        let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut atoms = [Sym::new("ev_a0"), Sym::new("ev_a1"), Sym::new("ev_a2")];
         atoms.sort_unstable();
         let fg = FactorizedGroup::new(vec![atoms.into_iter().map(SymAtom::Model).collect()], FallbackOrder::DisjointFull).unwrap();
@@ -282,29 +232,39 @@ mod tests {
         ])
         .unwrap();
 
-        let min_bag_budget = tlx_runtime::cache_mem::MIN_SHARE / 8;
-        let table_bytes = BagCache::SLOTS * std::mem::size_of::<Option<Box<BagEntry>>>();
-        assert!(table_bytes < min_bag_budget, "table ({table_bytes} B) must fit comfortably in min budget ({min_bag_budget} B)");
-
         let mut cache = BagCache::default();
         cache.factor_candidates(1, 0, &part, &fg, &bag).unwrap();
         assert_eq!(cache.slots.capacity(), BagCache::SLOTS);
-        assert!(cache.bytes > table_bytes);
-        assert!(cache.bytes <= min_bag_budget, "warm single-entry cache ({} B) must fit in min budget ({min_bag_budget} B)", cache.bytes);
+        assert!(tlx_runtime::cache_mem::has_populated());
 
-        // Shrinking below current usage must drop the backing Vec allocation completely.
-        let shrunk_budget = cache.bytes - 1;
-        cache.enforce_budget(shrunk_budget);
-        assert_eq!(cache.slots.capacity(), 0, "eviction must drop backing slot allocation");
-        assert_eq!(cache.bytes, 0);
+        // Stage 1 pressure advances cache_mem::epoch().
+        assert!(tlx_runtime::cache_mem::shrink());
 
-        // Under the minimum worker share (128 KiB), re-warming still admits entries cleanly.
-        let Value::Fcn(bag_arc, _) = &bag else { unreachable!() };
-        let slot = BagCache::slot_index(1, 0, bag_arc, hash_partition(&part));
-        let entry = BagCandidates::Factorized { input: part.clone(), output: Arc::from([part]) };
-        cache.insert(slot, min_bag_budget, 1, 0, bag_arc, &bag, entry);
+        // Next lookup with an oversized bag (> MAX_BAG_PAIRS) enforces the new
+        // epoch and drops the 1024-slot backing Vec without re-allocating.
+        let oversized = Value::fcn_from_pairs(
+            (0..=BagCache::MAX_BAG_PAIRS).map(|i| (Value::record(vec![(Sym::new("id"), Value::Int(i as i64))]), Value::Int(1))).collect(),
+        )
+        .unwrap();
+        cache.factor_candidates(1, 0, &part, &fg, &oversized).unwrap();
+        assert_eq!(cache.slots.capacity(), 0, "pressure epoch must drop the 1024-slot backing Vec");
+
+        // Re-warming with an admissible bag allocates SLOTS and marks populated again.
+        cache.factor_candidates(1, 0, &part, &fg, &bag).unwrap();
         assert_eq!(cache.slots.capacity(), BagCache::SLOTS);
-        assert!(cache.slots[slot].is_some());
-        assert!(cache.bytes <= min_bag_budget);
+        assert!(tlx_runtime::cache_mem::has_populated());
+        assert!(tlx_runtime::cache_mem::shrink());
+
+        // Even on an admissible lookup, explicit_candidates drops all stale slots first.
+        let perm = FastPerm(Vec::new());
+        cache.explicit_candidates(2, 0, None, &[perm], &bag).unwrap();
+        let Value::Fcn(bag_arc, _) = &bag else { unreachable!() };
+        let old_slot = BagCache::slot_index(1, 0, bag_arc, hash_partition(&part));
+        let new_slot = BagCache::slot_index(2, 0, bag_arc, hash_subset(None));
+        if old_slot != new_slot {
+            assert!(cache.slots[old_slot].is_none(), "stale factor entry was cleared on pressure");
+        }
+        assert!(cache.slots[new_slot].is_some());
+        tlx_runtime::cache_mem::reset_pressure();
     }
 }
