@@ -35,18 +35,15 @@ struct ExtSelf<'a> {
 const SET_EXT_DEPTH: usize = 6;
 
 impl Lowerer<'_> {
-    /// Body of the 0-ary user operator `d` (after redirection), if it is one.
+    /// Body of the 0-ary user operator `d` (after redirection and value-override
+    /// filtering), if it is one.
     pub(super) fn op_body(&self, d: hir::DefId) -> Option<(hir::DefId, hir::Expr)> {
-        let d = self.ip.redirect_def(d);
-        let def = &self.ip.prog.defs[d.idx()];
-        match &def.kind {
-            DefKind::Op(body) if def.builtin.is_none() => Some((d, body.clone())),
-            _ => None,
-        }
+        let (d, body) = self.ip.plain_op_body(d)?;
+        Some((d, body.clone()))
     }
 
-    /// The state variable `e` denotes (through by-name arguments and 0-ary
-    /// definitions).
+    /// The state variable `e` denotes (through by-name arguments, 0-ary
+    /// definitions, and `LET` wrappers, matching TLC's `getVar`).
     pub(super) fn var_of(&self, e: &hir::Expr, env: &LEnv) -> Option<usize> {
         match &*e.kind {
             H::Var(v) => Some(v.idx()),
@@ -58,12 +55,13 @@ impl Lowerer<'_> {
                 let (d, body) = self.op_body(*d)?;
                 self.var_of(&body, &self.def_env(d, env))
             }
+            H::Let { body, .. } => self.var_of(body, env),
             _ => None,
         }
     }
 
     /// The variable the left side `lhs` of `=`/`\in`/`\subseteq` assigns:
-    /// `x'` in Next, `x` in Init.
+    /// `x'` in Next, `x` in Init (matching TLC's `getVar` / `getPrimedVar`).
     fn target(&self, lhs: &hir::Expr, env: &LEnv, st: &St) -> Option<usize> {
         if st.init {
             return self.var_of(lhs, env);
@@ -78,6 +76,7 @@ impl Lowerer<'_> {
                 let (d, body) = self.op_body(*d)?;
                 self.target(&body, &self.def_env(d, env), st)
             }
+            H::Let { body, .. } => self.target(body, env, st),
             _ => None,
         }
     }
@@ -971,6 +970,7 @@ fn lhs_may_target(ip: &Interp, l: &hir::Expr, env: &LEnv, init: bool) -> bool {
             _ => false,
         },
         H::Apply { args, .. } => args.is_empty(),
+        H::Let { body, .. } => lhs_may_target(ip, body, env, init),
         _ => false,
     }
 }

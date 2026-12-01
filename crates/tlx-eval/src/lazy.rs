@@ -300,8 +300,8 @@ impl fmt::Debug for FilterSet {
 impl FilterSet {
     fn can_memoize(&self, cx: &Ctx) -> bool {
         (self.ip.is_constant_in(&self.pred, &self.env) || self.ip.is_strictly_effect_free_in(&self.pred, &self.env))
-            && !crate::subsetfilter::value_has_lazy_callable(&self.base, 0)
-            && !crate::subsetfilter::expr_or_state_has_lazy_callable(&self.ip, &self.pred, &self.env, cx)
+            && !self.base.has_lazy_callable()
+            && !self.ip.expr_or_state_has_lazy_callable(&self.pred, &self.env, cx)
     }
 }
 

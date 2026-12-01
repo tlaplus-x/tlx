@@ -6,10 +6,13 @@
 //! those methods use are declared here.
 
 mod analysis;
+mod callable;
 mod cfg;
 pub(crate) mod effects;
 pub(crate) mod local;
 mod run;
+
+pub(crate) use analysis::PrimedVarPolicy;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -386,7 +389,7 @@ impl Interp {
     /// The body of `d` (after cfg redirection) if it is an ordinary,
     /// user-defined operator without a cfg value override; `None` for
     /// value-overridden definitions, built-ins and function definitions.
-    pub(crate) fn plain_op_body(&self, d: DefId) -> Option<(DefId, &Expr)> {
+    pub fn plain_op_body(&self, d: DefId) -> Option<(DefId, &Expr)> {
         if self.def_value.contains_key(&d) {
             return None;
         }

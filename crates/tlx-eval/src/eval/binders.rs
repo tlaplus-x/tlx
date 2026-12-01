@@ -14,6 +14,66 @@ use crate::eval::{BoundElems, Ctx, Elems};
 use crate::interp::Interp;
 
 impl Interp {
+    /// Bind `l` to each element of `elems` in turn, updating the binding frame
+    /// in place unless `f` retained a clone of the environment. Stops early and
+    /// returns `Ok(false)` as soon as `f` returns `Ok(false)`.
+    #[inline]
+    pub(crate) fn for_each_rebound_elems(
+        l: LocalId,
+        mut elems: impl Iterator<Item = Value>,
+        env: &Env,
+        mut f: impl FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<bool> {
+        let Some(first) = elems.next() else {
+            return Ok(true);
+        };
+        let mut env2 = env.bind_val(l, first);
+        loop {
+            if !f(&env2)? {
+                return Ok(false);
+            }
+            let Some(x) = elems.next() else {
+                return Ok(true);
+            };
+            if let Err(x) = env2.rebind_head(x) {
+                env2 = env.bind_val(l, x);
+            }
+        }
+    }
+
+    /// Bind `l` to each element of the streamed set `v`
+    /// (`ops::for_each_enumerated`), updating the binding frame in place unless
+    /// `f` retained a clone of the environment. Stops early and returns
+    /// `Ok(false)` as soon as `f` returns `Ok(false)`, propagating the first
+    /// `EvalError` or enumeration `ValueError`.
+    #[inline]
+    pub(crate) fn for_each_rebound_stream(l: LocalId, v: &Value, env: &Env, mut f: impl FnMut(&Env) -> EResult<bool>) -> EResult<bool> {
+        let mut env2: Option<Env> = None;
+        let mut err = None;
+        let done = ops::for_each_enumerated(v, &mut |x| {
+            let cur = match &mut env2 {
+                Some(e) => {
+                    if let Err(x) = e.rebind_head(x) {
+                        *e = env.bind_val(l, x);
+                    }
+                    e
+                }
+                None => env2.insert(env.bind_val(l, x)),
+            };
+            match f(cur) {
+                Ok(go_on) => Ok(go_on),
+                Err(e) => {
+                    err = Some(e);
+                    Ok(false)
+                }
+            }
+        })?;
+        match err {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+
     /// Enumerate the bindings of `bounds` (first variable varies fastest, like
     /// TLC's ContextEnumerator). `f` returns false to stop.
     pub(crate) fn for_each_binding(
@@ -27,41 +87,13 @@ impl Interp {
         // updated in place unless `f` kept the environment.
         if let [Bound { vars: BoundVars::Many(ls), set }] = bounds {
             if let [l] = ls.as_slice() {
-                let mut elems = match self.bound_elems(set, env, cx)? {
-                    BoundElems::Elems(elems) => elems,
+                return match self.bound_elems(set, env, cx)? {
+                    BoundElems::Elems(elems) => Self::for_each_rebound_elems(*l, elems, env, f),
                     // The domain cannot be materialized: stream it
                     // (`for_each_enumerated`, TLC's `Enumerable.elements()`)
                     // and stop as soon as `f` does.
-                    BoundElems::Stream(v) => {
-                        let mut err = None;
-                        let done = ops::for_each_enumerated(&v, &mut |x| match f(&env.bind_val(*l, x)) {
-                            Ok(go_on) => Ok(go_on),
-                            Err(e) => {
-                                err = Some(e);
-                                Ok(false)
-                            }
-                        })?;
-                        return match err {
-                            Some(e) => Err(e),
-                            None => Ok(done),
-                        };
-                    }
+                    BoundElems::Stream(v) => Self::for_each_rebound_stream(*l, &v, env, f),
                 };
-                let Some(first) = elems.next() else {
-                    return Ok(true);
-                };
-                let mut env2 = env.bind_val(*l, first);
-                loop {
-                    if !f(&env2)? {
-                        return Ok(false);
-                    }
-                    let Some(x) = elems.next() else {
-                        return Ok(true);
-                    };
-                    if let Err(x) = env2.rebind_head(x) {
-                        env2 = env.bind_val(*l, x);
-                    }
-                }
             }
         }
         let (slots, any_empty, has_stream) = self.binding_slots(bounds, env, cx)?;
