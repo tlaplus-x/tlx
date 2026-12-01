@@ -23,7 +23,19 @@ impl LowerCtx<'_> {
     pub(super) fn lower_expr_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
         if self.subgroup_generators.is_some()
             && self.int_groups_mask() != 0
-            && matches!(&*e.kind, ExprKind::Builtin { op: B::AtAt, .. } | ExprKind::Case { other: None, .. } | ExprKind::FnConstruct { .. })
+            && !matches!(
+                &*e.kind,
+                ExprKind::Num(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Str(_)
+                    | ExprKind::Decimal(_)
+                    | ExprKind::Var(_)
+                    | ExprKind::Local(_)
+                    | ExprKind::At
+                    | ExprKind::Const(_)
+                    | ExprKind::CfgLiteral(_)
+                    | ExprKind::SetEnum(_)
+            )
         {
             if let Some(s) = self.try_lower_subgroup_const(e, true) {
                 return Some(s);

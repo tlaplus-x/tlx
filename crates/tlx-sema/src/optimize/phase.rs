@@ -32,15 +32,18 @@ mod threshold;
 pub use age::{age_projection, age_projection_with_spec};
 pub use cert::{
     symmetry_certificate, symmetry_certificate_with_spec, symmetry_certificate_with_typed_groups,
-    symmetry_certificate_with_typed_groups_and_layout, symmetry_projection_certificate, symmetry_projection_certificate_with_spec,
-    symmetry_projection_certificate_with_typed_groups,
+    symmetry_certificate_with_typed_groups_and_layout, symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+    symmetry_projection_certificate, symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups,
 };
 pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
 pub use equiv_sym::{
-    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
-    symmetry_certificate as equiv_symmetry_certificate, symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
+    is_closed_expr, subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
+    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate as equiv_symmetry_certificate,
+    symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
     symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups,
     symmetry_certificate_with_typed_groups_and_layout as equiv_symmetry_certificate_with_typed_groups_and_layout,
+    symmetry_certificate_with_typed_groups_and_layout_with_oracle as equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+    ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
 };
 pub use erasure::{unobserved_projection, unobserved_projection_with_spec};
 pub use history::{history_projection, history_projection_with_spec};

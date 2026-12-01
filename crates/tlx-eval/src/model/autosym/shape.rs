@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{DefId, Expr, ExprKind, LocalId};
+use tlx_sema::optimize::{IntLeafCollector, PosStep};
 use tlx_value::{LazySet, ScalarsetLayout, Sym, SymAtom, Value};
 
 /// Candidate sets, one bit each.
@@ -581,63 +582,25 @@ pub(super) fn of_value(v: &Value, mask_of: &dyn Fn(SymAtom) -> Mask, string_mask
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ValPathStep {
-    SetElem,
-    SeqIdx(usize),
-    RecField(Sym),
-    FnDom,
-    FnRange,
-}
-
-fn collect_val_int_leaves(v: &Value, path: &mut Vec<ValPathStep>, out: &mut BTreeMap<Vec<ValPathStep>, Vec<Option<i32>>>) {
+fn collect_val_int_leaves(v: &Value, out: &mut IntLeafCollector<Sym>) {
     match v {
-        Value::Int(n) => {
-            out.entry(path.clone()).or_default().push(i32::try_from(*n).ok());
-        }
+        Value::Int(n) => out.record_int(i32::try_from(*n).ok()),
         Value::Bool(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) | Value::LazySet(_) | Value::LazyFcn(_) => {
-            out.entry(path.clone()).or_default().push(None);
+            out.record_non_int();
         }
-        Value::Set(es) => {
-            path.push(ValPathStep::SetElem);
-            for e in es.iter() {
-                collect_val_int_leaves(e, path, out);
-            }
-            path.pop();
-        }
-        Value::Tuple(es) => {
-            for (i, e) in es.iter().enumerate() {
-                path.push(ValPathStep::SeqIdx(i));
-                collect_val_int_leaves(e, path, out);
-                path.pop();
-            }
-        }
-        Value::Record(fs) => {
-            for (k, x) in fs.iter() {
-                path.push(ValPathStep::RecField(*k));
-                collect_val_int_leaves(x, path, out);
-                path.pop();
-            }
-        }
+        Value::Set(es) => out.visit_set(es.iter(), collect_val_int_leaves),
+        Value::Tuple(es) => out.visit_seq(es.iter(), collect_val_int_leaves),
+        Value::Record(fs) => out.visit_record(fs.iter().map(|(k, x)| (*k, x)), collect_val_int_leaves),
         Value::Fcn(ps, _) => {
-            path.push(ValPathStep::FnDom);
-            for (k, _) in ps.iter() {
-                collect_val_int_leaves(k, path, out);
-            }
-            path.pop();
-            path.push(ValPathStep::FnRange);
-            for (_, x) in ps.iter() {
-                collect_val_int_leaves(x, path, out);
-            }
-            path.pop();
+            out.visit_fn(ps.iter().map(|(k, _)| k), ps.iter().map(|(_, x)| x), collect_val_int_leaves, collect_val_int_leaves);
         }
     }
 }
 
 fn of_value_lifted(
     v: &Value,
-    path: &mut Vec<ValPathStep>,
-    lifts: &BTreeMap<Vec<ValPathStep>, Mask>,
+    path: &mut Vec<PosStep<Sym>>,
+    lifts: &BTreeMap<Vec<PosStep<Sym>>, Mask>,
     mask_of: &dyn Fn(SymAtom) -> Mask,
     string_mask: Mask,
 ) -> Option<(Sh, ScalarsetLayout)> {
@@ -654,7 +617,7 @@ fn of_value_lifted(
         Value::ModelValue(m) => Some((Sh::scalar(mask_of(SymAtom::Model(*m))), ScalarsetLayout::Plain)),
         Value::Interval(..) => Some((Sh::set(Sh::plain_int()), ScalarsetLayout::Plain)),
         Value::Set(es) => {
-            path.push(ValPathStep::SetElem);
+            path.push(PosStep::SetElem);
             let mut sh = Sh::default();
             let mut lay = ScalarsetLayout::Plain;
             for e in es.iter() {
@@ -672,7 +635,7 @@ fn of_value_lifted(
             let mut shs = Vec::with_capacity(es.len());
             let mut lays = Vec::with_capacity(es.len());
             for (i, e) in es.iter().enumerate() {
-                path.push(ValPathStep::SeqIdx(i));
+                path.push(PosStep::SeqIdx(i));
                 let (esh, elay) = of_value_lifted(e, path, lifts, mask_of, string_mask)?;
                 path.pop();
                 shs.push(esh);
@@ -690,7 +653,7 @@ fn of_value_lifted(
             let mut m = BTreeMap::new();
             let mut lays = Vec::with_capacity(fs.len());
             for (k, x) in fs.iter() {
-                path.push(ValPathStep::RecField(*k));
+                path.push(PosStep::RecField(*k));
                 let (xsh, xlay) = of_value_lifted(x, path, lifts, mask_of, string_mask)?;
                 path.pop();
                 m.insert(Arc::from(k.as_str()), xsh);
@@ -706,7 +669,7 @@ fn of_value_lifted(
         Value::Fcn(ps, _) => {
             let mut dsh = Sh::default();
             let mut dlay = ScalarsetLayout::Plain;
-            path.push(ValPathStep::FnDom);
+            path.push(PosStep::FnDom);
             for (k, _) in ps.iter() {
                 let (ksh, klay) = of_value_lifted(k, path, lifts, mask_of, string_mask)?;
                 dsh = dsh.join(&ksh);
@@ -717,7 +680,7 @@ fn of_value_lifted(
             path.pop();
             let mut rsh = Sh::default();
             let mut rlay = ScalarsetLayout::Plain;
-            path.push(ValPathStep::FnRange);
+            path.push(PosStep::FnRange);
             for (_, x) in ps.iter() {
                 let (xsh, xlay) = of_value_lifted(x, path, lifts, mask_of, string_mask)?;
                 rsh = rsh.join(&xsh);
@@ -750,11 +713,10 @@ pub(super) fn of_value_with_ints(
     if int_cands.is_empty() {
         return of_value(v, mask_of, string_mask).map(|sh| (sh, ScalarsetLayout::Plain));
     }
-    let mut leaves: BTreeMap<Vec<ValPathStep>, Vec<Option<i32>>> = BTreeMap::new();
-    let mut path = Vec::new();
-    collect_val_int_leaves(v, &mut path, &mut leaves);
-    let mut lifts: BTreeMap<Vec<ValPathStep>, Mask> = BTreeMap::new();
-    for (pos, vals) in leaves {
+    let mut collector = IntLeafCollector::new();
+    collect_val_int_leaves(v, &mut collector);
+    let mut lifts: BTreeMap<Vec<PosStep<Sym>>, Mask> = BTreeMap::new();
+    for (pos, vals) in collector.into_leaves() {
         let Some(ints) = vals.into_iter().collect::<Option<BTreeSet<i32>>>() else { continue };
         if ints.is_empty() {
             continue;
@@ -779,8 +741,7 @@ pub(super) fn of_value_with_ints(
     if lifts.is_empty() {
         return of_value(v, mask_of, string_mask).map(|sh| (sh, ScalarsetLayout::Plain));
     }
-    path.clear();
-    of_value_lifted(v, &mut path, &lifts, mask_of, string_mask)
+    of_value_lifted(v, &mut Vec::new(), &lifts, mask_of, string_mask)
 }
 
 /// Mask of any `Str` candidate sets whose element name collides with a record

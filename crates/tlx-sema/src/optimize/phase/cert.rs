@@ -263,11 +263,28 @@ pub fn symmetry_certificate_with_typed_groups_and_layout(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
 ) -> Option<CertifiedSymmetry> {
+    symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None)
+}
+
+/// Like [`symmetry_certificate_with_typed_groups_and_layout`], using `oracle`
+/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
+pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+    oracle: Option<&dyn equiv_sym::ConstOracle>,
+) -> Option<CertifiedSymmetry> {
     if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
-        return equiv_sym::symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups);
+        return equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle);
     }
     keyed::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups)
-        .or_else(|| equiv_sym::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups))
+        .or_else(|| {
+            equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle)
+                .map(|c| c.certificate)
+        })
         .or_else(|| choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups))
         .map(|certificate| CertifiedSymmetry { certificate, var_layouts: None })
 }

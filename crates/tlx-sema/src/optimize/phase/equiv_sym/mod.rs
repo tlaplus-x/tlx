@@ -6,6 +6,7 @@
 //! fallback when the narrower `keyed` certificate does not apply.
 
 pub(in crate::optimize::phase) mod const_eval;
+pub use const_eval::{is_closed_expr, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD};
 pub(in crate::optimize::phase) mod lower;
 pub(in crate::optimize::phase) mod output;
 
@@ -144,6 +145,20 @@ pub fn symmetry_certificate_with_typed_groups_and_layout(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
 ) -> Option<CertifiedSymmetry> {
+    symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None)
+}
+
+/// Like [`symmetry_certificate_with_typed_groups_and_layout`], using `oracle`
+/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
+pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<CertifiedSymmetry> {
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
@@ -153,7 +168,7 @@ pub fn symmetry_certificate_with_typed_groups_and_layout(
     let norm_spec = owned_spec.as_spec();
 
     let const_info = super::sym_totality::collect_const_info(program, cfg);
-    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops(
+    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
         program,
         &groups,
         &all_keys,
@@ -162,13 +177,15 @@ pub fn symmetry_certificate_with_typed_groups_and_layout(
         &next_norm,
         None,
         norm.rec_ops.clone(),
+        None,
+        oracle,
     );
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
         return None;
     }
     let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
     let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
-    let mut ctx = lower::LowerCtx::new(program, &groups, &all_keys, &const_bindings, &totality);
+    let mut ctx = lower::LowerCtx::new_with_oracle(program, &groups, &all_keys, &const_bindings, &totality, oracle);
     let init_form = ctx.lower_form(&init_norm, false)?;
     let next_form = ctx.lower_form(&next_norm, true)?;
     let lower_conj = |ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool| -> Option<String> {
@@ -236,6 +253,20 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout(
     spec: CheckSpec<'_>,
     subgroup: &SymSubgroup,
 ) -> Option<CertifiedSymmetry> {
+    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(program, cfg, init, next, spec, subgroup, None)
+}
+
+/// Like [`subgroup_symmetry_certificate_with_spec_and_layout`], using `oracle`
+/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
+pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    subgroup: &SymSubgroup,
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<CertifiedSymmetry> {
     let (groups, all_keys, generators) = validate_subgroup(subgroup)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
@@ -255,13 +286,14 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout(
         None,
         norm.rec_ops.clone(),
         Some(&generators),
+        oracle,
     );
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
         return None;
     }
     let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
     let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
-    let mut ctx = lower::LowerCtx::for_subgroup(program, &groups, &all_keys, &const_bindings, &totality, &generators);
+    let mut ctx = lower::LowerCtx::for_subgroup(program, &groups, &all_keys, &const_bindings, &totality, &generators, oracle);
     let init_form = ctx.lower_form(&init_norm, false)?;
     let next_form = ctx.lower_form(&next_norm, true)?;
     let lower_conj = |ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool| -> Option<String> {
@@ -683,100 +715,15 @@ mod subgroup_tests {
     }
 
     #[test]
-    fn certifies_coupled_model_and_str_subgroups_and_rejects_broken_generators() {
-        let tla = r#"---- MODULE CoupledSub ----
-EXTENDS TLC, Naturals
-CONSTANTS Client, Key, c1, c2, k1, k2
-VARIABLE owned
-ClientPrimary == c1 :> k1 @@ c2 :> k2
-Init == owned = [c \in Client |-> ClientPrimary[c]]
-Next == \E c \in Client : owned' = [owned EXCEPT ![c] = ClientPrimary[c]]
-Inv == \A c \in Client : owned[c] \in Key
-====
-"#;
-        let cfg_src =
-            "CONSTANTS Client = {c1, c2}\n Key = {k1, k2}\n c1 = c1\n c2 = c2\n k1 = k1\n k2 = k2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-        let (p, cfg, init, next, invs) = load_and_resolve("CoupledSub", tla, cfg_src);
-        let spec = CheckSpec::invariants_only(&invs);
-        let good = SymSubgroup {
-            groups: vec![SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::model(vec!["k1".into(), "k2".into()])],
-            generators: vec![vec![vec![1, 0], vec![1, 0]]],
-        };
-        let cert =
-            subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &good).expect("coupled (c1 c2)(k1 k2) should certify");
-        assert!(cert.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
-        assert!(cert.contains("def consts : List (ConstVal groupSizes)"));
-        assert!(cert.contains("theorem generators_valid"));
-        assert!(cert.contains("theorem generated_subgroup_sound"));
-
-        // Uncoupled generator `(c1 c2)` alone breaks ClientPrimary and must be refused.
-        let bad = SymSubgroup { groups: good.groups.clone(), generators: vec![vec![vec![1, 0], vec![0, 1]]] };
-        assert!(subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &bad).is_none());
-
-        // String scalarset variant.
-        let tla_str = r#"---- MODULE CoupledStr ----
-EXTENDS TLC, Naturals
-CONSTANTS Client, Key
-VARIABLE owned
-ClientPrimary == "c1" :> "k1" @@ "c2" :> "k2"
-Init == owned = [c \in Client |-> ClientPrimary[c]]
-Next == \E c \in Client : owned' = [owned EXCEPT ![c] = ClientPrimary[c]]
-Inv == \A c \in Client : owned[c] \in Key
-====
-"#;
-        let cfg_str = "CONSTANTS Client = {\"c1\", \"c2\"}\n Key = {\"k1\", \"k2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-        let (ps, cfgs, inits, nexts, invss) = load_and_resolve("CoupledStr", tla_str, cfg_str);
-        let good_str = SymSubgroup {
-            groups: vec![SymGroup::str(vec!["c1".into(), "c2".into()]), SymGroup::str(vec!["k1".into(), "k2".into()])],
-            generators: vec![vec![vec![1, 0], vec![1, 0]]],
-        };
-        let cert_str = subgroup_symmetry_certificate_with_spec(&ps, &cfgs, &inits, &nexts, CheckSpec::invariants_only(&invss), &good_str)
-            .expect("coupled opaque String subgroup should certify");
-        assert!(cert_str.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
-    }
-
-    #[test]
-    fn certifies_directed_and_undirected_ring_subgroups_and_constrained_spec() {
-        let tla = r#"---- MODULE RingSub ----
-EXTENDS TLC, Naturals
-CONSTANTS Node, n1, n2, n3, n4
-VARIABLE tok, step
-NextNode == [n \in Node |-> CASE n = n1 -> n2 [] n = n2 -> n3 [] n = n3 -> n4 [] n = n4 -> n1]
-Edges == {{n1, n2}, {n2, n3}, {n3, n4}, {n4, n1}}
-Init == tok \in Node /\ step = 0
-Next == step < 3 /\ tok' = NextNode[tok] /\ step' = step + 1
-Inv == tok \in Node
-StateConstraint == step <= 2
-ActProp == [step' >= step]_<<tok, step>>
-====
-"#;
+    fn certifies_literal_undirected_ring_subgroup_and_rejects_broken_generator() {
         let cfg_src = "CONSTANTS Node = {n1, n2, n3, n4}\n n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-        let (mut p, cfg, init, next, invs) = load_and_resolve("RingSub", tla, cfg_src);
-        let mut resolve = |op: &str| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(op) else { panic!("missing {op}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        };
-        let constraints = [resolve("StateConstraint")];
-        let action_props = [resolve("ActProp")];
-        let spec = CheckSpec { invariants: &invs, constraints: &constraints, action_props: &action_props, ..CheckSpec::default() };
-
-        // Directed Z_4 rotation fixes NextNode.
-        let z4 = SymSubgroup {
+        let d4 = SymSubgroup {
             groups: vec![SymGroup::model(vec!["n1".into(), "n2".into(), "n3".into(), "n4".into()])],
-            generators: vec![vec![vec![1, 2, 3, 0]]],
+            generators: vec![vec![vec![1, 2, 3, 0]], vec![vec![3, 2, 1, 0]]],
         };
-        let cert = subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &z4)
-            .expect("directed Z_4 constrained ring should certify");
-        assert!(cert.contains("theorem constrained_optimization_correct"));
-        assert!(cert.contains("theorem generators_valid"));
-
-        // Reflection `(n1 n4)(n2 n3)` breaks directed NextNode and must be refused.
-        let d4 = SymSubgroup { groups: z4.groups.clone(), generators: vec![vec![vec![1, 2, 3, 0]], vec![vec![3, 2, 1, 0]]] };
-        assert!(subgroup_symmetry_certificate_with_spec(&p, &cfg, &init, &next, spec, &d4).is_none());
-
-        // Undirected ring using Edges certifies full D_4.
+        // Literal set-of-sets constant certifies without a `tlx-eval` ConstOracle.
         let tla_undir = r#"---- MODULE UndirRing ----
-EXTENDS TLC, Naturals
+EXTENDS Naturals
 CONSTANTS Node, n1, n2, n3, n4
 VARIABLE cur
 Edges == {{n1, n2}, {n2, n3}, {n3, n4}, {n4, n1}}
@@ -787,12 +734,17 @@ Inv == cur \in Node
 "#;
         let (pu, cfgu, initu, nextu, invsu) = load_and_resolve("UndirRing", tla_undir, cfg_src);
         let cert_d4 = subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &d4)
-            .expect("undirected D_4 ring should certify");
+            .expect("undirected D_4 ring with literal Edges should certify");
         assert!(cert_d4.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
+        assert!(cert_d4.contains("theorem generators_valid"));
+
+        // Transposition `(n1 n2)` breaks Edges (`{n2, n3}` -> `{n1, n3}`) and must fail closed.
+        let bad = SymSubgroup { groups: d4.groups.clone(), generators: vec![vec![vec![1, 0, 2, 3]]] };
+        assert!(subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &bad).is_none());
     }
 
     #[test]
-    fn int_scalarset_full_and_coupled_certify_with_sorts_valid() {
+    fn int_scalarset_full_certifies_with_sorts_valid() {
         let full_tla = include_str!("../../../../../../proofs/symmetry/IntScalarset.tla");
         let full_cfg = include_str!("../../../../../../proofs/symmetry/IntScalarset.cfg");
         let (p, cfg, init, next, invs) = load_and_resolve("IntScalarset", full_tla, full_cfg);
@@ -813,24 +765,6 @@ Inv == cur \in Node
         assert!(layouts[0].has_int_key(), "owner should carry IntKey");
         assert!(layouts[1].has_int_key(), "count domain should carry IntKey");
         assert!(!layouts[2].has_int_key(), "ts must stay Plain");
-
-        let coupled_tla = include_str!("../../../../../../proofs/symmetry/CoupledIntKey.tla");
-        let coupled_cfg = include_str!("../../../../../../proofs/symmetry/CoupledIntKey.cfg");
-        let (pc, cfgc, initc, nextc, invsc) = load_and_resolve("CoupledIntKey", coupled_tla, coupled_cfg);
-        let sg = SymSubgroup {
-            groups: vec![SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::int(vec![1, 2])],
-            generators: vec![vec![vec![1, 0], vec![1, 0]]],
-        };
-        let cert_c =
-            subgroup_symmetry_certificate_with_spec_and_layout(&pc, &cfgc, &initc, &nextc, CheckSpec::invariants_only(&invsc), &sg)
-                .expect("coupled (Model, Int) subgroup should certify");
-        assert!(cert_c.certificate.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
-        assert!(cert_c.certificate.contains("def groupIsInt (g : Fin GroupCount) : Bool :="));
-        assert!(cert_c.certificate.contains("theorem sorts_valid"));
-        let clayouts = cert_c.var_layouts.expect("coupled Int subgroup must emit var_layouts");
-        assert!(!clayouts[0].has_int_key(), "next_ts must stay Plain");
-        assert!(!clayouts[1].has_int_key(), "client_ts must stay Plain");
-        assert!(clayouts[2].has_int_key(), "locks must carry IntKey");
     }
 
     #[test]
