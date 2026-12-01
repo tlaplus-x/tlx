@@ -65,6 +65,16 @@ fn skeleton(e: &Expr, h: &mut impl Hasher) {
     e.for_each_child(&mut |c| skeleton(c, h));
 }
 
+/// Whether `a` and `b` (expressions sharing the same `temps` table) are
+/// structurally equal when free `Temp(x)` in `a` corresponds to `Temp(y)` in
+/// `b` (neither appearing free on the opposite side) and every other free temp
+/// maps to itself, up to alpha-renaming of inner binders (`Let`, quantifiers,
+/// filters, etc.).
+pub(crate) fn expr_alpha_eq(a: &Expr, b: &Expr, x: Temp, y: Temp, temps: &[Ty], prog: &Program) -> bool {
+    let mut m = Renaming { ta: temps, tb: temps, ab: HashMap::new(), ba: HashMap::new(), prog, identity_free: true };
+    m.with_bind(x, y, |m| m.expr(a, b))
+}
+
 /// Whether regions `a` and `b` (both memoizable) compute the same value
 /// from the same memo key.
 fn equivalent(a: &Region, b: &Region, a_s1: &Option<Vec<u32>>, b_s1: &Option<Vec<u32>>, prog: &Program) -> bool {
@@ -76,23 +86,25 @@ fn equivalent(a: &Region, b: &Region, a_s1: &Option<Vec<u32>>, b_s1: &Option<Vec
     if a_s1.as_ref().is_some_and(|v| !v.is_empty()) && (a.ctx != b.ctx || a.assigned != b.assigned) {
         return false;
     }
-    let mut m = Renaming { ta: &a.temps, tb: &b.temps, ab: HashMap::new(), ba: HashMap::new(), prog };
+    let mut m = Renaming { ta: &a.temps, tb: &b.temps, ab: HashMap::new(), ba: HashMap::new(), prog, identity_free: false };
     a.inputs.iter().zip(&b.inputs).all(|(&x, &y)| m.bind(x, y)) && m.expr(&a.expr, &b.expr)
 }
 
-/// A bijection between the temps of two regions, built while comparing
-/// their expressions.
+/// A bijection between the temps of two expressions, built while comparing
+/// them. When `identity_free` is set, free temps outside the current mapping
+/// match themselves (for comparing two subexpressions in the same scope).
 struct Renaming<'a> {
     ta: &'a [Ty],
     tb: &'a [Ty],
     ab: HashMap<Temp, Temp>,
     ba: HashMap<Temp, Temp>,
     prog: &'a Program,
+    identity_free: bool,
 }
 
 impl Renaming<'_> {
-    /// Map `x` to `y` (a binder or an input): consistent with the mapping
-    /// so far, and of the same type.
+    /// Map `x` to `y` (a region input): consistent with the mapping so far,
+    /// and of the same type.
     fn bind(&mut self, x: Temp, y: Temp) -> bool {
         match (self.ab.get(&x), self.ba.get(&y)) {
             (Some(&y2), Some(&x2)) => y2 == y && x2 == x,
@@ -108,9 +120,32 @@ impl Renaming<'_> {
         }
     }
 
-    /// A temp read: it must be mapped already.
+    /// Scoped binder mapping: pair `x` with `y` for the duration of `body`
+    /// and restore on exit so sibling scopes may reuse temps independently.
+    fn with_bind(&mut self, x: Temp, y: Temp, body: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.ab.contains_key(&x) || self.ba.contains_key(&y) {
+            return false;
+        }
+        let same = matches!((self.ta.get(x as usize), self.tb.get(y as usize)), (Some(s), Some(t)) if s == t);
+        if !same {
+            return false;
+        }
+        self.ab.insert(x, y);
+        self.ba.insert(y, x);
+        let ok = body(self);
+        self.ab.remove(&x);
+        self.ba.remove(&y);
+        ok
+    }
+
+    /// A temp read: mapped by the active bijection, or identical free temp
+    /// when comparing within one scope.
     fn temp(&self, x: Temp, y: Temp) -> bool {
-        self.ab.get(&x) == Some(&y)
+        match (self.ab.get(&x), self.ba.get(&y)) {
+            (Some(&y2), Some(&x2)) => y2 == y && x2 == x,
+            (None, None) => self.identity_free && x == y,
+            _ => false,
+        }
     }
 
     fn all(&mut self, xs: &[Expr], ys: &[Expr]) -> bool {
@@ -158,26 +193,27 @@ impl Renaming<'_> {
             | (Let { temp: t, value: x1, body: x2 }, Let { temp: u, value: y1, body: y2 })
             | (Filter { bind: t, set: x1, pred: x2 }, Filter { bind: u, set: y1, pred: y2 })
             | (Collect { bind: t, set: x1, elem: x2 }, Collect { bind: u, set: y1, elem: y2 }) => {
-                self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2)
+                self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (Fold { product: p, bind: t, set: x1, body: x2 }, Fold { product: q, bind: u, set: y1, body: y2 }) => {
-                p == q && self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2)
+                p == q && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (UnionFold { bind: t, set: x1, body: x2 }, UnionFold { bind: u, set: y1, body: y2 }) => {
-                self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2)
+                self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (MapSet { bind: t, set: x1, elem: x2, cond: x3 }, MapSet { bind: u, set: y1, elem: y2, cond: y3 }) => {
-                self.bind(*t, *u)
-                    && self.expr(x1, y1)
-                    && self.expr(x2, y2)
-                    && match (x3, y3) {
-                        (None, None) => true,
-                        (Some(x), Some(y)) => self.expr(x, y),
-                        _ => false,
-                    }
+                self.expr(x1, y1)
+                    && self.with_bind(*t, *u, |m| {
+                        m.expr(x2, y2)
+                            && match (x3, y3) {
+                                (None, None) => true,
+                                (Some(x), Some(y)) => m.expr(x, y),
+                                _ => false,
+                            }
+                    })
             }
             (SeqFilter { bind: t, seq: x1, pred: x2, slot: w }, SeqFilter { bind: u, seq: y1, pred: y2, slot: v }) => {
-                w == v && self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2)
+                w == v && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (
                 MapBuild { bind: t, set: x1, rank: x2, value: x3, witness: w1 },
@@ -186,7 +222,7 @@ impl Renaming<'_> {
             | (
                 SortedMapBuild { bind: t, set: x1, key: x2, value: x3, witness: w1 },
                 SortedMapBuild { bind: u, set: y1, key: y2, value: y3, witness: w2 },
-            ) => w1 == w2 && self.bind(*t, *u) && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3),
+            ) => w1 == w2 && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2) && m.expr(x3, y3)),
             (ValField(x, f), ValField(y, g)) => f == g && self.expr(x, y),
             (Slice { base: x, loc: o }, Slice { base: y, loc: p }) => o == p && self.expr(x, y),
             (Index { base: x1, arg: x2, map: m, slot: w }, Index { base: y1, arg: y2, map: n, slot: v }) => {

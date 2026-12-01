@@ -32,7 +32,7 @@ mod escape;
 pub mod mixed;
 mod model;
 mod native;
-mod region_eq;
+pub(crate) mod region_eq;
 mod speculate;
 
 pub use driver::{check, check_from, simulate, Checked};

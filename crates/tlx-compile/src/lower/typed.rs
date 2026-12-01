@@ -170,9 +170,12 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Compare a one-word dynamic encoding with an immediate scalar.  The
-    /// dynamic word is a `tlx_layout::scalar` value, so this path is valid for
-    /// `Shape::Dyn` slots and does not involve the value-store arena.
+    /// Compare a one-word dynamic encoding with an immediate scalar via
+    /// `Convert` (`Shape::Dyn -> Ty::Int | Ty::Bool`), preserving source
+    /// evaluation order via `let_in`. Non-matching immediate tags (including
+    /// untyped model values and out-of-range integers) bail out with
+    /// `EvalError`/`TLX_ERR` so the interpreter decides TLC's exact equality
+    /// or type error.
     fn dynamic_scalar_eq(&mut self, a: Expr, b: Expr) -> Option<Expr> {
         let (dyn_arg, scalar_arg, source_order) = if matches!(self.shape_of(a.ty), Some(Shape::Dyn)) {
             (a, b, true)
@@ -184,13 +187,14 @@ impl Lowerer<'_> {
         if !self.infallible_scalar(&scalar_arg) {
             return None;
         }
-        let (op, scalar_arg) = match self.as_int(scalar_arg) {
-            Ok(i) => (crate::ir::RefOp::DynEqInt, i),
-            Err(arg) => (crate::ir::RefOp::DynEqBool, self.as_bool(arg).ok()?),
+        let (conv_ty, scalar_arg) = match self.as_int(scalar_arg) {
+            Ok(i) => (Ty::Int, i),
+            Err(arg) => (Ty::Bool, self.as_bool(arg).ok()?),
         };
         let (dyn_arg, dyn_bind) = self.share(dyn_arg);
         let (scalar_arg, scalar_bind) = self.share(scalar_arg);
-        let body = self.ref_op(op, vec![dyn_arg, scalar_arg]);
+        let dyn_scalar = Expr::new(conv_ty, ExprKind::Convert(dyn_arg));
+        let body = if source_order { eq(dyn_scalar, scalar_arg) } else { eq(scalar_arg, dyn_scalar) };
         let binds: Vec<_> = if source_order {
             scalar_bind.into_iter().chain(dyn_bind).collect()
         } else {
@@ -210,25 +214,10 @@ impl Lowerer<'_> {
     fn int_binary(&mut self, op: B, args: &[hir::Expr], env: &LEnv, st: &St, int: impl FnOnce(Expr, Expr) -> Expr) -> Expr {
         let a = self.expr(&args[0], env, st);
         let b = self.expr(&args[1], env, st);
-        if let Some(a) = self.dynamic_to_int(a.clone()) {
-            if let Ok(b) = self.as_int(b.clone()) {
-                return int(a, b);
-            }
-        }
-        if let Some(b) = self.dynamic_to_int(b.clone()) {
-            if let Ok(a) = self.as_int(a.clone()) {
-                return int(a, b);
-            }
-        }
         match (self.as_int(a), self.as_int(b)) {
             (Ok(a), Ok(b)) => int(a, b),
             (a, b) => self.val_op(op, vec![either(a), either(b)]),
         }
-    }
-
-    pub(super) fn dynamic_to_int(&self, x: Expr) -> Option<Expr> {
-        matches!(x.ty, Ty::Enc(_) if matches!(self.shape_of(x.ty), Some(Shape::Dyn)))
-            .then(|| self.ref_op(crate::ir::RefOp::DynToInt, vec![x]))
     }
 
     /// Lower `e` to be combined with a value of type `ty`: a constructor is
@@ -630,7 +619,9 @@ impl Lowerer<'_> {
             (Ty::Int, _) => Ok(x),
             (_, ExprKind::Fail(m)) => Ok(Expr::new(Ty::Int, ExprKind::Fail(m.clone()))),
             (Ty::Val, ExprKind::Const(Value::Int(i))) => Ok(int_lit(*i)),
-            (Ty::Enc(_), _) if matches!(self.shape_of(x.ty), Some(Shape::Int { .. })) => Ok(Expr::new(Ty::Int, ExprKind::Convert(x))),
+            (Ty::Enc(_), _) if matches!(self.shape_of(x.ty), Some(Shape::Int { .. } | Shape::Dyn)) => {
+                Ok(Expr::new(Ty::Int, ExprKind::Convert(x)))
+            }
             (Ty::Enc(_), _) if self.is_ref(x.ty) => Ok(self.ref_op(crate::ir::RefOp::ToInt, vec![x])),
             (Ty::Val, ExprKind::Convert(inner)) if inner.ty != Ty::Val => self.as_int(inner.clone()).map_err(|_| x),
             (Ty::Enc(_), _) => self.union_int(&x).ok_or(x),
@@ -640,12 +631,22 @@ impl Lowerer<'_> {
 
     /// Static bounds of an unboxed integer expression, if known.
     pub(super) fn int_range(&mut self, x: &Expr) -> Option<(i64, i64)> {
+        self.int_range_in(x, None)
+    }
+
+    /// Shared integer-range inference used by both lowering (`ctx == None`)
+    /// and totality analysis (`ctx == Some(...)`, which overlays tighter loop
+    /// and binding bounds and omits caller `temp_ranges` inside callees).
+    pub(super) fn int_range_in(&mut self, x: &Expr, mut ctx: Option<&mut totality::TotalCtx>) -> Option<(i64, i64)> {
         const LIMIT: i64 = 1 << 20;
         let r = match &*x.kind {
             ExprKind::Const(Value::Int(i)) => (*i, *i),
-            ExprKind::Convert(inner) => match *self.shape_of(inner.ty)? {
-                Shape::Int { lo, hi } => (lo, hi),
-                _ => return None,
+            ExprKind::Convert(inner) => match ctx.as_deref() {
+                Some(ctx) => self.encoded_int_bound(inner, ctx)?,
+                None => match *self.shape_of(inner.ty)? {
+                    Shape::Int { lo, hi } => (lo, hi),
+                    _ => return None,
+                },
             },
             ExprKind::UnionFieldInt { base, entries } => {
                 let Some(Shape::Union(arms)) = self.shape_of(base.ty).cloned() else { return None };
@@ -667,27 +668,31 @@ impl Lowerer<'_> {
                 r?
             }
             // A failing branch takes no value.
-            ExprKind::If(_, a, b) if matches!(&*b.kind, ExprKind::Fail(_)) => self.int_range(a)?,
-            ExprKind::If(_, a, b) if matches!(&*a.kind, ExprKind::Fail(_)) => self.int_range(b)?,
+            ExprKind::If(_, a, b) if matches!(&*b.kind, ExprKind::Fail(_)) => self.int_range_in(a, ctx.as_deref_mut())?,
+            ExprKind::If(_, a, b) if matches!(&*a.kind, ExprKind::Fail(_)) => self.int_range_in(b, ctx.as_deref_mut())?,
             ExprKind::If(_, a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 (a.0.min(b.0), a.1.max(b.1))
             }
             ExprKind::Neg(a) => {
-                let (lo, hi) = self.int_range(a)?;
+                let (lo, hi) = self.int_range_in(a, ctx.as_deref_mut())?;
                 (-hi, -lo)
             }
             ExprKind::IntBin(IntOp::Add, a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 (a.0 + b.0, a.1 + b.1)
             }
             ExprKind::IntBin(IntOp::Sub, a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 (a.0 - b.1, a.1 - b.0)
             }
             // (Operands are within LIMIT: the products cannot overflow.)
             ExprKind::IntBin(IntOp::Mul, a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 let p = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
                 (*p.iter().min().unwrap(), *p.iter().max().unwrap())
             }
@@ -695,7 +700,8 @@ impl Lowerer<'_> {
             // divisor is positive. By a positive divisor both divisions are
             // monotonic in each operand: the extremes are at the corners.
             ExprKind::IntBin(op @ (IntOp::DivFloor | IntOp::DivNat), a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 if b.0 < 0 || b.1 < 1 {
                     return None;
                 }
@@ -711,7 +717,7 @@ impl Lowerer<'_> {
                 (*q.iter().min().unwrap(), *q.iter().max().unwrap())
             }
             ExprKind::IntBin(IntOp::Mod, _, b) => {
-                let b = self.int_range(b)?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 if b.1 < 1 {
                     return None;
                 }
@@ -719,15 +725,39 @@ impl Lowerer<'_> {
             }
             // gcd(a, b) <= max(|a|, |b|) (a result of 2^31 is an error).
             ExprKind::IntBin(IntOp::Gcd, a, b) => {
-                let (a, b) = (self.int_range(a)?, self.int_range(b)?);
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
                 let abs = |r: (i64, i64)| r.0.unsigned_abs().max(r.1.unsigned_abs());
                 (0, abs(a).max(abs(b)).min(i32::MAX as u64) as i64)
             }
-            ExprKind::Let { body, .. } => self.int_range(body)?,
-            ExprKind::Temp(t) => *self.temp_ranges.get(t)?,
+            ExprKind::Let { temp, value, body } => match ctx {
+                Some(ctx) => {
+                    let ib_len = ctx.int_bounds.len();
+                    if let Some(r) = self.bound_int_value(value, ctx) {
+                        ctx.int_bounds.push((*temp, None, r));
+                    }
+                    let res = self.int_range_in(body, Some(ctx));
+                    ctx.int_bounds.truncate(ib_len);
+                    res?
+                }
+                None => self.int_range_in(body, None)?,
+            },
+            ExprKind::Temp(t) => match ctx.as_deref() {
+                Some(ctx) => {
+                    if let Some((_, _, r)) = ctx.int_bounds.iter().rev().find(|(k, loc, _)| k == t && loc.is_none()) {
+                        *r
+                    } else if !ctx.in_callee() {
+                        *self.temp_ranges.get(t)?
+                    } else {
+                        return None;
+                    }
+                }
+                None => *self.temp_ranges.get(t)?,
+            },
             ExprKind::Choose { set, .. } => match &*set.kind {
                 ExprKind::IntRange(lo, hi) => {
-                    let (a, b) = (self.int_range(lo)?, self.int_range(hi)?);
+                    let a = self.int_range_in(lo, ctx.as_deref_mut())?;
+                    let b = self.int_range_in(hi, ctx)?;
                     (a.0, b.1)
                 }
                 _ => return None,
@@ -909,7 +939,9 @@ impl Lowerer<'_> {
         match (x.ty, &*x.kind) {
             (Ty::Bool, _) => Ok(x),
             (_, ExprKind::Fail(m)) => Ok(Expr::new(Ty::Bool, ExprKind::Fail(m.clone()))),
-            (Ty::Enc(_), _) if matches!(self.shape_of(x.ty), Some(Shape::Bool)) => Ok(Expr::new(Ty::Bool, ExprKind::Convert(x))),
+            (Ty::Enc(_), _) if matches!(self.shape_of(x.ty), Some(Shape::Bool | Shape::Dyn)) => {
+                Ok(Expr::new(Ty::Bool, ExprKind::Convert(x)))
+            }
             (Ty::Enc(_), _) if self.is_ref(x.ty) => Ok(self.ref_op(crate::ir::RefOp::ToBool, vec![x])),
             (Ty::Val, ExprKind::Convert(inner)) if inner.ty != Ty::Val => self.as_bool(inner.clone()).map_err(|_| x),
             _ => Err(x),
@@ -1137,22 +1169,20 @@ impl Lowerer<'_> {
         // untyped model values are unequal to any integer (no error).
         for (u, i) in [(&a, &b), (&b, &a)] {
             if let (Some(Shape::Union(_)), Ok(iv)) = (self.shape_of(u.ty), self.as_int(i.clone())) {
-                if !matches!(self.shape_of(i.ty), Some(Shape::Union(_))) {
+                if !matches!(self.shape_of(i.ty), Some(Shape::Union(_) | Shape::Dyn)) {
                     if let Some(x) = self.union_int_eq(u, iv) {
                         return x;
                     }
                 }
             }
         }
-        let a = match self.as_int(a) {
-            Ok(ai) => match self.as_int(b.clone()) {
-                Ok(bi) => return eq(ai, bi),
-                Err(_) => to_val(ai),
-            },
-            Err(a) => a,
-        };
-        if let (Ok(x), Ok(y)) = (self.as_bool(a.clone()), self.as_bool(b.clone())) {
-            return eq(x, y);
+        if !matches!(self.shape_of(a.ty), Some(Shape::Dyn)) && !matches!(self.shape_of(b.ty), Some(Shape::Dyn)) {
+            if let (Ok(ai), Ok(bi)) = (self.as_int(a.clone()), self.as_int(b.clone())) {
+                return eq(ai, bi);
+            }
+            if let (Ok(x), Ok(y)) = (self.as_bool(a.clone()), self.as_bool(b.clone())) {
+                return eq(x, y);
+            }
         }
         if diag::enabled(Topic::Eq) {
             diag::emit(Topic::Eq, format_args!("boxed: {:?} {:?} / {:?} {:?}", a.ty, self.shape_of(a.ty), b.ty, self.shape_of(b.ty)));

@@ -25,6 +25,7 @@
 //! - `member`: set membership;
 //! - `construct`: destination-driven construction into an encoding;
 //! - `maps`: maps (functions over a varying subset of a key universe);
+//! - `sort_seq`: native `SortSeq` and `SetToSeq` lowering;
 //! - `consts`: encodings and shapes of constant values;
 //! - `materialize`: definitions materialized once per predicate evaluation;
 //! - `frame`: the state of the frame being lowered (its temps and lowering
@@ -57,6 +58,7 @@ mod regions;
 mod select;
 mod seq_rec;
 mod sets;
+mod sort_seq;
 mod stmt;
 pub(crate) mod summary;
 pub use summary::AnalyzedTyping;
@@ -252,6 +254,9 @@ pub struct Lowerer<'a> {
     /// `-tlc`: TLC compatibility mode. Unused existential binders are only
     /// elided in the default mode (they change generated transition counts).
     compatibility: bool,
+    /// Next fresh synthetic `LocalId` (above all HIR locals and strictly below
+    /// `tlx_eval::env`'s reserved key ranges, `<= u32::MAX / 8`).
+    next_synthetic_local: u32,
 }
 
 // The frame-scoped fields are read and written as `self.<field>`, so that
@@ -290,7 +295,20 @@ impl<'a> Lowerer<'a> {
             count_stack: Vec::new(),
             regions: true,
             compatibility: false,
+            next_synthetic_local: u32::try_from(ip.prog.locals.len()).unwrap_or(u32::MAX / 8),
         }
+    }
+
+    /// Allocate a fresh synthetic `LocalId` outside the program's HIR locals
+    /// and strictly inside the ordinary-local range (`0 ..= u32::MAX / 8`).
+    fn fresh_local(&mut self) -> Option<LocalId> {
+        const MAX_ORDINARY_LOCAL: u32 = u32::MAX / 8;
+        if self.next_synthetic_local >= MAX_ORDINARY_LOCAL {
+            return None;
+        }
+        let id = LocalId(self.next_synthetic_local);
+        self.next_synthetic_local += 1;
+        Some(id)
     }
 
     /// Set TLC compatibility mode (`-tlc`).
@@ -484,10 +502,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `Convert(from -> to)` is guaranteed not to fail at runtime.
+    fn infallible_convert(&self, from: Ty, to: Ty) -> bool {
+        from == to
+            || to == Ty::Val
+            || matches!((self.shape_of(from), to), (Some(Shape::Int { .. }), Ty::Int) | (Some(Shape::Bool), Ty::Bool))
+            || matches!((from, self.shape_of(to)), (Ty::Bool, Some(Shape::Bool)))
+    }
+
     /// `x` itself if it is trivial to duplicate, else a fresh temp together
     /// with the binding to wrap around its uses (see `let_in`).
     fn share(&mut self, x: Expr) -> (Expr, Option<(Temp, Expr)>) {
-        if is_trivial(&x) {
+        if is_trivial_with(&x, &|from, to| self.infallible_convert(from, to)) {
             return (x, None);
         }
         let t = self.temp(x.ty);
@@ -750,16 +776,26 @@ fn is_false(e: &Expr) -> bool {
     matches!(&*e.kind, ExprKind::Const(Value::Bool(false)))
 }
 
-/// Pure and cheap: may be duplicated instead of bound to a temp.
-fn is_trivial(x: &Expr) -> bool {
+/// Pure, infallible, and cheap: may be duplicated instead of bound to a temp,
+/// using `infallible_convert` to decide whether `Convert(from -> to)` cannot
+/// fail at runtime.
+fn is_trivial_with(x: &Expr, infallible_convert: &impl Fn(Ty, Ty) -> bool) -> bool {
     match &*x.kind {
         ExprKind::Const(_) | ExprKind::ConstWords(_) | ExprKind::Var(_) | ExprKind::NextVar(_) | ExprKind::Temp(_) => true,
         // Cheap to recompute, and keeping the structure (e.g. an integer
         // range) lets consumers specialize.
-        ExprKind::Convert(y) | ExprKind::SeqLen(y) => is_trivial(y),
-        ExprKind::ValOp { op: tlx_sema::builtins::Builtin::DotDot, args } => args.iter().all(is_trivial),
+        ExprKind::Convert(y) => infallible_convert(y.ty, x.ty) && is_trivial_with(y, infallible_convert),
+        ExprKind::SeqLen(y) => is_trivial_with(y, infallible_convert),
+        ExprKind::ValOp { op: tlx_sema::builtins::Builtin::DotDot, args } => args.iter().all(|a| is_trivial_with(a, infallible_convert)),
         _ => false,
     }
+}
+
+/// Pure, infallible, and cheap: may be duplicated instead of bound to a temp.
+/// Without shape information, only conversions known infallible from `Ty` alone
+/// (`from == to` or `_ -> Ty::Val`) are accepted.
+fn is_trivial(x: &Expr) -> bool {
+    is_trivial_with(x, &|from, to| from == to || to == Ty::Val)
 }
 
 /// `body` under `Let`s. Bindings are given innermost first: the last one is
@@ -948,5 +984,38 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         let r: LResult<()> = lw.in_frame(|_| unsupported("boom"));
         assert!(r.is_err(), "the error must propagate");
         assert_junk(&lw);
+    }
+
+    #[test]
+    fn triviality_binds_fallible_conversions() {
+        let m = model(SPEC, false);
+        let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 8 }, Shape::Bool, Shape::Dyn]));
+        let mut lw = Lowerer::with_typing(&m.ip, Typing::new(layout));
+        let int_var = Expr::new(Ty::Enc(lw.typing.var_sid[0]), ExprKind::Var(0));
+        let bool_var = Expr::new(Ty::Enc(lw.typing.var_sid[1]), ExprKind::Var(1));
+        let dyn_var = Expr::new(Ty::Enc(lw.typing.var_sid[2]), ExprKind::Var(2));
+
+        let int_conv = Expr::new(Ty::Int, ExprKind::Convert(int_var.clone()));
+        let bool_conv = Expr::new(Ty::Bool, ExprKind::Convert(bool_var.clone()));
+        let dyn_to_int = Expr::new(Ty::Int, ExprKind::Convert(dyn_var.clone()));
+        let dyn_to_bool = Expr::new(Ty::Bool, ExprKind::Convert(dyn_var.clone()));
+        let dyn_to_val = Expr::new(Ty::Val, ExprKind::Convert(dyn_var));
+        let nested_fallible = Expr::new(Ty::Val, ExprKind::Convert(dyn_to_int.clone()));
+
+        // Free `is_trivial` only accepts conversions proven infallible from `Ty` alone.
+        assert!(is_trivial(&dyn_to_val));
+        assert!(!is_trivial(&int_conv));
+        assert!(!is_trivial(&bool_conv));
+        assert!(!is_trivial(&dyn_to_int));
+        assert!(!is_trivial(&dyn_to_bool));
+        assert!(!is_trivial(&nested_fallible));
+
+        // `Lowerer::share` shares the same walker with shape-aware `infallible_convert`.
+        assert!(lw.share(int_conv).1.is_none());
+        assert!(lw.share(bool_conv).1.is_none());
+        assert!(lw.share(dyn_to_val).1.is_none());
+        assert!(lw.share(dyn_to_int).1.is_some());
+        assert!(lw.share(dyn_to_bool).1.is_some());
+        assert!(lw.share(nested_fallible).1.is_some());
     }
 }

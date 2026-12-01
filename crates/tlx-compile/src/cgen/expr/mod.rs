@@ -7,6 +7,7 @@ mod sequences;
 mod sets;
 
 use tlx_layout::layout::{self, bitset_universe, MapDims};
+use tlx_layout::scalar::{TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK};
 use tlx_layout::Shape;
 
 use super::{no, temp, CGen, Unsupported, R};
@@ -203,10 +204,22 @@ impl CGen<'_> {
             ExprKind::Convert(x) => match (x.ty, e.ty) {
                 (Ty::Enc(sid), Ty::Int) => match self.ty.shape(sid) {
                     Shape::Int { lo, .. } => format!("((int64_t)({})[0] + ({lo}LL))", self.expr(x)?),
+                    Shape::Dyn => {
+                        let k = self.fresh();
+                        let h = format!("({})[0]", self.expr(x)?);
+                        format!("({{ uint64_t h{k} = {h}; if ((h{k} & {TAG_MASK}) != {TAG_INT}) return TLX_ERR; ((int64_t)h{k} >> {TAG_BITS}); }})")
+                    }
                     _ => return no("conversion to integer"),
                 },
                 (Ty::Enc(sid), Ty::Bool) => match self.ty.shape(sid) {
                     Shape::Bool => format!("(({})[0] != 0)", self.expr(x)?),
+                    Shape::Dyn => {
+                        let k = self.fresh();
+                        let h = format!("({})[0]", self.expr(x)?);
+                        format!(
+                            "({{ uint64_t h{k} = {h}; if ((h{k} & {TAG_MASK}) != {TAG_BOOL} || (h{k} >> {TAG_BITS}) > 1) return TLX_ERR; (int64_t)(h{k} >> {TAG_BITS}); }})"
+                        )
+                    }
                     _ => return no("conversion to boolean"),
                 },
                 (_, Ty::Enc(sid)) => self.encoded(x, sid)?,

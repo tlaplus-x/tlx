@@ -94,24 +94,37 @@ Inv == x + y >= 0
 
 /// `Head`/`Tail` structural recursion over a sequence: the iterative loops
 /// `lower/seq_rec.rs` emits (`SelectSeq`'s filter, a map's collect and the
-/// sum fold), all of which the native tiers run inline.
+/// sum fold), including multi-parameter operators with inner `LET` bindings,
+/// all of which the native tiers run inline.
 const SEQ_RECURSION: &str = r#"EXTENDS Naturals, Sequences
 VARIABLES q, n
-RECURSIVE RemoveNone(_)
-RemoveNone(s) == CASE s = <<>> -> <<>>
-                   [] s /= <<>> -> IF Head(s) = 0
-                                     THEN RemoveNone(Tail(s))
-                                     ELSE <<Head(s)>> \o RemoveNone(Tail(s))
+RECURSIVE RemoveVal(_, _)
+RemoveVal(s, target) == CASE s = <<>> -> <<>>
+                          [] s /= <<>> -> LET h == Head(s)
+                                          IN IF h = target
+                                             THEN RemoveVal(Tail(s), target)
+                                             ELSE <<h>> \o RemoveVal(Tail(s), target)
 RECURSIVE Double(_)
 Double(s) == IF s = <<>> THEN <<>>
              ELSE <<2 * Head(s)>> \o Double(Tail(s))
-RECURSIVE Sum(_)
-Sum(s) == IF s = <<>> THEN 0 ELSE Head(s) + Sum(Tail(s))
+RECURSIVE FoldScale(_, _, _)
+FoldScale(lo, s, scale) == IF s = <<>> THEN 0
+                           ELSE LET h == Head(s)
+                                IN (h - lo) * scale + FoldScale(lo, Tail(s), scale)
 Init == q = <<>> /\ n = 0
 Push == \E x \in 0..3 : Len(q) < 3 /\ q' = Append(q, x) /\ n' = n + 1
-Pop == Len(q) > 0 /\ q' = RemoveNone(Tail(q)) /\ n' = n
+Pop == Len(q) > 0 /\ q' = RemoveVal(Tail(q), 0) /\ n' = n
 Next == Push \/ Pop
-Inv == Sum(q) >= 0 /\ Len(Double(q)) = Len(q)
+Inv == FoldScale(0, q, 2) >= 0 /\ Len(Double(q)) = Len(q)
+"#;
+
+/// `Shape::Dyn` integer and boolean conversions and scalar comparisons lowered
+/// via `ExprKind::Convert` and executed inline without host callbacks or `RefOp`.
+const DYN_SCALAR: &str = r#"EXTENDS Naturals
+VARIABLES di, db, n
+Init == di = 0 /\ db = TRUE /\ n = 0
+Next == n < 3 /\ n' = (IF db THEN n + di + 1 ELSE n + 1) /\ UNCHANGED <<di, db>>
+Inv == (IF db THEN di + n ELSE di) >= 0 /\ ((db /\ TRUE) \/ db = FALSE) /\ (di = n \/ n # di)
 "#;
 
 /// A lookup on a function with a fixed domain: lowers to `Slice` on the
@@ -138,6 +151,7 @@ const SEQ_LOOP_MARKERS: &[&str] = &["SeqFilter", "Collect", "Fold", "SeqIndex", 
 /// compiled tiers.
 const BOXED_MARKERS: &[&str] = &["ValOp", "Apply", "Interp", "ValField"];
 const COMPOSE_MARKERS: &[&str] = &["Compose"];
+const DYN_SCALAR_MARKERS: &[&str] = &["Convert"];
 
 /// The native consumer this configuration built (the C library, or the JIT
 /// under `TLX_JIT=1` with the `jit` feature).
@@ -174,6 +188,7 @@ fn cases() -> Vec<Case> {
         let mod_name = match name {
             "map-slice" => "MapCall",
             "sorted-map" => "SortedMap",
+            "dyn-scalar" => "DynScalar",
             _ => name,
         };
         let src = module(mod_name, src);
@@ -190,6 +205,7 @@ fn cases() -> Vec<Case> {
         mk("map-slice", MAPCALL, None, MAP_MARKERS, &[]),
         mk("set", BITSETS, None, SET_MARKERS, &[]),
         mk("seqrec", SEQ_RECURSION, None, SEQ_LOOP_MARKERS, &[]),
+        mk("dyn-scalar", DYN_SCALAR, Some(vec![Shape::Dyn, Shape::Dyn, Shape::Int { lo: 0, hi: 9 }]), DYN_SCALAR_MARKERS, &[]),
         mk("compose", COMPOSED, Some(vec![Shape::Int { lo: 0, hi: 4 }; 2]), COMPOSE_MARKERS, &[]),
         mk("dyn", BAG, Some(vec![Shape::Dyn, Shape::Int { lo: 0, hi: 9 }]), BOXED_MARKERS, &[]),
     ]
@@ -222,7 +238,7 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
 
     // The interpreter tiers (tree and the pre-resolved code) and the closure
     // executor lower and run every one of these families.
-    for name in ["ref", "map", "sorted-map", "set", "seqrec", "compose", "dyn"] {
+    for name in ["ref", "map", "sorted-map", "set", "seqrec", "dyn-scalar", "compose", "dyn"] {
         let row = row_of(&rows, name);
         row.assert_lowered();
         row.assert_executed(Consumer::Closure);
@@ -235,9 +251,9 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
     ref_row.assert_executed(Consumer::Host);
     ref_row.assert_gap(Consumer::Unsupported);
 
-    // map, sorted-map, set and the sequence loops run inline in the native
-    // backend, with no host callback.
-    for name in ["map", "sorted-map", "set", "seqrec"] {
+    // map, sorted-map, set, the sequence loops and Dyn scalar conversions run
+    // inline in the native backend, with no host callback.
+    for name in ["map", "sorted-map", "set", "seqrec", "dyn-scalar"] {
         let r = cases.iter().find(|c| c.name == name).unwrap();
         let row = row_of(&rows, name);
         row.assert_executed(native(r.harness.backend));

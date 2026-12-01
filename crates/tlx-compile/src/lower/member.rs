@@ -91,13 +91,12 @@ impl Lowerer<'_> {
             _ if matches!(self.shape_of(xs.ty), Some(Shape::Dyn))
                 && matches!(self.shape_of(set.ty), Some(Shape::Set { elem, .. }) if matches!(**elem, Shape::Int { .. })) =>
             {
-                let xi = self.ref_op(crate::ir::RefOp::DynToInt, vec![xs.clone()]);
+                let xi = Expr::new(Ty::Int, ExprKind::Convert(xs.clone()));
                 self.bit_rank(&set, &xi, true).map(|rank| Expr::new(Ty::Bool, ExprKind::BitMember { set: set.clone(), rank }))
             }
             // x \in lo..hi with computed bounds.
             (_, ExprKind::ValOp { op: B::DotDot, args }) if !self.ip.is_builtin_overridden(B::DotDot) => {
-                let xi = self.dynamic_to_int(xs.clone()).map_or_else(|| self.as_int(xs.clone()), Ok);
-                match (xi, self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
+                match (self.as_int(xs.clone()), self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
                     (Ok(xi), Ok(lo), Ok(hi)) => {
                         // Evaluate both bounds even if the lower-bound test is false.
                         let (xi, bx) = self.share(xi);
@@ -549,8 +548,8 @@ impl Lowerer<'_> {
         if depth > 8 {
             return None;
         }
-        if matches!(self.typing.shape(sid), Shape::Dyn) {
-            let xi = self.ref_op(crate::ir::RefOp::DynToInt, vec![x.clone()]);
+        if matches!(self.typing.shape(sid), Shape::Dyn) && !matches!(set, Value::Set(es) if es.is_empty()) {
+            let xi = Expr::new(Ty::Int, ExprKind::Convert(x.clone()));
             let mark = self.frame.snapshot();
             let (tx, bind) = self.share(xi);
             if let Some(m) = self.member_const_int(&tx, set) {
