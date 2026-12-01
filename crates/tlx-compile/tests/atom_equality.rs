@@ -275,3 +275,75 @@ Next == UNCHANGED <<x, i, b, s>>
         }
     }
 }
+
+/// `Shape::Dyn` integer & boolean conversion (`IF dyn THEN ...`, `dyn /\ TRUE`,
+/// `dyn + 1`) and scalar equality (`dyn = 5`, `5 = dyn`, `dyn = TRUE`, and
+/// operand-order errors `(1 \div 0) = dyn` vs `dyn = (1 \div 0)`) lower via
+/// `Convert` without `RefOp` and execute natively with zero host regions.
+#[test]
+fn dynamic_scalar_convert_and_equality_without_refop() {
+    let body = r#"EXTENDS Integers
+VARIABLES d
+Init == d = 0
+Next == UNCHANGED d
+GuardIf == (IF d THEN 1 ELSE 2) = 1
+AndTrue == d /\ TRUE
+AddOne == (d + 1) = 6
+EqFive == d = 5
+FiveEq == 5 = d
+EqTrue == d = TRUE
+DivZeroLeft == (1 \div 0) = d
+DivZeroRight == d = (1 \div 0)
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS GuardIf AndTrue AddOne EqFive FiveEq EqTrue DivZeroLeft DivZeroRight\n";
+    let h = Harness::with_shapes(&module("DynamicScalarConvert", body), cfg, vec![Shape::Dyn]);
+    assert!(h.native.invariants.iter().all(|&native| native), "{:?}", h.not_native());
+    assert_eq!(h.lib.as_ref().unwrap().n_regions(), 0);
+    for name in ["GuardIf", "AndTrue", "AddOne", "EqFive", "FiveEq", "EqTrue", "DivZeroLeft", "DivZeroRight"] {
+        let k = kinds(&h, name);
+        assert!(k.contains("Convert"), "{name} missing Convert: {k:?}\n{}", h.dump(name));
+        assert!(!k.contains("RefOp"), "{name} must not use RefOp: {k:?}\n{}", h.dump(name));
+        assert!(!k.contains("ValOp") && !k.contains("Interp"), "{name} is boxed: {k:?}\n{}", h.dump(name));
+    }
+    for d in [
+        Value::Int(-7),
+        Value::Int(0),
+        Value::Int(5),
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::str("abc"),
+        Value::ModelValue(Sym::new("a_1")),
+        Value::ModelValue(Sym::new("m")),
+    ] {
+        let mut report = DiffReport::default();
+        h.check_state(std::slice::from_ref(&d), &mut report);
+        report.assert_ok("dynamic scalar convert/eq");
+        // Type-error parity when `d` holds a string: every predicate fails in
+        // both the interpreter and the compiled tiers.
+        if matches!(d, Value::Str(_)) {
+            for name in ["GuardIf", "AndTrue", "AddOne", "EqFive", "FiveEq", "EqTrue", "DivZeroLeft", "DivZeroRight"] {
+                let (ir, native) = report.tallies[&format!("invariant {name}")];
+                assert_eq!((ir.both_fail, native.both_fail), (1, 1), "{d:?} {name}\n{}", report.render());
+            }
+        }
+        // Error-order parity for `(1 \div 0) = d` and `d = (1 \div 0)` on every
+        // value, including untyped model values where plain `d = 5` is FALSE.
+        for name in ["DivZeroLeft", "DivZeroRight"] {
+            let (ir, native) = report.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.both_fail, native.both_fail), (1, 1), "{d:?} {name}\n{}", report.render());
+        }
+        // Native agreement on matching scalar kinds.
+        if matches!(d, Value::Bool(_)) {
+            for name in ["GuardIf", "AndTrue", "EqTrue"] {
+                let (ir, native) = report.tallies[&format!("invariant {name}")];
+                assert_eq!((ir.agree, native.agree), (1, 1), "{d:?} {name}\n{}", report.render());
+            }
+        }
+        if matches!(d, Value::Int(_)) {
+            for name in ["AddOne", "EqFive", "FiveEq"] {
+                let (ir, native) = report.tallies[&format!("invariant {name}")];
+                assert_eq!((ir.agree, native.agree), (1, 1), "{d:?} {name}\n{}", report.render());
+            }
+        }
+    }
+}

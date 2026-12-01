@@ -91,6 +91,14 @@ impl<'c> Compiler<'c> {
                         Ok(fx.word(l, 0) != 0)
                     }))
                 }
+                Ty::Enc(sid) if matches!(self.t.shape(sid), Shape::Dyn) => {
+                    let (f, _) = self.enc(x)?;
+                    Code::B(Box::new(move |fx| {
+                        let l = f.at(fx)?;
+                        tlx_layout::scalar::as_bool(fx.word(l, 0))
+                            .ok_or_else(|| EvalError::new("A non-boolean value was used as a boolean."))
+                    }))
+                }
                 _ => Code::B(self.bool_(x)?),
             },
             Ty::Int => match from {
@@ -114,6 +122,14 @@ impl<'c> Compiler<'c> {
                     Code::I(Box::new(move |fx| {
                         let l = f.at(fx)?;
                         Ok(lo + fx.word(l, 0) as i64)
+                    }))
+                }
+                Ty::Enc(sid) if matches!(self.t.shape(sid), Shape::Dyn) => {
+                    let (f, _) = self.enc(x)?;
+                    Code::I(Box::new(move |fx| {
+                        let l = f.at(fx)?;
+                        tlx_layout::scalar::as_int(fx.word(l, 0))
+                            .ok_or_else(|| EvalError::new("A non-integer value was used as an integer."))
                     }))
                 }
                 _ => Code::I(self.int_(x)?),

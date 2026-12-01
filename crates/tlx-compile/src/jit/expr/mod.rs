@@ -9,6 +9,7 @@ mod sets;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
 use tlx_layout::layout::{bitset_universe, MapDims, SortedMapDims};
+use tlx_layout::scalar::{TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK};
 use tlx_layout::Shape;
 
 use super::gen::{Buf, Gen, Known, MAX_SSA_WORDS};
@@ -359,6 +360,14 @@ impl Gen<'_, '_, '_> {
                         let w = self.load(p, 0);
                         self.add_imm(w, lo)
                     }
+                    Shape::Dyn => {
+                        let p = self.expr(x)?;
+                        let h = self.load(p, 0);
+                        let tag = self.b.ins().band_imm(h, TAG_MASK as i64);
+                        let valid = self.cmp_imm(IntCC::Equal, tag, TAG_INT as i64);
+                        self.check(valid);
+                        self.b.ins().sshr_imm(h, TAG_BITS as i64)
+                    }
                     _ => return no("conversion to integer"),
                 },
                 (Ty::Enc(sid), Ty::Bool) => match self.cx.ty.shape(sid) {
@@ -367,6 +376,17 @@ impl Gen<'_, '_, '_> {
                         let w = self.load(p, 0);
                         let c = self.cmp_imm(IntCC::NotEqual, w, 0);
                         self.b2i(c)
+                    }
+                    Shape::Dyn => {
+                        let p = self.expr(x)?;
+                        let h = self.load(p, 0);
+                        let tag = self.b.ins().band_imm(h, TAG_MASK as i64);
+                        let valid = self.cmp_imm(IntCC::Equal, tag, TAG_BOOL as i64);
+                        self.check(valid);
+                        let payload = self.b.ins().ushr_imm(h, TAG_BITS as i64);
+                        let canonical = self.cmp_imm(IntCC::UnsignedLessThanOrEqual, payload, 1);
+                        self.check(canonical);
+                        payload
                     }
                     _ => return no("conversion to boolean"),
                 },

@@ -14,17 +14,26 @@ use super::*;
 
 /// Context carried across [`Lowerer::total_filter_predicate_in`].
 #[derive(Default)]
-struct TotalCtx {
+pub(super) struct TotalCtx {
     nonempty: Vec<Temp>,
     seen_funcs: Vec<u32>,
     /// Tight integer bounds known for `Temp(t)` (`loc == None`) or
     /// `Slice { base: Temp(t), loc }` (`loc == Some(l)`), derived from
     /// `ConstElems` domains, bounded set iterations, and `Let`/`Call` bindings.
-    int_bounds: Vec<(Temp, Option<FieldLoc>, (i64, i64))>,
+    pub(super) int_bounds: Vec<(Temp, Option<FieldLoc>, (i64, i64))>,
     /// Tight integer element bounds known for encoded bitset temps (`MapSet`
     /// over `ConstElems` or `Filter` over another bounded set).
     set_elem_bounds: Vec<(Temp, (i64, i64))>,
-    in_callee: bool,
+    /// Active callee function id when checking the body of an `ExprKind::Call`
+    /// (`None` in the outer frame). Determines both `in_callee()` and the
+    /// active `temps` table for alpha-equivalence checks.
+    callee_func: Option<u32>,
+}
+
+impl TotalCtx {
+    pub(super) fn in_callee(&self) -> bool {
+        self.callee_func.is_some()
+    }
 }
 
 impl Lowerer<'_> {
@@ -54,8 +63,36 @@ impl Lowerer<'_> {
             | ExprKind::RankFlat { x: base, .. }
             | ExprKind::RankUnion { x: base, .. }
             | ExprKind::SeqLen(base) => self.total_filter_predicate_in(base, ctx),
-            ExprKind::Concat(xs) | ExprKind::Pack { parts: xs, .. } | ExprKind::And(xs) | ExprKind::Or(xs) => {
-                xs.iter().all(|x| self.total_filter_predicate_in(x, ctx))
+            ExprKind::Concat(xs) | ExprKind::Pack { parts: xs, .. } => xs.iter().all(|x| self.total_filter_predicate_in(x, ctx)),
+            ExprKind::And(xs) => {
+                let ne_len = ctx.nonempty.len();
+                let mut ok = true;
+                for x in xs {
+                    if !self.total_filter_predicate_in(x, ctx) {
+                        ok = false;
+                        break;
+                    }
+                    if let Some((s, true)) = self.nonempty_set_cond(x) {
+                        ctx.nonempty.push(s);
+                    }
+                }
+                ctx.nonempty.truncate(ne_len);
+                ok
+            }
+            ExprKind::Or(xs) => {
+                let ne_len = ctx.nonempty.len();
+                let mut ok = true;
+                for x in xs {
+                    if !self.total_filter_predicate_in(x, ctx) {
+                        ok = false;
+                        break;
+                    }
+                    if let Some((s, false)) = self.nonempty_set_cond(x) {
+                        ctx.nonempty.push(s);
+                    }
+                }
+                ctx.nonempty.truncate(ne_len);
+                ok
             }
             ExprKind::BitMember { set, rank } => self.total_filter_predicate_in(set, ctx) && self.total_filter_predicate_in(rank, ctx),
             ExprKind::BitSetOp(_, a, b) | ExprKind::IntCmp(_, a, b) => {
@@ -91,7 +128,7 @@ impl Lowerer<'_> {
             ExprKind::Index { base, arg, map, .. } => {
                 let covered = match map {
                     IndexMap::Table(t) => match &*arg.kind {
-                        ExprKind::Temp(a) if !ctx.in_callee && self.temp_words.contains_key(a) => {
+                        ExprKind::Temp(a) if !ctx.in_callee() && self.temp_words.contains_key(a) => {
                             self.temp_words[a].iter().all(|&w| t.get(w as usize).is_some_and(|&s| s >= 0))
                         }
                         _ => t.iter().all(|&s| s >= 0),
@@ -106,6 +143,12 @@ impl Lowerer<'_> {
                 }
                 let ib_len = ctx.int_bounds.len();
                 let sb_len = ctx.set_elem_bounds.len();
+                let ne_len = ctx.nonempty.len();
+                if matches!(&*value.kind, ExprKind::BitSet(ranks) if !ranks.is_empty())
+                    || matches!(&*value.kind, ExprKind::ConstWords(ws) if self.is_bitset(value.ty) && ws.iter().any(|&w| w != 0))
+                {
+                    ctx.nonempty.push(*temp);
+                }
                 if let Some(r) = self.set_int_elem_bound(value, ctx) {
                     ctx.set_elem_bounds.push((*temp, r));
                 }
@@ -113,6 +156,7 @@ impl Lowerer<'_> {
                     ctx.int_bounds.push((*temp, None, r));
                 }
                 let ok = self.total_filter_predicate_in(body, ctx);
+                ctx.nonempty.truncate(ne_len);
                 ctx.int_bounds.truncate(ib_len);
                 ctx.set_elem_bounds.truncate(sb_len);
                 ok
@@ -173,23 +217,39 @@ impl Lowerer<'_> {
                 ok
             }
             ExprKind::Choose { bind, set, body } => {
-                let ExprKind::Temp(s) = &*set.kind else { return false };
-                if !ctx.nonempty.contains(s) || !matches!(self.shape_of(set.ty), Some(Shape::Set { .. })) {
+                fn peel_set(e: &Expr) -> &Expr {
+                    match &*e.kind {
+                        ExprKind::OrderedSet { set: inner, .. } => inner,
+                        _ => e,
+                    }
+                }
+                let set_inner = peel_set(set);
+                let ExprKind::Temp(s) = &*set_inner.kind else { return false };
+                if !ctx.nonempty.contains(s) || !matches!(self.shape_of(set_inner.ty), Some(Shape::Set { .. })) {
                     return false;
                 }
                 if matches!(&*body.kind, ExprKind::Const(Value::Bool(true))) {
                     return true;
                 }
                 // A total minimum/maximum over a nonempty finite set
-                // (`\A u \in s : key(t) <= key(u)` or `>=`) always has a witness.
+                // (`\A u \in s : key(t) <= key(u)` or `key(u) >= key(t)`,
+                // or the dual with `>=` / `<=`) always has a witness.
                 let ExprKind::Forall { bind: u, set: s2, body: inner } = &*body.kind else { return false };
-                if *bind == *u || !matches!(&*s2.kind, ExprKind::Temp(t2) if t2 == s) {
+                if *bind == *u || !matches!(&*peel_set(s2).kind, ExprKind::Temp(t2) if t2 == s) {
                     return false;
                 }
                 let ExprKind::IntCmp(CmpOp::Le | CmpOp::Ge, lhs, rhs) = &*inner.kind else { return false };
+                let temps = ctx.callee_func.map_or(self.temps.as_slice(), |f| self.typing.funcs[f as usize].temps.as_slice());
+                let key = if crate::enc::region_eq::expr_alpha_eq(lhs, rhs, *bind, *u, temps, &self.ip.prog) {
+                    lhs
+                } else if crate::enc::region_eq::expr_alpha_eq(rhs, lhs, *bind, *u, temps, &self.ip.prog) {
+                    rhs
+                } else {
+                    return false;
+                };
                 let ib_len = ctx.int_bounds.len();
                 self.push_iter_bounds(*bind, set, ctx);
-                let ok = self.total_filter_predicate_in(lhs, ctx) && expr_alpha_eq(lhs, rhs, *bind, *u);
+                let ok = self.total_filter_predicate_in(key, ctx);
                 ctx.int_bounds.truncate(ib_len);
                 ok
             }
@@ -213,9 +273,14 @@ impl Lowerer<'_> {
                     seen_funcs: std::mem::take(&mut ctx.seen_funcs),
                     int_bounds: Vec::new(),
                     set_elem_bounds: Vec::new(),
-                    in_callee: true,
+                    callee_func: Some(*func),
                 };
                 for (&pt, arg) in params.iter().zip(args) {
+                    if let ExprKind::Temp(a) = &*arg.kind {
+                        if ctx.nonempty.contains(a) {
+                            callee_ctx.nonempty.push(pt);
+                        }
+                    }
                     if let Some(r) = self.bound_int_value(arg, ctx) {
                         callee_ctx.int_bounds.push((pt, None, r));
                     }
@@ -329,7 +394,7 @@ impl Lowerer<'_> {
 
     /// Tight integer element range of a set expression (only when every element
     /// of the set is known to lie in `[lo, hi]`).
-    fn set_int_elem_bound(&mut self, set: &Expr, ctx: &TotalCtx) -> Option<(i64, i64)> {
+    fn set_int_elem_bound(&mut self, set: &Expr, ctx: &mut TotalCtx) -> Option<(i64, i64)> {
         match &*set.kind {
             ExprKind::Temp(t) => ctx.set_elem_bounds.iter().rev().find(|(x, _)| x == t).map(|(_, r)| *r),
             ExprKind::ConstElems { elem, words, count } => {
@@ -363,7 +428,7 @@ impl Lowerer<'_> {
 
     /// Tight integer range of an integer or `Shape::Int`-encoded expression
     /// (for propagating through `Let` and `Call` bindings).
-    fn bound_int_value(&mut self, e: &Expr, ctx: &TotalCtx) -> Option<(i64, i64)> {
+    pub(super) fn bound_int_value(&mut self, e: &Expr, ctx: &mut TotalCtx) -> Option<(i64, i64)> {
         if e.ty == Ty::Int {
             return self.total_int_range(e, ctx);
         }
@@ -373,7 +438,7 @@ impl Lowerer<'_> {
         None
     }
 
-    fn encoded_int_bound(&self, inner: &Expr, ctx: &TotalCtx) -> Option<(i64, i64)> {
+    pub(super) fn encoded_int_bound(&self, inner: &Expr, ctx: &TotalCtx) -> Option<(i64, i64)> {
         match &*inner.kind {
             ExprKind::Temp(t) => {
                 if let Some((_, _, r)) = ctx.int_bounds.iter().rev().find(|(x, loc, _)| x == t && loc.is_none()) {
@@ -395,57 +460,11 @@ impl Lowerer<'_> {
         }
     }
 
-    fn total_int_range(&mut self, e: &Expr, ctx: &TotalCtx) -> Option<(i64, i64)> {
-        const LIMIT: i64 = 1 << 20;
-        let r = match &*e.kind {
-            ExprKind::Const(Value::Int(i)) => (*i, *i),
-            ExprKind::Temp(t) => {
-                if let Some((_, _, r)) = ctx.int_bounds.iter().rev().find(|(x, loc, _)| x == t && loc.is_none()) {
-                    *r
-                } else if !ctx.in_callee {
-                    *self.temp_ranges.get(t)?
-                } else {
-                    return None;
-                }
-            }
-            ExprKind::Convert(inner) => self.encoded_int_bound(inner, ctx)?,
-            ExprKind::If(_, a, b) => {
-                let (a, b) = (self.total_int_range(a, ctx)?, self.total_int_range(b, ctx)?);
-                (a.0.min(b.0), a.1.max(b.1))
-            }
-            ExprKind::Neg(a) => {
-                let (lo, hi) = self.total_int_range(a, ctx)?;
-                (-hi, -lo)
-            }
-            ExprKind::IntBin(IntOp::Add, a, b) => {
-                let (a, b) = (self.total_int_range(a, ctx)?, self.total_int_range(b, ctx)?);
-                (a.0 + b.0, a.1 + b.1)
-            }
-            ExprKind::IntBin(IntOp::Sub, a, b) => {
-                let (a, b) = (self.total_int_range(a, ctx)?, self.total_int_range(b, ctx)?);
-                (a.0 - b.1, a.1 - b.0)
-            }
-            ExprKind::IntBin(IntOp::Mul, a, b) => {
-                let (a, b) = (self.total_int_range(a, ctx)?, self.total_int_range(b, ctx)?);
-                let p = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
-                (*p.iter().min().unwrap(), *p.iter().max().unwrap())
-            }
-            ExprKind::Let { body, .. } => self.total_int_range(body, ctx)?,
-            ExprKind::SeqLen(s) => match self.shape_of(s.ty)? {
-                Shape::Seq { max_len, .. } => (0, *max_len as i64),
-                _ => return None,
-            },
-            ExprKind::BitCard(s) => match self.shape_of(s.ty)? {
-                Shape::Set { elem, .. } if bitset_universe(elem).is_some() => (0, elem.cardinality()? as i64),
-                _ => return None,
-            },
-            _ if !ctx.in_callee => self.int_range(e)?,
-            _ => return None,
-        };
-        (r.0 >= -LIMIT && r.1 <= LIMIT).then_some(r)
+    fn total_int_range(&mut self, e: &Expr, ctx: &mut TotalCtx) -> Option<(i64, i64)> {
+        self.int_range_in(e, Some(ctx))
     }
 
-    fn rank_within_universe(&mut self, r: &Expr, u: u64, ctx: &TotalCtx) -> bool {
+    fn rank_within_universe(&mut self, r: &Expr, u: u64, ctx: &mut TotalCtx) -> bool {
         match &*r.kind {
             ExprKind::Rank(x) => {
                 if let Some(sh) = self.shape_of(x.ty) {
@@ -524,58 +543,5 @@ impl Lowerer<'_> {
             },
             _ => None,
         }
-    }
-}
-
-/// Structural equality of `a` and `b` where `Temp(x)` in `a` corresponds to
-/// `Temp(y)` in `b` (and `y` does not appear in `a`, nor `x` in `b`). Used to
-/// recognize total minimum/maximum `CHOOSE` predicates (`key(x) <= key(y)`).
-fn expr_alpha_eq(a: &Expr, b: &Expr, x: Temp, y: Temp) -> bool {
-    if a.ty != b.ty {
-        return false;
-    }
-    let eq_all = |xs: &[Expr], ys: &[Expr]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(p, q)| expr_alpha_eq(p, q, x, y));
-    match (&*a.kind, &*b.kind) {
-        (ExprKind::Temp(t1), ExprKind::Temp(t2)) => {
-            if *t1 == x {
-                *t2 == y
-            } else {
-                *t1 != y && *t2 != x && t1 == t2
-            }
-        }
-        (ExprKind::Const(v1), ExprKind::Const(v2)) => v1 == v2,
-        (ExprKind::ConstWords(w1), ExprKind::ConstWords(w2)) => w1 == w2,
-        (ExprKind::Var(v1), ExprKind::Var(v2)) | (ExprKind::NextVar(v1), ExprKind::NextVar(v2)) => v1 == v2,
-        (ExprKind::Slice { base: b1, loc: l1 }, ExprKind::Slice { base: b2, loc: l2 }) => l1 == l2 && expr_alpha_eq(b1, b2, x, y),
-        (ExprKind::Convert(e1), ExprKind::Convert(e2))
-        | (ExprKind::Neg(e1), ExprKind::Neg(e2))
-        | (ExprKind::Not(e1), ExprKind::Not(e2))
-        | (ExprKind::Rank(e1), ExprKind::Rank(e2))
-        | (ExprKind::BitCard(e1), ExprKind::BitCard(e2))
-        | (ExprKind::SeqLen(e1), ExprKind::SeqLen(e2)) => expr_alpha_eq(e1, e2, x, y),
-        (ExprKind::RankFlat { x: e1, radices: r1 }, ExprKind::RankFlat { x: e2, radices: r2 }) => r1 == r2 && expr_alpha_eq(e1, e2, x, y),
-        (ExprKind::IntBin(op1, l1, r1), ExprKind::IntBin(op2, l2, r2)) => {
-            op1 == op2 && expr_alpha_eq(l1, l2, x, y) && expr_alpha_eq(r1, r2, x, y)
-        }
-        (ExprKind::IntCmp(op1, l1, r1), ExprKind::IntCmp(op2, l2, r2)) => {
-            op1 == op2 && expr_alpha_eq(l1, l2, x, y) && expr_alpha_eq(r1, r2, x, y)
-        }
-        (ExprKind::Eq(l1, r1), ExprKind::Eq(l2, r2)) => expr_alpha_eq(l1, l2, x, y) && expr_alpha_eq(r1, r2, x, y),
-        (ExprKind::BitMember { set: s1, rank: r1 }, ExprKind::BitMember { set: s2, rank: r2 }) => {
-            expr_alpha_eq(s1, s2, x, y) && expr_alpha_eq(r1, r2, x, y)
-        }
-        (ExprKind::BitSetOp(op1, l1, r1), ExprKind::BitSetOp(op2, l2, r2)) => {
-            op1 == op2 && expr_alpha_eq(l1, l2, x, y) && expr_alpha_eq(r1, r2, x, y)
-        }
-        (ExprKind::And(xs), ExprKind::And(ys)) | (ExprKind::Or(xs), ExprKind::Or(ys)) | (ExprKind::Concat(xs), ExprKind::Concat(ys)) => {
-            eq_all(xs, ys)
-        }
-        (ExprKind::If(c1, t1, f1), ExprKind::If(c2, t2, f2)) => {
-            expr_alpha_eq(c1, c2, x, y) && expr_alpha_eq(t1, t2, x, y) && expr_alpha_eq(f1, f2, x, y)
-        }
-        (ExprKind::Index { base: b1, arg: a1, map: m1, slot: s1 }, ExprKind::Index { base: b2, arg: a2, map: m2, slot: s2 }) => {
-            m1 == m2 && s1 == s2 && expr_alpha_eq(b1, b2, x, y) && expr_alpha_eq(a1, a2, x, y)
-        }
-        _ => false,
     }
 }

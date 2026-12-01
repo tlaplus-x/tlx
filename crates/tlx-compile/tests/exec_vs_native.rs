@@ -1320,3 +1320,37 @@ Inv == (m = n) \/ (m # n)
     let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\n", vec![dyn_map.clone(), dyn_map]);
     h.run_reachable(10).assert_ok("sorted map dynamic witness boundary typed_eq");
 }
+
+#[test]
+fn dyn_scalar_convert_and_eq_exec_vs_native() {
+    let src = module(
+        "DynScalarExecVsNative",
+        r#"EXTENDS Integers
+VARIABLES d, out
+Init == d = 0 /\ out = 0
+ToBool == d = TRUE /\ out' = (IF d THEN 1 ELSE 0) /\ d' = FALSE
+ToInt == d = 0 /\ out' = d + 1 /\ d' = 5
+ToStr == d = 5 /\ out' = 2 /\ d' = "str"
+FromStr == d = "str" /\ out' = 3 /\ d' = TRUE
+Next == ToBool \/ ToInt \/ ToStr \/ FromStr
+InvGuard == (d = TRUE) => (d /\ TRUE)
+InvAdd == (d = 5) => (d + 1 = 6)
+InvRev == (5 = d) <=> (d = 5)
+"#,
+    );
+    let h = Harness::with_shapes(
+        &src,
+        "INIT Init\nNEXT Next\nINVARIANTS InvGuard InvAdd InvRev\n",
+        vec![Shape::Dyn, Shape::Int { lo: 0, hi: 10 }],
+    );
+    assert!(!h.node_kinds().contains("RefOp"), "unexpected RefOp: {:?}", h.node_kinds());
+    assert!(h.node_kinds().contains("Convert"), "missing Convert: {:?}", h.node_kinds());
+    let mut rep = h.run_reachable(30);
+    for d in [Value::Int(0), Value::Int(5), Value::Bool(true), Value::Bool(false), Value::str("str")] {
+        h.check_state(&[d, Value::Int(1)], &mut rep);
+    }
+    rep.assert_ok("dyn scalar exec vs native");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
+}

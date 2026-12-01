@@ -499,3 +499,166 @@ fn partial_product_filter_predicates_preserve_lazy_error_deferral() {
     assert!(exec.both_fail > 0 || native.both_fail > 0, "queried error path was not reached\n{}", rep.render());
     assert_eq!(exec.wrong + native.wrong, 0, "a tier disagreed with the interpreter\n{}", rep.render());
 }
+
+/// Multi-parameter sequence recursion (`FilterEq(s, target)`,
+/// `FilterAbove(target, s)`, `FoldAcc(lo, s, scale)`, `MapShift(lo, s, scale)`)
+/// with the stepping sequence in both first and middle/last positions and inner
+/// `LET` bindings lowers to iterative `SeqFilter`, `Collect`, and `Fold` loops
+/// without recursive `Call`s or host delegation.
+const SEQ_REC_MULTI_ARG: &str = r#"EXTENDS Integers, Sequences
+VARIABLES q, lo, scale
+
+RECURSIVE FilterEq(_, _)
+FilterEq(s, target) ==
+    IF s = <<>> THEN <<>>
+    ELSE LET h == Head(s)
+         IN IF h = target
+            THEN <<h>> \o FilterEq(Tail(s), target)
+            ELSE FilterEq(Tail(s), target)
+
+RECURSIVE FilterAbove(_, _)
+FilterAbove(target, s) ==
+    IF Len(s) = 0 THEN <<>>
+    ELSE IF (LET k == s[1] + 1 IN k > target)
+         THEN <<Head(s)>> \o FilterAbove(target, Tail(s))
+         ELSE FilterAbove(target, Tail(s))
+
+RECURSIVE FoldAcc(_, _, _)
+FoldAcc(base, s, mult) ==
+    IF s = <<>> THEN 0
+    ELSE LET h == Head(s)
+             d == h + base
+         IN d * mult + FoldAcc(base, Tail(s), mult)
+
+RECURSIVE MapShift(_, _, _)
+MapShift(base, s, mult) ==
+    IF Len(s) = 0 THEN <<>>
+    ELSE LET h == Head(s)
+             v == (h - base) * mult
+         IN <<v>> \o MapShift(base, Tail(s), mult)
+
+Init == q = <<>> /\ lo = 1 /\ scale = 2
+Push == \E x \in 1..4 : Len(q) < 3 /\ q' = Append(q, x) /\ UNCHANGED <<lo, scale>>
+Step == lo' = (IF lo = 1 THEN 0 ELSE 1) /\ scale' = (IF scale = 2 THEN 3 ELSE 2) /\ UNCHANGED q
+Drop == Len(q) > 0 /\ q' = FilterEq(Tail(q), 2) /\ UNCHANGED <<lo, scale>>
+Next == Push \/ Step \/ Drop
+
+InvFilter ==
+    /\ Len(FilterEq(q, 2)) <= Len(q)
+    /\ Len(FilterAbove(2, q)) <= Len(q)
+    /\ FilterEq(<<>>, 1 \div 0) = <<>>
+InvFold == FoldAcc(lo, q, scale) >= 0
+InvMap == Len(MapShift(lo, q, scale)) = Len(q)
+"#;
+const SEQ_REC_MULTI_ARG_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT InvFilter InvFold InvMap\n";
+
+#[test]
+fn seq_rec_multi_arg_positions_and_inner_let_are_native() {
+    let h = Harness::new(&module("SeqRecMultiArg", SEQ_REC_MULTI_ARG), SEQ_REC_MULTI_ARG_CFG);
+    let kinds = h.node_kinds();
+    assert!(kinds.contains("SeqFilter"), "expected SeqFilter in {kinds:?}");
+    assert!(kinds.contains("Collect"), "expected Collect in {kinds:?}");
+    assert!(kinds.contains("Fold"), "expected Fold in {kinds:?}");
+    assert!(!kinds.contains("Call"), "seq_rec fell back to recursive Call: {kinds:?}");
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    assert!(h.not_native().is_empty(), "not native: {:?}", h.not_native());
+    for p in &h.invariants {
+        let mut c = tlx_compile::coverage::Coverage::default();
+        c.expr(&p.body);
+        assert!(c.fully_typed(), "invariant {} has boxed/interpreted nodes: {c:?}", p.name);
+    }
+    let callbacks = tlx_testkit::diff::host_callbacks(&h.c_src);
+    let delegated: Vec<&String> = callbacks.iter().filter(|c| tlx_testkit::diff::HOST_OPERATION_CALLBACKS.contains(&c.as_str())).collect();
+    assert!(delegated.is_empty(), "seq_rec delegated to host: {delegated:?}");
+    let mut rep: DiffReport = h.run_reachable(300);
+    h.run_random(&mut Rng::new(seed(0x0f0c)), 200, &mut rep);
+    rep.assert_ok("multi-arg seq_rec with LET");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(native.unsupported, 0, "{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
+}
+
+/// Extremum `CHOOSE` totality recognizes both operand orientations
+/// (`prio[x] <= prio[u]` and reversed `prio[u] >= prio[x]`) even when the key
+/// expression contains `Let` bindings (from explicit `LET` or `share_ranks`
+/// CSE on repeated tuple ranks), allowing lazy product filters under
+/// `SetMode::SetExt` to materialize cleanly without host fallbacks.
+const TOTALITY_EXTREMUM_LET: &str = r#"EXTENDS Naturals, FiniteSets
+Nodes == 1..3
+Pairs == Nodes \X Nodes
+VARIABLES prio, active, seen, pick
+
+Init ==
+    /\ prio = [n \in Nodes |-> 4 - n]
+    /\ active = {<<1, 1>>, <<2, 2>>}
+    /\ seen = {<<1, 1>>, <<1, 2>>}
+    /\ pick = 1
+Step ==
+    /\ \E n \in Nodes :
+        /\ prio' = [prio EXCEPT ![n] = (@ % 3) + 1]
+        /\ active' = IF <<n, n>> \in active THEN active \ {<<n, n>>} ELSE active \cup {<<n, n>>}
+        /\ seen' = IF <<n, pick>> \in seen THEN seen \ {<<n, pick>>} ELSE seen \cup {<<n, pick>>}
+        /\ pick' = n
+Next == Step
+
+Key(n) ==
+    LET k == prio[n]
+    IN k + k + (IF <<n, n>> \in active THEN 1 ELSE 0)
+
+PairKey(q) ==
+    LET k == prio[q[1]]
+    IN k + (IF q \in active THEN 1 ELSE 0) + (IF q \in seen THEN 2 ELSE 0)
+
+PickMinFwd(S) == CHOOSE x \in S : \A u \in S : Key(x) <= Key(u)
+PickMinRev(S) == CHOOSE x \in S : \A u \in S : Key(u) >= Key(x)
+PickPairFwd(S) == CHOOSE x \in S : \A u \in S : PairKey(x) <= PairKey(u)
+PickPairRev(S) == CHOOSE x \in S : \A u \in S : PairKey(u) >= PairKey(x)
+
+InvExtremum ==
+    /\ <<1, 2>> \in {p \in Pairs :
+            LET S == {p[1], p[2]}
+            IN S # {} /\ PickMinFwd(S) \in S /\ PickMinRev(S) \in S}
+    /\ Cardinality({p \in Pairs :
+            LET S == {q \in active : q[1] <= p[1]}
+            IN IF S # {} THEN PickPairFwd(S) = PickPairRev(S) ELSE TRUE}) >= 1
+"#;
+const TOTALITY_EXTREMUM_LET_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT InvExtremum\n";
+
+#[test]
+fn totality_extremum_choose_symmetric_with_let_cse_is_native() {
+    use std::sync::Arc;
+    use tlx_layout::Shape;
+    use tlx_value::Value;
+    let node = Shape::Int { lo: 1, hi: 3 };
+    let pair = Shape::Tuple(Arc::from(vec![node.clone(), node.clone()]));
+    let pair_set = Shape::Set { elem: Box::new(pair), max_card: 9 };
+    let prio = Shape::Fcn {
+        dom: Arc::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        range: Box::new(node.clone()),
+        witness: tlx_layout::FcnWitness::Interval,
+        key_variants: Arc::from([]),
+    };
+    let h = Harness::with_shapes(
+        &module("TotalityExtremumLet", TOTALITY_EXTREMUM_LET),
+        TOTALITY_EXTREMUM_LET_CFG,
+        vec![prio, pair_set.clone(), pair_set, node],
+    );
+    assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
+    assert!(h.not_native().is_empty(), "not native: {:?}\n{}", h.not_native(), h.dump("InvExtremum"));
+    for p in &h.invariants {
+        let mut c = tlx_compile::coverage::Coverage::default();
+        c.expr(&p.body);
+        assert!(c.fully_typed(), "invariant {} has boxed/interpreted nodes: {c:?}", p.name);
+    }
+    let callbacks = tlx_testkit::diff::host_callbacks(&h.c_src);
+    let delegated: Vec<&String> = callbacks.iter().filter(|c| tlx_testkit::diff::HOST_OPERATION_CALLBACKS.contains(&c.as_str())).collect();
+    assert!(delegated.is_empty(), "totality extremum delegated to host: {delegated:?}");
+    let mut rep: DiffReport = h.run_reachable(200);
+    h.run_random(&mut Rng::new(seed(0x0f0d)), 150, &mut rep);
+    rep.assert_ok("totality extremum CHOOSE symmetric with LET/CSE");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert_eq!(native.unsupported, 0, "{}", rep.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
+}
