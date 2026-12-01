@@ -1233,6 +1233,16 @@ impl Table {
         self.buf().layout.size()
     }
 
+    /// Slot-array bytes backed by a direct anonymous `mmap` (`0` when allocated
+    /// through `GlobalAlloc`).
+    pub(super) fn mapped_array_bytes(&self) -> usize {
+        if self.is_mapped() {
+            self.array_bytes_now()
+        } else {
+            0
+        }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.array_bytes_now() + self.overflow_bytes()
     }

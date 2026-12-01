@@ -250,6 +250,12 @@ pub struct FpSet {
     /// threads like the budget monitor can read it without racing on
     /// `disk`).
     old_bytes: AtomicUsize,
+    /// Mapped slot-array bytes of the old table (maintained alongside
+    /// `Disk::old` on `rotate` and `drop_old` under exclusive access).
+    old_mapped_bytes: AtomicUsize,
+    /// Committed mapped slot-array bytes currently published to
+    /// `tlx_base::heap::anon_mmap_bytes` (subtracted on `Drop`).
+    mapped_tables: AtomicUsize,
 }
 
 // SAFETY: the table and the disk tier are only replaced or changed by
@@ -304,6 +310,8 @@ impl FpSet {
             mem,
             tables: Part::default(),
             old_bytes: AtomicUsize::new(0),
+            old_mapped_bytes: AtomicUsize::new(0),
+            mapped_tables: AtomicUsize::new(0),
         };
         s.account();
         s
@@ -311,8 +319,9 @@ impl FpSet {
 
     /// The set with a disk tier in `spill`: when it can grow no more, it
     /// rotates to disk (`rotate`) instead of filling up.
-    pub fn with_disk(self, spill: Spill) -> FpSet {
-        FpSet { spill: Some(spill), ..self }
+    pub fn with_disk(mut self, spill: Spill) -> FpSet {
+        self.spill = Some(spill);
+        self
     }
 
     /// A set of a fixed size, able to hold about `max_entries` fingerprints.
@@ -701,8 +710,10 @@ impl FpSet {
         let table = unsafe {
             std::mem::replace(&mut *self.table.0.get(), Table::new(slots.max(MIN_SLOTS), self.len(), self.mem.clone(), usize::MAX))
         };
+        let old_mapped = if keep { table.mapped_array_bytes() } else { 0 };
         // SAFETY: exclusive access.
         unsafe { self.disk_mut() }.expect("the disk tier").add(run, keep.then_some(table));
+        self.old_mapped_bytes.store(old_mapped, Ordering::Relaxed);
         self.account();
         self.peak_bytes.fetch_max(self.bytes(), Ordering::Relaxed);
         self.rotations.fetch_add(1, Ordering::Relaxed);
@@ -732,18 +743,27 @@ impl FpSet {
         // SAFETY: this function's contract.
         if let Some(d) = unsafe { self.disk_mut() } {
             d.drop_old();
+            self.old_mapped_bytes.store(0, Ordering::Relaxed);
             self.account();
         }
     }
 
     /// Publish the memory of the table arrays and runs (after they changed,
     /// with exclusive access). Displacement-overflow segments charge `self.mem`
-    /// directly as they are allocated and dropped, so they are excluded here.
+    /// and `tlx_base::heap::anon_mmap_bytes` directly as they are allocated
+    /// and dropped, so they are excluded here.
     fn account(&self) {
         let old = self.disk().map_or(0, Disk::old_bytes);
         self.old_bytes.store(old, Ordering::Relaxed);
         let old_array = self.disk().map_or(0, Disk::old_array_bytes);
         self.tables.set(&self.mem, self.table().array_bytes_now() + old_array + self.disk().map_or(0, Disk::runs_bytes));
+        let mapped = self.table().mapped_array_bytes() + self.old_mapped_bytes.load(Ordering::Relaxed);
+        let prev = self.mapped_tables.swap(mapped, Ordering::Relaxed);
+        if mapped >= prev {
+            tlx_base::heap::add_anon_mmap(mapped - prev);
+        } else {
+            tlx_base::heap::sub_anon_mmap(prev - mapped);
+        }
     }
 
     /// The gauge of the set's memory (`bytes`, as published).
@@ -1034,5 +1054,92 @@ fn write_run(t: &Table, store: &Arc<BlockStore>, crew: Option<&Crew<'_>>, thread
     Ok(assemble(store.clone(), out, bloom))
 }
 
+impl Drop for FpSet {
+    fn drop(&mut self) {
+        let mapped = *self.mapped_tables.get_mut();
+        if mapped > 0 {
+            tlx_base::heap::sub_anon_mmap(mapped);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod anon_mmap_tests {
+    use super::*;
+    use crate::io::{SpillConfig, SpillMode};
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn mapped_fpset_lifecycle_leaves_zero_leaked_anon_mmap_bytes() {
+        if !std::env::args().any(|a| a == "--exact") {
+            let exe = std::env::current_exe().expect("test binary path");
+            let st = std::process::Command::new(exe)
+                .args(["--exact", "fpset::anon_mmap_tests::mapped_fpset_lifecycle_leaves_zero_leaked_anon_mmap_bytes", "--nocapture"])
+                .status()
+                .expect("spawn isolated anon_mmap test child");
+            assert!(st.success(), "isolated anon_mmap test child failed: {st}");
+            return;
+        }
+        let baseline = tlx_base::heap::anon_mmap_bytes();
+        let dir = tlx_testkit::TempDir::new("fpset-anon-mmap");
+        let spill = Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() });
+        {
+            // `1 << 18` Raw64 slots = 2 MiB >= 1 MiB MAP_BYTES -> anonymous mmap.
+            let set = FpSet::with_config(FpConfig::growing(1 << 20).with_initial(1 << 18)).with_disk(spill.clone());
+            let initial_mapped = set.table().mapped_array_bytes();
+            #[cfg(unix)]
+            assert!(initial_mapped >= (1 << 20), "expected >= 1 MiB mapped table, got {initial_mapped}");
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + initial_mapped);
+
+            for i in 1..=1024u64 {
+                assert!(set.try_insert(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).unwrap());
+            }
+
+            // Grow to 4 MiB mapped table.
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            assert!(unsafe { set.grow_to(None, 0, 1 << 19) });
+            let grown_mapped = set.table().mapped_array_bytes();
+            assert!(grown_mapped > initial_mapped);
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + grown_mapped);
+
+            // Rotate keeping old mapped table alongside new mapped table.
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            unsafe { set.rotate(None, 0, 1 << 18, true) }.unwrap();
+            let rotated_new_mapped = set.table().mapped_array_bytes();
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + rotated_new_mapped + grown_mapped);
+
+            // Drop old table explicitly.
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            unsafe { set.drop_old() };
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + rotated_new_mapped);
+
+            // Rotate without keeping old table.
+            assert!(set.try_insert(0xDEAD_BEEF_CAFE_BABE).unwrap());
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            unsafe { set.rotate(None, 0, 1 << 18, false) }.unwrap();
+            let rotated2_mapped = set.table().mapped_array_bytes();
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + rotated2_mapped);
+        }
+        spill.wait_for_writes();
+        spill.wait_for_reads();
+        assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline, "FpSet drop leaked anon_mmap bytes");
+
+        // Also exercise mapped Overflow (Fixed and Segmented) in isolation.
+        let mem = Arc::new(Gauge::new());
+        {
+            let ovf_fixed = overflow::Overflow::new(mem.clone(), 64 << 10);
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline);
+            ovf_fixed.try_push(1).unwrap();
+            #[cfg(unix)]
+            assert!(tlx_base::heap::anon_mmap_bytes() > baseline);
+            let ovf_seg = overflow::Overflow::new(mem.clone(), usize::MAX);
+            ovf_seg.try_push(2).unwrap();
+            #[cfg(unix)]
+            assert!(tlx_base::heap::anon_mmap_bytes() >= baseline + (16 << 10));
+        }
+        assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline, "Overflow drop leaked anon_mmap bytes");
+    }
+}
