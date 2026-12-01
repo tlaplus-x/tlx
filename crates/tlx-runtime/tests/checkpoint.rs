@@ -194,9 +194,29 @@ impl Persist<(u32, u32)> for Layers {
     }
 }
 
+/// A test's checkpoint metadir: a path inside an owned temporary directory.
+///
+/// The metadir itself starts nonexistent, so the search creates it and
+/// removes it exactly as it did for a bare path; the guard removes the
+/// parent on drop, also when the test panics.
+struct Metadir {
+    _scratch: tlx_testkit::TempDir,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for Metadir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// A metadir of its own for a test.
-fn metadir(name: &str) -> PathBuf {
-    tlx_testkit::toy::spill_dir("tlx-checkpoint", name)
+fn metadir(name: &str) -> Metadir {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-checkpoint", name);
+    let path = scratch.child_path("meta");
+    Metadir { _scratch: scratch, path }
 }
 
 fn spill_in(dir: &Path, mode: SpillMode, reused: bool) -> Spill {
@@ -505,7 +525,7 @@ fn damaged_checkpoints_are_refused() {
                 assert!(dir.join("checkpoint/MANIFEST").is_file(), "{file}: the checkpoint was removed");
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&*dir);
     }
 }
 
@@ -525,7 +545,7 @@ fn recovered_words_pass_the_codec_validation_boundary() {
     assert!(matches!(&r.outcome, Outcome::Io(e) if e.contains("invalid external handle")), "{:?}", r.outcome);
     assert!(restored.log.lock().unwrap().is_empty(), "no invalid state was expanded");
     assert!(dir.join("checkpoint/MANIFEST").is_file());
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&*dir).unwrap();
 }
 
 /// A chain of states: every level is narrow, so several workers expand it
@@ -674,7 +694,7 @@ fn unencoded_checkpoint_writes_no_archive_for_idle_workers() {
     let files: Vec<String> =
         std::fs::read_dir(dir.join("checkpoint")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     assert!(!files.iter().any(|f| f.starts_with("archive-")), "{files:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&*dir);
 }
 
 /// Multi-worker positioned checkpoints (`coarse` = VIEW/SYMMETRY, or `coverage`)

@@ -19,11 +19,11 @@ class OverlayClosure(unittest.TestCase):
         self.assertEqual(files, [os.path.join("scripts", name) for name in
                                  ("contract.py", "corpus.py", "difftest.py", "harness/__init__.py",
                                   "harness/git.py", "harness/process.py", "harness/storage.py", "oracle.py",
-                                  "tempdirs.py", "tlc.py", "tlxlib.py")])
+                                  "rust_lex.py", "tempdirs.py", "tlc.py", "tlxlib.py")])
 
     def test_seed_without_local_imports_is_alone(self):
         self.assertEqual(verify.overlay_files(os.path.join(verify.ROOT, "scripts"), ("tempdirs",)),
-                         [os.path.join("scripts", "tempdirs.py")])
+                         [os.path.join("scripts", "rust_lex.py"), os.path.join("scripts", "tempdirs.py")])
 
     def test_unknown_names_are_ignored(self):
         # Standard-library and non-existent modules are not harness modules.

@@ -51,6 +51,7 @@ def main():
             (root / "scripts" / "tlxlib.py").write_text(Path(tlxlib.__file__).read_text())
             shutil.copytree(Path(tlxlib.__file__).parent / "harness", root / "scripts/harness")
             (root / "scripts" / "tempdirs.py").write_text(Path(tempdirs.__file__).read_text())
+            (root / "scripts" / "rust_lex.py").write_text(Path(tempdirs.__file__).with_name("rust_lex.py").read_text())
             ctx = SimpleNamespace(wt=str(root), logdir=str(root), jobs=3, profile="release", env={}, cache=None,
                                   verbose=False, tier="quick", filter="", quick_corpus=[])
             for kind in ("spec", "corpus"):

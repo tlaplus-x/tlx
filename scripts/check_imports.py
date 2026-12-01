@@ -30,6 +30,14 @@ tolerated and what ends it. Accepting a cluster as a whole is deliberate -- a
 module that joins one (a new back-edge into `bench.py`) changes its member set
 and fails, so the declaration cannot silently shelter the next wrapper -- and a
 cluster that no longer cycles is a stale entry that also fails.
+
+Each cluster also declares `max_lines`, the sum of its members' physical line
+counts (a trailing line without a newline included, so every line a reader sees
+is charged). The ceiling is a ratchet, not a target: it sits a little above
+today's count so an edit that grows the temporary wrapper past its reviewed size
+is refused instead of passing unnoticed. The table itself is validated, so a
+cluster declared without a `max_lines`, or with a value that is not a positive
+int, fails even before its size is measured.
 """
 import argparse
 import ast
@@ -43,7 +51,8 @@ PACKAGE = "scripts"
 
 #: The cyclic import clusters under `scripts/` that exist today. Each is one
 #: temporary wrapper, named by the module that owns it, with what ends the
-#: exemption so the entry cannot outlive the migration it was written for.
+#: exemption so the entry cannot outlive the migration it was written for, and
+#: the `max_lines` ceiling its members must stay under while it exists.
 ACCEPTED_CYCLES = (
     {
         "owner": "cloud.session",
@@ -54,6 +63,8 @@ ACCEPTED_CYCLES = (
         "ends":
             "when the phase protocol lives in a module of its own that neither side imports back"
             " (only the type annotation keeps the return edge alive)",
+        # 297 + 157 physical lines on the commit that introduced the ratchet.
+        "max_lines": 460,
         "members": frozenset({"cloud.remote", "cloud.session"}),
     },
     {
@@ -64,6 +75,8 @@ ACCEPTED_CYCLES = (
         "ends":
             "when the manifest moves into a library (the same owner `benchmarking/` reads it"
             " through) and `corpus.py` keeps only the command line",
+        # 284 + 76 physical lines on the commit that introduced the ratchet.
+        "max_lines": 370,
         "members": frozenset({"corpus", "oracle"}),
     },
 )
@@ -198,6 +211,21 @@ def cycle_through(edges, importer, target):
     return [target]
 
 
+def physical_lines(text):
+    """Physical lines in `text`, counting a final line that lacks its newline.
+
+    `wc -l` counts newline terminators only, so it is one short on a file that
+    ends mid-line; the ratchet charges for every line a reader sees. The tree's
+    files end in a newline, where the two counts agree.
+    """
+    return len(text.splitlines())
+
+
+def positive_int(value):
+    """Whether `value` is a positive int; `bool` is not a line count here."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def problems_in(sources):
     """The two rules' problems in one module set, one line each."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * len(sources) + 100))  # certificates() recurses
@@ -244,6 +272,32 @@ def problems_in(sources):
             f"scripts/check_imports.py: stale cycle declaration for {cycle['owner']}:"
             f" {', '.join(sorted(cycle['members']))} is no longer one import cycle, so delete"
             " the declaration (it excuses a wrapper that is gone)")
+    for cycle in ACCEPTED_CYCLES:
+        owner, members = cycle["owner"], cycle["members"]
+        if "max_lines" not in cycle:
+            problems.append(
+                f"scripts/check_imports.py: ACCEPTED_CYCLES cluster for {owner} declares no"
+                " max_lines; add the cluster's physical line ceiling (a small headroom over"
+                " today's summed member count) beside its members (HARNESS-03)")
+            continue
+        if not positive_int(cycle["max_lines"]):
+            problems.append(
+                f"scripts/check_imports.py: ACCEPTED_CYCLES cluster for {owner} has invalid"
+                f" max_lines {cycle['max_lines']!r}; it must be a positive int of physical lines"
+                " (HARNESS-03)")
+            continue
+        if not set(members) <= set(sources):
+            # A partial tree -- a fixture checkout, a sparse export -- does not
+            # hold the whole cluster, so summing what it has would measure a
+            # different cluster. The stale check above owns that tree's case.
+            continue
+        measured = sum(physical_lines(sources[member][1]) for member in members)
+        if measured > cycle["max_lines"]:
+            problems.append(
+                f"scripts/check_imports.py: ACCEPTED_CYCLES cluster for {owner} exceeds max_lines:"
+                f" members {', '.join(sorted(members))} measure {measured} physical lines, over"
+                f" the {cycle['max_lines']} ceiling; split the cluster or land the refactor that"
+                " ends it before raising the ratchet (HARNESS-03)")
     return problems
 
 

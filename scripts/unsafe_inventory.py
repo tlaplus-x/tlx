@@ -10,49 +10,28 @@ import argparse
 from pathlib import Path
 import re
 
+from rust_lex import IDENT, tokens
+
 BEGIN = '<!-- unsafe-inventory:start -->'
 END = '<!-- unsafe-inventory:end -->'
 AUDIT = 'docs/unsafe-audit.md'
-TOKEN = re.compile(
-    r'(?P<line>//[^\n]*)|(?P<block>/\*)|'
-    r'(?P<raw>(?:br|cr|r)(?P<hashes>\#*)")|'
-    r'(?P<string>(?:b|c)?"(?:\\[\s\S]|[^"\\])*")|'
-    r"(?P<char>b?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])')|"
-    r'(?P<raw_id>r\#\w+)|(?P<ident>[^\W\d]\w*)|(?P<other>[\s\S])')
 ROW = re.compile(r'^\| `(?P<path>crates/[A-Za-z0-9_./-]+\.rs)` \| '
                  r'(?P<status>reviewed|excluded) \| (?P<reason>[^|]+) \|$')
 
 
 def unsafe_lines(source):
-    """Return 1-based lines with unsafe keyword tokens (nested comments supported)."""
-    found, pos, line = [], 0, 1
-    while pos < len(source):
-        token = TOKEN.match(source, pos)
-        end = token.end()
-        if token.lastgroup == 'block':
-            depth = 1
-            while depth and end < len(source):
-                if source.startswith('/*', end):
-                    depth += 1
-                    end += 2
-                elif source.startswith('*/', end):
-                    depth -= 1
-                    end += 2
-                else:
-                    end += 1
-        elif token.group('raw') is not None:
-            closing = '"' + token.group('hashes')
-            closing_at = source.find(closing, end)
-            end = len(source) if closing_at < 0 else closing_at + len(closing)
-        elif token.lastgroup in ('ident', 'raw_id'):
-            # Python's \w omits combining marks legal in Rust identifiers.
-            # Do not mistake the prefix of such an identifier for a keyword.
-            while end < len(source) and ('a' + source[end]).isidentifier():
-                end += 1
-            if source[pos:end] == 'unsafe' and (not found or found[-1] != line):
+    """Return 1-based lines with `unsafe` identifier tokens.
+
+    The shared `rust_lex` iterator decides the token boundaries (nested block
+    comments, escaped literals, raw/byte/C strings, raw identifiers and
+    combining marks), so this scan only selects the keyword.
+    """
+    found, line = [], 1
+    for token in tokens(source):
+        if token.kind == IDENT and source[token.start:token.end] == 'unsafe':
+            if not found or found[-1] != line:
                 found.append(line)
-        line += source.count('\n', pos, end)
-        pos = end
+        line += source.count('\n', token.start, token.end)
     return found
 
 

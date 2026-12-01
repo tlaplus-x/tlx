@@ -236,7 +236,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Test semantic changes through the interpreter including fast paths, closure executor, C, JIT and supported fallbacks, separating compatibility identity from default-mode verdict soundness.
 - **Rationale:** A successful model run can delegate all operations and conceal an untested backend or fast path.
-- **Checked by:** [Testing procedures](testing.md) and [verify.py](../scripts/verify.py); [operation_matrix.rs](../crates/tlx-compile/tests/operation_matrix.rs) builds the per-family consumer matrix (`ran`, `delegated`, `gap`, plus a negative control that must report a gap) from the lowered IR, the generated C and the native plan and refuses a silent zero; [coverage.py](../scripts/coverage.py) is the measured native census; the families it does not reach and every compatibility-mode claim stay a review judgment.
+- **Checked by:** [Testing procedures](testing.md) and [verify.py](../scripts/verify.py); [operation_matrix.rs](../crates/tlx-compile/tests/operation_matrix.rs) builds the per-family consumer matrix (`ran`, `delegated`, `gap`, plus a negative control that must report a gap) from the lowered IR, the generated C and the native plan and refuses a silent zero, and its exhaustive `RefOp` construction test walks every lowered function and refuses a variant no `Shape::Ref` fixture constructs; [paranoid_oracle.rs](../crates/tlx-eval/tests/paranoid_oracle.rs) probes the reference routing directly: normal evaluation must install the `code.rs` / `seqfilter` / `subsetfilter` fast paths, `TLX_PARANOID=1` must leave them off, and a streamed action existential must reach the `exists_subset` powerset-pruning decision in normal mode while `without_effects` disables it; [coverage.py](../scripts/coverage.py) is the measured native census; the families it does not reach and every compatibility-mode claim stay a review judgment.
 - **Example:** Good: a lookup regression reaches `code.rs` and native callbacks; bad: one EncModel verdict claimed as C/JIT coverage.
 
 ### CODE-20
@@ -257,7 +257,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Allocate integration-test temporary resources through the shared ownership-aware helpers while preserving each test's filesystem preconditions.
 - **Rationale:** Manual trailing cleanup leaks on panic and a precreated directory can invalidate an I/O test.
-- **Checked by:** `tlx-testkit` helpers, `scripts/tempdirs.py` and completion checks; manual review of ad hoc paths and justified exceptions.
+- **Checked by:** `tlx-testkit` helpers and completion checks; `check_rust_test_tempdirs` in [tempdirs.py](../scripts/tempdirs.py) (called from [doccheck.py](../scripts/doccheck.py)) scans Rust test targets, out-of-line `#[cfg(test)] mod` files (including an explicit `#[path = "..."]` override) and `#[cfg(test)]` regions for raw `env::temp_dir` calls and reconciles them with the reviewed allowlist, and [test_tempdirs_lint.py](../scripts/tests/test_tempdirs_lint.py) proves its refusals; manual review of ad hoc paths and justified exceptions.
 - **Example:** Good: scoped `TempDir` with a nonexistent child path when required; bad: PID path with cleanup only after the assertion.
 
 ### CODE-23
@@ -382,7 +382,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Keep reusable domain libraries independent of command entrypoints and test modules, separating parsing, policy, execution and rendering by responsibility.
 - **Rationale:** Imports back into an executed CLI create cycles, duplicate module identities and hidden global state.
-- **Checked by:** [check_imports.py](../scripts/check_imports.py) reads the whole AST of `scripts/`, function bodies included, and refuses a production module importing a test module and a cycle outside a declared cluster (a cluster that gains a member or stops cycling fails as stale); [test_release_tree.py](../scripts/tests/test_release_tree.py) and the public checks in [testing.md](testing.md) run it, and import-time side effects stay a manual review.
+- **Checked by:** [check_imports.py](../scripts/check_imports.py) reads the whole AST of `scripts/`, function bodies included, and refuses a production module importing a test module, a cycle outside a declared cluster (a cluster that gains a member or stops cycling fails as stale) and a declared cluster whose summed physical line count exceeds its explicit `max_lines` ratchet (a missing, non-positive or non-int `max_lines` is refused too); [test_check_imports.py](../scripts/tests/test_check_imports.py) exercises the ratchet at, over and without its ceiling, [test_release_tree.py](../scripts/tests/test_release_tree.py) and the public checks in [testing.md](testing.md) run it, and import-time side effects stay a manual review.
 - **Example:** Good: CLI imports a measurement library; bad: the record library imports the CLI or a test helper module.
 
 ### HARNESS-04
@@ -539,7 +539,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Export only an identified production API or deliberate test/diagnostic seam, removing obsolete aliases and unused helpers after checking nontextual and supported-feature consumers.
 - **Rationale:** Broad exports hide supported seams, but reference counts miss traits, macros, ABI and downstream obligations.
-- **Checked by:** Manual public-surface/reachability classification, all-target supported-feature compilation and retired-name search.
+- **Checked by:** Manual public-surface/reachability classification, all-target supported-feature compilation and retired-name search; [operation_matrix.rs](../crates/tlx-compile/tests/operation_matrix.rs) maps every `RefOp` variant through an exhaustive match and refuses a variant that no lowered `Shape::Ref` fixture constructs, so a dead IR variant fails the test suite.
 - **Example:** Good: a documented backend test facade; bad: export all internals or delete a trait callback for having no direct caller.
 
 ### ARCH-04
@@ -567,7 +567,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Define shared tags, widths, offsets, ranges, opcodes and ABI facts once and derive or check all backend consumers against that owned schema.
 - **Rationale:** Handwritten Rust/C/JIT layouts drift even when each implementation compiles.
-- **Checked by:** Existing encoding/ABI fixtures plus manual consumer inventory; common valid/invalid vectors and Rust/C offset/size/alignment comparisons.
+- **Checked by:** Existing encoding/ABI fixtures plus manual consumer inventory; common valid/invalid vectors and Rust/C offset/size/alignment comparisons. Compile-time `const _: () = assert!(...)` blocks pin the packed schemas where they are defined: [env.rs](../crates/tlx-eval/src/env.rs) for the five `LocalId` namespaces (`let_cache_key`, primed/unprimed `def_value_key`, ordinary locals, `AT`), [value.rs](../crates/tlx-value/src/value.rs) for the `SymAtom::compact_key` tag/payload split and its `i32` payload round-trip (with [scalarset.rs](../crates/tlx-value/src/scalarset.rs) pinning the admitted `Int`-scalarset bounds), and [scalar.rs](../crates/tlx-layout/src/scalar.rs) for `TAG_BITS`/`TAG_MASK`/`TAG_*` and the immediate-integer width.
 - **Example:** Good: emit constants from the schema and pin wire bytes; bad: update independent numeric literals in three backends.
 
 ### ARCH-08

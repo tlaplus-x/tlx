@@ -107,7 +107,8 @@ fn the_default_tier_is_the_compiled_tier() {
 /// JIT either, checks with the interpreter: one line says so.
 #[test]
 fn the_default_tier_without_a_c_compiler() {
-    let cache = std::env::temp_dir().join(format!("tlx-tiers-nocc-{}", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-tiers-nocc");
+    let cache = scratch.child_path("cache");
     let cache = cache.to_str().unwrap();
     let (_, interp) = run_default(&["-interp"], &[]);
     let no_cc = [("CC", "/nonexistent/cc"), ("TLX_CACHE", cache), ("TLX_NATIVE_SYNC", "1")];

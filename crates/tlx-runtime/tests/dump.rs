@@ -64,7 +64,8 @@ impl Model for Line {
 #[test]
 fn dump_dot_has_each_transition_once_after_a_violation() {
     let m = Line::new(false);
-    let path = std::env::temp_dir().join(format!("tlx-dump-trace-{}.dot", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-dump-trace");
+    let path = scratch.child_path("trace.dot");
     let dump = DumpObserver::create(&m, &path, DumpOptions { dot: true, action_labels: true, ..DumpOptions::default() }).unwrap();
     let r = tlx_runtime::explore_observed(&m, &tlx_runtime::Options::default(), &dump);
     dump.finish().unwrap();
@@ -87,7 +88,8 @@ fn dump_dot_has_each_transition_once_after_a_violation() {
 #[test]
 fn dump_text_lists_the_states_found() {
     let m = Line::new(false);
-    let path = std::env::temp_dir().join(format!("tlx-dump-text-{}.dump", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-dump-text");
+    let path = scratch.child_path("states.dump");
     let dump = DumpObserver::create(&m, &path, DumpOptions::default()).unwrap();
     let r = tlx_runtime::explore_observed(&m, &tlx_runtime::Options::default(), &dump);
     dump.finish().unwrap();
@@ -104,7 +106,8 @@ fn dump_text_lists_the_states_found() {
 #[test]
 fn dump_dot_ranks_the_representatives_chosen_after_a_level_by_depth() {
     let m = Line::new(true);
-    let path = std::env::temp_dir().join(format!("tlx-dump-ordered-{}.dot", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-dump-ordered");
+    let path = scratch.child_path("ordered.dot");
     let dump = DumpObserver::create(&m, &path, DumpOptions { dot: true, ..DumpOptions::default() }).unwrap();
     let r = tlx_runtime::explore_observed(&m, &tlx_runtime::Options { workers: 2, ..tlx_runtime::Options::default() }, &dump);
     dump.finish().unwrap();

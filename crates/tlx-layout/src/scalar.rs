@@ -39,6 +39,31 @@ pub const IMM_INT_BITS: u32 = 63 - TAG_BITS;
 /// Integers in `-IMM_INT..IMM_INT` are encoded in their handle.
 pub const IMM_INT: i64 = 1 << IMM_INT_BITS;
 
+// `ARCH-07`: the tag schema is defined once here and every backend derives
+// from it. The compile-time check refuses a tag that does not fit the mask or
+// aliases another kind, and an immediate-integer width that cannot round-trip.
+const _: () = {
+    assert!(TAG_BITS > 0 && TAG_BITS < 64);
+    assert!(TAG_MASK == (1u64 << TAG_BITS) - 1);
+    // Every scalar tag fits the mask and is distinct.
+    assert!(TAG_STR <= TAG_MASK);
+    assert!(TAG_MODEL_VALUE <= TAG_MASK);
+    assert!(TAG_BOOL <= TAG_MASK);
+    assert!(TAG_INT <= TAG_MASK);
+    assert!(TAG_STR != TAG_MODEL_VALUE);
+    assert!(TAG_STR != TAG_BOOL);
+    assert!(TAG_STR != TAG_INT);
+    assert!(TAG_MODEL_VALUE != TAG_BOOL);
+    assert!(TAG_MODEL_VALUE != TAG_INT);
+    assert!(TAG_BOOL != TAG_INT);
+    // No scalar kind uses tag 0 (the owner tables' composite tag).
+    assert!(TAG_STR != 0 && TAG_MODEL_VALUE != 0 && TAG_BOOL != 0 && TAG_INT != 0);
+    // The immediate-integer payload fills exactly the bits above the tag.
+    assert!(TAG_BITS + IMM_INT_BITS == 63);
+    assert!(IMM_INT == (1i64 << IMM_INT_BITS));
+    assert!((IMM_INT - 1) < IMM_INT && (-IMM_INT) < 0);
+};
+
 /// The tag of handle `h`.
 #[inline]
 pub fn tag(h: u64) -> u64 {

@@ -31,10 +31,27 @@ def problems(files, cycles=()):
         return check_imports.problems_in(tree(files))
 
 
-def cluster(*members):
-    """A declaration of one cluster, the shape the table holds."""
+#: The ceiling the synthetic clusters in these tests declare; high enough that
+#: only the size cases reach it.
+ROOMY = 10 ** 6
+
+
+def cluster(*members, max_lines=ROOMY):
+    """A declaration of one cluster, the shape the table holds.
+
+    Every real entry carries a `max_lines` ratchet, so the helper does too; a
+    case that needs an intentionally invalid declaration passes its own value,
+    and `without_ceiling()` builds the missing-key shape.
+    """
     return ({"owner": sorted(members)[0], "reason": "synthetic", "ends": "synthetic",
-             "members": frozenset(members)},)
+             "max_lines": max_lines, "members": frozenset(members)},)
+
+
+def without_ceiling(*members):
+    """The same declaration with its `max_lines` key deliberately missing."""
+    entry = cluster(*members)[0]
+    del entry["max_lines"]
+    return (entry,)
 
 
 class CycleCluster(unittest.TestCase):
@@ -109,6 +126,55 @@ class CycleCluster(unittest.TestCase):
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
             "scripts/benchmarking/bench_suite.py": "VALUE = 1\n",
         }, cluster("bench", "benchmarking.bench_suite"))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("stale cycle declaration for bench", found[0])
+
+
+class ClusterSize(unittest.TestCase):
+    """A declared cluster keeps an explicit physical-line ceiling (HARNESS-03).
+
+    A cluster is a temporary wrapper the audit already knows about; the ceiling
+    makes growing it past today's size a refused change instead of an unnoticed
+    one, and the declaration itself is validated so a cluster cannot exist with
+    no ceiling at all."""
+
+    #: `bench.py` is PROGRAM (3 physical lines) plus one import, `bench_suite.py`
+    #: is one line, so this cluster measures 5.
+    FILES = {
+        "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
+        "scripts/benchmarking/bench_suite.py": "import bench\n",
+    }
+    MEMBERS = ("bench", "benchmarking.bench_suite")
+
+    def test_a_cluster_exactly_at_its_ceiling_passes(self):
+        self.assertEqual(problems(self.FILES, cluster(*self.MEMBERS, max_lines=5)), [])
+
+    def test_a_cluster_one_line_over_its_ceiling_is_refused(self):
+        found = problems(self.FILES, cluster(*self.MEMBERS, max_lines=4))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("cluster for bench exceeds max_lines", found[0])
+        self.assertIn("bench, benchmarking.bench_suite", found[0])
+        self.assertIn("measure 5 physical lines", found[0])
+        self.assertIn("over the 4 ceiling", found[0])
+
+    def test_a_cluster_without_a_ceiling_is_refused(self):
+        found = problems(self.FILES, without_ceiling(*self.MEMBERS))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("cluster for bench declares no max_lines", found[0])
+
+    def test_an_invalid_ceiling_is_refused(self):
+        for value in (0, -1, "5", 4.5, True):
+            with self.subTest(max_lines=value):
+                found = problems(self.FILES, cluster(*self.MEMBERS, max_lines=value))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f"cluster for bench has invalid max_lines {value!r}", found[0])
+
+    def test_a_partial_tree_does_not_measure_half_a_cluster(self):
+        # Only one member is in this tree, so the summed size is undefined: the
+        # cluster is reported as stale (the existing rule) and not as oversized.
+        found = problems({
+            "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
+        }, cluster(*self.MEMBERS, max_lines=1))
         self.assertEqual(len(found), 1, found)
         self.assertIn("stale cycle declaration for bench", found[0])
 

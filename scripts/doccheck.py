@@ -248,6 +248,12 @@ from cli_contract import check as cli_check, summary as cli_summary
 cli_problems, cli_counts = cli_check(os.getcwd(), docs)
 problems.extend(cli_problems)
 print(cli_summary(cli_counts))
+# CODE-22: no env::temp_dir in Rust test targets or #[cfg(test)] regions
+# outside the reviewed allowlist (tempdirs.py).
+from tempdirs import scan_rust_test_tempdirs, rust_tempdir_summary
+tempdir_problems, tempdir_counts = scan_rust_test_tempdirs(os.getcwd())
+problems.extend(tempdir_problems)
+print(rust_tempdir_summary(tempdir_counts))
 code = set()
 for d in ['crates', 'scripts', 'tests', '.agents', 'bench']:
     for p in glob.glob(d + '/**/*', recursive=True):

@@ -436,6 +436,56 @@ impl Interp {
         run::reference_eval()
     }
 
+    /// Whether this interpreter disables the evaluation fast paths
+    /// (`TLX_PARANOID=1`): `eval` routes through the plain `eval_tree` walker
+    /// and `FilterSet` keeps the unpruned reference enumeration. Diagnostic
+    /// seam: hot paths branch on the same field, so reading it adds no cost.
+    pub fn is_paranoid(&self) -> bool {
+        self.paranoid
+    }
+
+    /// Set the reference-oracle mode after construction, for a probe that
+    /// must compare both routings in one process (the process
+    /// `TLX_PARANOID=1` switch sets the same field at construction). The
+    /// interpreter must be uniquely owned by the caller.
+    pub fn set_paranoid(&mut self, paranoid: bool) {
+        self.paranoid = paranoid;
+    }
+
+    /// Diagnostic: how many of the program's expressions have their
+    /// fast-path code installed on this thread. Normal evaluation compiles
+    /// the expressions it runs; reference (`TLX_PARANOID=1`) evaluation
+    /// bypasses `code.rs`, so this stays zero. Reads the existing
+    /// `OnceLock`s: zero cost on every hot path.
+    pub fn compiled_code_count(&self) -> usize {
+        self.codes.iter().filter(|slot| slot.get().is_some()).count()
+    }
+
+    /// Diagnostic: whether `e`'s fast-path code is installed on this thread
+    /// (see [`Interp::compiled_code_count`]).
+    pub fn has_compiled_code(&self, e: &tlx_sema::hir::Expr) -> bool {
+        self.prog.expr_id(e).and_then(|id| self.codes.get(id.index())).is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// Diagnostic (CODE-19 test seam): whether the action existential binder
+    /// `bound` over a *streamed* powerset with `body` would install the
+    /// pruning plan on this thread. Runs the enumerator's own decision
+    /// (`exists_subset::plan_for`) without enumerating; like the other probes
+    /// it reads existing state and costs nothing unless called.
+    pub fn prunes_powerset_binder(self: &Arc<Self>, bound: &Bound, body: &Expr, env: &Env) -> bool {
+        let BoundVars::Many(ls) = &bound.vars else { return false };
+        if ls.len() != 1 || !crate::exists_subset::is_subset_bound(&bound.set) {
+            return false;
+        }
+        let Ok(crate::eval::BoundElems::Stream(stream)) = self.bound_elems(&bound.set, env, &Ctx::NONE) else {
+            return false;
+        };
+        if !matches!(&stream, Value::LazySet(l) if matches!(&**l, tlx_value::LazySet::Subset(_))) {
+            return false;
+        }
+        crate::exists_subset::plan_for(self, &bound.vars, body, env).is_some()
+    }
+
     /// Whether TLC compatibility mode is on.
     pub(crate) fn compatibility(&self) -> bool {
         self.compatibility.load(std::sync::atomic::Ordering::Relaxed)

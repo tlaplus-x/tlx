@@ -12,6 +12,17 @@ use std::ops::ControlFlow;
 
 use crate::{Sym, SymAtom, Value};
 
+/// The `Int`-scalarset atom is bounded by `i32` (see
+/// [`SymAtom::from_any_value`] and [`ScalarsetLayout::visit_sym_atoms`]); its
+/// compact-key payload is that `i32`'s two's-complement bit pattern
+/// (`ARCH-07`). The widening below is lossless, so a permuted key maps back
+/// to exactly the admitted integer.
+const _: () = {
+    assert!(i32::MIN as i64 as i32 == i32::MIN);
+    assert!(i32::MAX as i64 as i32 == i32::MAX);
+    assert!(i32::MIN as i64 <= i32::MAX as i64);
+};
+
 /// Verified structural layout directing which `Value::Int` positions belong to
 /// an `Int` scalarset sort.
 ///

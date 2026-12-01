@@ -18,6 +18,28 @@ use super::*;
 impl Lowerer<'_> {
     /// `x \in set`.
     pub(super) fn typed_in(&mut self, x: &hir::Expr, set: &hir::Expr, env: &LEnv, st: &St) -> Expr {
+        // `x \in DOMAIN f` on a stored function is the store's `InDomain`
+        // operation, without building the domain set (`RefOp::Domain` +
+        // `Member` still covers every other operand, and `InDomain` is what
+        // all three backends execute inline).
+        if let Some((p, penv)) = self.peel(set, env) {
+            if let H::Builtin { op: B::Domain, args } = &*p.kind {
+                if args.len() == 1 && !self.ip.is_builtin_overridden(B::Domain) {
+                    let f = self.expr(&args[0], &penv, st);
+                    if self.is_ref(f.ty) {
+                        return self.ref_member(x, f, true, env, st);
+                    }
+                    if let Some(domain) = self.typed_domain_of(f.clone()) {
+                        return self.member(x, env, domain, st);
+                    }
+                    // No typed domain (a boxed value): evaluate the operand
+                    // once, as a boxed `DOMAIN`, and test membership in it.
+                    let domain = self.val_op(B::Domain, vec![f]);
+                    let xl = self.expr(x, env, st);
+                    return self.member_lowered(xl, Some(x), domain, env, st);
+                }
+            }
+        }
         match self.member_hir(x, env, set, env, st, 0) {
             Some(m) => m,
             None => {

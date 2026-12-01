@@ -473,7 +473,8 @@ fn evaluation_failures_of_assumptions_and_postconditions() {
 #[test]
 fn warns_about_flags_without_effect() {
     // -dump does nothing with a simulation.
-    let dump = std::env::temp_dir().join(format!("tlx-ignored-{}.dump", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-ignored");
+    let dump = scratch.child_path("ignored.dump");
     let (out, code) = run(&["S5.tla", "-simulate", "num=1", "-seed", "1", "-depth", "10", "-dump", dump.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Warning: -dump has no effect with -simulate or -generate."), "{out}");

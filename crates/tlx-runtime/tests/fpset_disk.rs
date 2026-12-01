@@ -4,8 +4,8 @@
 //! under memory pressure, when resuming, and with the representatives of a
 //! coarse fingerprint; IO errors stop the search with `Outcome::Io`.
 
-use std::path::PathBuf;
 use tlx_testkit::report::{project, ComparisonPolicy, Projection};
+use tlx_testkit::TempDir;
 
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
 use tlx_runtime::{explore, explore_resumable, FpConfig, Model, ModelError, Options, Outcome, Report};
@@ -74,29 +74,25 @@ impl Model for Mesh {
     }
 }
 
-/// A fresh spill directory for a test.
-fn test_dir(name: &str) -> PathBuf {
-    tlx_testkit::toy::spill_dir("tlx-fpset-disk", name)
-}
-
-fn spill(name: &str, mode: SpillMode, maxdisk: Option<u64>, fail_after: Option<u64>) -> Spill {
-    Spill::new(SpillConfig { mode, dir: Some(test_dir(name)), maxdisk, fail_after, ..Default::default() })
+/// A fresh spill directory inside the test's scratch `TempDir`.
+fn spill(scratch: &TempDir, name: &str, mode: SpillMode, maxdisk: Option<u64>, fail_after: Option<u64>) -> Spill {
+    Spill::new(SpillConfig { mode, dir: Some(scratch.path().join(name)), maxdisk, fail_after, ..Default::default() })
 }
 
 /// The disk tier from the start, with the smallest tables (1024 slots: a
 /// rotation every 768 new states).
-fn forced(workers: usize, name: &str) -> Options {
+fn forced(scratch: &TempDir, workers: usize, name: &str) -> Options {
     Options {
         workers,
         check_deadlock: false,
         fp: FpConfig::default().with_disk_slots(1024),
-        spill: spill(name, SpillMode::Always, None, None),
+        spill: spill(scratch, name, SpillMode::Always, None, None),
         ..Default::default()
     }
 }
 
-fn memory(workers: usize) -> Options {
-    Options { workers, check_deadlock: false, spill: spill("mem", SpillMode::Off, None, None), ..Default::default() }
+fn memory(scratch: &TempDir, workers: usize) -> Options {
+    Options { workers, check_deadlock: false, spill: spill(scratch, "mem", SpillMode::Off, None, None), ..Default::default() }
 }
 
 /// The process-wide number of fingerprint-set rotations to disk.
@@ -117,13 +113,14 @@ fn summary(r: &Report<S>) -> Projection<S> {
 /// worker the same counts at an early stop and the same trace.
 #[test]
 fn rotating_to_disk_gives_the_same_results() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-fpset-disk", "rotating");
     let m = Mesh::new(24);
-    let want = summary(&explore(&m, &memory(1)));
+    let want = summary(&explore(&m, &memory(&scratch, 1)));
     assert_eq!(want.outcome, Outcome::Ok);
     assert!(want.counts.as_ref().unwrap().distinct > 10_000, "{want:?}");
     for workers in [1, 3, 8] {
         let rotations = disk_rotations();
-        let o = forced(workers, "same");
+        let o = forced(&scratch, workers, "same");
         let r = explore(&m, &o);
         assert_eq!(summary(&r), want, "{workers} workers");
         // (Everything written was given back, once the IO threads have
@@ -138,13 +135,13 @@ fn rotating_to_disk_gives_the_same_results() {
     }
     // A violation deep in the search: the counts at the stop, the trace.
     let bad = Mesh { bad: Some((20, 17, 23)), ..Mesh::new(24) };
-    let r1 = explore(&bad, &memory(1));
+    let r1 = explore(&bad, &memory(&scratch, 1));
     assert_eq!(r1.outcome, Outcome::InvariantViolated("Inv".into()));
-    let r = explore(&bad, &forced(1, "violation"));
+    let r = explore(&bad, &forced(&scratch, 1, "violation"));
     assert_eq!(summary(&r), summary(&r1));
     assert_eq!(r.trace.iter().map(|t| t.state).collect::<Vec<_>>(), r1.trace.iter().map(|t| t.state).collect::<Vec<_>>());
     for workers in [3, 8] {
-        let r = explore(&bad, &forced(workers, "violation"));
+        let r = explore(&bad, &forced(&scratch, workers, "violation"));
         // Parallel failures compare verdict and shortest length, without counts or exact states.
         assert_eq!(r.outcome, r1.outcome, "{workers} workers");
         assert_eq!(r.trace.len(), r1.trace.len(), "{workers} workers");
@@ -156,19 +153,20 @@ fn rotating_to_disk_gives_the_same_results() {
 /// fills the set.
 #[test]
 fn memory_pressure_rotates_to_disk() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-fpset-disk", "pressure");
     let m = Mesh::new(40);
-    let want = summary(&explore(&m, &memory(1)));
+    let want = summary(&explore(&m, &memory(&scratch, 1)));
     for workers in [1, 4] {
         let o = Options {
             maxmem: 1 << 20,
             fp: FpConfig::growing(1 << 20).with_initial(1024),
-            spill: spill("budget", SpillMode::Auto, None, None),
-            ..memory(workers)
+            spill: spill(&scratch, "budget", SpillMode::Auto, None, None),
+            ..memory(&scratch, workers)
         };
         let rotations = disk_rotations();
         assert_eq!(summary(&explore(&m, &o)), want, "{workers} workers");
         assert!(disk_rotations() > rotations, "{workers} workers");
-        let off = Options { spill: spill("budget-off", SpillMode::Off, None, None), ..o };
+        let off = Options { spill: spill(&scratch, "budget-off", SpillMode::Off, None, None), ..o };
         assert!(matches!(explore(&m, &off).outcome, Outcome::FpSetFull { .. }), "{workers} workers");
     }
 }
@@ -177,14 +175,15 @@ fn memory_pressure_rotates_to_disk() {
 /// disk: the results of the search that did not stop.
 #[test]
 fn resuming_into_the_disk_tier() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-fpset-disk", "resuming");
     let m = Mesh::new(24);
-    let want = summary(&explore(&m, &memory(1)));
+    let want = summary(&explore(&m, &memory(&scratch, 1)));
     for workers in [1, 4] {
         let trapped = Mesh { trap: Some((10, 12, 9)), ..Mesh::new(24) };
-        let (r, c) = explore_resumable(&trapped, &forced(workers, "trap"), None, Some(usize::MAX));
+        let (r, c) = explore_resumable(&trapped, &forced(&scratch, workers, "trap"), None, Some(usize::MAX));
         assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{:?}", r.outcome);
         let from = c.expect("resume point").try_map(2, Ok::<_, ()>).unwrap();
-        let (r, c) = explore_resumable(&m, &forced(workers, "resumed"), Some(from), None);
+        let (r, c) = explore_resumable(&m, &forced(&scratch, workers, "resumed"), Some(from), None);
         assert!(c.is_none());
         assert_eq!(summary(&r), want, "{workers} workers");
     }
@@ -194,14 +193,17 @@ fn resuming_into_the_disk_tier() {
 /// search with `Outcome::Io`.
 #[test]
 fn io_errors_stop_the_search() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-fpset-disk", "io-errors");
     let m = Mesh::new(24);
     for workers in [1, 4] {
-        let o = Options { spill: spill("fail", SpillMode::Always, None, Some(64 << 10)), ..forced(workers, "") };
+        let base = forced(&scratch, workers, &format!("base-{workers}"));
+        let o = Options { spill: spill(&scratch, &format!("fail-{workers}"), SpillMode::Always, None, Some(64 << 10)), ..base };
         let r = explore(&m, &o);
         let Outcome::Io(msg) = &r.outcome else { panic!("{:?} with {workers} workers", r.outcome) };
         assert!(msg.contains("injected write error"), "{msg}");
         assert!(r.trace.is_empty());
-        let o = Options { spill: spill("maxdisk", SpillMode::Always, Some(48 << 10), None), ..forced(workers, "") };
+        let base = forced(&scratch, workers, &format!("base-{workers}"));
+        let o = Options { spill: spill(&scratch, &format!("maxdisk-{workers}"), SpillMode::Always, Some(48 << 10), None), ..base };
         let r = explore(&m, &o);
         let Outcome::Io(msg) = &r.outcome else { panic!("{:?} with {workers} workers", r.outcome) };
         assert!(msg.contains("-maxdisk"), "{msg}");

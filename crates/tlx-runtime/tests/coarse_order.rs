@@ -5,6 +5,7 @@
 
 use tlx_runtime::{explore, explore_resumable, FpConfig, Model, ModelError, Options, Outcome, Report};
 use tlx_testkit::report::{project, ComparisonPolicy, Counts, Projection};
+use tlx_testkit::TempDir;
 
 type S = (u32, u32, u32, u32);
 
@@ -200,11 +201,12 @@ fn full_fingerprint_set() {
 #[test]
 fn representatives_with_the_disk_tier() {
     use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
+    let scratch = TempDir::new("tlx-coarse-disk");
     let disk = |workers: usize, n: u64| Options {
         fp: FpConfig::default().with_disk_slots(1024),
         spill: Spill::new(SpillConfig {
             mode: SpillMode::Always,
-            dir: Some(std::env::temp_dir().join(format!("tlx-coarse-disk-{}-{workers}-{n}", std::process::id()))),
+            dir: Some(scratch.child_path(&format!("meta-{workers}-{n}"))),
             ..Default::default()
         }),
         ..opts(workers)
@@ -239,11 +241,12 @@ fn representatives_with_the_disk_tier() {
 #[test]
 fn representatives_under_a_tiny_budget() {
     use tlx_runtime::io::{Spill, SpillConfig};
+    let scratch = TempDir::new("tlx-coarse-budget");
     let m = Hidden::new(60, 0);
     let one = summary(&explore(&m, &opts(1)));
     assert_eq!(one.outcome, Outcome::Ok);
     for workers in [2, 8] {
-        let dir = std::env::temp_dir().join(format!("tlx-coarse-budget-{}-{workers}", std::process::id()));
+        let dir = scratch.child_path(&format!("meta-{workers}"));
         let o = Options { maxmem: 1 << 20, spill: Spill::new(SpillConfig { dir: Some(dir), ..Default::default() }), ..opts(workers) };
         assert_eq!(summary(&explore(&m, &o)), one, "{workers} workers");
     }

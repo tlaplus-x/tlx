@@ -433,6 +433,17 @@ impl CustomSet for FilterSet {
         }
         Ok(Some(done))
     }
+
+    fn diagnostic_routes(&self) -> &'static [&'static str] {
+        let seq = self.seq_pred.get().is_some_and(Option::is_some);
+        let subset = self.subset_pred.get().is_some_and(Option::is_some);
+        match (seq, subset) {
+            (true, false) => &["seqfilter"],
+            (false, true) => &["subsetfilter"],
+            (true, true) => &["seqfilter", "subsetfilter"],
+            (false, false) => &[],
+        }
+    }
 }
 
 /// `{x \in S : P}` where S is not an enumerated set stays lazy, like TLC's
