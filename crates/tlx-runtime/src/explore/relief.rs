@@ -240,7 +240,6 @@ impl<M: Model> Shared<'_, M> {
         b.register(Component::FpSet, self.seen.gauge().clone());
         b.register(Component::Archive, self.frontier.archive_mem().clone());
         b.register(Component::Frontier, self.frontier.queue_mem().clone());
-        b.register(Component::Caches, Arc::new(cache_mem::gauge()));
         if let Some(o) = &self.order {
             b.register(Component::Candidates, o.gauge().clone());
         }
@@ -352,11 +351,9 @@ impl<M: Model> Shared<'_, M> {
         // recomputable). Give workers at most one monitor period per
         // over-budget episode to observe the new cache epoch so continuous
         // cache repopulation cannot starve Stages 2-5.
-        let caches = b.meters().bytes(Component::Caches);
-        if (caches > 0 || cache_mem::has_populated()) && cache_mem::shrink() {
+        if cache_mem::has_populated() && cache_mem::shrink() {
             b.reach(Stage::Archive);
-            let legacy_enough = caches > 0 && used.saturating_sub(caches / 2) <= total;
-            if b.try_yield_for_caches() && (caches == 0 || legacy_enough) {
+            if b.try_yield_for_caches() {
                 return;
             }
         }

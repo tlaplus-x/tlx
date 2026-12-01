@@ -1,9 +1,9 @@
 //! Read-only external inputs (`JsonDeserialize`, `NdJsonDeserialize`,
 //! `CSVRecords`, `CSVRead`) are constant-level and read once per argument
 //! tuple when the program contains no writer or external-command builtin; a
-//! program that writes keeps them volatile and re-reads the mutated file. The
-//! cache bounds and publishes its bytes with the evaluation caches' allowance
-//! (`tlx_runtime::cache_mem`).
+//! program that writes keeps them volatile and re-reads the mutated file. Each
+//! `Interp` registers its `InputCache` as a `tlx_runtime::cache_mem::Shrinker`
+//! so Stage 1 memory pressure reclaims it synchronously even when idle.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -143,26 +143,26 @@ fn a_cfg_redirected_writer_is_detected() {
     assert!(!f.ip.is_pure_def(f.read), "Read is volatile when a redirected operator writes");
 }
 
-/// The `cache_mem` allowance and gauge are process-wide; serialize the tests
-/// of this file (each one reads or fills an external-input cache).
+/// Process-wide `cache_mem` shrinker/epoch state is shared across tests in this
+/// file; serialize tests that touch it.
 static CACHE_MEM: Mutex<()> = Mutex::new(());
 
 fn serialize() -> MutexGuard<'static, ()> {
     CACHE_MEM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Clears the allowance (no limit) and restores the default afterwards.
-struct Unlimited;
+/// Resets `cache_mem` pressure shift on drop (`CODE-12`).
+struct ResetPressure;
 
-impl Drop for Unlimited {
+impl Drop for ResetPressure {
     fn drop(&mut self) {
-        cache_mem::set_allowance(usize::MAX, 1);
+        cache_mem::reset_pressure();
     }
 }
 
-fn unlimited() -> Unlimited {
-    cache_mem::set_allowance(usize::MAX, 1);
-    Unlimited
+fn reset_pressure() -> ResetPressure {
+    cache_mem::reset_pressure();
+    ResetPressure
 }
 
 /// A spec that only reads files (`EXTENDS CSV`), plus `extra` definitions,
@@ -260,29 +260,40 @@ fn csv_read_caches_function_valued_columns() {
     assert_eq!(read().expect("cached read"), first, "the function-valued columns are keyed by value");
 }
 
-/// The input cache registers its bytes with `tlx_runtime::cache_mem` and
-/// releases them when a shrunken allowance is enforced on the next access —
-/// including a would-be hit.
+/// Calling `cache_mem::shrink()` synchronously clears an idle `Interp`'s
+/// `InputCache` (dropping its `HashMap` capacity to `0` without needing
+/// another `CSVRead` call first), and dropping `Interp` unregisters its
+/// `ShrinkerGuard`.
 #[test]
-fn a_shrunken_allowance_is_enforced_on_the_next_access() {
+fn pressure_shrink_clears_idle_input_cache_and_drop_unregisters_shrinker() {
     let _lock = serialize();
-    let _unlimited = unlimited();
+    let _reset = reset_pressure();
+    // Drain any prior TLS populated flag from earlier tests in this binary.
+    let _ = cache_mem::shrink();
+    cache_mem::reset_pressure();
+
     let f = csv_fixture("");
-    let before = cache_mem::gauge().bytes();
+    assert!(cache_mem::has_populated(), "registered Interp shrinker marks cache_mem populated");
     let big = f.big.to_str().unwrap();
     let rows = csv_read(&f.ip, &["x", "y"], ",", big).expect("read");
     assert!(matches!(&rows, Value::Tuple(rs) if rs.len() == 12_000), "the big file was read");
-    let peak = cache_mem::gauge().bytes();
-    assert!(peak >= before + (1 << 20), "the cache published its bytes: {peak} vs {before}");
+    assert!(f.ip.input_cache_capacity() > 0, "cache holds allocated buckets before shrink");
 
-    // Change the file and shrink the allowance below what the cache holds:
-    // even the same three arguments must not be served from the cache.
+    // Stage 1 pressure clears the idle cache synchronously before any new read.
+    assert!(cache_mem::shrink(), "populated InputCache must report shrunk");
+    assert_eq!(f.ip.input_cache_capacity(), 0, "shrink must drop InputCache HashMap capacity to 0 while idle");
+    assert!(!cache_mem::shrink(), "second shrink on now-empty InputCache must return false");
+
+    // Mutate the file and read again: must observe the new file contents.
     let changed: String = std::iter::repeat_n("9,8\n", 12_000).collect();
     std::fs::write(&f.big, changed).unwrap();
-    cache_mem::set_allowance(cache_mem::MIN_SHARE, 1);
     let again = csv_read(&f.ip, &["x", "y"], ",", big).expect("read");
-    assert_ne!(again, rows, "an over-allowance cache must not serve a hit");
-    assert_eq!(cache_mem::gauge().bytes(), before, "clearing released the published bytes");
+    assert_ne!(again, rows, "post-shrink read must not serve evicted entry");
+    assert!(f.ip.input_cache_capacity() > 0);
+
+    // Dropping Interp unregisters its ShrinkerGuard immediately.
+    drop(f);
+    assert!(!cache_mem::has_populated(), "dropping Interp must unregister its ShrinkerGuard");
 }
 
 /// `CSVRead` forces a computed columns argument exactly once: a failure is
@@ -323,47 +334,28 @@ fn csv_read_propagates_a_columns_error_without_retrying() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the columns are forced once, not retried by the reader");
 }
 
-/// The interpreter memo and the read-only input cache are two evaluation
-/// caches that share one allowance (`cache_mem::allowance`) with the compiled
-/// tier's memo: each admission checks the combined published bytes, and an
-/// access that finds the combined bytes over the allowance drops its cache.
+/// Stage 1 `cache_mem::shrink()` clears both the shared `InputCache` (via its
+/// `Shrinker`) and the thread-local constant-context memo (via `epoch()`).
 #[test]
-fn the_evaluation_caches_share_one_allowance() {
+fn pressure_shrink_reclaims_both_memo_and_input_cache() {
     let _lock = serialize();
-    let _unlimited = unlimited();
-    // 16 MiB for the evaluation caches of one worker.
-    cache_mem::set_allowance(16 << 20, 1);
-    let f = csv_ext_fixture("CSV, Integers", "Big(k) == [i \\in 1..4000 |-> i + k]");
+    let _reset = reset_pressure();
+    let f = csv_ext_fixture("CSV, Integers", "Big(k) == [i \\in 1..50 |-> i + k]");
     let big = f.ip.root_def("Big").expect("Big");
-    // ~10 MiB of individually admissible (~128 KiB) memoized results.
-    for k in 0..80 {
-        apply(&f.ip, big, vec![Expr::new(ExprKind::Num(k.into()), Default::default())]).expect("Big");
-    }
-    let after_memo = cache_mem::gauge().bytes();
-    assert!(after_memo >= 8 << 20, "the memo published its bytes: {after_memo}");
-    // ~960 KiB reads in sub-1-MiB entries, ~11 MiB in total: they may not be
-    // admitted on top of the memo just because each cache is locally valid.
-    let rows: String = std::iter::repeat_n("1,2\n", 10_000).collect();
-    for i in 0..12 {
-        let path = f._dir.write(&format!("fill{i}.csv"), &rows);
-        csv_read(&f.ip, &["x", "y"], ",", path.to_str().unwrap()).expect("read");
-    }
-    let combined = cache_mem::gauge().bytes();
-    assert!(combined >= after_memo, "the input cache published its bytes: {combined}");
-    assert!(
-        combined <= cache_mem::allowance() + (1 << 20),
-        "both caches together stay within the shared allowance: {combined} vs {}",
-        cache_mem::allowance()
-    );
-    // Shrinking the allowance and accessing both caches reclaims them.
-    cache_mem::set_allowance(4 << 20, 1);
-    apply(&f.ip, big, vec![Expr::new(ExprKind::Num(500), Default::default())]).expect("Big");
-    csv_read(&f.ip, &["x"], ",", f.file.to_str().unwrap()).expect("read");
-    let after_shrink = cache_mem::gauge().bytes();
-    assert!(
-        after_shrink <= cache_mem::allowance() + (1 << 20),
-        "the shrunken allowance is enforced: {after_shrink} vs {}",
-        cache_mem::allowance()
-    );
-    assert!(after_shrink < combined, "reclamation released bytes: {after_shrink} vs {combined}");
+    let v1 = apply(&f.ip, big, vec![Expr::new(ExprKind::Num(1), Default::default())]).expect("Big");
+    let path = f.file.to_str().unwrap();
+    let r1 = csv_read(&f.ip, &["x", "y"], ",", path).expect("read");
+    assert!(f.ip.input_cache_capacity() > 0);
+
+    let e0 = cache_mem::epoch();
+    assert!(cache_mem::shrink());
+    assert_eq!(cache_mem::epoch(), e0 + 1);
+    assert_eq!(f.ip.input_cache_capacity(), 0, "InputCache cleared synchronously");
+
+    // Mutate file and verify InputCache re-reads while memo recomputes cleanly.
+    std::fs::write(&f.file, "m,n\np,q\n").unwrap();
+    let r2 = csv_read(&f.ip, &["x", "y"], ",", path).expect("read");
+    assert_ne!(r2, r1);
+    let v2 = apply(&f.ip, big, vec![Expr::new(ExprKind::Num(1), Default::default())]).expect("Big");
+    assert_eq!(v2, v1);
 }

@@ -167,9 +167,10 @@ pub(super) fn prepare<'m, M: Model>(
     }
     .with_meters();
 
-    // The evaluation caches' part of the budget, shared by the workers.
+    // Record worker concurrency and clear prior pressure shrink steps.
     if !quiet {
-        cache_mem::set_allowance(if opts.maxmem == usize::MAX { usize::MAX } else { opts.maxmem / cache_mem::BUDGET_FRACTION }, nworkers);
+        cache_mem::set_threads(nworkers);
+        cache_mem::reset_pressure();
     }
     if opts.spill.mode() == SpillMode::Always {
         // (Testing: the segments of the queue and the archive go to disk
