@@ -25,6 +25,16 @@ impl<'a> TotalityChecker<'a> {
                 return sh;
             }
         }
+        let sh = self.infer_expr_kind(e, in_prime, vars, env, steps);
+        if self.subgroup_generators.is_some() && shape_contains_top(&sh) {
+            if let Some(exact) = self.try_closed_const_shape(e) {
+                return exact;
+            }
+        }
+        sh
+    }
+
+    fn infer_expr_kind(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &CheckEnv, steps: &mut usize) -> Shape {
         match &*e.kind {
             ExprKind::Bool(_) => Shape::Bool,
             ExprKind::Num(n) => i32::try_from(*n).map_or(Shape::Top, |k| Shape::Int(Some((k, k)))),

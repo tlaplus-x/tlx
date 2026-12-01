@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tlx_base::rng::SplitMix64;
 
 pub mod cli;
+pub mod lean;
 mod rng;
 pub use rng::XorShift64Star;
 #[cfg(feature = "runtime")]

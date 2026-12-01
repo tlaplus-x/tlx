@@ -1,5 +1,7 @@
 //! Apply frontend state-reduction proofs through the existing VIEW machinery.
 
+mod const_oracle;
+
 use std::collections::{HashMap, HashSet};
 
 use tlx_front::cfg::ConstBinding;
@@ -11,6 +13,7 @@ use crate::{env::Env, error::EResult, eval::Ctx};
 
 use super::probe::{self, Admit, BfsVisitor, Visit};
 use super::{behavior, Behavior, FpMode, InterpModel, State};
+use const_oracle::InterpConstOracle;
 
 /// Bounded BFS summary of a model's reduced state space, used to compare
 /// mutually exclusive certified reductions (such as `phase-field-projection`
@@ -573,6 +576,7 @@ impl InterpModel {
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
+        let oracle = InterpConstOracle::new(&self.ip);
         if self.state_projection {
             if has_int {
                 return None;
@@ -596,13 +600,14 @@ impl InterpModel {
                 return None;
             }
             if has_int {
-                let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout(
+                let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
                     &self.ip.prog,
                     cfg,
                     &self.init,
                     &next,
                     spec,
                     groups,
+                    Some(&oracle),
                 )?;
                 return Some((certified.certificate, convert_var_layouts(certified.var_layouts)));
             }
@@ -619,8 +624,15 @@ impl InterpModel {
             )?;
             Some((cert, None))
         } else {
-            let certified =
-                tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout(&self.ip.prog, cfg, &self.init, &next, spec, groups)?;
+            let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                &next,
+                spec,
+                groups,
+                Some(&oracle),
+            )?;
             Some((certified.certificate, convert_var_layouts(certified.var_layouts)))
         }
     }
@@ -646,8 +658,16 @@ impl InterpModel {
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
-        let certified =
-            tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout(&self.ip.prog, cfg, &self.init, &next, spec, subgroup)?;
+        let oracle = InterpConstOracle::new(&self.ip);
+        let certified = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+            &self.ip.prog,
+            cfg,
+            &self.init,
+            &next,
+            spec,
+            subgroup,
+            Some(&oracle),
+        )?;
         Some((certified.certificate, convert_var_layouts(certified.var_layouts)))
     }
 
@@ -668,7 +688,17 @@ impl InterpModel {
         let next = self.symmetry_cert_next_with(true)?;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
-        tlx_sema::optimize::symmetry_certificate_with_typed_groups(&self.ip.prog, &self.ip.cfg, &self.init, &next, spec, combined)
+        let oracle = InterpConstOracle::new(&self.ip);
+        tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+            &self.ip.prog,
+            &self.ip.cfg,
+            &self.init,
+            &next,
+            spec,
+            combined,
+            Some(&oracle),
+        )
+        .map(|c| c.certificate)
     }
 
     /// Certify a disjoint product of full key permutation groups via the

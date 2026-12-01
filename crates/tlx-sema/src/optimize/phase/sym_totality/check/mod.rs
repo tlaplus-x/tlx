@@ -388,7 +388,9 @@ impl<'a> TotalityChecker<'a> {
     /// verified shape contains an unbounded `Shape::Str { unmoved: None, .. }` so
     /// unmoved strings remain provably disjoint from moved `Str` keys.
     pub(super) fn check_expr(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
-        let shape = self.check_expr_inner(e, allow_prime, in_prime, env, steps)?;
+        let shape = self
+            .check_expr_inner(e, allow_prime, in_prime, env, steps)
+            .or_else(|| self.subgroup_generators.and_then(|_| self.try_closed_const_shape(e)))?;
         if self.has_str_groups() && shape_has_unbounded_str(&shape) {
             return None;
         }

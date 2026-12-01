@@ -206,7 +206,7 @@ impl<'a> TotalityChecker<'a> {
                     ExprKind::Const(c) => matches!(self.consts.get(c), Some(ConstInfo::Value(_))),
                     ExprKind::CfgLiteral(v) => matches!(&**v, CfgValue::Set(_)),
                     _ if !in_prime && !matches!(env.bound_vars, Some((false, _))) && is_prestate_var_projection(set) => true,
-                    _ => false,
+                    _ => self.const_oracle.is_some_and(|o| o.is_materialized_closed(set)),
                 };
                 match self.check_enumerable_set(set, allow_prime, in_prime, env, steps) {
                     Some((elem, _)) => {

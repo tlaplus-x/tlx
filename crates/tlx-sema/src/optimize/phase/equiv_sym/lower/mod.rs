@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
-use super::const_eval::{self, ConstVal};
+use super::const_eval::{self, ConstOracle, ConstVal};
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
 use crate::optimize::phase::sym_totality::{CheckEnv, Shape, TotalityChecker};
 use crate::optimize::phase::SymGroupKind;
@@ -58,6 +58,7 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     pub(in crate::optimize::phase) atom_preds: Vec<String>,
     atom_pred_ids: BTreeMap<String, usize>,
     subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+    const_oracle: Option<&'a dyn ConstOracle>,
     pub(in crate::optimize::phase) lowered_consts: Vec<ConstVal>,
     lowered_const_ids: BTreeMap<ConstVal, usize>,
 }
@@ -70,8 +71,19 @@ impl<'a> LowerCtx<'a> {
         consts: &'a BTreeMap<ConstId, &'a CfgValue>,
         totality: &'a TotalityChecker<'a>,
     ) -> Self {
+        Self::new_with_oracle(program, groups, all_keys, consts, totality, None)
+    }
+
+    pub(in crate::optimize::phase) fn new_with_oracle(
+        program: &'a Program,
+        groups: &'a [GroupInfo],
+        all_keys: &'a MovedKeys,
+        consts: &'a BTreeMap<ConstId, &'a CfgValue>,
+        totality: &'a TotalityChecker<'a>,
+        const_oracle: Option<&'a dyn ConstOracle>,
+    ) -> Self {
         let var_map = (0..program.vars.len()).map(Some).collect();
-        Self::with_var_map(var_map, groups, all_keys, consts, totality, None)
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, None, const_oracle)
     }
 
     pub(in crate::optimize::phase) fn for_subgroup(
@@ -81,9 +93,10 @@ impl<'a> LowerCtx<'a> {
         consts: &'a BTreeMap<ConstId, &'a CfgValue>,
         totality: &'a TotalityChecker<'a>,
         generators: &'a [Vec<Vec<usize>>],
+        const_oracle: Option<&'a dyn ConstOracle>,
     ) -> Self {
         let var_map = (0..program.vars.len()).map(Some).collect();
-        Self::with_var_map(var_map, groups, all_keys, consts, totality, Some(generators))
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, Some(generators), const_oracle)
     }
 
     pub(in crate::optimize::phase) fn with_retained(
@@ -98,7 +111,7 @@ impl<'a> LowerCtx<'a> {
         for (slot, &v) in retained.iter().enumerate() {
             var_map[v.idx()] = Some(slot);
         }
-        Self::with_var_map(var_map, groups, all_keys, consts, totality, None)
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, None, None)
     }
 
     fn with_var_map(
@@ -108,6 +121,7 @@ impl<'a> LowerCtx<'a> {
         consts: &'a BTreeMap<ConstId, &'a CfgValue>,
         totality: &'a TotalityChecker<'a>,
         subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+        const_oracle: Option<&'a dyn ConstOracle>,
     ) -> Self {
         Self {
             var_map,
@@ -134,6 +148,7 @@ impl<'a> LowerCtx<'a> {
             atom_preds: Vec::new(),
             atom_pred_ids: BTreeMap::new(),
             subgroup_generators,
+            const_oracle,
             lowered_consts: Vec::new(),
             lowered_const_ids: BTreeMap::new(),
         }
@@ -165,7 +180,14 @@ impl<'a> LowerCtx<'a> {
     /// contains at least one `SymGroupKind::Int` key.
     pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr, require_int_key: bool) -> Option<String> {
         let gens = self.subgroup_generators?;
-        let val = const_eval::eval_closed_const_lifted(self.groups, self.all_keys, &|cid| self.consts.get(&cid).copied(), Some(gens), e)?;
+        let val = const_eval::eval_closed_const_lifted(
+            self.groups,
+            self.all_keys,
+            &|cid| self.consts.get(&cid).copied(),
+            self.const_oracle,
+            Some(gens),
+            e,
+        )?;
         if require_int_key && (val.used_groups() & self.int_groups_mask()) == 0 {
             return None;
         }

@@ -238,7 +238,8 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::Compose, .. } if primed => out.fill(Shape::Top),
             ExprKind::Let { .. } | ExprKind::Apply { .. } => out.fill(Shape::Top),
             ExprKind::FnApp { func, .. }
-                if matches!(&*func.kind, ExprKind::FnConstruct { .. } | ExprKind::Apply { .. } | ExprKind::Let { .. })
+                if matches!(&*func.kind, ExprKind::Apply { .. } | ExprKind::Let { .. })
+                    || (matches!(&*func.kind, ExprKind::FnConstruct { .. }) && !self.is_stateless_closed_expr(func))
                     || matches!(&*func.kind, ExprKind::Local(l) if !env.locals.contains_key(l)) =>
             {
                 out.fill(Shape::Top);
@@ -290,6 +291,29 @@ impl<'a> TotalityChecker<'a> {
 
     // ---- Constant & static set shape queries ----
 
+    /// True iff `e` is a closed pure expression whose referenced `Const` leaves
+    /// are strictly `.cfg` values or pure builtins (never `ConstInfo::Subst`
+    /// targeting a state-dependent definition), so evaluating `e` cannot read or
+    /// assign any state variable.
+    fn is_stateless_closed_expr(&self, e: &Expr) -> bool {
+        if !super::super::equiv_sym::const_eval::is_closed_expr(e) {
+            return false;
+        }
+        fn consts_stateless(consts: &std::collections::BTreeMap<ConstId, ConstInfo<'_>>, e: &Expr) -> bool {
+            if let ExprKind::Const(c) = &*e.kind {
+                return matches!(consts.get(c), Some(ConstInfo::Value(_) | ConstInfo::Builtin(_)));
+            }
+            let mut ok = true;
+            crate::visit::children(e, &mut |child| {
+                if ok {
+                    ok = consts_stateless(consts, child);
+                }
+            });
+            ok
+        }
+        consts_stateless(&self.consts, e)
+    }
+
     pub(super) fn try_closed_const_shape(&self, e: &Expr) -> Option<Shape> {
         let val = super::super::equiv_sym::const_eval::eval_closed_const_lifted(
             self.groups,
@@ -298,6 +322,7 @@ impl<'a> TotalityChecker<'a> {
                 Some(ConstInfo::Value(v)) => Some(*v),
                 _ => None,
             },
+            self.const_oracle,
             self.subgroup_generators,
             e,
         )?;

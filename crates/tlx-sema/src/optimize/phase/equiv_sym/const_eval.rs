@@ -1,13 +1,15 @@
-//! Pure bounded closed-constant evaluator for `SubgroupSymCertificate`.
+//! Bounded closed-constant lifting, comparability validation, and Lean
+//! rendering for `SubgroupSymCertificate`.
 //!
-//! Evaluates closed normalized HIR expressions that reference moved scalarset
-//! keys (for example coupled mappings `c1 :> k1 @@ c2 :> k2`, directed/undirected
-//! ring neighbor maps `[n \in Node |-> CASE ...]`, or edge sets) into finite
-//! `ConstVal` values matching `SubgroupSymRule.ConstVal` in Lean.
+//! Instead of duplicating a full TLA+ expression evaluator inside `tlx-sema`,
+//! callers with access to `tlx-eval` supply a [`ConstOracle`] backed by
+//! `Interp::eval` (`ARCH-01`, `ARCH-05`, `CODE-08`). When no oracle is passed
+//! (pure `tlx-sema` unit/integration tests), a small literal/`.cfg`-only
+//! fallback handles closed literal and `.cfg` values directly.
 //!
-//! Also infers exact finite `Shape`s for `TotalityChecker` so `AtAt` chains and
-//! closed `CASE`-without-`OTHER` constant definitions carry `exact_dom: true`
-//! whenever their finite domain covers the inferred domain shape completely.
+//! Both paths normalize into bounded [`RawConst`] values and flow through one
+//! shared scalarset key-mapping, `Int`-key lifting, and `sym_totality::Shape`
+//! conversion pipeline.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,14 +17,141 @@ use std::sync::Arc;
 use tlx_front::cfg::CfgValue;
 
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
+use crate::builtins::{Builtin as B, Effect};
+use crate::hir::*;
 use crate::optimize::phase::sym_totality::{MvType, Shape};
 use crate::optimize::phase::SymGroupKind;
-use crate::{builtins::Builtin as B, hir::*};
 
-const MAX_EVAL_STEPS: usize = 20_000;
-const MAX_CONST_NODES: usize = 1024;
-const MAX_CONST_DEPTH: usize = 16;
-const MAX_SET_CARD: usize = 256;
+/// Maximum total value nodes allowed in a materialized closed constant.
+pub const MAX_CONST_NODES: usize = 1024;
+/// Maximum nesting depth allowed in a materialized closed constant.
+pub const MAX_CONST_DEPTH: usize = 16;
+/// Maximum cardinality of any set, sequence, record, or function in a closed constant.
+pub const MAX_SET_CARD: usize = 256;
+
+/// Normalized finite closed TLA+ constant value returned by a [`ConstOracle`]
+/// before scalarset key mapping and `Int`-key lifting.
+///
+/// By contract, `1..n`-domain functions (including the empty function) are
+/// represented as [`RawConst::Seq`] and non-empty string-domain functions as
+/// [`RawConst::Record`], matching `tlx-value`'s canonical forms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawConst {
+    Bool(bool),
+    Int(i128),
+    Str(Arc<str>),
+    Model(Arc<str>),
+    Seq(Vec<RawConst>),
+    Set(Vec<RawConst>),
+    Record(BTreeMap<Arc<str>, RawConst>),
+    Fn(Vec<(RawConst, RawConst)>),
+}
+
+/// Bounded constant-expression evaluation oracle passed from `tlx-eval` into
+/// `tlx-sema::optimize` so symmetry certification reuses `Interp::eval`.
+pub trait ConstOracle {
+    /// Evaluate a closed normalized HIR expression into a bounded [`RawConst`].
+    /// Must fail closed (`None`) on open references, volatile/effectful
+    /// operations, evaluation errors, or size/depth/cardinality caps.
+    fn eval_closed(&self, expr: &Expr) -> Option<RawConst>;
+
+    /// True iff `expr` is closed, pure, and evaluates at runtime to a fully
+    /// materialized (non-lazy) value (`Value::is_normal()`), so set-membership
+    /// checks cannot trigger lazy-set runtime errors. Defaults to `false`.
+    fn is_materialized_closed(&self, _expr: &Expr) -> bool {
+        false
+    }
+}
+
+/// One structural navigation step along a TLA+ value path for position-typed
+/// `Int` scalarset leaf collection (shared by `tlx-sema` and `tlx-eval`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PosStep<F = Arc<str>> {
+    SeqIdx(usize),
+    SetElem,
+    FnDom,
+    FnRange,
+    RecField(F),
+}
+
+/// Shared position-path accumulator for collecting `i32` leaf values across
+/// structured TLA+ values (`ConstVal` in `tlx-sema` and `Value` in `tlx-eval`).
+#[derive(Clone, Debug)]
+pub struct IntLeafCollector<F: Ord = Arc<str>> {
+    path: Vec<PosStep<F>>,
+    leaves: BTreeMap<Vec<PosStep<F>>, Vec<Option<i32>>>,
+}
+
+impl<F: Ord> Default for IntLeafCollector<F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<F: Ord> IntLeafCollector<F> {
+    pub fn new() -> Self {
+        Self { path: Vec::new(), leaves: BTreeMap::new() }
+    }
+
+    pub fn into_leaves(self) -> BTreeMap<Vec<PosStep<F>>, Vec<Option<i32>>> {
+        self.leaves
+    }
+}
+
+impl<F: Clone + Ord> IntLeafCollector<F> {
+    pub fn record_int(&mut self, n: Option<i32>) {
+        self.leaves.entry(self.path.clone()).or_default().push(n);
+    }
+
+    pub fn record_non_int(&mut self) {
+        self.leaves.entry(self.path.clone()).or_default().push(None);
+    }
+
+    pub fn with_step(&mut self, step: PosStep<F>, f: impl FnOnce(&mut Self)) {
+        self.path.push(step);
+        f(self);
+        self.path.pop();
+    }
+
+    pub fn visit_seq<'a, T: 'a>(&mut self, items: impl IntoIterator<Item = &'a T>, mut visit: impl FnMut(&'a T, &mut Self)) {
+        for (i, item) in items.into_iter().enumerate() {
+            self.with_step(PosStep::SeqIdx(i), |c| visit(item, c));
+        }
+    }
+
+    pub fn visit_set<'a, T: 'a>(&mut self, items: impl IntoIterator<Item = &'a T>, mut visit: impl FnMut(&'a T, &mut Self)) {
+        self.with_step(PosStep::SetElem, |c| {
+            for item in items {
+                visit(item, c);
+            }
+        });
+    }
+
+    pub fn visit_record<'a, T: 'a>(&mut self, fields: impl IntoIterator<Item = (F, &'a T)>, mut visit: impl FnMut(&'a T, &mut Self)) {
+        for (field, val) in fields {
+            self.with_step(PosStep::RecField(field), |c| visit(val, c));
+        }
+    }
+
+    pub fn visit_fn<'a, K: 'a, V: 'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a K>,
+        vals: impl IntoIterator<Item = &'a V>,
+        mut visit_k: impl FnMut(&'a K, &mut Self),
+        mut visit_v: impl FnMut(&'a V, &mut Self),
+    ) {
+        self.with_step(PosStep::FnDom, |c| {
+            for k in keys {
+                visit_k(k, c);
+            }
+        });
+        self.with_step(PosStep::FnRange, |c| {
+            for v in vals {
+                visit_v(v, c);
+            }
+        });
+    }
+}
 
 /// Canonical closed finite value matching `SubgroupSymRule.ConstVal`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,9 +228,10 @@ impl ConstVal {
     }
 }
 
-/// True iff `e` has no state variables, no primed/action constructs, and no
-/// free locals or free `@`.
-pub(in crate::optimize::phase) fn is_closed_expr(e: &Expr) -> bool {
+/// True iff `e` is a closed, pure, non-volatile normalized HIR expression with
+/// no state variables, no primed/action/temporal constructs, no unexpanded
+/// `Apply`/`Let`/`OpArg`, and no free locals or free `@`.
+pub fn is_closed_expr(e: &Expr) -> bool {
     let mut bound = Vec::new();
     is_closed_rec(e, &mut bound, false)
 }
@@ -111,9 +241,36 @@ fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
         ExprKind::Num(_) | ExprKind::Decimal(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Const(_) | ExprKind::CfgLiteral(_) => {
             true
         }
-        ExprKind::Var(_) | ExprKind::InstVar { .. } | ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => false,
+        ExprKind::Var(_)
+        | ExprKind::InstVar { .. }
+        | ExprKind::Apply { .. }
+        | ExprKind::OpArg(_)
+        | ExprKind::QuantUnbounded { .. }
+        | ExprKind::TemporalQuant { .. }
+        | ExprKind::Let { .. }
+        | ExprKind::BoxAction { .. }
+        | ExprKind::AngleAction { .. }
+        | ExprKind::Fairness { .. } => false,
         ExprKind::Local(l) => bound.contains(l),
         ExprKind::At => allow_at,
+        ExprKind::Lambda { params, body } => {
+            let mark = bound.len();
+            bound.extend(params.iter().copied());
+            let ok = is_closed_rec(body, bound, allow_at);
+            bound.truncate(mark);
+            ok
+        }
+        ExprKind::Choose { vars, set, body } => {
+            let Some(set) = set else { return false };
+            if !is_closed_rec(set, bound, allow_at) {
+                return false;
+            }
+            let mark = bound.len();
+            bound.extend(vars.locals());
+            let ok = is_closed_rec(body, bound, allow_at);
+            bound.truncate(mark);
+            ok
+        }
         ExprKind::Tuple(es) | ExprKind::SetEnum(es) | ExprKind::And(es) | ExprKind::Or(es) => {
             es.iter().all(|x| is_closed_rec(x, bound, allow_at))
         }
@@ -156,7 +313,7 @@ fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
             bound.truncate(mark);
             ok
         }
-        ExprKind::SetMap { expr, bounds } | ExprKind::FnConstruct { bounds, body: expr } => {
+        ExprKind::SetMap { expr, bounds } | ExprKind::FnConstruct { bounds, body: expr } | ExprKind::Quant { bounds, body: expr, .. } => {
             let mark = bound.len();
             for b in bounds {
                 if !is_closed_rec(&b.set, bound, allow_at) {
@@ -169,26 +326,28 @@ fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
             bound.truncate(mark);
             ok
         }
-        ExprKind::Quant { bounds, body, .. } => {
-            let mark = bound.len();
-            for b in bounds {
-                if !is_closed_rec(&b.set, bound, allow_at) {
-                    bound.truncate(mark);
-                    return false;
-                }
-                bound.extend(b.vars.locals());
-            }
-            let ok = is_closed_rec(body, bound, allow_at);
-            bound.truncate(mark);
-            ok
-        }
         ExprKind::Builtin { op, args } => {
-            if matches!(op, B::Prime | B::Unchanged) {
+            if op.metadata().effect != Effect::Pure
+                || op.is_volatile()
+                || matches!(
+                    op,
+                    B::Prime
+                        | B::Unchanged
+                        | B::Enabled
+                        | B::Always
+                        | B::Eventually
+                        | B::LeadsTo
+                        | B::Compose
+                        | B::Assert
+                        | B::AssertError
+                        | B::IOEnv
+                        | B::TLCCache
+                )
+            {
                 return false;
             }
             args.iter().all(|a| is_closed_rec(a, bound, allow_at))
         }
-        _ => false,
     }
 }
 
@@ -200,10 +359,11 @@ pub(in crate::optimize::phase) fn eval_closed_const_lifted<'a, 'c>(
     groups: &'a [GroupInfo],
     all_keys: &'a MovedKeys,
     resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
+    oracle: Option<&dyn ConstOracle>,
     subgroup_generators: Option<&[Vec<Vec<usize>>]>,
     e: &Expr,
 ) -> Option<ConstVal> {
-    let val = eval_closed_const(groups, all_keys, resolve_const, e)?;
+    let val = eval_closed_const(groups, all_keys, resolve_const, oracle, e)?;
     let Some(gens) = subgroup_generators else {
         return Some(val);
     };
@@ -213,60 +373,285 @@ pub(in crate::optimize::phase) fn eval_closed_const_lifted<'a, 'c>(
     Some(lift_int_keys_for_generators(val, groups, gens))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PosStep {
-    SeqIdx(usize),
-    SetElem,
-    FnDom,
-    FnRange,
-    RecField(Arc<str>),
+/// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`],
+/// delegating to `oracle` when provided or falling back to closed literal/`.cfg`
+/// evaluation for oracle-less `tlx-sema` tests.
+pub(in crate::optimize::phase) fn eval_closed_const<'a, 'c>(
+    groups: &'a [GroupInfo],
+    all_keys: &'a MovedKeys,
+    resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
+    oracle: Option<&dyn ConstOracle>,
+    e: &Expr,
+) -> Option<ConstVal> {
+    if !is_closed_expr(e) {
+        return None;
+    }
+    let raw = match oracle {
+        Some(o) => o.eval_closed(e)?,
+        None => {
+            let mut nodes = 0usize;
+            eval_literal_fallback(resolve_const, e, 0, &mut nodes)?
+        }
+    };
+    let mut nodes = 0usize;
+    let val = raw_to_const_val(&raw, groups, all_keys, 0, &mut nodes)?;
+    if val.node_count() > MAX_CONST_NODES || val.depth() > MAX_CONST_DEPTH {
+        return None;
+    }
+    Some(val)
+}
+
+fn charge_node(nodes: &mut usize) -> Option<()> {
+    *nodes = nodes.checked_add(1)?;
+    (*nodes <= MAX_CONST_NODES).then_some(())
+}
+
+/// Small literal/`.cfg`-only fallback used when no `ConstOracle` is supplied
+/// (pure `tlx-sema` unit/integration tests that do not link `tlx-eval`).
+fn eval_literal_fallback<'c>(
+    resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
+    e: &Expr,
+    depth: usize,
+    nodes: &mut usize,
+) -> Option<RawConst> {
+    if depth > MAX_CONST_DEPTH {
+        return None;
+    }
+    match &*e.kind {
+        ExprKind::Bool(b) => {
+            charge_node(nodes)?;
+            Some(RawConst::Bool(*b))
+        }
+        ExprKind::Num(n) => {
+            charge_node(nodes)?;
+            i32::try_from(*n).ok()?;
+            Some(RawConst::Int(*n))
+        }
+        ExprKind::Str(s) => {
+            charge_node(nodes)?;
+            Some(RawConst::Str(s.clone()))
+        }
+        ExprKind::Const(cid) => cfg_to_raw_const(resolve_const(*cid)?, depth, nodes),
+        ExprKind::CfgLiteral(v) => cfg_to_raw_const(v, depth, nodes),
+        ExprKind::Tuple(es) => {
+            if depth >= MAX_CONST_DEPTH || es.len() > MAX_SET_CARD {
+                return None;
+            }
+            charge_node(nodes)?;
+            let xs = es.iter().map(|x| eval_literal_fallback(resolve_const, x, depth + 1, nodes)).collect::<Option<_>>()?;
+            Some(RawConst::Seq(xs))
+        }
+        ExprKind::SetEnum(es) => {
+            if depth >= MAX_CONST_DEPTH || es.len() > MAX_SET_CARD {
+                return None;
+            }
+            charge_node(nodes)?;
+            let xs = es.iter().map(|x| eval_literal_fallback(resolve_const, x, depth + 1, nodes)).collect::<Option<_>>()?;
+            Some(RawConst::Set(xs))
+        }
+        ExprKind::Record(fields) => {
+            if depth >= MAX_CONST_DEPTH || fields.len() > MAX_SET_CARD {
+                return None;
+            }
+            charge_node(nodes)?;
+            if fields.is_empty() {
+                return Some(RawConst::Seq(Vec::new()));
+            }
+            let mut map = BTreeMap::new();
+            for (name, val) in fields {
+                let rv = eval_literal_fallback(resolve_const, val, depth + 1, nodes)?;
+                map.insert(name.clone(), rv);
+            }
+            Some(RawConst::Record(map))
+        }
+        _ => None,
+    }
+}
+
+fn cfg_to_raw_const(v: &CfgValue, depth: usize, nodes: &mut usize) -> Option<RawConst> {
+    if depth > MAX_CONST_DEPTH {
+        return None;
+    }
+    charge_node(nodes)?;
+    match v {
+        CfgValue::Bool(b) => Some(RawConst::Bool(*b)),
+        CfgValue::Int(n) => {
+            i32::try_from(*n).ok()?;
+            Some(RawConst::Int(i128::from(*n)))
+        }
+        CfgValue::Str(s) => Some(RawConst::Str(Arc::from(s.as_str()))),
+        CfgValue::ModelValue(m) => Some(RawConst::Model(Arc::from(m.as_str()))),
+        CfgValue::Tuple(es) => {
+            if depth >= MAX_CONST_DEPTH || es.len() > MAX_SET_CARD {
+                return None;
+            }
+            let xs = es.iter().map(|x| cfg_to_raw_const(x, depth + 1, nodes)).collect::<Option<_>>()?;
+            Some(RawConst::Seq(xs))
+        }
+        CfgValue::Set(es) => {
+            if depth >= MAX_CONST_DEPTH || es.len() > MAX_SET_CARD {
+                return None;
+            }
+            let xs = es.iter().map(|x| cfg_to_raw_const(x, depth + 1, nodes)).collect::<Option<_>>()?;
+            Some(RawConst::Set(xs))
+        }
+    }
+}
+
+fn lookup_key(groups: &[GroupInfo], kind: SymGroupKind, name: &str) -> Option<(usize, usize)> {
+    for (gi, g) in groups.iter().enumerate() {
+        if g.kind == kind {
+            if let Some(pos) = g.keys.iter().position(|k| k.as_ref() == name) {
+                return Some((gi, pos));
+            }
+        }
+    }
+    None
+}
+
+fn map_str_atom(groups: &[GroupInfo], all_keys: &MovedKeys, s: &Arc<str>) -> Option<ConstVal> {
+    if let Some((gi, idx)) = lookup_key(groups, SymGroupKind::Str, s) {
+        Some(ConstVal::Key(gi, idx))
+    } else if all_keys.contains_str(s) {
+        None
+    } else {
+        Some(ConstVal::Atom(AtomKey::Str(s.clone())))
+    }
+}
+
+fn map_model_atom(groups: &[GroupInfo], all_keys: &MovedKeys, m: &Arc<str>) -> Option<ConstVal> {
+    if let Some((gi, idx)) = lookup_key(groups, SymGroupKind::Model, m) {
+        Some(ConstVal::Key(gi, idx))
+    } else if all_keys.contains_model(m) {
+        None
+    } else {
+        Some(ConstVal::Atom(AtomKey::Model(m.clone())))
+    }
+}
+
+const MAX_COMPARABILITY_STEPS: usize = 65_536;
+
+fn all_pairwise_comparable(groups: &[GroupInfo], vals: &[&ConstVal]) -> bool {
+    let mut budget = MAX_COMPARABILITY_STEPS;
+    for i in 0..vals.len() {
+        for j in (i + 1)..vals.len() {
+            if !vals_comparable(groups, vals[i], vals[j], &mut budget) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn raw_to_const_val(raw: &RawConst, groups: &[GroupInfo], all_keys: &MovedKeys, depth: usize, nodes: &mut usize) -> Option<ConstVal> {
+    if depth > MAX_CONST_DEPTH {
+        return None;
+    }
+    charge_node(nodes)?;
+    match raw {
+        RawConst::Bool(b) => Some(ConstVal::Atom(AtomKey::Bool(*b))),
+        RawConst::Int(n) => {
+            i32::try_from(*n).ok()?;
+            Some(ConstVal::Atom(AtomKey::Int(*n)))
+        }
+        RawConst::Str(s) => map_str_atom(groups, all_keys, s),
+        RawConst::Model(m) => map_model_atom(groups, all_keys, m),
+        RawConst::Seq(xs) => {
+            if depth >= MAX_CONST_DEPTH || xs.len() > MAX_SET_CARD {
+                return None;
+            }
+            let out = xs.iter().map(|x| raw_to_const_val(x, groups, all_keys, depth + 1, nodes)).collect::<Option<_>>()?;
+            Some(ConstVal::Seq(out))
+        }
+        RawConst::Set(xs) => {
+            if depth >= MAX_CONST_DEPTH || xs.len() > MAX_SET_CARD {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(xs.len());
+            for x in xs {
+                vals.push(raw_to_const_val(x, groups, all_keys, depth + 1, nodes)?);
+            }
+            let refs: Vec<&ConstVal> = vals.iter().collect();
+            if !all_pairwise_comparable(groups, &refs) {
+                return None;
+            }
+            let set: BTreeSet<ConstVal> = vals.into_iter().collect();
+            Some(ConstVal::Set(set))
+        }
+        RawConst::Record(fields) => {
+            if depth >= MAX_CONST_DEPTH || fields.len() > MAX_SET_CARD {
+                return None;
+            }
+            if fields.is_empty() {
+                return Some(ConstVal::Seq(Vec::new()));
+            }
+            let mut map = BTreeMap::new();
+            for (name, val) in fields {
+                charge_node(nodes)?;
+                let k = map_str_atom(groups, all_keys, name)?;
+                let v = raw_to_const_val(val, groups, all_keys, depth + 1, nodes)?;
+                if map.insert(k, v).is_some() {
+                    return None;
+                }
+            }
+            Some(ConstVal::Fn(map))
+        }
+        RawConst::Fn(pairs) => {
+            if depth >= MAX_CONST_DEPTH || pairs.len() > MAX_SET_CARD {
+                return None;
+            }
+            if pairs.is_empty() {
+                return Some(ConstVal::Seq(Vec::new()));
+            }
+            let mut converted = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let vk = raw_to_const_val(k, groups, all_keys, depth + 1, nodes)?;
+                let vv = raw_to_const_val(v, groups, all_keys, depth + 1, nodes)?;
+                converted.push((vk, vv));
+            }
+            let key_refs: Vec<&ConstVal> = converted.iter().map(|(k, _)| k).collect();
+            if !all_pairwise_comparable(groups, &key_refs) {
+                return None;
+            }
+            let mut map = BTreeMap::new();
+            for (k, v) in converted {
+                if map.insert(k, v).is_some() {
+                    return None;
+                }
+            }
+            // Normalize `1..=n` integer-domain functions to canonical `Seq` even
+            // if a custom `ConstOracle` returned `RawConst::Fn` for one.
+            let is_one_to_n = map.keys().enumerate().all(|(i, k)| matches!(k, ConstVal::Atom(AtomKey::Int(n)) if *n == (i as i128) + 1));
+            if is_one_to_n {
+                let seq = map.into_values().collect();
+                return Some(ConstVal::Seq(seq));
+            }
+            Some(ConstVal::Fn(map))
+        }
+    }
 }
 
 fn is_record_map(m: &BTreeMap<ConstVal, ConstVal>) -> bool {
     !m.is_empty() && m.keys().all(|k| matches!(k, ConstVal::Atom(AtomKey::Str(_))))
 }
 
-fn collect_pos_leaves(val: &ConstVal, path: &mut Vec<PosStep>, out: &mut BTreeMap<Vec<PosStep>, Vec<Option<i32>>>) {
+fn collect_pos_leaves(val: &ConstVal, out: &mut IntLeafCollector<Arc<str>>) {
     match val {
-        ConstVal::Atom(AtomKey::Int(n)) => {
-            out.entry(path.clone()).or_default().push(i32::try_from(*n).ok());
-        }
-        ConstVal::Atom(_) | ConstVal::Key(_, _) => {
-            out.entry(path.clone()).or_default().push(None);
-        }
-        ConstVal::Seq(xs) => {
-            for (i, x) in xs.iter().enumerate() {
-                path.push(PosStep::SeqIdx(i));
-                collect_pos_leaves(x, path, out);
-                path.pop();
-            }
-        }
-        ConstVal::Set(xs) => {
-            path.push(PosStep::SetElem);
-            for x in xs {
-                collect_pos_leaves(x, path, out);
-            }
-            path.pop();
-        }
+        ConstVal::Atom(AtomKey::Int(n)) => out.record_int(i32::try_from(*n).ok()),
+        ConstVal::Atom(_) | ConstVal::Key(_, _) => out.record_non_int(),
+        ConstVal::Seq(xs) => out.visit_seq(xs, collect_pos_leaves),
+        ConstVal::Set(xs) => out.visit_set(xs, collect_pos_leaves),
         ConstVal::Fn(map) => {
             if is_record_map(map) {
-                for (k, v) in map {
-                    let ConstVal::Atom(AtomKey::Str(f)) = k else { unreachable!() };
-                    path.push(PosStep::RecField(f.clone()));
-                    collect_pos_leaves(v, path, out);
-                    path.pop();
-                }
+                out.visit_record(
+                    map.iter().map(|(k, v)| {
+                        let ConstVal::Atom(AtomKey::Str(f)) = k else { unreachable!() };
+                        (f.clone(), v)
+                    }),
+                    collect_pos_leaves,
+                );
             } else {
-                path.push(PosStep::FnDom);
-                for k in map.keys() {
-                    collect_pos_leaves(k, path, out);
-                }
-                path.pop();
-                path.push(PosStep::FnRange);
-                for v in map.values() {
-                    collect_pos_leaves(v, path, out);
-                }
-                path.pop();
+                out.visit_fn(map.keys(), map.values(), collect_pos_leaves, collect_pos_leaves);
             }
         }
     }
@@ -346,12 +731,11 @@ fn apply_int_lift(val: &ConstVal, path: &mut Vec<PosStep>, lifts: &BTreeMap<Vec<
     }
 }
 
-fn lift_int_keys_for_generators(val: ConstVal, groups: &[GroupInfo], gens: &[Vec<Vec<usize>>]) -> ConstVal {
-    let mut leaves: BTreeMap<Vec<PosStep>, Vec<Option<i32>>> = BTreeMap::new();
-    let mut path = Vec::new();
-    collect_pos_leaves(&val, &mut path, &mut leaves);
+fn lift_int_leaves(val: &ConstVal, groups: &[GroupInfo], gens: &[Vec<Vec<usize>>]) -> Option<ConstVal> {
+    let mut collector = IntLeafCollector::new();
+    collect_pos_leaves(val, &mut collector);
     let mut lifts: BTreeMap<Vec<PosStep>, usize> = BTreeMap::new();
-    for (pos, vals) in leaves {
+    for (pos, vals) in collector.into_leaves() {
         let Some(ints) = vals.into_iter().collect::<Option<Vec<i32>>>() else { continue };
         if ints.is_empty() {
             continue;
@@ -371,979 +755,143 @@ fn lift_int_keys_for_generators(val: ConstVal, groups: &[GroupInfo], gens: &[Vec
         }
     }
     if lifts.is_empty() {
-        return val;
-    }
-    let lifted = apply_int_lift(&val, &mut Vec::new(), &lifts, groups);
-    if gens.iter().all(|g| lifted.fixed_by(g)) {
-        lifted
-    } else {
-        val
-    }
-}
-
-/// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`].
-/// Fails closed (`None`) on any open reference, unsupported construct, type
-/// mismatch, arithmetic overflow, ambiguous `CASE`, or size/step budget limit.
-pub(in crate::optimize::phase) fn eval_closed_const<'a, 'c>(
-    groups: &'a [GroupInfo],
-    all_keys: &'a MovedKeys,
-    resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
-    e: &Expr,
-) -> Option<ConstVal> {
-    if !is_closed_expr(e) {
         return None;
     }
-    let mut ev = ConstEval { groups, all_keys, resolve_const, locals: Vec::new(), at_stack: Vec::new(), steps: MAX_EVAL_STEPS };
-    let val = ev.eval(e)?;
-    if val.node_count() > MAX_CONST_NODES || val.depth() > MAX_CONST_DEPTH {
-        return None;
-    }
-    Some(val)
+    let lifted = apply_int_lift(val, &mut Vec::new(), &lifts, groups);
+    gens.iter().all(|g| lifted.fixed_by(g)).then_some(lifted)
 }
 
-struct ConstEval<'a, 'b, 'c> {
-    groups: &'a [GroupInfo],
-    all_keys: &'a MovedKeys,
-    resolve_const: &'b dyn Fn(ConstId) -> Option<&'c CfgValue>,
-    locals: Vec<(LocalId, ConstVal)>,
-    at_stack: Vec<ConstVal>,
-    steps: usize,
+fn matches_one_to_n_int_group(len: usize, groups: &[GroupInfo]) -> bool {
+    let Ok(n) = i32::try_from(len) else { return false };
+    if n < 2 {
+        return false;
+    }
+    groups.iter().any(|g| {
+        g.kind == SymGroupKind::Int && g.int_key_set.len() == len && g.int_key_set.first() == Some(&1) && g.int_key_set.last() == Some(&n)
+    })
 }
 
-impl ConstEval<'_, '_, '_> {
-    fn tick(&mut self) -> Option<()> {
-        self.steps = self.steps.checked_sub(1)?;
-        Some(())
-    }
-
-    fn lookup_key(&self, kind: SymGroupKind, name: &str) -> Option<(usize, usize)> {
-        for (gi, g) in self.groups.iter().enumerate() {
-            if g.kind == kind {
-                if let Some(pos) = g.keys.iter().position(|k| k.as_ref() == name) {
-                    return Some((gi, pos));
-                }
+/// Expand any non-constant `ConstVal::Seq` whose `1..=n` domain coincides with
+/// a `SymGroupKind::Int` group back into `ConstVal::Fn` with explicit `1..=n`
+/// integer keys so `lift_int_leaves` can lift both domain and range uniformly
+/// regardless of whether the spec wrote `1 :> 2 @@ ...`, `[i \in Node |-> ...]`,
+/// or `<<2, 3, ...>>`.
+fn expand_int_group_seqs(val: &ConstVal, groups: &[GroupInfo]) -> (ConstVal, bool) {
+    match val {
+        ConstVal::Atom(_) | ConstVal::Key(_, _) => (val.clone(), false),
+        ConstVal::Seq(xs) => {
+            let mut any_child = false;
+            let mut elems = Vec::with_capacity(xs.len());
+            for x in xs {
+                let (ex, ch) = expand_int_group_seqs(x, groups);
+                any_child |= ch;
+                elems.push(ex);
+            }
+            let non_const = elems.first().is_some_and(|first| elems.iter().any(|e| e != first));
+            if non_const && matches_one_to_n_int_group(elems.len(), groups) {
+                let map = elems.into_iter().enumerate().map(|(i, v)| (ConstVal::Atom(AtomKey::Int((i + 1) as i128)), v)).collect();
+                (ConstVal::Fn(map), true)
+            } else {
+                (ConstVal::Seq(elems), any_child)
             }
         }
-        None
-    }
-
-    fn eval_cfg(&mut self, v: &CfgValue) -> Option<ConstVal> {
-        self.tick()?;
-        match v {
-            CfgValue::Int(n) => Some(ConstVal::Atom(AtomKey::Int(i128::from(*n)))),
-            CfgValue::Bool(b) => Some(ConstVal::Atom(AtomKey::Bool(*b))),
-            CfgValue::Str(s) => {
-                if let Some((gi, idx)) = self.lookup_key(SymGroupKind::Str, s.as_str()) {
-                    Some(ConstVal::Key(gi, idx))
-                } else if self.all_keys.contains_str(s.as_str()) {
-                    None
-                } else {
-                    Some(ConstVal::Atom(AtomKey::Str(Arc::from(s.as_str()))))
-                }
+        ConstVal::Set(xs) => {
+            let mut any_child = false;
+            let mut out = BTreeSet::new();
+            for x in xs {
+                let (ex, ch) = expand_int_group_seqs(x, groups);
+                any_child |= ch;
+                out.insert(ex);
             }
-            CfgValue::ModelValue(m) => {
-                if let Some((gi, idx)) = self.lookup_key(SymGroupKind::Model, m.as_str()) {
-                    Some(ConstVal::Key(gi, idx))
-                } else if self.all_keys.contains_model(m.as_str()) {
-                    None
-                } else {
-                    Some(ConstVal::Atom(AtomKey::Model(Arc::from(m.as_str()))))
-                }
+            (ConstVal::Set(out), any_child)
+        }
+        ConstVal::Fn(map) => {
+            let mut any_child = false;
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let (ek, ck) = expand_int_group_seqs(k, groups);
+                let (ev, cv) = expand_int_group_seqs(v, groups);
+                any_child |= ck || cv;
+                out.insert(ek, ev);
             }
-            CfgValue::Tuple(es) => {
-                let xs: Vec<_> = es.iter().map(|x| self.eval_cfg(x)).collect::<Option<_>>()?;
-                Some(ConstVal::Seq(xs))
-            }
-            CfgValue::Set(es) => {
-                if es.len() > MAX_SET_CARD {
-                    return None;
-                }
-                let mut set = BTreeSet::new();
-                for x in es {
-                    let vx = self.eval_cfg(x)?;
-                    self.insert_checked(&mut set, vx)?;
-                }
-                Some(ConstVal::Set(set))
-            }
+            (ConstVal::Fn(out), any_child)
         }
     }
+}
 
-    fn insert_checked(&self, set: &mut BTreeSet<ConstVal>, v: ConstVal) -> Option<()> {
-        if set.len() >= MAX_SET_CARD {
-            return None;
-        }
-        if let Some(first) = set.first() {
-            if !self.vals_comparable(first, &v) {
-                return None;
-            }
-        }
-        // Check structural equality (handles Seq vs 1..n Fn) before inserting.
-        for existing in set.iter() {
-            if self.vals_eq(existing, &v)? {
-                return Some(());
-            }
-        }
-        set.insert(v);
-        Some(())
+fn lift_int_keys_for_generators(val: ConstVal, groups: &[GroupInfo], gens: &[Vec<Vec<usize>>]) -> ConstVal {
+    if let Some(lifted) = lift_int_leaves(&val, groups, gens) {
+        return lifted;
     }
-
-    fn eval(&mut self, e: &Expr) -> Option<ConstVal> {
-        self.tick()?;
-        match &*e.kind {
-            ExprKind::Num(n) => {
-                i32::try_from(*n).ok()?;
-                Some(ConstVal::Atom(AtomKey::Int(*n)))
-            }
-            ExprKind::Bool(b) => Some(ConstVal::Atom(AtomKey::Bool(*b))),
-            ExprKind::Str(s) => {
-                if let Some((gi, idx)) = self.lookup_key(SymGroupKind::Str, s) {
-                    Some(ConstVal::Key(gi, idx))
-                } else if self.all_keys.contains_str(s) {
-                    None
-                } else {
-                    Some(ConstVal::Atom(AtomKey::Str(s.clone())))
-                }
-            }
-            ExprKind::Decimal(d) => Some(ConstVal::Atom(AtomKey::Decimal(d.clone()))),
-            ExprKind::Const(cid) => {
-                let v = (self.resolve_const)(*cid)?;
-                self.eval_cfg(v)
-            }
-            ExprKind::CfgLiteral(v) => self.eval_cfg(v),
-            ExprKind::Local(l) => self.locals.iter().rev().find(|(id, _)| id == l).map(|(_, v)| v.clone()),
-            ExprKind::At => self.at_stack.last().cloned(),
-            ExprKind::Tuple(es) => {
-                let xs: Vec<_> = es.iter().map(|x| self.eval(x)).collect::<Option<_>>()?;
-                Some(ConstVal::Seq(xs))
-            }
-            ExprKind::SetEnum(es) => {
-                if es.len() > MAX_SET_CARD {
-                    return None;
-                }
-                let mut set = BTreeSet::new();
-                for x in es {
-                    let vx = self.eval(x)?;
-                    self.insert_checked(&mut set, vx)?;
-                }
-                Some(ConstVal::Set(set))
-            }
-            ExprKind::Record(fields) => {
-                let mut map = BTreeMap::new();
-                for (name, val) in fields {
-                    if self.all_keys.contains_str(name) {
-                        return None;
-                    }
-                    let v = self.eval(val)?;
-                    map.insert(ConstVal::Atom(AtomKey::Str(name.clone())), v);
-                }
-                Some(ConstVal::Fn(map))
-            }
-            ExprKind::Field { record, field } => {
-                if self.all_keys.contains_str(field) {
-                    return None;
-                }
-                let rec = self.eval(record)?;
-                let ConstVal::Fn(map) = rec else { return None };
-                map.get(&ConstVal::Atom(AtomKey::Str(field.clone()))).cloned()
-            }
-            ExprKind::FnApp { func, args } => {
-                let f = self.eval(func)?;
-                let arg = if args.len() == 1 {
-                    self.eval(&args[0])?
-                } else {
-                    let items: Vec<_> = args.iter().map(|a| self.eval(a)).collect::<Option<_>>()?;
-                    ConstVal::Seq(items)
-                };
-                self.apply_fn(&f, &arg)
-            }
-            ExprKind::FnConstruct { bounds, body } => self.eval_fn_construct(bounds, body),
-            ExprKind::SetFilter { bound, pred } => {
-                let ConstVal::Set(dom) = self.eval(&bound.set)? else { return None };
-                let mut out = BTreeSet::new();
-                for elem in dom {
-                    let mark = self.locals.len();
-                    if !self.bind_vars(&bound.vars, &elem) {
-                        self.locals.truncate(mark);
-                        return None;
-                    }
-                    let keep = self.eval_bool(pred);
-                    self.locals.truncate(mark);
-                    if keep? {
-                        out.insert(elem);
-                    }
-                }
-                Some(ConstVal::Set(out))
-            }
-            ExprKind::SetMap { expr, bounds } => self.eval_set_map(expr, bounds),
-            ExprKind::Except { base, updates } => {
-                let mut cur = self.eval(base)?;
-                for (path, value) in updates {
-                    cur = self.apply_except(cur, path, value)?;
-                }
-                Some(cur)
-            }
-            ExprKind::If { cond, then, els } => {
-                if self.eval_bool(cond)? {
-                    self.eval(then)
-                } else {
-                    self.eval(els)
-                }
-            }
-            ExprKind::Case { arms, other } => {
-                let mut matched: Option<&Expr> = None;
-                for (cond, body) in arms {
-                    if self.eval_bool(cond)? {
-                        // TLA+ CASE is non-deterministic when two guards hold; fail closed.
-                        if matched.is_some() {
-                            return None;
-                        }
-                        matched = Some(body);
-                    }
-                }
-                if let Some(body) = matched {
-                    self.eval(body)
-                } else {
-                    self.eval(other.as_ref()?)
-                }
-            }
-            ExprKind::And(es) => {
-                for x in es {
-                    if !self.eval_bool(x)? {
-                        return Some(ConstVal::Atom(AtomKey::Bool(false)));
-                    }
-                }
-                Some(ConstVal::Atom(AtomKey::Bool(true)))
-            }
-            ExprKind::Or(es) => {
-                for x in es {
-                    if self.eval_bool(x)? {
-                        return Some(ConstVal::Atom(AtomKey::Bool(true)));
-                    }
-                }
-                Some(ConstVal::Atom(AtomKey::Bool(false)))
-            }
-            ExprKind::Quant { kind, bounds, body } => {
-                let b = self.eval_quant(*kind, bounds, body)?;
-                Some(ConstVal::Atom(AtomKey::Bool(b)))
-            }
-            ExprKind::Builtin { op, args } => self.eval_builtin(*op, args),
-            _ => None,
+    let (expanded, changed) = expand_int_group_seqs(&val, groups);
+    if changed {
+        if let Some(lifted) = lift_int_leaves(&expanded, groups, gens) {
+            return lifted;
         }
     }
+    val
+}
 
-    fn eval_bool(&mut self, e: &Expr) -> Option<bool> {
-        match self.eval(e)? {
-            ConstVal::Atom(AtomKey::Bool(b)) => Some(b),
-            _ => None,
-        }
+fn key_mv_type(groups: &[GroupInfo], g: usize, i: usize) -> Option<MvType> {
+    let info = groups.get(g)?;
+    match info.kind {
+        SymGroupKind::Model => Some(MvType::of_name(info.keys.get(i)?)),
+        SymGroupKind::Str | SymGroupKind::Int => None,
     }
+}
 
-    fn eval_int(&mut self, e: &Expr) -> Option<i32> {
-        match self.eval(e)? {
-            ConstVal::Atom(AtomKey::Int(n)) => i32::try_from(n).ok(),
-            _ => None,
-        }
+fn vals_comparable(groups: &[GroupInfo], a: &ConstVal, b: &ConstVal, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
     }
-
-    fn bind_vars(&mut self, vars: &BoundVars, elem: &ConstVal) -> bool {
-        match vars {
-            BoundVars::Many(ids) if ids.len() == 1 => {
-                self.locals.push((ids[0], elem.clone()));
-                true
+    *budget -= 1;
+    match (a, b) {
+        (ConstVal::Atom(AtomKey::Int(_)), ConstVal::Atom(AtomKey::Int(_)))
+        | (ConstVal::Atom(AtomKey::Bool(_)), ConstVal::Atom(AtomKey::Bool(_)))
+        | (ConstVal::Atom(AtomKey::Decimal(_)), ConstVal::Atom(AtomKey::Decimal(_)))
+        | (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Atom(AtomKey::Str(_))) => true,
+        (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Key(g, _)) | (ConstVal::Key(g, _), ConstVal::Atom(AtomKey::Str(_))) => {
+            groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Str)
+        }
+        (ConstVal::Key(g1, i1), ConstVal::Key(g2, i2)) => match (groups.get(*g1).map(|g| g.kind), groups.get(*g2).map(|g| g.kind)) {
+            (Some(SymGroupKind::Int), Some(SymGroupKind::Int)) => g1 == g2,
+            (Some(SymGroupKind::Str), Some(SymGroupKind::Str)) => true,
+            (Some(SymGroupKind::Model), Some(SymGroupKind::Model)) => {
+                mv_types_comparable(key_mv_type(groups, *g1, *i1), key_mv_type(groups, *g2, *i2))
             }
-            BoundVars::Tuple(ids) => {
-                let ConstVal::Seq(parts) = elem else { return false };
-                if parts.len() != ids.len() {
-                    return false;
-                }
-                for (&id, part) in ids.iter().zip(parts) {
-                    self.locals.push((id, part.clone()));
-                }
-                true
-            }
+            (Some(SymGroupKind::Model), Some(SymGroupKind::Str)) => key_mv_type(groups, *g1, *i1) == Some(MvType::Untyped),
+            (Some(SymGroupKind::Str), Some(SymGroupKind::Model)) => key_mv_type(groups, *g2, *i2) == Some(MvType::Untyped),
             _ => false,
-        }
-    }
-
-    fn eval_quant(&mut self, kind: QuantKind, bounds: &[Bound], body: &Expr) -> Option<bool> {
-        if bounds.is_empty() {
-            return self.eval_bool(body);
-        }
-        let b = &bounds[0];
-        let rest = &bounds[1..];
-        let ConstVal::Set(dom) = self.eval(&b.set)? else { return None };
-        match &b.vars {
-            BoundVars::Many(ids) => self.eval_quant_many(kind, ids, &dom, rest, body),
-            BoundVars::Tuple(_) => {
-                for elem in &dom {
-                    let mark = self.locals.len();
-                    if !self.bind_vars(&b.vars, elem) {
-                        self.locals.truncate(mark);
-                        return None;
-                    }
-                    let r = self.eval_quant(kind, rest, body);
-                    self.locals.truncate(mark);
-                    match (kind, r?) {
-                        (QuantKind::Forall, false) => return Some(false),
-                        (QuantKind::Exists, true) => return Some(true),
-                        _ => {}
-                    }
+        },
+        (ConstVal::Atom(AtomKey::Model(m)), other) | (other, ConstVal::Atom(AtomKey::Model(m))) => {
+            let mt = MvType::of_name(m);
+            match other {
+                ConstVal::Atom(AtomKey::Model(m2)) => mv_types_comparable(Some(mt), Some(MvType::of_name(m2))),
+                ConstVal::Key(g, i) if groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Model) => {
+                    mv_types_comparable(Some(mt), key_mv_type(groups, *g, *i))
                 }
-                Some(kind == QuantKind::Forall)
+                _ => mt == MvType::Untyped,
             }
         }
-    }
-
-    fn eval_quant_many(&mut self, kind: QuantKind, ids: &[LocalId], dom: &BTreeSet<ConstVal>, rest: &[Bound], body: &Expr) -> Option<bool> {
-        let Some((&first, tail)) = ids.split_first() else {
-            return self.eval_quant(kind, rest, body);
-        };
-        for elem in dom {
-            self.locals.push((first, elem.clone()));
-            let r = self.eval_quant_many(kind, tail, dom, rest, body);
-            self.locals.pop();
-            match (kind, r?) {
-                (QuantKind::Forall, false) => return Some(false),
-                (QuantKind::Exists, true) => return Some(true),
-                _ => {}
-            }
+        (ConstVal::Key(g, i), _) | (_, ConstVal::Key(g, i)) if groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Model) => {
+            key_mv_type(groups, *g, *i) == Some(MvType::Untyped)
         }
-        Some(kind == QuantKind::Forall)
-    }
-
-    fn eval_set_map(&mut self, expr: &Expr, bounds: &[Bound]) -> Option<ConstVal> {
-        let mut out = BTreeSet::new();
-        self.eval_set_map_rec(expr, bounds, &mut out)?;
-        Some(ConstVal::Set(out))
-    }
-
-    fn eval_set_map_rec(&mut self, expr: &Expr, bounds: &[Bound], out: &mut BTreeSet<ConstVal>) -> Option<()> {
-        if bounds.is_empty() {
-            let v = self.eval(expr)?;
-            return self.insert_checked(out, v);
+        (ConstVal::Seq(xs), ConstVal::Seq(ys)) => {
+            xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| vals_comparable(groups, x, y, budget))
         }
-        let b = &bounds[0];
-        let rest = &bounds[1..];
-        let ConstVal::Set(dom) = self.eval(&b.set)? else { return None };
-        match &b.vars {
-            BoundVars::Many(ids) => self.eval_set_map_many(ids, &dom, rest, expr, out),
-            BoundVars::Tuple(_) => {
-                for elem in &dom {
-                    let mark = self.locals.len();
-                    if !self.bind_vars(&b.vars, elem) {
-                        self.locals.truncate(mark);
-                        return None;
-                    }
-                    let r = self.eval_set_map_rec(expr, rest, out);
-                    self.locals.truncate(mark);
-                    r?;
-                }
-                Some(())
-            }
+        (ConstVal::Set(xs), ConstVal::Set(ys)) => xs.iter().all(|x| ys.iter().all(|y| vals_comparable(groups, x, y, budget))),
+        (ConstVal::Fn(mx), ConstVal::Fn(my)) => {
+            mx.keys().all(|kx| my.keys().all(|ky| vals_comparable(groups, kx, ky, budget)))
+                && mx.iter().all(|(kx, vx)| my.get(kx).is_none_or(|vy| vals_comparable(groups, vx, vy, budget)))
         }
-    }
-
-    fn eval_set_map_many(
-        &mut self,
-        ids: &[LocalId],
-        dom: &BTreeSet<ConstVal>,
-        rest: &[Bound],
-        expr: &Expr,
-        out: &mut BTreeSet<ConstVal>,
-    ) -> Option<()> {
-        let Some((&first, tail)) = ids.split_first() else {
-            return self.eval_set_map_rec(expr, rest, out);
-        };
-        for elem in dom {
-            self.locals.push((first, elem.clone()));
-            let r = self.eval_set_map_many(tail, dom, rest, expr, out);
-            self.locals.pop();
-            r?;
+        (ConstVal::Seq(xs), ConstVal::Fn(m)) | (ConstVal::Fn(m), ConstVal::Seq(xs)) => {
+            let int_sample = ConstVal::Atom(AtomKey::Int(1));
+            m.keys().all(|k| vals_comparable(groups, &int_sample, k, budget))
+                && xs.iter().enumerate().all(|(i, vx)| {
+                    m.get(&ConstVal::Atom(AtomKey::Int((i + 1) as i128))).is_none_or(|vy| vals_comparable(groups, vx, vy, budget))
+                })
         }
-        Some(())
-    }
-
-    fn eval_fn_construct(&mut self, bounds: &[Bound], body: &Expr) -> Option<ConstVal> {
-        let total_slots: usize = bounds
-            .iter()
-            .map(|b| match &b.vars {
-                BoundVars::Many(ids) => ids.len(),
-                BoundVars::Tuple(_) => 1,
-            })
-            .sum();
-        if total_slots == 0 {
-            return None;
-        }
-        let mut map = BTreeMap::new();
-        let mut key_parts = Vec::with_capacity(total_slots);
-        self.eval_fn_construct_rec(bounds, body, total_slots, &mut key_parts, &mut map)?;
-        Some(ConstVal::Fn(map))
-    }
-
-    fn eval_fn_construct_rec(
-        &mut self,
-        bounds: &[Bound],
-        body: &Expr,
-        total_slots: usize,
-        key_parts: &mut Vec<ConstVal>,
-        out: &mut BTreeMap<ConstVal, ConstVal>,
-    ) -> Option<()> {
-        if bounds.is_empty() {
-            if out.len() >= MAX_SET_CARD {
-                return None;
-            }
-            let key = if total_slots == 1 { key_parts[0].clone() } else { ConstVal::Seq(key_parts.clone()) };
-            if let Some(first_key) = out.keys().next() {
-                if !self.vals_comparable(first_key, &key) {
-                    return None;
-                }
-            }
-            let val = self.eval(body)?;
-            out.insert(key, val);
-            return Some(());
-        }
-        let b = &bounds[0];
-        let rest = &bounds[1..];
-        let ConstVal::Set(dom) = self.eval(&b.set)? else { return None };
-        match &b.vars {
-            BoundVars::Many(ids) => self.eval_fn_construct_many(ids, &dom, rest, body, total_slots, key_parts, out),
-            BoundVars::Tuple(_) => {
-                for elem in &dom {
-                    let mark = self.locals.len();
-                    if !self.bind_vars(&b.vars, elem) {
-                        self.locals.truncate(mark);
-                        return None;
-                    }
-                    key_parts.push(elem.clone());
-                    let r = self.eval_fn_construct_rec(rest, body, total_slots, key_parts, out);
-                    key_parts.pop();
-                    self.locals.truncate(mark);
-                    r?;
-                }
-                Some(())
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_fn_construct_many(
-        &mut self,
-        ids: &[LocalId],
-        dom: &BTreeSet<ConstVal>,
-        rest: &[Bound],
-        body: &Expr,
-        total_slots: usize,
-        key_parts: &mut Vec<ConstVal>,
-        out: &mut BTreeMap<ConstVal, ConstVal>,
-    ) -> Option<()> {
-        let Some((&first, tail)) = ids.split_first() else {
-            return self.eval_fn_construct_rec(rest, body, total_slots, key_parts, out);
-        };
-        for elem in dom {
-            self.locals.push((first, elem.clone()));
-            key_parts.push(elem.clone());
-            let r = self.eval_fn_construct_many(tail, dom, rest, body, total_slots, key_parts, out);
-            key_parts.pop();
-            self.locals.pop();
-            r?;
-        }
-        Some(())
-    }
-
-    fn apply_fn(&self, f: &ConstVal, arg: &ConstVal) -> Option<ConstVal> {
-        match f {
-            ConstVal::Fn(map) => {
-                for (k, v) in map {
-                    if self.vals_eq(k, arg)? {
-                        return Some(v.clone());
-                    }
-                }
-                None
-            }
-            ConstVal::Seq(xs) => {
-                let ConstVal::Atom(AtomKey::Int(n)) = arg else { return None };
-                let idx = usize::try_from(*n).ok()?;
-                if idx == 0 || idx > xs.len() {
-                    return None;
-                }
-                Some(xs[idx - 1].clone())
-            }
-            _ => None,
-        }
-    }
-
-    fn apply_except(&mut self, cur: ConstVal, path: &[ExceptKey], rhs: &Expr) -> Option<ConstVal> {
-        let Some((first, rest)) = path.split_first() else {
-            self.at_stack.push(cur);
-            let res = self.eval(rhs);
-            self.at_stack.pop();
-            return res;
-        };
-        let key = match first {
-            ExceptKey::Field(name) => {
-                if self.all_keys.contains_str(name) {
-                    return None;
-                }
-                ConstVal::Atom(AtomKey::Str(name.clone()))
-            }
-            ExceptKey::Index(ixs) => {
-                if ixs.len() == 1 {
-                    self.eval(&ixs[0])?
-                } else {
-                    let items: Vec<_> = ixs.iter().map(|x| self.eval(x)).collect::<Option<_>>()?;
-                    ConstVal::Seq(items)
-                }
-            }
-        };
-        match cur {
-            ConstVal::Fn(mut map) => {
-                let found = map.keys().find(|k| self.vals_eq(k, &key) == Some(true)).cloned();
-                let Some(existing_key) = found else {
-                    // Key outside domain: verify comparability and leave unchanged.
-                    if let Some(first_k) = map.keys().next() {
-                        if !self.vals_comparable(first_k, &key) {
-                            return None;
-                        }
-                    }
-                    return Some(ConstVal::Fn(map));
-                };
-                let old = map.remove(&existing_key)?;
-                let updated = self.apply_except(old, rest, rhs)?;
-                map.insert(existing_key, updated);
-                Some(ConstVal::Fn(map))
-            }
-            ConstVal::Seq(mut xs) => {
-                let ConstVal::Atom(AtomKey::Int(n)) = key else { return None };
-                if let Ok(idx) = usize::try_from(n) {
-                    if (1..=xs.len()).contains(&idx) {
-                        let old = xs[idx - 1].clone();
-                        xs[idx - 1] = self.apply_except(old, rest, rhs)?;
-                    }
-                }
-                Some(ConstVal::Seq(xs))
-            }
-            _ => None,
-        }
-    }
-
-    fn as_fn_map(&self, v: ConstVal) -> Option<BTreeMap<ConstVal, ConstVal>> {
-        match v {
-            ConstVal::Fn(m) => Some(m),
-            ConstVal::Seq(xs) => {
-                let mut m = BTreeMap::new();
-                for (i, x) in xs.into_iter().enumerate() {
-                    m.insert(ConstVal::Atom(AtomKey::Int((i + 1) as i128)), x);
-                }
-                Some(m)
-            }
-            _ => None,
-        }
-    }
-
-    fn eval_builtin(&mut self, op: B, args: &[Expr]) -> Option<ConstVal> {
-        match (op, args) {
-            (B::TLCEval, [a]) => self.eval(a),
-            (B::Boolean, []) => {
-                let set = BTreeSet::from([ConstVal::Atom(AtomKey::Bool(false)), ConstVal::Atom(AtomKey::Bool(true))]);
-                Some(ConstVal::Set(set))
-            }
-            (B::Not, [a]) => Some(ConstVal::Atom(AtomKey::Bool(!self.eval_bool(a)?))),
-            (B::Implies, [a, b]) => {
-                let pa = self.eval_bool(a)?;
-                Some(ConstVal::Atom(AtomKey::Bool(!pa || self.eval_bool(b)?)))
-            }
-            (B::Equiv, [a, b]) => Some(ConstVal::Atom(AtomKey::Bool(self.eval_bool(a)? == self.eval_bool(b)?))),
-            (B::Eq, [a, b]) => {
-                let va = self.eval(a)?;
-                let vb = self.eval(b)?;
-                Some(ConstVal::Atom(AtomKey::Bool(self.vals_eq(&va, &vb)?)))
-            }
-            (B::Neq, [a, b]) => {
-                let va = self.eval(a)?;
-                let vb = self.eval(b)?;
-                Some(ConstVal::Atom(AtomKey::Bool(!self.vals_eq(&va, &vb)?)))
-            }
-            (B::In, [a, s]) => {
-                let va = self.eval(a)?;
-                let ConstVal::Set(set) = self.eval(s)? else { return None };
-                for elem in &set {
-                    if self.vals_eq(&va, elem)? {
-                        return Some(ConstVal::Atom(AtomKey::Bool(true)));
-                    }
-                }
-                Some(ConstVal::Atom(AtomKey::Bool(false)))
-            }
-            (B::NotIn, [a, s]) => {
-                let va = self.eval(a)?;
-                let ConstVal::Set(set) = self.eval(s)? else { return None };
-                for elem in &set {
-                    if self.vals_eq(&va, elem)? {
-                        return Some(ConstVal::Atom(AtomKey::Bool(false)));
-                    }
-                }
-                Some(ConstVal::Atom(AtomKey::Bool(true)))
-            }
-            (B::SubsetEq, [a, b]) => {
-                let ConstVal::Set(sa) = self.eval(a)? else { return None };
-                let ConstVal::Set(sb) = self.eval(b)? else { return None };
-                for x in &sa {
-                    let mut found = false;
-                    for y in &sb {
-                        if self.vals_eq(x, y)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        return Some(ConstVal::Atom(AtomKey::Bool(false)));
-                    }
-                }
-                Some(ConstVal::Atom(AtomKey::Bool(true)))
-            }
-            (B::ColonGt, [k, v]) => {
-                let vk = self.eval(k)?;
-                let vv = self.eval(v)?;
-                let mut map = BTreeMap::new();
-                map.insert(vk, vv);
-                Some(ConstVal::Fn(map))
-            }
-            (B::AtAt, [f, g]) => {
-                let vf = self.eval(f)?;
-                let vg = self.eval(g)?;
-                let mf = self.as_fn_map(vf)?;
-                let mg = self.as_fn_map(vg)?;
-                if mf.len() + mg.len() > MAX_SET_CARD {
-                    return None;
-                }
-                // Left-biased union: keys in `mf` take precedence over `mg`.
-                let mut out = mf;
-                for (kg, vg) in mg {
-                    let mut dup = false;
-                    for kf in out.keys() {
-                        if self.vals_eq(kf, &kg)? {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if !dup {
-                        out.insert(kg, vg);
-                    }
-                }
-                Some(ConstVal::Fn(out))
-            }
-            (B::Domain, [f]) => match self.eval(f)? {
-                ConstVal::Fn(map) => Some(ConstVal::Set(map.into_keys().collect())),
-                ConstVal::Seq(xs) => {
-                    let dom = (1..=xs.len()).map(|i| ConstVal::Atom(AtomKey::Int(i as i128))).collect();
-                    Some(ConstVal::Set(dom))
-                }
-                _ => None,
-            },
-            (B::Cup, [a, b]) => {
-                let ConstVal::Set(mut sa) = self.eval(a)? else { return None };
-                let ConstVal::Set(sb) = self.eval(b)? else { return None };
-                for x in sb {
-                    self.insert_checked(&mut sa, x)?;
-                }
-                Some(ConstVal::Set(sa))
-            }
-            (B::Cap, [a, b]) => {
-                let ConstVal::Set(sa) = self.eval(a)? else { return None };
-                let ConstVal::Set(sb) = self.eval(b)? else { return None };
-                let mut out = BTreeSet::new();
-                for x in sa {
-                    for y in &sb {
-                        if self.vals_eq(&x, y)? {
-                            out.insert(x);
-                            break;
-                        }
-                    }
-                }
-                Some(ConstVal::Set(out))
-            }
-            (B::SetMinus, [a, b]) => {
-                let ConstVal::Set(sa) = self.eval(a)? else { return None };
-                let ConstVal::Set(sb) = self.eval(b)? else { return None };
-                let mut out = BTreeSet::new();
-                for x in sa {
-                    let mut in_b = false;
-                    for y in &sb {
-                        if self.vals_eq(&x, y)? {
-                            in_b = true;
-                            break;
-                        }
-                    }
-                    if !in_b {
-                        out.insert(x);
-                    }
-                }
-                Some(ConstVal::Set(out))
-            }
-            (B::Union, [s]) => {
-                let ConstVal::Set(outer) = self.eval(s)? else { return None };
-                let mut out = BTreeSet::new();
-                for inner in outer {
-                    let ConstVal::Set(xs) = inner else { return None };
-                    for x in xs {
-                        self.insert_checked(&mut out, x)?;
-                    }
-                }
-                Some(ConstVal::Set(out))
-            }
-            (B::Times, ds) if !ds.is_empty() => {
-                let mut sets = Vec::with_capacity(ds.len());
-                let mut card: usize = 1;
-                for d in ds {
-                    let ConstVal::Set(s) = self.eval(d)? else { return None };
-                    card = card.checked_mul(s.len())?;
-                    if card > MAX_SET_CARD {
-                        return None;
-                    }
-                    sets.push(s);
-                }
-                let mut acc: Vec<Vec<ConstVal>> = vec![Vec::new()];
-                for s in sets {
-                    let mut next = Vec::with_capacity(acc.len() * s.len());
-                    for prefix in &acc {
-                        for x in &s {
-                            let mut row = prefix.clone();
-                            row.push(x.clone());
-                            next.push(row);
-                        }
-                    }
-                    acc = next;
-                }
-                Some(ConstVal::Set(acc.into_iter().map(ConstVal::Seq).collect()))
-            }
-            (B::DotDot, [lo, hi]) => {
-                let a = self.eval_int(lo)?;
-                let b = self.eval_int(hi)?;
-                let len = (i64::from(b) - i64::from(a) + 1).max(0) as usize;
-                if len > MAX_SET_CARD {
-                    return None;
-                }
-                let set = (a..=b).map(|n| ConstVal::Atom(AtomKey::Int(i128::from(n)))).collect();
-                Some(ConstVal::Set(set))
-            }
-            (B::Cardinality, [s]) => {
-                let ConstVal::Set(set) = self.eval(s)? else { return None };
-                Some(ConstVal::Atom(AtomKey::Int(set.len() as i128)))
-            }
-            (B::Len, [s]) => {
-                let ConstVal::Seq(xs) = self.eval(s)? else { return None };
-                Some(ConstVal::Atom(AtomKey::Int(xs.len() as i128)))
-            }
-            (B::Head, [s]) => {
-                let ConstVal::Seq(xs) = self.eval(s)? else { return None };
-                xs.first().cloned()
-            }
-            (B::Tail, [s]) => {
-                let ConstVal::Seq(xs) = self.eval(s)? else { return None };
-                if xs.is_empty() {
-                    return None;
-                }
-                Some(ConstVal::Seq(xs[1..].to_vec()))
-            }
-            (B::Append, [s, elem]) => {
-                let ConstVal::Seq(mut xs) = self.eval(s)? else { return None };
-                xs.push(self.eval(elem)?);
-                Some(ConstVal::Seq(xs))
-            }
-            (B::Concat, [a, b]) => {
-                let ConstVal::Seq(mut xa) = self.eval(a)? else { return None };
-                let ConstVal::Seq(xb) = self.eval(b)? else { return None };
-                xa.extend(xb);
-                Some(ConstVal::Seq(xa))
-            }
-            (B::SubSeq, [s, lo, hi]) => {
-                let ConstVal::Seq(xs) = self.eval(s)? else { return None };
-                let a = self.eval_int(lo)?;
-                let b = self.eval_int(hi)?;
-                if a > b {
-                    return Some(ConstVal::Seq(Vec::new()));
-                }
-                if a < 1 || (b as usize) > xs.len() {
-                    return None;
-                }
-                Some(ConstVal::Seq(xs[(a as usize - 1)..(b as usize)].to_vec()))
-            }
-            (B::Lt | B::Le | B::Gt | B::Ge, [a, b]) => {
-                let va = self.eval_int(a)?;
-                let vb = self.eval_int(b)?;
-                let res = match op {
-                    B::Lt => va < vb,
-                    B::Le => va <= vb,
-                    B::Gt => va > vb,
-                    B::Ge => va >= vb,
-                    _ => unreachable!(),
-                };
-                Some(ConstVal::Atom(AtomKey::Bool(res)))
-            }
-            (B::Plus, [a, b]) => {
-                let r = self.eval_int(a)?.checked_add(self.eval_int(b)?)?;
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(r))))
-            }
-            (B::Minus, [a, b]) => {
-                let r = self.eval_int(a)?.checked_sub(self.eval_int(b)?)?;
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(r))))
-            }
-            (B::Mul, [a, b]) => {
-                let r = self.eval_int(a)?.checked_mul(self.eval_int(b)?)?;
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(r))))
-            }
-            (B::Div, [a, b]) => {
-                let va = self.eval_int(a)?;
-                let vb = self.eval_int(b)?;
-                if vb <= 0 {
-                    return None;
-                }
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(va.div_euclid(vb)))))
-            }
-            (B::Mod, [a, b]) => {
-                let va = self.eval_int(a)?;
-                let vb = self.eval_int(b)?;
-                if vb <= 0 {
-                    return None;
-                }
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(va.rem_euclid(vb)))))
-            }
-            (B::Neg, [a]) => {
-                let r = self.eval_int(a)?.checked_neg()?;
-                Some(ConstVal::Atom(AtomKey::Int(i128::from(r))))
-            }
-            _ => None,
-        }
-    }
-
-    fn key_mv_type(&self, g: usize, i: usize) -> Option<MvType> {
-        let info = self.groups.get(g)?;
-        match info.kind {
-            SymGroupKind::Model => Some(MvType::of_name(info.keys.get(i)?)),
-            SymGroupKind::Str | SymGroupKind::Int => None,
-        }
-    }
-
-    fn vals_comparable(&self, a: &ConstVal, b: &ConstVal) -> bool {
-        match (a, b) {
-            (ConstVal::Atom(AtomKey::Int(_)), ConstVal::Atom(AtomKey::Int(_)))
-            | (ConstVal::Atom(AtomKey::Bool(_)), ConstVal::Atom(AtomKey::Bool(_)))
-            | (ConstVal::Atom(AtomKey::Decimal(_)), ConstVal::Atom(AtomKey::Decimal(_))) => true,
-            (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Atom(AtomKey::Str(_))) => true,
-            (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Key(g, _)) | (ConstVal::Key(g, _), ConstVal::Atom(AtomKey::Str(_))) => {
-                self.groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Str)
-            }
-            (ConstVal::Key(g1, i1), ConstVal::Key(g2, i2)) => {
-                match (self.groups.get(*g1).map(|g| g.kind), self.groups.get(*g2).map(|g| g.kind)) {
-                    (Some(SymGroupKind::Int), Some(SymGroupKind::Int)) => g1 == g2,
-                    (Some(SymGroupKind::Str), Some(SymGroupKind::Str)) => true,
-                    (Some(SymGroupKind::Model), Some(SymGroupKind::Model)) => {
-                        mv_types_comparable(self.key_mv_type(*g1, *i1), self.key_mv_type(*g2, *i2))
-                    }
-                    (Some(SymGroupKind::Model), Some(SymGroupKind::Str)) => self.key_mv_type(*g1, *i1) == Some(MvType::Untyped),
-                    (Some(SymGroupKind::Str), Some(SymGroupKind::Model)) => self.key_mv_type(*g2, *i2) == Some(MvType::Untyped),
-                    _ => false,
-                }
-            }
-            (ConstVal::Atom(AtomKey::Model(m)), other) | (other, ConstVal::Atom(AtomKey::Model(m))) => {
-                let mt = MvType::of_name(m);
-                match other {
-                    ConstVal::Atom(AtomKey::Model(m2)) => mv_types_comparable(Some(mt), Some(MvType::of_name(m2))),
-                    ConstVal::Key(g, i) if self.groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Model) => {
-                        mv_types_comparable(Some(mt), self.key_mv_type(*g, *i))
-                    }
-                    _ => mt == MvType::Untyped,
-                }
-            }
-            (ConstVal::Key(g, i), _) | (_, ConstVal::Key(g, i)) if self.groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Model) => {
-                self.key_mv_type(*g, *i) == Some(MvType::Untyped)
-            }
-            (ConstVal::Seq(xs), ConstVal::Seq(ys)) => xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| self.vals_comparable(x, y)),
-            (ConstVal::Set(xs), ConstVal::Set(ys)) => xs.iter().all(|x| ys.iter().all(|y| self.vals_comparable(x, y))),
-            (ConstVal::Fn(mx), ConstVal::Fn(my)) => {
-                mx.keys().all(|kx| my.keys().all(|ky| self.vals_comparable(kx, ky)))
-                    && mx.iter().all(|(kx, vx)| my.get(kx).is_none_or(|vy| self.vals_comparable(vx, vy)))
-            }
-            (ConstVal::Seq(xs), ConstVal::Fn(m)) | (ConstVal::Fn(m), ConstVal::Seq(xs)) => {
-                let seq_dom: BTreeMap<ConstVal, &ConstVal> =
-                    xs.iter().enumerate().map(|(i, x)| (ConstVal::Atom(AtomKey::Int((i + 1) as i128)), x)).collect();
-                seq_dom.keys().all(|kx| m.keys().all(|ky| self.vals_comparable(kx, ky)))
-                    && seq_dom.iter().all(|(kx, vx)| m.get(kx).is_none_or(|vy| self.vals_comparable(vx, vy)))
-            }
-            _ => false,
-        }
-    }
-
-    fn vals_eq(&self, a: &ConstVal, b: &ConstVal) -> Option<bool> {
-        if !self.vals_comparable(a, b) {
-            return None;
-        }
-        match (a, b) {
-            (ConstVal::Seq(xs), ConstVal::Fn(m)) | (ConstVal::Fn(m), ConstVal::Seq(xs)) => {
-                if xs.len() != m.len() {
-                    return Some(false);
-                }
-                for (i, x) in xs.iter().enumerate() {
-                    let Some(v) = m.get(&ConstVal::Atom(AtomKey::Int((i + 1) as i128))) else {
-                        return Some(false);
-                    };
-                    if !self.vals_eq(x, v)? {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            (ConstVal::Seq(xs), ConstVal::Seq(ys)) => {
-                if xs.len() != ys.len() {
-                    return Some(false);
-                }
-                for (x, y) in xs.iter().zip(ys) {
-                    if !self.vals_eq(x, y)? {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            (ConstVal::Set(xs), ConstVal::Set(ys)) => {
-                if xs.len() != ys.len() {
-                    return Some(false);
-                }
-                for x in xs {
-                    let mut found = false;
-                    for y in ys {
-                        if self.vals_eq(x, y)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            (ConstVal::Fn(mx), ConstVal::Fn(my)) => {
-                if mx.len() != my.len() {
-                    return Some(false);
-                }
-                for (kx, vx) in mx {
-                    let mut found = false;
-                    for (ky, vy) in my {
-                        if self.vals_eq(kx, ky)? {
-                            if !self.vals_eq(vx, vy)? {
-                                return Some(false);
-                            }
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            _ => Some(a == b),
-        }
+        _ => false,
     }
 }
 

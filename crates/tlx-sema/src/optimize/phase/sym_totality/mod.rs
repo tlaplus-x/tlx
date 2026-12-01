@@ -606,6 +606,8 @@ pub(crate) struct TotalityChecker<'a> {
     /// Active subgroup generators when checking a constant-stabilizing subgroup
     /// (enables orbit-complete `IntKey` lifting on closed subgroup constants).
     subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+    /// Optional `tlx-eval` constant-evaluation oracle for closed HIR subexpressions.
+    const_oracle: Option<&'a dyn super::ConstOracle>,
 }
 
 /// True if `cfg` contains any definition override (`Def = v`, `Def <- Other`, or module-scoped
@@ -984,6 +986,7 @@ impl<'a> TotalityChecker<'a> {
             allow_choose_folds,
             rec_ops,
             None,
+            None,
         )
     }
 
@@ -998,6 +1001,7 @@ impl<'a> TotalityChecker<'a> {
         allow_choose_folds: Option<&'a HashMap<LocalId, Option<Expr>>>,
         rec_ops: HashMap<DefId, RecOpKind>,
         subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
+        const_oracle: Option<&'a dyn super::ConstOracle>,
     ) -> Self {
         let mut checker = Self {
             program,
@@ -1011,6 +1015,7 @@ impl<'a> TotalityChecker<'a> {
             age_clock: None,
             threshold_counters: BTreeSet::new(),
             subgroup_generators,
+            const_oracle,
         };
         checker.var_shapes = checker.infer_var_shapes(init_norm, next_norm);
         checker

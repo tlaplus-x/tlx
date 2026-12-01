@@ -1,9 +1,6 @@
 //! Regression tests for canonical `.cfg` binding, override, arity, and
 //! `sym_totality` / `ordered` resolution.
 
-use std::path::PathBuf;
-use std::process::Command;
-
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
     hir::{Expr, ExprKind, OpRef, RootSymbol},
@@ -14,76 +11,20 @@ use tlx_sema::{
     CfgNameError, CfgSubstError, Program,
 };
 
-fn find_lean_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("LEAN_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(out) = Command::new("lean").arg("--version").output() {
-        if out.status.success() {
-            return Some(PathBuf::from("lean"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let elan = PathBuf::from(home).join(".elan/bin/lean");
-        if elan.is_file() {
-            return Some(elan);
-        }
-    }
-    None
-}
-
 const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
 
 /// Verify a generated Lean certificate with real `lean` + `#print axioms`
 /// (accepting only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`).
 fn verify_lean_if_available(label: &str, cert: &str, expected_theorems: &[&str]) {
-    assert!(!cert.contains("sorry"), "{label}: certificate must not contain sorry");
     assert!(!cert.contains("defSubstModelHIR"), "{label}: vacuous model HIR window must not be emitted");
     assert!(!cert.contains("def_subst_model_slice"), "{label}: vacuous model slice must not be emitted");
-    let Some(lean) = find_lean_binary() else {
-        return;
-    };
-    let dir = tlx_testkit::TempDir::new(&format!("lean-verify-{label}"));
     let standalone = format!("{RULES_LEAN}\n{cert}");
-    let path = dir.write("Certificate.lean", &standalone);
-    let out = Command::new(&lean).args(["-t0", "-DwarningAsError=true"]).arg(&path).output().expect("failed to invoke lean");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{label}: lean verification failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
-    const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
-    assert!(!stdout.contains("sorryAx"), "{label}: Lean output reports sorryAx:\n{stdout}");
-    let mut rest = stdout.as_ref();
-    while let Some(idx) = rest.find(" depends on axioms: [") {
-        let after = &rest[idx + " depends on axioms: [".len()..];
-        let end = after.find(']').unwrap_or_else(|| panic!("{label}: unterminated axiom list in:\n{stdout}"));
-        for ax in after[..end].split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            assert!(ALLOWED_AXIOMS.contains(&ax), "{label}: unexpected axiom `{ax}` in:\n{stdout}");
-        }
-        rest = &after[end + 1..];
-    }
-    for thm in expected_theorems {
-        let expected_marker = format!(".{thm}'");
-        assert!(
-            stdout
-                .lines()
-                .any(|l| l.contains(&expected_marker) && (l.contains("does not depend on any axioms") || l.contains("depends on axioms:"))),
-            "{label}: missing #print axioms output for `{thm}`:\n{stdout}"
-        );
-    }
+    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, expected_theorems);
 }
 
 fn verify_lean_mutation_rejected_if_available(label: &str, mutated_cert: &str) {
-    let Some(lean) = find_lean_binary() else {
-        return;
-    };
-    let dir = tlx_testkit::TempDir::new(&format!("lean-neg-{label}"));
     let standalone = format!("{RULES_LEAN}\n{mutated_cert}");
-    let path = dir.write("Broken.lean", &standalone);
-    let out = Command::new(&lean).args(["-t0", "-DwarningAsError=true"]).arg(&path).output().expect("failed to invoke lean");
-    assert!(!out.status.success(), "{label}: mutated certificate MUST be rejected by Lean");
+    tlx_testkit::lean::verify_mutation_rejected_if_available(label, &standalone);
 }
 
 fn load_spec(files: &[(&str, &str)], root: &str) -> Program {
