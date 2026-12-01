@@ -128,7 +128,8 @@ fn ir_regions_match_the_interpreter() {
     let fast = Some(FastRegions { prog: &h.fast, progs: &slots });
     let regions = HostRegions { ip: &h.base.ip, typing: &h.typing, table: &t, memo: 0, fast };
     let src = LIB.replace("WORDS", &h.layout.words.to_string()).replace("HASH", &format!("{:#x}", t.hash()));
-    let dir = std::env::temp_dir().join(format!("tlx-mixed-regions-{}", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-mixed-regions");
+    let dir = scratch.child_path("cache");
     let path = build(&src, &BuildOptions { cache_dir: dir, ..Default::default() }).expect("build");
     // SAFETY: LIB uses static metadata and WORDS-sized state buffers; its
     // callback slots match table() above. The test compiler/cache are trusted.
@@ -235,7 +236,8 @@ fn memoized_regions_match_the_interpreter() {
         fast: Some(FastRegions { prog: &h.fast, progs: &slots }),
     };
     let src = LIB.replace("WORDS", &h.layout.words.to_string()).replace("HASH", &format!("{:#x}", t.hash()));
-    let dir = std::env::temp_dir().join(format!("tlx-mixed-regions-memo-{}", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-mixed-regions-memo");
+    let dir = scratch.child_path("cache");
     let path = build(&src, &BuildOptions { cache_dir: dir, ..Default::default() }).expect("build");
     // SAFETY: LIB uses static metadata and WORDS-sized state buffers; its
     // callback slots match table() above. The test compiler/cache are trusted.

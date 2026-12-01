@@ -20,10 +20,12 @@
 
 use std::collections::BTreeSet;
 
+use tlx_compile::ir::{Expr, ExprKind, RefOp, Stmt};
 use tlx_layout::store::StoreRef;
 use tlx_layout::Shape;
 use tlx_testkit::diff::{assert_host_classification_exercised, Backend, Consumer, FamilyConsumers, Harness};
 use tlx_testkit::{module, note};
+use tlx_value::Value;
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
@@ -37,6 +39,70 @@ Next == n < 4 /\ \E k \in DOMAIN bag :
           /\ bag' = [bag EXCEPT ![k] = @ + 1] @@ (K(n + 1) :> n)
           /\ n' = n + 1
 Inv == \A k \in DOMAIN bag : bag[k] >= 0
+"#;
+
+/// A runnable `Shape::Ref` model: one slot per kind (sequence, map, set,
+/// record, tuple, Boolean) plus scalar variables that exercise the store
+/// conversions. Every `tlx_compile::ir::RefOp` variant is constructed by one
+/// of its actions, and [`the_store_fixture_runs_across_consumers`] executes
+/// the same actions through the interpreter, the closure executor and the
+/// native backend.
+const REF_OPS: &str = r#"EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLES seq, map, set, rec, tup, flag, n, b, str, has1, has3
+Init == /\ seq = <<0, 1>>
+        /\ map = (1 :> 0) @@ (2 :> 1)
+        /\ set = {1, 2}
+        /\ rec = [a |-> 0, c |-> "a"]
+        /\ tup = <<0, TRUE, "a">>
+        /\ flag = TRUE
+        /\ n = 0
+        /\ b = TRUE
+        /\ str = "a"
+        /\ has1 = TRUE
+        /\ has3 = FALSE
+SeqOps == Len(seq) > 0
+          /\ seq' = Append(Tail(seq), 0)
+          /\ UNCHANGED <<map, set, rec, tup, flag, n, b, str, has1, has3>>
+HeadOps == Len(seq) > 0
+           /\ n' = Head(seq)
+           /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
+MapOps == n \in DOMAIN map
+          /\ map' = [map EXCEPT ![n] = n]
+          /\ UNCHANGED <<seq, set, rec, tup, flag, b, str, has1, has3>>
+ApplyOps == 1 \in DOMAIN map
+           /\ n' = map[1]
+           /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
+DomainOps == Cardinality(DOMAIN map) >= 0
+             /\ UNCHANGED <<seq, map, set, rec, tup, flag, n, b, str, has1, has3>>
+SetOps == n \in set
+          /\ Cardinality(set) >= 0
+          /\ UNCHANGED <<seq, map, set, rec, tup, flag, n, b, str, has1, has3>>
+RecordOps == rec.a < 5
+             /\ rec' = [rec EXCEPT !.a = @ + 1]
+             /\ UNCHANGED <<seq, map, set, tup, flag, n, b, str, has1, has3>>
+TupleOps == n' = tup[1]
+            /\ b' = tup[2]
+            /\ str' = tup[3]
+            /\ UNCHANGED <<seq, map, set, rec, tup, flag, has1, has3>>
+BuildOps == tup' = <<n, b, str>>
+            /\ rec' = [a |-> n, c |-> str]
+            /\ UNCHANGED <<seq, map, set, flag, n, b, str, has1, has3>>
+MergeOps == map' = (n :> n) @@ map
+            /\ UNCHANGED <<seq, set, rec, tup, flag, n, b, str, has1, has3>>
+EqOps == rec = [a |-> rec.a, c |-> rec.c]
+         /\ UNCHANGED <<seq, map, set, rec, tup, flag, n, b, str, has1, has3>>
+FlagOps == flag' = b
+           /\ UNCHANGED <<seq, map, set, rec, tup, n, b, str, has1, has3>>
+BoolOps == (IF flag THEN n' = 1 ELSE n' = 0)
+           /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
+Probe == has1' = (1 \in DOMAIN map)
+         /\ has3' = (3 \in DOMAIN map)
+         /\ UNCHANGED <<seq, map, set, rec, tup, flag, n, b, str>>
+Advance == n < 3
+           /\ n' = n + 1
+           /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
+Next == SeqOps \/ HeadOps \/ MapOps \/ ApplyOps \/ DomainOps \/ SetOps \/ RecordOps \/ TupleOps \/ BuildOps \/ MergeOps \/ EqOps \/ FlagOps \/ BoolOps \/ Probe \/ Advance
+Inv == TRUE
 "#;
 
 /// Maps whose domain is not a fixed range: the encoded map operations.
@@ -189,6 +255,7 @@ fn cases() -> Vec<Case> {
             "map-slice" => "MapCall",
             "sorted-map" => "SortedMap",
             "dyn-scalar" => "DynScalar",
+            "ref-ops" => "RefOps",
             _ => name,
         };
         let src = module(mod_name, src);
@@ -198,8 +265,29 @@ fn cases() -> Vec<Case> {
         };
         Case { name, harness, markers, delegated }
     };
+    // Every `Shape::Ref` slot of a run shares one store.
+    let store = StoreRef::new(1 << 20);
     vec![
-        mk("ref", BAG, Some(vec![Shape::Ref(StoreRef::new(1 << 20)), Shape::Int { lo: 0, hi: 9 }]), REF_MARKERS, REF_DELEGATED),
+        mk("ref", BAG, Some(vec![Shape::Ref(store.clone()), Shape::Int { lo: 0, hi: 9 }]), REF_MARKERS, REF_DELEGATED),
+        mk(
+            "ref-ops",
+            REF_OPS,
+            Some(vec![
+                Shape::Ref(store.clone()),
+                Shape::Ref(store.clone()),
+                Shape::Ref(store.clone()),
+                Shape::Ref(store.clone()),
+                Shape::Ref(store.clone()),
+                Shape::Ref(store),
+                Shape::Int { lo: 0, hi: 3 },
+                Shape::Bool,
+                Shape::Atom(vec![Value::str("a")].into()),
+                Shape::Bool,
+                Shape::Bool,
+            ]),
+            REF_MARKERS,
+            REF_DELEGATED,
+        ),
         mk("map", MAPS, None, MAP_MARKERS, &[]),
         mk("sorted-map", SORTED_MAPS, None, SORTED_MAP_MARKERS, &[]),
         mk("map-slice", MAPCALL, None, MAP_MARKERS, &[]),
@@ -238,18 +326,26 @@ fn every_family_reaches_a_named_consumer_or_an_explicit_gap() {
 
     // The interpreter tiers (tree and the pre-resolved code) and the closure
     // executor lower and run every one of these families.
-    for name in ["ref", "map", "sorted-map", "set", "seqrec", "dyn-scalar", "compose", "dyn"] {
+    for name in ["ref", "ref-ops", "map", "sorted-map", "set", "seqrec", "dyn-scalar", "compose", "dyn"] {
         let row = row_of(&rows, name);
         row.assert_lowered();
         row.assert_executed(Consumer::Closure);
     }
 
-    // ref: the native backend hands the store operations to a host callback.
-    let r = cases.iter().find(|c| c.name == "ref").unwrap();
-    let ref_row = row_of(&rows, "ref");
-    ref_row.assert_delegated(native(r.harness.backend));
-    ref_row.assert_executed(Consumer::Host);
-    ref_row.assert_gap(Consumer::Unsupported);
+    // ref / ref-ops: the native backend hands the store operations to a host
+    // callback.
+    for name in ["ref", "ref-ops"] {
+        let r = cases.iter().find(|c| c.name == name).unwrap();
+        let row = row_of(&rows, name);
+        row.assert_delegated(native(r.harness.backend));
+        row.assert_executed(Consumer::Host);
+        assert!(
+            row.cell(Consumer::Unsupported).is_gap(),
+            "{name}: non-native functions {:?} (lowering notes: {:?})",
+            r.harness.not_native(),
+            r.harness.notes
+        );
+    }
 
     // map, sorted-map, set, the sequence loops and Dyn scalar conversions run
     // inline in the native backend, with no host callback.
@@ -335,4 +431,160 @@ fn unreached_kinds_are_recorded_gaps() {
     let gaps = ["ValField", "Tuple"];
     let reached: Vec<&str> = gaps.iter().copied().filter(|k| kinds.contains(k)).collect();
     assert!(reached.is_empty(), "these kinds are now lowered by a case: add them to a family row instead of leaving a gap: {reached:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive `RefOp` construction
+
+/// The inventory of `RefOp` variants: one row defines both the exhaustive
+/// tag match and the expected-variant list, so a new variant cannot be
+/// inventoried without also being expected, and the match cannot compile
+/// without it (docs/development-standards.md ARCH-03, ARCH-06).
+macro_rules! ref_op_inventory {
+    ($($variant:pat => $tag:literal),* $(,)?) => {
+        /// The tag of a lowered `RefOp`; the match has no wildcard.
+        fn ref_op_tag(op: &RefOp) -> &'static str {
+            match op {
+                $($variant => $tag,)*
+            }
+        }
+
+        /// Every `RefOp` variant, in declaration order.
+        const ALL_REF_OPS: &[&str] = &[$($tag),*];
+    };
+}
+
+ref_op_inventory! {
+    RefOp::Domain => "Domain",
+    RefOp::Apply => "Apply",
+    RefOp::Select => "Select",
+    RefOp::ValueAt => "ValueAt",
+    RefOp::SetAt => "SetAt",
+    RefOp::Single => "Single",
+    RefOp::Merge => "Merge",
+    RefOp::Member => "Member",
+    RefOp::InDomain => "InDomain",
+    RefOp::Field(_) => "Field",
+    RefOp::Cardinality => "Cardinality",
+    RefOp::Len => "Len",
+    RefOp::Append => "Append",
+    RefOp::Head => "Head",
+    RefOp::Tail => "Tail",
+    RefOp::Tuple => "Tuple",
+    RefOp::Record(_) => "Record",
+    RefOp::Eq => "Eq",
+    RefOp::FromInt => "FromInt",
+    RefOp::FromBool => "FromBool",
+    RefOp::ToInt => "ToInt",
+    RefOp::ToBool => "ToBool",
+    RefOp::FromEnc(_) => "FromEnc",
+    RefOp::ToEnc(_) => "ToEnc",
+}
+
+/// The inventoried variants no fixture constructs (a refusal control drives
+/// this with one variant removed).
+fn missing_ref_ops(observed: &BTreeSet<&'static str>) -> Vec<&'static str> {
+    ALL_REF_OPS.iter().copied().filter(|tag| !observed.contains(tag)).collect()
+}
+
+fn expr_ref_ops(e: &Expr, out: &mut BTreeSet<&'static str>) {
+    if let ExprKind::RefOp { op, .. } = &*e.kind {
+        out.insert(ref_op_tag(op));
+    }
+    e.for_each_child(&mut |c| expr_ref_ops(c, out));
+}
+
+fn stmt_ref_ops(s: &Stmt, out: &mut BTreeSet<&'static str>) {
+    if let Some(e) = s.expr() {
+        expr_ref_ops(e, out);
+    }
+    s.for_each_sub_stmt(&mut |b| stmt_ref_ops(b, out));
+}
+
+/// The `RefOp` variants constructed by the lowered functions of one case.
+fn ref_ops(h: &Harness) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    if let Some(f) = &h.init {
+        stmt_ref_ops(&f.body, &mut out);
+    }
+    for f in h.actions.iter().flatten() {
+        stmt_ref_ops(&f.body, &mut out);
+    }
+    for p in h.invariants.iter().chain(&h.aprops) {
+        expr_ref_ops(&p.body, &mut out);
+    }
+    out
+}
+
+/// Every `RefOp` variant is constructed by a `Shape::Ref` fixture, so a new
+/// variant cannot enter the IR unconstructed (dead IR) and an inventory entry
+/// cannot stop being exercised (ARCH-03, ARCH-06).
+#[test]
+fn every_ref_op_variant_is_constructed_by_a_store_fixture() {
+    let unique: BTreeSet<&str> = ALL_REF_OPS.iter().copied().collect();
+    assert_eq!(unique.len(), ALL_REF_OPS.len(), "duplicate tag in ALL_REF_OPS: {ALL_REF_OPS:?}");
+    let cases = cases();
+    let mut observed = BTreeSet::new();
+    for c in cases.iter().filter(|c| matches!(c.name, "ref" | "ref-ops")) {
+        observed.extend(ref_ops(&c.harness));
+    }
+    let missing = missing_ref_ops(&observed);
+    assert!(
+        missing.is_empty(),
+        "RefOp variants not constructed by a Shape::Ref fixture: {missing:?}; observed: {observed:?}. \
+         Lower the variant in a fixture (or delete dead IR, ARCH-03/ARCH-06); do not add it to a gap list."
+    );
+    note(&format!("ref ops: {} of {} variants constructed\n", observed.len(), ALL_REF_OPS.len()));
+}
+
+/// The gate refuses a missing inventoried variant before it accepts the real
+/// fixture (HARNESS-11): drop `InDomain` from the observed set and require the
+/// gate to name it, then accept the runnable fixture that restores it.
+#[test]
+fn the_ref_op_gate_refuses_an_unconstructed_variant() {
+    let cases = cases();
+    let observed: BTreeSet<&'static str> = cases.iter().filter(|c| c.name == "ref-ops").flat_map(|c| ref_ops(&c.harness)).collect();
+    assert!(
+        missing_ref_ops(&observed).is_empty(),
+        "the fixture must construct every inventoried variant: {:?}",
+        missing_ref_ops(&observed)
+    );
+    let mut dropped = observed.clone();
+    dropped.remove("InDomain");
+    assert_eq!(missing_ref_ops(&dropped), vec!["InDomain"], "the gate must refuse a variant no fixture constructs");
+    // Fail-repair: the real fixture constructs `InDomain` (and it must, since
+    // the runnable model probes present and absent keys).
+    assert!(observed.contains("InDomain"));
+}
+
+/// The store fixture is runnable: Init, every action and every invariant are
+/// compared across the interpreter, the closure executor and the generated C
+/// (or JIT), including the `InDomain` probe on a present (`1`) and an absent
+/// (`3`) key. `has1` is always true and `has3` becomes true only after the
+/// merge adds key `3`, so both outcomes of the store's domain test are
+/// observed on reachable states.
+#[test]
+fn the_store_fixture_runs_across_consumers() {
+    let c = cases().into_iter().find(|c| c.name == "ref-ops").unwrap();
+    c.harness.run_reachable(300).assert_ok("ref ops across consumers");
+    let (states, _) = c.harness.reachable(300);
+    let var =
+        |name: &str| c.harness.base.ip.prog.vars.iter().position(|v| &*v.name == name).unwrap_or_else(|| panic!("no variable {name}"));
+    let (has1, has3) = (var("has1"), var("has3"));
+    let mut present = BTreeSet::new();
+    let mut absent_then_present = BTreeSet::new();
+    for s in &states {
+        if let Value::Bool(v) = &s[has1] {
+            present.insert(*v);
+        }
+        if let Value::Bool(v) = &s[has3] {
+            absent_then_present.insert(*v);
+        }
+    }
+    assert_eq!(present, BTreeSet::from([true]), "key 1 is always present");
+    assert_eq!(
+        absent_then_present,
+        BTreeSet::from([false, true]),
+        "key 3 starts absent and becomes present, so both InDomain outcomes are executed"
+    );
 }

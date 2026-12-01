@@ -692,7 +692,7 @@ class FetchDepsScript(Layout):
     def checkout(self, root):
         """A synthetic checkout: real third_party/ plus copies of the fetched scripts."""
         os.makedirs(os.path.join(root, "scripts"))
-        for name in ("fetch-deps.sh", "dependencies.py", "tlxlib.py", "tempdirs.py"):
+        for name in ("fetch-deps.sh", "dependencies.py", "tlxlib.py", "tempdirs.py", "rust_lex.py"):
             shutil.copy(os.path.join(HERE, name), os.path.join(root, "scripts", name))
         shutil.copytree(os.path.join(HERE, "harness"), os.path.join(root, "scripts", "harness"))
         return os.path.join(root, "scripts", "fetch-deps.sh")

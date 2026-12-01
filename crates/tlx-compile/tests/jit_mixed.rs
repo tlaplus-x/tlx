@@ -107,7 +107,8 @@ fn check(name: &str, body: &str, force: u32) {
         "{name}: region table of the JIT library"
     );
 
-    let dir = std::env::temp_dir().join(format!("tlx-jit-mixed-{}", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-jit-mixed");
+    let dir = scratch.child_path("cache");
     let prog = tlx_compile::exec::fast::Program::new(typing);
     let slots = FastRegions::slots(&lib.plan.regions);
     let host =
@@ -156,7 +157,6 @@ fn check(name: &str, body: &str, force: u32) {
     }
     assert_eq!(cx.live_values(), 0, "handles freed after the calls");
     assert!(cx.evals > 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

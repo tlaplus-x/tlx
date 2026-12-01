@@ -118,7 +118,8 @@ fn region_calls_in_generated_code() {
         "regions in tlx_spec_info"
     );
 
-    let dir = std::env::temp_dir().join(format!("tlx-mixed-cgen-{}", std::process::id()));
+    let scratch = tlx_testkit::TempDir::new("tlx-mixed-cgen");
+    let dir = scratch.child_path("cache");
     let path = build(&lib.src, &BuildOptions { cache_dir: dir.clone(), ..Default::default() }).expect("generated C builds");
     // SAFETY: CGen emitted this library from verified IR with lib.plan.regions;
     // the host uses that same table. The test compiler/cache are trusted.
@@ -150,7 +151,6 @@ fn region_calls_in_generated_code() {
         }
     }
     assert!(cx.evals > 0 && cx.errors == 0);
-    let _ = std::fs::remove_dir_all(dir);
 
     // Loops whose bodies make handles release them per iteration.
     let (_, _, lib) = generate(&module("MixedCGenLoops", LOOPS), CFG, true, 0);

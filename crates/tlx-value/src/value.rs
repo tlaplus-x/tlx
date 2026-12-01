@@ -831,6 +831,37 @@ pub enum SymAtom {
     Int(i32),
 }
 
+/// The `SymAtom::compact_key` schema (`ARCH-07`): the high bits are the
+/// atom kind, the low `SYM_ATOM_PAYLOAD_BITS` bits are the payload (a `Sym`
+/// id, or an `i32` two's-complement bit pattern). One owner defines the
+/// shift and tags; the compile-time check below refuses an overlap or a
+/// payload that cannot round-trip.
+const SYM_ATOM_PAYLOAD_BITS: u32 = 32;
+const SYM_ATOM_TAG_MODEL: u64 = 0;
+const SYM_ATOM_TAG_STR: u64 = 1;
+const SYM_ATOM_TAG_INT: u64 = 2;
+const SYM_ATOM_TAG_MASK: u64 = 0b11 << SYM_ATOM_PAYLOAD_BITS;
+
+const _: () = {
+    assert!(SYM_ATOM_PAYLOAD_BITS < 64);
+    // The kind tags are distinct and fit the two tag bits.
+    assert!(SYM_ATOM_TAG_MODEL != SYM_ATOM_TAG_STR);
+    assert!(SYM_ATOM_TAG_MODEL != SYM_ATOM_TAG_INT);
+    assert!(SYM_ATOM_TAG_STR != SYM_ATOM_TAG_INT);
+    assert!(SYM_ATOM_TAG_MASK == (0b11u64 << SYM_ATOM_PAYLOAD_BITS));
+    assert!(SYM_ATOM_TAG_STR << SYM_ATOM_PAYLOAD_BITS == (1u64 << 32));
+    assert!(SYM_ATOM_TAG_INT << SYM_ATOM_PAYLOAD_BITS == (2u64 << 32));
+    // The tag bits and the payload bits are disjoint: a payload never
+    // changes the kind and a kind never changes the payload.
+    assert!(((u32::MAX as u64) & SYM_ATOM_TAG_MASK) == 0);
+    // An `i32` payload is lossless through its `u32` bit pattern, and an
+    // `i32` atom is lossless through `i64`.
+    assert!(i32::MIN as u32 as i32 == i32::MIN);
+    assert!(i32::MAX as u32 as i32 == i32::MAX);
+    assert!(i32::MIN as i64 as i32 == i32::MIN);
+    assert!(i32::MAX as i64 as i32 == i32::MAX);
+};
+
 impl SymAtom {
     /// Extract a globally unique `Model` or `Str` symmetry atom (never `Int`).
     pub fn from_value(value: &Value) -> Option<Self> {
@@ -883,9 +914,9 @@ impl SymAtom {
 
     pub fn compact_key(self) -> u64 {
         match self {
-            Self::Model(s) => u64::from(s.id()),
-            Self::Str(s) => (1u64 << 32) | u64::from(s.id()),
-            Self::Int(n) => (2u64 << 32) | u64::from(n as u32),
+            Self::Model(s) => (SYM_ATOM_TAG_MODEL << SYM_ATOM_PAYLOAD_BITS) | u64::from(s.id()),
+            Self::Str(s) => (SYM_ATOM_TAG_STR << SYM_ATOM_PAYLOAD_BITS) | u64::from(s.id()),
+            Self::Int(n) => (SYM_ATOM_TAG_INT << SYM_ATOM_PAYLOAD_BITS) | u64::from(n as u32),
         }
     }
 

@@ -104,10 +104,10 @@ impl<'a> Enumerator<'a> {
                     // powerset is materialized above (bounded by the
                     // `-maxSetSize` cache cap), so only the streamed case is
                     // pruned.
-                    if !ip.is_reference_eval() && is_subset_bound(set) {
+                    if exists_subset::is_subset_bound(set) {
                         if let Value::LazySet(lazy) = &stream {
                             if matches!(&**lazy, LazySet::Subset(_)) {
-                                if let Some(plan) = exists_subset::ExistsSubsetPlan::compile(ip, vars, body, env) {
+                                if let Some(plan) = exists_subset::plan_for(ip, vars, body, env) {
                                     let mut visitor = ExistsSubsetVisitor { en: self, var: *l, body, env, k, plan: &plan, err: None };
                                     let done = ops::for_each_enumerated_subsets(&stream, &mut visitor)?;
                                     return match visitor.err {
@@ -419,12 +419,6 @@ impl ops::SubsetVisitor for ExistsSubsetVisitor<'_, '_, '_, '_> {
         )?;
         Ok(Some(done))
     }
-}
-
-/// Whether `set` is syntactically `SUBSET S`, whose bound the executable plan
-/// can prune (`SUBSET` is a keyword, so no definition override hides it).
-fn is_subset_bound(set: &Expr) -> bool {
-    matches!(&*set.kind, ExprKind::Builtin { op: B::Subset, args } | ExprKind::Apply { op: OpRef::Builtin(B::Subset), args } if args.len() == 1)
 }
 
 /// The largest materialized binder domain whose leading test is evaluated to

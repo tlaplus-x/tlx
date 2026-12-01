@@ -1045,6 +1045,12 @@ impl Lowerer<'_> {
     /// domains, `1..Len(s)` for sequences (`None`: boxed).
     pub(super) fn typed_domain(&mut self, f: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         let x = self.expr(f, env, st);
+        self.typed_domain_of(x)
+    }
+
+    /// `DOMAIN f` of the already-lowered operand `x` (so a caller that
+    /// evaluated `f` once, such as `\in DOMAIN f`, does not lower it twice).
+    pub(super) fn typed_domain_of(&mut self, x: Expr) -> Option<Expr> {
         // A domain fixed by the shape: the operand is still evaluated (TLC
         // reports its errors, e.g. a division by zero in an EXCEPT value).
         let fixed = |me: &mut Self, x: Expr, d: Value| me.after_eval(x, val_lit(d));

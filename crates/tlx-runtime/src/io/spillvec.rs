@@ -450,29 +450,28 @@ impl<T: Plain> Iterator for Iter<'_, T> {
 mod tests {
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tlx_testkit::TempDir;
 
     use crate::io::{Spill, SpillConfig};
 
     use super::{Slot, SpillVec};
 
-    fn test_dir(name: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("tlx-spillvec-test-{}-{name}-{n}", std::process::id()))
+    fn test_dir(name: &str) -> TempDir {
+        TempDir::new(&format!("spillvec-{name}"))
     }
 
     /// 1000 values in blocks of 128: the first three write, the rest fail
     /// (`fail_after`) and stay in memory.
-    fn spilled_with_a_failed_write(name: &str) -> (Spill, SpillVec<u64>) {
-        let spill = Spill::new(SpillConfig { dir: Some(test_dir(name)), fail_after: Some(3 * 1024), ..Default::default() });
+    fn spilled_with_a_failed_write(name: &str) -> (TempDir, Spill, SpillVec<u64>) {
+        let dir = test_dir(name);
+        let spill = Spill::new(SpillConfig { dir: Some(dir.path().join("meta")), fail_after: Some(3 * 1024), ..Default::default() });
         let mut v: SpillVec<u64> = SpillVec::new(1024, "log");
         for i in 0..1000u64 {
             v.push(i * 3);
         }
         let _ = v.spill(&spill, false);
-        (spill, v)
+        (dir, spill, v)
     }
 
     /// The failed writes are still `Slot::Pending` (nothing polled them):
@@ -480,7 +479,7 @@ mod tests {
     /// (only their presence on disk is `None`, not a failure).
     #[test]
     fn iter_reads_memory_after_a_failed_write() {
-        let (spill, v) = spilled_with_a_failed_write("failed-write");
+        let (_dir, spill, v) = spilled_with_a_failed_write("failed-write");
         // Nothing polled the vec: the seven full blocks are still
         // `Pending`, their write done (blocks 0..3) or failed (3..7).
         assert_eq!(v.spilled_blocks(), 7);
@@ -495,7 +494,7 @@ mod tests {
     /// A read of a block that really is on disk still fails the iteration.
     #[test]
     fn iter_propagates_a_store_read_error() {
-        let (spill, mut v) = spilled_with_a_failed_write("read-error");
+        let (_dir, spill, mut v) = spilled_with_a_failed_write("read-error");
         assert!(v.settle().is_err());
         let Slot::Disk(r) = &v.blocks[1] else { panic!("block 1 was not written") };
         let r = r.clone();

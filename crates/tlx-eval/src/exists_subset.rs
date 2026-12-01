@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{BoundVars, DefId, Expr, ExprKind as H, LocalId, OpRef};
 use tlx_value::ops;
 
@@ -38,6 +39,24 @@ impl ExistsSubsetNarrowing {
     pub(crate) fn is_empty(&self) -> bool {
         self.min_card > self.max_card || self.max_card < self.required.len() || self.min_card > self.required.len() + self.optional.len()
     }
+}
+
+/// Whether `set` is syntactically `SUBSET S`, whose bound the executable plan
+/// can prune (`SUBSET` is a keyword, so no definition override hides it).
+pub(crate) fn is_subset_bound(set: &Expr) -> bool {
+    matches!(&*set.kind, H::Builtin { op: B::Subset, args } | H::Apply { op: OpRef::Builtin(B::Subset), args } if args.len() == 1)
+}
+
+/// The plan the action enumerator installs for a single-variable powerset
+/// binder, or `None` when this thread runs the reference evaluation
+/// (`Interp::without_effects`) or the body has no leading pure constraint.
+/// The reference-mode gate lives only here, so the enumerator and the
+/// diagnostic probe ([`Interp::prunes_powerset_binder`]) cannot disagree.
+pub(crate) fn plan_for(ip: &Interp, vars: &BoundVars, body: &Expr, env: &Env) -> Option<ExistsSubsetPlan> {
+    if ip.is_reference_eval() {
+        return None;
+    }
+    ExistsSubsetPlan::compile(ip, vars, body, env)
 }
 
 impl ExistsSubsetPlan {

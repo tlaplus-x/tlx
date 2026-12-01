@@ -71,6 +71,14 @@ pub trait CustomSet: Send + Sync + Debug {
     fn not_enumerable(&self, shown: &Value) -> crate::ValueError {
         crate::ValueError::new(format!("TLC encountered the non-enumerable quantifier bound\n{shown}."))
     }
+    /// Diagnostic: the evaluator fast-path plans this set installed while it
+    /// enumerated, empty when it used the plain reference enumeration. The
+    /// evaluator owns the names; the default (and every set without plans) is
+    /// empty. Reads only already-computed state, and hot paths never call it
+    /// (docs/development-standards.md ARCH-06 test seam).
+    fn diagnostic_routes(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// A function computed on demand (e.g. `[n \in Nat |-> n * 2]` or a recursive

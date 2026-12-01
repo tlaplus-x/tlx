@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 use tlx_testkit::report::{project, ComparisonPolicy, Counts, Projection, TracePolicy};
+use tlx_testkit::TempDir;
 
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
 use tlx_runtime::queue::{BlockKinds, Config};
@@ -355,8 +356,9 @@ fn archive_over_its_limit() {
 /// Hitting the in-memory archive limit spills, preserving a late resume point.
 #[test]
 fn archive_limit_spills_instead_of_losing_resume() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "archive-limit");
     for workers in [1, 4] {
-        let sp = spill("archive-limit", SpillMode::Auto, |_| {});
+        let sp = spill(&scratch, "archive-limit", SpillMode::Auto, |_| {});
         let opts = Options {
             workers,
             check_deadlock: false,
@@ -431,9 +433,10 @@ fn resumed_search_records_the_behavior_graph() {
     }
 }
 
-/// A spill directory of its own for a test.
-fn spill(name: &str, mode: SpillMode, f: impl FnOnce(&mut SpillConfig)) -> Spill {
-    let dir = tlx_testkit::toy::spill_dir("tlx-queue-spill", name);
+/// A spill directory of its own for a test, inside the test's scratch
+/// `TempDir`.
+fn spill(scratch: &TempDir, name: &str, mode: SpillMode, f: impl FnOnce(&mut SpillConfig)) -> Spill {
+    let dir = scratch.path().join(name);
     let mut cfg = SpillConfig { mode, dir: Some(dir), ..Default::default() };
     f(&mut cfg);
     Spill::new(cfg)
@@ -456,6 +459,7 @@ fn spill_configs() -> Vec<Config> {
 /// shortest traces.
 #[test]
 fn spilled_queue_gives_the_same_search() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "same");
     for bad in [None, Some((61, 5))] {
         let reference = Bulges::new(130, bad, false);
         let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
@@ -463,7 +467,7 @@ fn spilled_queue_gives_the_same_search() {
         for cfg in spill_configs() {
             for workers in [1, 3, 8] {
                 let m = Bulges::new(130, bad, true);
-                let sp = spill("same", SpillMode::Always, |_| {});
+                let sp = spill(&scratch, "same", SpillMode::Always, |_| {});
                 let r = explore(&m, &Options { workers, check_deadlock: false, queue: cfg, spill: sp.clone(), ..Default::default() });
                 if workers == 1 {
                     assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{cfg:?}");
@@ -493,11 +497,12 @@ fn spilled_queue_gives_the_same_search() {
 /// spilling apply at once; the search is the same.
 #[test]
 fn tiny_budget_spills_the_queue() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "tiny");
     let reference = Bulges::new(130, None, false);
     let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
     for workers in [1, 8] {
         let m = Bulges::new(130, None, true);
-        let sp = spill("tiny", SpillMode::Auto, |_| {});
+        let sp = spill(&scratch, "tiny", SpillMode::Auto, |_| {});
         let queue = Config { seg_bytes: 600, ..Config::default() };
         let opts = Options {
             workers,
@@ -524,9 +529,10 @@ fn tiny_budget_spills_the_queue() {
 /// a failing write, the disk quota.
 #[test]
 fn queue_spill_errors_stop_the_search() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "errors");
     for workers in [1, 8] {
         let queue = Config { seg_bytes: 4096, ..Config::default() };
-        let sp = spill("fail", SpillMode::Always, |c| c.fail_after = Some(64 << 10));
+        let sp = spill(&scratch, "fail", SpillMode::Always, |c| c.fail_after = Some(64 << 10));
         let r = explore(
             &Bulges::new(200, None, true),
             &Options { workers, check_deadlock: false, queue, spill: sp.clone(), ..Default::default() },
@@ -535,7 +541,7 @@ fn queue_spill_errors_stop_the_search() {
             Outcome::Io(msg) => assert!(msg.contains("injected write error"), "{msg}"),
             o => panic!("{o:?}"),
         }
-        let sp = spill("quota", SpillMode::Always, |c| c.maxdisk = Some(48 << 10));
+        let sp = spill(&scratch, "quota", SpillMode::Always, |c| c.maxdisk = Some(48 << 10));
         let r = explore(
             &Bulges::new(200, None, true),
             &Options { workers, check_deadlock: false, queue, spill: sp.clone(), ..Default::default() },
@@ -553,6 +559,7 @@ fn queue_spill_errors_stop_the_search() {
 /// (re-encoded, written to disk again) as if uninterrupted.
 #[test]
 fn resumed_search_from_spilled_archive() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "archive");
     for cfg in [
         Config { kinds: BlockKinds::Xor, seg_bytes: 4096, ..Config::default() },
         Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 },
@@ -561,7 +568,7 @@ fn resumed_search_from_spilled_archive() {
             for bad in [None, Some((61, 5))] {
                 let opts = Options { workers, check_deadlock: false, queue: cfg, ..Default::default() };
                 let want = explore(&Bulges::new(130, bad, false), &opts);
-                let sp = spill("archive", SpillMode::Always, |_| {});
+                let sp = spill(&scratch, "archive", SpillMode::Always, |_| {});
                 let opts = Options { spill: sp.clone(), ..opts };
                 let mut from = None;
                 let mut resumed = 0;
@@ -615,13 +622,14 @@ fn resumed_search_from_spilled_archive() {
 /// A resumed search records the behavior graph from a spilled archive too.
 #[test]
 fn spilled_archive_records_the_behavior_graph() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "live");
     let live = |coded: bool| Bulges { live: true, ..Bulges::new(130, None, coded) };
     let queue = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 };
     for workers in [1, 4] {
         let opts = Options { workers, check_deadlock: false, queue, ..Default::default() };
         let want = explore(&live(true), &opts);
         let want_graph = canon(want.live_graph.as_ref().and_then(|g| g.as_ref().ok()).expect("recorded graph"));
-        let sp = spill("live", SpillMode::Always, |_| {});
+        let sp = spill(&scratch, "live", SpillMode::Always, |_| {});
         let opts = Options { spill: sp.clone(), ..opts };
         let mut from = None;
         for trap in [(12, 500), (51, 930)] {

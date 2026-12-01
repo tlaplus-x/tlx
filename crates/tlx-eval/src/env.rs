@@ -114,21 +114,33 @@ impl LetFrame {
 /// - `u32::MAX`: `AT` (`@` inside `EXCEPT`).
 pub(crate) const AT: LocalId = LocalId(u32::MAX);
 
-const DEF_PRIMED_MIN: u32 = u32::MAX / 8 + 1;
+/// Top of the ordinary HIR `LocalId` range. `ARCH-07`: the five packed
+/// `LocalId` namespaces below are defined once, as contiguous half-open
+/// boundaries, and a compile-time check refuses an overlap or a gap.
+const LOCAL_TOP: u32 = u32::MAX / 8;
+const DEF_PRIMED_MIN: u32 = LOCAL_TOP + 1;
 const DEF_PRIMED_TOP: u32 = u32::MAX / 4;
-const DEF_UNPRIMED_MIN: u32 = u32::MAX / 4 + 1;
+const DEF_UNPRIMED_MIN: u32 = DEF_PRIMED_TOP + 1;
 const DEF_UNPRIMED_TOP: u32 = u32::MAX / 2;
-const LET_CACHE_MIN: u32 = u32::MAX / 2 + 1;
+const LET_CACHE_MIN: u32 = DEF_UNPRIMED_TOP + 1;
 const LET_CACHE_TOP: u32 = u32::MAX - 1;
 
 const _: () = {
-    assert!(DEF_PRIMED_MIN > 0);
+    // Ordinary locals sit below every reserved namespace.
+    assert!(LOCAL_TOP < DEF_PRIMED_MIN);
     assert!(DEF_PRIMED_MIN <= DEF_PRIMED_TOP);
+    // Primed `def_value_key` (counts down from its top) ends exactly where
+    // unprimed `def_value_key` begins, and so on to `let_cache_key` and `AT`.
     assert!(DEF_PRIMED_TOP + 1 == DEF_UNPRIMED_MIN);
     assert!(DEF_UNPRIMED_MIN <= DEF_UNPRIMED_TOP);
     assert!(DEF_UNPRIMED_TOP + 1 == LET_CACHE_MIN);
     assert!(LET_CACHE_MIN <= LET_CACHE_TOP);
     assert!(LET_CACHE_TOP + 1 == AT.0);
+    assert!(AT.0 == u32::MAX);
+    // Every namespace is nonempty: a `DefId` at either end still fits.
+    assert!(DEF_PRIMED_TOP - DEF_PRIMED_MIN + 1 >= 1);
+    assert!(DEF_UNPRIMED_TOP - DEF_UNPRIMED_MIN + 1 >= 1);
+    assert!(LET_CACHE_TOP - LET_CACHE_MIN + 1 >= 1);
 };
 
 /// The environment key of the value cache of LET definition `d` (a reserved

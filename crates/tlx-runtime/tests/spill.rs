@@ -9,14 +9,11 @@ use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
 use tlx_runtime::{explore, FpConfig, Model, ModelError, Options, Outcome};
 
 use tlx_testkit::toy::Counters;
+use tlx_testkit::TempDir;
 
-/// A fresh spill directory for a test.
-fn test_dir(name: &str) -> PathBuf {
-    tlx_testkit::toy::spill_dir("tlx-spill-test", name)
-}
-
-fn spill(name: &str, mode: SpillMode, f: impl FnOnce(&mut SpillConfig)) -> Spill {
-    let mut cfg = SpillConfig { mode, dir: Some(test_dir(name)), ..Default::default() };
+/// A fresh spill directory of a test, inside that test's scratch `TempDir`.
+fn spill(scratch: &TempDir, name: &str, mode: SpillMode, f: impl FnOnce(&mut SpillConfig)) -> Spill {
+    let mut cfg = SpillConfig { mode, dir: Some(scratch.path().join(name)), ..Default::default() };
     f(&mut cfg);
     Spill::new(cfg)
 }
@@ -30,10 +27,11 @@ fn opts(workers: usize, spill: Spill) -> Options {
 
 #[test]
 fn spilled_trace_logs_give_the_same_results() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-test", "results");
     let m = Counters::new(120, Some((100, 37)), 1);
     for workers in [1, 4] {
         let plain = explore(&m, &opts(workers, Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() })));
-        let sp = spill("same", SpillMode::Always, |_| {});
+        let sp = spill(&scratch, "same", SpillMode::Always, |_| {});
         let r = explore(&m, &opts(workers, sp.clone()));
         assert_eq!(r.outcome, Outcome::InvariantViolated("NotBad".into()));
         assert_eq!(r.outcome, plain.outcome);
@@ -58,7 +56,7 @@ fn spilled_trace_logs_give_the_same_results() {
         assert!(sp.error().is_none());
         // A complete search: the same statistics.
         let ok = Counters::new(120, None, 1);
-        let sp = spill("same-ok", SpillMode::Always, |_| {});
+        let sp = spill(&scratch, "same-ok", SpillMode::Always, |_| {});
         let r = explore(&ok, &opts(workers, sp.clone()));
         assert_eq!(r.outcome, Outcome::Ok);
         assert_eq!(r.stats, explore(&ok, &opts(workers, Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }))).stats);
@@ -68,9 +66,10 @@ fn spilled_trace_logs_give_the_same_results() {
 
 #[test]
 fn write_error_stops_the_search() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-test", "write-error");
     let m = Counters::new(200, None, 1);
     for workers in [1, 4] {
-        let sp = spill("inject", SpillMode::Always, |c| c.fail_after = Some(64 << 10));
+        let sp = spill(&scratch, "inject", SpillMode::Always, |c| c.fail_after = Some(64 << 10));
         let r = explore(&m, &opts(workers, sp.clone()));
         match &r.outcome {
             Outcome::Io(msg) => assert!(msg.contains("injected write error") && msg.contains("trace-"), "{msg}"),
@@ -83,8 +82,9 @@ fn write_error_stops_the_search() {
 
 #[test]
 fn disk_quota_stops_the_search() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-test", "quota");
     let m = Counters::new(200, None, 1);
-    let sp = spill("quota", SpillMode::Always, |c| c.maxdisk = Some(32 << 10));
+    let sp = spill(&scratch, "quota", SpillMode::Always, |c| c.maxdisk = Some(32 << 10));
     let r = explore(&m, &opts(2, sp.clone()));
     match &r.outcome {
         Outcome::Io(msg) => assert!(msg.contains("-maxdisk"), "{msg}"),
@@ -192,11 +192,12 @@ fn cleanup_unlink_error_surfaces_on_ok_and_preserves_model_failure_precedence() 
 
 #[test]
 fn memory_pressure_spills_trace_logs() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-test", "pressure");
     // A budget far below what the process uses: stage 2 starts at once.
     let m = Counters::new(1000, Some((999, 990)), 1);
     let plain = explore(&m, &opts(1, Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() })));
     for workers in [1, 3] {
-        let sp = spill("pressure", SpillMode::Auto, |_| {});
+        let sp = spill(&scratch, "pressure", SpillMode::Auto, |_| {});
         let mut o = opts(workers, sp.clone());
         o.maxmem = 1 << 20;
         o.fp = FpConfig::fixed_mib(32);
@@ -213,7 +214,7 @@ fn memory_pressure_spills_trace_logs() {
         assert!(sp.dir().is_none());
     }
     // `-spill off`: nothing written.
-    let sp = Spill::new(SpillConfig { mode: SpillMode::Off, dir: Some(test_dir("off")), ..Default::default() });
+    let sp = Spill::new(SpillConfig { mode: SpillMode::Off, dir: Some(scratch.path().join("off")), ..Default::default() });
     let mut o = opts(1, sp.clone());
     o.maxmem = 1 << 20;
     o.fp = FpConfig::fixed_mib(32);
@@ -268,11 +269,12 @@ impl Model for ManyInits {
 
 #[test]
 fn memory_pressure_applies_while_generating_initial_states() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-test", "initial");
     // A budget far below what the process uses: the trace log of the
     // initial states goes to disk while they are generated, not only once
     // the workers start.
     for workers in [1, 3] {
-        let sp = spill("init", SpillMode::Auto, |_| {});
+        let sp = spill(&scratch, "init", SpillMode::Auto, |_| {});
         let m =
             ManyInits { n: 200_000, spill: sp.clone(), blocks_after_init: AtomicU64::new(0), inv: Vec::new(), acts: vec!["Next".into()] };
         let mut o = opts(workers, sp.clone());

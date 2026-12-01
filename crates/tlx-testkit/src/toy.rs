@@ -1,6 +1,6 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tlx_runtime::{LiveGraph, Model, ModelError};
+
+use crate::TempDir;
 
 pub struct Counters {
     n: u32,
@@ -91,9 +91,14 @@ pub fn canon(g: &LiveGraph) -> Canon {
     Canon { initial, nodes }
 }
 
-pub fn spill_dir(tag: &str, name: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!("{tag}-{}-{name}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+/// A fresh temporary directory owning a test's spill metadir.
+///
+/// The directory is removed when the returned guard drops. A test whose
+/// search must create (and remove) the metadir itself takes a
+/// `TempDir::child_path` of it, so that the metadir starts nonexistent as
+/// before.
+pub fn spill_dir(tag: &str, name: &str) -> TempDir {
+    TempDir::new(&format!("{tag}-{name}"))
 }
 
 #[cfg(test)]
@@ -121,11 +126,14 @@ mod tests {
     }
 
     #[test]
-    fn spill_paths_are_unique_and_not_created() {
+    fn spill_directories_are_unique_and_owned() {
         let first = spill_dir("ar15", "same");
         let second = spill_dir("ar15", "same");
-        assert_ne!(first, second);
-        assert!(!first.exists());
-        assert!(!second.exists());
+        assert_ne!(first.path(), second.path());
+        let first_path = first.path().to_path_buf();
+        assert!(first_path.is_dir());
+        drop(first);
+        assert!(!first_path.exists(), "the spill directory outlived its guard");
+        assert!(second.path().is_dir(), "the other guard still owns its directory");
     }
 }
