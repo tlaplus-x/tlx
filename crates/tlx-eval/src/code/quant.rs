@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
-use tlx_value::ops;
 
 use super::{Code, Node};
 use crate::env::{Binding, Env};
@@ -110,50 +109,19 @@ impl Interp {
         // (`for_each_binding`'s common case).
         if let [Bound { vars: BoundVars::Many(ls), set }] = bounds {
             if let [l] = ls.as_slice() {
-                let mut elems = match self.bound_elems(set, env, cx)? {
-                    BoundElems::Elems(elems) => elems,
+                let completed = match self.bound_elems(set, env, cx)? {
+                    BoundElems::Elems(elems) => {
+                        Self::for_each_rebound_elems(*l, elems, env, |env2| Ok(self.exec_bool(body, env2, cx)? != exists))?
+                    }
                     // The domain cannot be materialized: stream it
                     // (`for_each_enumerated`; see `BoundElems` on how this
                     // relates to TLC's materializing bound) and stop at the
                     // first witness.
                     BoundElems::Stream(v) => {
-                        let mut found = !exists;
-                        let mut err = None;
-                        ops::for_each_enumerated(&v, &mut |x| {
-                            let r = self.exec_bool(body, &env.bind_val(*l, x), cx);
-                            match r {
-                                Ok(want) if want == exists => {
-                                    found = exists;
-                                    Ok(false)
-                                }
-                                Ok(_) => Ok(true),
-                                Err(e) => {
-                                    err = Some(e);
-                                    Ok(false)
-                                }
-                            }
-                        })?;
-                        return match err {
-                            Some(e) => Err(e),
-                            None => Ok(found),
-                        };
+                        Self::for_each_rebound_stream(*l, &v, env, |env2| Ok(self.exec_bool(body, env2, cx)? != exists))?
                     }
                 };
-                let Some(first) = elems.next() else {
-                    return Ok(!exists);
-                };
-                let mut env2 = env.bind_val(*l, first);
-                loop {
-                    if self.exec_bool(body, &env2, cx)? == exists {
-                        return Ok(exists);
-                    }
-                    let Some(x) = elems.next() else {
-                        return Ok(!exists);
-                    };
-                    if let Err(x) = env2.rebind_head(x) {
-                        env2 = env.bind_val(*l, x);
-                    }
-                }
+                return Ok(if completed { !exists } else { exists });
             }
         }
         // Several single-variable binders: the guard conjuncts that read only
@@ -203,15 +171,13 @@ impl Interp {
             return None;
         }
         // (The state and environment scan is shared by the plan's guards.)
-        let context = crate::subsetfilter::state_or_env_has_lazy_callable(self, env, cx);
+        let context = self.state_or_env_has_lazy_callable(env, cx);
         let mut any = false;
         let mut active = Vec::with_capacity(plan.guards.len());
         for guard in plan.guards.iter() {
             let active_guard = guard.as_ref().and_then(|g| {
-                (self.is_strictly_effect_free_in(&g.expr, env)
-                    && !context
-                    && !crate::subsetfilter::expr_reads_lazy_callable(self, &g.expr, env, cx))
-                .then_some(ActiveGuard { slot: g.slot, mask: g.mask })
+                (self.is_strictly_effect_free_in(&g.expr, env) && !context && !self.expr_reads_lazy_callable(&g.expr, env, cx))
+                    .then_some(ActiveGuard { slot: g.slot, mask: g.mask })
             });
             any |= active_guard.is_some();
             active.push(active_guard);
@@ -399,12 +365,12 @@ impl GuardRun {
 }
 
 /// Whether every value the conjunct reads through its binder slots is free of
-/// lazy callables (`value_has_lazy_callable`): a bound domain may hand the
+/// lazy callables (`Value::has_lazy_callable`): a bound domain may hand the
 /// binder a lazy function or custom lazy set whose application has effects.
 fn outer_values_are_plain(slots: &[LocalId], mask: u32, env: &Env) -> bool {
     (0..slots.len())
         .filter(|i| mask & (1 << i) != 0)
-        .all(|i| matches!(env.lookup(slots[i]), Some(Binding::Val(v)) if !crate::subsetfilter::value_has_lazy_callable(v, 0)))
+        .all(|i| matches!(env.lookup(slots[i]), Some(Binding::Val(v)) if !v.has_lazy_callable()))
 }
 
 /// The cached `bool` of each plan conjunct and the binder position of the

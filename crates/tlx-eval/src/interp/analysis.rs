@@ -7,8 +7,20 @@ use std::sync::{Arc, OnceLock};
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
+use tlx_value::Value;
 
 use super::{ConstVal, Interp};
+
+/// Policy for `Prime` (`e'`) inside [`Interp::is_effect_free_in`].
+#[derive(Clone, Copy)]
+pub(crate) enum PrimedVarPolicy<'a> {
+    /// Reject all `Prime` expressions (state-level / unprimed context).
+    Forbid,
+    /// Permit `Prime` over already-assigned next-state variables other than
+    /// `exclude`, while rejecting `InstVar` (whose primed slot mapping is
+    /// opaque to the static check).
+    AllowAssignedExcept { exclude: VarId, s1: &'a [Option<Value>] },
+}
 
 impl Interp {
     /// Whether an application of `b` is nondeterministic or has side effects
@@ -656,39 +668,59 @@ impl Interp {
     /// Whether `e`, in `env`, is deterministic and free of side effects,
     /// higher-order operator parameters, and action/temporal constructs.
     /// Unlike `is_constant_in`, state variables are permitted (for a fixed
-    /// evaluation snapshot `Ctx`).
-    pub(crate) fn is_effect_free_in(&self, e: &Expr, env: &crate::env::Env) -> bool {
-        // Only inspect calls whose implementation is known here. User
-        // operators and LET bodies can force captured lazy values, including
-        // cached constants, or invoke higher-order parameters.
-        let builtin = |op| self.builtin_override(op).is_none() && self.constant_level_builtin(op);
-        let here = match &*e.kind {
-            ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
-                !self.has_def_value(*d) && self.redirect_def(*d) == *d && self.prog.defs[d.idx()].builtin.is_some_and(builtin)
+    /// evaluation snapshot `Ctx`), and `primed` controls whether `Prime` over
+    /// already-assigned next-state variables is allowed.
+    pub(crate) fn is_effect_free_in(&self, e: &Expr, env: &crate::env::Env, primed: PrimedVarPolicy<'_>) -> bool {
+        fn check(ip: &Interp, e: &Expr, env: &crate::env::Env, primed: PrimedVarPolicy<'_>, in_prime: bool, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
             }
-            ExprKind::Const(c) => matches!(self.consts[c.idx()], Some(ConstVal::Value(_))),
-            ExprKind::Apply { op: OpRef::Const(_), .. } | ExprKind::OpArg(OpRef::Const(_)) | ExprKind::Let { .. } => false,
-            ExprKind::Local(id) => match env.lookup(*id) {
-                None | Some(crate::env::Binding::Val(_)) => true,
-                Some(b) => match b.by_name(&self.prog) {
-                    Some((a, aenv)) => self.is_effect_free_in(a, aenv),
-                    None => false,
+            // Only inspect calls whose implementation is known here. User
+            // operators and LET bodies can force captured lazy values, including
+            // cached constants, or invoke higher-order parameters.
+            let builtin = |op| ip.builtin_override(op).is_none() && ip.constant_level_builtin(op);
+            if let PrimedVarPolicy::AllowAssignedExcept { exclude, s1 } = primed {
+                match &*e.kind {
+                    ExprKind::Builtin { op: B::Prime, args } if !in_prime && args.len() == 1 && ip.builtin_override(B::Prime).is_none() => {
+                        return check(ip, &args[0], env, primed, true, depth);
+                    }
+                    ExprKind::Var(w) => return !in_prime || (*w != exclude && s1.get(w.idx()).is_some_and(Option::is_some)),
+                    ExprKind::InstVar { .. } => return false,
+                    _ => {}
+                }
+            }
+            let here = match &*e.kind {
+                ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
+                    !ip.has_def_value(*d) && ip.redirect_def(*d) == *d && ip.prog.defs[d.idx()].builtin.is_some_and(builtin)
+                }
+                ExprKind::Const(c) => matches!(ip.consts[c.idx()], Some(ConstVal::Value(_))),
+                ExprKind::Apply { op: OpRef::Const(_), .. } | ExprKind::OpArg(OpRef::Const(_)) | ExprKind::Let { .. } => false,
+                ExprKind::Local(id) => match env.lookup(*id) {
+                    None | Some(crate::env::Binding::Val(_)) => true,
+                    Some(b) => match b.by_name(&ip.prog) {
+                        Some((a, aenv)) => check(ip, a, aenv, primed, in_prime, depth + 1),
+                        None => false,
+                    },
                 },
-            },
-            ExprKind::Apply { op: OpRef::Param(_), .. }
-            | ExprKind::OpArg(OpRef::Param(_))
-            | ExprKind::BoxAction { .. }
-            | ExprKind::AngleAction { .. }
-            | ExprKind::Fairness { .. }
-            | ExprKind::TemporalQuant { .. } => false,
-            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
-                builtin(*op)
+                ExprKind::Apply { op: OpRef::Param(_), .. }
+                | ExprKind::OpArg(OpRef::Param(_))
+                | ExprKind::BoxAction { .. }
+                | ExprKind::AngleAction { .. }
+                | ExprKind::Fairness { .. }
+                | ExprKind::TemporalQuant { .. } => false,
+                ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
+                    builtin(*op)
+                }
+                _ => true,
+            };
+            if !here {
+                return false;
             }
-            _ => true,
-        };
-        let mut ok = here;
-        tlx_sema::visit::children(e, &mut |c| ok = ok && self.is_effect_free_in(c, env));
-        ok
+            let mut ok = true;
+            tlx_sema::visit::children(e, &mut |c| ok = ok && check(ip, c, env, primed, in_prime, depth));
+            ok
+        }
+        check(self, e, env, primed, false, 0)
     }
 
     /// Whether `e` is statically a materialized, finite, non-streamed set:
@@ -752,7 +784,7 @@ impl Interp {
     /// state variables for a fixed evaluation snapshot `Ctx`, while rejecting
     /// higher-order operator parameters, action/temporal constructs, and
     /// `InstVar`. Callers that memoize or stream across values must also rule
-    /// out lazy callables captured in runtime values (`value_has_lazy_callable`).
+    /// out lazy callables captured in runtime values (`Value::has_lazy_callable`).
     pub(crate) fn is_strictly_effect_free_in(&self, e: &Expr, env: &crate::env::Env) -> bool {
         fn check(ip: &Interp, e: &Expr, env: &crate::env::Env, depth: usize) -> bool {
             if depth > 16 {

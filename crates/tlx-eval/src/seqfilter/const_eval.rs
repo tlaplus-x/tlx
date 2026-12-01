@@ -30,7 +30,6 @@ use tlx_value::{LazySet, Value};
 use crate::env::{let_cache_key, Binding, Env, LetCell, AT};
 use crate::eval::{same_rep, Ctx};
 use crate::interp::ConstVal;
-use crate::subsetfilter::value_has_lazy_callable;
 
 use super::compile::{ArgConst, Compiler, ConstEval, Name, Scope, MAX_INLINE};
 
@@ -367,11 +366,11 @@ impl Compiler<'_> {
 
     fn is_pure_const_def_id(&self, d: DefId) -> bool {
         if let Some(v) = self.ip.def_value.get(&d) {
-            return !value_has_lazy_callable(v, 0);
+            return !v.has_lazy_callable();
         }
         let t = self.ip.redirect_def(d);
         if let Some(v) = self.ip.def_value.get(&t) {
-            return !value_has_lazy_callable(v, 0);
+            return !v.has_lazy_callable();
         }
         let def = &self.ip.prog.defs[t.idx()];
         if let Some(b) = def.builtin {
@@ -518,7 +517,7 @@ impl Compiler<'_> {
                     let body = body.clone();
                     return match self.resolve_cached_const(&body, &entry.scope, &entry.lit) {
                         ConstEval::Value(v) => {
-                            if value_has_lazy_callable(&v, 0) || !scan.bind_let(t, v) {
+                            if v.has_lazy_callable() || !scan.bind_let(t, v) {
                                 ScanStatus::NotConst
                             } else {
                                 ScanStatus::Ok
@@ -546,7 +545,7 @@ impl Compiler<'_> {
                 Binding::LetCache(cell) => cell.get().and_then(|r| r.get().cloned()),
                 _ => None,
             }) {
-                return if value_has_lazy_callable(&v, 0) || !scan.bind_let(t, v) { ScanStatus::NotConst } else { ScanStatus::Ok };
+                return if v.has_lazy_callable() || !scan.bind_let(t, v) { ScanStatus::NotConst } else { ScanStatus::Ok };
             }
         }
         if self.ip.is_recursive(t) || self.ip.is_recursive_fn(t) {
@@ -645,7 +644,7 @@ impl Compiler<'_> {
         }
         match scope.lookup_local(l).cloned() {
             Some(Name::Lit(v)) => {
-                if value_has_lazy_callable(&v, 0) || !scan.bind_local(l, v) {
+                if v.has_lazy_callable() || !scan.bind_local(l, v) {
                     ScanStatus::NotConst
                 } else {
                     ScanStatus::Ok
@@ -653,7 +652,7 @@ impl Compiler<'_> {
             }
             Some(Name::Arg { expr, scope: arg_scope, lit }) => match self.resolve_cached_const(&expr, &arg_scope, &lit) {
                 ConstEval::Value(v) => {
-                    if value_has_lazy_callable(&v, 0) || !scan.bind_local(l, v) {
+                    if v.has_lazy_callable() || !scan.bind_local(l, v) {
                         ScanStatus::NotConst
                     } else {
                         ScanStatus::Ok
@@ -664,7 +663,7 @@ impl Compiler<'_> {
             },
             Some(Name::Seq | Name::Slot(_)) => ScanStatus::NotConst,
             None => match self.env.lookup(l) {
-                Some(Binding::Val(v)) if !value_has_lazy_callable(v, 0) && scan.bind_local(l, v.clone()) => ScanStatus::Ok,
+                Some(Binding::Val(v)) if !v.has_lazy_callable() && scan.bind_local(l, v.clone()) => ScanStatus::Ok,
                 _ => ScanStatus::NotConst,
             },
         }
@@ -716,12 +715,12 @@ impl Compiler<'_> {
                     return ScanStatus::Ok;
                 }
                 match self.env.lookup(AT) {
-                    Some(Binding::Val(v)) if !value_has_lazy_callable(v, 0) && scan.bind_local(AT, v.clone()) => ScanStatus::Ok,
+                    Some(Binding::Val(v)) if !v.has_lazy_callable() && scan.bind_local(AT, v.clone()) => ScanStatus::Ok,
                     _ => ScanStatus::NotConst,
                 }
             }
             H::Const(c) => match &self.ip.consts[c.idx()] {
-                Some(ConstVal::Value(v)) if !value_has_lazy_callable(v, 0) => ScanStatus::Ok,
+                Some(ConstVal::Value(v)) if !v.has_lazy_callable() => ScanStatus::Ok,
                 Some(ConstVal::Def(d)) => self.scan_const_def_ref(*d, scope, scan),
                 _ => ScanStatus::NotConst,
             },

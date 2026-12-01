@@ -86,11 +86,11 @@ impl<'a> Enumerator<'a> {
             if let BoundVars::Many(ls) = vars {
                 if let [l] = ls.as_slice() {
                     let stream = match ip.bound_elems(set, env, &self.cx())? {
-                        BoundElems::Elems(mut elems) => {
+                        BoundElems::Elems(elems) => {
                             let filtered = if self.ip.is_reference_eval() { None } else { self.leading_test_filter(*l, &elems, body, env) };
                             return match filtered {
-                                Some(kept) => self.exists_elems(*l, &mut kept.into_iter(), body, env, k),
-                                None => self.exists_elems(*l, &mut elems, body, env, k),
+                                Some(kept) => Interp::for_each_rebound_elems(*l, kept.into_iter(), env, |env2| self.go(body, env2, k)),
+                                None => Interp::for_each_rebound_elems(*l, elems, env, |env2| self.go(body, env2, k)),
                             };
                         }
                         // The domain cannot be materialized: stream it
@@ -118,7 +118,7 @@ impl<'a> Enumerator<'a> {
                             }
                         }
                     }
-                    return self.exists_stream(*l, &stream, body, env, k);
+                    return Interp::for_each_rebound_stream(*l, &stream, env, |env2| self.go(body, env2, k));
                 }
             }
         }
@@ -141,26 +141,6 @@ impl<'a> Enumerator<'a> {
             Ok(go_on)
         })?;
         Ok(go_on)
-    }
-
-    /// Enumerate `body` for each element of a materialized domain, reusing the
-    /// binding's environment frame.
-    fn exists_elems(&mut self, l: LocalId, elems: &mut impl Iterator<Item = Value>, body: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
-        let Some(first) = elems.next() else {
-            return Ok(true);
-        };
-        let mut env2 = env.bind_val(l, first);
-        loop {
-            if !self.go(body, &env2, k)? {
-                return Ok(false);
-            }
-            let Some(x) = elems.next() else {
-                return Ok(true);
-            };
-            if let Err(x) = env2.rebind_head(x) {
-                env2 = env.bind_val(l, x);
-            }
-        }
     }
 
     /// Filter a materialized domain by the body's leading pure test when it
@@ -188,27 +168,6 @@ impl<'a> Enumerator<'a> {
             }
         }
         Some(kept)
-    }
-
-    /// Enumerate `body` over a streamed domain, propagating the first error
-    /// and stopping when the continuation does.
-    fn exists_stream(&mut self, l: LocalId, v: &Value, body: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
-        let mut go_on = true;
-        let mut err = None;
-        ops::for_each_enumerated(v, &mut |x| match self.go(body, &env.bind_val(l, x), k) {
-            Ok(cont) => {
-                go_on = cont;
-                Ok(cont)
-            }
-            Err(e) => {
-                err = Some(e);
-                Ok(false)
-            }
-        })?;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(go_on),
-        }
     }
 
     /// `\A x \in S : P`: expanded into a conjunction over the bindings, or

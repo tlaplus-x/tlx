@@ -6,13 +6,17 @@
 
 use std::sync::Arc;
 
+use tlx_compile::enc::EncModel;
 use tlx_compile::exec::fast;
 use tlx_compile::ir::{Deferred, Expr, ExprKind, PredFn};
 use tlx_compile::lower::Lowerer;
+use tlx_compile::settings::Settings;
 use tlx_compile::types::Typing;
 use tlx_eval::InterpModel;
 use tlx_layout::{Layout, Shape};
-use tlx_runtime::Model;
+use tlx_runtime::{explore, Model, Options, Outcome};
+use tlx_testkit::diff::Harness;
+use tlx_testkit::module;
 use tlx_value::Value;
 
 const SPEC: &str = r#"---- MODULE Capture ----
@@ -196,4 +200,65 @@ fn materialized_definitions_reached_through_operator_parameters() {
         n += 1;
     }
     assert!(n >= 1);
+}
+
+const LET_TARGET_BODY: &str = r#"EXTENDS Integers
+VARIABLES x, y
+Target == LET a == 1 IN x'
+Assign(t, v) == t = v
+AssignPrimed(t, v) == t' = v
+Init ==
+  /\ (LET a == 1 IN x) = 2
+  /\ (LET a == 1 IN y) \in {2, 3}
+StepPrimeOutside == x < 4 /\ (LET a == 1 IN x)' = x + 1 /\ UNCHANGED (LET b == 2 IN y)
+StepPrimeInside == x < 4 /\ (LET a == 1 IN x') = x + 1 /\ (LET a == 1 IN LET b == 2 IN y') \in {1, 2}
+StepHelper == x < 4 /\ Target = x + 1 /\ (LET outer == 4 IN (LET inner == 1 IN y') = outer)
+StepByName == x < 4 /\ Assign(LET a == 1 IN x', x + 1) /\ AssignPrimed(LET a == 1 IN y, y)
+StepForall == x < 4 /\ (\A i \in {1} : (LET a == 1 IN x') = x + i) /\ (LET alias == y' IN alias) = y
+StepReset == x = 4 /\ (LET a == 1 IN x') = 2 /\ UNCHANGED (LET b == 2 IN y)
+Next == StepPrimeOutside \/ StepPrimeInside \/ StepHelper \/ StepByName \/ StepForall \/ StepReset
+Inv == x \in 2..4 /\ y \in 1..4
+"#;
+
+const LET_TARGET_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+/// `LET`-wrapped assignment targets in `Init` and `Next` must lower and run
+/// identically across `-interp`, closure IR, generated C, and Cranelift JIT
+/// under `TLX_PARANOID=1`.
+#[test]
+fn let_action_targets_match_across_all_compiled_backends() {
+    let src = module("LetActionTargets", LET_TARGET_BODY);
+    let h = Harness::new(&src, LET_TARGET_CFG);
+    let rep = h.run_reachable(64);
+    rep.assert_ok("LetActionTargets");
+    assert!(h.not_native().is_empty(), "not native: {:?} (notes: {:?})", h.not_native(), h.notes);
+    assert!(h.notes.is_empty(), "notes: {:?}", h.notes);
+    let (e, n) = rep.totals();
+    assert!(e.agree > 0 && n.agree > 0, "expected both closure IR and C comparisons:\n{}", rep.render());
+
+    let opts = Options::default();
+    let want = explore(&h.base, &opts);
+    assert!(matches!(want.outcome, Outcome::Ok), "interp outcome: {:?}", want.outcome);
+    assert_eq!(want.stats.distinct, 12, "reachable (x, y) states: 4 each at x=2,3,4");
+
+    let mut configs: Vec<(&str, &[(&str, &str)])> = vec![
+        ("closure", &[("TLX_NO_NATIVE", "1"), ("TLX_JIT", "0"), ("TLX_PARANOID", "1")]),
+        ("c", &[("TLX_JIT", "0"), ("TLX_CC_DELAY_MS", "0"), ("TLX_PARANOID", "1")]),
+    ];
+    #[cfg(feature = "jit")]
+    configs.push(("jit", &[("TLX_JIT", "1"), ("TLX_PARANOID", "1")]));
+
+    for (label, env) in configs {
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).expect("settings");
+        let base = Arc::new(tlx_testkit::spec::load(&src, LET_TARGET_CFG));
+        let model = EncModel::new(base, h.layout.clone(), Vec::new(), &settings);
+        let got = explore(&model, &opts);
+        assert!(matches!(got.outcome, Outcome::Ok), "{label}: {:?}", got.outcome);
+        assert_eq!(
+            (got.stats.distinct, got.stats.generated, got.stats.depth),
+            (want.stats.distinct, want.stats.generated, want.stats.depth),
+            "{label}: counts mismatch vs interp (notes: {:?})",
+            model.notes
+        );
+    }
 }

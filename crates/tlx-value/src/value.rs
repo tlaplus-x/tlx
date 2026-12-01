@@ -306,6 +306,37 @@ impl Value {
         }
     }
 
+    /// Whether this value contains a `LazyFcn` or `LazySet::Custom` (which may
+    /// wrap an unevaluated expression with side effects). Conservatively
+    /// returns `true` once nesting reaches the bounded scan depth.
+    pub fn has_lazy_callable(&self) -> bool {
+        self.has_lazy_callable_at(0)
+    }
+
+    fn has_lazy_callable_at(&self, depth: usize) -> bool {
+        const MAX_VALUE_SCAN_DEPTH: usize = 8;
+        if depth >= MAX_VALUE_SCAN_DEPTH {
+            return true;
+        }
+        match self {
+            Value::LazyFcn(_) => true,
+            Value::LazySet(l) => match &**l {
+                LazySet::Custom(_) => true,
+                LazySet::Enum(es) | LazySet::Product(es) => es.iter().any(|x| x.has_lazy_callable_at(depth + 1)),
+                LazySet::Subset(b) | LazySet::KSubset(_, b) | LazySet::Seq(b) | LazySet::Union(b) => b.has_lazy_callable_at(depth + 1),
+                LazySet::FcnSet(a, b) | LazySet::Cup(a, b) | LazySet::Cap(a, b) | LazySet::Diff(a, b) => {
+                    a.has_lazy_callable_at(depth + 1) || b.has_lazy_callable_at(depth + 1)
+                }
+                LazySet::RecordSet(fs) => fs.iter().any(|(_, x)| x.has_lazy_callable_at(depth + 1)),
+                LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => false,
+            },
+            Value::Set(es) | Value::Tuple(es) => es.iter().any(|x| x.has_lazy_callable_at(depth + 1)),
+            Value::Record(fs) => fs.iter().any(|(_, x)| x.has_lazy_callable_at(depth + 1)),
+            Value::Fcn(ps, _) => ps.iter().any(|(k, x)| k.has_lazy_callable_at(depth + 1) || x.has_lazy_callable_at(depth + 1)),
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) => false,
+        }
+    }
+
     /// Representation-exact equality: agrees with `PartialEq` on scalars, and
     /// additionally distinguishes construction representations (`Interval` vs
     /// `Set`, `Tuple` vs `Record` vs `Fcn(_, Enumerated)` vs `Fcn(_, Interval)`)
@@ -866,5 +897,67 @@ impl SymAtom {
             (Self::Model(x), Self::Model(y)) => x.model_value_type() == y.model_value_type(),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lazy::{CustomSet, LazyFcn};
+
+    struct DummyCustom;
+    impl std::fmt::Debug for DummyCustom {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DummyCustom")
+        }
+    }
+    impl CustomSet for DummyCustom {
+        fn contains(&self, _: &Value) -> crate::Result<bool> {
+            Ok(false)
+        }
+        fn is_finite(&self) -> crate::Result<bool> {
+            Ok(true)
+        }
+        fn enumerate(&self) -> crate::Result<Option<Vec<Value>>> {
+            Ok(Some(Vec::new()))
+        }
+    }
+
+    struct DummyFcn;
+    impl std::fmt::Debug for DummyFcn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DummyFcn")
+        }
+    }
+    impl LazyFcn for DummyFcn {
+        fn domain(&self) -> crate::Result<Value> {
+            Ok(Value::empty_set())
+        }
+        fn apply(&self, _: &Value) -> crate::Result<Value> {
+            Ok(Value::Int(0))
+        }
+    }
+
+    #[test]
+    fn has_lazy_callable_detects_custom_sets_lazy_fcns_and_depth_cutoff() {
+        assert!(!Value::Int(1).has_lazy_callable());
+        assert!(!Value::Interval(1, 5).has_lazy_callable());
+        assert!(!Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 3)))).has_lazy_callable());
+
+        let custom = Value::LazySet(Arc::new(LazySet::Custom(Box::new(DummyCustom))));
+        let lazy_fcn = Value::LazyFcn(Arc::new(DummyFcn));
+        assert!(custom.has_lazy_callable());
+        assert!(lazy_fcn.has_lazy_callable());
+        assert!(Value::tuple(vec![custom.clone()]).has_lazy_callable());
+        assert!(Value::LazySet(Arc::new(LazySet::Subset(lazy_fcn))).has_lazy_callable());
+
+        // Nesting depth 7 stays below the cutoff (8); depth 8 conservatively returns true.
+        let mut v = Value::Int(1);
+        for _ in 0..7 {
+            v = Value::tuple(vec![v]);
+        }
+        assert!(!v.has_lazy_callable());
+        let deep = Value::tuple(vec![v]);
+        assert!(deep.has_lazy_callable());
     }
 }
