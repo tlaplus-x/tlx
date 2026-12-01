@@ -750,8 +750,8 @@ fn fp_insert_on(set: &crate::fpset::FpSet, me: usize, fp: u64, high: impl FnOnce
 pub struct SearchMem {
     /// The units per depth before the search (`levels_snapshot`).
     pub levels0: Vec<u64>,
-    /// Current and highest sampled sum of registered memory gauges.
-    pub accounted: (usize, usize),
+    /// Current and highest sampled global live allocated / OS RSS usage.
+    pub used: (usize, usize),
     /// The most memory the frontier's blocks held, and whether states were
     /// encoded (else the bytes do not count the states' heap data).
     pub queue_peak: (usize, bool),
@@ -856,8 +856,8 @@ pub fn search_done(d: Duration, seen: &crate::fpset::FpSet, resumable: bool, mem
     if grows > 0 {
         max("fingerprint set peak (growing: both tables)", seen.peak_bytes() as u64);
     }
-    set(&format!("{MEMORY}accounted at search end"), Metric::Bytes(mem.accounted.0 as u64));
-    max("accounted peak (sampled)", mem.accounted.1 as u64);
+    set(&format!("{MEMORY}live allocated / RSS at search end"), Metric::Bytes(mem.used.0 as u64));
+    max("live allocated / RSS peak (sampled)", mem.used.1 as u64);
     max("trace log", mem.log_bytes as u64);
     if let Some((total, stage)) = mem.budget {
         set(BUDGET, Metric::Bytes(total as u64));

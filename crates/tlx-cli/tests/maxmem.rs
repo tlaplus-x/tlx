@@ -62,6 +62,10 @@ fn full_within_the_budget() {
         assert!(!out.contains("State 1:"), "{out}");
         assert!(out.contains("budget (-maxmem)                     1.0 MiB"), "{out}");
         assert!(out.contains("budget pressure stage                5 (fingerprint set to disk; stopped growing with -spill off)"), "{out}");
+        assert!(out.contains("live allocated / RSS at search end"), "{out}");
+        assert!(out.contains("live allocated / RSS peak (sampled)"), "{out}");
+        assert!(!out.contains("accounted at search end"), "{out}");
+        assert!(!out.contains("accounted peak (sampled)"), "{out}");
         let args = &args[..args.len() - 2];
         let (code, out) = run(&dir, "MemBig", args, &[]);
         assert_eq!(code, 0, "{args:?}:\n{out}");
@@ -128,5 +132,14 @@ fn tiny_budget_same_results() {
         assert!(!out.contains("disk: "), "{out}");
         let (code, out) = run(&dir, "MemWiden", &["-workers", workers, "-maxmem", "1"], &[]);
         assert_eq!((code, counts(&out)), (0, counts(&plain)), "{out}");
+    }
+    for (args, env) in [
+        (&["-interp", "-workers", "1", "-maxmem", "1", "-stats"][..], &[][..]),
+        (&["-compile", "-workers", "1", "-maxmem", "1", "-stats"][..], &[("TLX_PARANOID", "1")][..]),
+    ] {
+        let (code, out) = run(&dir, "MemWiden", args, env);
+        assert_eq!((code, counts(&out)), (0, counts(&plain)), "{args:?}:\n{out}");
+        assert!(out.contains("live allocated / RSS at search end"), "{args:?}:\n{out}");
+        assert!(out.contains("live allocated / RSS peak (sampled)"), "{args:?}:\n{out}");
     }
 }

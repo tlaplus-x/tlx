@@ -1,168 +1,28 @@
 //! The memory budget of a search (docs/scale.md §2): one soft limit
-//! (`-maxmem`) for everything the search holds — the fingerprint set, the
+//! (`-maxmem`) for everything the process holds — the fingerprint set, the
 //! frontier, the trace logs, the archive of expanded states (for resuming
-//! after a layout miss), the liveness edges and the memo tables — plus what it does not
-//! control (values of interpreted states, caches, native code), estimated
-//! from the process's resident memory.
+//! after a layout miss), the liveness edges, the representative candidates,
+//! the evaluation/compiler caches, and interpreter/native allocations —
+//! tracked globally via `tlx_base::heap::live_allocated_bytes()` (`CountingAlloc`
+//! plus direct anonymous `mmap`s) paired with a 50 ms OS `rss_bytes()` sample
+//! as the physical/cgroup ceiling backstop (and standalone-test fallback).
 //!
-//! Accounting is by tables, segments and blocks (never per state): the
-//! components count their memory where they allocate it, each in a `Gauge`
-//! registered with the budget (`MemBudget::register`, one per `Component`),
-//! a monitor thread samples the resident memory every 50 ms, and the
-//! search compares the registered gauges' sum (`MemBudget::accounted`) with
-//! the budget at a few points (`explore::Shared::relieve`, the growth of
-//! the fingerprint set).
-//!
-//! Over budget, the components give memory back in this order (docs/scale.md §2.3; with
-//! `-spill off` stages 2 and 3 only record that they were reached):
+//! Over budget, the search relieves memory in this order (docs/scale.md §2.3;
+//! with `-spill off` stages 2 and 3 only record that they were reached):
 //!
 //! 1. the archive is spilled (or dropped when disk is disabled), and the
 //!    evaluation/compiler caches are cleared and shrunk (`crate::cache_mem`);
 //! 2. the trace logs are written to disk (`crate::io`);
 //! 3. the liveness edge logs are written to disk;
-//! 4. the frontier compresses its new blocks whatever its size;
+//! 4. the frontier compresses its new blocks whatever its size, and spills
+//!    representative candidates and queue segments to disk;
 //! 5. the fingerprint set stops growing: it rotates to disk (its table
 //!    becomes a sorted run, `crate::fpset`); with `-spill off` it grows
 //!    only into the room left, then fills up to its hard limit: the run
 //!    fails with a full fingerprint set, asking for a larger `-maxmem`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-
-/// The memory a component holds (bytes), and the most it held at a time:
-/// counted where it allocates and frees, by tables, segments and blocks.
-#[derive(Default)]
-pub struct Gauge {
-    bytes: AtomicUsize,
-    peak: AtomicUsize,
-}
-
-impl Gauge {
-    pub const fn new() -> Gauge {
-        Gauge { bytes: AtomicUsize::new(0), peak: AtomicUsize::new(0) }
-    }
-
-    /// `n` bytes more.
-    #[inline]
-    pub fn add(&self, n: usize) {
-        let b = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
-        self.peak.fetch_max(b, Ordering::Relaxed);
-    }
-
-    /// `n` bytes fewer.
-    #[inline]
-    pub fn sub(&self, n: usize) {
-        self.bytes.fetch_sub(n, Ordering::Relaxed);
-    }
-
-    /// The bytes held now.
-    pub fn bytes(&self) -> usize {
-        self.bytes.load(Ordering::Relaxed)
-    }
-
-    /// The most bytes held at a time.
-    pub fn peak(&self) -> usize {
-        self.peak.load(Ordering::Relaxed)
-    }
-}
-
-/// The part of a gauge one writer (a worker, a thread's cache) published:
-/// the writer sets its size from time to time, the gauge takes the
-/// difference, so that it holds the sum of the parts.
-#[derive(Default)]
-pub struct Part(AtomicUsize);
-
-impl Part {
-    /// This part of `g` is now `bytes`.
-    #[inline]
-    pub fn set(&self, g: &Gauge, bytes: usize) {
-        let old = self.0.swap(bytes, Ordering::Relaxed);
-        if bytes >= old {
-            g.add(bytes - old);
-        } else {
-            g.sub(old - bytes);
-        }
-    }
-
-    /// The bytes last published.
-    pub fn get(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-/// A component that counts its memory in a gauge (the gauge itself, or a
-/// structure holding one), for the registry of a budget.
-pub trait Meter: Send + Sync {
-    fn gauge(&self) -> &Gauge;
-}
-
-impl Meter for Gauge {
-    fn gauge(&self) -> &Gauge {
-        self
-    }
-}
-
-impl Meter for &'static Gauge {
-    fn gauge(&self) -> &Gauge {
-        self
-    }
-}
-
-/// The components of a search that still register gauges with `MemBudget`
-/// (`Archive` and `Frontier`; remaining search structures are tracked globally
-/// through `tlx_base::heap::live_allocated_bytes()`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Component {
-    /// The archive of expanded states (stage 1).
-    Archive,
-    /// The frontier's queue (stage 4).
-    Frontier,
-}
-
-/// The gauges of the components (`MemBudget::register`): one per
-/// component.
-#[derive(Default)]
-pub struct Registry {
-    meters: Vec<(Component, Arc<dyn Meter>)>,
-}
-
-impl Registry {
-    /// Count the memory of component `c` in `m`.
-    ///
-    /// # Panics
-    /// If `c` is registered already.
-    pub fn register(&mut self, c: Component, m: Arc<dyn Meter>) {
-        assert!(self.of(c).is_none(), "{c:?} registered twice");
-        self.meters.push((c, m));
-    }
-
-    fn of(&self, c: Component) -> Option<&Gauge> {
-        self.meters.iter().find(|(k, _)| *k == c).map(|(_, m)| m.gauge())
-    }
-
-    /// The gauge of component `c`.
-    ///
-    /// # Panics
-    /// If `c` is not registered.
-    pub fn gauge(&self, c: Component) -> &Gauge {
-        self.of(c).unwrap_or_else(|| panic!("no gauge registered for {c:?}"))
-    }
-
-    /// The bytes of component `c` now (0 if not registered).
-    pub fn bytes(&self, c: Component) -> usize {
-        self.of(c).map_or(0, Gauge::bytes)
-    }
-
-    /// The most bytes of component `c` at a time (0 if not registered).
-    pub fn peak(&self, c: Component) -> usize {
-        self.of(c).map_or(0, Gauge::peak)
-    }
-
-    /// The bytes of all components now.
-    pub fn total(&self) -> usize {
-        self.meters.iter().map(|(_, m)| m.gauge().bytes()).sum()
-    }
-}
+use std::sync::OnceLock;
 
 /// The stages of memory pressure (docs/scale.md §2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,7 +72,8 @@ impl Stage {
 pub struct MemBudget {
     /// The budget (bytes); `usize::MAX`: unlimited.
     total: usize,
-    accounted_peak: AtomicUsize,
+    /// Highest `used()` value observed after `sample()`.
+    used_peak: AtomicUsize,
     /// The resident memory last sampled (bytes; 0 before any sample).
     rss: AtomicUsize,
     /// Whether `sample()` has activated process-wide memory observation.
@@ -222,44 +83,18 @@ pub struct MemBudget {
     cache_yielded: AtomicBool,
     /// The highest pressure stage reached.
     stage: AtomicU32,
-    /// The gauges of the components counted against the budget.
-    meters: Registry,
 }
 
 impl MemBudget {
     pub fn new(total: usize) -> MemBudget {
         MemBudget {
             total,
-            accounted_peak: AtomicUsize::new(0),
+            used_peak: AtomicUsize::new(0),
             rss: AtomicUsize::new(0),
             sampled: AtomicBool::new(false),
             cache_yielded: AtomicBool::new(false),
             stage: AtomicU32::new(0),
-            meters: Registry::default(),
         }
-    }
-
-    /// Count the memory of component `c` in `m` (before the search starts).
-    pub fn register(&mut self, c: Component, m: Arc<dyn Meter>) {
-        self.meters.register(c, m);
-    }
-
-    /// The gauges of the components.
-    pub fn meters(&self) -> &Registry {
-        &self.meters
-    }
-
-    /// The memory the components account for (bytes).
-    pub fn accounted(&self) -> usize {
-        let bytes = self.meters.total();
-        self.accounted_peak.fetch_max(bytes, Ordering::Relaxed);
-        bytes
-    }
-
-    /// Highest registered total sampled by the budget (not the sum of peaks).
-    pub fn accounted_peak(&self) -> usize {
-        self.accounted();
-        self.accounted_peak.load(Ordering::Relaxed)
     }
 
     /// The budget in bytes (`usize::MAX`: unlimited).
@@ -280,6 +115,7 @@ impl MemBudget {
         if let Some(r) = rss_bytes() {
             self.rss.store(r, Ordering::Relaxed);
         }
+        let _ = self.used();
     }
 
     /// The resident memory last sampled by [`sample`](Self::sample) (bytes; 0
@@ -288,15 +124,22 @@ impl MemBudget {
         self.rss.load(Ordering::Relaxed)
     }
 
-    /// The memory in use, given what the components account for: before the
-    /// first `sample()`, returns `accounted`; once sampled, combines the
-    /// registered gauges, live heap + anonymous-`mmap` allocations, and the
-    /// last sampled OS resident memory.
-    pub fn used(&self, accounted: usize) -> usize {
+    /// The memory in use: returns `0` before the first [`sample`](Self::sample);
+    /// once sampled, combines live heap + anonymous-`mmap` allocations with the
+    /// last sampled OS resident memory and updates [`used_peak`](Self::used_peak).
+    pub fn used(&self) -> usize {
         if !self.sampled.load(Ordering::Relaxed) {
-            return accounted;
+            return 0;
         }
-        accounted.max(tlx_base::heap::live_allocated_bytes()).max(self.rss())
+        let bytes = tlx_base::heap::live_allocated_bytes().max(self.rss());
+        self.used_peak.fetch_max(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    /// Highest global usage observed since the first [`sample`](Self::sample).
+    pub fn used_peak(&self) -> usize {
+        let _ = self.used();
+        self.used_peak.load(Ordering::Relaxed)
     }
 
     /// Claim the single-period Stage 1 cache-relief yield for the current
@@ -370,21 +213,32 @@ pub fn live_limit(budget: usize, base: usize) -> usize {
 /// graph under a tiny budget.
 pub const LIVE_RSS_SLACK: usize = 8 << 20;
 
-/// The resident memory of the process when liveness checking starts
-/// (bytes; 0 if unknown): after a purge, so that the search's structures,
-/// freed by now, do not count.
+/// The live memory baseline of the process when liveness checking starts
+/// (bytes; 0 if unknown): flushes the calling thread's heap delta and returns
+/// `tlx_base::heap::live_allocated_bytes()` when `CountingAlloc` tracking is
+/// active (without forcing an allocator purge or `/proc/self/statm` read),
+/// falling back to `purge()` + `rss_bytes()` in binaries without `CountingAlloc`.
 pub fn live_base() -> usize {
+    live_base_with(tlx_base::heap::is_tracking_active())
+}
+
+fn live_base_with(tracking_active: bool) -> usize {
+    if tracking_active {
+        tlx_base::heap::flush_current_thread();
+        return tlx_base::heap::live_allocated_bytes();
+    }
     purge();
     rss_bytes().unwrap_or(0)
 }
 
 /// The memory budget of liveness checking (`-maxmem`, bytes; `usize::MAX`:
-/// none): as its graphs grow, the process's resident memory is checked
-/// against a limit set when it starts (`live_limit`).
+/// none): as its graphs grow, live allocated memory (or OS resident memory
+/// when `CountingAlloc` tracking is inactive) is checked against a limit set
+/// when it starts (`live_limit`).
 #[derive(Clone, Copy)]
 pub struct RssGuard {
     pub budget: usize,
-    /// The limit of the resident memory (bytes).
+    /// The limit of live/resident memory (bytes).
     limit: usize,
     /// Remaining allocation budget after the recorded behavior graph.
     available: usize,
@@ -392,7 +246,7 @@ pub struct RssGuard {
 
 impl RssGuard {
     /// The guard of liveness checking starting now, with the budget
-    /// `budget`: `recorded` bytes of the resident memory are the behavior
+    /// `budget`: `recorded` bytes of live/resident memory are the behavior
     /// graph recorded by the search, which liveness adds (its size was
     /// checked against the same limit when it was built).
     pub fn new(budget: usize, recorded: usize) -> RssGuard {
@@ -420,7 +274,22 @@ impl RssGuard {
     /// Ok while the process is within the limit, else the message of the
     /// failure, `what` (described lazily) being what grows.
     pub(crate) fn check(&self, what: &dyn Fn() -> String) -> Result<(), String> {
+        self.check_with(tlx_base::heap::is_tracking_active(), what)
+    }
+
+    fn check_with(&self, tracking_active: bool, what: &dyn Fn() -> String) -> Result<(), String> {
         if self.limit == usize::MAX {
+            return Ok(());
+        }
+        if tracking_active {
+            let mut live = tlx_base::heap::live_allocated_bytes();
+            if live >= self.limit.saturating_sub(tlx_base::heap::TLS_SLACK) {
+                tlx_base::heap::flush_current_thread();
+                live = tlx_base::heap::live_allocated_bytes();
+                if live > self.limit {
+                    return Err(crate::explore::liveness_memory_error(&what(), live, self.budget));
+                }
+            }
             return Ok(());
         }
         match rss_bytes() {
@@ -457,19 +326,16 @@ impl RssGuard {
         err: &'a mut Option<String>,
         reclaim: &'a mut (dyn FnMut() -> usize + Send),
     ) -> impl FnMut(usize, usize, usize) -> bool + Send + 'a {
-        let gauge = Gauge::new();
-        let part = Part::default();
         let mut reclaimed = false;
         move |nodes, edges, bytes| {
-            part.set(&gauge, bytes);
-            if gauge.bytes() > peak.2 {
+            if bytes > peak.2 {
                 *peak = (nodes, edges, bytes);
             }
             let failure = |this: &RssGuard| -> Option<String> {
-                if gauge.bytes() > this.available {
+                if bytes > this.available {
                     return Some(crate::explore::liveness_memory_error(
                         &format!("the liveness automaton and product ({nodes} nodes, {edges} edges so far)"),
-                        this.budget.saturating_add(gauge.bytes() - this.available),
+                        this.budget.saturating_add(bytes - this.available),
                         this.budget,
                     ));
                 }
@@ -703,63 +569,17 @@ mod tests {
     }
 
     #[test]
-    fn gauges_and_parts() {
-        let g = Gauge::new();
-        g.add(10);
-        g.add(5);
-        g.sub(12);
-        assert_eq!((g.bytes(), g.peak()), (3, 15));
-        // Two writers' parts: the gauge holds their sum.
-        let (a, b) = (Part::default(), Part::default());
-        a.set(&g, 100);
-        b.set(&g, 50);
-        assert_eq!((g.bytes(), g.peak()), (153, 153));
-        a.set(&g, 20);
-        assert_eq!((g.bytes(), a.get()), (73, 20));
-        b.set(&g, 0);
-        a.set(&g, 0);
-        assert_eq!((g.bytes(), g.peak()), (3, 153));
-    }
-
-    #[test]
-    fn registry() {
-        static ARCHIVE: Gauge = Gauge::new();
-        let mut b = MemBudget::new(1 << 30);
-        let queue = Arc::new(Gauge::new());
-        b.register(Component::Frontier, queue.clone());
-        b.register(Component::Archive, Arc::new(&ARCHIVE));
-        queue.add(1 << 20);
-        ARCHIVE.add(7);
-        assert_eq!(b.accounted(), (1 << 20) + 7);
-        assert_eq!(b.meters().bytes(Component::Frontier), 1 << 20);
-        assert_eq!(b.meters().bytes(Component::Archive), 7);
-        assert_eq!(b.meters().gauge(Component::Archive).peak(), 7);
-        queue.sub(1 << 20);
-        assert_eq!(b.accounted(), 7);
-        assert_eq!((b.meters().peak(Component::Frontier), b.meters().peak(Component::Archive)), (1 << 20, 7));
-        assert_eq!(b.used(b.accounted()), 7);
-        let empty = Registry::default();
-        assert_eq!((empty.bytes(Component::Archive), empty.peak(Component::Frontier)), (0, 0));
-    }
-
-    #[test]
-    #[should_panic(expected = "registered twice")]
-    fn registered_once() {
-        let mut r = Registry::default();
-        r.register(Component::Archive, Arc::new(Gauge::new()));
-        r.register(Component::Archive, Arc::new(Gauge::new()));
-    }
-
-    #[test]
     fn stages() {
         let b = MemBudget::new(1 << 30);
         assert_eq!(b.stage(), Stage::None);
         b.reach(Stage::Frontier);
         b.reach(Stage::Archive);
         assert_eq!(b.stage(), Stage::Frontier);
-        assert_eq!(b.used(5), 5);
+        assert_eq!(b.used(), 0);
+        assert_eq!(b.used_peak(), 0);
         b.sample();
-        assert!(b.used(5) > 1 << 20);
+        assert!(b.used() > 1 << 20);
+        assert!(b.used_peak() >= b.used());
         assert!(b.try_yield_for_caches());
         assert!(!b.try_yield_for_caches());
         b.reset_cache_yield();
@@ -767,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_used_includes_live_allocated_only_after_sample() {
+    fn budget_used_and_peak_track_live_allocated_only_after_sample() {
         struct AnonMmapGuard(usize);
         impl Drop for AnonMmapGuard {
             fn drop(&mut self) {
@@ -777,12 +597,15 @@ mod tests {
         let b = MemBudget::new(1 << 30);
         let extra = 256 << 20;
         tlx_base::heap::add_anon_mmap(extra);
-        let _guard = AnonMmapGuard(extra);
-        let before_sample = b.used(7);
+        let guard = AnonMmapGuard(extra);
+        assert_eq!(b.used(), 0, "pre-sample used() must return 0");
+        assert_eq!(b.used_peak(), 0, "pre-sample used_peak() must return 0");
         b.sample();
-        let after_sample = b.used(7);
-        assert_eq!(before_sample, 7, "pre-sample used() must return accounted unchanged");
+        let after_sample = b.used();
         assert!(after_sample >= extra, "post-sample used() must include live_allocated_bytes()");
+        assert!(b.used_peak() >= after_sample);
+        drop(guard);
+        assert!(b.used_peak() >= extra, "used_peak() must retain earlier peak after release");
     }
 
     /// A guard of the product's memory checks without the process's
@@ -844,5 +667,97 @@ mod tests {
         assert_eq!(live_limit(128 << 20, 120 << 20), 152 << 20);
         assert_eq!(live_limit(128 << 20, 160 << 20), 192 << 20);
         assert!(live_base() > 1 << 20);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn live_base_and_check_use_live_heap_when_tracking_active_and_fallback_when_inactive() {
+        if !std::env::args().any(|a| a == "--exact") {
+            let exe = std::env::current_exe().expect("test binary path");
+            let st = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "mem::tests::live_base_and_check_use_live_heap_when_tracking_active_and_fallback_when_inactive",
+                    "--nocapture",
+                ])
+                .status()
+                .expect("spawn isolated mem test child");
+            assert!(st.success(), "isolated mem test child failed: {st}");
+            return;
+        }
+        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_purge() {
+            PURGE_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        set_purge(count_purge);
+
+        struct HeapDeltaGuard(usize);
+        impl Drop for HeapDeltaGuard {
+            fn drop(&mut self) {
+                tlx_base::heap::record_dealloc(self.0);
+                tlx_base::heap::flush_current_thread();
+            }
+        }
+        struct AnonMmapGuard(usize);
+        impl Drop for AnonMmapGuard {
+            fn drop(&mut self) {
+                tlx_base::heap::sub_anon_mmap(self.0);
+            }
+        }
+
+        // `live_base_with(true)` flushes small thread-local deltas and reads
+        // `live_allocated_bytes()` without triggering `purge()`.
+        let mmap_bytes = 4 << 20;
+        tlx_base::heap::add_anon_mmap(mmap_bytes);
+        let _mmap_guard = AnonMmapGuard(mmap_bytes);
+        tlx_base::heap::record_alloc(128 << 10);
+        let _small_guard = HeapDeltaGuard(128 << 10);
+        let base = live_base_with(true);
+        assert_eq!(base, mmap_bytes + (128 << 10));
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0, "live_base_with(true) must not call purge()");
+
+        // Well below `limit - TLS_SLACK`, `check_with(true)` skips TLS flush
+        // and does not call `purge()`.
+        let loose = RssGuard { budget: base + (2 << 20), limit: base + (2 << 20), available: usize::MAX };
+        tlx_base::heap::record_alloc(64 << 10);
+        let mut extra_alloc = 64 << 10;
+        assert!(loose.check_with(true, &|| "loose".into()).is_ok());
+        assert_eq!(tlx_base::heap::live_allocated_bytes(), base, "fast path well below limit - TLS_SLACK must not flush local delta");
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+
+        // Within `TLS_SLACK` of `limit`, `check_with(true)` flushes the
+        // calling thread's delta and rejects once flushed usage exceeds `limit`.
+        let tight = RssGuard { budget: base + (32 << 10), limit: base + (32 << 10), available: usize::MAX };
+        let err = tight.check_with(true, &|| "tight product".into()).expect_err("flushed live usage exceeds limit");
+        assert!(err.starts_with(crate::explore::LIVENESS_MEMORY), "{err}");
+        assert!(err.contains("tight product"), "{err}");
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+
+        // A small deallocation below `TLS_SLACK` is also flushed near `limit`
+        // so `check_with(true)` recovers without calling `purge()`.
+        tlx_base::heap::record_dealloc(48 << 10);
+        extra_alloc -= 48 << 10;
+        assert!(tight.check_with(true, &|| "tight product".into()).is_ok());
+        assert_eq!(tlx_base::heap::live_allocated_bytes(), base + extra_alloc);
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+        tlx_base::heap::record_dealloc(extra_alloc);
+        tlx_base::heap::flush_current_thread();
+
+        // When `limit < TLS_SLACK`, `limit.saturating_sub(TLS_SLACK) == 0`
+        // must still flush small positive deltas cleanly.
+        drop(_small_guard);
+        drop(_mmap_guard);
+        assert_eq!(tlx_base::heap::live_allocated_bytes(), 0);
+        tlx_base::heap::record_alloc(16 << 10);
+        let _tiny_guard = HeapDeltaGuard(16 << 10);
+        let tiny_limit = RssGuard { budget: 8 << 10, limit: 8 << 10, available: usize::MAX };
+        assert!(tiny_limit.check_with(true, &|| "tiny".into()).is_err());
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+
+        // Inactive tracking falls back to `purge()` + OS `rss_bytes()`.
+        let touched = std::hint::black_box(vec![1u8; 2 << 20]);
+        assert!(live_base_with(false) >= (2 << 20), "live_base_with(false) must read OS RSS");
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 1, "live_base_with(false) must invoke purge()");
+        drop(std::hint::black_box(touched));
     }
 }

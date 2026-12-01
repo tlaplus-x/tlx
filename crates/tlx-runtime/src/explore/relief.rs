@@ -18,7 +18,7 @@ use super::{Failure, Outcome, Shared, NO_PARENT, SP_DROP_OLD, SP_STORE_GC};
 use crate::cache_mem;
 use crate::fpset::{FpSet, Full};
 use crate::io::SpillMode;
-use crate::mem::{Component, Stage};
+use crate::mem::Stage;
 use crate::model::Model;
 
 /// A fingerprint set growing from at least this many home slots at a
@@ -72,26 +72,28 @@ impl<M: Model> Shared<'_, M> {
             let peak = seen.grow_peak_bytes(slots, parts);
             // The memory left for the fingerprint set.
             let room = |others: usize| self.budget.total().saturating_sub(others);
-            let mut others = self.budget.used(self.accounted()).saturating_sub(old);
+            let mut others = self.budget.used().saturating_sub(old);
             if peak > room(others) {
                 let freed = self.frontier.queue_mem().clear_pool();
                 if freed > 0 || self.budget.stage() != Stage::None {
                     crate::mem::purge();
                 }
                 self.budget.sample();
-                others = self.budget.used(self.accounted()).saturating_sub(old);
+                others = self.budget.used().saturating_sub(old);
             }
             if peak > room(others) {
                 // Pressure: the earlier stages first.
                 if let Some(order) = &self.order {
                     order.shrink();
+                    tlx_base::heap::flush_current_thread();
+                    others = self.budget.used().saturating_sub(old);
                 }
                 if self.relieve_archive() {
                     // (Written out by the workers after the safepoint; a
                     // dropped archive frees nothing that the blocks kept
                     // for the liveness edges of a resumed search share.)
                     if self.frontier.archive_spilling() || self.live_pre.lock().is_empty() {
-                        others = others.saturating_sub(self.budget.meters().bytes(Component::Archive));
+                        others = others.saturating_sub(self.frontier.archive_mem().bytes());
                     }
                     self.budget.reach(Stage::Archive);
                 }
@@ -105,7 +107,7 @@ impl<M: Model> Shared<'_, M> {
                     self.spill_candidates();
                     self.budget.reach(Stage::Frontier);
                     if self.spill_frontier() {
-                        others = others.saturating_sub(self.budget.meters().bytes(Component::Frontier));
+                        others = others.saturating_sub(self.frontier.queue_mem().bytes());
                     }
                 }
                 if peak > room(others) {
@@ -159,7 +161,7 @@ impl<M: Model> Shared<'_, M> {
         let floor = ROTATE_MIN_SLOTS.min(limit);
         let cur = seen.slots();
         let (slots, keep) = if self.budget.limited() {
-            let others = self.budget.used(self.accounted()).saturating_sub(seen.bytes());
+            let others = self.budget.used().saturating_sub(seen.bytes());
             // (The runs' Bloom filters and indexes stay; the next run's
             // come. The other components gave back what they could: the
             // tables get at least a quarter of the budget, else most
@@ -233,19 +235,6 @@ impl<M: Model> Shared<'_, M> {
         false
     }
 
-    /// Register the components' gauges with the budget.
-    pub(super) fn with_meters(mut self) -> Self {
-        let b = &mut self.budget;
-        b.register(Component::Archive, self.frontier.archive_mem().clone());
-        b.register(Component::Frontier, self.frontier.queue_mem().clone());
-        self
-    }
-
-    /// The memory the components of the search account for (bytes).
-    pub(super) fn accounted(&self) -> usize {
-        self.budget.accounted()
-    }
-
     /// Stage 4 of memory pressure, after compressing: the queue's segments
     /// go to disk (the workers write the next level out, the current one
     /// goes now). Whether they do.
@@ -300,7 +289,7 @@ impl<M: Model> Shared<'_, M> {
             return;
         }
         b.sample();
-        let mut used = b.used(self.accounted());
+        let mut used = b.used();
         let total = b.total();
         if used > total {
             let _ = self.frontier.queue_mem().clear_pool();
@@ -308,7 +297,7 @@ impl<M: Model> Shared<'_, M> {
             // before escalating pressure stages.
             crate::mem::purge();
             b.sample();
-            used = b.used(self.accounted());
+            used = b.used();
         }
         if used <= total {
             b.reset_cache_yield();
@@ -596,6 +585,7 @@ mod tests {
     /// not return early before requesting `SP_DROP_OLD`.
     #[test]
     fn relieve_requests_drop_old_while_frontier_spills() {
+        let _lock = cache_mem::test_util::lock();
         let dir = tlx_testkit::TempDir::new("relieve-drop-old");
         let opts = Options {
             workers: 1,
@@ -685,7 +675,7 @@ mod tests {
         let _guard = AnonMmapGuard(phys);
         shared.relieve();
 
-        let used = shared.budget.used(shared.accounted());
+        let used = shared.budget.used();
         let rss = shared.budget.rss();
         assert!(used >= phys, "logical usage should reach physical ceiling: used={used}, phys={phys}");
         assert!(over_ceiling(used, total, phys).is_some(), "logical usage alone would cross over_ceiling if passed instead of rss");

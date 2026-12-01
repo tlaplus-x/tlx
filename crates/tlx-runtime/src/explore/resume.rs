@@ -23,7 +23,6 @@ use super::tracelog::{split_log_ref, TraceLog, NO_PARENT};
 use super::worker::{WorkerOut, WorkerState};
 use super::{fp_set_full, ContinuedRecord, ContinuedViolation, InitResult, Outcome, OutdegreeHist, Shared, Stats, UnarchivedState};
 use crate::io::{IoError, Spill};
-use crate::mem::Component;
 use crate::model::{Model, ModelError};
 use crate::queue::codec::XorPrev;
 use crate::queue::{Block, Mem, Queue, SegCache};
@@ -359,7 +358,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
             return;
         }
         let shared = self.shared;
-        if !shared.frontier.archive_spilling() && shared.budget.meters().bytes(Component::Archive) > shared.retention.max {
+        if !shared.frontier.archive_spilling() && shared.frontier.archive_mem().bytes() > shared.retention.max {
             shared.relieve_archive();
         }
         if shared.retention.off() {
