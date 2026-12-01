@@ -26,7 +26,7 @@
 //!    only into the room left, then fills up to its hard limit: the run
 //!    fails with a full fingerprint set, asking for a larger `-maxmem`.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The memory a component holds (bytes), and the most it held at a time:
@@ -226,6 +226,11 @@ pub struct MemBudget {
     accounted_peak: AtomicUsize,
     /// The resident memory last sampled (bytes; 0 before any sample).
     rss: AtomicUsize,
+    /// Whether `sample()` has activated process-wide memory observation.
+    sampled: AtomicBool,
+    /// Whether Stage 1 cache relief already yielded one monitor period during
+    /// the current over-budget episode.
+    cache_yielded: AtomicBool,
     /// The highest pressure stage reached.
     stage: AtomicU32,
     /// The gauges of the components counted against the budget.
@@ -238,6 +243,8 @@ impl MemBudget {
             total,
             accounted_peak: AtomicUsize::new(0),
             rss: AtomicUsize::new(0),
+            sampled: AtomicBool::new(false),
+            cache_yielded: AtomicBool::new(false),
             stage: AtomicU32::new(0),
             meters: Registry::default(),
         }
@@ -276,18 +283,43 @@ impl MemBudget {
         self.total != usize::MAX
     }
 
-    /// Sample the resident memory of the process.
+    /// Sample the resident memory of the process and activate live-allocation
+    /// observation.
     pub fn sample(&self) {
+        tlx_base::heap::flush_current_thread();
+        self.sampled.store(true, Ordering::Relaxed);
         if let Some(r) = rss_bytes() {
             self.rss.store(r, Ordering::Relaxed);
         }
     }
 
-    /// The memory in use, given what the components account for: at least
-    /// the resident memory last sampled (which includes what they do not
-    /// account for).
+    /// The resident memory last sampled by [`sample`](Self::sample) (bytes; 0
+    /// before any sample or when OS RSS is unavailable).
+    pub fn rss(&self) -> usize {
+        self.rss.load(Ordering::Relaxed)
+    }
+
+    /// The memory in use, given what the components account for: before the
+    /// first `sample()`, returns `accounted`; once sampled, combines the
+    /// registered gauges, live heap + anonymous-`mmap` allocations, and the
+    /// last sampled OS resident memory.
     pub fn used(&self, accounted: usize) -> usize {
-        accounted.max(self.rss.load(Ordering::Relaxed))
+        if !self.sampled.load(Ordering::Relaxed) {
+            return accounted;
+        }
+        accounted.max(tlx_base::heap::live_allocated_bytes()).max(self.rss())
+    }
+
+    /// Claim the single-period Stage 1 cache-relief yield for the current
+    /// over-budget episode so continuous worker cache repopulation cannot
+    /// starve escalation to Stages 2-5.
+    pub(crate) fn try_yield_for_caches(&self) -> bool {
+        !self.cache_yielded.swap(true, Ordering::Relaxed)
+    }
+
+    /// Reset the Stage 1 cache-relief yield once memory returns within budget.
+    pub(crate) fn reset_cache_yield(&self) {
+        self.cache_yielded.store(false, Ordering::Relaxed);
     }
 
     /// Record that stage `s` was reached.
@@ -737,6 +769,29 @@ mod tests {
         assert_eq!(b.used(5), 5);
         b.sample();
         assert!(b.used(5) > 1 << 20);
+        assert!(b.try_yield_for_caches());
+        assert!(!b.try_yield_for_caches());
+        b.reset_cache_yield();
+        assert!(b.try_yield_for_caches());
+    }
+
+    #[test]
+    fn budget_used_includes_live_allocated_only_after_sample() {
+        struct AnonMmapGuard(usize);
+        impl Drop for AnonMmapGuard {
+            fn drop(&mut self) {
+                tlx_base::heap::sub_anon_mmap(self.0);
+            }
+        }
+        let b = MemBudget::new(1 << 30);
+        let extra = 256 << 20;
+        tlx_base::heap::add_anon_mmap(extra);
+        let _guard = AnonMmapGuard(extra);
+        let before_sample = b.used(7);
+        b.sample();
+        let after_sample = b.used(7);
+        assert_eq!(before_sample, 7, "pre-sample used() must return accounted unchanged");
+        assert!(after_sample >= extra, "post-sample used() must include live_allocated_bytes()");
     }
 
     /// A guard of the product's memory checks without the process's

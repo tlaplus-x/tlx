@@ -8,6 +8,7 @@ pub mod diag;
 pub mod format;
 pub mod frame;
 pub mod hash;
+pub mod heap;
 pub mod knobs;
 pub mod padded;
 pub mod par;

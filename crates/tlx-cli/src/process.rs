@@ -6,9 +6,10 @@
 //! the configuration.
 
 // The interpreter is allocation-heavy; mimalloc scales far better than the
-// system allocator across worker threads.
+// system allocator across worker threads. Wrap it in `CountingAlloc` so
+// `MemBudget` observes net live heap bytes without waiting for OS RSS purges.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: tlx_base::heap::CountingAlloc<mimalloc::MiMalloc> = tlx_base::heap::CountingAlloc(mimalloc::MiMalloc);
 
 extern "C" {
     /// mimalloc (linked for `GLOBAL`): collect the calling thread's heap and,
@@ -21,6 +22,84 @@ extern "C" {
     fn mi_calloc(n: usize, size: usize) -> *mut std::ffi::c_void;
     fn mi_realloc(p: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
     fn mi_free(p: *mut std::ffi::c_void);
+    /// mimalloc: usable byte size of a live mimalloc block (0 for null).
+    fn mi_usable_size(p: *const std::ffi::c_void) -> usize;
+}
+
+/// Tree-sitter `malloc` hook backed by mimalloc and accounted via
+/// `mi_usable_size` so birth and death cancel exactly on `Tree` drop.
+///
+/// # Safety
+/// Standard C `malloc(size)` contract; returned non-null blocks must be freed
+/// or reallocated through `ts_free` / `ts_realloc`.
+unsafe extern "C" fn ts_malloc(size: usize) -> *mut std::ffi::c_void {
+    // SAFETY: `mi_malloc` accepts any byte count and returns either null or a
+    // live mimalloc block; `mi_usable_size` is valid on any live block.
+    unsafe {
+        let p = mi_malloc(size);
+        if !p.is_null() {
+            tlx_base::heap::record_alloc(mi_usable_size(p));
+        }
+        p
+    }
+}
+
+/// Tree-sitter `calloc` hook backed by mimalloc and accounted via
+/// `mi_usable_size`.
+///
+/// # Safety
+/// Standard C `calloc(n, size)` contract; returned non-null blocks must be
+/// freed or reallocated through `ts_free` / `ts_realloc`.
+unsafe extern "C" fn ts_calloc(n: usize, size: usize) -> *mut std::ffi::c_void {
+    // SAFETY: `mi_calloc` accepts any counts and returns either null or a live
+    // zeroed mimalloc block; `mi_usable_size` is valid on any live block.
+    unsafe {
+        let p = mi_calloc(n, size);
+        if !p.is_null() {
+            tlx_base::heap::record_alloc(mi_usable_size(p));
+        }
+        p
+    }
+}
+
+/// Tree-sitter `realloc` hook backed by mimalloc and accounted via
+/// `mi_usable_size`.
+///
+/// # Safety
+/// `p` must be null or a live pointer previously returned by `ts_malloc`,
+/// `ts_calloc`, or `ts_realloc`.
+unsafe extern "C" fn ts_realloc(p: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void {
+    // SAFETY: `p` is null or a live mimalloc pointer per caller contract; read
+    // `mi_usable_size(p)` strictly before `mi_realloc` may move or free `p`.
+    unsafe {
+        let old = if p.is_null() { 0 } else { mi_usable_size(p) };
+        let q = mi_realloc(p, size);
+        if !q.is_null() {
+            tlx_base::heap::record_realloc(old, mi_usable_size(q));
+        } else if size == 0 && old > 0 {
+            // `mi_realloc(p, 0)` frees `p` even if allocating a zero-sized block fails.
+            tlx_base::heap::record_dealloc(old);
+        }
+        q
+    }
+}
+
+/// Tree-sitter `free` hook backed by mimalloc and accounted via
+/// `mi_usable_size`.
+///
+/// # Safety
+/// `p` must be null or a live pointer previously returned by `ts_malloc`,
+/// `ts_calloc`, or `ts_realloc`.
+unsafe extern "C" fn ts_free(p: *mut std::ffi::c_void) {
+    if !p.is_null() {
+        // SAFETY: `p` is a live mimalloc pointer per caller contract; read its
+        // usable size strictly before freeing it.
+        unsafe {
+            let old = mi_usable_size(p);
+            mi_free(p);
+            tlx_base::heap::record_dealloc(old);
+        }
+    }
 }
 
 /// mimalloc's `mi_option_purge_delay` (stable index in v2 and v3).
@@ -105,17 +184,18 @@ pub(crate) fn init() {
         spawn_signal_thread(signals);
     }
     install_panic_hook();
+    tlx_base::heap::activate_tracking();
     tlx_runtime::mem::set_purge(purge_allocator);
     set_purge_delay();
-    // SAFETY: mimalloc's malloc family (aligned as malloc, null only when
-    // out of memory, as tree-sitter's default), installed before any parse
-    // and before the threads that parse exist.
+    // SAFETY: `ts_*` wrap mimalloc's malloc family (aligned as malloc, null
+    // only when out of memory, as tree-sitter's default), installed before any
+    // parse and before the threads that parse exist.
     unsafe {
         tlx_front::parse::set_allocator(tlx_front::parse::Allocator {
-            malloc: mi_malloc,
-            calloc: mi_calloc,
-            realloc: mi_realloc,
-            free: mi_free,
+            malloc: ts_malloc,
+            calloc: ts_calloc,
+            realloc: ts_realloc,
+            free: ts_free,
         });
     }
 }
@@ -259,7 +339,7 @@ pub(crate) fn block_report_sigpipe() {
 
 #[cfg(test)]
 mod tests {
-    use super::huge_pages_off;
+    use super::{huge_pages_off, ts_calloc, ts_free, ts_malloc, ts_realloc};
 
     #[test]
     fn huge_pages_off_under_small_budgets() {
@@ -275,5 +355,50 @@ mod tests {
         // TLX_THP decides.
         assert!(!huge_pages_off(Some(true), Some(128 * MIB), 8));
         assert!(huge_pages_off(Some(false), None, 1));
+    }
+
+    #[test]
+    fn tree_sitter_allocator_hooks_cancel_to_zero() {
+        if !std::env::args().any(|a| a == "--exact") {
+            let exe = std::env::current_exe().expect("test binary path");
+            let st = std::process::Command::new(exe)
+                .args(["--exact", "process::tests::tree_sitter_allocator_hooks_cancel_to_zero", "--nocapture"])
+                .status()
+                .expect("spawn isolated allocator-hook child");
+            assert!(st.success(), "isolated allocator-hook child failed: {st}");
+            return;
+        }
+        // Keep `LIVE_HEAP_BYTES` strictly above the `max(0)` clamp despite any
+        // unflushed positive TLS slack held by the test harness main thread.
+        let anchor = std::hint::black_box(vec![0u8; 1 << 20]);
+        tlx_base::heap::flush_current_thread();
+        let baseline = tlx_base::heap::live_heap_bytes();
+        // SAFETY: paired C allocator calls with live pointers returned by `ts_*`.
+        unsafe {
+            let a = ts_malloc(64 << 10);
+            assert!(!a.is_null());
+            let b = ts_calloc(4096, 8);
+            assert!(!b.is_null());
+            tlx_base::heap::flush_current_thread();
+            assert!(tlx_base::heap::live_heap_bytes() >= baseline + (96 << 10));
+
+            let a_big = ts_realloc(a, 512 << 10);
+            assert!(!a_big.is_null());
+            tlx_base::heap::flush_current_thread();
+            assert!(tlx_base::heap::live_heap_bytes() >= baseline + (544 << 10));
+
+            let a_small = ts_realloc(a_big, 4096);
+            assert!(!a_small.is_null());
+            let c = ts_realloc(std::ptr::null_mut(), 16 << 10);
+            assert!(!c.is_null());
+            let c_zero = ts_realloc(c, 0);
+            ts_free(c_zero);
+            ts_free(a_small);
+            ts_free(b);
+            ts_free(std::ptr::null_mut());
+        }
+        tlx_base::heap::flush_current_thread();
+        assert_eq!(tlx_base::heap::live_heap_bytes(), baseline);
+        drop(std::hint::black_box(anchor));
     }
 }

@@ -314,27 +314,19 @@ impl<M: Model> Shared<'_, M> {
         if !b.limited() {
             return;
         }
-        if b.stage() != Stage::None {
-            // Under pressure, what the components wrote to disk or dropped
-            // is freed to the allocator: have it return that to the OS, so
-            // that the resident memory shows it (the budget counts at least
-            // the resident memory).
-            crate::mem::purge();
-        }
         b.sample();
         let mut used = b.used(self.accounted());
         let total = b.total();
         if used > total {
-            let freed = self.frontier.queue_mem().clear_pool();
-            if freed > 0 || b.stage() == Stage::None {
-                // Return idle buffers and, before the first stage, other
-                // allocator-retained memory before escalating to disk.
-                crate::mem::purge();
-                b.sample();
-                used = b.used(self.accounted());
-            }
+            let _ = self.frontier.queue_mem().clear_pool();
+            // Return idle buffers and allocator-retained pages to the OS
+            // before escalating pressure stages.
+            crate::mem::purge();
+            b.sample();
+            used = b.used(self.accounted());
         }
         if used <= total {
+            b.reset_cache_yield();
             // (Some slack before compressing, and spilling, no more.)
             if used < total / 8 * 7 && self.opts.spill.mode() != SpillMode::Always {
                 if self.frontier.squeezed() {
@@ -356,12 +348,15 @@ impl<M: Model> Shared<'_, M> {
             b.reach(Stage::Archive);
             return;
         }
-        // The evaluation caches (memo tables) give back half their
-        // allowance (with the archive's stage: they are only caches).
+        // Stage 1 cache relief (with the archive's stage: caches are
+        // recomputable). Give workers at most one monitor period per
+        // over-budget episode to observe the new cache epoch so continuous
+        // cache repopulation cannot starve Stages 2-5.
         let caches = b.meters().bytes(Component::Caches);
-        if caches > 0 && cache_mem::shrink() {
+        if (caches > 0 || cache_mem::has_populated()) && cache_mem::shrink() {
             b.reach(Stage::Archive);
-            if used.saturating_sub(caches / 2) <= total {
+            let legacy_enough = caches > 0 && used.saturating_sub(caches / 2) <= total;
+            if b.try_yield_for_caches() && (caches == 0 || legacy_enough) {
                 return;
             }
         }
@@ -400,9 +395,11 @@ impl<M: Model> Shared<'_, M> {
         if self.seen.old_bytes() > 0 {
             self.control().request(SP_DROP_OLD);
         }
-        // Near the memory the process can have, the kernel would kill it:
-        // stop instead, keeping the last checkpoint to recover with more.
-        if let Some(mut why) = over_ceiling(used, total, crate::mem::physical_bytes()) {
+        // Near the physical memory the process can have, the kernel would kill
+        // it: stop instead, keeping the last checkpoint to recover with more.
+        // Compare sampled OS RSS (not logical allocations, which may include
+        // untouched pages) against the physical/cgroup ceiling.
+        if let Some(mut why) = over_ceiling(b.rss(), total, crate::mem::physical_bytes()) {
             if self.opts.checkpoint.as_ref().is_some_and(|c| c.keep_last()) {
                 why.push_str(", recovering the last checkpoint, which is kept");
             }
@@ -607,6 +604,7 @@ mod tests {
         assert!(over_ceiling(7 * G, 6 * G, 8 * G).is_some());
         assert_eq!(over_ceiling(6 * G - 1, 5 * G, 8 * G), None);
         assert_eq!(over_ceiling(G, G / 2, 2 * G), None);
+        assert_eq!(over_ceiling(700 << 20, G, 2 * G), None);
         let small = over_ceiling(3 * G / 2, G, 2 * G).expect("stops at 3/4 of 2 GiB");
         assert!(small.contains("within 512 MiB of the 2048 MiB"), "{small}");
     }
@@ -633,5 +631,82 @@ mod tests {
         drop(r);
         opts.spill.wait_for_writes();
         opts.spill.wait_for_reads();
+    }
+
+    /// Regression test: continuous worker cache repopulation must not starve
+    /// escalation from Stage 1 to Stages 2-5 while over budget.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn continuous_cache_churn_does_not_starve_escalation() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Weak;
+
+        struct AlwaysChurning(AtomicUsize);
+        impl cache_mem::Shrinker for AlwaysChurning {
+            fn shrink(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+
+        let _lock = cache_mem::test_util::lock();
+        let shrinker = Arc::new(AlwaysChurning(AtomicUsize::new(0)));
+        let _guard = cache_mem::register_shrinker(Arc::downgrade(&shrinker) as Weak<dyn cache_mem::Shrinker>);
+        let opts = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        assert!(shrinker.0.load(Ordering::Relaxed) >= 2, "Stage 1 cache shrinker should run across ticks");
+        assert!(r.shared.budget.stage() >= Stage::Frontier, "expected Stage::Frontier, got {:?}", r.shared.budget.stage());
+    }
+
+    /// Regression test: logical usage above the physical ceiling threshold must
+    /// not abort the search when sampled OS RSS remains safely below it.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn logical_usage_above_ceiling_does_not_stop_when_rss_is_below() {
+        if !std::env::args().any(|a| a == "--exact") {
+            let exe = std::env::current_exe().expect("test binary path");
+            let st = std::process::Command::new(exe)
+                .args(["--exact", "explore::relief::tests::logical_usage_above_ceiling_does_not_stop_when_rss_is_below", "--nocapture"])
+                .status()
+                .expect("spawn isolated ceiling child");
+            assert!(st.success(), "isolated ceiling test child failed: {st}");
+            return;
+        }
+        struct AnonMmapGuard(usize);
+        impl Drop for AnonMmapGuard {
+            fn drop(&mut self) {
+                tlx_base::heap::sub_anon_mmap(self.0);
+            }
+        }
+
+        let phys = crate::mem::physical_bytes();
+        let total = (1 << 20).min(phys / 4).max(1);
+        let opts = Options {
+            workers: 1,
+            maxmem: total,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        let shared = &r.shared;
+        // Inject logical allocation exceeding the physical ceiling while actual
+        // OS RSS stays at this tiny unit test's footprint.
+        tlx_base::heap::add_anon_mmap(phys);
+        let _guard = AnonMmapGuard(phys);
+        shared.relieve();
+
+        let used = shared.budget.used(shared.accounted());
+        let rss = shared.budget.rss();
+        assert!(used >= phys, "logical usage should reach physical ceiling: used={used}, phys={phys}");
+        assert!(over_ceiling(used, total, phys).is_some(), "logical usage alone would cross over_ceiling if passed instead of rss");
+        assert!(over_ceiling(rss, total, phys).is_none(), "test process RSS ({rss}) must be below ceiling ({phys})");
+        assert!(!shared.control().stopped(), "relieve() must not stop on logical usage while OS RSS is below ceiling");
     }
 }

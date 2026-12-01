@@ -195,6 +195,9 @@ impl Overflow {
                 seg_mapped[s].store(mapped, Ordering::Relaxed);
                 alloc_bytes.fetch_add(seg_bytes, Ordering::Relaxed);
                 self.mem.add(seg_bytes);
+                if mapped {
+                    tlx_base::heap::add_anon_mmap(alloc_len);
+                }
                 raw
             }
             Err(existing) => {
@@ -210,7 +213,7 @@ impl Overflow {
     #[inline(never)]
     pub(super) fn try_push(&self, fp: u64) -> Result<u32, super::Full> {
         match &self.backing {
-            Backing::Fixed { ptr, cap, charged_bytes, .. } => {
+            Backing::Fixed { ptr, cap, mapped, charged_bytes, .. } => {
                 let mut idx = self.len.load(Ordering::Relaxed);
                 loop {
                     if idx >= *cap {
@@ -226,7 +229,11 @@ impl Overflow {
                 while cur < need {
                     match charged_bytes.compare_exchange_weak(cur, need, Ordering::Relaxed, Ordering::Relaxed) {
                         Ok(_) => {
-                            self.mem.add(need - cur);
+                            let delta = need - cur;
+                            self.mem.add(delta);
+                            if *mapped {
+                                tlx_base::heap::add_anon_mmap(delta);
+                            }
                             break;
                         }
                         Err(v) => cur = v,
@@ -313,6 +320,9 @@ impl Drop for Overflow {
                 let charged = *charged_bytes.get_mut();
                 if charged > 0 {
                     self.mem.sub(charged);
+                    if *mapped {
+                        tlx_base::heap::sub_anon_mmap(charged);
+                    }
                 }
                 if *alloc_len > 0 {
                     // SAFETY: `&mut self` guarantees exclusive drop of the
@@ -331,6 +341,9 @@ impl Drop for Overflow {
                         let mapped = *seg_mapped[s].get_mut();
                         let seg_bytes = Self::seg_bytes(s);
                         let alloc_len = if mapped { seg_bytes.next_multiple_of(page_size()) } else { seg_bytes };
+                        if mapped {
+                            tlx_base::heap::sub_anon_mmap(alloc_len);
+                        }
                         // SAFETY: `&mut self` guarantees exclusive drop of the
                         // published segment from `alloc_demand_zero`.
                         unsafe { free_demand_zero(ptr, alloc_len, mapped) };
