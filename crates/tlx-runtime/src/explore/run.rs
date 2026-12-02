@@ -33,7 +33,6 @@ use crate::io::SpillMode;
 use crate::live;
 use crate::mem::MemBudget;
 use crate::model::Model;
-use crate::queue::Mem;
 use crate::stats;
 
 /// A prepared search: the shared state its workers use, its statistics and
@@ -64,7 +63,7 @@ pub(super) fn prepare<'m, M: Model>(
     model: &'m M,
     opts: &'m Options,
     from: &Start<'_, M::State>,
-    retain: Option<usize>,
+    retain: bool,
     observer: Option<&'m dyn SearchObserver<M::State>>,
     start: Instant,
 ) -> Run<'m, M> {
@@ -116,11 +115,6 @@ pub(super) fn prepare<'m, M: Model>(
     if counting {
         coverage::add(&mut cov_base, &base.coverage);
     }
-    // The archive's memory: carried over from the resume point.
-    let archive_mem = match from {
-        Start::Resume(c) => c.mem(),
-        _ => Mem::new(opts.queue.seg_bytes, false),
-    };
     // (Checkpoints need a way to write the states.)
     let ckpt = opts.checkpoint.clone().filter(|_| model.caps().format.is_some()).map(|c| CkptRun::new(c, nworkers, extra_at_start));
     let store_gc = model.caps().gc;
@@ -132,7 +126,7 @@ pub(super) fn prepare<'m, M: Model>(
         quiet,
         halted: AtomicBool::new(false),
         seen: fp_set(opts),
-        frontier: Frontier::new(nworkers, model.caps().codec(), opts.queue, archive_mem, &opts.spill),
+        frontier: Frontier::new(nworkers, model.caps().codec(), opts.queue, &opts.spill),
         safepoint: Safepoint::new(nworkers),
         slots: (0..nworkers).map(|_| Slot { cov: (0..cov_len).map(|_| AtomicU64::new(0)).collect(), ..Slot::default() }).collect(),
         init_generated: AtomicU64::new(0),
@@ -323,15 +317,15 @@ mod tests {
         let now = Instant::now();
         let equivariant = StubModel { coarse: true, rep_order: false };
         let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
-        let run = prepare(&equivariant, &base_opts, &Start::Init, None, None, now);
+        let run = prepare(&equivariant, &base_opts, &Start::Init, false, None, now);
         assert!(run.shared.order.is_none(), "certified equivariant model must bypass Order");
 
         let cov_opts = Options { coverage: true, ..base_opts.clone() };
-        let run_cov = prepare(&equivariant, &cov_opts, &Start::Init, None, None, now);
+        let run_cov = prepare(&equivariant, &cov_opts, &Start::Init, false, None, now);
         assert!(run_cov.shared.order.is_some(), "-coverage must retain Order even when representative_order is false");
 
         let uncertified = StubModel { coarse: true, rep_order: true };
-        let run_uncert = prepare(&uncertified, &base_opts, &Start::Init, None, None, now);
+        let run_uncert = prepare(&uncertified, &base_opts, &Start::Init, false, None, now);
         assert!(run_uncert.shared.order.is_some(), "representative_order == true must construct Order");
     }
 }

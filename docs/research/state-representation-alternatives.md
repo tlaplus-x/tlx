@@ -464,7 +464,7 @@ records and separate operation/slot counters are retained in the `ab` pass's
 ## Common path without deoptimization (M)
 
 This separate original-configuration pass disables retention in every arm
-with `TLX_RETAIN_MB=0`, also confirmed by the absence of archive allocation
+(equivalent to `TLX_ARCHIVE=0`), also confirmed by the absence of archive allocation
 in stats. Main is `bfe7daf3`; prototype-off and B+A both use `facd6658`,
 changing only `TLX_ESCAPE=1` between the latter two. All have discarded
 warmups and three rotating interleaved rounds. Cells are CPU s / peak RSS MiB.

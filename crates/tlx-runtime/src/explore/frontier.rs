@@ -26,7 +26,6 @@
 //! the current level far from the claims (`Frontier::spill_tail`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -84,9 +83,7 @@ pub(super) struct Local<'f, 'm, S> {
     spare: Option<S>,
     /// States taken from a staged block, to expand next: the block's slot is
     /// locked once per batch (`STAGED_BATCH` states, `STAGED_BATCH_BYTES`
-    /// bytes), not per state. (Their own memory is not charged to the
-    /// queue's: a batch is bounded, and the block keeps the charge of its
-    /// records.)
+    /// bytes), not per state.
     batch: Vec<Task<S>>,
     /// The states of the next level.
     writer: Writer<S>,
@@ -105,15 +102,14 @@ pub(super) struct Local<'f, 'm, S> {
 }
 
 impl<'m, S> Frontier<'m, S> {
-    /// The frontier of `n` workers, with states encoded by `codec` if given;
-    /// the archive's memory is counted in `archive`. Encoded segments may
-    /// go to `spill`.
-    pub(super) fn new(n: usize, codec: Option<&'m dyn StateCodec<S>>, cfg: Config, archive: Arc<Mem>, spill: &Spill) -> Frontier<'m, S> {
+    /// The frontier of `n` workers, with states encoded by `codec` if given.
+    /// Encoded segments may go to `spill`.
+    pub(super) fn new(n: usize, codec: Option<&'m dyn StateCodec<S>>, cfg: Config, spill: &Spill) -> Frontier<'m, S> {
         let words = codec.map_or(0, |c| c.words());
         let workers = n.max(1);
         Frontier {
             queue: Queue::new(codec, cfg, workers).with_spill(spill, "queue"),
-            archive: Queue::archive(codec, words, cfg.seg_bytes, archive).with_spill(spill, "archive"),
+            archive: Queue::archive(codec, words, cfg.seg_bytes).with_spill(spill, "archive"),
             held: (0..workers).map(|_| Held::default()).collect(),
             staged: (0..workers).map(|_| Mutex::new(None)).collect(),
             staged_left: (0..workers).map(|_| AtomicU64::new(0)).collect(),
@@ -154,19 +150,9 @@ impl<'m, S> Frontier<'m, S> {
         self.queue.install();
     }
 
-    /// The most memory the queue held (bytes), and whether states were encoded.
-    pub(super) fn peak_bytes(&self) -> (usize, bool) {
-        (self.queue.mem().peak(), self.queue.encoded())
-    }
-
-    /// The archive's memory account.
-    pub(super) fn archive_mem(&self) -> &Arc<Mem> {
-        self.archive.mem_arc()
-    }
-
-    /// The queue's memory account.
-    pub(super) fn queue_mem(&self) -> &Arc<Mem> {
-        self.queue.mem_arc()
+    /// The queue's segment buffer pool.
+    pub(super) fn queue_mem(&self) -> &Mem {
+        self.queue.mem()
     }
 
     /// The words of encoded states (0: states are objects).
@@ -302,10 +288,9 @@ fn staging_below(workers: usize) -> u64 {
 /// the rest stays stealable.
 const STAGED_BATCH: usize = 32;
 
-/// The bytes of decoded states a batch may hold: a batch is not charged to
-/// the queue's memory (the block is, for its encoded records), so a wide
-/// state is taken alone, decoded into the buffer the worker recycles after
-/// each expansion, rather than 32 of them being held per worker.
+/// The bytes of decoded states a batch may hold: a wide state is taken alone,
+/// decoded into the buffer the worker recycles after each expansion, rather
+/// than 32 of them being held per worker.
 const STAGED_BATCH_BYTES: usize = 64 << 10;
 
 impl<S> Local<'_, '_, S> {
@@ -762,7 +747,7 @@ mod tests {
     /// states one by one, whatever the mix of blocks of a level.
     #[test]
     fn archive_gets_every_state_once() {
-        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
+        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
         // Kinds of the blocks of a level (true: compressed), and the
         // states expanded before the search stops (the others are drained).
         for (kinds, expand) in [
@@ -772,7 +757,7 @@ mod tests {
             (vec![true, true], 256),
             (vec![false], 0),
         ] {
-            let fr = Frontier::new(1, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+            let fr = Frontier::new(1, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
             let mut l = fr.local(0, true);
             let mut i = 0u64;
             for &compressed in &kinds {
@@ -808,8 +793,8 @@ mod tests {
     #[test]
     fn idle_workers_steal_a_stalled_workers_block() {
         for compressed in [false, true] {
-            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
+            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, false);
             let mut b = fr.local(1, false);
@@ -841,7 +826,7 @@ mod tests {
             assert!(fr.staged[0].lock().is_none());
             assert!(a.take_io_error().is_none() && b.take_io_error().is_none());
             fr.queue_mem().clear_pool();
-            assert_eq!(fr.queue_mem().bytes(), 0);
+            assert_eq!(fr.queue_mem().pooled_len(), 0);
         }
     }
 
@@ -851,8 +836,8 @@ mod tests {
     /// is never staged.
     #[test]
     fn a_kept_block_is_read_after_the_end_of_the_level() {
-        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
-        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
+        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
         let mut a = fr.local(0, false);
         let mut b = fr.local(1, false);
         // (Wide enough that the first claim keeps its block.)
@@ -895,7 +880,7 @@ mod tests {
     thread_local! {
         /// A gate a unit test sets to interleave another worker's claims
         /// with the private claim of the worker that takes it.
-        pub(super) static CLAIM_GATE: std::cell::RefCell<Option<Arc<std::sync::Barrier>>> =
+        pub(super) static CLAIM_GATE: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -907,8 +892,8 @@ mod tests {
     #[test]
     fn interleaved_private_claim_leaves_an_encoded_archive() {
         // (Auto: the first block is of objects, the rest are compressed.)
-        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 1 << 20, compress_above: 1 << 30 };
-        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(1 << 20, false), &Spill::default());
+        let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 1 << 20 };
+        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
         let mut a = fr.local(0, true);
         let mut b = fr.local(1, true);
         for i in 0..6 * BLOCK as u64 {
@@ -923,7 +908,7 @@ mod tests {
         assert_eq!(fr.queue.unclaimed(), 5 * BLOCK as u64);
         // (Worker 0 selects the private claim path; worker 1 claims the rest
         // of the level meanwhile, leaving its last compressed block staged.)
-        let gate = Arc::new(std::sync::Barrier::new(2));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
         CLAIM_GATE.set(Some(gate.clone()));
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -953,8 +938,8 @@ mod tests {
     fn a_batch_is_bounded_by_decoded_bytes() {
         let words = STAGED_BATCH_BYTES / 8;
         let codec = Wide(words);
-        let cfg = Config { kinds: BlockKinds::Xor, seg_bytes: 1 << 20, compress_above: 0 };
-        let fr = Frontier::new(2, Some(&codec as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(1 << 20, false), &Spill::default());
+        let cfg = Config { kinds: BlockKinds::Xor, seg_bytes: 1 << 20 };
+        let fr = Frontier::new(2, Some(&codec as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
         let mut a = fr.local(0, false);
         let mut b = fr.local(1, false);
         for i in 0..BLOCK as u64 {
@@ -988,8 +973,8 @@ mod tests {
     #[test]
     fn a_level_expanded_alone_stages_nothing() {
         for compressed in [false, true] {
-            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
+            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, false);
             let mut b = fr.local(1, false);
@@ -1016,8 +1001,8 @@ mod tests {
     #[test]
     fn stealing_keeps_the_archive_exact() {
         for compressed in [false, true] {
-            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
+            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, true);
             let mut b = fr.local(1, true);
@@ -1050,8 +1035,8 @@ mod tests {
     #[test]
     fn staged_and_stolen_batches_are_visited_for_gc() {
         for compressed in [false, true] {
-            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 1 << 30 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, Mem::new(4096, false), &Spill::default());
+            let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
+            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, true);
             let mut b = fr.local(1, true);

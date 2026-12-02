@@ -752,15 +752,11 @@ pub struct SearchMem {
     pub levels0: Vec<u64>,
     /// Current and highest sampled global live allocated / OS RSS usage.
     pub used: (usize, usize),
-    /// The most memory the frontier's blocks held, and whether states were
-    /// encoded (else the bytes do not count the states' heap data).
-    pub queue_peak: (usize, bool),
     /// Trace log entries.
     pub log_entries: usize,
     /// The archive (for resuming after a layout miss): the states it
-    /// holds at the end (None if it was dropped), the most bytes it held.
+    /// holds at the end (None if it was dropped).
     pub archived: Option<usize>,
-    pub archive_peak: usize,
     pub retaining: bool,
     /// The memory budget (bytes) and the highest pressure stage reached,
     /// if limited.
@@ -870,15 +866,12 @@ pub fn search_done(d: Duration, seen: &crate::fpset::FpSet, resumable: bool, mem
     let width = |d: usize| levels.get(d).copied().unwrap_or(0).saturating_sub(mem.levels0.get(d).copied().unwrap_or(0));
     let peak = (0..levels.len()).map(|d| width(d) + width(d + 1)).max().unwrap_or(0);
     set(&format!("{MEMORY}frontier peak tasks (est.)"), Metric::Count(peak));
-    let (queue_peak, encoded) = mem.queue_peak;
-    max(if encoded { "frontier peak (blocks)" } else { "frontier peak, without state values" }, queue_peak as u64);
     if mem.retaining {
-        max("archive peak (for resuming)", mem.archive_peak as u64);
         match mem.archived {
             Some(k) => set(&format!("{MEMORY}archived states (for resuming)"), Metric::Count(k as u64)),
             None => set(
                 &format!("{MEMORY}archived states (for resuming)"),
-                Metric::Text("dropped (disk unavailable; archive allowance or memory budget exceeded)".into()),
+                Metric::Text("dropped (disk unavailable; memory budget exceeded)".into()),
             ),
         }
     }

@@ -32,7 +32,8 @@ fn log(text: impl std::fmt::Display) {
 ///
 /// A restart continues the search where it stopped when possible: while a
 /// miss can still happen the explorer keeps the visited states in its
-/// compressed archive (within `TLX_RETAIN_MB` and the memory budget), and
+/// compressed archive (unless disabled by `TLX_ARCHIVE=0`, closed-layout
+/// elision, or `-maxmem` relief), and
 /// after a miss they are re-encoded in the widened layout and the search
 /// resumes at the start of the level it was expanding, continuing its trace
 /// logs (see `tlx_runtime::ResumePoint`).
@@ -193,8 +194,7 @@ fn run_check(
         // layout slot provably accepts the values Init, Next and the
         // materialized definitions can produce, no miss can happen and the
         // archive is pure overhead (scale.md §6).
-        let limit = settings.retain_bytes(opts.maxmem);
-        let archive_would_be_on = !spec.fallback && !settings.escape && limit > 0;
+        let archive_would_be_on = !spec.fallback && !settings.escape && settings.archive;
         // Liveness runs keep the archive: after a resume the levels before
         // the resume point are expanded again *from the archive* to record
         // their edges (scale.md §8.3), and a checkpoint taken before that
@@ -211,7 +211,6 @@ fn run_check(
                 match &proof {
                     Ok(()) => {
                         log("archive retention elided: every compiled layout slot is provably closed");
-                        stats::set(&format!("{}archive memory limit (elided: closed layout)", stats::MEMORY), Metric::Bytes(0));
                         stats::set("archive retention", Metric::Text("elided: every slot is closed against layout misses".into()));
                         if tlx_layout::decisions::on() {
                             for (i, _) in m.layout.vars.iter().enumerate() {
@@ -236,11 +235,7 @@ fn run_check(
         // error. A refuted proof can then restart (from scratch) instead of
         // producing a wrong result; the paranoid assertion below turns a
         // refutation into a test failure.
-        let retain = (archive_would_be_on && !closed).then_some(limit);
-        if retain.is_some() {
-            let source = if settings.retain_mb.is_some() { "TLX_RETAIN_MB" } else { "-maxmem / 4" };
-            stats::set(&format!("{}archive memory limit ({source})", stats::MEMORY), Metric::Bytes(limit as u64));
-        }
+        let retain = archive_would_be_on && !closed;
         // Side effects (output, files, registers) of the interrupted search:
         // a resumed search repeats the level it was expanding, a search
         // started over everything. The main thread's TLCGet registers: as
@@ -285,7 +280,7 @@ fn run_check(
             return Ok(Checked::Compiled(m, r));
         }
         repeated = r.stats.distinct.saturating_sub(r.stats.left);
-        archive_lost = resume_point.is_none() && !r.in_init && retain.is_some();
+        archive_lost = resume_point.is_none() && !r.in_init && retain;
         resume = resume_point.map(|c| (c, m.layout.clone()));
     }
     unreachable!()

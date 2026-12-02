@@ -29,8 +29,7 @@
 //! `SpillVec` has one owner, a store per sequence, a partial last block
 //! (`unseal`) and borrowed iteration; a segment is shared between threads
 //! (a lock per segment), is never spilled while a reader holds it, is read
-//! ahead (`Fetch`), moves its memory charge between queues and deletes its
-//! own disk copy.
+//! ahead (`Fetch`), and deletes its own disk copy.
 //!
 //! Errors: the first IO error (a failed write, a full disk, `-maxdisk`
 //! exceeded, a checksum mismatch) is recorded (`Spill::error`); the search
@@ -52,7 +51,7 @@ mod store;
 use std::any::Any;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -250,6 +249,10 @@ pub(crate) struct Ctx {
     pub(crate) phys_used: AtomicU64,
     /// Blocks written.
     pub(crate) blocks: AtomicU64,
+    /// Asynchronous block writes currently queued or executing on the writer thread.
+    pub(crate) pending_writes: AtomicUsize,
+    /// Peak concurrent in-flight asynchronous block writes.
+    pub(crate) peak_pending_writes: AtomicUsize,
 }
 
 impl Ctx {
@@ -332,6 +335,8 @@ impl Spill {
             peak: AtomicU64::new(0),
             phys_used: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
+            pending_writes: AtomicUsize::new(0),
+            peak_pending_writes: AtomicUsize::new(0),
         };
         Spill(Arc::new(Inner {
             ctx: Arc::new(ctx),
@@ -364,6 +369,12 @@ impl Spill {
         self.0.ctx.failed.load(Ordering::Acquire)
     }
 
+    /// Number of asynchronous block writes currently queued or in progress.
+    #[inline]
+    pub fn pending_writes(&self) -> usize {
+        self.0.ctx.pending_writes.load(Ordering::Acquire)
+    }
+
     /// Bytes written, read, held at most by the spill files, and the
     /// blocks written so far.
     pub fn counters(&self) -> SpillCounters {
@@ -374,6 +385,7 @@ impl Spill {
             peak: c.peak.load(Ordering::Relaxed),
             used: c.used.load(Ordering::Relaxed),
             blocks: c.blocks.load(Ordering::Relaxed),
+            peak_pending: c.peak_pending_writes.load(Ordering::Relaxed),
         }
     }
 
@@ -424,6 +436,7 @@ impl Spill {
             let (wtx, wrx) = sync_channel::<WriteRequest>(WRITE_QUEUE);
             let (rtx, rrx) = sync_channel::<ReadRequest>(READ_QUEUE);
             let write_delay = self.0.ctx.cfg.write_delay;
+            let write_ctx = self.0.ctx.clone();
             // (The threads end when the `Spill` is dropped: its senders
             // close the channels.)
             tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-spill-writer".into()), move || {
@@ -434,6 +447,7 @@ impl Spill {
                                 std::thread::sleep(delay);
                             }
                             p.write(&store);
+                            write_ctx.pending_writes.fetch_sub(1, Ordering::Release);
                         }
                         WriteRequest::Barrier(done) => {
                             let _ = done.send(());
@@ -465,9 +479,13 @@ impl Spill {
     /// and are kept if the write fails.
     pub fn write_async(&self, store: &Arc<BlockStore>, data: Box<dyn Bytes>) -> Arc<Pending> {
         let p = Arc::new(Pending { state: OneShot::with_state(Some(data)) });
-        if self.threads().write.send(WriteRequest::Block(store.clone(), p.clone())).is_err() {
+        let threads = self.threads();
+        let pending = self.0.ctx.pending_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        self.0.ctx.peak_pending_writes.fetch_max(pending, Ordering::Relaxed);
+        if threads.write.send(WriteRequest::Block(store.clone(), p.clone())).is_err() {
             // (Cannot happen: the writer lives as long as `self`.)
             p.write(store);
+            self.0.ctx.pending_writes.fetch_sub(1, Ordering::Release);
         }
         p
     }
@@ -512,6 +530,8 @@ pub struct SpillCounters {
     pub peak: u64,
     pub used: u64,
     pub blocks: u64,
+    /// Peak concurrent in-flight asynchronous block writes.
+    pub peak_pending: usize,
 }
 
 /// Data a block is written from: a vector of plain values.

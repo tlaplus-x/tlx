@@ -359,8 +359,9 @@ pub fn widen_int(lo: i64, hi: i64) -> (i64, i64) {
 /// state (MultiPaxos_MC_small: `msgs` 24 -> 31 instead of 50, 321 instead of
 /// 473 state words, instructions within 4%), but a value that keeps growing
 /// with the depth then misses again, later in a larger search, and late
-/// misses are the expensive ones: once the archive of visited states is over
-/// `TLX_RETAIN_MB` the search starts over instead of resuming. MultiPaxos_MC
+/// misses are the expensive ones: once the archive of visited states has been
+/// dropped under `-maxmem` (or disabled via `TLX_ARCHIVE=0`), the search starts
+/// over instead of resuming. MultiPaxos_MC
 /// (37M states) went 24 -> 31, missed again at 32 after 15.8M states and
 /// started over: 54M states expanded instead of 37M, 1.45x the CPU time. A
 /// bound that overshoots costs a few words per state; one that undershoots

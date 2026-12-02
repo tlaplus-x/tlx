@@ -294,7 +294,7 @@ fn interrupted<M: Model>(
     assert_eq!(rec.workers(), kill);
     let m = make();
     let s2 = spill_in(&dir, mode, true);
-    let r = explore_from(&m, &opts(recover, s2.clone(), Some(none())), Start::Recover(&rec), None).0;
+    let r = explore_from(&m, &opts(recover, s2.clone(), Some(none())), Start::Recover(&rec), false).0;
     settle(&s2);
     // (Removed once the recovered search ended: the checkpoint, the
     // metadir made by the first search.)
@@ -368,13 +368,13 @@ fn repeated_recovery_with_fewer_workers(bad: Option<(u32, u32)>, [initial, fewer
                 let rec = Recovery::open(&dir).unwrap();
                 let ck = stopping(400, 1);
                 let s = spill_in(&dir, mode, true);
-                let r = explore_from(&make(), &opts(workers, s.clone(), Some(ck.clone())), Start::Recover(&rec), None).0;
+                let r = explore_from(&make(), &opts(workers, s.clone(), Some(ck.clone())), Start::Recover(&rec), false).0;
                 settle(&s);
                 assert_eq!(ck.count(), 1, "{:?}", r.outcome);
             }
             let rec = Recovery::open(&dir).unwrap();
             let s = spill_in(&dir, mode, true);
-            let r = explore_from(&make(), &opts(1, s.clone(), Some(none())), Start::Recover(&rec), None).0;
+            let r = explore_from(&make(), &opts(1, s.clone(), Some(none())), Start::Recover(&rec), false).0;
             settle(&s);
             assert_eq!(summary(&r, PARALLEL), summary(&want, PARALLEL), "coded {coded}, bad {bad:?}, mode {mode:?}");
             if let Some(bad) = bad {
@@ -468,7 +468,7 @@ fn recovered_search_with_the_disk_tier() {
             assert_eq!(ck.count(), 2);
             let rec = Recovery::open(&dir).expect("a checkpoint");
             let s2 = spill_in(&dir, SpillMode::Always, true);
-            let r = explore_from(&make(), &o(recover, s2.clone(), none()), Start::Recover(&rec), None).0;
+            let r = explore_from(&make(), &o(recover, s2.clone(), none()), Start::Recover(&rec), false).0;
             settle(&s2);
             assert_eq!(
                 summary(&r, if kill == 1 { EXACT } else { PARALLEL }),
@@ -520,7 +520,7 @@ fn damaged_checkpoints_are_refused() {
             Err(e) => assert!(file == "MANIFEST" || how != "flip", "{file} {how}: {e}"),
             Ok(rec) => {
                 assert_eq!(how, "flip", "{file} {how}: opened");
-                let r = explore_from(&make(), &opts(1, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), None).0;
+                let r = explore_from(&make(), &opts(1, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), false).0;
                 assert!(matches!(&r.outcome, Outcome::Io(m) if m.contains("checksum mismatch")), "{file}: {:?}", r.outcome);
                 assert!(dir.join("checkpoint/MANIFEST").is_file(), "{file}: the checkpoint was removed");
             }
@@ -541,7 +541,7 @@ fn recovered_words_pass_the_codec_validation_boundary() {
     let rec = Recovery::open(&dir).unwrap();
     let mut restored = Layers::new(30, None, true);
     restored.reject_words = true;
-    let r = explore_from(&restored, &opts(1, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), None).0;
+    let r = explore_from(&restored, &opts(1, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), false).0;
     assert!(matches!(&r.outcome, Outcome::Io(e) if e.contains("invalid external handle")), "{:?}", r.outcome);
     assert!(restored.log.lock().unwrap().is_empty(), "no invalid state was expanded");
     assert!(dir.join("checkpoint/MANIFEST").is_file());
@@ -607,7 +607,7 @@ fn checkpoints_in_narrow_levels() {
         explore(&make(), &opts(workers, spill_in(&dir, SpillMode::Auto, false), Some(ck.clone())));
         assert_eq!(ck.count(), 3, "{workers} workers");
         let rec = Recovery::open(&dir).expect("a checkpoint");
-        let r = explore_from(&make(), &opts(workers, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), None).0;
+        let r = explore_from(&make(), &opts(workers, spill_in(&dir, SpillMode::Auto, true), Some(none())), Start::Recover(&rec), false).0;
         assert_eq!((r.outcome, r.stats.distinct, r.stats.generated, r.stats.depth), (Outcome::Ok, 5001, 5001, 5001));
         assert!(!dir.exists());
     }
@@ -636,7 +636,7 @@ fn checkpoints_are_removed_at_the_end() {
 /// uninterrupted one.
 #[test]
 fn recovered_search_links_the_recovered_segments() {
-    const RETAIN: Option<usize> = Some(1 << 30);
+    const RETAIN: bool = true;
     let names = |dir: &Path| -> std::collections::BTreeSet<String> {
         std::fs::read_dir(dir.join("checkpoint")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
     };
@@ -688,7 +688,7 @@ fn unencoded_checkpoint_writes_no_archive_for_idle_workers() {
     let dir = metadir("unencoded-idle");
     let ck = stopping(1000, 1);
     let s = spill_in(&dir, SpillMode::Auto, false);
-    explore_from(&Chain(vec!["Step".into()]), &opts(4, s.clone(), Some(ck.clone())), Start::Init, Some(1 << 30));
+    explore_from(&Chain(vec!["Step".into()]), &opts(4, s.clone(), Some(ck.clone())), Start::Init, true);
     settle(&s);
     assert_eq!(ck.count(), 1);
     let files: Vec<String> =
@@ -741,7 +741,7 @@ fn positioned_single_worker_recovery_preserves_bfs_order_and_bounds_memory() {
                     queue: tlx_runtime::queue::Config { seg_bytes: 4096, ..Default::default() },
                     ..opts(1, s2.clone(), Some(none()))
                 };
-                let (r, _) = explore_from(&m, &o2, Start::Recover(&rec), None);
+                let (r, _) = explore_from(&m, &o2, Start::Recover(&rec), false);
                 settle(&s2);
 
                 assert_eq!(summary(&r, EXACT), want, "coarse={coarse} coverage={coverage} bad={bad:?} coded={coded} {label}");
@@ -778,14 +778,14 @@ fn positioned_single_worker_recovery_keeps_archive_without_pressure() {
     let dir = scratch.child_path("meta");
     let ck = stopping(300, 2);
     let s1 = spill_in(&dir, SpillMode::Auto, false);
-    explore_from(&make(None), &opts(4, s1.clone(), Some(ck.clone())), Start::Init, Some(1 << 30));
+    explore_from(&make(None), &opts(4, s1.clone(), Some(ck.clone())), Start::Init, true);
     settle(&s1);
     assert_eq!(ck.count(), 2);
 
     let rec = Recovery::open(&dir).expect("checkpoint");
     let s2 = spill_in(&dir, SpillMode::Off, true);
     let o2 = Options { maxmem: 512 << 20, ..opts(1, s2.clone(), Some(none())) };
-    let (r, resume) = explore_from(&make(Some(80)), &o2, Start::Recover(&rec), Some(1 << 30));
+    let (r, resume) = explore_from(&make(Some(80)), &o2, Start::Recover(&rec), true);
     settle(&s2);
     assert!(matches!(r.outcome, Outcome::Error(_)), "{:?}", r.outcome);
     let rp = resume.expect("archive must remain intact when memory fits in budget");
@@ -919,21 +919,19 @@ fn positioned_single_worker_recovery_spills_wide_destination_segments() {
             queue: tlx_runtime::queue::Config { seg_bytes: SEG_BYTES, ..Default::default() },
             ..opts(1, s2.clone(), Some(none()))
         };
-        let (r, _) = explore_from(&recovered, &o2, Start::Recover(&rec), None);
+        let (r, _) = explore_from(&recovered, &o2, Start::Recover(&rec), false);
         settle(&s2);
 
         assert_eq!(summary(&r, EXACT), want, "{label}: outcome/counts mismatch");
         let got_order = recovered.log.lock().unwrap().clone();
         assert_eq!(got_order.len(), WIDTH as usize, "{label}: expected all {WIDTH} level-1 states expanded after recovery");
         assert!(want_order.ends_with(&got_order), "{label}: BFS expansion order diverged");
-        // Without per-segment spilling during recovery emission, all 200 wide
-        // states (~200 x 64 KiB = ~12.5 MiB) remain resident until `finish` ends.
-        // With immediate per-segment spilling, peak stays near the 8-segment
-        // read-ahead window (~576 KiB) plus active write/open segment overhead.
-        let queue_peak = r.frontier_peak;
+        // Without per-segment spilling and in-flight write backpressure during
+        // recovery emission, all 200 wide states would accumulate in memory.
         assert!(
-            queue_peak <= 2 << 20,
-            "{label}: destination frontier peak {queue_peak} bytes exceeded 2 MiB (expected ~10 segments of 64 KiB, not all {WIDTH} segments)"
+            s2.counters().peak_pending <= 16,
+            "{label}: destination peak pending writes {} exceeded 16 (expected bounded backpressure, not all {WIDTH} segments)",
+            s2.counters().peak_pending
         );
         assert!(s2.counters().written > 0, "{label}: expected spilled destination segments");
         assert_eq!(s2.counters().used, 0, "{label}: leaked spill bytes");
@@ -943,11 +941,11 @@ fn positioned_single_worker_recovery_spills_wide_destination_segments() {
 
 /// Regression for slow and failing destination queue writes during wide-state
 /// recovery:
-/// 1. Slow background writes keep pending buffers counted in `frontier_peak`
-///    and apply backpressure so peak stays bounded near the read-ahead window.
+/// 1. Slow background writes apply in-flight backpressure (`Spill::pending_writes`)
+///    so `peak_pending` stays bounded near the read-ahead window.
 /// 2. Injecting a write failure specifically on destination queue writes aborts
 ///    recovery on the first error, preserves `Outcome::Io` and the checkpoint,
-///    and never retains the rest of the level in RAM.
+///    and keeps in-flight writes bounded.
 #[test]
 fn positioned_single_worker_recovery_handles_slow_and_failing_destination_spills() {
     const INITS: u32 = 8;
@@ -959,8 +957,7 @@ fn positioned_single_worker_recovery_handles_slow_and_failing_destination_spills
     let want = summary(&ref_report, EXACT);
     let want_order = reference.log.lock().unwrap().clone();
 
-    // 1. Slow destination writes: pending async buffers stay charged and
-    //    backpressure keeps `frontier_peak` bounded.
+    // 1. Slow destination writes: in-flight write backpressure keeps `peak_pending` bounded.
     let scratch_slow = tlx_testkit::TempDir::new("wide-dest-slow");
     let dir_slow = scratch_slow.child_path("meta");
     let ck_slow = stopping(100, 1);
@@ -986,20 +983,24 @@ fn positioned_single_worker_recovery_handles_slow_and_failing_destination_spills
         queue: tlx_runtime::queue::Config { seg_bytes: SEG_BYTES, ..Default::default() },
         ..opts(1, s_slow.clone(), Some(none()))
     };
-    let (r_slow, _) = explore_from(&recovered_slow, &o_slow, Start::Recover(&rec), None);
+    let (r_slow, _) = explore_from(&recovered_slow, &o_slow, Start::Recover(&rec), false);
     settle(&s_slow);
     assert_eq!(summary(&r_slow, EXACT), want);
     let got_order = recovered_slow.log.lock().unwrap().clone();
     assert_eq!(got_order.len(), WIDTH as usize);
     assert!(want_order.ends_with(&got_order));
-    assert!(r_slow.frontier_peak <= 2 << 20, "slow-write destination frontier peak {} exceeded 2 MiB", r_slow.frontier_peak);
+    assert!(
+        s_slow.counters().peak_pending <= 16,
+        "slow-write destination peak pending writes {} exceeded 16",
+        s_slow.counters().peak_pending
+    );
     let total_written = s_slow.counters().written;
     assert_eq!(s_slow.counters().used, 0);
     assert!(!dir_slow.exists());
 
     // 2. Failing destination writes: fail strictly inside destination `queue-`
     //    writes (after all sorter runs succeed) and verify immediate `Outcome::Io`
-    //    propagation, bounded frontier peak, and preserved checkpoint.
+    //    propagation, bounded in-flight writes, and preserved checkpoint.
     let scratch_fail = tlx_testkit::TempDir::new("wide-dest-fail");
     let dir_fail = scratch_fail.child_path("meta");
     let ck_fail = stopping(100, 1);
@@ -1029,7 +1030,7 @@ fn positioned_single_worker_recovery_handles_slow_and_failing_destination_spills
         queue: tlx_runtime::queue::Config { seg_bytes: SEG_BYTES, ..Default::default() },
         ..opts(1, s_fail.clone(), Some(none()))
     };
-    let (r_fail, _) = explore_from(&recovered_fail, &o_fail, Start::Recover(&rec), None);
+    let (r_fail, _) = explore_from(&recovered_fail, &o_fail, Start::Recover(&rec), false);
     settle(&s_fail);
     match &r_fail.outcome {
         Outcome::Io(msg) => {
@@ -1039,5 +1040,9 @@ fn positioned_single_worker_recovery_handles_slow_and_failing_destination_spills
     }
     assert!(recovered_fail.log.lock().unwrap().is_empty(), "no states should be expanded after recovery I/O failure");
     assert!(dir_fail.join("checkpoint/MANIFEST").is_file(), "checkpoint must be preserved on recovery I/O failure");
-    assert!(r_fail.frontier_peak <= 2 << 20, "failed destination spill retained too much frontier memory: {} bytes", r_fail.frontier_peak);
+    assert!(
+        s_fail.counters().peak_pending <= 16,
+        "failed destination spill peak pending writes {} exceeded 16",
+        s_fail.counters().peak_pending
+    );
 }

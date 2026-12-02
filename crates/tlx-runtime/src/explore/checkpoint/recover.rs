@@ -674,13 +674,10 @@ fn relieve_and_spill<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, 
     if let Some(e) = shared.opts.spill.error() {
         return Err(e.0);
     }
-    if shared.frontier.queue_spilling() {
-        let max_resident = (shared.frontier.queue_window() + 2).saturating_mul(shared.opts.queue.seg_bytes.max(4096));
-        if shared.frontier.queue_mem().bytes() > max_resident {
-            shared.opts.spill.wait_for_writes();
-            if let Some(e) = shared.opts.spill.error() {
-                return Err(e.0);
-            }
+    if shared.frontier.queue_spilling() && shared.opts.spill.pending_writes() > shared.frontier.queue_window() {
+        shared.opts.spill.wait_for_writes();
+        if let Some(e) = shared.opts.spill.error() {
+            return Err(e.0);
         }
     }
     Ok(())

@@ -1,15 +1,14 @@
 //! Writing the next level, one `Writer` per worker (docs/scale.md §5.1).
 //!
-//! A writer appends the states a worker finds: blocks of objects while the
-//! queue is small, encoded blocks in segments beyond `Config::compress_above`
-//! (or under memory pressure), as `Config::kinds` says. The segments are
-//! handed to the disk by the queue once they are closed (`Queue::spill_writer`).
+//! A writer appends the states a worker finds: blocks of objects by default,
+//! or encoded blocks in segments under memory pressure (`Queue::squeeze`), as
+//! `Config::kinds` says. The segments are handed to the disk by the queue once
+//! they are closed (`Queue::spill_writer`).
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use parking_lot::Mutex;
-
-use super::block::{Block, Charge, Kind, Segment, Task};
+use super::block::{Block, Kind, Segment, Task};
 use super::codec::{self, XorPrev};
 use super::seg::Seg;
 use super::{BlockKinds, Queue, StateCodec, BLOCK};
@@ -38,9 +37,6 @@ pub(crate) struct Writer<S> {
     open: Option<Open>,
     /// A segment was filled: start the next ones at full size.
     filled: bool,
-    /// `BlockKinds::Auto`: new blocks are compressed (the queue was over
-    /// `Config::compress_above`, and has not fallen under half of it since).
-    compress: bool,
     /// The previous record of the open XOR block; scratch words.
     prev: XorPrev,
     cur: Vec<u64>,
@@ -60,7 +56,6 @@ impl<S> Writer<S> {
             seg_blocks: Vec::new(),
             open: None,
             filled: false,
-            compress: false,
             prev: XorPrev::new(words),
             cur: vec![0; words],
             spilled: 0,
@@ -108,17 +103,11 @@ impl<S> Writer<S> {
         codec::put_xor(&mut self.seg, &mut self.prev, log, fp, words);
     }
 
-    /// Append the finished block `b` (after the states written so far),
-    /// counting its memory in this queue's from now on (all of its segment's,
-    /// for an encoded block).
-    pub(super) fn append(&mut self, q: &Queue<'_, S>, mut b: Block<S>) {
-        self.close_objects(q);
+    /// Append the finished block `b` (after the states written so far).
+    pub(super) fn append(&mut self, q: &Queue<'_, S>, b: Block<S>) {
+        self.close_objects();
         self.close_block();
         self.freeze(q);
-        match &mut b {
-            Block::Objects { _charge, .. } => _charge.move_to(&q.mem),
-            Block::Encoded { seg, .. } => seg.move_to(&q.mem),
-        }
         self.len += b.len();
         self.blocks.push(b);
     }
@@ -139,15 +128,7 @@ impl<S> Writer<S> {
         match q.cfg.kinds {
             BlockKinds::Raw | BlockKinds::Xor => true,
             BlockKinds::Objects => false,
-            BlockKinds::Auto => {
-                let bytes = q.mem.bytes();
-                if bytes > q.cfg.compress_above || q.squeeze.load(Ordering::Relaxed) {
-                    self.compress = true;
-                } else if bytes < q.cfg.compress_above / 2 {
-                    self.compress = false;
-                }
-                self.compress
-            }
+            BlockKinds::Auto => q.squeeze.load(Ordering::Relaxed),
         }
     }
 
@@ -158,7 +139,7 @@ impl<S> Writer<S> {
             self.freeze(q);
         }
         if self.tasks.len() == BLOCK || self.tasks.last().is_some_and(|l| l.depth != t.depth) {
-            self.close_objects(q);
+            self.close_objects();
         }
         if self.tasks.capacity() == 0 {
             self.tasks.reserve_exact(BLOCK);
@@ -166,13 +147,10 @@ impl<S> Writer<S> {
         self.tasks.push(t);
     }
 
-    pub(super) fn close_objects(&mut self, q: &Queue<'_, S>) {
+    pub(super) fn close_objects(&mut self) {
         if !self.tasks.is_empty() {
             let tasks = std::mem::take(&mut self.tasks);
-            // (With a codec, the states' heap data are their words.)
-            let heap = q.codec.map_or(0, |c| (8 * c.words()).div_ceil(16) * 16);
-            let charge = Charge::new(tasks.capacity() * (std::mem::size_of::<Task<S>>() + heap), &q.mem);
-            self.blocks.push(Block::Objects { tasks, _charge: charge });
+            self.blocks.push(Block::Objects { tasks });
         }
     }
 
@@ -199,7 +177,7 @@ impl<S> Writer<S> {
     /// the open block.
     fn begin_record(&mut self, q: &Queue<'_, S>, new: Kind, depth: u32) -> Kind {
         // (The objects come first.)
-        self.close_objects(q);
+        self.close_objects();
         if self.open.as_ref().is_some_and(|o| o.n as usize == BLOCK || o.depth != depth) {
             self.close_block();
         }
@@ -245,7 +223,7 @@ impl<S> Writer<S> {
         }
         let data = std::mem::take(&mut self.seg);
         let ends: Vec<usize> = self.seg_blocks.iter().skip(1).map(|o| o.start).chain([data.len()]).collect();
-        let seg = Seg::new(Segment { charge: Mutex::new(Charge::new(data.capacity(), &q.mem)), data });
+        let seg = Seg::new(Segment { data, mem: Arc::downgrade(&q.mem) });
         for (o, end) in self.seg_blocks.drain(..).zip(ends) {
             self.blocks.push(Block::Encoded {
                 seg: seg.clone(),
@@ -260,7 +238,7 @@ impl<S> Writer<S> {
 
     /// Take all blocks written (closing the open ones).
     pub(crate) fn take(&mut self, q: &Queue<'_, S>) -> Vec<Block<S>> {
-        self.close_objects(q);
+        self.close_objects();
         self.close_block();
         self.freeze(q);
         self.len = 0;

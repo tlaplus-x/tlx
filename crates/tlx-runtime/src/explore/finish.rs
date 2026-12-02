@@ -104,7 +104,6 @@ pub(super) fn finalize<'m, M: Model>(
         && extra == 0
         && outs.iter().all(|o| o.archive.is_some());
     let logs_spilled: usize = logs.iter().map(|l| l.spilled_blocks()).sum();
-    let frontier_peak = shared.frontier.peak_bytes().0;
     let mem = search_memory(&shared, levels0, &logs, &outs);
     let mut continued_records = std::mem::take(&mut *shared.continued.lock());
     let (mut continued, cont_io, cont_store_full) = if !resumable && results && !continued_records.is_empty() {
@@ -189,7 +188,6 @@ pub(super) fn finalize<'m, M: Model>(
             live_error,
             live_atoms_ok,
             coverage,
-            frontier_peak,
         },
         resume,
     )
@@ -298,7 +296,6 @@ fn keep_resume<'m, M: Model>(
         &shared.cov_base,
         logs,
         outs,
-        shared.frontier.archive_mem().clone(),
         words,
         opts.queue.seg_bytes,
         positions,
@@ -307,9 +304,9 @@ fn keep_resume<'m, M: Model>(
     )
 }
 
-/// The memory the search reports (the `-stats` memory block): the peaks of
-/// its components and the archive it retained. None if this is not the run's
-/// own search, or the statistics are off. Also records when multi-worker
+/// The memory the search reports (the `-stats` memory block): global live
+/// usage and the archive it retained. None if this is not the run's own
+/// search, or the statistics are off. Also records when multi-worker
 /// representative ordering (`Order`) was active.
 fn search_memory<'m, M: Model>(
     shared: &Shared<'m, M>,
@@ -318,7 +315,6 @@ fn search_memory<'m, M: Model>(
     outs: &[WorkerOut<'m, M::State>],
 ) -> Option<stats::SearchMem> {
     let on = stats::on() && !shared.quiet;
-    let archive_peak = shared.frontier.archive_mem().peak();
     if let (Some(_), true) = (&shared.order, on) {
         stats::set("representative order (VIEW/SYMMETRY)", stats::Metric::Text("active".into()));
     }
@@ -327,10 +323,8 @@ fn search_memory<'m, M: Model>(
         stats::SearchMem {
             levels0,
             used: (shared.budget.used(), shared.budget.used_peak()),
-            queue_peak: shared.frontier.peak_bytes(),
             log_entries: logs.iter().map(|l| l.len()).sum(),
             archived: (!shared.retention.off()).then(|| outs.iter().filter_map(|o| o.archive.as_ref()).flatten().map(|b| b.len()).sum()),
-            archive_peak,
             retaining: shared.retention.on,
             budget: shared.budget.limited().then(|| (shared.budget.total(), shared.budget.stage())),
         }
@@ -382,7 +376,6 @@ pub(super) fn in_init_failed<'m, M: Model>(run: &Run<'m, M>, e: ModelError) -> R
         live_error: None,
         live_atoms_ok: false,
         coverage,
-        frontier_peak: shared.frontier.peak_bytes().0,
     }
 }
 

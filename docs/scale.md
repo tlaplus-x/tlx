@@ -56,8 +56,8 @@ in a container. Without it a run in a container whose limit is below half of the
 budget it could not have, and the kernel killed it instead of tlx spilling to disk.
 
 Environment aliases and test knobs (`TLX_MAXMEM`, `TLX_SPILL`, `TLX_METADIR`, `TLX_MAXDISK`,
-`TLX_RETAIN_MB`, `TLX_MEMO_SLOTS`, `TLX_SEG_BYTES`, `TLX_FP_TABLE_MIN`, `TLX_FP_SPILL_SLOTS`,
-`TLX_QUEUE_COMPRESS_MB`, `TLX_CHECKPOINT_*`, `TLX_THP`) are documented in configuration.md. The default
+`TLX_ARCHIVE`, `TLX_MEMO_SLOTS`, `TLX_SEG_BYTES`, `TLX_FP_TABLE_MIN`, `TLX_FP_SPILL_SLOTS`,
+`TLX_CHECKPOINT_*`, `TLX_THP`) are documented in configuration.md. The default
 is a fixed fraction of physical memory, not "what is free now": a limit that moves with other processes
 would make the point at which a run reports "fingerprint set full" irreproducible.
 
@@ -389,11 +389,11 @@ and edge log spill.
   XORed with zero so every block decodes on its own. A **segment** is 1 MiB (`TLX_SEG_BYTES`), belongs to
   one level and one worker, and is a sequence of blocks. Compressed cost is 6-52 B of state plus 8 B
   fingerprint plus about 1 B of log reference.
-- **Object blocks** (`Task` values) are used while the queue is small: a raw fixed-width block was about
+- **Object blocks** (`Task` values) are used by default: a raw fixed-width block was about
   4% slower and an XOR block about 5% slower on a model whose states are cheap to expand. `auto` therefore
-  writes object blocks while the queue is at most min(64 MiB, budget/16) (`TLX_QUEUE_COMPRESS_MB`), XOR
-  blocks above that, and returns to object blocks below half. Raw encoded blocks exist (`BlockKinds::Raw`)
-  but are only selectable through `Config`.
+  writes object blocks while memory fits in `-maxmem`, switches to XOR blocks when pressure stage 4 activates
+  (`Queue::squeeze(true)`), and returns to object blocks once usage falls back below 7/8 of `-maxmem`. Raw
+  encoded blocks exist (`BlockKinds::Raw`) but are only selectable through `Config`.
 - The encoding costs about 1-2 ns/word; for the large-state models this cuts the peak queue from hundreds
   of MiB to tens (e.g. 900 MB to 21 MB for a 287-word state).
 
@@ -413,31 +413,29 @@ descheduled worker then costs at most one batch of work at the barrier instead o
 256 states of an XOR block (which cannot be split: its records are coded against the previous one). A batch
 is at most 32 states, never more than half of what is left, and at most 64 KiB of decoded states, so the
 rest of a staged block stays stealable and a wide state (a few KiB to tens of KiB) is taken alone, into
-the buffer a worker recycles after each expansion: a batch is not counted in `queue::Mem`, and the
-block is counted for its encoded records. A batch takes the slot's lock once, and a slot with nothing left
+the buffer a worker recycles after each expansion. A batch takes the slot's lock once, and a slot with nothing left
 is recognised by the states counted at it, without a lock. A block claimed earlier in a level stays private, which keeps the steady
 state free of locking, and a narrow level expanded by one worker alone (its peers wait at the barrier,
-`levels.rs`) stages nothing at all. The states are decoded lazily: an object block stays counted in `queue::Mem` while
-staged, and a compressed block is moved to the archive of the worker that claimed it, whole, once its
+`levels.rs`) stages nothing at all. The states are decoded lazily, and a compressed block is moved to the archive of the worker that claimed it, whole, once its
 records are read (before that worker arrives at the barrier); whoever expands one of its states, its worker
 or a thief, does not archive the state one by one (`Local::retire`). A block claimed at the moment another
 worker gives up (its claim is in flight, not yet staged) can stay with its worker: that costs one block of
 work at the barrier, as before.
 
-Segment buffers are pooled (at most 64) to avoid page-fault and `madvise` costs. Their retained capacity
-stays counted in `queue::Mem` (the queue-private segment counter driving compression thresholds, async-spill
-write backpressure, and `TLX_RETAIN_MB`) until reused or freed; memory pressure drains the idle pool before
-spilling. `LiveStats::queue` is unexpanded states of the current level plus the next level; the states left in
-a staged block are counted at its slot, by whoever takes them, so a worker that steals them keeps the count
-exact (and publishing a worker's own count takes no lock).
+Segment buffers are pooled in `queue::Mem` (at most 64) to avoid page-fault and `madvise` costs; memory
+pressure drains the idle pool before escalating stages. `LiveStats::queue` is unexpanded states of the
+current level plus the next level; the states left in a staged block are counted at its slot, by whoever
+takes them, so a worker that steals them keeps the count exact (and publishing a worker's own count takes no
+lock).
 
 ### 5.3 Spilling and read-ahead
 
 A segment is a shared cell with states `Mem(Arc<Segment>)`, `Pending` (handed to the writer),
 `Disk(BlockRef)`, `Fetch` (being read). A claim takes the `Arc<Segment>` and uses it directly;
 `Seg::spill` writes only when `Arc::get_mut` succeeds, so a segment being read never spills and no other
-synchronization is needed. Memory accounting moves with the data. One `BlockStore` per queue
-(`queue-<n>.spill`) and per archive, not per level or worker.
+synchronization is needed. Global live-heap accounting tracks buffer lifetimes automatically, and `Spill`
+tracks in-flight asynchronous writes (`Spill::pending_writes`) for `-recover` backpressure. One `BlockStore`
+per queue (`queue-<n>.spill`) and per archive, not per level or worker.
 
 - **Who writes**: each worker hands its newly frozen segments to the writer thread every 1024 states
   (`spill_writer`), except the first window of segments of each level (they are claimed first and would be
@@ -459,12 +457,11 @@ With `-compile`, a layout miss stops the search, widens the layout and resumes f
 being expanded (design.md §6.5.3). To do that the visited states of the finished levels must be
 kept: **when a level has been expanded its blocks are moved into the archive** (a second `queue::Queue`,
 only its writers are used). XOR blocks move whole and zero-copy; object or raw blocks are encoded one by one
-when retired. The archive's in-memory allowance defaults to one quarter of the memory budget (1 GiB without a
-budget), with `TLX_RETAIN_MB` as an explicit override. Exceeding the allowance or reaching pressure
-stage 1 sends encoded segments to disk, preserving the resume point. With disk disabled, or object
-states that cannot spill, the archive is dropped. A later miss then restarts from scratch; `-stats`
-reports this explicitly, counts restarts after archive loss, and counts previously expanded states
-repeated by searches starting from Init. An explicit zero disables archiving.
+when retired. The archive stays enabled by default (`TLX_ARCHIVE=1`) and is governed by the global `-maxmem`
+budget: reaching pressure stage 1 sends encoded segments to disk, preserving the resume point. With disk
+disabled, or object states that cannot spill, the archive is dropped. A later miss then restarts from scratch;
+`-stats` reports this explicitly, counts restarts after archive loss, and counts previously expanded states
+repeated by searches starting from Init. Setting `TLX_ARCHIVE=0` disables archiving explicitly.
 
 **Elision when the layout is closed.** Before the search the driver checks whether any slot can miss
 at all (`enc::closure`): a static closure analysis over-approximates every value `Init`, each action
@@ -476,10 +473,10 @@ where the enumerator expands them, and an unexpanded application is a test, whic
 Guards tested before a conjunct or a branch narrow the integer ranges they constrain, so
 `x < N /\ x' = x + 1` is closed when the speculated range covers `N`. A construct the analysis does
 not understand is `Dyn`, and a value for a slot that is not `Dyn`/`Ref` then keeps the archive (a
-proof failure is always safe). When every slot is closed, `retain` is `None` for that layout: no
-archive block is written and nothing is spilled, `-stats` reports `archive retention elided`, a
-`0 B` archive limit and a per-slot decision in the layout-slot report, and the archive's
-`archive peak`/`archived states` lines do not appear. A widened layout is re-proven before the next
+proof failure is always safe). When every slot is closed, `retain` is `false` for that layout: no
+archive block is written and nothing is spilled, `-stats` reports `archive retention` as elided and records
+a per-slot decision in the layout-slot report, and the `archived states` line does not appear. A widened
+layout is re-proven before the next
 attempt. Liveness runs keep the archive regardless: the levels before a resume point (and a
 checkpoint taken before their replay) are expanded again *from the archive* to record their liveness
 edges (§8.3), a consumer the closure proof does not cover. Under `TLX_PARANOID=1` a layout miss in a

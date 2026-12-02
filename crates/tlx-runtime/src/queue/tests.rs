@@ -27,7 +27,7 @@ fn configs() -> Vec<Config> {
     let mut v = Vec::new();
     for kinds in [BlockKinds::Raw, BlockKinds::Xor, BlockKinds::Auto] {
         for seg_bytes in [64, 300, 4096, 1 << 20] {
-            v.push(Config { seg_bytes, kinds, compress_above: 2000 });
+            v.push(Config { seg_bytes, kinds });
         }
     }
     v
@@ -74,7 +74,7 @@ fn write_install_read_in_order() {
                 assert_eq!(q.unclaimed(), 0);
                 drop(prev);
                 q.mem().clear_pool();
-                assert_eq!(q.mem().bytes(), 0);
+                assert_eq!(q.mem().pooled_len(), 0);
             }
         }
     }
@@ -124,7 +124,7 @@ fn concurrent_claims() {
             });
             assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{cfg:?} encoded={encoded}");
             q.mem().clear_pool();
-            assert_eq!(q.mem().bytes(), 0);
+            assert_eq!(q.mem().pooled_len(), 0);
         }
     }
 }
@@ -170,7 +170,7 @@ fn claims_take_parts_of_blocks() {
             assert_eq!(q.unclaimed(), 0);
             drop(prev);
             q.mem().clear_pool();
-            assert_eq!(q.mem().bytes(), 0);
+            assert_eq!(q.mem().pooled_len(), 0);
         }
     }
 }
@@ -203,28 +203,30 @@ fn install_keeps_unclaimed() {
     assert_eq!(got, (256..610).collect::<Vec<_>>());
 }
 
-/// `BlockKinds::Auto`: objects, XOR blocks once the queue is large,
-/// objects again once it is small; the order is kept throughout.
+/// `BlockKinds::Auto`: objects by default, XOR blocks under `squeeze(true)`,
+/// and objects again under `squeeze(false)`; the order is kept throughout.
 #[test]
 fn auto_switches_kinds_in_order() {
     let codec = Words(4);
-    let q: Queue<'_, Vec<u64>> = Queue::new(Some(&codec), Config { compress_above: 10_000, ..Config::default() }, 1);
+    let q: Queue<'_, Vec<u64>> = Queue::new(Some(&codec), Config::default(), 1);
     let kinds = |q: &Queue<'_, Vec<u64>>| -> Vec<bool> {
         let lists = q.level.read();
-        lists[0].blocks.iter().map(|b| matches!(b.lock().as_ref(), Some(Block::Encoded { .. }))).collect()
+        lists[0].blocks.iter().map(|b| matches!(b.lock().as_ref(), Some(Block::Encoded { kind: block::Kind::Xor, .. }))).collect()
     };
     let mut wr = q.writer();
     let mut prev = q.scratch();
     let mut i = 0;
     for round in 0..2 {
-        for _ in 0..3 * BLOCK {
-            q.push(&mut wr, Task { state: state(4, i), log: i, depth: 1 });
-            i += 1;
+        for squeezed in [false, true, false] {
+            q.squeeze(squeezed);
+            for _ in 0..BLOCK {
+                q.push(&mut wr, Task { state: state(4, i), log: i, depth: 1 });
+                i += 1;
+            }
         }
         q.submit(0, &mut wr);
         q.install();
-        // (A block of objects of 4 words is about 18 KB, counted when closed.)
-        assert_eq!(kinds(&q), [false, false, true], "round {round}");
+        assert_eq!(kinds(&q), [false, true, false], "round {round}");
         let mut got = Vec::new();
         while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
             while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
@@ -247,7 +249,8 @@ fn xor_blocks_compress() {
         }
         q.submit(0, &mut wr);
         q.install();
-        q.mem().bytes()
+        let lists = q.level.read();
+        lists[0].segs.iter().map(|(_, s)| s.upgrade().expect("live segment").get().unwrap().data.len()).sum::<usize>()
     };
     let (raw, xor) = (size(BlockKinds::Raw), size(BlockKinds::Xor));
     assert!(raw >= 10_000 * codec::raw_size(20), "{raw}");
@@ -293,7 +296,7 @@ fn spilled_levels_read_back_in_order() {
             let codec = Words(5);
             let (_scratch, sp) = spill_at("order", |_| {});
             let q: Queue<'_, Vec<u64>> =
-                Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes, kinds, compress_above: 0 }, 1).with_spill(&sp, "queue");
+                Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes, kinds }, 1).with_spill(&sp, "queue");
             assert!(q.spill_on(true));
             let mut wr = q.writer();
             let mut prev = q.scratch();
@@ -313,7 +316,7 @@ fn spilled_levels_read_back_in_order() {
             // (Not the first segments of a level: read first.)
             assert!(q.spilled_segments() > 2 && c.read > 0, "{kinds:?} {seg_bytes}: {c:?}");
             q.mem().clear_pool();
-            assert_eq!(q.mem().bytes(), 0);
+            assert_eq!(q.mem().pooled_len(), 0);
             assert_eq!(c.used, 0, "disk space given back");
             assert!(sp.error().is_none());
             drop(q);
@@ -336,8 +339,7 @@ fn concurrent_claims_of_spilled_segments() {
         let (_scratch, sp) = spill_at("claims", |_| {});
         let workers = 8;
         let q: Queue<'_, Vec<u64>> =
-            Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 1000, kinds, compress_above: 0 }, workers)
-                .with_spill(&sp, "queue");
+            Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 1000, kinds }, workers).with_spill(&sp, "queue");
         let per = 5000;
         std::thread::scope(|sc| {
             for me in 0..workers {
@@ -388,7 +390,7 @@ fn concurrent_claims_of_spilled_segments() {
         assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{kinds:?}");
         assert!(q.spilled_segments() > 0 && sp.counters().read > 0, "{kinds:?}");
         q.mem().clear_pool();
-        assert_eq!(q.mem().bytes(), 0);
+        assert_eq!(q.mem().pooled_len(), 0);
         assert!(sp.error().is_none());
     }
 }
@@ -400,8 +402,7 @@ fn failed_writes_keep_segments() {
     let codec = Words(5);
     let (_scratch, sp) = spill_at("fail", |c| c.fail_after = Some(2000));
     let q: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 600, kinds: BlockKinds::Xor, compress_above: 0 }, 1)
-            .with_spill(&sp, "queue");
+        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 600, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
@@ -425,8 +426,7 @@ fn corrupt_segment_fails_its_claim() {
     let codec = Words(5);
     let (_scratch, sp) = spill_at("corrupt", |_| {});
     let q: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 8192, kinds: BlockKinds::Xor, compress_above: 0 }, 1)
-            .with_spill(&sp, "queue");
+        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 8192, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     for i in 0..20_000 {
@@ -464,19 +464,18 @@ fn corrupt_segment_fails_its_claim() {
     assert!(sp.error().is_some());
 }
 
-/// Pending asynchronous spill writes and failed writes that retain their
-/// buffers must remain charged in `Queue::mem()` (and its peak) until the
-/// buffers are actually freed.
+/// Pending asynchronous spill writes are tracked by `Spill::pending_writes()`,
+/// and failed writes preserve their buffers in memory so `Pending::settle`
+/// recovers all states intact.
 #[test]
-fn pending_and_failed_writes_stay_charged_in_queue_mem() {
-    // 1. Slow async writes keep pending segment buffers charged until written.
+fn pending_and_failed_writes_track_in_flight_and_preserve_data() {
+    // 1. Slow async writes keep `pending_writes()` > 0 until settled.
     let codec = Words(64);
-    let (_scratch1, sp_slow) = spill_at("pending-charge", |c| {
+    let (_scratch1, sp_slow) = spill_at("pending-inflight", |c| {
         c.write_delay = Some(std::time::Duration::from_millis(25));
     });
     let q_slow: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw, compress_above: 0 }, 1)
-            .with_spill(&sp_slow, "queue");
+        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_slow, "queue");
     q_slow.spill_on(true);
     let mut wr = q_slow.writer();
     let mut prev = q_slow.scratch();
@@ -486,28 +485,24 @@ fn pending_and_failed_writes_stay_charged_in_queue_mem() {
     }
     q_slow.spill_writer(&mut wr);
     assert!(q_slow.spilled_segments() >= 4, "expected multiple pending spilled segments, got {}", q_slow.spilled_segments());
-    let while_pending = q_slow.mem().bytes();
+    assert!(sp_slow.pending_writes() > 0, "expected in-flight async writes before wait_for_writes");
+    assert!(sp_slow.counters().peak_pending > 0);
     sp_slow.wait_for_writes();
-    let after_written = q_slow.mem().bytes();
-    assert!(
-        while_pending > after_written,
-        "pending async write buffers must stay charged until written (pending={while_pending}, after={after_written})"
-    );
-    assert!(q_slow.mem().peak() >= while_pending);
+    assert_eq!(sp_slow.pending_writes(), 0, "all async writes must settle after wait_for_writes");
     q_slow.submit(0, &mut wr);
     q_slow.install();
     let mut next = 160;
     assert_eq!(read_level(&q_slow, &mut wr, &mut prev, &mut next, false), (0..160).collect::<Vec<_>>());
     q_slow.mem().clear_pool();
-    assert_eq!(q_slow.mem().bytes(), 0);
+    assert_eq!(q_slow.mem().pooled_len(), 0);
 
-    // 2. Failed async writes keep their retained buffers charged until consumed.
-    let (_scratch2, sp_fail) = spill_at("failed-charge", |c| {
+    // 2. Failed async writes decrement `pending_writes()` and preserve all 200
+    //    states intact in memory via `Pending::settle::<Vec<u8>>()`.
+    let (_scratch2, sp_fail) = spill_at("failed-preserve", |c| {
         c.fail_after = Some(0);
     });
     let q_fail: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw, compress_above: 0 }, 1)
-            .with_spill(&sp_fail, "queue");
+        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_fail, "queue");
     q_fail.spill_on(true);
     let mut wr = q_fail.writer();
     for i in 0..200u64 {
@@ -516,15 +511,13 @@ fn pending_and_failed_writes_stay_charged_in_queue_mem() {
     q_fail.submit(0, &mut wr);
     sp_fail.wait_for_writes();
     assert!(sp_fail.error().is_some(), "expected injected write failure");
-    // All segments (~25+ x 4 KiB) must remain charged even after failed spills.
-    let failed_resident = q_fail.mem().bytes();
-    assert!(failed_resident >= 16 * 4096, "failed spill buffers lost their memory charge: {failed_resident}");
-    assert!(q_fail.mem().peak() >= failed_resident);
+    assert_eq!(sp_fail.pending_writes(), 0);
+    assert!(sp_fail.counters().peak_pending > 0);
     q_fail.install();
     let mut next = 200;
     assert_eq!(read_level(&q_fail, &mut wr, &mut prev, &mut next, false), (0..200).collect::<Vec<_>>());
     q_fail.mem().clear_pool();
-    assert_eq!(q_fail.mem().bytes(), 0);
+    assert_eq!(q_fail.mem().pooled_len(), 0);
 }
 
 /// Draining non-page-aligned queue segments (e.g. 4,088-byte raw segments)
@@ -536,8 +529,7 @@ fn drained_non_aligned_queue_levels_reclaim_quota() {
     let codec = Words(5);
     let limit = 256 << 10;
     let (_scratch, sp) = spill_at("drained-levels", |c| c.maxdisk = Some(limit));
-    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw, compress_above: 0 }, 1)
-        .with_spill(&sp, "queue");
+    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
@@ -574,8 +566,7 @@ fn overlapping_levels_reuse_quota_across_rotations() {
     const WIDTH: u64 = 3000;
     let codec = Words(5);
     let (_scratch, sp) = spill_at("overlapping-levels", |c| c.maxdisk = Some(256 << 10));
-    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw, compress_above: 0 }, 1)
-        .with_spill(&sp, "queue");
+    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
