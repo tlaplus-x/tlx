@@ -29,82 +29,92 @@ enum Node {
     Eventually(Id),
 }
 
+/// Consult the caller's memory guard every this many tableau interning or
+/// partial-expansion steps.
+const TABLEAU_CHECK_EVERY: usize = 64;
+
+struct TableauGuard<'a, 'b> {
+    within: &'a mut Within<'b>,
+    ticks: usize,
+}
+
+impl TableauGuard<'_, '_> {
+    fn check_now(&mut self) -> Result<(), ()> {
+        if !(self.within)(0, 0, 0) {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<(), ()> {
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(TABLEAU_CHECK_EVERY) {
+            return self.check_now();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Interner {
     nodes: tlx_base::hash::Interner<Node, Node, std::collections::hash_map::RandomState>,
-    bytes: usize,
 }
 
 impl Interner {
-    fn intern(&mut self, n: Node, within: &mut Within<'_>) -> Result<Id, ()> {
-        let extra = 4 * std::mem::size_of::<Node>()
-            + 64
-            + match &n {
-                Node::And(xs) | Node::Or(xs) => xs.capacity() * 8,
-                _ => 0,
-            };
-        if !within(0, 0, self.bytes + extra) {
-            return Err(());
-        }
-        let len = self.nodes.len();
-        let id = self.nodes.intern(n);
-        if self.nodes.len() != len {
-            self.bytes += extra;
-        }
-        Ok(id)
+    fn intern(&mut self, n: Node, guard: &mut TableauGuard<'_, '_>) -> Result<Id, ()> {
+        guard.tick()?;
+        Ok(self.nodes.intern(n))
     }
 
     /// Interns `f` (negated if `neg`) in negation normal form.
-    fn nnf(&mut self, f: &Ltl, neg: bool, within: &mut Within<'_>) -> Result<Id, ()> {
+    fn nnf(&mut self, f: &Ltl, neg: bool, guard: &mut TableauGuard<'_, '_>) -> Result<Id, ()> {
         match f {
             Ltl::True | Ltl::False => {
                 let t = matches!(f, Ltl::True) != neg;
-                self.intern(if t { Node::True } else { Node::False }, within)
+                self.intern(if t { Node::True } else { Node::False }, guard)
             }
-            Ltl::State(a) => self.intern(Node::Lit { action: false, atom: *a, pos: !neg }, within),
-            Ltl::Action(a) => self.intern(Node::Lit { action: true, atom: *a, pos: !neg }, within),
-            Ltl::Not(g) => self.nnf(g, !neg, within),
+            Ltl::State(a) => self.intern(Node::Lit { action: false, atom: *a, pos: !neg }, guard),
+            Ltl::Action(a) => self.intern(Node::Lit { action: true, atom: *a, pos: !neg }, guard),
+            Ltl::Not(g) => self.nnf(g, !neg, guard),
             Ltl::And(gs) | Ltl::Or(gs) => {
                 let conj = matches!(f, Ltl::And(_)) != neg;
-                let ids: Vec<Id> = gs.iter().map(|g| self.nnf(g, neg, within)).collect::<Result<_, _>>()?;
-                self.junction(conj, ids, within)
+                let ids: Vec<Id> = gs.iter().map(|g| self.nnf(g, neg, guard)).collect::<Result<_, _>>()?;
+                self.junction(conj, ids, guard)
             }
             Ltl::Always(g) | Ltl::Eventually(g) => {
                 let always = matches!(f, Ltl::Always(_)) != neg;
-                let inner = self.nnf(g, neg, within)?;
+                let inner = self.nnf(g, neg, guard)?;
                 match self.nodes[inner as usize] {
                     Node::True | Node::False => Ok(inner),
-                    _ if always => self.intern(Node::Always(inner), within),
-                    _ => self.intern(Node::Eventually(inner), within),
+                    _ if always => self.intern(Node::Always(inner), guard),
+                    _ => self.intern(Node::Eventually(inner), guard),
                 }
             }
         }
     }
 
     /// A flattened, simplified conjunction (`conj`) or disjunction.
-    fn junction(&mut self, conj: bool, ids: Vec<Id>, within: &mut Within<'_>) -> Result<Id, ()> {
+    fn junction(&mut self, conj: bool, ids: Vec<Id>, guard: &mut TableauGuard<'_, '_>) -> Result<Id, ()> {
         let (unit, zero) = if conj { (Node::True, Node::False) } else { (Node::False, Node::True) };
         let mut flat = BTreeSet::new();
         for id in ids {
             match &self.nodes[id as usize] {
                 n if *n == unit => {}
-                n if *n == zero => return self.intern(zero, within),
+                n if *n == zero => return self.intern(zero, guard),
                 Node::And(cs) if conj => flat.extend(cs.iter().copied()),
                 Node::Or(cs) if !conj => flat.extend(cs.iter().copied()),
                 _ => {
                     flat.insert(id);
                 }
             }
-            if !within(0, 0, self.bytes + flat.len() * SET_ENTRY_BYTES) {
-                return Err(());
-            }
+            guard.tick()?;
         }
         let cs: Vec<Id> = flat.into_iter().collect();
         match cs.len() {
-            0 => self.intern(unit, within),
+            0 => self.intern(unit, guard),
             1 => Ok(cs[0]),
-            _ if conj => self.intern(Node::And(cs), within),
-            _ => self.intern(Node::Or(cs), within),
+            _ if conj => self.intern(Node::And(cs), guard),
+            _ => self.intern(Node::Or(cs), guard),
         }
     }
 }
@@ -140,38 +150,6 @@ struct Partial {
 
 type Key = (BTreeSet<(bool, u32, bool)>, BTreeSet<Id>, Vec<bool>);
 
-// BTree nodes reserve multiple entries plus child pointers. Charge a
-// conservative per-entry bound, including sparse nodes after clones.
-const SET_ENTRY_BYTES: usize = 128;
-
-impl Partial {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + (self.old.len() + self.lits.len() + self.next.len()) * SET_ENTRY_BYTES
-    }
-}
-
-struct ExpansionBudget<'a, 'b> {
-    within: &'a mut Within<'b>,
-    base: usize,
-    parts: usize,
-    ticks: usize,
-    last: usize,
-}
-
-impl ExpansionBudget<'_, '_> {
-    fn check(&mut self, scratch: usize) -> Result<(), ()> {
-        self.ticks += 1;
-        let bytes = self.base + self.parts + scratch;
-        if self.ticks.is_multiple_of(256) || bytes.abs_diff(self.last) >= 64 * 1024 {
-            self.last = bytes;
-            if !(self.within)(0, 0, bytes) {
-                return Err(());
-            }
-        }
-        Ok(())
-    }
-}
-
 struct Builder<'a> {
     nodes: &'a [Node],
     /// `(<>p, p)` pairs, one per acceptance set.
@@ -180,21 +158,12 @@ struct Builder<'a> {
     next_of: Vec<BTreeSet<Id>>,
     by_key: HashMap<Key, u32>,
     by_obligations: HashMap<BTreeSet<Id>, Vec<u32>>,
-    /// Retained allocations, conservatively allowing vector/hash growth.
-    retained: usize,
 }
 
 impl Builder<'_> {
-    fn expand(
-        &self,
-        mut todo: Vec<Id>,
-        mut p: Partial,
-        out: &mut Vec<Partial>,
-        parents: usize,
-        budget: &mut ExpansionBudget<'_, '_>,
-    ) -> Result<(), ()> {
+    fn expand(&self, mut todo: Vec<Id>, mut p: Partial, out: &mut Vec<Partial>, guard: &mut TableauGuard<'_, '_>) -> Result<(), ()> {
         while let Some(f) = todo.pop() {
-            budget.check(parents + p.bytes() + todo.capacity() * 4)?;
+            guard.tick()?;
             if !p.old.insert(f) {
                 continue;
             }
@@ -212,7 +181,7 @@ impl Builder<'_> {
                     for &c in cs {
                         let mut t = todo.clone();
                         t.push(c);
-                        self.expand(t, p.clone(), out, parents + p.bytes() + todo.capacity() * 4, budget)?;
+                        self.expand(t, p.clone(), out, guard)?;
                     }
                     return Ok(());
                 }
@@ -223,32 +192,26 @@ impl Builder<'_> {
                 &Node::Eventually(g) => {
                     let mut t = todo.clone();
                     t.push(g);
-                    self.expand(t, p.clone(), out, parents + p.bytes() + todo.capacity() * 4, budget)?;
+                    self.expand(t, p.clone(), out, guard)?;
                     p.next.insert(f);
                 }
             }
         }
-        budget.parts += p.bytes() + std::mem::size_of::<Partial>();
         out.push(p);
-        budget.check(parents)?;
-        Ok(())
+        guard.tick()
     }
 
     /// The automaton states for the obligation set `obl`, created on demand.
-    fn states_for(&mut self, obl: BTreeSet<Id>, within: &mut Within<'_>) -> Result<Vec<u32>, ()> {
+    fn states_for(&mut self, obl: BTreeSet<Id>, guard: &mut TableauGuard<'_, '_>) -> Result<Vec<u32>, ()> {
         if let Some(v) = self.by_obligations.get(&obl) {
-            if !within(0, 0, self.retained + v.len() * 4 + obl.len() * SET_ENTRY_BYTES) {
-                return Err(());
-            }
+            guard.tick()?;
             return Ok(v.clone());
         }
         let mut parts = Vec::new();
-        let mut budget = ExpansionBudget { within, base: self.retained + obl.len() * SET_ENTRY_BYTES, parts: 0, ticks: 0, last: 0 };
-        self.expand(obl.iter().copied().collect(), Partial::default(), &mut parts, 0, &mut budget)?;
-        // Keep the expansion buffer charged while its entries are interned.
-        let scratch = budget.parts + parts.capacity() * std::mem::size_of::<Partial>();
+        self.expand(obl.iter().copied().collect(), Partial::default(), &mut parts, guard)?;
         let mut ids = Vec::new();
         for mut p in parts {
+            guard.tick()?;
             let acc: Vec<bool> = self.evs.iter().map(|&(ev, g)| !p.old.contains(&ev) || p.old.contains(&g)).collect();
             // `Always(h)` in `next` expands `h` at the next position too, so a
             // separate `h` in `next` is redundant (`[]<>g` otherwise forks `2^k`
@@ -278,26 +241,16 @@ impl Builder<'_> {
                             st.state_lits.push((atom, pos));
                         }
                     }
-                    self.retained += 2 * std::mem::size_of::<AState>()
-                        + (key.0.len() + 2 * key.1.len()) * SET_ENTRY_BYTES
-                        + 2 * key.2.len()
-                        + 2 * (st.state_lits.capacity() + st.action_lits.capacity()) * 8
-                        + 2 * std::mem::size_of::<Key>()
-                        + 128;
                     self.states.push(st);
                     self.next_of.push(next);
                     self.by_key.insert(key, id);
                     id
                 }
             };
-            if !within(0, 0, self.retained + scratch + ids.capacity() * 4) {
-                return Err(());
-            }
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
-        self.retained += obl.len() * SET_ENTRY_BYTES + ids.len() * 8 + 128;
         self.by_obligations.insert(obl, ids.clone());
         Ok(ids)
     }
@@ -314,32 +267,11 @@ impl Automaton {
         Self { states: vec![AState { state_lits: vec![], action_lits: vec![], succ: vec![0], acc: vec![] }], init: vec![0], num_acc: 0 }
     }
 
-    pub(crate) fn bytes(&self) -> usize {
-        self.states.capacity() * std::mem::size_of::<AState>()
-            + self.init.capacity() * 4
-            + self
-                .states
-                .iter()
-                .map(|s| (s.state_lits.capacity() + s.action_lits.capacity()) * 8 + s.succ.capacity() * 4 + s.acc.capacity())
-                .sum::<usize>()
-    }
-
     pub(crate) fn for_negation_within(prop: &Ltl, within: &mut Within<'_>) -> Result<Automaton, ()> {
-        // Bound interning storage and its temporary flattened sets before
-        // allocating them. No DNF distribution occurs here.
-        fn formula_bytes(f: &Ltl) -> usize {
-            256usize.saturating_add(match f {
-                Ltl::Not(x) | Ltl::Always(x) | Ltl::Eventually(x) => formula_bytes(x),
-                Ltl::And(xs) | Ltl::Or(xs) => xs.iter().fold(0usize, |n, x| n.saturating_add(formula_bytes(x))),
-                _ => 0,
-            })
-        }
-        let formula_bytes = formula_bytes(prop);
-        if !within(0, 0, formula_bytes) {
-            return Err(());
-        }
-        let mut it = Interner { bytes: formula_bytes, ..Interner::default() };
-        let root = it.nnf(prop, true, within)?;
+        let mut guard = TableauGuard { within, ticks: 0 };
+        guard.check_now()?;
+        let mut it = Interner::default();
+        let root = it.nnf(prop, true, &mut guard)?;
         let evs = it
             .nodes
             .iter()
@@ -356,19 +288,15 @@ impl Automaton {
             next_of: Vec::new(),
             by_key: HashMap::new(),
             by_obligations: HashMap::new(),
-            retained: it.bytes + it.nodes.len() * 8,
         };
-        let init = b.states_for(BTreeSet::from([root]), within)?;
+        let init = b.states_for(BTreeSet::from([root]), &mut guard)?;
         let mut done = 0;
         while done < b.states.len() {
-            let succ = b.states_for(b.next_of[done].clone(), within)?;
-            b.retained += succ.capacity() * 4;
+            let succ = b.states_for(b.next_of[done].clone(), &mut guard)?;
             b.states[done].succ = succ;
             done += 1;
         }
-        if !within(0, 0, b.retained) {
-            return Err(());
-        }
+        guard.check_now()?;
         Ok(Automaton { states: b.states, init, num_acc: b.evs.len() })
     }
 }

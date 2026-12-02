@@ -11,27 +11,28 @@ use crate::{Bits, GraphView, Ids, Offsets};
 use super::automaton::{AutInfo, GraphBfs, NodeMap, Part};
 use super::{Prod, NONE};
 
-/// Memory budget callback for [`Product::build`]: separates mandatory growth
-/// checks (returning `false` stops construction) from optional speculative
-/// probes (such as `NodeMap` `Sparse -> Dense` promotion, where returning
-/// `false` declines the transition without poisoning parallel sibling parts).
+/// Memory budget callback for [`Product::build`]: separates mandatory checks
+/// and pre-allocation reservations (returning `false` stops construction) from
+/// optional speculative probes (such as `NodeMap` `Sparse -> Dense` promotion,
+/// where returning `false` declines the transition without poisoning parallel
+/// sibling parts).
 pub(super) trait Budget {
-    fn check(&mut self, nodes: usize, edges: usize, bytes: usize) -> bool;
+    fn check(&mut self, nodes: usize, edges: usize, reserve_bytes: usize) -> bool;
 
-    /// Check whether a transient peak of `peak_bytes` fits, reverting any
-    /// accounted bytes to `current_bytes` if declined.
-    fn try_peak(&mut self, nodes: usize, edges: usize, peak_bytes: usize, current_bytes: usize) -> bool {
-        let _ = current_bytes;
-        self.check(nodes, edges, peak_bytes)
+    /// Speculatively reserve `reserve_bytes` for an optional allocation;
+    /// declining returns `false` without stopping parallel sibling parts.
+    fn try_reserve(&mut self, nodes: usize, edges: usize, reserve_bytes: usize) -> bool {
+        self.check(nodes, edges, reserve_bytes)
     }
 
-    /// Record the post-transition footprint once a transient peak drops.
-    fn settle(&mut self, _bytes: usize) {}
+    /// Clear this worker's in-flight pre-allocation reservation once the
+    /// reserved allocation has completed (and is now tracked live).
+    fn clear_reserve(&mut self) {}
 }
 
 impl Budget for &mut Within<'_> {
-    fn check(&mut self, nodes: usize, edges: usize, bytes: usize) -> bool {
-        (**self)(nodes, edges, bytes)
+    fn check(&mut self, nodes: usize, edges: usize, reserve_bytes: usize) -> bool {
+        (**self)(nodes, edges, reserve_bytes)
     }
 }
 
@@ -90,58 +91,35 @@ fn span_index(levels: &[(u32, u32)], i: usize, cursor: &mut usize) {
 }
 
 impl<'a, G: GraphView> Product<'a, G> {
-    /// The memory of the product (bytes, estimated from its allocations),
-    /// with the larger of `map_bytes` and the post-build SCC search buffers
-    /// (`map` is dropped before `fair_cycle` allocates `Search`).
-    fn bytes_with_map(&self, map_bytes: usize) -> usize {
-        let bfs = self.bfs;
-        let nodes = self.st.capacity() * 4 + self.aq.bytes() + self.parent.capacity() * 8 + self.levels.capacity() * 8 + self.off.bytes();
-        self.aut.bytes()
-            + self.info.bytes()
-            + std::mem::size_of_val(self.recurrence)
-            + bfs.map_or(0, GraphBfs::bytes)
-            + nodes
-            + self.tgt.capacity() * 4
-            + self.gedge.bytes()
-            + map_bytes.max(self.st.len() * SEARCH_NODE_BYTES)
-    }
-
-    fn bytes(&self, map: &NodeMap) -> usize {
-        self.bytes_with_map(map.bytes())
-    }
-
     /// Node `(s, q)` with BFS tree parent `parent` at distance `dist`,
     /// added unless it exists: its id, or `None` if `budget` stopped growth.
     #[inline]
     fn add<B: Budget + ?Sized>(&mut self, map: &mut NodeMap, s: u32, q: u32, parent: (u32, u32), dist: u32, budget: &mut B) -> Option<u32> {
         let id = self.st.len() as u32;
-        let mut promoted = false;
-        let (w, fresh, resized) = {
-            let product = &*self;
-            let mut growth = |peak_map: usize, cur_map: usize, promotion: bool| {
-                if promotion {
+        let mut reserved = false;
+        let (w, fresh) = {
+            let (nodes, edges) = (self.st.len(), self.tgt.len());
+            let mut growth = |reserve_bytes: usize, promotion: bool| {
+                let ok = if promotion {
                     // Speculative: declining it keeps the map sparse without
                     // stopping the search.
-                    let ok = budget.try_peak(
-                        product.st.len(),
-                        product.tgt.len(),
-                        product.bytes_with_map(peak_map),
-                        product.bytes_with_map(cur_map),
-                    );
-                    promoted = ok;
-                    ok
+                    budget.try_reserve(nodes, edges, reserve_bytes)
                 } else {
                     // Mandatory: the table must rehash to insert the node. A
                     // refusal stops construction (and sets the shared stop flag
                     // of a parallel search) instead of looking like a finished
                     // part.
-                    budget.check(product.st.len(), product.tgt.len(), product.bytes_with_map(peak_map))
+                    budget.check(nodes, edges, reserve_bytes)
+                };
+                if ok {
+                    reserved = true;
                 }
+                ok
             };
             map.get_or_insert(s, self.info.slot[q as usize], id, &mut growth)?
         };
-        if promoted || resized {
-            budget.settle(self.bytes(map));
+        if reserved {
+            budget.clear_reserve();
         }
         if fresh {
             self.st.push(s);
@@ -151,7 +129,7 @@ impl<'a, G: GraphView> Product<'a, G> {
                 debug_assert!(self.levels.last().is_none_or(|&(_, d)| dist >= d));
                 self.levels.push((id, dist));
             }
-            if self.st.len().is_multiple_of(GUARD_EVERY) && !budget.check(self.st.len(), self.tgt.len(), self.bytes(map)) {
+            if self.st.len().is_multiple_of(GUARD_EVERY) && !budget.check(self.st.len(), self.tgt.len(), 0) {
                 return None;
             }
         }
@@ -159,10 +137,11 @@ impl<'a, G: GraphView> Product<'a, G> {
     }
 
     /// Build the reachable product of part `part` (`bfs`: the graph's BFS,
-    /// if the part is entered from waiting states); `budget` is called as it
-    /// grows (every `GUARD_EVERY` inserted/expanded nodes or edges, on
-    /// `NodeMap` promotion, and at the end) with its numbers of nodes and
-    /// edges and its memory (`bytes`): None if it stops construction.
+    /// if the part is entered from waiting states); `budget` is called before
+    /// upfront contiguous allocations (`NodeMap` and post-build SCC `Search`
+    /// buffers) with their reservation bytes and periodically (every
+    /// `GUARD_EVERY` inserted/expanded nodes or edges) with `0`: None if it
+    /// stops construction.
     pub(super) fn build<B: Budget + ?Sized>(
         g: &'a G,
         ck: &'a Check<'a>,
@@ -173,12 +152,14 @@ impl<'a, G: GraphView> Product<'a, G> {
         let (aut, info, recurrence) = (&ck.aut, &ck.info, ck.recur);
         let slots = part.states.len();
         let map_bytes = NodeMap::initial_bytes(g.num_states(), slots);
-        let bfs_bytes = bfs.map_or(0, GraphBfs::bytes);
-        if !budget.check(0, 0, aut.bytes() + info.bytes() + std::mem::size_of_val(recurrence) + map_bytes + bfs_bytes) {
+        if !budget.check(0, 0, map_bytes) {
             return None;
         }
         let bfs = if part.entries.is_empty() { None } else { bfs };
         let mut map = NodeMap::new(g.num_states(), slots);
+        if map_bytes > 0 {
+            budget.clear_reserve();
+        }
         let mut p = Product {
             g,
             aut,
@@ -248,7 +229,7 @@ impl<'a, G: GraphView> Product<'a, G> {
                 }
                 0
             };
-            if v % GUARD_EVERY == GUARD_EVERY - 1 && !budget.check(p.st.len(), p.tgt.len(), p.bytes(&map)) {
+            if v % GUARD_EVERY == GUARD_EVERY - 1 && !budget.check(p.st.len(), p.tgt.len(), 0) {
                 return None;
             }
             let (s, q) = (p.st[v], p.aq.get(v));
@@ -266,7 +247,7 @@ impl<'a, G: GraphView> Product<'a, G> {
                     if info.keeps(q, q2) && ck.persist.iter().all(|c| c.holds(g.state_bits(s), bits)) {
                         p.tgt.push(w);
                         p.gedge.push(li as u32);
-                        if p.tgt.len().is_multiple_of(GUARD_EVERY) && !budget.check(p.st.len(), p.tgt.len(), p.bytes(&map)) {
+                        if p.tgt.len().is_multiple_of(GUARD_EVERY) && !budget.check(p.st.len(), p.tgt.len(), 0) {
                             return None;
                         }
                     }
@@ -275,10 +256,11 @@ impl<'a, G: GraphView> Product<'a, G> {
             p.off.push(p.tgt.len());
             v += 1;
         }
-        if !budget.check(p.st.len(), p.tgt.len(), p.bytes(&map)) {
+        drop(map);
+        p.levels = Vec::new();
+        if !budget.check(p.st.len(), p.tgt.len(), p.st.len().saturating_mul(SEARCH_NODE_BYTES)) {
             return None;
         }
-        p.levels = Vec::new();
         Some(p)
     }
 
@@ -315,7 +297,8 @@ impl<'a, G: GraphView> Product<'a, G> {
 }
 
 /// A memory check while a product grows (see `Product::build`): given its
-/// nodes, edges and bytes, whether to go on.
+/// nodes, edges and upcoming pre-allocation reservation (`reserve_bytes`),
+/// whether to go on.
 pub type Within<'a> = dyn FnMut(usize, usize, usize) -> bool + Send + 'a;
 
 /// `Product::build` calls its memory check every this many inserted/expanded

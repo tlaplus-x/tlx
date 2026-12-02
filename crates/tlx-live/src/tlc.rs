@@ -185,17 +185,15 @@ impl<E> ConcreteChecker<E> {
         Some((s.prop, s.p.fire_lasso()))
     }
 
-    /// The number of product nodes and edges built so far, and an estimate
-    /// of their memory in bytes.
-    pub fn size(&self) -> (usize, usize, usize) {
-        let (mut n, mut e, mut b) = (0, 0, self.pats.bytes());
+    /// The number of product nodes and edges built so far.
+    pub fn size(&self) -> (usize, usize) {
+        let (mut n, mut e) = (0, 0);
         for s in &self.slots {
-            let (n1, e1, b1) = s.p.size();
+            let (n1, e1) = s.p.size();
             n += n1;
             e += e1;
-            b += b1;
         }
-        (n, e, b)
+        (n, e)
     }
 
     /// After the last event: the first property violated (in the order of

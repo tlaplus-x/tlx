@@ -122,11 +122,13 @@ pub struct CheckStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exhausted;
 
-/// [`check_lasso_csr`] with a memory check: `within(nodes, edges, bytes)`
-/// runs during tableau construction (nodes and edges are zero then) and
-/// as the reachable product grows. Bytes include the automaton, its
-/// construction scratch/caches, and the product and search allocations.
-/// When the callback returns false, construction stops.
+/// [`check_lasso_csr`] with a memory check: `within(nodes, edges, reserve_bytes)`
+/// runs periodically during tableau construction (`nodes == 0, edges == 0,
+/// reserve_bytes == 0`), before upfront contiguous allocations (`GraphBfs`,
+/// `NodeMap`, and post-build SCC `Search` buffers) with `reserve_bytes > 0`,
+/// and periodically as the reachable product grows (`reserve_bytes == 0`).
+/// When the callback returns false, construction stops (except on speculative
+/// `NodeMap` dense promotion, which declines promotion and stays sparse).
 pub fn check_lasso_csr_within(
     g: &Csr,
     prop: &Ltl,
@@ -138,8 +140,8 @@ pub fn check_lasso_csr_within(
 
 /// [`check_lasso_csr_within`] on up to `threads` threads (independent parts
 /// of the product at once; the result does not depend on `threads`; the
-/// memory check is given their memory together), also telling what the
-/// check did (`stats`).
+/// memory check is given their combined in-flight pre-allocation reservations),
+/// also telling what the check did (`stats`).
 pub fn check_lasso_csr_stats(
     g: &Csr,
     prop: &Ltl,

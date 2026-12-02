@@ -7,7 +7,7 @@ use std::collections::hash_map::Entry;
 
 use crate::tableau::Automaton;
 use crate::{Bits, GraphView};
-use tlx_base::hash::{hash_table_bytes, FxMap};
+use tlx_base::hash::FxMap;
 
 use super::NONE;
 
@@ -22,40 +22,32 @@ pub(super) const DENSE_LIMIT: usize = 1 << 26;
 /// (subject to the memory budget).
 pub(super) const EAGER_DENSE_LIMIT: usize = 1 << 16;
 
-/// The bytes of the sparse `(state, slot) -> node` table at `capacity`.
-#[inline]
-fn sparse_bytes(capacity: usize) -> usize {
-    hash_table_bytes::<(u64, u32)>(capacity)
-}
-
 /// Whether the resize about to happen at `cap` would bring `Sparse` to at
-/// least half the size of a `Dense` table of `dense_len` entries (`dense_len * 4` B).
+/// least half the size of a `Dense` table of `dense_len` entries (`dense_len * 4` B):
+/// `(2 * cap) * 16 >= (dense_len * 4) / 2`, i.e. `cap * 16 >= dense_len`.
 ///
 /// Promoting right before that resize keeps the transient `sparse + dense`
 /// peak below `1.5 * dense_bytes` while avoiding the largest hashbrown rehashes
 /// on dense parts.
 #[inline]
 fn should_promote(cap: usize, dense_len: usize) -> bool {
-    let dense_bytes = dense_len * 4;
-    let next_bytes = sparse_bytes(cap.saturating_mul(2).max(4));
-    next_bytes >= dense_bytes / 2
+    cap.saturating_mul(16) >= dense_len
 }
 
-/// Budget hooks for [`NodeMap`] growth: the speculative `Sparse -> Dense`
-/// promotion and the mandatory `Sparse` table resize. Both are given the
-/// transient peak (the old and new allocations together) and the current
-/// footprint.
+/// Pre-allocation budget hook for [`NodeMap`] growth: speculative
+/// `Sparse -> Dense` promotion and mandatory `Sparse` table resize.
+/// Both receive only the upcoming allocation size (`reserve_bytes`).
 pub(super) trait NodeGrowth {
-    /// `promotion`: this is the sparse-to-dense peak, which may be declined to
-    /// keep the map sparse; otherwise it is a sparse resize, which stops
-    /// insertion when refused.
-    fn grow(&mut self, peak_bytes: usize, current_bytes: usize, promotion: bool) -> bool;
+    /// `promotion`: this is the speculative `Sparse -> Dense` allocation,
+    /// which may be declined to keep the map sparse; otherwise it is a
+    /// mandatory sparse resize, which stops insertion when refused.
+    fn grow(&mut self, reserve_bytes: usize, promotion: bool) -> bool;
 }
 
-impl<F: FnMut(usize, usize, bool) -> bool> NodeGrowth for F {
+impl<F: FnMut(usize, bool) -> bool> NodeGrowth for F {
     #[inline]
-    fn grow(&mut self, peak_bytes: usize, current_bytes: usize, promotion: bool) -> bool {
-        self(peak_bytes, current_bytes, promotion)
+    fn grow(&mut self, reserve_bytes: usize, promotion: bool) -> bool {
+        self(reserve_bytes, promotion)
     }
 }
 
@@ -96,26 +88,24 @@ impl NodeMap {
         }
     }
 
-    /// The id of `(s, q)`, inserting `fresh` if absent. Returns `(id,
-    /// inserted, resized)` where `resized` reports that a sparse table resize
-    /// was admitted (the caller then settles its memory accounting).
+    /// The id of `(s, q)`, inserting `fresh` if absent. Returns `(id, inserted)`.
     ///
     /// When a promotable `Sparse` table is about to resize to at least half of
-    /// the equivalent `Dense` table's size, `growth.grow(peak, cur, true)` is
-    /// checked before allocating `Dense`; if it returns `false`, promotion is
+    /// the equivalent `Dense` table's size, `growth.grow(dense_len * 4, true)`
+    /// is checked before allocating `Dense`; if it returns `false`, promotion is
     /// permanently disabled on this map. A resize that is still needed then
-    /// (and every later one) is checked with `growth.grow(peak, cur, false)`:
+    /// (and every later one) is checked with `growth.grow(next_cap * 16, false)`:
     /// `None` stops insertion instead of allocating past the budget.
     #[inline]
-    pub(super) fn get_or_insert(&mut self, s: u32, q: u32, fresh: u32, growth: &mut dyn NodeGrowth) -> Option<(u32, bool, bool)> {
+    pub(super) fn get_or_insert(&mut self, s: u32, q: u32, fresh: u32, growth: &mut dyn NodeGrowth) -> Option<(u32, bool)> {
         match self {
             NodeMap::Dense { q: nq, ids } => {
                 let slot = &mut ids[s as usize * *nq + q as usize];
                 if *slot == NONE {
                     *slot = fresh;
-                    Some((fresh, true, false))
+                    Some((fresh, true))
                 } else {
-                    Some((*slot, false, false))
+                    Some((*slot, false))
                 }
             }
             NodeMap::Sparse { map, q: nq, dense_len } => {
@@ -126,13 +116,12 @@ impl NodeMap {
                 // in a full table cannot spuriously exhaust the budget.
                 if full {
                     if let Some(&id) = map.get(&key) {
-                        return Some((id, false, false));
+                        return Some((id, false));
                     }
                 }
                 if *dense_len > 0 && full && should_promote(map.capacity(), *dense_len) {
-                    let cur_bytes = sparse_bytes(map.capacity());
                     let dense_bytes = *dense_len * 4;
-                    if growth.grow(cur_bytes.saturating_add(dense_bytes), cur_bytes, true) {
+                    if growth.grow(dense_bytes, true) {
                         let nq = *nq;
                         let mut ids = vec![NONE; *dense_len];
                         for (&k, &id) in map.iter() {
@@ -141,35 +130,27 @@ impl NodeMap {
                         }
                         ids[s as usize * nq + q as usize] = fresh;
                         *self = NodeMap::Dense { q: nq, ids };
-                        return Some((fresh, true, false));
+                        return Some((fresh, true));
                     }
                     *dense_len = 0;
                 }
-                let resized = full;
-                if resized {
+                if full {
                     // A full table's insert rehashes into a table twice the
-                    // size: check that transient peak before allocating it.
-                    let cur_bytes = sparse_bytes(map.capacity());
-                    let grown_bytes = sparse_bytes(map.capacity().saturating_mul(2).max(4));
-                    if !growth.grow(cur_bytes.saturating_add(grown_bytes), cur_bytes, false) {
+                    // size: reserve the upcoming table before allocating it.
+                    let next_cap = map.capacity().saturating_mul(2).max(4);
+                    let reserve = next_cap.saturating_mul(std::mem::size_of::<(u64, u32)>());
+                    if !growth.grow(reserve, false) {
                         return None;
                     }
                 }
                 match map.entry(key) {
-                    Entry::Occupied(e) => Some((*e.get(), false, false)),
+                    Entry::Occupied(e) => Some((*e.get(), false)),
                     Entry::Vacant(e) => {
                         e.insert(fresh);
-                        Some((fresh, true, resized))
+                        Some((fresh, true))
                     }
                 }
             }
-        }
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            NodeMap::Dense { ids, .. } => ids.capacity() * 4,
-            NodeMap::Sparse { map, .. } => sparse_bytes(map.capacity()),
         }
     }
 }
@@ -300,14 +281,6 @@ impl AutInfo {
         // (A part without an accepting SCC has no accepting cycle.)
         parts.retain(|part| part.states.iter().any(|&q| live[q as usize]));
         AutInfo { scc, live, wait, slot, parts }
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.scc.capacity() * 4
-            + self.live.capacity()
-            + self.wait.capacity()
-            + self.slot.capacity() * 4
-            + self.parts.iter().map(|p| (p.states.capacity() + p.entries.capacity()) * 4 + std::mem::size_of::<Part>()).sum::<usize>()
     }
 
     /// Whether some part is entered from a waiting state.
@@ -445,17 +418,13 @@ impl GraphBfs {
         GraphBfs { into, order, level_start, init }
     }
 
-    /// The memory of the BFS of a graph of `n` states (bytes; with its
-    /// temporary queue, visited and level-start bitsets while it runs, and
-    /// its initial-state bitset in the worst case): an upper bound for every
-    /// graph topology.
-    pub(super) fn bytes_for(n: usize) -> usize {
-        let words = n.div_ceil(64) * 8;
-        n * 16 + words * 2 + if n > 64 { words } else { 0 }
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.into.capacity() * 8 + self.order.capacity() * 4 + self.level_start.capacity() * 8 + self.init.heap_bytes()
+    /// Pre-allocation reservation for [`GraphBfs::new`] on a graph of `n`
+    /// states (bytes; with its temporary queue, visited and level-start
+    /// bitsets while it runs, and its initial-state bitset in the worst case):
+    /// an upper bound for every graph topology.
+    pub(super) fn initial_bytes(n: usize) -> usize {
+        let words = n.div_ceil(64).saturating_mul(8);
+        n.saturating_mul(16).saturating_add(words.saturating_mul(2)).saturating_add(if n > 64 { words } else { 0 })
     }
 
     /// Whether entry `i` of `order` begins a BFS level, i.e. its distance is
@@ -486,11 +455,15 @@ fn init_bits<G: GraphView>(g: &G) -> Bits {
 
 #[cfg(test)]
 mod tests {
-    use super::{sparse_bytes, sparse_key, GraphBfs, NodeMap, DENSE_LIMIT, EAGER_DENSE_LIMIT, NONE};
+    use super::{sparse_key, GraphBfs, NodeMap, DENSE_LIMIT, EAGER_DENSE_LIMIT, NONE};
     use crate::{Bits, Graph, GraphView};
     use std::collections::{HashSet, VecDeque};
     use std::hash::BuildHasher;
     use tlx_base::hash::FxBuildHasher;
+
+    fn bfs_retained_bytes(bfs: &GraphBfs) -> usize {
+        bfs.into.capacity() * 8 + bfs.order.capacity() * 4 + bfs.level_start.capacity() * 8 + bfs.init.heap_bytes()
+    }
 
     /// The waiting-state BFS keeps a pre-sized visited bitset instead of a
     /// per-state distance array and records where each level begins as one
@@ -543,16 +516,16 @@ mod tests {
         assert!(bfs.is_init(0) && bfs.is_init(n / 2));
         assert!(!bfs.is_init(1) && !bfs.is_init(n / 2 + 1));
 
-        let bytes = bfs.bytes();
+        let bytes = bfs_retained_bytes(&bfs);
         assert!(bytes >= 12 * n as usize && bytes < 13 * n as usize, "{bytes} bytes for {n} states");
-        let peak = GraphBfs::bytes_for(n as usize);
+        let peak = GraphBfs::initial_bytes(n as usize);
         assert!(peak >= 16 * n as usize && (peak as f64) < 16.5 * n as f64, "{peak} bytes for {n} states");
     }
 
     /// The same bounds at maximum BFS depth: a ring's BFS has one level per
     /// state (`n` levels), yet the level starts are one bit per `order`
     /// entry, so the retained size stays about `12.1 B/state` and
-    /// `bytes_for` stays below `16.5 B/state`.
+    /// `initial_bytes` stays below `16.5 B/state`.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn graph_bfs_is_compact_at_maximum_depth() {
@@ -577,9 +550,9 @@ mod tests {
         }
         assert_eq!(levels, n as usize, "the ring's BFS depth is its state count");
 
-        let bytes = bfs.bytes();
+        let bytes = bfs_retained_bytes(&bfs);
         assert!(bytes >= 12 * n as usize && bytes <= 12 * n as usize + n as usize / 4 + 64, "{bytes} bytes for {n} states");
-        let peak = GraphBfs::bytes_for(n as usize);
+        let peak = GraphBfs::initial_bytes(n as usize);
         assert!(peak >= 16 * n as usize && (peak as f64) < 16.5 * n as f64, "{peak} bytes for {n} states");
     }
 
@@ -620,52 +593,49 @@ mod tests {
         let mut promotable = NodeMap::new(EAGER_DENSE_LIMIT, 2);
         let mut sparse = NodeMap::new(1, DENSE_LIMIT + 1);
         let mut overflow = NodeMap::new(usize::MAX, 2);
-        assert!(matches!(dense, NodeMap::Dense { .. }));
-        assert!(matches!(promotable, NodeMap::Sparse { dense_len, .. } if dense_len == EAGER_DENSE_LIMIT * 2));
-        assert!(matches!(sparse, NodeMap::Sparse { dense_len: 0, .. }));
-        assert!(matches!(overflow, NodeMap::Sparse { dense_len: 0, .. }));
-        assert_eq!(promotable.bytes(), 0);
-        assert_eq!(sparse.bytes(), 0);
-        assert_eq!(overflow.bytes(), 0);
+        assert!(matches!(dense, NodeMap::Dense { ref ids, .. } if ids.len() == 12));
+        assert!(matches!(promotable, NodeMap::Sparse { ref map, dense_len, .. } if map.is_empty() && dense_len == EAGER_DENSE_LIMIT * 2));
+        assert!(matches!(sparse, NodeMap::Sparse { ref map, dense_len: 0, .. } if map.is_empty()));
+        assert!(matches!(overflow, NodeMap::Sparse { ref map, dense_len: 0, .. } if map.is_empty()));
 
         let pairs = [(0u32, 0u32), (2, 1), (3, 2), (0, 0), (2, 1), (3, 0)];
         for map in [&mut dense, &mut promotable, &mut sparse, &mut overflow] {
             let mut next = 0u32;
             let mut got = Vec::new();
             for &(s, q) in &pairs {
-                let (id, fresh, _) = map.get_or_insert(s, q, next, &mut |_, _, _| true).expect("growth fits");
+                let (id, fresh) = map.get_or_insert(s, q, next, &mut |_, _| true).expect("growth fits");
                 if fresh {
                     next += 1;
                 }
                 got.push((id, fresh));
             }
             assert_eq!(got, [(0, true), (1, true), (2, true), (0, false), (1, false), (3, true)]);
-            assert!(map.bytes() > 0);
+            match map {
+                NodeMap::Dense { ids, .. } => assert_eq!(ids.len(), 12),
+                NodeMap::Sparse { map, .. } => assert_eq!(map.len(), 4),
+            }
         }
     }
 
-    /// A promotable `Sparse` map promotes to `Dense` once the next resize
-    /// reaches half the dense size, accounting for the transient `sparse +
-    /// dense` peak before allocating and preserving every existing id.
+    /// A promotable `Sparse` map promotes to `Dense` once `cap * 16 >= dense_len`,
+    /// reserving the upcoming dense allocation before allocating and preserving
+    /// every existing id.
     #[test]
     fn node_map_promotes_sparse_to_dense_preserving_ids() {
         let (n, q) = (16usize, 4usize);
         let dense_bytes = n * q * 4;
         let mut map = NodeMap::with_eager_limit(n, q, 0);
-        assert!(matches!(map, NodeMap::Sparse { dense_len: 64, .. }));
-        assert_eq!(map.bytes(), 0);
+        assert!(matches!(map, NodeMap::Sparse { ref map, dense_len: 64, .. } if map.is_empty()));
 
         let mut promoted_at = None;
         let mut inserted = Vec::new();
         for id in 0..(n * q) as u32 {
             let s = id / q as u32;
             let slot = id % q as u32;
-            let before = map.bytes();
-            let (got, fresh, _) = map
-                .get_or_insert(s, slot, id, &mut |peak, cur, promotion| {
+            let (got, fresh) = map
+                .get_or_insert(s, slot, id, &mut |reserve, promotion| {
                     if promotion {
-                        assert_eq!(cur, before);
-                        assert_eq!(peak, cur + dense_bytes);
+                        assert_eq!(reserve, dense_bytes);
                         assert!(promoted_at.is_none(), "promotion runs at most once");
                         promoted_at = Some(id);
                     }
@@ -676,22 +646,21 @@ mod tests {
             inserted.push((s, slot, id));
             // Re-looking up an existing key right at capacity must not trigger
             // promotion or change its id.
-            let (dup, dup_fresh, _) =
-                map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _, _| panic!("duplicate must not promote")).expect("duplicate");
+            let (dup, dup_fresh) =
+                map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _| panic!("duplicate must not promote")).expect("duplicate");
             assert_eq!((dup, dup_fresh), (id, false));
         }
 
         let trigger = promoted_at.expect("dense table must promote");
         assert!(trigger > 0 && (trigger as usize) < n * q, "promoted after {trigger} entries");
-        assert!(matches!(map, NodeMap::Dense { q: 4, .. }));
-        assert!(map.bytes() >= dense_bytes);
+        assert!(matches!(&map, NodeMap::Dense { q: 4, ids } if ids.len() == n * q));
         for &(s, slot, id) in &inserted {
-            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _, _| panic!("already dense")).expect("dense lookup");
-            assert_eq!((got.0, got.1), (id, false));
+            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _| panic!("already dense")).expect("dense lookup");
+            assert_eq!(got, (id, false));
         }
     }
 
-    /// When the budget declines the transient `sparse + dense` peak, `NodeMap`
+    /// When the budget declines the upcoming `Dense` reservation, `NodeMap`
     /// disables promotion permanently and continues in `Sparse` mode without
     /// losing ids or re-probing the budget on later resizes.
     #[test]
@@ -704,11 +673,11 @@ mod tests {
         for id in 0..(n * q) as u32 {
             let s = id / q as u32;
             let slot = id % q as u32;
-            let (got, fresh, _) = map
-                .get_or_insert(s, slot, id, &mut |peak, cur, promotion| {
+            let (got, fresh) = map
+                .get_or_insert(s, slot, id, &mut |reserve, promotion| {
                     if promotion {
                         probes += 1;
-                        assert_eq!(peak, cur + dense_bytes);
+                        assert_eq!(reserve, dense_bytes);
                         false
                     } else {
                         true
@@ -719,18 +688,17 @@ mod tests {
         }
 
         assert_eq!(probes, 1, "declined promotion must not re-probe on later resizes");
-        assert!(matches!(map, NodeMap::Sparse { dense_len: 0, .. }));
-        assert!(map.bytes() > 0);
+        assert!(matches!(&map, NodeMap::Sparse { map, dense_len: 0, .. } if map.len() == n * q));
         for id in 0..(n * q) as u32 {
             let (s, slot) = (id / q as u32, id % q as u32);
-            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _, _| panic!("promotion disabled")).expect("lookup");
-            assert_eq!((got.0, got.1), (id, false));
+            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _| panic!("promotion disabled")).expect("lookup");
+            assert_eq!(got, (id, false));
         }
     }
 
     /// A lookup of a key already in a full `Sparse` table needs no growth:
     /// the key is found before either budget probe. Only an absent key asks
-    /// for the rehash peak.
+    /// for the rehash reservation.
     #[test]
     fn node_map_full_sparse_lookup_does_not_probe_growth() {
         let (n, q) = (16usize, 4usize);
@@ -738,8 +706,7 @@ mod tests {
         let mut next = 0u32;
         loop {
             let (s, slot) = (next / q as u32, next % q as u32);
-            let (got, fresh, _) =
-                map.get_or_insert(s, slot, next, &mut |_: usize, _: usize, promotion: bool| !promotion).expect("sparse growth fits");
+            let (got, fresh) = map.get_or_insert(s, slot, next, &mut |_: usize, promotion: bool| !promotion).expect("sparse growth fits");
             assert_eq!((got, fresh), (next, true));
             next += 1;
             if matches!(&map, NodeMap::Sparse { map, dense_len: 0, .. } if map.len() == map.capacity()) {
@@ -749,27 +716,26 @@ mod tests {
         }
         for id in 0..next {
             let (s, slot) = (id / q as u32, id % q as u32);
-            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_: usize, _: usize, _: bool| {
-                panic!("a lookup of a known key must not probe growth")
-            });
-            assert_eq!(got, Some((id, false, false)), "known key {id}");
+            let got =
+                map.get_or_insert(s, slot, u32::MAX - 1, &mut |_: usize, _: bool| panic!("a lookup of a known key must not probe growth"));
+            assert_eq!(got, Some((id, false)), "known key {id}");
         }
         let (s, slot) = (next / q as u32, next % q as u32);
         let mut probed = false;
-        let got = map.get_or_insert(s, slot, next, &mut |_: usize, cur: usize, promotion: bool| {
+        let got = map.get_or_insert(s, slot, next, &mut |reserve: usize, promotion: bool| {
             assert!(!promotion, "promotion is disabled");
-            assert!(cur > 0);
+            assert!(reserve > 0);
             probed = true;
             true
         });
         assert!(probed, "an absent key in a full table must request growth");
-        assert_eq!(got, Some((next, true, true)));
+        assert_eq!(got, Some((next, true)));
     }
 
     /// After dense promotion is declined, a `Sparse` table resize is a
-    /// mandatory growth: when the budget refuses its transient `old + new`
-    /// peak, `get_or_insert` returns `None` before the table rehashes, leaving
-    /// the map (and its accounted bytes) untouched.
+    /// mandatory growth: when the budget refuses its upcoming table
+    /// reservation, `get_or_insert` returns `None` before the table rehashes,
+    /// leaving the map untouched.
     #[test]
     fn node_map_sparse_resize_is_budget_checked_after_declined_promotion() {
         let (n, q) = (16usize, 4usize);
@@ -780,8 +746,8 @@ mod tests {
         // allowing every resize until then.
         loop {
             let (s, slot) = (next / q as u32, next % q as u32);
-            let (got, fresh, _) = map
-                .get_or_insert(s, slot, next, &mut |_, _, promotion| {
+            let (got, fresh) = map
+                .get_or_insert(s, slot, next, &mut |_, promotion| {
                     if promotion {
                         dense_probes += 1;
                         false
@@ -798,36 +764,33 @@ mod tests {
             assert!(next < (n * q) as u32 + 64, "must reach a full sparse table");
         }
         assert_eq!(dense_probes, 1);
-        let before = map.bytes();
         let (len_before, cap_before) = match &map {
             NodeMap::Sparse { map, .. } => (map.len(), map.capacity()),
             NodeMap::Dense { .. } => unreachable!(),
         };
+        let expected_reserve = cap_before.saturating_mul(2).max(4) * std::mem::size_of::<(u64, u32)>();
         let (s, slot) = (next / q as u32, next % q as u32);
-        let refused = map.get_or_insert(s, slot, next, &mut |peak: usize, cur: usize, promotion: bool| {
+        let refused = map.get_or_insert(s, slot, next, &mut |reserve: usize, promotion: bool| {
             assert!(!promotion, "promotion is already disabled");
-            assert_eq!(cur, before);
-            assert_eq!(peak, cur + sparse_bytes(cap_before.saturating_mul(2).max(4)), "the post-resize peak");
+            assert_eq!(reserve, expected_reserve, "the upcoming sparse table reservation");
             false
         });
         assert!(refused.is_none(), "a refused sparse resize must not insert");
-        assert_eq!(map.bytes(), before, "no bytes are allocated");
         assert_eq!(
             match &map {
-                NodeMap::Sparse { map, .. } => map.len(),
+                NodeMap::Sparse { map, .. } => (map.len(), map.capacity()),
                 NodeMap::Dense { .. } => unreachable!(),
             },
-            len_before,
+            (len_before, cap_before),
             "the table is unchanged"
         );
         // A passing control admits the same resize and inserts the node.
-        let after = map.get_or_insert(s, slot, next, &mut |_: usize, _: usize, promotion: bool| {
+        let after = map.get_or_insert(s, slot, next, &mut |_: usize, promotion: bool| {
             assert!(!promotion);
             true
         });
-        let (id, fresh, resized) = after.expect("admitted sparse resize");
-        assert_eq!((id, fresh, resized), (next, true, true));
-        assert!(map.bytes() > before);
+        assert_eq!(after, Some((next, true)));
+        assert!(matches!(&map, NodeMap::Sparse { map, .. } if map.capacity() > cap_before));
     }
 
     /// Real default thresholds (`EAGER_DENSE_LIMIT < n * q <= DENSE_LIMIT`)
@@ -838,16 +801,15 @@ mod tests {
         let (n, q) = (20_000usize, 4usize); // 80_000 > EAGER_DENSE_LIMIT (65_536)
         assert_eq!(NodeMap::initial_bytes(n, q), 0);
         let mut map = NodeMap::new(n, q);
-        assert!(matches!(map, NodeMap::Sparse { dense_len: 80_000, .. }));
-        assert_eq!(map.bytes(), 0);
+        assert!(matches!(map, NodeMap::Sparse { ref map, dense_len: 80_000, .. } if map.is_empty()));
 
         let mut promoted = false;
         for id in 0..10_000u32 {
             let (s, slot) = (id / q as u32, id % q as u32);
-            let (got, fresh, _) = map
-                .get_or_insert(s, slot, id, &mut |peak, cur, promotion| {
+            let (got, fresh) = map
+                .get_or_insert(s, slot, id, &mut |reserve, promotion| {
                     if promotion {
-                        assert_eq!(peak, cur + n * q * 4);
+                        assert_eq!(reserve, n * q * 4);
                         promoted = true;
                     }
                     true
@@ -856,12 +818,11 @@ mod tests {
             assert_eq!((got, fresh), (id, true));
         }
         assert!(promoted);
-        assert!(matches!(map, NodeMap::Dense { q: 4, .. }));
-        assert!(map.bytes() >= n * q * 4);
+        assert!(matches!(&map, NodeMap::Dense { q: 4, ids } if ids.len() == n * q));
         for id in 0..10_000u32 {
             let (s, slot) = (id / q as u32, id % q as u32);
-            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _, _| panic!("already dense")).expect("lookup");
-            assert_eq!((got.0, got.1), (id, false));
+            let got = map.get_or_insert(s, slot, u32::MAX - 1, &mut |_, _| panic!("already dense")).expect("lookup");
+            assert_eq!(got, (id, false));
         }
     }
 }

@@ -490,6 +490,15 @@ fn a_failed_fingerprint_spill_is_reported() {
     assert!(!dir.exists(), "the spill directory outlived the failed check");
 }
 
+/// A guard whose live/resident memory already exceeds its `1 MiB` budget,
+/// held alongside a touched 2 MiB buffer so the test does not depend on
+/// baseline process RSS when run in isolation.
+fn over_budget_guard() -> (Vec<u8>, RssGuard) {
+    let ballast = std::hint::black_box(vec![1u8; 2 << 20]);
+    let recorded = tlx_runtime::mem::rss_bytes().unwrap_or(0) + (64 << 20);
+    (ballast, RssGuard::new(1 << 20, recorded))
+}
+
 /// `-spill auto` under a budget the product cannot fit: the fingerprints are
 /// written out on demand (before the check fails) and read back for no lasso
 /// (there is none), and the directory goes.
@@ -497,10 +506,8 @@ fn a_failed_fingerprint_spill_is_reported() {
 fn spill_auto_writes_the_fingerprints_under_pressure() {
     let scratch = tlx_testkit::TempDir::new("liveness-fps-auto");
     let (dir, spill) = spilled(&scratch, SpillMode::Auto, |_| {});
-    // A budget that leaves no room for the product: the recorded graph is
-    // charged far beyond it, so the first memory check runs out.
-    let recorded = tlx_runtime::mem::rss_bytes().unwrap_or(0) + (64 << 20);
-    let (got, nodes) = check_with(200, &infinitely_often_zero(), Vec::new(), &spill, RssGuard::new(1 << 20, recorded));
+    let (_ballast, guard) = over_budget_guard();
+    let (got, nodes) = check_with(200, &infinitely_often_zero(), Vec::new(), &spill, guard);
     let LiveResult::OutOfMemory(msg) = got else { panic!("expected a memory error") };
     assert!(msg.starts_with(tlx_runtime::explore::LIVENESS_MEMORY), "{msg}");
     assert_eq!(spill.counters().written, nodes * 8, "the fingerprints were not written out on demand");
@@ -515,8 +522,8 @@ fn spill_auto_writes_the_fingerprints_under_pressure() {
 fn spill_off_never_writes_the_fingerprints() {
     let scratch = tlx_testkit::TempDir::new("liveness-fps-off");
     let (dir, spill) = spilled(&scratch, SpillMode::Off, |_| {});
-    let recorded = tlx_runtime::mem::rss_bytes().unwrap_or(0) + (64 << 20);
-    let (got, _) = check_with(200, &infinitely_often_zero(), Vec::new(), &spill, RssGuard::new(1 << 20, recorded));
+    let (_ballast, guard) = over_budget_guard();
+    let (got, _) = check_with(200, &infinitely_often_zero(), Vec::new(), &spill, guard);
     assert!(matches!(got, LiveResult::OutOfMemory(_)), "expected a memory error");
     assert_eq!(spill.counters().written, 0, "-spill off wrote to disk");
     assert!(!dir.exists());

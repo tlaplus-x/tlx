@@ -71,12 +71,25 @@ fn clock_settles_uses_linear_product() {
 fn budget_can_stop_before_product_construction() {
     use tlx_live::check_lasso_within;
     let g = graph(&[0], &[0], &[], true);
-    let prop = Ltl::Or((0..8).map(|i| always(eventually(st(i)))).collect());
+    // Pure persistence negation (universal automaton): stops before product
+    // construction with the initial `NodeMap` reservation (`1 * 1 * 4 = 4 B`).
+    let persist_prop = Ltl::Or((0..8).map(|i| always(eventually(st(i)))).collect());
     let mut calls = 0;
-    let result = check_lasso_within(&g, &prop, &[], &mut |nodes, edges, bytes| {
+    let result = check_lasso_within(&g, &persist_prop, &[], &mut |nodes, edges, reserve| {
         calls += 1;
-        assert_eq!((nodes, edges), (0, 0), "guard must run before tableau expansion");
-        assert!(bytes > 0, "the formula interner is budgeted");
+        assert_eq!((nodes, edges, reserve), (0, 0, 4), "guard must run before product construction");
+        false
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+
+    // Tableau negation: stops on entry to `Automaton::for_negation_within`
+    // before any tableau expansion or product node is built.
+    let tableau_prop = or((0..8).map(|i| always(st(i))).collect());
+    let mut calls = 0;
+    let result = check_lasso_within(&g, &tableau_prop, &[], &mut |nodes, edges, reserve| {
+        calls += 1;
+        assert_eq!((nodes, edges, reserve), (0, 0, 0), "guard must run before tableau expansion");
         false
     });
     assert!(result.is_err());
@@ -91,13 +104,13 @@ fn temporary_tableau_branches_are_budgeted() {
     // the cycle: a tableau of 2^16 states). Stop during partial expansion.
     let prop = or((0..16).map(|i| always(st(i))).collect());
     let mut calls = 0;
-    let result = check_lasso_within(&g, &prop, &[], &mut |nodes, edges, bytes| {
+    let result = check_lasso_within(&g, &prop, &[], &mut |nodes, edges, reserve| {
         calls += 1;
-        assert_eq!((nodes, edges), (0, 0));
-        bytes < 128 * 1024
+        assert_eq!((nodes, edges, reserve), (0, 0, 0));
+        calls < 16
     });
     assert!(result.is_err());
-    assert!(calls > 1);
+    assert_eq!(calls, 16);
 }
 
 #[test]
@@ -393,10 +406,9 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     // Two independent non-waiting 1-state parts (`¬prop = []st(0) \/ []st(1)`)
     // on a 200,000-state ring where 15,500 states satisfy `st(0)` and `st(1)`:
     // `n * q = 200_000 > EAGER_DENSE_LIMIT` (`dense_bytes = 800,000 B`).
-    // Reaching 14,337 nodes crosses the promotion threshold (`sparse = 213 KB`,
-    // transient `sparse + dense = 1,013 KB`), whereas declining promotion
-    // finishes all 15,500 nodes in `Sparse` (`cap = 28,672`, `426 KB`) inside
-    // the same `16,384`-slot node vectors.
+    // Reaching 14,337 nodes crosses `cap * 16 >= dense_len` and requests a
+    // `800,000 B` dense reservation, whereas declining promotion finishes all
+    // 15,500 nodes in `Sparse` (reserving `28,672 * 16 = 458,752 B`).
     let n = 200_000usize;
     let active = 15_500usize;
     let mut off = Vec::with_capacity(n + 1);
@@ -423,8 +435,7 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     };
     let prop = and(vec![eventually(not(st(0))), eventually(not(st(1)))]);
 
-    // Unlimited budget: promotes to Dense and reports peak including transient
-    // `sparse + dense`.
+    // Unlimited budget: promotes to Dense and reserves the dense table size.
     let mut dense_peak = 0usize;
     let mut dense_stats = CheckStats::default();
     let expected = check_lasso_csr_stats(
@@ -432,8 +443,8 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
         &prop,
         &[],
         1,
-        &mut |_, _, bytes| {
-            dense_peak = dense_peak.max(bytes);
+        &mut |_, _, reserve| {
+            dense_peak = dense_peak.max(reserve);
             true
         },
         &mut dense_stats,
@@ -443,12 +454,11 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     assert_eq!(dense_stats.waiting_states, 0);
     assert_eq!(dense_stats.tableau_states, 2);
     assert_eq!(dense_stats.parts, 2);
-    assert!(dense_peak > n * 4, "expected promotion peak above dense table size ({}), got {dense_peak}", n * 4);
+    assert_eq!(dense_peak, n * 4, "expected promotion reservation equal to dense table size ({}), got {dense_peak}", n * 4);
 
-    // Serial tight budget: below the transient `sparse + dense` promotion peak
-    // but above every sparse-growth peak (a sparse resize now charges its own
-    // transient high-water mark). Promotion is declined cleanly and produces
-    // the exact same counterexample.
+    // Serial tight budget: below the dense promotion reservation (`800,000 B`)
+    // but above every sparse-resize reservation (`458,752 B`). Promotion is
+    // declined cleanly and produces the exact same counterexample.
     let tight = dense_peak - 64 * 1024;
     let mut declined = false;
     let mut sparse_peak = 0usize;
@@ -534,9 +544,9 @@ fn high_outdegree_product_checks_budget_during_insertion() {
     assert_eq!(max_seen_nodes, 65_536, "guard must trigger at GUARD_EVERY inserted nodes, not after all {fanout}");
 }
 
-/// The graph BFS of waiting states charges about `12.125 B/state` retained
-/// and `~16.375 B/state` while it is built (down from `16` and `20`), and
-/// keeps its level starts in one bit per entry rather than a `u32` per state.
+/// The graph BFS of waiting states reserves `~16.375 B/state` while it is
+/// built (down from `20`), and keeps its level starts in one bit per entry
+/// rather than a `u32` per state.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn waiting_state_graph_bfs_is_compact() {
@@ -553,8 +563,8 @@ fn waiting_state_graph_bfs_is_compact() {
         &prop,
         &[],
         1,
-        &mut |_, _, bytes| {
-            calls.push(bytes);
+        &mut |_, _, reserve| {
+            calls.push(reserve);
             true
         },
         &mut stats,
@@ -562,23 +572,20 @@ fn waiting_state_graph_bfs_is_compact() {
     .expect("fits")
     .expect("q holds everywhere");
     assert_eq!(stats.waiting_states, 1);
-    // The construction charge is the only pre-product call near `n` bytes;
-    // the next one is the first product's initial check.
-    let at = calls.iter().position(|&b| b >= 10 * n).expect("graph BFS construction charge");
-    let (peak, retained) = (calls[at], calls[at + 1]);
-    // `bytes_for` keeps the per-state arrays plus the temporary queue and
-    // visited bitset and the initial-state bitset.
-    assert!((16 * n..=33 * n / 2).contains(&peak), "construction charge {peak} for {n} states");
-    // The retained BFS drops the distance array for one bit per entry.
-    assert!((12 * n..=25 * n / 2).contains(&retained), "retained charge {retained} for {n} states");
-    eprintln!("graph BFS: {peak} B construction, {retained} B retained for {n} states");
+    // The construction reservation is the only pre-product call near `16 * n`
+    // bytes; the next one is the first product's initial `NodeMap` check (`0`
+    // because `n > EAGER_DENSE_LIMIT` starts sparse).
+    let at = calls.iter().position(|&b| b >= 10 * n).expect("graph BFS construction reservation");
+    let peak = calls[at];
+    assert!((16 * n..=33 * n / 2).contains(&peak), "construction reservation {peak} for {n} states");
+    assert_eq!(calls[at + 1], 0, "sparse product starts with zero upfront reservation");
+    eprintln!("graph BFS: {peak} B construction reservation for {n} states");
 }
 
-/// The same bounds at maximum BFS depth through the public budget: a plain
+/// The same bound at maximum BFS depth through the public budget: a plain
 /// ring's graph BFS has one level per state (`n` levels), yet the level
-/// starts are one bit per `order` entry, so neither the construction charge
-/// (`~16.375 B/state`) nor the retained one (`~12.125 B/state`) grows with
-/// the depth.
+/// starts are one bit per `order` entry, so its construction reservation
+/// (`~16.375 B/state`) does not grow with the depth.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn waiting_state_graph_bfs_is_compact_at_maximum_depth() {
@@ -595,8 +602,8 @@ fn waiting_state_graph_bfs_is_compact_at_maximum_depth() {
         &prop,
         &[],
         1,
-        &mut |_, _, bytes| {
-            calls.push(bytes);
+        &mut |_, _, reserve| {
+            calls.push(reserve);
             true
         },
         &mut stats,
@@ -605,11 +612,11 @@ fn waiting_state_graph_bfs_is_compact_at_maximum_depth() {
     .expect_err("p is never followed by q");
     assert_eq!(stats.waiting_states, 1);
     let n = n as usize;
-    let at = calls.iter().position(|&b| b >= 10 * n).expect("graph BFS construction charge");
-    let (peak, retained) = (calls[at], calls[at + 1]);
-    assert!((16 * n..=33 * n / 2).contains(&peak), "construction charge {peak} for {n} states at depth {n}");
-    assert!((12 * n..=25 * n / 2).contains(&retained), "retained charge {retained} for {n} states at depth {n}");
-    eprintln!("graph BFS at maximum depth: {peak} B construction, {retained} B retained for {n} states");
+    let at = calls.iter().position(|&b| b >= 10 * n).expect("graph BFS construction reservation");
+    let peak = calls[at];
+    assert!((16 * n..=33 * n / 2).contains(&peak), "construction reservation {peak} for {n} states at depth {n}");
+    assert_eq!(calls[at + 1], 0, "sparse product starts with zero upfront reservation");
+    eprintln!("graph BFS at maximum depth: {peak} B construction reservation for {n} states");
 }
 
 /// A counterexample whose product nodes are entered from waiting states
