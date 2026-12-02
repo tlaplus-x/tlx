@@ -1,0 +1,166 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "ce1b9f6ba1dc9b6095283643b5b9776cc9e97dccc6b10db30672632743acc3b7",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "Paxos/MCConsensus",
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "a7dd57dfa0b0b0c549d6552e",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "ce1b9f6ba1dc9b6095283643b5b9776cc9e97dccc6b10db30672632743acc3b7",
+    "counts": {
+      "depth": 1,
+      "distinct": 2,
+      "generated": 7,
+      "result": "success"
+    },
+    "date": "2026-12-02 20:49:11",
+    "evaluations": 2,
+    "fully_native": 2,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "9f4c2ecc4e0a5efae1ef5665",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.166,
+      "instructions": 1408168025,
+      "rss_mib": 51.4,
+      "wall_s": 0.163
+    },
+    "mode": "default",
+    "model": "Paxos/MCConsensus",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/suite-0.2.0-small-1of3.json#/runs/small:Paxos/MCConsensus:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261202-044231-3e76703e-tencent-x86_64",
+      "source": "bench/records/131c0d0d6e2227596b725d698ff72cea2f1fcdeb0fe12a3a1daee517ae08f8f9.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.166,
+          "depth": 1,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 51.4,
+          "optimizations": [
+            "symmetry Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.163
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.166,
+          "depth": 1,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 51.4,
+          "optimizations": [
+            "symmetry Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.163
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.167,
+          "depth": 1,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 51.4,
+          "optimizations": [
+            "symmetry Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.163
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.231,
+          "depth": 1,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 94.2,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 2,
+            "fully_native": 2,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 1e-05
+          },
+          "optimizations": [
+            "symmetry Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.238
+        }
+      ]
+    },
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "samples": {
+      "cpu_s": [
+        0.166,
+        0.166,
+        0.167
+      ],
+      "wall_s": [
+        0.163,
+        0.163,
+        0.163
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 1e-05,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

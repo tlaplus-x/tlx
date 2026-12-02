@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -132,14 +133,16 @@ class BenchmarkChartTest(unittest.TestCase):
         for token in (
             'SA5.4XLARGE32', 'TLA+ Examples 1w', 'TLA+ Examples 16w',
             'Industrial Specs 1w', 'Industrial Specs 16w',
-            '9.36×', '7.02×', '8.87×', '4.32×', '6.64×', '10.11×', '7.59×', '5.34×',
-            'n</tspan> = 170 (34 state-reduced)', 'n</tspan> = 170 (19 state-reduced)',
-            'n</tspan> = 26 (0 state-reduced)',
-            'Full state space (136)', 'State-space reduction (34)',
-            'Lean-certificate symmetry gating',
+            'Full state space (', 'State-space reduction (',
             'serif', 'id="pat-rss"', 'id="pat-opt"', '(a) ', '(b) ',
         ):
             self.assertIn(token, committed)
+        # Verify the four paired cohorts publish all 8 headline ratios and stay synced with README.md.
+        ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)</text>', committed)
+        self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {br.CHART_PATH}, got {ratios}')
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        for ratio in ratios:
+            self.assertIn(ratio, readme, f'README.md missing headline ratio {ratio} from {br.CHART_PATH}')
         self.assertNotIn('Compiled', committed)
         self.assertNotIn('Recorded optimization', committed)
         self.assertNotIn('opt.)', committed)

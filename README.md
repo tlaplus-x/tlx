@@ -37,20 +37,23 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The current benchmark store shows a **9.36× median speedup and 7.02× median peak-memory
-reduction over TLC at 1 worker** (and **8.87× wall / 4.32× peak RSS at 16 workers**) across **170
-paired [tlaplus/Examples](https://github.com/tlaplus/Examples) configurations**, plus **6.64× /
-10.11× at 1 worker** and **7.59× / 5.34× at 16 workers** across **26 paired industrial
-specifications**.
+The current benchmark store shows a **7.87× median speedup and 5.72× median peak-memory
+reduction over TLC at 1 worker** (and **7.92× wall / 4.06× peak RSS at 16 workers**) across **192
+paired corpus configurations** (**167** from
+[tlaplus/Examples](https://github.com/tlaplus/Examples) plus **25** repository-local `bench/*`
+configurations, including 22 reduced `bench/Repr*` fixtures), plus **7.62× / 9.14× at 1 worker**
+and **8.45× / 6.47× at 16 workers** across **26 paired industrial specifications**.
 
 ![tlx vs. TLC benchmark summary on Tencent SA5.4XLARGE32](docs/assets/performance.svg)
 
 Benchmark suites shown above (default-mode `tlx check` runs comparing identical matched model sets
 at `1w` and `16w` from the [full performance report](docs/performance.md)):
 
-- **TLA+ Examples (`1w` / `16w`):** specifications from the standard
-  [tlaplus/Examples](https://github.com/tlaplus/Examples) corpus — both worker counts compare the
-  exact same **170** matched configurations.
+- **TLA+ Examples (`1w` / `16w`):** the **192** matched configurations in the `corpus` cohort —
+  **167** upstream [tlaplus/Examples](https://github.com/tlaplus/Examples) specifications plus
+  **25** repository-local `bench/*` configurations (22 reduced `bench/Repr*` fixtures from
+  [bench/repr-models.toml](bench/repr-models.toml) and 3 stress/scaling models) — compared over
+  the exact same model set at both worker counts.
 - **Industrial Specs (`1w` / `16w`):** open-source industrial TLA+ specifications from real
   distributed systems — including MongoDB, Microsoft CCF, Apache Cassandra (Accord), Apache
   Kafka/KRaft, etcd (`etcd-raft`), ZooKeeper, TiKV/PingCAP, BookKeeper, Elastic, and Neon —
@@ -62,7 +65,7 @@ of three timed runs after one discarded warm-up, pairing each configuration with
 baseline on the same input, machine class, and worker count. Configurations where either tool
 times out or does not complete are excluded from the chart's medians rather than counted as lower
 bounds — including verified `tlx` completions where TLC timed out (such as
-`CarTalkPuzzle/.../Model_3/MC` in 49.71 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 63.58 s vs.
+`CarTalkPuzzle/.../Model_3/MC` in 53.32 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 63.58 s vs.
 1,800 s, `MultiPaxos-SMR/MultiPaxos_MC` in 535.46 s vs. 3,600 s, and
 `ext/vanlightly-kafka/kraft_kip_853_small` in 60.01 s at `16w` vs. 360 s) as well as large models
 that still time out or hit memory limits in `tlx` today. See the
