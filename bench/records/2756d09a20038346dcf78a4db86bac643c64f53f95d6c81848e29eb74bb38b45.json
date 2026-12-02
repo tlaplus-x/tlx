@@ -1,0 +1,161 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "69412344ace7fa6a6046b239e91b38bab33c966d761802f98f7a3cffaf76fb88",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "FiniteMonotonic/MCDistributedReplicatedLog",
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "f913f4597c580643256f2e79",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "69412344ace7fa6a6046b239e91b38bab33c966d761802f98f7a3cffaf76fb88",
+    "counts": {
+      "depth": 4,
+      "distinct": 37,
+      "generated": 271,
+      "result": "liveness failure"
+    },
+    "date": "2026-12-02 21:01:10",
+    "evaluations": 516,
+    "fully_native": 468,
+    "host_calls": 138,
+    "host_s": 0.000106319,
+    "host_time_share": 0.006472210385341206,
+    "id": "eb6858446ea02965499ec83c",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.188,
+      "instructions": 1494681980,
+      "rss_mib": 51.4,
+      "wall_s": 0.189
+    },
+    "mode": "default",
+    "model": "FiniteMonotonic/MCDistributedReplicatedLog",
+    "native_share": 0.9069767441860465,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/suite-0.2.0-small-3of3.json#/runs/small:FiniteMonotonic/MCDistributedReplicatedLog:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261202-045433-3e76703e-tencent-x86_64",
+      "source": "bench/records/2756d09a20038346dcf78a4db86bac643c64f53f95d6c81848e29eb74bb38b45.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.188,
+          "depth": 4,
+          "distinct": 37,
+          "generated": 271,
+          "maxrss_mib": 51.4,
+          "optimizations": [],
+          "result": "liveness failure",
+          "violated": "AllExtending and InSync",
+          "wall_s": 0.189
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.187,
+          "depth": 4,
+          "distinct": 37,
+          "generated": 271,
+          "maxrss_mib": 51.4,
+          "optimizations": [],
+          "result": "liveness failure",
+          "violated": "AllExtending and InSync",
+          "wall_s": 0.186
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.188,
+          "depth": 4,
+          "distinct": 37,
+          "generated": 271,
+          "maxrss_mib": 51.4,
+          "optimizations": [],
+          "result": "liveness failure",
+          "violated": "AllExtending and InSync",
+          "wall_s": 0.189
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.546,
+          "depth": 4,
+          "distinct": 37,
+          "generated": 271,
+          "maxrss_mib": 98.1,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 516,
+            "fully_native": 468,
+            "host_calls": 138,
+            "host_time_s": 0.000106319,
+            "host_time_share": 0.006472210385341206,
+            "native_share": 0.9069767441860465,
+            "search_thread_s_est": 0.016427
+          },
+          "optimizations": [],
+          "result": "liveness failure",
+          "violated": "AllExtending and InSync",
+          "wall_s": 0.564
+        }
+      ]
+    },
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "samples": {
+      "cpu_s": [
+        0.188,
+        0.187,
+        0.188
+      ],
+      "wall_s": [
+        0.189,
+        0.186,
+        0.189
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.016427,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
