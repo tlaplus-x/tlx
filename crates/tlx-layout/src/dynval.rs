@@ -163,28 +163,9 @@ pub fn canonical(h: u64) -> u64 {
     }
 }
 
-/// The number of interned values and the bytes of the tables holding them
-/// (the handles' slots and the hash index; not the values' own heap
-/// data), for memory statistics.
-pub fn footprint() -> (usize, usize) {
-    let (mut n, mut bytes) = (0, 0);
-    for s in shards() {
-        let t = s.read();
-        n += t.vals.len();
-        bytes += t.vals.capacity() * std::mem::size_of::<Value>()
-            + t.canon.capacity() * std::mem::size_of::<u32>()
-            + t.ids.capacity() * (8 + std::mem::size_of::<Ids>() + 1);
-    }
-    (n, bytes)
-}
-
-/// The heap bytes retained by the interned values themselves (their
-/// composite parts, each shared allocation once; `footprint` counts only
-/// the tables), for memory statistics. Walks every value: call it at the
-/// end of a run.
-pub fn retained_value_bytes() -> usize {
-    let mut seen = std::collections::HashSet::new();
-    shards().iter().map(|s| tlx_value::value::retained_heap_bytes(s.read().vals.iter(), &mut seen)).sum()
+/// Total number of interned values across all shards, for statistics.
+pub fn len() -> usize {
+    shards().iter().map(|s| s.read().vals.len()).sum()
 }
 
 /// Look up an arbitrary raw handle. Invalid tags, payloads and unpublished

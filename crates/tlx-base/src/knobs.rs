@@ -190,7 +190,6 @@ pub static KNOBS: &[Knob] = &[
     text("TLX_IR_DUMP", D, COMPILE, "", "-compile: print the IR of action/predicate NAME (*: all)").meta("NAME"),
     flag("TLX_IR_DUMP_RAW", D, COMPILE, "with TLX_IR_DUMP: print the Debug form"),
     num("TLX_MEMO_SLOTS", D, COMPILE, 1 << 16, "a number of slots", "-compile: memo table slots per thread (rounded up to a power of two)"),
-    num("TLX_MEMO_MB", D, COMPILE, 128, "a number of MiB", "-compile: memory of the memo tables of all threads"),
     flag("TLX_MEMO_STATS", D, COMPILE, "-compile, with -stats: add the memo hit rates per expression to the report (timing has a cost)"),
     text("TLX_JIT_OPT", D, COMPILE, "speed", "JIT: Cranelift optimization level (none, speed)").meta("LEVEL"),
     flag("TLX_IR_VERIFY_HARD", D, COMPILE, "typed IR verification failures are hard errors instead of interpreter fallback (verification is always enabled)"),

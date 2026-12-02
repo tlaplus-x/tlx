@@ -16,14 +16,15 @@
 //! words of encoded inputs and state variables, a structural encoding of
 //! boxed ones (a lazy value as input disables memoization of that call).
 //!
-//! The table is direct-mapped (a colliding entry replaces the old one)
-//! with an O(1) byte budget (the table is cleared when it is exceeded: the
-//! thread's share of `TLX_MEMO_MB`, halved on each Stage 1 pressure step via
-//! `tlx_runtime::cache_mem::shrink_shift()` down to `MIN_BUDGET`, and shrunk
-//! back to `START_SLOTS` when `cache_mem::epoch()` advances); a node
-//! whose hit rate stays low, or whose misses are cheap, is no longer
-//! memoized on that thread, until a later probation (`REPROBE_FIRST`). Off in the IR executor's own runs (only the mixed-mode regions
-//! of the compiled tier turn it on); see docs/configuration.md.
+//! The table is direct-mapped (a colliding entry replaces the old one),
+//! starting at `START_SLOTS` (1024) and doubling when half full up to
+//! `TLX_MEMO_SLOTS`; each Stage 1 pressure step halves the effective slot cap
+//! via `tlx_runtime::cache_mem::shrink_shift()` down to `START_SLOTS` and
+//! shrinks grown tables back to `START_SLOTS` when `cache_mem::epoch()`
+//! advances. A node whose hit rate stays low, or whose misses are cheap, is no
+//! longer memoized on that thread, until a later probation (`REPROBE_FIRST`).
+//! Off in the IR executor's own runs (only the mixed-mode regions of the
+//! compiled tier turn it on); see docs/configuration.md.
 //!
 //! The same tables hold the results of mixed-mode host regions
 //! (`enc::mixed::HostRegions`, on by default in mixed mode), keyed by the
@@ -50,9 +51,6 @@ use crate::ir::{Deferred, Expr};
 struct Config {
     /// Table slots per thread (a power of two).
     slots: usize,
-    /// Byte budget of all threads (keys and estimated result sizes): each
-    /// thread of a search gets its share (`thread_budget`).
-    budget: usize,
     stats: bool,
 }
 
@@ -61,17 +59,17 @@ fn config() -> &'static Config {
     C.get_or_init(|| {
         let s = crate::settings::Settings::global();
         // (The report is a section of `-stats`.)
-        Config { slots: s.memo_slots, budget: s.memo_mb << 20, stats: s.memo_stats && tlx_runtime::stats::on() }
+        Config { slots: s.memo_slots, stats: s.memo_stats && tlx_runtime::stats::on() }
     })
 }
 
-/// The byte budget of the calling thread's table: its share of `TLX_MEMO_MB`
-/// among the threads of the search, halved per Stage 1 memory-pressure shrink
-/// step (`cache_mem::shrink_shift`) down to `cache_mem::MIN_BUDGET`.
-fn thread_budget() -> usize {
-    let base = (config().budget / cache_mem::threads()).max(cache_mem::MIN_BUDGET);
+/// Effective per-thread slot cap: `configured` (`TLX_MEMO_SLOTS`), halved on
+/// each Stage 1 memory-pressure shrink step (`cache_mem::shrink_shift`) down
+/// to `configured.min(START_SLOTS)`.
+fn effective_max_slots(configured: usize) -> usize {
+    let floor = configured.min(START_SLOTS);
     let shift = cache_mem::shrink_shift().min(usize::BITS - 1);
-    (base >> shift).max(cache_mem::MIN_BUDGET)
+    (configured >> shift).max(floor)
 }
 
 /// After this many lookups, a node with fewer than `MIN_HIT_PERMILLE`
@@ -376,23 +374,6 @@ fn hash_words(node: usize, ws: &[u64]) -> u64 {
     h ^ (h >> 29)
 }
 
-/// O(1) shallow heap byte estimate of `v` from top-level slice lengths only.
-/// Full live-heap accounting is handled globally by `CountingAlloc`.
-fn shallow_value_bytes(v: &Value) -> usize {
-    match v {
-        Value::Set(xs) | Value::Tuple(xs) => 32usize.saturating_add(xs.len().saturating_mul(32)),
-        Value::Record(fs) => 32usize.saturating_add(fs.len().saturating_mul(40)),
-        Value::Fcn(ps, _) => 32usize.saturating_add(ps.len().saturating_mul(64)),
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::Str(_)
-        | Value::ModelValue(_)
-        | Value::Interval(..)
-        | Value::LazySet(_)
-        | Value::LazyFcn(_) => 32,
-    }
-}
-
 // ----------------------------------------------------------------------
 // per-thread table
 
@@ -437,27 +418,17 @@ impl From<Value> for Cached {
     }
 }
 
-impl Cached {
-    fn bytes(&self) -> usize {
-        match self {
-            Cached::Val(v) => shallow_value_bytes(v),
-            Cached::Words(w) => 16 + w.len() * 8,
-        }
-    }
-}
-
 struct Entry {
     node: usize,
     hash: u64,
     key: Box<[u64]>,
     val: Cached,
-    bytes: usize,
 }
 
 /// Slots a table starts with (or fewer, if the configured size is
-/// smaller): it doubles up to the configured size as entries fill half of
-/// it, so that the threads of a search that memoizes little do not each
-/// hold (and touch) a full table of 4 MiB (65536 slots of 64 bytes).
+/// smaller): it doubles up to `effective_max_slots(max_slots)` as entries fill
+/// half of it, so that the threads of a search that memoizes little do not each
+/// hold (and touch) a full table of 65536 slots.
 const START_SLOTS: usize = 1024;
 
 struct Memo {
@@ -466,11 +437,11 @@ struct Memo {
     pressure_epoch: u64,
     nodes: tlx_base::hash::FxMap<usize, NodeInfo>,
     slots: Vec<Option<Entry>>,
-    /// The configured size (slots) that `slots` grows to.
+    /// The configured size (slots) that `slots` grows to (halved under Stage 1
+    /// pressure via `effective_max_slots`).
     max_slots: usize,
     /// Occupied slots.
     used: usize,
-    bytes: usize,
     evictions: u64,
     flushes: u64,
     key: Vec<u64>,
@@ -486,7 +457,6 @@ impl Memo {
             slots: Vec::new(),
             max_slots: 0,
             used: 0,
-            bytes: 0,
             evictions: 0,
             flushes: 0,
             key: Vec::new(),
@@ -525,26 +495,22 @@ impl Memo {
             self.max_slots = slots;
             self.slots = (0..slots.min(START_SLOTS)).map(|_| None).collect();
             self.used = 0;
-            self.bytes = 0;
         }
     }
 
     fn clear_table(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.used = 0;
-        self.bytes = 0;
     }
 
     /// Clear cached entries and shrink a grown slot table back to
-    /// `slots.min(START_SLOTS)` to release up to 4 MiB per worker under
-    /// Stage 1 memory pressure.
+    /// `slots.min(START_SLOTS)` to release memory under Stage 1 pressure.
     fn shrink_table(&mut self, slots: usize) {
         self.max_slots = slots;
         let target = slots.min(START_SLOTS);
         if self.slots.len() != target || self.slots.capacity() > target {
             self.slots = (0..target).map(|_| None).collect();
             self.used = 0;
-            self.bytes = 0;
         } else {
             self.clear_table();
         }
@@ -576,31 +542,22 @@ impl Memo {
         (s.node == node && s.hash == hash && *s.key == *key).then(|| s.val.clone())
     }
 
-    /// Insert (replacing the slot's entry; clearing the table first if the
-    /// byte budget `budget` would be exceeded: see `thread_budget`).
-    fn insert(&mut self, node: usize, hash: u64, key: &[u64], val: Cached, budget: usize) {
-        let bytes = 64 + key.len() * 8 + val.bytes();
-        if bytes > budget / 16 {
-            return;
-        }
-        if self.bytes + bytes > budget {
-            self.clear_table();
-            self.flushes += 1;
-        }
+    /// Insert into the direct-mapped slot, growing when half full up to
+    /// `effective_max_slots(self.max_slots)` and overwriting colliding entries
+    /// in place once at the cap.
+    fn insert(&mut self, node: usize, hash: u64, key: &[u64], val: Cached) {
         let was_empty = self.used == 0;
         let mut i = hash as usize & (self.slots.len() - 1);
-        if let Some(old) = self.slots[i].take() {
-            self.bytes -= old.bytes;
+        if self.slots[i].is_some() {
             self.evictions += 1;
         } else {
             self.used += 1;
-            if self.used * 2 > self.slots.len() && self.slots.len() < self.max_slots {
+            if self.used * 2 >= self.slots.len() && self.slots.len() < effective_max_slots(self.max_slots) {
                 self.grow();
                 i = hash as usize & (self.slots.len() - 1);
             }
         }
-        self.bytes += bytes;
-        self.slots[i] = Some(Entry { node, hash, key: key.into(), val, bytes });
+        self.slots[i] = Some(Entry { node, hash, key: key.into(), val });
         if was_empty {
             cache_mem::mark_populated();
         }
@@ -841,13 +798,12 @@ pub(crate) fn fill(node: usize, key: KeyBuf, r: Option<&Value>, t0: Option<Insta
 pub(crate) fn fill_cached(node: usize, key: KeyBuf, r: Option<Cached>, t0: Option<Instant>) {
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        let budget = thread_budget();
         let inserted = r.is_some();
         if let Some(v) = r {
             let slots = m.max_slots;
             m.sync_pressure(slots);
             let hash = hash_words(node, &key.words);
-            m.insert(node, hash, &key.words, v, budget);
+            m.insert(node, hash, &key.words, v);
         }
         let n = m.nodes.get_mut(&node).expect("probed node");
         n.inserts += inserted as u64;
@@ -909,53 +865,58 @@ mod tests {
         assert_ne!(e1[..3], e2[..3]);
     }
 
+    static PRESSURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PressureGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl PressureGuard {
+        fn lock() -> Self {
+            let g = PRESSURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            cache_mem::reset_pressure();
+            let _ = cache_mem::shrink();
+            cache_mem::reset_pressure();
+            Self(g)
+        }
+    }
+
+    impl Drop for PressureGuard {
+        fn drop(&mut self) {
+            cache_mem::reset_pressure();
+        }
+    }
+
     #[test]
-    fn eviction_replaces_and_budget_clears() {
+    fn eviction_replaces_and_scope_clears() {
+        let _guard = PressureGuard::lock();
         let mut m = Memo::new();
         m.enter(7, 2);
-        let budget = 1 << 20;
         // Slots 0 and 1 (by hash), then a collision on slot 0.
-        m.insert(1, 0, &[10], Value::Int(1).into(), budget);
-        m.insert(1, 1, &[11], Value::Int(2).into(), budget);
+        m.insert(1, 0, &[10], Value::Int(1).into());
+        m.insert(1, 1, &[11], Value::Int(2).into());
         assert_eq!(m.lookup(1, 0, &[10]), Some(Value::Int(1).into()));
         assert_eq!(m.lookup(1, 1, &[11]), Some(Value::Int(2).into()));
-        m.insert(2, 2, &[12], Value::Int(3).into(), budget);
+        m.insert(2, 2, &[12], Value::Int(3).into());
         assert_eq!(m.lookup(1, 0, &[10]), None);
         assert_eq!(m.lookup(2, 2, &[12]), Some(Value::Int(3).into()));
         assert_eq!(m.evictions, 1);
         // Same hash, different key or node: no hit.
         assert_eq!(m.lookup(2, 2, &[13]), None);
         assert_eq!(m.lookup(3, 2, &[12]), None);
-        // A small budget clears the table instead of growing past it.
-        // (An entry here is 104 bytes: at most budget / 16.)
-        let small = 1700;
-        let mut m = Memo::new();
-        m.enter(8, 32);
-        for i in 0..20u64 {
-            m.insert(1, i, &[i], Value::Int(i as i64).into(), small);
-            assert!(m.bytes <= small);
-        }
-        assert_eq!(m.flushes, 1);
-        assert_eq!(m.lookup(1, 19, &[19]), Some(Value::Int(19).into()));
-        assert_eq!(m.lookup(1, 0, &[0]), None);
-        // Entries larger than budget / 16 are not kept.
-        m.insert(1, 20, &[0; 200], Value::Int(0).into(), small);
-        assert_eq!(m.lookup(1, 20, &[0; 200]), None);
         // A new scope drops everything.
-        m.insert(1, 0, &[0], Value::Int(0).into(), small);
-        m.enter(9, 32);
-        assert_eq!(m.lookup(1, 0, &[0]), None);
+        m.enter(9, 2);
+        assert_eq!(m.lookup(2, 2, &[12]), None);
+        assert_eq!(m.used, 0);
     }
 
     #[test]
     fn table_grows_to_its_size() {
+        let _guard = PressureGuard::lock();
         let mut m = Memo::new();
         m.enter(7, 1 << 16);
         assert_eq!(m.slots.len(), START_SLOTS);
-        let budget = 1 << 30;
         let n = 3 * START_SLOTS as u64;
         for i in 0..n {
-            m.insert(1, i, &[i], Value::Int(i as i64).into(), budget);
+            m.insert(1, i, &[i], Value::Int(i as i64).into());
         }
         // Distinct hashes below the table size never collide: all kept.
         assert_eq!(m.slots.len(), 8 * START_SLOTS);
@@ -963,7 +924,7 @@ mod tests {
         assert!((0..n).all(|i| m.lookup(1, i, &[i]) == Some(Value::Int(i as i64).into())));
         // It stops at the configured size.
         for i in n..(1 << 17) {
-            m.insert(1, i, &[i], Value::Int(i as i64).into(), budget);
+            m.insert(1, i, &[i], Value::Int(i as i64).into());
         }
         assert_eq!(m.slots.len(), 1 << 16);
         assert_eq!(m.used, 1 << 16);
@@ -1020,50 +981,16 @@ mod tests {
     }
 
     #[test]
-    fn shallow_value_bytes_is_o1_and_covers_all_variants() {
-        assert_eq!(shallow_value_bytes(&Value::Bool(true)), 32);
-        assert_eq!(shallow_value_bytes(&Value::Int(42)), 32);
-        assert_eq!(shallow_value_bytes(&Value::str("abc")), 32);
-        assert_eq!(shallow_value_bytes(&Value::model_value("m")), 32);
-        assert_eq!(shallow_value_bytes(&Value::Interval(1, 1000)), 32);
-        let lazy = Value::LazySet(std::sync::Arc::new(tlx_value::LazySet::Nat));
-        assert_eq!(shallow_value_bytes(&lazy), 32);
+    fn pressure_shrink_halves_effective_max_slots_and_preserves_probation_stats() {
+        let _guard = PressureGuard::lock();
 
-        // Nested elements do not inflate the shallow top-level count.
-        let inner = Value::tuple((0..500).map(Value::Int).collect());
-        let outer = Value::tuple(vec![inner.clone(), inner]);
-        assert_eq!(shallow_value_bytes(&outer), 32 + 2 * 32);
-
-        let set = Value::Set(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into());
-        assert_eq!(shallow_value_bytes(&set), 32 + 3 * 32);
-
-        let rec = Value::record(vec![(Sym::new("a"), Value::Int(1)), (Sym::new("b"), Value::Int(2))]);
-        assert_eq!(shallow_value_bytes(&rec), 32 + 2 * 40);
-
-        let fcn = Value::fcn_rcd_from_pairs(vec![(Value::Int(10), Value::Int(1)), (Value::Int(20), Value::Int(2))]).unwrap();
-        assert!(matches!(fcn, Value::Fcn(..)));
-        assert_eq!(shallow_value_bytes(&fcn), 32 + 2 * 64);
-    }
-
-    #[test]
-    fn pressure_shrink_shrinks_grown_slots_and_preserves_probation_stats() {
-        struct ResetPressure;
-        impl Drop for ResetPressure {
-            fn drop(&mut self) {
-                cache_mem::set_threads(1);
-                cache_mem::reset_pressure();
-            }
-        }
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _reset = ResetPressure;
-        cache_mem::set_threads(1);
-        cache_mem::reset_pressure();
-        let _ = cache_mem::shrink();
-        cache_mem::reset_pressure();
+        let configured = 1 << 16;
+        assert_eq!(effective_max_slots(configured), configured);
+        assert_eq!(effective_max_slots(512), 512);
+        assert_eq!(effective_max_slots(START_SLOTS), START_SLOTS);
 
         let mut m = Memo::new();
-        m.enter(42, 1 << 16);
+        m.enter(42, configured);
         assert_eq!(m.slots.len(), START_SLOTS);
         m.nodes.insert(
             1,
@@ -1086,38 +1013,58 @@ mod tests {
             },
         );
 
-        let budget = 1 << 30;
         let n = 3 * START_SLOTS as u64;
         for i in 0..n {
-            m.insert(1, i, &[i], Value::Int(i as i64).into(), budget);
+            m.insert(1, i, &[i], Value::Int(i as i64).into());
         }
         assert_eq!(m.slots.len(), 8 * START_SLOTS);
         assert!(cache_mem::has_populated());
 
-        let base_budget = thread_budget();
+        // Stage 1 pressure halves effective_max_slots and advances epoch.
         assert!(cache_mem::shrink());
-        assert_eq!(thread_budget(), (base_budget >> 1).max(cache_mem::MIN_BUDGET));
+        assert_eq!(effective_max_slots(configured), configured >> 1);
+        assert_eq!(effective_max_slots(512), 512);
 
         // Next Memo::enter shrinks the grown table back to START_SLOTS while
         // preserving per-node probation statistics.
-        m.enter(42, 1 << 16);
+        m.enter(42, configured);
         assert_eq!(m.slots.len(), START_SLOTS, "grown table must shrink back to START_SLOTS");
         assert_eq!(m.slots.capacity(), START_SLOTS, "grown backing capacity must be released");
         assert_eq!(m.used, 0);
-        assert_eq!(m.bytes, 0);
         assert_eq!(m.flushes, 1);
         assert_eq!(m.lookup(1, 0, &[0]), None);
         let node = m.nodes.get(&1).expect("probation stats must survive pressure flush");
         assert_eq!((node.lookups, node.hits, node.probation_lookups, node.probation_hits), (500, 400, 500, 400));
 
-        // Repeated shrinks floor thread_budget at MIN_BUDGET, and reset_pressure restores it.
+        // Four more shrinks (shift = 5) cap growth at 2 * START_SLOTS (2048).
+        for step in 2..=5u32 {
+            cache_mem::mark_populated();
+            assert!(cache_mem::shrink());
+            assert_eq!(effective_max_slots(configured), configured >> step);
+        }
+        m.enter(42, configured);
+        for i in 0..(4 * START_SLOTS as u64) {
+            m.insert(1, i, &[i], Value::Int(i as i64).into());
+        }
+        assert_eq!(m.slots.len(), 2 * START_SLOTS, "growth must stop at effective_max_slots");
+        assert!(m.evictions > 0, "collisions overwrite slots in place once capped");
+
+        // store_gc_gen() invalidation flushes entries without dropping probation stats.
+        invalidate_for_store_gc();
+        m.enter(42, configured);
+        assert_eq!(m.used, 0);
+        assert_eq!(m.lookup(1, 0, &[0]), None);
+        assert!(m.nodes.contains_key(&1), "probation stats must survive store GC flush");
+
+        // Repeated shrinks floor effective_max_slots at START_SLOTS, and reset_pressure restores it.
         for _ in 0..16 {
             cache_mem::mark_populated();
             assert!(cache_mem::shrink());
         }
-        assert_eq!(thread_budget(), cache_mem::MIN_BUDGET);
+        assert_eq!(effective_max_slots(configured), START_SLOTS);
+        assert_eq!(effective_max_slots(512), 512);
         cache_mem::reset_pressure();
-        assert_eq!(thread_budget(), base_budget);
+        assert_eq!(effective_max_slots(configured), configured);
     }
 }
 

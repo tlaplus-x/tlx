@@ -507,37 +507,6 @@ pub(crate) fn same_comparison_family(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The heap bytes retained by `values` (statistics): the allocations of
-/// their composite parts, recursively, each shared allocation counted
-/// once (`seen` holds the addresses already counted, so several calls can
-/// share it). Lazy values count their top-level object only.
-pub fn retained_heap_bytes<'a>(values: impl IntoIterator<Item = &'a Value>, seen: &mut std::collections::HashSet<usize>) -> usize {
-    const ARC_HEADER: usize = 2 * std::mem::size_of::<usize>();
-    let mut stack: Vec<&Value> = values.into_iter().collect();
-    let mut bytes = 0;
-    while let Some(v) = stack.pop() {
-        let (addr, size) = match v {
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) => continue,
-            Value::Set(es) | Value::Tuple(es) => (es.as_ptr() as usize, std::mem::size_of_val(&**es)),
-            Value::Record(fs) => (fs.as_ptr() as usize, std::mem::size_of_val(&**fs)),
-            Value::Fcn(ps, _) => (ps.as_ptr() as usize, std::mem::size_of_val(&**ps)),
-            Value::LazySet(l) => (Arc::as_ptr(l) as usize, std::mem::size_of::<LazySet>()),
-            Value::LazyFcn(f) => (Arc::as_ptr(f) as *const () as usize, std::mem::size_of_val(&**f)),
-        };
-        if !seen.insert(addr) {
-            continue;
-        }
-        bytes += ARC_HEADER + size;
-        match v {
-            Value::Set(es) | Value::Tuple(es) => stack.extend(es.iter()),
-            Value::Record(fs) => stack.extend(fs.iter().map(|(_, x)| x)),
-            Value::Fcn(ps, _) => ps.iter().for_each(|(k, x)| stack.extend([k, x])),
-            _ => {}
-        }
-    }
-    bytes
-}
-
 /// Build the canonical function value from pairs sorted by key in TLC order
 /// with distinct keys.
 pub(crate) fn fcn_from_sorted_pairs(pairs: Vec<(Value, Value)>) -> Value {

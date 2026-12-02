@@ -48,7 +48,7 @@ fn records_to_csr() {
     let mut w1 = EdgeRec::new(&Parity, 1 << 20);
     expand(&mut w0, 0, &[(1, true), (2, false)], Some(7));
     expand(&mut w1, 1, &[(0, true), (0, true)], Some(3));
-    assert!(w0.bytes() > 0);
+    assert_eq!(w0.counts(), (1, 2));
     let g = build_mem(vec![w0, w1]).expect("complete");
     assert_eq!(g.fps.as_slice(), Some(&[fp(0), fp(1)][..]));
     assert_eq!(g.init, vec![1, 0]);
@@ -245,7 +245,7 @@ fn spilled_records_give_the_same_graph() {
             for w in &mut ws {
                 w.spill(sp, true).unwrap();
                 w.settle().unwrap();
-                assert!(w.fps.spilled_blocks() > 10 && w.bytes() == 0);
+                assert!(w.fps.spilled_blocks() > 10 && w.fps.bytes() == 0 && w.meta.bytes() == 0);
             }
         }
         ws

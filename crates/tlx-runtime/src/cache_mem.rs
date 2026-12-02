@@ -16,9 +16,6 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
-/// The worker threads of the active search (1 before any).
-static THREADS: AtomicUsize = AtomicUsize::new(1);
-
 /// Monotonic pressure-shrink generation polled by thread-local caches.
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Number of Stage 1 pressure shrink steps since the last [`reset_pressure`].
@@ -33,10 +30,6 @@ static NEXT_SHRINKER_ID: AtomicU64 = AtomicU64::new(1);
 static SHRINKER_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Shared `Sync` caches invoked synchronously by [`shrink`].
 static SHRINKERS: Mutex<Vec<(u64, Weak<dyn Shrinker>)>> = Mutex::new(Vec::new());
-
-/// Floor for per-thread byte-bounded caches under Stage 1 memory pressure
-/// (a smaller table is not worth keeping).
-pub const MIN_BUDGET: usize = 1 << 20;
 
 /// A shared (`Sync`) cache that can drop its entries synchronously under
 /// Stage 1 memory pressure.
@@ -68,18 +61,6 @@ pub fn register_shrinker(s: Weak<dyn Shrinker>) -> ShrinkerGuard {
     guard.push((id, s));
     SHRINKER_COUNT.store(guard.len(), Ordering::Relaxed);
     ShrinkerGuard(id)
-}
-
-/// Record the number of worker threads sharing per-thread cache budgets.
-#[inline]
-pub fn set_threads(threads: usize) {
-    THREADS.store(threads.max(1), Ordering::Relaxed);
-}
-
-/// The worker threads of the last search (1 before any).
-#[inline]
-pub fn threads() -> usize {
-    THREADS.load(Ordering::Relaxed)
 }
 
 /// Reset the Stage 1 pressure shrink shift to 0 at the start of a new search.
@@ -169,7 +150,6 @@ pub(crate) mod test_util {
         NON_EMPTY.store(false, Ordering::Relaxed);
         SHRINKERS.lock().clear();
         SHRINKER_COUNT.store(0, Ordering::Relaxed);
-        set_threads(1);
         reset_pressure();
         TestGuard(g)
     }
@@ -179,7 +159,6 @@ pub(crate) mod test_util {
             NON_EMPTY.store(false, Ordering::Relaxed);
             SHRINKERS.lock().clear();
             SHRINKER_COUNT.store(0, Ordering::Relaxed);
-            set_threads(1);
             reset_pressure();
         }
     }
@@ -209,14 +188,8 @@ mod tests {
     }
 
     #[test]
-    fn threads_and_pressure_shift_reset() {
+    fn pressure_shift_and_reset() {
         let _g = test_guard();
-        assert_eq!(threads(), 1);
-        set_threads(0);
-        assert_eq!(threads(), 1, "thread count floors at 1");
-        set_threads(8);
-        assert_eq!(threads(), 8);
-
         assert_eq!(shrink_shift(), 0);
         mark_populated();
         assert!(shrink());
