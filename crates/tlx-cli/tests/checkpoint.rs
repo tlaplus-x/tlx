@@ -310,8 +310,8 @@ fn recovered_runs_with_the_disk_tier() {
 #[test]
 fn layout_miss_after_the_recovery() {
     let dir = tlx_testkit::TempDir::with_spec("miss", REG, REG_CFG);
-    for (workers, retain) in [("1", "1024"), ("4", "1024"), ("1", "0")] {
-        let env = [("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", retain)];
+    for (workers, archive) in [("1", "1"), ("4", "1"), ("1", "0")] {
+        let env = [("TLX_PRERUN", "1"), ("TLX_ARCHIVE", archive)];
         let args = ["-compile", "-workers", workers];
         let (code, want) = run(&dir, "CkReg", &args, &env);
         assert_eq!(code, 0, "{want}");
@@ -320,11 +320,11 @@ fn layout_miss_after_the_recovery() {
         assert!(out.contains("compile: recovering with the shapes of attempt"), "{out}");
         assert!(!out.contains("pre-run:"), "{out}");
         assert!(out.contains("layout miss on y"), "the miss happens after the recovery:\n{killed}\n{out}");
-        assert_eq!(out.contains("compile: resuming the search at depth"), retain != "0", "{out}");
+        assert_eq!(out.contains("compile: resuming the search at depth"), archive != "0", "{out}");
         assert_eq!(
             results(&out, workers == "1", workers == "1"),
             results(&want, workers == "1", workers == "1"),
-            "{workers} {retain}:\n{out}"
+            "{workers} {archive}:\n{out}"
         );
         assert!(out.contains("<<\"expanded\", 1891>>") == (workers == "1"), "{out}");
     }
@@ -336,7 +336,7 @@ fn layout_miss_after_the_recovery() {
 #[test]
 fn layout_miss_resumes_from_the_linked_archive() {
     let dir = tlx_testkit::TempDir::with_spec("miss-linked", REG, REG_CFG);
-    let env = [("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "1024")];
+    let env = [("TLX_PRERUN", "1")];
     let args = ["-compile", "-workers", "4"];
     let (code, want) = run(&dir, "CkReg", &args, &env);
     assert_eq!(code, 0, "{want}");
@@ -601,7 +601,7 @@ fn multi_worker_to_single_worker_positioned_recovery() {
     // under tight `-maxmem 1`: the layout-miss archive spills cleanly instead
     // of being dropped, so the late layout miss on `y` still resumes from it.
     let dir = tlx_testkit::TempDir::with_spec("pos1-miss-archive", REG, REG_CFG);
-    let env = [("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "1024"), ("TLX_SEG_BYTES", "4096")];
+    let env = [("TLX_PRERUN", "1"), ("TLX_SEG_BYTES", "4096")];
     let kill = ["-compile", "-coverage", "1", "-workers", "4"];
     let recover = ["-compile", "-coverage", "1", "-workers", "1", "-maxmem", "1", "-stats"];
     let (want_code, want) = run(&dir, "CkReg", &["-compile", "-coverage", "1", "-workers", "1"], &env);

@@ -169,11 +169,8 @@ pub struct Env {
     /// `TLX_CLASSPATH`: module directories searched after the built-in
     /// standard and community modules (TLC's classpath).
     pub classpath: Vec<PathBuf>,
-    /// `TLX_QUEUE_COMPRESS_MB`, `TLX_SEG_BYTES` (testing):
-    /// `tlx_runtime::Options::queue`.
+    /// `TLX_SEG_BYTES` (testing): `tlx_runtime::Options::queue`.
     pub queue: tlx_runtime::queue::Config,
-    /// `TLX_QUEUE_COMPRESS_MB` was given.
-    pub queue_compress_given: bool,
     /// `TLX_MAXMEM`: the memory budget (bytes), as `-maxmem`.
     pub maxmem: Option<usize>,
     /// `TLX_FP_TABLE_MIN` (testing): the slots of the first table of a
@@ -209,10 +206,6 @@ impl Env {
         let env = knobs::Env::process();
         env.validate()?;
         let mut queue = tlx_runtime::queue::Config::default();
-        let queue_compress = env.opt_num("TLX_QUEUE_COMPRESS_MB")?;
-        if let Some(mb) = queue_compress {
-            queue.compress_above = (mb as usize) << 20;
-        }
         if let Some(n) = env.opt_num("TLX_SEG_BYTES")? {
             queue.seg_bytes = n as usize;
         }
@@ -220,7 +213,6 @@ impl Env {
             path: env.paths("TLX_PATH"),
             classpath: env.paths("TLX_CLASSPATH"),
             queue,
-            queue_compress_given: queue_compress.is_some(),
             maxmem: env.parsed("TLX_MAXMEM", tlx_runtime::mem::parse_budget)?,
             fp_table_min: env.opt_num("TLX_FP_TABLE_MIN")?.map(|n| n as usize),
             fp_spill_slots: env.opt_num("TLX_FP_SPILL_SLOTS")?.map(|n| n as usize),

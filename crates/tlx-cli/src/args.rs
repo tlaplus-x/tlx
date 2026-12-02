@@ -93,10 +93,8 @@ pub(crate) struct Args {
     pub(crate) coverage: Option<Duration>,
     /// `-stats [json[=FILE]]`: performance statistics.
     pub(crate) stats: Option<stats::Out>,
-    /// `TLX_QUEUE_COMPRESS_MB`, `TLX_SEG_BYTES` (testing): see `Options::queue`.
+    /// `TLX_SEG_BYTES` (testing): see `Options::queue`.
     pub(crate) queue: tlx_runtime::queue::Config,
-    /// `TLX_QUEUE_COMPRESS_MB` was given (else the threshold follows the budget).
-    pub(crate) queue_compress_given: bool,
     /// `TLX_FP_TABLE_MIN` (testing): the slots of the first table of a
     /// growing fingerprint set.
     pub(crate) fp_table_min: Option<usize>,
@@ -226,20 +224,13 @@ impl Args {
 
     /// The options of a model-checking search.
     pub(crate) fn options(&self, workers: usize, check_deadlock: bool) -> Options {
-        let mut queue = self.queue;
-        if !self.queue_compress_given {
-            // Blocks of objects are a little faster to expand; compressed
-            // blocks are much smaller: compress beyond a 16th of the
-            // budget, at most 64 MiB.
-            queue.compress_above = queue.compress_above.min(self.maxmem() / 16);
-        }
         Options {
             workers,
             check_deadlock,
             fp: self.fp_config(),
             progress: Some(progress_reporter(if self.progress { PROGRESS_EVERY_SHORT } else { PROGRESS_EVERY })),
             safepoint_every: 0,
-            queue,
+            queue: self.queue,
             maxmem: self.maxmem(),
             spill: self.spill.clone(),
             checkpoint: self.checkpointer.clone(),
@@ -333,7 +324,6 @@ pub(crate) fn parse_args() -> Args {
         coverage: None,
         stats: None,
         queue: Default::default(),
-        queue_compress_given: false,
         fp_table_min: None,
         fp_spill_slots: None,
         spill_mode: None,

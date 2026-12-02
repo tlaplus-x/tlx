@@ -180,10 +180,10 @@ fn resuming_into_the_disk_tier() {
     let want = summary(&explore(&m, &memory(&scratch, 1)));
     for workers in [1, 4] {
         let trapped = Mesh { trap: Some((10, 12, 9)), ..Mesh::new(24) };
-        let (r, c) = explore_resumable(&trapped, &forced(&scratch, workers, "trap"), None, Some(usize::MAX));
+        let (r, c) = explore_resumable(&trapped, &forced(&scratch, workers, "trap"), None, true);
         assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{:?}", r.outcome);
         let from = c.expect("resume point").try_map(2, Ok::<_, ()>).unwrap();
-        let (r, c) = explore_resumable(&m, &forced(&scratch, workers, "resumed"), Some(from), None);
+        let (r, c) = explore_resumable(&m, &forced(&scratch, workers, "resumed"), Some(from), false);
         assert!(c.is_none());
         assert_eq!(summary(&r), want, "{workers} workers");
     }

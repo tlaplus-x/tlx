@@ -10,11 +10,11 @@
 //! while it reads (so the hot path does not touch the `Seg`); a segment
 //! held by a reader is not spilled.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
-use super::{Charge, Mem, Segment};
+use super::{Mem, Segment};
 use crate::io::{BlockRef, BlockStore, IoError, Pending, Prefetch, Spill};
 
 /// A segment of encoded blocks: in memory, or spilled.
@@ -24,47 +24,28 @@ pub(crate) struct Seg {
 
 enum State {
     Mem(Arc<Segment>),
-    /// Handed to the writer thread (its memory stays counted in `ChargedBytes`
-    /// until the write succeeds and frees the buffer; a failed write keeps the
-    /// buffer and its charge alive).
+    /// Handed to the writer thread (a failed write keeps the buffer alive in
+    /// `Pending` so `settle::<Vec<u8>>()` recovers it intact).
     Pending {
         store: Arc<BlockStore>,
         p: Arc<Pending>,
-        mem: Arc<Mem>,
+        mem: Weak<Mem>,
     },
-    /// On disk; `mem` counts it once read back.
+    /// On disk; `mem` recycles the buffer once read back and dropped.
     Disk {
         store: Arc<BlockStore>,
         r: BlockRef,
-        mem: Arc<Mem>,
+        mem: Weak<Mem>,
     },
     /// Being read back ahead of its claim.
     Fetch {
         store: Arc<BlockStore>,
         r: BlockRef,
         p: Arc<Prefetch>,
-        mem: Arc<Mem>,
+        mem: Weak<Mem>,
     },
     /// (Transient, while the state changes.)
     Empty,
-}
-
-/// Segment buffer handed to the asynchronous spill writer while retaining its
-/// `Mem` charge until the write succeeds (or the failed buffer is taken back /
-/// dropped).
-struct ChargedBytes {
-    data: Vec<u8>,
-    _charge: Charge,
-}
-
-impl crate::io::Bytes for ChargedBytes {
-    fn bytes(&self) -> &[u8] {
-        &self.data
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
-        Box::new(self.data)
-    }
 }
 
 /// Bytes of a segment for reading records (`Seg::bytes`): the segment in
@@ -80,9 +61,9 @@ impl Seg {
         Arc::new(Seg { state: Mutex::new(State::Mem(Arc::new(seg))) })
     }
 
-    /// A segment of `data` read back from disk, counted in `mem`.
-    fn loaded(data: Vec<u8>, mem: &Arc<Mem>) -> Arc<Segment> {
-        Arc::new(Segment { charge: Mutex::new(Charge::new(data.capacity(), mem)), data })
+    /// A segment of `data` read back from disk, returning its buffer to `mem` on drop.
+    fn loaded(data: Vec<u8>, mem: &Weak<Mem>) -> Arc<Segment> {
+        Arc::new(Segment { data, mem: mem.clone() })
     }
 
     /// The segment's bytes in memory: read back if spilled (waiting for
@@ -97,7 +78,7 @@ impl Seg {
                     return Ok(s);
                 }
                 State::Pending { store, p, mem } => {
-                    *st = match p.settle() {
+                    *st = match p.settle::<Vec<u8>>() {
                         Ok(r) => State::Disk { store, r, mem },
                         // (A failed write keeps the data in memory.)
                         Err((data, _)) => State::Mem(Seg::loaded(data, &mem)),
@@ -144,7 +125,7 @@ impl Seg {
                         *st = State::Pending { store, p, mem };
                         return Ok(Bytes::Owned(copy));
                     }
-                    *st = match p.settle() {
+                    *st = match p.settle::<Vec<u8>>() {
                         Ok(r) => State::Disk { store, r, mem },
                         Err((data, _)) => State::Mem(Seg::loaded(data, &mem)),
                     };
@@ -172,9 +153,8 @@ impl Seg {
         let State::Mem(s) = &mut *st else { return Spilled::Done };
         let Some(seg) = Arc::get_mut(s) else { return Spilled::Busy };
         let data = std::mem::take(&mut seg.data);
-        let charge = seg.charge.get_mut().take();
-        let mem = charge.mem.clone();
-        *st = State::Pending { store: store.clone(), p: spill.write_async(store, Box::new(ChargedBytes { data, _charge: charge })), mem };
+        let mem = seg.mem.clone();
+        *st = State::Pending { store: store.clone(), p: spill.write_async(store, Box::new(data)), mem };
         Spilled::Now
     }
 
@@ -191,16 +171,6 @@ impl Seg {
             let State::Disk { store, r, mem } = std::mem::replace(&mut *st, State::Empty) else { unreachable!() };
             let p = spill.prefetch(&store, &r);
             *st = State::Fetch { store, r, p, mem };
-        }
-    }
-
-    /// Count the segment's memory (now, or once read back) in `mem`.
-    pub(crate) fn move_to(&self, to: &Arc<Mem>) {
-        let mut st = self.state.lock();
-        match &mut *st {
-            State::Mem(s) => s.charge.lock().move_to(to),
-            State::Pending { mem, .. } | State::Disk { mem, .. } | State::Fetch { mem, .. } => *mem = to.clone(),
-            State::Empty => {}
         }
     }
 }

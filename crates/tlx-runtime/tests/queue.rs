@@ -174,11 +174,11 @@ fn summary(r: &Report<(u32, u32)>, policy: ComparisonPolicy) -> Projection<(u32,
 fn configs() -> Vec<Config> {
     vec![
         Config::default(),
-        Config { kinds: BlockKinds::Raw, seg_bytes: 64, ..Config::default() },
-        Config { kinds: BlockKinds::Xor, seg_bytes: 64, ..Config::default() },
-        Config { kinds: BlockKinds::Xor, seg_bytes: 1000, ..Config::default() },
+        Config { kinds: BlockKinds::Raw, seg_bytes: 64 },
+        Config { kinds: BlockKinds::Xor, seg_bytes: 64 },
+        Config { kinds: BlockKinds::Xor, seg_bytes: 1000 },
         Config { kinds: BlockKinds::Objects, ..Config::default() },
-        Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 8192 },
+        Config { kinds: BlockKinds::Auto, seg_bytes: 4096 },
     ]
 }
 
@@ -255,12 +255,12 @@ fn resumed_search_with_blocks() {
             for trap in [(3, 0), (12, 500), (91, 2)] {
                 let mut tm = Bulges::new(160, None, true);
                 tm.traps = vec![trap];
-                let (r, c) = explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+                let (r, c) = explore_resumable(&tm, &opts, from.take(), true);
                 assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{trap:?}");
                 from = Some(c.expect("resume point"));
             }
             let m = Bulges::new(160, None, true);
-            let (r, c) = explore_resumable(&m, &opts, from, None);
+            let (r, c) = explore_resumable(&m, &opts, from, false);
             assert!(c.is_none());
             assert_eq!(summary(&r, EXACT), want, "{cfg:?} {workers} workers");
         }
@@ -275,7 +275,7 @@ fn resumed_search_with_blocks() {
 /// states compressed.
 #[test]
 fn resumed_search_from_archive() {
-    let mixed = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 };
+    let mixed = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
     for cfg in [mixed, Config { kinds: BlockKinds::Xor, ..Config::default() }, Config::default()] {
         for workers in [1, 4] {
             for bad in [None, Some((61, 5))] {
@@ -285,18 +285,13 @@ fn resumed_search_from_archive() {
                 for trap in [(10, 7), (11, 900), (12, 0), (13, 950), (13, 951), (20, 299), (51, 930)] {
                     let mut tm = Bulges::new(130, bad, true);
                     tm.traps = vec![trap];
-                    let (r, c) = explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+                    let (r, c) = explore_resumable(&tm, &opts, from.take(), true);
                     if !matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped") {
                         // (The trap's level was already expanded.)
                         continue;
                     }
                     let c = c.expect("resume point");
                     assert_eq!(c.words(), WORDS);
-                    // Compressed: a few bytes per state (objects would take
-                    // 24 + 24 bytes each).
-                    if cfg.kinds == BlockKinds::Xor && c.len() > 10_000 {
-                        assert!(c.bytes() < 30 * c.len(), "{} bytes for {} states", c.bytes(), c.len());
-                    }
                     let n = c.len();
                     let mut sampled = 0;
                     assert!(c.sample(100, |w, d| {
@@ -315,7 +310,7 @@ fn resumed_search_from_archive() {
                     from = Some(c);
                 }
                 let m = Bulges::new(130, bad, true);
-                let (r, c) = explore_resumable(&m, &opts, from, None);
+                let (r, c) = explore_resumable(&m, &opts, from, false);
                 assert!(c.is_none());
                 if workers == 1 {
                     assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{cfg:?} bad {bad:?}");
@@ -331,8 +326,7 @@ fn resumed_search_from_archive() {
     }
 }
 
-/// Without disk, the archive is dropped when it exceeds its limit (bytes; counted by
-/// segments, here small): no resume point then.
+/// Without disk, the archive is dropped under `-maxmem` pressure: no resume point then.
 #[test]
 fn archive_over_its_limit() {
     let queue = Config { seg_bytes: 4096, ..Config::default() };
@@ -345,15 +339,16 @@ fn archive_over_its_limit() {
     };
     let mut tm = Bulges::new(130, None, true);
     tm.traps = vec![(51, 930)];
-    let (r, c) = explore_resumable(&tm, &opts, None, Some(1 << 20));
+    let (r, c) = explore_resumable(&tm, &opts, None, true);
     assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"));
-    assert!(c.expect("resume point").bytes() <= 2 << 20);
-    let (r, c) = explore_resumable(&tm, &opts, None, Some(4096));
+    assert!(c.is_some());
+    let tight = Options { maxmem: 1, fp: FpConfig::fixed_mib(32), ..opts };
+    let (r, c) = explore_resumable(&tm, &tight, None, true);
     assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"));
     assert!(c.is_none());
 }
 
-/// Hitting the in-memory archive limit spills, preserving a late resume point.
+/// Hitting `-maxmem` pressure spills the archive, preserving a late resume point.
 #[test]
 fn archive_limit_spills_instead_of_losing_resume() {
     let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "archive-limit");
@@ -362,23 +357,24 @@ fn archive_limit_spills_instead_of_losing_resume() {
         let opts = Options {
             workers,
             check_deadlock: false,
+            maxmem: 1,
+            fp: FpConfig::fixed_mib(32),
             spill: sp.clone(),
             queue: Config { seg_bytes: 4096, ..Config::default() },
             ..Default::default()
         };
         let mut tm = Bulges::new(130, None, true);
         tm.traps = vec![(51, 930)];
-        let (r, c) = explore_resumable(&tm, &opts, None, Some(4096));
+        let (r, c) = explore_resumable(&tm, &opts, None, true);
         assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"));
-        let c = c.expect("limit must preserve the resume archive on disk");
-        // Auto mode and an unlimited memory budget: only the explicit archive
-        // limit triggers spilling. Writes are asynchronous, so wait before
-        // checking their counters (a retained archive can still be pending).
+        let c = c.expect("pressure must preserve the resume archive on disk");
+        // Writes are asynchronous, so wait before checking their counters (a
+        // retained archive can still be pending).
         sp.wait_for_writes();
         assert!(sp.counters().written > 0);
         let plain = Bulges::new(130, None, true);
-        let want = explore(&plain, &opts);
-        let (got, _) = explore_resumable(&plain, &opts, Some(c), None);
+        let want = explore(&plain, &Options { workers, check_deadlock: false, ..Default::default() });
+        let (got, _) = explore_resumable(&plain, &opts, Some(c), false);
         assert_eq!(summary(&got, if workers == 1 { EXACT } else { PARALLEL }), summary(&want, if workers == 1 { EXACT } else { PARALLEL }));
         // Resuming drops archive segments, but the writer may still own their
         // stores. Drain its requests before checking errors and cleanup.
@@ -397,11 +393,9 @@ use tlx_testkit::toy::canon;
 #[test]
 fn resumed_search_records_the_behavior_graph() {
     let live = |coded: bool| Bulges { live: true, ..Bulges::new(130, None, coded) };
-    for cfg in [
-        Config::default(),
-        Config { kinds: BlockKinds::Objects, ..Config::default() },
-        Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 },
-    ] {
+    for cfg in
+        [Config::default(), Config { kinds: BlockKinds::Objects, ..Config::default() }, Config { kinds: BlockKinds::Auto, seg_bytes: 4096 }]
+    {
         for workers in [1, 4] {
             let opts = Options { workers, check_deadlock: false, queue: cfg, ..Default::default() };
             let want = explore(&live(true), &opts);
@@ -416,14 +410,14 @@ fn resumed_search_records_the_behavior_graph() {
                 } else {
                     tm.traps = vec![trap];
                 }
-                let (r, c) = explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+                let (r, c) = explore_resumable(&tm, &opts, from.take(), true);
                 assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{trap:?} {:?}", r.outcome);
                 assert!(r.live_graph.is_none());
                 from = Some(c.expect("resume point"));
                 stops += 1;
             }
             assert_eq!(stops, 4);
-            let (r, c) = explore_resumable(&live(true), &opts, from, None);
+            let (r, c) = explore_resumable(&live(true), &opts, from, false);
             assert!(c.is_none());
             assert_eq!((r.stats.distinct, r.stats.generated), (want.stats.distinct, want.stats.generated));
             let got = canon(r.live_graph.as_ref().and_then(|g| g.as_ref().ok()).expect("recorded graph of the resumed search"));
@@ -447,9 +441,9 @@ fn spill(scratch: &TempDir, name: &str, mode: SpillMode, f: impl FnOnce(&mut Spi
 /// memory).
 fn spill_configs() -> Vec<Config> {
     vec![
-        Config { kinds: BlockKinds::Xor, seg_bytes: 600, ..Config::default() },
-        Config { kinds: BlockKinds::Raw, seg_bytes: 1000, ..Config::default() },
-        Config { kinds: BlockKinds::Auto, seg_bytes: 1000, compress_above: 8192 },
+        Config { kinds: BlockKinds::Xor, seg_bytes: 600 },
+        Config { kinds: BlockKinds::Raw, seg_bytes: 1000 },
+        Config { kinds: BlockKinds::Auto, seg_bytes: 1000 },
     ]
 }
 
@@ -560,10 +554,7 @@ fn queue_spill_errors_stop_the_search() {
 #[test]
 fn resumed_search_from_spilled_archive() {
     let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "archive");
-    for cfg in [
-        Config { kinds: BlockKinds::Xor, seg_bytes: 4096, ..Config::default() },
-        Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 },
-    ] {
+    for cfg in [Config { kinds: BlockKinds::Xor, seg_bytes: 4096 }, Config { kinds: BlockKinds::Auto, seg_bytes: 4096 }] {
         for workers in [1, 4] {
             for bad in [None, Some((61, 5))] {
                 let opts = Options { workers, check_deadlock: false, queue: cfg, ..Default::default() };
@@ -575,16 +566,12 @@ fn resumed_search_from_spilled_archive() {
                 for trap in [(10, 7), (12, 0), (13, 951), (20, 299), (51, 930)] {
                     let mut tm = Bulges::new(130, bad, true);
                     tm.traps = vec![trap];
-                    let (r, c) = explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+                    let (r, c) = explore_resumable(&tm, &opts, from.take(), true);
                     if !matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped") {
                         continue;
                     }
                     let c = c.expect("resume point");
                     let n = c.len();
-                    // (On disk: little in memory.)
-                    if n > 20_000 {
-                        assert!(c.bytes() < 4 * n, "{} bytes for {n} states", c.bytes());
-                    }
                     assert!(c.sample(100, |w, d| w.len() == WORDS && d >= 1));
                     let c = c
                         .transcode(3, WORDS, |w, _, out| {
@@ -598,7 +585,7 @@ fn resumed_search_from_spilled_archive() {
                 }
                 assert!(resumed >= 3);
                 let m = Bulges::new(130, bad, true);
-                let (r, c) = explore_resumable(&m, &opts, from, None);
+                let (r, c) = explore_resumable(&m, &opts, from, false);
                 assert!(c.is_none());
                 if workers == 1 {
                     assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{cfg:?} bad {bad:?}");
@@ -613,6 +600,7 @@ fn resumed_search_from_spilled_archive() {
                 drop(r);
                 sp.wait_for_writes();
                 sp.wait_for_reads();
+                assert!(sp.counters().written > 0);
                 assert!(sp.dir().is_none(), "the spill files are gone with the search");
             }
         }
@@ -624,7 +612,7 @@ fn resumed_search_from_spilled_archive() {
 fn spilled_archive_records_the_behavior_graph() {
     let scratch = tlx_testkit::toy::spill_dir("tlx-queue-spill", "live");
     let live = |coded: bool| Bulges { live: true, ..Bulges::new(130, None, coded) };
-    let queue = Config { kinds: BlockKinds::Auto, seg_bytes: 4096, compress_above: 20_000 };
+    let queue = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
     for workers in [1, 4] {
         let opts = Options { workers, check_deadlock: false, queue, ..Default::default() };
         let want = explore(&live(true), &opts);
@@ -635,11 +623,11 @@ fn spilled_archive_records_the_behavior_graph() {
         for trap in [(12, 500), (51, 930)] {
             let mut tm = live(true);
             tm.traps = vec![trap];
-            let (r, c) = explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+            let (r, c) = explore_resumable(&tm, &opts, from.take(), true);
             assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{trap:?} {:?}", r.outcome);
             from = Some(c.expect("resume point"));
         }
-        let (r, _) = explore_resumable(&live(true), &opts, from, None);
+        let (r, _) = explore_resumable(&live(true), &opts, from, false);
         assert_eq!((r.stats.distinct, r.stats.generated), (want.stats.distinct, want.stats.generated));
         let got = canon(r.live_graph.as_ref().and_then(|g| g.as_ref().ok()).expect("recorded graph of the resumed search"));
         assert!(got == want_graph, "{workers} workers: graphs differ");

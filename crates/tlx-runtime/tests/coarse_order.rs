@@ -173,12 +173,12 @@ fn resumed_search_keeps_bfs_representatives() {
         let mut from = None;
         for trap in [(2, 1, 0), (5, 3, 2), (9, 7, 4)].map(representative) {
             let tm = Hidden { trap: Some(trap), ..Hidden::new(14, 3000) };
-            let (r, c) = explore_resumable(&tm, &opts(workers), from.take(), Some(usize::MAX));
+            let (r, c) = explore_resumable(&tm, &opts(workers), from.take(), true);
             let Outcome::Error(e) = &r.outcome else { panic!("trap {trap:?} not reached: {:?}", r.outcome) };
             assert_eq!(e.message, "trapped");
             from = Some(c.expect("resume point").try_map(2, Ok::<_, ()>).unwrap());
         }
-        let (r, c) = explore_resumable(&m, &opts(workers), from, None);
+        let (r, c) = explore_resumable(&m, &opts(workers), from, false);
         assert!(c.is_none());
         assert_eq!(summary(&r), want, "{workers} workers");
     }
@@ -468,7 +468,7 @@ mod resolve_lifecycle {
         m: &CoarseModel,
         workers: usize,
         from: Option<ResumePoint<State>>,
-        retain: Option<usize>,
+        retain: bool,
     ) -> (Report<State>, Option<ResumePoint<State>>) {
         explore_resumable(m, &model_opts(workers), from, retain)
     }
@@ -497,20 +497,20 @@ fn multi_worker_view_resolve_resume_and_solo_modes() {
         let mut trapped = CoarseModel::new(10, 10, spin);
         trapped.trap_inv = Some(trap);
 
-        // 1. Resumable run (`retain = Some`): Order::current stays intact across
+        // 1. Resumable run (`retain = true`): Order::current stays intact across
         //    resolve_kept so keep_resume builds a valid ResumePoint.
-        let (r1, resume) = run_resumable(&trapped, 4, None, Some(usize::MAX));
+        let (r1, resume) = run_resumable(&trapped, 4, None, true);
         assert!(matches!(&r1.outcome, Outcome::Error(e) if e.is_layout_miss()), "spin={spin}: {:?}", r1.outcome);
         let rp = resume.expect("layout miss inside resolve_kept must produce a ResumePoint");
 
         let resumed_model = CoarseModel::new(10, 10, spin);
-        let (r2, none) = run_resumable(&resumed_model, 4, Some(rp), None);
+        let (r2, none) = run_resumable(&resumed_model, 4, Some(rp), false);
         assert!(none.is_none());
         assert_same_stats(&r2, &baseline, &format!("resumed spin={spin}"));
 
-        // 2. Non-resumable run (`retain = None`): Order::current was released
+        // 2. Non-resumable run (`retain = false`): Order::current was released
         //    early after expand_level; error in resolve_kept stops cleanly.
-        let (r3, no_resume) = run_resumable(&trapped, 4, None, None);
+        let (r3, no_resume) = run_resumable(&trapped, 4, None, false);
         assert!(matches!(&r3.outcome, Outcome::Error(e) if e.is_layout_miss()), "spin={spin}: {:?}", r3.outcome);
         assert!(no_resume.is_none());
     }
@@ -589,14 +589,14 @@ fn failed_ordered_resume_returns_error_without_panicking() {
         .expect("reachable representative at (35, 35)");
     let mut trapped = CoarseModel::new(40, 40, 0);
     trapped.trap_inv = Some(trap);
-    let (r1, resume) = run_resumable(&trapped, 4, None, Some(usize::MAX));
+    let (r1, resume) = run_resumable(&trapped, 4, None, true);
     assert!(matches!(&r1.outcome, Outcome::Error(e) if e.is_layout_miss()));
     let rp = resume.expect("resume point");
     assert!(rp.len() > 1000, "need > 922 archived states to overflow fixed(0), got {}", rp.len());
 
     let plain = CoarseModel::new(40, 40, 0);
     let tiny = Options { workers: 4, fp: FpConfig::fixed(0), check_deadlock: false, ..Default::default() };
-    let (r2, none) = explore_resumable(&plain, &tiny, Some(rp), None);
+    let (r2, none) = explore_resumable(&plain, &tiny, Some(rp), false);
     assert!(none.is_none());
     assert!(matches!(r2.outcome, Outcome::FpSetFull { .. }), "expected FpSetFull, got {:?}", r2.outcome);
 }
@@ -750,12 +750,12 @@ fn equivariant_coarse_model_skips_order_and_preserves_replay_and_coverage() {
     // Layout-miss resume without Order preserves exact counts and depth.
     let mut trapped = EquivSymModel::new(14, 400);
     trapped.trap_sum = Some(7);
-    let (r1, rp) = explore_resumable(&trapped, &opts(4), None, Some(usize::MAX));
+    let (r1, rp) = explore_resumable(&trapped, &opts(4), None, true);
     assert!(matches!(&r1.outcome, Outcome::Error(e) if e.is_layout_miss()));
     let rp = rp.expect("layout miss must return ResumePoint");
     let plain = EquivSymModel::new(14, 400);
     let want = explore(&plain, &opts(1));
-    let (r2, none) = explore_resumable(&plain, &opts(4), Some(rp), None);
+    let (r2, none) = explore_resumable(&plain, &opts(4), Some(rp), false);
     assert!(none.is_none());
     assert_eq!(r2.outcome, Outcome::Ok);
     assert_eq!(r2.stats.distinct, want.stats.distinct);

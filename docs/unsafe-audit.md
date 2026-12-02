@@ -439,7 +439,7 @@ by the native tests only.
   modules (file-backed stores, directory commits, checkpoint sorting), `a_corrupt_page_of_a_run_is_detected`,
   `pressure_drains_idle_queue_segments`, `first_rotation_at_slot_limit_drains_idle_queue_segments`,
   `relieve_requests_drop_old_while_frontier_spills`, `encoded_candidates_roundtrip`,
-  `pending_and_failed_writes_stay_charged_in_queue_mem`, `drained_non_aligned_queue_levels_reclaim_quota`,
+  `pending_and_failed_writes_track_in_flight_and_preserve_data`, `drained_non_aligned_queue_levels_reclaim_quota`,
   `overlapping_levels_reuse_quota_across_rotations`, `rotating_to_disk_matches_a_hash_set`,
   `sections_rebuild_the_set`, `rotating_without_the_old_table`, `a_large_table_written_in_ranges`,
   `a_failed_rotation_leaves_the_set_full`, `concurrent_inserts_while_rotating`,

@@ -89,12 +89,6 @@ impl<M: Model> Shared<'_, M> {
                     others = self.budget.used().saturating_sub(old);
                 }
                 if self.relieve_archive() {
-                    // (Written out by the workers after the safepoint; a
-                    // dropped archive frees nothing that the blocks kept
-                    // for the liveness edges of a resumed search share.)
-                    if self.frontier.archive_spilling() || self.live_pre.lock().is_empty() {
-                        others = others.saturating_sub(self.frontier.archive_mem().bytes());
-                    }
                     self.budget.reach(Stage::Archive);
                 }
                 if peak > room(others) {
@@ -106,9 +100,7 @@ impl<M: Model> Shared<'_, M> {
                     self.frontier.squeeze(true);
                     self.spill_candidates();
                     self.budget.reach(Stage::Frontier);
-                    if self.spill_frontier() {
-                        others = others.saturating_sub(self.frontier.queue_mem().bytes());
-                    }
+                    let _ = self.spill_frontier();
                 }
                 if peak > room(others) {
                     let fit = seen.grow_fit_slots(room(others), parts);
@@ -483,12 +475,12 @@ mod tests {
             let opts = Options {
                 workers: 1,
                 maxmem: 1,
-                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw, compress_above: 0 },
+                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw },
                 fp: FpConfig::growing(4096).with_initial(1024),
                 spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
                 ..Default::default()
             };
-            let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+            let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
             let shared = &r.shared;
             {
                 let mut local = shared.frontier.local(0, false);
@@ -502,7 +494,7 @@ mod tests {
                 }
                 assert_eq!(count, 400);
             }
-            assert!(shared.frontier.queue_mem().bytes() > 0, "idle buffers remain charged");
+            assert!(shared.frontier.queue_mem().pooled_len() > 0, "idle buffers remain pooled");
             if growth {
                 let mut probes = 0;
                 for fp in 1..=shared.seen.slots() as u64 {
@@ -516,7 +508,7 @@ mod tests {
             } else {
                 shared.relieve();
             }
-            assert_eq!(shared.frontier.queue_mem().bytes(), 0, "growth={growth}");
+            assert_eq!(shared.frontier.queue_mem().pooled_len(), 0, "growth={growth}");
         }
     }
 
@@ -527,12 +519,12 @@ mod tests {
             let opts = Options {
                 workers: 1,
                 maxmem,
-                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw, compress_above: 0 },
+                queue: crate::queue::Config { seg_bytes: 4096, kinds: crate::queue::BlockKinds::Raw },
                 fp: FpConfig::growing(1024).with_initial(1024),
                 spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
                 ..Default::default()
             };
-            let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+            let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
             let shared = &r.shared;
             {
                 let mut local = shared.frontier.local(0, false);
@@ -542,7 +534,7 @@ mod tests {
                 local.advance();
                 while local.pop().is_some() {}
             }
-            assert!(shared.frontier.queue_mem().bytes() > 0);
+            assert!(shared.frontier.queue_mem().pooled_len() > 0);
             let mut probes = 0;
             for fp in 1..=shared.seen.slots() as u64 {
                 if shared.seen.at_high() {
@@ -556,7 +548,7 @@ mod tests {
             shared.budget.sample();
             shared.grow_seen(None);
             assert!(shared.seen.spilling(), "the slot limit triggers the first rotation");
-            assert_eq!(shared.frontier.queue_mem().bytes(), 0);
+            assert_eq!(shared.frontier.queue_mem().pooled_len(), 0);
             drop(r);
             opts.spill.wait_for_writes();
             opts.spill.wait_for_reads();
@@ -594,7 +586,7 @@ mod tests {
             spill: Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir.child_path("spill")), ..Default::default() }),
             ..Default::default()
         };
-        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
         let shared = &r.shared;
         assert!(shared.frontier.queue_spilling());
         shared.rotate_seen(None, 1);
@@ -632,7 +624,7 @@ mod tests {
             spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
             ..Default::default()
         };
-        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
         assert!(shrinker.0.load(Ordering::Relaxed) >= 2, "Stage 1 cache shrinker should run across ticks");
         assert!(r.shared.budget.stage() >= Stage::Frontier, "expected Stage::Frontier, got {:?}", r.shared.budget.stage());
     }
@@ -667,7 +659,7 @@ mod tests {
             spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
             ..Default::default()
         };
-        let r = run::prepare(&DummyModel, &opts, &Start::Init, None, None, Instant::now());
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
         let shared = &r.shared;
         // Inject logical allocation exceeding the physical ceiling while actual
         // OS RSS stays at this tiny unit test's footprint.

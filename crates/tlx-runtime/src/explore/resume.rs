@@ -25,7 +25,7 @@ use super::{fp_set_full, ContinuedRecord, ContinuedViolation, InitResult, Outcom
 use crate::io::{IoError, Spill};
 use crate::model::{Model, ModelError};
 use crate::queue::codec::XorPrev;
-use crate::queue::{Block, Mem, Queue, SegCache};
+use crate::queue::{Block, Queue, SegCache};
 use tlx_base::par::{Abort, Pool, Stack};
 
 /// A search stopped by a failure, rolled back to the start of the level at
@@ -41,8 +41,7 @@ pub struct ResumePoint<S> {
     archive: Vec<Vec<Block<S>>>,
     /// The words of the encoded states of the archive (0: objects).
     words: usize,
-    /// The archive's memory account and segment size.
-    mem: Arc<Mem>,
+    /// The archive's segment size.
     seg_bytes: usize,
     /// The trace logs of the stopped search (per worker).
     logs: Vec<TraceLog>,
@@ -134,16 +133,6 @@ impl<S> ResumePoint<S> {
         self.len() == 0
     }
 
-    /// The memory of the archive (bytes).
-    pub fn bytes(&self) -> usize {
-        self.mem.bytes()
-    }
-
-    /// The archive's memory account (the resumed search's archive counts there too).
-    pub(super) fn mem(&self) -> Arc<Mem> {
-        self.mem.clone()
-    }
-
     /// The words of the encoded states (0: the states are objects).
     pub fn words(&self) -> usize {
         self.words
@@ -186,7 +175,7 @@ impl<S> ResumePoint<S> {
     where
         S: Send,
     {
-        let ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued } = self;
+        let ResumePoint { archive, words, seg_bytes, logs, level, base, rolled_back, positions, spill, continued } = self;
         let archive = parallel_map(archive, threads, |abort, blocks| {
             let mut out = Vec::with_capacity(blocks.len());
             for b in blocks {
@@ -215,7 +204,7 @@ impl<S> ResumePoint<S> {
                 })
             })
             .collect::<Result<Vec<_>, E>>()?;
-        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
+        Ok(ResumePoint { archive, words, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
     }
 
     /// Re-encode every encoded state with `f(words, depth, out)`, which
@@ -232,13 +221,11 @@ impl<S> ResumePoint<S> {
     where
         S: Send,
     {
-        let ResumePoint { archive, words: old_words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, mut continued } =
-            self;
+        let ResumePoint { archive, words: old_words, seg_bytes, logs, level, base, rolled_back, positions, spill, mut continued } = self;
         let f = &f;
-        let m = &mem;
         let sp = spill.as_ref();
         let archive = parallel_map(archive, threads, |abort, blocks| {
-            let mut q: Queue<'_, S> = Queue::archive(None, words, seg_bytes, m.clone());
+            let mut q: Queue<'_, S> = Queue::archive(None, words, seg_bytes);
             if let Some(sp) = sp {
                 // (The re-encoded archive goes to disk as it is written.)
                 q = q.with_spill(sp, "archive");
@@ -280,7 +267,7 @@ impl<S> ResumePoint<S> {
                 *fp = new_fp;
             }
         }
-        Ok(ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
+        Ok(ResumePoint { archive, words, seg_bytes, logs, level, base, rolled_back, positions, spill, continued })
     }
 }
 
@@ -317,19 +304,17 @@ fn parallel_map<A: Send, B: Send, E: Send>(
 }
 
 /// Whether workers archive the states they are done with (see
-/// `ResumePoint`): keep at most `max` bytes in memory, spilling beyond it
-/// (or dropping the archive if disk is unavailable).
+/// `ResumePoint`), until `-maxmem` pressure spills or drops the archive.
 pub(super) struct Retention {
     pub(super) on: bool,
-    pub(super) max: usize,
     /// Set when the archive was dropped.
     off: AtomicBool,
 }
 
 impl Retention {
-    /// Archiving up to `max` bytes, if given.
-    pub(super) fn new(max: Option<usize>) -> Retention {
-        Retention { on: max.is_some(), max: max.unwrap_or(0), off: AtomicBool::new(false) }
+    /// Archive expanded states when `on` is true.
+    pub(super) fn new(on: bool) -> Retention {
+        Retention { on, off: AtomicBool::new(false) }
     }
 
     /// Whether the archive was dropped.
@@ -352,16 +337,9 @@ impl<M: Model> WorkerState<'_, '_, M> {
         self.local.retire(task);
     }
 
-    /// Stop archiving if the archive is over its limit or was dropped.
+    /// Stop archiving if the archive was dropped.
     pub(super) fn check_archive(&mut self) {
-        if !self.local.archiving() {
-            return;
-        }
-        let shared = self.shared;
-        if !shared.frontier.archive_spilling() && shared.frontier.archive_mem().bytes() > shared.retention.max {
-            shared.relieve_archive();
-        }
-        if shared.retention.off() {
+        if self.local.archiving() && self.shared.retention.off() {
             self.local.stop_archiving();
         }
     }
@@ -388,7 +366,6 @@ pub(super) fn resume_point<S>(
     base_coverage: &[u64],
     logs: Vec<TraceLog>,
     outs: Vec<WorkerOut<S>>,
-    mem: Arc<Mem>,
     words: usize,
     seg_bytes: usize,
     positions: Option<Arc<Positions>>,
@@ -423,7 +400,7 @@ pub(super) fn resume_point<S>(
         outdegree,
         coverage,
     };
-    ResumePoint { archive, words, mem, seg_bytes, logs, level, base, rolled_back, positions, spill, continued }
+    ResumePoint { archive, words, seg_bytes, logs, level, base, rolled_back, positions, spill, continued }
 }
 
 /// Resume from `c`: its states are distinct; those of its last level go to

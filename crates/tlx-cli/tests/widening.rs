@@ -54,7 +54,7 @@ fn growing_strings_converge() {
     );
     // A small pre-run: s, x and y miss (s at most twice), in the default
     // number of restarts; resumed or started over.
-    for env in [&[("TLX_PRERUN", "50")][..], &[("TLX_PRERUN", "50"), ("TLX_RETAIN_MB", "0")]] {
+    for env in [&[("TLX_PRERUN", "50")][..], &[("TLX_PRERUN", "50"), ("TLX_ARCHIVE", "0")]] {
         let (code, out) = run(&dir, &["-compile"], env);
         assert_eq!((code, counts(&out)), (0, counts(&plain)), "{env:?}:\n{out}");
         assert!((1..=6).contains(&misses(&out)), "{env:?}: too many layout misses:\n{out}");
@@ -63,13 +63,14 @@ fn growing_strings_converge() {
 }
 
 #[test]
-fn stats_report_scratch_restarts_and_budget_derived_archive_limit() {
+fn stats_report_scratch_restarts_and_archive_retention() {
     let dir = spec_dir("stats-archive", SPEC);
     let (code, out) = run(&dir, &["-compile", "-stats", "json", "-maxmem", "256"], &[("TLX_PRERUN", "50")]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("archive memory limit (-maxmem / 4)"), "{out}");
-    assert!(out.contains("67108864"), "{out}");
-    let (code, out) = run(&dir, &["-compile", "-stats", "json"], &[("TLX_PRERUN", "50"), ("TLX_RETAIN_MB", "0")]);
+    assert!(out.contains("archive retention"), "{out}");
+    assert!(out.contains("resumed searches"), "{out}");
+    assert!(!out.contains("restarts from scratch"), "{out}");
+    let (code, out) = run(&dir, &["-compile", "-stats", "json"], &[("TLX_PRERUN", "50"), ("TLX_ARCHIVE", "0")]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("states repeated from scratch"), "{out}");
     assert!(out.contains("restarts from scratch"), "{out}");
@@ -88,7 +89,7 @@ Next == /\ \/ x < 500 /\ x' = x + 1 /\ y' = y
 ====
 "#;
     let dir = spec_dir("archive-loss", spec);
-    let (code, out) = run(&dir, &["-compile", "-spill", "off", "-stats", "json"], &[("TLX_PRERUN", "50"), ("TLX_RETAIN_MB", "1")]);
+    let (code, out) = run(&dir, &["-compile", "-maxmem", "1", "-fpmem", "16", "-spill", "off", "-stats", "json"], &[("TLX_PRERUN", "50")]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         counts(&out),
@@ -106,8 +107,8 @@ fn miss_after_last_restart_continues_with_dynamic_values() {
     let dir = spec_dir("fallback", SPEC);
     let (_, plain) = run(&dir, &[], &[]);
     for n in ["0", "1"] {
-        for retain in ["1024", "0"] {
-            let env = [("TLX_PRERUN", "50"), ("TLX_MAX_RESTARTS", n), ("TLX_RETAIN_MB", retain)];
+        for archive in ["1", "0"] {
+            let env = [("TLX_PRERUN", "50"), ("TLX_MAX_RESTARTS", n), ("TLX_ARCHIVE", archive)];
             let (code, out) = run(&dir, &["-compile"], &env);
             assert_eq!((code, counts(&out)), (0, counts(&plain)), "{env:?}:\n{out}");
             assert!(out.contains(&format!("after {n} restarts; continuing with dynamic values")), "{env:?}:\n{out}");

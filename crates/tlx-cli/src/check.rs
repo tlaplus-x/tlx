@@ -67,7 +67,6 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
             a.includes.extend(env.path);
             a.classpath.extend(env.classpath);
             a.queue = env.queue;
-            a.queue_compress_given = env.queue_compress_given;
             a.maxmem = a.maxmem.or(env.maxmem);
             a.fp_table_min = env.fp_table_min;
             a.fp_spill_slots = env.fp_spill_slots;
@@ -353,7 +352,7 @@ fn explore_dumping<M: Tier>(
     recover: Option<&tlx_runtime::Recovery>,
 ) -> Report<M::State> {
     if let Some(r) = recover {
-        return tlx_runtime::explore_from(m, opts, tlx_runtime::Start::Recover(r), None).0;
+        return tlx_runtime::explore_from(m, opts, tlx_runtime::Start::Recover(r), false).0;
     }
     let Some((path, o)) = dump else { return explore(m, opts) };
     let o = tlx_runtime::DumpOptions { reduced: out::reduced(), ..*o };

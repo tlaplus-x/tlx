@@ -8,9 +8,9 @@
 //! own list first, then from the others' (`Queue::claim`). With one worker
 //! the order is the exact FIFO order.
 //!
-//! Blocks hold objects (`Task`s), unless the model has a `StateCodec`:
-//! then, once the queue holds more than `Config::compress_above` bytes,
-//! writers produce XOR-varint compressed blocks (`codec`): byte ranges of
+//! Blocks hold objects (`Task`s), unless the model has a `StateCodec` and
+//! memory pressure turns on compression (`Queue::squeeze`):
+//! then writers produce XOR-varint compressed blocks (`codec`): byte ranges of
 //! 1 MiB *segments* written by one worker, which decode on their own.
 //! Fixed-size raw encoded blocks exist too (`BlockKinds::Raw`): they are
 //! slower than objects, which need no copy, so they are not used by
@@ -43,7 +43,7 @@ mod reader;
 mod seg;
 mod writer;
 
-pub(crate) use self::block::{Block, Charge, Mem, SegCache, Segment, StateRef, Task, BLOCK};
+pub(crate) use self::block::{Block, Mem, SegCache, Segment, StateRef, Task, BLOCK};
 pub(crate) use self::reader::Reader;
 pub(crate) use self::writer::Writer;
 
@@ -122,9 +122,8 @@ pub trait StateCodec<S>: Sync {
 /// Which kinds of blocks writers produce for a model with a codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKinds {
-    /// Blocks of objects while the queue holds at most
-    /// `Config::compress_above` bytes, XOR-varint ones beyond (until it
-    /// holds less than half of that).
+    /// Blocks of objects by default, switching to XOR-varint blocks while
+    /// memory pressure is active (`Queue::squeeze`).
     Auto,
     /// Raw encoded blocks only.
     Raw,
@@ -134,23 +133,17 @@ pub enum BlockKinds {
     Objects,
 }
 
-/// Queue parameters (testing knobs: `TLX_SEG_BYTES`,
-/// `TLX_QUEUE_COMPRESS_MB`, read by the CLI).
+/// Queue parameters (testing knob: `TLX_SEG_BYTES`, read by the CLI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Segment size in bytes (default 1 MiB).
     pub seg_bytes: usize,
     pub kinds: BlockKinds,
-    /// `BlockKinds::Auto`: the queue size (bytes) above which blocks are
-    /// compressed (default 64 MiB; the CLI derives it from the memory
-    /// budget, see `crate::mem`). Under memory pressure blocks are
-    /// compressed whatever the size (`Queue::squeeze`).
-    pub compress_above: usize,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { seg_bytes: 1 << 20, kinds: BlockKinds::Auto, compress_above: 64 << 20 }
+        Config { seg_bytes: 1 << 20, kinds: BlockKinds::Auto }
     }
 }
 
@@ -251,14 +244,13 @@ impl<'c, S> Queue<'c, S> {
     }
 
     /// An archive (docs/scale.md §6) of states of `words` words (encoded
-    /// with `codec` if given), its memory counted in `mem`: its writers
-    /// write XOR-varint blocks if the states are encoded (`codec` or
-    /// `words > 0`), objects otherwise. (Not a queue: only its writers are
-    /// used.)
-    pub(crate) fn archive(codec: Option<&'c dyn StateCodec<S>>, words: usize, seg_bytes: usize, mem: Arc<Mem>) -> Queue<'c, S> {
+    /// with `codec` if given): its writers write XOR-varint blocks if the
+    /// states are encoded (`codec` or `words > 0`), objects otherwise. (Not a
+    /// queue: only its writers are used.)
+    pub(crate) fn archive(codec: Option<&'c dyn StateCodec<S>>, words: usize, seg_bytes: usize) -> Queue<'c, S> {
         let kinds = if codec.is_some() || words > 0 { BlockKinds::Xor } else { BlockKinds::Objects };
-        let cfg = Config { seg_bytes, kinds, compress_above: 0 };
-        Queue::with(codec, words, cfg, mem, Vec::new(), 0)
+        let cfg = Config { seg_bytes, kinds };
+        Queue::with(codec, words, cfg, Mem::new(seg_bytes, false), Vec::new(), 0)
     }
 
     fn with(
@@ -313,13 +305,8 @@ impl<'c, S> Queue<'c, S> {
         XorPrev::new(self.words)
     }
 
-    /// The memory of the blocks.
+    /// The segment buffer pool of this queue.
     pub(crate) fn mem(&self) -> &Mem {
-        &self.mem
-    }
-
-    /// The memory account of the blocks.
-    pub(crate) fn mem_arc(&self) -> &Arc<Mem> {
         &self.mem
     }
 
@@ -507,7 +494,7 @@ impl<'c, S> Queue<'c, S> {
     /// The blocks of `w` so far, closing the open ones (`w` goes on
     /// writing new blocks after them).
     pub(crate) fn blocks<'w>(&self, w: &'w mut Writer<S>) -> &'w [Block<S>] {
-        w.close_objects(self);
+        w.close_objects();
         w.close_block();
         w.freeze(self);
         &w.blocks

@@ -452,8 +452,8 @@ The compiled tier is the default; `-compile` names it explicitly.
    level that failed**. Visited states are kept in a compressed archive and re-encoded for the new
    layout; the trace log is only rewritten with new fingerprints. The archive goes to disk when
    the memory budget is exceeded. The search starts over from scratch if re-encoding is expected to
-   be slower than searching again, if the in-memory part of the archive exceeds `TLX_RETAIN_MB`, or
-   if it exceeds the memory budget under `-spill off`. At most 16 restarts happen; at the last one
+   be slower than searching again, if archiving was disabled (`TLX_ARCHIVE=0`), or if the archive is
+   dropped under `-maxmem` pressure with `-spill off`. At most 16 restarts happen; at the last one
    the variable becomes dynamic (`Dyn`, which holds any value). Counts, depth and counterexamples
    equal those of an uninterrupted search.
 
@@ -515,7 +515,7 @@ compile: native code (-O2) ready after 0.60s
 ### 5.5 Environment variables
 
 Tuning and debugging variables (pre-run budget `TLX_PRERUN` / `TLX_PRERUN_MS`, resumption
-`TLX_RETAIN_MB`, native-code tiering `TLX_JIT`, cross-checking `TLX_PARANOID`, diagnostics
+`TLX_ARCHIVE`, native-code tiering `TLX_JIT`, cross-checking `TLX_PARANOID`, diagnostics
 `TLX_COVERAGE` / `TLX_CGEN_DEBUG` / `TLX_IR_DUMP`, ...) are not needed for normal use. Defaults and
 meanings are in the environment variable table of [configuration.md](configuration.md).
 
@@ -1087,8 +1087,8 @@ whose state space is too small to be worth it.
 The pre-run did not reach states deep enough, and the value range of a variable (a counter, a
 sequence length, a set size) grew later. A few misses only cost a little time (usually the search
 resumes without starting over). With many misses enlarge the pre-run:
-`TLX_PRERUN=200000 TLX_PRERUN_MS=5000`; with enough memory also raise `TLX_RETAIN_MB` so large
-models can resume instead of restarting. `TLX_COVERAGE=1` shows the shape before and after each
+`TLX_PRERUN=200000 TLX_PRERUN_MS=5000`; with enough memory also raise `-maxmem` so large
+models keep their resume archive in RAM. `TLX_COVERAGE=1` shows the shape before and after each
 widening.
 
 **Compiled mode is not much faster than the interpreter.**

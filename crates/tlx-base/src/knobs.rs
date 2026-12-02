@@ -182,7 +182,7 @@ pub static KNOBS: &[Knob] = &[
     num("TLX_PRERUN_MS", D, COMPILE, 1000, "a number of milliseconds", "-compile: time budget of the pre-run"),
     num("TLX_PRERUN_SETTLE", D, COMPILE, 2000, "a number of states", "-compile: end the pre-run once N states (and twice as many as before), or N/4 states for at least 50 ms of CPU time (and twice the CPU time before), fit the layout chosen so far (0: never)"),
     flag_on("TLX_PRERUN_REUSE", D, COMPILE, "-compile: a pre-run that is the search (it may create strings) and explores the whole state space gives the run's result (off with TLX_PARANOID)"),
-    opt_num("TLX_RETAIN_MB", D, COMPILE, "a number of MiB", "-compile: archive memory limit (default -maxmem / 4, 1024 MiB without a budget); spill beyond it (0: always start over)"),
+    flag_on("TLX_ARCHIVE", D, COMPILE, "-compile: retain expanded states for resuming on layout miss until closed or relieved by -maxmem"),
     opt_num("TLX_MAX_RESTARTS", D, COMPILE, "a number of restarts", "-compile: layout-miss restarts before the rest of the run uses dynamic values (default 16)").no_blank_unset(),
     flag("TLX_COVERAGE", D, COMPILE, "-compile: log typed-IR coverage and widenings"),
     flag("TLX_CGEN_DEBUG", D, COMPILE, "-compile: log why functions are not native"),
@@ -215,7 +215,6 @@ pub static KNOBS: &[Knob] = &[
         .meta("N")
         .blank_unset(),
     // ---- testing: the search and its storage
-    opt_num("TLX_QUEUE_COMPRESS_MB", T, CLI, "a number of MiB", "testing: queue size above which auto compresses (default 64, at most a 16th of -maxmem)"),
     Knob::new("TLX_SEG_BYTES", Kind::OptNum { min: 64 }, T, CLI, "testing: segment size of compressed blocks (default 1048576)")
         .what("a number of bytes, at least 64")
         .meta("N")
@@ -589,6 +588,9 @@ mod tests {
         assert!(!with(&[("TLX_MIXED", "0")], |e| e.flag("TLX_MIXED")));
         assert!(!with(&[("TLX_MIXED", "")], |e| e.flag("TLX_MIXED")));
         assert!(with(&[("TLX_MIXED", "1")], |e| e.flag("TLX_MIXED")));
+        assert!(with(&[], |e| e.flag("TLX_ARCHIVE")));
+        assert!(!with(&[("TLX_ARCHIVE", "0")], |e| e.flag("TLX_ARCHIVE")));
+        assert!(with(&[("TLX_ARCHIVE", "1")], |e| e.flag("TLX_ARCHIVE")));
         // `=0` is off for the switches that used to test only "is set".
         with(&[("TLX_JIT_VERIFY", "0"), ("TLX_JIT_DISASM", "0"), ("TLX_CC_SANITIZE", "0")], |e| {
             assert!(!e.flag("TLX_JIT_VERIFY") && !e.flag("TLX_JIT_DISASM") && !e.flag("TLX_CC_SANITIZE"));
@@ -599,10 +601,10 @@ mod tests {
 
     #[test]
     fn numbers_and_their_errors() {
-        with(&[("TLX_PRERUN", "3"), ("TLX_PRERUN_MS", "1s"), ("TLX_MAX_RESTARTS", "x"), ("TLX_RETAIN_MB", " 7 ")], |e| {
+        with(&[("TLX_PRERUN", "3"), ("TLX_PRERUN_MS", "1s"), ("TLX_MAX_RESTARTS", "x"), ("TLX_FP_SPILL_SLOTS", " 7 ")], |e| {
             assert_eq!(e.num("TLX_PRERUN"), Ok(3));
             assert_eq!(e.num("TLX_PRERUN_SETTLE"), Ok(2000));
-            assert_eq!(e.opt_num("TLX_RETAIN_MB"), Ok(Some(7)));
+            assert_eq!(e.opt_num("TLX_FP_SPILL_SLOTS"), Ok(Some(7)));
             assert_eq!(e.num("TLX_PRERUN_MS").unwrap_err(), "invalid value of TLX_PRERUN_MS: \"1s\" (expected a number of milliseconds)");
             assert_eq!(
                 e.opt_num("TLX_MAX_RESTARTS").unwrap_err(),

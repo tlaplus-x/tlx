@@ -65,7 +65,7 @@ fn mx2_prints_once_after_resume() {
     let (text, resumed) = run(&dir, "MX2", &[("TLX_PRERUN", "1")], &["-compile"]);
     assert!(text.contains("compile: resuming the search"), "no resumed search:\n{text}");
     assert_eq!(resumed, interp, "resumed -compile:\n{text}");
-    let (text, over) = run(&dir, "MX2", &[("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "0")], &["-compile"]);
+    let (text, over) = run(&dir, "MX2", &[("TLX_PRERUN", "1"), ("TLX_ARCHIVE", "0")], &["-compile"]);
     assert!(text.contains("layout miss") && !text.contains("resuming"), "not started over:\n{text}");
     assert_eq!(over, interp, "-compile started over:\n{text}");
     let (text, w4) = run(&dir, "MX2", &[("TLX_PRERUN", "1")], &["-compile", "-workers", "4"]);
@@ -80,7 +80,7 @@ fn registers_continue_after_resume() {
     let dir = spec_dir("RegPrint", REG_PRINT, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     let (_, interp) = run(&dir, "RegPrint", &[], &[]);
     let resumed = run(&dir, "RegPrint", &[("TLX_PRERUN", "1")], &["-compile"]);
-    let over = run(&dir, "RegPrint", &[("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "0")], &["-compile"]);
+    let over = run(&dir, "RegPrint", &[("TLX_PRERUN", "1"), ("TLX_ARCHIVE", "0")], &["-compile"]);
     assert_eq!(interp.len(), 10, "interpreter output:\n{interp:?}");
     assert!(resumed.0.contains("compile: resuming the search"), "no resumed search:\n{}", resumed.0);
     assert_eq!(resumed.1, interp, "resumed -compile:\n{}", resumed.0);
@@ -136,7 +136,7 @@ SimNext == x < 6 /\ IOExec(<<"sh", "-c", "echo r >> runs.log">>).exitValue = 0 /
     let (interp, _) = runs("IoRun.cfg", &[], &[]);
     let (compiled, _) = runs("IoRun.cfg", &["-compile"], &[]);
     let resumed = runs("IoRun.cfg", &["-compile"], &miss);
-    let over = runs("IoRun.cfg", &["-compile"], &[("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "0")]);
+    let over = runs("IoRun.cfg", &["-compile"], &[("TLX_PRERUN", "1"), ("TLX_ARCHIVE", "0")]);
     let sim = ["-simulate", "num=2", "-depth", "10", "-seed", "1"];
     let (sim_interp, _) = runs("IoSim.cfg", &sim, &[]);
     let sim_compiled = runs("IoSim.cfg", &[&["-compile"][..], &sim].concat(), &[("TLX_PRERUN", "1"), ("TLX_PRERUN_MS", "0")]);
@@ -218,12 +218,12 @@ Inv == x = 0 \/ seen = IF x = 1 THEN Original ELSE <<1>>
     let (interp, bytes) = check(&[], &[]);
     assert_eq!(interp.1.len(), 3);
     assert_eq!(bytes, if nd { &b"1\n"[..] } else { &b"[1]"[..] });
-    for (prerun, retain, paranoid) in [("1", "1024", "0"), ("1", "0", "0"), ("1", "1024", "1"), ("2", "1024", "1")] {
+    for (prerun, archive, paranoid) in [("1", "1", "0"), ("1", "0", "0"), ("1", "1", "1"), ("2", "1", "1")] {
         let (compiled, compiled_bytes) =
-            check(&[("TLX_PRERUN", prerun), ("TLX_RETAIN_MB", retain), ("TLX_PARANOID", paranoid)], &["-compile"]);
+            check(&[("TLX_PRERUN", prerun), ("TLX_ARCHIVE", archive), ("TLX_PARANOID", paranoid)], &["-compile"]);
         if prerun == "1" {
             assert!(compiled.0.contains("layout miss"), "no layout miss:\n{}", compiled.0);
-            assert_eq!(compiled.0.contains("compile: resuming the search"), retain != "0", "{}", compiled.0);
+            assert_eq!(compiled.0.contains("compile: resuming the search"), archive != "0", "{}", compiled.0);
         }
         assert_eq!(compiled.1, interp.1, "reads after rollback:\n{}", compiled.0);
         assert_eq!(tlx_testkit::cli::result_lines(&compiled.0), tlx_testkit::cli::result_lines(&interp.0));
@@ -371,12 +371,12 @@ Next == /\ Len(q) < 3
         /\ q' = Append(q, 0)
 ====
 "#;
-    for (prerun, retain) in [("1", "1024"), ("1", "0"), ("2", "1024")] {
+    for (prerun, archive) in [("1", "1"), ("1", "0"), ("2", "1")] {
         let dir = spec_dir("RestoreFailure", spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
         std::fs::write(dir.join("out.json"), "[888]").unwrap();
         let mut cmd = tlx_testkit::tlx!();
         cmd.check("RestoreFailure.tla").arg("-compile").includes([io.parent().unwrap()]).dir(&dir);
-        cmd.envs([("TLX_PRERUN", prerun), ("TLX_RETAIN_MB", retain), ("TLX_PRERUN_MS", "0")]);
+        cmd.envs([("TLX_PRERUN", prerun), ("TLX_ARCHIVE", archive), ("TLX_PRERUN_MS", "0")]);
         let out = cmd.run();
         let text = out.text();
         assert_ne!(out.code, 0, "{text}");
@@ -441,14 +441,14 @@ Next == /\ Len(q) < 3
         let (interp, _) = run(&dir, "ConstantMemo", &[], &[]);
         let files = ["inner.json", "out.json"];
         let expected = files.map(|f| std::fs::read(dir.join(f)).unwrap());
-        for (prerun, retain, millis) in [("8", "1024", "1000"), ("1", "1024", "0"), ("1", "0", "0")] {
+        for (prerun, archive, millis) in [("8", "1", "1000"), ("1", "1", "0"), ("1", "0", "0")] {
             for f in files {
                 std::fs::remove_file(dir.join(f)).unwrap();
             }
             let (compiled, _) = run(
                 &dir,
                 "ConstantMemo",
-                &[("TLX_PRERUN", prerun), ("TLX_PRERUN_REUSE", "0"), ("TLX_RETAIN_MB", retain), ("TLX_PRERUN_MS", millis)],
+                &[("TLX_PRERUN", prerun), ("TLX_PRERUN_REUSE", "0"), ("TLX_ARCHIVE", archive), ("TLX_PRERUN_MS", millis)],
                 &["-compile"],
             );
             if prerun == "8" {
@@ -458,11 +458,11 @@ Next == /\ Len(q) < 3
                 );
             } else {
                 assert!(compiled.contains("layout miss"), "no layout restart:\n{compiled}");
-                assert_eq!(compiled.contains("resuming the search"), retain != "0", "{compiled}");
+                assert_eq!(compiled.contains("resuming the search"), archive != "0", "{compiled}");
             }
             assert_eq!(tlx_testkit::cli::result_lines(&compiled), tlx_testkit::cli::result_lines(&interp));
             for (f, bytes) in files.iter().zip(&expected) {
-                assert_eq!(std::fs::read(dir.join(f)).unwrap_or_default(), *bytes, "{f}, prerun={prerun}, retain={retain}:\n{compiled}");
+                assert_eq!(std::fs::read(dir.join(f)).unwrap_or_default(), *bytes, "{f}, prerun={prerun}, archive={archive}:\n{compiled}");
             }
         }
     }

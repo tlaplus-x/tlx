@@ -121,9 +121,9 @@ fn safepoints_change_nothing() {
     for workers in [1, 4, 8] {
         let opts = opts(workers);
         let want = summary(&explore(&plain, &Options { safepoint_every: 0, ..opts.clone() }));
-        let (r, from) = explore_resumable(&trapped, &opts, None, Some(usize::MAX));
+        let (r, from) = explore_resumable(&trapped, &opts, None, true);
         assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{:?}", r.outcome);
-        let (r, rest) = explore_resumable(&plain, &opts, Some(from.expect("resume point")), None);
+        let (r, rest) = explore_resumable(&plain, &opts, Some(from.expect("resume point")), false);
         assert!(rest.is_none());
         assert_eq!(summary(&r), want, "resumed, {workers} workers");
     }

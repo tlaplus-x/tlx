@@ -328,8 +328,6 @@ pub struct Report<S> {
     pub live_atoms_ok: bool,
     /// The states each action generated and found (`Options::coverage`).
     pub coverage: Option<Coverage>,
-    /// Peak resident bytes held by the frontier queue's blocks.
-    pub frontier_peak: usize,
 }
 
 /// A full fingerprint set: the message the CLI prints (with the numbers of
@@ -799,12 +797,12 @@ fn invariant_failure_gc<M: Model>(model: &M, s: &M::State, at: LogRef, collect: 
 }
 
 pub fn explore<M: Model>(model: &M, opts: &Options) -> Report<M::State> {
-    explore_resumable(model, opts, None, None).0
+    explore_resumable(model, opts, None, false).0
 }
 
 /// `explore`, watched by `observer` (see `SearchObserver`).
 pub fn explore_observed<M: Model>(model: &M, opts: &Options, observer: &dyn SearchObserver<M::State>) -> Report<M::State> {
-    search(model, opts, Start::Init, None, Some(observer)).0
+    search(model, opts, Start::Init, false, Some(observer)).0
 }
 
 /// Where a search starts.
@@ -821,16 +819,15 @@ pub enum Start<'r, S> {
 
 /// `explore`, optionally resumed from a resume point (`from`; its states are
 /// not checked again), and keeping the states it is done with in an archive
-/// of at most `retain` bytes (if given) so that a search stopped by an
-/// evaluation error can be resumed: the resume point is returned then
-/// (unless the archive was dropped because disk was unavailable, or
-/// the model generated states outside `successors`, see
-/// `Model::extra_generated`).
+/// when `retain` is true so that a search stopped by an evaluation error can
+/// be resumed: the resume point is returned then (unless the archive was
+/// dropped under `-maxmem` pressure when disk was unavailable, or the model
+/// generated states outside `successors`, see `Model::extra_generated`).
 pub fn explore_resumable<M: Model>(
     model: &M,
     opts: &Options,
     from: Option<ResumePoint<M::State>>,
-    retain: Option<usize>,
+    retain: bool,
 ) -> (Report<M::State>, Option<ResumePoint<M::State>>) {
     explore_from(model, opts, from.map_or(Start::Init, Start::Resume), retain)
 }
@@ -840,7 +837,7 @@ pub fn explore_from<M: Model>(
     model: &M,
     opts: &Options,
     from: Start<'_, M::State>,
-    retain: Option<usize>,
+    retain: bool,
 ) -> (Report<M::State>, Option<ResumePoint<M::State>>) {
     search(model, opts, from, retain, None)
 }
@@ -850,7 +847,7 @@ fn search<'m, M: Model>(
     model: &'m M,
     opts: &'m Options,
     from: Start<'_, M::State>,
-    retain: Option<usize>,
+    retain: bool,
     observer: Option<&'m dyn SearchObserver<M::State>>,
 ) -> (Report<M::State>, Option<ResumePoint<M::State>>) {
     let start = Instant::now();

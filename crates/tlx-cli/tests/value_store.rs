@@ -767,7 +767,7 @@ Eventually == ~[]<><<(DOMAIN bag' = DOMAIN bag)>>_n
         dir_a.path(),
         "Atom1",
         &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M", "-stats"],
-        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")],
+        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")],
     );
     let a_text = a_out.text();
     assert_eq!(a_out.code, 0, "Atom1:\n{a_text}");
@@ -830,7 +830,7 @@ Next == \/ n < 120 /\ bag' = bag @@ (K(n + 1) :> n) /\ n' = n + 1 /\ branch' = 0
         dir_g.path(),
         "Guards",
         &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M"],
-        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")],
+        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")],
     );
     let g_text = g_out.text();
     assert_eq!(g_out.code, 0, "Guards:\n{g_text}");
@@ -867,7 +867,7 @@ V == <<n, bag @@ (K(5000 + n) :> n) @@ (K(6000 + n) :> n) @@ (K(7000 + n) :> n)>
         dir_pv.path(),
         "PrintViewGc",
         &["-compile", "-tlc", "-workers", "1", "-maxmem", "32M"],
-        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_RETAIN_MB", "0")],
+        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_ARCHIVE", "0")],
     );
     let pv_big_text = pv_big.text();
     assert_eq!(pv_big.code, 0, "PrintViewGc 32M:\n{pv_big_text}");
@@ -879,7 +879,7 @@ V == <<n, bag @@ (K(5000 + n) :> n) @@ (K(6000 + n) :> n) @@ (K(7000 + n) :> n)>
         ("C", &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")][..]),
         ("JIT", &[("TLX_JIT", "1")][..]),
     ] {
-        let mut env = vec![("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_RETAIN_MB", "0")];
+        let mut env = vec![("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_ARCHIVE", "0")];
         env.extend_from_slice(extra);
         let pv_small = run_spec(dir_pv.path(), "PrintViewGc", &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M", "-stats"], &env);
         let text = pv_small.text();
@@ -908,7 +908,7 @@ Heavy == n # 251 \/ DOMAIN (bag @@ (K(9000) :> n)) # DOMAIN bag
         dir_oi.path(),
         "OnceInvariant",
         &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M", "-stats"],
-        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")],
+        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")],
     );
     let oi_text = oi_out.text();
     assert_eq!(oi_out.code, 0, "OnceInvariant 1M:\n{oi_text}");
@@ -983,8 +983,7 @@ Prop == <>(n = 181)
 "#;
     const LIVE_TRACE_CFG: &str = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
     let dir_lt = TempDir::with_spec("vs-live-trace", LIVE_TRACE_SPEC, LIVE_TRACE_CFG);
-    let lt_env =
-        [("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")];
+    let lt_env = [("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")];
     let lt_out = run_spec(dir_lt.path(), "LiveTrace", &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M"], &lt_env);
     let lt_text = lt_out.text();
     assert_eq!(lt_out.code, 13, "LiveTrace 1M:\n{lt_text}");
@@ -1070,8 +1069,7 @@ V == n
     const VIEW_CHURN_CFG: &str = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nPROPERTY Prop\nVIEW V\nCHECK_DEADLOCK FALSE\n";
     const VIEW_CHURN_FAIL_CFG: &str = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nPROPERTY FailProp\nVIEW V\nCHECK_DEADLOCK FALSE\n";
     let dir_vc = TempDir::with_spec("vs-view-churn", VIEW_CHURN_SPEC, VIEW_CHURN_CFG);
-    let vc_env =
-        [("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")];
+    let vc_env = [("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")];
     let vc_out = run_spec(dir_vc.path(), "ViewChurn", &["-compile", "-tlc", "-workers", "1", "-maxmem", "1M", "-stats"], &vc_env);
     let vc_text = vc_out.text();
     assert_eq!(vc_out.code, 0, "ViewChurn 1M:\n{vc_text}");
@@ -1371,7 +1369,7 @@ fn sym_view_store_pressure_preserves_large_ref_results() {
     let backends: [(&str, &[(&str, &str)]); 3] =
         [("closure", &[("TLX_NO_NATIVE", "1")]), ("C", &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]), ("JIT", &[("TLX_JIT", "1")])];
     for (label, extra) in backends {
-        for (mode, retain) in [("retained", None), ("dropped", Some(("TLX_RETAIN_MB", "0")))] {
+        for (mode, retain) in [("retained", None), ("dropped", Some(("TLX_ARCHIVE", "0")))] {
             let mut env = vec![("TLX_VALUE_STORE", "1"), ("TLX_PRERUN_REUSE", "0")];
             env.extend_from_slice(extra);
             if let Some(r) = retain {
@@ -1390,7 +1388,7 @@ fn sym_view_store_pressure_preserves_large_ref_results() {
     // position as its semantic digest instead of interning the permuted bag.
     let messages = TempDir::with_spec("value-store-orbit-messages", ORBIT_MESSAGES_SPEC, ORBIT_MESSAGES_CFG);
     for (label, extra) in backends {
-        for (mode, retain) in [("retained", None), ("dropped", Some(("TLX_RETAIN_MB", "0")))] {
+        for (mode, retain) in [("retained", None), ("dropped", Some(("TLX_ARCHIVE", "0")))] {
             let mut env = vec![("TLX_VALUE_STORE", "1"), ("TLX_PRERUN_REUSE", "0")];
             env.extend_from_slice(extra);
             if let Some(r) = retain {
@@ -1408,7 +1406,7 @@ fn sym_view_store_pressure_preserves_large_ref_results() {
     // The non-violating control must complete at 1 MiB: with SYMMETRY the
     // completed permutation must not force a second copy of the bag.
     let orbit = TempDir::with_spec("value-store-orbit", ORBIT_SPEC, ORBIT_CFG);
-    for retain in [None, Some(("TLX_RETAIN_MB", "0"))] {
+    for retain in [None, Some(("TLX_ARCHIVE", "0"))] {
         let mut env = vec![("TLX_VALUE_STORE", "1"), ("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")];
         if let Some(r) = retain {
             env.push(r);
@@ -1497,7 +1495,7 @@ const STABLE_BAG_COUNTS: [&str; 2] =
 fn symmetry_store_pressure_preserves_large_ref_results() {
     let only = TempDir::with_spec("value-store-orbit-only", ORBIT_ONLY_SPEC, ORBIT_ONLY_CFG);
     let variants: [(&str, &[(&str, &str)]); 3] = [
-        ("closure dropped", &[("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")]),
+        ("closure dropped", &[("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")]),
         ("C retained", &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
         ("closure paranoid", &[("TLX_NO_NATIVE", "1"), ("TLX_PARANOID", "1")]),
     ];
@@ -1517,7 +1515,7 @@ fn symmetry_store_pressure_preserves_large_ref_results() {
         stable.path(),
         "StableBag",
         &["-workers", "1", "-compile", "-tlc", "-maxmem", "1M"],
-        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "100"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0")],
+        &[("TLX_VALUE_STORE", "1"), ("TLX_PRERUN", "100"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0")],
     );
     assert_eq!(counts(&out.text()), STABLE_BAG_COUNTS, "StableBag:\n{}", out.text());
 }
@@ -1635,8 +1633,7 @@ Prop == []<>(n < 180)
     const REPLAY_BUDGET_CFG: &str = "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
     let dir_rb = TempDir::with_spec("value-store-replay-budget", REPLAY_BUDGET_SPEC, REPLAY_BUDGET_CFG);
     let md_rb = dir_rb.path().join("md");
-    let rb_env =
-        [("TLX_VALUE_STORE", "1"), ("TLX_RETAIN_MB", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0")];
+    let rb_env = [("TLX_VALUE_STORE", "1"), ("TLX_ARCHIVE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_PRERUN", "10"), ("TLX_PRERUN_REUSE", "0")];
     let mut rb_env_ck = rb_env.to_vec();
     rb_env_ck.push(("TLX_CHECKPOINT_STATES", "50"));
     let rb_fail = run_spec(
@@ -1691,7 +1688,7 @@ Inv == n < 80
     let dir_tb = TempDir::with_spec("value-store-trace-budget", TRACE_BUDGET_SPEC, TRACE_SAFETY_CFG);
     std::fs::write(dir_tb.path().join("TraceLive.cfg"), TRACE_LIVE_CFG).unwrap();
     std::fs::write(dir_tb.path().join("TraceView.cfg"), TRACE_VIEW_CFG).unwrap();
-    let tb_env = [("TLX_VALUE_STORE", "1"), ("TLX_NO_NATIVE", "1"), ("TLX_RETAIN_MB", "0"), ("TLX_PRERUN", "8"), ("TLX_PRERUN_REUSE", "0")];
+    let tb_env = [("TLX_VALUE_STORE", "1"), ("TLX_NO_NATIVE", "1"), ("TLX_ARCHIVE", "0"), ("TLX_PRERUN", "8"), ("TLX_PRERUN_REUSE", "0")];
     let run_tb = |cfg: &str, args: &[&str], extra: &[(&str, &str)]| {
         let mut cmd = tlx_testkit::tlx!();
         cmd.check("TraceBudget.tla").cfg(cfg).args(args).dir(dir_tb.path());

@@ -210,21 +210,22 @@ fn resumed_search_matches_uninterrupted() {
             let mut from = None;
             for t in traps {
                 let tm = Trapped { inner: m, traps: t.clone() };
-                let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, from.take(), Some(usize::MAX));
+                let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, from.take(), true);
                 assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{t:?}");
                 let c = c.expect("resume point");
                 assert!(c.level() <= t[0].0, "the level of the trap's parent at most");
                 from = Some(c.try_map(2, Ok::<_, ()>).unwrap());
             }
-            let (r, c) = tlx_runtime::explore_resumable(m, &opts, from, None);
+            let (r, c) = tlx_runtime::explore_resumable(m, &opts, from, false);
             assert!(c.is_none());
             assert_eq!(summary(&r), want, "{workers} workers, traps {traps:?}");
         }
     }
-    // Too many states to retain: no resume point.
+    // Memory pressure with unspillable object states drops the archive: no resume point.
     let m = Layers::new(700, None);
     let tm = Trapped { inner: &m, traps: vec![(600, 0)] };
-    let (r, c) = tlx_runtime::explore_resumable(&tm, &Options::default(), None, Some(5000));
+    let tight = Options { maxmem: 1, ..Options::default() };
+    let (r, c) = tlx_runtime::explore_resumable(&tm, &tight, None, true);
     assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"));
     assert!(c.is_none());
 }
@@ -355,11 +356,11 @@ fn full_fingerprint_set() {
     let m = Layers::new(2000, None);
     let tm = Trapped { inner: &m, traps: vec![(101, 7)] };
     let opts = Options { workers: 4, check_deadlock: false, ..Default::default() };
-    let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, None, Some(usize::MAX));
+    let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, None, true);
     assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{:?}", r.outcome);
     let from = c.expect("resume point").try_map(2, Ok::<_, ()>).unwrap();
     let small = Options { fp: FpConfig::fixed(0), ..opts };
-    let r = tlx_runtime::explore_resumable(&m, &small, Some(from), None).0;
+    let r = tlx_runtime::explore_resumable(&m, &small, Some(from), false).0;
     assert!(matches!(r.outcome, Outcome::FpSetFull { entries } if entries == 922), "{:?}", r.outcome);
     assert!(r.in_init && r.trace.is_empty());
 }
@@ -412,9 +413,9 @@ fn growing_fingerprint_set() {
     let full = explore(&m, &Options { workers: 4, check_deadlock: false, ..Default::default() });
     let tm = Trapped { inner: &m, traps: vec![(1600, 7)] };
     let opts = Options { workers: 4, check_deadlock: false, ..Default::default() };
-    let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, None, Some(usize::MAX));
+    let (r, c) = tlx_runtime::explore_resumable(&tm, &opts, None, true);
     assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "trapped"), "{:?}", r.outcome);
     let from = c.expect("resume point").try_map(2, Ok::<_, ()>).unwrap();
-    let r = tlx_runtime::explore_resumable(&m, &Options { fp: tiny, ..opts }, Some(from), None).0;
+    let r = tlx_runtime::explore_resumable(&m, &Options { fp: tiny, ..opts }, Some(from), false).0;
     assert_eq!((r.outcome, r.stats.distinct, r.stats.generated), (Outcome::Ok, full.stats.distinct, full.stats.generated));
 }

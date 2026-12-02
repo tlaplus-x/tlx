@@ -1,13 +1,12 @@
-//! The blocks of queued states, and the memory they hold (docs/scale.md §5.1).
+//! The blocks of queued states and their reusable segment buffer pool
+//! (docs/scale.md §5.1).
 //!
 //! A *block* is a group of states of the same depth, written by one worker:
-//! `Block::Objects` (a vector of `Task`s, no codec or a small queue) or
-//! `Block::Encoded` (a range of records of a `Seg`, in one of the `Kind`
-//! formats of `codec`). `Mem`, `Charge` and `Segment` account for the bytes
-//! they hold, which the queue and the archive share.
+//! `Block::Objects` (a vector of `Task`s, no codec or an uncompressed queue)
+//! or `Block::Encoded` (a range of records of a `Seg`, in one of the `Kind`
+//! formats of `codec`). `Mem` pools full-size `Segment` buffers for reuse.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
@@ -32,12 +31,9 @@ pub(crate) struct Task<S> {
 /// The maximum number of states of a block.
 pub(crate) const BLOCK: usize = 256;
 
-/// The memory held by a queue's blocks (counted by segments and blocks),
-/// and the buffers of full-size segments no longer used.
+/// Pool of reusable full-size segment buffers for a queue.
 #[derive(Default)]
 pub(crate) struct Mem {
-    bytes: AtomicUsize,
-    peak: AtomicUsize,
     /// Free segment buffers (of capacity `seg_bytes`): reused rather than
     /// freed and allocated again (which costs page faults and `madvise`).
     pool: Mutex<Vec<Vec<u8>>>,
@@ -50,38 +46,15 @@ pub(crate) struct Mem {
 const POOL_MAX: usize = 64;
 
 impl Mem {
-    /// The memory of a queue of segments of `seg_bytes` (keeping free
-    /// segment buffers if `pool`).
+    /// A buffer pool for segments of `seg_bytes` (keeping free segment
+    /// buffers if `pool`).
     pub(crate) fn new(seg_bytes: usize, pool: bool) -> Arc<Mem> {
         Arc::new(Mem { seg_bytes, pool_max: if pool { POOL_MAX } else { 0 }, ..Mem::default() })
     }
 
-    #[inline]
-    fn add(&self, n: usize) {
-        let b = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
-        self.peak.fetch_max(b, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn sub(&self, n: usize) {
-        self.bytes.fetch_sub(n, Ordering::Relaxed);
-    }
-
-    /// The bytes held now.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes.load(Ordering::Relaxed)
-    }
-
-    /// The most bytes held at a time.
-    pub(crate) fn peak(&self) -> usize {
-        self.peak.load(Ordering::Relaxed)
-    }
-
     /// An empty segment buffer of capacity `seg_bytes`, if one is free.
     pub(super) fn reuse(&self) -> Option<Vec<u8>> {
-        let data = self.pool.lock().pop()?;
-        self.sub(data.capacity());
-        Some(data)
+        self.pool.lock().pop()
     }
 
     /// Free idle segment buffers, returning the released capacity.
@@ -89,75 +62,32 @@ impl Mem {
         let mut pool = self.pool.lock();
         let bytes = pool.iter().map(Vec::capacity).sum();
         pool.clear();
-        self.sub(bytes);
         bytes
     }
-}
 
-/// Bytes counted in a `Mem` until dropped.
-pub(crate) struct Charge {
-    bytes: usize,
-    pub(super) mem: Arc<Mem>,
-}
-
-impl Charge {
-    pub(super) fn new(bytes: usize, mem: &Arc<Mem>) -> Charge {
-        mem.add(bytes);
-        Charge { bytes, mem: mem.clone() }
-    }
-
-    /// Split off `bytes` of this charge.
-    fn split(&mut self, bytes: usize) -> Charge {
-        let bytes = bytes.min(self.bytes);
-        self.bytes -= bytes;
-        Charge { bytes, mem: self.mem.clone() }
-    }
-
-    /// Transfer the full charged byte count out of `self` into a new `Charge`
-    /// without releasing the memory accounting in between.
-    pub(super) fn take(&mut self) -> Charge {
-        let bytes = std::mem::replace(&mut self.bytes, 0);
-        Charge { bytes, mem: self.mem.clone() }
-    }
-
-    /// Count these bytes in `mem` from now on.
-    pub(super) fn move_to(&mut self, mem: &Arc<Mem>) {
-        if !Arc::ptr_eq(&self.mem, mem) {
-            self.mem.sub(self.bytes);
-            mem.add(self.bytes);
-            self.mem = mem.clone();
-        }
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.mem.sub(self.bytes);
+    /// Number of idle segment buffers currently held in the pool.
+    #[cfg(test)]
+    pub(crate) fn pooled_len(&self) -> usize {
+        self.pool.lock().len()
     }
 }
 
 /// A segment in memory: the records of the encoded blocks of one writer.
-/// (Its charge moves to the archive with its first block, see
-/// `Queue::append`.)
 pub(crate) struct Segment {
     pub(super) data: Vec<u8>,
-    pub(super) charge: Mutex<Charge>,
+    pub(super) mem: Weak<Mem>,
 }
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        let charge = self.charge.get_mut();
-        let mem = &charge.mem;
-        if self.data.capacity() == mem.seg_bytes {
-            let mut pool = mem.pool.lock();
-            if pool.len() < mem.pool_max {
-                let mut data = std::mem::take(&mut self.data);
-                data.clear();
-                // Transfer the existing charge to the pool without a
-                // transient double count in either bytes or the peak.
-                debug_assert_eq!(charge.bytes, data.capacity());
-                charge.bytes = 0;
-                pool.push(data);
+        if let Some(mem) = self.mem.upgrade() {
+            if mem.pool_max > 0 && self.data.capacity() == mem.seg_bytes && self.data.capacity() > 0 {
+                let mut pool = mem.pool.lock();
+                if pool.len() < mem.pool_max {
+                    let mut data = std::mem::take(&mut self.data);
+                    data.clear();
+                    pool.push(data);
+                }
             }
         }
     }
@@ -173,7 +103,6 @@ pub(crate) enum Kind {
 pub(crate) enum Block<S> {
     Objects {
         tasks: Vec<Task<S>>,
-        _charge: Charge,
     },
     /// Bytes `start..end` of `seg`: `n` records of `kind`.
     Encoded {
@@ -208,8 +137,7 @@ impl<S> Block<S> {
     }
 
     /// Another handle on the records of an encoded block (sharing its
-    /// segment, which stays charged where it is); None for a block of
-    /// objects.
+    /// segment); None for a block of objects.
     pub(crate) fn share(&self) -> Option<Block<S>> {
         match self {
             Block::Objects { .. } => None,
@@ -231,10 +159,10 @@ impl<S> Block<S> {
     /// kept as it is.
     pub(crate) fn try_map<T, E>(self, f: impl Fn(S) -> Result<T, E>) -> Result<Block<T>, E> {
         Ok(match self {
-            Block::Objects { tasks, _charge } => {
+            Block::Objects { tasks } => {
                 let tasks =
                     tasks.into_iter().map(|t| Ok(Task { state: f(t.state)?, log: t.log, depth: t.depth })).collect::<Result<_, E>>()?;
-                Block::Objects { tasks, _charge }
+                Block::Objects { tasks }
             }
             Block::Encoded { seg, start, end, n, kind, depth } => Block::Encoded { seg, start, end, n, kind, depth },
         })
@@ -376,10 +304,9 @@ impl<S> Block<S> {
     pub(super) fn split_last(self, k: usize) -> (Block<S>, Block<S>) {
         debug_assert!(0 < k && k < self.len() && self.splittable());
         match self {
-            Block::Objects { mut tasks, _charge: mut charge } => {
+            Block::Objects { mut tasks } => {
                 let last = tasks.split_off(tasks.len() - k);
-                let part = charge.split(charge.bytes * k / (k + tasks.len()));
-                (Block::Objects { tasks, _charge: charge }, Block::Objects { tasks: last, _charge: part })
+                (Block::Objects { tasks }, Block::Objects { tasks: last })
             }
             Block::Encoded { seg, start, end, n, kind, depth } => {
                 let size = (end - start) / n;
@@ -403,46 +330,46 @@ mod tests {
     use super::*;
 
     fn segment(mem: &Arc<Mem>, data: Vec<u8>) -> Segment {
-        Segment { charge: Mutex::new(Charge::new(data.capacity(), mem)), data }
+        Segment { data, mem: Arc::downgrade(mem) }
     }
 
     #[test]
-    fn pooled_capacity_is_counted_across_reuse_and_drain() {
+    fn pooled_buffers_are_reused_and_drained() {
         let mem = Mem::new(4096, true);
         for _ in 0..100 {
             let data = mem.reuse().unwrap_or_else(|| Vec::with_capacity(4096));
-            assert_eq!(mem.bytes(), 0);
+            assert_eq!(mem.pooled_len(), 0);
             let seg = segment(&mem, data);
-            assert_eq!(mem.bytes(), 4096);
+            assert_eq!(mem.pooled_len(), 0);
             drop(seg);
-            assert_eq!(mem.bytes(), 4096);
-            assert_eq!(mem.peak(), 4096);
+            assert_eq!(mem.pooled_len(), 1);
         }
-        // Draining idle buffers must leave a live segment's charge intact.
+        // Draining idle buffers frees only pooled buffers, leaving live ones intact.
         let live = segment(&mem, Vec::with_capacity(4096));
-        assert_eq!(mem.bytes(), 8192);
+        assert_eq!(mem.pooled_len(), 1);
         assert_eq!(mem.clear_pool(), 4096);
-        assert_eq!(mem.bytes(), 4096);
+        assert_eq!(mem.pooled_len(), 0);
         assert!(mem.reuse().is_none());
         drop(live);
+        assert_eq!(mem.pooled_len(), 1);
         assert_eq!(mem.clear_pool(), 4096);
-        assert_eq!(mem.bytes(), 0);
+        assert_eq!(mem.pooled_len(), 0);
         assert_eq!(mem.clear_pool(), 0);
     }
 
     #[test]
-    fn pool_limit_and_ineligible_buffers_release_their_charge() {
+    fn pool_limit_and_ineligible_buffers_are_bounded() {
         let mem = Mem::new(64, true);
         let segments: Vec<_> = (0..POOL_MAX + 1).map(|_| segment(&mem, Vec::with_capacity(64))).collect();
         drop(segments);
-        assert_eq!(mem.bytes(), POOL_MAX * 64);
+        assert_eq!(mem.pooled_len(), POOL_MAX);
         drop(segment(&mem, Vec::with_capacity(128)));
-        assert_eq!(mem.bytes(), POOL_MAX * 64);
-        mem.clear_pool();
-        assert_eq!(mem.bytes(), 0);
+        assert_eq!(mem.pooled_len(), POOL_MAX);
+        assert_eq!(mem.clear_pool(), POOL_MAX * 64);
+        assert_eq!(mem.pooled_len(), 0);
         let mem = Mem::new(64, false);
         drop(segment(&mem, Vec::with_capacity(64)));
-        assert_eq!(mem.bytes(), 0);
+        assert_eq!(mem.pooled_len(), 0);
         assert!(mem.reuse().is_none());
     }
 }

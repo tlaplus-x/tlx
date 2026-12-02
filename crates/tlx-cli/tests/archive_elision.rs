@@ -71,11 +71,11 @@ fn a_closed_layout_reports_zero_archive_retention() {
     let (interp_code, interp) = interpreter(&dir);
     assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{out}");
     assert!(out.contains("archive retention elided"), "{out}");
-    assert!(out.contains("archive memory limit (elided: closed layout)"), "{out}");
-    assert!(out.contains("0.0 KiB"), "an elided archive reports 0 B: {out}");
+    assert!(out.contains("archive retention"), "{out}");
+    assert!(out.contains("elided: every slot is closed against layout misses"), "{out}");
     // Nothing is allocated, spilled or dropped: the stats carry no archive
-    // segment or peak lines at all.
-    for line in ["archive peak (for resuming)", "archived states (for resuming)", "archive segments spilled"] {
+    // lines at all.
+    for line in ["archived states (for resuming)", "archive segments spilled"] {
         assert!(!out.contains(line), "an elided archive must not report {line}: {out}");
     }
     assert!(!out.contains("layout miss on"), "{out}");
@@ -87,15 +87,15 @@ fn a_function_witness_flip_keeps_the_archive_and_resumes() {
     let dir = spec_dir("witness-flip", WITNESS_FLIP);
     // A small pre-run sees only the enumerated construction; the tuple the
     // other branch builds later can miss the fixed layout.
-    let (code, out) = compiled(&dir, &[("TLX_PRERUN", "4"), ("TLX_RETAIN_MB", "64")]);
+    let (code, out) = compiled(&dir, &[("TLX_PRERUN", "4")]);
     let (interp_code, interp) = interpreter(&dir);
     assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{out}");
     assert!(out.contains("layout miss on f (value <<1, 2>>)"), "{out}");
     // The miss resumed from the archive instead of restarting from scratch.
     assert!(!out.contains("restarts from scratch"), "{out}");
     assert!(!out.contains("resume archive dropped"), "{out}");
-    // The first attempts kept the archive (the stat is the -stats line).
-    assert!(out.contains("archive memory limit (TLX_RETAIN_MB)"), "{out}");
+    assert!(out.contains("archived states (for resuming)"), "{out}");
+    assert!(out.contains("resumed searches"), "{out}");
 }
 
 #[test]
@@ -103,12 +103,13 @@ fn an_out_of_shape_counter_keeps_the_archive_and_resumes() {
     let dir = spec_dir("growing", GROWING);
     // The pre-run stops far below the state space, so the counter leaves the
     // speculated integer range; the archive must carry the resumed states.
-    let (code, out) = compiled(&dir, &[("TLX_PRERUN", "5"), ("TLX_RETAIN_MB", "64")]);
+    let (code, out) = compiled(&dir, &[("TLX_PRERUN", "5")]);
     let (interp_code, interp) = interpreter(&dir);
     assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{out}");
     assert!(out.contains("layout miss on x"), "{out}");
     assert!(!out.contains("restarts from scratch"), "{out}");
-    assert!(out.contains("archive memory limit (TLX_RETAIN_MB)"), "{out}");
+    assert!(out.contains("archived states (for resuming)"), "{out}");
+    assert!(out.contains("resumed searches"), "{out}");
 }
 
 #[test]
@@ -126,7 +127,7 @@ Next == F[0, 1]
     let (interp_code, interp) = interpreter(&dir);
     assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{out}");
     assert!(out.contains("archive retention elided"), "{out}");
-    for line in ["archive peak (for resuming)", "archived states (for resuming)", "archive segments spilled"] {
+    for line in ["archived states (for resuming)", "archive segments spilled"] {
         assert!(!out.contains(line), "an all-Ref elided archive must not report {line}: {out}");
     }
 }
@@ -223,13 +224,13 @@ Next == /\ a' = TRUE /\ b' = a /\ c' = b
     ];
     for (name, prerun, src) in cases {
         let dir = spec_dir(name, src);
-        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1"), ("TLX_PRERUN", prerun), ("TLX_RETAIN_MB", "64")]);
+        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1"), ("TLX_PRERUN", prerun)]);
         let (interp_code, interp) = interpreter(&dir);
         assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{name}: {out}");
         assert!(!out.contains("proved closed against"), "{name} hit paranoid mismatch: {out}");
         assert!(!out.contains("resume archive dropped"), "{name} dropped resume archive: {out}");
         assert!(out.contains("resumed searches                     1"), "{name} did not resume from archive: {out}");
-        assert!(out.contains("archive memory limit (TLX_RETAIN_MB)"), "{name} did not retain archive: {out}");
+        assert!(out.contains("archived states (for resuming)"), "{name} did not retain archive: {out}");
     }
 }
 
@@ -279,13 +280,13 @@ Next == /\ a' = TRUE /\ b' = a /\ c' = b /\ UNCHANGED n
     ];
     for (name, src, cfg) in cases {
         let dir = tlx_testkit::TempDir::with_spec(name, src, cfg);
-        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1"), ("TLX_PRERUN", "1"), ("TLX_RETAIN_MB", "64")]);
+        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1"), ("TLX_PRERUN", "1")]);
         let (interp_code, interp) = interpreter(&dir);
         assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{name}: {out}");
         assert!(!out.contains("proved closed against"), "{name} hit paranoid mismatch: {out}");
         assert!(!out.contains("resume archive dropped"), "{name} dropped resume archive: {out}");
         assert!(out.contains("resumed searches                     1"), "{name} did not resume from archive: {out}");
-        assert!(out.contains("archive memory limit (TLX_RETAIN_MB)"), "{name} did not retain archive: {out}");
+        assert!(out.contains("archived states (for resuming)"), "{name} did not retain archive: {out}");
     }
 }
 
@@ -302,11 +303,12 @@ fn untaken_huge_lazy_domain_does_not_exhaust_analysis_budget() {
              Next == b' = b /\\ x' = IF b THEN [i \\in Huge |-> b] ELSE x\n====\n"
         );
         let dir = spec_dir(tag, &src);
-        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1"), ("TLX_RETAIN_MB", "8")]);
+        let (code, out) = compiled(&dir, &[("TLX_PARANOID", "1")]);
         let (interp_code, interp) = interpreter(&dir);
         assert_eq!((code, counts(&out)), (interp_code, counts(&interp)), "{tag}: {out}");
         assert!(!out.contains("budget is exhausted"), "{tag}: {out}");
-        assert!(out.contains("archive memory limit (TLX_RETAIN_MB)"), "{tag}: {out}");
+        assert!(out.contains("archive retention"), "{tag}: {out}");
+        assert!(out.contains("kept:"), "{tag}: {out}");
     }
 }
 

@@ -61,10 +61,10 @@ pub struct Settings {
     /// faster (docs/mixed-mode.md §7). Off: mixed functions always run
     /// natively.
     pub mixed_adapt: bool,
-    /// `TLX_RETAIN_MB=n`: memory for retaining the visited states while a
-    /// layout miss is still possible, so that a restart continues the
-    /// search instead of starting over (0: always start over).
-    pub retain_mb: Option<usize>,
+    /// `TLX_ARCHIVE` (default on; `0` turns it off): retain expanded states
+    /// while a layout miss is still possible so a restart can resume at the
+    /// failing level until the layout is closed or `-maxmem` relieves it.
+    pub archive: bool,
     /// `TLX_MAX_RESTARTS=n`: layout-miss restarts before the search
     /// continues with dynamic values (default: the caller's, 16).
     pub max_restarts: Option<usize>,
@@ -156,11 +156,6 @@ impl Settings {
         maxmem
     }
 
-    /// In-memory archive allowance; disk retains the rest when permitted.
-    pub fn retain_bytes(&self, maxmem: usize) -> usize {
-        self.retain_mb.map_or_else(|| if maxmem == usize::MAX { 1 << 30 } else { maxmem / 4 }, |mb| mb.saturating_mul(1 << 20))
-    }
-
     /// Parse the `TLX_*` variables of the compiled tier (declared in
     /// `tlx_base::knobs`): numeric and structured values that do not parse
     /// are an error naming the variable.
@@ -210,7 +205,7 @@ impl Settings {
             mixed: flag("TLX_MIXED") || mixed_force > 0,
             mixed_force,
             mixed_adapt: flag("TLX_MIXED_ADAPT"),
-            retain_mb: env.opt_num("TLX_RETAIN_MB")?.map(|n| n as usize),
+            archive: flag("TLX_ARCHIVE"),
             max_restarts: env.opt_num("TLX_MAX_RESTARTS")?.map(|n| n as usize),
             inject,
             memo_slots: env.num("TLX_MEMO_SLOTS")?.clamp(1, 1 << 26).next_power_of_two() as usize,
@@ -246,13 +241,10 @@ mod tests {
     }
 
     #[test]
-    fn archive_allowance_follows_budget_and_explicit_override() {
-        let s = parse(&[]).unwrap();
-        assert_eq!(s.retain_bytes(usize::MAX), 1 << 30);
-        assert_eq!(s.retain_bytes(64 << 20), 16 << 20);
-        assert_eq!(s.retain_bytes(8 << 30), 2 << 30);
-        assert_eq!(parse(&[("TLX_RETAIN_MB", "0")]).unwrap().retain_bytes(8 << 30), 0);
-        assert_eq!(parse(&[("TLX_RETAIN_MB", "7")]).unwrap().retain_bytes(64 << 20), 7 << 20);
+    fn archive_toggle_defaults_on_and_disables_with_zero() {
+        assert!(parse(&[]).unwrap().archive);
+        assert!(!parse(&[("TLX_ARCHIVE", "0")]).unwrap().archive);
+        assert!(parse(&[("TLX_ARCHIVE", "1")]).unwrap().archive);
     }
 
     #[test]
@@ -260,7 +252,7 @@ mod tests {
         let s = parse(&[]).unwrap();
         assert!(!s.paranoid && !s.native_sync && s.inject.is_none());
         assert!(s.mixed && s.mixed_adapt);
-        assert_eq!((s.prerun_states, s.prerun_time, s.prerun_settle, s.retain_mb), (20_000, Duration::from_millis(1000), 2000, None));
+        assert_eq!((s.prerun_states, s.prerun_time, s.prerun_settle, s.archive), (20_000, Duration::from_millis(1000), 2000, true));
         assert_eq!(parse(&[("TLX_PRERUN_SETTLE", "0")]).unwrap().prerun_settle, 0);
         let s = parse(&[("TLX_PARANOID", "1"), ("TLX_PRERUN", "3"), ("TLX_INJECT_MISMATCH", "drop:7"), ("TLX_NO_NATIVE", "0")]).unwrap();
         assert!(s.paranoid && s.native_sync && !s.no_native);
@@ -320,7 +312,6 @@ mod tests {
         let e = parse(&[("TLX_PRERUN_MS", "1s")]).unwrap_err();
         assert!(e.contains("TLX_PRERUN_MS") && e.contains("\"1s\""), "{e}");
         assert!(parse(&[("TLX_INJECT_MISMATCH", "flip")]).unwrap_err().contains("TLX_INJECT_MISMATCH"));
-        assert!(parse(&[("TLX_RETAIN_MB", "-1")]).is_err());
         assert!(parse(&[("TLX_JIT", "yes")]).unwrap_err().contains("TLX_JIT"));
     }
 }
