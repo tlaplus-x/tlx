@@ -803,6 +803,7 @@ pub(super) fn check_concrete<M: Model>(
         // running the concrete liveness BFS so it starts with the full budget.
         let _ = gc.collect(&mut |_| Ok(()));
     }
+    let guard = guard.with_concrete_slack();
     let mut checker = tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness);
     let mut cx = Concrete::new(m, bits);
     cx.enable_gc();
@@ -980,7 +981,7 @@ fn concrete_search<M: Model>(
                 }
                 guard
                     .check(&|| {
-                        let (n, e, _) = checker.size();
+                        let (n, e) = checker.size();
                         format!("its behavior graph and products ({} states found, {n} product nodes, {e} product edges so far)", cx.found)
                     })
                     .map_err(ModelError::new)?;
@@ -1028,7 +1029,7 @@ fn concrete_search<M: Model>(
         while !level.is_empty() && expand > 0 {
             guard
                 .check(&|| {
-                    let (n, e, _) = checker.size();
+                    let (n, e) = checker.size();
                     format!("its behavior graph and products ({} states found, {n} product nodes, {e} product edges so far)", cx.found)
                 })
                 .map_err(ModelError::new)?;
@@ -1131,9 +1132,9 @@ pub(super) fn violation<M: Model>(input: &LiveInput, prop: usize, l: &tlx_live::
 
 /// Record the sizes of TLC's liveness algorithm (VIEW or SYMMETRY): graph
 /// states and steps, states expanded on demand, product nodes and edges,
-/// and the memory of the products and of the expanded states' origins
-/// (`origin_bytes`; the states themselves are not kept).
-fn record_tlc_liveness(states: u64, steps: u64, on_demand: u64, product: (usize, usize, usize), origin_bytes: usize) {
+/// and the memory of the expanded states' origins (`origin_bytes`; the states
+/// themselves are not kept).
+fn record_tlc_liveness(states: u64, steps: u64, on_demand: u64, product: (usize, usize), origin_bytes: usize) {
     use crate::stats::{self, Metric};
     if !stats::on() {
         return;
@@ -1143,7 +1144,6 @@ fn record_tlc_liveness(states: u64, steps: u64, on_demand: u64, product: (usize,
     stats::set("liveness: states expanded on demand", Metric::Count(on_demand));
     stats::set("liveness: product nodes", Metric::Count(product.0 as u64));
     stats::set("liveness: product edges", Metric::Count(product.1 as u64));
-    stats::set(&format!("{}liveness products (TLC's algorithm) (est.)", stats::MEMORY), Metric::Bytes(product.2 as u64));
     stats::set(&format!("{}liveness state origins (TLC's algorithm)", stats::MEMORY), Metric::Bytes(origin_bytes as u64));
 }
 

@@ -206,11 +206,11 @@ pub fn live_limit(budget: usize, base: usize) -> usize {
     budget.max(base.saturating_add(budget / LIVE_SHARE))
 }
 
-/// Liveness checks that sample the resident memory as its graphs grow
-/// (rather than compute their size) allow it to grow at least this much
-/// (bytes) beyond its start: the threads, allocator pages and code that
-/// any checking touches first (a few MiB) would otherwise fail a tiny
-/// graph under a tiny budget.
+/// Headroom (bytes) allowed beyond the baseline for the standalone OS-RSS
+/// fallback (first-touch pages when `CountingAlloc` tracking is inactive) and
+/// for concrete-liveness model re-execution (`VIEW`/`SYMMETRY` under tiny
+/// budgets below 32 MiB, where `budget / LIVE_SHARE < LIVE_RSS_SLACK` would
+/// otherwise abort before value-store or interpreter scratch bounds apply).
 pub const LIVE_RSS_SLACK: usize = 8 << 20;
 
 /// The live memory baseline of the process when liveness checking starts
@@ -233,15 +233,28 @@ fn live_base_with(tracking_active: bool) -> usize {
 
 /// The memory budget of liveness checking (`-maxmem`, bytes; `usize::MAX`:
 /// none): as its graphs grow, live allocated memory (or OS resident memory
-/// when `CountingAlloc` tracking is inactive) is checked against a limit set
-/// when it starts (`live_limit`).
+/// when `CountingAlloc` tracking is inactive) plus any upcoming pre-allocation
+/// reservation is checked against a limit set when it starts (`live_limit`).
 #[derive(Clone, Copy)]
 pub struct RssGuard {
     pub budget: usize,
     /// The limit of live/resident memory (bytes).
     limit: usize,
-    /// Remaining allocation budget after the recorded behavior graph.
-    available: usize,
+}
+
+/// Compute `(base, limit)` for [`RssGuard::new`]: when `CountingAlloc`
+/// tracking is active, `limit` is exact (`live_limit(budget, base)`); when
+/// inactive (standalone test binaries falling back to OS RSS), allow
+/// `LIVE_RSS_SLACK` above `now - recorded` for first-touch OS pages without
+/// inflating the limit when `recorded` already exceeds `now`.
+fn guard_limit(budget: usize, now: usize, recorded: usize, tracking: bool) -> (usize, usize) {
+    let base = now.saturating_sub(recorded);
+    let limit = if tracking {
+        live_limit(budget, base)
+    } else {
+        live_limit(budget, base).max(now.saturating_add(LIVE_RSS_SLACK).saturating_sub(recorded))
+    };
+    (base, limit)
 }
 
 impl RssGuard {
@@ -251,54 +264,75 @@ impl RssGuard {
     /// checked against the same limit when it was built).
     pub fn new(budget: usize, recorded: usize) -> RssGuard {
         if budget == usize::MAX {
-            return RssGuard { budget, limit: usize::MAX, available: usize::MAX };
+            return RssGuard { budget, limit: usize::MAX };
         }
-        let base = live_base().saturating_sub(recorded);
-        let limit = live_limit(budget, base).max(base.saturating_add(LIVE_RSS_SLACK));
+        let tracking = tlx_base::heap::is_tracking_active();
+        let (base, limit) = guard_limit(budget, live_base_with(tracking), recorded, tracking);
         if crate::stats::on() {
             let m = crate::stats::MEMORY;
             crate::stats::set(&format!("{m}RSS when liveness starts (without its graph)"), crate::stats::Metric::Bytes(base as u64));
             crate::stats::set(&format!("{m}RSS limit of liveness"), crate::stats::Metric::Bytes(limit as u64));
         }
-        let available = live_limit(budget, base).saturating_sub(base).saturating_sub(recorded);
-        RssGuard { budget, limit, available }
+        RssGuard { budget, limit }
     }
 
-    /// Search structures are still resident during an optional periodic scan.
-    /// Charge the recorded graph against the headroom measured before its build.
-    pub(crate) fn periodic(budget: usize, base: usize, recorded: usize) -> Self {
-        let available = if budget == usize::MAX { budget } else { budget.saturating_sub(base).saturating_sub(recorded) };
-        Self { budget, limit: budget, available }
+    /// Concrete liveness (`VIEW`/`SYMMETRY`) re-executes the model (populating
+    /// value-store working memory and interpreter/compiled scratch), so under
+    /// tiny budgets below 32 MiB allow at least `LIVE_RSS_SLACK` above the
+    /// current baseline without widening recorded-graph product limits.
+    pub(crate) fn with_concrete_slack(self) -> Self {
+        let out = self.with_concrete_slack_at(live_base());
+        if out.limit != self.limit && crate::stats::on() {
+            let m = crate::stats::MEMORY;
+            crate::stats::set(&format!("{m}RSS limit of liveness"), crate::stats::Metric::Bytes(out.limit as u64));
+        }
+        out
+    }
+
+    fn with_concrete_slack_at(self, now: usize) -> Self {
+        if self.limit == usize::MAX {
+            return self;
+        }
+        Self { budget: self.budget, limit: self.limit.max(now.saturating_add(LIVE_RSS_SLACK)) }
+    }
+
+    /// Search structures and the snapshot graph are already resident during an
+    /// optional periodic scan; enforce the overall `-maxmem` budget directly.
+    pub(crate) fn periodic(budget: usize) -> Self {
+        Self { budget, limit: budget }
     }
 
     /// Ok while the process is within the limit, else the message of the
     /// failure, `what` (described lazily) being what grows.
     pub(crate) fn check(&self, what: &dyn Fn() -> String) -> Result<(), String> {
-        self.check_with(tlx_base::heap::is_tracking_active(), what)
+        self.check_reserve_with(tlx_base::heap::is_tracking_active(), 0, what)
     }
 
-    fn check_with(&self, tracking_active: bool, what: &dyn Fn() -> String) -> Result<(), String> {
+    fn check_reserve_with(&self, tracking_active: bool, reserve_bytes: usize, what: &dyn Fn() -> String) -> Result<(), String> {
         if self.limit == usize::MAX {
             return Ok(());
         }
         if tracking_active {
             let mut live = tlx_base::heap::live_allocated_bytes();
-            if live >= self.limit.saturating_sub(tlx_base::heap::TLS_SLACK) {
+            if live.saturating_add(reserve_bytes) >= self.limit.saturating_sub(tlx_base::heap::TLS_SLACK) {
                 tlx_base::heap::flush_current_thread();
                 live = tlx_base::heap::live_allocated_bytes();
-                if live > self.limit {
-                    return Err(crate::explore::liveness_memory_error(&what(), live, self.budget));
+                let projected = live.saturating_add(reserve_bytes);
+                if projected > self.limit {
+                    return Err(crate::explore::liveness_memory_error(&what(), projected, self.budget));
                 }
             }
             return Ok(());
         }
         match rss_bytes() {
-            Some(rss) if rss > self.limit => {
+            Some(rss) if rss.saturating_add(reserve_bytes) > self.limit => {
                 // (Over the limit: maybe with memory freed but not yet
                 // returned to the OS, e.g. the buffers of grown arrays.)
                 purge();
                 match rss_bytes() {
-                    Some(rss) if rss > self.limit => Err(crate::explore::liveness_memory_error(&what(), rss, self.budget)),
+                    Some(rss) if rss.saturating_add(reserve_bytes) > self.limit => {
+                        Err(crate::explore::liveness_memory_error(&what(), rss.saturating_add(reserve_bytes), self.budget))
+                    }
                     _ => Ok(()),
                 }
             }
@@ -306,54 +340,46 @@ impl RssGuard {
         }
     }
 
-    /// The memory of the recorded behavior graph that checking no longer
-    /// holds, `bytes` (its fingerprints were spilled): the product graph
-    /// may use them.
-    pub(crate) fn release(&mut self, bytes: usize) {
-        self.available = self.available.saturating_add(bytes);
+    /// The memory check of a product graph (`tlx_live::check_lasso_csr_stats`):
+    /// records its largest `(nodes, edges)` for `-stats`, and stops it over the
+    /// budget (the message in `err`). `reclaim` runs at most once, the first
+    /// time the product would exceed the budget: it frees memory of the
+    /// recorded graph (the bytes released, 0 if nothing could be freed) and the
+    /// check runs again before the product is stopped. The caller must turn a
+    /// failed reclamation into its own error.
+    pub(crate) fn product<'a>(
+        &'a self,
+        peak: &'a mut (usize, usize),
+        err: &'a mut Option<String>,
+        reclaim: &'a mut (dyn FnMut() -> usize + Send),
+    ) -> impl FnMut(usize, usize, usize) -> bool + Send + 'a {
+        self.product_with(tlx_base::heap::is_tracking_active(), peak, err, reclaim)
     }
 
-    /// The memory check of a product graph (`tlx_live::check_lasso_within`):
-    /// records its largest size for `-stats`, and stops it over the budget
-    /// (the message in `err`). `reclaim` runs at most once, the first time
-    /// the product would exceed the budget: it gives memory of the recorded
-    /// graph back (the bytes released, 0 if nothing could be freed) and both
-    /// checks run again before the product is stopped. The caller must turn
-    /// a failed reclamation into its own error.
-    pub(crate) fn product<'a>(
-        &'a mut self,
-        peak: &'a mut (usize, usize, usize),
+    fn product_with<'a>(
+        &'a self,
+        tracking_active: bool,
+        peak: &'a mut (usize, usize),
         err: &'a mut Option<String>,
         reclaim: &'a mut (dyn FnMut() -> usize + Send),
     ) -> impl FnMut(usize, usize, usize) -> bool + Send + 'a {
         let mut reclaimed = false;
-        move |nodes, edges, bytes| {
-            if bytes > peak.2 {
-                *peak = (nodes, edges, bytes);
-            }
-            let failure = |this: &RssGuard| -> Option<String> {
-                if bytes > this.available {
-                    return Some(crate::explore::liveness_memory_error(
-                        &format!("the liveness automaton and product ({nodes} nodes, {edges} edges so far)"),
-                        this.budget.saturating_add(bytes - this.available),
-                        this.budget,
-                    ));
-                }
-                this.check(&|| {
-                    format!("the product of the behavior graph and a property's automaton ({nodes} nodes, {edges} edges so far)")
-                })
-                .err()
-            };
-            if let Some(e) = failure(self) {
+        move |nodes, edges, reserve_bytes| {
+            peak.0 = peak.0.max(nodes);
+            peak.1 = peak.1.max(edges);
+            let what = || format!("the liveness automaton and product ({nodes} nodes, {edges} edges so far)");
+            if let Err(e) = self.check_reserve_with(tracking_active, reserve_bytes, &what) {
                 if !reclaimed {
                     reclaimed = true;
-                    // (The memory freed is credited before the checks run
-                    // again: the graph no longer holds it.)
                     let freed = reclaim();
                     if freed > 0 {
-                        self.available = self.available.saturating_add(freed);
+                        if tracking_active {
+                            tlx_base::heap::flush_current_thread();
+                        } else {
+                            purge();
+                        }
                     }
-                    if let Some(e) = failure(self) {
+                    if let Err(e) = self.check_reserve_with(tracking_active, reserve_bytes, &what) {
                         *err = Some(e);
                         return false;
                     }
@@ -588,16 +614,9 @@ mod tests {
 
     #[test]
     fn budget_used_and_peak_track_live_allocated_only_after_sample() {
-        struct AnonMmapGuard(usize);
-        impl Drop for AnonMmapGuard {
-            fn drop(&mut self) {
-                tlx_base::heap::sub_anon_mmap(self.0);
-            }
-        }
         let b = MemBudget::new(1 << 30);
         let extra = 256 << 20;
-        tlx_base::heap::add_anon_mmap(extra);
-        let guard = AnonMmapGuard(extra);
+        let guard = AnonMmapGuard::add(extra);
         assert_eq!(b.used(), 0, "pre-sample used() must return 0");
         assert_eq!(b.used_peak(), 0, "pre-sample used_peak() must return 0");
         b.sample();
@@ -608,54 +627,89 @@ mod tests {
         assert!(b.used_peak() >= extra, "used_peak() must retain earlier peak after release");
     }
 
-    /// A guard of the product's memory checks without the process's
-    /// resident memory (`limit` unlimited, so only `available` decides).
-    fn guard(available: usize) -> RssGuard {
-        RssGuard { budget: 1 << 30, limit: usize::MAX, available }
+    /// Re-run `test_name` in an isolated `--exact` child process so parallel
+    /// tests updating global `ANON_MMAP_BYTES` cannot skew exact heap checks.
+    fn run_isolated(test_name: &str) -> bool {
+        if std::env::args().any(|a| a == "--exact") {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let st =
+            std::process::Command::new(exe).args(["--exact", test_name, "--nocapture"]).status().expect("spawn isolated mem test child");
+        assert!(st.success(), "isolated mem test child failed: {st}");
+        true
+    }
+
+    struct AnonMmapGuard(usize);
+    impl AnonMmapGuard {
+        fn add(bytes: usize) -> Self {
+            tlx_base::heap::add_anon_mmap(bytes);
+            Self(bytes)
+        }
+        fn release(&mut self) -> usize {
+            let bytes = std::mem::take(&mut self.0);
+            if bytes > 0 {
+                tlx_base::heap::sub_anon_mmap(bytes);
+            }
+            bytes
+        }
+    }
+    impl Drop for AnonMmapGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
     }
 
     /// A product over the budget reclaims the recorded graph's memory once
-    /// and runs both checks again: freed enough, the product goes on.
+    /// and checks again: once live allocations drop below `limit`, the
+    /// product continues; a later reservation over `limit` fails without
+    /// reclaiming a second time.
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn product_reclaims_once_and_checks_again() {
-        let mut g = guard(0);
-        let (mut peak, mut err) = ((0, 0, 0), None);
+        if run_isolated("mem::tests::product_reclaims_once_and_checks_again") {
+            return;
+        }
+        let mut recorded = AnonMmapGuard::add(4 << 20);
+        let g = RssGuard { budget: 2 << 20, limit: 2 << 20 };
+        let (mut peak, mut err) = ((0, 0), None);
         let mut calls = 0;
         {
             let mut reclaim = || {
                 calls += 1;
-                1000
+                recorded.release()
             };
-            let mut within = g.product(&mut peak, &mut err, &mut reclaim);
-            assert!(within(2, 3, 100), "the reclaimed memory covers the product");
-            // A larger product no longer fits: the memory is reclaimed only
-            // once, and the check fails with the message of the budget.
-            assert!(!within(2, 3, 2000));
+            let mut within = g.product_with(true, &mut peak, &mut err, &mut reclaim);
+            assert!(within(2, 3, 100), "reclaiming live bytes brings the product under limit");
+            // A larger reservation no longer fits: reclamation runs only once,
+            // and the check fails with the budget error message.
+            assert!(!within(2, 3, 3 << 20));
         }
         assert_eq!(calls, 1, "the recorded graph is reclaimed only once");
-        assert_eq!(g.available, 1000);
-        assert_eq!(peak, (2, 3, 2000), "the largest product is recorded");
+        assert_eq!(peak, (2, 3), "the largest product is recorded");
         assert!(err.as_deref().is_some_and(|e| e.starts_with(crate::explore::LIVENESS_MEMORY)));
+        assert!(err.as_deref().is_some_and(|e| e.contains("the liveness automaton and product (2 nodes, 3 edges so far)")));
     }
 
     /// Nothing to reclaim (`-spill off`, or nothing spilled yet): the
-    /// product fails with the message of the budget, as before.
+    /// product fails with the message of the budget.
     #[test]
     fn product_fails_when_nothing_can_be_reclaimed() {
-        let mut g = guard(10);
-        let (mut peak, mut err) = ((0, 0, 0), None);
+        let g = RssGuard { budget: 1 << 20, limit: 1 << 20 };
+        let (mut peak, mut err) = ((0, 0), None);
         let mut calls = 0;
         {
             let mut reclaim = || {
                 calls += 1;
                 0
             };
-            let mut within = g.product(&mut peak, &mut err, &mut reclaim);
-            assert!(!within(0, 0, 100));
+            let mut within = g.product_with(true, &mut peak, &mut err, &mut reclaim);
+            assert!(!within(0, 0, 2 << 20));
         }
         assert_eq!(calls, 1);
-        assert_eq!(g.available, 10);
-        assert!(err.is_some());
+        assert_eq!(peak, (0, 0));
+        assert!(err.as_deref().is_some_and(|e| e.starts_with(crate::explore::LIVENESS_MEMORY)));
+        assert!(err.as_deref().is_some_and(|e| e.contains("the liveness automaton and product (0 nodes, 0 edges so far)")));
     }
 
     #[test]
@@ -667,22 +721,22 @@ mod tests {
         assert_eq!(live_limit(128 << 20, 120 << 20), 152 << 20);
         assert_eq!(live_limit(128 << 20, 160 << 20), 192 << 20);
         assert!(live_base() > 1 << 20);
+        // Active live-heap tracking omits `LIVE_RSS_SLACK` for recorded
+        // liveness; only the OS-RSS fallback and `with_concrete_slack` add it
+        // (without inflating past an oversized `recorded`).
+        assert_eq!(guard_limit(1 << 20, 512 << 10, 0, true), (512 << 10, 1 << 20));
+        assert_eq!(guard_limit(1 << 20, 4 << 20, 0, true), (4 << 20, (4 << 20) + (256 << 10)));
+        assert_eq!(guard_limit(1 << 20, 4 << 20, 0, false), (4 << 20, (4 << 20) + LIVE_RSS_SLACK));
+        assert_eq!(guard_limit(1 << 20, 4 << 20, 68 << 20, false), (0, 1 << 20));
+        let recorded_1m = RssGuard { budget: 1 << 20, limit: guard_limit(1 << 20, 4 << 20, 0, true).1 };
+        assert_eq!(recorded_1m.with_concrete_slack_at(4 << 20).limit, (4 << 20) + LIVE_RSS_SLACK);
+        assert_eq!(RssGuard { budget: usize::MAX, limit: usize::MAX }.with_concrete_slack_at(4 << 20).limit, usize::MAX);
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn live_base_and_check_use_live_heap_when_tracking_active_and_fallback_when_inactive() {
-        if !std::env::args().any(|a| a == "--exact") {
-            let exe = std::env::current_exe().expect("test binary path");
-            let st = std::process::Command::new(exe)
-                .args([
-                    "--exact",
-                    "mem::tests::live_base_and_check_use_live_heap_when_tracking_active_and_fallback_when_inactive",
-                    "--nocapture",
-                ])
-                .status()
-                .expect("spawn isolated mem test child");
-            assert!(st.success(), "isolated mem test child failed: {st}");
+        if run_isolated("mem::tests::live_base_and_check_use_live_heap_when_tracking_active_and_fallback_when_inactive") {
             return;
         }
         static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -698,47 +752,55 @@ mod tests {
                 tlx_base::heap::flush_current_thread();
             }
         }
-        struct AnonMmapGuard(usize);
-        impl Drop for AnonMmapGuard {
-            fn drop(&mut self) {
-                tlx_base::heap::sub_anon_mmap(self.0);
-            }
-        }
 
         // `live_base_with(true)` flushes small thread-local deltas and reads
         // `live_allocated_bytes()` without triggering `purge()`.
         let mmap_bytes = 4 << 20;
-        tlx_base::heap::add_anon_mmap(mmap_bytes);
-        let _mmap_guard = AnonMmapGuard(mmap_bytes);
+        let _mmap_guard = AnonMmapGuard::add(mmap_bytes);
         tlx_base::heap::record_alloc(128 << 10);
         let _small_guard = HeapDeltaGuard(128 << 10);
         let base = live_base_with(true);
         assert_eq!(base, mmap_bytes + (128 << 10));
         assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0, "live_base_with(true) must not call purge()");
 
-        // Well below `limit - TLS_SLACK`, `check_with(true)` skips TLS flush
-        // and does not call `purge()`.
-        let loose = RssGuard { budget: base + (2 << 20), limit: base + (2 << 20), available: usize::MAX };
+        // Recorded liveness at `-maxmem 1M` with active tracking allows only
+        // `budget / 4` (256 KiB) above `base` and refuses a 2 MiB product
+        // reservation, while concrete replay (`with_concrete_slack_at`) allows
+        // `LIVE_RSS_SLACK` working headroom.
+        let recorded_1m = RssGuard { budget: 1 << 20, limit: guard_limit(1 << 20, base, 0, true).1 };
+        assert!(recorded_1m.check_reserve_with(true, 2 << 20, &|| "recorded 2M reserve".into()).is_err());
+        assert!(recorded_1m.with_concrete_slack_at(base).check_reserve_with(true, 2 << 20, &|| "concrete 2M working".into()).is_ok());
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+
+        // Well below `limit - TLS_SLACK`, `check_reserve_with(true, 0, ...)`
+        // skips TLS flush and does not call `purge()`.
+        let loose = RssGuard { budget: base + (2 << 20), limit: base + (2 << 20) };
         tlx_base::heap::record_alloc(64 << 10);
         let mut extra_alloc = 64 << 10;
-        assert!(loose.check_with(true, &|| "loose".into()).is_ok());
+        assert!(loose.check_reserve_with(true, 0, &|| "loose".into()).is_ok());
         assert_eq!(tlx_base::heap::live_allocated_bytes(), base, "fast path well below limit - TLS_SLACK must not flush local delta");
         assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
 
-        // Within `TLS_SLACK` of `limit`, `check_with(true)` flushes the
-        // calling thread's delta and rejects once flushed usage exceeds `limit`.
-        let tight = RssGuard { budget: base + (32 << 10), limit: base + (32 << 10), available: usize::MAX };
-        let err = tight.check_with(true, &|| "tight product".into()).expect_err("flushed live usage exceeds limit");
+        // Within `TLS_SLACK` of `limit`, `check_reserve_with(true, 0, ...)`
+        // flushes the calling thread's delta and rejects once flushed usage
+        // exceeds `limit`.
+        let tight = RssGuard { budget: base + (32 << 10), limit: base + (32 << 10) };
+        let err = tight.check_reserve_with(true, 0, &|| "tight product".into()).expect_err("flushed live usage exceeds limit");
         assert!(err.starts_with(crate::explore::LIVENESS_MEMORY), "{err}");
         assert!(err.contains("tight product"), "{err}");
         assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
 
         // A small deallocation below `TLS_SLACK` is also flushed near `limit`
-        // so `check_with(true)` recovers without calling `purge()`.
+        // so `check_reserve_with(true, 0, ...)` recovers without calling `purge()`.
         tlx_base::heap::record_dealloc(48 << 10);
         extra_alloc -= 48 << 10;
-        assert!(tight.check_with(true, &|| "tight product".into()).is_ok());
+        assert!(tight.check_reserve_with(true, 0, &|| "tight product".into()).is_ok());
         assert_eq!(tlx_base::heap::live_allocated_bytes(), base + extra_alloc);
+        assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
+
+        // An upcoming reservation that crosses `limit` flushes and rejects
+        // even while current live allocations fit comfortably.
+        assert!(loose.check_reserve_with(true, 2 << 20, &|| "reserve".into()).is_err());
         assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
         tlx_base::heap::record_dealloc(extra_alloc);
         tlx_base::heap::flush_current_thread();
@@ -750,8 +812,8 @@ mod tests {
         assert_eq!(tlx_base::heap::live_allocated_bytes(), 0);
         tlx_base::heap::record_alloc(16 << 10);
         let _tiny_guard = HeapDeltaGuard(16 << 10);
-        let tiny_limit = RssGuard { budget: 8 << 10, limit: 8 << 10, available: usize::MAX };
-        assert!(tiny_limit.check_with(true, &|| "tiny".into()).is_err());
+        let tiny_limit = RssGuard { budget: 8 << 10, limit: 8 << 10 };
+        assert!(tiny_limit.check_reserve_with(true, 0, &|| "tiny".into()).is_err());
         assert_eq!(PURGE_CALLS.load(Ordering::Relaxed), 0);
 
         // Inactive tracking falls back to `purge()` + OS `rss_bytes()`.

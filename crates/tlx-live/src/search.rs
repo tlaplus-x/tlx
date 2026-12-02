@@ -143,9 +143,8 @@ pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
         checks.push(Check { aut, info, recur: &d.recur, persist: &d.persist });
     }
     stats.parts = units.len();
-    let bytes = || checks.iter().map(|c| c.aut.bytes() + c.info.bytes()).sum::<usize>();
     let bfs = if checks.iter().any(|c| c.info.waiting()) {
-        if !within(0, 0, bytes() + GraphBfs::bytes_for(g.num_states())) {
+        if !within(0, 0, GraphBfs::initial_bytes(g.num_states())) {
             return Err(());
         }
         Some(GraphBfs::new(g))
@@ -197,7 +196,12 @@ impl<G: GraphView + Sync> PartCx<'_, G> {
         stats.product_edges += p.tgt.len();
         stats.build_secs += t0.elapsed().as_secs_f64();
         let t0 = std::time::Instant::now();
-        let found = fair_cycle(&p, self.fair).map(|(v0, cycle)| {
+        let mut s = Search::new(self.fair, &p, p.len());
+        if !p.st.is_empty() {
+            budget.clear_reserve();
+        }
+        let found = s.find().map(|(scc, r)| {
+            let (v0, cycle) = s.cycle(&scc, r);
             let cycle = cycle.into_iter().map(|(v, e)| (p.st[v as usize], p.gedge.get(e))).collect();
             Lasso { prefix: p.prefix(v0), cycle }
         });
@@ -208,7 +212,8 @@ impl<G: GraphView + Sync> PartCx<'_, G> {
     /// The parts on `threads` threads, each taking the next part: the
     /// counterexample of the first part with one (parts after one with a
     /// counterexample are skipped), or None if `within` stopped one (it is
-    /// given the memory of the parts in progress together).
+    /// given the combined in-flight pre-allocation reservations of the parts
+    /// in progress).
     fn parallel(&self, threads: usize, within: &mut Within<'_>, stats: &mut CheckStats) -> Option<Option<Lasso>> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -220,34 +225,35 @@ impl<G: GraphView + Sync> PartCx<'_, G> {
         }
 
         impl Budget for ParallelBudget<'_, '_> {
-            fn check(&mut self, nodes: usize, edges: usize, bytes: usize) -> bool {
+            fn check(&mut self, nodes: usize, edges: usize, reserve_bytes: usize) -> bool {
                 let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                g.1[self.slot] = bytes;
+                g.1[self.slot] = reserve_bytes;
                 let total = g.1.iter().copied().fold(0usize, usize::saturating_add);
                 let ok = !self.stopped.load(Ordering::Relaxed) && (g.0)(nodes, edges, total);
                 if !ok {
+                    g.1[self.slot] = 0;
                     self.stopped.store(true, Ordering::Relaxed);
                 }
                 ok
             }
 
-            fn try_peak(&mut self, nodes: usize, edges: usize, peak_bytes: usize, current_bytes: usize) -> bool {
+            fn try_reserve(&mut self, nodes: usize, edges: usize, reserve_bytes: usize) -> bool {
                 let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 if self.stopped.load(Ordering::Relaxed) {
                     return false;
                 }
-                g.1[self.slot] = peak_bytes;
+                g.1[self.slot] = reserve_bytes;
                 let total = g.1.iter().copied().fold(0usize, usize::saturating_add);
                 let ok = (g.0)(nodes, edges, total);
                 if !ok {
-                    g.1[self.slot] = current_bytes;
+                    g.1[self.slot] = 0;
                 }
                 ok
             }
 
-            fn settle(&mut self, bytes: usize) {
+            fn clear_reserve(&mut self) {
                 let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                g.1[self.slot] = bytes;
+                g.1[self.slot] = 0;
             }
         }
 

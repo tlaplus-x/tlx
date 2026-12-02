@@ -28,12 +28,6 @@ impl Pats {
         let w = b.words();
         self.pats.intern_with(w, || (w.into(), b.clone()))
     }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.pats.capacity() * std::mem::size_of::<Bits>()
-            + tlx_base::hash::hash_table_bytes::<(Box<[u64]>, u32)>(self.pats.map_capacity())
-            + self.pats.iter().map(|b| b.words().len() * 16).sum::<usize>()
-    }
 }
 
 #[derive(Clone)]
@@ -159,17 +153,9 @@ impl TProduct {
         Ok(())
     }
 
-    /// The number of product nodes and edges, and an estimate of their
-    /// memory in bytes.
-    pub(super) fn size(&self) -> (usize, usize, usize) {
-        let n = self.gnode.len();
-        let e = self.edges.len();
-        let b = self.gnode.capacity() * 4 * 5
-            + self.start.capacity() * 12
-            + self.ends.capacity() * 10
-            + self.edges.capacity() * std::mem::size_of::<TEdge>()
-            + self.esrc.capacity() * 4;
-        (n, e, b)
+    /// The number of product nodes and edges.
+    pub(super) fn size(&self) -> (usize, usize) {
+        (self.gnode.len(), self.edges.len())
     }
 
     fn grow(&mut self, g: u32) {

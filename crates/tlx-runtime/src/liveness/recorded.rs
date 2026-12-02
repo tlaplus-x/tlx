@@ -108,7 +108,7 @@ pub(crate) fn scan(
     input: &LiveInput,
     g: LiveGraph,
     workers: usize,
-    mut guard: RssGuard,
+    guard: RssGuard,
     spill: &Spill,
 ) -> Result<Option<RecordedWitness>, String> {
     record_live_graph(&g);
@@ -118,10 +118,9 @@ pub(crate) fn scan(
     if spill.mode() == SpillMode::Always {
         // (The fingerprints are of no use to the product: write them out
         // before it is built.)
-        let freed = fps.spill()?;
-        guard.release(freed);
+        let _ = fps.spill()?;
     }
-    let (mut peak, mut err) = ((0, 0, 0), None);
+    let (mut peak, mut err) = ((0, 0), None);
     for (i, (_, f)) in input.props.iter().enumerate() {
         let mut st = tlx_live::CheckStats::default();
         // An error of a reclamation on demand (a failed write): the check
@@ -303,13 +302,12 @@ fn record_check(st: &tlx_live::CheckStats) {
     stats::max_count("liveness: tableau waiting states, not built (largest)", st.waiting_states as u64);
 }
 
-/// Record the largest product graph (nodes, edges, bytes) for `-stats`.
-fn record_product(peak: (usize, usize, usize)) {
-    if crate::stats::on() && peak.2 > 0 {
+/// Record the largest product graph (nodes, edges) for `-stats`.
+fn record_product(peak: (usize, usize)) {
+    if crate::stats::on() && (peak.0 > 0 || peak.1 > 0) {
         use crate::stats::{self, Metric};
         stats::set("liveness: product nodes (largest)", Metric::Count(peak.0 as u64));
         stats::set("liveness: product edges (largest)", Metric::Count(peak.1 as u64));
-        stats::set(&format!("{}liveness product graph (largest, est.)", stats::MEMORY), Metric::Bytes(peak.2 as u64));
     }
 }
 

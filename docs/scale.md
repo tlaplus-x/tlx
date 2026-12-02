@@ -190,10 +190,14 @@ graph, the fallback re-exploration and the VIEW/SYMMETRY path enforce the budget
 when `CountingAlloc` tracking is active, `mem::live_base` flushes the calling thread's delta and reads
 `tlx_base::heap::live_allocated_bytes()` without calling `mem::purge` or `/proc/self/statm`, and
 `RssGuard::check` reads `live_allocated_bytes()` with two relaxed atomic loads (flushing the calling thread's
-`TLS_SLACK` only within 256 KiB of `limit`); when tracking is inactive (standalone library test binaries),
-both fall back to `mem::purge` + `rss_bytes()`. The limit counts only what liveness adds: it takes the
-baseline at liveness start as `base` (`mem::live_base`) and allows `max(budget, base + budget/4)`
-(`mem::live_limit`), plus `LIVE_RSS_SLACK` (8 MiB) for first-touch pages. Without this, small budgets
+`TLS_SLACK` only within 256 KiB of `limit`), adding only upcoming pre-allocation reservations (`GraphBfs`,
+`NodeMap`, and post-build SCC `Search` buffers) without structural product byte estimators; when tracking is
+inactive (standalone library test binaries), both fall back to `mem::purge` + `rss_bytes()`. The limit
+counts only what liveness adds: it takes the baseline at liveness start as `base` (`mem::live_base`) and
+allows `max(budget, base + budget/4)` (`mem::live_limit`) for recorded-graph tableau and product checking
+under `CountingAlloc`, adding `LIVE_RSS_SLACK` (8 MiB) only for the standalone OS-RSS fallback (first-touch
+pages) and for concrete-liveness model re-execution (`RssGuard::with_concrete_slack`, so tiny budgets below
+32 MiB absorb value-store and interpreter scratch on small graphs). Without this, small budgets
 failed on process baseline memory that has nothing to do with the graph. Edge-log pattern ids are stored as
 `u8`/`u16`/`u32` by the number of distinct patterns (`tlx_live::Ids`), and CSR edge offsets (`LiveGraph.off`,
 `tlx_live::Csr::off` and each product's `off`) are stored as `u32` while the graph has at most `u32::MAX`
@@ -206,10 +210,10 @@ automaton state ids (`Ids::zeros(0, max)`) and the graph-edge index behind each 
 (`gedge`, widened on demand) also use `tlx_live::Ids` (`u8`/`u16`/`u32`), BFS depths are stored as monotone
 `(start_node, dist)` level spans rather than a `u32` per node, the temporary `(graph node, tableau state)
 -> product node` map allocates a dense array eagerly only up to `256 KiB` (`2^16` entries) and otherwise
-starts sparse (`FxMap`, zero upfront allocation) and promotes to dense only if it grows to half the dense
-size (`<= 256 MiB`) and the memory budget accepts the transient peak, and the node map is dropped before
-`fair_cycle` allocates its Tarjan SCC stack so `Product::bytes` charges the larger of the two rather than
-their sum (`bcastFolklore/bcastFolklore`: 501,552 states and 10.2M
+starts sparse (`FxMap`, zero upfront allocation) and promotes to dense only once `cap * 16 >= dense_len`
+(`<= 256 MiB`) and `RssGuard` admits the upcoming dense-array reservation (`dense_len * 4`), and the node map
+is dropped before `RssGuard` checks the post-build Tarjan SCC `Search` reservation (`st.len() * 12`) so
+`live_allocated_bytes()` reflects the freed map before `fair_cycle` allocates `Search` (`bcastFolklore/bcastFolklore`: 501,552 states and 10.2M
 graph edges take 58.3 MiB CSR, 76.2 MiB for the largest 655,360-node / 6.48M-edge product, and 239.7 MiB peak
 RSS).
 
@@ -225,8 +229,8 @@ The fingerprints of the graph's states (`8 B` per node) are not needed to build 
 the nodes along a counterexample lasso are read, to seed the replay and to check each replayed step. Under
 `-spill always`, and under `-spill auto` when the product would otherwise go over the budget, they are
 therefore written to the spill directory (`recorded::scan`) before or while the product is built, in 1 MiB
-blocks released as they are written, and their bytes are credited back to the product's memory check
-(`mem::RssGuard`, which re-runs the budget and resident-memory checks after the reclamation). A property that
+blocks released as they are written, dropping their heap allocation immediately so `mem::RssGuard` observes
+the freed memory when it re-runs the budget check after reclamation. A property that
 holds reads none of them back; a violation reads the lasso's fingerprints on demand. The spilled blocks and
 their directory are released before the lasso is replayed (`RecordedWitness::replay`), and a disk-layer error
 there is reported as a resource error of the run (exit 255), not as a verdict.
