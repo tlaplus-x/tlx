@@ -75,9 +75,6 @@ pub struct Settings {
     /// `TLX_MEMO_SLOTS=n`: memo table slots per thread (rounded up to a
     /// power of two).
     pub memo_slots: usize,
-    /// `TLX_MEMO_MB=n`: memo byte budget of all threads (each thread of a
-    /// search gets its share, see `exec::memo`).
-    pub memo_mb: usize,
     /// `TLX_MEMO_STATS`: with `-stats`, report memo hit rates per interpreted
     /// expression.
     pub memo_stats: bool,
@@ -217,7 +214,6 @@ impl Settings {
             max_restarts: env.opt_num("TLX_MAX_RESTARTS")?.map(|n| n as usize),
             inject,
             memo_slots: env.num("TLX_MEMO_SLOTS")?.clamp(1, 1 << 26).next_power_of_two() as usize,
-            memo_mb: env.num("TLX_MEMO_MB")?.max(1) as usize,
             memo_stats: flag("TLX_MEMO_STATS"),
             jit,
             cc_delay: Duration::from_millis(env.num("TLX_CC_DELAY_MS")?),
@@ -274,7 +270,7 @@ mod tests {
         assert_eq!(s.inject, Some(Inject { kind: InjectKind::Drop, after: 7 }));
         let s = parse(&[("TLX_MEMO_SLOTS", "1000")]).unwrap();
         assert!(!s.memo_stats);
-        assert_eq!((s.memo_slots, s.memo_mb), (1024, 128));
+        assert_eq!(s.memo_slots, 1024);
         let s = parse(&[("TLX_MIXED_FORCE", "4")]).unwrap();
         assert!(s.mixed && s.mixed_force == 4);
         assert!(parse(&[("TLX_MIXED", "1")]).unwrap().mixed);

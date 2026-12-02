@@ -110,8 +110,8 @@ impl BagCache {
     const SLOTS: usize = 1024;
     /// O(1) top-level bag pair cap for admission (no recursive `Value` walk).
     const MAX_BAG_PAIRS: usize = 4096;
-    /// Cap on candidate metadata bytes per cached entry.
-    const MAX_CAND_BYTES: usize = 64 << 10;
+    /// Cap on candidate count per cached entry.
+    const MAX_CANDS: usize = 512;
 
     fn slot_index(group_id: u64, var: usize, bag: &Arc<[(Value, Value)]>, ctx_hash: u64) -> usize {
         let hash = tlx_base::hash::fmix64(
@@ -134,16 +134,13 @@ impl BagCache {
         if bag.len() > Self::MAX_BAG_PAIRS {
             return;
         }
-        let cand_bytes = match &candidates {
+        let admissible = match &candidates {
             BagCandidates::Explicit { input, output } => {
-                input.as_deref().map_or(0, std::mem::size_of_val).saturating_add(std::mem::size_of_val(&**output))
+                output.len() <= Self::MAX_CANDS && input.as_deref().is_none_or(|s| s.len() <= Self::MAX_CANDS)
             }
-            BagCandidates::Factorized { input, output } => input
-                .heap_bytes()
-                .saturating_add(std::mem::size_of_val(&**output))
-                .saturating_add(output.iter().map(Partition::heap_bytes).fold(0usize, usize::saturating_add)),
+            BagCandidates::Factorized { output, .. } => output.len() <= Self::MAX_CANDS,
         };
-        if cand_bytes > Self::MAX_CAND_BYTES {
+        if !admissible {
             return;
         }
         if self.slots.is_empty() {
@@ -217,9 +214,19 @@ mod tests {
     use crate::model::symmetry::factor::FallbackOrder;
     use tlx_value::{Sym, SymAtom};
 
+    struct ResetPressure;
+
+    impl Drop for ResetPressure {
+        fn drop(&mut self) {
+            tlx_runtime::cache_mem::reset_pressure();
+        }
+    }
+
     #[test]
     fn pressure_shrink_drops_backing_slots_on_next_lookup() {
         let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetPressure;
+        tlx_runtime::cache_mem::reset_pressure();
         let mut atoms = [Sym::new("ev_a0"), Sym::new("ev_a1"), Sym::new("ev_a2")];
         atoms.sort_unstable();
         let fg = FactorizedGroup::new(vec![atoms.into_iter().map(SymAtom::Model).collect()], FallbackOrder::DisjointFull).unwrap();
@@ -265,6 +272,45 @@ mod tests {
             assert!(cache.slots[old_slot].is_none(), "stale factor entry was cleared on pressure");
         }
         assert!(cache.slots[new_slot].is_some());
+    }
+
+    #[test]
+    fn max_cands_caps_explicit_and_factorized_entries() {
+        let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetPressure;
         tlx_runtime::cache_mem::reset_pressure();
+        let bag: Arc<[(Value, Value)]> = vec![(Value::record(vec![(Sym::new("id"), Value::Int(1))]), Value::Int(1))].into();
+        let mut cache = BagCache::default();
+
+        // Explicit: output > MAX_CANDS rejected; input > MAX_CANDS rejected; at MAX_CANDS admitted.
+        let too_many_explicit: Arc<[Option<usize>]> = vec![None; BagCache::MAX_CANDS + 1].into();
+        let exact_explicit: Arc<[Option<usize>]> = vec![None; BagCache::MAX_CANDS].into();
+        cache.insert(0, 1, 0, &bag, BagCandidates::Explicit { input: None, output: too_many_explicit });
+        assert!(cache.slots.is_empty(), "explicit output > MAX_CANDS must be rejected");
+        cache.insert(
+            0,
+            1,
+            0,
+            &bag,
+            BagCandidates::Explicit { input: Some(vec![None; BagCache::MAX_CANDS + 1].into()), output: exact_explicit.clone() },
+        );
+        assert!(cache.slots.is_empty(), "explicit input > MAX_CANDS must be rejected");
+        cache.insert(
+            0,
+            1,
+            0,
+            &bag,
+            BagCandidates::Explicit { input: Some(vec![None; BagCache::MAX_CANDS].into()), output: exact_explicit },
+        );
+        assert!(cache.slots[0].is_some(), "explicit input/output == MAX_CANDS must be admitted");
+
+        // Factorized: output > MAX_CANDS rejected; at MAX_CANDS admitted.
+        let mut cache = BagCache::default();
+        let too_many_parts: Arc<[Partition]> = vec![Partition::default(); BagCache::MAX_CANDS + 1].into();
+        let exact_parts: Arc<[Partition]> = vec![Partition::default(); BagCache::MAX_CANDS].into();
+        cache.insert(1, 2, 0, &bag, BagCandidates::Factorized { input: Partition::default(), output: too_many_parts });
+        assert!(cache.slots.is_empty(), "factorized output > MAX_CANDS must be rejected");
+        cache.insert(1, 2, 0, &bag, BagCandidates::Factorized { input: Partition::default(), output: exact_parts });
+        assert!(cache.slots[1].is_some(), "factorized output == MAX_CANDS must be admitted");
     }
 }

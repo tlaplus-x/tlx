@@ -755,9 +755,8 @@ pub struct SearchMem {
     /// The most memory the frontier's blocks held, and whether states were
     /// encoded (else the bytes do not count the states' heap data).
     pub queue_peak: (usize, bool),
-    /// Trace log: entries and allocated bytes.
+    /// Trace log entries.
     pub log_entries: usize,
-    pub log_bytes: usize,
     /// The archive (for resuming after a layout miss): the states it
     /// holds at the end (None if it was dropped), the most bytes it held.
     pub archived: Option<usize>,
@@ -858,7 +857,6 @@ pub fn search_done(d: Duration, seen: &crate::fpset::FpSet, resumable: bool, mem
     }
     set(&format!("{MEMORY}live allocated / RSS at search end"), Metric::Bytes(mem.used.0 as u64));
     max("live allocated / RSS peak (sampled)", mem.used.1 as u64);
-    max("trace log", mem.log_bytes as u64);
     if let Some((total, stage)) = mem.budget {
         set(BUDGET, Metric::Bytes(total as u64));
         with_phase(&format!("{MEMORY}budget pressure stage"), |m| match m {

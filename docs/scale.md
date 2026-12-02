@@ -56,7 +56,7 @@ in a container. Without it a run in a container whose limit is below half of the
 budget it could not have, and the kernel killed it instead of tlx spilling to disk.
 
 Environment aliases and test knobs (`TLX_MAXMEM`, `TLX_SPILL`, `TLX_METADIR`, `TLX_MAXDISK`,
-`TLX_RETAIN_MB`, `TLX_MEMO_MB`, `TLX_SEG_BYTES`, `TLX_FP_TABLE_MIN`, `TLX_FP_SPILL_SLOTS`,
+`TLX_RETAIN_MB`, `TLX_MEMO_SLOTS`, `TLX_SEG_BYTES`, `TLX_FP_TABLE_MIN`, `TLX_FP_SPILL_SLOTS`,
 `TLX_QUEUE_COMPRESS_MB`, `TLX_CHECKPOINT_*`, `TLX_THP`) are documented in configuration.md. The default
 is a fixed fraction of physical memory, not "what is free now": a limit that moves with other processes
 would make the point at which a run reports "fingerprint set full" irreproducible.
@@ -88,12 +88,12 @@ Details that matter:
 - **Evaluation and compiler caches (`cache_mem.rs`).** Rather than estimating retained bytes per entry,
   caches coordinate under Stage 1 pressure through two lightweight mechanisms:
   - *Pressure-epoch bus (thread-local caches):* the mixed-mode fallback and region memo tables
-    (`tlx-compile/src/exec/memo.rs`, sized by `TLX_MEMO_MB` and `TLX_MEMO_SLOTS`, starting at 1024 slots and
+    (`tlx-compile/src/exec/memo.rs`, slot-bounded by `TLX_MEMO_SLOTS`, starting at 1024 slots and
     doubling as they fill), the interpreter's constant-operator memo (`tlx-eval/src/memo.rs`), and the
     symmetry bag cache (`tlx-eval/src/model/symmetry/bag_cache.rs`) poll `cache_mem::epoch()` with one
     relaxed atomic load and signal non-empty state once via `cache_mem::mark_populated()`. When Stage 1
     advances the epoch and `cache_mem::shrink_shift()`, the next access clears the table and halves its
-    per-thread cap (down to `cache_mem::MIN_BUDGET` = 1 MiB for mixed-mode tables, or entry minimums for
+    per-thread slot/entry cap (down to 1024 slots for mixed-mode tables, or entry minimums for
     entry-capped caches).
   - *`Shrinker` registry (shared `Sync` caches):* shared caches such as `Interp`'s read-only external-input
     cache (`tlx-eval/src/builtins.rs`) register a `Weak<dyn cache_mem::Shrinker>` via
@@ -177,7 +177,7 @@ over budget, `relieve` applies two last-resort actions (`explore/relief.rs`, `ex
   larger memory limit.
 
 `-stats` prints `live allocated / RSS at search end`, `live allocated / RSS peak (sampled)`, peak sizes of
-the fingerprint set, trace log, frontier, and archive, `budget (-maxmem)`, and `budget pressure stage`.
+the fingerprint set, frontier, and archive, `trace log entries`, `budget (-maxmem)`, and `budget pressure stage`.
 
 ### 2.4 Liveness after the search
 

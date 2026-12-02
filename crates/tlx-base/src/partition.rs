@@ -164,13 +164,6 @@ impl PartBuf {
             }
         }
     }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            PartBuf::Inline { .. } => 0,
-            PartBuf::Heap { buf, .. } => buf.capacity() * std::mem::size_of::<u16>(),
-        }
-    }
 }
 
 /// Outcome of paired domain/target color refinement ([`Partition::refine_paired`]).
@@ -724,11 +717,6 @@ impl Partition {
             Ok(())
         });
     }
-
-    /// Approximate heap bytes owned by this partition (0 when inline).
-    pub fn heap_bytes(&self) -> usize {
-        self.buf.heap_bytes()
-    }
 }
 
 fn fill_identity_img(fg: &impl FactorLayout, dst: &mut [u16]) {
@@ -878,22 +866,22 @@ mod tests {
 
         let mut part = Partition::default();
         part.reset(&small);
-        assert_eq!(part.heap_bytes(), 0);
+        assert!(matches!(part.buf, PartBuf::Inline { .. }));
         assert_invariants(&small, &part);
 
         // Inline -> Inline reuse (grows to exact INLINE_KEYS without heap).
         part.reset(&exact);
-        assert_eq!(part.heap_bytes(), 0);
+        assert!(matches!(part.buf, PartBuf::Inline { .. }));
         assert_invariants(&exact, &part);
 
         // Inline -> Heap transition.
         part.reset(&large);
-        assert!(part.heap_bytes() >= 20 * 5 * std::mem::size_of::<u16>());
+        assert!(matches!(part.buf, PartBuf::Heap { ref buf, stride: 20 } if buf.len() == 20 * 5));
         assert_invariants(&large, &part);
 
         // Heap -> Inline transition.
         part.reset(&small);
-        assert_eq!(part.heap_bytes(), 0);
+        assert!(matches!(part.buf, PartBuf::Inline { .. }));
         assert_invariants(&small, &part);
 
         // ImgBuf transitions across inline/heap boundaries.

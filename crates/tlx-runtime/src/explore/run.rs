@@ -165,9 +165,8 @@ pub(super) fn prepare<'m, M: Model>(
         store_gc_drop_archive: AtomicBool::new(false),
     };
 
-    // Record worker concurrency and clear prior pressure shrink steps.
+    // Clear prior pressure shrink steps.
     if !quiet {
-        cache_mem::set_threads(nworkers);
         cache_mem::reset_pressure();
     }
     if opts.spill.mode() == SpillMode::Always {

@@ -329,7 +329,6 @@ fn search_memory<'m, M: Model>(
             used: (shared.budget.used(), shared.budget.used_peak()),
             queue_peak: shared.frontier.peak_bytes(),
             log_entries: logs.iter().map(|l| l.len()).sum(),
-            log_bytes: logs.iter().map(|l| l.bytes()).sum(),
             archived: (!shared.retention.off()).then(|| outs.iter().filter_map(|o| o.archive.as_ref()).flatten().map(|b| b.len()).sum()),
             archive_peak,
             retaining: shared.retention.on,
@@ -433,10 +432,6 @@ fn live_graph_of<'m, M: Model>(
         }
     }
     let t0 = Instant::now();
-    if stats::on() {
-        let bytes = edges.iter().map(|e| e.bytes()).sum::<usize>();
-        stats::set(&format!("{}liveness edge logs", stats::MEMORY), stats::Metric::Bytes(bytes as u64));
-    }
     let stream_csr = if maxmem != usize::MAX {
         // (The records are freed as the graph is built, after its arrays
         // are allocated. Only what the graph adds counts against the

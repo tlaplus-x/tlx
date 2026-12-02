@@ -278,12 +278,10 @@ no fingerprints, hence no collisions, and a hit needs no decoding.
   kept elsewhere must be handled. Purity is as in §4 (primed variables, `UNCHANGED`, `ENABLED`,
   temporal operators and cfg-overridden builtins are also excluded).
 - **Table.** One direct-mapped table per thread (a collision replaces the older entry), starting
-  at 1024 slots and doubling when over half full up to `TLX_MEMO_SLOTS`. Each entry's byte size is
-  bounded in O(1) from key length and shallow top-level value length; the per-thread byte cap
-  starts at `TLX_MEMO_MB / workers` (at least 1 MiB) and halves on each Stage 1 memory-pressure
-  step (`tlx_runtime::cache_mem`), clearing on overflow and shrinking a grown table back to 1024
-  slots on Stage 1 pressure. Total heap usage counts against `-maxmem` via global live-heap
-  tracking.
+  at 1024 slots and doubling when half full up to `TLX_MEMO_SLOTS`. Each Stage 1 memory-pressure
+  step (`tlx_runtime::cache_mem`) halves the effective per-thread slot cap down to 1024 slots
+  (or `TLX_MEMO_SLOTS` if smaller) and shrinks grown tables back to 1024 slots on epoch advance.
+  Total heap usage counts against `-maxmem` via global live-heap tracking.
 - **Per-node switch.** After a probation of `PROBATION` = 4096 lookups a node stops memoizing if its
   hit rate is below 20% or its misses average under 3 µs. The decision is per thread, and a later
   probation can reverse it: after 65536 skipped calls (4 times as many after each further

@@ -702,12 +702,9 @@ impl Speculation {
                     }
                 }
                 if stats::on() {
-                    let (n, bytes) = tlx_layout::dynval::footprint();
+                    let n = tlx_layout::dynval::len();
                     if n > 0 {
                         stats::set(&format!("{}Dyn interner values", stats::MEMORY), Metric::Count(n as u64));
-                        stats::set(&format!("{}Dyn interner tables", stats::MEMORY), Metric::Bytes(bytes as u64));
-                        let retained = tlx_layout::dynval::retained_value_bytes();
-                        stats::set(&format!("{}Dyn interner value heap (retained)", stats::MEMORY), Metric::Bytes(retained as u64));
                     }
                 }
                 if b > 0 {

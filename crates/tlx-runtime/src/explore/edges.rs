@@ -585,11 +585,6 @@ impl<'m, S> EdgeRec<'m, S> {
         self.error.take()
     }
 
-    /// The memory held (bytes).
-    pub(super) fn bytes(&self) -> usize {
-        self.fps.bytes() + self.meta.bytes()
-    }
-
     /// Write the full blocks (with `all`, every block) to disk.
     pub(super) fn spill(&mut self, spill: &Spill, all: bool) -> Result<(), IoError> {
         self.fps.spill(spill, all)?;

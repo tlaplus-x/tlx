@@ -61,11 +61,6 @@ impl TraceLog {
         self.entries.set(i, [p, fp])
     }
 
-    /// The memory held (bytes).
-    pub(super) fn bytes(&self) -> usize {
-        self.entries.bytes()
-    }
-
     /// Write the full blocks (with `all`, every block) to disk; see
     /// `SpillVec::spill`.
     pub(super) fn spill(&mut self, spill: &Spill, all: bool) -> Result<(), IoError> {
