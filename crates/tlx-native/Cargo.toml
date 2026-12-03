@@ -14,7 +14,7 @@ libloading = "0.9.0"
 tlx-value.workspace = true
 
 [dev-dependencies]
-tlx-runtime = { version = "0.2.0", path = "../tlx-runtime" }
+tlx-runtime = { version = "0.2.1", path = "../tlx-runtime" }
 
 [lints]
 workspace = true
