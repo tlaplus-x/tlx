@@ -1,0 +1,154 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "ext/mongo/MCRaftMongoReplTimestamp",
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "4a482049bcbe27f8bb121b25",
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+    "counts": {
+      "depth": 34,
+      "distinct": 5670386,
+      "generated": 96417413,
+      "result": "success"
+    },
+    "date": "2026-12-03 01:37:22",
+    "evaluations": 762506272,
+    "fully_native": 745015916,
+    "host_calls": 65079164,
+    "host_s": 34.953442854,
+    "host_time_share": 0.09492963991851021,
+    "id": "461b1638c904d0493526e916",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 246.436,
+      "instructions": 1454915605174,
+      "rss_mib": 1792.1,
+      "wall_s": 15.697
+    },
+    "mode": "-tlc",
+    "model": "ext/mongo/MCRaftMongoReplTimestamp",
+    "native_share": 0.9770620168747937,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/stage2-w1c-mongo-ts-16w.json#/runs/large:ext/mongo/MCRaftMongoReplTimestamp:tlc:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "revision_source": "cloud receipt 20261202-093014-3e76703e-tencent-x86_64",
+      "source": "bench/records/a9d88967d2ae9021e97d3e9f7b2b7a12ce58875cf1d8f6116ac40d7e3caece63.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": true,
+          "cpu_s": 246.436,
+          "depth": 34,
+          "distinct": 5670386,
+          "generated": 96417413,
+          "maxrss_mib": 1793.1,
+          "result": "success",
+          "wall_s": 15.697
+        },
+        {
+          "compatibility": true,
+          "cpu_s": 248.158,
+          "depth": 34,
+          "distinct": 5670386,
+          "generated": 96417413,
+          "maxrss_mib": 1792.1,
+          "result": "success",
+          "wall_s": 15.766
+        },
+        {
+          "compatibility": true,
+          "cpu_s": 245.905,
+          "depth": 34,
+          "distinct": 5670386,
+          "generated": 96417413,
+          "maxrss_mib": 1782.5,
+          "result": "success",
+          "wall_s": 15.634
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": true,
+          "cpu_s": 304.701,
+          "depth": 34,
+          "distinct": 5670386,
+          "generated": 96417413,
+          "maxrss_mib": 1788.0,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 762506272,
+            "fully_native": 745015916,
+            "host_calls": 65079164,
+            "host_time_s": 34.953442854,
+            "host_time_share": 0.09492963991851021,
+            "native_share": 0.9770620168747937,
+            "search_thread_s_est": 368.203681
+          },
+          "result": "success",
+          "wall_s": 21.504
+        }
+      ]
+    },
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "samples": {
+      "cpu_s": [
+        246.436,
+        248.158,
+        245.905
+      ],
+      "wall_s": [
+        15.697,
+        15.766,
+        15.634
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 368.203681,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}
