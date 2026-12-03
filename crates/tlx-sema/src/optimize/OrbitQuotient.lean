@@ -8,6 +8,28 @@ namespace TlxOptimization.EquivRule
 open TlxOptimization
 noncomputable section
 
+/-- Extensionality for bijective permutations: equal forward functions determine
+equal inverse functions and hence equal `Permutation` values. -/
+theorem Permutation.ext {K : Type} {p q : Permutation K} (h : p.toFun = q.toFun) : p = q := by
+  cases p with
+  | mk tf1 if1 l1 r1 =>
+    cases q with
+    | mk tf2 if2 l2 r2 =>
+      simp only at h
+      subst h
+      have hinv : if1 = if2 := by
+        funext k
+        have h1 := l1 (if2 k)
+        rw [r2 k] at h1
+        exact h1
+      subst hinv
+      rfl
+
+theorem GroupPerm.ext {d : Nat} {sizes : Fin d → Nat} {p q : GroupPerm sizes}
+    (h : ∀ (g : Fin d) (i : Fin (sizes g)), (p g).toFun i = (q g).toFun i) : p = q := by
+  funext g
+  exact Permutation.ext (funext (h g))
+
 /-- Subgroup of `GroupPerm sizes`, closed under identity, composition, and inverse. -/
 structure PermSubgroup {d : Nat} (sizes : Fin d → Nat) where
   mem : GroupPerm sizes → Prop
@@ -219,5 +241,23 @@ theorem compose_orbit_key_equivalent (stageProject : C → S) (s t : C) :
 
 end Composed
 end OrbitQuotient
+
+/-- Build an `OrbitQuotient` directly from an `EquivRule.Model` under the full
+product permutation group. -/
+def Model.orbitQuotient {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (m : Model d sizes V A) : OrbitQuotient sizes (State V sizes A) where
+  subgroup := PermSubgroup.full sizes
+  system := m.constrainedConcrete
+  rename := renameState
+  rename_identity := renameState_identity
+  rename_then := renameState_then
+  rename_inverse := renameState_inverse
+  next_rename := fun p _ s t h => (m.next_rename p s t).mpr h
+  safe_rename := fun p _ s => m.safe_rename p s
+  initSafe_rename := fun p _ s => m.initSafe_rename p s
+  constraint_rename := fun p _ s => m.constraint_rename p s
+  actionConstraint_rename := fun p _ s t => m.actionConstraint_rename p s t
+  actionSafe_rename := fun p _ s t => m.actionSafe_rename p s t
+
 end
 end TlxOptimization.EquivRule

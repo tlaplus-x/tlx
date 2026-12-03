@@ -11,15 +11,41 @@ use crate::{
     Program,
 };
 
-pub(super) struct Forms<'a> {
-    pub(super) init: &'a str,
-    pub(super) next: &'a str,
-    pub(super) obs: &'a str,
-    pub(super) init_obs: &'a str,
-    pub(super) constraint: &'a str,
-    pub(super) action_constraint: &'a str,
-    pub(super) action_obs: &'a str,
-    pub(super) constrained: bool,
+pub(in crate::optimize::phase) struct Forms<'a> {
+    pub(in crate::optimize::phase) init: &'a str,
+    pub(in crate::optimize::phase) next: &'a str,
+    pub(in crate::optimize::phase) obs: &'a str,
+    pub(in crate::optimize::phase) init_obs: &'a str,
+    pub(in crate::optimize::phase) constraint: &'a str,
+    pub(in crate::optimize::phase) action_constraint: &'a str,
+    pub(in crate::optimize::phase) action_obs: &'a str,
+    pub(in crate::optimize::phase) constrained: bool,
+}
+
+pub(in crate::optimize::phase) struct OwnedForms {
+    pub(in crate::optimize::phase) init: String,
+    pub(in crate::optimize::phase) next: String,
+    pub(in crate::optimize::phase) obs: String,
+    pub(in crate::optimize::phase) init_obs: String,
+    pub(in crate::optimize::phase) constraint: String,
+    pub(in crate::optimize::phase) action_constraint: String,
+    pub(in crate::optimize::phase) action_obs: String,
+    pub(in crate::optimize::phase) constrained: bool,
+}
+
+impl OwnedForms {
+    pub(in crate::optimize::phase) fn as_forms(&self) -> Forms<'_> {
+        Forms {
+            init: &self.init,
+            next: &self.next,
+            obs: &self.obs,
+            init_obs: &self.init_obs,
+            constraint: &self.constraint,
+            action_constraint: &self.action_constraint,
+            action_obs: &self.action_obs,
+            constrained: self.constrained,
+        }
+    }
 }
 
 pub(super) struct ErasedBranch {
@@ -87,7 +113,7 @@ pub(in crate::optimize::phase) fn write_common_header(
     }
 }
 
-fn render_sort_ty(layout: &ScalarsetLayout, ctx: &mut LowerCtx<'_>) -> Option<String> {
+pub(in crate::optimize::phase) fn render_sort_ty(layout: &ScalarsetLayout, ctx: &mut LowerCtx<'_>) -> Option<String> {
     match layout {
         ScalarsetLayout::Plain => Some("SortTy.anyKeyFree".to_string()),
         ScalarsetLayout::IntKey(gi) => Some(format!("(SortTy.key ⟨{gi}, by decide⟩)")),
@@ -110,7 +136,12 @@ fn render_sort_ty(layout: &ScalarsetLayout, ctx: &mut LowerCtx<'_>) -> Option<St
     }
 }
 
-fn write_sort_defs(out: &mut String, groups: &[GroupInfo], rendered_var_sorts: &[String], atoms: &[AtomKey]) {
+pub(in crate::optimize::phase) fn write_sort_defs(
+    out: &mut String,
+    groups: &[GroupInfo],
+    rendered_var_sorts: &[String],
+    atoms: &[AtomKey],
+) {
     out.push_str("def groupIsInt (g : Fin GroupCount) : Bool :=\n  match g.val with\n");
     for (i, g) in groups.iter().enumerate() {
         let is_int = g.kind == SymGroupKind::Int;
@@ -133,6 +164,57 @@ fn write_sort_defs(out: &mut String, groups: &[GroupInfo], rendered_var_sorts: &
         }
     }
     out.push_str("  | _ => none\n");
+}
+
+pub(in crate::optimize::phase) fn write_subgroup_consts_and_generators(
+    out: &mut String,
+    rendered_consts: &[String],
+    generators: &[Vec<Vec<usize>>],
+) {
+    if rendered_consts.is_empty() {
+        out.push_str("def consts : List (ConstVal groupSizes) := []\n");
+    } else {
+        out.push_str("def consts : List (ConstVal groupSizes) := [\n");
+        for (i, c) in rendered_consts.iter().enumerate() {
+            let comma = if i + 1 < rendered_consts.len() { "," } else { "" };
+            writeln!(out, "  {c}{comma}").unwrap();
+        }
+        out.push_str("]\n");
+    }
+    out.push_str("abbrev ExtVar := VarId ⊕ Fin consts.length\n");
+    out.push_str("def generators : List (FinPerm groupSizes) := [\n");
+    let fmt_tables = |tables: &[Vec<usize>]| -> String {
+        let rows: Vec<String> =
+            tables.iter().map(|t| format!("[{}]", t.iter().map(usize::to_string).collect::<Vec<_>>().join(", "))).collect();
+        format!("[{}]", rows.join(", "))
+    };
+    for (i, gen) in generators.iter().enumerate() {
+        let inv: Vec<Vec<usize>> = gen
+            .iter()
+            .map(|table| {
+                let mut inv_t = vec![0usize; table.len()];
+                for (src, &dst) in table.iter().enumerate() {
+                    inv_t[dst] = src;
+                }
+                inv_t
+            })
+            .collect();
+        let comma = if i + 1 < generators.len() { "," } else { "" };
+        writeln!(out, "  FinPerm.ofTables {} {}{comma}", fmt_tables(gen), fmt_tables(&inv)).unwrap();
+    }
+    out.push_str("]\n");
+}
+
+pub(in crate::optimize::phase) fn write_safety_forms(out: &mut String, var_ty: &str, forms: &Forms<'_>) {
+    writeln!(out, "def initForm : Form GroupCount {var_ty} := {}", forms.init).unwrap();
+    writeln!(out, "def nextForm : Form GroupCount {var_ty} := {}", forms.next).unwrap();
+    writeln!(out, "def obsForm : Form GroupCount {var_ty} := {}", forms.obs).unwrap();
+    if forms.constrained {
+        writeln!(out, "def initObsForm : Form GroupCount {var_ty} := {}", forms.init_obs).unwrap();
+        writeln!(out, "def constraintForm : Form GroupCount {var_ty} := {}", forms.constraint).unwrap();
+        writeln!(out, "def actionConstraintForm : Form GroupCount {var_ty} := {}", forms.action_constraint).unwrap();
+        writeln!(out, "def actionObsForm : Form GroupCount {var_ty} := {}", forms.action_obs).unwrap();
+    }
 }
 
 fn write_sorts_valid_theorem(out: &mut String, is_subgroup: bool, constrained: bool) {
@@ -187,14 +269,8 @@ pub(super) fn render(
          -- canonicalization remain trusted.\n\
          abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
     );
-    writeln!(out, "def initForm : Form GroupCount VarId := {}", forms.init).unwrap();
-    writeln!(out, "def nextForm : Form GroupCount VarId := {}", forms.next).unwrap();
-    writeln!(out, "def obsForm : Form GroupCount VarId := {}", forms.obs).unwrap();
+    write_safety_forms(&mut out, "VarId", forms);
     if forms.constrained {
-        writeln!(out, "def initObsForm : Form GroupCount VarId := {}", forms.init_obs).unwrap();
-        writeln!(out, "def constraintForm : Form GroupCount VarId := {}", forms.constraint).unwrap();
-        writeln!(out, "def actionConstraintForm : Form GroupCount VarId := {}", forms.action_constraint).unwrap();
-        writeln!(out, "def actionObsForm : Form GroupCount VarId := {}", forms.action_obs).unwrap();
         if rendered_var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, false, true);
         }
@@ -276,46 +352,9 @@ pub(super) fn render_subgroup(
          -- canonicalization remain trusted.\n\
          abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
     );
-    if rendered_consts.is_empty() {
-        out.push_str("def consts : List (ConstVal groupSizes) := []\n");
-    } else {
-        out.push_str("def consts : List (ConstVal groupSizes) := [\n");
-        for (i, c) in rendered_consts.iter().enumerate() {
-            let comma = if i + 1 < rendered_consts.len() { "," } else { "" };
-            writeln!(out, "  {c}{comma}").unwrap();
-        }
-        out.push_str("]\n");
-    }
-    out.push_str("abbrev ExtVar := VarId ⊕ Fin consts.length\n");
-    out.push_str("def generators : List (FinPerm groupSizes) := [\n");
-    let fmt_tables = |tables: &[Vec<usize>]| -> String {
-        let rows: Vec<String> =
-            tables.iter().map(|t| format!("[{}]", t.iter().map(usize::to_string).collect::<Vec<_>>().join(", "))).collect();
-        format!("[{}]", rows.join(", "))
-    };
-    for (i, gen) in generators.iter().enumerate() {
-        let inv: Vec<Vec<usize>> = gen
-            .iter()
-            .map(|table| {
-                let mut inv_t = vec![0usize; table.len()];
-                for (src, &dst) in table.iter().enumerate() {
-                    inv_t[dst] = src;
-                }
-                inv_t
-            })
-            .collect();
-        let comma = if i + 1 < generators.len() { "," } else { "" };
-        writeln!(out, "  FinPerm.ofTables {} {}{comma}", fmt_tables(gen), fmt_tables(&inv)).unwrap();
-    }
-    out.push_str("]\n");
-    writeln!(out, "def initForm : Form GroupCount ExtVar := {}", forms.init).unwrap();
-    writeln!(out, "def nextForm : Form GroupCount ExtVar := {}", forms.next).unwrap();
-    writeln!(out, "def obsForm : Form GroupCount ExtVar := {}", forms.obs).unwrap();
+    write_subgroup_consts_and_generators(&mut out, &rendered_consts, generators);
+    write_safety_forms(&mut out, "ExtVar", forms);
     if forms.constrained {
-        writeln!(out, "def initObsForm : Form GroupCount ExtVar := {}", forms.init_obs).unwrap();
-        writeln!(out, "def constraintForm : Form GroupCount ExtVar := {}", forms.constraint).unwrap();
-        writeln!(out, "def actionConstraintForm : Form GroupCount ExtVar := {}", forms.action_constraint).unwrap();
-        writeln!(out, "def actionObsForm : Form GroupCount ExtVar := {}", forms.action_obs).unwrap();
         if rendered_var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, true, true);
         }

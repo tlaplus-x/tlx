@@ -1143,6 +1143,29 @@ impl<'a> TotalityChecker<'a> {
         self.check_form(e, allow_prime, in_prime, env, &mut steps)
     }
 
+    /// Check an action expression appearing inside `ENABLED(e)`: verifies strict
+    /// action-predicate totality on `e`, checks the unwrapped action body with
+    /// `check_action_formula` so unenumerable primed memberships such as
+    /// `x' \in Nat` fail closed, and verifies that any subscript `sub` of
+    /// `<<A>>_sub` / `[A]_sub` only reads primed variables definitely bound by `A`.
+    pub(crate) fn check_enabled_action(&self, e: &Expr) -> bool {
+        let obs_env = CheckEnv::default();
+        if !self.check_form_total(e, true, false, &obs_env) {
+            return false;
+        }
+        let (inner, sub) = match &*e.kind {
+            ExprKind::AngleAction { action, sub } | ExprKind::BoxAction { action, sub } => (action, Some(sub)),
+            _ => (e, None),
+        };
+        let mut steps = MAX_STEPS;
+        let mut act_env = CheckEnv::with_var_tracking(true);
+        let mut bound = BTreeSet::new();
+        if !self.check_action_formula(inner, true, &mut act_env, &mut bound, &mut steps) {
+            return false;
+        }
+        sub.is_none_or(|s| self.check_expr(s, true, true, &act_env, &mut steps).is_some())
+    }
+
     /// Action-level `\E` enumerator check: ONLY called in genuine action-enumeration
     /// position (`Next` disjunction/conjunction/action-`\E`), NEVER in Boolean value position.
     pub(crate) fn check_action_quant_safe(&self, e: &Expr, in_prime: bool, env: &CheckEnv) -> bool {

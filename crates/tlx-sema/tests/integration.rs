@@ -18,6 +18,7 @@ mod resolve;
 mod sany;
 mod sequence_projection;
 mod sym_norm;
+mod temporal_symmetry;
 
 #[test]
 fn all_test_files_registered() {
@@ -41,6 +42,7 @@ fn all_test_files_registered() {
         "sany",
         "sequence_projection",
         "sym_norm",
+        "temporal_symmetry",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut found: Vec<String> = std::fs::read_dir(&dir)

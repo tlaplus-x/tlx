@@ -27,6 +27,7 @@ mod spec;
 mod sym_groups;
 pub(crate) mod sym_norm;
 mod sym_totality;
+mod temporal_sym;
 mod threshold;
 
 pub use age::{age_projection, age_projection_with_spec};
@@ -50,11 +51,17 @@ pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
 pub use spec::{
-    CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, AUTOSYM_MAX_GROUPS,
-    AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec,
+    AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 pub use sym_norm::{infer_var_domains, proves_var_membership, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
+pub use temporal_sym::{
+    temporal_subgroup_symmetry_certificate_with_spec, temporal_subgroup_symmetry_certificate_with_spec_and_layout,
+    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, temporal_symmetry_certificate_with_spec,
+    temporal_symmetry_certificate_with_typed_groups, temporal_symmetry_certificate_with_typed_groups_and_layout,
+    temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+};
 
 pub use threshold::{threshold_counter_projection, threshold_counter_projection_with_spec};
 
