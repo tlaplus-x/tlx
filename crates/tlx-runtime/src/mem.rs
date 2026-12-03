@@ -7,6 +7,10 @@
 //! plus direct anonymous `mmap`s) paired with a 50 ms OS `rss_bytes()` sample
 //! as the physical/cgroup ceiling backstop (and standalone-test fallback).
 //!
+//! A purge ([`purge`]) reaches only the calling thread's allocator heap, so
+//! pressure relief requests one through the budget and every worker purges its
+//! own heap at its next low-frequency boundary ([`WorkerPurge`]).
+//!
 //! Over budget, the search relieves memory in this order (docs/scale.md §2.3;
 //! with `-spill off` stages 2 and 3 only record that they were reached):
 //!
@@ -21,7 +25,7 @@
 //!    only into the room left, then fills up to its hard limit: the run
 //!    fails with a full fingerprint set, asking for a larger `-maxmem`.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// The stages of memory pressure (docs/scale.md §2.3).
@@ -83,6 +87,11 @@ pub struct MemBudget {
     cache_yielded: AtomicBool,
     /// The highest pressure stage reached.
     stage: AtomicU32,
+    /// The requested worker purge epoch: bumped by
+    /// [`MemBudget::request_worker_purge`] so that every worker returns its own
+    /// thread-local allocator heap to the OS at its next low-frequency
+    /// boundary ([`WorkerPurge`]).
+    purge_epoch: AtomicU64,
 }
 
 impl MemBudget {
@@ -94,6 +103,7 @@ impl MemBudget {
             sampled: AtomicBool::new(false),
             cache_yielded: AtomicBool::new(false),
             stage: AtomicU32::new(0),
+            purge_epoch: AtomicU64::new(0),
         }
     }
 
@@ -162,6 +172,63 @@ impl MemBudget {
     /// The highest stage reached.
     pub fn stage(&self) -> Stage {
         Stage::of(self.stage.load(Ordering::Relaxed))
+    }
+
+    /// Request that every worker purge its own thread-local allocator heap at
+    /// its next low-frequency boundary (see [`WorkerPurge`]): purge this
+    /// thread's heap now and bump the epoch the workers compare against.
+    ///
+    /// `mimalloc` collects only the calling thread's heap (`mi_heap_t`) plus
+    /// globally abandoned segments, so a purge on the relief thread alone
+    /// leaves the pages the workers freed resident in their arenas, invisible
+    /// to `live_allocated_bytes()` while the resident set keeps growing.
+    pub(crate) fn request_worker_purge(&self) {
+        self.purge_epoch.fetch_add(1, Ordering::Relaxed);
+        purge();
+    }
+
+    /// The last worker purge epoch requested
+    /// ([`request_worker_purge`](Self::request_worker_purge)).
+    pub(crate) fn purge_epoch(&self) -> u64 {
+        self.purge_epoch.load(Ordering::Relaxed)
+    }
+}
+
+/// A worker's record of the allocator purge epochs
+/// ([`MemBudget::purge_epoch`]): pressure relief requests a purge so that every
+/// worker purges its own thread's heap, since the freed pages of a worker's
+/// arenas stay committed until that thread itself purges.
+///
+/// The observation happens at low-frequency boundaries (a tick, a safepoint
+/// wakeup, a level barrier), so an unpressured search pays one relaxed load
+/// there and never purges.
+pub(crate) struct WorkerPurge {
+    /// The last epoch this worker observed.
+    last: u64,
+}
+
+impl WorkerPurge {
+    /// Observe `budget`'s epochs from now on (the current epoch is not purged
+    /// for: it was requested before this worker's heap grew).
+    pub(crate) fn new(budget: &MemBudget) -> WorkerPurge {
+        WorkerPurge { last: budget.purge_epoch() }
+    }
+
+    /// At a low-frequency boundary: when the budget is limited and pressure
+    /// relief requested a purge since the last observation, flush this thread's
+    /// remaining deallocations and purge its allocator heap now; whether it did.
+    pub(crate) fn observe(&mut self, budget: &MemBudget) -> bool {
+        if !budget.limited() {
+            return false;
+        }
+        let epoch = budget.purge_epoch();
+        if epoch == self.last {
+            return false;
+        }
+        self.last = epoch;
+        tlx_base::heap::flush_current_thread();
+        purge();
+        true
     }
 }
 
@@ -592,6 +659,57 @@ mod tests {
     fn resident_memory() {
         let r = rss_bytes().expect("resident memory");
         assert!(r > 1 << 20, "{r}");
+    }
+
+    /// Pressure relief requests allocator purges through the budget's epoch:
+    /// the requesting thread purges at once, and a worker purges its own heap
+    /// once for each epoch it observes. Nothing is requested or purged while
+    /// the budget is unlimited (the zero hot-path cost when unpressured).
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn worker_purge_epochs_purge_each_worker_heap_once() {
+        if run_isolated("mem::tests::worker_purge_epochs_purge_each_worker_heap_once") {
+            return;
+        }
+        static PURGES: AtomicUsize = AtomicUsize::new(0);
+        fn count_purge() {
+            PURGES.fetch_add(1, Ordering::Relaxed);
+        }
+        set_purge(count_purge);
+        let purges = || PURGES.load(Ordering::Relaxed);
+
+        // Unlimited: relief never requests a purge, and observing purges none.
+        let open = MemBudget::new(usize::MAX);
+        assert_eq!(open.purge_epoch(), 0);
+        assert!(!WorkerPurge::new(&open).observe(&open));
+        assert_eq!(purges(), 0, "nothing to purge within an unlimited budget");
+
+        // Limited, before any request: nothing to do.
+        let b = MemBudget::new(1 << 20);
+        let mut worker = WorkerPurge::new(&b);
+        assert_eq!(b.purge_epoch(), 0);
+        assert!(!worker.observe(&b));
+        assert_eq!(purges(), 0);
+
+        // A request purges the requesting thread at once.
+        b.request_worker_purge();
+        assert_eq!(b.purge_epoch(), 1);
+        assert_eq!(purges(), 1, "the requesting thread purges at once");
+        // The worker purges its own heap once for the epoch it observes.
+        assert!(worker.observe(&b), "the worker observes the new epoch");
+        assert_eq!(purges(), 2, "the worker purges its own heap");
+        assert!(!worker.observe(&b), "each epoch purges once per worker");
+        assert_eq!(purges(), 2);
+        // A worker that starts at the current epoch has nothing to purge of it.
+        let mut later = WorkerPurge::new(&b);
+        assert!(!later.observe(&b));
+        // Epochs are monotonic, and every worker purges for each one.
+        b.request_worker_purge();
+        b.request_worker_purge();
+        assert_eq!(b.purge_epoch(), 3, "two more requests");
+        assert!(worker.observe(&b));
+        assert!(later.observe(&b));
+        assert_eq!(purges(), 6, "two requests and two workers");
     }
 
     #[test]

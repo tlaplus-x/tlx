@@ -1,5 +1,6 @@
 //! Consolidated integration test binary for `tlx-runtime`.
 
+mod cand_spill;
 mod checkpoint;
 mod coarse_order;
 mod dump;
@@ -17,6 +18,7 @@ mod view_trace;
 #[test]
 fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
+        "cand_spill",
         "checkpoint",
         "coarse_order",
         "dump",

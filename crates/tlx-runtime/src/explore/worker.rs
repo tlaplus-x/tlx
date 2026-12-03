@@ -15,6 +15,7 @@ use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, Sha
 use crate::fpset::Full;
 use crate::io::{IoError, SpillMode};
 use crate::live;
+use crate::mem::WorkerPurge;
 use crate::model::{Model, ModelError};
 use crate::queue::Block;
 use crate::stats::{self, T};
@@ -81,6 +82,8 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     /// Admitted buffered observer states when `SearchObserver::filters_rejected`
     /// is enabled under value-store GC.
     obs_admitted: Vec<(M::State, u32, u64)>,
+    /// The allocator purge epochs this worker observed (see `crate::mem`).
+    purge: WorkerPurge,
 }
 
 /// Deferred queue push/offer for multi-worker filtered observed searches so
@@ -121,6 +124,42 @@ pub(super) struct WorkerOut<'m, S> {
     /// `level` (if counting).
     pub(super) cov: Vec<u64>,
     pub(super) level_cov: Vec<u64>,
+}
+
+impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
+    /// A worker of `shared`, expanding its tasks through `local`, with the
+    /// history shard `shard` it writes its trace log to.
+    pub(super) fn new(
+        shared: &'s Shared<'m, M>,
+        me: usize,
+        local: Local<'s, 'm, M::State>,
+        shard: Shard<'m, M::State>,
+    ) -> WorkerState<'s, 'm, M> {
+        WorkerState {
+            shared,
+            me,
+            local,
+            shard,
+            slot: &shared.slots[me],
+            generated: 0,
+            max_depth: 0,
+            new_states: 0,
+            outdegree: OutdegreeHist::new(),
+            level: 0,
+            level_start: (0, OutdegreeHist::new()),
+            level_cov: Vec::new(),
+            active: true,
+            safepoint_every: shared.safepoint_every,
+            expanded: 0,
+            order: shared.order.as_ref().map(|_| OrderLocal::new(shared.model.caps().codec(), shared.opts.queue.seg_bytes)),
+            checked_outside: Vec::new(),
+            path: None,
+            roots_deposited: false,
+            obs_pending: Vec::new(),
+            obs_admitted: Vec::new(),
+            purge: WorkerPurge::new(&shared.budget),
+        }
+    }
 }
 
 impl<'m, M: Model> WorkerState<'_, 'm, M> {
@@ -208,6 +247,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     #[inline(never)]
     fn proceed_slow(&mut self) -> bool {
         let shared = self.shared;
+        self.maybe_purge_local_heap();
         loop {
             let c = shared.control().get();
             if c == 0 {
@@ -219,6 +259,10 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.deposit_roots(&[]);
             shared.safepoint.park(|req, crew| shared.serve_safepoint(req, crew));
             self.take_roots();
+            // (Serving the safepoint may have requested a purge epoch, e.g.
+            // growing the seen set under pressure: observe it before this
+            // worker expands again, not at its next tick.)
+            self.maybe_purge_local_heap();
         }
     }
 
@@ -230,6 +274,21 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.active = false;
             let shared = self.shared;
             shared.safepoint.leave(|req, crew| shared.serve_safepoint(req, crew));
+        }
+        self.maybe_purge_local_heap();
+    }
+
+    /// At a low-frequency boundary (a tick, a safepoint wakeup, a level
+    /// barrier): purge this thread's allocator heap when memory pressure
+    /// relief requested it (see `crate::mem::WorkerPurge`), so that this
+    /// worker's freed pages go back to the OS instead of staying in its
+    /// thread-local arenas.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn maybe_purge_local_heap(&mut self) {
+        if self.purge.observe(&self.shared.budget) {
+            #[cfg(test)]
+            test_purges::record(self.me);
         }
     }
 
@@ -283,6 +342,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     #[cold]
     #[inline(never)]
     fn tick(&mut self) {
+        self.maybe_purge_local_heap();
         self.local.spill();
         self.spill_logs(false);
         self.spill_candidates();
@@ -986,29 +1046,7 @@ fn run_worker_in<'s, 'm, M: Model>(
     if let Err(e) = shard.log.unseal() {
         shared.fail(Outcome::Io(e.0), NO_PARENT);
     }
-    let mut w = WorkerState {
-        shared,
-        me,
-        local,
-        shard,
-        slot: &shared.slots[me],
-        generated: 0,
-        max_depth: 0,
-        new_states: 0,
-        outdegree: OutdegreeHist::new(),
-        level: 0,
-        level_start: (0, OutdegreeHist::new()),
-        level_cov: Vec::new(),
-        active: true,
-        safepoint_every: shared.safepoint_every,
-        expanded: 0,
-        order: shared.order.as_ref().map(|_| OrderLocal::new(shared.model.caps().codec(), shared.opts.queue.seg_bytes)),
-        checked_outside: Vec::new(),
-        path: None,
-        roots_deposited: false,
-        obs_pending: Vec::new(),
-        obs_admitted: Vec::new(),
-    };
+    let mut w = WorkerState::new(shared, me, local, shard);
     if shared.slots.len() > 1 {
         run_levels(&mut w);
     } else {
@@ -1066,5 +1104,34 @@ fn run_worker_in<'s, 'm, M: Model>(
         level_start: w.level_start,
         cov,
         level_cov: w.level_cov,
+    }
+}
+
+/// Test instrumentation: the workers that purged their own allocator heap
+/// (`WorkerState::maybe_purge_local_heap`).
+#[cfg(test)]
+pub(in crate::explore) mod test_purges {
+    use parking_lot::{Mutex, MutexGuard};
+
+    static PURGED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// The records are process-wide (the workers of every test record here),
+    /// while unit tests run in parallel: a test that reads them holds this
+    /// lock, which clears them, so no other test's workers can record into it.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(in crate::explore) fn lock() -> MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock();
+        PURGED.lock().clear();
+        guard
+    }
+
+    pub(in crate::explore) fn record(worker: usize) {
+        PURGED.lock().push(worker);
+    }
+
+    /// The workers that purged since the last call, in order.
+    pub(in crate::explore) fn take() -> Vec<usize> {
+        std::mem::take(&mut *PURGED.lock())
     }
 }

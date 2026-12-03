@@ -605,11 +605,12 @@ impl<M: Model> WorkerState<'_, '_, M> {
             o.positions = Some(order.current());
             o.counts = Some(order.counts.lock().clone().expect("level counts active"));
             o.new = Some(order.new.lock().clone().expect("level new-classes active"));
-            if order.shrinking() {
+            if order.shrinking() || order.spilling() {
                 o.cands.shrink_to_fit();
                 o.store.shrink();
             }
         }
+        self.maybe_purge_local_heap();
     }
 
     /// Right after expanding a level: release this worker's handles to
@@ -705,7 +706,15 @@ impl<M: Model> WorkerState<'_, '_, M> {
             }
         };
         if keep {
-            let at = o.store.push(t, fp, Meta { parent: task.log, depth: task.depth + 1, action });
+            // (Under memory pressure, the full segments of candidates go to
+            // the disk as they roll over: no blocking settle happens here, and
+            // no `BestShard` lock is held.)
+            let spill = order.spilling().then_some(&shared.opts.spill);
+            let meta = Meta { parent: task.log, depth: task.depth + 1, action };
+            let at = match o.store.push(t, fp, meta, spill) {
+                Ok(at) => at,
+                Err(e) => return Err((Outcome::Io(e.0), NO_PARENT)),
+            };
             o.cands.push(key, at, fp);
         }
         Ok(())
@@ -850,7 +859,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
         drop(ranks);
         store.clear();
         cands.clear();
-        if order.shrinking() {
+        if order.shrinking() || order.spilling() {
             store.shrink();
             cands.shrink_to_fit();
         }
@@ -861,6 +870,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
         }
         let table = Arc::new(Table::new(start, entries));
         order.next.lock()[self.me] = Some(table);
+        self.maybe_purge_local_heap();
     }
 }
 
