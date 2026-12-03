@@ -139,7 +139,7 @@ macOS arm64; startup, timing and other progress lines are omitted.
 ```
 $ cd third_party/Examples/specifications/DieHard
 $ tlx check DieHard.tla
-tlx version 0.1.2
+tlx version 0.2.0
 compile: native code: 6/6 actions, 2/2 invariants, Init
 Error: Invariant NotSolved is violated.
 Error: The behavior up to this point is:
@@ -378,7 +378,7 @@ Details: [docs/design.md](docs/design.md) (executor tiering in section 6.6),
 
 ## Project status
 
-Version 0.1.2 ([Cargo.toml](Cargo.toml)). Results are tested against TLC on the `tests/specs`
+Version 0.2.0 ([Cargo.toml](Cargo.toml)). Results are tested against TLC on the `tests/specs`
 suite (small specs, each targeting one semantic point) and on the tlaplus/Examples corpus (see
 [Testing](#testing)). Expect rough edges: some error messages are worded differently from TLC's
 and some TLC options are missing.
