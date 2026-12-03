@@ -9,7 +9,12 @@ use std::cmp::Ordering;
 
 use crate::layout::{FieldLoc, MapDims, SlotLayout, SortedMapDims};
 use crate::shape::FcnWitness;
-use tlx_value::Value;
+use crate::store::StoreRef;
+use tlx_value::orbit_cmp::{
+    check_fcn_group_compatible, check_fcn_self_orbit_safe, check_set_self_orbit_safe, common_cmp_kind, for_each_repeated_nonzero_len_group,
+    has_any_moved_atom, is_orbit_cmp_safe_value_with_layout, value_cmp_kind,
+};
+use tlx_value::{SymAtom, Value};
 
 use super::{Kind, LayoutNode, MapLayout};
 
@@ -96,17 +101,19 @@ impl OrderFacts {
                 has_ref: true,
             },
             Kind::Set { elem, max_card, bitset, .. } => {
-                let safe = match bitset {
-                    Some(_) => elem.order.rank_in_tlc_order,
-                    None => *max_card == 0 || elem.order.raw_word_order || (*max_card <= 64 && elem.order.orbit_cmp_safe),
-                };
+                let empty_only = *max_card == 0 || *bitset == Some(0);
+                let safe = empty_only
+                    || match bitset {
+                        Some(_) => elem.order.rank_in_tlc_order,
+                        None => elem.order.raw_word_order || (*max_card <= 64 && elem.order.orbit_cmp_safe),
+                    };
                 OrderFacts {
-                    raw_word_order: bitset.is_none() && (*max_card == 0 || elem.order.raw_word_order),
-                    rank_in_tlc_order: false,
+                    raw_word_order: empty_only || (bitset.is_none() && elem.order.raw_word_order),
+                    rank_in_tlc_order: empty_only && card == Some(1),
                     orbit_cmp_safe: safe,
                     orbit_cmp_safe_modulo_ref: safe,
-                    has_dyn: *max_card > 0 && elem.order.has_dyn,
-                    has_ref: *max_card > 0 && elem.order.has_ref,
+                    has_dyn: !empty_only && elem.order.has_dyn,
+                    has_ref: !empty_only && elem.order.has_ref,
                 }
             }
             Kind::Fcn { dom, range, witness, key_variants, .. } => {
@@ -121,28 +128,30 @@ impl OrderFacts {
                     has_ref: !dom.is_empty() && range.order.has_ref,
                 }
             }
-            Kind::Map { key, range, max_card, layout, .. } => match layout {
-                MapLayout::Dense { .. } => {
-                    let safe = key.order.rank_in_tlc_order && range.order.orbit_cmp_safe;
+            Kind::Map { key, range, max_card, layout, witness } => match layout {
+                MapLayout::Dense { universe, .. } => {
+                    let empty_only = *max_card == 0 || *universe == 0 || range.card == Some(0);
+                    let safe = empty_only || (key.order.rank_in_tlc_order && range.order.orbit_cmp_safe);
                     OrderFacts {
-                        raw_word_order: false,
-                        rank_in_tlc_order: false,
+                        raw_word_order: empty_only && *witness != FcnWitness::Dynamic,
+                        rank_in_tlc_order: empty_only && card == Some(1),
                         orbit_cmp_safe: safe,
                         orbit_cmp_safe_modulo_ref: safe,
-                        has_dyn: key.order.has_dyn || range.order.has_dyn,
-                        has_ref: key.order.has_ref || range.order.has_ref,
+                        has_dyn: !empty_only && (key.order.has_dyn || range.order.has_dyn),
+                        has_ref: !empty_only && (key.order.has_ref || range.order.has_ref),
                     }
                 }
                 MapLayout::Sorted { .. } => {
-                    let safe = *max_card == 0
+                    let empty_only = *max_card == 0 || key.card == Some(0) || range.card == Some(0);
+                    let safe = empty_only
                         || (range.order.orbit_cmp_safe && (key.order.raw_word_order || (*max_card <= 64 && key.order.orbit_cmp_safe)));
                     OrderFacts {
-                        raw_word_order: false,
+                        raw_word_order: empty_only && *witness != FcnWitness::Dynamic,
                         rank_in_tlc_order: false,
                         orbit_cmp_safe: safe,
                         orbit_cmp_safe_modulo_ref: safe,
-                        has_dyn: *max_card > 0 && (key.order.has_dyn || range.order.has_dyn),
-                        has_ref: *max_card > 0 && (key.order.has_ref || range.order.has_ref),
+                        has_dyn: !empty_only && (key.order.has_dyn || range.order.has_dyn),
+                        has_ref: !empty_only && (key.order.has_ref || range.order.has_ref),
                     }
                 }
             },
@@ -163,14 +172,15 @@ impl OrderFacts {
                 has_ref: elems.iter().any(|(n, _)| n.order.has_ref),
             },
             Kind::Seq { elem, max_len, .. } => {
-                let safe = *max_len == 0 || elem.order.orbit_cmp_safe;
+                let empty_only = *max_len == 0 || elem.card == Some(0);
+                let safe = empty_only || elem.order.orbit_cmp_safe;
                 OrderFacts {
-                    raw_word_order: *max_len == 0 || elem.order.raw_word_order,
-                    rank_in_tlc_order: card.is_some() && (*max_len == 0 || elem.order.rank_in_tlc_order),
+                    raw_word_order: empty_only || elem.order.raw_word_order,
+                    rank_in_tlc_order: card.is_some() && (empty_only || elem.order.rank_in_tlc_order),
                     orbit_cmp_safe: safe,
                     orbit_cmp_safe_modulo_ref: safe,
-                    has_dyn: *max_len > 0 && elem.order.has_dyn,
-                    has_ref: *max_len > 0 && elem.order.has_ref,
+                    has_dyn: !empty_only && elem.order.has_dyn,
+                    has_ref: !empty_only && elem.order.has_ref,
                 }
             }
             Kind::Union { arms, .. } => {
@@ -265,7 +275,9 @@ impl LayoutNode {
             Kind::Set { elem, max_card, bitset: Some(n), .. } => cmp_set_bitset(elem, *max_card, *n, a, b),
             Kind::Set { elem, max_card, bitset: None, .. } => cmp_set_sorted(elem, *max_card, a, b),
             Kind::Fcn { dom, range, slot, .. } => cmp_fcn(dom.len(), range, *slot, a, b),
-            Kind::Map { key, range, layout: MapLayout::Dense { universe, dims }, .. } => cmp_map(key, range, *universe, *dims, a, b),
+            Kind::Map { key, range, max_card, layout: MapLayout::Dense { universe, dims }, .. } => {
+                cmp_map(key, range, *max_card, *universe, *dims, a, b)
+            }
             Kind::Map { key, range, layout: MapLayout::Sorted { dims }, .. } => cmp_map_sorted(key, range, *dims, a, b),
             Kind::Record { fields, .. } => cmp_locs(fields.iter().map(|(_, n, loc)| (n, *loc)), a, b),
             Kind::Tuple { elems, .. } => cmp_locs(elems.iter().map(|(n, loc)| (n, *loc)), a, b),
@@ -388,7 +400,15 @@ fn cmp_fcn(dom_len: usize, range: &LayoutNode, slot: SlotLayout, a: &[u64], b: &
     Some(Ordering::Equal)
 }
 
-fn cmp_map(key: &LayoutNode, range: &LayoutNode, universe: u64, dims: MapDims, a: &[u64], b: &[u64]) -> Option<Ordering> {
+fn cmp_map(key: &LayoutNode, range: &LayoutNode, max_card: usize, universe: u64, dims: MapDims, a: &[u64], b: &[u64]) -> Option<Ordering> {
+    let bw = dims.bitset_words;
+    let (da, db) = (&a[..bw], &b[..bw]);
+    if da.iter().all(|&w| w == 0) && db.iter().all(|&w| w == 0) {
+        return Some(Ordering::Equal);
+    }
+    if max_card == 0 {
+        return None;
+    }
     // Only compare map domains directly when every pair of keys in the key
     // universe is TLC-comparable in rank order; otherwise TLC's domain
     // comparison can raise an incomparable-value error (e.g. a tuple key
@@ -396,8 +416,6 @@ fn cmp_map(key: &LayoutNode, range: &LayoutNode, universe: u64, dims: MapDims, a
     if !key.order.rank_in_tlc_order {
         return None;
     }
-    let bw = dims.bitset_words;
-    let (da, db) = (&a[..bw], &b[..bw]);
     let c = cmp_bitset_tlc(da, db);
     if c != Ordering::Equal {
         return Some(c);
@@ -591,19 +609,18 @@ fn union_arms_strictly_tlc_ordered(arms: &[LayoutNode]) -> bool {
     arms.windows(2).all(|w| cmp_static_union_arms(&w[0].kind, &w[1].kind) == Some(Ordering::Less))
 }
 
+/// Whether two distinct union arms are statically TLC-comparable regardless of
+/// runtime payload (shared by `OrderFacts` and encoded-word orbit-safety checks).
+#[inline]
+fn union_arm_pair_comparable(a: &Kind, b: &Kind) -> bool {
+    cmp_static_union_arms(a, b).is_some()
+        || matches!((a, b), (Kind::Record { .. }, Kind::Seq { .. }) | (Kind::Seq { .. }, Kind::Record { .. }))
+}
+
 /// Whether every pair of distinct arms `(i, j)` is statically TLC-comparable
 /// (regardless of arm-index order), so `cmp_union` always returns `Some(ord)`.
 fn union_arms_all_comparable(arms: &[LayoutNode]) -> bool {
-    !arms.is_empty()
-        && (0..arms.len()).all(|i| {
-            (i + 1..arms.len()).all(|j| {
-                cmp_static_union_arms(&arms[i].kind, &arms[j].kind).is_some()
-                    || matches!(
-                        (&arms[i].kind, &arms[j].kind),
-                        (Kind::Record { .. }, Kind::Seq { .. }) | (Kind::Seq { .. }, Kind::Record { .. })
-                    )
-            })
-        })
+    !arms.is_empty() && (0..arms.len()).all(|i| (i + 1..arms.len()).all(|j| union_arm_pair_comparable(&arms[i].kind, &arms[j].kind)))
 }
 
 /// Whether `dom` of a `Shape::Fcn` is strictly ascending in `cmp_tlc` and
@@ -746,4 +763,642 @@ fn sort_elem_indices(elem: &LayoutNode, data: &[u64], ew: usize, len: usize, out
         out[j] = i;
     }
     Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-state encoded-word TLC orbit-comparability inspection
+// ---------------------------------------------------------------------------
+
+const INLINE_ORBIT_ITEMS: usize = 32;
+
+struct OrbitSafeCtx<'a> {
+    has_int_key: bool,
+    is_moved: &'a dyn Fn(SymAtom) -> bool,
+    check_dyn: &'a mut dyn FnMut(u64) -> bool,
+    check_ref: &'a mut dyn FnMut(&StoreRef, u64) -> bool,
+}
+
+impl LayoutNode {
+    #[inline]
+    fn is_statically_orbit_safe(&self) -> bool {
+        !self.order.has_dyn && !self.order.has_ref && self.order.orbit_cmp_safe
+    }
+
+    /// Whether the canonical value encoded in `words` is guaranteed not to
+    /// raise a TLC incomparable-value error across its symmetry orbit under a
+    /// kind-preserving symmetry group whose moved atoms are accepted by
+    /// `is_moved`.
+    ///
+    /// `has_int_key` indicates that position-typed `Int` scalarset keys may be
+    /// moved in this variable. `check_dyn` and `check_ref` prove self-orbit
+    /// comparability for a single fixed-position `Kind::Dyn` or `Kind::Ref`
+    /// handle.
+    ///
+    /// Soundness: never returns `true` when `cmp_tlc(p(v), q(v))` could raise
+    /// an incomparable-value error; returns `false` conservatively on ambiguous
+    /// cases so callers fall back to exact value-level orbit checks.
+    pub fn slice_is_orbit_cmp_safe(
+        &self,
+        words: &[u64],
+        has_int_key: bool,
+        is_moved: &impl Fn(SymAtom) -> bool,
+        check_dyn: &mut impl FnMut(u64) -> bool,
+        check_ref: &mut impl FnMut(&StoreRef, u64) -> bool,
+    ) -> bool {
+        if words.len() < self.words {
+            return false;
+        }
+        let mut ctx = OrbitSafeCtx { has_int_key, is_moved, check_dyn, check_ref };
+        self.node_slice_orbit_safe(words, &mut ctx)
+    }
+
+    fn node_slice_orbit_safe(&self, words: &[u64], ctx: &mut OrbitSafeCtx<'_>) -> bool {
+        if self.is_statically_orbit_safe() {
+            return true;
+        }
+        match &self.kind {
+            Kind::Never => false,
+            Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => self.scalar_raw_valid(words[0]),
+            Kind::Dyn => (ctx.check_dyn)(words[0]),
+            Kind::Ref(store) => (ctx.check_ref)(store, words[0]),
+            Kind::Record { fields, .. } => fields.iter().all(|(_, n, loc)| n.loc_orbit_safe(words, *loc, ctx)),
+            Kind::Tuple { elems, .. } => elems.iter().all(|(n, loc)| n.loc_orbit_safe(words, *loc, ctx)),
+            Kind::Seq { elem, max_len, slot, .. } => usize::try_from(words[0])
+                .is_ok_and(|len| len <= *max_len && (0..len).all(|i| elem.loc_orbit_safe(words, slot.loc(1, i), ctx))),
+            Kind::Union { arms, .. } => usize::try_from(words[0])
+                .ok()
+                .and_then(|idx| arms.get(idx))
+                .is_some_and(|arm| arm.node_slice_orbit_safe(&words[1..1 + arm.words], ctx)),
+            Kind::Set { elem, max_card, bitset, .. } => set_slice_orbit_safe(elem, *max_card, *bitset, words, ctx),
+            Kind::Fcn { dom, range, slot, key_variants, .. } => fcn_slice_orbit_safe(dom, range, *slot, key_variants, words, ctx),
+            Kind::Map { key, range, max_card, layout, .. } => map_slice_orbit_safe(key, range, *max_card, *layout, words, ctx),
+        }
+    }
+
+    #[inline]
+    fn loc_orbit_safe(&self, words: &[u64], loc: FieldLoc, ctx: &mut OrbitSafeCtx<'_>) -> bool {
+        if self.is_statically_orbit_safe() {
+            return true;
+        }
+        match loc {
+            FieldLoc::Words(o) => self.node_slice_orbit_safe(&words[o..], ctx),
+            FieldLoc::Bits(pos) => self.scalar_raw_valid(pos.extract(words)),
+        }
+    }
+
+    #[inline]
+    fn scalar_raw_valid(&self, raw: u64) -> bool {
+        match &self.kind {
+            Kind::Bool => raw <= 1,
+            Kind::Int { lo, hi } => lo <= hi && (raw as u128) <= (*hi as i128 - *lo as i128) as u128,
+            Kind::Atom(u) => raw < u.len() as u64,
+            _ => false,
+        }
+    }
+
+    fn scalar_indices_compatible(&self, indices: impl Iterator<Item = u64>) -> bool {
+        match &self.kind {
+            Kind::Atom(u) => atom_raw_indices_compatible(u, indices),
+            Kind::Bool | Kind::Int { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `cmp_tlc(p(a), q(b))` is guaranteed to succeed for all `a, b` in
+    /// `items` (each already individually orbit-safe for `self`) and all
+    /// kind-preserving permutations `p, q`.
+    fn items_mutually_orbit_compatible(&self, items: &[&[u64]], ctx: &OrbitSafeCtx<'_>) -> bool {
+        if items.len() <= 1 || self.is_statically_orbit_safe() {
+            return true;
+        }
+        match &self.kind {
+            Kind::Never => false,
+            Kind::Bool | Kind::Int { .. } => true,
+            Kind::Atom(u) => atom_raw_indices_compatible(u, items.iter().map(|w| w[0])),
+            Kind::Dyn | Kind::Ref(_) => items[1..].iter().all(|w| w[0] == items[0][0]),
+            Kind::Record { fields, .. } => fields.iter().all(|(_, n, loc)| n.field_items_mutually_orbit_compatible(items, *loc, ctx)),
+            Kind::Tuple { elems, .. } => elems.iter().all(|(n, loc)| n.field_items_mutually_orbit_compatible(items, *loc, ctx)),
+            Kind::Seq { elem, max_len, slot, .. } => seq_items_mutually_orbit_compatible(elem, *max_len, *slot, items, ctx),
+            Kind::Union { arms, .. } => union_items_mutually_orbit_compatible(arms, items, ctx),
+            Kind::Fcn { dom, range, slot, key_variants, .. } => {
+                fcn_items_mutually_orbit_compatible(dom, range, *slot, key_variants, items, ctx)
+            }
+            Kind::Set { elem, max_card, bitset, .. } => set_items_mutually_orbit_compatible(elem, *max_card, *bitset, items, ctx),
+            Kind::Map { key, range, max_card, layout, .. } => {
+                map_items_mutually_orbit_compatible(key, range, *max_card, *layout, items, ctx)
+            }
+        }
+    }
+
+    fn slot_items_mutually_orbit_compatible(
+        &self,
+        words: &[u64],
+        base: usize,
+        count: usize,
+        slot: SlotLayout,
+        ctx: &OrbitSafeCtx<'_>,
+    ) -> bool {
+        if count <= 1 || self.is_statically_orbit_safe() {
+            return true;
+        }
+        match slot {
+            SlotLayout::Words(rw) => {
+                with_mapped_slices(count, |i| &words[base + i * rw..], |s| self.items_mutually_orbit_compatible(s, ctx))
+            }
+            SlotLayout::Bits(b) => self.scalar_indices_compatible((0..count).map(|i| SlotLayout::extract(b, &words[base..], i))),
+        }
+    }
+
+    fn field_items_mutually_orbit_compatible(&self, items: &[&[u64]], loc: FieldLoc, ctx: &OrbitSafeCtx<'_>) -> bool {
+        if items.len() <= 1 || self.is_statically_orbit_safe() {
+            return true;
+        }
+        match loc {
+            FieldLoc::Words(o) => with_mapped_slices(items.len(), |i| &items[i][o..], |s| self.items_mutually_orbit_compatible(s, ctx)),
+            FieldLoc::Bits(pos) => self.scalar_indices_compatible(items.iter().map(|w| pos.extract(w))),
+        }
+    }
+}
+
+fn with_mapped_slices<'a>(len: usize, mut get: impl FnMut(usize) -> &'a [u64], f: impl FnOnce(&[&'a [u64]]) -> bool) -> bool {
+    if len <= INLINE_ORBIT_ITEMS {
+        let mut buf: [&'a [u64]; INLINE_ORBIT_ITEMS] = [&[]; INLINE_ORBIT_ITEMS];
+        for (i, slot) in buf[..len].iter_mut().enumerate() {
+            *slot = get(i);
+        }
+        f(&buf[..len])
+    } else {
+        let buf: Vec<&'a [u64]> = (0..len).map(get).collect();
+        f(&buf)
+    }
+}
+
+/// Visit every set bit rank `r` in `bits`, failing if any bit is `>= universe`
+/// or `f(r)` returns `false`.
+fn visit_bitset_ranks(bits: &[u64], universe: u64, mut f: impl FnMut(usize) -> bool) -> bool {
+    for (wi, &word) in bits.iter().enumerate() {
+        let mut m = word;
+        while m != 0 {
+            let r = wi * 64 + m.trailing_zeros() as usize;
+            m &= m - 1;
+            if r >= universe as usize || !f(r) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn atom_raw_indices_compatible(u: &[Value], indices: impl Iterator<Item = u64>) -> bool {
+    common_cmp_kind(indices.map(|raw| usize::try_from(raw).ok().and_then(|idx| u.get(idx)).and_then(value_cmp_kind))).is_some()
+}
+
+fn fcn_dom_is_orbit_safe(dom: &std::sync::Arc<[Value]>, ctx: &OrbitSafeCtx<'_>) -> bool {
+    fcn_dom_orbit_cmp_safe(dom)
+        || (!ctx.has_int_key
+            && is_orbit_cmp_safe_value_with_layout(&Value::Set(dom.clone()), &tlx_value::ScalarsetLayout::Plain, &|a| (ctx.is_moved)(a)))
+}
+
+fn set_slice_orbit_safe(elem: &LayoutNode, max_card: usize, bitset: Option<u64>, words: &[u64], ctx: &mut OrbitSafeCtx<'_>) -> bool {
+    match bitset {
+        Some(universe) => {
+            let bits = &words[..universe.div_ceil(64) as usize];
+            let card: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+            if card > max_card {
+                return false;
+            }
+            let mut ranks = Vec::with_capacity(card);
+            if !visit_bitset_ranks(bits, universe, |r| {
+                ranks.push(r as u64);
+                true
+            }) {
+                return false;
+            }
+            check_set_self_orbit_safe(
+                ctx,
+                card,
+                |_| true,
+                |_| false,
+                |_| elem.order.orbit_cmp_safe || matches!(&elem.kind, Kind::Atom(u) if ranks.iter().all(|&r| (r as usize) < u.len())),
+                |_| matches!(&elem.kind, Kind::Atom(u) if atom_raw_indices_compatible(u, ranks.iter().copied())),
+            )
+        }
+        None => {
+            let Ok(len) = usize::try_from(words[0]) else { return false };
+            if len > max_card {
+                return false;
+            }
+            let ew = elem.words;
+            check_set_self_orbit_safe(
+                ctx,
+                len,
+                |_| true,
+                |_| false,
+                |ctx| (0..len).all(|i| elem.node_slice_orbit_safe(&words[1 + i * ew..], ctx)),
+                |ctx| with_mapped_slices(len, |i| &words[1 + i * ew..], |s| elem.items_mutually_orbit_compatible(s, ctx)),
+            )
+        }
+    }
+}
+
+fn fcn_slice_orbit_safe(
+    dom: &std::sync::Arc<[Value]>,
+    range: &LayoutNode,
+    slot: SlotLayout,
+    key_variants: &[(usize, std::sync::Arc<[Value]>)],
+    words: &[u64],
+    ctx: &mut OrbitSafeCtx<'_>,
+) -> bool {
+    if !key_variants.is_empty() {
+        return false;
+    }
+    check_fcn_self_orbit_safe(
+        ctx,
+        dom.len(),
+        |ctx| dom.iter().any(|k| has_any_moved_atom(k, ctx.has_int_key, &|a| (ctx.is_moved)(a))),
+        |_| dom.iter().all(tlx_value::order::self_comparison_is_inert),
+        |ctx| (0..dom.len()).all(|i| range.loc_orbit_safe(words, slot.loc(0, i), ctx)),
+        |ctx| fcn_dom_is_orbit_safe(dom, ctx),
+        |ctx| range.slot_items_mutually_orbit_compatible(words, 0, dom.len(), slot, ctx),
+    )
+}
+
+fn map_slice_orbit_safe(
+    key: &LayoutNode,
+    range: &LayoutNode,
+    max_card: usize,
+    layout: MapLayout,
+    words: &[u64],
+    ctx: &mut OrbitSafeCtx<'_>,
+) -> bool {
+    match layout {
+        MapLayout::Dense { universe, dims } => {
+            let bits = &words[..dims.bitset_words];
+            let card: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+            if card > max_card {
+                return false;
+            }
+            let mut active = Vec::with_capacity(card);
+            if !visit_bitset_ranks(bits, universe, |r| {
+                active.push(r);
+                true
+            }) {
+                return false;
+            }
+            check_fcn_self_orbit_safe(
+                ctx,
+                card,
+                |ctx| match &key.kind {
+                    Kind::Bool => false,
+                    Kind::Int { lo, .. } => {
+                        ctx.has_int_key
+                            && active
+                                .iter()
+                                .any(|&r| has_any_moved_atom(&Value::Int(lo.wrapping_add(r as i64)), true, &|a| (ctx.is_moved)(a)))
+                    }
+                    Kind::Atom(u) => {
+                        active.iter().any(|&r| u.get(r).is_none_or(|v| has_any_moved_atom(v, ctx.has_int_key, &|a| (ctx.is_moved)(a))))
+                    }
+                    _ => true,
+                },
+                |_| true,
+                |ctx| active.iter().all(|&r| range.loc_orbit_safe(words, dims.slot_loc(r), ctx)),
+                |_| {
+                    card == 1
+                        || key.order.rank_in_tlc_order
+                        || matches!(&key.kind, Kind::Atom(u) if atom_raw_indices_compatible(u, active.iter().map(|&r| r as u64)))
+                },
+                |ctx| {
+                    if range.is_statically_orbit_safe() {
+                        return true;
+                    }
+                    match dims.slot {
+                        SlotLayout::Words(rw) => with_mapped_slices(
+                            active.len(),
+                            |i| &words[dims.bitset_words + active[i] * rw..],
+                            |s| range.items_mutually_orbit_compatible(s, ctx),
+                        ),
+                        SlotLayout::Bits(b) => {
+                            range.scalar_indices_compatible(active.iter().map(|&r| SlotLayout::extract(b, &words[dims.bitset_words..], r)))
+                        }
+                    }
+                },
+            )
+        }
+        MapLayout::Sorted { dims } => {
+            let Ok(len) = usize::try_from(words[0]) else { return false };
+            if len > max_card {
+                return false;
+            }
+            check_fcn_self_orbit_safe(
+                ctx,
+                len,
+                |_| true,
+                |_| false,
+                |ctx| (0..len).all(|i| range.node_slice_orbit_safe(&words[dims.val_offset(i)..], ctx)),
+                |ctx| {
+                    (0..len).all(|i| key.node_slice_orbit_safe(&words[dims.key_offset(i)..], ctx))
+                        && (len == 1
+                            || with_mapped_slices(len, |i| &words[dims.key_offset(i)..], |s| key.items_mutually_orbit_compatible(s, ctx)))
+                },
+                |ctx| with_mapped_slices(len, |i| &words[dims.val_offset(i)..], |s| range.items_mutually_orbit_compatible(s, ctx)),
+            )
+        }
+    }
+}
+
+fn seq_items_mutually_orbit_compatible(
+    elem: &LayoutNode,
+    max_len: usize,
+    slot: SlotLayout,
+    items: &[&[u64]],
+    ctx: &OrbitSafeCtx<'_>,
+) -> bool {
+    for_each_repeated_nonzero_len_group(
+        items,
+        |w| usize::try_from(w[0]).ok().filter(|&len| len <= max_len),
+        |len, group| (0..len).all(|col| elem.field_items_mutually_orbit_compatible(group, slot.loc(1, col), ctx)),
+    )
+}
+
+fn union_items_mutually_orbit_compatible(arms: &[LayoutNode], items: &[&[u64]], ctx: &OrbitSafeCtx<'_>) -> bool {
+    let mut first_arm: Option<usize> = None;
+    let mut single_count: usize = 0;
+    let mut multi_arm = false;
+    for &w in items {
+        let Some(arm) = usize::try_from(w[0]).ok().and_then(|idx| arms.get(idx)) else { return false };
+        if is_untyped_mv_in_atom(&arm.kind, &w[1..]) {
+            continue;
+        }
+        let idx = w[0] as usize;
+        match first_arm {
+            None => {
+                first_arm = Some(idx);
+                single_count = 1;
+            }
+            Some(prev) if prev == idx => single_count += 1,
+            Some(_) => {
+                multi_arm = true;
+                break;
+            }
+        }
+    }
+    let Some(only_arm) = first_arm else { return true };
+    if !multi_arm {
+        let arm = &arms[only_arm];
+        if single_count <= 1 || arm.is_statically_orbit_safe() {
+            return true;
+        }
+        let payloads: Vec<&[u64]> = items
+            .iter()
+            .filter_map(|&w| (w[0] as usize == only_arm && !is_untyped_mv_in_atom(&arm.kind, &w[1..])).then_some(&w[1..]))
+            .collect();
+        return arm.items_mutually_orbit_compatible(&payloads, ctx);
+    }
+    let mut active_arms: Vec<usize> = Vec::new();
+    for &w in items {
+        let Some(arm) = usize::try_from(w[0]).ok().and_then(|idx| arms.get(idx)) else { return false };
+        if is_untyped_mv_in_atom(&arm.kind, &w[1..]) {
+            continue;
+        }
+        let idx = w[0] as usize;
+        if !active_arms.contains(&idx) {
+            if active_arms.iter().any(|&prev| !union_arm_pair_comparable(&arms[prev].kind, &arm.kind)) {
+                return false;
+            }
+            active_arms.push(idx);
+        }
+    }
+    active_arms.iter().all(|&a| {
+        let arm = &arms[a];
+        if arm.is_statically_orbit_safe() {
+            return true;
+        }
+        let payloads: Vec<&[u64]> =
+            items.iter().filter_map(|&w| (w[0] as usize == a && !is_untyped_mv_in_atom(&arm.kind, &w[1..])).then_some(&w[1..])).collect();
+        payloads.len() < 2 || arm.items_mutually_orbit_compatible(&payloads, ctx)
+    })
+}
+
+fn fcn_items_mutually_orbit_compatible(
+    dom: &std::sync::Arc<[Value]>,
+    range: &LayoutNode,
+    slot: SlotLayout,
+    key_variants: &[(usize, std::sync::Arc<[Value]>)],
+    items: &[&[u64]],
+    ctx: &OrbitSafeCtx<'_>,
+) -> bool {
+    if !key_variants.is_empty() {
+        return false;
+    }
+    check_fcn_group_compatible(
+        dom.len(),
+        || dom.iter().any(|k| has_any_moved_atom(k, ctx.has_int_key, &|a| (ctx.is_moved)(a))),
+        || dom.iter().all(tlx_value::order::self_comparison_is_inert),
+        || (0..dom.len()).all(|j| range.field_items_mutually_orbit_compatible(items, slot.loc(0, j), ctx)),
+        || fcn_dom_is_orbit_safe(dom, ctx),
+        || {
+            if range.is_statically_orbit_safe() {
+                return true;
+            }
+            match slot {
+                SlotLayout::Words(rw) => {
+                    let all: Vec<&[u64]> = items.iter().flat_map(|&w| (0..dom.len()).map(move |j| &w[j * rw..])).collect();
+                    range.items_mutually_orbit_compatible(&all, ctx)
+                }
+                SlotLayout::Bits(b) => {
+                    range.scalar_indices_compatible(items.iter().flat_map(|w| (0..dom.len()).map(move |j| SlotLayout::extract(b, w, j))))
+                }
+            }
+        },
+    )
+}
+
+fn set_items_mutually_orbit_compatible(
+    elem: &LayoutNode,
+    max_card: usize,
+    bitset: Option<u64>,
+    items: &[&[u64]],
+    ctx: &OrbitSafeCtx<'_>,
+) -> bool {
+    match bitset {
+        Some(universe) => {
+            let bw = universe.div_ceil(64) as usize;
+            for_each_repeated_nonzero_len_group(
+                items,
+                |w| {
+                    let c: usize = w[..bw].iter().map(|x| x.count_ones() as usize).sum();
+                    (c <= max_card).then_some(c)
+                },
+                |_, group| {
+                    let Kind::Atom(u) = &elem.kind else { return false };
+                    let mut ranks = Vec::new();
+                    for &w in group {
+                        if !visit_bitset_ranks(&w[..bw], universe, |r| {
+                            ranks.push(r as u64);
+                            true
+                        }) {
+                            return false;
+                        }
+                    }
+                    atom_raw_indices_compatible(u, ranks.into_iter())
+                },
+            )
+        }
+        None => {
+            let ew = elem.words;
+            for_each_repeated_nonzero_len_group(
+                items,
+                |w| usize::try_from(w[0]).ok().filter(|&len| len <= max_card),
+                |len, group| {
+                    let all: Vec<&[u64]> = group.iter().flat_map(|&w| (0..len).map(move |j| &w[1 + j * ew..])).collect();
+                    elem.items_mutually_orbit_compatible(&all, ctx)
+                },
+            )
+        }
+    }
+}
+
+fn map_items_mutually_orbit_compatible(
+    key: &LayoutNode,
+    range: &LayoutNode,
+    max_card: usize,
+    layout: MapLayout,
+    items: &[&[u64]],
+    ctx: &OrbitSafeCtx<'_>,
+) -> bool {
+    match layout {
+        MapLayout::Dense { universe, dims } => for_each_repeated_nonzero_len_group(
+            items,
+            |w| {
+                let c: usize = w[..dims.bitset_words].iter().map(|x| x.count_ones() as usize).sum();
+                (c <= max_card).then_some(c)
+            },
+            |_, group| {
+                if !key.order.rank_in_tlc_order {
+                    return false;
+                }
+                if range.is_statically_orbit_safe() {
+                    return true;
+                }
+                let (mut vals, mut bits_raw) = (Vec::new(), Vec::new());
+                for &w in group {
+                    if !visit_bitset_ranks(&w[..dims.bitset_words], universe, |r| {
+                        match dims.slot {
+                            SlotLayout::Words(rw) => vals.push(&w[dims.bitset_words + r * rw..]),
+                            SlotLayout::Bits(b) => bits_raw.push(SlotLayout::extract(b, &w[dims.bitset_words..], r)),
+                        }
+                        true
+                    }) {
+                        return false;
+                    }
+                }
+                match dims.slot {
+                    SlotLayout::Words(_) => range.items_mutually_orbit_compatible(&vals, ctx),
+                    SlotLayout::Bits(_) => range.scalar_indices_compatible(bits_raw.into_iter()),
+                }
+            },
+        ),
+        MapLayout::Sorted { dims } => for_each_repeated_nonzero_len_group(
+            items,
+            |w| usize::try_from(w[0]).ok().filter(|&len| len <= max_card),
+            |len, group| {
+                let all_keys: Vec<&[u64]> = group.iter().flat_map(|&w| (0..len).map(move |j| &w[dims.key_offset(j)..])).collect();
+                let all_vals: Vec<&[u64]> = group.iter().flat_map(|&w| (0..len).map(move |j| &w[dims.val_offset(j)..])).collect();
+                key.items_mutually_orbit_compatible(&all_keys, ctx) && range.items_mutually_orbit_compatible(&all_vals, ctx)
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::sync::Arc;
+
+    use crate::shape::{FcnWitness, Shape};
+    use crate::LayoutNode;
+    use tlx_value::{Sym, Value};
+
+    #[test]
+    fn empty_collections_and_untyped_mv_unions_have_safe_order_facts() {
+        // 0-word bitset empty set `{}` (`Set { elem: Never, max_card: 0 }`).
+        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0 };
+        let n_set = LayoutNode::new(&empty_set);
+        assert_eq!(n_set.words(), 0);
+        assert!(n_set.is_orbit_cmp_safe());
+        assert!(n_set.is_raw_word_order());
+        assert!(n_set.order.rank_in_tlc_order);
+        assert_eq!(n_set.cmp_tlc_words(&[], &[]), Some(Ordering::Equal));
+
+        // Non-empty universe with max_card == 0 bitset set and sorted set.
+        let zero_bool_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Bool), max_card: 0 });
+        assert!(zero_bool_set.is_orbit_cmp_safe());
+        assert!(zero_bool_set.is_raw_word_order());
+        assert!(zero_bool_set.order.rank_in_tlc_order);
+        assert_eq!(zero_bool_set.cmp_tlc_words(&[0], &[0]), Some(Ordering::Equal));
+
+        let zero_dyn_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Dyn), max_card: 0 });
+        assert!(zero_dyn_set.is_orbit_cmp_safe());
+        assert!(zero_dyn_set.is_raw_word_order());
+        assert!(!zero_dyn_set.has_dyn());
+        assert_eq!(zero_dyn_set.cmp_tlc_words(&[0], &[0]), Some(Ordering::Equal));
+
+        // Empty Dense maps (Enumerated + Dynamic witness) and empty Sorted maps.
+        let empty_dense_map = LayoutNode::new(&Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 0 }),
+            range: Box::new(Shape::Never),
+            max_card: 0,
+            witness: FcnWitness::Enumerated,
+        });
+        assert_eq!(empty_dense_map.words(), 0);
+        assert!(empty_dense_map.is_orbit_cmp_safe());
+        assert!(empty_dense_map.is_raw_word_order());
+        assert!(empty_dense_map.order.rank_in_tlc_order);
+        assert_eq!(empty_dense_map.cmp_tlc_words(&[], &[]), Some(Ordering::Equal));
+
+        let empty_dense_dyn = LayoutNode::new(&Shape::Map {
+            key: Box::new(Shape::Bool),
+            range: Box::new(Shape::Dyn),
+            max_card: 0,
+            witness: FcnWitness::Dynamic,
+        });
+        assert!(empty_dense_dyn.is_orbit_cmp_safe());
+        assert!(!empty_dense_dyn.is_raw_word_order());
+        assert!(!empty_dense_dyn.has_dyn());
+        let w0 = vec![0u64; empty_dense_dyn.words()];
+        let mut w1 = w0.clone();
+        *w1.last_mut().unwrap() = 1;
+        assert_eq!(empty_dense_dyn.cmp_tlc_words(&w0, &w1), Some(Ordering::Equal));
+
+        let empty_sorted_map = LayoutNode::new(&Shape::Map {
+            key: Box::new(Shape::Never),
+            range: Box::new(Shape::Bool),
+            max_card: 2,
+            witness: FcnWitness::Enumerated,
+        });
+        assert!(empty_sorted_map.is_orbit_cmp_safe());
+        assert_eq!(empty_sorted_map.cmp_tlc_words(&[0, 0, 0], &[0, 0, 0]), Some(Ordering::Equal));
+
+        // Empty Seq over Never with max_len > 0.
+        let empty_seq = LayoutNode::new(&Shape::Seq { elem: Box::new(Shape::Never), max_len: 3 });
+        assert!(empty_seq.is_orbit_cmp_safe());
+        assert!(empty_seq.is_raw_word_order());
+        assert!(empty_seq.order.rank_in_tlc_order);
+        assert_eq!(empty_seq.cmp_tlc_words(&[0], &[0]), Some(Ordering::Equal));
+
+        // Untyped MV union + Fcn + Record/Tuple/Seq wrappers (MCetcdraft shape).
+        let mut mvs = vec![Value::model_value("s1"), Value::model_value("s2")];
+        mvs.sort();
+        let voted_for = Shape::Int { lo: 0, hi: 0 }.join(&Shape::Atom(Arc::from(mvs.clone())));
+        let n_vf = LayoutNode::new(&voted_for);
+        assert!(n_vf.is_orbit_cmp_safe());
+
+        let fcn_vf =
+            Shape::Fcn { dom: Arc::from(mvs), range: Box::new(voted_for), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+        let rec = Shape::Record(Arc::from([(Sym::new("learners"), empty_set.clone()), (Sym::new("votedFor"), fcn_vf)]));
+        let tup = Shape::Tuple(Arc::from([rec.clone(), Shape::Seq { elem: Box::new(empty_set), max_len: 2 }]));
+        assert!(LayoutNode::new(&rec).is_orbit_cmp_safe());
+        assert!(LayoutNode::new(&tup).is_orbit_cmp_safe());
+    }
 }

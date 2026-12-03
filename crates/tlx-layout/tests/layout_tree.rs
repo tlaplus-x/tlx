@@ -834,3 +834,118 @@ fn encode_ref_digested_matches_handle_digests() {
         ref_node.encode_ref_digested(&Value::Int(i), &mut ref_words).unwrap();
     }
 }
+
+#[test]
+fn slice_is_orbit_cmp_safe_handles_nested_unions_collections_and_soundness_guards() {
+    use tlx_layout::store::{handle_orbit_facts_pin, StoreRef};
+    use tlx_value::{Sym, SymAtom};
+
+    let s1 = Sym::new("s1");
+    let s2 = Sym::new("s2");
+    let s3 = Sym::new("s3");
+    let is_moved = |a: SymAtom| matches!(a, SymAtom::Model(m) if m == s1 || m == s2 || m == s3);
+    let mut moved_dom = vec![Value::ModelValue(s1), Value::ModelValue(s2)];
+    moved_dom.sort();
+
+    let mut mixed_atoms = vec![Value::str("none"), Value::ModelValue(s1), Value::ModelValue(s2), Value::model_value("t_A")];
+    mixed_atoms.sort();
+    let mixed_union = Shape::Int { lo: 0, hi: 5 }.join(&Shape::Atom(Arc::from(mixed_atoms.clone())));
+
+    let check_slice = |node: &LayoutNode, val: &Value| -> bool {
+        let mut words = vec![0u64; node.words()];
+        node.encode(val, &mut words).unwrap();
+        let mut dyn_cb = |h: u64| {
+            let v = tlx_layout::dynval::try_lookup(h).unwrap();
+            tlx_value::orbit_cmp::is_orbit_cmp_safe_value_with_layout(&v, &tlx_value::ScalarsetLayout::Plain, &is_moved)
+        };
+        let mut ref_cb = |store: &StoreRef, h: u64| {
+            let pin = store.pin();
+            handle_orbit_facts_pin(&pin, 1, h, &is_moved).orbit_cmp_safe
+        };
+        node.slice_is_orbit_cmp_safe(&words, false, &is_moved, &mut dyn_cb, &mut ref_cb)
+    };
+
+    // 1. Moved-domain Fcn into Record holding mixed Union: Int + untyped MV is safe; Int + Str is unsafe.
+    let fcn_rec = Shape::Fcn {
+        dom: Arc::from(moved_dom.clone()),
+        range: Box::new(Shape::Record(Arc::from([(Sym::new("v"), mixed_union.clone())]))),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let node_fcn_rec = LayoutNode::new(&fcn_rec);
+    assert!(!node_fcn_rec.is_orbit_cmp_safe());
+    let safe_fcn_rec = Value::fcn_rcd_from_pairs(vec![
+        (Value::ModelValue(s1), Value::record(vec![(Sym::new("v"), Value::Int(0))])),
+        (Value::ModelValue(s2), Value::record(vec![(Sym::new("v"), Value::ModelValue(s1))])),
+    ])
+    .unwrap();
+    let bad_fcn_rec = Value::fcn_rcd_from_pairs(vec![
+        (Value::ModelValue(s1), Value::record(vec![(Sym::new("v"), Value::Int(0))])),
+        (Value::ModelValue(s2), Value::record(vec![(Sym::new("v"), Value::str("none"))])),
+    ])
+    .unwrap();
+    assert!(check_slice(&node_fcn_rec, &safe_fcn_rec));
+    assert!(!check_slice(&node_fcn_rec, &bad_fcn_rec));
+
+    // 2. Bit-packed mixed Atom inside Record inside moved-domain Fcn: Str + untyped MV is safe; Str + typed MV is unsafe.
+    let fcn_packed = Shape::Fcn {
+        dom: Arc::from(moved_dom.clone()),
+        range: Box::new(Shape::Record(Arc::from([(Sym::new("a"), Shape::Atom(Arc::from(mixed_atoms)))]))),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let node_fcn_packed = LayoutNode::new(&fcn_packed);
+    assert!(!node_fcn_packed.is_orbit_cmp_safe());
+    let safe_packed = Value::fcn_rcd_from_pairs(vec![
+        (Value::ModelValue(s1), Value::record(vec![(Sym::new("a"), Value::str("none"))])),
+        (Value::ModelValue(s2), Value::record(vec![(Sym::new("a"), Value::ModelValue(s1))])),
+    ])
+    .unwrap();
+    let bad_packed = Value::fcn_rcd_from_pairs(vec![
+        (Value::ModelValue(s1), Value::record(vec![(Sym::new("a"), Value::str("none"))])),
+        (Value::ModelValue(s2), Value::record(vec![(Sym::new("a"), Value::model_value("t_A"))])),
+    ])
+    .unwrap();
+    assert!(check_slice(&node_fcn_packed, &safe_packed));
+    assert!(!check_slice(&node_fcn_packed, &bad_packed));
+
+    // 3. Unmoved-domain Fcn permits heterogeneous slots (1 :> 0 @@ 2 :> "none") when !has_int_key.
+    let unmoved_fcn = LayoutNode::new(&Shape::Fcn {
+        dom: Arc::from([Value::Int(1), Value::Int(2)]),
+        range: Box::new(mixed_union.clone()),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    });
+    let het_unmoved = Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::Int(0)), (Value::Int(2), Value::str("none"))]).unwrap();
+    assert!(check_slice(&unmoved_fcn, &het_unmoved));
+
+    // 4. Nested Dyn and Ref inside Record/Tuple at fixed positions vs moved Fcn.
+    let store = StoreRef::new(usize::MAX);
+    let tup_dyn_ref = LayoutNode::new(&Shape::Tuple(Arc::from([Shape::Dyn, Shape::Ref(store.clone())])));
+    let good_tup = Value::tuple(vec![
+        Value::fcn_rcd_from_pairs(vec![(Value::ModelValue(s1), Value::Int(1)), (Value::ModelValue(s2), Value::Int(2))]).unwrap(),
+        Value::set_from(vec![Value::ModelValue(s1), Value::ModelValue(s2)]).unwrap(),
+    ]);
+    let bad_tup = Value::tuple(vec![
+        Value::fcn_rcd_from_pairs(vec![(Value::ModelValue(s1), Value::Int(1)), (Value::ModelValue(s2), Value::str("bad"))]).unwrap(),
+        Value::set_from(vec![Value::ModelValue(s1)]).unwrap(),
+    ]);
+    assert!(check_slice(&tup_dyn_ref, &good_tup));
+    assert!(!check_slice(&tup_dyn_ref, &bad_tup));
+
+    // 5. Dense Map over moved keys with non-safe Union range.
+    let mut mv_keys = vec![Value::ModelValue(s1), Value::ModelValue(s2)];
+    mv_keys.sort();
+    let map_node = LayoutNode::new(&Shape::Map {
+        key: Box::new(Shape::Atom(Arc::from(mv_keys))),
+        range: Box::new(mixed_union),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    });
+    let safe_map =
+        Value::fcn_rcd_from_pairs(vec![(Value::ModelValue(s1), Value::Int(1)), (Value::ModelValue(s2), Value::ModelValue(s1))]).unwrap();
+    let bad_map =
+        Value::fcn_rcd_from_pairs(vec![(Value::ModelValue(s1), Value::Int(1)), (Value::ModelValue(s2), Value::str("none"))]).unwrap();
+    assert!(check_slice(&map_node, &safe_map));
+    assert!(!check_slice(&map_node, &bad_map));
+}
