@@ -98,13 +98,30 @@ impl EncModel {
                 }
                 continue;
             }
-            if matches!(self.layout.vars[i], Shape::Union(_)) {
-                let arm_idx = words[self.layout.offsets[i]] as usize;
-                if node.union_arm(arm_idx).is_some_and(|arm| !arm.has_dyn_or_ref() && arm.is_orbit_cmp_safe()) {
-                    continue;
+            let has_int_key = var_layouts.and_then(|ls| ls.get(i)).is_some_and(|l| l.has_int_key());
+            let slice = &words[self.layout.var_range(i)];
+            let mut check_dyn = |h: u64| {
+                if has_int_key {
+                    return false;
                 }
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                unsafe { dyn_is_orbit_cmp_safe(group_id, i, h, &self.base) }
+            };
+            let mut check_ref = |store: &tlx_layout::store::StoreRef, h: u64| {
+                if has_int_key {
+                    return false;
+                }
+                if let Some(sem_store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {
+                    let p = pin.get_or_insert_with(|| sem_store.pin());
+                    handle_orbit_facts_pin(p, group_id, h, &is_moved).orbit_cmp_safe
+                } else {
+                    let p = store.pin();
+                    handle_orbit_facts_pin(&p, group_id, h, &is_moved).orbit_cmp_safe
+                }
+            };
+            if !node.slice_is_orbit_cmp_safe(slice, has_int_key, &is_moved, &mut check_dyn, &mut check_ref) {
+                return false;
             }
-            return false;
         }
         true
     }
@@ -681,5 +698,322 @@ impl EncModel {
             }
         }
         Some(best)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_layout::{FcnWitness, Layout, Shape};
+    use tlx_runtime::{Options, Outcome};
+    use tlx_testkit::spec::load;
+    use tlx_value::{Sym, Value};
+
+    use super::super::fingerprint::Fingerprint;
+    use super::super::EncModel;
+    use crate::settings::Settings;
+
+    fn settings(paranoid: bool, no_native: bool) -> Settings {
+        Settings::from_lookup(|k| match k {
+            "TLX_PARANOID" if paranoid => Some("1".into()),
+            "TLX_NO_NATIVE" if no_native => Some("1".into()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    fn atom_shape(vals: Vec<Value>) -> Shape {
+        let mut vals = vals;
+        vals.sort();
+        Shape::Atom(vals.into())
+    }
+
+    fn record_shape(mut fields: Vec<(Sym, Shape)>) -> Shape {
+        fields.sort_by_key(|(k, _)| *k);
+        Shape::Record(fields.into())
+    }
+
+    /// Positive: bijective tuple VIEW + SYMMETRY with empty-set fields (`learners |-> {}`)
+    /// and `Union([Int, Atom(untyped_mv)])` gets `check_tlc_errors == false` statically.
+    #[test]
+    fn bijective_view_empty_set_and_untyped_mv_union_skips_tlc_error_check() {
+        let src = r#"---- MODULE BijectiveEmptySet ----
+EXTENDS Integers, TLC
+CONSTANT Server
+VARIABLES config, votedFor
+Sym == Permutations(Server)
+V == <<config, votedFor>>
+Init ==
+    /\ config = [s \in Server |-> [learners |-> {}, voters |-> Server]]
+    /\ votedFor = [s \in Server |-> 0]
+Next ==
+    /\ UNCHANGED config
+    /\ \E s \in Server, c \in Server : votedFor' = [votedFor EXCEPT ![s] = c]
+===="#;
+        let cfg = "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+        let base = Arc::new(load(src, cfg));
+        let mut mvs = vec![Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")];
+        mvs.sort();
+        let mv_atom = Shape::Atom(mvs.clone().into());
+        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0 };
+        let cfg_rec = record_shape(vec![
+            (Sym::new("learners"), empty_set),
+            (Sym::new("voters"), Shape::Set { elem: Box::new(mv_atom.clone()), max_card: 3 }),
+        ]);
+        let cfg_fcn =
+            Shape::Fcn { dom: mvs.clone().into(), range: Box::new(cfg_rec), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+        let vf_fcn = Shape::Fcn {
+            dom: mvs.into(),
+            range: Box::new(Shape::Int { lo: 0, hi: 0 }.join(&mv_atom)),
+            witness: FcnWitness::Enumerated,
+            key_variants: Arc::from([]),
+        };
+        let layout = Arc::new(Layout::new(vec![cfg_fcn, vf_fcn]));
+        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+        let interp = tlx_runtime::explore(&*base, &opts);
+        for no_native in [true, false] {
+            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings(true, no_native));
+            assert!(
+                matches!(model.fp, Fingerprint::Symmetry { check_tlc_errors: false, .. }),
+                "expected check_tlc_errors == false for empty-set + untyped-MV union layout"
+            );
+            let got = tlx_runtime::explore(&model, &opts);
+            assert_eq!(got.outcome, Outcome::Ok);
+            assert_eq!(
+                (got.stats.generated, got.stats.distinct, got.stats.depth),
+                (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
+            );
+        }
+    }
+
+    /// Positive: nested non-statically-safe Union and Dyn inside Record/Tuple/Fcn are
+    /// accepted by `state_is_orbit_cmp_safe` without decoding and match interpreter + paranoid.
+    #[test]
+    fn nested_mixed_union_and_dyn_orbit_safe_without_decoding() {
+        let src = r#"---- MODULE NestedOrbitSafe ----
+EXTENDS Integers, TLC
+CONSTANT Server
+VARIABLES rec, tup
+Sym == Permutations(Server)
+V == <<rec, tup>>
+Init ==
+    /\ rec = [learners |-> {}, votedFor |-> [s \in Server |-> 0]]
+    /\ tup = <<[s \in Server |-> s], 0>>
+Next ==
+    /\ \E s \in Server, c \in Server :
+         rec' = [rec EXCEPT !.votedFor[s] = c]
+    /\ UNCHANGED tup
+===="#;
+        let cfg = "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+        let base = Arc::new(load(src, cfg));
+        let mut mvs = vec![Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")];
+        mvs.sort();
+        // Force a non-statically-safe Union by including a Str in the Atom universe.
+        let mixed_atom = atom_shape(vec![Value::str("none"), Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")]);
+        let mixed_union = Shape::Int { lo: 0, hi: 0 }.join(&mixed_atom);
+        let rec_shape = record_shape(vec![
+            (Sym::new("learners"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0 }),
+            (
+                Sym::new("votedFor"),
+                Shape::Fcn { dom: mvs.into(), range: Box::new(mixed_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) },
+            ),
+        ]);
+        let tup_shape = Shape::Tuple(Arc::from([Shape::Dyn, Shape::Int { lo: 0, hi: 1 }]));
+        let layout = Arc::new(Layout::new(vec![rec_shape, tup_shape]));
+        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+        let interp = tlx_runtime::explore(&*base, &opts);
+
+        let mut raw = vec![0u64; layout.words];
+        let mixed_state = vec![
+            Value::record(vec![
+                (Sym::new("learners"), Value::set_from(vec![]).unwrap()),
+                (
+                    Sym::new("votedFor"),
+                    Value::fcn_rcd_from_pairs(vec![
+                        (Value::model_value("s1"), Value::Int(0)),
+                        (Value::model_value("s2"), Value::model_value("s1")),
+                        (Value::model_value("s3"), Value::Int(0)),
+                    ])
+                    .unwrap(),
+                ),
+            ]),
+            Value::tuple(vec![
+                Value::fcn_rcd_from_pairs(vec![
+                    (Value::model_value("s1"), Value::model_value("s1")),
+                    (Value::model_value("s2"), Value::model_value("s2")),
+                    (Value::model_value("s3"), Value::model_value("s3")),
+                ])
+                .unwrap(),
+                Value::Int(0),
+            ]),
+        ];
+        layout.encode_state(&mixed_state, &mut raw).unwrap();
+
+        for no_native in [true, false] {
+            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings(true, no_native));
+            let Fingerprint::Symmetry { ref engine, check_tlc_errors: true, .. } = model.fp else {
+                panic!("expected Fingerprint::Symmetry with check_tlc_errors == true");
+            };
+            assert!(
+                model.state_is_orbit_cmp_safe(engine, &raw),
+                "expected nested mixed-Union + Dyn state to be orbit-cmp-safe on encoded words"
+            );
+            let got = tlx_runtime::explore(&model, &opts);
+            assert_eq!(got.outcome, Outcome::Ok);
+            assert_eq!(
+                (got.stats.generated, got.stats.distinct, got.stats.depth),
+                (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
+            );
+        }
+    }
+
+    /// Negative (soundness mutation guard): `f = (s1 :> 1 @@ s2 :> "bad")` wrapped in
+    /// Record or Tuple under bijective tuple VIEW + SYMMETRY MUST return
+    /// `state_is_orbit_cmp_safe == false` and report the exact same TLC error as `-no-compile`.
+    #[test]
+    fn nested_incomparable_fcn_in_record_or_tuple_raises_tlc_error() {
+        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+        let mut dom = vec![Value::model_value("s1"), Value::model_value("s2")];
+        dom.sort();
+        let range_union = Shape::Int { lo: 1, hi: 1 }.join(&atom_shape(vec![Value::str("bad")]));
+        let fcn_shape =
+            Shape::Fcn { dom: dom.into(), range: Box::new(range_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+
+        let cases = [
+            (
+                "Record",
+                "w = [f |-> [s \\in S |-> IF s = s1 THEN 1 ELSE \"bad\"]]",
+                Shape::Record(Arc::from([(Sym::new("f"), fcn_shape.clone())])),
+            ),
+            (
+                "Tuple",
+                "w = <<[s \\in S |-> IF s = s1 THEN 1 ELSE \"bad\"], 0>>",
+                Shape::Tuple(Arc::from([fcn_shape, Shape::Int { lo: 0, hi: 0 }])),
+            ),
+        ];
+
+        for (label, init_w, w_shape) in cases {
+            let src = format!(
+                r#"---- MODULE NegOrbit{label} ----
+EXTENDS Integers, TLC
+CONSTANT S, s1
+VARIABLES w, flag
+Sym == Permutations(S)
+V == <<w, flag>>
+Init == {init_w} /\ flag = 0
+Next == UNCHANGED <<w, flag>>
+===="#
+            );
+            let cfg = "CONSTANT S = {s1, s2}\nCONSTANT s1 = s1\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+            let base = Arc::new(load(&src, cfg));
+            let interp = tlx_runtime::explore(&*base, &opts);
+            let Outcome::Error(interp_err) = &interp.outcome else {
+                panic!("{label}: expected interpreter TLC incomparable-value error, got {:?}", interp.outcome);
+            };
+            let layout = Arc::new(Layout::new(vec![w_shape, Shape::Int { lo: 0, hi: 0 }]));
+            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings(true, true));
+            let Fingerprint::Symmetry { ref engine, check_tlc_errors: true, .. } = model.fp else {
+                panic!("{label}: expected Fingerprint::Symmetry with check_tlc_errors == true");
+            };
+            let mut raw = vec![0u64; layout.words];
+            let init_vals = {
+                let f = Value::fcn_rcd_from_pairs(vec![
+                    (Value::model_value("s1"), Value::Int(1)),
+                    (Value::model_value("s2"), Value::str("bad")),
+                ])
+                .unwrap();
+                let w = if label == "Record" { Value::record(vec![(Sym::new("f"), f)]) } else { Value::tuple(vec![f, Value::Int(0)]) };
+                vec![w, Value::Int(0)]
+            };
+            layout.encode_state(&init_vals, &mut raw).unwrap();
+            assert!(
+                !model.state_is_orbit_cmp_safe(engine, &raw),
+                "{label}: incomparable Fcn inside {label} must NOT pass state_is_orbit_cmp_safe"
+            );
+
+            let got = tlx_runtime::explore(&model, &opts);
+            let Outcome::Error(got_err) = &got.outcome else {
+                panic!("{label}: expected compiled TLC incomparable-value error, got {:?}", got.outcome);
+            };
+            assert_eq!(got_err, interp_err, "{label}: compiled error must match interpreter error");
+        }
+    }
+
+    /// Syntactic perturbation invariance: identical state counts and zero paranoid
+    /// mismatches across 2- vs 3-element symmetry sets, Record vs Tuple wrappers,
+    /// and reordered bijective VIEW variable tuples (`<<a, b, c>>` vs `<<c, a, b>>`).
+    #[test]
+    fn syntactic_perturbations_match_interpreter_under_paranoid() {
+        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+        for n_servers in [2usize, 3] {
+            let set_lit = if n_servers == 2 { "{s1, s2}" } else { "{s1, s2, s3}" };
+            let mut mvs: Vec<Value> = (1..=n_servers).map(|k| Value::model_value(&format!("s{k}"))).collect();
+            mvs.sort();
+            let mv_atom = Shape::Atom(mvs.clone().into());
+            let mut mixed_vals = mvs.clone();
+            mixed_vals.push(Value::str("none"));
+            let mixed_union = Shape::Int { lo: 0, hi: 0 }.join(&atom_shape(mixed_vals));
+
+            for use_record in [true, false] {
+                for view_expr in ["<<a, b, c>>", "<<c, a, b>>"] {
+                    let (a_init, a_next, a_shape) = if use_record {
+                        (
+                            "a = [empty |-> {}, vf |-> [s \\in S |-> 0]]",
+                            "\\E s \\in S, t \\in S : a' = [a EXCEPT !.vf[s] = t]",
+                            record_shape(vec![
+                                (Sym::new("empty"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0 }),
+                                (
+                                    Sym::new("vf"),
+                                    Shape::Fcn {
+                                        dom: mvs.clone().into(),
+                                        range: Box::new(mixed_union.clone()),
+                                        witness: FcnWitness::Enumerated,
+                                        key_variants: Arc::from([]),
+                                    },
+                                ),
+                            ]),
+                        )
+                    } else {
+                        (
+                            "a = <<{}, [s \\in S |-> 0]>>",
+                            "\\E s \\in S, t \\in S : a' = <<{}, [a[2] EXCEPT ![s] = t]>>",
+                            Shape::Tuple(Arc::from([
+                                Shape::Set { elem: Box::new(Shape::Never), max_card: 0 },
+                                Shape::Fcn {
+                                    dom: mvs.clone().into(),
+                                    range: Box::new(mixed_union.clone()),
+                                    witness: FcnWitness::Enumerated,
+                                    key_variants: Arc::from([]),
+                                },
+                            ])),
+                        )
+                    };
+                    let src = format!(
+                        r#"---- MODULE PerturbSym ----
+EXTENDS Integers, TLC
+CONSTANT S
+VARIABLES a, b, c
+Sym == Permutations(S)
+V == {view_expr}
+Init == {a_init} /\ b \in S /\ c = 0
+Next == {a_next} /\ b' = b /\ c' = (c + 1) % 2
+===="#
+                    );
+                    let cfg = format!("CONSTANT S = {set_lit}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE\n");
+                    let base = Arc::new(load(&src, &cfg));
+                    let interp = tlx_runtime::explore(&*base, &opts);
+                    let layout = Arc::new(Layout::new(vec![a_shape, mv_atom.clone(), Shape::Int { lo: 0, hi: 1 }]));
+                    let model = EncModel::new(base.clone(), layout, vec![], &settings(true, true));
+                    let got = tlx_runtime::explore(&model, &opts);
+                    assert_eq!(got.outcome, Outcome::Ok);
+                    assert_eq!(
+                        (got.stats.generated, got.stats.distinct, got.stats.depth),
+                        (interp.stats.generated, interp.stats.distinct, interp.stats.depth),
+                        "mismatch for n={n_servers}, record={use_record}, view={view_expr}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -3,8 +3,10 @@
 //! Determines whether `cmp_tlc(p(v), q(v))` is guaranteed to succeed (never
 //! raise an incomparable-value error) for every pair of kind-preserving
 //! permutations `p, q` moving atoms accepted by `is_moved`. Shared between
-//! boxed `Value`s (`tlx-eval`) and pinned value-store handles (`tlx-layout`)
-//! via [`OrbitCmpView`] so both tiers enforce identical safety rules.
+//! boxed `Value`s (`tlx-eval`), pinned value-store handles (`tlx-layout::store`),
+//! and encoded-word layout walkers (`tlx-layout::layout_tree`) via
+//! [`OrbitCmpView`] and the shared rule helpers below so all tiers enforce
+//! identical safety rules.
 
 use std::ops::ControlFlow;
 
@@ -87,6 +89,185 @@ pub trait OrbitCmpView<'a> {
 #[inline]
 fn is_scalar_kind(k: CmpKind) -> bool {
     matches!(k, CmpKind::Bool | CmpKind::Int | CmpKind::Str | CmpKind::TypedMv(_))
+}
+
+/// TLC comparison kind of a concrete [`Value`]:
+/// - `None`: unsafe (lazy or oversized interval)
+/// - `Some(None)`: untyped model value (compares with every kind)
+/// - `Some(Some(k))`: concrete [`CmpKind`]
+#[inline]
+pub fn value_cmp_kind(item: &Value) -> Option<Option<CmpKind>> {
+    Some(match item {
+        Value::Bool(_) => Some(CmpKind::Bool),
+        Value::Int(_) => Some(CmpKind::Int),
+        Value::Str(_) => Some(CmpKind::Str),
+        Value::ModelValue(m) => m.model_value_type().map(CmpKind::TypedMv),
+        Value::Interval(..) => {
+            if !self_comparison_is_inert(item) {
+                return None;
+            }
+            Some(CmpKind::Set)
+        }
+        Value::Set(_) => Some(CmpKind::Set),
+        Value::Tuple(_) => Some(CmpKind::Tuple),
+        Value::Record(_) => Some(CmpKind::Record),
+        Value::Fcn(..) => Some(CmpKind::Fcn),
+        Value::LazySet(_) | Value::LazyFcn(_) => return None,
+    })
+}
+
+/// Unify a sequence of TLC comparison kinds (`None` = unsafe, `Some(None)` =
+/// untyped model value comparable with every kind, `Some(Some(k))` = concrete
+/// [`CmpKind`]). Returns `None` if any item is unsafe or two concrete kinds
+/// conflict; otherwise returns `Some(unified_kind)`.
+pub fn common_cmp_kind(kinds: impl IntoIterator<Item = Option<Option<CmpKind>>>) -> Option<Option<CmpKind>> {
+    let mut unified: Option<CmpKind> = None;
+    for item in kinds {
+        let opt_k = item?;
+        let Some(k) = opt_k else { continue };
+        if let Some(prev) = unified {
+            if prev != k {
+                return None;
+            }
+        } else {
+            unified = Some(k);
+        }
+    }
+    Some(unified)
+}
+
+/// Group `items` by equal positive length/cardinality and invoke `check_group`
+/// on each group with at least two items (distinct lengths/cardinalities never
+/// compare elements in TLC order, and a singleton only compares against
+/// permutations of itself). Returns `false` if `len_of` returns `None` for any
+/// item or if any `check_group` call returns `false`.
+pub fn for_each_repeated_nonzero_len_group<T: Copy>(
+    items: &[T],
+    mut len_of: impl FnMut(T) -> Option<usize>,
+    mut check_group: impl FnMut(usize, &[T]) -> bool,
+) -> bool {
+    let mut lens_stack = [0usize; 32];
+    let mut lens_heap = Vec::new();
+    let lens: &mut [usize] = if items.len() <= lens_stack.len() {
+        &mut lens_stack[..items.len()]
+    } else {
+        lens_heap.resize(items.len(), 0);
+        &mut lens_heap
+    };
+    let mut has_dup = false;
+    for (i, &item) in items.iter().enumerate() {
+        let Some(len) = len_of(item) else {
+            return false;
+        };
+        lens[i] = len;
+        if len > 0 && !has_dup && lens[..i].contains(&len) {
+            has_dup = true;
+        }
+    }
+    if !has_dup {
+        return true;
+    }
+    let mut group = Vec::new();
+    for (i, &len) in lens.iter().enumerate() {
+        if len == 0 || lens[..i].contains(&len) {
+            continue;
+        }
+        group.clear();
+        for (&item, &l) in items.iter().zip(lens.iter()) {
+            if l == len {
+                group.push(item);
+            }
+        }
+        if group.len() >= 2 && !check_group(len, &group) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Shared TLC set self-orbit-safety rule: empty sets are safe, unmoved sets
+/// only need inert self-comparison, and moved sets need every element to be
+/// self-safe and (for cardinality >= 2) all elements mutually orbit-compatible.
+pub fn check_set_self_orbit_safe<C>(
+    ctx: &mut C,
+    len: usize,
+    has_moved: impl FnOnce(&mut C) -> bool,
+    self_inert: impl FnOnce(&mut C) -> bool,
+    elems_self_safe: impl FnOnce(&mut C) -> bool,
+    elems_mutually_compatible: impl FnOnce(&mut C) -> bool,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !has_moved(ctx) {
+        return self_inert(ctx);
+    }
+    elems_self_safe(ctx) && (len == 1 || elems_mutually_compatible(ctx))
+}
+
+/// Shared TLC function self-orbit-safety rule: empty functions are safe; when
+/// no domain key contains a moved atom, keys only need inert self-comparison
+/// and values only need individual self-safety; when some domain key can move,
+/// keys and values must each be self-safe and mutually orbit-compatible.
+pub fn check_fcn_self_orbit_safe<C>(
+    ctx: &mut C,
+    len: usize,
+    dom_has_moved: impl FnOnce(&mut C) -> bool,
+    keys_inert: impl FnOnce(&mut C) -> bool,
+    values_self_safe: impl FnOnce(&mut C) -> bool,
+    keys_orbit_safe: impl FnOnce(&mut C) -> bool,
+    values_mutually_compatible: impl FnOnce(&mut C) -> bool,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !dom_has_moved(ctx) {
+        return keys_inert(ctx) && values_self_safe(ctx);
+    }
+    keys_orbit_safe(ctx) && values_self_safe(ctx) && (len == 1 || values_mutually_compatible(ctx))
+}
+
+/// Shared TLC payload-selection rule when cross-comparing a group of functions
+/// of equal domain length `dom_len`: when no key contains a moved atom,
+/// `fcn_cmp` compares domains first and only compares payloads at corresponding
+/// keys (`check_fixed_dom_payloads`); when some key can move, keys must be
+/// orbit-safe/compatible and all payloads across all functions and slots must
+/// be mutually compatible (`check_moved_dom_payloads`).
+pub fn check_fcn_group_compatible(
+    dom_len: usize,
+    dom_has_moved: impl FnOnce() -> bool,
+    keys_fixed_ok: impl FnOnce() -> bool,
+    check_fixed_dom_payloads: impl FnOnce() -> bool,
+    keys_moved_ok: impl FnOnce() -> bool,
+    check_moved_dom_payloads: impl FnOnce() -> bool,
+) -> bool {
+    if dom_len == 0 {
+        return true;
+    }
+    if !dom_has_moved() {
+        return keys_fixed_ok() && check_fixed_dom_payloads();
+    }
+    keys_moved_ok() && check_moved_dom_payloads()
+}
+
+/// Whether `v` contains any symmetry atom accepted by `is_moved` (treating
+/// `Int` / `Interval` as potentially moved when `check_int` is set, and lazy
+/// values conservatively as moved).
+pub fn has_any_moved_atom(v: &Value, check_int: bool, is_moved: &impl Fn(SymAtom) -> bool) -> bool {
+    if !check_int {
+        return has_any_moved_atom_with_layout(v, &ScalarsetLayout::Plain, is_moved);
+    }
+    match v {
+        Value::ModelValue(m) => is_moved(SymAtom::Model(*m)),
+        Value::Str(s) => is_moved(SymAtom::Str(*s)),
+        Value::Int(n) => i32::try_from(*n).is_ok_and(|k| is_moved(SymAtom::Int(k))),
+        Value::Bool(_) => false,
+        Value::Interval(..) => true,
+        Value::Set(es) | Value::Tuple(es) => es.iter().any(|e| has_any_moved_atom(e, true, is_moved)),
+        Value::Record(fs) => fs.iter().any(|(_, e)| has_any_moved_atom(e, true, is_moved)),
+        Value::Fcn(ps, _) => ps.iter().any(|(k, e)| has_any_moved_atom(k, true, is_moved) || has_any_moved_atom(e, true, is_moved)),
+        Value::LazySet(_) | Value::LazyFcn(_) => true,
+    }
 }
 
 /// Fast zero-allocation compatibility check for sequences of items (most TLA+
@@ -184,20 +365,9 @@ fn cohorts_columns_orbit_cmp_compatible<'a, V: OrbitCmpView<'a>>(
 /// Whether `cmp_tlc(p(a), q(b))` is guaranteed to succeed for all `a, b` in
 /// `items` and all kind-preserving permutations `p, q`.
 fn items_orbit_cmp_compatible<'a, V: OrbitCmpView<'a>>(view: &V, items: &[V::Item], is_moved: &impl Fn(SymAtom) -> bool) -> bool {
-    let mut kind: Option<CmpKind> = None;
-    for &item in items {
-        let Some(opt_k) = view.cmp_kind(item) else {
-            return false;
-        };
-        let Some(vk) = opt_k else { continue };
-        if let Some(prev) = kind {
-            if prev != vk {
-                return false;
-            }
-        } else {
-            kind = Some(vk);
-        }
-    }
+    let Some(kind) = common_cmp_kind(items.iter().map(|&item| view.cmp_kind(item))) else {
+        return false;
+    };
     match kind {
         None | Some(CmpKind::Bool | CmpKind::Int | CmpKind::Str | CmpKind::TypedMv(_)) => true,
         Some(CmpKind::Set) => {
@@ -216,24 +386,15 @@ fn items_orbit_cmp_compatible<'a, V: OrbitCmpView<'a>>(view: &V, items: &[V::Ite
             }
             elems.len() <= 1 || items_orbit_cmp_compatible(view, &elems, is_moved)
         }
-        Some(CmpKind::Tuple) => {
-            let mut by_len: Vec<(usize, Vec<V::Item>)> = Vec::new();
-            for &item in items {
-                if let OrbitKind::Tuple(len) = view.kind(item) {
-                    if len == 0 {
-                        continue;
-                    }
-                    if let Some((_, g)) = by_len.iter_mut().find(|(l, _)| *l == len) {
-                        g.push(item);
-                    } else {
-                        by_len.push((len, vec![item]));
-                    }
-                }
-            }
-            by_len.into_iter().all(|(len, g)| {
-                g.len() < 2 || cohorts_columns_orbit_cmp_compatible(view, vec![g], len, is_moved, |t, col| view.tuple_elem(t, col))
-            })
-        }
+        Some(CmpKind::Tuple) => for_each_repeated_nonzero_len_group(
+            items,
+            |item| match view.kind(item) {
+                OrbitKind::Tuple(len) => Some(len),
+                OrbitKind::Scalar => Some(0),
+                _ => None,
+            },
+            |len, g| cohorts_columns_orbit_cmp_compatible(view, vec![g.to_vec()], len, is_moved, |t, col| view.tuple_elem(t, col)),
+        ),
         Some(CmpKind::Record) => {
             let mut groups: Vec<(usize, Vec<V::Item>)> = Vec::new();
             for &item in items {
@@ -253,70 +414,57 @@ fn items_orbit_cmp_compatible<'a, V: OrbitCmpView<'a>>(view: &V, items: &[V::Ite
             })
         }
         Some(CmpKind::Fcn) => {
-            let mut by_len: Vec<(usize, Vec<V::Item>)> = Vec::new();
-            for &item in items {
-                if let OrbitKind::Fcn(len) = view.kind(item) {
-                    if len == 0 {
-                        continue;
-                    }
-                    if let Some((_, g)) = by_len.iter_mut().find(|(l, _)| *l == len) {
-                        g.push(item);
-                    } else {
-                        by_len.push((len, vec![item]));
-                    }
-                }
-            }
             let mut keys: Vec<V::Item> = Vec::new();
             let mut payloads: Vec<V::Item> = Vec::new();
-            for (len, fcns) in by_len {
-                if fcns.len() < 2 {
-                    continue;
-                }
-                keys.clear();
-                for &f in &fcns {
-                    for col in 0..len {
-                        keys.push(view.fcn_entry(f, col).0);
-                    }
-                }
-                if !items_orbit_cmp_compatible(view, &keys, is_moved) {
-                    return false;
-                }
-                // When every function of this length has a fixed (moved-atom-free)
-                // domain, `fcn_cmp` compares domains first and only compares
-                // payloads at corresponding keys for equal domains (just like
-                // records), so e.g. `(enabled :> Bool) @@ (epoch :> Int)` is safe.
-                if keys.iter().all(|&k| !view.has_moved_atom(k, is_moved)) {
-                    let mut dom_groups: Vec<Vec<V::Item>> = Vec::new();
-                    for f in fcns {
-                        if let Some(g) = dom_groups
-                            .iter_mut()
-                            .find(|g| (0..len).all(|col| view.eq_tlc(view.fcn_entry(g[0], col).0, view.fcn_entry(f, col).0)))
-                        {
-                            g.push(f);
-                        } else {
-                            dom_groups.push(vec![f]);
-                        }
-                    }
-                    for g in dom_groups {
-                        if g.len() >= 2
-                            && !cohorts_columns_orbit_cmp_compatible(view, vec![g], len, is_moved, |f, col| view.fcn_entry(f, col).1)
-                        {
-                            return false;
-                        }
-                    }
-                } else {
-                    payloads.clear();
-                    for &f in &fcns {
+            for_each_repeated_nonzero_len_group(
+                items,
+                |item| match view.kind(item) {
+                    OrbitKind::Fcn(len) => Some(len),
+                    OrbitKind::Scalar => Some(0),
+                    _ => None,
+                },
+                |len, fcns| {
+                    keys.clear();
+                    for &f in fcns {
                         for col in 0..len {
-                            payloads.push(view.fcn_entry(f, col).1);
+                            keys.push(view.fcn_entry(f, col).0);
                         }
                     }
-                    if !items_orbit_cmp_compatible(view, &payloads, is_moved) {
-                        return false;
-                    }
-                }
-            }
-            true
+                    let keys_ok = || items_orbit_cmp_compatible(view, &keys, is_moved);
+                    check_fcn_group_compatible(
+                        len,
+                        || keys.iter().any(|&k| view.has_moved_atom(k, is_moved)),
+                        keys_ok,
+                        || {
+                            let mut dom_groups: Vec<Vec<V::Item>> = Vec::new();
+                            for &f in fcns {
+                                if let Some(g) = dom_groups
+                                    .iter_mut()
+                                    .find(|g| (0..len).all(|col| view.eq_tlc(view.fcn_entry(g[0], col).0, view.fcn_entry(f, col).0)))
+                                {
+                                    g.push(f);
+                                } else {
+                                    dom_groups.push(vec![f]);
+                                }
+                            }
+                            dom_groups.into_iter().all(|g| {
+                                g.len() < 2
+                                    || cohorts_columns_orbit_cmp_compatible(view, vec![g], len, is_moved, |f, col| view.fcn_entry(f, col).1)
+                            })
+                        },
+                        keys_ok,
+                        || {
+                            payloads.clear();
+                            for &f in fcns {
+                                for col in 0..len {
+                                    payloads.push(view.fcn_entry(f, col).1);
+                                }
+                            }
+                            items_orbit_cmp_compatible(view, &payloads, is_moved)
+                        },
+                    )
+                },
+            )
         }
     }
 }
@@ -330,34 +478,30 @@ pub fn is_orbit_cmp_safe<'a, V: OrbitCmpView<'a>>(view: &V, item: V::Item, is_mo
         OrbitKind::Unsafe => false,
         OrbitKind::Tuple(len) => (0..len).all(|i| is_orbit_cmp_safe(view, view.tuple_elem(item, i), is_moved)),
         OrbitKind::Record(len) => (0..len).all(|i| is_orbit_cmp_safe(view, view.record_field(item, i).1, is_moved)),
-        OrbitKind::Set(len) => {
-            if len == 0 {
-                return true;
-            }
-            if !view.has_moved_atom(item, is_moved) {
-                return view.self_cmp_inert(item);
-            }
-            (0..len).all(|i| is_orbit_cmp_safe(view, view.set_elem(item, i), is_moved))
-                && iter_orbit_cmp_compatible(view, len, |i| view.set_elem(item, i), is_moved)
-        }
+        OrbitKind::Set(len) => check_set_self_orbit_safe(
+            &mut (),
+            len,
+            |_| view.has_moved_atom(item, is_moved),
+            |_| view.self_cmp_inert(item),
+            |_| (0..len).all(|i| is_orbit_cmp_safe(view, view.set_elem(item, i), is_moved)),
+            |_| iter_orbit_cmp_compatible(view, len, |i| view.set_elem(item, i), is_moved),
+        ),
         OrbitKind::Fcn(len) => {
-            if len == 0 {
-                return true;
-            }
-            if !view.has_moved_atom(item, is_moved) {
+            if len > 0 && !view.has_moved_atom(item, is_moved) {
                 return view.self_cmp_inert(item);
             }
-            if !(0..len).any(|i| view.has_moved_atom(view.fcn_entry(item, i).0, is_moved)) {
-                return (0..len).all(|i| {
-                    let (k, v) = view.fcn_entry(item, i);
-                    view.self_cmp_inert(k) && is_orbit_cmp_safe(view, v, is_moved)
-                });
-            }
-            (0..len).all(|i| {
-                let (k, v) = view.fcn_entry(item, i);
-                is_orbit_cmp_safe(view, k, is_moved) && is_orbit_cmp_safe(view, v, is_moved)
-            }) && iter_orbit_cmp_compatible(view, len, |i| view.fcn_entry(item, i).0, is_moved)
-                && iter_orbit_cmp_compatible(view, len, |i| view.fcn_entry(item, i).1, is_moved)
+            check_fcn_self_orbit_safe(
+                &mut (),
+                len,
+                |_| (0..len).any(|i| view.has_moved_atom(view.fcn_entry(item, i).0, is_moved)),
+                |_| (0..len).all(|i| view.self_cmp_inert(view.fcn_entry(item, i).0)),
+                |_| (0..len).all(|i| is_orbit_cmp_safe(view, view.fcn_entry(item, i).1, is_moved)),
+                |_| {
+                    (0..len).all(|i| is_orbit_cmp_safe(view, view.fcn_entry(item, i).0, is_moved))
+                        && iter_orbit_cmp_compatible(view, len, |i| view.fcn_entry(item, i).0, is_moved)
+                },
+                |_| iter_orbit_cmp_compatible(view, len, |i| view.fcn_entry(item, i).1, is_moved),
+            )
         }
     }
 }
@@ -399,23 +543,7 @@ impl<'a> OrbitCmpView<'a> for ValueOrbitView {
 
     #[inline]
     fn cmp_kind(&self, (item, _): Self::Item) -> Option<Option<CmpKind>> {
-        Some(match item {
-            Value::Bool(_) => Some(CmpKind::Bool),
-            Value::Int(_) => Some(CmpKind::Int),
-            Value::Str(_) => Some(CmpKind::Str),
-            Value::ModelValue(m) => m.model_value_type().map(CmpKind::TypedMv),
-            Value::Interval(..) => {
-                if !self_comparison_is_inert(item) {
-                    return None;
-                }
-                Some(CmpKind::Set)
-            }
-            Value::Set(_) => Some(CmpKind::Set),
-            Value::Tuple(_) => Some(CmpKind::Tuple),
-            Value::Record(_) => Some(CmpKind::Record),
-            Value::Fcn(..) => Some(CmpKind::Fcn),
-            Value::LazySet(_) | Value::LazyFcn(_) => return None,
-        })
+        value_cmp_kind(item)
     }
 
     #[inline]
