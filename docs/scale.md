@@ -105,7 +105,8 @@ Details that matter:
   segments of whole records (`TLX_SEG_BYTES`) together with what only a kept candidate needs (parent log
   entry as the record's log reference, action and depth as varints), and decodes them in offer order when
   resolving (`order/store.rs`); from stage 4 on, while over budget (as the queue: no more below 7/8 of it),
-  the full segments go to disk and resolving reads them back with read-ahead. In memory stay compacted
+  each full segment goes to disk as soon as it fills (not at the worker's next tick, which would hold a
+  whole tick's segments resident) and resolving reads them back with read-ahead. In memory stay compacted
   metadata: 20 B per candidate in SoA vectors (packed 8 B key, 4 B record index, 8 B fingerprint, with a
   cold overflow side table when `(parent_pos, succ_idx)` exceeds the inline `(40, 24)` bit range), 8 B packed
   values in the sharded `Order::best` tables (plus a cold overflow map per shard), 8 B per state in `Table`
@@ -128,8 +129,12 @@ Details that matter:
 - **Allocator behavior.** The global allocator is mimalloc wrapped in `CountingAlloc`, with a 100 s purge
   delay (`MIMALLOC_PURGE_DELAY = 100_000` ms) to avoid repeated decommit and refault overhead during
   allocation-heavy runs. When usage exceeds `-maxmem`, `relieve` and `grow_seen` drain idle queue segment
-  buffers and call `mem::purge` (`mi_collect(true)`) before resampling so OS RSS reflects freed memory before
-  escalating pressure stages; within-budget runs never call `mem::purge`. On Linux, transparent huge pages
+  buffers and request an allocator purge before resampling so OS RSS reflects freed memory before
+  escalating pressure stages; within-budget runs never call `mem::purge`. A purge (`mi_collect(true)`)
+  reaches only the calling thread's heap, so a request purges the relief thread at once and records an
+  epoch in `MemBudget`; every worker compares that epoch at its next tick, safepoint wakeup, or level
+  barrier and purges its own thread-local arenas there (returning what it freed during search, which the
+  relief thread's purge cannot see). On Linux, transparent huge pages
   are disabled when `-maxmem` is below 512 MiB + 64 MiB per worker (`TLX_THP`), because they add several MiB
   per worker. Fingerprint tables of 1 MiB and more are anonymous `mmap`s (`madvise(MADV_HUGEPAGE)` on Linux),
   so unused pages stay non-resident and are returned to the system at once on drop.
@@ -148,7 +153,7 @@ idle queue segment buffers and resample memory after returning them to the alloc
 | 1 | Archive (levels kept for layout-miss resume) and evaluation/compiler caches | Spill archive to disk (dropped if `-spill off` or the archive holds interpreter objects); invoke `cache_mem::shrink()` to clear registered shared `Shrinker`s and advance `CACHE_EPOCH` / `SHRINK_SHIFT` so thread-local caches clear and halve their caps (yielding at most one monitor period per over-budget episode so continuous cache repopulation cannot starve Stages 2–5) | Used only on a layout miss, or recomputable caches |
 | 2 | Trace log | Full blocks to disk | Never read on the success path |
 | 3 | Liveness edge log | Full blocks to disk | Read once, sequentially, after the search |
-| 4 | Frontier, representatives' candidates | Compress new blocks, shrink candidate buffers, and write the candidates' full segments to disk (VIEW/SYMMETRY with several workers); next cycle still over, spill queue segments (back to normal below 7/8 of budget; with `-spill off` only compress) | Sequential write, sequential read-ahead |
+| 4 | Frontier, representatives' candidates | Compress new blocks, shrink candidate buffers, and write the candidates' full segments to disk as they fill (VIEW/SYMMETRY with several workers); next cycle still over, spill queue segments (back to normal below 7/8 of budget; with `-spill off` only compress) | Sequential write, sequential read-ahead |
 | 5 | Fingerprint set | Stop growing; rotate full tables into disk runs (§4.2) | Slowest, so last |
 
 Stage 5 is decided at growth time in `grow_seen` (inside a safepoint): using `FpSet::bytes()` and the

@@ -32,7 +32,7 @@ fn cleared_candidates_keep_capacity_until_pressure_reclaims_it() {
     let codec = Words3;
     let mut local = OrderLocal::new(Some(&codec), 1 << 20);
     for i in 0..5000 {
-        let at = local.store.push(vec![i, i * 2, i * 3], i, Meta { parent: 0, depth: 1, action: 0 });
+        let at = local.store.push(vec![i, i * 2, i * 3], i, Meta { parent: 0, depth: 1, action: 0 }, None).expect("in-memory push");
         local.cands.push((i, 0), at, i);
     }
     let full_cands_cap = local.cands.keys.capacity();
@@ -367,8 +367,10 @@ fn early_release_drops_metadata_before_resolve() {
                     drop(best);
                     assert!(won);
                     let w = (parent_pos % 2) as usize;
-                    let at =
-                        locals[w].store.push(vec![c, rev, 0], fp, Meta { parent: parent_refs[parent_pos as usize], depth: 2, action: 0 });
+                    let at = locals[w]
+                        .store
+                        .push(vec![c, rev, 0], fp, Meta { parent: parent_refs[parent_pos as usize], depth: 2, action: 0 }, None)
+                        .expect("in-memory push");
                     locals[w].cands.push(key, at, fp);
                 }
             }

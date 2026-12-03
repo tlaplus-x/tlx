@@ -76,7 +76,7 @@ impl<M: Model> Shared<'_, M> {
             if peak > room(others) {
                 let freed = self.frontier.queue_mem().clear_pool();
                 if freed > 0 || self.budget.stage() != Stage::None {
-                    crate::mem::purge();
+                    self.budget.request_worker_purge();
                 }
                 self.budget.sample();
                 others = self.budget.used().saturating_sub(old);
@@ -145,7 +145,7 @@ impl<M: Model> Shared<'_, M> {
     fn rotate_seen(&self, crew: Option<&Crew<'_>>, threads: usize) {
         let freed = self.frontier.queue_mem().clear_pool();
         if freed > 0 && self.budget.limited() {
-            crate::mem::purge();
+            self.budget.request_worker_purge();
             self.budget.sample();
         }
         let seen = &self.seen;
@@ -286,8 +286,10 @@ impl<M: Model> Shared<'_, M> {
         if used > total {
             let _ = self.frontier.queue_mem().clear_pool();
             // Return idle buffers and allocator-retained pages to the OS
-            // before escalating pressure stages.
-            crate::mem::purge();
+            // before escalating pressure stages: on this thread now, and on
+            // every worker at its next low-frequency boundary (a purge only
+            // reaches the calling thread's allocator heap).
+            b.request_worker_purge();
             b.sample();
             used = b.used();
         }
@@ -467,6 +469,151 @@ mod tests {
         fn caps(&self) -> Caps<'_, u64> {
             Caps { format: Some(StateFormat::Words(self)), ..Default::default() }
         }
+    }
+
+    /// A grid of `(n + 1) * (n + 1)` states: enough states and levels that
+    /// every worker keeps expanding after the seen set reaches its high
+    /// watermark (which requests a purge epoch under pressure).
+    struct Grid {
+        n: u32,
+    }
+
+    impl Model for Grid {
+        type State = (u32, u32);
+        crate::model_without_checks!();
+        fn init_states(&self, out: &mut dyn FnMut((u32, u32))) -> Result<(), ModelError> {
+            out((0, 0));
+            Ok(())
+        }
+        fn successors(&self, &(a, b): &(u32, u32), out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<(), ModelError> {
+            if a < self.n && !out((a + 1, b), 0) {
+                return Ok(());
+            }
+            if b < self.n {
+                out((a, b + 1), 1);
+            }
+            Ok(())
+        }
+        fn fingerprint(&self, &(a, b): &(u32, u32)) -> u64 {
+            ((a as u64) << 32 | b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED
+        }
+        fn check_invariants(&self, _s: &(u32, u32)) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, &(a, b): &(u32, u32)) -> String {
+            format!("({a},{b})")
+        }
+    }
+
+    /// Relief requests allocator purge epochs through the budget: over it, the
+    /// stages request one (the calling thread purges at once, and the workers
+    /// at their next boundary); within it, no purge is ever requested, so the
+    /// search pays nothing.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn relief_requests_worker_purge_epochs_only_under_pressure() {
+        for maxmem in [1, usize::MAX] {
+            let opts = Options {
+                workers: 2,
+                maxmem,
+                fp: FpConfig::growing(4096).with_initial(1024),
+                spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+                ..Default::default()
+            };
+            let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
+            let epoch = r.shared.budget.purge_epoch();
+            if maxmem == usize::MAX {
+                assert_eq!(epoch, 0, "no purge requested within the budget");
+            } else {
+                assert!(epoch > 0, "the relief stages request a purge epoch over the budget");
+            }
+        }
+    }
+
+    /// Over the budget every active worker purges its own allocator heap (the
+    /// purge of the relief thread does not reach the workers' arenas); within
+    /// it no worker purges.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn pressure_purges_every_worker_local_heap() {
+        use super::super::worker::test_purges;
+
+        // (The purge records are process-wide: the tests that read them run
+        // one at a time, and this clears them.)
+        let _purges = test_purges::lock();
+
+        let m = Grid { n: 40 };
+        let explore_with = |opts: &Options| {
+            let r = crate::explore::explore(&m, opts);
+            assert_eq!(r.outcome, Outcome::Ok);
+            assert_eq!(r.stats.distinct, 41 * 41);
+        };
+        let open = Options { workers: 4, check_deadlock: false, ..Default::default() };
+        explore_with(&open);
+        assert!(test_purges::take().is_empty(), "a search within the budget must not purge");
+
+        let dir = tlx_testkit::TempDir::new("relief-worker-purge");
+        let opts = Options {
+            workers: 4,
+            check_deadlock: false,
+            maxmem: 1,
+            fp: FpConfig::growing(1 << 20).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            safepoint_every: 1,
+            ..Default::default()
+        };
+        explore_with(&opts);
+        let mut purged = test_purges::take();
+        purged.sort_unstable();
+        purged.dedup();
+        assert_eq!(purged, [0, 1, 2, 3], "every worker purges its own heap under pressure");
+    }
+
+    /// A worker that serves a safepoint which requests a purge epoch (growing
+    /// the seen set while over budget) purges its own heap before it expands
+    /// again, not only at its next tick.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_worker_purges_after_serving_a_safepoint_that_requests_it() {
+        use super::super::worker::{test_purges, WorkerState};
+        use super::super::SP_GROW;
+
+        let _purges = test_purges::lock();
+
+        let opts = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(1024).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
+        let shared = &r.shared;
+        // (At its high watermark: growing it now is what requests the purge.)
+        let mut probes = 0;
+        for fp in 1..=shared.seen.slots() as u64 {
+            if shared.seen.at_high() {
+                break;
+            }
+            shared.seen.insert(fp, &mut probes, || {}).unwrap();
+        }
+        assert!(shared.seen.at_high());
+        shared.history.lock().prepare(Vec::new(), 1, None, opts.queue.seg_bytes);
+        let local = shared.frontier.local(0, false);
+        let shard = shared.history.lock().take(0);
+        let mut worker = WorkerState::new(shared, 0, local, shard);
+
+        // (The worker's observation on entry sees no new epoch; serving the
+        // safepoint requests one, which it observes before expanding.)
+        shared.control().request(SP_GROW);
+        assert!(worker.proceed(), "the search goes on");
+        assert_eq!(test_purges::take(), [0], "the worker purged after serving the safepoint");
     }
 
     #[test]
