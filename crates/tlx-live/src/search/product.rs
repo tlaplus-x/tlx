@@ -303,10 +303,10 @@ pub type Within<'a> = dyn FnMut(usize, usize, usize) -> bool + Send + 'a;
 
 /// `Product::build` calls its memory check every this many inserted/expanded
 /// nodes or retained product edges.
-const GUARD_EVERY: usize = 1 << 16;
+pub(super) const GUARD_EVERY: usize = 1 << 16;
 
 /// The search's arrays per product node (`Search`: region, index, low).
-const SEARCH_NODE_BYTES: usize = 12;
+pub(super) const SEARCH_NODE_BYTES: usize = 12;
 
 impl<G: GraphView> Prod for Product<'_, G> {
     fn len(&self) -> usize {
@@ -319,7 +319,7 @@ impl<G: GraphView> Prod for Product<'_, G> {
     }
 
     #[inline]
-    fn tgt(&self, e: usize) -> u32 {
+    fn tgt(&self, _v: u32, e: usize) -> u32 {
         self.tgt[e]
     }
 

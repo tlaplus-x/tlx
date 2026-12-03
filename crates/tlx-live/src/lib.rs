@@ -125,10 +125,15 @@ pub struct Exhausted;
 /// [`check_lasso_csr`] with a memory check: `within(nodes, edges, reserve_bytes)`
 /// runs periodically during tableau construction (`nodes == 0, edges == 0,
 /// reserve_bytes == 0`), before upfront contiguous allocations (`GraphBfs`,
-/// `NodeMap`, and post-build SCC `Search` buffers) with `reserve_bytes > 0`,
-/// and periodically as the reachable product grows (`reserve_bytes == 0`).
-/// When the callback returns false, construction stops (except on speculative
-/// `NodeMap` dense promotion, which declines promotion and stays sparse).
+/// `NodeMap`, one-state reachability and counterexample-prefix bitsets, the
+/// direct search's prefix tree, and post-build SCC `Search` buffers) with
+/// `reserve_bytes > 0`, and periodically as the reachable product grows
+/// (`reserve_bytes == 0`). When the callback returns false, construction
+/// stops, except on speculative reservations, which decline that allocation
+/// instead: `NodeMap` stays sparse past a declined dense promotion, and a
+/// one-state part whose graph-sized SCC arrays are declined falls back to the
+/// materialized product (whose arrays cover only the reachable states) and is
+/// stopped later only if that also does not fit.
 pub fn check_lasso_csr_within(
     g: &Csr,
     prop: &Ltl,
@@ -150,6 +155,35 @@ pub fn check_lasso_csr_stats(
     within: &mut (dyn FnMut(usize, usize, usize) -> bool + Send),
     stats: &mut CheckStats,
 ) -> Result<Result<(), Lasso>, Exhausted> {
+    check_lasso_csr_stats_mode(g, prop, fairness, threads, within, stats, true)
+}
+
+/// For differential tests: like [`check_lasso_csr_stats`], but single-state
+/// non-waiting tableau parts keep the reference `Product::build` path instead
+/// of being searched directly over the graph.
+#[doc(hidden)]
+pub fn check_lasso_csr_stats_reference(
+    g: &Csr,
+    prop: &Ltl,
+    fairness: &[Fairness],
+    threads: usize,
+    within: &mut (dyn FnMut(usize, usize, usize) -> bool + Send),
+    stats: &mut CheckStats,
+) -> Result<Result<(), Lasso>, Exhausted> {
+    check_lasso_csr_stats_mode(g, prop, fairness, threads, within, stats, false)
+}
+
+/// [`check_lasso_csr_stats`] / [`check_lasso_csr_stats_reference`]: `direct`
+/// selects the search of single-state non-waiting tableau parts.
+fn check_lasso_csr_stats_mode(
+    g: &Csr,
+    prop: &Ltl,
+    fairness: &[Fairness],
+    threads: usize,
+    within: &mut (dyn FnMut(usize, usize, usize) -> bool + Send),
+    stats: &mut CheckStats,
+    direct: bool,
+) -> Result<Result<(), Lasso>, Exhausted> {
     assert_eq!(g.off.len(), g.state_pat.len() + 1, "one edge range and one bitset per state");
     if let Stutter::Implicit { nodes, pat } = g.stutter {
         assert!(nodes as usize <= g.len(), "implicit stuttering node count exceeds graph size");
@@ -158,7 +192,7 @@ pub fn check_lasso_csr_stats(
         }
     }
     let view = g.as_view();
-    match search::find_fair_accepting(&view, prop, fairness, threads, within, stats) {
+    match search::find_fair_accepting(&view, prop, fairness, threads, within, stats, direct) {
         Ok(Some(l)) => Ok(Err(l)),
         Ok(None) => Ok(Ok(())),
         Err(()) => Err(Exhausted),
@@ -184,7 +218,7 @@ pub fn check_lasso_within(
     within: &mut (dyn FnMut(usize, usize, usize) -> bool + Send),
 ) -> Result<Result<(), Lasso>, Exhausted> {
     assert_eq!(g.state_bits.len(), g.edges.len(), "one bitset and one edge list per state");
-    match search::find_fair_accepting(g, prop, fairness, 1, within, &mut CheckStats::default()) {
+    match search::find_fair_accepting(g, prop, fairness, 1, within, &mut CheckStats::default(), true) {
         Ok(Some(l)) => Ok(Err(l)),
         Ok(None) => Ok(Ok(())),
         Err(()) => Err(Exhausted),

@@ -14,6 +14,7 @@
 
 mod accepting;
 mod automaton;
+mod direct;
 mod product;
 mod walk;
 
@@ -31,13 +32,14 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// Region of nodes that can no longer be part of a fair accepting cycle.
 const DEAD: u32 = u32::MAX;
 
-/// A reachable product graph in CSR form, as seen by the search.
+/// A reachable product graph, as seen by the search (a materialized product
+/// or, for a one-state part, the behavior graph itself).
 pub(crate) trait Prod {
     fn len(&self) -> usize;
-    /// The CSR positions of the edges leaving `v`.
+    /// The positions of the edges leaving `v`.
     fn out(&self, v: u32) -> Range<usize>;
-    /// The target of the edge at CSR position `e`.
-    fn tgt(&self, e: usize) -> u32;
+    /// The target of the edge at position `e` of `v`'s out-edges.
+    fn tgt(&self, v: u32, e: usize) -> u32;
     /// Whether `v` may be on an accepting cycle (others are left out of
     /// the search).
     #[inline]
@@ -49,11 +51,12 @@ pub(crate) trait Prod {
     fn num_acc(&self) -> usize;
     /// State-atom bits at `v` (fairness: ENABLED).
     fn node_bits(&self, v: u32) -> &Bits;
-    /// Action-atom bits of the edge at CSR position `e` (leaving `v`).
+    /// Action-atom bits of the edge at position `e` of `v`'s out-edges.
     fn edge_bits(&self, v: u32, e: usize) -> &Bits;
-    /// Whether the edge may be part of a cycle (`<>[]` conditions).
+    /// Whether the edge at position `e` of `v`'s out-edges may be part of a
+    /// cycle (`<>[]` conditions).
     #[inline]
-    fn allowed(&self, _e: usize) -> bool {
+    fn allowed(&self, _v: u32, _e: usize) -> bool {
         true
     }
     /// The numbers of extra `[]<>` acceptance conditions on nodes and on
@@ -67,7 +70,7 @@ pub(crate) trait Prod {
     fn node_cond(&self, _v: u32, _i: usize) -> bool {
         false
     }
-    /// Whether the edge at CSR position `e` (leaving `v`) satisfies edge
+    /// Whether the edge at position `e` of `v`'s out-edges satisfies edge
     /// condition `i`.
     #[inline]
     fn edge_cond(&self, _v: u32, _e: usize, _i: usize) -> bool {
@@ -75,7 +78,7 @@ pub(crate) trait Prod {
     }
 }
 
-/// A lasso in the product: `(node, CSR edge leaving it)` per position.
+/// A lasso in the product: `(node, edge leaving it)` per position.
 pub(crate) struct PLasso {
     pub prefix: Vec<(u32, usize)>,
     pub cycle: Vec<(u32, usize)>,
@@ -110,7 +113,10 @@ pub(crate) fn find_fair_cycle<P: Prod>(p: &P, fair: &[Fairness], parent: &dyn Fn
 /// constraints. `within`: see `Product::build`; Err(()) if it stopped the
 /// search. `threads`: how many parts of the product (see `AutInfo`) may be
 /// built and searched at once; the result is the same (the counterexample
-/// of the first part with one). `stats`: what it did.
+/// of the first part with one). `stats`: what it did. `direct`: search
+/// single-state non-waiting parts over `g` itself (see `direct`) instead of
+/// materializing their product; the reference path for differential tests
+/// passes `false`.
 pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
     g: &G,
     prop: &Ltl,
@@ -118,6 +124,7 @@ pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
     threads: usize,
     within: &mut Within<'_>,
     stats: &mut CheckStats,
+    direct: bool,
 ) -> Result<Option<Lasso>, ()> {
     let t0 = std::time::Instant::now();
     if g.init().is_empty() {
@@ -152,7 +159,7 @@ pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
         None
     };
     stats.build_secs = t0.elapsed().as_secs_f64();
-    let cx = PartCx { g, checks: &checks, units: &units, bfs: bfs.as_ref(), fair };
+    let cx = PartCx { g, checks: &checks, units: &units, bfs: bfs.as_ref(), fair, direct };
     let threads = threads.min(units.len());
     if threads > 1 {
         if let Some(found) = cx.parallel(threads, within, stats) {
@@ -182,15 +189,28 @@ struct PartCx<'a, G: GraphView> {
     units: &'a [(usize, usize)],
     bfs: Option<&'a GraphBfs>,
     fair: &'a [Fairness],
+    /// Search single-state non-waiting parts directly over `g`.
+    direct: bool,
 }
 
 impl<G: GraphView + Sync> PartCx<'_, G> {
     /// Build and search part `i`: its counterexample, if any; None if
     /// `budget` stopped it.
     fn part<B: Budget + ?Sized>(&self, i: usize, budget: &mut B, stats: &mut CheckStats) -> Option<Option<Lasso>> {
-        let t0 = std::time::Instant::now();
         let (c, k) = self.units[i];
         let ck = &self.checks[c];
+        let part = &ck.info.parts[k];
+        if self.direct && part.states.len() == 1 && part.entries.is_empty() {
+            match direct::run_part(self.g, ck, part.states[0], self.fair, budget, stats) {
+                direct::Run::Done(found) => return Some(found),
+                direct::Run::Exhausted => return None,
+                direct::Run::Fallback => {
+                    // A direct allocation was declined: build the materialized
+                    // product, whose arrays cover only the reachable states.
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
         let p = Product::build(self.g, ck, &ck.info.parts[k], self.bfs, budget)?;
         stats.product_nodes += p.st.len();
         stats.product_edges += p.tgt.len();

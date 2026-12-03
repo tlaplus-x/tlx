@@ -256,6 +256,7 @@ still requires local contract and audit-row review; file equality cannot detect 
 | `crates/tlx-layout/src/permute/explicit.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
 | `crates/tlx-layout/src/permute/factor.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
 | `crates/tlx-layout/src/permute/tests.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
+| `crates/tlx-live/tests/direct_memory.rs` | reviewed | Test-only `GlobalAlloc` wrapper around `std::alloc::System` recording the live-heap high-water mark in atomics synchronously; every method delegates with the caller's pointer and layout and the accounting allocates nothing (isolated liveness memory fixture). |
 | `crates/tlx-runtime/src/explore/checkpoint/recover.rs` | reviewed | Exclusive fpset access, scoped callbacks, mapped I/O and codecs (rows 3-16). |
 | `crates/tlx-runtime/src/explore/checkpoint/write.rs` | reviewed | Exclusive fpset access, scoped callbacks, mapped I/O and codecs (rows 3-16). |
 | `crates/tlx-runtime/src/explore/mod.rs` | reviewed | Exclusive fpset access, scoped callbacks, mapped I/O and codecs (rows 3-16). |
