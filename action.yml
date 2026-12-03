@@ -1,0 +1,105 @@
+name: "Setup tlx"
+description: "Install a checksum-verified pre-built tlx TLA+ model checker binary and add it to PATH"
+
+inputs:
+  version:
+    description: >-
+      tlx release to install: "auto" installs the release named by the action
+      ref when that ref is a vX.Y.Z tag and the latest release otherwise;
+      a version such as v0.2.0 or 0.2.0, or "latest", is passed through.
+    required: false
+    default: "auto"
+  install-dir:
+    description: >-
+      Directory that receives the tlx executable; a relative path is resolved
+      against the workspace, and a value containing CR or LF is rejected.
+      When empty, the action uses ${RUNNER_TEMP}/tlx-bin, or
+      ${HOME}/.local/tlx-bin without RUNNER_TEMP.
+    required: false
+    default: ""
+
+outputs:
+  tlx-path:
+    description: "Absolute path of the installed tlx executable."
+    value: "${{ steps.install.outputs.tlx-path }}"
+  version:
+    description: "Installed version without the leading v, for example 0.2.0."
+    value: "${{ steps.install.outputs.version }}"
+
+runs:
+  using: "composite"
+  steps:
+    - id: install
+      shell: bash
+      env:
+        INPUT_VERSION: "${{ inputs.version }}"
+        INPUT_INSTALL_DIR: "${{ inputs.install-dir }}"
+        ACTION_REF: "${{ github.action_ref }}"
+      run: |
+        set -euo pipefail
+
+        # scripts/install.sh is the single owner of archive download, platform
+        # detection and SHA256SUMS verification; this step only resolves the
+        # release and publishes the action outputs. Inputs reach the shell
+        # through the `env:` mapping above, never through expression
+        # interpolation, so an input value cannot inject shell commands.
+        # INSTALL_BASE_URL (a mirror, or the tests' local release server) is
+        # read from the environment and never interpolated either. The action
+        # ref is captured as ACTION_REF while the runner evaluates this step's
+        # `env:` mapping: by the time the embedded shell step runs, the runner
+        # has cleared github.action_ref, so GITHUB_ACTION_REF is not set here.
+        : "${GITHUB_ACTION_PATH:?GITHUB_ACTION_PATH is not set}"
+        : "${GITHUB_PATH:?GITHUB_PATH is not set}"
+        : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
+
+        action_ref="${ACTION_REF:-${GITHUB_ACTION_REF:-}}"
+        version="${INPUT_VERSION:-}"
+        if [ -z "$version" ] || [ "$version" = auto ]; then
+          version=latest
+          if [[ "$action_ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            version="$action_ref"
+          fi
+        fi
+
+        install_dir="${INPUT_INSTALL_DIR:-}"
+        if [ -z "$install_dir" ]; then
+          install_dir="${RUNNER_TEMP:-$HOME/.local}/tlx-bin"
+        else
+          # GITHUB_PATH and the tlx-path output are absolute; resolve a
+          # relative install-dir against the workspace before installing.
+          case "$install_dir" in
+          /*) ;;
+          *) install_dir="$PWD/$install_dir" ;;
+          esac
+        fi
+
+        # The runner reads $GITHUB_PATH and $GITHUB_OUTPUT line by line, so a
+        # line break in the directory would add PATH entries or split the
+        # tlx-path output. Refuse it before anything is downloaded.
+        if [[ "$install_dir" == *$'\n'* || "$install_dir" == *$'\r'* ]]; then
+          printf 'setup-tlx: error: install-dir must not contain a line break\n' >&2
+          exit 1
+        fi
+
+        set -- --version "$version" --dir "$install_dir"
+        if [ -n "${INSTALL_BASE_URL:-}" ]; then
+          set -- "$@" --base-url "$INSTALL_BASE_URL"
+        fi
+        installer_output=$(sh "$GITHUB_ACTION_PATH/scripts/install.sh" "$@")
+        printf '%s\n' "$installer_output"
+
+        # The installer's summary line names the resolved release tag, so the
+        # output version is exact for both pinned and `latest` installs without
+        # running a specification.
+        installed_tag=$(printf '%s\n' "$installer_output" |
+          sed -n 's/^Installed tlx \(v[0-9][^ ]*\) to .*$/\1/p')
+        if [ -z "$installed_tag" ]; then
+          printf 'setup-tlx: error: no installed release tag in the installer output\n' >&2
+          exit 1
+        fi
+
+        printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
+        {
+          printf 'tlx-path=%s\n' "${install_dir}/tlx"
+          printf 'version=%s\n' "${installed_tag#v}"
+        } >> "$GITHUB_OUTPUT"
