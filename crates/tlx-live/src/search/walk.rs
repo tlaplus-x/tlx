@@ -93,20 +93,20 @@ impl Walk {
             let mut unvisited = None;
             let mut progress = None;
             for e in s.p.out(cur) {
-                if !s.inside(e, r) {
+                if !s.inside(cur, e, r) {
                     continue;
                 }
                 if self.at_edge(s, cur, e) {
                     progress = Some(e);
                     break;
                 }
-                if seen.stamp[s.p.tgt(e) as usize] != seen.gen {
+                if seen.stamp[s.p.tgt(cur, e) as usize] != seen.gen {
                     unvisited = Some(e);
                 }
             }
             if let Some(e) = progress {
                 steps.push((cur, e));
-                cur = s.p.tgt(e);
+                cur = s.p.tgt(cur, e);
                 seen.gen += 1;
                 continue;
             }
@@ -116,10 +116,10 @@ impl Walk {
                 }
                 let (u, _) = steps.pop().expect("conditions met inside the SCC");
                 cur = u;
-                unvisited = s.p.out(cur).find(|&e| s.inside(e, r) && seen.stamp[s.p.tgt(e) as usize] != seen.gen);
+                unvisited = s.p.out(cur).find(|&e| s.inside(cur, e, r) && seen.stamp[s.p.tgt(cur, e) as usize] != seen.gen);
             };
             steps.push((cur, e));
-            cur = s.p.tgt(e);
+            cur = s.p.tgt(cur, e);
             seen.stamp[cur as usize] = seen.gen;
         }
         let mut bfs = Bfs::new(s.p.len());
@@ -127,10 +127,10 @@ impl Walk {
         if steps.is_empty() {
             // Nothing to collect: TLC shows the start state stuttering; take
             // its self-loop if it is in the SCC, else any cycle through it.
-            let e = s.p.out(v0).find(|&e| s.inside(e, r) && s.p.tgt(e) == v0);
-            let e = e.or_else(|| s.p.out(v0).find(|&e| s.inside(e, r))).expect("non-trivial SCC");
+            let e = s.p.out(v0).find(|&e| s.inside(v0, e, r) && s.p.tgt(v0, e) == v0);
+            let e = e.or_else(|| s.p.out(v0).find(|&e| s.inside(v0, e, r))).expect("non-trivial SCC");
             steps.push((v0, e));
-            bfs.path(s, r, s.p.tgt(e), v0, &mut steps);
+            bfs.path(s, r, s.p.tgt(v0, e), v0, &mut steps);
         }
         steps
     }
@@ -160,8 +160,8 @@ impl Bfs {
         self.queue.push_back(from);
         'bfs: while let Some(v) = self.queue.pop_front() {
             for e in s.p.out(v) {
-                let w = s.p.tgt(e);
-                if !s.inside(e, r) || self.stamp[w as usize] == self.gen {
+                let w = s.p.tgt(v, e);
+                if !s.inside(v, e, r) || self.stamp[w as usize] == self.gen {
                     continue;
                 }
                 self.stamp[w as usize] = self.gen;

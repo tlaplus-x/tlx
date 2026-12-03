@@ -46,10 +46,17 @@ impl<'a, P: Prod> Search<'a, P> {
         self.p.node_bits(v).get(f.enabled)
     }
 
-    /// Whether edge `e` stays inside region `r` (and may be on a cycle).
+    /// Whether the edge at position `e` of `v`'s out-edges stays inside
+    /// region `r` (and may be on a cycle).
     #[inline]
-    pub(super) fn inside(&self, e: usize, r: u32) -> bool {
-        self.region[self.p.tgt(e) as usize] == r && self.p.allowed(e)
+    pub(super) fn inside(&self, v: u32, e: usize, r: u32) -> bool {
+        self.region[self.p.tgt(v, e) as usize] == r && self.p.allowed(v, e)
+    }
+
+    /// The region of `v` (`DEAD` once it cannot be on a fair accepting cycle).
+    #[inline]
+    pub(super) fn region_of(&self, v: u32) -> u32 {
+        self.region[v as usize]
     }
 
     /// Splits `nodes` (all in region `r`) into SCCs over edges internal to `r`.
@@ -79,10 +86,10 @@ impl<'a, P: Prod> Search<'a, P> {
                 while pos < end {
                     let e = pos;
                     pos += 1;
-                    if !self.inside(e, r) {
+                    if !self.inside(v, e, r) {
                         continue;
                     }
-                    let w = self.p.tgt(e);
+                    let w = self.p.tgt(v, e);
                     if self.index[w as usize] == NONE {
                         self.index[w as usize] = counter;
                         self.low[w as usize] = counter;
@@ -215,7 +222,7 @@ impl<'a, P: Prod> Search<'a, P> {
                 sc.en_all[j] &= e;
             }
             for e in self.p.out(v) {
-                if !self.inside(e, r) {
+                if !self.inside(v, e, r) {
                     continue;
                 }
                 internal = true;
@@ -266,7 +273,13 @@ impl<'a, P: Prod> Search<'a, P> {
     /// looked for again, so the cycle does not go around twice.
     pub(super) fn cycle(&self, scc: &[u32], r: u32) -> (u32, Vec<(u32, usize)>) {
         let v0 = *scc.iter().min().expect("non-empty SCC");
-        (v0, Walk::new(self, scc).run(self, r, v0))
+        (v0, self.cycle_at(scc, r, v0))
+    }
+
+    /// The cycle of the lasso for a fair accepting SCC `scc` (region `r`)
+    /// whose start `v0` is a node of `scc` (see [`Search::cycle`]).
+    pub(super) fn cycle_at(&self, scc: &[u32], r: u32, v0: u32) -> Vec<(u32, usize)> {
+        Walk::new(self, scc).run(self, r, v0)
     }
 }
 

@@ -3,64 +3,9 @@
 mod common;
 
 use common::*;
-use tlx_live::{check_lasso, Bits, Fairness, Graph, Ltl};
-
-const STATE_ATOMS: u32 = 3;
-const ACTION_ATOMS: u32 = 2;
+use tlx_live::{check_lasso, Bits, Graph, Ltl};
 
 use tlx_testkit::XorShift64Star as Rng;
-
-fn random_graph(r: &mut Rng) -> Graph {
-    let n = 1 + r.below(6) as u32;
-    let mut g = Graph {
-        init: vec![0],
-        state_bits: (0..n).map(|_| Bits::from_u64(r.below(1 << STATE_ATOMS))).collect(),
-        edges: vec![Vec::new(); n as usize],
-    };
-    if n > 1 && r.chance(1, 3) {
-        g.init.push(1 + r.below(u64::from(n - 1)) as u32);
-    }
-    for s in 0..n as usize {
-        // Stuttering step (usually without action bits).
-        let stutter = if r.chance(1, 4) { r.below(1 << ACTION_ATOMS) } else { 0 };
-        g.edges[s].push((s as u32, Bits::from_u64(stutter)));
-        for _ in 0..r.below(3) {
-            let t = r.below(u64::from(n)) as u32;
-            g.edges[s].push((t, Bits::from_u64(r.below(1 << ACTION_ATOMS))));
-        }
-    }
-    g
-}
-
-fn random_formula(r: &mut Rng, depth: u32) -> Ltl {
-    let leaf = depth == 0 || r.chance(1, 4);
-    if leaf {
-        return match r.below(10) {
-            0 => Ltl::True,
-            1 => Ltl::False,
-            2..=6 => st(r.below(u64::from(STATE_ATOMS)) as u32),
-            _ => act(r.below(u64::from(ACTION_ATOMS)) as u32),
-        };
-    }
-    match r.below(8) {
-        0 => not(random_formula(r, depth - 1)),
-        1 => and(vec![random_formula(r, depth - 1), random_formula(r, depth - 1)]),
-        2 => or(vec![random_formula(r, depth - 1), random_formula(r, depth - 1)]),
-        3 | 4 => always(random_formula(r, depth - 1)),
-        5 | 6 => eventually(random_formula(r, depth - 1)),
-        _ => leads_to(random_formula(r, depth - 1), random_formula(r, depth - 1)),
-    }
-}
-
-fn random_fairness(r: &mut Rng) -> Vec<Fairness> {
-    (0..r.below(3))
-        .map(|_| Fairness {
-            strong: r.chance(1, 2),
-            enabled: r.below(u64::from(STATE_ATOMS)) as u32,
-            taken: r.below(u64::from(ACTION_ATOMS)) as u32,
-        })
-        .collect()
-}
 
 // Brute-force lasso enumeration is exponential in the bound and takes over
 // an hour under Miri even with a handful of cases. `hand.rs` runs the same
@@ -186,10 +131,15 @@ fn tlc_algorithm_agrees_without_view() {
 
 /// The CSR form of a graph with its states renumbered and its bits interned
 /// (as the graph recorded during the search, whose states are numbered by
-/// the worker that expanded them) gives the same counterexample, renumbered.
+/// the worker that expanded them) gives the same verdict and a valid
+/// counterexample, renumbered. Renumbering can change which valid lasso the
+/// direct single-state search reports (its Tarjan roots are graph states in
+/// id order), so the strict "same counterexample under renumbering" check
+/// runs on the reference `Product::build` path, whose product nodes are in
+/// BFS order.
 #[test]
 fn csr_relabeled_agrees() {
-    use tlx_live::{check_lasso_csr, Csr};
+    use tlx_live::{check_lasso_csr, check_lasso_csr_stats_reference, CheckStats, Csr, Lasso};
     let mut r = Rng::new(0x2545_f491_4f6c_dd1d);
     let intern = |pats: &mut Vec<Bits>, b: &Bits| -> u32 {
         let key = format!("{b:?}");
@@ -217,6 +167,7 @@ fn csr_relabeled_agrees() {
         for (s, &p) in perm.iter().enumerate() {
             inv[p as usize] = s;
         }
+        let back = |v: Vec<(u32, u32)>| -> Vec<(u32, u32)> { v.into_iter().map(|(s, e)| (inv[s as usize] as u32, e)).collect() };
         let mut c = Csr { init: g.init.iter().map(|&s| perm[s as usize]).collect(), ..Csr::default() };
         c.off.push(0);
         for &s in &inv {
@@ -229,17 +180,31 @@ fn csr_relabeled_agrees() {
             }
             c.off.push(c.tgt.len());
         }
+        let reference = |csr: &Csr| {
+            let mut st = CheckStats::default();
+            check_lasso_csr_stats_reference(csr, &prop, &fair, 1, &mut |_, _, _| true, &mut st).expect("no memory limit")
+        };
         let want = check_lasso(&g, &prop, &fair);
-        assert_eq!(check_lasso_csr(&Csr::from_graph(&g), &prop, &fair), want, "case {case}: from_graph");
-        let got = check_lasso_csr(&c, &prop, &fair).map_err(|l| {
-            let back = |v: Vec<(u32, u32)>| v.into_iter().map(|(s, e)| (inv[s as usize] as u32, e)).collect();
-            tlx_live::Lasso { prefix: back(l.prefix), cycle: back(l.cycle) }
-        });
+        // The reference product keeps the exact counterexample under relabeling.
+        let ref_plain = reference(&Csr::from_graph(&g));
+        assert_eq!(ref_plain.is_err(), want.is_err(), "case {case}: reference verdict\n{g:?}\n{prop:?}\n{fair:?}");
+        let ref_relabeled = reference(&c).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        assert_eq!(ref_relabeled, ref_plain, "case {case}: reference product under relabeling\n{g:?}\n{prop:?}\n{fair:?}");
+        // Without renumbering, the direct search agrees exactly.
+        let direct_plain = check_lasso_csr(&Csr::from_graph(&g), &prop, &fair);
+        assert_eq!(direct_plain, want, "case {case}: from_graph");
+        // Renumbering only changes which valid counterexample the direct
+        // search reports.
+        let got = check_lasso_csr(&c, &prop, &fair).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        assert_eq!(got.is_err(), want.is_err(), "case {case}: relabeled verdict\n{g:?}\n{prop:?}\n{fair:?}");
+        if let Err(l) = &got {
+            assert!(lasso_error(&g, &prop, &fair, l).is_none(), "case {case}: invalid relabeled counterexample {l:?}");
+        }
         violations += usize::from(want.is_err());
-        assert_eq!(got, want, "case {case}\n{g:?}\n{prop:?}\n{fair:?}");
 
         // When every state shares one stuttering pattern at its trailing edge,
-        // `Stutter::Implicit` must produce the exact same verdict and lasso.
+        // `Stutter::Implicit` must give the same verdict (and, like the
+        // reference product, the exact same lasso under renumbering).
         let mut g_tail = g.clone();
         let common_stut = g_tail.edges[0][0].1.clone();
         for (s, es) in g_tail.edges.iter_mut().enumerate() {
@@ -262,11 +227,15 @@ fn csr_relabeled_agrees() {
         }
         ci.stutter = tlx_live::Stutter::Implicit { nodes: n as u32, pat: stut_pat };
         let want_tail = check_lasso(&g_tail, &prop, &fair);
-        let got_tail = check_lasso_csr(&ci, &prop, &fair).map_err(|l| {
-            let back = |v: Vec<(u32, u32)>| v.into_iter().map(|(s, e)| (inv[s as usize] as u32, e)).collect();
-            tlx_live::Lasso { prefix: back(l.prefix), cycle: back(l.cycle) }
-        });
-        assert_eq!(got_tail, want_tail, "case {case} (implicit stutter)\n{g_tail:?}\n{prop:?}\n{fair:?}");
+        let ref_tail_plain = reference(&Csr::from_graph(&g_tail));
+        assert_eq!(ref_tail_plain.is_err(), want_tail.is_err(), "case {case}: implicit stutter reference verdict");
+        let ref_tail = reference(&ci).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        assert_eq!(ref_tail, ref_tail_plain, "case {case}: reference product with implicit stutter\n{g_tail:?}\n{prop:?}\n{fair:?}");
+        let got_tail = check_lasso_csr(&ci, &prop, &fair).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        assert_eq!(got_tail.is_err(), want_tail.is_err(), "case {case}: implicit stutter verdict\n{g_tail:?}\n{prop:?}\n{fair:?}");
+        if let Err(l) = &got_tail {
+            assert!(lasso_error(&g_tail, &prop, &fair, l).is_none(), "case {case}: invalid implicit-stutter counterexample {l:?}");
+        }
     }
     assert!(violations > cases / 10);
 }

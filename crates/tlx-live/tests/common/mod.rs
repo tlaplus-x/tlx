@@ -3,6 +3,64 @@
 #![allow(dead_code)]
 
 use tlx_live::{Bits, Fairness, Graph, Lasso, Ltl};
+use tlx_testkit::XorShift64Star as Rng;
+
+/// The state and action atoms of the random generators below.
+pub const STATE_ATOMS: u32 = 3;
+pub const ACTION_ATOMS: u32 = 2;
+
+/// A random graph of up to six states, each with a stuttering step first.
+pub fn random_graph(r: &mut Rng) -> Graph {
+    let n = 1 + r.below(6) as u32;
+    let mut g = Graph {
+        init: vec![0],
+        state_bits: (0..n).map(|_| Bits::from_u64(r.below(1 << STATE_ATOMS))).collect(),
+        edges: vec![Vec::new(); n as usize],
+    };
+    if n > 1 && r.chance(1, 3) {
+        g.init.push(1 + r.below(u64::from(n - 1)) as u32);
+    }
+    for s in 0..n as usize {
+        // Stuttering step (usually without action bits).
+        let stutter = if r.chance(1, 4) { r.below(1 << ACTION_ATOMS) } else { 0 };
+        g.edges[s].push((s as u32, Bits::from_u64(stutter)));
+        for _ in 0..r.below(3) {
+            let t = r.below(u64::from(n)) as u32;
+            g.edges[s].push((t, Bits::from_u64(r.below(1 << ACTION_ATOMS))));
+        }
+    }
+    g
+}
+
+pub fn random_formula(r: &mut Rng, depth: u32) -> Ltl {
+    let leaf = depth == 0 || r.chance(1, 4);
+    if leaf {
+        return match r.below(10) {
+            0 => Ltl::True,
+            1 => Ltl::False,
+            2..=6 => st(r.below(u64::from(STATE_ATOMS)) as u32),
+            _ => act(r.below(u64::from(ACTION_ATOMS)) as u32),
+        };
+    }
+    match r.below(8) {
+        0 => not(random_formula(r, depth - 1)),
+        1 => and(vec![random_formula(r, depth - 1), random_formula(r, depth - 1)]),
+        2 => or(vec![random_formula(r, depth - 1), random_formula(r, depth - 1)]),
+        3 | 4 => always(random_formula(r, depth - 1)),
+        5 | 6 => eventually(random_formula(r, depth - 1)),
+        _ => leads_to(random_formula(r, depth - 1), random_formula(r, depth - 1)),
+    }
+}
+
+pub fn random_fairness(r: &mut Rng) -> Vec<Fairness> {
+    (0..r.below(3))
+        .map(|_| Fairness {
+            strong: r.chance(1, 2),
+            enabled: r.below(u64::from(STATE_ATOMS)) as u32,
+            taken: r.below(u64::from(ACTION_ATOMS)) as u32,
+        })
+        .collect()
+}
 
 /// Builds a graph; `edges` are `(from, to, action bits)`. With `stutter`, a
 /// self-loop without action bits is added to every state.

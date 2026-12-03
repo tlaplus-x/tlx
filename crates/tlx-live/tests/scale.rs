@@ -71,17 +71,23 @@ fn clock_settles_uses_linear_product() {
 fn budget_can_stop_before_product_construction() {
     use tlx_live::check_lasso_within;
     let g = graph(&[0], &[0], &[], true);
-    // Pure persistence negation (universal automaton): stops before product
-    // construction with the initial `NodeMap` reservation (`1 * 1 * 4 = 4 B`).
+    // Pure persistence negation (universal automaton): the direct
+    // single-state search first asks for its reachability bitset (`1 * 8 = 8 B`
+    // for one state); declining it falls back to the materialized product,
+    // which asks for its initial node map (`1 * 1 * 4 = 4 B`).
     let persist_prop = Ltl::Or((0..8).map(|i| always(eventually(st(i)))).collect());
     let mut calls = 0;
     let result = check_lasso_within(&g, &persist_prop, &[], &mut |nodes, edges, reserve| {
         calls += 1;
-        assert_eq!((nodes, edges, reserve), (0, 0, 4), "guard must run before product construction");
+        match calls {
+            1 => assert_eq!((nodes, edges, reserve), (0, 0, 8), "the direct reachability bitset"),
+            2 => assert_eq!((nodes, edges, reserve), (0, 0, 4), "the fallback product's node map"),
+            call => panic!("unexpected check {call}: ({nodes}, {edges}, {reserve})"),
+        }
         false
     });
     assert!(result.is_err());
-    assert_eq!(calls, 1);
+    assert_eq!(calls, 2);
 
     // Tableau negation: stops on entry to `Automaton::for_negation_within`
     // before any tableau expansion or product node is built.
@@ -197,6 +203,32 @@ fn parts_over_the_budget_together_run_one_at_a_time() {
     assert_eq!(eight.expect("one part at a time fits"), one);
     // A budget for none.
     assert!(run(8, peak / 2).0.is_err());
+}
+
+/// A dense one-state part's graph-sized SCC reservation is mandatory: when a
+/// parallel worker's budget refuses it, the worker must stop the whole search
+/// (the coordinator then retries serially) instead of skipping the part and
+/// letting the check report that the property holds.
+#[test]
+fn a_refused_dense_one_state_reservation_stops_every_part() {
+    use tlx_live::{check_lasso_csr_stats, CheckStats, Csr};
+    // The negation is a disjunction of two conjunctions of a `[]<>` and a
+    // `<>[]` condition (the `[]<>` disjuncts must not merge), so two
+    // one-state non-waiting parts without literals are built and every graph
+    // state is reachable in both.
+    let n = if cfg!(miri) { 200u32 } else { 1_000u32 };
+    let edges: Vec<(u32, u32, u64)> = (0..n).map(|s| (s, (s + 1) % n, 0)).collect();
+    let c = Csr::from_graph(&graph(&[0], &vec![0; n as usize], &edges, true));
+    let both = |atom: Ltl| or(vec![eventually(always(atom.clone())), always(eventually(atom))]);
+    let prop = and(vec![both(st(0)), both(st(1))]);
+    // Below the reachability bitset (`n / 8`, before reachability is known),
+    // and above the bitset but below each part's `12 * n` SCC reservation.
+    for limit in [n as usize / 16, n as usize * 4] {
+        for threads in [1, 2] {
+            let r = check_lasso_csr_stats(&c, &prop, &[], threads, &mut |_, _, bytes| bytes <= limit, &mut CheckStats::default());
+            assert!(r.is_err(), "{threads} workers, {limit} B: a refused dense allocation must report Exhausted, not a verdict");
+        }
+    }
 }
 
 #[test]
@@ -402,12 +434,13 @@ fn sparse_part_avoids_eager_dense_allocation() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn dense_promotion_and_budget_declined_sparse_fallback() {
-    use tlx_live::{check_lasso_csr_stats, CheckStats, Csr, Ids, Offsets};
+    use tlx_live::{check_lasso_csr_stats, check_lasso_csr_stats_reference, CheckStats, Csr, Ids, Offsets};
     // Two independent non-waiting 1-state parts (`¬prop = []st(0) \/ []st(1)`)
-    // on a 200,000-state ring where 15,500 states satisfy `st(0)` and `st(1)`:
-    // `n * q = 200_000 > EAGER_DENSE_LIMIT` (`dense_bytes = 800,000 B`).
-    // Reaching 14,337 nodes crosses `cap * 16 >= dense_len` and requests a
-    // `800,000 B` dense reservation, whereas declining promotion finishes all
+    // on a 200,000-state ring where 15,500 states satisfy `st(0)` and `st(1)`.
+    // The reference `Product::build` path maps `(state, slot)` for all
+    // `n * q = 200_000 > EAGER_DENSE_LIMIT` candidates (`dense_bytes =
+    // 800,000 B`): reaching 14,337 nodes crosses `cap * 16 >= dense_len` and
+    // requests that dense reservation, whereas declining promotion finishes all
     // 15,500 nodes in `Sparse` (reserving `28,672 * 16 = 458,752 B`).
     let n = 200_000usize;
     let active = 15_500usize;
@@ -435,10 +468,11 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     };
     let prop = and(vec![eventually(not(st(0))), eventually(not(st(1)))]);
 
-    // Unlimited budget: promotes to Dense and reserves the dense table size.
+    // Unlimited budget: the reference product promotes to Dense and reserves
+    // the dense table size.
     let mut dense_peak = 0usize;
     let mut dense_stats = CheckStats::default();
-    let expected = check_lasso_csr_stats(
+    let expected = check_lasso_csr_stats_reference(
         &csr,
         &prop,
         &[],
@@ -457,10 +491,14 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     assert_eq!(dense_peak, n * 4, "expected promotion reservation equal to dense table size ({}), got {dense_peak}", n * 4);
 
     // Serial tight budget: below the dense promotion reservation (`800,000 B`)
-    // but above every sparse-resize reservation (`458,752 B`). Promotion is
-    // declined cleanly and produces the exact same counterexample.
+    // but above every sparse-resize reservation (`458,752 B`). The public path
+    // first declines the direct search's graph-sized SCC arrays (`12 * n =
+    // 2,400,000 B`) and falls back to the materialized product for this sparse
+    // part (15,500 reachable nodes), where promotion is declined cleanly; it
+    // produces the exact same counterexample as the unlimited reference run.
     let tight = dense_peak - 64 * 1024;
     let mut declined = false;
+    let mut direct_declined = false;
     let mut sparse_peak = 0usize;
     let got_serial = check_lasso_csr_stats(
         &csr,
@@ -473,14 +511,16 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
                 true
             } else {
                 declined = true;
+                direct_declined |= bytes == n * 12;
                 false
             }
         },
         &mut CheckStats::default(),
     )
-    .expect("declining dense promotion must allow sparse completion")
+    .expect("a declined graph-sized reservation must fall back to the sparse product")
     .expect_err("same counterexample");
     assert!(declined, "tight budget {tight} must refuse dense promotion peak {dense_peak}");
+    assert!(direct_declined, "the public path must first decline the direct search's graph-sized SCC reservation");
     assert!(sparse_peak < dense_peak, "sparse peak {sparse_peak} should be below dense promotion peak {dense_peak}");
     assert_eq!(got_serial, expected);
 
@@ -501,6 +541,31 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
         let refused = check_lasso_csr_stats(&csr, &prop, &[], threads, &mut |_, _, bytes| bytes <= 65_536, &mut CheckStats::default());
         assert!(refused.is_err(), "{threads} workers: a refused mandatory growth must report Exhausted");
     }
+
+    // Without budget pressure the same sparse part is searched directly: its
+    // reservations are the reachability bitset (`n / 8`) and the SCC arrays
+    // over the graph's node space (`12 * n`), independent of the retained
+    // edges. It reports the same product size as the materialized path (15,500
+    // reachable nodes) and its own valid counterexample.
+    let mut direct_peak = 0usize;
+    let mut direct_stats = CheckStats::default();
+    let direct = check_lasso_csr_stats(
+        &csr,
+        &prop,
+        &[],
+        1,
+        &mut |_, _, reserve| {
+            direct_peak = direct_peak.max(reserve);
+            true
+        },
+        &mut direct_stats,
+    )
+    .expect("the direct path must fit without a budget")
+    .expect_err("same verdict");
+    assert_eq!((direct_stats.waiting_states, direct_stats.tableau_states, direct_stats.parts), (0, 2, 2));
+    assert_eq!(direct_stats.product_nodes, active);
+    assert_eq!(direct_peak, n * 12, "direct reservations: bitset and SCC arrays only, {direct_peak}");
+    assert!(!direct.cycle.is_empty());
 }
 
 #[test]

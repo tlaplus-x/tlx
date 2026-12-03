@@ -225,6 +225,19 @@ has queued in a pre-sized bitset. It takes at most about 12.25 B per graph state
 of 16 B) and about 16.375 B at its peak (instead of 20 B), on every graph topology: a chain or ring whose BFS
 depth equals its state count costs the same as a shallow expander.
 
+A part with one non-waiting tableau state builds no `Product` at all (design.md §7.4): the search runs on the
+graph's own CSR, so the budget charges a reachability bitset (`n / 8`), the Tarjan `Search` arrays (`12 B` per
+graph state) and, only when a counterexample is found, the prefix BFS tree (`8 B` per graph state plus
+`n / 8`). The retained edges are read from `tgt`/`edge_pat` (also when they are `SliceBuf::Mapped`, with no
+anonymous heap bytes) instead of being copied into a product's `tgt`/`gedge`, so this path's memory does not
+grow with the number of edges. When any of those reservations is declined (the reachability bitset, a
+graph part's graph-sized SCC arrays, or the counterexample prefix tree), the direct attempt releases what it
+allocated and the part is built as the materialized product instead, whose arrays cover only its reachable
+states: a budget that admitted the part before still does, and raising the cap cannot lose a found
+counterexample. For a fully reachable part the graph-sized SCC-array reservation is mandatory (the
+materialized product would be larger), and a parallel worker's refusal stops the whole search so the
+coordinator retries it serially.
+
 The fingerprints of the graph's states (`8 B` per node) are not needed to build or search the product: only
 the nodes along a counterexample lasso are read, to seed the replay and to check each replayed step. Under
 `-spill always`, and under `-spill auto` when the product would otherwise go over the budget, they are

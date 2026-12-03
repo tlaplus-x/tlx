@@ -486,7 +486,7 @@ impl Prod for View<'_> {
     }
 
     #[inline]
-    fn tgt(&self, e: usize) -> u32 {
+    fn tgt(&self, _v: u32, e: usize) -> u32 {
         self.p.edges[e].to
     }
 
@@ -506,7 +506,7 @@ impl Prod for View<'_> {
         &self.pats.pats[self.p.edges[e].step as usize]
     }
 
-    fn allowed(&self, e: usize) -> bool {
+    fn allowed(&self, _v: u32, e: usize) -> bool {
         self.allowed[e]
     }
 
