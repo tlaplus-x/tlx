@@ -1,0 +1,165 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "487cd2b0265b9ddcd835d941b55f4248139c708d3d50b0e47e2d0637b5089b6d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "FlashProtocol/MCFlashWithMutexLive",
+    "revision": "764e56ca8afd",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "61f51b044c5820ec9c2839ed",
+    "category": [
+      "corpus",
+      "liveness"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "487cd2b0265b9ddcd835d941b55f4248139c708d3d50b0e47e2d0637b5089b6d",
+    "counts": {
+      "depth": 21,
+      "distinct": 4048,
+      "generated": 15100,
+      "result": "success"
+    },
+    "date": "2026-12-03 19:08:09",
+    "evaluations": 617528,
+    "fully_native": 617528,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "b9a78b8d2c4622a3a827599a",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.382,
+      "instructions": 3337582150,
+      "rss_mib": 75.6,
+      "wall_s": 0.384
+    },
+    "mode": "default",
+    "model": "FlashProtocol/MCFlashWithMutexLive",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "bench/history/wave2-tempsyms-sm.json#/runs/medium:FlashProtocol/MCFlashWithMutexLive:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/7554a3b2a0fc1817f18d2f3a6f2e821059e2a89ef7da961d4fa893cd68cd1090.json"
+    },
+    "raw_result": {
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.382,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 75.6,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.396
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.381,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 75.6,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.38
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.383,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 75.8,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.384
+        }
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 2.013,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 117.7,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 617528,
+            "fully_native": 617528,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.085254
+          },
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 2.014
+        }
+      ]
+    },
+    "revision": "764e56ca8afd",
+    "samples": {
+      "cpu_s": [
+        0.382,
+        0.381,
+        0.383
+      ],
+      "wall_s": [
+        0.396,
+        0.38,
+        0.384
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.085254,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
