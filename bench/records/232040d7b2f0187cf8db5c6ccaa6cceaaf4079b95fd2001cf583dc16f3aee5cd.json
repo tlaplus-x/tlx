@@ -1,0 +1,720 @@
+{
+  "key": {
+    "args": [
+      "-compile",
+      "-tlc",
+      "-maxmem",
+      "424M"
+    ],
+    "cgroup_mib": null,
+    "content_digest": "abb96ca1561f298d777cdc5c98d14a56c1a6c72f61dbce6b9144265f2c80bb23",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-compile",
+    "model": "KeyValueStore/MCKVSSafetyMedium",
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "rel",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": "cc56f0a6d85482f3a5259644",
+    "category": [
+      "corpus",
+      "compiled",
+      "scaling",
+      "beyond-memory"
+    ],
+    "configuration": {
+      "args": [
+        "-compile",
+        "-tlc",
+        "-maxmem",
+        "424M"
+      ],
+      "cgroup_mib": null,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": "rel"
+    },
+    "content_digest": "abb96ca1561f298d777cdc5c98d14a56c1a6c72f61dbce6b9144265f2c80bb23",
+    "counts": {
+      "depth": 22,
+      "distinct": 17220672,
+      "generated": 365609473,
+      "result": "success"
+    },
+    "date": "2026-12-03 01:33:09",
+    "id": "e71d0e33a353f5c90941a36a",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 459.61,
+      "instructions": null,
+      "rss_mib": 740.9,
+      "wall_s": 29.628
+    },
+    "mode": "-compile",
+    "model": "KeyValueStore/MCKVSSafetyMedium",
+    "provenance": {
+      "legacy": false,
+      "measurement_source": "bench/history/disk-3e76703e.json#/models/KeyValueStore/MCKVSSafetyMedium/runs/rel max 0.25",
+      "pointer": "/measurement",
+      "revision_source": "cloud receipt 20261202-092453-3e76703e-tencent-x86_64",
+      "source": "bench/records/232040d7b2f0187cf8db5c6ccaa6cceaaf4079b95fd2001cf583dc16f3aee5cd.json"
+    },
+    "raw_result": {
+      "cmd": "/home/ubuntu/tlx/third_party/Examples/specifications/KeyValueStore/MCKVS.tla -config /home/ubuntu/tlx/third_party/Examples/specifications/KeyValueStore/MCKVSSafetyMedium.cfg -compile -tlc -workers 16 -maxmem 424M -progress -metadir /tmp/tlx-disk-1lcfgx38/states -stats json=/tmp/tlx-disk-1lcfgx38/stats.json",
+      "compatibility": true,
+      "content_digest": "abb96ca1561f298d777cdc5c98d14a56c1a6c72f61dbce6b9144265f2c80bb23",
+      "cpu_s": 459.61,
+      "depth": 22,
+      "disk_peak_bytes": 717889536,
+      "distinct": 17220672,
+      "exit": 0,
+      "generated": 365609473,
+      "init": 1,
+      "io": {
+        "rchar": 477180845,
+        "read_bytes": 0,
+        "wchar": 1195012779,
+        "write_bytes": 1195061248
+      },
+      "left": 0,
+      "maxrss_mib": 740.9,
+      "result": "success",
+      "samples": [
+        [
+          1.0,
+          283.3,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          2.0,
+          377.4,
+          0,
+          0,
+          0,
+          null,
+          null
+        ],
+        [
+          3.0,
+          467.2,
+          0,
+          85983232,
+          85983232,
+          null,
+          null
+        ],
+        [
+          4.0,
+          442.6,
+          0,
+          142602240,
+          142602240,
+          4329815,
+          null
+        ],
+        [
+          5.0,
+          421.4,
+          0,
+          184545280,
+          184545280,
+          4329815,
+          null
+        ],
+        [
+          6.0,
+          612.4,
+          0,
+          252702720,
+          185593856,
+          4329815,
+          null
+        ],
+        [
+          7.0,
+          580.1,
+          0,
+          293597184,
+          226488320,
+          4329815,
+          null
+        ],
+        [
+          8.0,
+          549.4,
+          0,
+          336584704,
+          269475840,
+          4329815,
+          null
+        ],
+        [
+          9.0,
+          497.2,
+          0,
+          378527744,
+          311418880,
+          4329815,
+          null
+        ],
+        [
+          10.0,
+          530.8,
+          0,
+          419422208,
+          352313344,
+          4329815,
+          null
+        ],
+        [
+          11.0,
+          380.7,
+          0,
+          544120832,
+          353280000,
+          4329815,
+          null
+        ],
+        [
+          12.0,
+          419.7,
+          0,
+          588804096,
+          397963264,
+          4329815,
+          null
+        ],
+        [
+          13.0,
+          478.0,
+          0,
+          611872768,
+          421031936,
+          4329815,
+          null
+        ],
+        [
+          14.0,
+          463.2,
+          0,
+          648568832,
+          440963072,
+          12852771,
+          null
+        ],
+        [
+          15.0,
+          470.1,
+          0,
+          688414720,
+          464056320,
+          12852771,
+          null
+        ],
+        [
+          16.0,
+          467.6,
+          0,
+          728780800,
+          495190016,
+          12852771,
+          null
+        ],
+        [
+          17.0,
+          408.7,
+          0,
+          830214144,
+          481382400,
+          12852771,
+          null
+        ],
+        [
+          18.0,
+          501.7,
+          0,
+          980725760,
+          631894016,
+          12852771,
+          null
+        ],
+        [
+          19.0,
+          531.4,
+          0,
+          980725760,
+          631894016,
+          12852771,
+          null
+        ],
+        [
+          20.0,
+          551.4,
+          0,
+          997498880,
+          631902208,
+          12852771,
+          null
+        ],
+        [
+          21.0,
+          533.0,
+          0,
+          997498880,
+          631902208,
+          12852771,
+          null
+        ],
+        [
+          22.0,
+          539.1,
+          0,
+          1056219136,
+          676032512,
+          12852771,
+          null
+        ],
+        [
+          23.0,
+          552.3,
+          0,
+          1073770496,
+          692232192,
+          12852771,
+          null
+        ],
+        [
+          24.0,
+          578.5,
+          0,
+          1118498816,
+          661250048,
+          16157066,
+          null
+        ],
+        [
+          25.0,
+          557.8,
+          0,
+          1124790272,
+          667541504,
+          16157066,
+          null
+        ],
+        [
+          26.0,
+          544.9,
+          0,
+          1151004672,
+          693755904,
+          16157066,
+          null
+        ],
+        [
+          27.0,
+          470.8,
+          0,
+          1169874944,
+          712626176,
+          16157066,
+          null
+        ],
+        [
+          28.0,
+          449.7,
+          0,
+          1195061248,
+          717889536,
+          16157066,
+          null
+        ],
+        [
+          29.0,
+          466.4,
+          0,
+          1195061248,
+          717889536,
+          16157066,
+          null
+        ]
+      ],
+      "stats": {
+        "action_properties": [],
+        "actions": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 2.224159
+            },
+            "fully_native": 17220672,
+            "name": "OpenTx #0",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 71832
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.696578
+            },
+            "fully_native": 17220672,
+            "name": "OpenTx #1",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 68904
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 15.744826
+            },
+            "fully_native": 17220672,
+            "name": "Next #2",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 77176368
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 28.419741
+            },
+            "fully_native": 17220672,
+            "name": "Next #3",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 154352736
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 15.723344
+            },
+            "fully_native": 17220672,
+            "name": "Next #4",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 77176368
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 7.883052
+            },
+            "fully_native": 17220672,
+            "name": "Next #5",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 34300608
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 17220672
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 6.190869
+            },
+            "fully_native": 17220672,
+            "name": "Next #6",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 22462656
+          }
+        ],
+        "counters": {
+          "decodes": 0,
+          "def_evals": 44,
+          "def_evals_primed": 0,
+          "encodes": 0,
+          "fingerprints": 365609473,
+          "fp_inserts": 114317809,
+          "fp_new": 17220671,
+          "fp_probes": 61575519,
+          "generated": 365609472,
+          "sampled_units": 2152593,
+          "traces": 0,
+          "units": 17220672
+        },
+        "interrupted": false,
+        "invariants": [],
+        "memory": {
+          "archived states (for resuming)": 17220672,
+          "budget (-maxmem)": 444596224,
+          "budget pressure stage": "5 (fingerprint set to disk; stopped growing with -spill off)",
+          "fingerprint set Bloom filters and indexes": 19294024,
+          "fingerprint set peak (growing: both tables)": 162814400,
+          "fingerprint set table": 64959424,
+          "fingerprint set touched (est.)": 64959424,
+          "frontier peak tasks (est.)": 7247504,
+          "live allocated / RSS at search end": 360693760,
+          "live allocated / RSS peak (sampled)": 756158464,
+          "peak RSS": 776933376,
+          "trace log entries": 17220672
+        },
+        "phases": {
+          "C build -O2": 7.3e-05,
+          "C build -O2 cache": "hit",
+          "C generation": 0.000295,
+          "C source bytes": 33860,
+          "IR lowering": 0.000607,
+          "IR verification": 2.8e-05,
+          "action runs fell back to the interpreter": 0,
+          "archive retention": "kept: a value of store can fall outside its layout shape",
+          "auto symmetry analysis": 0.000148,
+          "disk: archive segments spilled": 393,
+          "disk: fpset fingerprints on disk (at the end)": 15143629,
+          "disk: fpset runs (at the end)": 1,
+          "disk: queue segments spilled": 89,
+          "disk: spill files peak": 737384543,
+          "disk: spilled blocks": 1243,
+          "disk: spilled bytes read back": 477126779,
+          "disk: spilled bytes written": 1218145481,
+          "disk: trace-log blocks on disk": 253,
+          "fpset disk lookups (pages read)": 71654326,
+          "fpset disk lookups found": 71634051,
+          "fpset entries": 17220672,
+          "fpset growing": 0.180991,
+          "fpset grows": 5,
+          "fpset limit (slots)": 69464064,
+          "fpset load": "20.47%",
+          "fpset rotating to disk": 0.131461,
+          "fpset rotations to disk": 1,
+          "fpset run merges": 0,
+          "fpset slots": 10145814,
+          "front end (parse, sema, cfg)": 0.03271,
+          "initial states": 0.000152,
+          "model build (lowering, C generation)": 0.001412,
+          "model builds": 1,
+          "native -O2 load": 7.4e-05,
+          "native -O2 ready at (since start)": 0.044734,
+          "pre-run": 0.008688,
+          "pre-run states": 2170,
+          "representative order (VIEW/SYMMETRY)": "active",
+          "search": 29.512708,
+          "search runs": 1,
+          "state words": 8,
+          "total": 29.580297
+        },
+        "sample_every": 8,
+        "time_est_s": {
+          "constraint": 17.387317,
+          "decode": 0.0,
+          "encode": 0.0,
+          "fingerprint": 244.341523,
+          "fpset": 69.05762,
+          "invariants": 0.0,
+          "successor": 130.241846,
+          "transition": 13.563888,
+          "unit": 8.748139
+        },
+        "units_time_est_s": 561.2229,
+        "workers": [
+          {
+            "barrier_s": 0.20324,
+            "idle_s": 0.0,
+            "life_s": 29.431775,
+            "units": 1083869
+          },
+          {
+            "barrier_s": 0.159164,
+            "idle_s": 0.0,
+            "life_s": 29.432426,
+            "units": 1065425
+          },
+          {
+            "barrier_s": 0.151884,
+            "idle_s": 0.0,
+            "life_s": 29.432558,
+            "units": 1063313
+          },
+          {
+            "barrier_s": 0.201661,
+            "idle_s": 0.0,
+            "life_s": 29.431647,
+            "units": 1074708
+          },
+          {
+            "barrier_s": 0.128042,
+            "idle_s": 0.0,
+            "life_s": 29.431846,
+            "units": 1052343
+          },
+          {
+            "barrier_s": 0.133645,
+            "idle_s": 0.0,
+            "life_s": 29.432499,
+            "units": 1081035
+          },
+          {
+            "barrier_s": 0.246887,
+            "idle_s": 0.0,
+            "life_s": 29.432026,
+            "units": 1081541
+          },
+          {
+            "barrier_s": 0.239294,
+            "idle_s": 0.0,
+            "life_s": 29.431968,
+            "units": 1084180
+          },
+          {
+            "barrier_s": 0.20969,
+            "idle_s": 0.0,
+            "life_s": 29.431581,
+            "units": 1092697
+          },
+          {
+            "barrier_s": 0.177474,
+            "idle_s": 0.0,
+            "life_s": 29.431909,
+            "units": 1086137
+          },
+          {
+            "barrier_s": 0.251253,
+            "idle_s": 0.0,
+            "life_s": 29.432313,
+            "units": 1089028
+          },
+          {
+            "barrier_s": 0.260191,
+            "idle_s": 0.0,
+            "life_s": 29.432144,
+            "units": 1069513
+          },
+          {
+            "barrier_s": 0.238472,
+            "idle_s": 0.0,
+            "life_s": 29.432227,
+            "units": 1076918
+          },
+          {
+            "barrier_s": 0.206677,
+            "idle_s": 0.0,
+            "life_s": 29.431713,
+            "units": 1073580
+          },
+          {
+            "barrier_s": 0.273307,
+            "idle_s": 0.0,
+            "life_s": 29.432351,
+            "units": 1084504
+          },
+          {
+            "barrier_s": 0.150493,
+            "idle_s": 0.0,
+            "life_s": 29.432669,
+            "units": 1061881
+          }
+        ]
+      },
+      "tail": [
+        "  because two distinct states had the same fingerprint:",
+        "  calculated (optimistic):  val = 3.3E-4",
+        "365609473 states generated, 17220672 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 22.",
+        "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 17 and the 95th percentile is 4).",
+        "Finished in 29s at (2026-12-03 01:41:23)"
+      ],
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "wall_s": 29.628
+    },
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "samples": {
+      "cpu_s": [
+        459.61
+      ],
+      "wall_s": [
+        29.628
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

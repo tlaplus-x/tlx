@@ -37,12 +37,12 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The current benchmark store shows a **7.87× median speedup and 5.72× median peak-memory
-reduction over TLC at 1 worker** (and **7.92× wall / 4.06× peak RSS at 16 workers**) across **192
+The current benchmark store shows a **7.87× median speedup and 5.75× median peak-memory
+reduction over TLC at 1 worker** (and **7.94× wall / 4.06× peak RSS at 16 workers**) across **192
 paired corpus configurations** (**167** from
 [tlaplus/Examples](https://github.com/tlaplus/Examples) plus **25** repository-local `bench/*`
-configurations, including 22 reduced `bench/Repr*` fixtures), plus **7.62× / 9.14× at 1 worker**
-and **8.45× / 6.47× at 16 workers** across **26 paired industrial specifications**.
+configurations, including 22 reduced `bench/Repr*` fixtures), plus **8.20× / 8.75× at 1 worker**
+and **8.45× / 4.94× at 16 workers** across **26 paired industrial specifications**.
 
 ![tlx vs. TLC benchmark summary on Tencent SA5.4XLARGE32](docs/assets/performance.svg)
 
@@ -65,9 +65,9 @@ of three timed runs after one discarded warm-up, pairing each configuration with
 baseline on the same input, machine class, and worker count. Configurations where either tool
 times out or does not complete are excluded from the chart's medians rather than counted as lower
 bounds — including verified `tlx` completions where TLC timed out (such as
-`CarTalkPuzzle/.../Model_3/MC` in 53.32 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 63.58 s vs.
-1,800 s, `MultiPaxos-SMR/MultiPaxos_MC` in 535.46 s vs. 3,600 s, and
-`ext/vanlightly-kafka/kraft_kip_853_small` in 60.01 s at `16w` vs. 360 s) as well as large models
+`CarTalkPuzzle/.../Model_3/MC` in 53.32 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 62.58 s vs.
+1,800 s, `KeyValueStore/MCKVSSafetyLarge` in 351.99 s at `16w` vs. 7,200 s, and
+`ext/vanlightly-kafka/kraft_kip_853_small` in 42.37 s at `16w` vs. 360 s) as well as large models
 that still time out or hit memory limits in `tlx` today. See the
 [full performance report](docs/performance.md) for per-model evidence and methodology,
 [bench/](bench/README.md) to reproduce the report from a fresh clone,

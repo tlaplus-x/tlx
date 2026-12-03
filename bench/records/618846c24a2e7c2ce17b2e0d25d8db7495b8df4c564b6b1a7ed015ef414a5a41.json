@@ -1,0 +1,4061 @@
+{
+  "key": {
+    "args": [
+      "-compile",
+      "-tlc"
+    ],
+    "cgroup_mib": 452,
+    "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-compile",
+    "model": "ext/mongo/MCRaftMongoReplTimestamp",
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "rel",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": null,
+    "category": [
+      "external",
+      "compiled",
+      "scaling",
+      "beyond-memory"
+    ],
+    "configuration": {
+      "args": [
+        "-compile",
+        "-tlc"
+      ],
+      "cgroup_mib": 452,
+      "compatibility": true,
+      "env": null,
+      "hogs": 0,
+      "variant": "rel"
+    },
+    "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+    "counts": {
+      "depth": 34,
+      "distinct": 5670386,
+      "generated": 96417413,
+      "result": "success"
+    },
+    "date": "2026-12-03 01:33:09",
+    "id": "38bfecc76db69b60e8108129",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 337.14,
+      "instructions": null,
+      "rss_mib": 400.1,
+      "wall_s": 22.222
+    },
+    "mode": "-compile",
+    "model": "ext/mongo/MCRaftMongoReplTimestamp",
+    "provenance": {
+      "legacy": false,
+      "measurement_source": "bench/history/disk-3e76703e.json#/models/ext/mongo/MCRaftMongoReplTimestamp/runs/rel cg 0.25",
+      "pointer": "/measurement",
+      "revision_source": "cloud receipt 20261202-092453-3e76703e-tencent-x86_64",
+      "source": "bench/records/618846c24a2e7c2ce17b2e0d25d8db7495b8df4c564b6b1a7ed015ef414a5a41.json"
+    },
+    "raw_result": {
+      "cgroup_events": {
+        "high": 0,
+        "low": 0,
+        "max": 2587,
+        "oom": 0,
+        "oom_group_kill": 0,
+        "oom_kill": 0
+      },
+      "cgroup_mib": 452,
+      "cgroup_peak_mib": 452.0,
+      "cmd": "/home/ubuntu/tlx/third_party/external/mongo/Replication/RaftMongoReplTimestamp/MCRaftMongoReplTimestamp.tla -config /home/ubuntu/tlx/third_party/external/mongo/Replication/RaftMongoReplTimestamp/MCRaftMongoReplTimestamp.cfg -compile -tlc -workers 16 -progress -metadir /tmp/tlx-disk-grynwzig/states -stats json=/tmp/tlx-disk-grynwzig/stats.json",
+      "compatibility": true,
+      "content_digest": "5ecc18cd914382aa530a347318aa8f298b46f9dba82499ce1a1403025535ab3a",
+      "cpu_s": 337.14,
+      "depth": 34,
+      "disk_peak_bytes": 1090813952,
+      "distinct": 5670386,
+      "exit": 0,
+      "generated": 96417413,
+      "init": 1,
+      "io": {
+        "rchar": 213372336,
+        "read_bytes": 64614400,
+        "wchar": 1353575439,
+        "write_bytes": 1354059776
+      },
+      "left": 0,
+      "maxrss_mib": 400.1,
+      "result": "success",
+      "samples": [
+        [
+          1.0,
+          229.9,
+          0,
+          16805888,
+          16805888,
+          null,
+          314.9
+        ],
+        [
+          2.0,
+          231.6,
+          4096,
+          92307456,
+          92299264,
+          null,
+          409.8
+        ],
+        [
+          3.0,
+          245.0,
+          8192,
+          143962112,
+          127172608,
+          null,
+          270.2
+        ],
+        [
+          4.0,
+          250.6,
+          8192,
+          212004864,
+          184721408,
+          1328641,
+          339.9
+        ],
+        [
+          5.0,
+          315.9,
+          8192,
+          297160704,
+          253128704,
+          1328641,
+          448.5
+        ],
+        [
+          6.0,
+          261.7,
+          8192,
+          345407488,
+          292954112,
+          1328641,
+          417.3
+        ],
+        [
+          7.0,
+          263.4,
+          8192,
+          429641728,
+          377122816,
+          1328641,
+          450.8
+        ],
+        [
+          8.0,
+          250.1,
+          8192,
+          487108608,
+          404193280,
+          1328641,
+          416.2
+        ],
+        [
+          9.0,
+          263.4,
+          8192,
+          561586176,
+          478638080,
+          1328641,
+          448.4
+        ],
+        [
+          10.0,
+          251.5,
+          8192,
+          630960128,
+          515715072,
+          1328641,
+          412.0
+        ],
+        [
+          11.0,
+          252.9,
+          8192,
+          701218816,
+          585965568,
+          1328641,
+          451.8
+        ],
+        [
+          12.0,
+          248.0,
+          8192,
+          776077312,
+          629039104,
+          1328641,
+          388.8
+        ],
+        [
+          13.0,
+          287.8,
+          8192,
+          851464192,
+          704405504,
+          1328641,
+          426.1
+        ],
+        [
+          14.0,
+          296.0,
+          8192,
+          914628608,
+          767545344,
+          4126866,
+          451.1
+        ],
+        [
+          15.0,
+          281.1,
+          8192,
+          979881984,
+          805027840,
+          4126866,
+          418.2
+        ],
+        [
+          16.0,
+          284.2,
+          8192,
+          1045946368,
+          871084032,
+          4126866,
+          451.8
+        ],
+        [
+          17.0,
+          273.6,
+          32387072,
+          1094242304,
+          901545984,
+          4126866,
+          400.9
+        ],
+        [
+          18.0,
+          280.8,
+          32387072,
+          1155059712,
+          962355200,
+          4126866,
+          451.8
+        ],
+        [
+          19.0,
+          278.4,
+          32387072,
+          1206902784,
+          997421056,
+          4126866,
+          413.4
+        ],
+        [
+          20.0,
+          274.3,
+          41152512,
+          1262653440,
+          1048969216,
+          4126866,
+          448.7
+        ],
+        [
+          21.0,
+          269.3,
+          63434752,
+          1304502272,
+          1090813952,
+          4126866,
+          443.2
+        ],
+        [
+          22.0,
+          276.6,
+          64614400,
+          1354059776,
+          321363968,
+          4126866,
+          322.5
+        ]
+      ],
+      "stats": {
+        "action_properties": [],
+        "actions": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.689851
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #0",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.024902
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #1",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 784722
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.053309
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #2",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 979681
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.984757
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #3",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 605795
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.711366
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #4",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.029042
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #5",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 967141
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.941027
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #6",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 579573
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.976368
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #7",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 746741
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.714385
+            },
+            "fully_native": 5670628,
+            "name": "AppendOplog #8",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.769298,
+              "native": 0.0
+            },
+            "fully_native": 5666276,
+            "name": "RollbackOplog #9",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 5.807322,
+              "native": 0.0
+            },
+            "fully_native": 5083870,
+            "name": "RollbackOplog #10",
+            "region_errors": 0,
+            "region_evals": 3494436,
+            "successors": 582819
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 6.564349,
+              "native": 0.0
+            },
+            "fully_native": 4906131,
+            "name": "RollbackOplog #11",
+            "region_errors": 0,
+            "region_evals": 4560870,
+            "successors": 760564
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 7.085347,
+              "native": 0.0
+            },
+            "fully_native": 4832441,
+            "name": "RollbackOplog #12",
+            "region_errors": 0,
+            "region_evals": 5003010,
+            "successors": 834460
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.555558,
+              "native": 0.0
+            },
+            "fully_native": 5666276,
+            "name": "RollbackOplog #13",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 5.810038,
+              "native": 0.0
+            },
+            "fully_native": 4875750,
+            "name": "RollbackOplog #14",
+            "region_errors": 0,
+            "region_evals": 4743156,
+            "successors": 790937
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 6.233983,
+              "native": 0.0
+            },
+            "fully_native": 4905230,
+            "name": "RollbackOplog #15",
+            "region_errors": 0,
+            "region_evals": 4566276,
+            "successors": 761673
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 4.910462,
+              "native": 0.0
+            },
+            "fully_native": 5121669,
+            "name": "RollbackOplog #16",
+            "region_errors": 0,
+            "region_evals": 3267642,
+            "successors": 545015
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 1.521924,
+              "native": 0.0
+            },
+            "fully_native": 5666276,
+            "name": "RollbackOplog #17",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.754352
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #18",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.708275
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #19",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.717933
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #20",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.705443
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #21",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.676354
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #22",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3331004
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.687816
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #23",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3395782
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.645241
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #24",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3071482
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.633705
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #25",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3071482
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.759587
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #26",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.721979
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #27",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.713461
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #28",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.711018
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #29",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.752644
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #30",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3791276
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.72769
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #31",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3464385
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.763071
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #32",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3827197
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.704563
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #33",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3464385
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.766991
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #34",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.729322
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #35",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.721794
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #36",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.701568
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #37",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.409
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #38",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2277698
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.46243
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #39",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2606916
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.491493
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #40",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2569143
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.382636
+            },
+            "fully_native": 5670628,
+            "name": "BecomePrimaryByMagic #41",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2277698
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 17.86267,
+              "native": 0.0
+            },
+            "fully_native": 1723493,
+            "name": "Restart #42",
+            "region_errors": 0,
+            "region_evals": 11828349,
+            "successors": 3945878
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 17.0163,
+              "native": 0.0
+            },
+            "fully_native": 1155137,
+            "name": "Restart #43",
+            "region_errors": 0,
+            "region_evals": 13533417,
+            "successors": 4514630
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666276,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 15.270996,
+              "native": 0.0
+            },
+            "fully_native": 1150227,
+            "name": "Restart #44",
+            "region_errors": 0,
+            "region_evals": 13548147,
+            "successors": 4519211
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.112325
+            },
+            "fully_native": 5670628,
+            "name": "Stepdown #45",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 922144
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.02227
+            },
+            "fully_native": 5670628,
+            "name": "Stepdown #46",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1006731
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.785447
+            },
+            "fully_native": 5670628,
+            "name": "Stepdown #47",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 77820
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.01215
+            },
+            "fully_native": 5670628,
+            "name": "ClientWrite #48",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 922144
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.031456
+            },
+            "fully_native": 5670628,
+            "name": "ClientWrite #49",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1006731
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.780162
+            },
+            "fully_native": 5670628,
+            "name": "ClientWrite #50",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 77820
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.422022
+            },
+            "fully_native": 5670628,
+            "name": "PersistOplog #51",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2712389
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.509527
+            },
+            "fully_native": 5670628,
+            "name": "PersistOplog #52",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2854736
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.517469
+            },
+            "fully_native": 5670628,
+            "name": "PersistOplog #53",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2914045
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.429194
+            },
+            "fully_native": 5670628,
+            "name": "ApplyOplog #54",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2270409
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.410858
+            },
+            "fully_native": 5670628,
+            "name": "ApplyOplog #55",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 2341789
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.635278
+            },
+            "fully_native": 5670628,
+            "name": "ApplyOplog #56",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 3226695
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.776389
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #57",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.963572
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #58",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 803457
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.234343
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #59",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1992271
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.137184
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #60",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1366261
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.720227
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #61",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.220428
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #62",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1992271
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.109836
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #63",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1366261
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.008562
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #64",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 803457
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670628
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.71567
+            },
+            "fully_native": 5670628,
+            "name": "UpdateTermThroughHeartbeat #65",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 1,
+              "interp": 4352,
+              "ir": 0,
+              "mixed": 5666275,
+              "native": 0
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 2.983023,
+              "native": 0.0
+            },
+            "fully_native": 5475810,
+            "name": "AdvanceCommitPoint",
+            "region_errors": 1,
+            "region_evals": 531206,
+            "successors": 265889
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.731173
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #67",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.061854
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #68",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1008186
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.11667
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #69",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1181535
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.904695
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #70",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 311106
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.713835
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #71",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.076227
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #72",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 888235
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.827907
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #73",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 142606
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.934524
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #74",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 570617
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.71405
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointWithTermCheck #75",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.705415
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #76",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.14899
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #77",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1111289
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.185415
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #78",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 1240323
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.955147
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #79",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 322234
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.707214
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #80",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.08194
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #81",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 915811
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.885371
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #82",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 140525
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 1.005406
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #83",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 597782
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 5670627
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 0.698455
+            },
+            "fully_native": 5670627,
+            "name": "LearnCommitPointFromSyncSourceNeverBeyondTopOfOplog #84",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          }
+        ],
+        "counters": {
+          "decodes": 4353,
+          "def_evals": 4693,
+          "def_evals_primed": 0,
+          "encodes": 12939,
+          "fingerprints": 96420858,
+          "fp_inserts": 15619664,
+          "fp_new": 5671319,
+          "fp_probes": 14199909,
+          "generated": 96420857,
+          "sampled_units": 708843,
+          "traces": 0,
+          "units": 5670628
+        },
+        "interrupted": false,
+        "invariants": [
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 46024948
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 7.338944
+            },
+            "fully_native": 46024948,
+            "name": "NoTwoPrimariesInSameTerm",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 46024948
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 5.3508
+            },
+            "fully_native": 46024948,
+            "name": "NeverRollbackCommitted",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 46024948
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 5.394367
+            },
+            "fully_native": 46024948,
+            "name": "NeverRollbackBeforeCommitPoint",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 46024948
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 4.641786
+            },
+            "fully_native": 46024948,
+            "name": "CommittedSnapshotNeverRollback",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          },
+          {
+            "calls": {
+              "fallback": 0,
+              "interp": 0,
+              "ir": 0,
+              "mixed": 0,
+              "native": 96420857
+            },
+            "est_s": {
+              "fallback": 0.0,
+              "interp": 0.0,
+              "ir": 0.0,
+              "mixed": 0.0,
+              "native": 13.567074
+            },
+            "fully_native": 96420857,
+            "name": "constraint_0",
+            "region_errors": 0,
+            "region_evals": 0,
+            "successors": 0
+          }
+        ],
+        "memory": {
+          "archived states (for resuming)": 5670386,
+          "budget (-maxmem)": 236978176,
+          "budget pressure stage": "5 (fingerprint set to disk; stopped growing with -spill off)",
+          "fingerprint set Bloom filters and indexes": 5156120,
+          "fingerprint set peak (growing: both tables)": 64400664,
+          "fingerprint set table": 24675904,
+          "fingerprint set touched (est.)": 24675904,
+          "frontier peak tasks (est.)": 1269085,
+          "live allocated / RSS at search end": 231362560,
+          "live allocated / RSS peak (sampled)": 394539008,
+          "peak RSS": 419483648,
+          "trace log entries": 51695334
+        },
+        "native_regions_1": [
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 0,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 1,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 2,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 3,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 4,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 5,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 6,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 7,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 8,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 9,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 10,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 11,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 12,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 13,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 14,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 15,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 16,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 17,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 18,
+            "operation": "Interp Record",
+            "time_s": 8.9087e-05
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 19,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 3.624e-05
+          },
+          {
+            "arguments": [],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 20,
+            "operation": "Temp",
+            "time_s": 7.11e-06
+          },
+          {
+            "arguments": [],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 21,
+            "operation": "Temp",
+            "time_s": 3.99e-06
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 22,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 3.7438e-05
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 2,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 23,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 4.4479e-05
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 24,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 25,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 26,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 27,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 28,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 29,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 30,
+            "operation": "Interp Record",
+            "time_s": 5.25e-06
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 31,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 8.73e-06
+          },
+          {
+            "arguments": [],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 32,
+            "operation": "Temp",
+            "time_s": 4.09e-07
+          },
+          {
+            "arguments": [],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 33,
+            "operation": "Temp",
+            "time_s": 2.69e-07
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 34,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 8.419e-06
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 35,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 8.59e-06
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 36,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 37,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 38,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 39,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 40,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 41,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 42,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 43,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 44,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 45,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 46,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 47,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 48,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 49,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 50,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 51,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 52,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 53,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 275,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 54,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 0.011733473
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 275,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 55,
+            "operation": "Interp FnConstruct",
+            "time_s": 0.002916898
+          },
+          {
+            "arguments": [],
+            "calls": 275,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 56,
+            "operation": "Temp",
+            "time_s": 0.000282282
+          },
+          {
+            "arguments": [],
+            "calls": 70,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 57,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 0.001400753
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 70,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 58,
+            "operation": "Interp FnConstruct",
+            "time_s": 0.000887474
+          },
+          {
+            "arguments": [],
+            "calls": 70,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 59,
+            "operation": "Temp",
+            "time_s": 5.1519e-05
+          },
+          {
+            "arguments": [],
+            "calls": 16,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 60,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 0.000278862
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 16,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 61,
+            "operation": "Interp FnConstruct",
+            "time_s": 6.4099e-05
+          },
+          {
+            "arguments": [],
+            "calls": 16,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 62,
+            "operation": "Temp",
+            "time_s": 4.261e-06
+          },
+          {
+            "arguments": [
+              "Record(2 fields)",
+              "Atom(3)",
+              "Int"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 0,
+            "function": "AdvanceCommitPoint",
+            "id": 63,
+            "operation": "Interp apply-def @290:51",
+            "time_s": 3.658e-05
+          },
+          {
+            "arguments": [
+              "Atom(3)",
+              "Int"
+            ],
+            "calls": 1,
+            "context": "Action",
+            "errors": 1,
+            "function": "AdvanceCommitPoint",
+            "id": 64,
+            "operation": "Interp SetMap",
+            "time_s": 4.4149e-05
+          }
+        ],
+        "native_regions_2": [
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 0,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 1,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 2,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 3,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 4,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 5,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 6,
+            "operation": "Interp Record",
+            "time_s": 0.364713905
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 7,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.950167436
+          },
+          {
+            "arguments": [],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 8,
+            "operation": "Temp",
+            "time_s": 0.106446436
+          },
+          {
+            "arguments": [],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 9,
+            "operation": "Temp",
+            "time_s": 0.103825722
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 10,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.775514789
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 582406,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 11,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 1.294932395
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 12,
+            "operation": "Interp Record",
+            "time_s": 0.396434429
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 13,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 1.18726103
+          },
+          {
+            "arguments": [],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 14,
+            "operation": "Temp",
+            "time_s": 0.135589518
+          },
+          {
+            "arguments": [],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 15,
+            "operation": "Temp",
+            "time_s": 0.134265536
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 16,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.778539621
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 760145,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 17,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 1.510313947
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 18,
+            "operation": "Interp Record",
+            "time_s": 0.437823968
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 19,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 1.19846734
+          },
+          {
+            "arguments": [],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 20,
+            "operation": "Temp",
+            "time_s": 0.148397647
+          },
+          {
+            "arguments": [],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 21,
+            "operation": "Temp",
+            "time_s": 0.147708433
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 22,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.968047771
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 833833,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 23,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 1.532965657
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 24,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 25,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 26,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 27,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 28,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 29,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 30,
+            "operation": "Interp Record",
+            "time_s": 0.364628575
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 31,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.819221223
+          },
+          {
+            "arguments": [],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 32,
+            "operation": "Temp",
+            "time_s": 0.132504616
+          },
+          {
+            "arguments": [],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 33,
+            "operation": "Temp",
+            "time_s": 0.137841482
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 34,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.687643116
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 790525,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 35,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 1.235391734
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 36,
+            "operation": "Interp Record",
+            "time_s": 0.3536699
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 37,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.970803802
+          },
+          {
+            "arguments": [],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 38,
+            "operation": "Temp",
+            "time_s": 0.129876028
+          },
+          {
+            "arguments": [],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 39,
+            "operation": "Temp",
+            "time_s": 0.132651825
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 40,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.870780592
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 761046,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 41,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 1.29035656
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 42,
+            "operation": "Interp Record",
+            "time_s": 0.347162291
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 43,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.616242201
+          },
+          {
+            "arguments": [],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 44,
+            "operation": "Temp",
+            "time_s": 0.091266919
+          },
+          {
+            "arguments": [],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 45,
+            "operation": "Temp",
+            "time_s": 0.09707695
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 46,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.535745172
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 544607,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 47,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.90284752
+          },
+          {
+            "arguments": [
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 48,
+            "operation": "Interp Record",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 49,
+            "operation": "Interp apply-def @207:30",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 50,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 51,
+            "operation": "Temp",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 52,
+            "operation": "Interp apply-def @211:57",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [
+              "Val",
+              "Val",
+              "Map(universe 5, Interval) of Int 1..5 to Record(1 fields)"
+            ],
+            "calls": 0,
+            "context": "Action",
+            "errors": 0,
+            "function": "RollbackOplog",
+            "id": 53,
+            "operation": "Interp apply-def @212:42",
+            "time_s": 0.0
+          },
+          {
+            "arguments": [],
+            "calls": 3942508,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 54,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 7.339601256
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 3942508,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 55,
+            "operation": "Interp FnConstruct",
+            "time_s": 4.994987619
+          },
+          {
+            "arguments": [],
+            "calls": 3942508,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 56,
+            "operation": "Temp",
+            "time_s": 0.75505825
+          },
+          {
+            "arguments": [],
+            "calls": 4511069,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 57,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 6.059787788
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 4511069,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 58,
+            "operation": "Interp FnConstruct",
+            "time_s": 5.031322892
+          },
+          {
+            "arguments": [],
+            "calls": 4511069,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 59,
+            "operation": "Temp",
+            "time_s": 0.870016479
+          },
+          {
+            "arguments": [],
+            "calls": 4516033,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 60,
+            "operation": "Interp apply-def @236:30",
+            "time_s": 4.677969065
+          },
+          {
+            "arguments": [
+              "Val"
+            ],
+            "calls": 4516033,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 61,
+            "operation": "Interp FnConstruct",
+            "time_s": 4.692892576
+          },
+          {
+            "arguments": [],
+            "calls": 4516033,
+            "context": "Action",
+            "errors": 0,
+            "function": "Restart",
+            "id": 62,
+            "operation": "Temp",
+            "time_s": 0.840131295
+          },
+          {
+            "arguments": [
+              "Record(2 fields)",
+              "Atom(3)",
+              "Int"
+            ],
+            "calls": 265602,
+            "context": "Action",
+            "errors": 0,
+            "function": "AdvanceCommitPoint",
+            "id": 63,
+            "operation": "Interp apply-def @290:51",
+            "time_s": 0.446873435
+          },
+          {
+            "arguments": [
+              "Atom(3)",
+              "Int"
+            ],
+            "calls": 265602,
+            "context": "Action",
+            "errors": 0,
+            "function": "AdvanceCommitPoint",
+            "id": 64,
+            "operation": "Interp SetMap",
+            "time_s": 0.299021572
+          }
+        ],
+        "phases": {
+          "C build -O2": 0.000542,
+          "C build -O2 cache": "hit",
+          "C generation": 0.007622,
+          "C source bytes": 391171,
+          "IR lowering": 0.012675,
+          "IR verification": 0.000755,
+          "JIT code bytes": 134320,
+          "JIT compile": 0.021779,
+          "action runs fell back to the interpreter": 0,
+          "actions reused from IR cache": 60,
+          "archive retention": "kept: action AppendOplog (#0): a value of log can fall outside its layout shape",
+          "auto symmetry analysis": 3.6e-05,
+          "disk: archive segments spilled": 378,
+          "disk: fpset fingerprints on disk (at the end)": 4046993,
+          "disk: fpset runs (at the end)": 1,
+          "disk: queue segments spilled": 20,
+          "disk: spill files peak": 1127167975,
+          "disk: spilled blocks": 1414,
+          "disk: spilled bytes read back": 213281357,
+          "disk: spilled bytes written": 1353574001,
+          "disk: trace-log blocks on disk": 781,
+          "fpset disk lookups (pages read)": 4228605,
+          "fpset disk lookups found": 4213156,
+          "fpset entries": 5670386,
+          "fpset growing": 0.051607,
+          "fpset grows": 3,
+          "fpset limit (slots)": 37023744,
+          "fpset load": "42.16%",
+          "fpset rotating to disk": 0.03932,
+          "fpset rotations to disk": 1,
+          "fpset run merges": 0,
+          "fpset slots": 3850234,
+          "front end (parse, sema, cfg)": 0.037887,
+          "host regions": 65,
+          "initial states": 0.000181,
+          "model build (lowering, C generation)": 0.050305,
+          "model builds": 2,
+          "native -O2 load": 0.000103,
+          "native -O2 ready at (since start)": 0.118755,
+          "native JIT ready at (since start)": 0.092621,
+          "pre-run": 0.013533,
+          "pre-run states": 774,
+          "predicates reused from IR cache": 4,
+          "re-encoding": 0.000624,
+          "representative order (VIEW/SYMMETRY)": "active",
+          "restarts (layout miss)": 1,
+          "resumed searches": 1,
+          "search": 21.905357,
+          "search runs": 2,
+          "search runs stopped resumable": 1,
+          "state words": 41,
+          "states expanded again (layout restarts, resumes)": 242,
+          "states re-encoded": 533,
+          "total": 22.022567
+        },
+        "sample_every": 8,
+        "time_est_s": {
+          "constraint": 10.667111,
+          "decode": 0.0,
+          "encode": 0.0,
+          "fingerprint": 109.925325,
+          "fpset": 11.514371,
+          "invariants": 11.117055,
+          "successor": 34.755126,
+          "transition": 3.780127,
+          "unit": 26.98274
+        },
+        "units_time_est_s": 415.608123,
+        "workers": [
+          {
+            "barrier_s": 0.003329,
+            "idle_s": 0.0,
+            "life_s": 0.0084,
+            "units": 20
+          },
+          {
+            "barrier_s": 0.002698,
+            "idle_s": 0.0,
+            "life_s": 0.007894,
+            "units": 22
+          },
+          {
+            "barrier_s": 0.002817,
+            "idle_s": 0.0,
+            "life_s": 0.00806,
+            "units": 22
+          },
+          {
+            "barrier_s": 0.002669,
+            "idle_s": 0.0,
+            "life_s": 0.008481,
+            "units": 26
+          },
+          {
+            "barrier_s": 0.00279,
+            "idle_s": 0.0,
+            "life_s": 0.007975,
+            "units": 17
+          },
+          {
+            "barrier_s": 0.003535,
+            "idle_s": 0.0,
+            "life_s": 0.008762,
+            "units": 27
+          },
+          {
+            "barrier_s": 0.002778,
+            "idle_s": 0.0,
+            "life_s": 0.008544,
+            "units": 20
+          },
+          {
+            "barrier_s": 0.001994,
+            "idle_s": 0.0,
+            "life_s": 0.008221,
+            "units": 23
+          },
+          {
+            "barrier_s": 0.002024,
+            "idle_s": 0.0,
+            "life_s": 0.008324,
+            "units": 33
+          },
+          {
+            "barrier_s": 0.002129,
+            "idle_s": 0.0,
+            "life_s": 0.008135,
+            "units": 23
+          },
+          {
+            "barrier_s": 0.002707,
+            "idle_s": 0.0,
+            "life_s": 0.008895,
+            "units": 26
+          },
+          {
+            "barrier_s": 0.002229,
+            "idle_s": 0.0,
+            "life_s": 0.008622,
+            "units": 29
+          },
+          {
+            "barrier_s": 0.002474,
+            "idle_s": 0.0,
+            "life_s": 0.007811,
+            "units": 16
+          },
+          {
+            "barrier_s": 0.002673,
+            "idle_s": 0.0,
+            "life_s": 0.008842,
+            "units": 32
+          },
+          {
+            "barrier_s": 0.002174,
+            "idle_s": 0.0,
+            "life_s": 0.008676,
+            "units": 31
+          },
+          {
+            "barrier_s": 0.002502,
+            "idle_s": 0.0,
+            "life_s": 0.007756,
+            "units": 25
+          },
+          {
+            "barrier_s": 0.091687,
+            "idle_s": 0.0,
+            "life_s": 21.846418,
+            "units": 346644
+          },
+          {
+            "barrier_s": 0.113991,
+            "idle_s": 0.0,
+            "life_s": 21.846102,
+            "units": 359403
+          },
+          {
+            "barrier_s": 0.089489,
+            "idle_s": 0.0,
+            "life_s": 21.846601,
+            "units": 366587
+          },
+          {
+            "barrier_s": 0.11929,
+            "idle_s": 0.0,
+            "life_s": 21.84732,
+            "units": 359759
+          },
+          {
+            "barrier_s": 0.102605,
+            "idle_s": 0.0,
+            "life_s": 21.84685,
+            "units": 361617
+          },
+          {
+            "barrier_s": 0.072806,
+            "idle_s": 0.0,
+            "life_s": 21.847616,
+            "units": 352586
+          },
+          {
+            "barrier_s": 0.118218,
+            "idle_s": 0.0,
+            "life_s": 21.847554,
+            "units": 350825
+          },
+          {
+            "barrier_s": 0.141089,
+            "idle_s": 0.0,
+            "life_s": 21.847767,
+            "units": 338917
+          },
+          {
+            "barrier_s": 0.072271,
+            "idle_s": 0.0,
+            "life_s": 21.847969,
+            "units": 365046
+          },
+          {
+            "barrier_s": 0.128018,
+            "idle_s": 0.0,
+            "life_s": 21.847828,
+            "units": 353645
+          },
+          {
+            "barrier_s": 0.080393,
+            "idle_s": 0.0,
+            "life_s": 21.847191,
+            "units": 348516
+          },
+          {
+            "barrier_s": 0.091465,
+            "idle_s": 0.0,
+            "life_s": 21.847431,
+            "units": 353239
+          },
+          {
+            "barrier_s": 0.081953,
+            "idle_s": 0.0,
+            "life_s": 21.847031,
+            "units": 358527
+          },
+          {
+            "barrier_s": 0.103555,
+            "idle_s": 0.0,
+            "life_s": 21.846357,
+            "units": 354819
+          },
+          {
+            "barrier_s": 0.123779,
+            "idle_s": 0.0,
+            "life_s": 21.848273,
+            "units": 342408
+          },
+          {
+            "barrier_s": 0.120452,
+            "idle_s": 0.0,
+            "life_s": 21.848553,
+            "units": 357698
+          }
+        ]
+      },
+      "tail": [
+        "  because two distinct states had the same fingerprint:",
+        "  calculated (optimistic):  val = 2.8E-5",
+        "96417413 states generated, 5670386 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 34.",
+        "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 15 and the 95th percentile is 3).",
+        "Finished in 22s at (2026-12-03 01:35:23)"
+      ],
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "wall_s": 22.222
+    },
+    "revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
+    "samples": {
+      "cpu_s": [
+        337.14
+      ],
+      "wall_s": [
+        22.222
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}
