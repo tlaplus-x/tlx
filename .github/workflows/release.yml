@@ -11,6 +11,11 @@ name: Release
 # Archive names and internal layout match `[package.metadata.binstall]` in
 # `crates/tlx-cli/Cargo.toml`:
 #   tlx-<target>-v<version>.tar.gz -> tlx-<target>-v<version>/tlx
+#
+# The release also carries `tlx-installer.sh`, the checksummed POSIX installer
+# from `scripts/install.sh` (so `curl ... | sh` works without a Rust toolchain),
+# and `tlx.rb`, the Homebrew tap formula rendered by
+# `scripts/render_homebrew_formula.py` from the release's own SHA256SUMS.
 
 on:
   push:
@@ -198,6 +203,35 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Checkout installer and formula sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/install.sh
+            scripts/render_homebrew_formula.py
+          path: src
+      - name: Verify installer sources at the resolved commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git -C src rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::checked out $actual, expected $EXPECTED_SHA"
+            exit 1
+          fi
+      - name: Stage the POSIX installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp src/scripts/install.sh dist/tlx-installer.sh
+          chmod 0755 dist/tlx-installer.sh
+          sh -n dist/tlx-installer.sh
       - name: Verify archives and generate SHA256SUMS
         shell: bash
         env:
@@ -208,6 +242,7 @@ jobs:
             "tlx-aarch64-apple-darwin-v${VERSION}.tar.gz"
             "tlx-aarch64-unknown-linux-gnu-v${VERSION}.tar.gz"
             "tlx-x86_64-unknown-linux-gnu-v${VERSION}.tar.gz"
+            "tlx-installer.sh"
           )
           cd dist
           for f in "${expected[@]}"; do
@@ -216,6 +251,17 @@ jobs:
           LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+      - name: Render the Homebrew formula
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 src/scripts/render_homebrew_formula.py \
+            --version "$VERSION" \
+            --sha256sums dist/SHA256SUMS \
+            --output dist/tlx.rb
+          test -s dist/tlx.rb
       - name: Upload assets to GitHub Release
         shell: bash
         env:
@@ -230,6 +276,8 @@ jobs:
             "dist/tlx-aarch64-unknown-linux-gnu-v${VERSION}.tar.gz"
             "dist/tlx-x86_64-unknown-linux-gnu-v${VERSION}.tar.gz"
             "dist/SHA256SUMS"
+            "dist/tlx-installer.sh"
+            "dist/tlx.rb"
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"

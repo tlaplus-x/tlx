@@ -122,6 +122,37 @@ class ReleaseBinariesContract(unittest.TestCase):
         self.assertIn('gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"', text)
         self.assertIn('gh release create "$TAG" "${assets[@]}"', text)
 
+    def test_publish_stages_checksummed_installer_and_homebrew_formula(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        publish = text[text.index('\n  publish:'):]
+
+        # The installer and its generator come from the resolved release commit,
+        # checked out into a subdirectory so `dist/` survives.
+        self.assertIn('ref: ${{ needs.resolve.outputs.sha }}', publish)
+        self.assertIn('sparse-checkout: |', publish)
+        self.assertIn('scripts/install.sh', publish)
+        self.assertIn('scripts/render_homebrew_formula.py', publish)
+        self.assertIn('path: src', publish)
+        self.assertIn('EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}', publish)
+        self.assertIn('actual="$(git -C src rev-parse HEAD)"', publish)
+
+        # The installer is staged, syntax-checked and checksummed with the archives.
+        staged = publish.index('cp src/scripts/install.sh dist/tlx-installer.sh')
+        self.assertLess(staged, publish.index('chmod 0755 dist/tlx-installer.sh'))
+        self.assertLess(staged, publish.index('sh -n dist/tlx-installer.sh'))
+        self.assertLess(staged, publish.index('LC_ALL=C sha256sum'))
+        self.assertIn('"tlx-installer.sh"', publish)
+
+        # The formula is rendered from the same SHA256SUMS after checksumming.
+        rendered = publish.index('python3 src/scripts/render_homebrew_formula.py')
+        self.assertLess(publish.index('LC_ALL=C sha256sum'), rendered)
+        self.assertIn('--sha256sums dist/SHA256SUMS', publish)
+        self.assertIn('--output dist/tlx.rb', publish)
+
+        # Both derived assets are uploaded beside the archives and the digests.
+        self.assertIn('"dist/tlx-installer.sh"', publish)
+        self.assertIn('"dist/tlx.rb"', publish)
+
     def test_workflow_tag_regex_accepts_semver_and_rejects_malformed_tags(self):
         text = WORKFLOW.read_text(encoding='utf-8')
         match = re.search(r'\[\[ ! "\$tag" =~ (.+?) \]\]', text)
