@@ -1,0 +1,159 @@
+"""The tracked Homebrew formula stays current with its owning renderer.
+
+`scripts/render_homebrew_formula.py` owns the formula layout and the pinned
+release digests, so `Formula/tlx.rb` is checked against `--check` rather than
+hand-edited. Every refusal row drives the public entrypoint with a bad
+SHA256SUMS or version and confirms nothing is written (HARNESS-11).
+"""
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tempdirs
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'scripts/render_homebrew_formula.py'
+FORMULA = ROOT / 'Formula/tlx.rb'
+
+VERSION = '0.2.0'
+TAG = 'v0.2.0'
+
+#: The digests of the published `v0.2.0` release archives.
+DIGESTS = {
+    'aarch64-apple-darwin': 'c8b7c7cd8b0f795f211fb1181a6f57b7c8c748ec5b93c4d4e7f84a4c502a1e5a',
+    'aarch64-unknown-linux-gnu': '8c4f4be4c1fbe95716c9c04974fe2d0707cccd9f942284774cb998a3aa3cc579',
+    'x86_64-unknown-linux-gnu': '010f3c6b6ee6485da2a343e98a5a7b7704f8f1667bafffb3e97e9aed982d0483',
+}
+
+
+def release_name(target, version=VERSION):
+    """The release archive name for `target`, as the workflow publishes it."""
+    return f'tlx-{target}-v{version}.tar.gz'
+
+
+def sums_text(digests=DIGESTS, version=VERSION):
+    """A release SHA256SUMS body for the given target digests."""
+    return ''.join(
+        f'{digest}  {release_name(target, version)}\n'
+        for target, digest in digests.items()
+    )
+
+
+class HomebrewFormulaTests(unittest.TestCase):
+    """`render_homebrew_formula.py` and the generated `Formula/tlx.rb`."""
+
+    def setUp(self):
+        self._directory = tempdirs.TemporaryDirectory(prefix='tlx-formula-', owner_root=ROOT)
+        self.root = Path(self._directory.name)
+        self.sums = self.root / 'SHA256SUMS'
+        self.sums.write_text(sums_text(), encoding='utf-8')
+        self.output = self.root / 'tlx.rb'
+
+    def tearDown(self):
+        self._directory.cleanup()
+
+    def run_renderer(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True, text=True, cwd=ROOT, timeout=120,
+        )
+
+    def render(self, *extra):
+        return self.run_renderer(
+            '--version', VERSION, '--sha256sums', str(self.sums),
+            '--output', str(self.output), *extra)
+
+    def test_tracked_formula_matches_renderer_for_release_digests(self):
+        done = self.run_renderer(
+            '--version', TAG, '--sha256sums', str(self.sums),
+            '--output', str(FORMULA), '--check')
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_renderer_reproduces_tracked_formula_byte_for_byte(self):
+        done = self.render()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.output.read_bytes(), FORMULA.read_bytes())
+
+    def test_rendered_formula_declares_every_platform_and_pinned_digest(self):
+        done = self.render()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = self.output.read_text(encoding='utf-8')
+        for required in ('class Tlx < Formula', 'license "MIT"', 'on_macos do',
+                         'on_linux do', 'on_intel', 'def install',
+                         'bin.install "tlx"', 'test do', '#{bin}/tlx check Spec.tla',
+                         'Model checking completed. No error has been found.'):
+            with self.subTest(required=required):
+                self.assertIn(required, text)
+        for target, digest in DIGESTS.items():
+            with self.subTest(target=target):
+                self.assertIn(f'/download/{TAG}/{release_name(target)}"', text)
+                self.assertIn(f'sha256 "{digest}"', text)
+
+    def test_formula_is_valid_ruby_when_ruby_is_installed(self):
+        ruby = shutil.which('ruby')
+        if ruby is None:
+            self.skipTest('ruby is not installed')
+        done = subprocess.run([ruby, '-c', str(FORMULA)], capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_check_fails_then_repair_passes(self):
+        self.output.write_bytes(FORMULA.read_bytes() + b'\n# stale copy\n')
+
+        stale = self.render('--check')
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertIn('out of date', stale.stderr)
+        self.assertTrue(self.output.read_bytes().endswith(b'# stale copy\n'))
+
+        repaired = self.render()
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        fresh = self.render('--check')
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+
+    def test_check_reports_a_missing_output_file_as_drift(self):
+        done = self.render('--check')
+        self.assertEqual(done.returncode, 1, done.stderr)
+
+    def test_missing_target_entry_is_refused(self):
+        self.sums.write_text(sums_text(
+            {target: digest for target, digest in DIGESTS.items()
+             if target != 'aarch64-apple-darwin'}), encoding='utf-8')
+        done = self.render()
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn(release_name('aarch64-apple-darwin'), done.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_truncated_or_non_hex_digest_is_refused(self):
+        for label, digest in (
+            ('truncated', 'c8b7c7cd8b0f795f211fb1181a6f57b7c8c748ec5b93c4d4e7f84a4c502a1e5'),
+            ('non-hex', 'z' * 64),
+        ):
+            with self.subTest(case=label):
+                broken = dict(DIGESTS, **{'aarch64-apple-darwin': digest})
+                self.sums.write_text(sums_text(broken), encoding='utf-8')
+                done = self.render()
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn('malformed digest', done.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_invalid_version_or_repository_is_refused(self):
+        for args in (('--version', '../0.2.0'), ('--version', '0.2'),
+                     ('--version', '0.2.0.1')):
+            with self.subTest(args=args):
+                done = self.run_renderer(
+                    *args, '--sha256sums', str(self.sums), '--output', str(self.output))
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertFalse(self.output.exists())
+        done = self.run_renderer(
+            '--version', VERSION, '--sha256sums', str(self.sums),
+            '--output', str(self.output), '--repo', 'no-slash')
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
