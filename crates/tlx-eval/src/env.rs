@@ -15,6 +15,11 @@ impl Env {
     /// A shared empty environment (for syntax-only traversal of operator
     /// bodies whose parameters are bound elsewhere).
     pub(crate) const EMPTY: Env = Env(None);
+
+    /// Whether this environment has no local bindings.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
 }
 
 /// Bindings made together (`Env::bind_all`: a call's parameters, a tuple

@@ -183,4 +183,8 @@ impl Model for InterpModel {
     fn render(&self, s: &State) -> String {
         fmt_state(self.state_fields(&s.vals), false)
     }
+
+    fn state_eq(&self, a: &State, b: &State) -> bool {
+        a.vals == b.vals
+    }
 }

@@ -10,11 +10,10 @@ use tlx_base::hash::{FpMap, FxMap};
 
 use super::expand::{concrete_bits, concrete_successors, ConcreteStep};
 use super::shape::{violated, violated_names, Shape};
-use super::{error_or_memory, expand_concrete, par_map, ConcreteExpansion, LiveInput, LiveResult, STUTTER};
-use crate::explore::TransientFallbackGuard;
+use super::{error_or_memory, expand_concrete, par_map, retry_store_gc, ConcreteExpansion, LiveInput, LiveResult, STUTTER};
 use crate::live::LiveStats;
 use crate::mem::RssGuard;
-use crate::model::{admits_gc, GcEvent, StoreGc, StoreGcRetry};
+use crate::model::{admits_gc, GcEvent, StoreGc};
 use crate::{AtomBits, Model, ModelError};
 
 /// How `Concrete` triggers a value-store collection: either standalone
@@ -179,60 +178,20 @@ impl<'a, M: Model> Concrete<'a, M> {
     /// enumeration overhead.
     pub(super) fn retry_with<T>(
         &self,
-        mut op: impl FnMut() -> Result<T, ModelError>,
+        op: impl FnMut() -> Result<T, ModelError>,
         mut collect: impl FnMut(&mut GcHook<'_, M::State>, bool) -> bool,
         hook: &mut GcHook<'_, M::State>,
     ) -> Result<T, ModelError> {
-        match op() {
-            Err(e) if e.is_store_full() => {
-                let Some(gc) = self.active_gc(hook) else {
-                    return Err(e);
-                };
-                let mut last = e;
-                for stage in StoreGcRetry::STAGES {
-                    if !collect(hook, stage.force_drop_archive) {
-                        return Err(last);
-                    }
-                    let _fb = stage.transient_fallback.then(|| TransientFallbackGuard::enter(gc));
-                    match op() {
-                        Err(e2) if e2.is_store_full() => last = e2,
-                        other => return other,
-                    }
-                }
-                gc.mark_full();
-                Err(last)
-            }
-            other => other,
-        }
+        retry_store_gc(self.active_gc(hook), op, |force_drop| collect(hook, force_drop))
     }
 
     /// Retry a value-store-allocating atom evaluation in standalone mode.
     fn retry_gc<T>(
         &self,
-        mut op: impl FnMut() -> Result<T, ModelError>,
+        op: impl FnMut() -> Result<T, ModelError>,
         mut mark_extra: impl FnMut(&dyn StoreGc<M::State>, &mut dyn FnMut(u64)),
     ) -> Result<T, ModelError> {
-        match op() {
-            Err(e) if e.is_store_full() => {
-                let Some(gc) = self.gc() else {
-                    return Err(e);
-                };
-                let mut last = e;
-                for stage in StoreGcRetry::STAGES {
-                    if !self.collect_gc(&mut mark_extra) {
-                        return Err(last);
-                    }
-                    let _fb = stage.transient_fallback.then(|| TransientFallbackGuard::enter(gc));
-                    match op() {
-                        Err(e2) if e2.is_store_full() => last = e2,
-                        other => return other,
-                    }
-                }
-                gc.mark_full();
-                Err(last)
-            }
-            other => other,
-        }
+        retry_store_gc(self.gc(), op, |_| self.collect_gc(&mut mark_extra))
     }
 
     fn concrete_successors_with(

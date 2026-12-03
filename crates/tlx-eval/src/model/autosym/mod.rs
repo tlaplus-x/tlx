@@ -211,8 +211,11 @@ fn declared_support(model: &InterpModel) -> HashSet<SymAtom> {
     out
 }
 
-/// The expressions the safety checks evaluate.
-fn checked_parts(model: &InterpModel) -> Vec<Expr> {
+/// The expressions the model checks evaluate (safety checks plus reified
+/// temporal atoms and fairness obligations when liveness is checked).
+/// Returns `(parts, reify_failed)`: `reify_failed` is `true` if a temporal
+/// atom's environment could not be closed into pure HIR.
+fn checked_parts(model: &InterpModel) -> (Vec<Expr>, bool) {
     let ip = &model.ip;
     let mut out = vec![model.init.clone()];
     if let Ok(Behavior::Full { next, .. }) = behavior(ip, &ip.cfg) {
@@ -226,7 +229,14 @@ fn checked_parts(model: &InterpModel) -> Vec<Expr> {
     let refer = |d: DefId| Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, ip.prog.defs[d.idx()].span);
     out.extend(model.possible.iter().map(|p| refer(p.def)));
     out.extend(model.postconditions.iter().map(|(_, d)| refer(*d)));
-    out
+    let mut reify_failed = false;
+    if !model.live.is_empty() {
+        match model.live.reify_temporal(ip) {
+            Some(reified) => out.extend(reified.all_exprs().cloned()),
+            None => reify_failed = true,
+        }
+    }
+    (out, reify_failed)
 }
 
 /// Reuse the interprocedural effect analysis only after a coarse trace fails.
@@ -265,7 +275,7 @@ pub(super) fn trace_replay_limit(model: &InterpModel) -> Option<&'static str> {
     if let Some(reason) = note(1, std::slice::from_ref(&model.init)) {
         return Some(reason);
     }
-    let mut parts = checked_parts(model);
+    let (mut parts, _) = checked_parts(model);
     parts.extend(model.view.iter().cloned());
     note(2, &parts)
 }
@@ -309,9 +319,13 @@ pub fn analyze(model: &InterpModel) -> Analysis {
         // effects and (non-)equivariance are part of the reduction: a view that
         // reads run-time counters or breaks the group makes the orbit quotient
         // unsound and must refuse automatic symmetry.
-        let mut parts = checked_parts(model);
-        parts.extend(model.view.iter().cloned());
-        an.run(&parts);
+        let (mut parts, reify_failed) = checked_parts(model);
+        if reify_failed {
+            an.overflow = true;
+        } else {
+            parts.extend(model.view.iter().cloned());
+            an.run(&parts);
+        }
     }
     let state_mask = an.vars.iter().fold(0, |a, s| a | s.mask());
     let mut sets = Vec::new();

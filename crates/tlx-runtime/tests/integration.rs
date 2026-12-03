@@ -9,6 +9,7 @@ mod liveness;
 mod observer;
 mod ordered_edges;
 mod queue;
+mod quotient_liveness;
 mod safepoint;
 mod spill;
 mod view_trace;
@@ -26,6 +27,7 @@ fn all_test_files_registered() {
         "observer",
         "ordered_edges",
         "queue",
+        "quotient_liveness",
         "safepoint",
         "spill",
         "view_trace",

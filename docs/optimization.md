@@ -56,6 +56,7 @@ negative mutation checks are explicit.
 | Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values, opaque strings, or sort-separated position-typed `Int` scalarsets) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed |
+| Automatic temporal symmetry | `TemporalSymCertificate.lean` (over `OrbitQuotient.lean`): Emerson–Sistla equivariant temporal symmetry for disjoint full products (`GeneratedTemporalSymmetry`, order `<= 5040`) and constant-stabilizing subgroups (`GeneratedTemporalSubgroupSymmetry`, order `<= 720`), proving state/action atom equivariance, `WF`/`SF` enabledness invariance, stuttering-closed fair trace projection/lifting, LTL verdict equivalence, and finite-orbit concrete lasso lifting (`quotient_lasso_lifts`) | Enabled in default mode over plain states or full-retention tuple `VIEW`s; `tlx-runtime` records the quotient behavior graph and unrolls counterexample lassos to concrete closure |
 | Projection composed with symmetry | `ErasedKeyedCertificate.lean`, `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified keyed or equivariant symmetry (including disjoint products of full model-value or opaque string groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
 | Declared tuple `VIEW` | `KeyedCertificate.lean`, `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedKeyedCertificate.lean` / `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables, over the exact retained tuple | Enabled in default mode; computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
@@ -353,6 +354,11 @@ reproduction commands.
 - **`SubgroupSymCertificate.lean`** lowers the read constant structures to `ConstVal`, proves the
   candidate generators preserve them (`generatorsValid`), and discharges the same quotient
   obligations for the subgroup's orbit canonicalization.
+- **`TemporalSymCertificate.lean`** extends `OrbitQuotient.lean` with equivariant temporal state
+  atoms, action atoms, and weak/strong fairness obligations (`WF`/`SF`), proving fair-trace
+  projection/lifting, LTL verdict equivalence (`temporal_optimization_correct`), and finite-orbit
+  concrete lasso unrolling (`quotient_lasso_lifts`, `orbit_finite`) for both full-product
+  (`GeneratedTemporalSymmetry`) and subgroup (`GeneratedTemporalSubgroupSymmetry`) reductions.
 
 ### Refusals & Trusted Computing Base (TCB)
 
@@ -360,7 +366,8 @@ reproduction commands.
   product order above 5,040 (`AUTOSYM_MAX_ORDER`) or a constant-hypergraph subgroup above 720
   elements or 24 moved atoms (`SUBGROUP_MAX_ORDER` / `SUBGROUP_MAX_UNIVERSE`), unproved `CHOOSE`
   dependencies, multi-actor partial record patches that may alias in `KeyedCertificate`, primed
-  non-core reads where unsupported, incomparable slot payloads, temporal properties, a declared
+  non-core reads where unsupported, incomparable slot payloads, non-equivariant or uncertified
+  temporal properties/fairness (such as per-atom `WF`/`SF` or omitting `VIEW`s under liveness), a declared
   verbatim `SYMMETRY`, a user `VIEW` that is not a duplicate-free tuple of state variables
   (computed or repeated expressions), uncertified constraint or action/init-property shapes (the
   state `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and `[][A]_v`
@@ -978,7 +985,7 @@ two-stage immutable-pass export pipeline:
 | `verify.rs`, `verify_cleanup.rs` | Independently check IR structure, before/after correspondence, full-domain comparison partitions, complete update vectors, and whole-model finite-domain closure |
 | `certify.rs`, `certify/`, `PipelineCertificate.lean` | Emit closed natural-valued before/after state predicates for every committed pass, prove inductive singleton/interval domains and `alpha` correspondence in Lean arithmetic, and compose passes |
 | `emit.rs` | Emit collision-free `Optimized.tla`, `Optimized.cfg`, and `optimization.txt` (written last after all checks succeed) |
-| `projection.rs`, `phase.rs`, `phase/`, `lean.rs` | Checking projections (`erasure.rs`, `history/`, `age/`, `ordered/`, `sequence/`, `liveness/`) and symmetry certificates (`keyed/`, `equiv_sym/`, `choose_sym/`, `sym_totality/`) |
+| `projection.rs`, `phase.rs`, `phase/`, `lean.rs` | Checking projections (`erasure.rs`, `history/`, `age/`, `ordered/`, `sequence/`, `liveness/`) and symmetry certificates (`keyed/`, `equiv_sym/`, `choose_sym/`, `temporal_sym.rs`, `sym_totality/`) |
 
 Each export pass has an independent validator and closed Lean proof obligation:
 

@@ -476,7 +476,7 @@ fn unfold(ip: &Interp, d: DefId, args: &[Expr], names: &mut Names) -> Option<Exp
         return None;
     }
     let map: HashMap<LocalId, Expr> = def.params.iter().copied().zip(args.iter().cloned()).collect();
-    if let_uses(ip, body, &map, &mut Vec::new()) {
+    if tlx_sema::visit::let_uses_local(&ip.prog, body, &mut |l| map.contains_key(&l)) {
         return None;
     }
     let mut out = body.clone();
@@ -486,68 +486,42 @@ fn unfold(ip: &Interp, d: DefId, args: &[Expr], names: &mut Names) -> Option<Exp
 /// Substitute `map` in `e` (see `unfold`); false if an operator parameter is
 /// applied but its argument is neither an operator nor a LAMBDA.
 fn subst(ip: &Interp, e: &mut Expr, map: &HashMap<LocalId, Expr>, names: &mut Names) -> bool {
-    match &*e.kind {
-        ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) => {
-            if let Some(r) = map.get(l) {
-                *e = r.clone();
+    struct SpecSubst<'a> {
+        ip: &'a Interp,
+        map: &'a HashMap<LocalId, Expr>,
+        names: &'a mut Names,
+    }
+    impl tlx_sema::visit::LocalRewriter for SpecSubst<'_> {
+        fn pre(&mut self, e: &Expr, shadowed: &[LocalId], _depth: usize) -> tlx_sema::visit::RewriteAction {
+            match &*e.kind {
+                ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) if !shadowed.contains(l) => {
+                    self.map.get(l).map_or(tlx_sema::visit::RewriteAction::Keep, |r| tlx_sema::visit::RewriteAction::Replace(r.clone()))
+                }
+                _ => tlx_sema::visit::RewriteAction::Keep,
             }
-            return true;
         }
-        ExprKind::Apply { op: OpRef::Param(l), args } if map.contains_key(l) => {
-            let mut args = args.clone();
-            if !args.iter_mut().all(|a| subst(ip, a, map, names)) {
-                return false;
-            }
-            let span = e.span;
-            match &*map[l].kind {
+
+        fn apply_param(&mut self, l: LocalId, args: &mut Vec<Expr>, span: Span, _shadowed: &[LocalId]) -> tlx_sema::visit::RewriteAction {
+            let Some(r) = self.map.get(&l) else {
+                return tlx_sema::visit::RewriteAction::Keep;
+            };
+            match &*r.kind {
                 ExprKind::OpArg(op) => {
-                    names.insert(span, ip.prog.locals[l.idx()].name.clone());
-                    *e = Expr::new(ExprKind::Apply { op: *op, args }, span)
+                    self.names.insert(span, self.ip.prog.locals[l.idx()].name.clone());
+                    tlx_sema::visit::RewriteAction::Replace(Expr::new(ExprKind::Apply { op: *op, args: std::mem::take(args) }, span))
                 }
                 ExprKind::Lambda { params, body } if params.len() == args.len() => {
-                    let inner: HashMap<LocalId, Expr> = params.iter().copied().zip(args).collect();
+                    let inner: HashMap<LocalId, Expr> = params.iter().copied().zip(std::mem::take(args)).collect();
                     let mut b = body.clone();
-                    if !subst(ip, &mut b, &inner, names) {
-                        return false;
+                    if subst(self.ip, &mut b, &inner, self.names) {
+                        tlx_sema::visit::RewriteAction::Replace(b)
+                    } else {
+                        tlx_sema::visit::RewriteAction::Abort
                     }
-                    *e = b;
                 }
-                _ => return false,
+                _ => tlx_sema::visit::RewriteAction::Abort,
             }
-            return true;
         }
-        _ => {}
     }
-    let mut ok = true;
-    tlx_sema::visit::children_mut(e, &mut |c| ok &= subst(ip, c, map, names));
-    ok
-}
-
-/// Whether a LET definition in `e` (or nested in one) uses a local of `map`.
-fn let_uses(ip: &Interp, e: &Expr, map: &HashMap<LocalId, Expr>, seen: &mut Vec<DefId>) -> bool {
-    let here = match &*e.kind {
-        ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) | ExprKind::Apply { op: OpRef::Param(l), .. } => {
-            !seen.is_empty() && map.contains_key(l)
-        }
-        ExprKind::Let { defs, .. } => defs.iter().any(|d| {
-            if seen.contains(d) {
-                return false;
-            }
-            seen.push(*d);
-            let uses = match &ip.prog.defs[d.idx()].kind {
-                DefKind::Op(b) => let_uses(ip, b, map, seen),
-                DefKind::Fn { bounds, body } => bounds.iter().any(|b| let_uses(ip, &b.set, map, seen)) || let_uses(ip, body, map, seen),
-                DefKind::Pending => false,
-            };
-            seen.pop();
-            uses
-        }),
-        _ => false,
-    };
-    if here {
-        return true;
-    }
-    let mut found = false;
-    tlx_sema::visit::children(e, &mut |c| found = found || let_uses(ip, c, map, seen));
-    found
+    tlx_sema::visit::try_rewrite_locals(e, &mut Vec::new(), 0, &mut SpecSubst { ip, map, names })
 }

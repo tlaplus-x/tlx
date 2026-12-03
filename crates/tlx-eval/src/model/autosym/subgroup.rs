@@ -8,14 +8,14 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::product::{candidate_keys, cmp_natural, MAX_KEYS};
 use super::{sym_group_from_atoms, SetResult, SubgroupResult};
-use crate::model::InterpModel;
+use crate::model::{InterpModel, SymmetryCertificate};
 
 /// A certified constant-stabilizing subgroup (possibly combined with disjoint
 /// full-symmetric factors).
 pub(super) struct CertifiedSubgroup {
     pub(super) gens: Vec<HashMap<SymAtom, Value>>,
     pub(super) text: String,
-    pub(super) certificate: String,
+    pub(super) certificate: SymmetryCertificate,
     pub(super) var_layouts: Option<Vec<ScalarsetLayout>>,
     pub(super) order: u128,
 }

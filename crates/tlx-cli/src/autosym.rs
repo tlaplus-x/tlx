@@ -29,7 +29,7 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
             if a.optimize {
                 crate::proofs::emit(model, a.proofdir.as_deref(), None)?;
             }
-            label(None);
+            label(None, false);
         }
         return Ok(None);
     }
@@ -74,7 +74,7 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
                 } else if a.optimize {
                     crate::proofs::emit(model, a.proofdir.as_deref(), None)?;
                 }
-                label(symmetry.as_ref());
+                label(symmetry.as_ref(), model.has_certified_temporal_symmetry());
             }
             Ok(symmetry)
         }
@@ -131,22 +131,27 @@ fn emit_projection(model: &InterpModel, a: &Args, proj: &ProjectionApplied, appl
 /// Name the optimizations of a run in the default mode (`docs/usage.md`
 /// section 6.3): the start line, the suffix of the final statistics line,
 /// the dump's note and the `optimizations` field of `-stats json`.
-fn label(applied: Option<&Applied>) {
+fn label(applied: Option<&Applied>, temporal: bool) {
     let Some(a) = applied else {
         out::info(code::OPTIMIZATIONS_USED, "Optimizations: none applicable.");
         tlx_runtime::stats::set_json("optimizations", "[]".into());
         return;
     };
+    let (scope_text, scope_json, preserved_json) = if temporal {
+        ("safety and liveness checks", "safety+liveness", r#"["V-safe","V-live","CEX"]"#)
+    } else {
+        ("safety checks only", "safety", r#"["V-safe","CEX"]"#)
+    };
     out::info(
         code::OPTIMIZATIONS_USED,
         &format!(
-            "Optimizations: symmetry {} (certificate generated; safety checks only).\nCounts refer to the reduced search; run with -tlc for TLC-identical statistics.",
+            "Optimizations: symmetry {} (certificate generated; {scope_text}).\nCounts refer to the reduced search; run with -tlc for TLC-identical statistics.",
             a.group
         ),
     );
     out::set_reduced("symmetry");
     let json = format!(
-        "[{{\"name\":\"symmetry\",\"scope\":\"safety\",\"proof\":\"generated-lean\",\"preserved\":[\"V-safe\",\"CEX\"],\"detail\":{}}}]",
+        "[{{\"name\":\"symmetry\",\"scope\":\"{scope_json}\",\"proof\":\"generated-lean\",\"preserved\":{preserved_json},\"detail\":{}}}]",
         json_string(&a.group)
     );
     tlx_runtime::stats::set_json("optimizations", json);

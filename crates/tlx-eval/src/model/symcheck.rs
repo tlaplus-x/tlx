@@ -259,6 +259,17 @@ fn state_difference(
             return Ok(Some(format!("state constraint {} differs", expr_name(m, e))));
         }
     }
+    if !m.live.is_empty() {
+        for (i, sa) in m.live.state_atoms.iter().enumerate() {
+            if matches!(sa, liveness::StateAtom::Pred(_)) {
+                let a = m.live.eval_state_atom(&m.ip, i, &s.vals, s.level).map_err(|e| m.error(e))?;
+                let b = m.live.eval_state_atom(&m.ip, i, &ps.vals, ps.level).map_err(|e| m.error(e))?;
+                if a != b {
+                    return Ok(Some(format!("temporal state atom {i} differs")));
+                }
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -296,6 +307,14 @@ fn compare(
     if let Some(part) = state_difference(m, s, &ps, f, layouts, initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
+    let check_live_actions = !m.live.is_empty() && !m.live.action_atoms.is_empty();
+    if check_live_actions {
+        let stutter_s = m.live.action_bits(&m.ip, &s.vals, &s.vals, s.level).map_err(|e| m.error(e))?;
+        let stutter_ps = m.live.action_bits(&m.ip, &ps.vals, &ps.vals, ps.level).map_err(|e| m.error(e))?;
+        if stutter_s != stutter_ps {
+            return Ok(Some(Mismatch { part: "temporal action atom differs on stuttering step".into(), image: ps, edge: None }));
+        }
+    }
     let pts = ts.iter().map(|(t, a)| Ok((image(m, t, f, layouts)?, *a))).collect::<Result<Vec<_>, ModelError>>()?;
     let us = successors(m, &ps, edges)?;
     let actual: HashSet<_> = us.iter().map(|(u, _)| u.fp).collect();
@@ -320,6 +339,13 @@ fn compare(
         for (i, name) in m.action_prop_names.iter().enumerate() {
             if m.check_action_property(s, t, i)? != m.check_action_property(&ps, pt, i)? {
                 return Ok(Some(at_edge(format!("action property {name} differs ({action})"), t, pt)));
+            }
+        }
+        if check_live_actions {
+            let act_s = m.live.action_bits(&m.ip, &s.vals, &t.vals, s.level).map_err(|e| m.error(e))?;
+            let act_ps = m.live.action_bits(&m.ip, &ps.vals, &pt.vals, ps.level).map_err(|e| m.error(e))?;
+            if act_s != act_ps {
+                return Ok(Some(at_edge(format!("temporal action atom differs ({action})"), t, pt)));
             }
         }
         if !actual.contains(&pt.fp) {
@@ -571,4 +597,57 @@ pub fn probe_movement_with_layout(
     let mut visitor = MovementVisitor { started: std::time::Instant::now(), fast, group_layouts, bounds, moved, edge_count: 0 };
     probe::bfs(model, FpMode::Plain, &mut visitor)?;
     Ok(visitor.moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(spec: &str, cfg: &str) -> InterpModel {
+        let dir = tlx_testkit::TempDir::with_spec("symcheck-temporal", spec, cfg);
+        let prog = tlx_sema::Program::load(&dir.join("Spec.tla"), &[]).unwrap();
+        let ip = Interp::new(prog, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
+        InterpModel::new(ip).unwrap()
+    }
+
+    fn p1_p2_swap() -> Vec<Perm> {
+        let mv = |s: &str| tlx_value::SymAtom::Model(tlx_value::Sym::new(s));
+        vec![HashMap::from([
+            (mv("p1"), Value::ModelValue(tlx_value::Sym::new("p2"))),
+            (mv("p2"), Value::ModelValue(tlx_value::Sym::new("p1"))),
+        ])]
+    }
+
+    #[test]
+    fn detects_asymmetric_temporal_state_and_action_atoms() {
+        let base = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANTS Proc, p1
+VARIABLE pc
+Init == pc = [p \in Proc |-> 0]
+Step(p) == pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1]
+Next == (\E p \in Proc : Step(p)) \/ UNCHANGED pc
+SymLive == []<>(\E p \in Proc : pc[p] = 1)
+AsymState == []<>(pc[p1] = 1)
+AsymAction == []<>(<<Step(p1)>>_pc)
+====
+"#;
+        let cfg = |prop: &str| {
+            format!("CONSTANTS\n  Proc = {{p1, p2}}\n  p1 = p1\nINIT Init\nNEXT Next\nPROPERTY {prop}\nCHECK_DEADLOCK FALSE\n")
+        };
+
+        let sym = load(base, &cfg("SymLive"));
+        let r = check_perms(&sym, p1_p2_swap(), &Bounds::default()).unwrap();
+        assert!(r.witness.is_none(), "symmetric temporal property must pass symcheck");
+
+        let asym_state = load(base, &cfg("AsymState"));
+        let r = check_perms(&asym_state, p1_p2_swap(), &Bounds::default()).unwrap();
+        let w = r.witness.expect("asymmetric temporal state atom must be flagged");
+        assert!(w.part.contains("temporal state atom"), "{}", w.part);
+
+        let asym_act = load(base, &cfg("AsymAction"));
+        let r = check_perms(&asym_act, p1_p2_swap(), &Bounds::default()).unwrap();
+        let w = r.witness.expect("asymmetric temporal action atom must be flagged");
+        assert!(w.part.contains("temporal action atom"), "{}", w.part);
+    }
 }

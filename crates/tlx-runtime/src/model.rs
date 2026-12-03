@@ -692,6 +692,16 @@ pub trait Model: Sync {
 
     /// TLC-style rendering of a state (`/\ x = 1` lines).
     fn render(&self, s: &Self::State) -> String;
+
+    /// Whether concrete states `a` and `b` are equal (distinct from
+    /// `fingerprint(a) == fingerprint(b)`, which collides across a symmetry
+    /// orbit or `VIEW` equivalence class).
+    ///
+    /// Used by quotient liveness lasso unrolling (`liveness::recorded`) to
+    /// detect exact concrete cycle closure under `coarse_fingerprint()`.
+    fn state_eq(&self, a: &Self::State, b: &Self::State) -> bool {
+        self.fingerprint(a) == self.fingerprint(b) && self.render(a) == self.render(b)
+    }
 }
 
 /// Whether the step `s -> t` of `m` stays in the model: `t` satisfies the

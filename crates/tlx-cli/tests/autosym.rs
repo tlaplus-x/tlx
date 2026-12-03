@@ -84,14 +84,24 @@ fn refused_symmetry_keeps_tlc_trace_length() {
 
 #[test]
 fn temporal_properties_and_output_keep_the_full_search() {
+    // Symmetric temporal properties are now certified (`GeneratedTemporalSymmetry`)
+    // and reduced in default mode; asymmetric temporal properties and side-effecting
+    // output (`PrintT`) remain unreduced.
     let live = "PROPERTY Live\n";
-    let body = format!("{SYMMETRIC}\nLive == <>(\\A p \\in Proc : pc[p] >= 0)");
-    let live_dir = spec(&body, live);
-    let r = tlx_testkit::tlx_default!().args(["check", "Spec.tla", "-stats"]).dir(&live_dir).timeout(Duration::from_secs(60)).run();
+    let sym_body = format!("{SYMMETRIC}\nLive == <>(\\A p \\in Proc : pc[p] >= 0)");
+    let sym_dir = spec(&sym_body, live);
+    let r = tlx_testkit::tlx_default!().args(["check", "Spec.tla", "-stats"]).dir(&sym_dir).timeout(Duration::from_secs(60)).run();
+    assert_eq!(r.code, 0, "{}", r.text());
+    assert!(r.stdout.contains("safety and liveness checks"), "{}", r.text());
+    assert!(r.stdout.contains("10 distinct states found, 0 states left on queue (symmetry-reduced)."), "{}", r.text());
+
+    let asym_body = format!("{SYMMETRIC}\nLive == <>(pc[CHOOSE p \\in Proc : TRUE] >= 0)");
+    let asym_dir = spec(&asym_body, live);
+    let r = tlx_testkit::tlx_default!().args(["check", "Spec.tla", "-stats"]).dir(&asym_dir).timeout(Duration::from_secs(60)).run();
     assert_eq!(r.code, 0, "{}", r.text());
     assert!(r.stdout.contains("Optimizations: none applicable."), "{}", r.text());
-    assert!(r.text().contains("not applied: temporal properties are checked"), "{}", r.text());
     assert!(r.stdout.contains("27 distinct states found, 0 states left on queue."), "{}", r.text());
+
     let printing = SYMMETRIC.replace("Next == ", "Next == PrintT(1) /\\ ");
     let r = run(&printing, "", &["-stats"], &[]);
     assert_eq!(r.code, 0, "{}", r.text());

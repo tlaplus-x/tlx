@@ -26,9 +26,18 @@ impl<'a> Analyzer<'a> {
             ExprKind::Num(_) => Sh::plain_int(),
             ExprKind::Decimal(_) | ExprKind::Bool(_) => Sh::plain(),
             ExprKind::Str(s) => self.str_lit(s, e.span),
-            // Synthesized only by a certified normalization; no automatic
-            // symmetry candidate is derived from it.
-            ExprKind::CfgLiteral(_) => Sh::any(ALL),
+            // Synthesized by certified normalization or temporal atom reification:
+            // record any moved atoms as pinned values so non-equivariant atoms fail early.
+            ExprKind::CfgLiteral(v) => match crate::interp::cfg_value(v) {
+                Ok(val) => {
+                    let name = val.to_string();
+                    self.atom(AtomKey::CfgLit(val.clone()), &val, &name, e.span)
+                }
+                Err(_) => {
+                    self.breaker(ALL, "cfg literal", e.span);
+                    Sh::any(ALL)
+                }
+            },
             ExprKind::Var(v) => self.vars[v.idx()].clone(),
             ExprKind::InstVar { subst, .. } => self.expr(subst),
             ExprKind::Const(c) => self.constant(*c, e.span),
@@ -385,8 +394,8 @@ impl<'a> Analyzer<'a> {
                 return Sh::any(ALL);
             }
         };
-        if sh.mask() != 0 && self.atom_keys.insert(key) {
-            let at = matches!(key, AtomKey::StrLit(_)).then_some(span);
+        if sh.mask() != 0 && self.atom_keys.insert(key.clone()) {
+            let at = matches!(key, AtomKey::StrLit(_) | AtomKey::CfgLit(_)).then_some(span);
             self.atoms.push(Atom { value: v.clone(), layout, name: name.to_string(), at });
         }
         sh
