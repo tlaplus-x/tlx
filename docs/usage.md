@@ -961,7 +961,7 @@ line by line usually work unchanged. Differences:
 
 ### 10.2 `-tool` output
 
-As in TLC's `-tool`, every message is wrapped in
+As in TLC's `-tool`, every message written to `stdout` is wrapped in
 
 ```
 @!@!@STARTMSG 2193:0 @!@!@
@@ -972,8 +972,43 @@ Model checking completed. No error has been found.
 
 The number is TLC's message number (`tlc2.output.EC`, e.g. 2110 invariant violated, 2114 deadlock,
 2217 counterexample state); the class is 0 normal / 1 error / 3 warning / 4 state. Under `-tool`
-durations are printed in milliseconds and messages such as `Starting SANY...` are added. The
-output has not been verified with the TLA+ Toolbox or the VS Code extension.
+durations are printed in milliseconds and messages such as `Starting SANY...` are added.
+
+`stdout` carries **only** closed frames: nothing outside a
+`@!@!@STARTMSG <code>:<class> @!@!@` ... `@!@!@ENDMSG <code> @!@!@` block is written, and a message
+body may contain a nested frame (the code of an exception inside an error message). Everything else
+goes to `stderr`: the `compile:` log ([section 5.2](#52-the-compile-log)), `Print` / `PrintT`
+output, parse and semantic diagnostics as `file:line:col: message`, and `.cfg` syntax errors as
+`cfg: L:C: message` (the line and column right after the file name). The stream contract is tested
+end to end in `crates/tlx-cli/tests/output.rs` and is exercised by `scripts/spectest.py`.
+
+The main message codes `tlx` emits:
+
+| Code | Class | Message |
+|---|---|---|
+| 2262 | 0 | version line (`tlx version ...`) |
+| 2187 / 2188 | 0 | search mode: breadth-first / random simulation |
+| 2220 / 2219 | 0 | `Starting SANY...` / `SANY finished.` |
+| 9100 | 0 | `tlx`-specific `Optimizations:` line (not a TLC code) |
+| 2185 | 0 | `Starting...` |
+| 2189 / 2190 / 2191 | 0 | computing initial states and their statistics |
+| 2212 / 2192 / 2267 | 0 | implied-temporal branches, and the start and end of the temporal check |
+| 2200 | 0 | progress report |
+| 2193 | 0 | `Model checking completed. No error has been found.` |
+| 2110 / 2112 / 2114 / 2116 | 1 | invariant / action property / deadlock / temporal property violated |
+| 2121 | 1 | `The behavior up to this point is:` |
+| 2264 | 1 | the header of a liveness counterexample |
+| 2217 / 2218 / 2122 | 4 | counterexample state, `Stuttering`, `Back to state` |
+| 2146 / 2272 | 1 | an `INVARIANT` that is not a state predicate / an action-level `PROPERTY` |
+| 2199 / 2194 / 2268 | 0 | generated/distinct statistics, search depth, average outdegree |
+| 2186 | 0 | `Finished in ...` |
+| 1000 | 0 / 1 | `tlx`-specific general messages and the parse/semantic analysis summary |
+
+Nesting and codes follow TLC's `tlc2.output.EC`, but the protocol is only tested against that
+framing. The TLA+ Toolbox and the `tlaplus.vscode-tlaplus` extension's built-in
+`Check Model with TLC` command run `java ... tlc2.TLC` directly rather than an external binary, so
+neither has been verified with `tlx`; [section 10.4](#104-editor-integration-vs-code-and-tool-consumers)
+shows the editor integration that does not need Java.
 
 ### 10.3 Exit codes
 
@@ -999,6 +1034,114 @@ Same as TLC (`EC.ExitStatus`):
 
 The error class (and therefore the exit code) of a failing run is tier 3 of the compatibility
 contract: tlx and TLC agree that it fails, not always on the code ([compat.md](compat.md) section 0).
+
+### 10.4 Editor integration (VS Code) and tool consumers
+
+The [TLA+ extension for VS Code](https://marketplace.visualstudio.com/items?itemName=tlaplus.vscode-tlaplus)
+(`tlaplus.vscode-tlaplus`) provides syntax highlighting, symbol navigation and PlusCal-to-TLA+
+translation. Its built-in `Check Model with TLC` command runs `java ... tlc2.TLC` itself and does not
+invoke `tlx`; run `tlx` from a VS Code task instead. The task needs no Java, and its
+`problemMatcher` turns the `file:line:col: message` diagnostics into inline problems.
+
+Save this as `.vscode/tasks.json` (the first task is the default build task, so
+`Ctrl+Shift+B` / `Cmd+Shift+B` checks the active file; `${file}` is the active `.tla` file):
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "tlx: check model",
+      "type": "shell",
+      "command": "tlx",
+      "args": ["check", "${file}", "-workers", "auto"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": [
+        {
+          "owner": "tlx",
+          "fileLocation": ["autoDetect", "${workspaceFolder}"],
+          "pattern": [
+            {
+              "regexp": "^([^:\\r\\n]+):(\\d+):(\\d+):\\s+(.+)$",
+              "file": 1,
+              "line": 2,
+              "column": 3,
+              "message": 4
+            }
+          ]
+        },
+        {
+          "owner": "tlx-config",
+          "fileLocation": ["autoDetect", "${workspaceFolder}"],
+          "pattern": [
+            {
+              "regexp": "^([^:\\r\\n]+):\\s+(\\d+):(\\d+):\\s+(.+)$",
+              "file": 1,
+              "line": 2,
+              "column": 3,
+              "message": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "tlx: parse (syntax only)",
+      "type": "shell",
+      "command": "tlx",
+      "args": ["parse", "${file}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [
+        {
+          "owner": "tlx",
+          "fileLocation": ["autoDetect", "${workspaceFolder}"],
+          "pattern": [
+            {
+              "regexp": "^([^:\\r\\n]+):(\\d+):(\\d+):\\s+(.+)$",
+              "file": 1,
+              "line": 2,
+              "column": 3,
+              "message": 4
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- Keep both regular expressions and the `fileLocation` value unchanged. The first pattern matches
+  the `.tla` parse and semantic diagnostics of `tlx check` and `tlx parse`; the second matches `.cfg`
+  syntax errors, which are printed as `cfg: L:C: message` (the line and column right after the file
+  name) and therefore do not match the first pattern.
+- `fileLocation` must be `autoDetect`, not `relative`, because the tasks pass `${file}` (an absolute
+  path) and `tlx` prints the three diagnostic families differently: `tlx check` reports `.tla`
+  problems relative to its working directory (the task's `cwd` is `${workspaceFolder}`), `tlx parse`
+  prints its path argument verbatim (absolute), and a `.cfg` problem carries the configuration's
+  path, which is absolute when the specification path is absolute. `autoDetect` first tries the
+  workspace-relative form and falls back to the absolute path as printed, so every problem resolves
+  to the real file. `crates/tlx-cli/tests/output.rs` runs exactly these patterns, with `${file}`
+  style absolute paths, against the actual `stderr` output and checks the resolved file.
+- The `tlx parse` task resolves no modules and reads no configuration: it is a fast syntax-only
+  check, while `tlx check` parses, analyzes, binds the configuration and searches the model.
+- The extension and the task use the same files; no further configuration is needed.
+
+For scripts, CI bots and coding agents, prefer `tlx`'s structured output over scraping the human
+report:
+
+- With `-tool`, `stdout` is a stream of `@!@!@STARTMSG <code>:<class> @!@!@` / body /
+  `@!@!@ENDMSG <code> @!@!@` frames and nothing else ([section 10.2](#102--tool-output)); class 1 is
+  an error and class 4 a state of a counterexample. The `compile:` log, `Print`/`PrintT` output and
+  `file:line:col: message` diagnostics are on `stderr`.
+- `-dumpTrace json trace.json` writes TLC's `CounterExample` value as JSON for a safety or liveness
+  violation ([section 9.2](#92--dumptrace)).
+- `-stats json=stats.json` writes one JSON object with the time and work breakdown of the run (or to
+  `stderr` without `=FILE`); [configuration.md](configuration.md) specifies the fields under
+  `-stats`.
+- The exit code is TLC's ([section 10.3](#103-exit-codes)); progress and statistics lines are for
+  people and may change, so do not parse them.
 
 ---
 

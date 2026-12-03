@@ -8,17 +8,6 @@ fn run(args: &[&str]) -> (String, i32) {
     (out.stdout, out.code)
 }
 
-/// The codes and classes of the `-tool` messages, in order.
-fn messages(out: &str) -> Vec<(u32, u32)> {
-    out.lines()
-        .filter_map(|l| l.strip_prefix("@!@!@STARTMSG ")?.strip_suffix(" @!@!@"))
-        .map(|m| {
-            let (c, k) = m.split_once(':').unwrap();
-            (c.parse().unwrap(), k.parse().unwrap())
-        })
-        .collect()
-}
-
 #[test]
 fn initial_liveness_error_is_not_replaced_by_diagnostic_replay() {
     // D-27: TLC's diagnostic doInit(true) reuses its fingerprint set,
@@ -47,7 +36,7 @@ fn tool_invariant_violation() {
     let mut want = vec![(2262, 0), (2187, 0), (2220, 0), (2219, 0), (2185, 0), (2189, 0), (2190, 0), (2110, 1), (2121, 1)];
     want.extend([(2217, 4); 7]);
     want.extend([(2200, 0), (2199, 0), (2194, 0), (2186, 0)]);
-    assert_eq!(messages(&out), want, "{out}");
+    assert_eq!(frames(&out), want, "{out}");
     // Every message is closed.
     assert_eq!(out.matches("@!@!@STARTMSG").count(), out.matches("@!@!@ENDMSG").count());
     assert!(out.contains("@!@!@STARTMSG 2110:1 @!@!@\nInvariant Inv is violated.\n@!@!@ENDMSG 2110 @!@!@\n"), "{out}");
@@ -61,11 +50,11 @@ fn tool_liveness_violation() {
     // A lasso closed by "Back to state" and a stuttering one.
     let (out, code) = run(&["S1.tla", "-tool", "-simulate", "num=5", "-depth", "20", "-seed", "1"]);
     assert_eq!(code, 13);
-    let m = messages(&out);
+    let m = frames(&out);
     assert!(m.contains(&(2116, 1)) && m.contains(&(2264, 1)) && m.contains(&(2122, 4)), "{out}");
     assert!(out.contains("Back to state: <Next line 6, col 12 to line 6, col 26 of module S1>\n\n@!@!@ENDMSG 2122 @!@!@"), "{out}");
     let (out, _) = run(&["L1.tla", "-tool"]);
-    let m = messages(&out);
+    let m = frames(&out);
     for c in [(2200, 0), (2192, 0), (2116, 1), (2264, 1), (2218, 4), (2267, 0)] {
         assert!(m.contains(&c), "{c:?} missing: {out}");
     }
@@ -571,4 +560,337 @@ fn postcondition_reads_worker_0_registers() {
         let (out, code) = run_env(&[&["G3.tla", "-simulate", "num=4", "-depth", "40"][..], extra].concat(), env);
         assert_eq!(code, 0, "{extra:?} {env:?} {out}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// `-tool` frame completeness and the VS Code `problemMatcher` contract.
+
+/// The `.tla` pattern documented in [docs/usage.md](../../../docs/usage.md)
+/// (§10.4) for VS Code: `file`, `line`, `column` and `message` captures of
+/// `file:line:col: message` parse and semantic diagnostics.
+const PROBLEM_MATCHER: &str = r"^([^:\r\n]+):(\d+):(\d+):\s+(.+)$";
+
+/// The same pattern as it appears in the JSON `tasks.json` snippet, where
+/// backslashes are doubled.
+const PROBLEM_MATCHER_JSON: &str = r"^([^:\\r\\n]+):(\\d+):(\\d+):\\s+(.+)$";
+
+/// The second documented pattern: a `.cfg` syntax error is
+/// `cfg: line L, col C: message`, which the `.tla` pattern above cannot
+/// match (it requires the line number right after the file's colon).
+const CFG_PROBLEM_MATCHER: &str = r"^([^:\r\n]+):\s+(\d+):(\d+):\s+(.+)$";
+
+/// `CFG_PROBLEM_MATCHER` as it appears in the JSON snippet.
+const CFG_PROBLEM_MATCHER_JSON: &str = r"^([^:\\r\\n]+):\\s+(\\d+):(\\d+):\\s+(.+)$";
+
+/// The documented `fileLocation` of all three matchers: `tlx check` prints
+/// `.tla` diagnostics relative to its working directory, while `tlx parse`
+/// and `.cfg` diagnostics are printed as absolute names, so the matcher must
+/// resolve both (the JSON snippet spells it this way).
+const FILE_LOCATION_JSON: &str = r#""fileLocation": ["autoDetect", "${workspaceFolder}"]"#;
+
+/// The captures `(file, line, column, message)` of one of the two documented
+/// `problemMatcher` patterns; `None` when `line` does not match. They differ
+/// only in whether whitespace follows the file's colon (`separated`), so this
+/// single translation covers both. (The test crate has no regular-expression
+/// dependency.)
+fn editor_match(line: &str, separated: bool) -> Option<(&str, u32, u32, &str)> {
+    let file_end = line.find([':', '\r', '\n'])?;
+    if file_end == 0 {
+        return None;
+    }
+    let file = &line[..file_end];
+    let rest = line[file_end..].strip_prefix(':')?;
+    /// `\d+` at the start of `s`, and the rest.
+    fn digit(s: &str) -> Option<(u32, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].parse().ok()?, &s[end..]))
+    }
+    let rest = if separated {
+        let at = rest.find(|c: char| !c.is_whitespace())?;
+        if at == 0 {
+            return None;
+        }
+        &rest[at..]
+    } else {
+        rest
+    };
+    let (number, rest) = digit(rest)?;
+    let (column, rest) = digit(rest.strip_prefix(':')?)?;
+    let rest = rest.strip_prefix(':')?;
+    // `\s+(.+)`: at least one space before a non-empty message.
+    let at = rest.find(|c: char| !c.is_whitespace())?;
+    if at == 0 {
+        return None;
+    }
+    let message = &rest[at..];
+    if message.is_empty() || message.contains(['\r', '\n']) {
+        return None;
+    }
+    Some((file, number, column, message))
+}
+
+/// The `(code, class)` of every top-level `-tool` frame of `out`, checking
+/// that the stream is exactly a sequence of closed frames:
+///
+/// ```text
+/// @!@!@STARTMSG <code>:<class> @!@!@
+/// <body>
+/// @!@!@ENDMSG <code> @!@!@
+/// ```
+///
+/// A body may contain nested frames (TLC's error code of an exception inside
+/// another message, `out::nested`), which close with their own code and use
+/// class 0. Any byte outside a frame fails the assertion.
+fn frames(out: &str) -> Vec<(u32, u32)> {
+    const START: &str = "@!@!@STARTMSG ";
+    const END: &str = "@!@!@ENDMSG ";
+
+    /// `<code>:<class> @!@!@\n` after a `STARTMSG`: its code, class and length.
+    fn open(rest: &str) -> ((u32, u32), usize) {
+        let (head, _) = rest.split_once(" @!@!@\n").unwrap_or_else(|| panic!("unterminated STARTMSG header in {rest:?}"));
+        let (code, class) = head.split_once(':').unwrap_or_else(|| panic!("malformed STARTMSG code {head:?}"));
+        let parsed = (
+            code.parse().unwrap_or_else(|_| panic!("bad message code {head:?}")),
+            class.parse().unwrap_or_else(|_| panic!("bad message class {head:?}")),
+        );
+        (parsed, head.len() + " @!@!@\n".len())
+    }
+
+    /// `<code> @!@!@` after an `ENDMSG`: its code and length.
+    fn close(rest: &str) -> (u32, usize) {
+        let (head, _) = rest.split_once(" @!@!@").unwrap_or_else(|| panic!("unterminated ENDMSG in {rest:?}"));
+        (head.parse().unwrap_or_else(|_| panic!("bad ENDMSG code {head:?}")), head.len() + " @!@!@".len())
+    }
+
+    let mut top = Vec::new();
+    let mut pos = 0;
+    while pos < out.len() {
+        let rest = &out[pos..];
+        let header = rest.strip_prefix(START).unwrap_or_else(|| panic!("unframed stdout at byte {pos}: {:?}", &rest[..rest.len().min(80)]));
+        let ((code, class), used) = open(header);
+        pos += START.len() + used;
+        top.push((code, class));
+        let mut stack = vec![code];
+        loop {
+            let rest = &out[pos..];
+            let (at, starts) = match (rest.find(START), rest.find(END)) {
+                (Some(s), Some(e)) => (s.min(e), s < e),
+                (Some(s), None) => (s, true),
+                (None, Some(e)) => (e, false),
+                (None, None) => panic!("unterminated message {code} at byte {pos}: {:?}", &rest[..rest.len().min(80)]),
+            };
+            pos += at;
+            let rest = &out[pos..];
+            if starts {
+                let header = rest.strip_prefix(START).unwrap();
+                let ((nested, nested_class), used) = open(header);
+                assert_eq!(nested_class, 0, "a message nested in {code} uses class 0 (out::nested)");
+                pos += START.len() + used;
+                stack.push(nested);
+            } else {
+                let (closing, used) = close(rest.strip_prefix(END).unwrap());
+                pos += END.len() + used;
+                let opened = stack.pop().unwrap();
+                assert_eq!(closing, opened, "ENDMSG {closing} closes message {opened}");
+                if stack.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(out[pos..].chars().next(), Some('\n'), "message {code} is not terminated by a newline");
+        pos += 1;
+    }
+    top
+}
+
+/// The body of the top-level frame `(code, class)` of a `-tool` stream (a
+/// body without nested frames, as the configuration-level errors are).
+fn frame_body(out: &str, code: u32, class: u32) -> &str {
+    let start = format!("@!@!@STARTMSG {code}:{class} @!@!@\n");
+    let begin = out.find(&start).unwrap_or_else(|| panic!("no {code}:{class} message in {out}")) + start.len();
+    let end = format!("\n@!@!@ENDMSG {code} @!@!@\n");
+    let len = out[begin..].find(&end).unwrap_or_else(|| panic!("unclosed {code}:{class} message in {out}"));
+    &out[begin..begin + len]
+}
+
+#[test]
+fn tool_stdout_is_only_closed_frames() {
+    // Success, an invariant violation, a liveness violation, and both
+    // configuration-level errors: every byte of stdout is a closed frame and
+    // the outcome's own message is there.
+    let cases: &[(&[&str], i32, (u32, u32))] = &[
+        (&["T2.tla", "-tool"], 0, (2193, 0)),
+        (&["T4.tla", "-tool"], 12, (2110, 1)),
+        (&["L1.tla", "-tool"], 13, (2116, 1)),
+        (&["E2.tla", "-tool"], 76, (2146, 1)),
+        (&["E3.tla", "-tool"], 151, (2272, 1)),
+    ];
+    for &(args, code, message) in cases {
+        let (out, got) = run(args);
+        assert_eq!(got, code, "{args:?}: {out}");
+        let top = frames(&out);
+        assert!(top.contains(&message), "{args:?}: {message:?} missing from {top:?}\n{out}");
+        assert!(out.ends_with("@!@!@\n"), "{args:?}: the stream ends inside a frame:\n{out}");
+    }
+    // `-coverage`: the periodic and final reports share `Table::render`,
+    // which emits one framed message per line (`out::format`), so the whole
+    // table stays inside frames. The final report exercises that renderer.
+    let (out, code) = run(&["T2.tla", "-tool", "-coverage", "0"]);
+    assert_eq!(code, 0, "{out}");
+    let top = frames(&out);
+    for message in [(2201, 0), (2773, 0), (2772, 0), (2202, 0)] {
+        assert!(top.contains(&message), "{message:?} missing from {top:?}\n{out}");
+    }
+}
+
+#[test]
+fn tool_trace_note_is_a_framed_message() {
+    // A VIEW run whose trace cannot be reconstructed: the note that limits
+    // the behavior is a `1000:0` message, not an unframed stdout line.
+    let dir = tlx_testkit::TempDir::new("output-trace-note");
+    std::fs::write(dir.join("ViewCounterGuard.tla"), include_str!("fixtures/view-counter-guard/ViewCounterGuard.tla")).unwrap();
+    std::fs::write(dir.join("ViewCounterGuard.cfg"), include_str!("fixtures/view-counter-guard/ViewCounterGuard.cfg")).unwrap();
+    let out = tlx_testkit::tlx_default!().args(["check", "ViewCounterGuard.tla", "-interp", "-tool"]).dir(&dir).run();
+    assert_eq!(out.code, 12, "{}", out.text());
+    let top = frames(&out.stdout);
+    assert!(top.contains(&(1000, 0)), "{top:?}\n{}", out.stdout);
+    let note = frame_body(&out.stdout, 1000, 0);
+    assert!(
+        note.starts_with("trace cannot be reconstructed: Next depends on run-time counters (TLCGet/TLCSet/Random) under VIEW"),
+        "{note:?}"
+    );
+    // The plain run prints the note text unchanged (one line, no prefix).
+    let plain = tlx_testkit::tlx_default!().args(["check", "ViewCounterGuard.tla", "-interp"]).dir(&dir).run();
+    assert_eq!(plain.code, 12, "{}", plain.text());
+    assert!(plain.stdout.contains(&format!("\n{note}\n")), "{}", plain.stdout);
+    assert!(!plain.stdout.contains("@!@!@"), "{}", plain.stdout);
+}
+
+#[test]
+fn cfg_level_errors_keep_plain_output_and_use_tlcs_codes() {
+    for (spec, exit, code) in [("E2.tla", 76, 2146), ("E3.tla", 151, 2272)] {
+        let (tool, got) = run(&[spec, "-tool"]);
+        assert_eq!(got, exit, "{spec}: {tool}");
+        let top = frames(&tool);
+        assert!(top.contains(&(code, 1)), "{spec}: {top:?}\n{tool}");
+        // Plain mode prints exactly the text the frame wraps: `out::error`
+        // keeps the old `println!("Error: ...")` bytes.
+        let body = frame_body(&tool, code, 1);
+        let (plain, got) = run(&[spec]);
+        assert_eq!(got, exit, "{spec}: {plain}");
+        assert!(plain.ends_with(&format!("Error: {body}\n")), "{spec}: {plain:?}\nbody: {body:?}");
+        assert!(!plain.contains("@!@!@"), "{spec}: {plain}");
+    }
+}
+
+/// VS Code's `fileLocation: ["autoDetect", "${workspaceFolder}"]` resolution
+/// (`getResource`): the workspace-joined candidate when that file exists,
+/// otherwise the captured path itself. (Node's `path.join` concatenates the
+/// workspace prefix even for an absolute name; Rust's `Path::join` would
+/// discard the prefix, so concatenate explicitly.)
+fn matched_problem_path(captured: &str, workspace: &std::path::Path) -> std::path::PathBuf {
+    let joined = std::path::PathBuf::from(format!("{}/{}", workspace.display(), captured));
+    if joined.exists() {
+        joined
+    } else {
+        std::path::PathBuf::from(captured)
+    }
+}
+
+#[test]
+fn vscode_problem_matchers_match_check_and_parse_diagnostics() {
+    let usage = include_str!("../../../docs/usage.md");
+    assert!(usage.contains(PROBLEM_MATCHER_JSON), "docs/usage.md §10.4 must document the `.tla` problemMatcher pattern");
+    assert!(usage.contains(CFG_PROBLEM_MATCHER_JSON), "docs/usage.md §10.4 must document the `.cfg` problemMatcher pattern");
+    assert_eq!(usage.matches(FILE_LOCATION_JSON).count(), 3, "all three documented matchers must resolve task file paths with autoDetect");
+
+    // The files live in a subdirectory, as in a real workspace; the runs pass
+    // the absolute `${file}` paths a VS Code task passes and run from the
+    // workspace folder (`options.cwd`).
+    let workspace = tlx_testkit::TempDir::new("output-diagnostics");
+    let spec_dir = workspace.join("spec");
+    std::fs::create_dir(&spec_dir).unwrap();
+    let broken = spec_dir.join("Broken.tla");
+    let sema = spec_dir.join("Sema.tla");
+    let ok = spec_dir.join("Ok.tla");
+    let ok_cfg = spec_dir.join("Ok.cfg");
+    std::fs::write(&broken, "---- MODULE Broken ----\nValue == (1\n====\n").unwrap();
+    std::fs::write(&sema, "---- MODULE Sema ----\nEXTENDS Naturals\nFoo == Undefined\n====\n").unwrap();
+    std::fs::write(&ok, "---- MODULE Ok ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n").unwrap();
+    std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nBOGUS LINE\n").unwrap();
+    let run = |args: &[&str]| tlx_testkit::tlx!().args(args).dir(&workspace).run();
+    let resolves_to = |captured: &str, want: &std::path::Path| {
+        let got = matched_problem_path(captured, &workspace);
+        assert_eq!(
+            std::fs::canonicalize(&got).unwrap_or_else(|e| panic!("{captured:?} resolved to {got:?}: {e}")),
+            std::fs::canonicalize(want).unwrap(),
+            "{captured:?} did not resolve to {want:?}"
+        );
+    };
+
+    // `tlx parse ${file}`: the syntax error names the absolute path it was
+    // given, so the matcher must fall back to the absolute form.
+    let out = run(&["parse", broken.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.text());
+    assert!(out.stdout.is_empty(), "{}", out.text());
+    let line = diagnostic_line(&out.stderr, false);
+    let (file, line_no, column, message) = editor_match(line, false).unwrap();
+    assert!(std::path::Path::new(file).is_absolute(), "tlx parse prints its argument verbatim: {line:?}");
+    assert_eq!((line_no, column), (2, 1), "{line:?}");
+    assert!(message.starts_with("syntax error"), "{line:?}");
+    resolves_to(file, &broken);
+    // Negative control for the previous `relative` setting: joining the
+    // workspace prefix onto the absolute name points at no file, so only the
+    // autoDetect fallback resolves this diagnostic (HARNESS-11).
+    let joined_only = std::path::PathBuf::from(format!("{}/{}", workspace.display(), file));
+    assert!(!joined_only.exists(), "an absolute `tlx parse` path must not resolve under the workspace prefix: {joined_only:?}");
+    assert!(editor_match(line, true).is_none(), "the `.cfg` pattern must not match a `.tla` diagnostic: {line:?}");
+
+    // `tlx check ${file}` on a syntax error: `2220` then the `1000:1` summary
+    // on stdout, and the `.tla` diagnostic relative to the working directory.
+    let out = run(&["check", broken.to_str().unwrap(), "-tool"]);
+    assert_eq!(out.code, 150, "{}", out.text());
+    let top = frames(&out.stdout);
+    assert!(top.contains(&(2220, 0)), "{top:?}\n{}", out.stdout);
+    assert_eq!(top.last(), Some(&(1000, 1)), "{top:?}\n{}", out.stdout);
+    let line = diagnostic_line(&out.stderr, false);
+    let (file, line_no, _, _) = editor_match(line, false).unwrap();
+    assert!(!std::path::Path::new(file).is_absolute(), "tlx check names a file under its cwd relatively: {line:?}");
+    assert_eq!(line_no, 2, "{line:?}");
+    resolves_to(file, &broken);
+
+    // A semantic error from `tlx check`, same relative form.
+    let out = run(&["check", sema.to_str().unwrap(), "-tool"]);
+    assert_eq!(out.code, 150, "{}", out.text());
+    assert_eq!(frames(&out.stdout).last(), Some(&(1000, 1)), "{}", out.stdout);
+    let line = diagnostic_line(&out.stderr, false);
+    let (file, line_no, column, message) = editor_match(line, false).unwrap();
+    assert_eq!((line_no, column), (3, 8), "{line:?}");
+    assert!(message.contains("Unknown operator"), "{line:?}");
+    resolves_to(file, &sema);
+
+    // A `.cfg` syntax error: `cfg: L:C: message`, absolute for an absolute
+    // spec path and matched by the second documented pattern.
+    let out = run(&["check", ok.to_str().unwrap(), "-tool"]);
+    assert_eq!(out.code, 150, "{}", out.text());
+    assert_eq!(frames(&out.stdout).last(), Some(&(1000, 1)), "{}", out.stdout);
+    let line = diagnostic_line(&out.stderr, true);
+    let (file, line_no, column, message) = editor_match(line, true).unwrap();
+    assert!(std::path::Path::new(file).is_absolute(), "a `.cfg` diagnostic carries the configuration path: {line:?}");
+    assert_eq!((line_no, column), (3, 1), "{line:?}");
+    assert!(message.contains("BOGUS"), "{line:?}");
+    resolves_to(file, &ok_cfg);
+    assert!(editor_match(line, false).is_none(), "the `.tla` pattern must not match a `.cfg` diagnostic: {line:?}");
+}
+
+/// The first stderr line matching the documented `.tla` pattern (or, with
+/// `cfg`, the `.cfg` pattern).
+fn diagnostic_line(err: &str, cfg: bool) -> &str {
+    err.lines().find(|line| editor_match(line, cfg).is_some()).unwrap_or_else(|| {
+        let pattern = if cfg { CFG_PROBLEM_MATCHER } else { PROBLEM_MATCHER };
+        panic!("no diagnostic matching {pattern} in {err:?}")
+    })
 }

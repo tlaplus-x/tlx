@@ -135,12 +135,15 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         return Err(ExitCode::from(EXIT_CONFIG_ERROR));
     }
     if let Some(e) = prog.check_cfg_levels(&cfg) {
-        println!("Error: {}", e.message());
-        let code = match e {
-            tlx_sema::CfgLevelError::Invariant(_) => EXIT_SAFETY_EVAL,
-            tlx_sema::CfgLevelError::Property(_) => EXIT_CONFIG_ERROR,
+        // TLC's own code for each kind (`EC.TLC_INVARIANT_VIOLATED_LEVEL`,
+        // `EC.TLC_LIVE_ACTION_LEVEL_FORMULA`); `out::error` frames it under
+        // `-tool` and prints the identical `Error: ...` line otherwise.
+        let (c, exit) = match &e {
+            tlx_sema::CfgLevelError::Invariant(_) => (code::TLC_INVARIANT_VIOLATED_LEVEL, EXIT_SAFETY_EVAL),
+            tlx_sema::CfgLevelError::Property(_) => (code::TLC_LIVE_ACTION_LEVEL_FORMULA, EXIT_CONFIG_ERROR),
         };
-        return Err(ExitCode::from(code));
+        out::error(c, e.message());
+        return Err(ExitCode::from(exit));
     }
     // ... and, last, whether the configuration says how to start and step
     // (SpecProcessor.processConfig; EC.TLC_CONFIG_MISSING_INIT/NEXT).

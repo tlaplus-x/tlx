@@ -82,6 +82,10 @@ pub mod code {
     pub const TLC_LIVE_FORMULA_STATE_LEVEL: u32 = 2255;
     /// A temporal property is trivially true.
     pub const TLC_LIVE_FORMULA_TAUTOLOGY: u32 = 2253;
+    /// An INVARIANT is not a state predicate (TLC's exit 76).
+    pub const TLC_INVARIANT_VIOLATED_LEVEL: u32 = 2146;
+    /// A PROPERTY is (or contains) an action-level formula (TLC's exit 151).
+    pub const TLC_LIVE_ACTION_LEVEL_FORMULA: u32 = 2272;
     pub const TLC_SANY_END: u32 = 2219;
     pub const TLC_SANY_START: u32 = 2220;
     pub const TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM: u32 = 2222;
