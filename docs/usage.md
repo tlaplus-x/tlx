@@ -11,7 +11,7 @@ Related documents: [configuration.md](configuration.md) lists every command-line
 limitations; [features.md](features.md) is the support matrix for options, `.cfg` keywords and
 modules; [design.md](design.md) describes the architecture.
 
-Contents: [1 Installation](#1-installation) · [2 First run](#2-first-run) ·
+Contents: [1 Installation](#1-installation) ([1.1](#11-continuous-integration-github-actions)) · [2 First run](#2-first-run) ·
 [3 Command line overview](#3-command-line-overview) · [4 Execution tiers](#4-execution-tiers) ·
 [5 Compiled mode](#5-compiled-mode--compile) · [6 Multiple workers, symmetry and state reductions](#6-multiple-workers-symmetry-and-state-reductions) ([6.1](#61-checking-a-symmetry-declaration)–[6.4](#64-certified-state-projections--optimize-and-tlx-optimize)) ·
 [7 Simulation and generation](#7-simulation-and-generation) ·
@@ -24,13 +24,44 @@ Contents: [1 Installation](#1-installation) · [2 First run](#2-first-run) ·
 
 ## 1. Installation
 
+tlx is distributed as a checksum-verified pre-built binary for macOS arm64 (Apple Silicon) and
+Linux x86_64 / arm64. A Rust toolchain is needed only to build from source or to compile from
+crates.io, and a Java runtime is never needed; [section 1.1](#11-continuous-integration-github-actions)
+installs the same binary in a GitHub Actions workflow.
+
 | Requirement | Used for |
 |---|---|
 | Rust toolchain through [rustup](https://rustup.rs) (`rust-toolchain.toml` pins 1.93.0 and rustup installs it on the first `cargo` command) | building tlx from source (not needed when downloading a pre-built release archive directly) |
 | A C compiler named `cc` (clang on macOS, gcc or clang on Linux; override with the environment variable `CC`) | building tlx from source (the tree-sitter grammar) and, at run time, compiling the generated C code of the compiled tier (without it the JIT code stays; with no JIT either, the default tier is the interpreter) |
 | Java (optional) | **not needed to run tlx**; only the test scripts that compare tlx with TLC or SANY use it, see [testing.md](testing.md) |
 
-Install a pre-built release binary with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
+**Shell installer (no Rust or Java).** The POSIX `sh` installer downloads the release archive for
+the current platform and verifies it against the published `SHA256SUMS` before installing:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh
+
+# pin the release and the destination directory:
+curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh -s -- --version v0.2.0 --dir ~/.local/bin
+```
+
+Without options the installer installs the latest release into `~/.local/bin`. `--dir` selects
+another directory, `--version` pins a release (`vX.Y.Z`, `X.Y.Z` or `latest`), and `--repo` /
+`--base-url` point at a mirror; `install.sh --help` lists them. Platform detection, archive
+download and `SHA256SUMS` verification happen in `scripts/install.sh`, and an existing binary is
+replaced atomically only after the new one passes `tlx check -h`. Unsupported platforms (Windows,
+macOS x86_64, musl Linux) are refused with exit code 2 before anything is downloaded.
+
+**Homebrew (macOS arm64 and Linux).** The formula is generated from the release `SHA256SUMS` and
+installs the same pre-built archive:
+
+```sh
+brew tap tlaplus-x/tlx https://github.com/tlaplus-x/tlx.git
+brew install tlaplus-x/tlx/tlx
+```
+
+**Rust / Cargo.** With a Rust toolchain, install the pre-built release binary with
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
 (pre-built archives for macOS arm64 and Linux x86_64 / arm64 are published on [GitHub Releases](https://github.com/tlaplus-x/tlx/releases)),
 or compile from [crates.io](https://crates.io/crates/tlx):
 
@@ -39,7 +70,7 @@ cargo binstall tlx                    # pre-built binary from GitHub Releases in
 cargo install tlx                     # compile from crates.io into ~/.cargo/bin/tlx
 ```
 
-Or build from a source checkout:
+**From a source checkout.**
 
 ```sh
 cargo build --release                 # binary: target/release/tlx
@@ -52,6 +83,42 @@ arm64 are tested (the generated library is a `.so` there). Windows is not suppor
 `tlx check -h` (also `-help`, `--help`) prints the complete option help to stdout and exits with 0.
 There is no `--version`: the version is the first line of every run (`tlx version 0.2.0`), and an
 invalid command line prints a one-line usage to stderr and exits with 2.
+
+### 1.1 Continuous integration (GitHub Actions)
+
+The repository root is also a composite GitHub Action, so a workflow installs the same
+checksum-verified binary without Java or Rust. This minimal workflow checks `Spec.tla` on every push
+and pull request:
+
+```yaml
+name: Check TLA+ model
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tlaplus-x/tlx@main
+        with:
+          version: v0.2.0
+      - run: tlx check Spec.tla -workers auto
+```
+
+The action appends its install directory (`${RUNNER_TEMP}/tlx-bin` by default, or `install-dir`)
+to `PATH`, so later steps run `tlx` directly. Release tags published after `v0.2.0` carry the
+action too: `uses: tlaplus-x/tlx@vX.Y.Z` installs exactly that release because the default
+`version: auto` follows the action ref, while `@main` or `@<sha>` installs the latest published
+release. Set `version` explicitly (`v0.2.0`, `0.2.0` or `latest`) to override that rule, and pin
+`uses:` to a release tag or a commit SHA for reproducible runs. A step
+with `id: setup` can read the absolute path and the installed version without the leading `v` from
+`${{ steps.setup.outputs.tlx-path }}` and `${{ steps.setup.outputs.version }}`. Runner support is
+the same as the binary's (macOS arm64 and Linux; Windows is not supported). Inputs reach the
+shell through `env:` and are never interpolated into the script; the checksum verification stays in
+`scripts/install.sh`.
 
 ---
 

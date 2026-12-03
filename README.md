@@ -89,8 +89,24 @@ supported. [docs/usage.md](docs/usage.md#1-installation) owns the installation r
   the default build can keep using the JIT.
 - Java is **not** needed to build or run tlx. Running TLC or SANY for comparison requires Java.
 
-Install a pre-built binary with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
-(macOS arm64, Linux x86_64 / arm64) or compile from [crates.io](https://crates.io/crates/tlx):
+Install a pre-built binary without a Rust toolchain (macOS arm64, Linux x86_64 / arm64); the
+installer verifies the published `SHA256SUMS`, and the same binary is available through Homebrew:
+
+```sh
+# install the latest release into ~/.local/bin:
+curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh
+
+# or install with Homebrew:
+brew tap tlaplus-x/tlx https://github.com/tlaplus-x/tlx.git
+brew install tlaplus-x/tlx/tlx
+```
+
+The [installation section](docs/usage.md#1-installation) covers the installer's `--version` and
+`--dir` options, the supported platforms, and the `PATH` reminder the installer prints when
+`~/.local/bin` is not on `PATH`.
+
+With a Rust toolchain, [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installs
+the same pre-built archive, or Cargo compiles from [crates.io](https://crates.io/crates/tlx):
 
 ```sh
 cargo binstall tlx   # pre-built binary from GitHub Releases
@@ -122,6 +138,12 @@ The depth of the complete state graph search is 3.
 
 To write your own first model, follow the [Counter walkthrough](docs/usage.md#2-first-run):
 a complete module and configuration, a passing run, and then a violated invariant.
+
+The same binary runs in CI and in editors without Java:
+[GitHub Actions](docs/usage.md#11-continuous-integration-github-actions) installs the
+checksum-verified release with `uses: tlaplus-x/tlx@main` and adds `tlx` to `PATH`, and
+[VS Code tasks](docs/usage.md#104-editor-integration-vs-code-and-tool-consumers) turn
+`tlx check` diagnostics into inline problems.
 
 ### A counterexample
 
