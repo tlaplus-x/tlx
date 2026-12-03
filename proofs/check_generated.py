@@ -34,7 +34,16 @@ SUPPORTED_NAMESPACES = (
     "GeneratedThresholdCounter",
     "GeneratedFieldSymmetry",
     "GeneratedThresholdSymmetry",
+    "GeneratedTemporalSymmetry",
+    "GeneratedTemporalSubgroupSymmetry",
 )
+# Namespaces emitted via `tlx-sema` library APIs that are not yet wired into
+# `tlx check` default runs; verified explicitly via file paths in tests and
+# removed once CLI temporal symmetry integration adds DEFAULT_CASES entries.
+SEMA_ONLY_NAMESPACES = frozenset({
+    "GeneratedTemporalSymmetry",
+    "GeneratedTemporalSubgroupSymmetry",
+})
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
 DEFAULT_CASES = (
@@ -323,12 +332,21 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     if namespace in {
         "GeneratedSymmetry", "GeneratedErasedSymmetry", "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
+        "GeneratedTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
     if namespace == "GeneratedChooseSymmetry":
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
-    if namespace == "GeneratedSubgroupSymmetry":
+    if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
+    if namespace in {"GeneratedTemporalSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
+        theorems |= {
+            "trace_projects",
+            "quotient_trace_lifts",
+            "temporal_optimization_correct",
+            "quotient_lasso_lifts",
+            "orbit_finite",
+        }
     if has_int_sorts:
         theorems |= {"sorts_valid"}
     if namespace in {"GeneratedErasedSymmetry", "GeneratedErasedEquivSymmetry"}:
@@ -517,6 +535,25 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
                 ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
             ] if namespace == "GeneratedThresholdSymmetry" else [
+                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded temporal quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded temporal quotient initialization"),
+                ("(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)", "(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ True", "dropped fairness taken label correspondence"),
+                ("∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "False ∧ ∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "discarded labeled temporal quotient steps"),
+                ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
+                ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
+            ] if namespace == "GeneratedTemporalSymmetry" else [
+                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
+                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+                ("| .inr i => ConstVal.toVal ops (consts[i])", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
+                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded temporal subgroup quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded temporal subgroup quotient initialization"),
+                ("(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)", "(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ True", "dropped fairness taken label correspondence"),
+                ("∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "False ∧ ∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "discarded labeled temporal subgroup quotient steps"),
+                ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
+                ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
+            ] if namespace == "GeneratedTemporalSubgroupSymmetry" else [
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
             ])
@@ -645,7 +682,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "corrupted varSort hiding an IntKey variable as anyKeyFree",
                 )
 
-            if namespace == "GeneratedSubgroupSymmetry":
+            if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
                 group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
                 sizes = [int(sz) for _, sz in re.findall(r"(?m)^  \| (\d+) => (\d+)$", gen_block.split("def groupSizes", 1)[1].split("abbrev VarId", 1)[0])]
                 if group_count >= 2:
@@ -931,7 +968,7 @@ def generate_default_certificates(tlx, workdir):
             raise RuntimeError(f"{namespace}: generated {cert} does not contain expected namespace TlxOptimization.{namespace}")
         covered.add(namespace)
         generated.append(cert)
-    missing = set(SUPPORTED_NAMESPACES) - covered
+    missing = set(SUPPORTED_NAMESPACES) - covered - SEMA_ONLY_NAMESPACES
     if missing:
         raise RuntimeError(f"default certificate suite does not cover namespaces: {sorted(missing)}")
     if not any("def defSubstAppliedCanonical" in cert.read_text() for cert in generated):

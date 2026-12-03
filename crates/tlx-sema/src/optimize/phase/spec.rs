@@ -227,6 +227,60 @@ impl OwnedCheckSpec {
     }
 }
 
+/// One individual weak (`WF_v(A)`) or strong (`SF_v(A)`) fairness obligation.
+#[derive(Clone, Copy, Debug)]
+pub struct TemporalFairness<'a> {
+    pub strong: bool,
+    /// Step predicate `<<A>>_sub` (`Fair::taken` action atom).
+    pub step: &'a Expr,
+    /// Optional explicit `ENABLED <<A>>_sub` state predicate when evaluated directly (`StateAtom::Pred`), if any.
+    pub enabled_pred: Option<&'a Expr>,
+}
+
+/// Temporal verification inputs alongside [`CheckSpec`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TemporalSpec<'a> {
+    /// State-level temporal atom predicates (`StateAtom::Pred` entries in `LiveSpec::state_atoms`).
+    pub state_atoms: &'a [Expr],
+    /// Step-level temporal atom predicates (`LiveSpec::action_atoms`).
+    pub action_atoms: &'a [Expr],
+    /// Individual weak/strong fairness obligations (`WF_v(A)` / `SF_v(A)`).
+    pub fairness: &'a [TemporalFairness<'a>],
+}
+
+/// Owned counterpart of [`TemporalFairness`] for normalized predicates.
+#[derive(Clone, Debug)]
+pub(in crate::optimize::phase) struct OwnedTemporalFairness {
+    pub strong: bool,
+    pub step: Expr,
+    pub enabled_pred: Option<Expr>,
+}
+
+/// Owned counterpart of [`TemporalSpec`] for normalized predicate vectors.
+#[derive(Clone, Debug, Default)]
+pub(in crate::optimize::phase) struct OwnedTemporalSpec {
+    pub state_atoms: Vec<Expr>,
+    pub action_atoms: Vec<Expr>,
+    pub fairness: Vec<OwnedTemporalFairness>,
+}
+
+impl<'a> TemporalSpec<'a> {
+    pub(in crate::optimize::phase) fn try_map(self, mut f: impl FnMut(&Expr) -> Option<Expr>) -> Option<OwnedTemporalSpec> {
+        let state_atoms = self.state_atoms.iter().map(&mut f).collect::<Option<Vec<_>>>()?;
+        let action_atoms = self.action_atoms.iter().map(&mut f).collect::<Option<Vec<_>>>()?;
+        let mut fairness = Vec::with_capacity(self.fairness.len());
+        for fair in self.fairness {
+            let step = f(fair.step)?;
+            let enabled_pred = match fair.enabled_pred {
+                Some(e) => Some(f(e)?),
+                None => None,
+            };
+            fairness.push(OwnedTemporalFairness { strong: fair.strong, step, enabled_pred });
+        }
+        Some(OwnedTemporalSpec { state_atoms, action_atoms, fairness })
+    }
+}
+
 /// Validate that `view` is a tuple of distinct retained state variables and
 /// return `(retained, omitted)` with `!omitted.is_empty()`. The tuple may use
 /// any variable order: the projection emits the retained slots in that same

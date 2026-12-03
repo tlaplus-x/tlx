@@ -287,6 +287,10 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
         (ExprKind::FnSet { domain: d1, range: r1 }, ExprKind::FnSet { domain: d2, range: r2 }) => {
             expr_alpha_eq_rec(d1, ap, d2, bp, map, budget) && expr_alpha_eq_rec(r1, ap, r2, bp, map, budget)
         }
+        (ExprKind::BoxAction { action: a1, sub: s1 }, ExprKind::BoxAction { action: a2, sub: s2 })
+        | (ExprKind::AngleAction { action: a1, sub: s1 }, ExprKind::AngleAction { action: a2, sub: s2 }) => {
+            expr_alpha_eq_rec(a1, ap, a2, bp, map, budget) && expr_alpha_eq_rec(s1, ap, s2, bp, map, budget)
+        }
         (ExprKind::If { cond: c1, then: t1, els: e1 }, ExprKind::If { cond: c2, then: t2, els: e2 }) => {
             expr_alpha_eq_rec(c1, ap, c2, bp, map, budget)
                 && expr_alpha_eq_rec(t1, ap, t2, bp, map, budget)
