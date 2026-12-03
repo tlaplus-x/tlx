@@ -13,7 +13,7 @@ pub(super) fn print_continued<T: Tier>(r: &Report<T::State>, saved_continued: Op
         match &cv.outcome {
             Outcome::InvariantViolated(name) if cv.in_init => {
                 if let Some(note) = &cv.trace_note {
-                    println!("{note}");
+                    out::info(code::GENERAL, note);
                 }
                 let state = match saved {
                     Some(s) => s.first().map(|(v, _)| view.show_values(0, v, None, None, None)).unwrap_or_default(),
@@ -246,7 +246,7 @@ fn trace<'a, T: Tier>(
         || matches!(r.outcome, Outcome::InitPropertyViolated(_));
     if state_only {
         if let Some(note) = &r.trace_note {
-            println!("{note}");
+            out::info(code::GENERAL, note);
         }
     } else {
         print_trace::<T>(&r.trace, saved_trace, r.trace_note.as_deref(), incomplete, view);
@@ -264,7 +264,7 @@ fn print_trace<T: Tier>(
     view: &live::TraceView<T::State>,
 ) {
     if let Some(note) = trace_note {
-        println!("{note}");
+        out::info(code::GENERAL, note);
     }
     let trace_len = saved_trace.map_or(steps.len(), |s| s.len());
     if trace_len > 0 {
