@@ -13,6 +13,7 @@
 pub mod autosym;
 mod checkpoint;
 pub mod liveness;
+mod liveness_reify;
 mod optimization;
 mod ordered;
 mod print_order;
@@ -40,7 +41,7 @@ use crate::error::{EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
 pub use checkpoint::{restore_strings, strings_snapshot, STRINGS_FILE};
-pub use optimization::ReducedProbe;
+pub use optimization::{ReducedProbe, SymmetryCertKind, SymmetryCertificate};
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 use spec::PropPart;
@@ -165,6 +166,10 @@ pub struct InterpModel {
     ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
     /// Optional Lean certificate emitted with the accepted projection.
     projection_certificate: Option<Arc<str>>,
+    /// Typed scope/family of the active symmetry certificate when one was
+    /// installed (`Temporal` / `TemporalSubgroup` authorize recorded
+    /// quotient-graph liveness in default mode).
+    symmetry_cert_kind: Option<SymmetryCertKind>,
     /// True when the active threshold-counter projection relies on mathematical
     /// natural-number semantics rather than proved-in-range machine arithmetic.
     mathematical_counter_arithmetic: bool,
@@ -541,6 +546,7 @@ impl InterpModel {
             view_projection: false,
             ordered_projection: None,
             projection_certificate: None,
+            symmetry_cert_kind: None,
             mathematical_counter_arithmetic: false,
             alias,
             postconditions,
@@ -632,6 +638,17 @@ impl InterpModel {
         !self.group.is_empty()
     }
 
+    /// Whether the active symmetry group was certified for temporal/liveness
+    /// checking via `TemporalSymCertificate`.
+    pub fn has_certified_temporal_symmetry(&self) -> bool {
+        !self.live.is_empty() && self.symmetry_cert_kind.is_some_and(SymmetryCertKind::is_temporal)
+    }
+
+    /// Typed scope/family of the installed symmetry certificate, if any.
+    pub fn symmetry_cert_kind(&self) -> Option<SymmetryCertKind> {
+        self.symmetry_cert_kind
+    }
+
     /// Reduce the search by the group the permutations `gens` generate, as
     /// by a declared SYMMETRY (the representative of each orbit is chosen
     /// in the same way). For a symmetry tlx applies without a declaration
@@ -650,6 +667,11 @@ impl InterpModel {
         layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
     ) -> EResult<()> {
         assert!(self.group.is_empty(), "apply_symmetry with a declared SYMMETRY");
+        // Under symmetry, split action masks and `next_steps` shortcuts are
+        // unsound because distinct concrete actions can reach the same orbit;
+        // clear them before creating the unreduced `Claim::plain` copy too.
+        self.live.action_masks = None;
+        self.live.next_steps.clear();
         let mut group = Group::from_generators(gens.clone())?;
         group.set_var_layouts(layouts);
         let var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
@@ -662,6 +684,7 @@ impl InterpModel {
         // Any prior projection-only certificate no longer covers the combined
         // reduction until the caller records the new composed certificate.
         self.projection_certificate = None;
+        self.symmetry_cert_kind = None;
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
         Ok(())
@@ -677,7 +700,7 @@ impl InterpModel {
         &mut self,
         factors: Vec<Vec<SymAtom>>,
         extra_gens: Vec<std::collections::HashMap<SymAtom, Value>>,
-        certificate: String,
+        certificate: SymmetryCertificate,
     ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
@@ -685,12 +708,15 @@ impl InterpModel {
         if self.state_projection || self.has_view() {
             return Err(EvalError::new("install_augmented_symmetry cannot be combined with a VIEW or state projection"));
         }
+        self.live.action_masks = None;
+        self.live.next_steps.clear();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
             Arc::new(Claim { plain, gens: extra_gens, var_layouts: None, every, seen: Default::default() })
         });
         self.group = symmetry::Group::from_factor_sets(factors)?;
+        self.symmetry_cert_kind = None;
         self.record_symmetry_certificate(certificate);
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
@@ -755,7 +781,10 @@ impl InterpModel {
         if !self.has_view_or_symmetry() {
             return false;
         }
-        if self.compatibility || !self.live.is_empty() || self.projection_certificate.is_none() {
+        if self.compatibility || self.projection_certificate.is_none() {
+            return true;
+        }
+        if !self.live.is_empty() && !self.has_certified_temporal_symmetry() {
             return true;
         }
         if self.has_view() {
@@ -767,10 +796,11 @@ impl InterpModel {
 
     /// Whether a search of a model of this spec records the liveness
     /// behavior graph (design.md §7.4): with temporal properties to check,
-    /// and without VIEW or SYMMETRY (whose liveness checking follows TLC's
-    /// algorithm on concrete states).
+    /// either without VIEW/SYMMETRY, or in default mode under a connected
+    /// `TemporalSymCertificate`. Uncertified VIEW/SYMMETRY and `-tlc` keep
+    /// TLC-compatible concrete liveness.
     pub fn records_live_edges(&self) -> bool {
-        !self.live.is_empty() && !self.has_view_or_symmetry()
+        !self.live.is_empty() && (!self.has_view_or_symmetry() || (!self.compatibility && self.has_certified_temporal_symmetry()))
     }
 
     /// Invariant expressions (cfg INVARIANTs and `[]P` parts of PROPERTYs).

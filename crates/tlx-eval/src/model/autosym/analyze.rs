@@ -70,11 +70,12 @@ pub(super) struct Atom {
     pub at: Option<Span>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum AtomKey {
     Const(ConstId),
     Def(DefId),
     StrLit(Sym),
+    CfgLit(Value),
 }
 
 /// An argument of an operator: its shape, and the variable it is (primed

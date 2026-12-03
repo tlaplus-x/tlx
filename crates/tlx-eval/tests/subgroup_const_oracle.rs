@@ -63,7 +63,7 @@ Inv == \A c \in Client : owned[c] \in Key
 
     // Negative Lean mutation: replacing coupled generator with uncoupled `[[1, 0], [0, 1]]` must fail Lean verification.
     let mutated = cert.replace("[[1, 0], [1, 0]]", "[[1, 0], [0, 1]]");
-    assert_ne!(mutated, cert, "mutation must alter generator table");
+    assert_ne!(mutated, cert.lean, "mutation must alter generator table");
     verify_lean_mutation_rejected_if_available("coupled-model-broken-gen", &model, &mutated);
 
     // Uncoupled generator `(c1 c2)` alone breaks ClientPrimary and must be refused.

@@ -9,6 +9,7 @@
 mod concrete;
 mod expand;
 pub(crate) mod recorded;
+mod recorded_quotient;
 pub use recorded::RecordedWitness;
 mod search;
 mod shape;
@@ -95,6 +96,41 @@ fn error_or_memory<S>(e: ModelError) -> LiveResult<S> {
         LiveResult::OutOfMemory(e.message)
     } else {
         LiveResult::Error(e)
+    }
+}
+
+/// Retry a value-store-allocating liveness operation across
+/// [`crate::model::StoreGcRetry::STAGES`], invoking `collect(force_drop_archive)`
+/// before each retry stage and enabling [`crate::explore::TransientFallbackGuard`]
+/// on stages that request transient fallback.
+///
+/// Returning `false` from `collect` stops retrying and returns the last
+/// `StoreFull` error, letting each caller define root marking and the meaning
+/// of a failed collection.
+pub(super) fn retry_store_gc<S, T>(
+    gc: Option<&dyn crate::model::StoreGc<S>>,
+    mut op: impl FnMut() -> Result<T, ModelError>,
+    mut collect: impl FnMut(bool) -> bool,
+) -> Result<T, ModelError> {
+    match op() {
+        Err(mut last) if last.is_store_full() => {
+            let Some(gc) = gc else {
+                return Err(last);
+            };
+            for stage in crate::model::StoreGcRetry::STAGES {
+                if !collect(stage.force_drop_archive) {
+                    return Err(last);
+                }
+                let _fb = stage.transient_fallback.then(|| crate::explore::TransientFallbackGuard::enter(gc));
+                match op() {
+                    Err(e) if e.is_store_full() => last = e,
+                    other => return other,
+                }
+            }
+            gc.mark_full();
+            Err(last)
+        }
+        other => other,
     }
 }
 

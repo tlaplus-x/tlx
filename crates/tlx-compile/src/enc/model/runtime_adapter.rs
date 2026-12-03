@@ -338,4 +338,10 @@ impl Model for EncModel {
         self.check_state_model(s);
         self.base.render(&self.decode(s))
     }
+
+    fn state_eq(&self, a: &EState, b: &EState) -> bool {
+        self.check_state_model(a);
+        self.check_state_model(b);
+        a.words == b.words || self.values(a) == self.values(b)
+    }
 }

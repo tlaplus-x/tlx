@@ -9,13 +9,13 @@ use crate::mem::RssGuard;
 use crate::{Fps, LiveGraph, Model, ModelError};
 
 #[derive(Debug)]
-struct ReplayStep {
-    src: u32,
-    edge: u32,
-    stutter: bool,
-    target_fp: u64,
-    state_pat: u32,
-    action_pat: u32,
+pub(super) struct ReplayStep {
+    pub(super) src: u32,
+    pub(super) edge: u32,
+    pub(super) stutter: bool,
+    pub(super) target_fp: u64,
+    pub(super) state_pat: u32,
+    pub(super) action_pat: u32,
 }
 
 /// Check every temporal property of `input` on the behavior graph `g`
@@ -52,6 +52,21 @@ pub struct RecordedWitness {
 impl RecordedWitness {
     pub fn replay<M: Model>(self, m: &M, input: &LiveInput) -> LiveResult<M::State> {
         let Self { first, steps, prefix, prop, state_pats, action_pats } = self;
+        if m.coarse_fingerprint() {
+            let unrolled = match super::recorded_quotient::replay_quotient(m, first, &steps, prefix, &action_pats) {
+                Ok(u) => u,
+                Err(e) => return LiveResult::Error(e),
+            };
+            let seq: Vec<(u32, &M::State, u32)> = unrolled.entries.iter().map(|(id, st, a, _, _)| (*id, st, *a)).collect();
+            let sh = Shape::new(&seq, unrolled.prefix);
+            let names = violated_names(
+                input,
+                &sh,
+                &mut |k| Ok(Cow::Borrowed(&state_pats[unrolled.entries[sh.shown[k].pos].3 as usize])),
+                &mut |k| Ok(Cow::Borrowed(&action_pats[unrolled.entries[sh.shown[k].leave].4 as usize])),
+            );
+            return violated(names, prop, &seq, &sh);
+        }
         let path = match replay(m, first, &steps) {
             Ok(p) => p,
             Err(e) => return LiveResult::Error(e),

@@ -64,6 +64,7 @@ mod set_comparison;
 mod signals;
 mod symcheck;
 mod temporal_probes;
+mod temporal_symmetry;
 mod threshold_counter_projection;
 mod tiers;
 mod tlc_equality;
@@ -133,6 +134,7 @@ fn all_test_files_registered() {
         "signals",
         "symcheck",
         "temporal_probes",
+        "temporal_symmetry",
         "threshold_counter_projection",
         "tiers",
         "tlc_equality",

@@ -7,7 +7,7 @@ use tlx_sema::optimize::{SymGroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM
 use tlx_value::{ScalarsetLayout, SymAtom};
 
 use super::{sym_group_from_atoms, Analysis, SetResult};
-use crate::model::InterpModel;
+use crate::model::{InterpModel, SymmetryCertificate};
 
 /// The largest certified group applied, and the largest factor it may have:
 /// the certificate emitters' own bounds (`AUTOSYM_MAX_ORDER`,
@@ -25,7 +25,7 @@ const MAX_USED_KEYS: usize = 24;
 /// A certified product of full symmetric groups, together with optional
 /// per-variable `ScalarsetLayout`s when `Int` scalarsets are present.
 pub(super) struct CertifiedProduct {
-    pub(super) certificate: String,
+    pub(super) certificate: SymmetryCertificate,
     pub(super) var_layouts: Option<Vec<ScalarsetLayout>>,
 }
 
@@ -389,7 +389,10 @@ pub(super) fn certify_groups<'a>(model: &InterpModel, chosen: &[&'a SetResult]) 
     })
 }
 
-pub(super) fn certify_choose_groups<'a>(model: &InterpModel, chosen: &[&'a SetResult]) -> Option<(Vec<&'a SetResult>, String)> {
+pub(super) fn certify_choose_groups<'a>(
+    model: &InterpModel,
+    chosen: &[&'a SetResult],
+) -> Option<(Vec<&'a SetResult>, SymmetryCertificate)> {
     certify_groups_by(chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate(groups))
 }
 

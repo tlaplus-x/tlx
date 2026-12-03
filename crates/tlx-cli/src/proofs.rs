@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tlx_eval::model::InterpModel;
+use tlx_eval::model::{InterpModel, SymmetryCertKind};
 
 use crate::out::{self, code};
 
@@ -51,12 +51,22 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {
         "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some() {
-        if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
-            "parametric constant-stabilizing subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
-            "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        } else {
-            "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        match model.symmetry_cert_kind() {
+            Some(SymmetryCertKind::TemporalSubgroup) => {
+                "parametric constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+            }
+            Some(SymmetryCertKind::Temporal) => {
+                "parametric temporal equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+            }
+            _ => {
+                if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
+                    "parametric constant-stabilizing subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+                } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
+                    "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+                } else {
+                    "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+                }
+            }
         }
     } else if model.projection_certificate().is_some() {
         "parametric history rule-IR certificate; lowering and runtime remain trusted"

@@ -134,7 +134,7 @@ impl CrossCheckFailure {
 struct Precertified {
     names: Vec<String>,
     group_text: String,
-    certificate: String,
+    certificate: crate::model::SymmetryCertificate,
 }
 
 /// Run automatic symmetry analysis, optional `-optimize` state projection,
@@ -595,8 +595,8 @@ fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool)
             return Some("the cfg VIEW is not a tuple of distinct state variables".into());
         }
     }
-    if !model.live.is_empty() {
-        return Some("temporal properties are checked (the proof covers safety only)".into());
+    if !model.live.is_empty() && model.has_view() && !model.view_retains_all() {
+        return Some("the cfg VIEW omits state variables (not supported for temporal symmetry)".into());
     }
     if let Some(e) = an.effects.first() {
         return Some(format!("the output or results depend on the states explored ({e})"));

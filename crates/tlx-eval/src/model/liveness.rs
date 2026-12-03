@@ -908,7 +908,7 @@ impl super::InterpModel {
                 .iter()
                 .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
                 .collect(),
-            concrete: self.has_view_or_symmetry(),
+            concrete: self.has_view_or_symmetry() && (self.compatibility || !self.has_certified_temporal_symmetry()),
         }
     }
 }
@@ -916,7 +916,7 @@ impl super::InterpModel {
 /// The interpreter's atoms on its own states.
 impl AtomBits<super::State> for super::InterpModel {
     fn live_input(&self) -> Option<tlx_runtime::liveness::LiveInput<'_>> {
-        (!self.has_view_or_symmetry() && !self.live.is_empty()).then(|| self.liveness_input())
+        self.records_live_edges().then(|| self.liveness_input())
     }
 
     fn state(&self, s: &super::State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {

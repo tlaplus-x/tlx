@@ -95,7 +95,7 @@ pub(super) fn prepare<'m, M: Model>(
     // identifies a class of states (VIEW, SYMMETRY: liveness does not use
     // it then). (Nor for an observer that evaluates the liveness
     // predicates itself.)
-    let live_atoms = if counting && nworkers > 1 && model.coarse_fingerprint() || observer.is_some_and(|o| !o.records_live_graph()) {
+    let live_atoms = if counting && nworkers > 1 && model.representative_order() || observer.is_some_and(|o| !o.records_live_graph()) {
         None
     } else {
         model.caps().live_atoms

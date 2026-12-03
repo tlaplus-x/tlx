@@ -353,7 +353,7 @@ pub(crate) fn liveness<T: Tier>(
         );
         let view = live::TraceView::new(base, "Initial predicate".into(), run.render);
         lv = match opts {
-            Some(opts) if !base.has_view_or_symmetry() => interpreted_liveness(base, opts, workers, expanded, &view, guard),
+            Some(opts) if base.records_live_edges() => interpreted_liveness(base, opts, workers, expanded, &view, guard),
             _ => live::check(base, workers, expanded, &view, None, guard, spill),
         };
     }

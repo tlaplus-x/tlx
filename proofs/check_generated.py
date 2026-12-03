@@ -37,13 +37,6 @@ SUPPORTED_NAMESPACES = (
     "GeneratedTemporalSymmetry",
     "GeneratedTemporalSubgroupSymmetry",
 )
-# Namespaces emitted via `tlx-sema` library APIs that are not yet wired into
-# `tlx check` default runs; verified explicitly via file paths in tests and
-# removed once CLI temporal symmetry integration adds DEFAULT_CASES entries.
-SEMA_ONLY_NAMESPACES = frozenset({
-    "GeneratedTemporalSymmetry",
-    "GeneratedTemporalSubgroupSymmetry",
-})
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
 DEFAULT_CASES = (
@@ -84,6 +77,8 @@ DEFAULT_CASES = (
         (0,),
     ),
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/RingAut.tla", None, ("-interp",), (0,)),
+    ("GeneratedTemporalSymmetry", "check", "proofs/symmetry/TemporalKeyed.tla", None, ("-interp",), (0,)),
+    ("GeneratedTemporalSubgroupSymmetry", "check", "proofs/symmetry/TemporalSubgroup.tla", None, ("-interp",), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
@@ -968,7 +963,7 @@ def generate_default_certificates(tlx, workdir):
             raise RuntimeError(f"{namespace}: generated {cert} does not contain expected namespace TlxOptimization.{namespace}")
         covered.add(namespace)
         generated.append(cert)
-    missing = set(SUPPORTED_NAMESPACES) - covered - SEMA_ONLY_NAMESPACES
+    missing = set(SUPPORTED_NAMESPACES) - covered
     if missing:
         raise RuntimeError(f"default certificate suite does not cover namespaces: {sorted(missing)}")
     if not any("def defSubstAppliedCanonical" in cert.read_text() for cert in generated):

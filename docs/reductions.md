@@ -173,22 +173,31 @@ group and produce the same fingerprints.
 
 Application happens once, after the model is built and before the search, and only in the default
 mode. Under `-tlc` the analysis runs for its suggestion and nothing is applied, so `-tlc` output is
-unchanged except for that line. An inferred group is not applied over temporal properties, a
-state-dependent effect, or an incomplete analysis — each reason is reported under `-stats`. A
+unchanged except for that line. An inferred group is not applied over a state-dependent effect, an
+incomplete analysis, or uncertified temporal/VIEW combinations — each reason is reported under
+`-stats`. When temporal properties or fairness obligations are checked, default mode applies
+automatic symmetry (including disjoint full-product groups, constant-hypergraph subgroups, and
+certified `.cfg` `SYMMETRY` supersets) only when a connected Emerson–Sistla temporal certificate
+(`TemporalSymCertificate.lean`: `GeneratedTemporalSymmetry` or `GeneratedTemporalSubgroupSymmetry`)
+proves equivariance of every temporal state atom, action atom, and individual `WF`/`SF` obligation
+over the plain state or a bijective full-retention tuple `VIEW`; non-equivariant properties or
+per-process fairness (`WF_vars(Act(p1))` or `\A p \in Proc : WF_vars(Act(p))`), omitting views,
+and `-tlc`/`-noautosymmetry` stay unreduced. A
 declared `.cfg` `SYMMETRY` is handled separately (§2.6). A user `VIEW` does not block the
 default-mode group by itself when it is a (possibly nested) tuple of distinct state variables,
 where zero-arity variable-group definitions expand recursively: a
 full-retention tuple is a bijection on states, so the plain certificate covers the orbit quotient
 and the fingerprint stays TLC's `VIEW` of the least orbit state; a tuple that omits variables
 composes certified unobserved-variable erasure with the orbit quotient over the exact retained
-tuple, and the fingerprint becomes the orbit of the projected value. Computed or duplicated views,
+tuple (safety checks only), and the fingerprint becomes the orbit of the projected value. Computed or duplicated views,
 views whose omitted variables a guard, update, bound, or check reads, and any view under a declared
 verbatim `SYMMETRY` keep the declared `VIEW` search completely intact and report the refusal under
 `-stats`. Connected certificate
 coverage includes state `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init `PROPERTY`,
-`[][A]_sub` action `PROPERTY` conjuncts, and `.cfg` substitutions (emitting
+`[][A]_sub` action `PROPERTY` conjuncts, equivariant temporal `PROPERTY` and `WF`/`SF` obligations
+(via `TemporalSymCertificate.lean`), and `.cfg` substitutions (emitting
 `ConstrainedCertificate` theorems when any constrained check is active), while excluding
-temporal/liveness properties, `ALIAS`, `POSTCONDITION`, `_POSSIBLE`, and
+`ALIAS`, `POSTCONDITION`, `_POSSIBLE`, and
 module-scoped/cyclic/recursive/impure/arity-changing overrides. A zero-arity definition the
 configuration assigns a literal (`Def = value`) is applied the same way as a `<-` override by the
 equivariant symmetry lowering: the configured literal is spliced in at every use site and recorded
@@ -223,12 +232,16 @@ claiming either. `-checksymmetry -suggest` runs the same bounded check on every 
 ### 2.5 Guarantees
 
 The connected symmetry certificates (`KeyedCertificate`, `EquivSymCertificate`,
-`ChooseSymCertificate`, and erasure-composed `ErasedKeyedCertificate`) preserve **V-safe** and
-**CEX** across state invariants, implied-init properties, `[][A]_sub` action properties, state and
-action constraints, and admitted-state deadlocks. Initialization, transitions, admitted steps, and
-action observations correspond from every orbit representative, and every reduced violation lifts to
-a concrete witness. Counts and depths describe the quotient. Temporal properties exclude automatic
-application.
+`ChooseSymCertificate`, `SubgroupSymCertificate`, `TemporalSymCertificate`, and erasure-composed
+`ErasedKeyedCertificate`) preserve **V-safe** and **CEX** across state invariants, implied-init
+properties, `[][A]_sub` action properties, state and action constraints, and admitted-state
+deadlocks; `TemporalSymCertificate` additionally preserves **V-live** and concrete lasso **CEX**
+across recorded quotient behavior graphs by lifting and unrolling quotient counterexample cycles
+up to the finite orbit bound (`MAX_ORBIT_UNROLL = 5,040`) until concrete state closure.
+Initialization, transitions, admitted steps, and action observations correspond from every orbit
+representative, and every reduced violation lifts to a concrete witness. Counts and depths
+describe the quotient. Uncertified temporal properties or uncertified `.cfg` `SYMMETRY` keep
+concrete TLC-compatible liveness checking.
 
 What `"generated-lean"` proves is **per-instance quotient equivalence** (`Certificate before after
 project`) for the lowered transition system — not invariant satisfaction of the user's specification
@@ -309,8 +322,8 @@ were measured and ranked in an archived design study, not in current documentati
 
 - `crates/tlx-eval/tests/autosym.rs` and its `autosym_families` sibling — one specification per
   proven operation class and per breaker class, asserting the exact rejection and its location.
-- `crates/tlx-cli/tests/autosym.rs` — the suggestion under `-tlc`, application in the default mode,
-  `-noautosymmetry`, a violation keeping TLC's trace length, temporal properties and `PrintT` keeping
+- `crates/tlx-cli/tests/autosym.rs` and `crates/tlx-cli/tests/temporal_symmetry.rs` — the suggestion under `-tlc`, application in the default mode (safety and certified temporal symmetry),
+  `-noautosymmetry`, a violation keeping TLC's trace length, quotient lasso twist-cycle unrolling, asymmetric temporal properties and `PrintT` keeping
   the full search, `-checksymmetry -suggest`, `TLX_AUTOSYM_FORCE` failing closed without a connected
   certificate, certified and uncertified `CHOOSE` cases across tiers, multi-group product selection,
   and the exact `optimizations` JSON with the dump header and the tool message code.
