@@ -1053,31 +1053,6 @@ private theorem valEq_out_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [H
     change mkVal (renameRaw p (valOut v)) = mkVal (valOut (renameVal p v))
     rw [← renameVal_mk, valOut_eq, valOut_eq])
 
-private theorem nodup_length_eq {α : Type} [DecidableEq α] :
-    ∀ {l1 l2 : List α}, l1.Nodup → l2.Nodup → (∀ x, x ∈ l1 ↔ x ∈ l2) → l1.length = l2.length
-  | [], [], _, _, _ => rfl
-  | [], b :: _, _, _, heq => absurd ((heq b).mpr List.mem_cons_self) List.not_mem_nil
-  | a :: t, l2, h1, h2, heq => by
-    have ha_not_t : a ∉ t := (List.nodup_cons.mp h1).1
-    have ht_nd : t.Nodup := (List.nodup_cons.mp h1).2
-    have ha_l2 : a ∈ l2 := (heq a).mp List.mem_cons_self
-    have hlen : (l2.erase a).length + 1 = l2.length := by
-      rw [List.length_erase_of_mem ha_l2]
-      exact Nat.sub_add_cancel (List.length_pos_of_mem ha_l2)
-    have hnd_erase : (l2.erase a).Nodup := h2.erase a
-    have ih := nodup_length_eq ht_nd hnd_erase (fun x => by
-      constructor
-      · intro hx
-        have hne : x ≠ a := fun h => ha_not_t (h ▸ hx)
-        exact (List.mem_erase_of_ne hne).mpr ((heq x).mp (List.mem_cons_of_mem a hx))
-      · intro hx
-        have hne : x ≠ a := fun h => (List.Nodup.not_mem_erase h2) (h ▸ hx)
-        have hx2 : x ∈ l2 := List.mem_of_mem_erase hx
-        rcases List.mem_cons.mp ((heq x).mpr hx2) with rfl | hxt
-        · exact absurd rfl hne
-        · exact hxt)
-    simp only [List.length_cons, ih, hlen]
-
 private theorem nodup_map_inj {α β : Type} {f : α → β} (hinj : ∀ x y, f x = f y → x = y) :
     ∀ {l : List α}, l.Nodup → (l.map f).Nodup
   | [], _ => List.nodup_nil
@@ -1090,37 +1065,7 @@ private theorem nodup_map_inj {α β : Type} {f : α → β} (hinj : ∀ x y, f 
       exact h1.1 (hinj x a hfx ▸ hx)
     · exact nodup_map_inj hinj h1.2
 
-def dedupList {α : Type} [DecidableEq α] : List α → List α
-  | [] => []
-  | a :: t => if a ∈ t then dedupList t else a :: dedupList t
-
-theorem mem_dedupList {α : Type} [DecidableEq α] {l : List α} {x : α} :
-    x ∈ dedupList l ↔ x ∈ l := by
-  induction l with
-  | nil => exact Iff.rfl
-  | cons a t ih =>
-    simp only [dedupList]
-    split
-    · case isTrue h =>
-      rw [ih]
-      constructor
-      · intro hx; exact List.mem_cons_of_mem a hx
-      · intro hx; rcases List.mem_cons.mp hx with rfl | ht
-        · exact h
-        · exact ht
-    · case isFalse _ =>
-      simp only [List.mem_cons, ih]
-
-theorem nodup_dedupList {α : Type} [DecidableEq α] (l : List α) : (dedupList l).Nodup := by
-  induction l with
-  | nil => exact List.nodup_nil
-  | cons a t ih =>
-    simp only [dedupList]
-    split
-    · exact ih
-    · case isFalse h =>
-      rw [List.nodup_cons]
-      exact ⟨fun hm => h (mem_dedupList.mp hm), ih⟩
+-- Shared `nodup_length_eq`, `dedupList`, `mem_dedupList`, and `nodup_dedupList` live in `FinSet.lean`.
 
 -- Lifted constructors on Val
 def Val.err {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] : Val sizes A := mkVal .err

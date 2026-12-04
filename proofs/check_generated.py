@@ -99,6 +99,17 @@ DEFAULT_CASES = (
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedConfluence", "check", "proofs/confluence/ConstrainedDrain.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    (
+        "GeneratedConfluence",
+        "check",
+        "proofs/confluence/ConstrainedDrain.tla",
+        "CONSTANTS\n  Workers = {w1, w2}\n  Items = {i1, i2}\n  MaxShared = 2\n  Limit <- MCLimit\n"
+        "INIT Init\nNEXT Next\nINVARIANTS\n  TypeOK\n  Safety\nCONSTRAINT StateCon\n"
+        "PROPERTIES\n  InitProp\n  MonotoneShared\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize", "-noautosymmetry"),
+        (0,),
+    ),
     ("GeneratedFieldSymmetry", "check", "proofs/field/ActionChecks.tla", None, ("-interp", "-optimize"), (0,)),
     (
         "GeneratedFieldSymmetry",
@@ -554,7 +565,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
                 ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
                 ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
-                ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
+                ("LexTuple.ofFn (m.tierVal s)", "LexTuple.ofFn (fun _ => 0)", "dropped well-founded measure function"),
             ] if namespace == "GeneratedConfluence" else [
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
@@ -628,27 +639,50 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 )
 
             if namespace == "GeneratedConfluence":
-                # 1. Non-commuting actions: force every action to read every slot so
-                #    disjointness fails on every non-mutex sibling pair.
+                # 1. Non-commuting actions: force every action to read every slot and
+                #    clear nat/set range guards so non-mutex sibling pairs fail `allCommute`.
                 add_gen_decl_mutation(
-                    r"^  readsPhase := readsPhase\n  writesPhase := writesPhase\n  readsData := readsData\n  writesData := writesData\n  readsNat := readsNat$",
-                    lambda _: "  readsPhase := fun _ _ => true\n  writesPhase := writesPhase\n  readsData := fun _ _ => true\n  writesData := writesData\n  readsNat := fun _ _ => true",
+                    r"^  readsPhase := readsPhase\n  writesPhase := writesPhase\n  readsData := readsData\n  writesData := writesData\n  readsNat := readsNat\n  writesNat := writesNat\n  readsSet := readsSet$",
+                    lambda _: "  readsPhase := fun _ _ => true\n  writesPhase := writesPhase\n  readsData := fun _ _ => true\n  writesData := writesData\n  readsNat := fun _ _ => true\n  writesNat := writesNat\n  readsSet := fun _ _ => true",
                     "non-commuting slot reads across actions",
                 )
                 # 2. Cyclic / non-decreasing tau measure: flatten phase ranks and
-                #    nat measure kinds so strict well-founded decrease fails.
+                #    nat/set measure kinds so strict well-founded decrease fails.
                 add_gen_decl_mutation(
-                    r"^  phaseRank := phaseRank\n  natMeasureKind := natMeasureKind$",
-                    lambda _: "  phaseRank := fun _ _ => 1\n  natMeasureKind := fun _ => .none",
+                    r"^  phaseTier := phaseTier\n  phaseRank := phaseRank\n  natTier := natTier\n  natMeasureKind := natMeasureKind\n  setTier := setTier\n  setMeasureKind := setMeasureKind$",
+                    lambda _: "  phaseTier := phaseTier\n  phaseRank := fun _ _ => 1\n  natTier := natTier\n  natMeasureKind := fun _ => .none\n  setTier := setTier\n  setMeasureKind := fun _ => .none",
                     "cyclic non-decreasing tau measure",
                 )
                 # 3. Invariant-hiding diamond: mark every slot fully observed so
                 #    tau transitions violate observation preservation.
                 add_gen_decl_mutation(
-                    r"^  obsPhaseClass := obsPhaseClass\n  obsData := obsData\n  obsNat := obsNat$",
-                    lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true",
+                    r"^  obsPhaseClass := obsPhaseClass\n  obsData := obsData\n  obsNat := obsNat\n  obsSet := obsSet$",
+                    lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true\n  obsSet := fun _ => true",
                     "invariant-hiding tau diamond",
                 )
+                if is_constrained:
+                    # 4. Constraint-dropping tau transition: make every slot
+                    #    constraint-observed so tau breaks `allConsPreserved`.
+                    add_gen_decl_mutation(
+                        r"^  consPhaseClass := consPhaseClass\n  consData := consData\n  consNat := consNat\n  consSet := consSet$",
+                        lambda _: "  consPhaseClass := fun _ p => p.val\n  consData := fun _ => true\n  consNat := fun _ => true\n  consSet := fun _ => true",
+                        "constraint-dropping tau transition",
+                    )
+                    # 5. Tightened upper-bound constraint: cap every nat/set slot
+                    #    at 0 when tau refills a non-empty constant set or counter.
+                    if ".constCard " in gen_block or ".setConst " in gen_block:
+                        add_gen_decl_mutation(
+                            r"^  consNatUpper := consNatUpper\n  consSetUpper := consSetUpper$",
+                            lambda _: "  consNatUpper := fun _ => some 0\n  consSetUpper := fun _ => some 0",
+                            "constraint-exceeding tau refill",
+                        )
+                    # 6. Diamond-sensitive `[][A]_sub` action property: make every
+                    #    slot action-observed so tau breaks `allActObsPreserved`.
+                    add_gen_decl_mutation(
+                        r"^  actObsPhaseClass := actObsPhaseClass\n  actObsData := actObsData\n  actObsNat := actObsNat\n  actObsSet := actObsSet$",
+                        lambda _: "  actObsPhaseClass := fun _ p => p.val\n  actObsData := fun _ => true\n  actObsNat := fun _ => true\n  actObsSet := fun _ => true",
+                        "diamond-sensitive action property",
+                    )
 
             if has_int_sorts:
                 int_group_match = re.search(

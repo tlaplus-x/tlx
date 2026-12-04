@@ -88,25 +88,40 @@ fn init_membership_nonneg(domains: &Domains, term: &Expr, vid: VarId, is_map_slo
     }
 }
 
-fn actions_preserve_nonneg<'a>(
+/// Proves inductively that every action preserves a slot property on `(vid, key)`:
+/// splits aliased branches, accepts ordinary `UNCHANGED vid` and `vid' = vid`,
+/// resolves primed equality `vid' = rhs` in either orientation, filters
+/// single-key `EXCEPT` updates for map slots (falling back to
+/// `whole_map_preserves` on non-`EXCEPT` map assignments), and delegates the
+/// matched slot RHS, branch guards, and branch aliases to `rhs_preserves`.
+pub(in crate::optimize::phase) fn actions_preserve_slot_prop<'a>(
     ctx: EvalCtx<'_>,
     actions: impl IntoIterator<Item = (&'a Expr, &'a BTreeMap<LocalId, Atom>)>,
     vid: VarId,
     key: Option<&Atom>,
+    mut rhs_preserves: impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
+    mut whole_map_preserves: impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
 ) -> bool {
     for (expr, aliases) in actions {
         let mut branches = Vec::new();
         if split_aliased_branches(expr, aliases, 0, &mut branches).is_none() || branches.is_empty() {
             return false;
         }
-        if !branches.iter().all(|br| branch_preserves_nonneg(ctx, br, vid, key)) {
+        if !branches.iter().all(|br| branch_preserves_slot_prop(ctx, br, vid, key, &mut rhs_preserves, &mut whole_map_preserves)) {
             return false;
         }
     }
     true
 }
 
-fn branch_preserves_nonneg(ctx: EvalCtx<'_>, br: &AliasedBranch, vid: VarId, key: Option<&Atom>) -> bool {
+fn branch_preserves_slot_prop(
+    ctx: EvalCtx<'_>,
+    br: &AliasedBranch,
+    vid: VarId,
+    key: Option<&Atom>,
+    rhs_preserves: &mut impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
+    whole_map_preserves: &mut impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
+) -> bool {
     let guards: Vec<&Expr> = br.terms.iter().filter(|t| !mentions_prime_or_unchanged(t)).collect();
     for term in &br.terms {
         let term = unwrap_tlc_eval(term);
@@ -135,12 +150,12 @@ fn branch_preserves_nonneg(ctx: EvalCtx<'_>, br: &AliasedBranch, vid: VarId, key
         }
         match key {
             None => {
-                if rhs_preserves_nonneg(ctx, rhs, vid, None, &guards, &br.aliases) {
+                if rhs_preserves(rhs, &guards, &br.aliases) {
                     return true;
                 }
             }
             Some(k) => {
-                if except_preserves_nonneg(ctx, rhs, vid, k, &guards, &br.aliases) {
+                if except_preserves_slot_prop(ctx, rhs, vid, k, &guards, &br.aliases, rhs_preserves, whole_map_preserves) {
                     return true;
                 }
             }
@@ -149,15 +164,20 @@ fn branch_preserves_nonneg(ctx: EvalCtx<'_>, br: &AliasedBranch, vid: VarId, key
     false
 }
 
-fn except_preserves_nonneg(
+#[allow(clippy::too_many_arguments)]
+fn except_preserves_slot_prop(
     ctx: EvalCtx<'_>,
     rhs: &Expr,
     vid: VarId,
     key: &Atom,
     guards: &[&Expr],
     aliases: &BTreeMap<LocalId, Atom>,
+    rhs_preserves: &mut impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
+    whole_map_preserves: &mut impl FnMut(&Expr, &[&Expr], &BTreeMap<LocalId, Atom>) -> bool,
 ) -> bool {
-    let ExprKind::Except { base, updates } = &*rhs.kind else { return false };
+    let ExprKind::Except { base, updates } = &*rhs.kind else {
+        return whole_map_preserves(rhs, guards, aliases);
+    };
     if !matches!(&*unwrap_tlc_eval(base).kind, ExprKind::Var(bv) if *bv == vid) {
         return false;
     }
@@ -167,8 +187,24 @@ fn except_preserves_nonneg(
             return false;
         }
         let Some(uk) = eval_const_atom(ctx, &ixs[0], aliases) else { return false };
-        &uk != key || rhs_preserves_nonneg(ctx, val, vid, Some(key), guards, aliases)
+        &uk != key || rhs_preserves(val, guards, aliases)
     })
+}
+
+fn actions_preserve_nonneg<'a>(
+    ctx: EvalCtx<'_>,
+    actions: impl IntoIterator<Item = (&'a Expr, &'a BTreeMap<LocalId, Atom>)>,
+    vid: VarId,
+    key: Option<&Atom>,
+) -> bool {
+    actions_preserve_slot_prop(
+        ctx,
+        actions,
+        vid,
+        key,
+        |rhs, guards, aliases| rhs_preserves_nonneg(ctx, rhs, vid, key, guards, aliases),
+        |_, _, _| false,
+    )
 }
 
 fn rhs_preserves_nonneg(
@@ -313,51 +349,4 @@ pub(in crate::optimize::phase) fn guards_imply_ge(
         }
     }
     false
-}
-
-/// Checks whether any top-level guard proves `slot + delta <= B` for some
-/// constant `B <= i32::MAX`.
-pub(in crate::optimize::phase) fn guards_imply_upper_bound(
-    ctx: EvalCtx<'_>,
-    vid: VarId,
-    key: Option<&Atom>,
-    delta: u32,
-    guards: &[&Expr],
-    aliases: &BTreeMap<LocalId, Atom>,
-) -> Option<u32> {
-    let delta = i128::from(delta);
-    let max_i32 = i128::from(i32::MAX);
-    let mut best: Option<u32> = None;
-    for g in guards {
-        let g = unwrap_tlc_eval(g);
-        let ExprKind::Builtin { op, args } = &*g.kind else { continue };
-        if args.len() != 2 {
-            continue;
-        }
-        let is_slot_0 = matches_slot_expr(ctx, &args[0], vid, key, aliases);
-        let is_slot_1 = matches_slot_expr(ctx, &args[1], vid, key, aliases);
-        let candidate = match op {
-            B::Lt if is_slot_0 => eval_const_atom(ctx, &args[1], aliases).and_then(|a| match a {
-                Atom::Num(c) if c >= 1 && c - 1 + delta <= max_i32 => Some((c - 1 + delta) as u32),
-                _ => None,
-            }),
-            B::Le if is_slot_0 => eval_const_atom(ctx, &args[1], aliases).and_then(|a| match a {
-                Atom::Num(c) if c >= 0 && c + delta <= max_i32 => Some((c + delta) as u32),
-                _ => None,
-            }),
-            B::Gt if is_slot_1 => eval_const_atom(ctx, &args[0], aliases).and_then(|a| match a {
-                Atom::Num(c) if c >= 1 && c - 1 + delta <= max_i32 => Some((c - 1 + delta) as u32),
-                _ => None,
-            }),
-            B::Ge if is_slot_1 => eval_const_atom(ctx, &args[0], aliases).and_then(|a| match a {
-                Atom::Num(c) if c >= 0 && c + delta <= max_i32 => Some((c + delta) as u32),
-                _ => None,
-            }),
-            _ => None,
-        };
-        if let Some(b) = candidate {
-            best = Some(best.map_or(b, |old| old.min(b)));
-        }
-    }
-    best
 }

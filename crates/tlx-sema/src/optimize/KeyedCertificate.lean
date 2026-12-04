@@ -118,30 +118,7 @@ theorem renameKeyVal_injective {d : Nat} {sizes : Fin d → Nat} {A : Type}
     renameKeyVal p x = renameKeyVal p y ↔ x = y := by
   cases x <;> cases y <;> simp only [renameKeyVal, Sum.inl.injEq, Sum.inr.injEq, p.injective, reduceCtorEq]
 
-private theorem nodup_length_eq {α : Type} [DecidableEq α] :
-    ∀ {l1 l2 : List α}, l1.Nodup → l2.Nodup → (∀ x, x ∈ l1 ↔ x ∈ l2) → l1.length = l2.length
-  | [], [], _, _, _ => rfl
-  | [], b :: _, _, _, heq => absurd ((heq b).mpr (by simp)) (by simp)
-  | a :: t, l2, h1, h2, heq => by
-    have ha_not_t : a ∉ t := (List.nodup_cons.mp h1).1
-    have ht_nd : t.Nodup := (List.nodup_cons.mp h1).2
-    have ha_l2 : a ∈ l2 := (heq a).mp (by simp)
-    have hlen : (l2.erase a).length + 1 = l2.length := by
-      rw [List.length_erase_of_mem ha_l2]
-      exact Nat.sub_add_cancel (List.length_pos_of_mem ha_l2)
-    have hnd_erase : (l2.erase a).Nodup := h2.erase a
-    have ih := nodup_length_eq ht_nd hnd_erase (fun x => by
-      constructor
-      · intro hx
-        have hne : x ≠ a := fun h => ha_not_t (h ▸ hx)
-        exact (List.mem_erase_of_ne hne).mpr ((heq x).mp (List.mem_cons_of_mem a hx))
-      · intro hx
-        have hne : x ≠ a := fun h => (List.Nodup.not_mem_erase h2) (h ▸ hx)
-        have hx2 : x ∈ l2 := List.mem_of_mem_erase hx
-        rcases List.mem_cons.mp ((heq x).mpr hx2) with rfl | hxt
-        · exact absurd rfl hne
-        · exact hxt)
-    simp only [List.length_cons, ih, hlen]
+-- Shared `nodup_length_eq` lives in `FinSet.lean`.
 
 private theorem nodup_map_inj {α β : Type} {f : α → β} (hinj : ∀ x y, f x = f y → x = y) :
     ∀ {l : List α}, l.Nodup → (l.map f).Nodup

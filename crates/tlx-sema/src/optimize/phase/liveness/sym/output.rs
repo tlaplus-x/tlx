@@ -47,6 +47,7 @@ pub(super) struct RenderSpec<'a> {
 
 pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
     let mut out = String::from(include_str!("../../../FieldCertificate.lean"));
+    out.push_str(include_str!("../../../FinSet.lean"));
     out.push_str(include_str!("../../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../../OrbitQuotient.lean"));
     out.push_str(include_str!("../../../FieldSymCertificate.lean"));

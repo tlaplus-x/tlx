@@ -251,7 +251,8 @@ pub(super) fn render(
         Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
         None => None,
     };
-    let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    let mut out = String::from(include_str!("../../FinSet.lean"));
+    out.push_str(include_str!("../../EquivSymCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedEquivSymmetry\n");
     out.push_str(
         "open TlxOptimization EquivRule\n\
@@ -320,7 +321,8 @@ pub(super) fn render_subgroup(
         None => None,
     };
 
-    let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    let mut out = String::from(include_str!("../../FinSet.lean"));
+    out.push_str(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../OrbitQuotient.lean"));
     out.push_str(include_str!("../../SubgroupSymCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedSubgroupSymmetry\n");
@@ -387,7 +389,8 @@ pub(super) fn render_subgroup(
 }
 
 pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &Expr, spec: &ErasedSpec<'_>) -> super::super::OpenCert {
-    let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    let mut out = String::from(include_str!("../../FinSet.lean"));
+    out.push_str(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../ErasedEquivCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedErasedEquivSymmetry\n");
     out.push_str(

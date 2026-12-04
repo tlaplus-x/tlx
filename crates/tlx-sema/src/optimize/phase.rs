@@ -86,7 +86,7 @@ pub(in crate::optimize::phase) use hir_util::{
     mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, unwrap_tlc_eval,
 };
 pub(in crate::optimize::phase) use nonneg::{
-    detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
+    actions_preserve_slot_prop, detect_nat_counter_vars, guards_imply_ge, is_inductively_nonneg, is_scalar_add_sub,
 };
 pub(in crate::optimize::phase) use spec::{model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
 

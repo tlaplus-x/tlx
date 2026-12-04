@@ -465,9 +465,10 @@ impl InterpModel {
     }
 
     /// Derive and install certified well-founded tau-confluence action
-    /// prioritization for unconstrained safety models. Reorders certified tau
-    /// actions to leading indices `0..tau_action_count` so both `-interp` and
-    /// `-compile` skip remaining `Next` disjuncts whenever a tau action fires.
+    /// prioritization for unconstrained and constrained safety models. Reorders
+    /// certified tau actions to leading indices `0..tau_action_count` so both
+    /// `-interp` and `-compile` skip remaining `Next` disjuncts whenever a tau
+    /// action fires.
     pub fn apply_confluence(&mut self) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if !self.live.is_empty()
@@ -477,10 +478,7 @@ impl InterpModel {
             || self.alias.is_some()
             || !self.group.is_empty()
             || cfg.symmetry.is_some()
-            || self.has_constraints()
             || self.has_action_constraints()
-            || !self.action_props.is_empty()
-            || !self.init_props.is_empty()
             || !self.cfg_constants_allow_symmetry()
             || self.actions.len() < 2
             || self.actions.iter().any(|a| a.at.is_some())
@@ -536,35 +534,49 @@ impl InterpModel {
         use tlx_runtime::Model;
         const MAX_STATES: usize = 1024;
         const MAX_EDGES: usize = 20_000;
+        const MIN_TIMED_EDGES: usize = 16;
         const MAX_TIME: Duration = Duration::from_millis(20);
 
         let _scope = probe::ProbeScope::enter(self);
         let started = Instant::now();
+        let timed_out = |edges: usize| edges >= MIN_TIMED_EDGES && started.elapsed() >= MAX_TIME;
         let mut plain = self.with_fp_mode(FpMode::Plain);
         plain.claim = None;
         let tau_set: HashSet<usize> = tau_actions.iter().copied().collect();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::new();
         let mut hit_budget = false;
+        let mut admit_err = false;
+        let mut edges = 0usize;
         if plain
             .init_states_while(&mut |s| {
-                if started.elapsed() >= MAX_TIME || seen.len() >= MAX_STATES {
+                edges += 1;
+                if timed_out(edges) || seen.len() >= MAX_STATES || edges >= MAX_EDGES {
                     hit_budget = true;
                     return false;
                 }
-                if seen.insert(s.fp) {
-                    queue.push_back(s);
+                match probe::state_admitted(&plain, None, &s) {
+                    Ok(true) => {
+                        if seen.insert(s.fp) {
+                            queue.push_back(s);
+                        }
+                        true
+                    }
+                    Ok(false) => true,
+                    Err(_) => {
+                        admit_err = true;
+                        false
+                    }
                 }
-                true
             })
             .is_err()
             || hit_budget
+            || admit_err
         {
             return false;
         }
-        let mut edges = 0usize;
         while let Some(s) = queue.pop_front() {
-            if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
+            if timed_out(edges) || edges >= MAX_EDGES {
                 return false;
             }
             // Try tau actions in priority order first.
@@ -585,12 +597,16 @@ impl InterpModel {
                 }
             }
             if let Some((t_idx, u)) = fired_tau {
+                // Certified tau successor of an admitted state must stay admitted.
+                let Ok(true) = probe::state_admitted(&plain, Some(&s), &u) else {
+                    return false;
+                };
                 // Check whether any other action is also enabled on `s`.
                 for b_idx in 0..plain.actions.len() {
                     if b_idx == t_idx {
                         continue;
                     }
-                    if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
+                    if timed_out(edges) || edges >= MAX_EDGES {
                         return false;
                     }
                     let mut sibling_fired = false;
@@ -614,17 +630,27 @@ impl InterpModel {
                     if tau_set.contains(&b_idx) {
                         continue;
                     }
-                    if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
+                    if timed_out(edges) || edges >= MAX_EDGES {
                         return false;
                     }
+                    let mut succ_admit_err = false;
                     let r = plain.successors_of(&s, b_idx, &mut |t, _| {
                         edges += 1;
-                        if seen.len() < MAX_STATES && seen.insert(t.fp) {
-                            queue.push_back(t);
+                        match probe::state_admitted(&plain, Some(&s), &t) {
+                            Ok(true) => {
+                                if seen.len() < MAX_STATES && seen.insert(t.fp) {
+                                    queue.push_back(t);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                succ_admit_err = true;
+                                return false;
+                            }
                         }
-                        edges < MAX_EDGES && started.elapsed() < MAX_TIME
+                        edges < MAX_EDGES && !timed_out(edges)
                     });
-                    if r.is_err() {
+                    if r.is_err() || succ_admit_err {
                         return false;
                     }
                 }

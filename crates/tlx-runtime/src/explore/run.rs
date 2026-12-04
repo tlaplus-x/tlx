@@ -157,6 +157,7 @@ pub(super) fn prepare<'m, M: Model>(
         mid_task_parked: AtomicUsize::new(0),
         store_gc_epoch: AtomicU64::new(0),
         store_gc_drop_archive: AtomicBool::new(false),
+        paranoid: tlx_base::knobs::Env::process().flag("TLX_PARANOID"),
     };
 
     // Clear prior pressure shrink steps.

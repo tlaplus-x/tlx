@@ -450,6 +450,9 @@ struct Shared<'m, M: Model> {
     /// left the layout-miss archive intact: forces the next `gc_store` cycle
     /// to drop the archive before declaring store exhaustion.
     store_gc_drop_archive: AtomicBool,
+    /// Cached `TLX_PARANOID` flag for runtime invariant assertions (e.g.,
+    /// verifying that certified tau successors of admitted states remain admitted).
+    paranoid: bool,
 }
 
 /// Cached pre-resume edge reconstruction state on [`Shared`].

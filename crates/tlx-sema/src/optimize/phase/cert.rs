@@ -53,8 +53,8 @@ impl OpenCert {
         Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Composed { stage_prefix, stage_project } }
     }
 
-    pub(in crate::optimize::phase) fn new_confluence(body: String, tail: &str, namespace: &'static str) -> Self {
-        Self { body, tail: tail.to_owned(), namespace, constrained: false, kind: CertKind::Confluence }
+    pub(in crate::optimize::phase) fn new_confluence(body: String, tail: &str, namespace: &'static str, constrained: bool) -> Self {
+        Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Confluence }
     }
 
     /// Render the emitter tail and optional constrained theorems, invoke
@@ -75,13 +75,50 @@ impl OpenCert {
                 CertKind::Composed { stage_prefix, stage_project } => {
                     push_composed_constrained_theorems(&mut out, stage_prefix, stage_project);
                 }
-                CertKind::Confluence => {}
+                CertKind::Confluence => {
+                    push_confluence_constrained_theorems(&mut out);
+                }
             }
         }
         append_obligations(&mut out, self.kind, self.constrained);
         writeln!(out, "end\nend TlxOptimization.{}", self.namespace).unwrap();
         out
     }
+}
+
+fn push_confluence_constrained_theorems(out: &mut String) {
+    out.push_str(
+        "def constrainedBefore := (model sem).constrainedConcrete\n\
+         def constrainedAfter := (model sem).constrainedReduced\n\
+         theorem constrained_certificate :\n\
+         \x20 ConstrainedConfluenceCert (constrainedBefore sem) (tauAll sem) (tauPrio sem) LexTuple.lt (measure sem) :=\n\
+         \x20 (model sem).constrained_certificate\n\
+         theorem constrained_optimization_correct :\n\
+         \x20 ConstrainedSafe (constrainedBefore sem) ↔ ConstrainedSafe (constrainedAfter sem) :=\n\
+         \x20 constrained_confluence_safety_iff (constrained_certificate sem)\n\
+         theorem constrained_init_counterexample_lifts {s}\n\
+         \x20 (hs : (constrainedAfter sem).initial s)\n\
+         \x20 (bad : ¬ ((constrainedAfter sem).safe s ∧ (constrainedAfter sem).initSafe s)) :\n\
+         \x20 (constrainedBefore sem).initial s ∧\n\
+         \x20   ¬ ((constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) :=\n\
+         \x20 constrained_confluence_init_counterexample_lifts (constrained_certificate sem) hs bad\n\
+         theorem constrained_step_counterexample_lifts {s t}\n\
+         \x20 (hs : AdmittedReachable (constrainedAfter sem) s)\n\
+         \x20 (hst : (constrainedAfter sem).next s t)\n\
+         \x20 (bad : ¬ ((constrainedAfter sem).safe t ∧ (constrainedAfter sem).actionSafe s t)) :\n\
+         \x20 AdmittedReachable (constrainedBefore sem) s ∧ (constrainedBefore sem).next s t ∧\n\
+         \x20   ¬ ((constrainedBefore sem).safe t ∧ (constrainedBefore sem).actionSafe s t) :=\n\
+         \x20 constrained_confluence_step_counterexample_lifts (constrained_certificate sem) hs hst bad\n\
+         theorem admitted_deadlock_preserved :\n\
+         \x20 (∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
+         \x20 (∃ s, AdmittedReachable (constrainedAfter sem) s ∧ ¬ ∃ t, (constrainedAfter sem).next s t) :=\n\
+         \x20 constrained_confluence_deadlock_iff (constrained_certificate sem)\n\
+         #print axioms constrained_certificate\n\
+         #print axioms constrained_optimization_correct\n\
+         #print axioms constrained_init_counterexample_lifts\n\
+         #print axioms constrained_step_counterexample_lifts\n\
+         #print axioms admitted_deadlock_preserved\n",
+    );
 }
 
 fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stage_project: &str) {

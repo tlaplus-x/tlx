@@ -17,28 +17,55 @@ use super::super::{
     collect_unchanged_vars, eval_const_atom, eval_const_exact_set, ordinary_unchanged, split_aliased_branches, unwrap_tlc_eval, variable,
     EvalCtx,
 };
-use super::analyze::{ActionRw, SlotLayout, SlotRef, VarSlots};
+use super::layout::{ActionRw, NatRange, SlotLayout, SlotRef, VarSlots};
 
 const MAX_READ_WORK: usize = 4096;
 pub(super) const MAX_GUARD_WORK: usize = 256;
 pub(super) const MAX_QUANT_UNROLL: usize = 32;
 
-/// Resolve an expression that reads a single slot (`Var(v)` or `Var(v)[const_key]`).
-pub(super) fn resolve_slot_read(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> Option<SlotRef> {
+/// Resolve an expression that reads a single slot (`Var(v)` or `Var(v)[const_key]`,
+/// or when `allow_prime` is true, also `v'` or `v'[const_key]`).
+pub(super) fn resolve_slot_read_ex(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    allow_prime: bool,
+) -> Option<SlotRef> {
     let e = unwrap_tlc_eval(e);
-    match &*e.kind {
+    let inner = match &*e.kind {
+        ExprKind::Builtin { op: B::Prime, args } if allow_prime && args.len() == 1 => unwrap_tlc_eval(&args[0]),
+        _ => e,
+    };
+    match &*inner.kind {
         ExprKind::Var(v) => match &layout.var_slots[v.idx()] {
             VarSlots::Scalar(s) => Some(*s),
             VarSlots::Map(_) => None,
         },
         ExprKind::FnApp { func, args } if args.len() == 1 => {
-            let ExprKind::Var(v) = &*unwrap_tlc_eval(func).kind else { return None };
-            let VarSlots::Map(map) = &layout.var_slots[v.idx()] else { return None };
+            let func_u = unwrap_tlc_eval(func);
+            let target = match &*func_u.kind {
+                ExprKind::Var(v) => Some(*v),
+                ExprKind::Builtin { op: B::Prime, args: pa } if allow_prime && pa.len() == 1 => {
+                    if let ExprKind::Var(v) = &*unwrap_tlc_eval(&pa[0]).kind {
+                        Some(*v)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }?;
+            let VarSlots::Map(map) = &layout.var_slots[target.idx()] else { return None };
             let k = eval_const_atom(ctx, &args[0], aliases)?;
             map.get(&k).copied()
         }
         _ => None,
     }
+}
+
+/// Resolve an expression that reads a single unprimed slot (`Var(v)` or `Var(v)[const_key]`).
+pub(super) fn resolve_slot_read(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> Option<SlotRef> {
+    resolve_slot_read_ex(ctx, layout, e, aliases, false)
 }
 
 // =========================================================================
@@ -244,6 +271,7 @@ fn record_expr_reads_rec(
         rw.reads_phase.fill(true);
         rw.reads_data.fill(true);
         rw.reads_nat.fill(true);
+        rw.reads_set.fill(true);
         return;
     }
     *budget -= 1;
@@ -325,12 +353,65 @@ fn record_expr_reads_rec(
 // Leading Short-Circuiting Guard Extraction (Runtime-Error-Safe)
 // =========================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LeadingGuards {
+    pub phase: Vec<Option<usize>>,
+    pub nat: Vec<NatRange>,
+    pub set: Vec<NatRange>,
+}
+
+impl LeadingGuards {
+    fn empty(layout: &SlotLayout) -> Self {
+        Self {
+            phase: vec![None; layout.phase_slot_count()],
+            nat: vec![NatRange::ANY; layout.nat_count],
+            set: vec![NatRange::ANY; layout.set_count],
+        }
+    }
+
+    fn merge_and(&mut self, other: &Self) {
+        for (a, b) in self.phase.iter_mut().zip(&other.phase) {
+            if a.is_none() {
+                *a = *b;
+            }
+        }
+        for (a, b) in self.nat.iter_mut().zip(&other.nat) {
+            *a = a.intersect(*b);
+        }
+        for (a, b) in self.set.iter_mut().zip(&other.set) {
+            *a = a.intersect(*b);
+        }
+    }
+
+    fn merge_or(&mut self, other: &Self) {
+        for (a, b) in self.phase.iter_mut().zip(&other.phase) {
+            if *a != *b {
+                *a = None;
+            }
+        }
+        for (a, b) in self.nat.iter_mut().zip(&other.nat) {
+            *a = a.union(*b);
+        }
+        for (a, b) in self.set.iter_mut().zip(&other.set) {
+            *a = a.union(*b);
+        }
+    }
+
+    fn apply_range(&mut self, slot: SlotRef, range: NatRange) {
+        match slot {
+            SlotRef::Nat(k) => self.nat[k] = self.nat[k].intersect(range),
+            SlotRef::Set(c) => self.set[c] = self.set[c].intersect(range),
+            SlotRef::Phase(_) | SlotRef::Data(_) => {}
+        }
+    }
+}
+
 pub(super) fn extract_leading_guards(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
     expr: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
-) -> Vec<Option<usize>> {
+) -> LeadingGuards {
     let mut budget = MAX_GUARD_WORK;
     extract_leading_guards_bounded(ctx, layout, expr, aliases, &mut budget)
 }
@@ -341,8 +422,8 @@ pub(super) fn extract_leading_guards_bounded(
     expr: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
     budget: &mut usize,
-) -> Vec<Option<usize>> {
-    let mut guards = vec![None; layout.phase_slot_count()];
+) -> LeadingGuards {
+    let mut guards = LeadingGuards::empty(layout);
     extract_leading_guards_rec(ctx, layout, expr, aliases, &mut guards, budget, 0);
     guards
 }
@@ -357,7 +438,7 @@ fn extract_leading_guards_rec(
     layout: &SlotLayout,
     expr: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
-    guards: &mut [Option<usize>],
+    guards: &mut LeadingGuards,
     budget: &mut usize,
     depth: usize,
 ) -> bool {
@@ -376,29 +457,19 @@ fn extract_leading_guards_rec(
             true
         }
         ExprKind::Or(es) if !es.is_empty() => {
-            let mut intersected: Option<Vec<Option<usize>>> = None;
+            let mut acc: Option<LeadingGuards> = None;
             let mut all_total = true;
             for e in es {
-                let mut sub = vec![None; guards.len()];
+                let mut sub = LeadingGuards::empty(layout);
                 let sub_total = extract_leading_guards_rec(ctx, layout, e, aliases, &mut sub, budget, depth + 1);
                 all_total &= sub_total;
-                match &mut intersected {
-                    None => intersected = Some(sub),
-                    Some(acc) => {
-                        for (a, b) in acc.iter_mut().zip(sub.iter()) {
-                            if *a != *b {
-                                *a = None;
-                            }
-                        }
-                    }
+                match &mut acc {
+                    None => acc = Some(sub),
+                    Some(prev) => prev.merge_or(&sub),
                 }
             }
-            if let Some(acc) = intersected {
-                for (g, v) in guards.iter_mut().zip(acc.into_iter()) {
-                    if g.is_none() {
-                        *g = v;
-                    }
-                }
+            if let Some(merged) = acc {
+                guards.merge_and(&merged);
             }
             all_total
         }
@@ -414,7 +485,7 @@ fn extract_leading_guards_rec(
             if set.is_empty() || set.len() > MAX_QUANT_UNROLL || set.len() > *budget {
                 return false;
             }
-            let mut sub_guards = guards.to_vec();
+            let mut sub_guards = guards.clone();
             for atom in &set {
                 let mut inner = aliases.clone();
                 inner.insert(ids[0], atom.clone());
@@ -422,19 +493,29 @@ fn extract_leading_guards_rec(
                     return false;
                 }
             }
-            guards.copy_from_slice(&sub_guards);
+            *guards = sub_guards;
             true
         }
         ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
             if let Some((p, idx)) = match_phase_eq(ctx, layout, &args[0], &args[1], aliases) {
-                if guards[p].is_none() {
-                    guards[p] = Some(idx);
+                if guards.phase[p].is_none() {
+                    guards.phase[p] = Some(idx);
                 }
+                return true;
+            }
+            if let Some((slot, range)) = match_range_guard(ctx, layout, expr, aliases) {
+                guards.apply_range(slot, range);
                 return true;
             }
             is_total_guard_expr(ctx, layout, expr, aliases, budget, depth + 1)
         }
-        _ => is_total_guard_expr(ctx, layout, expr, aliases, budget, depth + 1),
+        _ => {
+            if let Some((slot, range)) = match_range_guard(ctx, layout, expr, aliases) {
+                guards.apply_range(slot, range);
+                return true;
+            }
+            is_total_guard_expr(ctx, layout, expr, aliases, budget, depth + 1)
+        }
     }
 }
 
@@ -444,6 +525,141 @@ fn match_phase_eq(ctx: EvalCtx<'_>, layout: &SlotLayout, a: &Expr, b: &Expr, ali
             if let Some(atom) = eval_const_atom(ctx, rhs, aliases) {
                 if let Some(idx) = layout.atom_index(p, &atom) {
                     return Some((p, idx));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MetricCmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl MetricCmpOp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Neq => Self::Neq,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+}
+
+/// Decoded comparison `metric(slot) <op> rhs` where `metric(slot)` is a `Nat`
+/// slot or `Cardinality` of a `Set` slot, and `rhs` is a constant integer.
+///
+/// Set emptiness tests (`s = {}`, `s /= {}`, `~(s = {})`) are decoded as
+/// `Cardinality(s) = 0` / `Cardinality(s) /= 0`. Every decoded comparison is
+/// guaranteed total on reachable states (cannot raise a runtime error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MetricComparison {
+    pub slot: SlotRef,
+    pub op: MetricCmpOp,
+    pub rhs: i128,
+}
+
+pub(super) fn resolve_metric_slot(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> Option<SlotRef> {
+    let e = unwrap_tlc_eval(e);
+    if let Some(s @ SlotRef::Nat(_)) = resolve_slot_read(ctx, layout, e, aliases) {
+        return Some(s);
+    }
+    if let ExprKind::Builtin { op: B::Cardinality, args } = &*e.kind {
+        if args.len() == 1 {
+            if let Some(s @ SlotRef::Set(_)) = resolve_slot_read(ctx, layout, &args[0], aliases) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn decode_metric_comparison(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+) -> Option<MetricComparison> {
+    let e = unwrap_tlc_eval(e);
+    let (raw_op, a, b) = match &*e.kind {
+        ExprKind::Builtin { op, args } if args.len() == 2 => {
+            let cmp = match op {
+                B::Eq => MetricCmpOp::Eq,
+                B::Neq => MetricCmpOp::Neq,
+                B::Lt => MetricCmpOp::Lt,
+                B::Le => MetricCmpOp::Le,
+                B::Gt => MetricCmpOp::Gt,
+                B::Ge => MetricCmpOp::Ge,
+                _ => return None,
+            };
+            (cmp, &args[0], &args[1])
+        }
+        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
+            let ExprKind::Builtin { op: B::Eq, args: eq } = &*unwrap_tlc_eval(&args[0]).kind else {
+                return None;
+            };
+            if eq.len() != 2 {
+                return None;
+            }
+            (MetricCmpOp::Neq, &eq[0], &eq[1])
+        }
+        _ => return None,
+    };
+
+    let is_empty_set = |x: &Expr| matches!(&*unwrap_tlc_eval(x).kind, ExprKind::SetEnum(es) if es.is_empty());
+
+    for (lhs, rhs, op) in [(a, b, raw_op), (b, a, raw_op.flip())] {
+        if let Some(slot) = resolve_metric_slot(ctx, layout, lhs, aliases) {
+            if let Some(Atom::Num(c)) = eval_const_atom(ctx, rhs, aliases) {
+                return Some(MetricComparison { slot, op, rhs: c });
+            }
+        }
+        if matches!(op, MetricCmpOp::Eq | MetricCmpOp::Neq) {
+            if let Some(slot @ SlotRef::Set(_)) = resolve_slot_read(ctx, layout, lhs, aliases) {
+                if is_empty_set(rhs) {
+                    return Some(MetricComparison { slot, op, rhs: 0 });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a total leading `NatRange` guard on a `Nat` slot or `Set` slot's cardinality.
+/// Every matched expression is guaranteed total (cannot raise a runtime error).
+fn match_range_guard(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> Option<(SlotRef, NatRange)> {
+    if let Some(cmp) = decode_metric_comparison(ctx, layout, e, aliases) {
+        let v = u32::try_from(cmp.rhs).ok().filter(|&v| v <= i32::MAX as u32)?;
+        let range = match cmp.op {
+            MetricCmpOp::Eq => NatRange::eq(v)?,
+            MetricCmpOp::Neq if v == 0 => NatRange::ge(1),
+            MetricCmpOp::Neq => return None,
+            MetricCmpOp::Lt => NatRange::lt(v),
+            MetricCmpOp::Le => NatRange::lt(v.checked_add(1)?),
+            MetricCmpOp::Gt => NatRange::ge(v.checked_add(1)?),
+            MetricCmpOp::Ge => NatRange::ge(v),
+        };
+        return Some((cmp.slot, range));
+    }
+    let e = unwrap_tlc_eval(e);
+    if let ExprKind::Builtin { op: B::In, args } = &*e.kind {
+        if args.len() == 2 {
+            if let Some(slot @ SlotRef::Set(c)) = resolve_slot_read(ctx, layout, &args[1], aliases) {
+                if let (Some(atom), Some(elem_atoms)) = (eval_const_atom(ctx, &args[0], aliases), &layout.set_elem_atoms[c]) {
+                    let mut u = elem_atoms.clone();
+                    u.insert(atom);
+                    if atoms_mutually_comparable(&u) {
+                        return Some((slot, NatRange::ge(1)));
+                    }
                 }
             }
         }
@@ -472,7 +688,8 @@ fn is_total_guard_expr(
         ExprKind::And(es) | ExprKind::Or(es) => es.iter().all(|x| is_total_guard_expr(ctx, layout, x, aliases, budget, depth + 1)),
         ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => is_total_guard_expr(ctx, layout, &args[0], aliases, budget, depth + 1),
         ExprKind::Builtin { op: B::Eq | B::Neq, args } if args.len() == 2 => {
-            // Phase slot compared to a mutually-comparable constant atom.
+            // Phase slot compared to a mutually-comparable constant atom, Nat/Cardinality
+            // integer comparisons, or finite-set emptiness tests (`pending = {}` / `pending /= {}`).
             for (lhs, rhs) in [(&args[0], &args[1]), (&args[1], &args[0])] {
                 if let Some(SlotRef::Phase(p)) = resolve_slot_read(ctx, layout, lhs, aliases) {
                     if let Some(atom) = eval_const_atom(ctx, rhs, aliases) {
@@ -483,26 +700,32 @@ fn is_total_guard_expr(
                         }
                     }
                 }
-                if let Some(SlotRef::Nat(_)) = resolve_slot_read(ctx, layout, lhs, aliases) {
-                    if matches!(eval_const_atom(ctx, rhs, aliases), Some(Atom::Num(_))) {
-                        return true;
-                    }
+                if is_total_int_term(ctx, layout, lhs, aliases) && matches!(eval_const_atom(ctx, rhs, aliases), Some(Atom::Num(_))) {
+                    return true;
+                }
+                if matches!(resolve_slot_read(ctx, layout, lhs, aliases), Some(SlotRef::Set(_)))
+                    && matches!(&*unwrap_tlc_eval(rhs).kind, ExprKind::SetEnum(es) if es.is_empty())
+                {
+                    return true;
                 }
             }
             false
         }
         ExprKind::Builtin { op: B::Lt | B::Le | B::Gt | B::Ge, args } if args.len() == 2 => {
-            let is_int_term = |x: &Expr| {
-                matches!(resolve_slot_read(ctx, layout, x, aliases), Some(SlotRef::Nat(_)))
-                    || matches!(eval_const_atom(ctx, x, aliases), Some(Atom::Num(_)))
-            };
-            is_int_term(&args[0]) && is_int_term(&args[1])
+            is_total_int_term(ctx, layout, &args[0], aliases) && is_total_int_term(ctx, layout, &args[1], aliases)
         }
         ExprKind::Builtin { op: B::In | B::NotIn, args } if args.len() == 2 => {
             if let Some(SlotRef::Phase(p)) = resolve_slot_read(ctx, layout, &args[0], aliases) {
                 if let Some(set) = eval_const_exact_set(ctx, &args[1], aliases) {
                     let mut u: BTreeSet<Atom> = layout.phase_domains[p].iter().cloned().collect();
                     u.extend(set);
+                    return atoms_mutually_comparable(&u);
+                }
+            }
+            if let Some(SlotRef::Set(c)) = resolve_slot_read(ctx, layout, &args[1], aliases) {
+                if let (Some(atom), Some(elem_atoms)) = (eval_const_atom(ctx, &args[0], aliases), &layout.set_elem_atoms[c]) {
+                    let mut u = elem_atoms.clone();
+                    u.insert(atom);
                     return atoms_mutually_comparable(&u);
                 }
             }
@@ -516,4 +739,9 @@ fn is_total_guard_expr(
             false
         }
     }
+}
+
+fn is_total_int_term(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> bool {
+    resolve_metric_slot(ctx, layout, e, aliases).is_some()
+        || matches!(eval_const_atom(ctx, unwrap_tlc_eval(e), aliases), Some(Atom::Num(_)))
 }

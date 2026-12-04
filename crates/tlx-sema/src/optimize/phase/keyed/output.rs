@@ -6,7 +6,8 @@ use std::fmt::Write;
 
 impl Emitter<'_> {
     pub(super) fn output(&self, initial: &Expr, cases: &[Case], obs: &ObsBundle<'_>) -> super::super::OpenCert {
-        let mut out = String::from(include_str!("../../KeyedCertificate.lean"));
+        let mut out = String::from(include_str!("../../FinSet.lean"));
+        out.push_str(include_str!("../../KeyedCertificate.lean"));
         let namespace = if self.omitted.is_empty() {
             "GeneratedSymmetry"
         } else {

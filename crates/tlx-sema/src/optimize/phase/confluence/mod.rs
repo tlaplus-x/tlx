@@ -1,19 +1,28 @@
-//! Well-founded tau-confluence action prioritization for unconstrained safety.
+//! Well-founded tau-confluence action prioritization for unconstrained and
+//! constrained safety (`System State` and `ConstrainedSystem State`).
 //!
 //! Recognizes deterministic top-level `Next` disjuncts (`tau` actions) that:
-//! - strictly decrease a well-founded measure over finite phase ranks and/or
-//!   natural-number slot counters,
-//! - preserve all checked invariants across every `tau` step, and
+//! - strictly decrease a composite lexicographic natural measure over finite
+//!   phase ranks, bounded natural counters, and proved-finite set cardinalities,
+//! - preserve checked invariants, state `CONSTRAINT`s, and diamond-invariant
+//!   `[][A]_sub` action properties across every `tau` step and skipped diamond,
 //! - commute (via leading mutually exclusive phase guards or disjoint slot
 //!   read/write footprints) with every sibling `Next` disjunct.
 //!
 //! Emits a standalone Lean 4 `ConfluenceCertificate.lean` proof discharging
 //! `SlotModel` obligations by `decide`, proving `confluence_safety_iff`,
-//! `confluence_specification_iff`, `confluence_counterexample_lifts`, and
-//! `confluence_deadlock_iff`.
+//! `confluence_specification_iff`, `confluence_counterexample_lifts`,
+//! `confluence_deadlock_iff`, and (when constrained)
+//! `constrained_confluence_safety_iff`,
+//! `constrained_confluence_init_counterexample_lifts`,
+//! `constrained_confluence_step_counterexample_lifts`, and
+//! `constrained_confluence_deadlock_iff`.
 
 mod analyze;
 mod footprint;
+mod layout;
+mod measure;
+mod observe;
 mod output;
 mod tau;
 
@@ -22,12 +31,16 @@ use std::collections::BTreeMap;
 use tlx_front::cfg::{CfgValue, Config};
 
 use crate::builtins::Effect;
-use crate::hir::{Expr, ExprKind, LocalId};
+use crate::hir::{Expr, ExprKind, LocalId, QuantKind};
 use crate::{visit, Program};
 
 use super::domain::{cfg_atom, Domains};
 use super::normalize::Normalizer;
-use super::{branches, branches_with_if, cfg_constants_supported_with_value_defs, CheckSpec, ConstOracle, EvalCtx};
+use super::sym_totality;
+use super::{
+    branches, branches_with_if, cfg_constants_supported_with_value_defs, mentions_prime_or_unchanged, unwrap_tlc_eval, CheckSpec,
+    ConstOracle, EvalCtx,
+};
 
 const MAX_ACTIONS: usize = 128;
 
@@ -65,8 +78,8 @@ pub fn confluence_reduction(
     spec: CheckSpec<'_>,
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<ConfluencePlan> {
-    // Stage 12 covers strictly unconstrained safety (`System State`).
-    if spec.is_constrained() {
+    // Fail closed on arbitrary `ACTION_CONSTRAINT`s.
+    if !spec.action_constraints.is_empty() {
         return None;
     }
     if actions.len() < 2 || actions.len() > MAX_ACTIONS {
@@ -75,11 +88,14 @@ pub fn confluence_reduction(
     if !cfg_constants_supported_with_value_defs(program, cfg) {
         return None;
     }
+    if spec.is_constrained() && !sym_totality::check_projection_observations_total(program, cfg, init, next, spec) {
+        return None;
+    }
 
     let mut expand = Normalizer::with_config(program, cfg);
     let init_norm = expand.root(init)?;
     let next_norm = expand.root(next)?;
-    let invs_norm: Vec<Expr> = spec.invariants.iter().map(|e| expand.root(e)).collect::<Option<_>>()?;
+    let norm_spec = spec.try_map(|e| expand.root(e))?;
 
     let mut norm_actions = Vec::with_capacity(actions.len());
     for act in actions {
@@ -89,14 +105,17 @@ pub fn confluence_reduction(
             let atom = cfg_atom(val)?;
             aliases.insert(*lid, atom);
         }
-        norm_actions.push(analyze::NormalizedAction { name: act.name.clone(), expr, aliases });
+        norm_actions.push(layout::NormalizedAction { name: act.name.clone(), expr, aliases });
     }
 
     // Fail closed on impure, temporal, or unsupported HIR constructs anywhere
     // in the normalized model.
     if !is_supported_hir(&init_norm)
         || !is_supported_hir(&next_norm)
-        || !invs_norm.iter().all(is_supported_hir)
+        || !norm_spec.invariants.iter().all(is_supported_hir)
+        || !norm_spec.init_props.iter().all(is_supported_hir)
+        || !norm_spec.constraints.iter().all(is_supported_hir)
+        || !norm_spec.action_props.iter().all(|e| is_supported_action_prop_hir(e, 0))
         || !norm_actions.iter().all(|a| is_supported_hir(&a.expr))
     {
         return None;
@@ -107,7 +126,7 @@ pub fn confluence_reduction(
     let domains = Domains::infer(program, cfg, &init_branches, &next_branches)?;
     let ctx = EvalCtx::new(&domains, oracle);
 
-    let analysis = analyze::analyze(program, ctx, &init_branches, &norm_actions, &invs_norm)?;
+    let analysis = analyze::analyze(program, ctx, &init_branches, &norm_actions, norm_spec.as_spec())?;
     let open_cert = output::emit(program, &analysis)?;
     let certificate = expand.attach_const_subst(open_cert)?;
     let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
@@ -131,6 +150,21 @@ fn summarize_action_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<S
             n => format!("{name} (x{n})"),
         })
         .collect()
+}
+
+fn is_supported_action_prop_hir(e: &Expr, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    let e = unwrap_tlc_eval(e);
+    match &*e.kind {
+        ExprKind::And(es) => es.iter().all(|x| is_supported_action_prop_hir(x, depth + 1)),
+        ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
+            bounds.iter().all(|b| is_supported_hir(&b.set)) && is_supported_action_prop_hir(body, depth + 1)
+        }
+        ExprKind::BoxAction { action, sub } => is_supported_hir(action) && is_supported_hir(sub) && !mentions_prime_or_unchanged(sub),
+        _ => false,
+    }
 }
 
 fn is_supported_hir(e: &Expr) -> bool {

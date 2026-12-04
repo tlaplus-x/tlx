@@ -348,7 +348,8 @@ fn render_temporal(
         None => None,
     };
 
-    let mut out = String::from(include_str!("../EquivSymCertificate.lean"));
+    let mut out = String::from(include_str!("../FinSet.lean"));
+    out.push_str(include_str!("../EquivSymCertificate.lean"));
     out.push_str(include_str!("../OrbitQuotient.lean"));
     let is_subgroup = generators.is_some();
     if is_subgroup {

@@ -872,6 +872,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             Ok(b) => b,
             Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, model.fingerprint(&t)))),
         };
+        if !in_model && (action as usize) < model.prioritized_action_count() && (cfg!(debug_assertions) || self.shared.paranoid) {
+            panic!(
+                "certified tau action {} rejected by CONSTRAINT/ACTION_CONSTRAINT from an admitted state",
+                model.action_names()[action as usize]
+            );
+        }
         let fp = model.fingerprint(&t);
         if let Some(edges) = &mut self.shard.edges {
             let r = match edges.successor(&task.state, &t, fp, action, in_model) {

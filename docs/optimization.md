@@ -52,7 +52,7 @@ negative mutation checks are explicit.
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled (`-optimize`) |
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
-| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled (`-optimize`) for unconstrained safety |
+| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, state `CONSTRAINT`s, and diamond-invariant `[][A]_sub` action properties, commute with every sibling disjunct (leading mutually exclusive phase or `NatRange` nat/set-cardinality guards, or disjoint phase/data/nat/set slot footprints), and strictly decrease a well-founded composite lexicographic `LexTuple` measure over finite phase ranks, direct/bounded natural counters, and proved-finite set cardinalities; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled (`-optimize`) for unconstrained and constrained safety (`CONSTRAINT`, `INIT` properties, diamond-invariant `[][A]_sub`) |
 | Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values or opaque strings each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean`: disjoint products of full groups (model values, opaque strings, or sort-separated position-typed `Int` scalarsets) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
@@ -1046,24 +1046,33 @@ actions are reordered to leading action indices `0..tau_action_count`, and whene
 
 - **Certificate (`ConfluenceCertificate.lean`):** proves `confluence_safety_iff`,
   `confluence_specification_iff`, `confluence_counterexample_lifts`, and `confluence_deadlock_iff`
-  directly over `System State` (`Rules.lean`). Separation of `tauAll` (union of certified `tau`
-  actions) from `tauPrio` (least-index enabled `tau`) lets well-founded normalization terminate at
-  a `tauPrio` normal form and close 1-step diamonds cleanly without circular premises. Each lowered
-  `SlotModel` discharges `guardReadsOk`, `tauNatConsistent`, `allCommute`, `allMeasureDecrease`, and
-  `allObsPreserved` in Lean's kernel via `by decide`.
+  over `System State` (`Rules.lean`), plus `constrained_confluence_safety_iff`,
+  `constrained_confluence_init_counterexample_lifts`,
+  `constrained_confluence_step_counterexample_lifts`, and `constrained_confluence_deadlock_iff` over
+  `ConstrainedSystem State` when state `CONSTRAINT`s, `INIT`-scoped `PROPERTY` conjuncts, or
+  diamond-invariant `[][A]_sub` action properties are active. Separation of `tauAll` (union of
+  certified `tau` actions) from `tauPrio` (least-index enabled `tau`) lets well-founded
+  normalization over `LexTuple` composite measures (finite phase ranks, bounded natural counters,
+  and proved-finite `FinSet.card` cardinalities) terminate at a `tauPrio` normal form and close
+  1-step diamonds cleanly without circular premises. Each lowered `SlotModel` discharges
+  `guardReadsOk`, `tauNatConsistent`, `tauSetConsistent`, `allCommute`, `allMeasureDecrease`,
+  `allObsPreserved`, `allConsPreserved`, and `allActObsPreserved` in Lean's kernel via `by decide`.
 - **Evidence:** see [proofs/confluence/README.md](../proofs/confluence/README.md) for the tracked
-  `StagedPipeline.tla` example and the unchanged upstream `SlushProtocol/Slush.tla`
-  (`SlushSmall.cfg`) release benchmark (1,621,541 -> 1,026,459 generated, 274,678 -> 255,302
-  distinct, 1.44x compiled / 1.52x interpreted single-worker speedup).
-- **Refusals & TCB:** fails closed on `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init or
-  `[][A]_sub` `PROPERTY`, temporal/liveness properties, `VIEW`, `SYMMETRY`, `ALIAS`,
-  `POSTCONDITION`, `_POSSIBLE`, `-tlc`, nondeterministic `tau` actions, cyclic measures,
-  invariant-distinguishing `tau` transitions, and sibling mutex guards preceded by non-total
-  conjuncts (so runtime evaluation errors in skipped siblings are never hidden). Does not compose
-  with automatic symmetry; when both apply, `autosym` compares both reduced graphs on its bounded
-  probe and keeps whichever reduces more states. HIR lowering, domain and inductive non-negativity
-  analysis, leading-guard extraction, runtime prioritized dispatch, and offline Lean checking remain
-  in the TCB.
+  `StagedPipeline.tla` and constrained composite-measure `ConstrainedDrain.tla` examples plus the
+  unchanged upstream `SlushProtocol/Slush.tla` (`SlushSmall.cfg`) release benchmark (1,621,541 ->
+  1,026,459 generated, 274,678 -> 255,302 distinct, 1.44x compiled / 1.52x interpreted
+  single-worker speedup).
+- **Refusals & TCB:** fails closed on `ACTION_CONSTRAINT`, constraint-dropping `tau` transitions,
+  diamond-sensitive `[][A]_sub` action properties, non-total constrained observations
+  (`sym_totality::check_projection_observations_total`), temporal/liveness properties, `VIEW`,
+  `SYMMETRY`, `ALIAS`, `POSTCONDITION`, `_POSSIBLE`, `-tlc`, nondeterministic `tau` actions, cyclic
+  measures, invariant-distinguishing `tau` transitions, and sibling mutex guards preceded by
+  non-total conjuncts (so runtime evaluation errors in skipped siblings are never hidden). Does not
+  compose with automatic symmetry; when both apply, `autosym` compares both reduced graphs on its
+  bounded probe and keeps whichever reduces more states. HIR lowering, domain and inductive
+  non-negativity / finite-set analysis, observation totality checking, leading-guard extraction,
+  runtime prioritized dispatch (including debug/`TLX_PARANOID=1` admission assertions on certified
+  `tau` successors), and offline Lean checking remain in the TCB.
 
 ## Lean output for checking
 
