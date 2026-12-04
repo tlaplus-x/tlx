@@ -140,7 +140,11 @@ impl Lowerer<'_> {
         }
         let x = match (src, self.shape_of(set.ty).cloned()) {
             (Some(e), Some(Shape::Set { elem, .. }))
-                if bitset_universe(&elem).is_some() && !elem.is_scalar() && rankable(&elem) && self.constructs(e, env) =>
+                if bitset_universe(&elem).is_some()
+                    && !elem.is_scalar()
+                    && rankable(&elem)
+                    && self.constructs(e, env)
+                    && (x.ty == Ty::Val || self.shape_of(x.ty).is_some_and(|xs| tlx_layout::infer::bound_covers(&elem, xs))) =>
             {
                 let esid = self.sid(&elem);
                 if x.ty == Ty::Enc(esid) {
@@ -165,8 +169,14 @@ impl Lowerer<'_> {
                 return self.atom_bitset_member(&x, &set).unwrap_or_else(|| self.val_op(B::In, vec![x, set]));
             }
         }
+        // Rank directly against the bitset before attempting fallible recode /
+        // union-arm coercions so wider or partial-overlap shapes return `-1`
+        // (`false`) natively without a runtime layout miss.
+        if let Some(rank) = self.bit_rank(&set, &x, true) {
+            return Expr::new(Ty::Bool, ExprKind::BitMember { set, rank });
+        }
         // An encoded element of another scalar(-ish) / arm encoding: bring it
-        // into the set's element encoding.
+        // into the set's element encoding for sorted-set / sorted-map lookup.
         let x = match (x.ty, self.shape_of(set.ty).cloned()) {
             (Ty::Enc(xs), Some(Shape::Set { elem, .. })) => {
                 let esid = self.sid(&elem);
@@ -178,9 +188,6 @@ impl Lowerer<'_> {
             }
             _ => x,
         };
-        if let Some(rank) = self.bit_rank(&set, &x, true) {
-            return Expr::new(Ty::Bool, ExprKind::BitMember { set, rank });
-        }
         if let Some(m) = self.peel_sorted_map_domain(&set) {
             if let Some((key, _, _, _, _)) = self.sorted_map_info(m.ty) {
                 let xs = match x.ty {

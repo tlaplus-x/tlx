@@ -191,21 +191,30 @@ static inline int64_t tlx_card(const uint64_t *s, int64_t n) {
    tests/encoded_order.rs. The JIT calls Rust; C retains its inline loops. */
 enum {
   TLXC_ORDER_WORDS = 0, TLXC_ORDER_SET = 1, TLXC_ORDER_PRODUCT = 2, TLXC_ORDER_UNION = 3,
+  TLXC_ORDER_SORTED_SET = 4, TLXC_ORDER_BITSET_RANKED = 5, TLXC_ORDER_UNION_RANKED = 6,
   TLXC_ORDER_OPCODE = 0, TLXC_ORDER_WIDTH = 1, TLXC_ORDER_SPAN = 2,
-  TLXC_ORDER_CHILDREN = 3, TLXC_ORDER_HEADER = 4
+  TLXC_ORDER_CHILDREN = 3, TLXC_ORDER_HEADER = 4,
+  TLXC_ORDER_MAX_SORTED_SET_CARD = 64
 };
+static void tlx_order_indices(const uint64_t *p, const uint64_t *s, uint64_t *out);
 static int tlx_order_compare(const uint64_t *p, const uint64_t *a, const uint64_t *b) {
-  if (p[TLXC_ORDER_OPCODE] == TLXC_ORDER_WORDS) {
+  uint64_t op = p[TLXC_ORDER_OPCODE];
+  if (op == TLXC_ORDER_WORDS) {
     for (uint64_t i = 0; i < p[TLXC_ORDER_WIDTH]; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
     return 0;
   }
-  if (p[TLXC_ORDER_OPCODE] == TLXC_ORDER_SET) {
-    int ca = __builtin_popcountll(a[0]), cb = __builtin_popcountll(b[0]);
+  if (op == TLXC_ORDER_SET) {
+    uint64_t w = p[TLXC_ORDER_WIDTH];
+    int ca = 0, cb = 0;
+    for (uint64_t i = 0; i < w; i++) { ca += __builtin_popcountll(a[i]); cb += __builtin_popcountll(b[i]); }
     if (ca != cb) return ca < cb ? -1 : 1;
-    if (a[0] == b[0]) return 0;
-    return (a[0] & (1ULL << __builtin_ctzll(a[0] ^ b[0]))) ? -1 : 1;
+    for (uint64_t i = 0; i < w; i++) {
+      uint64_t d = a[i] ^ b[i];
+      if (d) return (a[i] & (1ULL << __builtin_ctzll(d))) ? -1 : 1;
+    }
+    return 0;
   }
-  if (p[TLXC_ORDER_OPCODE] == TLXC_ORDER_PRODUCT) {
+  if (op == TLXC_ORDER_PRODUCT) {
     const uint64_t *c = p + TLXC_ORDER_HEADER;
     for (uint64_t i = 0, off = 0; i < p[TLXC_ORDER_CHILDREN]; i++) {
       int cmp = tlx_order_compare(c, a + off, b + off);
@@ -214,8 +223,48 @@ static int tlx_order_compare(const uint64_t *p, const uint64_t *a, const uint64_
     }
     return 0;
   }
-  if (a[0] != b[0]) return a[0] < b[0] ? -1 : 1;
-  const uint64_t *c = p + TLXC_ORDER_HEADER;
+  if (op == TLXC_ORDER_UNION) {
+    if (a[0] != b[0]) return a[0] < b[0] ? -1 : 1;
+    const uint64_t *c = p + TLXC_ORDER_HEADER;
+    for (uint64_t i = 0; i < a[0]; i++) c += c[TLXC_ORDER_SPAN];
+    return tlx_order_compare(c, a + 1, b + 1);
+  }
+  if (op == TLXC_ORDER_SORTED_SET) {
+    uint64_t la = a[0], lb = b[0];
+    if (la != lb) return la < lb ? -1 : 1;
+    if (la == 0) return 0;
+    const uint64_t *c = p + TLXC_ORDER_HEADER;
+    uint64_t ew = c[TLXC_ORDER_WIDTH];
+    if (la == 1) return tlx_order_compare(c, a + 1, b + 1);
+    if (memcmp(a + 1, b + 1, la * ew * sizeof(uint64_t)) == 0) return 0;
+    uint64_t oa[TLXC_ORDER_MAX_SORTED_SET_CARD], ob[TLXC_ORDER_MAX_SORTED_SET_CARD];
+    tlx_order_indices(c, a, oa);
+    tlx_order_indices(c, b, ob);
+    for (uint64_t i = 0; i < la; i++) {
+      int cmp = tlx_order_compare(c, a + 1 + oa[i] * ew, b + 1 + ob[i] * ew);
+      if (cmp) return cmp;
+    }
+    return 0;
+  }
+  if (op == TLXC_ORDER_BITSET_RANKED) {
+    uint64_t w = p[TLXC_ORDER_WIDTH];
+    int ca = 0, cb = 0;
+    for (uint64_t i = 0; i < w; i++) { ca += __builtin_popcountll(a[i]); cb += __builtin_popcountll(b[i]); }
+    if (ca != cb) return ca < cb ? -1 : 1;
+    if (memcmp(a, b, w * sizeof(uint64_t)) == 0) return 0;
+    const uint64_t *ord = p + TLXC_ORDER_HEADER;
+    uint64_t n = p[TLXC_ORDER_CHILDREN];
+    for (uint64_t k = 0; k < n; k++) {
+      uint64_t r = ord[k];
+      uint64_t ba = (a[r >> 6] >> (r & 63)) & 1ULL;
+      uint64_t bb = (b[r >> 6] >> (r & 63)) & 1ULL;
+      if (ba != bb) return ba ? -1 : 1;
+    }
+    return 0;
+  }
+  const uint64_t *ranks = p + TLXC_ORDER_HEADER;
+  if (ranks[a[0]] != ranks[b[0]]) return ranks[a[0]] < ranks[b[0]] ? -1 : 1;
+  const uint64_t *c = p + TLXC_ORDER_HEADER + p[TLXC_ORDER_CHILDREN];
   for (uint64_t i = 0; i < a[0]; i++) c += c[TLXC_ORDER_SPAN];
   return tlx_order_compare(c, a + 1, b + 1);
 }

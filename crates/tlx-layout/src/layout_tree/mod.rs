@@ -13,8 +13,10 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 mod order;
+mod static_order;
 mod transcode;
 
+pub use static_order::{atom_all_comparable, cmp_static_union_arms_shape, union_arm_tlc_ranks};
 pub use transcode::{transcode, transcode_unchecked, LayoutTranscoder, NodeTranscoder};
 
 use crate::dynval;

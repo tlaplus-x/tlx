@@ -8,8 +8,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use tlx_layout::{layout, Shape};
-use tlx_value::Value;
+use tlx_layout::layout_tree::{atom_all_comparable, union_arm_tlc_ranks};
+use tlx_layout::{layout, LayoutNode, Shape};
 
 /// Prefix-node ABI. Keep C's representation-specific loops, but check every
 /// declaration against this schema rather than maintaining numeric accesses.
@@ -42,11 +42,15 @@ pub(crate) mod schema {
         SET: u64 = 1,
         PRODUCT: u64 = 2,
         UNION: u64 = 3,
+        SORTED_SET: u64 = 4,
+        BITSET_RANKED: u64 = 5,
+        UNION_RANKED: u64 = 6,
         OPCODE: usize = 0,
         WIDTH: usize = 1,
         SPAN: usize = 2,
         CHILDREN: usize = 3,
         HEADER: usize = 4,
+        MAX_SORTED_SET_CARD: usize = 64,
     }
 }
 
@@ -54,10 +58,16 @@ use schema::*;
 
 pub(crate) fn order_safe(s: &Shape) -> bool {
     match s {
-        _ if s.is_scalar() => true,
+        Shape::Bool => true,
+        Shape::Int { lo, hi } => lo <= hi,
+        Shape::Atom(u) => !u.is_empty() && atom_all_comparable(u),
         // One value only: every comparison is equal whatever the encoding
         // (an empty set of an unobserved element, a fixed record of them).
         _ if s.cardinality() == Some(1) => true,
+        // Canonical sorted-array sets store `[len, elem_0, ..., elem_{len-1}, 0...]`
+        // sorted by raw word order. When `elem` is `order_safe`, raw word order
+        // is TLC ascending order, `len` compares first, and zeroed tails match.
+        Shape::Set { elem, max_card } if layout::bitset_universe(elem).is_none() && (*max_card == 0 || order_safe(elem)) => true,
         Shape::Record(fs) => fs.iter().all(|(_, f)| order_safe(f)),
         Shape::Tuple(es) => es.iter().all(order_safe),
         // A function of a fixed domain (without a trailing dynamic witness
@@ -74,77 +84,122 @@ pub(crate) fn order_safe(s: &Shape) -> bool {
         // past the length): two sequences of different lengths differ in the
         // first word, and equal lengths compare their slots in order.
         Shape::Seq { elem, .. } => order_safe(elem),
-        Shape::Union(arms) => homogeneous(arms) && arms.iter().all(order_safe),
+        Shape::Union(arms) => {
+            union_arm_tlc_ranks(arms).is_some_and(|ranks| ranks.iter().enumerate().all(|(i, &r)| r == i as u64))
+                && arms.iter().all(order_safe)
+        }
         _ => false,
     }
 }
 
-fn homogeneous(arms: &[Shape]) -> bool {
-    arms.iter().all(|a| matches!(a, Shape::Record(_))) || arms.iter().all(|a| matches!(a, Shape::Tuple(_)))
-}
-
-// Untyped model values sort before every non-model value. The shape
-// registry puts that atom arm first; other heterogeneous unions may
-// contain incomparable kinds and must use the interpreter.
-fn model_union(arms: &[Shape]) -> bool {
-    matches!(arms, [Shape::Atom(vs), rest] if vs.iter().all(|v| matches!(v, Value::ModelValue(m) if m.model_value_type().is_none()))
-        && !matches!(rest, Shape::Atom(_) | Shape::Union(_) | Shape::Dyn | Shape::Never))
-}
-
-/// Word-aligned child of a `PRODUCT` or `UNION` ordering plan.
+/// Word-aligned child of a `PRODUCT`, `UNION`, or `SORTED_SET` ordering plan.
 #[derive(Clone, Copy)]
 enum Part<'a> {
     /// A single `u64` word of packed MSB-first scalars (compared directly via `WORDS`).
     PackedWord,
-    /// A single `u64` word holding a scalar presence bitset (compared via `SET`).
-    SetWord,
+    /// `n` words holding a rank-ordered presence bitset (compared via `SET`).
+    SetWords(usize),
     /// A word-aligned child shape.
     Shape(&'a Shape),
 }
 
-fn product_parts<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Vec<Part<'a>> {
-    let shapes: Vec<&'a Shape> = shapes.into_iter().collect();
-    let fl = layout::FieldLayout::of_shapes(shapes.iter().copied());
-    fl.word_groups()
-        .iter()
-        .map(|g| match g {
-            layout::FieldGroup::Word { index, .. } => Part::Shape(shapes[*index]),
-            layout::FieldGroup::Packed { .. } => Part::PackedWord,
-        })
-        .collect()
+/// Decoded plan structure for a `Shape`, shared by construction and validation.
+enum NodeSpec<'a> {
+    Words,
+    Set,
+    Product(Vec<Part<'a>>),
+    Union(Vec<Part<'a>>),
+    UnionRanked { ranks: Vec<u64>, arms: Vec<Part<'a>> },
+    SortedSet { elem: &'a Shape, max_card: usize },
+    BitsetRanked { elem: &'a Shape, universe: u64 },
 }
 
-/// The wire opcode and children, shared by construction and validation.
-fn node_parts(s: &Shape) -> Option<(u64, Vec<Part<'_>>)> {
+fn product_parts<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Option<Vec<Part<'a>>> {
+    let shapes: Vec<&'a Shape> = shapes.into_iter().collect();
+    let fl = layout::FieldLayout::of_shapes(shapes.iter().copied());
+    let mut parts = Vec::with_capacity(fl.word_groups().len());
+    for g in fl.word_groups() {
+        match g {
+            layout::FieldGroup::Word { index, .. } => parts.push(Part::Shape(shapes[*index])),
+            layout::FieldGroup::Packed { fields, .. } => {
+                // Every sub-word packed scalar must be TLC-comparable in code order.
+                if !fields.iter().all(|(idx, _)| order_safe(shapes[*idx])) {
+                    return None;
+                }
+                parts.push(Part::PackedWord);
+            }
+        }
+    }
+    Some(parts)
+}
+
+/// The wire structure for `s`, shared by construction and validation.
+fn node_spec(s: &Shape) -> Option<NodeSpec<'_>> {
     Some(match s {
-        _ if order_safe(s) => (WORDS, vec![]),
-        Shape::Set { elem, .. } if elem.is_scalar() && layout::bitset_universe(elem).is_some_and(|n| n <= 64) => (SET, vec![]),
-        Shape::Record(fs) => (PRODUCT, product_parts(fs.iter().map(|(_, s)| s))),
-        Shape::Tuple(es) => (PRODUCT, product_parts(es.iter())),
+        _ if order_safe(s) => NodeSpec::Words,
+        Shape::Set { elem, .. } if layout::bitset_universe(elem).is_some_and(|n| n > 0) => {
+            let n = layout::bitset_universe(elem).unwrap();
+            if LayoutNode::new(elem).is_rank_in_tlc_order() {
+                NodeSpec::Set
+            } else {
+                // Verify `elem` itself has a valid TLC ordering plan before
+                // committing to a ranked-bitset node.
+                plan(elem)?;
+                NodeSpec::BitsetRanked { elem, universe: n }
+            }
+        }
+        Shape::Set { elem, max_card }
+            if layout::bitset_universe(elem).is_none() && *max_card <= MAX_SORTED_SET_CARD && layout::words(elem) > 0 =>
+        {
+            NodeSpec::SortedSet { elem, max_card: *max_card }
+        }
+        Shape::Record(fs) => NodeSpec::Product(product_parts(fs.iter().map(|(_, s)| s))?),
+        Shape::Tuple(es) => NodeSpec::Product(product_parts(es.iter())?),
         // One slot per domain element, in the shape's domain order.
         Shape::Fcn { dom, range, witness, key_variants } if *witness != tlx_layout::FcnWitness::Dynamic && key_variants.is_empty() => {
-            (PRODUCT, product_parts(std::iter::repeat_n(&**range, dom.len())))
+            NodeSpec::Product(product_parts(std::iter::repeat_n(&**range, dom.len()))?)
         }
-        // A map over a small scalar key universe (1 presence bitset word)
-        // without a trailing dynamic witness word: TLC compares domain
-        // cardinality then sorted keys (`SET` on word 0), then values in key
-        // order (absent slots are zero in both operands, so `product_parts`
-        // compares present slots in ascending key order).
+        // A dense map over a rank-ordered key universe without a trailing
+        // dynamic witness word: TLC compares domain cardinality then sorted
+        // keys (`SET` on the presence bitset), then values in key order
+        // (absent slots are zero in both operands, so `product_parts` compares
+        // present slots in ascending key order).
         Shape::Map { key, range, witness, .. }
             if *witness != tlx_layout::FcnWitness::Dynamic
-                && key.is_scalar()
                 && layout::dense_map_dims(key, range, *witness).is_some()
-                && layout::bitset_universe(key).is_some_and(|n| (1..=64).contains(&n)) =>
+                && LayoutNode::new(key).is_rank_in_tlc_order() =>
         {
-            let n = layout::bitset_universe(key).unwrap() as usize;
-            let mut parts = Vec::with_capacity(1 + n);
-            parts.push(Part::SetWord);
-            parts.extend(product_parts(std::iter::repeat_n(&**range, n)));
-            (PRODUCT, parts)
+            let dims = layout::dense_map_dims(key, range, *witness).unwrap();
+            let mut parts = Vec::with_capacity(1 + dims.universe);
+            parts.push(Part::SetWords(dims.bitset_words));
+            parts.extend(product_parts(std::iter::repeat_n(&**range, dims.universe))?);
+            NodeSpec::Product(parts)
         }
-        Shape::Union(arms) if homogeneous(arms) || model_union(arms) => (UNION, arms.iter().map(Part::Shape).collect()),
+        Shape::Union(arms) => {
+            let ranks = union_arm_tlc_ranks(arms)?;
+            let parts = arms.iter().map(Part::Shape).collect();
+            if ranks.iter().enumerate().all(|(i, &r)| r == i as u64) {
+                NodeSpec::Union(parts)
+            } else {
+                NodeSpec::UnionRanked { ranks, arms: parts }
+            }
+        }
         _ => return None,
     })
+}
+
+/// Ranks `0..n` of `elem` sorted into ascending TLC order using `p`.
+fn ranks_sorted_by_plan(p: &[u64], elem: &Shape, n: u64) -> Vec<usize> {
+    let node = LayoutNode::new(elem);
+    let k = node.words();
+    let n = n as usize;
+    let mut ws = vec![0; n * k];
+    for i in 0..n {
+        node.encode(&node.unrank(i as u64), &mut ws[i * k..(i + 1) * k]).expect("unrank fits");
+    }
+    let mut ranks: Vec<usize> = (0..n).collect();
+    ranks.sort_unstable_by(|a, b| compare(p, &ws[a * k..], &ws[b * k..]));
+    ranks
 }
 
 /// Only plans whose comparisons cannot raise a TLC incomparable-value error.
@@ -156,18 +211,50 @@ pub(crate) fn plan(s: &Shape) -> Option<Arc<[u64]>> {
                 out.extend([WORDS, 1, HEADER as u64, 0]);
                 Some(())
             }
-            Part::SetWord => {
-                out.extend([SET, 1, HEADER as u64, 0]);
+            Part::SetWords(w) => {
+                out.extend([SET, w as u64, HEADER as u64, 0]);
                 Some(())
             }
             Part::Shape(s) => {
                 let start = out.len();
-                let (op, children) = node_parts(s)?;
-                out.extend([op, layout::words(s) as u64, 0, children.len() as u64]);
-                for c in children {
-                    node(c, out)?;
+                let width = layout::words(s) as u64;
+                match node_spec(s)? {
+                    NodeSpec::Words => out.extend([WORDS, width, HEADER as u64, 0]),
+                    NodeSpec::Set => out.extend([SET, width, HEADER as u64, 0]),
+                    NodeSpec::Product(children) => {
+                        out.extend([PRODUCT, width, 0, children.len() as u64]);
+                        for c in children {
+                            node(c, out)?;
+                        }
+                        out[start + SPAN] = (out.len() - start) as u64;
+                    }
+                    NodeSpec::Union(children) => {
+                        out.extend([UNION, width, 0, children.len() as u64]);
+                        for c in children {
+                            node(c, out)?;
+                        }
+                        out[start + SPAN] = (out.len() - start) as u64;
+                    }
+                    NodeSpec::UnionRanked { ranks, arms } => {
+                        out.extend([UNION_RANKED, width, 0, arms.len() as u64]);
+                        out.extend(ranks);
+                        for c in arms {
+                            node(c, out)?;
+                        }
+                        out[start + SPAN] = (out.len() - start) as u64;
+                    }
+                    NodeSpec::SortedSet { elem, .. } => {
+                        out.extend([SORTED_SET, width, 0, 1]);
+                        node(Part::Shape(elem), out)?;
+                        out[start + SPAN] = (out.len() - start) as u64;
+                    }
+                    NodeSpec::BitsetRanked { elem, universe } => {
+                        let ep = plan(elem)?;
+                        let order = ranks_sorted_by_plan(&ep, elem, universe);
+                        out.extend([BITSET_RANKED, width, HEADER as u64 + universe, universe]);
+                        out.extend(order.into_iter().map(|r| r as u64));
+                    }
                 }
-                out[start + SPAN] = (out.len() - start) as u64;
                 Some(())
             }
         }
@@ -183,51 +270,131 @@ pub(crate) struct CheckedPlan<'a> {
     tree: &'a [u64],
 }
 
+fn check_permutation(words: &[u64], n: u64, err_range: &'static str, err_dup: &'static str) -> Result<(), &'static str> {
+    if words.len() as u64 != n {
+        return Err(err_range);
+    }
+    let mut seen = vec![false; words.len()];
+    for &w in words {
+        if w >= n {
+            return Err(err_range);
+        }
+        if std::mem::replace(&mut seen[w as usize], true) {
+            return Err(err_dup);
+        }
+    }
+    Ok(())
+}
+
 impl<'a> CheckedPlan<'a> {
     fn validate_tree(plan: &[u64], elem: &Shape) -> Result<usize, &'static str> {
         fn node(plan: &[u64], part: Part<'_>) -> Result<usize, &'static str> {
             let header = plan.get(..HEADER).ok_or("ordered iteration plan too short")?;
             let span = usize::try_from(header[SPAN]).map_err(|_| "ordered iteration plan length overflow")?;
             let plan = plan.get(..span).filter(|_| span >= HEADER).ok_or("ordered iteration plan length mismatch")?;
-            let (opcode, expected_width, children) = match part {
-                Part::PackedWord => (WORDS, 1usize, Vec::new()),
-                Part::SetWord => (SET, 1usize, Vec::new()),
-                Part::Shape(shape) => {
-                    let (op, ch) = node_parts(shape).ok_or("ordered iteration shape has no ordering plan")?;
-                    (op, layout::words(shape), ch)
-                }
+            let (expected_width, spec) = match part {
+                Part::PackedWord => (1usize, NodeSpec::Words),
+                Part::SetWords(w) => (w, NodeSpec::Set),
+                Part::Shape(shape) => (layout::words(shape), node_spec(shape).ok_or("ordered iteration shape has no ordering plan")?),
             };
-            if header[OPCODE] != opcode {
-                return Err("ordered iteration plan opcode mismatch");
-            }
             if header[WIDTH] != expected_width as u64 {
                 return Err("ordered iteration plan width mismatch");
             }
-            if header[CHILDREN] != children.len() as u64 {
-                return Err("ordered iteration plan child count mismatch");
-            }
-            let (mut offset, mut sum, mut max) = (HEADER, 0u64, 0u64);
-            for child in children {
-                let rest = plan.get(offset..).ok_or("ordered iteration child span out of range")?;
-                let size = node(rest, child)?;
-                // The recursive check established a complete child header and
-                // a span contained in this parent, before any trusted access.
-                sum = sum.checked_add(rest[WIDTH]).ok_or("ordered iteration child width overflow")?;
-                max = max.max(rest[WIDTH]);
-                offset = offset.checked_add(size).ok_or("ordered iteration child span overflow")?;
-            }
-            if offset != span {
-                return Err("ordered iteration plan child spans do not fill node");
-            }
-            let width = match opcode {
-                WORDS => header[WIDTH],
-                SET => 1,
-                PRODUCT => sum,
-                UNION => max.checked_add(1).ok_or("ordered iteration union width overflow")?,
-                _ => unreachable!("node_parts returned an unknown opcode"),
-            };
-            if header[WIDTH] != width {
-                return Err("ordered iteration plan child width mismatch");
+            match spec {
+                NodeSpec::Words => {
+                    if header[OPCODE] != WORDS || header[CHILDREN] != 0 || span != HEADER {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                }
+                NodeSpec::Set => {
+                    if header[OPCODE] != SET || header[CHILDREN] != 0 || span != HEADER || expected_width == 0 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                }
+                NodeSpec::BitsetRanked { universe, .. } => {
+                    if header[OPCODE] != BITSET_RANKED || header[CHILDREN] != universe {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let expected_span = HEADER.checked_add(universe as usize).ok_or("ordered iteration plan length overflow")?;
+                    if span != expected_span || expected_width != universe.div_ceil(64) as usize {
+                        return Err("ordered iteration plan length mismatch");
+                    }
+                    check_permutation(
+                        &plan[HEADER..span],
+                        universe,
+                        "ordered iteration bitset rank out of range",
+                        "ordered iteration bitset ranks are not a permutation",
+                    )?;
+                }
+                NodeSpec::SortedSet { elem, max_card } => {
+                    if header[OPCODE] != SORTED_SET || header[CHILDREN] != 1 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let rest = plan.get(HEADER..).ok_or("ordered iteration child span out of range")?;
+                    let size = node(rest, Part::Shape(elem))?;
+                    if HEADER + size != span {
+                        return Err("ordered iteration plan child spans do not fill node");
+                    }
+                    let total = rest[WIDTH]
+                        .checked_mul(max_card as u64)
+                        .and_then(|w| w.checked_add(1))
+                        .ok_or("ordered iteration child width overflow")?;
+                    if header[WIDTH] != total {
+                        return Err("ordered iteration plan child width mismatch");
+                    }
+                }
+                NodeSpec::Product(children) => {
+                    if header[OPCODE] != PRODUCT || header[CHILDREN] != children.len() as u64 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let (mut offset, mut sum) = (HEADER, 0u64);
+                    for child in children {
+                        let rest = plan.get(offset..).ok_or("ordered iteration child span out of range")?;
+                        let size = node(rest, child)?;
+                        sum = sum.checked_add(rest[WIDTH]).ok_or("ordered iteration child width overflow")?;
+                        offset = offset.checked_add(size).ok_or("ordered iteration child span overflow")?;
+                    }
+                    if offset != span || header[WIDTH] != sum {
+                        return Err("ordered iteration plan child width mismatch");
+                    }
+                }
+                NodeSpec::Union(children) => {
+                    if header[OPCODE] != UNION || header[CHILDREN] != children.len() as u64 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let (mut offset, mut max) = (HEADER, 0u64);
+                    for child in children {
+                        let rest = plan.get(offset..).ok_or("ordered iteration child span out of range")?;
+                        let size = node(rest, child)?;
+                        max = max.max(rest[WIDTH]);
+                        offset = offset.checked_add(size).ok_or("ordered iteration child span overflow")?;
+                    }
+                    let width = max.checked_add(1).ok_or("ordered iteration union width overflow")?;
+                    if offset != span || header[WIDTH] != width {
+                        return Err("ordered iteration plan child width mismatch");
+                    }
+                }
+                NodeSpec::UnionRanked { ranks, arms } => {
+                    if header[OPCODE] != UNION_RANKED || header[CHILDREN] != arms.len() as u64 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let mut offset = HEADER.checked_add(arms.len()).ok_or("ordered iteration plan length overflow")?;
+                    let plan_ranks = plan.get(HEADER..offset).ok_or("ordered iteration plan too short")?;
+                    if plan_ranks != ranks.as_slice() {
+                        return Err("ordered iteration union rank table mismatch");
+                    }
+                    let mut max = 0u64;
+                    for child in arms {
+                        let rest = plan.get(offset..).ok_or("ordered iteration child span out of range")?;
+                        let size = node(rest, child)?;
+                        max = max.max(rest[WIDTH]);
+                        offset = offset.checked_add(size).ok_or("ordered iteration child span overflow")?;
+                    }
+                    let width = max.checked_add(1).ok_or("ordered iteration union width overflow")?;
+                    if offset != span || header[WIDTH] != width {
+                        return Err("ordered iteration plan child width mismatch");
+                    }
+                }
             }
             Ok(span)
         }
@@ -241,16 +408,7 @@ impl<'a> CheckedPlan<'a> {
         if keys.len() as u64 != ranks {
             return Err("ordered iteration rank key count mismatch");
         }
-        let mut seen = vec![false; keys.len()];
-        for &key in keys {
-            if key >= ranks {
-                return Err("ordered iteration rank key out of range");
-            }
-            // key < ranks == keys.len(), so the index fits usize.
-            if std::mem::replace(&mut seen[key as usize], true) {
-                return Err("ordered iteration rank keys are not a permutation");
-            }
-        }
+        check_permutation(keys, ranks, "ordered iteration rank key out of range", "ordered iteration rank keys are not a permutation")?;
         Ok(Self { tree: &plan[..root] })
     }
 
@@ -271,25 +429,39 @@ impl<'a> CheckedPlan<'a> {
     }
 }
 
+fn cmp_bitset_words(a: &[u64], b: &[u64], w: usize) -> Ordering {
+    // SetEnumValue.compareTo compares cardinality, then the sorted
+    // elements. At equal cardinality the least differing bit tells
+    // which set has the smaller next element (numeric bitset order
+    // does not: {1,4} sorts before {2,3}).
+    if w == 1 {
+        let c = a[0].count_ones().cmp(&b[0].count_ones());
+        if c != Ordering::Equal || a[0] == b[0] {
+            return c;
+        }
+        let bit = 1u64 << (a[0] ^ b[0]).trailing_zeros();
+        return if a[0] & bit != 0 { Ordering::Less } else { Ordering::Greater };
+    }
+    let ca: u32 = a[..w].iter().map(|x| x.count_ones()).sum();
+    let cb: u32 = b[..w].iter().map(|x| x.count_ones()).sum();
+    let c = ca.cmp(&cb);
+    if c != Ordering::Equal {
+        return c;
+    }
+    for i in 0..w {
+        let diff = a[i] ^ b[i];
+        if diff != 0 {
+            let bit = 1u64 << diff.trailing_zeros();
+            return if a[i] & bit != 0 { Ordering::Less } else { Ordering::Greater };
+        }
+    }
+    Ordering::Equal
+}
+
 pub(crate) fn compare(p: &[u64], a: &[u64], b: &[u64]) -> Ordering {
     match p[OPCODE] {
         WORDS => a[..p[WIDTH] as usize].cmp(&b[..p[WIDTH] as usize]),
-        SET => {
-            // SetEnumValue.compareTo compares cardinality, then the sorted
-            // elements. At equal cardinality the least differing bit tells
-            // which set has the smaller next element (numeric bitset order
-            // does not: {1,4} sorts before {2,3}).
-            let c = a[0].count_ones().cmp(&b[0].count_ones());
-            if c != Ordering::Equal || a[0] == b[0] {
-                return c;
-            }
-            let bit = 1u64 << (a[0] ^ b[0]).trailing_zeros();
-            if a[0] & bit != 0 {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
+        SET => cmp_bitset_words(a, b, p[WIDTH] as usize),
         PRODUCT => {
             let (mut child, mut off) = (HEADER, 0);
             for _ in 0..p[CHILDREN] {
@@ -309,6 +481,64 @@ pub(crate) fn compare(p: &[u64], a: &[u64], b: &[u64]) -> Ordering {
             }
             let mut child = HEADER;
             for _ in 0..a[0] {
+                child += p[child + SPAN] as usize;
+            }
+            compare(&p[child..], &a[1..], &b[1..])
+        }
+        SORTED_SET => {
+            let (la, lb) = (a[0] as usize, b[0] as usize);
+            let c = la.cmp(&lb);
+            if c != Ordering::Equal || la == 0 {
+                return c;
+            }
+            let child = &p[HEADER..];
+            let ew = child[WIDTH] as usize;
+            if la == 1 {
+                return compare(child, &a[1..], &b[1..]);
+            }
+            if a[1..1 + la * ew] == b[1..1 + la * ew] {
+                return Ordering::Equal;
+            }
+            let mut oa = [0u64; MAX_SORTED_SET_CARD];
+            let mut ob = [0u64; MAX_SORTED_SET_CARD];
+            indices(child, a, &mut oa[..la]);
+            indices(child, b, &mut ob[..la]);
+            for i in 0..la {
+                let c = compare(child, &a[1 + oa[i] as usize * ew..], &b[1 + ob[i] as usize * ew..]);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            Ordering::Equal
+        }
+        BITSET_RANKED => {
+            let w = p[WIDTH] as usize;
+            let ca: u32 = a[..w].iter().map(|x| x.count_ones()).sum();
+            let cb: u32 = b[..w].iter().map(|x| x.count_ones()).sum();
+            let c = ca.cmp(&cb);
+            if c != Ordering::Equal || a[..w] == b[..w] {
+                return c;
+            }
+            let n = p[CHILDREN] as usize;
+            for &r in &p[HEADER..HEADER + n] {
+                let r = r as usize;
+                let ba = (a[r >> 6] >> (r & 63)) & 1;
+                let bb = (b[r >> 6] >> (r & 63)) & 1;
+                if ba != bb {
+                    return if ba != 0 { Ordering::Less } else { Ordering::Greater };
+                }
+            }
+            Ordering::Equal
+        }
+        UNION_RANKED => {
+            let k = p[CHILDREN] as usize;
+            let (ta, tb) = (a[0] as usize, b[0] as usize);
+            let c = p[HEADER + ta].cmp(&p[HEADER + tb]);
+            if c != Ordering::Equal {
+                return c;
+            }
+            let mut child = HEADER + k;
+            for _ in 0..ta {
                 child += p[child + SPAN] as usize;
             }
             compare(&p[child..], &a[1..], &b[1..])
@@ -361,14 +591,7 @@ pub(crate) fn indices_strided_uninit(p: &[u64], data: &[u64], stride: usize, out
 /// Append rank -> TLC-order keys for a finite bitset universe. Only the
 /// present ranks are sorted during a call; no scan of the whole universe.
 pub(crate) fn with_rank_keys(p: Arc<[u64]>, elem: &Shape, n: u64) -> Arc<[u64]> {
-    let node = tlx_layout::LayoutNode::new(elem);
-    let k = node.words();
-    let mut ws = vec![0; n as usize * k];
-    for i in 0..n as usize {
-        node.encode(&node.unrank(i as u64), &mut ws[i * k..(i + 1) * k]).expect("unrank fits");
-    }
-    let mut ranks: Vec<usize> = (0..n as usize).collect();
-    ranks.sort_unstable_by(|a, b| compare(&p, &ws[a * k..], &ws[b * k..]));
+    let ranks = ranks_sorted_by_plan(&p, elem, n);
     let mut out = p.to_vec();
     let off = out.len();
     out.resize(off + n as usize, 0);
@@ -415,6 +638,7 @@ pub(crate) fn bit_indices_uninit(keys: &[u64], set: &[u64], out: &mut [std::mem:
 mod tests {
     use super::*;
     use tlx_value::intern::Sym;
+    use tlx_value::Value;
 
     #[test]
     fn encoded_records_and_nullable_sets_follow_tlc() {
@@ -533,12 +757,150 @@ mod tests {
         assert!(plan(&dyn_map).is_none());
     }
 
+    fn rec_shape(mut fields: Vec<(Sym, Shape)>) -> Shape {
+        fields.sort_by_key(|f| f.0);
+        Shape::Record(Arc::from(fields))
+    }
+
     #[test]
-    fn incomparable_union_and_wide_set_stay_boxed() {
+    fn incomparable_unions_and_oversized_sorted_sets_stay_boxed() {
         let union = Shape::Union(Arc::from(vec![Shape::Bool, Shape::Int { lo: 0, hi: 1 }]));
         assert!(plan(&union).is_none());
         let typed = Shape::Union(Arc::from(vec![Shape::Atom(Arc::from(vec![Value::model_value("m_NULL")])), Shape::Bool]));
         assert!(plan(&typed).is_none());
-        assert!(plan(&Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65 }).is_none());
+        // Cross-arm Set vs Map is TLC-incomparable and must stay boxed.
+        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+        let map = Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Int { lo: 0, hi: 1 }),
+            max_card: 2,
+            witness: tlx_layout::FcnWitness::Enumerated,
+        };
+        assert!(plan(&Shape::Union(Arc::from(vec![set.clone(), map]))).is_none());
+        // Mixed Str + typed ModelValue atom universe is TLC-incomparable.
+        let mut mixed_atoms = vec![Value::Str(Sym::new("a")), Value::model_value("t_1")];
+        mixed_atoms.sort();
+        let bad_atom = Shape::Atom(Arc::from(mixed_atoms));
+        assert!(!order_safe(&bad_atom));
+        assert!(plan(&bad_atom).is_none());
+        // Packed scalar field holding an incomparable atom inside a record must not use PackedWord.
+        let bad_rec = rec_shape(vec![(Sym::new("a"), bad_atom), (Sym::new("s"), set.clone())]);
+        assert!(plan(&bad_rec).is_none());
+        // Non-order-safe sorted set exceeding MAX_SORTED_SET_CARD stays boxed.
+        let big_elem = rec_shape(vec![(Sym::new("id"), Shape::Int { lo: 0, hi: 10000 }), (Sym::new("s"), set)]);
+        assert!(plan(&Shape::Set { elem: Box::new(big_elem), max_card: MAX_SORTED_SET_CARD + 1 }).is_none());
+    }
+
+    #[test]
+    fn multi_word_and_composite_bitsets_follow_tlc() {
+        // Multi-word (> 64 bits) scalar bitset uses SET over 2 words.
+        let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65 };
+        let wp = plan(&wide).expect("wide scalar bitset plan");
+        assert_eq!(wp[OPCODE], SET);
+        assert_eq!(wp[WIDTH], 2);
+        CheckedPlan::new_tree(&wp, &wide).unwrap();
+        let vals = [
+            Value::set_from(vec![]).unwrap(),
+            Value::set_from(vec![Value::Int(0)]).unwrap(),
+            Value::set_from(vec![Value::Int(64)]).unwrap(),
+            Value::set_from(vec![Value::Int(0), Value::Int(64)]).unwrap(),
+            Value::set_from(vec![Value::Int(1), Value::Int(63)]).unwrap(),
+            Value::set_from(vec![Value::Int(63), Value::Int(64)]).unwrap(),
+        ];
+        let encs: Vec<Vec<u64>> = vals
+            .iter()
+            .map(|v| {
+                let mut w = vec![0; 2];
+                layout::encode(&wide, v, &mut w).unwrap();
+                w
+            })
+            .collect();
+        for (i, a) in vals.iter().enumerate() {
+            for (j, b) in vals.iter().enumerate() {
+                assert_eq!(compare(&wp, &encs[i], &encs[j]), tlx_value::order::cmp_tlc(a, b).unwrap(), "{a} vs {b}");
+            }
+        }
+
+        // Composite rank-ordered bitset (Record of scalars) uses SET directly.
+        let rec = rec_shape(vec![(Sym::new("a"), Shape::Int { lo: 1, hi: 2 }), (Sym::new("b"), Shape::Bool)]);
+        let rec_set = Shape::Set { elem: Box::new(rec), max_card: 4 };
+        let rp = plan(&rec_set).expect("composite rank-ordered bitset plan");
+        assert_eq!(rp[OPCODE], SET);
+        assert_plan_matches_tlc(&rec_set);
+
+        // Composite non-rank-ordered bitset (Set of Set) uses BITSET_RANKED.
+        let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
+        let nested = Shape::Set { elem: Box::new(inner), max_card: 3 };
+        let np = plan(&nested).expect("ranked bitset plan");
+        assert_eq!(np[OPCODE], BITSET_RANKED);
+        CheckedPlan::new_tree(&np, &nested).unwrap();
+        assert_plan_matches_tlc(&nested);
+    }
+
+    #[test]
+    fn sorted_sets_and_multi_arm_unions_follow_tlc() {
+        // Order-safe sorted set is raw-word-ordered (`order_safe == true`).
+        let big_int = Shape::Int { lo: 0, hi: 10000 };
+        let os_set = Shape::Set { elem: Box::new(big_int.clone()), max_card: 3 };
+        assert!(order_safe(&os_set));
+        let p = plan(&os_set).unwrap();
+        assert_eq!(p[OPCODE], WORDS);
+
+        // Non-order-safe sorted set uses SORTED_SET.
+        let bit = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
+        let elem = rec_shape(vec![(Sym::new("id"), big_int), (Sym::new("s"), bit.clone())]);
+        let sset = Shape::Set { elem: Box::new(elem), max_card: 3 };
+        assert!(!order_safe(&sset));
+        let sp = plan(&sset).expect("SORTED_SET plan");
+        assert_eq!(sp[OPCODE], SORTED_SET);
+        CheckedPlan::new_tree(&sp, &sset).unwrap();
+        let mk_rec = |id: i64, xs: &[i64]| {
+            Value::record(vec![
+                (Sym::new("id"), Value::Int(id)),
+                (Sym::new("s"), Value::set_from(xs.iter().map(|&x| Value::Int(x)).collect()).unwrap()),
+            ])
+        };
+        let sets = [
+            Value::set_from(vec![]).unwrap(),
+            Value::set_from(vec![mk_rec(0, &[1, 3])]).unwrap(),
+            Value::set_from(vec![mk_rec(0, &[2])]).unwrap(),
+            Value::set_from(vec![mk_rec(0, &[1, 3]), mk_rec(0, &[2])]).unwrap(),
+            Value::set_from(vec![mk_rec(0, &[1, 2]), mk_rec(0, &[3])]).unwrap(),
+            Value::set_from(vec![mk_rec(1, &[1]), mk_rec(0, &[2, 3])]).unwrap(),
+        ];
+        let nw = layout::words(&sset);
+        let encs: Vec<Vec<u64>> = sets
+            .iter()
+            .map(|v| {
+                let mut w = vec![0; nw];
+                layout::encode(&sset, v, &mut w).unwrap();
+                w
+            })
+            .collect();
+        for (i, a) in sets.iter().enumerate() {
+            for (j, b) in sets.iter().enumerate() {
+                assert_eq!(compare(&sp, &encs[i], &encs[j]), tlx_value::order::cmp_tlc(a, b).unwrap(), "{a} vs {b}");
+            }
+        }
+
+        // Multi-arm union: [UntypedModelAtom, RecordA(with Set), RecordB] uses UNION.
+        let mut rec_arms = vec![rec_shape(vec![(Sym::new("a"), bit.clone())]), rec_shape(vec![(Sym::new("b"), Shape::Bool)])];
+        rec_arms.sort_by_key(Shape::kind_key);
+        let mut multi_arms = vec![Shape::Atom(Arc::from(vec![Value::model_value("NULL")]))];
+        multi_arms.extend(rec_arms);
+        let multi = Shape::Union(Arc::from(multi_arms));
+        let mp = plan(&multi).expect("multi-arm union plan");
+        assert_eq!(mp[OPCODE], UNION);
+        assert_plan_matches_tlc(&multi);
+
+        // Non-identity TLC arm order: [Record([a: Bool]), Tuple([Bool])] uses UNION_RANKED.
+        let rec_t = rec_shape(vec![(Sym::new("a"), Shape::Bool)]);
+        let tup_t = Shape::Tuple(Arc::from(vec![Shape::Bool]));
+        let ranked_u = Shape::Union(Arc::from(vec![rec_t, tup_t]));
+        assert!(!order_safe(&ranked_u));
+        let rup = plan(&ranked_u).expect("UNION_RANKED plan");
+        assert_eq!(rup[OPCODE], UNION_RANKED);
+        CheckedPlan::new_tree(&rup, &ranked_u).unwrap();
+        assert_plan_matches_tlc(&ranked_u);
     }
 }
