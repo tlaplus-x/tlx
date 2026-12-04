@@ -136,6 +136,8 @@ def build_parser(description=None, prog=None):
     p = sub.add_parser("report", help="generate the fixed docs/performance.md from canonical records")
     p.add_argument("--check", action="store_true")
     p.add_argument("--refresh-ages", action="store_true")
+    p.add_argument("--ingest-standalone", action="append", default=[], metavar="PATH",
+                   help="ingest raw history file(s) as self-contained canonical store records before regenerating")
     p = sub.add_parser("migrate", help="convert legacy bench measurements and seed TLC baselines")
     p = sub.add_parser("history-report")
     p.add_argument("history")

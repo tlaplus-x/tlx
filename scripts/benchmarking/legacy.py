@@ -136,7 +136,8 @@ def legacy_rows(h):
                             revision=rev[1] if rev else None, variant=campaign)
     if isinstance(h.get('base'), dict) and h['base'].get('runs'):
         for raw, ptr, kw in legacy_rows(h['base']):
-            yield raw, '/base' + ptr, {**kw, 'revision': h['base'].get('commit'), 'variant': 'base'}
+            base_variant = 'base-cold' if raw.get('variant') == 'cold' else 'base'
+            yield raw, '/base' + ptr, {**kw, 'revision': h['base'].get('commit'), 'variant': base_variant}
     runs = h.get('runs', {})
     if isinstance(runs, list):  # bounded ClockSettles/model and automaton sizes
         for i, r in enumerate(runs):
@@ -452,21 +453,48 @@ def install_history(src, root=ROOT, history=None):
     return target
 
 
-def ingest(path, root=ROOT):
+def _detach_to_store(record, raw, source_label, ptr):
+    """Turn a normalized row into a self-contained store record owned by its own file."""
+    raw_payload = {k: v for k, v in raw.items() if k != 'raw_result'}
+    if isinstance(record.get('raw_result'), dict):
+        raw_payload = {**raw_payload, **record['raw_result']}
+    detached = {
+        **record,
+        'raw_result': raw_payload,
+        'provenance': {
+            **record['provenance'],
+            'measurement_source': f'{source_label}{ptr}',
+            'pointer': '/measurement',
+        },
+    }
+    return repoint_to_store(detached)
+
+
+def ingest(path, root=ROOT, *, standalone=False):
     """Record newly produced legacy-compatible runner output in the canonical store.
 
     The source's owned container is replaced as a unit, including with no rows,
     so a cleared source never keeps stale live measurements. Independent
-    baselines live in their own containers and are left untouched.
+    baselines live in their own containers and are left untouched. When
+    `standalone=True`, each normalized row embeds its raw payload and repoints
+    `provenance.source` to its own store file so the raw history can be
+    archived outside Git while `bench_records.check(..., sources=True)` stays green.
     """
     root, path = Path(root), Path(path).resolve()
-    if not path.is_relative_to(root.resolve()):
+    root_resolved = root.resolve()
+    in_root = path.is_relative_to(root_resolved)
+    if not standalone and not in_root:
         return  # scratch output is not a committed measurement of record
-    source = path.relative_to(root.resolve()).as_posix()
+    source = path.relative_to(root_resolved).as_posix() if in_root else path.name
     h = json.loads(path.read_text())
     receipts = receipt_revisions(root)
     h = apply_receipt(h, source, receipts)
-    rs = [normalize(h, raw, source, ptr, **kw) for raw, ptr, kw in measurement_rows(h)]
+    rs = []
+    for raw, ptr, kw in measurement_rows(h):
+        r = normalize(h, raw, source, ptr, **kw)
+        if standalone:
+            r = _detach_to_store(r, raw, source, ptr)
+        rs.append(r)
     with store_lock(root):
         stored = load_records(root)
         # A history copy of a cached baseline is a reference, not new evidence.
@@ -484,10 +512,14 @@ def ingest(path, root=ROOT):
                 continue
             resolved.append(r)
         rs = resolved
-        # The files this source owned before are replaced as a unit, including
-        # with no rows: a cleared source never keeps stale live measurements.
-        owned = {record_path(r) for r in stored if r['provenance']['source'] == source}
-        all_records = [r for r in stored if r['provenance']['source'] != source] + rs
+        if standalone:
+            owned = set()
+            all_records = stored + rs
+        else:
+            # The files this source owned before are replaced as a unit, including
+            # with no rows: a cleared source never keeps stale live measurements.
+            owned = {record_path(r) for r in stored if r['provenance']['source'] == source}
+            all_records = [r for r in stored if r['provenance']['source'] != source] + rs
         attach_baselines(all_records)
         write_records(all_records, root, replace=owned - {record_path(r) for r in rs})
     return rs

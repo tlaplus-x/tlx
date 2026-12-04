@@ -308,7 +308,8 @@ def _planned_twin_key(entry, *, revision, instance_type, instance_arch, digest_v
     return bench_records.twin_key(probe)
 
 
-def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, isolate_cache=False):
+def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, isolate_cache=False,
+                            cold_cache=False, instance_arch=None, tlc_version=None):
     """Whether canonical store record `r` satisfies suite `entry`."""
     from benchmarking import bench_records
     if not revision or not instance_type or not digest_val:
@@ -319,17 +320,26 @@ def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, is
             or (r.get("instance") or {}).get("type") != instance_type
             or r.get("content_digest") != digest_val):
         return False
+    if cold_cache:
+        if instance_arch is not None and (r.get("instance") or {}).get("arch") != instance_arch:
+            return False
+        if tlc_version is not None and r.get("tlc_version") != tlc_version:
+            return False
     c = r.get("configuration") or {}
     want_env = entry.get("env") or None
     got_env = c.get("env") or None
     if c.get("cgroup_mib") != entry.get("cgroup_mib") or got_env != want_env:
         return False
     check_row = r if not want_env else {**r, "configuration": {**c, "env": None}}
-    if not bench_records.eligible(check_row):
-        return False
-    cache = (r.get("provenance") or {}).get("cache") or {}
-    if isolate_cache and cache.get("mode") != "fresh-per-model":
-        return False
+    if cold_cache:
+        if not bench_records.eligible_cold(check_row):
+            return False
+    else:
+        if not bench_records.eligible(check_row):
+            return False
+        cache = (r.get("provenance") or {}).get("cache") or {}
+        if isolate_cache and cache.get("mode") != "fresh-per-model":
+            return False
     want_mode = _canonical_mode(entry["mode"])
     want_args = list(entry.get("args") or [])
     got_args = list(c.get("args") or [])
@@ -346,6 +356,7 @@ def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, is
 
 def filter_missing_entries(es, records, *, revision, instance_type, digests,
                            with_tlc_companion=False, isolate_cache=False,
+                           cold_cache=False,
                            instance_arch=None, tlc_version=None, expected_cache=None):
     """Return `(missing_entries, satisfied_count)` against canonical `records`.
 
@@ -368,14 +379,16 @@ def filter_missing_entries(es, records, *, revision, instance_type, digests,
             default_identities.add(ident)
             matches = [r for r in records if _record_satisfies_entry(
                 r, e, revision=revision, instance_type=instance_type,
-                digest_val=digests.get(e["model"]), isolate_cache=isolate_cache)]
+                digest_val=digests.get(e["model"]), isolate_cache=isolate_cache,
+                cold_cache=cold_cache, instance_arch=instance_arch, tlc_version=tlc_version)]
             if any(bench_records.unreduced_twin(r, twins) is not None for r in matches):
                 paired_identities.add(ident)
     missing, satisfied = [], 0
     for e in es:
         matches = [r for r in records if _record_satisfies_entry(
             r, e, revision=revision, instance_type=instance_type,
-            digest_val=digests.get(e["model"]), isolate_cache=isolate_cache)]
+            digest_val=digests.get(e["model"]), isolate_cache=isolate_cache,
+            cold_cache=cold_cache, instance_arch=instance_arch, tlc_version=tlc_version)]
         if not matches:
             missing.append(e)
             continue

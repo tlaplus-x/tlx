@@ -131,13 +131,8 @@ def _select_instance(groups):
     return min(counts, key=lambda inst: (-counts[inst], inst))
 
 
-def _select_cohorts(groups, instance):
-    """Select paired 1w/16w default-mode cohorts for `instance`.
-
-    When both 1w and 16w exist for a suite, restrict both rows to the exact
-    intersection of matched models so 1w and 16w always compare identical sets.
-    Falls back to the largest non-deprecated groups on synthetic fixtures.
-    """
+def _select_cohorts_with_keys(groups, instance):
+    """Select paired 1w/16w default-mode cohorts with their `(category, instance, mode, workers)` key."""
     selected = []
     for category, mode, prefix in PAIRED_COHORTS:
         entries_1w = groups.get((category, instance, mode, 1)) or []
@@ -145,13 +140,15 @@ def _select_cohorts(groups, instance):
         if entries_1w and entries_16w:
             common = {e['model'] for e in entries_1w} & {e['model'] for e in entries_16w}
             if common:
-                selected.append((f'{prefix} 1w', [e for e in entries_1w if e['model'] in common]))
-                selected.append((f'{prefix} 16w', [e for e in entries_16w if e['model'] in common]))
+                selected.append((f'{prefix} 1w', (category, instance, mode, 1),
+                                 [e for e in entries_1w if e['model'] in common]))
+                selected.append((f'{prefix} 16w', (category, instance, mode, 16),
+                                 [e for e in entries_16w if e['model'] in common]))
                 continue
         if entries_1w:
-            selected.append((f'{prefix} 1w', entries_1w))
+            selected.append((f'{prefix} 1w', (category, instance, mode, 1), entries_1w))
         if entries_16w:
-            selected.append((f'{prefix} 16w', entries_16w))
+            selected.append((f'{prefix} 16w', (category, instance, mode, 16), entries_16w))
     if selected:
         return selected
     candidates = [
@@ -166,7 +163,18 @@ def _select_cohorts(groups, instance):
             if inst == instance and entries
         ]
     candidates.sort(key=lambda item: (-len(item[1]), item[0]))
-    return [(f'{category} {mode} {workers}w', entries) for (category, mode, workers), entries in candidates[:5]]
+    return [(f'{category} {mode} {workers}w', (category, instance, mode, workers), entries)
+            for (category, mode, workers), entries in candidates[:5]]
+
+
+def _select_cohorts(groups, instance):
+    """Select paired 1w/16w default-mode cohorts for `instance`.
+
+    When both 1w and 16w exist for a suite, restrict both rows to the exact
+    intersection of matched models so 1w and 16w always compare identical sets.
+    Falls back to the largest non-deprecated groups on synthetic fixtures.
+    """
+    return [(label, entries) for label, _key, entries in _select_cohorts_with_keys(groups, instance)]
 
 
 def _select_distribution(cohorts):
@@ -187,6 +195,8 @@ def _log_bounds(cohort_stats):
         for triple in (stat['wall'], stat['rss']):
             if triple is not None:
                 vals.extend(v for v in triple if v > 0)
+        if stat.get('cold_wall') and stat['cold_wall'] > 0:
+            vals.append(stat['cold_wall'])
     lo_val = min(vals)
     hi_val = max(vals)
     axis_lo = LOG_TICKS[0]
@@ -204,38 +214,46 @@ def _log_bounds(cohort_stats):
     return axis_lo, axis_hi, ticks
 
 
-def render_svg(groups):
+def render_svg(groups, *, cold_groups=None):
     """Render a deterministic scholarly-paper-style SVG chart from summary groups.
 
     `groups` maps `(category, instance, mode, workers)` to a sequence of dicts:
     `{'model': str, 'wall_ratio': float, 'rss_ratio': float | None, 'reduced': bool}`.
+    Optional `cold_groups` uses the same key/value shape for cold-cache `default`
+    runs; when `None` or empty, output is byte-for-byte identical to warm-only.
     Returns `None` when no matched instance data exists.
     """
     instance = _select_instance(groups)
     if instance is None:
         return None
-    cohorts = _select_cohorts(groups, instance)
+    keyed_cohorts = _select_cohorts_with_keys(groups, instance)
+    cohorts = [(label, entries) for label, _key, entries in keyed_cohorts]
     dist_title, dist_entries = _select_distribution(cohorts)
     if not cohorts or not dist_entries:
         return None
 
+    cold_groups = cold_groups or {}
     cohort_stats = []
-    for label, entries in cohorts:
+    for label, group_key, entries in keyed_cohorts:
         wall_vals = [e['wall_ratio'] for e in entries if e['wall_ratio'] and e['wall_ratio'] > 0]
         if not wall_vals:
             continue
         rss_vals = [e['rss_ratio'] for e in entries if e.get('rss_ratio') and e['rss_ratio'] > 0]
         reduced = sum(1 for e in entries if e.get('reduced'))
+        cold_entries = cold_groups.get(group_key) or []
+        cold_vals = [e['wall_ratio'] for e in cold_entries if e['wall_ratio'] and e['wall_ratio'] > 0]
         cohort_stats.append({
             'label': label,
             'count': len(wall_vals),
             'reduced': reduced,
             'wall': _quartiles(wall_vals),
             'rss': _quartiles(rss_vals) if rss_vals else None,
+            'cold_wall': statistics.median(cold_vals) if cold_vals else None,
         })
     if not cohort_stats:
         return None
 
+    has_cold = any(stat['cold_wall'] is not None for stat in cohort_stats)
     axis_lo, axis_hi, x_ticks = _log_bounds(cohort_stats)
     minor_ticks = _minor_log_ticks(axis_lo, axis_hi, x_ticks)
     log_lo = math.log10(axis_lo)
@@ -252,9 +270,9 @@ def render_svg(groups):
     height = 488 if has_reduction_skew else 472
 
     # Subfigure (a) geometry: open left/bottom spines + right numeric column.
-    plot_l_x0, plot_l_x1 = 170.0, 420.0
+    plot_l_x0, plot_l_x1 = 170.0, (382.0 if has_cold else 420.0)
     plot_l_y0, plot_l_y1 = 126.0, 368.0
-    val_col_x = 474.0
+    val_col_x = 488.0 if has_cold else 474.0
 
     def x_log(val):
         clamped = min(max(val, axis_lo), axis_hi)
@@ -340,6 +358,12 @@ def render_svg(groups):
         f'  <circle cx="263" cy="92.5" r="2.3" fill="{COLOR_BG}" stroke="{COLOR_INK}" stroke-width="1.2"/>',
         '  <text x="280" y="96" class="legend">Median &amp; IQR (<tspan class="italic">p</tspan>25–<tspan class="italic">p</tspan>75)</text>',
     ]
+    if has_cold:
+        lines.extend([
+            f'  <polygon points="29.5,103.8 33.7,108.0 29.5,112.2 25.3,108.0" fill="{COLOR_BG}" '
+            f'stroke="{COLOR_WALL}" stroke-width="1.4"/>',
+            '  <text x="40" y="111.5" class="legend">Cold-cache median</text>',
+        ])
 
     # Subfigure (a) vertical gridlines, major ticks, minor ticks, and open spines.
     for tick in x_ticks:
@@ -446,9 +470,23 @@ def render_svg(groups):
                 f'  <circle cx="{x_med:.1f}" cy="{cy:.1f}" r="2.4" fill="{COLOR_BG}" '
                 f'stroke="{COLOR_INK}" stroke-width="1.2"/>'
             )
-            lines.append(
-                f'  <text x="{val_col_x:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" class="{val_cls}">{_fmt_ratio(med)}</text>'
-            )
+            cold_med = stat['cold_wall'] if val_cls == 'val-wall' else None
+            if cold_med is not None:
+                x_cold = x_log(cold_med)
+                d = 4.2
+                pts = (f'{x_cold:.1f},{cy - d:.1f} {x_cold + d:.1f},{cy:.1f} '
+                       f'{x_cold:.1f},{cy + d:.1f} {x_cold - d:.1f},{cy:.1f}')
+                lines.append(
+                    f'  <polygon points="{pts}" fill="{COLOR_BG}" stroke="{COLOR_WALL}" stroke-width="1.4"/>'
+                )
+                lines.append(
+                    f'  <text x="{val_col_x:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" class="{val_cls}">'
+                    f'{_fmt_ratio(med)}<tspan class="cohort-meta"> (cold {_fmt_ratio(cold_med)})</tspan></text>'
+                )
+            else:
+                lines.append(
+                    f'  <text x="{val_col_x:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" class="{val_cls}">{_fmt_ratio(med)}</text>'
+                )
 
     # Subfigure (b) header, legend, and summary statistics.
     faster_pct = (100.0 * faster_count / len(dist_walls)) if dist_walls else 0.0

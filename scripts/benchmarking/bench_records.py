@@ -128,7 +128,7 @@ def reduction_note(r):
     return 'none' if samples and all(isinstance(s, dict) and 'optimizations' in s for s in samples) else 'unknown'
 
 
-def eligible(r):
+def _eligible_common(r):
     if r['provenance'].get('count_problems'):
         return False
     if 'diagnostic' in r.get('category', []):
@@ -142,8 +142,23 @@ def eligible(r):
         return False
     return (r.get('tool') != 'tlc' and r['revision'] and r['counts']['result'] in COMPLETE
             and r['metrics']['wall_s'] and not c.get('hogs')
-            and c.get('variant') in (None, '', 'new', 'after', 'fix')
             and not any((c.get('env') or {}).values()))
+
+
+def eligible(r):
+    c = r.get('configuration', {})
+    return bool(_eligible_common(r) and c.get('variant') in (None, '', 'new', 'after', 'fix'))
+
+
+def eligible_cold(r):
+    """Whether `r` is an eligible cold-cache median measurement (`--cold-cache`)."""
+    if not _eligible_common(r):
+        return False
+    c = r.get('configuration') or {}
+    cache = (r.get('provenance') or {}).get('cache') or {}
+    return (c.get('variant') == 'cold'
+            and cache.get('mode') == 'cold-per-sample'
+            and r.get('aggregation') == 'median')
 
 
 # The run modes whose search is reduced by default, and the TLC-compatible mode
@@ -279,19 +294,58 @@ def summary_key(r):
             r.get('configuration', {}).get('cgroup_mib'))
 
 
-def latest_rows(records, *, key=None, order=None):
+def cold_twin_key(r):
+    """The dimensions a warm default row and its cold-cache twin must share, or None.
+
+    Matches across revisions (like stored TLC baselines) so routine warm
+    re-runs on unaffected models retain their cold-cache twin, while failing
+    closed whenever instance type, architecture, input digest, or TLC version
+    is unknown.
+    """
+    i = r.get('instance') or {}
+    if not i.get('type') or not i.get('arch') or not r.get('content_digest') or not r.get('tlc_version'):
+        return None
+    c = r.get('configuration') or {}
+    return (r['model'], r['mode'], i['type'], i['arch'], r['workers'],
+            tuple(c.get('args') or ()), json.dumps(c.get('env') or {}, sort_keys=True),
+            c.get('cgroup_mib'), r['content_digest'], r['tlc_version'])
+
+
+def cold_twins(rows):
+    """Map each `cold_twin_key` to the newest eligible cold-cache `default` row."""
+    selected = latest_rows(
+        rows, key=cold_twin_key,
+        predicate=lambda r: eligible_cold(r) and r.get('mode') == 'default' and cold_twin_key(r) is not None,
+    )
+    return {cold_twin_key(r): r for r in selected}
+
+
+def cold_twin(r, by_key):
+    """The matching cold-cache `default` twin of a warm row, or None."""
+    if r.get('tool') != 'tlx' or r.get('mode') != 'default':
+        return None
+    key = cold_twin_key(r)
+    if key is None:
+        return None
+    twin = by_key.get(key)
+    return twin if twin is not None and twin['id'] != r['id'] else None
+
+
+def latest_rows(records, *, key=None, order=None, predicate=None):
     """The newest eligible row per measurement identity `key`.
 
     The report's selection rule ("latest by (date, id) over eligible rows"),
     shared so an auditor cannot read a different set of rows than the published
     report: `speedup_audit` and the cross-release report call this instead of
     keeping their own copy. `key` defaults to `summary_key`; `order` sorts the
-    result (another consumer's identity order).
+    result (another consumer's identity order); `predicate` defaults to
+    `eligible`.
     """
     key = key or summary_key
+    predicate = predicate or eligible
     latest = {}
     for r in sorted(records, key=lambda r: (r.get('date') or '', r['id'])):
-        if eligible(r):
+        if predicate(r):
             latest[key(r)] = r
     rows = list(latest.values())
     if order is not None:
@@ -314,8 +368,21 @@ def paired_rows(rows, by_id):
     return out
 
 
+def _group_by_cohort(rows, ratio_fn):
+    groups = {}
+    for r in rows:
+        if ratio_fn(r) is not None:
+            for c in r['category']:
+                if 'beyond-memory' in r['category'] and c != 'beyond-memory':
+                    continue
+                group = groups.setdefault((c, r['instance']['type'], r['mode'], r['workers']), {})
+                if r['model'] not in group or (r['date'] or '') > (group[r['model']]['date'] or ''):
+                    group[r['model']] = r
+    return groups
+
+
 def _prepare_summary(records):
-    """Select the latest eligible rows and group matched pairs by cohort."""
+    """Select the latest eligible warm and cold rows and group matched pairs by cohort."""
     ordered = sorted(records, key=lambda r: (r['date'] or '', r['id']))
     by_id = {r['id']: r for r in ordered}
     # Latest per model/mode/workers/machine/category/config; never pool machines.
@@ -329,16 +396,20 @@ def _prepare_summary(records):
         tc = baseline(r)
         return tc['metrics']['wall_s'] / r['metrics']['wall_s'] if tc else None
 
-    groups = {}
-    for r in rows:
-        if ratio(r) is not None:
-            for c in r['category']:
-                if 'beyond-memory' in r['category'] and c != 'beyond-memory':
-                    continue
-                group = groups.setdefault((c, r['instance']['type'], r['mode'], r['workers']), {})
-                if r['model'] not in group or (r['date'] or '') > (group[r['model']]['date'] or ''):
-                    group[r['model']] = r
-    return ordered, rows, baseline, ratio, groups
+    groups = _group_by_cohort(rows, ratio)
+
+    cold_rows = [r for r in latest_rows(ordered, predicate=eligible_cold) if r.get('mode') == 'default']
+    cold_paired = {r["id"]: tc for r, tc in paired_rows(cold_rows, by_id)}
+
+    def cold_baseline(r):
+        return cold_paired.get(r["id"])
+
+    def cold_ratio(r):
+        tc = cold_baseline(r)
+        return tc['metrics']['wall_s'] / r['metrics']['wall_s'] if tc else None
+
+    cold_groups = _group_by_cohort(cold_rows, cold_ratio)
+    return ordered, rows, baseline, ratio, groups, cold_rows, cold_baseline, cold_ratio, cold_groups
 
 
 def _chart_groups(groups, baseline, ratio):
@@ -363,20 +434,24 @@ def _chart_groups(groups, baseline, ratio):
 
 def render_chart(records):
     """Pure deterministic SVG rendering for `docs/assets/performance.svg`, or None."""
-    _, _, baseline, ratio, groups = _prepare_summary(records)
-    return bench_chart.render_svg(_chart_groups(groups, baseline, ratio))
+    _, _, baseline, ratio, groups, _, cold_baseline, cold_ratio, cold_groups = _prepare_summary(records)
+    cold = _chart_groups(cold_groups, cold_baseline, cold_ratio) if cold_groups else None
+    return bench_chart.render_svg(_chart_groups(groups, baseline, ratio), cold_groups=cold)
 
 
 def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, report_note=None):
     """Pure deterministic rendering. Git ages are recorded in report-policy.json."""
-    records, rows, baseline, ratio, groups = _prepare_summary(records)
+    records, rows, baseline, ratio, groups, cold_rows, cold_baseline, cold_ratio, cold_groups = _prepare_summary(records)
     # (The whole store, not the report's latest-per-key rows: `latest` does not
     # key by revision, so a twin of an older revision would be evicted from it
     # by a newer run of the same mode and the valid pair silently lost.)
     twins = unreduced_twins(records)
     twin_of = {r['id']: unreduced_twin(r, twins) for r in rows}
     has_twins = any(twin_of.values())
-    has_chart = bench_chart.render_svg(_chart_groups(groups, baseline, ratio)) is not None
+    cold_by_key = cold_twins(records)
+    cold_of = {r['id']: cold_twin(r, cold_by_key) for r in rows}
+    cold_chart = _chart_groups(cold_groups, cold_baseline, cold_ratio) if cold_groups else None
+    has_chart = bench_chart.render_svg(_chart_groups(groups, baseline, ratio), cold_groups=cold_chart) is not None
     out = ['# Performance', '',
            'Generated by `python3 scripts/bench.py report` from the current canonical measurement store in this repository. Do not edit numbers by hand.', '',
            'Times are median process wall/CPU seconds; RSS is MiB. Ratios use the same model, instance, architecture, worker count, '
@@ -408,6 +483,12 @@ def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, r
                 'above one is the factor the reduced search saved on the same machine; the TLC ratio beside it remains a comparison '
                 'with TLC\'s own run. A row without a twin, or whose machine type, input digest or cache conditions are unknown, '
                 'shows `—`: a ratio across unknown hosts, inputs or cache regimes is not quotable and no number is inferred.', '']
+    if cold_rows:
+        out += ['Cold-cache rows (`` `default` (cold) `` in Summary and `Cold wall s` / `TLC / cold` in per-model tables) '
+                'are measured via `bench.py suite --cold-cache` with zero warm-ups and a fresh empty `TLX_CACHE` per timed '
+                'sample (`provenance.cache.mode == "cold-per-sample"`). Cold twins pair on matching model, mode, instance '
+                'type and architecture, worker count, configuration, input digest, and TLC version; missing or mismatched '
+                'keys stay `—`.', '']
     if report_note:
         if not isinstance(report_note, str):
             raise ValueError('report_note must be a string')
@@ -418,19 +499,28 @@ def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, r
             if has_chart:
                 out += ['![tlx vs. TLC benchmark summary](assets/performance.svg)', '']
             active_groups = {k: v for k, v in groups.items() if k[2] != '-compile'}
+            summary_entries = [
+                ((k[0], k[1], k[2], 0, k[3]), ' / '.join(map(str, k)), list(models.values()), baseline, ratio)
+                for k, models in active_groups.items()
+            ]
+            for k, models in cold_groups.items():
+                summary_entries.append((
+                    (k[0], k[1], k[2], 1, k[3]),
+                    f"{k[0]} / {k[1]} / `default` (cold) / {k[3]}",
+                    list(models.values()), cold_baseline, cold_ratio,
+                ))
             out += ['| Category / instance / mode / workers | Models | Median TLC / tlx | Range | Median TLC / tlx RSS | RSS range | Models with recorded optimizations | Evidence |',
                     '|---|---:|---:|---:|---:|---:|---:|---|']
-            for key, models in sorted(active_groups.items()):
-                rs = list(models.values())
-                vals = [ratio(r) for r in rs]
-                rss_vals = [x for x in (rss_ratio(r, baseline(r)) for r in rs) if x is not None]
+            for _, label, rs, base_fn, ratio_fn in sorted(summary_entries, key=lambda item: item[0]):
+                vals = [ratio_fn(r) for r in rs]
+                rss_vals = [x for x in (rss_ratio(r, base_fn(r)) for r in rs) if x is not None]
                 rss_median = f'{statistics.median(rss_vals):.2f}×' if rss_vals else '—'
                 rss_range = f'{min(rss_vals):.2f}–{max(rss_vals):.2f}×' if rss_vals else '—'
                 reduced = sum(1 for r in rs if optimizations(r))
-                refs = ', '.join(ref(r, r['model']) + ' / ' + ref(baseline(r), 'TLC') for r in rs)
-                out.append(f"| {' / '.join(map(str, key))} | {len(rs)} | {statistics.median(vals):.2f}× | "
+                refs = ', '.join(ref(r, r['model']) + ' / ' + ref(base_fn(r), 'TLC') for r in rs)
+                out.append(f"| {label} | {len(rs)} | {statistics.median(vals):.2f}× | "
                            f"{min(vals):.2f}–{max(vals):.2f}× | {rss_median} | {rss_range} | {reduced} | {refs} |")
-            if not active_groups:
+            if not summary_entries:
                 out += ['No eligible records with a matching TLC baseline.']
         elif section == 'Coverage and gaps':
             out += [f"Stale threshold: {stale_after} revisions, relative to the pinned report reference in `bench/report-policy.json`. "
@@ -508,10 +598,13 @@ def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, r
             if not rs:
                 out += ['No eligible records. See Coverage and gaps.', '']
                 continue
+            show_cold = section in (SECTIONS[1], SECTIONS[3]) and (bool(cold_rows) or any(cold_of.get(r['id']) for r in rs))
             header = ('| Model / mode | Workers | Result / distinct / generated / depth | Wall s | CPU s | RSS MiB | '
                       'Instructions | TLC wall / CPU s | TLC RSS MiB | TLC / tlx | TLC / tlx RSS | tlx optimizations | Evidence |')
-            rule = ('|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|' if has_twins
-                    else '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|')
+            extra_numeric = (2 if show_cold else 0) + (2 if has_twins else 0)
+            rule = '|---|---:|---|' + '---:|' * (8 + extra_numeric) + '---|---|'
+            if show_cold:
+                header = header.replace('| TLC / tlx |', '| TLC / tlx | Cold wall s | TLC / cold |')
             if has_twins:
                 header = header.replace('| tlx optimizations | Evidence |',
                                         '| -tlc twin s | -tlc / default | tlx optimizations | Evidence |')
@@ -519,11 +612,20 @@ def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, r
             for r in rs:
                 tc = baseline(r)
                 twin = twin_of.get(r['id']) if has_twins else None
+                cold = cold_of.get(r['id']) if show_cold else None
+                cold_tc = cold_baseline(cold) if cold else None
+                if cold and cold_tc is None and tc is not None and historical_match(cold, tc):
+                    cold_tc = tc
                 counts = r['counts']
                 count_text = ' / '.join(str(counts.get(k) if counts.get(k) is not None else '—') for k in ('result', 'distinct', 'generated', 'depth'))
                 baseline_text = (number(tc['metrics']['wall_s']) + ' / ' + number(tc['metrics']['cpu_s'])) if tc else '—'
                 tlc_rss_text = number(peak_rss(tc['metrics'])) if tc else '—'
                 evidence = ref(r) + (' / ' + ref(tc, 'TLC ' + (tc['tlc_version'] or 'unknown version')) if tc else '')
+                if cold:
+                    cold_rev = (cold.get('revision') or '').removesuffix('-dirty')
+                    cold_age = ages.get(cold_rev) if ages is not None and cold_rev else None
+                    stale_tag = f" (stale: {cold_age} rev)" if cold_age is not None and cold_age > stale_after else ''
+                    evidence += f" / [cold](../{record_path(cold)}){stale_tag}"
                 if twin:
                     # Every published number is named by its record: the twin's
                     # time and factor cite the `-tlc` row they came from.
@@ -538,8 +640,12 @@ def render(records, suite, *, stale_after=20, ages=None, baseline_inputs=None, r
                 line = (f"| {label} | {r['workers']} | {count_text} | "
                         + ' | '.join(number(peak_rss(r['metrics'])) if k == 'rss_mib' else number(r['metrics'][k])
                                      for k in METRICS)
-                        + f" | {baseline_text} | {tlc_rss_text} | {number(ratio(r), '×')} | "
-                        + f"{number(rss_ratio(r, tc), '×')} | ")
+                        + f" | {baseline_text} | {tlc_rss_text} | {number(ratio(r), '×')} | ")
+                if show_cold:
+                    cold_ratio_val = (cold_tc['metrics']['wall_s'] / cold['metrics']['wall_s']
+                                      if cold and cold_tc else None)
+                    line += f"{number(cold['metrics']['wall_s']) if cold else '—'} | {number(cold_ratio_val, '×')} | "
+                line += f"{number(rss_ratio(r, tc), '×')} | "
                 if has_twins:
                     line += (f"{number(twin['metrics']['wall_s'])} | "
                              + f"{number(twin['metrics']['wall_s'] / r['metrics']['wall_s'], '×')} | " if twin

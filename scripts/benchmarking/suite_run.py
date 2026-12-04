@@ -107,7 +107,7 @@ def measure_once(m, entry, exe, instr, env=None, slow=1.0, collect_native=False)
     return r
 
 
-def record_of(entry, rs, load, expect_check=True, warmups=()):
+def record_of(entry, rs, load, expect_check=True, warmups=(), *, cold_cache=False):
     """The history record (bench.py's format, plus rss/instructions) of the
     measured runs `rs` and the discarded warm-ups `warmups`: the aggregate (the
     times of `rs`, and the counts, result and compatibility of its last sample)
@@ -131,6 +131,8 @@ def record_of(entry, rs, load, expect_check=True, warmups=()):
         rec['native_coverage'] = native[-1]
     if "cache" in last:
         rec["cache"] = last["cache"]
+    if cold_cache:
+        rec["variant"] = "cold"
     if entry.get("tlc_1w_s"):
         rec["tlc_1w_s"] = entry["tlc_1w_s"]
     rec.update(args=entry.get("args", []), category=entry.get("category", []), cgroup_mib=entry.get("cgroup_mib"),
@@ -141,7 +143,14 @@ def record_of(entry, rs, load, expect_check=True, warmups=()):
     return rec
 
 
-def measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, checkpoint=None, isolate_cache=False):
+def measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, checkpoint=None,
+                  isolate_cache=False, cold_cache=False):
+    if cold_cache:
+        records = _measure_entry(m, entry, bins, repeat, instr, slow_for,
+                                 budget=budget, checkpoint=checkpoint, caches=None, cold_cache=True)
+        for rec in records.values():
+            rec.setdefault('cache', {'mode': 'cold-per-sample', 'initial_state': 'empty', 'warmup': False})
+        return records
     from benchmarking.measurement import cache_environment
     with contextlib.ExitStack() as stack:
         caches = {name: stack.enter_context(cache_environment(isolate_cache, entry.get('env'), warmup=True))
@@ -153,7 +162,8 @@ def measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, check
         return records
 
 
-def _measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, checkpoint=None, caches):
+def _measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, checkpoint=None,
+                   caches, cold_cache=False):
     """Interleaved A/B samples; checkpoint each completed warmup or measured run."""
     budget = budget or bench_budget.current()
     # The entry's own environment (a pinned adaptive tier) is part of what is
@@ -182,17 +192,30 @@ def _measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, chec
                             'warmup': warmup, 'result': 'skipped', 'reason': stopped or 'deadline'}, res)
             return
         limited = {**entry, 'timeout_s': timeout}
-        try:
-            r = measure_once(m, limited, exe, False if warmup else instr,
-                             env=({**(warm_env or {}), **caches[name][0]} if warmup else caches[name][0]) or None,
-                             slow=slow_for(entry) if not warmup and name == bins[-1][0] else 1.0,
-                             collect_native=warmup)
-        except subprocess.TimeoutExpired as error:
-            r = {'result': 'timeout', 'wall_s': timeout, 'cpu_s': 0, 'error': str(error)}
+        if cold_cache:
+            from benchmarking.measurement import cold_sample_environment
+            with cold_sample_environment(entry.get('env')) as (sample_env, cache_meta):
+                try:
+                    r = measure_once(m, limited, exe, instr,
+                                     env=sample_env or None,
+                                     slow=slow_for(entry) if name == bins[-1][0] else 1.0,
+                                     collect_native=False)
+                except subprocess.TimeoutExpired as error:
+                    r = {'result': 'timeout', 'wall_s': timeout, 'cpu_s': 0, 'error': str(error)}
+            cache_info = dict(cache_meta)
+        else:
+            try:
+                r = measure_once(m, limited, exe, False if warmup else instr,
+                                 env=({**(warm_env or {}), **caches[name][0]} if warmup else caches[name][0]) or None,
+                                 slow=slow_for(entry) if not warmup and name == bins[-1][0] else 1.0,
+                                 collect_native=warmup)
+            except subprocess.TimeoutExpired as error:
+                r = {'result': 'timeout', 'wall_s': timeout, 'cpu_s': 0, 'error': str(error)}
+            cache_info = caches[name][1]
         if r.get('result') in ('timeout', 'skipped'):
             stopped = 'sample timeout' if r['result'] == 'timeout' else 'deadline'
             skipped = True
-        r['cache'] = caches[name][1]
+        r['cache'] = cache_info
         budget.observe(key, r.get('wall_s', timeout))
         (warm if warmup else res)[name].append(r)
         print(f"sample {entry['model']} {name} {'warmup' if warmup else 'round ' + str(round_number)}: "
@@ -201,13 +224,15 @@ def _measure_entry(m, entry, bins, repeat, instr, slow_for, *, budget=None, chec
             checkpoint({'model': entry['model'], 'variant': name, 'round': round_number,
                         'warmup': warmup, **r}, res)
 
-    for name, exe in bins:
-        sample(name, exe, 0, warmup=True)
+    if not cold_cache:
+        for name, exe in bins:
+            sample(name, exe, 0, warmup=True)
     for i in range(repeat):
         for name, exe in bins if i % 2 == 0 else bins[::-1]:
             sample(name, exe, i + 1)
     load = [round(load0, 2), round(os.getloadavg()[0], 2)]
-    records = {name: record_of(entry, rs, load, expect_check=(name == bins[-1][0]), warmups=warm[name])
+    records = {name: record_of(entry, rs, load, expect_check=(name == bins[-1][0]),
+                               warmups=warm[name], cold_cache=cold_cache)
                for name, rs in res.items()}
     if skipped:
         for rec in records.values():
@@ -303,7 +328,7 @@ def _source_rel(path, root):
         return None
 
 
-def _suite_out_path(a, *, rev, slice_spec, missing_only, records, root=ROOT):
+def _suite_out_path(a, *, rev, slice_spec, missing_only, records, root=ROOT, cold_cache=False):
     """Choose the history output path and protect prior records under `--missing`.
 
     `legacy.ingest` replaces a source file's canonical records atomically
@@ -323,8 +348,9 @@ def _suite_out_path(a, *, rev, slice_spec, missing_only, records, root=ROOT):
         return a.out
     history_dir = (runner.HISTORY if Path(root).resolve() == Path(ROOT).resolve()
                    else os.path.join(root, "bench", "history"))
+    cold_suffix = "-cold" if cold_cache else ""
     slice_suffix = f"-slice{slice_spec.replace('/', 'of')}" if slice_spec else ""
-    stem = f"{rev or 'external'}{slice_suffix}"
+    stem = f"{rev or 'external'}{cold_suffix}{slice_suffix}"
     candidate = os.path.join(history_dir, f"{stem}.json")
     if not missing_only or not occupied(candidate):
         return candidate
@@ -342,12 +368,17 @@ def run_suite(a, *, resolve=None, man=None, root=ROOT):
     man = man or load_manifest(a.manifest)
     with_companion = getattr(a, "with_tlc_companion", False)
     isolate_cache = getattr(a, "isolate_cache", False)
+    cold_cache = getattr(a, "cold_cache", False)
     missing_only = getattr(a, "missing", False)
     slice_spec = getattr(a, "slice", "") or ""
     bin_rev = getattr(a, "bin_rev", "") or ""
     instance_type = getattr(a, "instance_type", "") or ""
     dry_run = getattr(a, "dry_run", False)
 
+    if cold_cache and isolate_cache:
+        sys.exit("suite: --cold-cache and --isolate-cache are mutually exclusive")
+    if cold_cache and with_companion:
+        sys.exit("suite: --cold-cache cannot be combined with --with-tlc-companion")
     if bin_rev and not a.bin and not dry_run:
         sys.exit("--bin-rev requires --bin (or --dry-run for planning)")
     if missing_only and a.bin and not bin_rev:
@@ -381,6 +412,7 @@ def run_suite(a, *, resolve=None, man=None, root=ROOT):
         es, satisfied = filter_missing_entries(
             es, records, revision=target_rev, instance_type=target_instance, digests=digests,
             with_tlc_companion=with_companion, isolate_cache=isolate_cache,
+            cold_cache=cold_cache,
             instance_arch=instance_arch, tlc_version=target_tlc_version)
         print(f"suite --missing: {len(es)} missing run(s) ({satisfied} satisfied) "
               f"for {target_rev or 'unknown'} on {target_instance or 'unknown'}", flush=True)
@@ -405,7 +437,8 @@ def run_suite(a, *, resolve=None, man=None, root=ROOT):
         return PASS
 
     out = _suite_out_path(a, rev=target_rev, slice_spec=slice_spec,
-                          missing_only=missing_only, records=records, root=root)
+                          missing_only=missing_only, records=records, root=root,
+                          cold_cache=cold_cache)
     resolve = resolve or (lambda mid: resolve_model(mid))
     slow = {}
     for s in a.inject_slow or []:
@@ -433,8 +466,10 @@ def _run_suite(a, resolve, es, binary, slow_for, *, out=None, root=ROOT):
     bin_rev = getattr(a, "bin_rev", "") or ""
     rev = (bin_rev or None) if a.bin else runner_commit
     slice_spec = getattr(a, "slice", "") or ""
+    cold_cache = getattr(a, "cold_cache", False)
+    cold_suffix = "-cold" if cold_cache else ""
     slice_suffix = f"-slice{slice_spec.replace('/', 'of')}" if slice_spec else ""
-    out = out or a.out or os.path.join(runner.HISTORY, f"{rev or 'external'}{slice_suffix}.json")
+    out = out or a.out or os.path.join(runner.HISTORY, f"{rev or 'external'}{cold_suffix}{slice_suffix}.json")
     h = {"suite": True, "tla2tools": bench_machine.tla2tools_info(), "commit": rev,
          "date": time.strftime("%Y-%m-%d %H:%M:%S"), "machine": bench_machine.machine_desc(),
          "instructions": instr, "repeat": a.repeat, "sizes": a.sizes, "runs": {},
@@ -470,10 +505,10 @@ def _run_suite(a, resolve, es, binary, slow_for, *, out=None, root=ROOT):
             for name, rs in samples.items():
                 target = h['runs'] if name == 'new' else base['runs']
                 if rs:
-                    target[e['key']] = record_of(e, rs, [], expect_check=name == 'new')
+                    target[e['key']] = record_of(e, rs, [], expect_check=name == 'new', cold_cache=cold_cache)
             save()
         return measure_entry(m, e, bins, repeats, instr, slow_for, budget=budget, checkpoint=checkpoint,
-                             isolate_cache=getattr(a, "isolate_cache", False))
+                             isolate_cache=getattr(a, "isolate_cache", False), cold_cache=cold_cache)
 
     for e in es:
         if budget.remaining() <= 0:

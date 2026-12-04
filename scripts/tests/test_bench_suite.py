@@ -1961,5 +1961,177 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         self.assertEqual(h2["bin"], os.path.abspath(fake_bin))
 
 
+class ColdCacheSuiteTests(unittest.TestCase):
+    def setUp(self):
+        import tempdirs
+        self.tmp = tempdirs.TemporaryDirectory(prefix="tlx-test-cold-suite-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(self.root, "bench", "records"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "bench", "history"), exist_ok=True)
+        spec_dir = os.path.join(self.tmp.name, "spec")
+        os.makedirs(spec_dir, exist_ok=True)
+        tla = os.path.join(spec_dir, "M.tla")
+        cfg = os.path.join(spec_dir, "M.cfg")
+        write(tla, "---- MODULE M ----\n====\n")
+        write(cfg, "INIT Init\n")
+        self.model = {"id": "A/one", "tla": tla, "cfg": cfg}
+        self.man = {"version": 1, "models": [{
+            "id": "A/one", "size": "small", "timeout_s": 60, "tlc_1w_s": 2.0,
+            "runs": [{"mode": "default", "workers": 1}],
+            "expect": {"result": "success", "source": "tlc-oracle", "distinct": 5, "generated": 10, "depth": 3},
+        }]}
+
+    def _recording_bin(self, log_path):
+        exe = os.path.join(self.tmp.name, "fake-cold-tlx")
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib\n"
+            f"log = pathlib.Path({log_path!r})\n"
+            "cache = os.environ.get('TLX_CACHE', '')\n"
+            "proofs = os.environ.get('TLX_PROOF_DIR', '')\n"
+            "entry = {\n"
+            "    'cache': cache,\n"
+            "    'cache_empty': os.path.isdir(cache) and os.listdir(cache) == [],\n"
+            "    'proofs': proofs,\n"
+            "    'proofs_empty': os.path.isdir(proofs) and os.listdir(proofs) == [],\n"
+            "    'sync': os.environ.get('TLX_NATIVE_SYNC'),\n"
+            "}\n"
+            "if os.path.isdir(cache):\n"
+            "    pathlib.Path(cache, 'artifact.o').write_text('x')\n"
+            "with log.open('a') as f:\n"
+            "    f.write(json.dumps(entry) + '\\n')\n"
+            "print('10 states generated, 5 distinct states found, 0 states left on queue.')\n"
+            "print('The depth of the complete state graph search is 3.')\n"
+            "print('Model checking completed. No error has been found.')\n"
+            "print('Finished in 00s at (2026-10-01 00:00:00)')\n"
+        )
+        write(exe, script)
+        os.chmod(exe, 0o755)
+        return exe
+
+    def test_cold_cache_zero_warmups_per_sample_empty_cache_and_distinct_store_key(self):
+        log_path = os.path.join(self.tmp.name, "invocations.jsonl")
+        exe = self._recording_bin(log_path)
+        out_cold = os.path.join(self.root, "bench", "history", "abc1234-cold.json")
+        args_cold = argparse.Namespace(
+            manifest=None, sizes="small", models="A/one", modes="default", workers="1", pin_adapt="",
+            with_tlc_companion=False, isolate_cache=False, cold_cache=True,
+            missing=False, slice="", bin=exe, bin_rev="abc1234",
+            instance_type="", dry_run=False, base_bin="", base_rev="",
+            repeat=3, max_minutes=0, threshold=0.05, max_noise=0.5, min_delta=0.01,
+            no_instructions=True, inject_slow=[], out=out_cold,
+        )
+        with patch.object(bench_machine, "machine_desc", return_value="x86_64, tencent SA5.4XLARGE32"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = suite_run.run_suite(args_cold, resolve=lambda _: self.model, man=self.man, root=self.root)
+        self.assertEqual(rc, 0)
+
+        with open(log_path) as f:
+            invocations = [json.loads(line) for line in f.read().splitlines() if line]
+        self.assertEqual(len(invocations), 3)
+        caches = [inv["cache"] for inv in invocations]
+        proofs = [inv["proofs"] for inv in invocations]
+        self.assertEqual(len(set(caches)), 3, "each timed sample must get a distinct TLX_CACHE")
+        self.assertEqual(len(set(proofs)), 3, "each timed sample must get a distinct TLX_PROOF_DIR")
+        for inv in invocations:
+            self.assertTrue(inv["cache_empty"])
+            self.assertTrue(inv["proofs_empty"])
+            self.assertIsNone(inv["sync"], "cold-cache must not inject TLX_NATIVE_SYNC")
+            self.assertFalse(os.path.exists(inv["cache"]), "per-sample cache dir must be cleaned up")
+            self.assertFalse(os.path.exists(inv["proofs"]), "per-sample proof dir must be cleaned up")
+
+        h = read(out_cold)
+        run = h["runs"]["small:A/one:default:1w"]
+        self.assertEqual(run["warmups"], [])
+        self.assertEqual(len(run["samples"]), 3)
+        self.assertEqual(run["variant"], "cold")
+        self.assertEqual(run["cache"], {"mode": "cold-per-sample", "initial_state": "empty", "warmup": False})
+
+        # Warm run for the same (revision, model, mode, workers) must coexist in bench/records/ without collision.
+        out_warm = os.path.join(self.root, "bench", "history", "abc1234.json")
+        args_warm = argparse.Namespace(**{**vars(args_cold), "cold_cache": False, "out": out_warm})
+        with patch.object(bench_machine, "machine_desc", return_value="x86_64, tencent SA5.4XLARGE32"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc_warm = suite_run.run_suite(args_warm, resolve=lambda _: self.model, man=self.man, root=self.root)
+        self.assertEqual(rc_warm, 0)
+
+        records = store.load_records(self.root)
+        self.assertEqual(len(records), 2)
+        variants = {r["configuration"]["variant"] for r in records}
+        self.assertEqual(variants, {None, "cold"})
+        cold_rec = next(r for r in records if r["configuration"]["variant"] == "cold")
+        self.assertEqual(cold_rec["provenance"]["cache"],
+                         {"mode": "cold-per-sample", "initial_state": "empty", "warmup": False})
+
+    def test_cold_cache_default_out_path_and_invalid_flag_refusals(self):
+        a = argparse.Namespace(
+            manifest=None, sizes="small", models="A/one", modes="default", workers="1", pin_adapt="",
+            with_tlc_companion=False, isolate_cache=False, cold_cache=True,
+            missing=False, slice="1/2", bin="", bin_rev="",
+            instance_type="", dry_run=True, base_bin="", base_rev="",
+            repeat=3, max_minutes=0, threshold=0.05, max_noise=0.5, min_delta=0.01,
+            no_instructions=True, inject_slow=[], out="",
+        )
+        out_path = suite_run._suite_out_path(a, rev="abc1234", slice_spec="1/2",
+                                             missing_only=False, records=[], root=self.root, cold_cache=True)
+        self.assertTrue(out_path.endswith("abc1234-cold-slice1of2.json"), out_path)
+
+        for label, over, msg in (
+            ("cold + isolate", {"isolate_cache": True}, "mutually exclusive"),
+            ("cold + companion", {"with_tlc_companion": True}, "--with-tlc-companion"),
+        ):
+            with self.subTest(case=label):
+                bad = argparse.Namespace(**{**vars(a), **over})
+                with self.assertRaisesRegex(SystemExit, msg):
+                    suite_run.run_suite(bad, resolve=lambda _: self.model, man=self.man, root=self.root)
+                with self.assertRaisesRegex(SystemExit, msg):
+                    track.cmd_track(bad)
+
+    def test_cold_cache_missing_strictly_separate_from_warm(self):
+        from benchmarking.baselines import content_digest
+        digest = content_digest(self.model)
+        tlc_ver = bench_machine.tla2tools_info().get("revision") or "1813307"
+        header = {"commit": "abc1234", "date": "2026-11-28", "machine": "x86_64, tencent SA5.4XLARGE32",
+                  "suite": True, "repeat": 3, "tla2tools": {"revision": tlc_ver}}
+        warm = store.normalize(header, {
+            "model": "A/one", "mode": "default", "workers": 1, "walls": [1.0, 1.1, 1.2],
+            "cpu": [1.0, 1.1, 1.2], "result": "success", "distinct": 5, "content_digest": digest,
+            "cache": {"mode": "shared-batch", "initial_state": "unknown", "warmup": True},
+        }, "bench/history/abc1234.json", "/runs/A")
+        cold = store.normalize(header, {
+            "model": "A/one", "mode": "default", "workers": 1, "walls": [1.5, 1.6, 1.7],
+            "cpu": [1.5, 1.6, 1.7], "result": "success", "distinct": 5, "content_digest": digest,
+            "variant": "cold",
+            "cache": {"mode": "cold-per-sample", "initial_state": "empty", "warmup": False},
+        }, "bench/history/abc1234-cold.json", "/runs/A")
+        es = suite_mod.entries(self.man, "small")
+        digests = {"A/one": digest}
+
+        # Warm record does NOT satisfy cold_cache=True --missing.
+        missing, sat = suite_mod.filter_missing_entries(
+            es, [warm], revision="abc1234", instance_type="SA5.4XLARGE32", digests=digests,
+            cold_cache=True, instance_arch="x86_64", tlc_version=tlc_ver)
+        self.assertEqual((len(missing), sat), (1, 0))
+
+        # Cold record does NOT satisfy warm (cold_cache=False) --missing.
+        missing, sat = suite_mod.filter_missing_entries(
+            es, [cold], revision="abc1234", instance_type="SA5.4XLARGE32", digests=digests,
+            cold_cache=False, instance_arch="x86_64", tlc_version=tlc_ver)
+        self.assertEqual((len(missing), sat), (1, 0))
+
+        # Cold record DOES satisfy cold_cache=True --missing.
+        missing, sat = suite_mod.filter_missing_entries(
+            es, [cold], revision="abc1234", instance_type="SA5.4XLARGE32", digests=digests,
+            cold_cache=True, instance_arch="x86_64", tlc_version=tlc_ver)
+        self.assertEqual((len(missing), sat), (0, 1))
+
+    def test_track_forwards_cold_cache_in_remote_args(self):
+        a = argparse.Namespace(sizes="all", repeat=3, max_minutes=40, slice="1/2",
+                               isolate_cache=False, cold_cache=True, with_tlc_companion=False,
+                               pin_adapt="", models="", inject_slow=[])
+        self.assertIn("--cold-cache", track.remote_args(a, None))
+
+
 if __name__ == "__main__":
     unittest.main()

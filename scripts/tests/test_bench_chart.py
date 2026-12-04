@@ -147,6 +147,35 @@ class BenchmarkChartTest(unittest.TestCase):
         self.assertNotIn('Recorded optimization', committed)
         self.assertNotIn('opt.)', committed)
 
+    def test_render_svg_cold_groups_optional_and_byte_identical_when_absent(self):
+        groups = {
+            ('corpus', 'SA5.4XLARGE32', 'default', 1): [
+                {'model': 'A/One', 'wall_ratio': 10.0, 'rss_ratio': 5.0, 'reduced': False},
+                {'model': 'B/Two', 'wall_ratio': 20.0, 'rss_ratio': 6.0, 'reduced': False},
+            ],
+            ('corpus', 'SA5.4XLARGE32', 'default', 16): [
+                {'model': 'A/One', 'wall_ratio': 8.0, 'rss_ratio': 4.0, 'reduced': False},
+                {'model': 'B/Two', 'wall_ratio': 16.0, 'rss_ratio': 5.0, 'reduced': False},
+            ],
+        }
+        warm_only = chart.render_svg(groups)
+        self.assertEqual(warm_only, chart.render_svg(groups, cold_groups=None))
+        self.assertEqual(warm_only, chart.render_svg(groups, cold_groups={}))
+        self.assertNotIn('Cold-cache median', warm_only)
+
+        cold_groups = {
+            ('corpus', 'SA5.4XLARGE32', 'default', 1): [
+                {'model': 'A/One', 'wall_ratio': 6.0, 'rss_ratio': 5.0, 'reduced': False},
+                {'model': 'B/Two', 'wall_ratio': 12.0, 'rss_ratio': 6.0, 'reduced': False},
+            ],
+        }
+        with_cold = chart.render_svg(groups, cold_groups=cold_groups)
+        root_elem = ET.fromstring(with_cold)
+        self.assertTrue(root_elem.tag.endswith('svg'))
+        self.assertIn('Cold-cache median', with_cold)
+        self.assertIn('<polygon ', with_cold)
+        self.assertIn('(cold 9.00×)', with_cold)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -71,6 +71,8 @@ def add_args(sub):
     p.add_argument("--dry-run", action="store_true",
                    help="print the selected, sliced and shortest-first scheduled runs without building or running tlx")
     p.add_argument("--isolate-cache", action="store_true", help="fresh TLX_CACHE per configuration and binary, shared by its samples")
+    p.add_argument("--cold-cache", action="store_true",
+                   help="0 warmups and a fresh empty TLX_CACHE and TLX_PROOF_DIR per timed sample (records variant='cold')")
     p.add_argument("--with-tlc-companion", action="store_true",
                    help="also measure a same-instance `-tlc` twin of every default-mode run unless already covered by `compile` + `[\"-tlc\"]` (same model, workers, arguments, environment and cache policy)")
     p.add_argument("--repeat", type=int, default=3)
@@ -108,6 +110,8 @@ def add_args(sub):
                    help="I/N: run the I-th of N load-balanced model slices of the suite on this instance "
                         "(pass every slice, then join them with suite-merge)")
     p.add_argument("--isolate-cache", action="store_true", help="fresh TLX_CACHE per configuration and binary, shared by its samples")
+    p.add_argument("--cold-cache", action="store_true",
+                   help="0 warmups and a fresh empty TLX_CACHE and TLX_PROOF_DIR per timed sample (records variant='cold')")
     p.add_argument("--with-tlc-companion", action="store_true",
                    help="also measure a same-instance `-tlc` twin of every default-mode run (same model, workers, arguments, environment and cache policy)")
     p.add_argument("--repeat", type=int, default=3)

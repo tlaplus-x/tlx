@@ -25,6 +25,25 @@ from tlxlib import CORPUS_ROOT_CWD, mode_args as execution_args, model_cwd, tlx_
 
 
 @contextlib.contextmanager
+def _temp_cache_env(prefix, env, *, mode, warmup, sync_native=False, isolate_proofs=False):
+    run_env = dict(env or {})
+    with tempdirs.TemporaryDirectory(prefix=prefix) as td:
+        if isolate_proofs:
+            cache_dir = os.path.join(td, 'cache')
+            os.makedirs(cache_dir, exist_ok=True)
+        else:
+            cache_dir = td
+        run_env['TLX_CACHE'] = cache_dir
+        if sync_native:
+            run_env['TLX_NATIVE_SYNC'] = '1'
+        if isolate_proofs and not run_env.get('TLX_PROOF_DIR'):
+            proofs_dir = os.path.join(td, 'proofs')
+            os.makedirs(proofs_dir, exist_ok=True)
+            run_env['TLX_PROOF_DIR'] = proofs_dir
+        yield run_env, {'mode': mode, 'initial_state': 'empty', 'warmup': warmup}
+
+
+@contextlib.contextmanager
 def cache_environment(isolate=False, env=None, *, warmup=False):
     """One cache per configuration, retained across its warmup and samples."""
     run_env = dict(env or {})
@@ -33,10 +52,18 @@ def cache_environment(isolate=False, env=None, *, warmup=False):
     if not isolate:
         yield run_env, provenance
         return
-    with tempdirs.TemporaryDirectory(prefix='tlx-bench-cache-') as cache:
-        # Synchronous compilation keeps owned builds inside the cache lifetime.
-        run_env.update(TLX_CACHE=cache, TLX_NATIVE_SYNC='1')
-        yield run_env, {'mode': 'fresh-per-model', 'initial_state': 'empty', 'warmup': warmup}
+    # Synchronous compilation keeps owned builds inside the cache lifetime.
+    with _temp_cache_env('tlx-bench-cache-', run_env, mode='fresh-per-model',
+                         warmup=warmup, sync_native=True) as pair:
+        yield pair
+
+
+@contextlib.contextmanager
+def cold_sample_environment(env=None):
+    """Fresh empty TLX_CACHE and TLX_PROOF_DIR for a single timed cold-cache sample."""
+    with _temp_cache_env('tlx-bench-cold-', env, mode='cold-per-sample',
+                         warmup=False, sync_native=False, isolate_proofs=True) as pair:
+        yield pair
 
 
 def binary_path(path=None):

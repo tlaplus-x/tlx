@@ -98,10 +98,24 @@ is removed. Isolated runs use synchronous native compilation so builds finish
 before cleanup. Timed suite samples therefore follow a warm-up even in this mode;
 `run` has no discarded warm-up, so its first sample starts with an empty cache.
 
-New rows from these runners carry `provenance.cache`: `mode` is `fresh-per-model`
-for isolation, `inherited` for an explicit environment cache, or `shared-batch`
-for the default shared cache. `initial_state` is `empty` only for isolation and
-`unknown` otherwise; `warmup` states whether a discarded warm-up was scheduled.
+New rows from these runners carry `provenance.cache`: `mode` is `cold-per-sample`
+for `suite`/`track --cold-cache`, `fresh-per-model` for `--isolate-cache`,
+`inherited` for an explicit environment cache, or `shared-batch` for the default
+shared cache. `initial_state` is `empty` for `cold-per-sample` and
+`fresh-per-model`, and `unknown` otherwise; `warmup` states whether a discarded
+warm-up was scheduled (`false` for `cold-per-sample`).
+Under `bench.py suite --cold-cache` (and `bench.py track --cold-cache`), zero
+warm-ups are scheduled and each individual timed sample receives a fresh empty
+`TLX_CACHE` and `TLX_PROOF_DIR` (cleaned up immediately after the sample exits)
+without forcing `TLX_NATIVE_SYNC`, measuring user-facing default hybrid tiering.
+Cold-cache suite runs record `configuration.variant: "cold"` and
+`provenance.cache.mode: "cold-per-sample"`, default to `-cold` history filenames,
+keep `--missing` satisfaction strictly separate from warm runs, and refuse
+`--isolate-cache` or `--with-tlc-companion`. When cold-cache `default` records
+exist in `bench/records/`, `bench.py report` renders `` `default` (cold) `` rows
+in `## Summary`, `Cold wall s` / `TLC / cold` columns with `cold` record
+evidence links in the corpus and external tables, and cold-cache median markers
+in `docs/assets/performance.svg`.
 These are collection conditions, not claims that every timed access is a cache hit.
 Legacy rows omit this field. Cache provenance does not change historical keys or
 rewrite the frozen 2026-10-11 snapshot.
@@ -501,6 +515,7 @@ the minimum wall time of the repeats, unlike the canonical report's medians.
 
 ```sh
 python3 scripts/bench.py migrate             # idempotent re-import when raw sources are present
+python3 scripts/bench.py report --ingest-standalone work/bench-archive/cold.json --refresh-ages
 python3 scripts/bench.py report --refresh-ages
 python3 scripts/bench.py report --check
 python3 scripts/bench.py tlcbase --missing --workers 1,16 --no-large --instance-type SA5.4XLARGE32
