@@ -16,7 +16,7 @@ use tlx_native::native::{Mixed, NativeLib};
 use tlx_runtime::stats::{self, Path};
 use tlx_runtime::{Model, ModelError};
 
-use super::{EState, EncModel, MIXED};
+use super::{EState, EncModel, StateBatch, MIXED};
 use crate::cgen::UNSUPPORTED;
 use crate::enc::adapt::{self, Choice, ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::mixed::{FastRegions, HostRegions};
@@ -36,7 +36,7 @@ impl EncModel {
 
     /// Corrupt the compiled successors `buf` of `s` (if it is their turn).
     #[cold]
-    pub(super) fn inject_successors(&self, s: &EState, buf: &mut Vec<Box<[u64]>>) {
+    pub(super) fn inject_successors(&self, s: &EState, buf: &mut StateBatch) {
         if buf.is_empty() {
             return;
         }
@@ -44,8 +44,8 @@ impl EncModel {
             Some(InjectKind::Drop) => {
                 buf.pop();
             }
-            Some(InjectKind::Dup) => buf.push(buf[buf.len() - 1].clone()),
-            Some(InjectKind::Stale) => *buf.last_mut().unwrap() = s.words.clone(),
+            Some(InjectKind::Dup) => buf.dup_last(),
+            Some(InjectKind::Stale) => buf.overwrite_last(&s.words),
             _ => {}
         }
     }
@@ -90,22 +90,30 @@ impl EncModel {
         })
     }
 
-    /// `NativeLib::init_into`, with the library's regions if it has some.
-    pub(super) fn lib_init(&self, lib: &NativeLib, buf: &mut Vec<Box<[u64]>>) -> c_int {
-        if lib.n_regions() == 0 {
-            return lib.init_into(buf);
-        }
-        self.mixed(0, None, |m| lib.init_mixed(m, buf))
+    /// `NativeLib::init_flat`, with the library's regions if it has some.
+    pub(super) fn lib_init(&self, lib: &NativeLib, buf: &mut StateBatch) -> c_int {
+        debug_assert_eq!(buf.stride(), lib.words());
+        buf.extend_from_flat(|words| {
+            if lib.n_regions() == 0 {
+                lib.init_flat(words)
+            } else {
+                self.mixed(0, None, |m| lib.init_mixed_flat(m, words))
+            }
+        })
     }
 
-    /// `NativeLib::next_into` on `s`, with the library's regions if any.
+    /// `NativeLib::next_flat` on `s`, with the library's regions if any.
     /// (Inlined: see `compiled_successors`.)
     #[inline(always)]
-    pub(super) fn lib_next(&self, lib: &NativeLib, s: &EState, i: usize, buf: &mut Vec<Box<[u64]>>) -> c_int {
-        if lib.n_regions() == 0 {
-            return lib.next_into(&s.words, i as u32, buf);
-        }
-        self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed(m, &s.words, i as u32, buf))
+    pub(super) fn lib_next(&self, lib: &NativeLib, s: &EState, i: usize, buf: &mut StateBatch) -> c_int {
+        debug_assert_eq!(buf.stride(), lib.words());
+        buf.extend_from_flat(|words| {
+            if lib.n_regions() == 0 {
+                lib.next_flat(&s.words, i as u32, words)
+            } else {
+                self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed_flat(m, &s.words, i as u32, words))
+            }
+        })
     }
 
     /// `NativeLib::invariant_raw` (also constraints and liveness state

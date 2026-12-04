@@ -116,12 +116,14 @@ fn loaded_library_keeps_code_and_metadata_alive() {
         assert_eq!(lib.action_names(), &["IncX", "IncY"]);
         assert_eq!(lib.invariant_names(), &["NotBad"]);
         let mut states = Vec::new();
-        assert_eq!(lib.init_into(&mut states), tlx_native::native::OK);
-        assert_eq!(&*states[0], &[0, 0]);
+        let init_res = lib.init_flat(&mut states);
+        assert_eq!(init_res, tlx_native::native::FlatResult { rc: tlx_native::native::OK, states: 1 });
+        assert_eq!(states.as_slice(), &[0, 0]);
         let mut next = Vec::new();
-        assert_eq!(lib.next_into(&states[0], 0, &mut next), tlx_native::native::OK);
-        assert_eq!(&*next[0], &[1, 0]);
-        assert_eq!(lib.invariant_raw(&next[0], 0), 1);
+        let next_res = lib.next_flat(&states, 0, &mut next);
+        assert_eq!(next_res, tlx_native::native::FlatResult { rc: tlx_native::native::OK, states: 1 });
+        assert_eq!(next.as_slice(), &[1, 0]);
+        assert_eq!(lib.invariant_raw(&next, 0), 1);
     })
     .join()
     .expect("loaded code remains callable");
@@ -203,4 +205,82 @@ fn abi_header_matches_the_rust_descriptor() {
         .expect("run the C compiler");
     assert!(out.status.success(), "tlx_abi.h and native::HostFn disagree:\n{}", String::from_utf8_lossy(&out.stderr));
     std::fs::remove_dir_all(&dir).expect("remove the probe directory");
+}
+
+#[test]
+fn flat_slabs_early_stop_and_zero_word_states() {
+    use tlx_native::native::{FlatResult, OK};
+
+    let m = model(false);
+    // Flat slab appends contiguously into a reused buffer without clearing prior entries.
+    let mut slab = Vec::new();
+    assert_eq!(m.lib.init_flat(&mut slab), FlatResult { rc: OK, states: 1 });
+    assert_eq!(slab, vec![0, 0]);
+    assert_eq!(m.lib.next_flat(&[0, 0], 0, &mut slab), FlatResult { rc: OK, states: 1 });
+    assert_eq!(m.lib.next_flat(&[0, 0], 1, &mut slab), FlatResult { rc: OK, states: 1 });
+    assert_eq!(slab, vec![0, 0, 1, 0, 0, 1]);
+
+    // Early STOP via borrowed slice callback stops after the first emitted successor.
+    let mut seen = Vec::new();
+    m.lib
+        .successors(&[0, 0], &mut |w, act| {
+            seen.push((w.to_vec(), act));
+            false
+        })
+        .unwrap();
+    assert_eq!(seen, vec![(vec![1, 0], 0)]);
+
+    // Callback panic in init_states unwinds safely across FFI and leaves library usable.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = m.lib.init_states(&mut |_, _| panic!("init slice panic"));
+    }));
+    assert_eq!(r.expect_err("panic must propagate").downcast_ref::<&str>(), Some(&"init slice panic"));
+    slab.clear();
+    assert_eq!(m.lib.init_flat(&mut slab), FlatResult { rc: OK, states: 1 });
+    assert_eq!(slab, vec![0, 0]);
+
+    // 0-word library: flat slab reports exact emitted count even though 0 u64s are pushed,
+    // and slice callback receives empty `&[]` without UB even when C passes NULL.
+    const ZERO_WORD: &str = r#"
+#include "tlx_abi.h"
+static const char *acts[] = {"Step"};
+static const char *invs[] = {"Ok"};
+static const char *errs[] = {"boom"};
+static const tlx_spec_info info = {TLX_ABI_VERSION, 0, 1, 1, acts, invs, 1, errs};
+const tlx_spec_info *tlx_info(void) { return &info; }
+int tlx_init(const tlx_host *h, tlx_ctx *cx) {
+  if (h->emit(cx, 0, 0)) return TLX_STOP;
+  if (h->emit(cx, 0, 0)) return TLX_STOP;
+  return TLX_OK;
+}
+int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {
+  (void)s;
+  for (int k = 0; k < 3; k++) {
+    if (h->emit(cx, 0, a)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i) {
+  (void)h; (void)cx; (void)s; (void)i;
+  return 1;
+}
+"#;
+    let path = build(ZERO_WORD, &BuildOptions::default()).expect("build zero-word");
+    // SAFETY: ZERO_WORD has static metadata, 0-word states, and valid ABI entry points;
+    // compiler/cache are trusted.
+    let z = unsafe { NativeLib::load(&path) }.expect("load zero-word");
+    let mut zslab = Vec::new();
+    assert_eq!(z.init_flat(&mut zslab), FlatResult { rc: OK, states: 2 });
+    assert!(zslab.is_empty());
+    assert_eq!(z.next_flat(&[], 0, &mut zslab), FlatResult { rc: OK, states: 3 });
+    assert!(zslab.is_empty());
+    let mut count = 0usize;
+    z.successors(&[], &mut |w, act| {
+        assert!(w.is_empty());
+        assert_eq!(act, 0);
+        count += 1;
+        count < 2
+    })
+    .unwrap();
+    assert_eq!(count, 2, "early STOP in 0-word slice callback must halt remaining emissions");
 }

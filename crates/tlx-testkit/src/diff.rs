@@ -875,9 +875,18 @@ impl Harness {
         }
     }
 
-    fn native_states(&self, rc: i32, out: &[Box<[u64]>]) -> Res<Vec<Vec<Value>>> {
-        match rc {
-            OK => Res::Ok(self.decode_all(out)),
+    fn native_states(&self, res: tlx_native::native::FlatResult, out: &[u64]) -> Res<Vec<Vec<Value>>> {
+        match res.rc {
+            OK => {
+                let stride = self.layout.words;
+                let mut v: Vec<Vec<Value>> = if stride == 0 {
+                    (0..res.states).map(|_| self.layout.decode_state(&[])).collect()
+                } else {
+                    out.chunks_exact(stride).map(|w| self.layout.decode_state(w)).collect()
+                };
+                v.sort();
+                Res::Ok(v)
+            }
             UNSUPPORTED => Res::Unsupported,
             rc => Res::Err(format!("native rc {rc}")),
         }
@@ -960,8 +969,8 @@ impl Harness {
         let native = match (&self.lib, self.native.init) {
             (Some(lib), true) => {
                 let mut out = Vec::new();
-                let rc = lib.init_into(&mut out);
-                self.native_states(rc, &out)
+                let res = lib.init_flat(&mut out);
+                self.native_states(res, &out)
             }
             _ => Res::Unsupported,
         };
@@ -987,8 +996,8 @@ impl Harness {
             let native = match (&self.lib, self.native.actions[i]) {
                 (Some(lib), true) => {
                     let mut out = Vec::new();
-                    let rc = lib.next_into(&w, i as u32, &mut out);
-                    self.native_states(rc, &out)
+                    let res = lib.next_flat(&w, i as u32, &mut out);
+                    self.native_states(res, &out)
                 }
                 _ => Res::Unsupported,
             };

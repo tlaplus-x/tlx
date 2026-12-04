@@ -126,20 +126,22 @@ fn check(name: &str, body: &str, force: u32) {
             let b = f(&j.lib, MixedCall { cx: &mut cx, regions: &host, level: 1 });
             (a, b)
         };
-        let succ = |rc: i32, mut out: Vec<Box<[u64]>>| {
+        let succ = |res: tlx_native::native::FlatResult, words: usize, flat: Vec<u64>| {
+            let mut out: Vec<Vec<u64>> =
+                if words == 0 { vec![Vec::new(); res.states] } else { flat.chunks_exact(words).map(|w| w.to_vec()).collect() };
             out.sort();
-            format!("{rc} {out:?}")
+            format!("{} {out:?}", res.rc)
         };
         let (a, b) = both(&|l, m| {
             let mut out = Vec::new();
-            succ(l.init_mixed(m, &mut out), out)
+            succ(l.init_mixed_flat(m, &mut out), l.words(), out)
         });
         assert_eq!(a, b, "{name} force {force}: Init");
         for (k, s) in enc.iter().enumerate() {
             for i in 0..names.len() as u32 {
                 let (a, b) = both(&|l, m| {
                     let mut out = Vec::new();
-                    succ(l.next_mixed(m, s, i, &mut out), out)
+                    succ(l.next_mixed_flat(m, s, i, &mut out), l.words(), out)
                 });
                 assert_eq!(a, b, "{name} force {force}: action {} on {:?}", names[i as usize], states[k]);
             }

@@ -163,8 +163,9 @@ fn ir_regions_match_the_interpreter() {
         }
         assert_eq!(lib.invariant_mixed(Mixed { cx: &mut cx, regions: &regions, level: 1 }, &w, 2), 1);
         let mut out = Vec::new();
-        lib.next_mixed(Mixed { cx: &mut cx, regions: &regions, level: 1 }, &w, 0, &mut out);
-        assert_eq!(out, vec![w.clone()], "x' = x through handles");
+        let res = lib.next_mixed_flat(Mixed { cx: &mut cx, regions: &regions, level: 1 }, &w, 0, &mut out);
+        assert_eq!(res.states, 1);
+        assert_eq!(out.as_slice(), &*w, "x' = x through handles");
     }
     assert_eq!(checked, (10, 1), "Bad fails on x = 3 only");
     assert_eq!(verdicts, BTreeSet::from([(0, false), (0, true), (1, true)]), "Inv is violated on x = 3 only");

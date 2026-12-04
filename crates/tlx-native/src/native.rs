@@ -259,9 +259,20 @@ pub struct Mixed<'a> {
     pub level: u32,
 }
 
+/// Outcome of a flat-slab `init_flat` / `next_flat` / `*_mixed_flat` call:
+/// the ABI return code and the number of states appended to `out` (needed so
+/// callers know the exact state count even when `NativeLib::words() == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatResult {
+    pub rc: c_int,
+    pub states: usize,
+}
+
 /// Outcome of one call into generated code.
 struct Call {
     rc: c_int,
+    /// Number of states appended when the sink was `EmitSink::Flat`.
+    emitted: usize,
     /// Error id reported through `host->error`.
     error: Option<u32>,
     /// Variable reported through `host->miss`.
@@ -438,7 +449,7 @@ impl NativeLib {
     /// # Safety
     /// As `call_mixed`.
     #[inline]
-    unsafe fn call(&self, out: &mut dyn FnMut(Box<[u64]>, u32) -> bool, f: impl FnOnce(*const Host, *mut c_void) -> c_int) -> Call {
+    unsafe fn call(&self, out: EmitSink<'_>, f: impl FnOnce(*const Host, *mut c_void) -> c_int) -> Call {
         let mut mx = MixedCx::new();
         // SAFETY: the caller's contract.
         unsafe { self.call_mixed(&mut mx, None, 0, out, f) }
@@ -452,18 +463,18 @@ impl NativeLib {
     /// and context it receives; any state pointers it passes must point to
     /// `words` u64s.
     ///
-    /// A panic of a callback (`out`, a region evaluation, a stale handle) is
-    /// caught there (unwinding through C frames is not allowed), the call is
-    /// told to stop (`emit`) or fails (`eval`, `elems`), and the panic is
-    /// resumed here once the generated function has returned. The values
-    /// made during the call are freed when it returns.
+    /// A panic of a callback (`EmitSink::Slice`, a region evaluation, a stale
+    /// handle) is caught there (unwinding through C frames is not allowed),
+    /// the call is told to stop (`emit`) or fails (`eval`, `elems`), and the
+    /// panic is resumed here once the generated function has returned. The
+    /// values made during the call are freed when it returns.
     #[inline]
     unsafe fn call_mixed(
         &self,
         mx: &mut MixedCx,
         regions: Option<&dyn Regions>,
         level: u32,
-        out: &mut dyn FnMut(Box<[u64]>, u32) -> bool,
+        out: EmitSink<'_>,
         f: impl FnOnce(*const Host, *mut c_void) -> c_int,
     ) -> Call {
         if let Some(r) = regions {
@@ -480,11 +491,12 @@ impl NativeLib {
         let mut cx = CallCtx { words: self.words, out, error: None, miss: None, mx, regions, refops: None, level };
         let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
         let (error, miss) = (cx.error, cx.miss);
+        let emitted = cx.out.emitted();
         cx.mx.end_call();
         if let Some(p) = cx.mx.panic.take() {
             std::panic::resume_unwind(p);
         }
-        Call { rc, error, miss }
+        Call { rc, emitted, error, miss }
     }
 
     #[inline(never)]
@@ -493,7 +505,7 @@ impl NativeLib {
         ops: &dyn RefOps,
         regions: Option<&dyn Regions>,
         mx: &mut MixedCx,
-        out: &mut dyn FnMut(Box<[u64]>, u32) -> bool,
+        out: EmitSink<'_>,
         level: u32,
         f: F,
     ) -> Call
@@ -511,28 +523,33 @@ impl NativeLib {
             let mut cx = CallCtx { words: self.words, out, error: None, miss: None, mx, regions, refops: Some(scope), level };
             let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
             let (error, miss) = (cx.error, cx.miss);
+            let emitted = cx.out.emitted();
             cx.mx.end_call();
             if let Some(p) = cx.mx.panic.take() {
                 std::panic::resume_unwind(p);
             }
-            result = Some(Call { rc, error, miss });
+            result = Some(Call { rc, emitted, error, miss });
         });
         result.expect("RefOps::with_scope did not invoke callback")
     }
 
-    /// Run Init, appending initial states to `out` (ABI return code).
-    pub fn init_into(&self, out: &mut Vec<Box<[u64]>>) -> c_int {
+    /// Run Init, appending each emitted state's `words()` words contiguously to
+    /// `out` without per-state heap allocation.
+    pub fn init_flat(&self, out: &mut Vec<u64>) -> FlatResult {
         // SAFETY: calls a generated function with the given host and context.
-        unsafe { self.call(&mut push_to(out), |h, cx| (self.init)(h, cx)).rc }
+        let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.init)(h, cx)) };
+        FlatResult { rc: c.rc, states: c.emitted }
     }
 
-    /// Run action `action` on state `s`, appending generated states to `out`.
-    /// Returns the ABI return code (OK, STOP, ERR, MISS or a negative
-    /// "unsupported" code).
-    pub fn next_into(&self, s: &[u64], action: u32, out: &mut Vec<Box<[u64]>>) -> c_int {
+    /// Run action `action` on state `s`, appending each emitted state's
+    /// `words()` words contiguously to `out` without per-state heap allocation.
+    /// Returns the ABI return code (`OK`, `STOP`, `ERR`, `MISS`, or a negative
+    /// "unsupported" code) and the number of emitted states.
+    pub fn next_flat(&self, s: &[u64], action: u32, out: &mut Vec<u64>) -> FlatResult {
         check_len(s, self.words);
         // SAFETY: as above; s has `words` elements.
-        unsafe { self.call(&mut push_to(out), |h, cx| (self.next)(h, cx, s.as_ptr(), action)).rc }
+        let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.next)(h, cx, s.as_ptr(), action)) };
+        FlatResult { rc: c.rc, states: c.emitted }
     }
 
     /// Evaluate invariant `i` (1 = holds, 0 = violated, negative = error/unsupported).
@@ -543,7 +560,7 @@ impl NativeLib {
     fn invariant_call(&self, s: &[u64], i: u32) -> Call {
         check_len(s, self.words);
         // SAFETY: as above; s has `words` elements.
-        unsafe { self.call(&mut discard, |h, cx| (self.inv)(h, cx, s.as_ptr(), i)) }
+        unsafe { self.call(EmitSink::Discard, |h, cx| (self.inv)(h, cx, s.as_ptr(), i)) }
     }
 
     /// Evaluate action property `i` on the transition `s -> t` (1 = holds,
@@ -553,27 +570,33 @@ impl NativeLib {
         check_len(s, self.words);
         check_len(t, self.words);
         // SAFETY: as above; s and t have `words` elements.
-        unsafe { self.call(&mut discard, |h, cx| f(h, cx, s.as_ptr(), t.as_ptr(), i)).rc }
+        unsafe { self.call(EmitSink::Discard, |h, cx| f(h, cx, s.as_ptr(), t.as_ptr(), i)).rc }
     }
 
-    /// `init_into` with host regions.
-    pub fn init_mixed(&self, m: Mixed<'_>, out: &mut Vec<Box<[u64]>>) -> c_int {
+    /// `init_flat` with host regions.
+    pub fn init_mixed_flat(&self, m: Mixed<'_>, out: &mut Vec<u64>) -> FlatResult {
         // SAFETY: calls a generated function with the given host and context.
-        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, &mut push_to(out), |h, cx| (self.init)(h, cx)).rc }
+        let c = unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Flat { out, count: 0 }, |h, cx| (self.init)(h, cx)) };
+        FlatResult { rc: c.rc, states: c.emitted }
     }
 
-    /// `next_into` with host regions.
-    pub fn next_mixed(&self, m: Mixed<'_>, s: &[u64], action: u32, out: &mut Vec<Box<[u64]>>) -> c_int {
+    /// `next_flat` with host regions.
+    pub fn next_mixed_flat(&self, m: Mixed<'_>, s: &[u64], action: u32, out: &mut Vec<u64>) -> FlatResult {
         check_len(s, self.words);
         // SAFETY: as above; s has `words` elements.
-        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, &mut push_to(out), |h, cx| (self.next)(h, cx, s.as_ptr(), action)).rc }
+        let c = unsafe {
+            self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Flat { out, count: 0 }, |h, cx| {
+                (self.next)(h, cx, s.as_ptr(), action)
+            })
+        };
+        FlatResult { rc: c.rc, states: c.emitted }
     }
 
     /// `invariant_raw` with host regions.
     pub fn invariant_mixed(&self, m: Mixed<'_>, s: &[u64], i: u32) -> c_int {
         check_len(s, self.words);
         // SAFETY: as above; s has `words` elements.
-        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, &mut discard, |h, cx| (self.inv)(h, cx, s.as_ptr(), i)).rc }
+        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Discard, |h, cx| (self.inv)(h, cx, s.as_ptr(), i)).rc }
     }
 
     /// `action_property_raw` with host regions.
@@ -582,34 +605,35 @@ impl NativeLib {
         check_len(s, self.words);
         check_len(t, self.words);
         // SAFETY: as above; s and t have `words` elements.
-        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, &mut discard, |h, cx| f(h, cx, s.as_ptr(), t.as_ptr(), i)).rc }
+        unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Discard, |h, cx| f(h, cx, s.as_ptr(), t.as_ptr(), i)).rc }
     }
 
-    // The `Model`-shaped view of the library (states are raw word arrays).
+    // The `Model`-shaped view of the library (states are borrowed word slices).
     // tlx-runtime's `Model` impl lives in the crate's tests (`tests/common`),
     // which keeps tlx-native independent of tlx-runtime; these are the
     // runtime-free entry points it needs.
 
-    /// Run Init, calling `out` for each emitted state (returning `false` to
-    /// stop); `Err` is the failure message.
-    pub fn init_states(&self, out: &mut dyn FnMut(Box<[u64]>, u32) -> bool) -> Result<(), String> {
+    /// Run Init, calling `out` with each emitted state slice (returning `false`
+    /// to stop); `Err` is the failure message.
+    pub fn init_states(&self, out: &mut dyn FnMut(&[u64], u32) -> bool) -> Result<(), String> {
         // SAFETY: calls a generated function with the given host and context.
-        let c = unsafe { self.call(out, |h, cx| (self.init)(h, cx)) };
+        let c = unsafe { self.call(EmitSink::Slice(out), |h, cx| (self.init)(h, cx)) };
         self.check(&c)
     }
 
-    /// Run each action of the library on `s`, calling `out` for each state.
-    pub fn successors(&self, s: &[u64], out: &mut dyn FnMut(Box<[u64]>, u32) -> bool) -> Result<(), String> {
+    /// Run each action of the library on `s`, calling `out` with each emitted
+    /// state slice.
+    pub fn successors(&self, s: &[u64], out: &mut dyn FnMut(&[u64], u32) -> bool) -> Result<(), String> {
+        check_len(s, self.words);
         for a in 0..self.action_names.len() as u32 {
             let mut stopped = false;
-            let mut o = |t: Box<[u64]>, act: u32| {
+            let mut o = |t: &[u64], act: u32| {
                 let go = out(t, act);
                 stopped |= !go;
                 go
             };
-            check_len(s, self.words);
             // SAFETY: as above; s has `words` elements (checked).
-            let c = unsafe { self.call(&mut o, |h, cx| (self.next)(h, cx, s.as_ptr(), a)) };
+            let c = unsafe { self.call(EmitSink::Slice(&mut o), |h, cx| (self.next)(h, cx, s.as_ptr(), a)) };
             self.check(&c)?;
             if stopped {
                 break;
@@ -648,26 +672,34 @@ impl NativeLib {
     }
 }
 
-/// An emit callback appending states to `out` (and never stopping).
-fn push_to(out: &mut Vec<Box<[u64]>>) -> impl FnMut(Box<[u64]>, u32) -> bool + '_ {
-    |t, _| {
-        out.push(t);
-        true
-    }
-}
-
-/// An emit callback for predicates (which never emit).
-fn discard(_: Box<[u64]>, _: u32) -> bool {
-    true
-}
-
 // ---------------------------------------------------------------------------
 // Host callbacks
 
+/// Destination for states emitted by generated code through `host->emit`.
+enum EmitSink<'a> {
+    /// Append `cx.words` words contiguously to `out` and count emitted states
+    /// directly without `Box<[u64]>` allocation or per-transition `catch_unwind`.
+    Flat { out: &'a mut Vec<u64>, count: usize },
+    /// Invoke a host callback with a borrowed `&[u64]` slice under `catch_unwind`.
+    Slice(&'a mut dyn FnMut(&[u64], u32) -> bool),
+    /// Ignore emitted states (predicates never emit).
+    Discard,
+}
+
+impl EmitSink<'_> {
+    #[inline]
+    fn emitted(&self) -> usize {
+        match self {
+            EmitSink::Flat { count, .. } => *count,
+            EmitSink::Slice(_) | EmitSink::Discard => 0,
+        }
+    }
+}
+
 /// Per-call context passed through the C ABI.
-struct CallCtx<'a> {
+struct CallCtx<'a, 'out> {
     words: usize,
-    out: &'a mut dyn FnMut(Box<[u64]>, u32) -> bool,
+    out: EmitSink<'out>,
     error: Option<u32>,
     miss: Option<u32>,
     /// Value arena, state cache and the panic of a callback (resumed after
@@ -681,7 +713,7 @@ struct CallCtx<'a> {
 // SAFETY: the callbacks are only called by generated code during a
 // `NativeLib::call_mixed`, with the `CallCtx` of that call (exclusively
 // borrowed by it for the whole call) and, for `emit`, a pointer to a state
-// of `words` words; for `eval`, see the module documentation.
+// of `words` words (when `words > 0`); for `eval`, see the module documentation.
 
 unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) -> c_int {
     // SAFETY: see above.
@@ -689,15 +721,35 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
     if cx.mx.panic.is_some() {
         return STOP;
     }
-    // SAFETY: see above (the state is copied before the callback returns).
-    let s: Box<[u64]> = unsafe { std::slice::from_raw_parts(state, cx.words) }.into();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (cx.out)(s, action))) {
-        Ok(true) => OK,
-        Ok(false) => STOP,
-        Err(p) => {
-            cx.mx.panic = Some(p);
-            STOP
+    match &mut cx.out {
+        EmitSink::Flat { out, count } => {
+            if cx.words > 0 {
+                // SAFETY: see above (`cx.words > 0`, so `state` points to
+                // `cx.words` readable `u64`s for the duration of this callback).
+                let s = unsafe { std::slice::from_raw_parts(state, cx.words) };
+                out.extend_from_slice(s);
+            }
+            *count += 1;
+            OK
         }
+        EmitSink::Slice(cb) => {
+            let s: &[u64] = if cx.words == 0 {
+                &[]
+            } else {
+                // SAFETY: see above (`cx.words > 0`, so `state` points to
+                // `cx.words` readable `u64`s for the duration of this callback).
+                unsafe { std::slice::from_raw_parts(state, cx.words) }
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(s, action))) {
+                Ok(true) => OK,
+                Ok(false) => STOP,
+                Err(p) => {
+                    cx.mx.panic = Some(p);
+                    STOP
+                }
+            }
+        }
+        EmitSink::Discard => OK,
     }
 }
 
