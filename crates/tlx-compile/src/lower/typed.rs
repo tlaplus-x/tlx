@@ -236,7 +236,7 @@ impl Lowerer<'_> {
             // layout, which the values of state variables fit.)
             Ty::Enc(sid)
                 if (self.constructs(e, env) || (self.typing.in_layout(sid) && self.builds(e, env, 4)))
-                    && self.preserves_lazy_into_mode(e, env, self.typing.shape(sid), sets::EAGER_DEPTH, mode)
+                    && self.preserves_lazy_into_mode(e, env, self.typing.shape(sid), mode, st)
                     && self.const_value(e, env).is_none_or(|v| {
                         const_preserves_lazy(&v, mode.is_extensional() && matches!(self.typing.shape(sid), Shape::Set { .. }))
                             && self.const_words(&v, sid).is_some()

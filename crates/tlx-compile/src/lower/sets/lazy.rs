@@ -5,8 +5,84 @@ use tlx_sema::hir::{self, ExprKind as H};
 
 use super::super::*;
 
-/// Traversal budget for syntactic eager-set / lazy-preservation checks.
+/// Traversal budget for syntactic eager-set checks.
 pub(in crate::lower) const EAGER_DEPTH: usize = 8;
+/// Traversal budget for `preserves_lazy_into` (deeper than `EAGER_DEPTH`
+/// because wrapper operators around recursive `EXCEPT` mappers traverse
+/// several AST layers while `seen` prevents cyclic expansion).
+const LAZY_DEPTH: usize = 16;
+
+/// Active `@` binding context during lazy-preservation analysis.
+#[derive(Clone, Copy)]
+enum AtLazy<'a> {
+    /// Inherit `self.at` from an enclosing `except_path`.
+    Outer,
+    /// Inside a nested `H::Except` whose base already preserves lazy into its
+    /// target shape; `@` carries the selected sub-shape.
+    Inner(&'a Shape),
+    /// Inside a nested `H::Except` whose base was already proved free of lazy
+    /// sets and intervals (`expr_free_of_lazy_in`), so any sub-slot `@` is
+    /// likewise free of lazy sets and intervals.
+    Free,
+}
+
+/// Active operator expansion recorded on `seen` to prevent infinite recursion
+/// and validate inductive `Shape::Seq` self-calls.
+struct SeenDef {
+    def: hir::DefId,
+    params: Vec<LocalId>,
+    /// Target `Shape::Seq` when `def` was entered at a sequence shape with at
+    /// least one non-self-calling base branch.
+    seq_shape: Option<Shape>,
+}
+
+fn shape_free_of_lazy(s: &Shape) -> bool {
+    !s.has_dynamic_witness() && !tlx_layout::layout::has_ref(s)
+}
+
+fn shape_preserves_lazy(src: &Shape, target: &Shape) -> bool {
+    matches!(target, Shape::Ref(_))
+        || (shape_free_of_lazy(src) && (!matches!(target, Shape::Set { .. }) || matches!(src, Shape::Set { .. })))
+}
+
+fn mentions_def(e: &hir::Expr, def: hir::DefId, ip: &tlx_eval::Interp) -> bool {
+    match &*e.kind {
+        H::Apply { op: hir::OpRef::Def(d), .. } | H::OpArg(hir::OpRef::Def(d)) if ip.redirect_def(*d) == def => return true,
+        H::Let { defs, body } => {
+            if defs.iter().any(|d| match &ip.prog.defs[d.idx()].kind {
+                hir::DefKind::Op(b) => mentions_def(b, def, ip),
+                hir::DefKind::Fn { bounds, body } => bounds.iter().any(|b| mentions_def(&b.set, def, ip)) || mentions_def(body, def, ip),
+                hir::DefKind::Pending => true,
+            }) {
+                return true;
+            }
+            return mentions_def(body, def, ip);
+        }
+        _ => {}
+    }
+    let mut found = false;
+    tlx_sema::visit::children(e, &mut |c| {
+        if !found && mentions_def(c, def, ip) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `e` (peeling leading `LET` wrappers) has at least one syntactic
+/// branch (`IF` / `CASE`) that does not self-call `def`.
+fn has_non_self_branch(mut e: &hir::Expr, def: hir::DefId, ip: &tlx_eval::Interp) -> bool {
+    while let H::Let { body, .. } = &*e.kind {
+        e = body;
+    }
+    match &*e.kind {
+        H::If { then, els, .. } => !mentions_def(then, def, ip) || !mentions_def(els, def, ip),
+        H::Case { arms, other } => {
+            arms.iter().any(|(_, v)| !mentions_def(v, def, ip)) || other.as_ref().is_some_and(|o| !mentions_def(o, def, ip))
+        }
+        _ => false,
+    }
+}
 
 fn is_eager_set_depth(v: &Value, levels: usize) -> bool {
     levels == 0 || v.enum_elements().is_some_and(|es| es.iter().all(|x| is_eager_set_depth(x, levels - 1)))
@@ -81,8 +157,8 @@ impl Lowerer<'_> {
     /// Whether building `e` into `shape` via `expr_into` / `ref_expr` is
     /// guaranteed not to normalize any nested or top-level non-reducible
     /// `LazySet` into `Value::Set`.
-    pub(in crate::lower) fn preserves_lazy_into(&self, e: &hir::Expr, env: &LEnv, shape: &Shape, depth: usize) -> bool {
-        self.preserves_lazy_into_mode(e, env, shape, depth, expr::SetMode::Exact)
+    pub(in crate::lower) fn preserves_lazy_into(&self, e: &hir::Expr, env: &LEnv, shape: &Shape, st: &St) -> bool {
+        self.preserves_lazy_into_mode(e, env, shape, expr::SetMode::Exact, st)
     }
 
     /// Like `preserves_lazy_into`, parameterized by `mode`:
@@ -98,11 +174,19 @@ impl Lowerer<'_> {
         e: &hir::Expr,
         env: &LEnv,
         shape: &Shape,
-        depth: usize,
         mode: expr::SetMode,
+        st: &St,
     ) -> bool {
         let mut seen = Vec::new();
-        self.preserves_lazy_into_in(e, env, shape, depth, mode, &mut seen)
+        self.preserves_lazy_into_in(e, env, shape, LAZY_DEPTH, mode, self.primed, st, AtLazy::Outer, &mut seen)
+    }
+
+    /// Encoded shape of state variable `v` when readable under `(primed, st)`.
+    /// Unassigned primed reads (and unassigned/primed reads in `Init`) return
+    /// `None` so they still delegate to the interpreter's error reporting.
+    fn readable_var_shape(&self, v: hir::VarId, primed: bool, st: &St) -> Option<&Shape> {
+        let readable = if st.init { !primed && st.assigned[v.idx()] } else { !primed || st.assigned[v.idx()] };
+        readable.then(|| self.shape_of(self.var_ty(v.idx()))).flatten()
     }
 
     /// Whether an already-lowered IR expression `x` cannot hold any lazy set
@@ -110,13 +194,7 @@ impl Lowerer<'_> {
     fn ir_preserves_lazy(&self, x: &Expr, target: &Shape, extensional: bool) -> bool {
         match x.ty {
             Ty::Bool | Ty::Int => true,
-            Ty::Enc(xsid) => {
-                let xs = self.typing.shape(xsid);
-                matches!(target, Shape::Ref(_))
-                    || (!xs.has_dynamic_witness()
-                        && !tlx_layout::layout::has_ref(xs)
-                        && (!matches!(target, Shape::Set { .. }) || matches!(xs, Shape::Set { .. })))
-            }
+            Ty::Enc(xsid) => shape_preserves_lazy(self.typing.shape(xsid), target),
             Ty::Val => match &*x.kind {
                 ExprKind::Const(v) => {
                     let ext_set = extensional && matches!(target, Shape::Set { .. });
@@ -134,17 +212,14 @@ impl Lowerer<'_> {
     fn ir_free_of_lazy(&self, x: &Expr) -> bool {
         match x.ty {
             Ty::Bool | Ty::Int => true,
-            Ty::Enc(xsid) => {
-                let xs = self.typing.shape(xsid);
-                !xs.has_dynamic_witness() && !tlx_layout::layout::has_ref(xs)
-            }
+            Ty::Enc(xsid) => shape_free_of_lazy(self.typing.shape(xsid)),
             Ty::Val => matches!(&*x.kind, ExprKind::Const(v) if !value_has_lazy_or_interval(v)),
         }
     }
 
     /// Whether `e` is guaranteed to evaluate to a value containing no
     /// `LazySet` or `Value::Interval` anywhere inside it.
-    fn expr_free_of_lazy(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
+    fn expr_free_of_lazy_in(&self, e: &hir::Expr, env: &LEnv, depth: usize, primed: bool, st: &St, at: AtLazy<'_>) -> bool {
         if depth == 0 {
             return false;
         }
@@ -153,32 +228,53 @@ impl Lowerer<'_> {
         }
         let (p, penv) = self.peel(e, env).unwrap_or_else(|| (e.clone(), env.clone()));
         match &*p.kind {
-            H::Var(v) => {
-                !self.primed
-                    && self.shape_of(self.var_ty(v.idx())).is_some_and(|vs| !vs.has_dynamic_witness() && !tlx_layout::layout::has_ref(vs))
+            H::Var(v) => self.readable_var_shape(*v, primed, st).is_some_and(shape_free_of_lazy),
+            H::Builtin { op: B::Prime, args } if !st.init && !primed && args.len() == 1 => {
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, true, st, at)
             }
             H::Local(l) => matches!(penv.lookup(*l, &self.ip.prog), Some(LBind::Ir(x)) if self.ir_free_of_lazy(&x)),
-            H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() && !self.primed => {
-                matches!(penv.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog), Some(LBind::Ir(x)) if self.ir_free_of_lazy(&x))
+            H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() => {
+                if !primed {
+                    matches!(penv.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog), Some(LBind::Ir(x)) if self.ir_free_of_lazy(&x))
+                } else {
+                    self.def_target(*d, &penv).is_some_and(|(params, body, base, _)| {
+                        params.is_empty() && self.expr_free_of_lazy_in(&body, &base, depth - 1, true, st, at)
+                    })
+                }
             }
-            H::At => self.at.as_ref().is_some_and(|x| self.ir_free_of_lazy(x)),
-            H::Field { record, .. } | H::FnApp { func: record, .. } => self.expr_free_of_lazy(record, &penv, depth - 1),
+            H::At => match at {
+                AtLazy::Outer => self.at.as_ref().is_some_and(|x| self.ir_free_of_lazy(x)),
+                AtLazy::Inner(s) => shape_free_of_lazy(s),
+                AtLazy::Free => true,
+            },
+            H::Field { record, .. } | H::FnApp { func: record, .. } => self.expr_free_of_lazy_in(record, &penv, depth - 1, primed, st, at),
             H::Builtin { op: op @ (B::Head | B::Tail | B::SubSeq), args } if !self.ip.is_builtin_overridden(*op) && !args.is_empty() => {
-                self.expr_free_of_lazy(&args[0], &penv, depth - 1)
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
             }
             H::Builtin { op: op @ (B::Concat | B::Append), args } if !self.ip.is_builtin_overridden(*op) && args.len() == 2 => {
-                self.expr_free_of_lazy(&args[0], &penv, depth - 1) && self.expr_free_of_lazy(&args[1], &penv, depth - 1)
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
+                    && self.expr_free_of_lazy_in(&args[1], &penv, depth - 1, primed, st, at)
             }
-            H::If { then, els, .. } => self.expr_free_of_lazy(then, &penv, depth - 1) && self.expr_free_of_lazy(els, &penv, depth - 1),
+            H::Record(fs) => fs.iter().all(|(_, fe)| self.expr_free_of_lazy_in(fe, &penv, depth - 1, primed, st, at)),
+            H::Tuple(es) | H::SetEnum(es) => es.iter().all(|x| self.expr_free_of_lazy_in(x, &penv, depth - 1, primed, st, at)),
+            H::Except { base, updates } => {
+                self.expr_free_of_lazy_in(base, &penv, depth - 1, primed, st, at)
+                    && updates.iter().all(|(_, val)| self.expr_free_of_lazy_in(val, &penv, depth - 1, primed, st, AtLazy::Free))
+            }
+            H::If { then, els, .. } => {
+                self.expr_free_of_lazy_in(then, &penv, depth - 1, primed, st, at)
+                    && self.expr_free_of_lazy_in(els, &penv, depth - 1, primed, st, at)
+            }
             H::Case { arms, other } => {
-                arms.iter().all(|(_, v)| self.expr_free_of_lazy(v, &penv, depth - 1))
-                    && other.as_ref().is_none_or(|o| self.expr_free_of_lazy(o, &penv, depth - 1))
+                arms.iter().all(|(_, v)| self.expr_free_of_lazy_in(v, &penv, depth - 1, primed, st, at))
+                    && other.as_ref().is_none_or(|o| self.expr_free_of_lazy_in(o, &penv, depth - 1, primed, st, at))
             }
-            H::Let { body, .. } => self.expr_free_of_lazy(body, &penv, depth - 1),
+            H::Let { body, .. } => self.expr_free_of_lazy_in(body, &penv, depth - 1, primed, st, at),
             _ => false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preserves_lazy_into_in(
         &self,
         e: &hir::Expr,
@@ -186,7 +282,10 @@ impl Lowerer<'_> {
         shape: &Shape,
         depth: usize,
         mode: expr::SetMode,
-        seen: &mut Vec<hir::DefId>,
+        primed: bool,
+        st: &St,
+        at: AtLazy<'_>,
+        seen: &mut Vec<SeenDef>,
     ) -> bool {
         let extensional = mode.is_extensional();
         if !shape_may_hold_set(shape) {
@@ -202,49 +301,66 @@ impl Lowerer<'_> {
         }
         let (p, penv) = self.peel(e, env).unwrap_or_else(|| (e.clone(), env.clone()));
         match &*p.kind {
-            H::Var(v) => {
-                return !self.primed
-                    && (matches!(shape, Shape::Ref(_))
-                        || matches!(
-                            self.shape_of(self.var_ty(v.idx())),
-                            Some(vs) if !vs.has_dynamic_witness()
-                                && !tlx_layout::layout::has_ref(vs)
-                                && (!matches!(shape, Shape::Set { .. }) || matches!(vs, Shape::Set { .. }))
-                        ));
+            H::Var(v) => return self.readable_var_shape(*v, primed, st).is_some_and(|vs| shape_preserves_lazy(vs, shape)),
+            H::Builtin { op: B::Prime, args } if !st.init && !primed && args.len() == 1 => {
+                return self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, mode, true, st, at, seen);
             }
             H::Local(l) => {
                 if let Some(LBind::Ir(x)) = penv.lookup(*l, &self.ip.prog) {
                     return self.ir_preserves_lazy(&x, shape, extensional);
                 }
             }
-            H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() && !self.primed => {
-                if let Some(LBind::Ir(x)) = penv.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog) {
-                    return self.ir_preserves_lazy(&x, shape, extensional);
+            H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() => {
+                if !primed {
+                    if let Some(LBind::Ir(x)) = penv.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog) {
+                        return self.ir_preserves_lazy(&x, shape, extensional);
+                    }
+                } else if let Some((params, body, base, _)) = self.def_target(*d, &penv) {
+                    if params.is_empty() {
+                        return self.preserves_lazy_into_in(&body, &base, shape, depth - 1, mode, true, st, at, seen);
+                    }
                 }
             }
-            H::At => {
-                if let Some(at) = &self.at {
-                    return self.ir_preserves_lazy(at, shape, extensional);
+            H::At => match at {
+                AtLazy::Outer => {
+                    if let Some(at_ir) = &self.at {
+                        return self.ir_preserves_lazy(at_ir, shape, extensional);
+                    }
                 }
-            }
+                AtLazy::Inner(s) => return shape_preserves_lazy(s, shape),
+                AtLazy::Free => return false,
+            },
             H::Field { .. } | H::FnApp { .. } => {
-                if self.expr_free_of_lazy(&p, &penv, depth) {
+                if self.expr_free_of_lazy_in(&p, &penv, depth, primed, st, at) {
                     return true;
                 }
             }
+            H::Except { base, updates } => {
+                return self.preserves_lazy_except(base, updates, &penv, shape, depth - 1, primed, st, at, seen);
+            }
             H::If { then, els, .. } => {
-                return self.preserves_lazy_into_in(then, &penv, shape, depth - 1, mode, seen)
-                    && self.preserves_lazy_into_in(els, &penv, shape, depth - 1, mode, seen);
+                return self.preserves_lazy_into_in(then, &penv, shape, depth - 1, mode, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(els, &penv, shape, depth - 1, mode, primed, st, at, seen);
             }
             H::Case { arms, other } => {
-                return arms.iter().all(|(_, v)| self.preserves_lazy_into_in(v, &penv, shape, depth - 1, mode, seen))
-                    && other.as_ref().is_none_or(|o| self.preserves_lazy_into_in(o, &penv, shape, depth - 1, mode, seen));
+                return arms.iter().all(|(_, v)| self.preserves_lazy_into_in(v, &penv, shape, depth - 1, mode, primed, st, at, seen))
+                    && other.as_ref().is_none_or(|o| self.preserves_lazy_into_in(o, &penv, shape, depth - 1, mode, primed, st, at, seen));
             }
-            H::Let { body, .. } => return self.preserves_lazy_into_in(body, &penv, shape, depth - 1, mode, seen),
+            H::Let { body, .. } => return self.preserves_lazy_into_in(body, &penv, shape, depth - 1, mode, primed, st, at, seen),
             H::Apply { op: hir::OpRef::Def(d), args } if !args.is_empty() => {
                 let def = self.ip.redirect_def(*d);
-                if seen.contains(&def) {
-                    return mode == expr::SetMode::SetExt && matches!(shape, Shape::Set { elem, .. } if !shape_may_hold_set(elem));
+                if let Some(entry) = seen.iter().find(|s| s.def == def) {
+                    if mode == expr::SetMode::SetExt && matches!(shape, Shape::Set { elem, .. } if !shape_may_hold_set(elem)) {
+                        return true;
+                    }
+                    // Inductive `Shape::Seq` recursion: every recursive argument
+                    // must stay unchanged or provably free of lazy sets/intervals
+                    // so the base/step induction holds across all call depths.
+                    return entry.seq_shape.as_ref().is_some_and(|s| s == shape)
+                        && args.len() == entry.params.len()
+                        && args.iter().zip(&entry.params).all(|(a, p)| {
+                            matches!(&*a.kind, H::Local(l) if l == p) || self.expr_free_of_lazy_in(a, &penv, depth - 1, primed, st, at)
+                        });
                 }
                 return self.def_target(*d, &penv).is_some_and(|(params, body, base, _)| {
                     if params.len() != args.len() {
@@ -256,20 +372,22 @@ impl Lowerer<'_> {
                             env2 = env2.bind(*param, LBind::Thunk(arg.clone(), penv.clone()));
                         }
                     }
-                    seen.push(def);
-                    let ok = self.preserves_lazy_into_in(&body, &env2, shape, depth - 1, mode, seen);
+                    let seq_shape = (matches!(shape, Shape::Seq { .. }) && has_non_self_branch(&body, def, self.ip)).then(|| shape.clone());
+                    seen.push(SeenDef { def, params, seq_shape });
+                    let ok = self.preserves_lazy_into_in(&body, &env2, shape, depth - 1, mode, primed, st, at, seen);
                     seen.pop();
                     ok
                 });
             }
             _ => {}
         }
+        let exact = expr::SetMode::Exact;
         match (&*p.kind, shape) {
             (H::SetEnum(es), Shape::Set { elem, .. }) => {
-                es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, elem, depth - 1, expr::SetMode::Exact, seen))
+                es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, elem, depth - 1, exact, primed, st, at, seen))
             }
             (H::SetMap { expr: f, .. }, Shape::Set { elem, .. }) => {
-                self.preserves_lazy_into_in(f, &penv, elem, depth - 1, expr::SetMode::Exact, seen)
+                self.preserves_lazy_into_in(f, &penv, elem, depth - 1, exact, primed, st, at, seen)
             }
             (H::SetFilter { bound, .. }, Shape::Set { .. }) => {
                 // Only filters over provably reducible domains are eager in TLC;
@@ -279,13 +397,13 @@ impl Lowerer<'_> {
                 self.const_value(&bound.set, &penv)
                     .is_some_and(|v| tlx_value::ops::is_reducible(&v) && !typed::has_non_reducible_lazy_set(&v))
                     || (matches!(&*bound.set.kind, H::Builtin { op: B::DotDot, .. }) && !self.ip.is_builtin_overridden(B::DotDot))
-                    || self.preserves_lazy_into_in(&bound.set, &penv, shape, depth - 1, expr::SetMode::Exact, seen)
+                    || self.preserves_lazy_into_in(&bound.set, &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::Times, args }, Shape::Set { elem, .. }) if extensional && !self.ip.is_builtin_overridden(B::Times) => {
                 let [a, b] = args.as_slice() else { return false };
                 matches!(&**elem, Shape::Tuple(parts) if parts.len() == 2
-                    && self.preserves_lazy_into_in(a, &penv, &Shape::Set { elem: Box::new(parts[0].clone()), max_card: usize::MAX }, depth - 1, mode, seen)
-                    && self.preserves_lazy_into_in(b, &penv, &Shape::Set { elem: Box::new(parts[1].clone()), max_card: usize::MAX }, depth - 1, mode, seen))
+                    && self.preserves_lazy_into_in(a, &penv, &Shape::Set { elem: Box::new(parts[0].clone()), max_card: usize::MAX }, depth - 1, mode, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(b, &penv, &Shape::Set { elem: Box::new(parts[1].clone()), max_card: usize::MAX }, depth - 1, mode, primed, st, at, seen))
             }
             (H::Builtin { op: B::Union, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Union) => {
                 // Lazy `UNION` preserves enumeration multiplicity (e.g.
@@ -295,79 +413,94 @@ impl Lowerer<'_> {
                 if mode == expr::SetMode::SetExt {
                     let (ap, apenv) = self.peel(&args[0], &penv).unwrap_or_else(|| (args[0].clone(), penv.clone()));
                     match &*ap.kind {
-                        H::SetEnum(es) => es.iter().all(|x| self.preserves_lazy_into_in(x, &apenv, shape, depth - 1, mode, seen)),
-                        H::SetMap { expr: f, .. } => self.preserves_lazy_into_in(f, &apenv, shape, depth - 1, mode, seen),
+                        H::SetEnum(es) => {
+                            es.iter().all(|x| self.preserves_lazy_into_in(x, &apenv, shape, depth - 1, mode, primed, st, at, seen))
+                        }
+                        H::SetMap { expr: f, .. } => self.preserves_lazy_into_in(f, &apenv, shape, depth - 1, mode, primed, st, at, seen),
                         _ => {
                             let outer = Shape::Set { elem: Box::new(shape.clone()), max_card: usize::MAX };
-                            self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, expr::SetMode::Exact, seen)
+                            self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, exact, primed, st, at, seen)
                         }
                     }
                 } else {
                     let outer = Shape::Set { elem: Box::new(shape.clone()), max_card: usize::MAX };
-                    self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, expr::SetMode::Exact, seen)
+                    self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, exact, primed, st, at, seen)
                 }
             }
             (H::Builtin { op: op @ (B::Cup | B::Cap | B::SetMinus), args }, Shape::Set { .. })
                 if !self.ip.is_builtin_overridden(*op) && args.len() == 2 =>
             {
-                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
-                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::Concat, args }, Shape::Seq { .. }) if !self.ip.is_builtin_overridden(B::Concat) && args.len() == 2 => {
-                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
-                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: op @ (B::SubSeq | B::Tail), args }, Shape::Seq { .. })
                 if !self.ip.is_builtin_overridden(*op) && !args.is_empty() =>
             {
-                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::Append, args }, Shape::Seq { elem, .. })
                 if !self.ip.is_builtin_overridden(B::Append) && args.len() == 2 =>
             {
-                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, expr::SetMode::Exact, seen)
-                    && self.preserves_lazy_into_in(&args[1], &penv, elem, depth - 1, expr::SetMode::Exact, seen)
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, elem, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::Head, args }, _) if !self.ip.is_builtin_overridden(B::Head) && args.len() == 1 => {
-                self.expr_free_of_lazy(&args[0], &penv, depth - 1)
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
             }
             (H::Record(fields), Shape::Record(fs)) if fields.len() == fs.len() => fs.iter().all(|(name, fshape)| {
                 fields
                     .iter()
                     .find(|(n, _)| tlx_value::Sym::new(n) == *name)
-                    .is_some_and(|(_, fe)| self.preserves_lazy_into(fe, &penv, fshape, depth - 1))
+                    .is_some_and(|(_, fe)| self.preserves_lazy_into_in(fe, &penv, fshape, depth - 1, exact, primed, st, at, seen))
             }),
             (H::Record(fields), Shape::Union(arms)) => {
                 let mut names: Vec<tlx_value::Sym> = fields.iter().map(|(n, _)| tlx_value::Sym::new(n)).collect();
                 names.sort();
                 arms.iter()
                     .find(|a| matches!(a, Shape::Record(fs) if fs.len() == names.len() && fs.iter().map(|f| f.0).eq(names.iter().copied())))
-                    .is_some_and(|arm| self.preserves_lazy_into(&p, &penv, arm, depth - 1))
+                    .is_some_and(|arm| self.preserves_lazy_into_in(&p, &penv, arm, depth - 1, exact, primed, st, at, seen))
             }
-            (H::Tuple(es), Shape::Tuple(shapes)) if es.len() == shapes.len() => {
-                es.iter().zip(shapes.iter()).all(|(x, xs)| self.preserves_lazy_into(x, &penv, xs, depth - 1))
+            (H::Tuple(es), Shape::Tuple(shapes)) if es.len() == shapes.len() => es
+                .iter()
+                .zip(shapes.iter())
+                .all(|(x, xs)| self.preserves_lazy_into_in(x, &penv, xs, depth - 1, exact, primed, st, at, seen)),
+            (H::Tuple(es), Shape::Seq { elem, .. }) => {
+                es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, elem, depth - 1, exact, primed, st, at, seen))
             }
-            (H::Tuple(es), Shape::Seq { elem, .. }) => es.iter().all(|x| self.preserves_lazy_into(x, &penv, elem, depth - 1)),
             (H::FnConstruct { body, .. }, Shape::Tuple(shapes)) => {
-                shapes.iter().all(|xs| self.preserves_lazy_into(body, &penv, xs, depth - 1))
+                shapes.iter().all(|xs| self.preserves_lazy_into_in(body, &penv, xs, depth - 1, exact, primed, st, at, seen))
             }
-            (H::FnConstruct { body, .. }, Shape::Seq { elem, .. }) => self.preserves_lazy_into(body, &penv, elem, depth - 1),
-            (H::FnConstruct { body, .. }, Shape::Fcn { range, .. }) => self.preserves_lazy_into(body, &penv, range, depth - 1),
+            (H::FnConstruct { body, .. }, Shape::Seq { elem, .. }) => {
+                self.preserves_lazy_into_in(body, &penv, elem, depth - 1, exact, primed, st, at, seen)
+            }
+            (H::FnConstruct { body, .. }, Shape::Fcn { range, .. }) => {
+                self.preserves_lazy_into_in(body, &penv, range, depth - 1, exact, primed, st, at, seen)
+            }
             (H::FnConstruct { bounds, body }, Shape::Map { key, range, .. }) => {
                 let dom_ok = !shape_may_hold_set(key)
-                    || matches!(bounds.as_slice(), [b] if self.preserves_lazy_into(&b.set, &penv, &Shape::Set { elem: key.clone(), max_card: usize::MAX }, depth - 1));
-                dom_ok && self.preserves_lazy_into(body, &penv, range, depth - 1)
+                    || matches!(bounds.as_slice(), [b] if self.preserves_lazy_into_in(&b.set, &penv, &Shape::Set { elem: key.clone(), max_card: usize::MAX }, depth - 1, exact, primed, st, at, seen));
+                dom_ok && self.preserves_lazy_into_in(body, &penv, range, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::ColonGt, args }, Shape::Map { key, range, .. }) if !self.ip.is_builtin_overridden(B::ColonGt) => {
-                self.preserves_lazy_into(&args[0], &penv, key, depth - 1) && self.preserves_lazy_into(&args[1], &penv, range, depth - 1)
+                self.preserves_lazy_into_in(&args[0], &penv, key, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, range, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::AtAt, args }, Shape::Map { .. } | Shape::Fcn { .. }) if !self.ip.is_builtin_overridden(B::AtAt) => {
-                self.preserves_lazy_into(&args[0], &penv, shape, depth - 1) && self.preserves_lazy_into(&args[1], &penv, shape, depth - 1)
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
-            (H::Record(fs), Shape::Ref(_)) => fs.iter().all(|(_, fe)| self.preserves_lazy_into(fe, &penv, shape, depth - 1)),
-            (H::Tuple(es) | H::SetEnum(es), Shape::Ref(_)) => es.iter().all(|x| self.preserves_lazy_into(x, &penv, shape, depth - 1)),
+            (H::Record(fs), Shape::Ref(_)) => {
+                fs.iter().all(|(_, fe)| self.preserves_lazy_into_in(fe, &penv, shape, depth - 1, exact, primed, st, at, seen))
+            }
+            (H::Tuple(es) | H::SetEnum(es), Shape::Ref(_)) => {
+                es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
+            }
             (H::Builtin { op: B::ColonGt | B::AtAt, args }, Shape::Ref(_)) => {
-                args.iter().all(|x| self.preserves_lazy_into(x, &penv, shape, depth - 1))
+                args.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
             }
             (
                 H::At
@@ -404,6 +537,106 @@ impl Lowerer<'_> {
                 },
                 Shape::Ref(_),
             ) => true,
+            _ => false,
+        }
+    }
+
+    /// Lazy-preservation check for `[base EXCEPT !k... = val, ...]`.
+    #[allow(clippy::too_many_arguments)]
+    fn preserves_lazy_except(
+        &self,
+        base: &hir::Expr,
+        updates: &[(Vec<hir::ExceptKey>, hir::Expr)],
+        env: &LEnv,
+        shape: &Shape,
+        depth: usize,
+        primed: bool,
+        st: &St,
+        at: AtLazy<'_>,
+        seen: &mut Vec<SeenDef>,
+    ) -> bool {
+        if !self.preserves_lazy_into_in(base, env, shape, depth, expr::SetMode::Exact, primed, st, at, seen) {
+            return false;
+        }
+        for (keys, val) in updates {
+            let mut targets = Vec::new();
+            if !self.collect_except_targets(shape, keys, env, &mut targets) {
+                return false;
+            }
+            for target in targets {
+                if !self.preserves_lazy_into_in(val, env, target, depth, expr::SetMode::Exact, primed, st, AtLazy::Inner(target), seen) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Collect all sub-shapes reachable along `keys` from `shape`. Returns
+    /// `false` if any path step cannot be statically resolved to sub-shapes.
+    fn collect_except_targets<'a>(&self, shape: &'a Shape, keys: &[hir::ExceptKey], env: &LEnv, out: &mut Vec<&'a Shape>) -> bool {
+        let Some((first, rest)) = keys.split_first() else {
+            out.push(shape);
+            return true;
+        };
+        match shape {
+            Shape::Ref(_) => {
+                out.push(shape);
+                true
+            }
+            Shape::Union(arms) => {
+                if arms.iter().any(|a| matches!(a, Shape::Dyn | Shape::Ref(_) | Shape::Union(_))) {
+                    return false;
+                }
+                let mut any_fn = false;
+                for arm in arms.iter() {
+                    if !matches!(arm, Shape::Record(_) | Shape::Tuple(_) | Shape::Seq { .. } | Shape::Fcn { .. } | Shape::Map { .. }) {
+                        continue;
+                    }
+                    any_fn = true;
+                    if !self.collect_except_targets(arm, keys, env, out) {
+                        return false;
+                    }
+                }
+                any_fn
+            }
+            Shape::Record(fields) => match first {
+                hir::ExceptKey::Field(f) => {
+                    let sym = tlx_value::Sym::new(f);
+                    match fields.iter().find(|(n, _)| *n == sym) {
+                        Some((_, fs)) => self.collect_except_targets(fs, rest, env, out),
+                        None => true,
+                    }
+                }
+                hir::ExceptKey::Index(ix) if ix.len() == 1 => match self.const_value(&ix[0], env) {
+                    Some(Value::Str(sym)) => match fields.iter().find(|(n, _)| *n == sym) {
+                        Some((_, fs)) => self.collect_except_targets(fs, rest, env, out),
+                        None => true,
+                    },
+                    Some(_) => false,
+                    None => fields.iter().all(|(_, fs)| self.collect_except_targets(fs, rest, env, out)),
+                },
+                hir::ExceptKey::Index(_) => false,
+            },
+            Shape::Fcn { range, .. } | Shape::Map { range, .. } => self.collect_except_targets(range, rest, env, out),
+            Shape::Seq { elem, .. } => match first {
+                hir::ExceptKey::Index(ix) if ix.len() == 1 => self.collect_except_targets(elem, rest, env, out),
+                _ => false,
+            },
+            Shape::Tuple(elems) => match first {
+                hir::ExceptKey::Index(ix) if ix.len() == 1 => match self.const_value(&ix[0], env) {
+                    Some(Value::Int(k)) => {
+                        if k >= 1 && (k as usize) <= elems.len() {
+                            self.collect_except_targets(&elems[k as usize - 1], rest, env, out)
+                        } else {
+                            true
+                        }
+                    }
+                    Some(_) => false,
+                    None => elems.iter().all(|es| self.collect_except_targets(es, rest, env, out)),
+                },
+                _ => false,
+            },
             _ => false,
         }
     }

@@ -1130,7 +1130,7 @@ impl Lowerer<'_> {
             max_card: (khi - klo + 1) as usize,
             witness: tlx_layout::FcnWitness::Interval,
         });
-        if self.words(sid) > 1 << 12 || !self.preserves_lazy_into(body, env, &range, sets::EAGER_DEPTH) {
+        if self.words(sid) > 1 << 12 || !self.preserves_lazy_into(body, env, &range, st) {
             return None;
         }
         self.map_build_into(bounds, body, env, st, sid)
@@ -1188,7 +1188,7 @@ impl Lowerer<'_> {
         let shape = tlx_layout::shape::map_shape(*elem, range.clone(), u as usize, tlx_layout::FcnWitness::Enumerated);
         tlx_layout::layout::MapDims::of(&shape)?;
         let sid = self.sid(&shape);
-        if !self.preserves_lazy_into(body, env, &range, sets::EAGER_DEPTH) {
+        if !self.preserves_lazy_into(body, env, &range, st) {
             return None;
         }
         self.map_build_into(bounds, body, env, st, sid)

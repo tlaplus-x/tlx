@@ -179,7 +179,17 @@ impl Lowerer<'_> {
                 let slice = Expr::new(Ty::Enc(esid), ExprKind::SeqIndex { base: src.clone(), arg: temp_ref(Ty::Int, idx), slot });
                 let (elem_ref, elem_bind) = self.share(slice);
                 let env2 = bind_elem_and_lets(&extra_env, elem_local, elem_ref, &rctx.let_defs);
-                let g = let_in(elem_bind, self.expr(&g, &env2, st));
+                let dest_elem = into.and_then(|sid| match self.typing.shape(sid) {
+                    Shape::Seq { elem: de, max_len: dm } if *dm >= max_len => Some(de.as_ref().clone()),
+                    _ => None,
+                });
+                let g = match dest_elem {
+                    Some(de) if self.preserves_lazy_into(&g, &env2, &de, st) => {
+                        let dsid = self.sid(&de);
+                        let_in(elem_bind, self.expr_into(&g, &env2, st, dsid))
+                    }
+                    _ => let_in(elem_bind, self.expr(&g, &env2, st)),
+                };
                 let (elem_sid, g) = self.encode_element(g)?;
                 let gshape = self.typing.shape(elem_sid).clone();
                 let computed = self.sid(&Shape::Seq { elem: Box::new(gshape.clone()), max_len });
@@ -401,6 +411,7 @@ impl Lowerer<'_> {
                 | H::SetMap { .. }
                 | H::FnConstruct { .. }
                 | H::Lambda { .. }
+                | H::Except { .. }
         );
         if introduces_binder {
             ctx.bound_depth += 1;
