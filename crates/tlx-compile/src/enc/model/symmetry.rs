@@ -7,8 +7,11 @@
 //! completion of a single irreducible item.
 
 mod branch;
+#[cfg(test)]
+mod factor_tests;
 mod order;
 mod refine;
+mod scratch;
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +31,7 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use branch::choose_factorized_words;
 use order::WordOrder;
-use refine::FactorScratch;
+use scratch::FactorScratch;
 
 use super::SemFp;
 
@@ -86,6 +89,10 @@ pub(super) struct FactorSymmetry {
     has_dyn_var: Box<[bool]>,
     /// Precomputed: whether any variable in the layout contains `Shape::Dyn`.
     has_dyn: bool,
+    /// Precomputed: `!has_dyn` and no variable has a dynamic witness, so
+    /// `orbit_fp_factorized` can permute words directly without per-variable
+    /// `SemFp` / dynamic-witness checks whenever `sem.is_none()`.
+    plain_words_orbit: bool,
     /// Non-identity variables ordered for `orbit_fp`: zero-branching
     /// deterministic plans (`Atom`, `BitsetAtom`, invariant-payload `Fcn`/`Map`)
     /// first, then remaining variables narrowest-first.
@@ -111,6 +118,7 @@ impl FactorSymmetry {
         let wide_bitset: Box<[bool]> = plans.iter().map(FactorPlan::has_wide_bitset).collect();
         let has_dyn_var: Box<[bool]> = plans.iter().map(FactorPlan::has_dyn).collect();
         let has_dyn = has_dyn_var.iter().any(|&b| b);
+        let plain_words_orbit = !has_dyn && (0..layout.vars.len()).all(|i| !layout.node(i).has_dynamic_witness());
         let orbit_order = build_orbit_order(layout, &plans);
         let has_int_scalarsets = fg.factors.iter().any(|f| matches!(f.keys.first(), Some(SymAtom::Int(_))));
         let all_orbit_cmp_safe = (0..layout.vars.len()).all(|i| {
@@ -145,6 +153,7 @@ impl FactorSymmetry {
             wide_bitset,
             has_dyn_var,
             has_dyn,
+            plain_words_orbit,
             orbit_order,
             all_orbit_cmp_safe,
             all_orbit_cmp_safe_modulo_ref,
@@ -381,30 +390,42 @@ pub(super) fn orbit_fp_factorized(fsym: &FactorSymmetry, layout: &Layout, words:
         let mut out_buf = std::mem::take(&mut scratch.out_buf);
         out_buf.resize(words.len(), 0);
         let img = if non_id { scratch.img.as_slice() } else { &fsym.id_img };
-        for (i, plan) in fsym.plans.iter().enumerate() {
-            let r = layout.var_range(i);
-            let node = layout.node(i);
-            if plan.is_identity() {
-                out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
-                if let Some(s) = sem {
-                    if let Some(store) = &s.store {
-                        let refs = &s.state[s.var_refs[i].clone()];
-                        if !refs.is_empty() {
-                            let pin = store.pin();
-                            for &off in refs {
-                                out_buf[off] = pin.digest(out_buf[off]);
+        if fsym.plain_words_orbit && sem.is_none() {
+            for (i, plan) in fsym.plans.iter().enumerate() {
+                let r = layout.var_range(i);
+                if plan.is_identity() {
+                    out_buf[r.clone()].copy_from_slice(&words[r]);
+                } else {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r]) };
+                }
+            }
+        } else {
+            for (i, plan) in fsym.plans.iter().enumerate() {
+                let r = layout.var_range(i);
+                let node = layout.node(i);
+                if plan.is_identity() {
+                    out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
+                    if let Some(s) = sem {
+                        if let Some(store) = &s.store {
+                            let refs = &s.state[s.var_refs[i].clone()];
+                            if !refs.is_empty() {
+                                let pin = store.pin();
+                                for &off in refs {
+                                    out_buf[off] = pin.digest(out_buf[off]);
+                                }
                             }
                         }
+                        if node.has_dynamic_witness() {
+                            node.canonicalize_orbit_words(&mut out_buf[r]);
+                        }
                     }
+                } else {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r.clone()]) };
                     if node.has_dynamic_witness() {
                         node.canonicalize_orbit_words(&mut out_buf[r]);
                     }
-                }
-            } else {
-                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r.clone()]) };
-                if node.has_dynamic_witness() {
-                    node.canonicalize_orbit_words(&mut out_buf[r]);
                 }
             }
         }
