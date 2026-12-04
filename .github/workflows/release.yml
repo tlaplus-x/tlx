@@ -293,3 +293,152 @@ jobs:
               --generate-notes \
               "${extra_args[@]}"
           fi
+      - name: Upload Homebrew formula artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-homebrew
+          path: |
+            dist/SHA256SUMS
+            dist/tlx.rb
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-crates:
+    name: Publish crates to crates.io
+    needs: [resolve, publish]
+    if: needs.resolve.outputs.prerelease == 'false' && github.repository == 'tlaplus-x/tlx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify checked-out commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::checked out $actual, expected $EXPECTED_SHA"
+            exit 1
+          fi
+      - name: Select the repository Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-crates-io"
+      - name: Preflight workspace and publish plan
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo check --workspace --locked
+          python3 scripts/publish_crates.py --version "$VERSION" --dry-run
+      - name: Authenticate with crates.io Trusted Publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates to crates.io
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/publish_crates.py --version "$VERSION"
+
+  homebrew-pr:
+    name: Open Homebrew formula update PR
+    needs: [resolve, publish]
+    if: needs.resolve.outputs.prerelease == 'false' && github.repository == 'tlaplus-x/tlx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 1
+          persist-credentials: true
+      - name: Download Homebrew formula artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-homebrew
+          path: dist
+      - name: Update Formula/tlx.rb and open pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          status="$(python3 - "$VERSION" <<'PY'
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, "scripts")
+          import render_homebrew_formula
+
+          target = tuple(int(part) for part in sys.argv[1].split("."))
+          current_str, _ = render_homebrew_formula.parse_rendered_formula(
+              Path("Formula/tlx.rb").read_text(encoding="utf-8")
+          )
+          current = tuple(int(part) for part in current_str.split("-")[0].split("."))
+          if target < current:
+              print(f"skip:{current_str}")
+          else:
+              print(f"update:{current_str}")
+          PY
+          )"
+          if [[ "$status" == skip:* ]]; then
+            echo "main already tracks newer release v${status#skip:} (requested v${VERSION}); skipping Homebrew PR."
+            exit 0
+          fi
+
+          python3 scripts/render_homebrew_formula.py \
+            --version "$VERSION" \
+            --sha256sums dist/SHA256SUMS \
+            --output Formula/tlx.rb
+          python3 -m unittest scripts/tests/test_homebrew_formula.py
+
+          if git diff --quiet -- Formula/tlx.rb; then
+            echo "Formula/tlx.rb already at v${VERSION}"
+            exit 0
+          fi
+
+          branch="chore/homebrew-v${VERSION}"
+          git checkout -B "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tlx.rb
+          git commit -m "chore(homebrew): update formula to v${VERSION}"
+          git push --force origin "HEAD:refs/heads/${branch}"
+
+          existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open --json url --jq '.[0].url // ""')"
+          if [ -n "$existing_pr" ]; then
+            echo "Updated existing Homebrew PR: $existing_pr"
+          else
+            if ! pr_err="$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$branch" \
+              --title "chore(homebrew): update formula to v${VERSION}" \
+              --body "Automated Homebrew formula update for release \`${TAG}\`, rendered from the published \`SHA256SUMS\`." 2>&1)"; then
+              echo "$pr_err" >&2
+              if grep -qiE "not permitted to create or approve pull requests|Resource not accessible by integration" <<<"$pr_err"; then
+                echo "::error::GitHub Actions is not permitted to create pull requests. Enable \"Allow GitHub Actions to create and approve pull requests\" in GitHub Repo Settings -> Actions -> General."
+              fi
+              exit 1
+            fi
+            echo "Created Homebrew PR: $pr_err"
+          fi
