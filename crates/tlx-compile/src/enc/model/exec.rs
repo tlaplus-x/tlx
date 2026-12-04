@@ -13,7 +13,7 @@ use tlx_native::native::OK;
 use tlx_runtime::stats::Path;
 use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry};
 
-use super::{bailout_debug, EState, EmitGuard, EncModel, PredAt, TransientFallbackScope, MISS_MSG};
+use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, TransientFallbackScope, MISS_MSG};
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::native::Native;
 use crate::exec::fast;
@@ -26,7 +26,7 @@ impl EncModel {
 
     /// Run Init natively or as IR into `buf`. False if it is not compiled
     /// or failed (then `buf` is meaningless).
-    pub(super) fn compiled_init(&self, buf: &mut Vec<Box<[u64]>>) -> bool {
+    pub(super) fn compiled_init(&self, buf: &mut StateBatch) -> bool {
         if let Some(lib) = self.native_lib(|n| n.has.init) {
             return self.lib_init(lib, buf) == OK;
         }
@@ -39,7 +39,7 @@ impl EncModel {
         let pending = self.native.as_ref().is_some_and(|n| n.has.init);
         let mut switch = false;
         let mut emit = |w: &[u64]| {
-            buf.push(w.into());
+            buf.push_slice(w);
             if pending && buf.len().is_multiple_of(1024) && self.native_lib(|n| n.has.init).is_some() {
                 switch = true;
                 return Ok(false);
@@ -90,13 +90,7 @@ impl EncModel {
     /// `StoreFull` retry or interpreter fallback discards it cleanly and
     /// committed output is released exactly once.
     #[inline(never)]
-    fn compiled_successors_printing_hold(
-        &self,
-        s: &EState,
-        i: usize,
-        native: bool,
-        buf: &mut Vec<Box<[u64]>>,
-    ) -> (Option<Path>, Vec<String>) {
+    fn compiled_successors_printing_hold(&self, s: &EState, i: usize, native: bool, buf: &mut StateBatch) -> (Option<Path>, Vec<String>) {
         let mark = tlx_eval::Interp::hold_begin();
         let ok = self.compiled_successors(s, i, native, buf);
         let lines = tlx_eval::Interp::hold_end(mark);
@@ -130,7 +124,7 @@ impl EncModel {
     /// (Inlined into `run_action`: called once per action and state, a call
     /// costs about 3% of a search with cheap actions.)
     #[inline(always)]
-    pub(super) fn compiled_successors(&self, s: &EState, i: usize, native: bool, buf: &mut Vec<Box<[u64]>>) -> Option<Path> {
+    pub(super) fn compiled_successors(&self, s: &EState, i: usize, native: bool, buf: &mut StateBatch) -> Option<Path> {
         if self.escaped(s) {
             return None;
         }
@@ -144,7 +138,7 @@ impl EncModel {
         let decode = |w: &[u64]| self.cached_values(w, true);
         if let Some((prog, a)) = self.fast.actions[i].as_ref().map(|a| (&self.fast.prog, a)) {
             let mut emit = |w: &[u64]| {
-                buf.push(w.into());
+                buf.push_slice(w);
                 Ok(true)
             };
             let run = fast::Run::words(&self.base.ip, &self.typing, prog, s.level).with_decoder(&decode).with_memo(self.memo.exec_id());
@@ -379,7 +373,6 @@ impl EncModel {
         native: bool,
         out: &mut dyn FnMut(EState, u32) -> bool,
     ) -> (Result<bool, ModelError>, Path) {
-        let mut buf = Vec::new();
         tlx_eval::Interp::begin_random_scope();
         if let Some(e) = &self.escape {
             // Output is held transactionally by compiled_successors_printing_hold.
@@ -397,6 +390,7 @@ impl EncModel {
                 return (self.interpreted_successors(s, i, out), Path::Fallback);
             }
         }
+        let mut buf = BatchLease::acquire(self.layout.words);
         let has_store = self.value_store().is_some();
         if has_store {
             tlx_layout::store::clear_full_hit();
@@ -422,9 +416,10 @@ impl EncModel {
             if !pending_lines.is_empty() {
                 self.base.ip.release_output(pending_lines);
             }
-            let r = self.emit_compiled(buf, s, i, out);
+            let r = self.emit_compiled(buf, s.level + 1, i as u32, out);
             (r, path)
         } else {
+            drop(buf);
             let compiled = self.compiled_path(i, native).is_some();
             if has_store && tlx_layout::store::take_full_hit() {
                 let path = self.compiled_path(i, native).unwrap_or(Path::Ir);
@@ -474,7 +469,7 @@ impl EncModel {
             }
         }
         let has_store = self.value_store().is_some();
-        let mut buf = Vec::new();
+        let mut buf = BatchLease::acquire(self.layout.words);
         let mut tries = 0usize;
         let (ok, pending_lines) = loop {
             buf.clear();
@@ -501,6 +496,7 @@ impl EncModel {
                 // transient intermediates: sweep the aborted attempt and fall
                 // back to the interpreter (which evaluates intermediates as
                 // `Value` without interning discarded temporaries).
+                drop(buf);
                 if !sink(GcEvent::Collect { force_drop_archive: true }) {
                     return (Ok(false), Path::Fallback);
                 }
@@ -527,6 +523,7 @@ impl EncModel {
             let r = self.emit_compiled_gc(buf, s.level + 1, i as u32, pending_lines, sink);
             (r, path)
         } else {
+            drop(buf);
             let compiled = self.compiled_path(i, native).is_some();
             if let Some(e) = self.escape.as_ref().filter(|_| compiled) {
                 e.guards.add(1);
@@ -549,7 +546,7 @@ impl EncModel {
         &self,
         s: &EState,
         i: usize,
-        buf: &mut Vec<Box<[u64]>>,
+        buf: &mut BatchLease,
         sink: &mut dyn FnMut(GcEvent<EState>) -> bool,
     ) -> Result<(), ModelError> {
         let mut last = match self.cross_check(s, i, buf) {
@@ -558,10 +555,10 @@ impl EncModel {
             Err(e) => return Err(e),
         };
         for stage in StoreGcRetry::STAGES {
-            let held = std::mem::take(buf);
-            let guard = EmitGuard::push_words(self.id, held);
+            let held = buf.take_batch();
+            let guard = EmitGuard::push_batch(self.id, held);
             let ok = sink(GcEvent::Collect { force_drop_archive: stage.force_drop_archive });
-            *buf = guard.take_words();
+            buf.restore_batch(guard.take_batch());
             if !ok {
                 return Err(last);
             }
@@ -578,7 +575,7 @@ impl EncModel {
     /// across any `StoreFull` GC retry triggered by `check_store_slots`.
     pub(super) fn cross_check_init_gc(
         &self,
-        buf: &mut Vec<Box<[u64]>>,
+        buf: &mut BatchLease,
         sink: &mut dyn FnMut(GcEvent<EState>) -> bool,
     ) -> Result<(), ModelError> {
         let mut last = match self.cross_check_init(buf) {
@@ -587,10 +584,10 @@ impl EncModel {
             Err(e) => return Err(e),
         };
         for stage in StoreGcRetry::STAGES {
-            let held = std::mem::take(buf);
-            let guard = EmitGuard::push_words(self.id, held);
+            let held = buf.take_batch();
+            let guard = EmitGuard::push_batch(self.id, held);
             let ok = sink(GcEvent::Collect { force_drop_archive: stage.force_drop_archive });
-            *buf = guard.take_words();
+            buf.restore_batch(guard.take_batch());
             if !ok {
                 return Err(last);
             }
@@ -603,35 +600,41 @@ impl EncModel {
         Err(last)
     }
 
-    /// Hand the compiled successors of `s` by action `i` to `out` strictly in
-    /// order; false if exploration is to stop.
-    fn emit_compiled(
+    /// Hand compiled states in `batch` to `out` strictly in order; false if
+    /// exploration is to stop.
+    pub(super) fn emit_compiled(
         &self,
-        mut buf: Vec<Box<[u64]>>,
-        s: &EState,
-        i: usize,
+        batch: BatchLease,
+        level: u32,
+        action: u32,
         out: &mut dyn FnMut(EState, u32) -> bool,
     ) -> Result<bool, ModelError> {
-        if buf.is_empty() {
+        if batch.is_empty() {
             return Ok(true);
         }
-        if self.value_store().is_none() || buf.len() == 1 {
-            for w in buf {
-                let t = self.finish(w, s.level + 1)?;
-                if !out(t, i as u32) {
+        if batch.len() == 1 {
+            let t = self.finish_slice(batch.get(0), level)?;
+            drop(batch);
+            return Ok(out(t, action));
+        }
+        if self.value_store().is_none() {
+            for w in batch.iter() {
+                let t = self.finish_slice(w, level)?;
+                if !out(t, action) {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
-        // Keep un-emitted words rooted in `PENDING_EMIT` while streaming one
+        // Keep un-emitted states rooted in `PENDING_EMIT` while streaming one
         // state at a time in order so `out` sees the first failure before later
         // states' VIEW/SYMMETRY fingerprints are evaluated.
-        buf.reverse();
-        let guard = EmitGuard::push_words(self.id, buf);
-        while let Some(w) = guard.pop_word() {
-            let t = self.finish(w, s.level + 1)?;
-            if !out(t, i as u32) {
+        let guard = EmitGuard::push_batch(self.id, batch.into_batch());
+        while let Some(w) = guard.peek_state() {
+            let fp = self.compute_compiled_fp(&w, level)?;
+            let t = self.finish_with_fp(w, level, fp);
+            guard.advance();
+            if !out(t, action) {
                 return Ok(false);
             }
         }
@@ -639,39 +642,59 @@ impl EncModel {
     }
 
     /// GC-aware ordered emission of compiled successors: finishes and delivers
-    /// states one at a time in order, retrying `finish` (VIEW/SYMMETRY) in
-    /// place across `GcEvent::Collect` without re-running the action. Releases
-    /// captured `PrintT` output once the first state's fingerprinting succeeds
-    /// (or immediately if the batch is empty).
+    /// states one at a time in order, retrying fingerprinting (VIEW/SYMMETRY)
+    /// in place across `GcEvent::Collect` without re-running the action.
+    /// Releases captured `PrintT` output once the first state's fingerprinting
+    /// succeeds (or immediately if the batch is empty).
     pub(super) fn emit_compiled_gc(
         &self,
-        mut buf: Vec<Box<[u64]>>,
+        batch: BatchLease,
         level: u32,
         action: u32,
-        pending_lines: Vec<String>,
+        mut pending_lines: Vec<String>,
         sink: &mut dyn FnMut(GcEvent<EState>) -> bool,
     ) -> Result<bool, ModelError> {
-        if buf.is_empty() {
+        if batch.is_empty() {
             if !pending_lines.is_empty() {
                 self.base.ip.release_output(pending_lines);
             }
             return Ok(true);
         }
+        if self.value_store().is_none() {
+            for w in batch.iter() {
+                let t = match self.finish_slice(w, level) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if !pending_lines.is_empty() {
+                            self.base.ip.release_output(pending_lines);
+                        }
+                        return Err(e);
+                    }
+                };
+                if !pending_lines.is_empty() {
+                    self.base.ip.release_output(std::mem::take(&mut pending_lines));
+                }
+                if !sink(GcEvent::Emit(t, action)) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         // Fast path for the common 1-successor action: zero `PENDING_EMIT`
-        // touches unless `finish_or_return` actually hits `StoreFull`.
-        if buf.len() == 1 {
-            let w = buf.pop().unwrap();
-            match self.finish_or_return(w, level) {
+        // touches unless fingerprinting actually hits `StoreFull`.
+        if batch.len() == 1 {
+            match self.finish_slice(batch.get(0), level) {
                 Ok(t) => {
+                    drop(batch);
                     if !pending_lines.is_empty() {
                         self.base.ip.release_output(pending_lines);
                     }
                     return Ok(sink(GcEvent::Emit(t, action)));
                 }
-                Err((w, e)) if e.is_store_full() => {
-                    return self.emit_compiled_gc_slow(vec![w], level, action, pending_lines, sink, Some(e));
+                Err(e) if e.is_store_full() => {
+                    return self.emit_compiled_gc_slow(batch, level, action, pending_lines, sink, Some(e));
                 }
-                Err((_, e)) => {
+                Err(e) => {
                     if !pending_lines.is_empty() {
                         self.base.ip.release_output(pending_lines);
                     }
@@ -679,48 +702,43 @@ impl EncModel {
                 }
             }
         }
-        buf.reverse();
-        self.emit_compiled_gc_slow(buf, level, action, pending_lines, sink, None)
+        self.emit_compiled_gc_slow(batch, level, action, pending_lines, sink, None)
     }
 
     #[cold]
     #[inline(never)]
     fn emit_compiled_gc_slow(
         &self,
-        buf_rev: Vec<Box<[u64]>>,
+        batch: BatchLease,
         level: u32,
         action: u32,
         mut pending_lines: Vec<String>,
         sink: &mut dyn FnMut(GcEvent<EState>) -> bool,
         mut first_full: Option<ModelError>,
     ) -> Result<bool, ModelError> {
-        let guard = EmitGuard::push_words(self.id, buf_rev);
-        while let Some(w) = guard.pop_word() {
+        let guard = EmitGuard::push_batch(self.id, batch.into_batch());
+        while let Some(w) = guard.peek_state() {
             let initial = match first_full.take() {
-                Some(e) => Err((w, e)),
-                None => self.finish_or_return(w, level),
+                Some(e) => Err(e),
+                None => self.compute_compiled_fp(&w, level),
             };
-            let t = match initial {
-                Ok(t) => t,
-                Err((mut w_cur, mut last)) if last.is_store_full() => {
+            let fp = match initial {
+                Ok(fp) => fp,
+                Err(mut last) if last.is_store_full() => {
                     let mut finished = None;
                     for stage in StoreGcRetry::STAGES {
-                        guard.push_word(w_cur);
+                        // State at `guard.cursor` remains rooted in `PENDING_EMIT`.
                         if !sink(GcEvent::Collect { force_drop_archive: stage.force_drop_archive }) {
                             return Ok(false);
                         }
-                        w_cur = guard.pop_word().expect("re-pushed emit word");
                         let _fb = stage.transient_fallback.then(TransientFallbackScope::enter);
-                        match self.finish_or_return(w_cur, level) {
-                            Ok(t) => {
-                                finished = Some(t);
+                        match self.compute_compiled_fp(&w, level) {
+                            Ok(fp) => {
+                                finished = Some(fp);
                                 break;
                             }
-                            Err((w_next, e2)) if e2.is_store_full() => {
-                                w_cur = w_next;
-                                last = e2;
-                            }
-                            Err((_, e2)) => {
+                            Err(e2) if e2.is_store_full() => last = e2,
+                            Err(e2) => {
                                 if !pending_lines.is_empty() {
                                     self.base.ip.release_output(pending_lines);
                                 }
@@ -729,17 +747,19 @@ impl EncModel {
                         }
                     }
                     match finished {
-                        Some(t) => t,
+                        Some(fp) => fp,
                         None => return Err(last),
                     }
                 }
-                Err((_, e)) => {
+                Err(e) => {
                     if !pending_lines.is_empty() {
                         self.base.ip.release_output(pending_lines);
                     }
                     return Err(e);
                 }
             };
+            let t = self.finish_with_fp(w, level, fp);
+            guard.advance();
             if !pending_lines.is_empty() {
                 self.base.ip.release_output(std::mem::take(&mut pending_lines));
             }

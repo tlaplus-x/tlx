@@ -13,7 +13,7 @@ use tlx_runtime::{GcEvent, Model, ModelError, StoreGcRetry};
 use tlx_value::Value;
 
 use super::fingerprint::Fingerprint;
-use super::{EState, EmitGuard, EncModel};
+use super::{BatchLease, EState, EncModel};
 use crate::enc::adapt::ACTION;
 use crate::settings::InjectKind;
 
@@ -33,16 +33,20 @@ impl Model for EncModel {
     }
 
     fn init_states(&self, out: &mut dyn FnMut(EState)) -> Result<(), ModelError> {
-        let mut buf = Vec::new();
         let has_store = self.value_store().is_some();
         // (Random choices restart for each evaluation, as in the interpreter.)
         tlx_eval::Interp::begin_random_scope();
+        if self.base.coverage {
+            return self.interpreted_init(out);
+        }
+        let mut buf = BatchLease::acquire(self.layout.words);
         if has_store {
             tlx_layout::store::clear_full_hit();
         }
         // (With -coverage, the interpreter counts what Init rejects.)
-        if self.base.coverage || !self.compiled_init(&mut buf) {
-            if !self.base.coverage && has_store && tlx_layout::store::take_full_hit() {
+        if !self.compiled_init(&mut buf) {
+            drop(buf);
+            if has_store && tlx_layout::store::take_full_hit() {
                 return Err(self.store_full_error());
             }
             return self.interpreted_init(out);
@@ -53,17 +57,10 @@ impl Model for EncModel {
         if self.paranoid {
             self.cross_check_init(&buf)?;
         }
-        if has_store {
-            buf.reverse();
-            let guard = EmitGuard::push_words(self.id, buf);
-            while let Some(w) = guard.pop_word() {
-                out(self.finish(w, 1)?);
-            }
-        } else {
-            for w in buf {
-                out(self.finish(w, 1)?);
-            }
-        }
+        let _ = self.emit_compiled(buf, 1, 0, &mut |t, _| {
+            out(t);
+            true
+        })?;
         Ok(())
     }
 
@@ -73,7 +70,7 @@ impl Model for EncModel {
         if self.base.coverage {
             return self.interpreted_init_gc(sink);
         }
-        let mut buf = Vec::new();
+        let mut buf = BatchLease::acquire(self.layout.words);
         let mut tries = 0usize;
         let ok = loop {
             buf.clear();
@@ -91,6 +88,7 @@ impl Model for EncModel {
                     }
                     continue;
                 }
+                drop(buf);
                 if !sink(GcEvent::Collect { force_drop_archive: true }) {
                     return Ok(());
                 }
@@ -99,6 +97,7 @@ impl Model for EncModel {
             break false;
         };
         if !ok {
+            drop(buf);
             return self.interpreted_init_gc(sink);
         }
         if self.inject.is_some() && self.inject_now(&[InjectKind::Init]).is_some() {

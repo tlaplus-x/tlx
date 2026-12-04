@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use tlx_native::build::{build, BuildOptions};
 use tlx_native::mixed::{Args, In, Kind, MixedCx, Out, RegionEnv, RegionError, RegionSig, Regions};
-use tlx_native::native::{Mixed, NativeLib, ERR, OK};
+use tlx_native::native::{FlatResult, Mixed, NativeLib, ERR, OK};
 use tlx_value::Value;
 
 /// Hash the library below claims for its region table.
@@ -197,10 +197,12 @@ fn load() -> (NativeLib, Table) {
     (lib, t)
 }
 
-fn next(lib: &NativeLib, t: &Table, cx: &mut MixedCx, s: &[u64], a: u32) -> (i32, Vec<Box<[u64]>>) {
-    let mut out = Vec::new();
-    let rc = lib.next_mixed(Mixed { cx, regions: t, level: 3 }, s, a, &mut out);
-    (rc, out)
+fn next(lib: &NativeLib, t: &Table, cx: &mut MixedCx, s: &[u64], a: u32) -> (i32, Vec<Vec<u64>>) {
+    let mut flat = Vec::new();
+    let res = lib.next_mixed_flat(Mixed { cx, regions: t, level: 3 }, s, a, &mut flat);
+    assert_eq!(flat.len(), res.states * lib.words());
+    let out = flat.chunks_exact(lib.words()).map(|w| w.to_vec()).collect();
+    (res.rc, out)
 }
 
 fn panic_message(r: std::thread::Result<impl Sized>) -> String {
@@ -214,15 +216,15 @@ fn eval_elems_mark_release() {
     let mut cx = MixedCx::new();
     let (rc, out) = next(&lib, &t, &mut cx, &[1, 0], 0);
     assert_eq!(rc, OK);
-    assert_eq!(out, vec![vec![1u64, 1].into_boxed_slice(), vec![1, 4].into(), vec![1, 9].into()]);
+    assert_eq!(out, vec![vec![1u64, 1], vec![1, 4], vec![1, 9]]);
     // 1 set + 3 squares + 3 temporaries.
     assert_eq!(cx.evals, 7);
     assert_eq!(cx.errors, 0);
     assert_eq!(cx.live_values(), 0, "the arena is emptied after the call");
     // Init needs no regions but runs through the mixed interface too.
     let mut init = Vec::new();
-    assert_eq!(lib.init_mixed(Mixed { cx: &mut cx, regions: &t, level: 0 }, &mut init), OK);
-    assert_eq!(init, vec![vec![0u64, 0].into_boxed_slice()]);
+    assert_eq!(lib.init_mixed_flat(Mixed { cx: &mut cx, regions: &t, level: 0 }, &mut init), FlatResult { rc: OK, states: 1 });
+    assert_eq!(init, vec![0u64, 0]);
 }
 
 #[test]
@@ -248,7 +250,7 @@ fn region_error_fails_the_call() {
     assert_eq!((rc, out.len()), (ERR, 0));
     assert_eq!((cx.errors, cx.last_error.as_deref()), (1, Some("negative")));
     let (rc, out) = next(&lib, &t, &mut cx, &[2, 0], 3);
-    assert_eq!((rc, out), (OK, vec![vec![2u64, 20].into_boxed_slice()]));
+    assert_eq!((rc, out), (OK, vec![vec![2u64, 20]]));
     // `elems` on a non-set fails the same way.
     let (rc, _) = next(&lib, &t, &mut cx, &[0, 0], 4);
     assert_eq!(rc, ERR);

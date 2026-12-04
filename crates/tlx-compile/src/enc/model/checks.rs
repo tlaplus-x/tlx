@@ -7,13 +7,13 @@ use tlx_runtime::stats;
 use tlx_runtime::{Model, ModelError};
 use tlx_value::Value;
 
-use super::{EState, EncModel, PredAt};
+use super::{EState, EncModel, PredAt, StateBatch};
 use crate::paranoid::{compare_states, mismatch, state_list};
 
 impl EncModel {
     /// Paranoid: compare the compiled successors of `s` by action `i` with
     /// the interpreter's (as multisets: TLC counts duplicates as generated).
-    pub(super) fn cross_check(&self, s: &EState, i: usize, compiled: &[Box<[u64]>]) -> Result<(), ModelError> {
+    pub(super) fn cross_check(&self, s: &EState, i: usize, compiled: &StateBatch) -> Result<(), ModelError> {
         let vs = self.decode_current(s);
         let mut want: Vec<Vec<Value>> = Vec::new();
         // Not `successors_of`: that also fingerprints the successors (VIEW)
@@ -52,7 +52,7 @@ impl EncModel {
         &self,
         what: &dyn Fn() -> String,
         want: &[Vec<Value>],
-        compiled: &[Box<[u64]>],
+        compiled: &StateBatch,
     ) -> Result<(), ModelError> {
         let Some(sem) = &self.sem else { return Ok(()) };
         let Some(store) = &sem.store else { return Ok(()) };
@@ -94,7 +94,7 @@ impl EncModel {
 
     /// Paranoid: compare the compiled initial states with the
     /// interpreter's.
-    pub(super) fn cross_check_init(&self, compiled: &[Box<[u64]>]) -> Result<(), ModelError> {
+    pub(super) fn cross_check_init(&self, compiled: &StateBatch) -> Result<(), ModelError> {
         let mut want: Vec<Vec<Value>> = Vec::new();
         // The values only (not `init_states_until`: that also fingerprints
         // the states, and a VIEW may fail on them, which `finish` reports).

@@ -273,11 +273,14 @@ impl CompiledView {
     /// if that failed (the interpreter decides).
     pub(super) fn compiled(&self, base: &InterpModel, ext: &[u64], level: u32, out: &mut Vec<u64>) -> bool {
         if let Some(lib) = &self.native {
-            let mut buf = Vec::with_capacity(1);
-            if lib.next_into(ext, 0, &mut buf) == OK && buf.len() == 1 {
-                out.extend_from_slice(&buf[0][self.at.clone()]);
+            let at = out.len();
+            let res = lib.next_flat(ext, 0, out);
+            if res.rc == OK && res.states == 1 {
+                out.copy_within(at + self.at.start..at + self.at.end, at);
+                out.truncate(at + self.at.len());
                 return true;
             }
+            out.truncate(at);
             return false;
         }
         let Stmt::Assign { value, .. } = &self.action.body else { return false };

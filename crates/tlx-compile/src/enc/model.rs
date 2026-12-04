@@ -44,6 +44,7 @@ mod symmetry;
 mod tier;
 mod view;
 mod view_shape;
+mod words;
 
 use super::mixed::FastRegions;
 use super::native::{self, NativeHandle};
@@ -57,6 +58,8 @@ use fingerprint::Fingerprint;
 pub(super) use sem::SemFp;
 use symmetry::{compile_symmetry, symmetry_order};
 use view::View;
+pub use words::StateWords;
+use words::{recycle_words, BatchLease, StateBatch};
 
 /// Lowered Init (None if it is interpreted) and actions (None for each
 /// interpreted one), with a note on each that could not be lowered.
@@ -90,7 +93,7 @@ pub(super) const MISS_MSG: &str = "layout miss";
 /// An encoded state.
 #[derive(Clone, Debug)]
 pub struct EState {
-    pub(crate) words: Box<[u64]>,
+    pub(crate) words: StateWords,
     #[cfg(debug_assertions)]
     pub(crate) model: u64,
     pub level: u32,
@@ -108,11 +111,11 @@ impl EState {
     /// # Safety
     /// `words` must be valid for the model's layout; active Dyn handles must
     /// satisfy `tlx_layout::dynval::lookup_unchecked`'s publication contract.
-    pub unsafe fn from_words(model: &EncModel, words: Box<[u64]>, level: u32, fp: u64) -> Self {
+    pub unsafe fn from_words(model: &EncModel, words: impl Into<StateWords>, level: u32, fp: u64) -> Self {
         #[cfg(not(debug_assertions))]
         let _ = model;
         Self {
-            words,
+            words: words.into(),
             level,
             fp,
             #[cfg(debug_assertions)]
@@ -637,40 +640,89 @@ impl Drop for TransientFallbackScope {
 
 struct PendingEmit {
     model_id: u64,
-    words: Vec<Box<[u64]>>,
+    batch: StateBatch,
+    /// Index of the next state in `batch` not yet delivered to `out`/`sink`.
+    /// All states `cursor..batch.len()` remain rooted across GC safepoints.
+    cursor: usize,
 }
 
-struct EmitGuard;
+struct EmitGuard {
+    active: bool,
+    #[cfg(debug_assertions)]
+    depth: usize,
+}
 
 impl EmitGuard {
-    fn push_words(model_id: u64, words: Vec<Box<[u64]>>) -> EmitGuard {
-        PENDING_EMIT.with(|p| p.borrow_mut().push(PendingEmit { model_id, words }));
-        EmitGuard
+    fn push_batch(model_id: u64, batch: StateBatch) -> EmitGuard {
+        let _depth = PENDING_EMIT.with(|p| {
+            let mut p = p.borrow_mut();
+            let d = p.len();
+            p.push(PendingEmit { model_id, batch, cursor: 0 });
+            d
+        });
+        EmitGuard {
+            active: true,
+            #[cfg(debug_assertions)]
+            depth: _depth,
+        }
     }
 
-    fn push_word(&self, w: Box<[u64]>) {
+    /// Copy the next un-emitted state's words out of `PENDING_EMIT` without
+    /// advancing `cursor`, so the state stays rooted while `finish_words`
+    /// runs (and across any `StoreFull` GC retry).
+    fn peek_state(&self) -> Option<StateWords> {
+        debug_assert!(self.active);
         PENDING_EMIT.with(|p| {
-            if let Some(entry) = p.borrow_mut().last_mut() {
-                entry.words.push(w);
+            let p = p.borrow();
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(p.len(), self.depth + 1);
+            let entry = p.last()?;
+            (entry.cursor < entry.batch.len()).then(|| StateWords::from_slice(entry.batch.get(entry.cursor)))
+        })
+    }
+
+    /// Advance past the state that was just finished, before handing the
+    /// finished `EState` to `out`/`sink`.
+    fn advance(&self) {
+        debug_assert!(self.active);
+        PENDING_EMIT.with(|p| {
+            let mut p = p.borrow_mut();
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(p.len(), self.depth + 1);
+            if let Some(entry) = p.last_mut() {
+                debug_assert!(entry.cursor < entry.batch.len());
+                entry.cursor += 1;
             }
         });
     }
 
-    fn pop_word(&self) -> Option<Box<[u64]>> {
-        PENDING_EMIT.with(|p| p.borrow_mut().last_mut().and_then(|e| e.words.pop()))
-    }
-
-    fn take_words(self) -> Vec<Box<[u64]>> {
-        let words = PENDING_EMIT.with(|p| p.borrow_mut().last_mut().map(|e| std::mem::take(&mut e.words)).unwrap_or_default());
-        drop(self);
-        words
+    /// Pop this guard's entry and return its `StateBatch` to the caller (used
+    /// when temporarily rooting a batch across a `cross_check_gc` safepoint).
+    fn take_batch(mut self) -> StateBatch {
+        debug_assert!(self.active);
+        self.active = false;
+        PENDING_EMIT.with(|p| {
+            let mut p = p.borrow_mut();
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(p.len(), self.depth + 1);
+            p.pop().expect("active EmitGuard missing from PENDING_EMIT").batch
+        })
     }
 }
 
 impl Drop for EmitGuard {
     fn drop(&mut self) {
-        PENDING_EMIT.with(|p| {
-            p.borrow_mut().pop();
+        if !self.active {
+            return;
+        }
+        let _ = PENDING_EMIT.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(p.len(), self.depth + 1);
+                if let Some(entry) = p.pop() {
+                    recycle_words(entry.batch.into_words());
+                }
+            }
         });
     }
 }
@@ -697,7 +749,7 @@ impl EncModel {
                 if entry.model_id != self.id {
                     continue;
                 }
-                for w in &entry.words {
+                for w in entry.batch.iter_from(entry.cursor) {
                     for &off in &sem.state {
                         if let Some(&h) = w.get(off) {
                             out.push(h);
@@ -894,7 +946,7 @@ mod census_tests {
         assert!(!m.live_state.is_empty());
         m.live_state_bits(&s, &[]).unwrap();
         m.live_action_bits(&s, &t, None).unwrap();
-        let mut buf = Vec::new();
+        let mut buf = BatchLease::acquire(m.layout.words);
         assert!(matches!(m.compiled_successors(&s, 0, false, &mut buf), Some(Path::Ir)));
         stats::end_unit(unit);
         m.report_native_regions();

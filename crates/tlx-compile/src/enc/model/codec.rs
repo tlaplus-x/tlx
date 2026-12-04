@@ -12,7 +12,7 @@ use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::{ErrorKind, ModelError};
 use tlx_value::Value;
 
-use super::{EState, EncModel, Fingerprint, View, DYN_FILE, MISS_MSG, SPECULATION_FILE, STORE_FILE};
+use super::{EState, EncModel, Fingerprint, StateWords, View, DYN_FILE, MISS_MSG, SPECULATION_FILE, STORE_FILE};
 use crate::paranoid::{mismatch, state_list};
 
 impl EncModel {
@@ -99,7 +99,7 @@ impl EncModel {
     pub(super) fn encode(&self, v: &VState) -> Result<EState, ModelError> {
         stats::count(C::Encodes, 1);
         if let Some(e) = &self.escape {
-            let words = e.codec.encode(&v.vals).map_err(|x| ModelError::new(format!("escape store: {x:?}")))?;
+            let words: StateWords = e.codec.encode(&v.vals).map_err(|x| ModelError::new(format!("escape store: {x:?}")))?.into();
             let fp = if matches!(self.fp, Fingerprint::Values) {
                 let vals: Vec<_> = v.vals.iter().cloned().map(Some).collect();
                 self.base.make_state_counted(&vals, v.level, "state").map_err(|x| self.base.error(x))?.fp
@@ -114,7 +114,7 @@ impl EncModel {
                 model: self.id,
             });
         }
-        let mut words = vec![0u64; self.layout.words].into_boxed_slice();
+        let mut words = StateWords::zeros(self.layout.words);
         let span = stats::span();
         let encoded = self.layout.encode_state(&v.vals, &mut words);
         span.end(T::Encode);
@@ -188,35 +188,37 @@ impl EncModel {
         }
     }
 
-    /// A state produced by compiled code (already encoded).
-    pub(super) fn finish(&self, words: Box<[u64]>, level: u32) -> Result<EState, ModelError> {
-        self.finish_or_return(words, level).map_err(|(_, e)| e)
-    }
-
-    /// Like `finish`, returning the untouched `words` buffer on error so the
-    /// caller can re-root its store handles across a safepoint GC and retry.
-    pub(super) fn finish_or_return(&self, words: Box<[u64]>, level: u32) -> Result<EState, (Box<[u64]>, ModelError)> {
-        let fp = if matches!(self.fp, Fingerprint::Values) {
+    /// Compute the fingerprint of an already-encoded compiled state `words`.
+    #[inline]
+    pub(super) fn compute_compiled_fp(&self, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        if matches!(self.fp, Fingerprint::Values) {
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
-            let vals: Vec<Option<Value>> = unsafe { self.layout.decode_state_unchecked(&words) }.into_iter().map(Some).collect();
-            match self.base.make_state_counted(&vals, level, "state") {
-                Ok(s) => s.fp,
-                Err(e) => return Err((words, self.base.error(e))),
-            }
+            let vals: Vec<Option<Value>> = unsafe { self.layout.decode_state_unchecked(words) }.into_iter().map(Some).collect();
+            self.base.make_state_counted(&vals, level, "state").map_err(|e| self.base.error(e)).map(|s| s.fp)
         } else {
-            match self.words_fp(&words, level) {
-                Ok(fp) => fp,
-                Err(e) => return Err((words, e)),
-            }
-        };
-        Ok(EState {
+            self.words_fp(words, level)
+        }
+    }
+
+    /// Construct a compiled `EState` once its fingerprint has been computed.
+    #[inline]
+    pub(super) fn finish_with_fp(&self, words: StateWords, level: u32, fp: u64) -> EState {
+        EState {
             words,
             level,
             fp,
             #[cfg(debug_assertions)]
             model: self.id,
-        })
+        }
+    }
+
+    /// A state produced by compiled code (already encoded), avoiding any
+    /// `StateWords` construction on error and staying heap-free for `<= 4` words.
+    #[inline]
+    pub(super) fn finish_slice(&self, words: &[u64], level: u32) -> Result<EState, ModelError> {
+        let fp = self.compute_compiled_fp(words, level)?;
+        Ok(self.finish_with_fp(StateWords::from_slice(words), level, fp))
     }
 }
 
@@ -387,8 +389,12 @@ impl tlx_runtime::StateCodec<EState> for EncModel {
         unsafe { self.decode_into_trusted(w, depth, fp, old) }
     }
     unsafe fn decode_trusted(&self, w: &[u64], depth: u32, fp: u64) -> EState {
+        let w = match &self.escape {
+            Some(e) if !e.codec.is_escaped(w) => &w[..self.layout.words],
+            _ => w,
+        };
         EState {
-            words: self.escape.as_ref().map_or_else(|| w.into(), |e| e.codec.compact(w)),
+            words: StateWords::from_slice(w),
             level: depth,
             fp,
             #[cfg(debug_assertions)]
@@ -400,11 +406,7 @@ impl tlx_runtime::StateCodec<EState> for EncModel {
             Some(e) if !e.codec.is_escaped(w) => &w[..self.layout.words],
             _ => w,
         };
-        if old.words.len() != w.len() {
-            // SAFETY: the caller guarantees the source encoding and publication.
-            return unsafe { self.decode_trusted(w, depth, fp) };
-        }
-        old.words.copy_from_slice(w);
+        old.words.assign_slice(w);
         EState {
             words: old.words,
             level: depth,
@@ -412,5 +414,89 @@ impl tlx_runtime::StateCodec<EState> for EncModel {
             #[cfg(debug_assertions)]
             model: self.id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_layout::{Layout, Shape};
+    use tlx_runtime::StateCodec;
+    use tlx_value::Value;
+
+    use super::*;
+    use crate::settings::Settings;
+
+    fn test_model(vars: Vec<Shape>, escape: bool) -> EncModel {
+        let var_names: Vec<String> = (0..vars.len()).map(|i| format!("v{i}")).collect();
+        let init = var_names.iter().map(|v| format!("{v} = 0")).collect::<Vec<_>>().join(" /\\ ");
+        let next = var_names.iter().map(|v| format!("{v}' = {v}")).collect::<Vec<_>>().join(" /\\ ");
+        let src = format!(
+            "---- MODULE CodecWords ----\nEXTENDS Integers\nVARIABLES {}\nInit == {init}\nNext == {next}\n====\n",
+            var_names.join(", ")
+        );
+        let base = Arc::new(tlx_testkit::spec::load(&src, "INIT Init\nNEXT Next\n"));
+        let settings = Settings::from_lookup(|k| match k {
+            "TLX_NO_NATIVE" => Some("1".into()),
+            "TLX_ESCAPE" if escape => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        EncModel::new(base, Arc::new(Layout::new(vars)), vec![], &settings)
+    }
+
+    #[test]
+    fn decode_into_trusted_reuses_heap_buffer_and_transitions_inline_heap() {
+        // 1. Wide (> 4 words) layout: decode_into_trusted reuses old.words heap allocation.
+        let wide = test_model(vec![Shape::Int { lo: 0, hi: 100 }; 6], false);
+        assert_eq!(wide.layout.words, 6);
+        let a = [1u64, 2, 3, 4, 5, 6];
+        let b = [10u64, 20, 30, 40, 50, 60];
+        // SAFETY: words are valid canonical Int encodings for `wide`'s layout.
+        let first = unsafe { wide.decode_trusted(&a, 1, 11) };
+        assert!(!first.words.is_inline());
+        let ptr = first.words.as_ptr();
+        // SAFETY: words are valid canonical Int encodings for `wide`'s layout.
+        let second = unsafe { wide.decode_into_trusted(&b, 2, 22, first) };
+        assert!(!second.words.is_inline());
+        assert_eq!(second.words.as_ptr(), ptr, "decode_into_trusted must reuse > 4 word heap buffer");
+        assert_eq!(second.words(), &b);
+        assert_eq!((second.level, second.fp), (2, 22));
+
+        // 2. Escape mode with 3-word inline layout (escaped queue width = 3 + 3 = 6 > 4):
+        //    transitions cleanly between inline (<= 4) and escaped heap (> 4) forms.
+        let esc = test_model(vec![Shape::Int { lo: 0, hi: 10 }; 3], true);
+        let codec = &esc.escape.as_ref().unwrap().codec;
+        assert_eq!(esc.layout.words, 3);
+        assert_eq!(codec.words(), 6);
+        let inline_vals = [Value::Int(1), Value::Int(2), Value::Int(3)];
+        let escaped_vals = [Value::Int(1), Value::Int(2), Value::Int(99)];
+        let mut q_inline = vec![0u64; codec.words()];
+        let mut q_escaped = vec![0u64; codec.words()];
+        let enc_in = codec.encode(&inline_vals).unwrap();
+        let enc_es = codec.encode(&escaped_vals).unwrap();
+        codec.queue_words(&enc_in, &mut q_inline);
+        codec.queue_words(&enc_es, &mut q_escaped);
+
+        // Start inline (3 words), transition to escaped (6 words, heap), then back to inline (3 words).
+        // SAFETY: encoded by `esc`'s matching escape codec.
+        let s1 = unsafe { esc.decode_trusted(&q_inline, 1, 1) };
+        assert!(s1.words.is_inline());
+        assert_eq!(s1.words().len(), 3);
+        // SAFETY: encoded by `esc`'s matching escape codec.
+        let s2 = unsafe { esc.decode_into_trusted(&q_escaped, 2, 2, s1) };
+        assert!(!s2.words.is_inline());
+        assert_eq!(s2.words().len(), 6);
+        let ptr_es = s2.words.as_ptr();
+        // Same-width escaped -> escaped reuses heap buffer.
+        // SAFETY: encoded by `esc`'s matching escape codec.
+        let s3 = unsafe { esc.decode_into_trusted(&q_escaped, 3, 3, s2) };
+        assert_eq!(s3.words.as_ptr(), ptr_es);
+        // Transition escaped (6 words) -> inline (3 words) drops heap buffer and stores inline.
+        // SAFETY: encoded by `esc`'s matching escape codec.
+        let s4 = unsafe { esc.decode_into_trusted(&q_inline, 4, 4, s3) };
+        assert!(s4.words.is_inline());
+        assert_eq!(s4.words().len(), 3);
     }
 }

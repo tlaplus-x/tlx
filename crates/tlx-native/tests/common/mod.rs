@@ -42,15 +42,16 @@ impl Model for NativeModel {
     tlx_runtime::model_without_checks!();
 
     fn init_states(&self, out: &mut dyn FnMut(Box<[u64]>)) -> Result<(), ModelError> {
-        let mut o = |s: Box<[u64]>, _a: u32| {
-            out(s);
+        let mut o = |s: &[u64], _a: u32| {
+            out(s.into());
             true
         };
         self.lib.init_states(&mut o).map_err(ModelError::new)
     }
 
     fn successors(&self, s: &Box<[u64]>, out: &mut dyn FnMut(Box<[u64]>, u32) -> bool) -> Result<(), ModelError> {
-        self.lib.successors(s, out).map_err(ModelError::new)
+        let mut o = |t: &[u64], act: u32| out(t.into(), act);
+        self.lib.successors(s, &mut o).map_err(ModelError::new)
     }
 
     fn fingerprint(&self, s: &Box<[u64]>) -> u64 {
