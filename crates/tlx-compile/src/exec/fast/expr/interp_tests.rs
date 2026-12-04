@@ -166,7 +166,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     }
 }
 
-fn allocations(f: impl FnOnce()) -> usize {
+pub(crate) fn allocations(f: impl FnOnce()) -> usize {
     ALLOCS.with(|n| n.set(Some(0)));
     f();
     ALLOCS.with(|n| n.replace(None).unwrap())

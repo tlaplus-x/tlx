@@ -30,6 +30,10 @@ pub struct AtomTable {
     pub active_factors: Box<[u16]>,
     /// `Some(g)` iff `u` consists solely of factor `g`'s keys with `code == key_idx`.
     pub direct_factor: Option<u16>,
+    /// Precomputed `(factor_idx, bit_mask)` for each active factor when
+    /// `code_to_key.len() <= 64` (empty for wider universes): bit `code` is set
+    /// iff `code_to_key[code] == Some((factor_idx, _))`.
+    pub factor_masks_1w: Box<[(u16, u64)]>,
 }
 
 impl AtomTable {
@@ -90,11 +94,29 @@ impl AtomTable {
         } else {
             None
         };
+        let factor_masks_1w: Box<[(u16, u64)]> = if u.len() <= 64 {
+            active_factors
+                .iter()
+                .map(|&g| {
+                    let f = &fg.factors[g as usize];
+                    let mut mask = 0u64;
+                    for k in 0..f.keys.len() {
+                        let code = key_to_code[f.offset + k];
+                        debug_assert!(code < 64);
+                        mask |= 1u64 << code;
+                    }
+                    (g, mask)
+                })
+                .collect()
+        } else {
+            Box::from([])
+        };
         Some(Some(Arc::new(AtomTable {
             code_to_key: code_to_key.into(),
             key_to_code: key_to_code.into(),
             active_factors: active_factors.into(),
             direct_factor,
+            factor_masks_1w,
         })))
     }
 
@@ -445,61 +467,52 @@ impl RankPlan {
 
     /// Map rank `r` under `img` in pure integer arithmetic.
     pub fn map_rank(&self, fg: &FactorGroupSpec, img: &[u16], mut r: u64) -> u64 {
+        const INLINE_RANK_SLOTS: usize = 64;
         match self {
             RankPlan::Identity => r,
             RankPlan::Atom(t) => t.map_code(fg, img, r),
             RankPlan::Product { cards, plans } => {
                 let n = cards.len();
-                let mut digits = [0u64; 16];
-                if n <= digits.len() {
-                    for i in (0..n).rev() {
-                        let c = cards[i];
-                        digits[i] = r % c;
-                        r /= c;
-                    }
-                    let mut out = 0u64;
-                    for i in 0..n {
-                        out = out * cards[i] + plans[i].map_rank(fg, img, digits[i]);
-                    }
-                    out
-                } else {
-                    let mut v = vec![0u64; n];
-                    for i in (0..n).rev() {
-                        let c = cards[i];
-                        v[i] = r % c;
-                        r /= c;
-                    }
-                    let mut out = 0u64;
-                    for i in 0..n {
-                        out = out * cards[i] + plans[i].map_rank(fg, img, v[i]);
-                    }
-                    out
+                let mut inline = [0u64; INLINE_RANK_SLOTS];
+                let mut heap = if n > INLINE_RANK_SLOTS { vec![0u64; n] } else { Vec::new() };
+                let digits: &mut [u64] = if n <= INLINE_RANK_SLOTS { &mut inline[..n] } else { &mut heap };
+                for i in (0..n).rev() {
+                    let c = cards[i];
+                    digits[i] = r % c;
+                    r /= c;
                 }
+                let mut out = 0u64;
+                for i in 0..n {
+                    out = out * cards[i] + plans[i].map_rank(fg, img, digits[i]);
+                }
+                out
             }
             RankPlan::Fcn { dom, range_card, range } => {
                 let n = dom.len();
                 let c = *range_card;
-                let mut src = vec![0u64; n];
-                for i in (0..n).rev() {
-                    src[i] = r % c;
-                    r /= c;
+                if c <= 1 {
+                    return 0;
                 }
-                let mut dst = vec![0u64; n];
-                for (i, &v) in src.iter().enumerate() {
+                let mut inline = [0u64; INLINE_RANK_SLOTS];
+                let mut heap = if n > INLINE_RANK_SLOTS { vec![0u64; n] } else { Vec::new() };
+                let dst: &mut [u64] = if n <= INLINE_RANK_SLOTS { &mut inline[..n] } else { &mut heap };
+                for i in (0..n).rev() {
+                    let v = r % c;
+                    r /= c;
                     let t = dom.map_slot(fg, img, i);
                     dst[t] = range.map_rank(fg, img, v);
                 }
                 dst.iter().fold(0u64, |acc, &d| acc * c + d)
             }
             RankPlan::Map { universe, key, range_card, range } => {
+                let n = *universe;
                 let c = *range_card + 1;
-                let mut src = vec![0u64; *universe];
-                for i in (0..*universe).rev() {
-                    src[i] = r % c;
+                let mut inline = [0u64; INLINE_RANK_SLOTS];
+                let mut heap = if n > INLINE_RANK_SLOTS { vec![0u64; n] } else { Vec::new() };
+                let dst: &mut [u64] = if n <= INLINE_RANK_SLOTS { &mut inline[..n] } else { &mut heap };
+                for i in (0..n).rev() {
+                    let d = r % c;
                     r /= c;
-                }
-                let mut dst = vec![0u64; *universe];
-                for (i, &d) in src.iter().enumerate() {
                     if d != 0 {
                         let nk = key.map_rank(fg, img, i as u64) as usize;
                         dst[nk] = 1 + range.map_rank(fg, img, d - 1);
@@ -509,15 +522,20 @@ impl RankPlan {
             }
             RankPlan::Seq { elem_card, elem, shorter } => {
                 let len = shorter.partition_point(|&b| b <= r) - 1;
-                let mut rem = r - shorter[len];
                 let c = *elem_card;
-                let mut digits = vec![0u64; len];
+                if len == 0 || c <= 1 {
+                    return shorter[len];
+                }
+                let mut rem = r - shorter[len];
+                let mut inline = [0u64; INLINE_RANK_SLOTS];
+                let mut heap = if len > INLINE_RANK_SLOTS { vec![0u64; len] } else { Vec::new() };
+                let digits: &mut [u64] = if len <= INLINE_RANK_SLOTS { &mut inline[..len] } else { &mut heap };
                 for i in (0..len).rev() {
                     digits[i] = rem % c;
                     rem /= c;
                 }
                 let mut m = 0u64;
-                for &d in &digits {
+                for &d in digits.iter() {
                     m = m * c + elem.map_rank(fg, img, d);
                 }
                 shorter[len] + m
@@ -533,9 +551,15 @@ impl RankPlan {
             }
             RankPlan::SetComb { n, by_size, elem } => {
                 let k = by_size.partition_point(|&b| b <= r) - 1;
+                if k == 0 {
+                    return by_size[0];
+                }
                 let mut rem = r - by_size[k];
-                let mut ranks = Vec::with_capacity(k);
-                for i in (1..=k as u64).rev() {
+                let mut inline = [0u64; INLINE_RANK_SLOTS];
+                let mut heap = if k > INLINE_RANK_SLOTS { vec![0u64; k] } else { Vec::new() };
+                let ranks: &mut [u64] = if k <= INLINE_RANK_SLOTS { &mut inline[..k] } else { &mut heap };
+                for (idx, slot) in ranks.iter_mut().enumerate() {
+                    let i = (k - idx) as u64;
                     let (mut lo, mut hi) = (i - 1, *n - 1);
                     while lo < hi {
                         let mid = lo + (hi - lo).div_ceil(2);
@@ -546,7 +570,7 @@ impl RankPlan {
                         }
                     }
                     rem -= binom(lo, i).unwrap();
-                    ranks.push(elem.map_rank(fg, img, lo));
+                    *slot = elem.map_rank(fg, img, lo);
                 }
                 ranks.sort_unstable();
                 let mut out = by_size[k];
@@ -912,6 +936,16 @@ impl FactorPlan {
                 FactorPlan::Copy(1) => dst[0] = src[0],
                 FactorPlan::Copy(n) => dst[..*n].copy_from_slice(&src[..*n]),
                 FactorPlan::Atom(table) => dst[0] = table.map_code(fg, img, src[0]),
+                FactorPlan::BitsetAtom { table, words: 1 } => {
+                    let mut out = 0u64;
+                    let mut b = src[0];
+                    while b != 0 {
+                        let r = b.trailing_zeros() as u64;
+                        b &= b - 1;
+                        out |= 1u64 << table.map_code(fg, img, r);
+                    }
+                    dst[0] = out;
+                }
                 FactorPlan::BitsetAtom { table, words } => {
                     dst[..*words].fill(0);
                     for (i, &w) in src[..*words].iter().enumerate() {

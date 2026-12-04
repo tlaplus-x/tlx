@@ -222,4 +222,4 @@ fn decode_input(fx: &Fx, sid: ShapeId, words: &[u64]) -> Value {
 
 #[cfg(test)]
 #[path = "interp_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -20,6 +20,9 @@
 mod expr;
 mod stmt;
 
+#[cfg(test)]
+pub(crate) use self::expr::allocations;
+
 use std::cell::RefCell;
 use std::sync::Arc;
 

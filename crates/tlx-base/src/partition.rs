@@ -13,6 +13,9 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
+mod couple;
+use couple::factor_of_flat;
+
 /// Inline key capacity for stack-allocated [`Partition`] and [`ImgBuf`] tables:
 /// covers `S_2..S_16` and products such as `S_4^3`, `S_4 x S_4 x S_3`, or
 /// `S_5^3` with zero per-state heap allocation on the hot path.
@@ -100,18 +103,19 @@ impl ImgBuf {
     }
 }
 
-/// Backing storage for the 5 flat per-key arrays of [`Partition`]:
-/// `dom`, `tgt`, `pos_of`, `block_lo`, `block_hi` laid out contiguously with
-/// stride `total_keys`.
+/// Backing storage for the 5 flat per-key arrays of [`Partition`]
+/// (`dom`, `tgt`, `pos_of`, `block_lo`, `block_hi`) plus the circular
+/// block-coupling ring `link` (1 byte/key inline for `<= INLINE_KEYS`, 6th
+/// `u16` slice on heap for larger groups).
 #[derive(Clone, Debug)]
 enum PartBuf {
-    Inline { buf: [u16; INLINE_KEYS * 5], stride: usize },
-    Heap { buf: Vec<u16>, stride: usize },
+    Inline { buf: [u16; INLINE_KEYS * 5], link: [u8; INLINE_KEYS], stride: u8, has_couples: bool },
+    Heap { buf: Vec<u16>, stride: usize, has_couples: bool },
 }
 
 impl Default for PartBuf {
     fn default() -> Self {
-        PartBuf::Inline { buf: [0; INLINE_KEYS * 5], stride: 0 }
+        PartBuf::Inline { buf: [0; INLINE_KEYS * 5], link: [0; INLINE_KEYS], stride: 0, has_couples: false }
     }
 }
 
@@ -119,15 +123,46 @@ impl PartBuf {
     #[inline]
     fn stride(&self) -> usize {
         match self {
-            PartBuf::Inline { stride, .. } | PartBuf::Heap { stride, .. } => *stride,
+            PartBuf::Inline { stride, .. } => *stride as usize,
+            PartBuf::Heap { stride, .. } => *stride,
+        }
+    }
+
+    #[inline]
+    fn has_couples(&self) -> bool {
+        match self {
+            PartBuf::Inline { has_couples, .. } | PartBuf::Heap { has_couples, .. } => *has_couples,
+        }
+    }
+
+    #[inline]
+    fn set_has_couples(&mut self, v: bool) {
+        match self {
+            PartBuf::Inline { has_couples, .. } | PartBuf::Heap { has_couples, .. } => *has_couples = v,
         }
     }
 
     #[inline]
     fn raw(&self) -> &[u16] {
         match self {
-            PartBuf::Inline { buf, stride } => &buf[..stride * 5],
-            PartBuf::Heap { buf, .. } => buf,
+            PartBuf::Inline { buf, stride, .. } => &buf[..(*stride as usize) * 5],
+            PartBuf::Heap { buf, stride, .. } => &buf[..(*stride) * 5],
+        }
+    }
+
+    #[inline]
+    fn link_at(&self, flat: usize) -> usize {
+        match self {
+            PartBuf::Inline { link, .. } => link[flat] as usize,
+            PartBuf::Heap { buf, stride, .. } => buf[5 * (*stride) + flat] as usize,
+        }
+    }
+
+    #[inline]
+    fn set_link(&mut self, flat: usize, val: usize) {
+        match self {
+            PartBuf::Inline { link, .. } => link[flat] = val as u8,
+            PartBuf::Heap { buf, stride, .. } => buf[5 * (*stride) + flat] = val as u16,
         }
     }
 
@@ -136,7 +171,7 @@ impl PartBuf {
         let s = self.stride();
         let raw = match self {
             PartBuf::Inline { buf, .. } => &mut buf[..s * 5],
-            PartBuf::Heap { buf, .. } => buf.as_mut_slice(),
+            PartBuf::Heap { buf, .. } => &mut buf[..s * 5],
         };
         let (dom, rest) = raw.split_at_mut(s);
         let (tgt, rest) = rest.split_at_mut(s);
@@ -148,18 +183,24 @@ impl PartBuf {
     fn alloc(&mut self, stride: usize) {
         if stride <= INLINE_KEYS {
             match self {
-                PartBuf::Inline { stride: s, .. } => *s = stride,
-                PartBuf::Heap { .. } => *self = PartBuf::Inline { buf: [0; INLINE_KEYS * 5], stride },
+                PartBuf::Inline { stride: s, has_couples, .. } => {
+                    *s = stride as u8;
+                    *has_couples = false;
+                }
+                PartBuf::Heap { .. } => {
+                    *self = PartBuf::Inline { buf: [0; INLINE_KEYS * 5], link: [0; INLINE_KEYS], stride: stride as u8, has_couples: false };
+                }
             }
         } else {
-            let need = stride.checked_mul(5).expect("partition buffer size overflow");
+            let need = stride.checked_mul(6).expect("partition buffer size overflow");
             match self {
-                PartBuf::Heap { buf, stride: s } => {
+                PartBuf::Heap { buf, stride: s, has_couples } => {
                     buf.resize(need, 0);
                     *s = stride;
+                    *has_couples = false;
                 }
                 PartBuf::Inline { .. } => {
-                    *self = PartBuf::Heap { buf: vec![0; need], stride };
+                    *self = PartBuf::Heap { buf: vec![0; need], stride, has_couples: false };
                 }
             }
         }
@@ -181,6 +222,11 @@ pub enum RefineOutcome {
 /// Ordered block partition of every factor `K_g`: each block `[lo, hi)` maps
 /// the domain keys `dom[off + lo .. off + hi]` bijectively onto the target
 /// slots `tgt[off + lo .. off + hi]`, which are always kept sorted ascending.
+///
+/// Equal-length multi-element blocks in distinct factors may optionally be
+/// coupled in lockstep via circular rings stored in `link[off + lo]`,
+/// representing diagonal subgroups `{ (pi, pi, ...) }` without enumerating
+/// `|B|!` singleton partitions.
 #[derive(Clone, Default, Debug)]
 pub struct Partition {
     buf: PartBuf,
@@ -219,6 +265,21 @@ impl Partition {
         &self.buf.raw()[4 * s..5 * s]
     }
 
+    #[inline]
+    pub(super) fn link_at(&self, flat: usize) -> usize {
+        self.buf.link_at(flat)
+    }
+
+    #[inline]
+    pub(super) fn set_link(&mut self, flat: usize, val: usize) {
+        self.buf.set_link(flat, val);
+    }
+
+    #[inline]
+    pub(super) fn has_couples(&self) -> bool {
+        self.buf.has_couples()
+    }
+
     /// Number of slots sitting in blocks of size `>= 2`.
     #[inline]
     pub fn unpinned(&self) -> usize {
@@ -230,24 +291,29 @@ impl Partition {
     pub fn reset(&mut self, fg: &impl FactorLayout) {
         let total = fg.total_keys();
         self.buf.alloc(total);
-        let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
         let mut unpinned = 0usize;
-        for g in 0..fg.num_factors() {
-            let (off, len) = fg.factor_range(g);
-            debug_assert!(len <= usize::from(u16::MAX));
-            debug_assert!(off + len <= total);
-            let n = len as u16;
-            for i in 0..n {
-                let idx = off + i as usize;
-                dom[idx] = i;
-                tgt[idx] = i;
-                pos_of[idx] = i;
-                block_lo[idx] = 0;
-                block_hi[idx] = n;
+        {
+            let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
+            for g in 0..fg.num_factors() {
+                let (off, len) = fg.factor_range(g);
+                debug_assert!(len <= usize::from(u16::MAX));
+                debug_assert!(off + len <= total);
+                let n = len as u16;
+                for i in 0..n {
+                    let idx = off + i as usize;
+                    dom[idx] = i;
+                    tgt[idx] = i;
+                    pos_of[idx] = i;
+                    block_lo[idx] = 0;
+                    block_hi[idx] = n;
+                }
+                if len > 1 {
+                    unpinned += len;
+                }
             }
-            if len > 1 {
-                unpinned += len;
-            }
+        }
+        for idx in 0..total {
+            self.buf.set_link(idx, idx);
         }
         self.unpinned = unpinned;
     }
@@ -255,6 +321,22 @@ impl Partition {
     #[inline]
     pub fn is_complete(&self) -> bool {
         self.unpinned == 0
+    }
+
+    /// True iff every key of factor `g` lies in a singleton block (no block of size `>= 2`).
+    #[inline]
+    pub fn factor_is_discrete(&self, fg: &impl FactorLayout, g: usize) -> bool {
+        if self.unpinned == 0 {
+            return true;
+        }
+        let (off, n) = fg.factor_range(g);
+        let bhi = self.block_hi();
+        for pos in 0..n {
+            if bhi[off + pos] as usize != pos + 1 {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -275,31 +357,35 @@ impl Partition {
     /// its current block `[lo, hi)`, keeping remaining target slots sorted.
     pub fn pin_to_slot(&mut self, fg: &impl FactorLayout, g: usize, k: usize, slot_pos: usize) {
         let (off, _) = fg.factor_range(g);
-        let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
-        let p = pos_of[off + k] as usize;
-        let lo = block_lo[off + p] as usize;
-        let hi = block_hi[off + p] as usize;
+        let p = self.pos_of()[off + k] as usize;
+        let lo = self.block_lo()[off + p] as usize;
+        let hi = self.block_hi()[off + p] as usize;
         debug_assert!(slot_pos >= lo && slot_pos < hi);
         if hi - lo == 1 {
             return;
         }
-        if p != lo {
-            let other = dom[off + lo] as usize;
-            dom[off + lo] = k as u16;
-            dom[off + p] = other as u16;
-            pos_of[off + k] = lo as u16;
-            pos_of[off + other] = p as u16;
+        if !self.block_is_coupled(off + lo) {
+            let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
+            if p != lo {
+                let other = dom[off + lo] as usize;
+                dom[off + lo] = k as u16;
+                dom[off + p] = other as u16;
+                pos_of[off + k] = lo as u16;
+                pos_of[off + other] = p as u16;
+            }
+            if slot_pos != lo {
+                let t = tgt[off + slot_pos];
+                tgt.copy_within((off + lo)..(off + slot_pos), off + lo + 1);
+                tgt[off + lo] = t;
+            }
+            block_hi[off + lo] = (lo + 1) as u16;
+            for q in (lo + 1)..hi {
+                block_lo[off + q] = (lo + 1) as u16;
+            }
+            self.unpinned -= 1 + usize::from(hi - (lo + 1) == 1);
+            return;
         }
-        if slot_pos != lo {
-            let t = tgt[off + slot_pos];
-            tgt.copy_within((off + lo)..(off + slot_pos), off + lo + 1);
-            tgt[off + lo] = t;
-        }
-        block_hi[off + lo] = (lo + 1) as u16;
-        for q in (lo + 1)..hi {
-            block_lo[off + q] = (lo + 1) as u16;
-        }
-        self.unpinned -= 1 + usize::from(hi - (lo + 1) == 1);
+        self.pin_coupled_ring(fg, off + lo, hi - lo, p - lo, slot_pos - lo);
     }
 
     /// Rule 1: pin `(g, k)` to the smallest target slot in its current block.
@@ -315,36 +401,41 @@ impl Partition {
     /// by `(B \setminus S)`, mapping members onto the smallest target slots.
     pub fn split_by_pred(&mut self, fg: &impl FactorLayout, g: usize, mut in_set: impl FnMut(usize) -> bool, scratch: &mut Vec<u16>) {
         let (off, n) = fg.factor_range(g);
-        let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
         let mut lo = 0usize;
         while lo < n {
-            let hi = block_hi[off + lo] as usize;
-            if hi - lo > 1 {
-                scratch.clear();
-                let mut write = lo;
-                for pos in lo..hi {
-                    let k = dom[off + pos];
-                    if in_set(k as usize) {
-                        dom[off + write] = k;
-                        write += 1;
-                    } else {
-                        scratch.push(k);
-                    }
-                }
-                let mid = write;
-                if mid > lo && mid < hi {
-                    dom[off + mid..off + hi].copy_from_slice(scratch);
+            let hi = self.block_hi()[off + lo] as usize;
+            let len = hi - lo;
+            if len > 1 {
+                if !self.block_is_coupled(off + lo) {
+                    let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
+                    scratch.clear();
+                    let mut write = lo;
                     for pos in lo..hi {
-                        let k = dom[off + pos] as usize;
-                        pos_of[off + k] = pos as u16;
+                        let k = dom[off + pos];
+                        if in_set(k as usize) {
+                            dom[off + write] = k;
+                            write += 1;
+                        } else {
+                            scratch.push(k);
+                        }
                     }
-                    for pos in lo..mid {
-                        block_hi[off + pos] = mid as u16;
+                    let mid = write;
+                    if mid > lo && mid < hi {
+                        dom[off + mid..off + hi].copy_from_slice(scratch);
+                        for pos in lo..hi {
+                            let k = dom[off + pos] as usize;
+                            pos_of[off + k] = pos as u16;
+                        }
+                        for pos in lo..mid {
+                            block_hi[off + pos] = mid as u16;
+                        }
+                        for pos in mid..hi {
+                            block_lo[off + pos] = mid as u16;
+                        }
+                        self.unpinned -= usize::from(mid - lo == 1) + usize::from(hi - mid == 1);
                     }
-                    for pos in mid..hi {
-                        block_lo[off + pos] = mid as u16;
-                    }
-                    self.unpinned -= usize::from(mid - lo == 1) + usize::from(hi - mid == 1);
+                } else {
+                    self.split_coupled_block(fg, off, lo, len, &mut in_set, scratch);
                 }
             }
             lo = hi;
@@ -355,55 +446,59 @@ impl Partition {
     /// `[lo, lo + chosen.len())` and the remainder into `[lo + chosen.len(), hi)`.
     pub fn bulk_place_first(&mut self, fg: &impl FactorLayout, g: usize, lo: usize, chosen: &[u16]) {
         let (off, _) = fg.factor_range(g);
-        let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
-        let hi = block_hi[off + lo] as usize;
+        let hi = self.block_hi()[off + lo] as usize;
         let m = chosen.len();
-        debug_assert_eq!(block_lo[off + lo] as usize, lo);
+        debug_assert_eq!(self.block_lo()[off + lo] as usize, lo);
         debug_assert!(m > 0 && lo + m <= hi);
         if lo + m == hi {
             return;
         }
-        let rem = hi - lo - m;
-        let mut rest_inline = [0u16; INLINE_KEYS];
-        let mut rest_heap: Vec<u16> = Vec::new();
-        let mut rlen = 0usize;
-        if rem <= INLINE_KEYS {
-            for pos in lo..hi {
-                let k = dom[off + pos];
-                if !chosen.contains(&k) {
-                    rest_inline[rlen] = k;
-                    rlen += 1;
+        if !self.block_is_coupled(off + lo) {
+            let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
+            let rem = hi - lo - m;
+            let mut rest_inline = [0u16; INLINE_KEYS];
+            let mut rest_heap: Vec<u16> = Vec::new();
+            let mut rlen = 0usize;
+            if rem <= INLINE_KEYS {
+                for pos in lo..hi {
+                    let k = dom[off + pos];
+                    if !chosen.contains(&k) {
+                        rest_inline[rlen] = k;
+                        rlen += 1;
+                    }
                 }
-            }
-            debug_assert_eq!(rlen, rem);
-        } else {
-            rest_heap.reserve(rem);
-            for pos in lo..hi {
-                let k = dom[off + pos];
-                if !chosen.contains(&k) {
-                    rest_heap.push(k);
+                debug_assert_eq!(rlen, rem);
+            } else {
+                rest_heap.reserve(rem);
+                for pos in lo..hi {
+                    let k = dom[off + pos];
+                    if !chosen.contains(&k) {
+                        rest_heap.push(k);
+                    }
                 }
+                debug_assert_eq!(rest_heap.len(), rem);
             }
-            debug_assert_eq!(rest_heap.len(), rem);
+            let mid = lo + m;
+            dom[off + lo..off + mid].copy_from_slice(chosen);
+            if rem <= INLINE_KEYS {
+                dom[off + mid..off + hi].copy_from_slice(&rest_inline[..rlen]);
+            } else {
+                dom[off + mid..off + hi].copy_from_slice(&rest_heap);
+            }
+            for pos in lo..hi {
+                let k = dom[off + pos] as usize;
+                pos_of[off + k] = pos as u16;
+            }
+            for pos in lo..mid {
+                block_hi[off + pos] = mid as u16;
+            }
+            for pos in mid..hi {
+                block_lo[off + pos] = mid as u16;
+            }
+            self.unpinned -= usize::from(mid - lo == 1) + usize::from(hi - mid == 1);
+            return;
         }
-        let mid = lo + m;
-        dom[off + lo..off + mid].copy_from_slice(chosen);
-        if rem <= INLINE_KEYS {
-            dom[off + mid..off + hi].copy_from_slice(&rest_inline[..rlen]);
-        } else {
-            dom[off + mid..off + hi].copy_from_slice(&rest_heap);
-        }
-        for pos in lo..hi {
-            let k = dom[off + pos] as usize;
-            pos_of[off + k] = pos as u16;
-        }
-        for pos in lo..mid {
-            block_hi[off + pos] = mid as u16;
-        }
-        for pos in mid..hi {
-            block_lo[off + pos] = mid as u16;
-        }
-        self.unpinned -= usize::from(mid - lo == 1) + usize::from(hi - mid == 1);
+        self.bulk_place_coupled(fg, off, lo, hi - lo, chosen);
     }
 
     /// Rule 3 (fallible): for every block `B \subseteq D` of factor `g` with
@@ -424,32 +519,37 @@ impl Partition {
         scratch: &mut Vec<u16>,
     ) -> Result<(), E> {
         let (off, n) = fg.factor_range(g);
-        let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
         let mut lo = 0usize;
         while lo < n {
-            let hi = block_hi[off + lo] as usize;
-            if hi - lo > 1 && in_dom(dom[off + lo] as usize) {
-                try_stable_sort_u16(&mut dom[off + lo..off + hi], &mut cmp, scratch)?;
-                for pos in lo..hi {
-                    let k = dom[off + pos] as usize;
-                    pos_of[off + k] = pos as u16;
-                }
-                let mut sub_lo = lo;
-                while sub_lo < hi {
-                    let mut sub_hi = sub_lo + 1;
-                    while sub_hi < hi && cmp(dom[off + sub_hi - 1], dom[off + sub_hi])? == Ordering::Equal {
-                        sub_hi += 1;
+            let hi = self.block_hi()[off + lo] as usize;
+            let len = hi - lo;
+            if len > 1 && in_dom(self.dom()[off + lo] as usize) {
+                if !self.block_is_coupled(off + lo) {
+                    let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
+                    try_stable_sort_u16(&mut dom[off + lo..off + hi], &mut cmp, scratch)?;
+                    for pos in lo..hi {
+                        let k = dom[off + pos] as usize;
+                        pos_of[off + k] = pos as u16;
                     }
-                    if sub_lo > lo || sub_hi < hi {
-                        for pos in sub_lo..sub_hi {
-                            block_lo[off + pos] = sub_lo as u16;
-                            block_hi[off + pos] = sub_hi as u16;
+                    let mut sub_lo = lo;
+                    while sub_lo < hi {
+                        let mut sub_hi = sub_lo + 1;
+                        while sub_hi < hi && cmp(dom[off + sub_hi - 1], dom[off + sub_hi])? == Ordering::Equal {
+                            sub_hi += 1;
                         }
-                        if sub_hi - sub_lo == 1 {
-                            self.unpinned -= 1;
+                        if sub_lo > lo || sub_hi < hi {
+                            for pos in sub_lo..sub_hi {
+                                block_lo[off + pos] = sub_lo as u16;
+                                block_hi[off + pos] = sub_hi as u16;
+                            }
+                            if sub_hi - sub_lo == 1 {
+                                self.unpinned -= 1;
+                            }
                         }
+                        sub_lo = sub_hi;
                     }
-                    sub_lo = sub_hi;
+                } else {
+                    self.refine_coupled_by_cmp(fg, off, lo, len, &mut cmp, scratch)?;
                 }
             }
             lo = hi;
@@ -483,6 +583,7 @@ impl Partition {
         mut dom_key: impl FnMut(u16) -> K,
         mut tgt_key: impl FnMut(u16) -> K,
     ) -> RefineOutcome {
+        debug_assert!(!self.has_couples());
         let (off, n) = fg.factor_range(g);
         let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
         let mut refined = false;
@@ -571,8 +672,60 @@ impl Partition {
         self.fill_img_slice(fg, dst.as_mut_slice());
     }
 
+    /// Pack a complete partition (`fg.total_keys() <= INLINE_KEYS`) into a single
+    /// `u64` with 4 bits per key: nibble `off + k` holds `target(k) < 16`.
+    #[inline]
+    pub fn pack_complete_img_u64(&self, fg: &impl FactorLayout) -> u64 {
+        debug_assert!(self.is_complete());
+        debug_assert!(fg.total_keys() <= INLINE_KEYS);
+        let dom = self.dom();
+        let tgt = self.tgt();
+        let mut packed = 0u64;
+        for g in 0..fg.num_factors() {
+            let (off, len) = fg.factor_range(g);
+            for pos in 0..len {
+                let k = dom[off + pos] as usize;
+                let t = tgt[off + pos] as u64;
+                debug_assert!(t < 16);
+                packed |= t << ((off + k) * 4);
+            }
+        }
+        packed
+    }
+
+    /// Reconstruct a complete inline [`Partition`] from a 4-bit-per-key `u64`
+    /// image produced by [`Self::pack_complete_img_u64`].
+    #[inline]
+    pub fn from_packed_img_u64(fg: &impl FactorLayout, packed: u64) -> Self {
+        let total = fg.total_keys();
+        debug_assert!(total <= INLINE_KEYS);
+        let mut part = Partition {
+            buf: PartBuf::Inline { buf: [0u16; INLINE_KEYS * 5], link: [0u8; INLINE_KEYS], stride: total as u8, has_couples: false },
+            unpinned: 0,
+        };
+        {
+            let (dom, tgt, pos_of, block_lo, block_hi) = part.buf.split_mut();
+            for g in 0..fg.num_factors() {
+                let (off, len) = fg.factor_range(g);
+                for k in 0..len {
+                    let idx = off + k;
+                    dom[idx] = k as u16;
+                    tgt[idx] = ((packed >> (idx * 4)) & 0xf) as u16;
+                    pos_of[idx] = k as u16;
+                    block_lo[idx] = k as u16;
+                    block_hi[idx] = (k + 1) as u16;
+                }
+            }
+        }
+        for idx in 0..total {
+            part.buf.set_link(idx, idx);
+        }
+        part
+    }
+
     /// True iff the identity permutation is consistent with this partition
-    /// (every domain key `k` lies in a block whose target set contains `k`).
+    /// (every domain key `k` lies in a block whose target set contains `k`,
+    /// and coupled rings admit a single shared index permutation matching identity).
     pub fn contains_identity(&self, fg: &impl FactorLayout) -> bool {
         let dom = self.dom();
         let tgt = self.tgt();
@@ -580,17 +733,41 @@ impl Partition {
         let block_hi = self.block_hi();
         for g in 0..fg.num_factors() {
             let (off, len) = fg.factor_range(g);
-            for pos in 0..len {
-                let k = dom[off + pos];
-                let lo = block_lo[off + pos] as usize;
-                let hi = block_hi[off + pos] as usize;
-                if hi - lo == 1 {
-                    if tgt[off + lo] != k {
+            let mut lo = 0usize;
+            while lo < len {
+                let hi = block_hi[off + lo] as usize;
+                let blen = hi - lo;
+                if blen == 1 {
+                    if tgt[off + lo] != dom[off + lo] {
                         return false;
                     }
-                } else if tgt[off + lo..off + hi].binary_search(&k).is_err() {
-                    return false;
+                } else if !self.block_is_coupled(off + lo) {
+                    for pos in lo..hi {
+                        let k = dom[off + pos];
+                        if tgt[off + lo..off + hi].binary_search(&k).is_err() {
+                            return false;
+                        }
+                    }
+                } else {
+                    // Check each coupled ring once at its minimum flat block start.
+                    let start = off + lo;
+                    if self.is_ring_min(start) {
+                        for i in 0..blen {
+                            let Ok(t_idx) = tgt[start..start + blen].binary_search(&dom[start + i]) else {
+                                return false;
+                            };
+                            let mut cur = self.link_at(start);
+                            while cur != start {
+                                if tgt[cur + t_idx] != dom[cur + i] {
+                                    return false;
+                                }
+                                cur = self.link_at(cur);
+                            }
+                        }
+                    }
                 }
+                debug_assert_eq!(block_lo[off + lo] as usize, lo);
+                lo = hi;
             }
         }
         true
@@ -599,17 +776,53 @@ impl Partition {
     /// Sort `dom[lo..hi]` ascending inside any remaining unpinned block so the
     /// representative permutation maximizes fixed points and is deterministic.
     pub fn canonicalize_unpinned_blocks(&mut self, fg: &impl FactorLayout) {
-        let (dom, _, pos_of, _, block_hi) = self.buf.split_mut();
+        if !self.has_couples() {
+            let (dom, _, pos_of, _, block_hi) = self.buf.split_mut();
+            for g in 0..fg.num_factors() {
+                let (off, n) = fg.factor_range(g);
+                let mut lo = 0usize;
+                while lo < n {
+                    let hi = block_hi[off + lo] as usize;
+                    if hi - lo > 1 {
+                        dom[off + lo..off + hi].sort_unstable();
+                        for pos in lo..hi {
+                            let k = dom[off + pos] as usize;
+                            pos_of[off + k] = pos as u16;
+                        }
+                    }
+                    lo = hi;
+                }
+            }
+            return;
+        }
         for g in 0..fg.num_factors() {
             let (off, n) = fg.factor_range(g);
             let mut lo = 0usize;
             while lo < n {
-                let hi = block_hi[off + lo] as usize;
-                if hi - lo > 1 {
-                    dom[off + lo..off + hi].sort_unstable();
-                    for pos in lo..hi {
-                        let k = dom[off + pos] as usize;
-                        pos_of[off + k] = pos as u16;
+                let hi = self.block_hi()[off + lo] as usize;
+                let len = hi - lo;
+                if len > 1 {
+                    let start = off + lo;
+                    if !self.block_is_coupled(start) {
+                        let (dom, _, pos_of, _, _) = self.buf.split_mut();
+                        dom[start..start + len].sort_unstable();
+                        for pos in lo..hi {
+                            let k = dom[off + pos] as usize;
+                            pos_of[off + k] = pos as u16;
+                        }
+                    } else if self.is_ring_min(start) {
+                        let mut perm_inline = [0u16; INLINE_KEYS];
+                        let mut perm_heap = if len > INLINE_KEYS { vec![0u16; len] } else { Vec::new() };
+                        let perm: &mut [u16] = if len <= INLINE_KEYS { &mut perm_inline[..len] } else { &mut perm_heap };
+                        for (i, slot) in perm.iter_mut().enumerate() {
+                            *slot = i as u16;
+                        }
+                        {
+                            let dom = self.dom();
+                            perm.sort_unstable_by_key(|&i| dom[start + i as usize]);
+                        }
+                        let splits = [(0, len)];
+                        self.reorder_and_split_ring(fg, start, len, perm, &splits);
                     }
                 }
                 lo = hi;
@@ -617,12 +830,163 @@ impl Partition {
         }
     }
 
+    /// Merge any factor-`g` blocks that share an equivalence class in `class_id`
+    /// (`class_id.len() == n <= INLINE_KEYS`) into a single unpinned block whose
+    /// targets are sorted ascending.
+    ///
+    /// A class `c` is merged only when it has at least two keys, its keys span
+    /// at least two current blocks, and every current block intersecting `c` is
+    /// contained wholly within `c`. All other blocks and factors remain intact.
+    pub fn merge_factor_classes(&mut self, fg: &impl FactorLayout, g: usize, class_id: &[u8]) {
+        let (off, n) = fg.factor_range(g);
+        debug_assert_eq!(class_id.len(), n);
+        debug_assert!(n <= INLINE_KEYS);
+
+        let mut class_count = [0u8; INLINE_KEYS];
+        for &c in class_id {
+            debug_assert!((c as usize) < INLINE_KEYS);
+            class_count[c as usize] += 1;
+        }
+        let mut class_blocks = [0u8; INLINE_KEYS];
+        let mut class_straddles = [false; INLINE_KEYS];
+        let mut old_u = 0usize;
+        {
+            let dom = self.dom();
+            let bhi = self.block_hi();
+            let mut lo = 0usize;
+            while lo < n {
+                let hi = bhi[off + lo] as usize;
+                if hi - lo > 1 {
+                    old_u += hi - lo;
+                }
+                let c0 = class_id[dom[off + lo] as usize] as usize;
+                let mut pure = true;
+                for pos in (lo + 1)..hi {
+                    if class_id[dom[off + pos] as usize] as usize != c0 {
+                        pure = false;
+                        break;
+                    }
+                }
+                if pure {
+                    class_blocks[c0] += 1;
+                } else {
+                    for pos in lo..hi {
+                        class_straddles[class_id[dom[off + pos] as usize] as usize] = true;
+                    }
+                }
+                lo = hi;
+            }
+        }
+
+        let mut mergeable = [false; INLINE_KEYS];
+        let mut any_merge = false;
+        for c in 0..INLINE_KEYS {
+            if class_count[c] >= 2 && class_blocks[c] >= 2 && !class_straddles[c] {
+                mergeable[c] = true;
+                any_merge = true;
+            }
+        }
+        if !any_merge {
+            return;
+        }
+
+        let mut new_dom = [0u16; INLINE_KEYS];
+        let mut new_tgt = [0u16; INLINE_KEYS];
+        let mut new_blo = [0u16; INLINE_KEYS];
+        let mut new_bhi = [0u16; INLINE_KEYS];
+        let mut emitted = [false; INLINE_KEYS];
+        let mut out = 0usize;
+        let mut new_u = 0usize;
+        {
+            let dom = self.dom();
+            let tgt = self.tgt();
+            let bhi = self.block_hi();
+            let mut lo = 0usize;
+            while lo < n {
+                let hi = bhi[off + lo] as usize;
+                let c0 = class_id[dom[off + lo] as usize] as usize;
+                if mergeable[c0] {
+                    if !emitted[c0] {
+                        emitted[c0] = true;
+                        let dst_lo = out;
+                        for pos in 0..n {
+                            let k = dom[off + pos];
+                            if class_id[k as usize] as usize == c0 {
+                                new_dom[out] = k;
+                                new_tgt[out] = tgt[off + pos];
+                                out += 1;
+                            }
+                        }
+                        let dst_hi = out;
+                        new_dom[dst_lo..dst_hi].sort_unstable();
+                        new_tgt[dst_lo..dst_hi].sort_unstable();
+                        for p in dst_lo..dst_hi {
+                            new_blo[p] = dst_lo as u16;
+                            new_bhi[p] = dst_hi as u16;
+                        }
+                        new_u += dst_hi - dst_lo;
+                    }
+                } else {
+                    let dst_lo = out;
+                    let len = hi - lo;
+                    new_dom[dst_lo..dst_lo + len].copy_from_slice(&dom[off + lo..off + hi]);
+                    new_tgt[dst_lo..dst_lo + len].copy_from_slice(&tgt[off + lo..off + hi]);
+                    for p in dst_lo..dst_lo + len {
+                        new_blo[p] = dst_lo as u16;
+                        new_bhi[p] = (dst_lo + len) as u16;
+                    }
+                    if len > 1 {
+                        new_u += len;
+                    }
+                    out += len;
+                }
+                lo = hi;
+            }
+        }
+        debug_assert_eq!(out, n);
+
+        debug_assert!(!self.factor_has_couples(fg, g));
+        {
+            let (dom, tgt, pos_of, block_lo, block_hi) = self.buf.split_mut();
+            dom[off..off + n].copy_from_slice(&new_dom[..n]);
+            tgt[off..off + n].copy_from_slice(&new_tgt[..n]);
+            block_lo[off..off + n].copy_from_slice(&new_blo[..n]);
+            block_hi[off..off + n].copy_from_slice(&new_bhi[..n]);
+            for pos in 0..n {
+                pos_of[off + dom[off + pos] as usize] = pos as u16;
+            }
+        }
+        for pos in 0..n {
+            self.set_link(off + pos, off + pos);
+        }
+        self.unpinned = self.unpinned - old_u + new_u;
+    }
+
     /// Check `pred(&swap_img)` on every adjacent transposition generating the
-    /// free blocks of `self` that intersect `active`.
+    /// free blocks (and any coupled rings) of factor `g`.
+    pub fn all_factor_block_swaps(&self, fg: &impl FactorLayout, g: usize, mut pred: impl FnMut(&[u16]) -> bool) -> bool {
+        let mut swap_img = ImgBuf::default();
+        swap_img.resize(fg.total_keys());
+        fill_identity_img(fg, swap_img.as_mut_slice());
+        let block_hi = self.block_hi();
+        let (off, n) = fg.factor_range(g);
+        let mut lo = 0usize;
+        while lo < n {
+            let hi = block_hi[off + lo] as usize;
+            if hi - lo > 1 && !self.ring_adjacent_swaps_infallible(fg, off + lo, hi - lo, &mut swap_img, &mut pred) {
+                return false;
+            }
+            lo = hi;
+        }
+        true
+    }
+
+    /// Check `pred(&swap_img)` on every adjacent transposition generating the
+    /// free blocks (and coupled rings) of `self` that intersect `active`.
     ///
     /// Returns `Ok(true)` iff every such transposition satisfies `pred`
     /// (short-circuiting on the first `Ok(false)` or `Err`). Since adjacent
-    /// swaps generate `prod_B Sym(B)`, invariance under them proves every
+    /// swaps generate `prod_R Sym(R)`, invariance under them proves every
     /// completion of `self` acts identically on the tested value.
     pub fn try_all_active_block_swaps<E>(
         &self,
@@ -636,27 +1000,38 @@ impl Partition {
         let dom = self.dom();
         let block_hi = self.block_hi();
         for g in 0..fg.num_factors() {
-            if !active.iter().any(|&(ag, _)| ag == g) {
+            if !self.has_couples() && !active.iter().any(|&(ag, _)| ag == g) {
                 continue;
             }
             let (off, n) = fg.factor_range(g);
             let mut lo = 0usize;
             while lo < n {
                 let hi = block_hi[off + lo] as usize;
-                if hi - lo > 1 && (lo..hi).any(|pos| active.contains(&(g, dom[off + pos] as usize))) {
-                    for pos in lo..(hi - 1) {
-                        let ka = dom[off + pos];
-                        let kb = dom[off + pos + 1];
-                        let s = swap_img.as_mut_slice();
-                        s[off + ka as usize] = kb;
-                        s[off + kb as usize] = ka;
-                        let keep = pred(swap_img.as_slice());
-                        let s = swap_img.as_mut_slice();
-                        s[off + ka as usize] = ka;
-                        s[off + kb as usize] = kb;
-                        if !keep? {
-                            return Ok(false);
+                let len = hi - lo;
+                if len > 1 {
+                    let start = off + lo;
+                    let touches_active = if !self.block_is_coupled(start) {
+                        (lo..hi).any(|pos| active.contains(&(g, dom[off + pos] as usize)))
+                    } else {
+                        // Visit each coupled ring once at its minimum flat start.
+                        let mut is_min = true;
+                        let mut hit = (0..len).any(|d| active.contains(&(g, dom[start + d] as usize)));
+                        let mut cur = self.link_at(start);
+                        while cur != start {
+                            if cur < start {
+                                is_min = false;
+                                break;
+                            }
+                            if !hit {
+                                let (gc, _) = factor_of_flat(fg, cur);
+                                hit = (0..len).any(|d| active.contains(&(gc, dom[cur + d] as usize)));
+                            }
+                            cur = self.link_at(cur);
                         }
+                        is_min && hit
+                    };
+                    if touches_active && !self.try_ring_adjacent_swaps(fg, start, len, &mut swap_img, &mut pred)? {
+                        return Ok(false);
                     }
                 }
                 lo = hi;
@@ -719,7 +1094,9 @@ impl Partition {
     }
 }
 
-fn fill_identity_img(fg: &impl FactorLayout, dst: &mut [u16]) {
+/// Fill `dst` (`dst.len() >= fg.total_keys()`) with the identity image table
+/// (`dst[off + k] = k` for each factor `g`).
+pub fn fill_identity_img(fg: &impl FactorLayout, dst: &mut [u16]) {
     for g in 0..fg.num_factors() {
         let (off, len) = fg.factor_range(g);
         for i in 0..len {
@@ -784,353 +1161,30 @@ fn try_stable_sort_u16<E>(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TestLayout {
-        ranges: Vec<(usize, usize)>,
-        total: usize,
-    }
-
-    impl TestLayout {
-        fn new(lens: &[usize]) -> Self {
-            let mut ranges = Vec::with_capacity(lens.len());
-            let mut off = 0usize;
-            for &len in lens {
-                ranges.push((off, len));
-                off += len;
-            }
-            Self { ranges, total: off }
+/// Pack the identity image (`fg.total_keys() <= INLINE_KEYS`) into a `u64`
+/// matching [`Partition::pack_complete_img_u64`].
+#[inline]
+pub fn pack_identity_img_u64(fg: &impl FactorLayout) -> u64 {
+    debug_assert!(fg.total_keys() <= INLINE_KEYS);
+    let mut packed = 0u64;
+    for g in 0..fg.num_factors() {
+        let (off, len) = fg.factor_range(g);
+        for k in 0..len {
+            packed |= (k as u64) << ((off + k) * 4);
         }
     }
+    packed
+}
 
-    impl FactorLayout for TestLayout {
-        fn total_keys(&self) -> usize {
-            self.total
-        }
-
-        fn num_factors(&self) -> usize {
-            self.ranges.len()
-        }
-
-        fn factor_range(&self, g: usize) -> (usize, usize) {
-            self.ranges[g]
-        }
-    }
-
-    fn assert_invariants(fg: &TestLayout, part: &Partition) {
-        let dom = part.dom();
-        let tgt = part.tgt();
-        let pos_of = part.pos_of();
-        let blo = part.block_lo();
-        let bhi = part.block_hi();
-        let mut expected_unpinned = 0usize;
-        for g in 0..fg.num_factors() {
-            let (off, n) = fg.factor_range(g);
-            let mut seen_dom = vec![false; n];
-            let mut seen_tgt = vec![false; n];
-            let mut lo = 0usize;
-            while lo < n {
-                let hi = bhi[off + lo] as usize;
-                assert!(hi > lo && hi <= n, "invalid block [{lo}, {hi})");
-                if hi - lo > 1 {
-                    expected_unpinned += hi - lo;
-                }
-                for pos in lo..hi {
-                    assert_eq!(blo[off + pos] as usize, lo);
-                    assert_eq!(bhi[off + pos] as usize, hi);
-                    let k = dom[off + pos] as usize;
-                    let t = tgt[off + pos] as usize;
-                    assert!(!seen_dom[k], "duplicate dom key {k}");
-                    assert!(!seen_tgt[t], "duplicate tgt slot {t}");
-                    seen_dom[k] = true;
-                    seen_tgt[t] = true;
-                    assert_eq!(pos_of[off + k] as usize, pos);
-                    if pos > lo {
-                        assert!(tgt[off + pos - 1] < tgt[off + pos], "tgt not sorted ascending");
-                    }
-                }
-                lo = hi;
-            }
-        }
-        assert_eq!(part.unpinned(), expected_unpinned);
-        assert_eq!(part.is_complete(), expected_unpinned == 0);
-    }
-
-    #[test]
-    fn inline_heap_transitions_for_partition_and_img_buf() {
-        let small = TestLayout::new(&[4, 3]); // 7 <= INLINE_KEYS
-        let exact = TestLayout::new(&[16]); // 16 == INLINE_KEYS
-        let large = TestLayout::new(&[10, 10]); // 20 > INLINE_KEYS
-
-        let mut part = Partition::default();
-        part.reset(&small);
-        assert!(matches!(part.buf, PartBuf::Inline { .. }));
-        assert_invariants(&small, &part);
-
-        // Inline -> Inline reuse (grows to exact INLINE_KEYS without heap).
-        part.reset(&exact);
-        assert!(matches!(part.buf, PartBuf::Inline { .. }));
-        assert_invariants(&exact, &part);
-
-        // Inline -> Heap transition.
-        part.reset(&large);
-        assert!(matches!(part.buf, PartBuf::Heap { ref buf, stride: 20 } if buf.len() == 20 * 5));
-        assert_invariants(&large, &part);
-
-        // Heap -> Inline transition.
-        part.reset(&small);
-        assert!(matches!(part.buf, PartBuf::Inline { .. }));
-        assert_invariants(&small, &part);
-
-        // ImgBuf transitions across inline/heap boundaries.
-        let mut img = ImgBuf::default();
-        assert!(img.is_empty());
-        part.fill_img_buf(&small, &mut img);
-        assert_eq!(img.as_slice(), &[0, 1, 2, 3, 0, 1, 2]);
-        part.reset(&large);
-        part.fill_img_buf(&large, &mut img);
-        assert_eq!(img.len(), 20);
-        assert_eq!(&img.as_slice()[..10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(&img.as_slice()[10..], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        part.reset(&small);
-        part.fill_img_buf(&small, &mut img);
-        assert_eq!(img.as_slice(), &[0, 1, 2, 3, 0, 1, 2]);
-    }
-
-    #[test]
-    fn pin_to_slot_and_pin_smallest_keep_targets_sorted() {
-        let fg = TestLayout::new(&[4, 2]);
-        let mut part = Partition::default();
-        part.reset(&fg);
-        assert!(!part.is_pinned(&fg, 0, 2));
-        assert_eq!(part.pinned_target(&fg, 0, 2), None);
-
-        // Pin key 2 to target slot at pos 2 (target value 2).
-        part.pin_to_slot(&fg, 0, 2, 2);
-        assert_invariants(&fg, &part);
-        assert!(part.is_pinned(&fg, 0, 2));
-        assert_eq!(part.pinned_target(&fg, 0, 2), Some(2));
-        // Remaining block [1, 4) holds target slots [0, 1, 3] sorted ascending.
-        assert_eq!(&part.tgt()[1..4], &[0, 1, 3]);
-        assert!(part.contains_identity(&fg));
-
-        // Pin key 3 to smallest remaining target slot (target 0) -> no longer contains identity.
-        part.pin_smallest(&fg, 0, 3);
-        assert_invariants(&fg, &part);
-        assert_eq!(part.pinned_target(&fg, 0, 3), Some(0));
-        assert!(!part.contains_identity(&fg));
-
-        // Pinning an already-pinned key is a no-op.
-        let unpinned_before = part.unpinned();
-        part.pin_smallest(&fg, 0, 3);
-        assert_eq!(part.unpinned(), unpinned_before);
-
-        // Pinning one key of a 2-element block pins both and updates unpinned by 2.
-        part.pin_to_slot(&fg, 1, 1, 0);
-        assert_invariants(&fg, &part);
-        assert_eq!(part.pinned_target(&fg, 1, 1), Some(0));
-        assert_eq!(part.pinned_target(&fg, 1, 0), Some(1));
-    }
-
-    #[test]
-    fn split_by_pred_splits_multi_blocks_and_tracks_unpinned() {
-        let fg = TestLayout::new(&[6]);
-        let mut part = Partition::default();
-        let mut scratch = Vec::new();
-        part.reset(&fg);
-
-        // Split into even {0, 2, 4} and odd {1, 3, 5}.
-        part.split_by_pred(&fg, 0, |k| k % 2 == 0, &mut scratch);
-        assert_invariants(&fg, &part);
-        assert_eq!(&part.dom()[0..3], &[0, 2, 4]);
-        assert_eq!(&part.dom()[3..6], &[1, 3, 5]);
-        assert_eq!(part.unpinned(), 6);
-        assert!(!part.contains_identity(&fg)); // key 4 sits in target set {0, 1, 2}
-
-        // Split again by `k < 3`: {0, 2} | {4} | {1} | {3, 5}.
-        part.split_by_pred(&fg, 0, |k| k < 3, &mut scratch);
-        assert_invariants(&fg, &part);
-        assert_eq!(part.unpinned(), 4);
-        assert!(part.is_pinned(&fg, 0, 4));
-        assert!(part.is_pinned(&fg, 0, 1));
-    }
-
-    #[test]
-    fn bulk_place_first_handles_inline_and_heap_remainders() {
-        // Inline remainder (rem <= INLINE_KEYS).
-        let fg_small = TestLayout::new(&[5]);
-        let mut part = Partition::default();
-        part.reset(&fg_small);
-        part.bulk_place_first(&fg_small, 0, 0, &[4, 1]);
-        assert_invariants(&fg_small, &part);
-        assert_eq!(&part.dom()[0..2], &[4, 1]);
-        assert_eq!(&part.dom()[2..5], &[0, 2, 3]);
-        assert_eq!(part.unpinned(), 5);
-
-        // Placing the entire block is a no-op.
-        part.bulk_place_first(&fg_small, 0, 0, &[4, 1]);
-        assert_invariants(&fg_small, &part);
-
-        // Heap remainder (rem > INLINE_KEYS): 20 keys, place 2 -> rem = 18 > 16.
-        let fg_large = TestLayout::new(&[20]);
-        part.reset(&fg_large);
-        part.bulk_place_first(&fg_large, 0, 0, &[19, 0]);
-        assert_invariants(&fg_large, &part);
-        assert_eq!(&part.dom()[0..2], &[19, 0]);
-        assert_eq!(part.block_hi()[0], 2);
-        assert_eq!(part.block_lo()[2], 2);
-        assert_eq!(part.block_hi()[2], 20);
-        assert_eq!(part.unpinned(), 20);
-    }
-
-    #[test]
-    fn try_refine_by_cmp_stability_and_error_propagation() {
-        // Insertion-sort path (n = 6 <= 16) + error propagation.
-        let fg6 = TestLayout::new(&[6]);
-        let mut part = Partition::default();
-        let mut scratch = Vec::new();
-        part.reset(&fg6);
-        let err = part.try_refine_by_cmp(
-            &fg6,
-            0,
-            |_| true,
-            |a, b| {
-                if a == 3 || b == 3 {
-                    Err("incomparable")
-                } else {
-                    Ok((a % 2).cmp(&(b % 2)))
-                }
-            },
-            &mut scratch,
-        );
-        assert_eq!(err, Err("incomparable"));
-
-        // Merge-sort path (n = 20 > 16): group by `k % 4`, preserving original
-        // ascending key order within every tied sub-block (stability check).
-        let fg20 = TestLayout::new(&[20]);
-        part.reset(&fg20);
-        part.refine_by_cmp(&fg20, 0, |_| true, |a, b| (a % 4).cmp(&(b % 4)), &mut scratch);
-        assert_invariants(&fg20, &part);
-        for bucket in 0..4usize {
-            let lo = bucket * 5;
-            let hi = lo + 5;
-            let expected: Vec<u16> = (0..20u16).filter(|&k| k as usize % 4 == bucket).collect();
-            assert_eq!(&part.dom()[lo..hi], &expected[..]);
-            assert_eq!(part.block_lo()[lo] as usize, lo);
-            assert_eq!(part.block_hi()[lo] as usize, hi);
-        }
-
-        // Error propagation on the merge-sort path (n = 20 > 16).
-        part.reset(&fg20);
-        let err =
-            part.try_refine_by_cmp(&fg20, 0, |_| true, |a, b| if a == 17 || b == 17 { Err(42u32) } else { Ok(a.cmp(&b)) }, &mut scratch);
-        assert_eq!(err, Err(42));
-    }
-
-    #[test]
-    fn contains_identity_and_canonicalize_unpinned_blocks() {
-        let fg = TestLayout::new(&[4, 3]);
-        let mut part = Partition::default();
-        part.reset(&fg);
-        assert!(part.contains_identity(&fg));
-
-        // Pin key 0 -> target 0 (still contains identity), then scramble unpinned block [1, 4).
-        part.pin_to_slot(&fg, 0, 0, 0);
-        part.bulk_place_first(&fg, 0, 1, &[3, 2]);
-        assert_invariants(&fg, &part);
-        // Block [1, 3) has dom {3, 2} and tgt {1, 2} -> key 3 not in {1, 2}.
-        assert!(!part.contains_identity(&fg));
-
-        // Canonicalizing sorts dom ascending inside each unpinned block.
-        part.canonicalize_unpinned_blocks(&fg);
-        assert_invariants(&fg, &part);
-        assert_eq!(&part.dom()[1..3], &[2, 3]);
-
-        // Verify fill_img_vec / fill_img_buf / fill_img_slice agree.
-        let mut img_vec = Vec::new();
-        let mut img_buf = ImgBuf::default();
-        let mut img_arr = [0u16; 7];
-        part.fill_img_vec(&fg, &mut img_vec);
-        part.fill_img_buf(&fg, &mut img_buf);
-        part.fill_img_slice(&fg, &mut img_arr);
-        assert_eq!(img_vec.as_slice(), img_buf.as_slice());
-        assert_eq!(img_vec.as_slice(), &img_arr[..]);
-        // Factor 0: 0->0, 2->1, 3->2, 1->3; factor 1: identity 0->0, 1->1, 2->2.
-        assert_eq!(img_vec, vec![0, 3, 1, 2, 0, 1, 2]);
-    }
-
-    #[test]
-    fn active_block_swaps_and_completions() {
-        let fg = TestLayout::new(&[3, 2]);
-        let mut part = Partition::default();
-        part.reset(&fg);
-
-        // Only factor 0 has active atoms; factor 1 must not be swapped.
-        let active = [(0, 0), (0, 2)];
-        let mut seen_swaps = Vec::new();
-        let all_ok = part.all_active_block_swaps(&fg, &active, |img| {
-            seen_swaps.push(img.to_vec());
-            true
-        });
-        assert!(all_ok);
-        // Adjacent swaps of [0, 1, 2] are (0,1) and (1,2), with factor 1 fixed.
-        assert_eq!(seen_swaps, vec![vec![1, 0, 2, 0, 1], vec![0, 2, 1, 0, 1]]);
-
-        // Short-circuit on false.
-        let mut calls = 0usize;
-        let ok = part.all_active_block_swaps(&fg, &active, |_| {
-            calls += 1;
-            false
-        });
-        assert!(!ok);
-        assert_eq!(calls, 1);
-
-        // Active completions over 2 keys in S_3: 3 * 2 = 6 leaves, factor 1 untouched.
-        let mut leaves = Vec::new();
-        part.for_each_active_completion(&fg, &active, |leaf| {
-            assert_invariants(&fg, &leaf);
-            assert!(leaf.is_pinned(&fg, 0, 0));
-            assert!(leaf.is_pinned(&fg, 0, 2));
-            assert!(!leaf.is_pinned(&fg, 1, 0));
-            let mut img = Vec::new();
-            leaf.fill_img_vec(&fg, &mut img);
-            leaves.push(img);
-        });
-        assert_eq!(leaves.len(), 6);
-    }
-
-    #[test]
-    fn refine_paired_splits_matching_multisets_and_rejects_mismatches() {
-        let fg = TestLayout::new(&[4, 2]);
-        let mut part = Partition::default();
-        part.reset(&fg);
-
-        // Uniform coloring is a no-op.
-        assert_eq!(part.refine_paired(&fg, 0, |_| 0u8, |_| 0u8), RefineOutcome::Unchanged);
-        assert_invariants(&fg, &part);
-
-        // Matching multisets: dom {0, 2} -> 0, {1, 3} -> 1; tgt {1, 3} -> 0, {0, 2} -> 1.
-        let out = part.refine_paired(&fg, 0, |k| k % 2, |t| (t + 1) % 2);
-        assert_eq!(out, RefineOutcome::Refined);
-        assert_invariants(&fg, &part);
-        assert_eq!(&part.dom()[0..2], &[0, 2]);
-        assert_eq!(&part.tgt()[0..2], &[1, 3]);
-        assert_eq!(&part.dom()[2..4], &[1, 3]);
-        assert_eq!(&part.tgt()[2..4], &[0, 2]);
-        assert_eq!(part.unpinned(), 6);
-
-        // Refining down to singletons updates unpinned accurately.
-        let out = part.refine_paired(&fg, 0, |k| if k == 2 { 0u8 } else { 1 }, |t| if t == 3 { 0u8 } else { 1 });
-        assert_eq!(out, RefineOutcome::Refined);
-        assert_invariants(&fg, &part);
-        assert_eq!(part.pinned_target(&fg, 0, 2), Some(3));
-        assert_eq!(part.pinned_target(&fg, 0, 0), Some(1));
-        assert_eq!(part.unpinned(), 4);
-
-        // Mismatched multiset returns Incompatible.
-        let bad = part.refine_paired(&fg, 1, |k| k, |_| 0);
-        assert_eq!(bad, RefineOutcome::Incompatible);
+/// Unpack a 4-bit-per-key `u64` image into `dst` (resized to `total_keys`).
+#[inline]
+pub fn unpack_img_u64(packed: u64, total_keys: usize, dst: &mut ImgBuf) {
+    debug_assert!(total_keys <= INLINE_KEYS);
+    dst.resize(total_keys);
+    for (i, slot) in dst.as_mut_slice().iter_mut().enumerate() {
+        *slot = ((packed >> (i * 4)) & 0xf) as u16;
     }
 }
+
+#[cfg(test)]
+mod tests;

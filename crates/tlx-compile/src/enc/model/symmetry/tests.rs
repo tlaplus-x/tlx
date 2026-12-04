@@ -13,12 +13,12 @@ use crate::settings::Settings;
 
 use super::branch::branch_single_word;
 use super::order::{WordOrder, WorkItem};
-use super::refine::FactorScratch;
+use super::scratch::{FactorScratch, RefineResult};
 use super::{apply_factor_img, least_perm_words_factorized, orbit_fp_explicit, orbit_fp_factorized, FactorSymmetry};
 
 use super::*;
 
-fn mv(s: &str) -> Value {
+pub(super) fn mv(s: &str) -> Value {
     Value::ModelValue(Sym::new(s))
 }
 
@@ -28,7 +28,7 @@ fn atom_shape(xs: &[&str]) -> Shape {
     Shape::Atom(v.into())
 }
 
-fn build_explicit_group(fg: &FactorGroupSpec, layout: &Layout) -> Vec<Vec<PermPlan>> {
+pub(super) fn all_factor_imgs(fg: &FactorGroupSpec) -> Vec<Vec<u16>> {
     fn lex_perms(n: usize) -> Vec<Vec<u16>> {
         let mut cur: Vec<u16> = (0..n as u16).collect();
         let mut out = Vec::new();
@@ -67,9 +67,13 @@ fn build_explicit_group(fg: &FactorGroupSpec, layout: &Layout) -> Vec<Vec<PermPl
         }
         imgs = next;
     }
+    imgs
+}
+
+pub(super) fn build_explicit_group(fg: &FactorGroupSpec, layout: &Layout) -> Vec<Vec<PermPlan>> {
     let id = fg.identity_img();
     let mut group = Vec::new();
-    for img in imgs {
+    for img in all_factor_imgs(fg) {
         if img == id {
             continue;
         }
@@ -479,10 +483,11 @@ fn uniform_dyn_fcn_keeps_single_unpinned_block_as_domain_grows() {
         unsafe { fsym.plans[0].apply_orbit_unchecked(&fg, &fsym.id_img, &words, &mut canon) };
         let item =
             WorkItem { plan: &fsym.plans[0], node: layout.node(0), raw: &words, canon: &canon, wide_bitset: false, group_id: fsym.id };
-        let cands = branch_single_word(&fg, part, item, WordOrder::Orbit, &mut scratch);
-        assert_eq!(cands.len(), 1, "n={n}: uniform Dyn payloads must collapse to 1 candidate, not n!");
-        assert_eq!(cands[0].block_lo()[0], 0, "n={n}: domain block must start at 0");
-        assert_eq!(cands[0].block_hi()[0] as usize, n, "n={n}: entire domain must stay a single free block [0..n)");
+        let RefineResult::One(win) = branch_single_word(&fg, part, item, WordOrder::Orbit, &mut scratch) else {
+            panic!("n={n}: uniform Dyn payloads must collapse to 1 candidate, not n!");
+        };
+        assert_eq!(win.block_lo()[0], 0, "n={n}: domain block must start at 0");
+        assert_eq!(win.block_hi()[0] as usize, n, "n={n}: entire domain must stay a single free block [0..n)");
 
         // Verify `orbit_fp_factorized` is invariant under swaps of both factors.
         let base_fp = orbit_fp_factorized(&fsym, &layout, &words, sem.as_ref());
@@ -499,7 +504,7 @@ fn uniform_dyn_fcn_keeps_single_unpinned_block_as_domain_grows() {
     }
 }
 
-fn model_atoms(keys: &[Sym]) -> Vec<tlx_value::SymAtom> {
+pub(super) fn model_atoms(keys: &[Sym]) -> Vec<tlx_value::SymAtom> {
     keys.iter().copied().map(tlx_value::SymAtom::Model).collect()
 }
 

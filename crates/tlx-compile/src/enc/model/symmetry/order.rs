@@ -241,6 +241,26 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                 f(g as usize, k as usize);
             }
         }
+        FactorPlan::BitsetAtom { table, words: 1 } => {
+            debug_assert_eq!(table.factor_masks_1w.len(), table.active_factors.len());
+            let word = raw[0];
+            if word == 0 {
+                return;
+            }
+            for &(g, factor_mask) in table.factor_masks_1w.iter() {
+                let masked = word & factor_mask;
+                if masked == 0 || masked == factor_mask {
+                    continue;
+                }
+                let mut b = masked;
+                while b != 0 {
+                    let r = b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    let (_, k) = table.code_to_key[r].expect("factor_mask bit must map to a moved key");
+                    f(g as usize, k as usize);
+                }
+            }
+        }
         FactorPlan::BitsetAtom { table, words } => {
             for (wi, &w) in raw[..*words].iter().enumerate() {
                 let mut b = w;
@@ -383,9 +403,49 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
     }
 }
 
+#[inline]
+fn bitset_atom_factor_has_unpinned_1w(
+    fg: &FactorGroupSpec,
+    table: &AtomTable,
+    word: u64,
+    part: &Partition,
+    g: usize,
+    factor_mask: u64,
+) -> bool {
+    let masked = word & factor_mask;
+    if masked == 0 || masked == factor_mask || part.factor_is_discrete(fg, g) {
+        return false;
+    }
+    let mut b = masked;
+    while b != 0 {
+        let r = b.trailing_zeros() as usize;
+        b &= b - 1;
+        let (_, k) = table.code_to_key[r].expect("factor_mask bit must map to a moved key");
+        if !part.is_pinned(fg, g, k as usize) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn has_unpinned_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], part: &Partition) -> bool {
     if part.is_complete() || plan.is_identity() {
         return false;
+    }
+    match plan {
+        FactorPlan::Atom(table) => {
+            return table.code_to_key[raw[0] as usize].is_some_and(|(g, k)| !part.is_pinned(fg, g as usize, k as usize));
+        }
+        FactorPlan::BitsetAtom { table, words: 1 } => {
+            debug_assert_eq!(table.factor_masks_1w.len(), table.active_factors.len());
+            let word = raw[0];
+            return word != 0
+                && table
+                    .factor_masks_1w
+                    .iter()
+                    .any(|&(g, mask)| bitset_atom_factor_has_unpinned_1w(fg, table, word, part, g as usize, mask));
+        }
+        _ => {}
     }
     let mut found = false;
     for_each_moved_words(fg, plan, raw, &mut |g, k| {
@@ -403,12 +463,71 @@ pub(super) fn has_unpinned_in_factor_words(
     part: &Partition,
     target_g: usize,
 ) -> bool {
-    if part.is_complete() || plan.is_identity() {
+    if part.is_complete() || plan.is_identity() || part.factor_is_discrete(fg, target_g) {
         return false;
+    }
+    match plan {
+        FactorPlan::Atom(table) => {
+            return table.code_to_key[raw[0] as usize]
+                .is_some_and(|(g, k)| g as usize == target_g && !part.is_pinned(fg, target_g, k as usize));
+        }
+        FactorPlan::BitsetAtom { table, words: 1 } => {
+            debug_assert_eq!(table.factor_masks_1w.len(), table.active_factors.len());
+            let word = raw[0];
+            return word != 0
+                && table
+                    .factor_masks_1w
+                    .iter()
+                    .find(|&&(g, _)| g as usize == target_g)
+                    .is_some_and(|&(_, mask)| bitset_atom_factor_has_unpinned_1w(fg, table, word, part, target_g, mask));
+        }
+        _ => {}
     }
     let mut found = false;
     for_each_moved_words(fg, plan, raw, &mut |g, k| {
         if !found && g == target_g && !part.is_pinned(fg, g, k) {
+            found = true;
+        }
+    });
+    found
+}
+
+pub(super) fn has_unpinned_in_ring_words(
+    fg: &FactorGroupSpec,
+    plan: &FactorPlan,
+    raw: &[u64],
+    part: &Partition,
+    g: usize,
+    flat_lo: usize,
+) -> bool {
+    if !part.block_is_coupled(flat_lo) {
+        return has_unpinned_in_factor_words(fg, plan, raw, part, g);
+    }
+    if part.is_complete() || plan.is_identity() {
+        return false;
+    }
+    let mut found = false;
+    for_each_moved_words(fg, plan, raw, &mut |cg, ck| {
+        if !found && !part.is_pinned(fg, cg, ck) && part.key_block_in_ring(fg, flat_lo, cg, ck) {
+            found = true;
+        }
+    });
+    found
+}
+
+pub(super) fn has_unpinned_other_factor_words(
+    fg: &FactorGroupSpec,
+    plan: &FactorPlan,
+    raw: &[u64],
+    part: &Partition,
+    excluded_g: usize,
+) -> bool {
+    if part.is_complete() || plan.is_identity() || fg.factors.len() <= 1 {
+        return false;
+    }
+    let mut found = false;
+    for_each_moved_words(fg, plan, raw, &mut |g, k| {
+        if !found && !part.is_pinned(fg, g, k) && !part.key_block_coupled_to_factor(fg, g, k, excluded_g) {
             found = true;
         }
     });

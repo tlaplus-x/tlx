@@ -455,3 +455,56 @@ fn int_scalarset_plans_permute_only_marked_positions() {
     let closed = orbits.close_with_layout(&partial_rec, &rec_scalar2);
     assert_eq!(closed, Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 3 }), (ts, Shape::Int { lo: 1, hi: 1 })].into()));
 }
+
+#[test]
+fn atom_table_factor_masks_1w_cover_unified_boundary_and_wide_universes() {
+    let mut keys = [Sym::new("k1"), Sym::new("k2"), Sym::new("k3")];
+    let mut vals = [Sym::new("v1"), Sym::new("v2")];
+    let mut txs = [Sym::new("t1"), Sym::new("t2"), Sym::new("t3")];
+    keys.sort_unstable();
+    vals.sort_unstable();
+    txs.sort_unstable();
+    let f0: Vec<SymAtom> = keys.iter().copied().map(SymAtom::Model).collect();
+    let f1: Vec<SymAtom> = vals.iter().copied().map(SymAtom::Model).collect();
+    let f2: Vec<SymAtom> = txs.iter().copied().map(SymAtom::Model).collect();
+    let fg = FactorGroupSpec::new(&[&f0, &f1, &f2]);
+
+    // Unified Atom(9) = Keys + Vals + TxIds + fixed NoVal.
+    let mut u9: Vec<Value> = f0.iter().chain(&f1).chain(&f2).map(|a| a.to_value()).collect();
+    u9.push(mv("NoVal"));
+    u9.sort();
+    let t9 = AtomTable::compile(&u9, &fg).unwrap().unwrap();
+    assert!(t9.direct_factor.is_none());
+    assert_eq!(t9.factor_masks_1w.len(), 3);
+    for &(g, mask) in t9.factor_masks_1w.iter() {
+        let f = &fg.factors[g as usize];
+        let mut expected = 0u64;
+        for k in 0..f.keys.len() {
+            expected |= 1u64 << t9.key_to_code[f.offset + k];
+        }
+        assert_eq!(mask, expected);
+        assert_eq!(mask.count_ones() as usize, f.keys.len());
+    }
+    // Masks across disjoint factors must be pairwise disjoint and exclude NoVal.
+    let union_mask = t9.factor_masks_1w.iter().fold(0u64, |acc, &(_, m)| acc | m);
+    assert_eq!(union_mask.count_ones(), 8);
+    let noval_code = u9.iter().position(|v| *v == mv("NoVal")).unwrap();
+    assert_eq!((union_mask >> noval_code) & 1, 0);
+
+    // Exact 64-atom boundary: factor_masks_1w is populated without shift overflow.
+    let mut u64_univ: Vec<Value> = (0..56).map(|i| Value::Str(Sym::new(&format!("pad_{i:02}")))).collect();
+    u64_univ.extend(f0.iter().chain(&f1).chain(&f2).map(|a| a.to_value()));
+    u64_univ.sort();
+    assert_eq!(u64_univ.len(), 64);
+    let t64 = AtomTable::compile(&u64_univ, &fg).unwrap().unwrap();
+    assert_eq!(t64.factor_masks_1w.len(), 3);
+    assert_eq!(t64.factor_masks_1w.iter().map(|&(_, m)| m.count_ones()).sum::<u32>(), 8);
+
+    // Wide 65-atom universe: factor_masks_1w is empty.
+    let mut u65_univ = u64_univ;
+    u65_univ.push(Value::Str(Sym::new("pad_56")));
+    u65_univ.sort();
+    assert_eq!(u65_univ.len(), 65);
+    let t65 = AtomTable::compile(&u65_univ, &fg).unwrap().unwrap();
+    assert!(t65.factor_masks_1w.is_empty());
+}
