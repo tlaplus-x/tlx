@@ -2,8 +2,13 @@
 
 from pathlib import Path
 import re
+import sys
 import tomllib
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import render_homebrew_formula
+import tempdirs
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
@@ -135,10 +140,11 @@ class ReleaseBinariesContract(unittest.TestCase):
 
         # Least-privilege permissions: read at top level, exact per-job scopes only.
         self.assertIn('\npermissions:\n  contents: read\n', text)
+        self.assertNotIn('pull-requests:', text)
         jobs = split_workflow_jobs(text)
         self.assertEqual(
             set(jobs.keys()),
-            {'resolve', 'build', 'publish', 'publish-crates', 'homebrew-pr'},
+            {'resolve', 'build', 'publish', 'publish-crates', 'publish-homebrew-tap'},
         )
         self.assertEqual(parse_job_permissions(jobs['resolve']), {})
         self.assertEqual(parse_job_permissions(jobs['build']), {})
@@ -147,10 +153,7 @@ class ReleaseBinariesContract(unittest.TestCase):
             parse_job_permissions(jobs['publish-crates']),
             {'contents': 'read', 'id-token': 'write'},
         )
-        self.assertEqual(
-            parse_job_permissions(jobs['homebrew-pr']),
-            {'contents': 'write', 'pull-requests': 'write'},
-        )
+        self.assertEqual(parse_job_permissions(jobs['publish-homebrew-tap']), {})
 
         # Untrusted inputs are passed through env, never interpolated directly in run blocks.
         run_blocks = re.findall(r'run:\s*\|\n((?:[ \t]+.*\n|\n)+)', text)
@@ -231,7 +234,7 @@ class ReleaseBinariesContract(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('does not match', bad.stderr)
 
-    def test_publish_crates_and_homebrew_pr_job_contracts(self):
+    def test_publish_crates_and_homebrew_tap_job_contracts(self):
         text = WORKFLOW.read_text(encoding='utf-8')
         jobs = split_workflow_jobs(text)
 
@@ -255,42 +258,73 @@ class ReleaseBinariesContract(unittest.TestCase):
         self.assertLess(auth_idx, publish_idx)
         self.assertIn('CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}', crates_job)
 
-        homebrew_job = jobs['homebrew-pr']
-        self.assertIn('needs: [resolve, publish]', homebrew_job)
+        tap_job = jobs['publish-homebrew-tap']
+        self.assertIn('needs: [resolve, publish]', tap_job)
         self.assertIn(
             "if: needs.resolve.outputs.prerelease == 'false' && github.repository == 'tlaplus-x/tlx'",
-            homebrew_job,
+            tap_job,
         )
-        self.assertIn('ref: refs/heads/main', homebrew_job)
-        self.assertIn('name: release-homebrew', homebrew_job)
-        self.assertIn('python3 scripts/render_homebrew_formula.py', homebrew_job)
-        self.assertIn('python3 -m unittest scripts/tests/test_homebrew_formula.py', homebrew_job)
-        self.assertIn('git diff --quiet -- Formula/tlx.rb', homebrew_job)
-        self.assertIn('branch="chore/homebrew-v${VERSION}"', homebrew_job)
-        self.assertIn('Allow GitHub Actions to create and approve pull requests', homebrew_job)
+        self.assertIn('ref: ${{ needs.resolve.outputs.sha }}', tap_job)
+        self.assertIn('persist-credentials: false', tap_job)
+        self.assertIn('scripts/render_homebrew_formula.py', tap_job)
+        self.assertIn('EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}', tap_job)
+        self.assertIn('actual="$(git -C src rev-parse HEAD)"', tap_job)
+        self.assertIn('name: release-homebrew', tap_job)
+        self.assertIn('TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}', tap_job)
+        self.assertIn('TAP_REPO: tlaplus-x/homebrew-tap', tap_job)
+        self.assertIn('GIT_ASKPASS="$work/askpass.sh"', tap_job)
+        self.assertIn('chmod 0700 "$work/askpass.sh"', tap_job)
+        self.assertIn('https://github.com/${TAP_REPO}.git', tap_job)
+        self.assertIsNone(re.search(r'https://[^\s"\']*TAP_TOKEN', tap_job))
+        self.assertIn('python3 src/scripts/render_homebrew_formula.py', tap_job)
+        self.assertIn('git -C "$work/tap" diff --quiet -- Formula/tlx.rb', tap_job)
+        self.assertIn('git -C "$work/tap" push origin HEAD:refs/heads/main', tap_job)
+        self.assertNotIn('--force', tap_job)
 
-    def test_homebrew_pr_version_guard_prevents_downgrade_and_allows_upgrade(self):
+    def test_homebrew_tap_version_guard_prevents_downgrade_and_allows_upgrade(self):
         import subprocess
-        import sys
         import textwrap
 
         text = WORKFLOW.read_text(encoding='utf-8')
-        homebrew_job = split_workflow_jobs(text)['homebrew-pr']
-        match = re.search(r'python3 - "\$VERSION" <<\'PY\'\n(.*?)\n[ \t]+PY', homebrew_job, re.S)
+        tap_job = split_workflow_jobs(text)['publish-homebrew-tap']
+        match = re.search(
+            r'python3 - "\$VERSION" "\$work/tap/Formula/tlx\.rb" "src/scripts" <<\'PY\'\n(.*?)\n[ \t]+PY',
+            tap_job,
+            re.S,
+        )
         self.assertIsNotNone(match)
         script = textwrap.dedent(match.group(1))
 
-        downgrade = subprocess.run(
-            [sys.executable, '-c', script, '0.1.9'], cwd=ROOT, capture_output=True, text=True
-        )
-        self.assertEqual(downgrade.returncode, 0, downgrade.stdout + downgrade.stderr)
-        self.assertTrue(downgrade.stdout.strip().startswith('skip:'), downgrade.stdout)
+        with tempdirs.TemporaryDirectory(prefix='tlx-tap-guard-', owner_root=ROOT) as tmp:
+            formula_path = Path(tmp) / 'Formula' / 'tlx.rb'
+            formula_path.parent.mkdir(parents=True, exist_ok=True)
+            digests = {
+                render_homebrew_formula.archive_name(target, '0.2.1'): hex_char * 64
+                for (target, _, _), hex_char in zip(render_homebrew_formula.ARCHIVES, ('a', 'b', 'c'))
+            }
+            formula_path.write_text(
+                render_homebrew_formula.render_formula('0.2.1', 'tlaplus-x/tlx', digests),
+                encoding='utf-8',
+            )
+            scripts_dir = str(ROOT / 'scripts')
 
-        upgrade = subprocess.run(
-            [sys.executable, '-c', script, '9.9.9'], cwd=ROOT, capture_output=True, text=True
-        )
-        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
-        self.assertTrue(upgrade.stdout.strip().startswith('update:'), upgrade.stdout)
+            downgrade = subprocess.run(
+                [sys.executable, '-c', script, '0.2.0', str(formula_path), scripts_dir],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(downgrade.returncode, 0, downgrade.stdout + downgrade.stderr)
+            self.assertEqual(downgrade.stdout.strip(), 'skip:0.2.1')
+
+            upgrade = subprocess.run(
+                [sys.executable, '-c', script, '0.2.2', str(formula_path), scripts_dir],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+            self.assertEqual(upgrade.stdout.strip(), 'update:0.2.1')
 
 
 if __name__ == '__main__':

@@ -39,10 +39,10 @@ installs the same binary in a GitHub Actions workflow.
 the current platform and verifies it against the published `SHA256SUMS` before installing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh
+curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh
 
 # pin the release and the destination directory:
-curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh -s -- --version v0.2.0 --dir ~/.local/bin
+curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh -s -- --version v0.2.1 --dir ~/.local/bin
 ```
 
 Without options the installer installs the latest release into `~/.local/bin`. `--dir` selects
@@ -52,12 +52,12 @@ download and `SHA256SUMS` verification happen in `scripts/install.sh`, and an ex
 replaced atomically only after the new one passes `tlx check -h`. Unsupported platforms (Windows,
 macOS x86_64, musl Linux) are refused with exit code 2 before anything is downloaded.
 
-**Homebrew (macOS arm64 and Linux).** The formula is generated from the release `SHA256SUMS` and
-installs the same pre-built archive:
+**Homebrew (macOS arm64 and Linux).** The formula is published to
+[tlaplus-x/homebrew-tap](https://github.com/tlaplus-x/homebrew-tap) from the release `SHA256SUMS`
+and installs the same pre-built archive:
 
 ```sh
-brew tap tlaplus-x/tlx https://github.com/tlaplus-x/tlx.git
-brew install tlaplus-x/tlx/tlx
+brew install tlaplus-x/tap/tlx
 ```
 
 **Rust / Cargo.** With a Rust toolchain, install the pre-built release binary with
@@ -102,18 +102,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: tlaplus-x/tlx@main
-        with:
-          version: v0.2.0
+      - uses: tlaplus-x/tlx@v0.2.1
       - run: tlx check Spec.tla -workers auto
 ```
 
 The action appends its install directory (`${RUNNER_TEMP}/tlx-bin` by default, or `install-dir`)
-to `PATH`, so later steps run `tlx` directly. Release tags published after `v0.2.0` carry the
-action too: `uses: tlaplus-x/tlx@vX.Y.Z` installs exactly that release because the default
-`version: auto` follows the action ref, while `@main` or `@<sha>` installs the latest published
-release. Set `version` explicitly (`v0.2.0`, `0.2.0` or `latest`) to override that rule, and pin
-`uses:` to a release tag or a commit SHA for reproducible runs. A step
+to `PATH`, so later steps run `tlx` directly. Release tags (`uses: tlaplus-x/tlx@v0.2.1`) install
+that exact release because the default `version: auto` follows the action ref; when pinning to
+`@main` or `@<sha>`, the default installs the latest published release, or pass `with: version:`
+(`v0.2.1`, `0.2.1` or `latest`) to override it. Pin `uses:` to a release tag or a commit SHA for
+reproducible runs. A step
 with `id: setup` can read the absolute path and the installed version without the leading `v` from
 `${{ steps.setup.outputs.tlx-path }}` and `${{ steps.setup.outputs.version }}`. Runner support is
 the same as the binary's (macOS arm64 and Linux; Windows is not supported). Inputs reach the

@@ -94,11 +94,10 @@ installer verifies the published `SHA256SUMS`, and the same binary is available 
 
 ```sh
 # install the latest release into ~/.local/bin:
-curl -fsSL https://raw.githubusercontent.com/tlaplus-x/tlx/main/scripts/install.sh | sh
+curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh
 
 # or install with Homebrew:
-brew tap tlaplus-x/tlx https://github.com/tlaplus-x/tlx.git
-brew install tlaplus-x/tlx/tlx
+brew install tlaplus-x/tap/tlx
 ```
 
 The [installation section](docs/usage.md#1-installation) covers the installer's `--version` and
@@ -141,7 +140,7 @@ a complete module and configuration, a passing run, and then a violated invarian
 
 The same binary runs in CI and in editors without Java:
 [GitHub Actions](docs/usage.md#11-continuous-integration-github-actions) installs the
-checksum-verified release with `uses: tlaplus-x/tlx@main` and adds `tlx` to `PATH`, and
+checksum-verified release with `uses: tlaplus-x/tlx@v0.2.1` and adds `tlx` to `PATH`, and
 [VS Code tasks](docs/usage.md#104-editor-integration-vs-code-and-tool-consumers) turn
 `tlx check` diagnostics into inline problems.
 
