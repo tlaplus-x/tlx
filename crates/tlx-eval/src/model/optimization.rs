@@ -965,7 +965,7 @@ impl InterpModel {
     /// one of those factors appears verbatim in `combined`, so the certificate
     /// covers the group actually installed. This does not install it.
     pub fn augmented_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        if self.state_projection || self.has_view() || self.ip.cfg.symmetry.is_none() {
+        if self.state_projection || (self.has_view() && !self.view_retains_all()) || self.ip.cfg.symmetry.is_none() {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =

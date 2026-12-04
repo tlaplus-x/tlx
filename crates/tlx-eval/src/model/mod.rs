@@ -701,30 +701,30 @@ impl InterpModel {
         Ok(())
     }
 
-    /// Install a certified superset of the declared `.cfg` `SYMMETRY`: the
-    /// disjoint product of full symmetric groups `factors` (which must contain
-    /// every declared factor) and the connected certificate that covers it.
-    /// `extra_gens` are the generators the certificate adds; under
+    /// Install a certified declared `.cfg` `SYMMETRY` (or a certified superset
+    /// of it): the disjoint product of full symmetric groups `factors` (which
+    /// must contain every declared factor) and the connected certificate that
+    /// covers it. `gens` are the generators of the certified product; under
     /// `TLX_SYMMETRY_PARANOID=N` one expanded state in N is checked against
     /// them, as in `apply_symmetry`.
     pub fn install_augmented_symmetry(
         &mut self,
         factors: Vec<Vec<SymAtom>>,
-        extra_gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
-        if self.state_projection || self.has_view() {
-            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a VIEW or state projection"));
+        if self.state_projection || (self.has_view() && !self.view_retains_all()) {
+            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or state projection"));
         }
         self.live.action_masks = None;
         self.live.next_steps.clear();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, gens: extra_gens, var_layouts: None, every, seen: Default::default() })
+            Arc::new(Claim { plain, gens, var_layouts: None, every, seen: Default::default() })
         });
         self.group = symmetry::Group::from_factor_sets(factors)?;
         self.symmetry_cert_kind = None;

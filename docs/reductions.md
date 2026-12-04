@@ -190,9 +190,9 @@ full-retention tuple is a bijection on states, so the plain certificate covers t
 and the fingerprint stays TLC's `VIEW` of the least orbit state; a tuple that omits variables
 composes certified unobserved-variable erasure with the orbit quotient over the exact retained
 tuple (safety checks only), and the fingerprint becomes the orbit of the projected value. Computed or duplicated views,
-views whose omitted variables a guard, update, bound, or check reads, and any view under a declared
-verbatim `SYMMETRY` keep the declared `VIEW` search completely intact and report the refusal under
-`-stats`. Connected certificate
+views whose omitted variables a guard, update, bound, or check reads, and non-bijective views
+under a declared `SYMMETRY` keep the declared `VIEW` search completely intact and report the refusal under
+`-stats` (a full-retention bijective tuple `VIEW` under a declared `SYMMETRY` is eligible for certification in §2.6). Connected certificate
 coverage includes state `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init `PROPERTY`,
 `[][A]_sub` action `PROPERTY` conjuncts, equivariant temporal `PROPERTY` and `WF`/`SF` obligations
 (via `TemporalSymCertificate.lean`), and `.cfg` substitutions (emitting
@@ -259,24 +259,27 @@ owns the shared Lean specification and trust boundary, and
 [certified automatic symmetry](optimization.md#certified-keyed-symmetry) details the lowered symmetry
 rule IRs.
 
-### 2.6 Declared `SYMMETRY` supersets
+### 2.6 Declared `SYMMETRY` certification and supersets
 
 A `.cfg` `SYMMETRY` declaration is the user's assertion, and tlx keeps it verbatim under `-tlc` and
 `-noautosymmetry`. In the default mode it is also a starting point: when the declared group is already
-a disjoint product of full symmetric groups `S_{n_1} x ... x S_{n_k}` over model values, tlx runs the
-same candidate analysis (§2.1–2.3) and may add proven full groups whose elements the declaration does
-not move. The enlarged product must stay within the certificate bounds (two to seven model values per
-factor, at most `AUTOSYM_MAX_GROUPS` factors and total order at most 5,040), and one connected
-certificate must cover the **whole** combined product — the declared factors included, not just the
-added ones. Only then is the group installed; the `Optimizations:` line names the enlarged product.
+a disjoint product of full symmetric groups `S_{n_1} x ... x S_{n_k}` over model values (with either
+no `VIEW` or a full-retention bijective tuple `VIEW`), tlx runs the same candidate analysis
+(§2.1–2.3), adds any proven full groups whose elements the declaration does not move, and certifies
+the resulting product — or the declared group itself when no disjoint extra factor fits (or only the
+declared group certifies). The certified product must stay within the certificate bounds (two to seven
+model values per factor, at most `AUTOSYM_MAX_GROUPS` factors and total order at most 5,040), and one
+connected certificate must cover the **whole** installed product — the declared factors included, not
+just any added ones. Only then is the certificate installed (letting multi-worker exploration bypass
+`Order` representative buffering); the `Optimizations:` line names the certified product.
 
 Every failure fails closed and leaves the declared group intact, without an error: a declaration that
 does not factor into full symmetric groups (for example a cyclic or custom subgroup), a declared
-product above the certificate bounds, no disjoint proven candidate, or no connected certificate for
-the combined product (for instance because the configuration uses `ALIAS`, `_POSSIBLE`,
-`POSTCONDITION`, or an unsupported operation). The reason is recorded under `-stats`. The bounded
-20 ms generator cross-check (§2.3) covers the added generators; a witness is an internal error
-(exit 101).
+product above the certificate bounds, a non-bijective `VIEW`, a state-dependent effect (such as
+`PrintT`), or no connected certificate for the declared or combined product (for instance because the
+declared group breaks symmetry, or the configuration uses `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, or an
+unsupported operation). The reason is recorded under `-stats`. The bounded 20 ms generator cross-check
+(§2.3) covers all certified generators; a witness is an internal error (exit 101).
 
 ## 3. The labelling contract
 

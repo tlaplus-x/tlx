@@ -1,15 +1,15 @@
-//! Default-mode enlargement of a declared `.cfg` `SYMMETRY` with disjoint
-//! automatically proven full symmetric groups.
+//! Default-mode certification and enlargement of a declared `.cfg` `SYMMETRY`
+//! with disjoint automatically proven full symmetric groups.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use tlx_sema::optimize::{SymGroup, AUTOSYM_MAX_GROUPS};
-use tlx_value::SymAtom;
+use tlx_value::{SymAtom, Value};
 
 use super::driver::{Applied, CrossCheckWitness, CROSS_CHECK_TIME};
 use super::product::{candidate_keys, cmp_natural, MAX_KEYS, MAX_ORDER};
-use super::{factorial, sym_group_from_atoms, Analysis, SetResult};
+use super::{factorial, sym_group_from_atoms, transpositions, Analysis, SetResult};
 use crate::model::symcheck::{self, Bounds};
 use crate::model::InterpModel;
 
@@ -25,13 +25,15 @@ fn declared_factor_text(an: &Analysis, keys: &[SymAtom]) -> String {
     }
 }
 
-/// In the default mode, enlarge a declared `.cfg` `SYMMETRY` with additional
-/// automatically proven groups. The declared group must factor as a disjoint
-/// product of full symmetric groups; every added candidate must be a proven
-/// full group disjoint from it, and the combined product must stay within the
-/// certificate emitters' bounds. One connected Lean certificate covers the
-/// whole combined product; without it the declared group stays untouched
-/// (fail closed).
+/// In the default mode, certify a declared `.cfg` `SYMMETRY` — enlarging it
+/// with additional disjoint automatically proven full symmetric groups when
+/// any fit, or certifying the declared group alone when no extra factor fits
+/// (or when only the declared group has a connected Lean certificate).
+///
+/// The declared group must factor as a disjoint product of full symmetric
+/// groups within the certificate emitters' bounds (`AUTOSYM_MAX_GROUPS`,
+/// `MAX_ORDER`). One connected Lean certificate covers the whole installed
+/// product; without it the declared group stays untouched (fail closed).
 pub(super) fn apply_augmented(
     model: &mut InterpModel,
     an: &Analysis,
@@ -45,11 +47,22 @@ pub(super) fn apply_augmented(
             return Ok(None);
         }
     };
+    if declared_factors.len() > AUTOSYM_MAX_GROUPS {
+        notes.push(format!(
+            "not applied: the declared SYMMETRY product has {} factors, above the certificate bound {AUTOSYM_MAX_GROUPS}",
+            declared_factors.len()
+        ));
+        return Ok(None);
+    }
     let declared_order = declared_factors.iter().fold(1u128, |o, f| o.saturating_mul(factorial(f.len())));
     if declared_order > MAX_ORDER {
         notes.push(format!(
             "not applied: the declared SYMMETRY product has order {declared_order}, above the certificate bound {MAX_ORDER}"
         ));
+        return Ok(None);
+    }
+    if let Some(why) = &an.declared_broken {
+        notes.push(format!("not applied: {why}"));
         return Ok(None);
     }
     let declared_atoms: HashSet<SymAtom> = declared_factors.iter().flatten().copied().collect();
@@ -69,10 +82,6 @@ pub(super) fn apply_augmented(
                 && s.candidate.elems.iter().all(|e| SymAtom::from_value(e).is_some_and(|a| !declared_atoms.contains(&a)))
         })
         .collect();
-    if extra.is_empty() {
-        notes.push("not applied: no proven symmetry group is disjoint from the declared SYMMETRY".into());
-        return Ok(None);
-    }
     // Prefer the largest groups, breaking ties by canonical natural name so
     // competing equal-order additions do not depend on `.cfg` declaration order.
     extra.sort_by(|a, b| b.group_order().cmp(&a.group_order()).then_with(|| cmp_natural(&a.candidate.name, &b.candidate.name)));
@@ -90,37 +99,62 @@ pub(super) fn apply_augmented(
         used.extend(keys);
         chosen.push(s);
     }
-    if chosen.is_empty() {
-        notes.push("not applied: no proven symmetry group fits the combined group bounds".into());
-        return Ok(None);
-    }
-    let mut combined_groups: Vec<SymGroup> = declared_groups.iter().map(|(g, _)| g.clone()).collect();
-    let mut text: Vec<String> = declared_groups.into_iter().map(|(_, t)| t).collect();
-    let mut factors = declared_factors;
-    for s in &chosen {
-        let keys = candidate_keys(s);
-        let Some(group) = sym_group_from_atoms(&keys) else {
+    let declared_only_groups: Vec<SymGroup> = declared_groups.iter().map(|(g, _)| g.clone()).collect();
+    let declared_text: Vec<String> = declared_groups.into_iter().map(|(_, t)| t).collect();
+    let (factors, text, certificate) = if !chosen.is_empty() {
+        let mut combined_groups = declared_only_groups.clone();
+        let mut combined_text = declared_text.clone();
+        let mut combined_factors = declared_factors.clone();
+        let mut valid_extra = true;
+        for s in &chosen {
+            let keys = candidate_keys(s);
+            let Some(group) = sym_group_from_atoms(&keys) else {
+                valid_extra = false;
+                break;
+            };
+            combined_groups.push(group);
+            combined_text.extend(s.group_text());
+            combined_factors.push(keys);
+        }
+        if valid_extra {
+            if let Some(certificate) = model.augmented_symmetry_certificate(&combined_groups) {
+                (combined_factors, combined_text, certificate)
+            } else if let Some(certificate) = model.augmented_symmetry_certificate(&declared_only_groups) {
+                notes.push("declared SYMMETRY certified alone (no connected Lean certificate for the larger superset)".into());
+                (declared_factors, declared_text, certificate)
+            } else {
+                notes.push("not applied: no connected Lean certificate for the declared SYMMETRY superset".into());
+                return Ok(None);
+            }
+        } else if let Some(certificate) = model.augmented_symmetry_certificate(&declared_only_groups) {
+            notes.push("declared SYMMETRY certified alone (candidate group has mixed atom kinds)".into());
+            (declared_factors, declared_text, certificate)
+        } else {
             notes.push("not applied: candidate group has mixed atom kinds".into());
             return Ok(None);
-        };
-        combined_groups.push(group);
-        text.extend(s.group_text());
-        factors.push(keys);
-    }
-    let Some(certificate) = model.augmented_symmetry_certificate(&combined_groups) else {
-        notes.push("not applied: no connected Lean certificate for the declared SYMMETRY superset".into());
+        }
+    } else if let Some(certificate) = model.augmented_symmetry_certificate(&declared_only_groups) {
+        (declared_factors, declared_text, certificate)
+    } else {
+        notes.push("not applied: no connected Lean certificate for the declared SYMMETRY".into());
         return Ok(None);
     };
-    let added_text = chosen.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ");
-    let extra_gens: Vec<_> = chosen.iter().flat_map(|s| s.generators()).collect();
+    let group_text = text.join(" x ");
+    let gens: Vec<_> = factors
+        .iter()
+        .flat_map(|keys| {
+            let elems: Vec<Value> = keys.iter().map(|a| a.to_value()).collect();
+            transpositions(&elems)
+        })
+        .collect();
     let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
     let t0 = Instant::now();
-    let check = symcheck::check_perms(model, extra_gens.clone(), &bounds);
+    let check = symcheck::check_perms(model, gens.clone(), &bounds);
     phases.push(("auto symmetry cross-check", t0.elapsed()));
     match check {
         Ok(r) => {
             if let Some(w) = r.witness {
-                return Err(CrossCheckWitness { group: added_text, added_to_declared: true, part: w.part, permutation: w.permutation });
+                return Err(CrossCheckWitness { group: group_text, added_to_declared: false, part: w.part, permutation: w.permutation });
             }
         }
         Err(e) => {
@@ -128,9 +162,9 @@ pub(super) fn apply_augmented(
             return Ok(None);
         }
     }
-    if let Err(e) = model.install_augmented_symmetry(factors, extra_gens, certificate) {
+    if let Err(e) = model.install_augmented_symmetry(factors, gens, certificate) {
         notes.push(format!("not applied: {}", e.message));
         return Ok(None);
     }
-    Ok(Some(Applied { group: text.join(" x ") }))
+    Ok(Some(Applied { group: group_text }))
 }
