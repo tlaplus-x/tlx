@@ -3,25 +3,25 @@
 class Tlx < Formula
   desc "Compiled TLA+ model checker"
   homepage "https://github.com/tlaplus-x/tlx"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.0/tlx-aarch64-apple-darwin-v0.2.0.tar.gz"
-      sha256 "c8b7c7cd8b0f795f211fb1181a6f57b7c8c748ec5b93c4d4e7f84a4c502a1e5a"
+      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.1/tlx-aarch64-apple-darwin-v0.2.1.tar.gz"
+      sha256 "63dc9297a47bb00e691827dc1fcea13dfe8176778489d4d8ba11141df7430337"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.0/tlx-aarch64-unknown-linux-gnu-v0.2.0.tar.gz"
-      sha256 "8c4f4be4c1fbe95716c9c04974fe2d0707cccd9f942284774cb998a3aa3cc579"
+      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.1/tlx-aarch64-unknown-linux-gnu-v0.2.1.tar.gz"
+      sha256 "4c4df4011865f4b5e5839616704d610bbb2bb1c7fc2634d1d7012f2bf5a3de2d"
     end
 
     on_intel do
-      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.0/tlx-x86_64-unknown-linux-gnu-v0.2.0.tar.gz"
-      sha256 "010f3c6b6ee6485da2a343e98a5a7b7704f8f1667bafffb3e97e9aed982d0483"
+      url "https://github.com/tlaplus-x/tlx/releases/download/v0.2.1/tlx-x86_64-unknown-linux-gnu-v0.2.1.tar.gz"
+      sha256 "a9b9bed5fa82dd88e197c327d6ac5cf5aeff41eace1dbde646c45b32b4a9e7ce"
     end
   end
 
