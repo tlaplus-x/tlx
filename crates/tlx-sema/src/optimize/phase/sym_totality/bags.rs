@@ -179,16 +179,15 @@ fn bag_of_all_bounds(info: &BagInfo, img: &Shape, groups: &[GroupInfo]) -> (Opti
 
 /// Shared effective fold cardinality for `FoldBag(op, base, B)`: `0` on an
 /// empty bag, checked worst-case total multiplicity `max_dom * hi` for integer
-/// `+`/`*` folds, and `max_dom` for idempotent set/boolean folds.
+/// `+`/`*` folds, and `max_dom` for idempotent set/boolean/extremum folds.
 fn fold_bag_eff_card(ac: AcOpKind, info: &BagInfo) -> Option<u32> {
     match info.proved_counts()? {
         None => Some(0),
         Some((_, hi)) => {
             let m = info.max_dom?;
-            if matches!(ac, AcOpKind::IntAdd | AcOpKind::IntMul) {
-                mul_i32_count(m, hi).map(|v| v as u32)
-            } else {
-                Some(m)
+            match ac {
+                AcOpKind::IntAdd | AcOpKind::IntMul => mul_i32_count(m, hi).map(|v| v as u32),
+                AcOpKind::IntMax | AcOpKind::IntMin | AcOpKind::SetCup | AcOpKind::SetCap | AcOpKind::BoolAnd | AcOpKind::BoolOr => Some(m),
             }
         }
     }
@@ -541,6 +540,8 @@ mod tests {
         assert_eq!(bag_union_bounds(&info, Some(2), &[]).1, None);
         assert_eq!(bag_of_all_bounds(&info, &Shape::Int(Some((1, 1))), &[]).1, None);
         assert_eq!(fold_bag_eff_card(AcOpKind::IntAdd, &info), None);
+        assert_eq!(fold_bag_eff_card(AcOpKind::IntMax, &info), Some(2));
+        assert_eq!(fold_bag_eff_card(AcOpKind::IntMin, &info), Some(2));
         assert_eq!(fold_bag_eff_card(AcOpKind::SetCup, &info), Some(2));
     }
 }

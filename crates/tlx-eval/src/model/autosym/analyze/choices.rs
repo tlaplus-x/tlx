@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
+use tlx_sema::optimize::match_rec_fold_let;
 
 use crate::interp::Interp;
 
@@ -84,14 +85,14 @@ fn mentions_local(e: &Expr, x: LocalId) -> bool {
 /// the next element of a fold written as a recursion over a set,
 ///
 /// ```text
-/// f[S \in T] == ... LET x == CHOOSE y \in S : TRUE IN e (+) f[S \ {x}] ...
-/// F(.., S, ..) == ... LET x == CHOOSE y \in S : TRUE IN e (+) F(.., S \ {x}, ..) ...
+/// f[S \in T] == ... LET x == CHOOSE y \in S : TRUE [; r == f[S \ {x}]; ...] IN e (+) r ...
+/// F(.., S, ..) == ... LET x == CHOOSE y \in S : TRUE [; r == F(.., S \ {x}, ..); ...] IN e (+) r ...
 /// ```
 ///
-/// with `(+)` commutative and associative (`+`, `*`, `\cup`, `\cap`) and `e`
-/// mentioning neither `S` nor the recursion: the result is the fold of `e`
-/// over the elements of S whichever element CHOOSE picks, so the choice
-/// does not depend on the elements' order.
+/// with `(+)` commutative and associative (`+`, `*`, `max`, `min`, `\cup`,
+/// `\cap`, `/\`, `\/`) and `e` mentioning neither `S` nor the recursion: the
+/// result is the fold of `e` over the elements of S whichever element CHOOSE
+/// picks, so the choice does not depend on the elements' order.
 pub(super) fn fold_chooses(ip: &Interp) -> HashSet<usize> {
     let mut out = HashSet::new();
     for (i, def) in ip.prog.defs.iter().enumerate() {
@@ -100,13 +101,13 @@ pub(super) fn fold_chooses(ip: &Interp) -> HashSet<usize> {
             DefKind::Fn { bounds, body } => {
                 if let [Bound { vars: BoundVars::Many(v), .. }] = bounds.as_slice() {
                     if let [s] = v.as_slice() {
-                        find_folds(ip, d, &Recursion::Fn(*s), body, &mut out);
+                        find_folds(ip, d, *s, None, body, &mut out);
                     }
                 }
             }
             DefKind::Op(body) => {
                 for (k, s) in def.params.iter().enumerate() {
-                    find_folds(ip, d, &Recursion::Op(&def.params, k, *s), body, &mut out);
+                    find_folds(ip, d, *s, Some((&def.params, k)), body, &mut out);
                 }
             }
             DefKind::Pending => {}
@@ -115,94 +116,11 @@ pub(super) fn fold_chooses(ip: &Interp) -> HashSet<usize> {
     out
 }
 
-/// How a definition applies itself to the rest of the set.
-enum Recursion<'a> {
-    /// `f[S \ {x}]`, S the function's bound variable.
-    Fn(LocalId),
-    /// `F(p1, .., S \ {x}, .., pn)`: the parameters, S's position, S.
-    Op(&'a [LocalId], usize, LocalId),
-}
-
-impl Recursion<'_> {
-    fn set(&self) -> LocalId {
-        match self {
-            Recursion::Fn(s) | Recursion::Op(_, _, s) => *s,
-        }
-    }
-
-    /// Whether `e` applies definition `d` to the set minus `{x}`.
-    fn is_call(&self, d: DefId, x: DefId, e: &Expr) -> bool {
-        let minus = |a: &Expr| match &*a.kind {
-            ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => {
-                matches!(&*args[0].kind, ExprKind::Local(l) if *l == self.set())
-                    && matches!(&*args[1].kind, ExprKind::SetEnum(es) if matches!(es.as_slice(), [y] if matches!(&*y.kind, ExprKind::Apply { op: OpRef::Def(p), args } if *p == x && args.is_empty())))
-            }
-            _ => false,
-        };
-        match (self, &*e.kind) {
-            (Recursion::Fn(_), ExprKind::FnApp { func, args }) => {
-                matches!(&*func.kind, ExprKind::Apply { op: OpRef::Def(f), args: a } if *f == d && a.is_empty())
-                    && matches!(args.as_slice(), [a] if minus(a))
-            }
-            (Recursion::Op(params, k, _), ExprKind::Apply { op: OpRef::Def(f), args }) => {
-                *f == d
-                    && args.len() == params.len()
-                    && args.iter().enumerate().all(|(j, a)| {
-                        if j == *k {
-                            minus(a)
-                        } else {
-                            matches!(&*a.kind, ExprKind::Local(l) if *l == params[j])
-                        }
-                    })
-            }
-            _ => false,
-        }
-    }
-}
-
-fn find_folds(ip: &Interp, d: DefId, rec: &Recursion, e: &Expr, out: &mut HashSet<usize>) {
+fn find_folds(ip: &Interp, d: DefId, s_local: LocalId, op_params: Option<(&[LocalId], usize)>, e: &Expr, out: &mut HashSet<usize>) {
     if let ExprKind::Let { defs, body } = &*e.kind {
-        if let ExprKind::Builtin { op: B::Plus | B::Mul | B::Cup | B::Cap, args } = &*body.kind {
-            for &x in defs {
-                let DefKind::Op(c) = &ip.prog.defs[x.idx()].kind else { continue };
-                let ExprKind::Choose { vars: BoundVars::Many(v), set: Some(set), body: pred } = &*c.kind else { continue };
-                let picks_any = v.len() == 1 && matches!(&*pred.kind, ExprKind::Bool(true));
-                if !picks_any || !matches!(&*set.kind, ExprKind::Local(l) if *l == rec.set()) || !ip.prog.defs[x.idx()].params.is_empty() {
-                    continue;
-                }
-                let [a, b] = args.as_slice() else { continue };
-                for (call, elem) in [(a, b), (b, a)] {
-                    // (`elem` applies `x`, whose CHOOSE mentions S.)
-                    if rec.is_call(d, x, call) && !mentions(ip, elem, rec.set(), d, &mut vec![x]) {
-                        out.insert(Arc::as_ptr(&c.kind) as *const () as usize);
-                    }
-                }
-            }
+        if let Some(step) = match_rec_fold_let(&ip.prog, d, s_local, op_params, defs, body, &|_| false) {
+            out.insert(Arc::as_ptr(&step.choose_expr.kind) as *const () as usize);
         }
     }
-    tlx_sema::visit::children(e, &mut |c| find_folds(ip, d, rec, c, out));
-}
-
-/// Whether `e` (with the bodies of the LET definitions it applies)
-/// mentions local `s` or applies definition `d`.
-fn mentions(ip: &Interp, e: &Expr, s: LocalId, d: DefId, seen: &mut Vec<DefId>) -> bool {
-    match &*e.kind {
-        ExprKind::Local(l) if *l == s => return true,
-        ExprKind::Apply { op: OpRef::Def(f), .. } | ExprKind::OpArg(OpRef::Def(f)) => {
-            if *f == d {
-                return true;
-            }
-            if ip.prog.def_is_let(*f) && !seen.contains(f) {
-                seen.push(*f);
-                match &ip.prog.defs[f.idx()].kind {
-                    DefKind::Op(b) | DefKind::Fn { body: b, .. } if mentions(ip, b, s, d, seen) => return true,
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-    let mut found = false;
-    tlx_sema::visit::children(e, &mut |c| found = found || mentions(ip, c, s, d, seen));
-    found
+    tlx_sema::visit::children(e, &mut |c| find_folds(ip, d, s_local, op_params, c, out));
 }

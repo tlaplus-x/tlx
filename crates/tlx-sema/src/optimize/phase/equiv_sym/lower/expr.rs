@@ -1138,10 +1138,19 @@ impl LowerCtx<'_> {
                 | B::CopiesIn
                 | B::BagCardinality => true,
                 B::TLCEval => args.first().is_some_and(|a| self.is_definitely_atom(a)),
-                B::FoldSet | B::FoldFunction | B::FoldFunctionOnSet | B::MapThenFoldSet | B::FoldBag => args
-                    .first()
-                    .and_then(classify_ac_op)
-                    .is_some_and(|ac| matches!(ac, AcOpKind::IntAdd | AcOpKind::IntMul | AcOpKind::BoolAnd | AcOpKind::BoolOr)),
+                B::FoldSet | B::FoldFunction | B::FoldFunctionOnSet | B::MapThenFoldSet | B::FoldBag => {
+                    args.first().and_then(classify_ac_op).is_some_and(|ac| {
+                        matches!(
+                            ac,
+                            AcOpKind::IntAdd
+                                | AcOpKind::IntMul
+                                | AcOpKind::IntMax
+                                | AcOpKind::IntMin
+                                | AcOpKind::BoolAnd
+                                | AcOpKind::BoolOr
+                        )
+                    })
+                }
                 _ => false,
             },
             ExprKind::If { then, els, .. } => self.is_definitely_atom(then) && self.is_definitely_atom(els),

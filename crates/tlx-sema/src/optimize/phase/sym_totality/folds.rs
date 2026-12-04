@@ -7,9 +7,9 @@ use super::{CheckEnv, Shape, TotalityChecker, MAX_I32_U32};
 use crate::{builtins::Builtin as B, hir::*};
 
 /// Single shared checked 32-bit `i32` interval calculation for commutative-associative
-/// integer folds (`+` and `*`) over up to `max_card` elements, sound across every
+/// integer folds (`+`, `*`, `max`, `min`) over up to `max_card` elements, sound across every
 /// evaluation order and every prefix subset (rejecting intermediate `i32` overflow and
-/// `i32::MIN` sign flips).
+/// `i32::MIN` sign flips for `+`/`*`, while `max`/`min` never overflow `i32`).
 pub(super) fn ac_int_fold_bounds(ac: AcOpKind, (bl, bh): (i32, i32), (el, eh): (i32, i32), max_card: u32) -> Option<(i32, i32)> {
     match ac {
         AcOpKind::IntAdd => {
@@ -42,6 +42,8 @@ pub(super) fn ac_int_fold_bounds(ac: AcOpKind, (bl, bh): (i32, i32), (el, eh): (
                 Some((-m, m))
             }
         }
+        AcOpKind::IntMax => Some((bl, bh.max(eh))),
+        AcOpKind::IntMin => Some((bl.min(el), bh)),
         AcOpKind::SetCup | AcOpKind::SetCap | AcOpKind::BoolAnd | AcOpKind::BoolOr => None,
     }
 }
@@ -199,6 +201,18 @@ impl<'a> TotalityChecker<'a> {
                 let Shape::Int(Some(e_bounds)) = *elem else { return None };
                 Some(Shape::Int(Some(ac_int_fold_bounds(ac, b_bounds, e_bounds, max_card)?)))
             }
+            AcOpKind::IntMax | AcOpKind::IntMin => {
+                let Shape::Int(b_bounds) = *base else { return None };
+                if empty {
+                    return Some(Shape::Int(b_bounds));
+                }
+                let Shape::Int(e_bounds) = *elem else { return None };
+                let out_bounds = match (b_bounds, e_bounds) {
+                    (Some(b), Some(e)) => ac_int_fold_bounds(ac, b, e, max_card),
+                    _ => None,
+                };
+                Some(Shape::Int(out_bounds))
+            }
             AcOpKind::SetCup => {
                 let Shape::Set { elem: be, finite: true, max_card: bc } = base else { return None };
                 if !shape_self_comparable(be) || !shape_has_safe_set_cards(base, self.groups) {
@@ -354,5 +368,44 @@ fn is_subset_of_fn_domain(indices: &Expr, fun: &Expr, in_prime: bool) -> bool {
             is_subset_of_fn_domain(&args[0], fun, in_prime) && is_subset_of_fn_domain(&args[1], fun, in_prime)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_max_min_fold_bounds_sound_across_intervals() {
+        // When base = 10 and elem = 5, max(10, 5) = 10 (>= bl = 10) and min(10, 5) = 5 (<= bh = 10).
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMax, (10, 10), (5, 5), 3), Some((10, 10)));
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMin, (10, 10), (5, 5), 3), Some((5, 10)));
+        // Negative base with nonnegative ballot elements (PaxosCommit: base = -1, elem in -1..1).
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMax, (-1, -1), (-1, 1), 3), Some((-1, 1)));
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMin, (100, 100), (-1, 1), 3), Some((-1, 100)));
+        // Extremal i32 bounds never overflow for IntMax / IntMin.
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMax, (i32::MIN, i32::MIN), (i32::MIN, i32::MAX), 100), Some((i32::MIN, i32::MAX)));
+        assert_eq!(ac_int_fold_bounds(AcOpKind::IntMin, (i32::MAX, i32::MAX), (i32::MIN, i32::MAX), 100), Some((i32::MIN, i32::MAX)));
+
+        // Exhaustive check on small intervals verifying bl <= fold_max <= max(bh, eh)
+        // and min(bl, el) <= fold_min <= bh over empty and non-empty subsets.
+        for &(bl, bh) in &[(-3, -1), (0, 2), (5, 10)] {
+            for &(el, eh) in &[(-5, -2), (-1, 1), (3, 12)] {
+                let (max_lo, max_hi) = ac_int_fold_bounds(AcOpKind::IntMax, (bl, bh), (el, eh), 3).unwrap();
+                let (min_lo, min_hi) = ac_int_fold_bounds(AcOpKind::IntMin, (bl, bh), (el, eh), 3).unwrap();
+                assert_eq!((max_lo, max_hi), (bl, bh.max(eh)));
+                assert_eq!((min_lo, min_hi), (bl.min(el), bh));
+                for base in bl..=bh {
+                    assert!(max_lo <= base && base <= max_hi);
+                    assert!(min_lo <= base && base <= min_hi);
+                    for x in el..=eh {
+                        let mx = base.max(x);
+                        let mn = base.min(x);
+                        assert!(max_lo <= mx && mx <= max_hi);
+                        assert!(min_lo <= mn && mn <= min_hi);
+                    }
+                }
+            }
+        }
     }
 }

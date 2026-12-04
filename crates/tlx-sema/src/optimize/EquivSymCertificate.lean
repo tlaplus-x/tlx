@@ -2996,6 +2996,8 @@ theorem Val.cap_assoc {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A
 inductive ACOp where
   | intAdd
   | intMul
+  | intMax
+  | intMin
   | setCup
   | setCap
   | boolAnd
@@ -3692,6 +3694,8 @@ def foldSetACList {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
   match op with
   | .intAdd => foldScalarAC (valInt ops) ops.intAtom (· + ·) base vals
   | .intMul => foldScalarAC (valInt ops) ops.intAtom (· * ·) base vals
+  | .intMax => foldScalarAC (valInt ops) ops.intAtom max base vals
+  | .intMin => foldScalarAC (valInt ops) ops.intAtom min base vals
   | .boolAnd => foldScalarAC (valBool ops) ops.boolAtom (· && ·) base vals
   | .boolOr => foldScalarAC (valBool ops) ops.boolAtom (· || ·) base vals
   | .setCup => vals.foldl (fun acc x => Val.cup x acc) base
@@ -3706,6 +3710,10 @@ private theorem foldSetACList_perm {d : Nat} {sizes : Fin d → Nat} {A : Type} 
     exact foldScalarAC_perm (valInt ops) ops.intAtom (· + ·) (fun acc x y => by omega) base hp
   | intMul =>
     exact foldScalarAC_perm (valInt ops) ops.intAtom (· * ·) (fun acc x y => by rw [Int.mul_assoc, Int.mul_comm x y, ← Int.mul_assoc]) base hp
+  | intMax =>
+    exact foldScalarAC_perm (valInt ops) ops.intAtom max (fun acc x y => by omega) base hp
+  | intMin =>
+    exact foldScalarAC_perm (valInt ops) ops.intAtom min (fun acc x y => by omega) base hp
   | boolAnd =>
     exact foldScalarAC_perm (valBool ops) ops.boolAtom (· && ·) (fun acc x y => by cases acc <;> cases x <;> cases y <;> rfl) base hp
   | boolOr =>
@@ -3722,10 +3730,36 @@ private theorem foldSetACList_rename {d : Nat} {sizes : Fin d → Nat} {A : Type
   cases op with
   | intAdd => exact foldScalarAC_rename p (valInt ops) ops.intAtom (· + ·) (valInt_rename p ops) base vals
   | intMul => exact foldScalarAC_rename p (valInt ops) ops.intAtom (· * ·) (valInt_rename p ops) base vals
+  | intMax => exact foldScalarAC_rename p (valInt ops) ops.intAtom max (valInt_rename p ops) base vals
+  | intMin => exact foldScalarAC_rename p (valInt ops) ops.intAtom min (valInt_rename p ops) base vals
   | boolAnd => exact foldScalarAC_rename p (valBool ops) ops.boolAtom (· && ·) (valBool_rename p ops) base vals
   | boolOr => exact foldScalarAC_rename p (valBool ops) ops.boolAtom (· || ·) (valBool_rename p ops) base vals
   | setCup => exact foldl_map_equiv p Val.cup Val.cup (Val.cup_rename p) vals base
   | setCap => exact foldl_map_equiv p Val.cap Val.cap (Val.cap_rename p) vals base
+
+theorem foldl_intMax_bounds (bl bh el eh base : Int) (xs : List Int)
+    (hbl : bl ≤ base) (hbh : base ≤ bh) (hxs : ∀ x ∈ xs, el ≤ x ∧ x ≤ eh) :
+    bl ≤ xs.foldl max base ∧ xs.foldl max base ≤ max bh eh := by
+  induction xs generalizing base bl bh with
+  | nil => simp only [List.foldl_nil]; omega
+  | cons x t ih =>
+    simp only [List.foldl_cons]
+    have hx := hxs x List.mem_cons_self
+    have ht : ∀ y ∈ t, el ≤ y ∧ y ≤ eh := fun y hy => hxs y (List.mem_cons_of_mem x hy)
+    have hstep := ih bl (max bh eh) (max base x) (by omega) (by omega) ht
+    omega
+
+theorem foldl_intMin_bounds (bl bh el eh base : Int) (xs : List Int)
+    (hbl : bl ≤ base) (hbh : base ≤ bh) (hxs : ∀ x ∈ xs, el ≤ x ∧ x ≤ eh) :
+    min bl el ≤ xs.foldl min base ∧ xs.foldl min base ≤ bh := by
+  induction xs generalizing base bl bh with
+  | nil => simp only [List.foldl_nil]; omega
+  | cons x t ih =>
+    simp only [List.foldl_cons]
+    have hx := hxs x List.mem_cons_self
+    have ht : ∀ y ∈ t, el ≤ y ∧ y ≤ eh := fun y hy => hxs y (List.mem_cons_of_mem x hy)
+    have hstep := ih (min bl el) bh (min base x) (by omega) (by omega) ht
+    omega
 
 def Val.foldSetAC {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (op : ACOp) (s base : Val sizes A) (f : Val sizes A → Val sizes A) : Val sizes A := by
@@ -5786,7 +5820,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
               match checkExprSort groupIsInt atomPos varSort (de :: env) elem with
               | some et =>
                   match op with
-                  | .intAdd | .intMul | .boolAnd | .boolOr =>
+                  | .intAdd | .intMul | .intMax | .intMin | .boolAnd | .boolOr =>
                       if sortNonIntKey groupIsInt bt && sortNonIntKey groupIsInt et then some .atom else none
                   | .setCup | .setCap =>
                       match sortSetElem bt, sortSetElem et with
@@ -5861,7 +5895,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | some (dm, rn) =>
               if sortNonIntKey groupIsInt rn then
                 match op with
-                | .intAdd | .intMul | .boolAnd | .boolOr =>
+                | .intAdd | .intMul | .intMax | .intMin | .boolAnd | .boolOr =>
                     if sortNonIntKey groupIsInt baset && sortNonIntKey groupIsInt dm then some .atom else none
                 | .setCup | .setCap =>
                     match sortSetElem baset, sortSetElem dm with

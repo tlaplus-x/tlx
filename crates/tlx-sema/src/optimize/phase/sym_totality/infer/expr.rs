@@ -194,6 +194,7 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         let elem = self.infer_expr(expr, in_prime, vars, &local_env, steps);
+        let card = tighten_card(card, shape_universe_size(&elem, self.groups)).filter(|&v| v <= MAX_I32_U32);
         Shape::Set { elem: Box::new(elem), finite, max_card: card }
     }
 
@@ -761,6 +762,13 @@ impl<'a> TotalityChecker<'a> {
                     Shape::Int(super::super::folds::ac_int_fold_bounds(ac, *b_bounds, *e_bounds, c))
                 }
                 (Shape::Int(_), Shape::Int(_), _) => Shape::Int(None),
+                _ => Shape::Top,
+            },
+            AcOpKind::IntMax | AcOpKind::IntMin => match (base, elem) {
+                (Shape::Int(Some(b_bounds)), Shape::Int(Some(e_bounds))) => {
+                    Shape::Int(super::super::folds::ac_int_fold_bounds(ac, *b_bounds, *e_bounds, 1))
+                }
+                (Shape::Int(_), Shape::Int(_)) => Shape::Int(None),
                 _ => Shape::Top,
             },
             AcOpKind::SetCup => match (base, elem) {
