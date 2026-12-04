@@ -586,8 +586,8 @@ fn not_applicable(model: &InterpModel, an: &Analysis) -> Option<String> {
 }
 
 /// Like [`not_applicable`]; `allow_declared` permits a declared `.cfg`
-/// `SYMMETRY` when the caller certifies a superset of it instead of keeping
-/// the declaration verbatim.
+/// `SYMMETRY` when the caller certifies it (alone or as a superset) instead of
+/// keeping the declaration uncertified.
 fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool) -> Option<String> {
     if !allow_declared && (!model.symmetry_maps().is_empty() || model.ip.cfg.symmetry.is_some()) {
         return Some("the cfg declares a SYMMETRY".into());
@@ -595,12 +595,14 @@ fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool)
     if model.has_view() && !model.has_automatic_projection() {
         // A declared tuple `VIEW` that is a permutation of the state variables
         // is a bijection on states, and one that omits variables composes with
-        // certified erasure; both are certified below. Any other view, and any
-        // view under a declared verbatim `SYMMETRY`, keeps the original search.
+        // certified erasure; both are certified below. Under a declared `.cfg`
+        // `SYMMETRY`, only a full-retention bijective tuple `VIEW` is eligible
+        // for certification; any other view keeps the original search.
         if model.ip.cfg.symmetry.is_some() {
-            return Some("the cfg has a VIEW".into());
-        }
-        if model.tuple_view_vars().is_none() {
+            if !model.view_retains_all() {
+                return Some("the cfg has a non-bijective VIEW".into());
+            }
+        } else if model.tuple_view_vars().is_none() {
             return Some("the cfg VIEW is not a tuple of distinct state variables".into());
         }
     }

@@ -250,10 +250,8 @@ Sym == Permutations(Actors)
             assert_eq!(run.stdout.contains("unobserved-state-projection"), !declared, "{tier}: {}", run.text());
             assert_eq!(run.stdout.contains("composed with symmetry Permutations(Actors)"), !declared, "{tier}: {}", run.text());
             let stats = std::fs::read_to_string(dir.join("stats.json")).unwrap();
-            assert_eq!(stats.contains(r#""name":"symmetry""#), !declared, "{stats}");
-            if !declared {
-                assert!(stats.contains(r#""proof":"generated-lean""#), "{stats}");
-            }
+            assert!(stats.contains(r#""name":"symmetry""#), "{stats}");
+            assert!(stats.contains(r#""proof":"generated-lean""#), "{stats}");
             assert_eq!(stats.contains(r#""name":"unobserved-state-projection""#), !declared, "{stats}");
         }
     }

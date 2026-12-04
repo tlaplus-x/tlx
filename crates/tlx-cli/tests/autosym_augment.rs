@@ -174,3 +174,202 @@ fn an_uncertifiable_superset_keeps_the_declared_group() {
         assert_eq!(distinct(&r.stdout), 128, "{tier}: {}", r.text());
     }
 }
+
+const ORDER_STATS_KEY: &str = "representative order (VIEW/SYMMETRY)";
+
+fn run_named(name: &str, src: &str, cfg: &str, args: &[&str], env: &[(&str, &str)]) -> (tlx_testkit::cli::Run, tlx_testkit::TempDir) {
+    let dir = tlx_testkit::TempDir::with_spec(name, src, cfg);
+    let run = tlx_testkit::tlx_default!()
+        .args(["check", &format!("{name}.tla")])
+        .args(args)
+        .env("TLX_PROOF_DIR", dir.join("proofs"))
+        .envs(env.iter().copied())
+        .dir(&dir)
+        .timeout(Duration::from_secs(120))
+        .run();
+    (run, dir)
+}
+
+#[test]
+fn default_mode_certifies_declared_only_single_and_multi_factor_without_order() {
+    let single_tla = r#"---- MODULE SingleDecl ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE pc
+Sym == Permutations(Server)
+Init == pc = [s \in Server |-> 0]
+Next == \E s \in Server : pc[s] < 2 /\ pc' = [pc EXCEPT ![s] = @ + 1]
+Inv == \A s \in Server : pc[s] <= 2
+====
+"#;
+    let single_cfg = "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let multi_tla = r#"---- MODULE MultiDecl ----
+EXTENDS TLC, Naturals
+CONSTANTS Replicas, Writes
+VARIABLES rep, wr
+Sym == Permutations(Replicas) \cup Permutations(Writes)
+Init == rep = [r \in Replicas |-> 0] /\ wr = [w \in Writes |-> 0]
+Next == \/ \E r \in Replicas : rep[r] < 2 /\ rep' = [rep EXCEPT ![r] = @ + 1] /\ UNCHANGED wr
+        \/ \E w \in Writes : wr[w] < 2 /\ wr' = [wr EXCEPT ![w] = @ + 1] /\ UNCHANGED rep
+Inv == (\A r \in Replicas : rep[r] <= 2) /\ (\A w \in Writes : wr[w] <= 2)
+====
+"#;
+    let multi_cfg =
+        "CONSTANTS\n  Replicas = {r1, r2}\n  Writes = {w1, w2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    for (name, tla, cfg, expect_opt) in [
+        ("SingleDecl", single_tla, single_cfg, "Optimizations: symmetry Permutations(Server) (certificate generated"),
+        ("MultiDecl", multi_tla, multi_cfg, "Optimizations: symmetry Permutations(Replicas) x Permutations(Writes) (certificate generated"),
+    ] {
+        for (tier, env) in
+            [("-interp", &[("TLX_SYMMETRY_PARANOID", "1")][..]), ("-compile", &[("TLX_PARANOID", "1"), ("TLX_SYMMETRY_PARANOID", "1")][..])]
+        {
+            let (one, _) = run_named(name, tla, cfg, &[tier, "-workers", "1", "-stats"], env);
+            let (four, _) = run_named(name, tla, cfg, &[tier, "-workers", "4", "-stats"], env);
+            assert_eq!(one.code, 0, "{name} {tier} 1w: {}", one.text());
+            assert_eq!(four.code, 0, "{name} {tier} 4w: {}", four.text());
+            assert!(four.stdout.contains(expect_opt), "{name} {tier} 4w: {}", four.text());
+            assert!(four.stdout.contains("Lean output:"), "{name} {tier} 4w: {}", four.text());
+            assert_eq!(distinct(&four.stdout), distinct(&one.stdout), "{name} {tier}");
+            assert!(!four.text().contains(ORDER_STATS_KEY), "{name} {tier} 4w must bypass Order:\n{}", four.text());
+
+            for mode in ["-tlc", "-noautosymmetry"] {
+                let (m, _) = run_named(name, tla, cfg, &[tier, mode, "-workers", "4", "-stats"], &[]);
+                assert_eq!(m.code, 0, "{name} {tier} {mode}: {}", m.text());
+                assert_eq!(distinct(&m.stdout), distinct(&one.stdout), "{name} {tier} {mode}");
+                assert!(m.text().contains(ORDER_STATS_KEY), "{name} {tier} {mode} must retain Order:\n{}", m.text());
+            }
+        }
+    }
+}
+
+#[test]
+fn declared_symmetry_with_bijective_tuple_view_certifies_and_bypasses_order() {
+    let tla = r#"---- MODULE BijDecl ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANT Server
+VARIABLES a, b
+vars == <<a, b>>
+Sym == Permutations(Server)
+NestedView == <<vars>>
+ReorderedView == <<b, a>>
+Init == a = [s \in Server |-> 0] /\ b = 0
+Next == \/ \E s \in Server : a[s] < 2 /\ a' = [a EXCEPT ![s] = @ + 1] /\ UNCHANGED b
+        \/ b < 1 /\ b' = 1 /\ UNCHANGED a
+Inv == b <= 1
+Bad == Cardinality({s \in Server : a[s] = 2}) < 2
+====
+"#;
+    for view in ["NestedView", "ReorderedView"] {
+        let ok_cfg = format!(
+            "CONSTANT Server = {{s1, s2, s3}}\nSYMMETRY Sym\nVIEW {view}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
+        );
+        let bad_cfg = format!(
+            "CONSTANT Server = {{s1, s2, s3}}\nSYMMETRY Sym\nVIEW {view}\nINIT Init\nNEXT Next\nINVARIANT Bad\nCHECK_DEADLOCK FALSE\n"
+        );
+
+        for (tier, env) in
+            [("-interp", &[("TLX_SYMMETRY_PARANOID", "1")][..]), ("-compile", &[("TLX_PARANOID", "1"), ("TLX_SYMMETRY_PARANOID", "1")][..])]
+        {
+            let (one, _) = run_named("BijDecl", tla, &ok_cfg, &[tier, "-workers", "1", "-stats"], env);
+            let (four, _) = run_named("BijDecl", tla, &ok_cfg, &[tier, "-workers", "4", "-stats"], env);
+            assert_eq!(one.code, 0, "{view} {tier} 1w: {}", one.text());
+            assert_eq!(four.code, 0, "{view} {tier} 4w: {}", four.text());
+            assert!(
+                four.stdout.contains("Optimizations: symmetry Permutations(Server) (certificate generated"),
+                "{view} {tier}: {}",
+                four.text()
+            );
+            assert_eq!(distinct(&four.stdout), distinct(&one.stdout), "{view} {tier}");
+            assert!(!four.text().contains(ORDER_STATS_KEY), "{view} {tier} 4w must bypass Order:\n{}", four.text());
+
+            // Counterexample lifts cleanly on 4w without Order.
+            let (bad, _) = run_named("BijDecl", tla, &bad_cfg, &[tier, "-workers", "4", "-stats"], env);
+            assert_eq!(bad.code, 12, "{view} {tier} bad: {}", bad.text());
+            assert!(bad.stdout.contains("Error: Invariant Bad is violated."), "{view} {tier} bad: {}", bad.text());
+            assert!(!bad.text().contains(ORDER_STATS_KEY), "{view} {tier} bad must bypass Order:\n{}", bad.text());
+
+            // `-tlc` retains Order.
+            let (tlc, _) = run_named("BijDecl", tla, &ok_cfg, &[tier, "-tlc", "-workers", "4", "-stats"], &[]);
+            assert_eq!(tlc.code, 0, "{view} {tier} -tlc: {}", tlc.text());
+            assert!(tlc.text().contains(ORDER_STATS_KEY), "{view} {tier} -tlc must retain Order:\n{}", tlc.text());
+        }
+    }
+}
+
+#[test]
+fn broken_declared_symmetry_mutations_keep_declared_search_and_order() {
+    let cases = [
+        (
+            "NegChoose",
+            r#"---- MODULE NegChoose ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE x
+Sym == Permutations(Server)
+Init == x \in Server
+Next == x' = CHOOSE s \in Server : TRUE
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "NegPinned",
+            r#"---- MODULE NegPinned ----
+EXTENDS TLC, Naturals
+CONSTANTS Server, s1
+VARIABLE x
+Sym == Permutations(Server)
+Init == x = s1
+Next == x' \in Server
+Inv == x \in Server
+====
+"#,
+            "CONSTANTS\n  Server = {s1, s2, s3}\n  s1 = s1\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "NegPrint",
+            r#"---- MODULE NegPrint ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE x
+Sym == Permutations(Server)
+Init == x \in Server
+Next == PrintT(x) /\ x' \in Server
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "NegOmitView",
+            r#"---- MODULE NegOmitView ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLES x, y
+Sym == Permutations(Server)
+View == <<x>>
+Init == x \in Server /\ y = 0
+Next == x' \in Server /\ y' = 1 - y
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nVIEW View\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+
+    for (name, tla, cfg) in cases {
+        let (tlc, _) = run_named(name, tla, cfg, &["-interp", "-tlc", "-workers", "1"], &[]);
+        assert_eq!(tlc.code, 0, "{name} -tlc: {}", tlc.text());
+        for tier in ["-interp", "-compile"] {
+            let (four, _) = run_named(name, tla, cfg, &[tier, "-workers", "4", "-stats"], &[]);
+            assert_eq!(four.code, 0, "{name} {tier}: {}", four.text());
+            assert!(four.stdout.contains("Optimizations: none applicable."), "{name} {tier}: {}", four.text());
+            assert!(!four.stdout.contains("certificate generated"), "{name} {tier}: {}", four.text());
+            assert!(four.text().contains(ORDER_STATS_KEY), "{name} {tier} must retain Order:\n{}", four.text());
+            assert_eq!(distinct(&four.stdout), distinct(&tlc.stdout), "{name} {tier} must keep declared search verbatim");
+        }
+    }
+}

@@ -745,26 +745,29 @@ Their refusal is recorded in the `auto symmetry` section of `-stats`.
 
 A declared `.cfg` `SYMMETRY` is used verbatim under `-tlc` and `-noautosymmetry`. In the
 default mode, when it factors as a disjoint product of full permutation groups over model
-values, tlx may add proven candidates the declaration does not move (for example
-`Key = {k1, k2, k3}` next to a declared `Permutations(TxId)`) and certifies the whole
-combined product with one connected Lean certificate; the `Optimizations:` line then names
-the enlarged group. A non-factorized declaration (a cyclic or custom subgroup), a product
-above the certificate bounds, a candidate overlapping the declaration, a specification
-outside the certificate subset (`ALIAS`, `_POSSIBLE`, `POSTCONDITION`, unsupported
-operations), or a failed certificate keeps the declared group unchanged; the reason is
-recorded under `-stats`. `-noautosymmetry` disables the enlargement. See
+values (with no `VIEW` or a full-retention bijective tuple `VIEW`), tlx certifies the
+declared group and may also add proven candidates the declaration does not move (for example
+`Key = {k1, k2, k3}` next to a declared `Permutations(TxId)`) under one connected Lean
+certificate; the `Optimizations:` line then names the certified group. A non-factorized
+declaration (a cyclic or custom subgroup), a product above the certificate bounds, a
+non-bijective `VIEW`, a state-dependent effect, a specification outside the certificate
+subset (`ALIAS`, `_POSSIBLE`, `POSTCONDITION`, unsupported operations), or a failed
+certificate keeps the declared group unchanged; the reason is recorded under `-stats`.
+`-noautosymmetry` disables automatic certification and enlargement. See
 [reductions.md](reductions.md) section 2.6.
 
 A declared `VIEW` does not by itself disable the group when it is a (possibly nested) tuple of
 distinct state variables, including zero-arity variable-group definitions such as
 `View == <<serverVars, logVars>>` (a group assigned a `.cfg` value is refused). In the default mode
 a full-retention tuple is a bijection on states, so
-the plain symmetry certificate covers it and the fingerprint stays TLC's `VIEW` of the least orbit
-state; a tuple that omits variables composes certified unobserved-variable erasure with the orbit
-quotient over the exact retained tuple, keyed by the orbit of the projected value. Computed or
-duplicated views, views whose omitted variables a guard, update, bound, or check reads, and views
-under a declared `SYMMETRY` keep their declared search; the refusal reason is recorded under
-`-stats`. Certified state projections under `-optimize` still decline a declared `VIEW`.
+the plain symmetry certificate covers it (including alongside a declared `SYMMETRY`) and the
+fingerprint stays TLC's `VIEW` of the least orbit state; a tuple that omits variables composes
+certified unobserved-variable erasure with the orbit quotient over the exact retained tuple
+(without a declared `SYMMETRY`), keyed by the orbit of the projected value. Computed or
+duplicated views, views whose omitted variables a guard, update, bound, or check reads, and
+non-bijective views under a declared `SYMMETRY` keep their declared search; the refusal reason
+is recorded under `-stats`. Certified state projections under `-optimize` still decline a
+declared `VIEW`.
 
 Every default-mode run names applied optimizations (message code 9100 under `-tool`)
 and records an `optimizations` array in JSON statistics. A certified symmetry is

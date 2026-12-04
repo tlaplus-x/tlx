@@ -620,3 +620,334 @@ fn tlc_get_config_breaks_str_candidates_but_allows_model_values_and_level() {
     let an_level = analysis_with(body_level, cfg_level);
     assert!(an_level.sets.iter().find(|s| s.candidate.name == "Key").unwrap().full());
 }
+
+fn default_opts() -> autosym::ReductionOptions {
+    autosym::ReductionOptions::default()
+}
+
+fn tlc_opts() -> autosym::ReductionOptions {
+    autosym::ReductionOptions { tlc: true, ..autosym::ReductionOptions::default() }
+}
+
+const LEAN_SYM_THEOREMS: &[&str] =
+    &["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"];
+
+fn verify_model_lean(label: &str, model: &InterpModel, group: &str) {
+    assert!(model.projection_certificate().is_some(), "{label}: missing Lean certificate");
+    let standalone = tlx_sema::optimize::projection_lean(
+        &model.ip.prog,
+        &model.ip.cfg,
+        Some("keyed-symmetry"),
+        &[group.to_string()],
+        model.view_expr(),
+        model.projection_certificate(),
+        model.ordered_projection(),
+        model.mathematical_counter_arithmetic(),
+    );
+    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, LEAN_SYM_THEOREMS);
+}
+
+#[test]
+fn declared_only_symmetry_certifies_and_verifies_lean() {
+    // 1. Single-factor declared SYMMETRY with zero extra candidates.
+    let single_src = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE pc
+Sym == Permutations(Server)
+Init == pc = [s \in Server |-> 0]
+Next == \E s \in Server : pc[s] < 2 /\ pc' = [pc EXCEPT ![s] = @ + 1]
+Inv == \A s \in Server : pc[s] <= 2
+====
+"#;
+    let single_cfg = "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut single = try_load_with(single_src, single_cfg).unwrap();
+    assert!(single.needs_representative_order(), "uncertified declared SYMMETRY starts conservative");
+    let out = autosym::apply_reductions(&mut single, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(applied), .. } = out.kind else {
+        panic!("expected declared SYMMETRY to certify: {out:?}");
+    };
+    assert_eq!(applied.group, "Permutations(Server)");
+    assert!(!single.needs_representative_order(), "certified declared SYMMETRY must bypass Order");
+    verify_model_lean("declared-single", &single, &applied.group);
+
+    // `-tlc` mode keeps needs_representative_order() == true and does not suggest Declared factors.
+    let mut single_tlc = try_load_with(single_src, single_cfg).unwrap();
+    single_tlc.compatibility = true;
+    let tlc_out = autosym::apply_reductions(&mut single_tlc, &tlc_opts()).unwrap();
+    assert!(matches!(tlc_out.kind, autosym::ReductionKind::Suggestion(None)));
+    assert!(single_tlc.needs_representative_order());
+
+    // 2. Multi-factor declared SYMMETRY with zero extra candidates.
+    let multi_src = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS Replicas, Writes
+VARIABLES rep, wr
+Sym == Permutations(Replicas) \cup Permutations(Writes)
+Init == rep = [r \in Replicas |-> 0] /\ wr = [w \in Writes |-> 0]
+Next == \/ \E r \in Replicas : rep[r] < 1 /\ rep' = [rep EXCEPT ![r] = 1] /\ UNCHANGED wr
+        \/ \E w \in Writes : wr[w] < 1 /\ wr' = [wr EXCEPT ![w] = 1] /\ UNCHANGED rep
+Inv == (\A r \in Replicas : rep[r] <= 1) /\ (\A w \in Writes : wr[w] <= 1)
+====
+"#;
+    let multi_cfg =
+        "CONSTANTS\n  Replicas = {r1, r2}\n  Writes = {w1, w2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut multi = try_load_with(multi_src, multi_cfg).unwrap();
+    let out = autosym::apply_reductions(&mut multi, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(applied), .. } = out.kind else {
+        panic!("expected multi-factor declared SYMMETRY to certify: {out:?}");
+    };
+    assert_eq!(applied.group, "Permutations(Replicas) x Permutations(Writes)");
+    assert!(!multi.needs_representative_order());
+    verify_model_lean("declared-multi", &multi, &applied.group);
+
+    // 3. Declared SYMMETRY + bijective tuple VIEW (nested `<<vars>>` and reordered `<<b, a>>`).
+    for (label, view_def) in [("declared-bij-nested", "vars == <<a, b>>\nView == <<vars>>"), ("declared-bij-reordered", "View == <<b, a>>")]
+    {
+        let view_src = format!(
+            "---- MODULE M ----\n\
+             EXTENDS TLC, Naturals\n\
+             CONSTANT Server\n\
+             VARIABLES a, b\n\
+             Sym == Permutations(Server)\n\
+             {view_def}\n\
+             Init == a = [s \\in Server |-> 0] /\\ b = 0\n\
+             Next == \\/ \\E s \\in Server : a[s] < 1 /\\ a' = [a EXCEPT ![s] = 1] /\\ UNCHANGED b\n\
+             \x20       \\/ b < 1 /\\ b' = 1 /\\ UNCHANGED a\n\
+             Inv == b <= 1\n\
+             ====\n"
+        );
+        let view_cfg = "CONSTANT Server = {s1, s2}\nSYMMETRY Sym\nVIEW View\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let mut m = try_load_with(&view_src, view_cfg).unwrap();
+        assert!(m.view_retains_all());
+        let out = autosym::apply_reductions(&mut m, &default_opts()).unwrap();
+        let autosym::ReductionKind::Applied { symmetry: Some(applied), .. } = out.kind else {
+            panic!("{label}: expected certification, got {out:?}");
+        };
+        assert!(!m.needs_representative_order(), "{label}: must bypass Order");
+        verify_model_lean(label, &m, &applied.group);
+
+        let mut m_tlc = try_load_with(&view_src, view_cfg).unwrap();
+        m_tlc.compatibility = true;
+        let _ = autosym::apply_reductions(&mut m_tlc, &tlc_opts()).unwrap();
+        assert!(m_tlc.needs_representative_order(), "{label}: -tlc must retain Order");
+    }
+}
+
+#[test]
+fn declared_symmetry_negative_soundness_mutations_fail_closed() {
+    let cases = [
+        (
+            "choose-breaks",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE x
+Sym == Permutations(Server)
+Init == x \in Server
+Next == x' = CHOOSE s \in Server : TRUE
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "init-choose-breaks",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE pc
+Sym == Permutations(Server)
+Init == pc = [p \in Server |-> IF p = (CHOOSE s \in Server : TRUE) THEN 1 ELSE 0]
+Next == \E p \in Server : pc[p] < 2 /\ pc' = [pc EXCEPT ![p] = @ + 1]
+Inv == \A p \in Server : pc[p] <= 2
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "pinned-atom",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS Server, s1
+VARIABLE x
+Sym == Permutations(Server)
+Init == x = s1
+Next == x' \in Server
+Inv == x \in Server
+====
+"#,
+            "CONSTANTS\n  Server = {s1, s2, s3}\n  s1 = s1\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "print-effect-all-declared",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLE x
+Sym == Permutations(Server)
+Init == x \in Server
+Next == PrintT(x) /\ x' \in Server
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "omitting-view",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLES x, y
+Sym == Permutations(Server)
+View == <<x>>
+Init == x \in Server /\ y = 0
+Next == x' \in Server /\ y' = 1 - y
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nVIEW View\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "computed-view",
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT Server
+VARIABLES x, y
+Sym == Permutations(Server)
+View == IF y = 0 THEN <<x, 0>> ELSE <<x, 1>>
+Init == x \in Server /\ y = 0
+Next == x' \in Server /\ y' = 1 - y
+Inv == x \in Server
+====
+"#,
+            "CONSTANT Server = {s1, s2, s3}\nSYMMETRY Sym\nVIEW View\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+
+    for (label, src, cfg) in cases {
+        let mut model = try_load_with(src, cfg).unwrap();
+        if label == "print-effect-all-declared" {
+            let an = autosym::analyze(&model);
+            assert!(!an.effects.is_empty(), "an.run must detect PrintT even when all candidates are Declared: {an:?}");
+        }
+        let out = autosym::apply_reductions(&mut model, &default_opts()).unwrap();
+        assert!(
+            matches!(out.kind, autosym::ReductionKind::Applied { symmetry: None, .. }),
+            "{label}: broken/unsupported declared SYMMETRY must not certify: {out:?}"
+        );
+        assert!(model.projection_certificate().is_none(), "{label}: must not emit a Lean certificate");
+        assert!(model.needs_representative_order(), "{label}: must keep needs_representative_order() == true");
+        assert!(model.symmetry_factors().is_some(), "{label}: must preserve declared SYMMETRY intact");
+    }
+}
+
+#[test]
+fn declared_symmetry_syntactic_perturbation_invariance() {
+    // 1. `Permutations(A) \cup Permutations(B)` vs `Permutations(B) \cup Permutations(A)`.
+    let make_two = |sym: &str| {
+        format!(
+            "---- MODULE M ----\n\
+             EXTENDS TLC, Naturals\n\
+             CONSTANTS A, B\n\
+             VARIABLES fa, fb\n\
+             Sym == {sym}\n\
+             Init == fa = [a \\in A |-> 0] /\\ fb = [b \\in B |-> 0]\n\
+             Next == \\/ \\E a \\in A : fa[a] < 1 /\\ fa' = [fa EXCEPT ![a] = 1] /\\ UNCHANGED fb\n\
+             \x20       \\/ \\E b \\in B : fb[b] < 1 /\\ fb' = [fb EXCEPT ![b] = 1] /\\ UNCHANGED fa\n\
+             Inv == TRUE\n\
+             ====\n"
+        )
+    };
+    let cfg2 = "CONSTANTS\n  A = {a1, a2}\n  B = {b1, b2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut m_ab = try_load_with(&make_two("Permutations(A) \\cup Permutations(B)"), cfg2).unwrap();
+    let mut m_ba = try_load_with(&make_two("Permutations(B) \\cup Permutations(A)"), cfg2).unwrap();
+    let out_ab = autosym::apply_reductions(&mut m_ab, &default_opts()).unwrap();
+    let out_ba = autosym::apply_reductions(&mut m_ba, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(g_ab), .. } = out_ab.kind else { panic!("{out_ab:?}") };
+    let autosym::ReductionKind::Applied { symmetry: Some(g_ba), .. } = out_ba.kind else { panic!("{out_ba:?}") };
+    assert_eq!(g_ab, g_ba, "factor union order must not change certified group");
+    assert!(!m_ab.needs_representative_order());
+    assert!(!m_ba.needs_representative_order());
+
+    // 2. 3-factor declared product (`Permutations(A) \cup Permutations(B) \cup Permutations(C)`).
+    let src3 = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS A, B, C
+VARIABLES fa, fb, fc
+Sym == Permutations(C) \cup Permutations(A) \cup Permutations(B)
+Init == fa = [a \in A |-> 0] /\ fb = [b \in B |-> 0] /\ fc = [c \in C |-> 0]
+Next == \/ \E a \in A : fa[a] < 1 /\ fa' = [fa EXCEPT ![a] = 1] /\ UNCHANGED <<fb, fc>>
+        \/ \E b \in B : fb[b] < 1 /\ fb' = [fb EXCEPT ![b] = 1] /\ UNCHANGED <<fa, fc>>
+        \/ \E c \in C : fc[c] < 1 /\ fc' = [fc EXCEPT ![c] = 1] /\ UNCHANGED <<fa, fb>>
+Inv == TRUE
+====
+"#;
+    let cfg3 = "CONSTANTS\n  A = {a1, a2}\n  B = {b1, b2}\n  C = {c1, c2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut m3 = try_load_with(src3, cfg3).unwrap();
+    let out3 = autosym::apply_reductions(&mut m3, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(g3), .. } = out3.kind else { panic!("{out3:?}") };
+    assert_eq!(g3.group, "Permutations(A) x Permutations(B) x Permutations(C)");
+    assert!(!m3.needs_representative_order());
+
+    // 3. `CONSTANT S = {a, b}` vs `CONSTANT S <- SDef`.
+    let val_src = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANT S
+VARIABLE pc
+Sym == Permutations(S)
+Init == pc = [s \in S |-> 0]
+Next == \E s \in S : pc[s] < 1 /\ pc' = [pc EXCEPT ![s] = 1]
+Inv == \A s \in S : pc[s] <= 1
+====
+"#;
+    let val_cfg = "CONSTANT S = {a, b}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut m_val = try_load_with(val_src, val_cfg).unwrap();
+    let out_val = autosym::apply_reductions(&mut m_val, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(g_val), .. } = out_val.kind else { panic!("{out_val:?}") };
+
+    let subst_src = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS S, a, b
+SDef == {a, b}
+VARIABLE pc
+Sym == Permutations(S)
+Init == pc = [s \in S |-> 0]
+Next == \E s \in S : pc[s] < 1 /\ pc' = [pc EXCEPT ![s] = 1]
+Inv == \A s \in S : pc[s] <= 1
+====
+"#;
+    let subst_cfg = "CONSTANTS\n  a = a\n  b = b\n  S <- SDef\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut m_subst = try_load_with(subst_src, subst_cfg).unwrap();
+    let out_subst = autosym::apply_reductions(&mut m_subst, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(g_subst), .. } = out_subst.kind else { panic!("{out_subst:?}") };
+    assert_eq!(g_val, g_subst);
+    assert!(!m_val.needs_representative_order());
+    assert!(!m_subst.needs_representative_order());
+    verify_model_lean("declared-subst", &m_subst, &g_subst.group);
+}
+
+#[test]
+fn declared_symmetry_certifies_alone_when_extra_candidate_exceeds_order_bound() {
+    // Declared Permutations(A) has order 2; extra Big has order 7! = 5040, so
+    // combined order 10080 > 5040 leaves `chosen` empty. Declared A still certifies.
+    let src = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS A, Big
+VARIABLES fa, fb
+Sym == Permutations(A)
+Init == fa = [a \in A |-> 0] /\ fb = [b \in Big |-> 0]
+Next == \/ \E a \in A : fa[a] < 1 /\ fa' = [fa EXCEPT ![a] = 1] /\ UNCHANGED fb
+        \/ \E b \in Big : fb[b] < 1 /\ fb' = [fb EXCEPT ![b] = 1] /\ UNCHANGED fa
+Inv == TRUE
+====
+"#;
+    let cfg = "CONSTANTS\n  A = {a1, a2}\n  Big = {b1, b2, b3, b4, b5, b6, b7}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut m = try_load_with(src, cfg).unwrap();
+    let out = autosym::apply_reductions(&mut m, &default_opts()).unwrap();
+    let autosym::ReductionKind::Applied { symmetry: Some(applied), .. } = out.kind else {
+        panic!("expected declared A to certify alone: {out:?}");
+    };
+    assert_eq!(applied.group, "Permutations(A)");
+    assert!(!m.needs_representative_order());
+}

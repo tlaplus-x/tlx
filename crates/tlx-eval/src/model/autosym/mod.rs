@@ -95,6 +95,10 @@ pub struct Analysis {
     /// The analysis gave up (the spec is too large for it): nothing is
     /// proven.
     pub incomplete: bool,
+    /// If the declared `.cfg` `SYMMETRY` factors failed static equivariance
+    /// checking (a breaker or pinned constant), the reason why they cannot be
+    /// certified.
+    pub(super) declared_broken: Option<String>,
     /// The candidates treated as proven by `force`.
     pub forced: Vec<String>,
     pub elapsed: Duration,
@@ -286,8 +290,11 @@ pub fn analyze(model: &InterpModel) -> Analysis {
     let ip = &model.ip;
     let cands = candidates(ip);
     let declared = declared_support(model);
-    // (At most 64 candidates are analyzed: one bit each.)
+    let declared_factors: Vec<Vec<SymAtom>> =
+        model.symmetry_factors().map_or_else(Vec::new, |fs| fs.into_iter().map(<[SymAtom]>::to_vec).collect());
+    // (At most 64 bits in `Mask`: non-declared candidates first, then declared factors.)
     let analyzed: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].elems.iter().all(|e| is_declared(e, &declared))).take(64).collect();
+    let check_declared = !declared_factors.is_empty() && analyzed.len() + declared_factors.len() <= 64;
     let mut masks: HashMap<SymAtom, Mask> = HashMap::new();
     let mut string_mask: Mask = 0;
     let mut int_mask: Mask = 0;
@@ -312,9 +319,17 @@ pub fn analyze(model: &InterpModel) -> Analysis {
             int_cands.push((bit_mask, int_set));
         }
     }
+    if check_declared {
+        for (offset, keys) in declared_factors.iter().enumerate() {
+            let bit_mask: Mask = 1 << (analyzed.len() + offset);
+            for &atom in keys {
+                *masks.entry(atom).or_default() |= bit_mask;
+            }
+        }
+    }
     let mask_of = |a: SymAtom| masks.get(&a).copied().unwrap_or(0);
     let mut an = analyze::Analyzer::new(ip, &mask_of, string_mask, int_mask, &int_cands);
-    if !analyzed.is_empty() && model.has_behavior {
+    if (!analyzed.is_empty() || model.ip.cfg.symmetry.is_some()) && model.has_behavior {
         // The declared `VIEW` shapes the reduced fingerprint, so its own
         // effects and (non-)equivariance are part of the reduction: a view that
         // reads run-time counters or breaks the group makes the orbit quotient
@@ -382,13 +397,41 @@ pub fn analyze(model: &InterpModel) -> Analysis {
             .collect();
         aut::deduce_subgroups(&non_full, &excluded, &an.atoms)
     };
+    let declared_broken = if declared_factors.is_empty() || !model.has_behavior {
+        None
+    } else if !check_declared {
+        Some("too many candidate sets to check the declared SYMMETRY".into())
+    } else if an.overflow {
+        Some("the analysis is incomplete".into())
+    } else {
+        declared_breaker(ip, &declared_factors, analyzed.len(), &an)
+    };
     let mut effects: Vec<String> = an.effects.iter().map(|e| format!("{} at {}", e.what, location(ip, e.span))).collect();
     effects.dedup();
-    Analysis { sets, subgroups, effects, incomplete: an.overflow, forced: Vec::new(), elapsed: started.elapsed() }
+    Analysis { sets, subgroups, effects, incomplete: an.overflow, declared_broken, forced: Vec::new(), elapsed: started.elapsed() }
 }
 
 fn is_declared(e: &Value, declared: &HashSet<SymAtom>) -> bool {
     SymAtom::from_any_value(e).is_some_and(|a| declared.contains(&a))
+}
+
+/// First static symmetry breaker or pinned constant atom that violates any
+/// declared `.cfg` `SYMMETRY` factor analyzed at bit offset `base_bit`.
+fn declared_breaker(ip: &Interp, factors: &[Vec<SymAtom>], base_bit: usize, an: &analyze::Analyzer<'_>) -> Option<String> {
+    for (offset, keys) in factors.iter().enumerate() {
+        let bit_mask: Mask = 1 << (base_bit + offset);
+        if let Some(b) = an.breakers.iter().find(|b| b.mask & bit_mask != 0) {
+            return Some(format!("the declared SYMMETRY is broken by {} at {}", b.what, location(ip, b.span)));
+        }
+        for pair in keys.windows(2) {
+            if let Some(at) = an.atoms.iter().find(|at| shape::fixed_by_with_layout(&at.value, &at.layout, pair[0], pair[1]) != Some(true))
+            {
+                let place = at.at.map_or_else(|| "the cfg".to_string(), |sp| location(ip, sp));
+                return Some(format!("the declared SYMMETRY is broken by pinned constant {} ({place})", at.name));
+            }
+        }
+    }
+    None
 }
 
 /// The classes of the elements of `c` that transpositions fixing every
