@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Render the Homebrew tap formula for a tlx release from its SHA256SUMS.
 
-This module is the single owner of the formula layout: the tracked
-``Formula/tlx.rb`` and the ``tlx.rb`` release asset are both produced by it from
-the digests of one published release, so the tracked copy cannot drift from the
-release it claims (DOC-04, HARNESS-01). ``--check`` compares a file with the
+This module is the single owner of the formula layout: both ``Formula/tlx.rb``
+in ``tlaplus-x/homebrew-tap`` and the ``tlx.rb`` release asset are produced by
+it from the digests of one published release, so the tap copy cannot drift from
+the release it claims (DOC-04, HARNESS-01). ``--check`` compares a file with the
 rendered text byte for byte.
 
 The parser is built and ``parse_args`` runs before any filesystem access so the
@@ -116,7 +116,7 @@ def parse_sha256sums(text, version):
 
 
 def parse_rendered_formula(text: str) -> tuple[str, dict[str, str]]:
-    """Extract ``(version, {target: sha256})`` from a rendered ``Formula/tlx.rb``.
+    """Extract ``(version, {target: sha256})`` from a ``tlaplus-x/homebrew-tap`` ``Formula/tlx.rb``.
 
     Refuses missing/duplicate version lines, mismatched archive versions,
     unknown or duplicate targets, missing targets, or malformed SHA-256 digests.

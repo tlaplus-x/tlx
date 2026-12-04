@@ -1,9 +1,9 @@
-"""The tracked Homebrew formula stays current with its owning renderer.
+"""Tests for the Homebrew tap formula renderer and parser.
 
 `scripts/render_homebrew_formula.py` owns the formula layout and the pinned
-release digests, so `Formula/tlx.rb` is checked against `--check` rather than
-hand-edited. Every refusal row drives the public entrypoint with a bad
-SHA256SUMS or version and confirms nothing is written (HARNESS-11).
+release digests published to `tlaplus-x/homebrew-tap`, and `--check` verifies
+rendered output byte for byte. Every refusal row drives the public entrypoint
+with a bad SHA256SUMS or version and confirms nothing is written (HARNESS-11).
 """
 
 import shutil
@@ -18,7 +18,6 @@ import tempdirs
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/render_homebrew_formula.py'
-FORMULA = ROOT / 'Formula/tlx.rb'
 
 #: Fixed golden test vectors for renderer unit and refusal tests (CODE-21).
 VERSION = '0.2.0'
@@ -44,7 +43,7 @@ def sums_text(digests=DIGESTS, version=VERSION):
 
 
 class HomebrewFormulaTests(unittest.TestCase):
-    """`render_homebrew_formula.py` and the generated `Formula/tlx.rb`."""
+    """`render_homebrew_formula.py` and the rendered Homebrew tap formula."""
 
     def setUp(self):
         self._directory = tempdirs.TemporaryDirectory(prefix='tlx-formula-', owner_root=ROOT)
@@ -67,32 +66,37 @@ class HomebrewFormulaTests(unittest.TestCase):
             '--version', VERSION, '--sha256sums', str(self.sums),
             '--output', str(self.output), *extra)
 
-    def test_tracked_formula_matches_renderer_for_release_digests(self):
-        tracked_version, tracked_digests = render_homebrew_formula.parse_rendered_formula(
-            FORMULA.read_text(encoding='utf-8')
+    def test_rendered_formula_round_trips_through_parser_and_check(self):
+        rendered_text = render_homebrew_formula.render_formula(
+            VERSION,
+            'tlaplus-x/tlx',
+            {release_name(target, VERSION): digest for target, digest in DIGESTS.items()},
         )
-        tracked_sums = self.root / 'TRACKED_SHA256SUMS'
-        tracked_sums.write_text(
-            sums_text(tracked_digests, version=tracked_version), encoding='utf-8'
+        self.output.write_text(rendered_text, encoding='utf-8')
+        parsed_version, parsed_digests = render_homebrew_formula.parse_rendered_formula(
+            self.output.read_text(encoding='utf-8')
+        )
+        self.assertEqual(parsed_version, VERSION)
+        self.assertEqual(parsed_digests, DIGESTS)
+
+        parsed_sums = self.root / 'PARSED_SHA256SUMS'
+        parsed_sums.write_text(
+            sums_text(parsed_digests, version=parsed_version), encoding='utf-8'
         )
         done = self.run_renderer(
-            '--version', f'v{tracked_version}', '--sha256sums', str(tracked_sums),
-            '--output', str(FORMULA), '--check')
+            '--version', f'v{parsed_version}', '--sha256sums', str(parsed_sums),
+            '--output', str(self.output), '--check')
         self.assertEqual(done.returncode, 0, done.stderr)
 
-    def test_renderer_reproduces_tracked_formula_byte_for_byte(self):
-        tracked_version, tracked_digests = render_homebrew_formula.parse_rendered_formula(
-            FORMULA.read_text(encoding='utf-8')
-        )
-        tracked_sums = self.root / 'TRACKED_SHA256SUMS'
-        tracked_sums.write_text(
-            sums_text(tracked_digests, version=tracked_version), encoding='utf-8'
-        )
-        done = self.run_renderer(
-            '--version', tracked_version, '--sha256sums', str(tracked_sums),
-            '--output', str(self.output))
+    def test_cli_reproduces_render_formula_byte_for_byte(self):
+        expected = render_homebrew_formula.render_formula(
+            VERSION,
+            'tlaplus-x/tlx',
+            {release_name(target, VERSION): digest for target, digest in DIGESTS.items()},
+        ).encode('utf-8')
+        done = self.render()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.output.read_bytes(), FORMULA.read_bytes())
+        self.assertEqual(self.output.read_bytes(), expected)
 
     def test_parse_rendered_formula_accepts_valid_versions_and_refuses_malformed(self):
         for ver, digests in (
@@ -159,12 +163,16 @@ class HomebrewFormulaTests(unittest.TestCase):
         ruby = shutil.which('ruby')
         if ruby is None:
             self.skipTest('ruby is not installed')
-        done = subprocess.run([ruby, '-c', str(FORMULA)], capture_output=True,
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        done = subprocess.run([ruby, '-c', str(self.output)], capture_output=True,
                               text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_check_fails_then_repair_passes(self):
-        self.output.write_bytes(FORMULA.read_bytes() + b'\n# stale copy\n')
+        initial = self.render()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        self.output.write_bytes(self.output.read_bytes() + b'\n# stale copy\n')
 
         stale = self.render('--check')
         self.assertEqual(stale.returncode, 1, stale.stderr)
