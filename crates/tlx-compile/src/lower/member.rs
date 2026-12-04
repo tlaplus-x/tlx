@@ -61,9 +61,9 @@ impl Lowerer<'_> {
     /// Membership of a lowered `x` (whose source, if given, may be lowered
     /// again into the element encoding) in a lowered set.
     pub(super) fn member_lowered(&mut self, x: Expr, src: Option<&hir::Expr>, set: Expr, env: &LEnv, st: &St) -> Expr {
-        // A constant set under bindings that are only evaluated for their
-        // errors (`x \in DOMAIN f[k]`, see `typed_domain`): the bindings
-        // around the membership in the constant.
+        // A constant set or dynamic interval under bindings (e.g.
+        // `x \in DOMAIN f[k]` or `LET s == p * k IN s .. (s + k - 1)`):
+        // evaluate `x` first, then the bindings, then membership.
         if matches!(&*set.kind, ExprKind::Let { .. }) {
             let mut binds = Vec::new();
             let mut body = set.clone();
@@ -71,10 +71,13 @@ impl Lowerer<'_> {
                 binds.push((*temp, value.clone()));
                 body = b.clone();
             }
-            if matches!(&*body.kind, ExprKind::Const(_)) {
+            if matches!(&*body.kind, ExprKind::Const(_))
+                || (!self.ip.is_builtin_overridden(B::DotDot) && matches!(&*body.kind, ExprKind::ValOp { op: B::DotDot, .. }))
+            {
+                let (xs, bind_x) = self.share(x);
                 binds.reverse();
-                let m = self.member_lowered(x, src, body, env, st);
-                return let_in(binds, m);
+                let m = self.member_lowered(xs, src, body, env, st);
+                return let_in(binds.into_iter().chain(bind_x), m);
             }
         }
         let set = self.set_operand(set);
@@ -118,18 +121,8 @@ impl Lowerer<'_> {
             }
             // x \in lo..hi with computed bounds.
             (_, ExprKind::ValOp { op: B::DotDot, args }) if !self.ip.is_builtin_overridden(B::DotDot) => {
-                match (self.as_int(xs.clone()), self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
-                    (Ok(xi), Ok(lo), Ok(hi)) => {
-                        // Evaluate both bounds even if the lower-bound test is false.
-                        let (xi, bx) = self.share(xi);
-                        let (lo, bl) = self.share(lo);
-                        let (hi, bh) = self.share(hi);
-                        let member = and(vec![
-                            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, xi.clone(), lo)),
-                            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, xi, hi)),
-                        ]);
-                        Some(let_in(bh.into_iter().chain(bl).chain(bx), member))
-                    }
+                match (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
+                    (Ok(lo), Ok(hi)) => self.member_dotdot_expr(&xs, lo, hi),
                     _ => None,
                 }
             }
@@ -326,12 +319,21 @@ impl Lowerer<'_> {
                 }
                 Some(let_in(binds.into_iter().rev(), or(parts)))
             }
-            H::FnSet { .. } | H::Builtin { op: B::Cup, .. } if self.const_value(&set, &senv).is_none() => {
+            H::FnSet { .. } if self.const_value(&set, &senv).is_none() => {
                 let xl = self.expr(x, xenv, st);
                 if xl.ty == Ty::Val {
                     return None;
                 }
                 Some(self.member_of(xl, &set, &senv, st))
+            }
+            H::Let { .. } | H::Builtin { op: B::DotDot | B::Cup | B::Cap | B::SetMinus, .. } if self.const_value(&set, &senv).is_none() => {
+                let mark = self.frame.snapshot();
+                let xl = self.expr(x, xenv, st);
+                if let Some(m) = self.member_decomposed_lowered(xl, &set, &senv, st) {
+                    return Some(m);
+                }
+                self.frame.restore(mark);
+                None
             }
             H::If { cond, then, els } => {
                 // x \in (IF c THEN A ELSE B): membership in the chosen set.
@@ -434,19 +436,21 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Membership of a lowered `x` in `set`, structurally for unions
-    /// (`x \in A \/ x \in B`, both evaluated as TLC evaluates both sets)
-    /// and function sets with a map `x`, else in the lowered set.
+    /// Membership of a lowered `x` in `set`, structurally for `LET`/intervals/
+    /// set binary operations (`\cup`, `\cap`, `\`) and function sets with a
+    /// map `x`, else in the lowered set.
     pub(super) fn member_of(&mut self, x: Expr, set: &hir::Expr, env: &LEnv, st: &St) -> Expr {
-        if let Some((s, senv)) = self.peel(set, env) {
+        if let Some((s, senv)) = self.peel_call(set, env) {
             match &*s.kind {
                 H::FnSet { domain, range } if self.map_parts(x.ty).is_some() => {
                     if let Some(m) = self.map_in_fn_set_hir(x.clone(), domain, range, &senv, st) {
                         return m;
                     }
                 }
-                H::Builtin { op: B::Cup, args } if !self.ip.is_builtin_overridden(B::Cup) && x.ty != Ty::Val => {
-                    if let Some(m) = self.member_cup(x.clone(), args, &senv, st) {
+                H::Let { .. } | H::Builtin { op: B::DotDot | B::Cup | B::Cap | B::SetMinus, .. }
+                    if x.ty != Ty::Val && self.const_value(&s, &senv).is_none() =>
+                {
+                    if let Some(m) = self.member_decomposed_lowered(x.clone(), &s, &senv, st) {
                         return m;
                     }
                 }
@@ -457,52 +461,181 @@ impl Lowerer<'_> {
         self.member_lowered(x, None, s, env, st)
     }
 
-    /// `x \in (A \cup B)` without building `A \cup B`, when both operands are
-    /// reducible sets whose elements are pairwise comparable with each other
-    /// and with `x` (so neither merging `A \cup B` nor testing `x \in A` and
-    /// `x \in B` can raise a comparability/type error).
-    fn member_cup(&mut self, x: Expr, args: &[hir::Expr], senv: &LEnv, st: &St) -> Option<Expr> {
-        let [a, b] = args else { return None };
-        let xs = match x.ty {
-            Ty::Enc(_) => self.shape_of(x.ty)?.clone(),
-            Ty::Int => Shape::Int { lo: 0, hi: 0 },
-            Ty::Bool => Shape::Bool,
-            Ty::Val => return None,
-        };
+    /// Lower `xs \in lo..hi` with `lo` and `hi` already converted to `Ty::Int`,
+    /// evaluating both bounds unconditionally (preserving TLC's interval bound
+    /// type/evaluation errors).
+    fn member_dotdot_expr(&mut self, xs: &Expr, lo: Expr, hi: Expr) -> Option<Expr> {
+        let untyped_mv = matches!(
+            self.shape_of(xs.ty),
+            Some(Shape::Atom(vs)) if vs.iter().all(|v| matches!(v, Value::ModelValue(m) if m.model_value_type().is_none()))
+        );
+        if untyped_mv {
+            let (_, bl) = self.share(lo);
+            let (_, bh) = self.share(hi);
+            return Some(let_in(bh.into_iter().chain(bl), bool_lit(false)));
+        }
+        if matches!(self.shape_of(xs.ty), Some(Shape::Union(_))) {
+            return None;
+        }
+        let xi = self.as_int(xs.clone()).ok()?;
+        let (xi, bx) = self.share(xi);
+        let (lo, bl) = self.share(lo);
+        let (hi, bh) = self.share(hi);
+        let member = and(vec![
+            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, xi.clone(), lo)),
+            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, xi, hi)),
+        ]);
+        Some(let_in(bh.into_iter().chain(bl).chain(bx), member))
+    }
+
+    /// Shape of a non-boxed expression `x`, if statically known.
+    fn value_shape_of(&self, x: &Expr) -> Option<Shape> {
+        match x.ty {
+            Ty::Enc(_) => self.shape_of(x.ty).cloned(),
+            Ty::Int => Some(Shape::Int { lo: i64::MIN, hi: i64::MAX }),
+            Ty::Bool => Some(Shape::Bool),
+            Ty::Val => match &*x.kind {
+                ExprKind::Const(v) => Some(Shape::of(v)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Decompose `x \in set` over `LET`, dynamic intervals `lo..hi`, `\cup`,
+    /// `\cap`, and `\` without materializing intermediate sets, preserving
+    /// strict operand evaluation, comparability errors, and `-maxSetSize`.
+    fn member_decomposed_lowered(&mut self, x: Expr, set: &hir::Expr, senv: &LEnv, st: &St) -> Option<Expr> {
+        if x.ty == Ty::Val {
+            return None;
+        }
+        let xs = self.value_shape_of(&x)?;
         let mark = self.frame.snapshot();
-        let (tx, bind) = self.share(x);
-        let la = self.expr(a, senv, st);
-        let lb = self.expr(b, senv, st);
-        // TLC builds the union eagerly: it appends at most `|A| + |B|` elements,
-        // so a sum that may exceed `-maxSetSize` must be reported by the
-        // interpreter's checked union, not by testing the operands apart.
-        let limit = tlx_value::limits::growth_limit();
-        let within = match (self.iter_bound(&la), self.iter_bound(&lb)) {
-            (Some(na), Some(nb)) => na as i64 + nb as i64 <= limit,
-            _ => false,
-        };
-        if !within {
-            self.frame.restore(mark);
+        let (tx, bind_x) = self.share(x);
+        match self.decompose_set_member(&tx, &xs, set, senv, st, 0) {
+            Some(plan) => Some(let_in(bind_x, plan.member)),
+            None => {
+                self.frame.restore(mark);
+                None
+            }
+        }
+    }
+
+    /// Recursive extensional membership decomposition for validated reducible
+    /// sets (`LET`, `lo..hi`, `\cup`, `\cap`, `\`, small `SetEnum`, constant
+    /// sets/intervals, and encoded `Shape::Set`).
+    fn decompose_set_member(
+        &mut self,
+        tx: &Expr,
+        xs: &Shape,
+        set: &hir::Expr,
+        senv: &LEnv,
+        st: &St,
+        depth: usize,
+    ) -> Option<SetMemberPlan> {
+        if depth > 8 || self.volatile_expr(set, senv) {
             return None;
         }
-        let Some((ea, eb)) = self.set_elem_shape(&la).zip(self.set_elem_shape(&lb)) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        if !typed::shapes_comparable(&ea, &eb)
-            || !typed::shapes_comparable(&ea, &ea)
-            || !typed::shapes_comparable(&eb, &eb)
-            || !typed::shapes_comparable(&xs, &ea)
-            || !typed::shapes_comparable(&xs, &eb)
-        {
-            self.frame.restore(mark);
+        if self.const_value(set, senv).is_none() {
+            let (p, penv) = self.peel_call(set, senv).unwrap_or_else(|| (set.clone(), senv.clone()));
+            match &*p.kind {
+                H::Let { defs, body } => {
+                    let (env2, lets) = self.let_temps(defs, body, &penv, st, Some(expr::SetMode::SetExt));
+                    let mut plan = self.decompose_set_member(tx, xs, body, &env2, st, depth + 1)?;
+                    plan.member = let_in(lets.into_iter().rev(), plan.member);
+                    return Some(plan);
+                }
+                H::Builtin { op: B::DotDot, args } if !self.ip.is_builtin_overridden(B::DotDot) && args.len() == 2 => {
+                    let lo_raw = self.expr(&args[0], &penv, st);
+                    let lo = self.as_int(lo_raw).ok()?;
+                    let hi_raw = self.expr(&args[1], &penv, st);
+                    let hi = self.as_int(hi_raw).ok()?;
+                    let range = self.interval_range(&lo, &hi);
+                    let max_card = range.and_then(|(a, b)| interval_span_of(a, b));
+                    let elem = match range {
+                        Some((a, b)) if a <= b => Shape::Int { lo: a, hi: b },
+                        _ => Shape::Int { lo: i64::MIN, hi: i64::MAX },
+                    };
+                    if !typed::shapes_comparable(xs, &elem) {
+                        return None;
+                    }
+                    let member = self.member_dotdot_expr(tx, lo, hi)?;
+                    return Some(SetMemberPlan { member, max_card, elem });
+                }
+                H::Builtin { op: op @ (B::Cup | B::Cap | B::SetMinus), args } if !self.ip.is_builtin_overridden(*op) && args.len() == 2 => {
+                    let pa = self.decompose_set_member(tx, xs, &args[0], &penv, st, depth + 1)?;
+                    let pb = self.decompose_set_member(tx, xs, &args[1], &penv, st, depth + 1)?;
+                    let raw_result = match op {
+                        B::Cup => pa.max_card.zip(pb.max_card).and_then(|(na, nb)| na.checked_add(nb)),
+                        B::Cap => pa.max_card.zip(pb.max_card).map(|(na, nb)| na.min(nb)),
+                        B::SetMinus => pa.max_card,
+                        _ => unreachable!(),
+                    };
+                    let max_card = checked_set_op_card(&[pa.max_card, pb.max_card], raw_result, None)?;
+                    if !typed::shapes_comparable(&pa.elem, &pb.elem)
+                        || !typed::shapes_comparable(&pa.elem, &pa.elem)
+                        || !typed::shapes_comparable(&pb.elem, &pb.elem)
+                        || !typed::shapes_comparable(xs, &pa.elem)
+                        || !typed::shapes_comparable(xs, &pb.elem)
+                    {
+                        return None;
+                    }
+                    let ta = self.temp(Ty::Bool);
+                    let tb = self.temp(Ty::Bool);
+                    let combined = match op {
+                        B::Cup => or(vec![temp_ref(Ty::Bool, ta), temp_ref(Ty::Bool, tb)]),
+                        B::Cap => and(vec![temp_ref(Ty::Bool, ta), temp_ref(Ty::Bool, tb)]),
+                        B::SetMinus => and(vec![temp_ref(Ty::Bool, ta), not(temp_ref(Ty::Bool, tb))]),
+                        _ => unreachable!(),
+                    };
+                    let member = let_in([(tb, pb.member), (ta, pa.member)], combined);
+                    let elem = match op {
+                        B::Cup if pa.elem != pb.elem => pa.elem.join(&pb.elem),
+                        _ => pa.elem,
+                    };
+                    return Some(SetMemberPlan { member, max_card: Some(max_card), elem });
+                }
+                H::SetEnum(es) if !es.is_empty() && es.len() <= 8 => {
+                    let mut binds = Vec::new();
+                    let mut parts = Vec::with_capacity(es.len());
+                    let mut elem = Shape::Never;
+                    for e in es {
+                        let y = self.expr(e, &penv, st);
+                        let ys = self.value_shape_of(&y)?;
+                        if !typed::shapes_comparable(xs, &ys) || !typed::shapes_comparable(&ys, &ys) {
+                            return None;
+                        }
+                        if elem != Shape::Never && !typed::shapes_comparable(&elem, &ys) {
+                            return None;
+                        }
+                        elem = elem.join(&ys);
+                        let (y, bind) = self.share(y);
+                        binds.extend(bind);
+                        let eq = to_bool(self.typed_eq(y, tx.clone()));
+                        if has_boxed_member(&eq) {
+                            return None;
+                        }
+                        parts.push(eq);
+                    }
+                    let member = let_in(binds.into_iter().rev(), or(parts));
+                    return Some(SetMemberPlan { member, max_card: Some(es.len()), elem });
+                }
+                _ => {}
+            }
+        }
+        let ls = self.expr(set, senv, st);
+        if ls.ty == Ty::Val && !matches!(&*ls.kind, ExprKind::Const(Value::Set(_) | Value::Interval(..))) {
             return None;
         }
-        let ma = to_bool(self.member_lowered(tx.clone(), None, la, senv, st));
-        let mb = to_bool(self.member_lowered(tx, None, lb, senv, st));
-        let ta = self.temp(Ty::Bool);
-        let tb = self.temp(Ty::Bool);
-        Some(let_in([(tb, mb), (ta, ma)].into_iter().chain(bind), or(vec![temp_ref(Ty::Bool, ta), temp_ref(Ty::Bool, tb)])))
+        let elem = self.set_elem_shape(&ls)?;
+        if !typed::shapes_comparable(xs, &elem) || !typed::shapes_comparable(&elem, &elem) {
+            return None;
+        }
+        let max_card = self.iter_bound(&ls);
+        let member = to_bool(self.member_lowered(tx.clone(), None, ls, senv, st));
+        if has_boxed_member(&member) {
+            return None;
+        }
+        Some(SetMemberPlan { member, max_card, elem })
     }
 
     /// `a = b` for expressions in different environments, with `a` evaluated
@@ -911,6 +1044,27 @@ impl Lowerer<'_> {
         let set = Expr::new(Ty::Enc(ssid), ExprKind::ConstWords(words.into()));
         Some(Expr::new(Ty::Bool, ExprKind::SortedMember { set, elem: x.clone(), elem_words: ew as u32 }))
     }
+}
+
+/// Result of decomposing `tx \in S` for a validated reducible set `S`.
+struct SetMemberPlan {
+    member: Expr,
+    max_card: Option<usize>,
+    elem: Shape,
+}
+
+/// Whether `e` still relies on a boxed `ValOp` membership/interval, boxed
+/// equality, or an interpreter fallback (`Interp`).
+fn has_boxed_member(e: &Expr) -> bool {
+    let mut found = match &*e.kind {
+        ExprKind::Interp { .. } | ExprKind::ValOp { op: B::In | B::DotDot, .. } => true,
+        ExprKind::Eq(a, _) => a.ty == Ty::Val,
+        _ => false,
+    };
+    if !found {
+        e.for_each_child(&mut |c| found |= has_boxed_member(c));
+    }
+    found
 }
 
 fn set_bit(mask: &mut [u64], r: u64) {

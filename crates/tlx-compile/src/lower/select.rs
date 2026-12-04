@@ -517,7 +517,7 @@ impl Lowerer<'_> {
         let mut cur = self.expr(base, env, st);
         if self.is_ref(cur.ty) {
             let Ty::Enc(rsid) = cur.ty else { unreachable!() };
-            if !updates.iter().all(|(_, val)| self.preserves_lazy_into(val, env, self.typing.shape(rsid), sets::EAGER_DEPTH)) {
+            if !updates.iter().all(|(_, val)| self.preserves_lazy_into(val, env, self.typing.shape(rsid), st)) {
                 return None;
             }
             return Some(self.ref_except(cur, updates, env, st));
@@ -634,7 +634,7 @@ impl Lowerer<'_> {
             // checking `preserves_lazy_into` so `@` (e.g. `@ \o append_records`)
             // sees the slot's encoding.
             let saved = self.at.replace(b);
-            let ok = self.preserves_lazy_into(val, env, self.typing.shape(bsid), sets::EAGER_DEPTH);
+            let ok = self.preserves_lazy_into(val, env, self.typing.shape(bsid), st);
             let out = if ok {
                 let v = self.expr_into(val, env, st, bsid);
                 Some(self.coerce_enc(v, bsid))
@@ -744,17 +744,23 @@ impl Lowerer<'_> {
     /// old value at the slot `key` selects.
     fn except_at(&mut self, b: Expr, key: Expr, keys: &[hir::ExceptKey], val: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         let Ty::Enc(bsid) = b.ty else { return None };
-        // A union key (e.g. `Int | Atom`) on an enumerated/dynamic `Fcn` may
-        // carry a non-integer value that TLC leaves unchanged rather than
-        // rejecting as a non-integral index; only `Tuple` / interval `Fcn`
-        // reject non-integers like `as_int` (`union_int`) does.
-        if matches!(self.shape_of(key.ty), Some(Shape::Union(_)))
-            && matches!(self.shape_of(b.ty), Some(Shape::Fcn { witness, .. }) if *witness != tlx_layout::FcnWitness::Interval)
-        {
-            return None;
-        }
         let (key, bind_k) = self.share(key);
-        let (sel, elem_sid) = self.select(&b, &key)?;
+        // A union key (e.g. `Int | Atom`) on an enumerated `Fcn` can be
+        // dispatched by arm tag when every arm is `eq_tlc`-comparable with
+        // every domain key (non-matching arms map to `-1`, leaving `b`
+        // unchanged). Dynamic witnesses still fall back because a runtime
+        // interval witness rejects non-integer keys; interval witnesses use
+        // `select` -> `as_int` (`union_int`), which rejects non-integers.
+        let (sel, elem_sid, bind_p) = match (self.shape_of(key.ty), self.shape_of(b.ty)) {
+            (Some(Shape::Union(_)), Some(Shape::Fcn { witness: tlx_layout::FcnWitness::Enumerated, .. })) => {
+                self.union_fcn_except_sel(&b, &key)?
+            }
+            (Some(Shape::Union(_)), Some(Shape::Fcn { witness: tlx_layout::FcnWitness::Dynamic, .. })) => return None,
+            _ => {
+                let (sel, elem_sid) = self.select(&b, &key)?;
+                (sel, elem_sid, None)
+            }
+        };
         // `ExceptIndex` with `IndexMap::Table` leaves `b` unchanged on `-1`:
         // only valid when every absent atom in `key`'s universe is admitted by
         // `b`'s witness without raising a TLC type/comparison error.
@@ -786,7 +792,59 @@ impl Lowerer<'_> {
             }
             Sel::Pos(pos, n, slot) => ExprKind::ExceptIndex { base: b, arg: pos, map: IndexMap::IntRange { lo: 0, n }, slot, value: v },
         };
-        Some(let_in(bind_k, Expr::new(Ty::Enc(bsid), k)))
+        Some(let_in(bind_p.into_iter().chain(bind_k), Expr::new(Ty::Enc(bsid), k)))
+    }
+
+    /// Resolve a `Shape::Union` key on an `Enumerated` `Shape::Fcn` into a
+    /// `Sel::Pos` position (`0..dom.len()` when in domain, `-1` when absent).
+    /// Returns `None` if any arm can hold a value incomparable with `dom`,
+    /// preserving TLC's comparison/type error.
+    fn union_fcn_except_sel(&mut self, b: &Expr, key: &Expr) -> Option<(Sel, ShapeId, Option<(Temp, Expr)>)> {
+        let Some(Shape::Union(arms)) = self.shape_of(key.ty).cloned() else { return None };
+        let Some(Shape::Fcn { dom, range, witness: tlx_layout::FcnWitness::Enumerated, .. }) = self.shape_of(b.ty).cloned() else {
+            return None;
+        };
+        if arms.iter().any(|a| matches!(a, Shape::Union(_))) {
+            return None;
+        }
+        if !arms.iter().all(|arm| dom.iter().all(|d| typed::comparable(arm, d))) {
+            return None;
+        }
+        let slot = SlotLayout::of(&range);
+        let rsid = self.sid(&range);
+        let mut arm_positions: Vec<(usize, Expr)> = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if dom.iter().all(|d| !arm.contains_semantic(d)) {
+                continue;
+            }
+            let asid = self.sid(arm);
+            let payload = Expr::new(Ty::Enc(asid), ExprKind::Slice { base: key.clone(), loc: FieldLoc::Words(1) });
+            let arm_pos = match self.select(b, &payload)?.0 {
+                Sel::Index(IndexMap::Table(table), _) => Expr::new(Ty::Int, ExprKind::Lookup { x: payload, table }),
+                Sel::Index(IndexMap::IntRange { lo, n }, _) => {
+                    let xi = self.as_int(payload).ok()?;
+                    let (xi, bi) = self.share(xi);
+                    let in_dom = and(vec![
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, xi.clone(), int_lit(lo))),
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Lt, xi.clone(), int_lit(lo.checked_add(i64::from(n))?))),
+                    ]);
+                    let off = Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Sub, xi, int_lit(lo)));
+                    let_in(bi, Expr::new(Ty::Int, ExprKind::If(in_dom, off, int_lit(-1))))
+                }
+                Sel::Pos(p, _, _) => p,
+                Sel::Loc(_) => return None,
+            };
+            arm_positions.push((i, arm_pos));
+        }
+        let mut pos = int_lit(-1);
+        if !arm_positions.is_empty() {
+            let tag = self.int_word(key.clone(), 0, arms.len() as i64 - 1);
+            for (i, arm_pos) in arm_positions.into_iter().rev() {
+                pos = Expr::new(Ty::Int, ExprKind::If(eq(tag.clone(), int_lit(i as i64)), arm_pos, pos));
+            }
+        }
+        let (pos, bind_p) = self.share(pos);
+        Some((Sel::Pos(pos, dom.len() as u32, slot), rsid, bind_p))
     }
 
     /// `[b EXCEPT ![k1]... = val]` on an encoded union `b` with function-like
@@ -1133,17 +1191,14 @@ impl Lowerer<'_> {
         let (la, lb) = if self.constructs(a, env) {
             let lb = self.expr(b, env, st);
             match lb.ty {
-                Ty::Enc(sid) if self.preserves_lazy_into(a, env, self.typing.shape(sid), sets::EAGER_DEPTH) => {
-                    (self.expr_into(a, env, st, sid), lb)
-                }
+                Ty::Enc(sid) if self.preserves_lazy_into(a, env, self.typing.shape(sid), st) => (self.expr_into(a, env, st, sid), lb),
                 _ => {
                     // `b` untyped on its own (e.g. a recursive operator whose
                     // result representation is not inferred): into `a`'s.
                     let la = self.expr(a, env, st);
                     match la.ty {
                         Ty::Enc(sid)
-                            if !matches!(&*lb.kind, ExprKind::Const(_))
-                                && self.preserves_lazy_into(b, env, self.typing.shape(sid), sets::EAGER_DEPTH) =>
+                            if !matches!(&*lb.kind, ExprKind::Const(_)) && self.preserves_lazy_into(b, env, self.typing.shape(sid), st) =>
                         {
                             let lb = self.expr_into(b, env, st, sid);
                             (la, lb)
@@ -1155,7 +1210,7 @@ impl Lowerer<'_> {
         } else {
             let la = self.expr(a, env, st);
             match la.ty {
-                Ty::Enc(sid) if self.preserves_lazy_into(b, env, self.typing.shape(sid), sets::EAGER_DEPTH) => {
+                Ty::Enc(sid) if self.preserves_lazy_into(b, env, self.typing.shape(sid), st) => {
                     let lb = self.expr_into(b, env, st, sid);
                     (la, lb)
                 }
@@ -1220,12 +1275,12 @@ impl Lowerer<'_> {
         let s = self.expr(s, env, st);
         if self.is_ref(s.ty) {
             let Ty::Enc(rsid) = s.ty else { unreachable!() };
-            if self.preserves_lazy_into(x, env, self.typing.shape(rsid), sets::EAGER_DEPTH) {
+            if self.preserves_lazy_into(x, env, self.typing.shape(rsid), st) {
                 let x = self.ref_expr(x, env, st);
                 return self.ref_op(crate::ir::RefOp::Append, vec![s, x]);
             }
         } else if let Some(Shape::Seq { elem, max_len }) = self.shape_of(s.ty).cloned() {
-            if self.preserves_lazy_into(x, env, &elem, sets::EAGER_DEPTH) {
+            if self.preserves_lazy_into(x, env, &elem, st) {
                 let esid = self.sid(&elem);
                 let slot = SlotLayout::of(&elem);
                 let x = self.expr_into(x, env, st, esid);

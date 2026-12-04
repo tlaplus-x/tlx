@@ -531,8 +531,31 @@ impl<'a> Lowerer<'a> {
             if words.len() == *count as usize {
                 self.temp_words.insert(t, words.clone());
             }
+        } else if ety == Ty::Int {
+            if let ExprKind::IntRange(lo, hi) = &*src.kind {
+                if let Some((a, b)) = self.interval_range(lo, hi) {
+                    if a <= b {
+                        self.temp_ranges.insert(t, (a, b));
+                    }
+                }
+            }
         }
         t
+    }
+
+    /// Static `(lo_min, hi_max)` bounds for `lo..hi`, when both endpoints have
+    /// known integer ranges.
+    pub(super) fn interval_range(&mut self, lo: &Expr, hi: &Expr) -> Option<(i64, i64)> {
+        let (a, _) = self.int_range(lo)?;
+        let (_, b) = self.int_range(hi)?;
+        Some((a, b))
+    }
+
+    /// Upper bound on the element count of `lo..hi`, when both endpoints have
+    /// known static ranges.
+    pub(super) fn interval_span(&mut self, lo: &Expr, hi: &Expr) -> Option<usize> {
+        let (a, b) = self.interval_range(lo, hi)?;
+        interval_span_of(a, b)
     }
 
     /// Record what is statically known about the value `x` bound to temp
@@ -748,6 +771,41 @@ fn same_simple(a: &Expr, b: &Expr) -> bool {
             (ExprKind::Slice { base: x, loc: i }, ExprKind::Slice { base: y, loc: j }) => i == j && same_simple(x, y),
             _ => false,
         }
+}
+
+/// Upper bound on the element count of an integer interval spanning
+/// `[lo_min, hi_max]`.
+pub(super) fn interval_span_of(lo_min: i64, hi_max: i64) -> Option<usize> {
+    if hi_max < lo_min {
+        return Some(0);
+    }
+    usize::try_from(hi_max as i128 - lo_min as i128 + 1).ok()
+}
+
+/// Validate that every operand cardinality enumerated by a set operation fits
+/// TLC's 32-bit `interval_len` limit (`<= i32::MAX`) and that the materialized
+/// result (using `tighter_result` when tighter than `result_card`) fits
+/// `-maxSetSize` (`growth_limit()`).
+pub(super) fn checked_set_op_card(
+    enumerated_operands: &[Option<usize>],
+    result_card: Option<usize>,
+    tighter_result: Option<usize>,
+) -> Option<usize> {
+    for &op_card in enumerated_operands {
+        if op_card? > i32::MAX as usize {
+            return None;
+        }
+    }
+    let card = match (result_card, tighter_result) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let limit = usize::try_from(tlx_value::limits::growth_limit()).ok()?;
+    if card > limit {
+        return None;
+    }
+    Some(card)
 }
 
 /// Conjunction, `TRUE` if empty.

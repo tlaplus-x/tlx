@@ -10,6 +10,7 @@ mod composition;
 mod const_set_shapes;
 mod dedup_and_reuse;
 mod encoded_order;
+mod except_primed_seq_intervals;
 mod except_union;
 mod exec_errors;
 mod exec_fast;
@@ -52,6 +53,7 @@ fn all_test_files_registered() {
         "const_set_shapes",
         "dedup_and_reuse",
         "encoded_order",
+        "except_primed_seq_intervals",
         "except_union",
         "exec_errors",
         "exec_fast",

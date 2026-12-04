@@ -712,7 +712,7 @@ impl Lowerer<'_> {
                 if total > ma as usize && total <= MAX_UNION_CARD {
                     let Some(Shape::Set { elem, .. }) = self.shape_of(a.ty).cloned() else { unreachable!() };
                     let wshape = Shape::Set { elem, max_card: total };
-                    if self.preserves_lazy_into(ha, env, &wshape, EAGER_DEPTH) && self.preserves_lazy_into(b, env, &wshape, EAGER_DEPTH) {
+                    if self.preserves_lazy_into(ha, env, &wshape, st) && self.preserves_lazy_into(b, env, &wshape, st) {
                         let wsid = self.sid(&wshape);
                         if let Some(x) = self.sorted_union_into(ha, b, env, st, wsid) {
                             return finish(self, x);
@@ -722,7 +722,7 @@ impl Lowerer<'_> {
             }
         }
         if let (Some((esid, ew, max_card)), H::SetEnum(es)) = (self.sorted_elem(a.ty), &*b.kind) {
-            if es.iter().all(|x| self.preserves_lazy_into(x, env, self.typing.shape(esid), EAGER_DEPTH)) {
+            if es.iter().all(|x| self.preserves_lazy_into(x, env, self.typing.shape(esid), st)) {
                 let ty = a.ty;
                 let mut out = a;
                 for x in es {
@@ -797,9 +797,7 @@ impl Lowerer<'_> {
         if prefer_b {
             let (_, ew, max_card) = b_sorted?;
             let Ty::Enc(sid) = lb.ty else { unreachable!() };
-            let ca = if self.constructs_eager_set(ha, env, EAGER_DEPTH)
-                && self.preserves_lazy_into(ha, env, self.typing.shape(sid), EAGER_DEPTH)
-            {
+            let ca = if self.constructs_eager_set(ha, env, EAGER_DEPTH) && self.preserves_lazy_into(ha, env, self.typing.shape(sid), st) {
                 let mark = self.frame.snapshot();
                 let built = self.expr_into(ha, env, st, sid);
                 if built.ty == Ty::Enc(sid) && is_native_coercion(&built) {
@@ -819,7 +817,7 @@ impl Lowerer<'_> {
         }
         let (_, ew, max_card) = a_sorted?;
         let Ty::Enc(sid) = a.ty else { unreachable!() };
-        let b = if b_eager_ctor && self.preserves_lazy_into(hb, env, self.typing.shape(sid), EAGER_DEPTH) {
+        let b = if b_eager_ctor && self.preserves_lazy_into(hb, env, self.typing.shape(sid), st) {
             self.expr_into(hb, env, st, sid)
         } else {
             lb.clone()
@@ -892,7 +890,7 @@ impl Lowerer<'_> {
             b_eager_ctor || matches!(self.shape_of(lb.ty), Some(Shape::Set { .. })) || matches!(&*lb.kind, ExprKind::Const(Value::Set(_)));
         if let (Some((_, ew, max_card)), true) = (self.sorted_elem(a.ty), b_enum) {
             let Ty::Enc(sid) = a.ty else { unreachable!() };
-            let b = if b_eager_ctor && self.preserves_lazy_into(b, env, self.typing.shape(sid), EAGER_DEPTH) {
+            let b = if b_eager_ctor && self.preserves_lazy_into(b, env, self.typing.shape(sid), st) {
                 self.expr_into(b, env, st, sid)
             } else {
                 lb
@@ -946,9 +944,7 @@ impl Lowerer<'_> {
     fn bitset_operand(&mut self, e: &hir::Expr, lb: Expr, aty: Ty, env: &LEnv, st: &St) -> Expr {
         match aty {
             Ty::Enc(sid)
-                if self.is_bitset(aty)
-                    && self.constructs(e, env)
-                    && self.preserves_lazy_into(e, env, self.typing.shape(sid), EAGER_DEPTH) =>
+                if self.is_bitset(aty) && self.constructs(e, env) && self.preserves_lazy_into(e, env, self.typing.shape(sid), st) =>
             {
                 self.expr_into(e, env, st, sid)
             }
