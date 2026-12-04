@@ -70,6 +70,8 @@ def remote_args(a, base):
         parts.append(f"--slice {a.slice}")
     if getattr(a, "isolate_cache", False):
         parts.append("--isolate-cache")
+    if getattr(a, "cold_cache", False):
+        parts.append("--cold-cache")
     if getattr(a, "with_tlc_companion", False):
         parts.append("--with-tlc-companion")
     if getattr(a, "deadline_min", None):
@@ -126,6 +128,11 @@ def track_history(directory, rev, base, slice_spec=""):
 
 
 def cmd_track(a):
+    cold_cache = getattr(a, "cold_cache", False)
+    if cold_cache and getattr(a, "isolate_cache", False):
+        sys.exit("track: --cold-cache and --isolate-cache are mutually exclusive")
+    if cold_cache and getattr(a, "with_tlc_companion", False):
+        sys.exit("track: --cold-cache cannot be combined with --with-tlc-companion")
     slice_spec = getattr(a, "slice", "") or ""
     if slice_spec:
         # The remote suite validates the shard too; syntax errors are cheapest

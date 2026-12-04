@@ -402,10 +402,14 @@ def main():
             bench_records.generate()
             print(f"migrated {len(records)} measurements; original records retained")
         elif a.check:
+            if a.ingest_standalone:
+                sys.exit("bench.py report: --ingest-standalone cannot be combined with --check")
             errors = bench_records.check()
             print("\n".join(errors) if errors else "performance report: 0 problems")
             return int(bool(errors))
         else:
+            for path in a.ingest_standalone:
+                bench_records.ingest(path, standalone=True)
             bench_records.generate(refresh=a.refresh_ages)
         return 0
     if a.smoke:

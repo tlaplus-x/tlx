@@ -545,7 +545,8 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
                      'instructions': scalar(raw.get('instructions', (raw.get('perf') or {}).get('instructions')))},
          'aggregation': raw.get('aggregation', 'median' if isinstance(wall, list) else 'single-or-legacy-scalar'),
          'samples': {'wall_s': wall if isinstance(wall, list) else [wall], 'cpu_s': cpu if isinstance(cpu, list) else [cpu]},
-         'configuration': {'args': args, 'variant': variant, 'cgroup_mib': raw.get('cgroup_mib'),
+         'configuration': {'args': args, 'variant': variant if variant is not None else raw.get('variant'),
+                           'cgroup_mib': raw.get('cgroup_mib'),
                            'env': raw.get('env', header.get('env')), 'hogs': header.get('hogs', 0)},
          'baseline': None, 'provenance': {'source': source, 'pointer': pointer, 'legacy': not bool(raw.get('content_digest'))}}
     # Preserve the producer's mode-contract check, including earlier samples
@@ -648,7 +649,7 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
     supplied, source_of = supplied_revision(header, effective_variant)
     if effective_variant and r['tool'] == 'tlx' and source.endswith('.json') and revision is None:
         r['revision'] = supplied
-    if variant in ('base', 'before'):
+    if variant in ('base', 'base-cold', 'before'):
         base_commit = header['base'].get('commit') if isinstance(header.get('base'), dict) else None
         if base_commit == 'unknown':
             base_commit = None
@@ -710,9 +711,11 @@ def validate(r):
     _fields(r['provenance'], PROVENANCE_FIELDS, 'provenance')
     if 'cache' in r['provenance']:
         cache = r['provenance']['cache']
-        if (not isinstance(cache, dict) or cache.get('mode') not in ('fresh-per-model', 'shared-batch', 'inherited')
-                or cache.get('initial_state') != ('empty' if cache['mode'] == 'fresh-per-model' else 'unknown')
-                or type(cache.get('warmup')) is not bool):
+        mode = cache.get('mode') if isinstance(cache, dict) else None
+        if (not isinstance(cache, dict) or mode not in ('cold-per-sample', 'fresh-per-model', 'shared-batch', 'inherited')
+                or cache.get('initial_state') != ('empty' if mode in ('cold-per-sample', 'fresh-per-model') else 'unknown')
+                or type(cache.get('warmup')) is not bool
+                or (mode == 'cold-per-sample' and cache.get('warmup') is not False)):
             raise ValueError('invalid cache provenance')
     if 'sample_spread' in r['provenance']:
         spread = r['provenance']['sample_spread']

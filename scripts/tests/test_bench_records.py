@@ -2260,5 +2260,130 @@ class TestStoreRootsTest(unittest.TestCase):
         self.assertEqual(sorted(set(offenders)), [], 'a store reader is rooted at the checkout, not at a fixture')
 
 
+class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
+    def setUp(self):
+        import tempdirs
+        self.tmp = tempdirs.TemporaryDirectory(prefix='tlx-test-cold-records-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'repo'
+        (self.root / 'bench' / 'records').mkdir(parents=True)
+        (self.root / 'bench' / 'tlc-baselines').mkdir(parents=True)
+        (self.root / 'docs').mkdir(parents=True)
+
+    def _pair(self, model='M/One', *, rev='abc1234', cold_rev='abc1234', digest='dig-1',
+              instance='SA5.4XLARGE32', cold_instance=None, cold_digest=None,
+              tlc_wall=10.0, warm_wall=1.0, cold_wall=2.0, workers=1, category=('corpus',)):
+        cold_instance = cold_instance or instance
+        cold_digest = cold_digest or digest
+        tlc_h = {'date': '2026-10-11', 'machine': f'x86_64, tencent {instance}',
+                 'tla2tools': {'revision': '1813307'}}
+        tc = normalize(tlc_h, {
+            'model': model, 'mode': 'tlc', 'workers': workers, 'wall_s': tlc_wall, 'cpu_s': tlc_wall,
+            'maxrss_mib': 200.0, 'result': 'success', 'distinct': 100, 'content_digest': digest,
+        }, 'bench/history/tlc.json', f'/tlc/{model}/{workers}')
+        tc['tool'] = 'tlc'
+        tc['revision'] = None
+
+        warm_h = {'commit': rev, 'date': '2026-11-28', 'machine': f'x86_64, tencent {instance}',
+                  'suite': True, 'repeat': 3, 'tla2tools': {'revision': '1813307'}}
+        warm = normalize(warm_h, {
+            'model': model, 'mode': 'default', 'workers': workers, 'walls': [warm_wall] * 3,
+            'cpu': [warm_wall] * 3, 'rss_mib': [20.0] * 3, 'result': 'success', 'distinct': 100,
+            'content_digest': digest,
+            'cache': {'mode': 'shared-batch', 'initial_state': 'unknown', 'warmup': True},
+        }, 'bench/history/warm.json', f'/runs/{model}/{workers}')
+        warm['category'] = list(category)
+        warm['baseline'] = tc['id']
+
+        cold_h = {'commit': cold_rev, 'date': '2026-11-29', 'machine': f'x86_64, tencent {cold_instance}',
+                  'suite': True, 'repeat': 3, 'tla2tools': {'revision': '1813307'}}
+        cold = normalize(cold_h, {
+            'model': model, 'mode': 'default', 'workers': workers, 'walls': [cold_wall] * 3,
+            'cpu': [cold_wall] * 3, 'rss_mib': [25.0] * 3, 'result': 'success', 'distinct': 100,
+            'content_digest': cold_digest, 'variant': 'cold',
+            'cache': {'mode': 'cold-per-sample', 'initial_state': 'empty', 'warmup': False},
+        }, 'bench/history/cold.json', f'/runs/{model}/{workers}')
+        cold['category'] = list(category)
+        cold['baseline'] = tc['id']
+        return tc, warm, cold
+
+    def test_zero_cold_records_render_byte_identical_to_warm_only(self):
+        tc, warm, _ = self._pair()
+        text = br.render([tc, warm], {'models': []})
+        self.assertNotIn('Cold wall s', text)
+        self.assertNotIn('TLC / cold', text)
+        self.assertNotIn('`default` (cold)', text)
+        self.assertNotIn('cold-per-sample', text)
+
+    def test_cold_summary_and_twin_columns_render_and_fail_closed_on_mismatch(self):
+        tc, warm, cold = self._pair(warm_wall=1.0, cold_wall=2.0, tlc_wall=10.0)
+        text = br.render([tc, warm, cold], {'models': []}, stale_after=20, ages={'abc1234': 0})
+        self.assertIn('corpus / SA5.4XLARGE32 / `default` (cold) / 1', text)
+        self.assertIn('| TLC / tlx | Cold wall s | TLC / cold | TLC / tlx RSS |', text)
+        self.assertIn('| 10.00× | 2.00 | 5.00× |', text)
+        self.assertIn(f'/ [cold](../{store.record_path(cold)})', text)
+
+        # Mismatched content_digest or instance.type must fail closed ('—') for the per-model twin.
+        for label, kw in (
+            ('digest mismatch', {'cold_digest': 'dig-other'}),
+            ('instance mismatch', {'cold_instance': 'OTHER.XLARGE'}),
+        ):
+            with self.subTest(case=label):
+                tc2, warm2, cold2 = self._pair(**kw)
+                text2 = br.render([tc2, warm2, cold2], {'models': []})
+                self.assertIn('| 10.00× | — | — |', text2)
+                self.assertNotIn(f'/ [cold](../{store.record_path(cold2)})', text2)
+
+    def test_standalone_ingest_survives_history_deletion_and_passes_source_check(self):
+        scratch = Path(self.tmp.name) / 'scratch-cold.json'
+        history = {
+            'suite': True, 'commit': 'abc1234', 'date': '2026-11-29 10:00:00',
+            'machine': 'x86_64, tencent SA5.4XLARGE32', 'repeat': 3,
+            'tla2tools': {'revision': '1813307'},
+            'runs': {
+                'small:M/One:default:1w': {
+                    'tool': 'tlx', 'model': 'M/One', 'mode': 'default', 'workers': 1,
+                    'walls': [2.0, 2.1, 2.2], 'cpu': [2.0, 2.1, 2.2], 'rss_mib': [30.0, 30.0, 30.0],
+                    'distinct': 100, 'generated': 200, 'depth': 5, 'result': 'success',
+                    'content_digest': 'dig-1', 'variant': 'cold',
+                    'cache': {'mode': 'cold-per-sample', 'initial_state': 'empty', 'warmup': False},
+                    'samples': [{'wall_s': 2.0, 'result': 'success', 'optimizations': []}] * 3,
+                    'warmups': [],
+                }
+            },
+            'base': {
+                'commit': 'def5678',
+                'runs': {
+                    'small:M/One:default:1w': {
+                        'tool': 'tlx', 'model': 'M/One', 'mode': 'default', 'workers': 1,
+                        'walls': [2.5, 2.6, 2.7], 'cpu': [2.5, 2.6, 2.7], 'rss_mib': [30.0, 30.0, 30.0],
+                        'distinct': 100, 'generated': 200, 'depth': 5, 'result': 'success',
+                        'content_digest': 'dig-1', 'variant': 'cold',
+                        'cache': {'mode': 'cold-per-sample', 'initial_state': 'empty', 'warmup': False},
+                    }
+                },
+            },
+        }
+        scratch.write_text(json.dumps(history))
+        (self.root / 'bench' / 'suite.json').write_text(json.dumps({'version': 1, 'models': []}))
+        (self.root / 'bench' / 'report-policy.json').write_text(
+            json.dumps({'schema_version': store.VERSION, 'stale_after_revisions': 20, 'ages': {}})
+        )
+
+        rs = ingest(scratch, root=self.root, standalone=True)
+        self.assertEqual(len(rs), 2)
+        variants = {r['configuration']['variant'] for r in rs}
+        self.assertEqual(variants, {'cold', 'base-cold'})
+        for r in rs:
+            self.assertEqual(r['provenance']['source'], store.record_path(r))
+            self.assertEqual(r['provenance']['pointer'], '/measurement')
+            self.assertIn('scratch-cold.json/', r['provenance']['measurement_source'])
+
+        # Delete the raw scratch history; standalone store records must still pass check(..., sources=True).
+        scratch.unlink()
+        br.generate(self.root)
+        self.assertEqual(br.check(self.root, sources=True), [])
+
+
 if __name__ == '__main__':
     unittest.main()
