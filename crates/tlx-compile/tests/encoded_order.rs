@@ -188,17 +188,161 @@ fn common_rank_key_vectors() {
 }
 
 #[test]
-fn heterogeneous_function_shapes_keep_the_boxed_comparison_policy() {
-    // D-31 compares function domains before values. A word/tag comparison
-    // cannot implement that for heterogeneous tuple/record/function arms.
+fn heterogeneous_function_shapes_policy_and_ranked_union() {
+    // Record vs Tuple arms are statically ordered by length then key kind
+    // (Int < Str), in non-identity tag order -> UNION_RANKED matches cmp_tlc.
     let record = Shape::Record(vec![(Sym::new("a"), Shape::Bool)].into());
     let tuple = Shape::Tuple(vec![Shape::Bool].into());
-    let mixed = Shape::Union(vec![record, tuple].into());
-    assert!(encoded_order::plan(&mixed).is_none());
+    let mixed = Shape::Union(vec![record.clone(), tuple].into());
+    let p = encoded_order::plan(&mixed).expect("Record+Tuple union has UNION_RANKED plan");
+    assert_eq!(p[encoded_order::schema::OPCODE], encoded_order::schema::UNION_RANKED);
     let a = Value::record(vec![(Sym::new("a"), Value::Bool(false))]);
     let b = Value::tuple(vec![Value::Bool(false)]);
+    let mut wa = vec![0; layout::words(&mixed)];
+    let mut wb = vec![0; layout::words(&mixed)];
+    layout::encode(&mixed, &a, &mut wa).unwrap();
+    layout::encode(&mixed, &b, &mut wb).unwrap();
     let ab = tlx_value::order::cmp_tlc(&a, &b).unwrap();
-    assert_eq!(ab, tlx_value::order::cmp_tlc(&b, &a).unwrap().reverse());
+    assert_eq!(encoded_order::compare(&p, &wa, &wb), ab);
+    assert_eq!(encoded_order::compare(&p, &wb, &wa), ab.reverse());
+
+    // Truly payload-dependent / incomparable unions stay boxed.
+    let fcn = Shape::Fcn {
+        dom: vec![Value::Int(1)].into(),
+        range: Box::new(Shape::Bool),
+        witness: tlx_layout::FcnWitness::Enumerated,
+        key_variants: std::sync::Arc::from([]),
+    };
+    assert!(encoded_order::plan(&Shape::Union(vec![record.clone(), fcn].into())).is_none());
+    let seq = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 2 };
+    assert!(encoded_order::plan(&Shape::Union(vec![record, seq].into())).is_none());
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let map = Shape::Map {
+        key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+        range: Box::new(Shape::Bool),
+        max_card: 2,
+        witness: tlx_layout::FcnWitness::Enumerated,
+    };
+    assert!(encoded_order::plan(&Shape::Union(vec![set, map].into())).is_none());
+}
+
+#[test]
+fn extended_opcodes_match_between_rust_and_c() {
+    let mut c = format!(
+        "#include <stdint.h>\n#include <string.h>\n#include <assert.h>\n{}\nint main(void) {{\n",
+        include_str!("../src/cgen/runtime.h")
+    );
+
+    let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65 };
+    let wide_vals = vec![
+        Value::set_from(vec![]).unwrap(),
+        Value::set_from(vec![Value::Int(0)]).unwrap(),
+        Value::set_from(vec![Value::Int(64)]).unwrap(),
+        Value::set_from(vec![Value::Int(0), Value::Int(64)]).unwrap(),
+        Value::set_from(vec![Value::Int(1), Value::Int(63)]).unwrap(),
+        Value::set_from(vec![Value::Int(63), Value::Int(64)]).unwrap(),
+    ];
+
+    let inner_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
+    let ranked_bitset = Shape::Set { elem: Box::new(inner_set.clone()), max_card: 3 };
+    let ranked_bitset_vals: Vec<Value> = (0..16u64).map(|r| layout::unrank(&ranked_bitset, r)).collect();
+
+    let big_int = Shape::Int { lo: 0, hi: 10000 };
+    let mut sset_fields = vec![(Sym::new("id"), big_int), (Sym::new("s"), inner_set.clone())];
+    sset_fields.sort_by_key(|f| f.0);
+    let sset_elem = Shape::Record(sset_fields.into());
+    let sorted_set = Shape::Set { elem: Box::new(sset_elem), max_card: 3 };
+    let mk_rec = |id: i64, xs: &[i64]| {
+        Value::record(vec![
+            (Sym::new("id"), Value::Int(id)),
+            (Sym::new("s"), Value::set_from(xs.iter().map(|&x| Value::Int(x)).collect()).unwrap()),
+        ])
+    };
+    let sorted_set_vals = vec![
+        Value::set_from(vec![]).unwrap(),
+        Value::set_from(vec![mk_rec(0, &[1, 3])]).unwrap(),
+        Value::set_from(vec![mk_rec(0, &[2])]).unwrap(),
+        Value::set_from(vec![mk_rec(0, &[1, 3]), mk_rec(0, &[2])]).unwrap(),
+        Value::set_from(vec![mk_rec(0, &[1, 2]), mk_rec(0, &[3])]).unwrap(),
+    ];
+
+    let mut ab_fields = vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)];
+    ab_fields.sort_by_key(|f| f.0);
+    let ranked_union = Shape::Union(
+        vec![
+            Shape::Record(ab_fields.into()),
+            Shape::Tuple(vec![inner_set.clone()].into()),
+            Shape::Record(vec![(Sym::new("a"), inner_set)].into()),
+        ]
+        .into(),
+    );
+    let ranked_union_vals: Vec<Value> =
+        (0..ranked_union.cardinality().unwrap().min(16)).map(|r| layout::unrank(&ranked_union, r)).collect();
+
+    let cases: Vec<(&str, Shape, u64, Vec<Value>)> = vec![
+        ("wide_set", wide, encoded_order::schema::SET, wide_vals),
+        ("bitset_ranked", ranked_bitset, encoded_order::schema::BITSET_RANKED, ranked_bitset_vals),
+        ("sorted_set", sorted_set, encoded_order::schema::SORTED_SET, sorted_set_vals),
+        ("union_ranked", ranked_union, encoded_order::schema::UNION_RANKED, ranked_union_vals),
+    ];
+
+    for (name, shape, expected_op, vals) in cases {
+        let p = encoded_order::plan(&shape).unwrap_or_else(|| panic!("missing plan for {name}"));
+        assert_eq!(p[encoded_order::schema::OPCODE], expected_op, "{name} opcode");
+        let checked = encoded_order::CheckedPlan::new_tree(&p, &shape).unwrap();
+        let w = checked.width();
+        let encs: Vec<Vec<u64>> = vals
+            .iter()
+            .map(|v| {
+                let mut buf = vec![0; w];
+                layout::encode(&shape, v, &mut buf).unwrap();
+                buf
+            })
+            .collect();
+        c.push_str("{\n");
+        array(&mut c, "p", &p);
+        for (i, a) in vals.iter().enumerate() {
+            for (j, b) in vals.iter().enumerate() {
+                let expected = tlx_value::order::cmp_tlc(a, b).unwrap();
+                assert_eq!(encoded_order::compare(&p, &encs[i], &encs[j]), expected, "{name}: {a} vs {b}");
+                c.push_str("{\n");
+                array(&mut c, "a", &encs[i]);
+                array(&mut c, "b", &encs[j]);
+                writeln!(c, "assert(tlx_order_compare(p, a, b) == {}); }}", expected as i8).unwrap();
+            }
+        }
+        let mut set = vec![encs.len() as u64];
+        for e in &encs {
+            set.extend_from_slice(e);
+        }
+        let mut out = vec![u64::MAX; encs.len()];
+        encoded_order::indices(&p, &set, &mut out);
+        array(&mut c, "s", &set);
+        array(&mut c, "out", &vec![u64::MAX; encs.len()]);
+        writeln!(c, "tlx_order_indices(p, s, out);").unwrap();
+        for (i, idx) in out.iter().enumerate() {
+            writeln!(c, "assert(out[{i}] == {idx});").unwrap();
+        }
+        c.push_str("}\n");
+    }
+    c.push_str("return 0; }\n");
+    run_c(&c);
+
+    // Validator rejection controls (`CODE-06`): corrupted rank table, duplicate
+    // bitset rank permutation, and mismatched SORTED_SET width must fail.
+    let rec = Shape::Record(vec![(Sym::new("a"), Shape::Bool)].into());
+    let tup = Shape::Tuple(vec![Shape::Bool].into());
+    let ru = Shape::Union(vec![rec, tup].into());
+    let mut bad_ru = encoded_order::plan(&ru).unwrap().to_vec();
+    bad_ru[encoded_order::schema::HEADER] = 0;
+    bad_ru[encoded_order::schema::HEADER + 1] = 1;
+    assert!(encoded_order::CheckedPlan::new_tree(&bad_ru, &ru).is_err());
+
+    let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let rb = Shape::Set { elem: Box::new(inner), max_card: 2 };
+    let mut bad_rb = encoded_order::plan(&rb).unwrap().to_vec();
+    bad_rb[encoded_order::schema::HEADER + 1] = bad_rb[encoded_order::schema::HEADER];
+    assert!(encoded_order::CheckedPlan::new_tree(&bad_rb, &rb).is_err());
 }
 
 /// A function of a fixed domain is a product of its range's slots in domain

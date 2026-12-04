@@ -16,6 +16,7 @@ use tlx_value::orbit_cmp::{
 };
 use tlx_value::{SymAtom, Value};
 
+use super::static_order::{atom_all_comparable, cmp_record_vs_len, cmp_static_union_arms};
 use super::{Kind, LayoutNode, MapLayout};
 
 /// Precomputed ordering invariants for a [`LayoutNode`].
@@ -224,6 +225,13 @@ impl LayoutNode {
     #[inline]
     pub fn is_raw_word_order(&self) -> bool {
         self.order.raw_word_order
+    }
+
+    /// Whether finite `unrank(0..card)` is strictly increasing in `cmp_tlc`
+    /// and every pair in the universe is TLC-comparable.
+    #[inline]
+    pub fn is_rank_in_tlc_order(&self) -> bool {
+        self.order.rank_in_tlc_order
     }
 
     /// Whether every valid pair of encodings of this node (including images
@@ -562,37 +570,9 @@ fn cmp_union(arms: &[LayoutNode], a: &[u64], b: &[u64]) -> Option<Ordering> {
     }
 }
 
-/// Static TLC order between two distinct union arms when the order depends
-/// solely on the arm kinds (shared by union classification and runtime
-/// cross-arm comparison).
-fn cmp_static_union_arms(a: &Kind, b: &Kind) -> Option<Ordering> {
-    match (a, b) {
-        (Kind::Atom(u), other) if all_untyped_model_values(u) && !is_atom_or_open(other) => Some(Ordering::Less),
-        (other, Kind::Atom(u)) if all_untyped_model_values(u) && !is_atom_or_open(other) => Some(Ordering::Greater),
-        (Kind::Record { fields: fa, .. }, Kind::Record { fields: fb, .. }) => {
-            let c = fa.len().cmp(&fb.len()).then_with(|| fa.iter().map(|f| f.0).cmp(fb.iter().map(|f| f.0)));
-            (c != Ordering::Equal).then_some(c)
-        }
-        (Kind::Tuple { elems: ta, .. }, Kind::Tuple { elems: tb, .. }) => (ta.len() != tb.len()).then(|| ta.len().cmp(&tb.len())),
-        (Kind::Record { fields: fa, .. }, Kind::Tuple { elems: tb, .. }) => Some(cmp_record_vs_len(fa.len(), tb.len())),
-        (Kind::Tuple { elems: ta, .. }, Kind::Record { fields: fb, .. }) => Some(cmp_record_vs_len(fb.len(), ta.len()).reverse()),
-        _ => None,
-    }
-}
-
-#[inline]
-fn cmp_record_vs_len(record_len: usize, tuple_len: usize) -> Ordering {
-    record_len.cmp(&tuple_len).then_with(|| if record_len == 0 { Ordering::Equal } else { Ordering::Greater })
-}
-
 #[inline]
 fn is_atom_or_open(kind: &Kind) -> bool {
     matches!(kind, Kind::Atom(_) | Kind::Dyn | Kind::Ref(_) | Kind::Union { .. })
-}
-
-#[inline]
-fn all_untyped_model_values(u: &[Value]) -> bool {
-    !u.is_empty() && u.iter().all(|v| matches!(v, Value::ModelValue(s) if s.model_value_type().is_none()))
 }
 
 #[inline]
@@ -687,34 +667,6 @@ fn fcn_dom_orbit_cmp_safe(dom: &[Value]) -> bool {
         }
     }
     !dom.iter().any(has_model_value)
-}
-
-/// Whether every pair of atoms in `u` (already sorted by `Value::cmp`) is
-/// comparable under `tlx_value::order::cmp_tlc` (so index order agrees with
-/// TLC order unconditionally).
-fn atom_all_comparable(u: &[Value]) -> bool {
-    let mut has_str = false;
-    let mut mv_type: Option<char> = None;
-    for v in u {
-        match v {
-            Value::Str(_) => {
-                has_str = true;
-                if mv_type.is_some() {
-                    return false;
-                }
-            }
-            Value::ModelValue(s) => {
-                if let Some(t) = s.model_value_type() {
-                    if has_str || mv_type.is_some_and(|prev| prev != t) {
-                        return false;
-                    }
-                    mv_type = Some(t);
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 /// Compare two equal-length bitsets in TLC set/domain order: cardinality

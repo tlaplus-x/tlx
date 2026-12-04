@@ -305,33 +305,6 @@ impl Lowerer<'_> {
         None
     }
 
-    /// A sorted-array set re-encoded into another capacity of the same element
-    /// shape: zero-padded when growing, length-checked prefix when shrinking.
-    fn sorted_set_coerce(&mut self, x: &Expr, sid: ShapeId) -> Option<Expr> {
-        let Ty::Enc(from) = x.ty else { return None };
-        let (Shape::Set { elem: e1, max_card: m1 }, Shape::Set { elem: e2, max_card: m2 }) =
-            (self.shape_of(Ty::Enc(from))?.clone(), self.shape_of(Ty::Enc(sid))?.clone())
-        else {
-            return None;
-        };
-        if e1 != e2 || self.is_bitset(x.ty) || self.is_bitset(Ty::Enc(sid)) {
-            return None;
-        }
-        if m2 >= m1 {
-            let pad = self.words(sid) as usize - self.words(from) as usize;
-            let mut parts = vec![x.clone()];
-            parts.extend(self.zero_pad(pad));
-            Some(Expr::new(Ty::Enc(sid), ExprKind::Concat(parts)))
-        } else {
-            let (xs, bind) = self.share(x.clone());
-            let len = self.int_word(xs.clone(), 0, m1 as i64);
-            let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, len, int_lit(m2 as i64)));
-            let prefix = Expr::new(Ty::Enc(sid), ExprKind::Slice { base: xs, loc: FieldLoc::Words(0) });
-            let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("set larger than the layout allows".into()));
-            Some(let_in(bind, Expr::new(Ty::Enc(sid), ExprKind::If(fits, prefix, fail))))
-        }
-    }
-
     /// A union value re-encoded into another union shape `sid`: each arm
     /// goes to the target arm of its kind (converted if the arm shapes
     /// differ; a value not fitting it is a runtime layout miss). When
@@ -637,7 +610,7 @@ impl Lowerer<'_> {
     }
 
     /// `n` zero words padding a `Concat` (none if `n` is 0).
-    fn zero_pad(&mut self, n: usize) -> Option<Expr> {
+    pub(super) fn zero_pad(&mut self, n: usize) -> Option<Expr> {
         if n == 0 {
             return None;
         }
