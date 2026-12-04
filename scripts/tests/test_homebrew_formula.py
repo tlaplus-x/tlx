@@ -13,16 +13,16 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import render_homebrew_formula
 import tempdirs
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/render_homebrew_formula.py'
 FORMULA = ROOT / 'Formula/tlx.rb'
 
+#: Fixed golden test vectors for renderer unit and refusal tests (CODE-21).
 VERSION = '0.2.0'
 TAG = 'v0.2.0'
-
-#: The digests of the published `v0.2.0` release archives.
 DIGESTS = {
     'aarch64-apple-darwin': 'c8b7c7cd8b0f795f211fb1181a6f57b7c8c748ec5b93c4d4e7f84a4c502a1e5a',
     'aarch64-unknown-linux-gnu': '8c4f4be4c1fbe95716c9c04974fe2d0707cccd9f942284774cb998a3aa3cc579',
@@ -68,15 +68,77 @@ class HomebrewFormulaTests(unittest.TestCase):
             '--output', str(self.output), *extra)
 
     def test_tracked_formula_matches_renderer_for_release_digests(self):
+        tracked_version, tracked_digests = render_homebrew_formula.parse_rendered_formula(
+            FORMULA.read_text(encoding='utf-8')
+        )
+        tracked_sums = self.root / 'TRACKED_SHA256SUMS'
+        tracked_sums.write_text(
+            sums_text(tracked_digests, version=tracked_version), encoding='utf-8'
+        )
         done = self.run_renderer(
-            '--version', TAG, '--sha256sums', str(self.sums),
+            '--version', f'v{tracked_version}', '--sha256sums', str(tracked_sums),
             '--output', str(FORMULA), '--check')
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_renderer_reproduces_tracked_formula_byte_for_byte(self):
-        done = self.render()
+        tracked_version, tracked_digests = render_homebrew_formula.parse_rendered_formula(
+            FORMULA.read_text(encoding='utf-8')
+        )
+        tracked_sums = self.root / 'TRACKED_SHA256SUMS'
+        tracked_sums.write_text(
+            sums_text(tracked_digests, version=tracked_version), encoding='utf-8'
+        )
+        done = self.run_renderer(
+            '--version', tracked_version, '--sha256sums', str(tracked_sums),
+            '--output', str(self.output))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.output.read_bytes(), FORMULA.read_bytes())
+
+    def test_parse_rendered_formula_accepts_valid_versions_and_refuses_malformed(self):
+        for ver, digests in (
+            (VERSION, DIGESTS),
+            ('0.2.1', {
+                'aarch64-apple-darwin': 'a' * 64,
+                'aarch64-unknown-linux-gnu': 'b' * 64,
+                'x86_64-unknown-linux-gnu': 'c' * 64,
+            }),
+        ):
+            with self.subTest(version=ver):
+                rendered = render_homebrew_formula.render_formula(
+                    ver,
+                    'tlaplus-x/tlx',
+                    {release_name(t, ver): d for t, d in digests.items()},
+                )
+                parsed_ver, parsed_digests = render_homebrew_formula.parse_rendered_formula(rendered)
+                self.assertEqual(parsed_ver, ver)
+                self.assertEqual(parsed_digests, digests)
+
+        valid_text = render_homebrew_formula.render_formula(
+            VERSION,
+            'tlaplus-x/tlx',
+            {release_name(t, VERSION): d for t, d in DIGESTS.items()},
+        )
+        with self.subTest(case='missing-version'):
+            no_ver = '\n'.join(
+                line for line in valid_text.splitlines() if 'version "' not in line
+            )
+            with self.assertRaises(ValueError):
+                render_homebrew_formula.parse_rendered_formula(no_ver)
+
+        with self.subTest(case='version-mismatch-in-url'):
+            mismatched = valid_text.replace('version "0.2.0"', 'version "0.2.1"')
+            with self.assertRaises(ValueError):
+                render_homebrew_formula.parse_rendered_formula(mismatched)
+
+        with self.subTest(case='missing-target'):
+            missing_target = valid_text.replace('aarch64-apple-darwin', 'unknown-target')
+            with self.assertRaises(ValueError):
+                render_homebrew_formula.parse_rendered_formula(missing_target)
+
+        with self.subTest(case='malformed-digest'):
+            bad_digest = valid_text.replace(DIGESTS['aarch64-apple-darwin'], 'not-a-hex-digest')
+            with self.assertRaises(ValueError):
+                render_homebrew_formula.parse_rendered_formula(bad_digest)
 
     def test_rendered_formula_declares_every_platform_and_pinned_digest(self):
         done = self.render()

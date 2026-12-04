@@ -41,6 +41,32 @@ def workspace_field(root_manifest: dict, cli_manifest: dict, field: str) -> str:
     return value
 
 
+def split_workflow_jobs(text: str) -> dict[str, str]:
+    """Slice ``.github/workflows/release.yml`` into per-job text blocks."""
+    jobs_start = text.index('\njobs:\n') + len('\njobs:\n')
+    jobs_text = text[jobs_start:]
+    matches = list(re.finditer(r'^  ([A-Za-z0-9_-]+):\n', jobs_text, re.MULTILINE))
+    sections: dict[str, str] = {}
+    for idx, match in enumerate(matches):
+        name = match.group(1)
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(jobs_text)
+        sections[name] = jobs_text[start:end]
+    return sections
+
+
+def parse_job_permissions(job_text: str) -> dict[str, str]:
+    """Return the job-level ``permissions:`` mapping for one workflow job."""
+    match = re.search(r'^    permissions:\n((?:      [^\n]+\n)+)', job_text, re.MULTILINE)
+    if match is None:
+        return {}
+    perms: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        key, value = line.strip().split(':', 1)
+        perms[key.strip()] = value.strip()
+    return perms
+
+
 class ReleaseBinariesContract(unittest.TestCase):
     """`crates/tlx-cli/Cargo.toml` binstall metadata and `.github/workflows/release.yml`."""
 
@@ -97,17 +123,34 @@ class ReleaseBinariesContract(unittest.TestCase):
     def test_workflow_security_and_release_idempotency(self):
         text = WORKFLOW.read_text(encoding='utf-8')
 
-        # Every action is pinned to a 40-hex commit SHA.
+        # Every action is pinned to a 40-hex commit SHA, including crates-io-auth-action.
         uses_refs = re.findall(r'uses:\s+([^\s#]+)', text)
-        self.assertGreaterEqual(len(uses_refs), 4)
+        self.assertGreaterEqual(len(uses_refs), 7)
         for ref in uses_refs:
             self.assertRegex(ref, r'^[^@]+@[0-9a-f]{40}$', f'unpinned action: {ref}')
+        self.assertIn(
+            'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9',
+            uses_refs,
+        )
 
-        # Least-privilege permissions: read at top level, write only in publish.
+        # Least-privilege permissions: read at top level, exact per-job scopes only.
         self.assertIn('\npermissions:\n  contents: read\n', text)
-        self.assertEqual(text.count('contents: write'), 1)
-        publish_section = text[text.index('\n  publish:'):]
-        self.assertIn('contents: write', publish_section)
+        jobs = split_workflow_jobs(text)
+        self.assertEqual(
+            set(jobs.keys()),
+            {'resolve', 'build', 'publish', 'publish-crates', 'homebrew-pr'},
+        )
+        self.assertEqual(parse_job_permissions(jobs['resolve']), {})
+        self.assertEqual(parse_job_permissions(jobs['build']), {})
+        self.assertEqual(parse_job_permissions(jobs['publish']), {'contents': 'write'})
+        self.assertEqual(
+            parse_job_permissions(jobs['publish-crates']),
+            {'contents': 'read', 'id-token': 'write'},
+        )
+        self.assertEqual(
+            parse_job_permissions(jobs['homebrew-pr']),
+            {'contents': 'write', 'pull-requests': 'write'},
+        )
 
         # Untrusted inputs are passed through env, never interpolated directly in run blocks.
         run_blocks = re.findall(r'run:\s*\|\n((?:[ \t]+.*\n|\n)+)', text)
@@ -124,7 +167,7 @@ class ReleaseBinariesContract(unittest.TestCase):
 
     def test_publish_stages_checksummed_installer_and_homebrew_formula(self):
         text = WORKFLOW.read_text(encoding='utf-8')
-        publish = text[text.index('\n  publish:'):]
+        publish = split_workflow_jobs(text)['publish']
 
         # The installer and its generator come from the resolved release commit,
         # checked out into a subdirectory so `dist/` survives.
@@ -187,6 +230,67 @@ class ReleaseBinariesContract(unittest.TestCase):
         bad = subprocess.run([sys.executable, '-c', script, head, '9.9.9'], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('does not match', bad.stderr)
+
+    def test_publish_crates_and_homebrew_pr_job_contracts(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        jobs = split_workflow_jobs(text)
+
+        publish = jobs['publish']
+        self.assertIn('name: release-homebrew', publish)
+        self.assertIn('dist/SHA256SUMS', publish)
+        self.assertIn('dist/tlx.rb', publish)
+        self.assertIn('retention-days: 7', publish)
+
+        crates_job = jobs['publish-crates']
+        self.assertIn('needs: [resolve, publish]', crates_job)
+        self.assertIn(
+            "if: needs.resolve.outputs.prerelease == 'false' && github.repository == 'tlaplus-x/tlx'",
+            crates_job,
+        )
+        preflight_idx = crates_job.index('python3 scripts/publish_crates.py --version "$VERSION" --dry-run')
+        auth_idx = crates_job.index('rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9')
+        publish_idx = crates_job.index('python3 scripts/publish_crates.py --version "$VERSION"\n')
+        self.assertLess(crates_job.index('cargo check --workspace --locked'), auth_idx)
+        self.assertLess(preflight_idx, auth_idx)
+        self.assertLess(auth_idx, publish_idx)
+        self.assertIn('CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}', crates_job)
+
+        homebrew_job = jobs['homebrew-pr']
+        self.assertIn('needs: [resolve, publish]', homebrew_job)
+        self.assertIn(
+            "if: needs.resolve.outputs.prerelease == 'false' && github.repository == 'tlaplus-x/tlx'",
+            homebrew_job,
+        )
+        self.assertIn('ref: refs/heads/main', homebrew_job)
+        self.assertIn('name: release-homebrew', homebrew_job)
+        self.assertIn('python3 scripts/render_homebrew_formula.py', homebrew_job)
+        self.assertIn('python3 -m unittest scripts/tests/test_homebrew_formula.py', homebrew_job)
+        self.assertIn('git diff --quiet -- Formula/tlx.rb', homebrew_job)
+        self.assertIn('branch="chore/homebrew-v${VERSION}"', homebrew_job)
+        self.assertIn('Allow GitHub Actions to create and approve pull requests', homebrew_job)
+
+    def test_homebrew_pr_version_guard_prevents_downgrade_and_allows_upgrade(self):
+        import subprocess
+        import sys
+        import textwrap
+
+        text = WORKFLOW.read_text(encoding='utf-8')
+        homebrew_job = split_workflow_jobs(text)['homebrew-pr']
+        match = re.search(r'python3 - "\$VERSION" <<\'PY\'\n(.*?)\n[ \t]+PY', homebrew_job, re.S)
+        self.assertIsNotNone(match)
+        script = textwrap.dedent(match.group(1))
+
+        downgrade = subprocess.run(
+            [sys.executable, '-c', script, '0.1.9'], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(downgrade.returncode, 0, downgrade.stdout + downgrade.stderr)
+        self.assertTrue(downgrade.stdout.strip().startswith('skip:'), downgrade.stdout)
+
+        upgrade = subprocess.run(
+            [sys.executable, '-c', script, '9.9.9'], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+        self.assertTrue(upgrade.stdout.strip().startswith('update:'), upgrade.stdout)
 
 
 if __name__ == '__main__':

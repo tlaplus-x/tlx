@@ -23,6 +23,16 @@ VERSION_RE = re.compile(r'^v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]
 REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 #: A lowercase SHA-256 digest, as ``sha256sum`` prints it and Homebrew consumes it.
 DIGEST_RE = re.compile(r'^[0-9a-f]{64}$')
+#: Formula ``version "..."`` declaration line.
+FORMULA_VERSION_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.MULTILINE)
+#: Adjacent ``url`` + ``sha256`` lines for one release archive in a rendered formula.
+FORMULA_SOURCE_RE = re.compile(
+    r'^\s*url\s+"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+    r'/releases/download/v(?P<tag_ver>[^/]+)/tlx-(?P<target>[A-Za-z0-9_-]+)'
+    r'-v(?P<file_ver>[^"]+)\.tar\.gz"\s*\n'
+    r'\s*sha256\s+"(?P<digest>[^"]+)"\s*$',
+    re.MULTILINE,
+)
 
 #: Release target -> (Homebrew platform, Homebrew CPU) for every published archive.
 ARCHIVES = (
@@ -103,6 +113,46 @@ def parse_sha256sums(text, version):
         if DIGEST_RE.match(digest) is None:
             raise ValueError(f'SHA256SUMS has a malformed digest for {name}: {digest!r}')
     return digests
+
+
+def parse_rendered_formula(text: str) -> tuple[str, dict[str, str]]:
+    """Extract ``(version, {target: sha256})`` from a rendered ``Formula/tlx.rb``.
+
+    Refuses missing/duplicate version lines, mismatched archive versions,
+    unknown or duplicate targets, missing targets, or malformed SHA-256 digests.
+    """
+    version_matches = FORMULA_VERSION_RE.findall(text)
+    if len(version_matches) != 1:
+        raise ValueError(
+            f'expected exactly 1 formula version line, found {len(version_matches)}'
+        )
+    version = normalize_version(version_matches[0])
+
+    expected_targets = {target for target, _, _ in ARCHIVES}
+    digests: dict[str, str] = {}
+    for match in FORMULA_SOURCE_RE.finditer(text):
+        target = match.group('target')
+        tag_ver = match.group('tag_ver')
+        file_ver = match.group('file_ver')
+        digest = match.group('digest')
+        if tag_ver != version or file_ver != version:
+            raise ValueError(
+                f'formula URL version mismatch for {target}: '
+                f'tag v{tag_ver} / file v{file_ver} != formula version {version}'
+            )
+        if target not in expected_targets:
+            raise ValueError(f'unexpected formula target {target!r}')
+        if target in digests:
+            raise ValueError(f'duplicate formula target {target!r}')
+        if DIGEST_RE.match(digest) is None:
+            raise ValueError(f'malformed formula sha256 for {target}: {digest!r}')
+        digests[target] = digest
+
+    missing = [target for target, _, _ in ARCHIVES if target not in digests]
+    if missing:
+        raise ValueError('formula missing target digest(s): ' + ', '.join(missing))
+
+    return version, digests
 
 
 def _source(lines, indent, target, base_url, digests, version):
