@@ -23,8 +23,36 @@ env:
   AWS_EC2_METADATA_DISABLED: "true"
 
 jobs:
+  changes:
+    name: Detect test scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust_fmt: ${{ steps.scope.outputs.rust_fmt }}
+      rust_clippy: ${{ steps.scope.outputs.rust_clippy }}
+      doc_examples: ${{ steps.scope.outputs.doc_examples }}
+      rust_test: ${{ steps.scope.outputs.rust_test }}
+      spectest: ${{ steps.scope.outputs.spectest }}
+      lean: ${{ steps.scope.outputs.lean }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/ci_scope.py \
+            --event "$EVENT_NAME" \
+            --base "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
   quality:
     name: Quality and Python tests
+    needs: [changes]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -44,8 +72,10 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Select the repository Rust toolchain
+        if: needs.changes.outputs.rust_fmt == 'true' || needs.changes.outputs.rust_clippy == 'true' || needs.changes.outputs.doc_examples == 'true'
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.rust_clippy == 'true' || needs.changes.outputs.doc_examples == 'true'
         with:
           shared-key: "quality-opt1"
       - name: Test dependencies
@@ -54,10 +84,13 @@ jobs:
           echo "TLX_JAVA=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
           bash scripts/fetch-deps.sh --tests-only
       - name: Rust formatting
+        if: needs.changes.outputs.rust_fmt == 'true'
         run: cargo fmt --all -- --check
       - name: Clippy
+        if: needs.changes.outputs.rust_clippy == 'true'
         run: cargo clippy --workspace --release --all-targets --locked -- -D warnings
-      - name: Build binary for Python tests and documentation examples
+      - name: Build binary for documentation examples
+        if: needs.changes.outputs.doc_examples == 'true'
         run: cargo build --profile test-release -p tlx --locked
       - name: Python driver tests
         run: |
@@ -81,16 +114,24 @@ jobs:
           sys.exit(1 if failed else 0)
           '
       - name: Public source and documentation checks
+        env:
+          DOC_EXAMPLES: ${{ needs.changes.outputs.doc_examples }}
         run: |
           python3 scripts/check_imports.py
           python3 scripts/knobs_check.py
           python3 scripts/dependency_check.py
-          python3 scripts/doccheck.py --require-examples
+          if [ "$DOC_EXAMPLES" = "true" ]; then
+            python3 scripts/doccheck.py --require-examples
+          else
+            python3 scripts/doccheck.py
+          fi
           python3 scripts/bench.py suite-check
           python3 scripts/bench.py report --check
 
   lean:
     name: Lean 4 certificates (${{ matrix.shard }}/4)
+    needs: [changes]
+    if: needs.changes.outputs.lean == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -144,6 +185,8 @@ jobs:
 
   rust-test:
     name: Rust tests (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.rust_test == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -193,6 +236,8 @@ jobs:
 
   spectest:
     name: Conformance (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.spectest == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -295,21 +340,45 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [quality, lean, rust-test, spectest]
+    needs: [changes, quality, lean, rust-test, spectest]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every job to pass
+      - name: Require every scheduled job to pass
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
           LEAN_RESULT: ${{ needs.lean.result }}
           RUST_TEST_RESULT: ${{ needs.rust-test.result }}
           SPECTEST_RESULT: ${{ needs.spectest.result }}
+          RUN_LEAN: ${{ needs.changes.outputs.lean }}
+          RUN_RUST_TEST: ${{ needs.changes.outputs.rust_test }}
+          RUN_SPECTEST: ${{ needs.changes.outputs.spectest }}
         run: |
+          check_job() {
+            name="$1"
+            required="$2"
+            result="$3"
+            if [ "$required" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "::error::$name was required and finished with result=$result"
+                return 1
+              fi
+            elif [ "$required" = "false" ]; then
+              if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+                echo "::error::$name was not required but finished with result=$result"
+                return 1
+              fi
+            else
+              echo "::error::invalid scope flag for $name: '$required'"
+              return 1
+            fi
+          }
+          test "$CHANGES_RESULT" = success
           test "$QUALITY_RESULT" = success
-          test "$LEAN_RESULT" = success
-          test "$RUST_TEST_RESULT" = success
-          test "$SPECTEST_RESULT" = success
+          check_job lean "$RUN_LEAN" "$LEAN_RESULT"
+          check_job rust-test "$RUN_RUST_TEST" "$RUST_TEST_RESULT"
+          check_job spectest "$RUN_SPECTEST" "$SPECTEST_RESULT"
       - name: Notify Multica on failure
         if: failure() && github.ref == 'refs/heads/main' && contains(needs.*.result, 'failure')
         run: |
