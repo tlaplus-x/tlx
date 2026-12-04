@@ -17,7 +17,13 @@ cloud-provider commands additionally need their SDKs, described in [cloud-verifi
 GitHub Actions runs on pushes to `main`, pull requests and manual dispatches. The `CI`
 summary check aggregates Linux x86_64, Linux arm64 and macOS arm64 Rust test and spec-conformance
 jobs, sharded Linux Lean 4 certificate verification jobs, and the Linux quality job (formatting,
-Clippy, Python driver tests, documentation and benchmark-report checks).
+Clippy, Python driver tests, documentation and benchmark-report checks). On pushes to `main` and
+manual dispatches, every job runs. On pull requests, a `changes` job runs `scripts/ci_scope.py`
+to classify the changed paths so the heavy `rust-test`, `spectest`, and `lean` matrices — as well
+as Rust formatting, Clippy, and `--require-examples` builds inside `quality` — run only when the
+PR touches paths that can affect them (failing closed to the full suite if the diff cannot be
+computed or if `ci.yml` / `scripts/ci_scope.py` itself changed). The `quality` job and the `CI`
+summary check always run, and `CI` enforces that every scheduled job succeeded.
 Actions are pinned by commit and run with read-only repository permissions. The workflow does not
 use cloud credentials or run performance benchmarks. Corpus-wide model-checking runs remain separate cloud jobs.
 The `main` branch accepts changes only through pull requests with a linear history; squash
