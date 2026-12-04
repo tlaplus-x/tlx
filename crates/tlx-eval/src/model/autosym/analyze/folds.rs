@@ -4,6 +4,7 @@
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
+use tlx_sema::optimize::{classify_ac_op_body, unwrap_tlc_eval};
 
 use super::super::shape::{self, Mask, OpVal, Sh, ALL};
 use super::{Analyzer, Arg, DEPTH};
@@ -81,21 +82,35 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Whether `o` is known to be commutative and associative: `+`, `*`,
-    /// `\cup`, `\cap`, `/\`, `\/`, or a two-parameter operator or LAMBDA
-    /// applying one of them to its parameters.
+    /// `max`, `min`, `\cup`, `\cap`, `/\`, `\/`, `(+)`, or a two-parameter
+    /// operator or LAMBDA applying one of them to its parameters.
     fn commutative(&self, o: &OpVal) -> bool {
+        self.commutative_depth(o, 0)
+    }
+
+    fn commutative_depth(&self, o: &OpVal, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
         let ca = |b: B| matches!(b, B::Plus | B::Mul | B::Cup | B::Cap | B::BagCup);
         let body_ok = |params: &[LocalId], body: &Expr| -> bool {
+            if classify_ac_op_body(params, body).is_some() {
+                return true;
+            }
             let [p, q] = params else { return false };
+            if p == q {
+                return false;
+            }
             let is_pq = |args: &[Expr]| match args {
-                [x, y] => {
-                    matches!((&*x.kind, &*y.kind), (ExprKind::Local(a), ExprKind::Local(b)) if (a == p && b == q) || (a == q && b == p))
-                }
+                [x, y] => matches!(
+                    (&*unwrap_tlc_eval(x).kind, &*unwrap_tlc_eval(y).kind),
+                    (ExprKind::Local(a), ExprKind::Local(b)) if (a == p && b == q) || (a == q && b == p)
+                ),
                 _ => false,
             };
-            match &*body.kind {
-                ExprKind::Builtin { op, args } => ca(*op) && is_pq(args),
-                ExprKind::And(es) | ExprKind::Or(es) => is_pq(es),
+            match &*unwrap_tlc_eval(body).kind {
+                ExprKind::Builtin { op: B::BagCup, args } => is_pq(args),
+                ExprKind::Apply { op: OpRef::Def(d), args } if is_pq(args) => self.commutative_depth(&OpVal::Def(*d), depth + 1),
                 _ => false,
             }
         };

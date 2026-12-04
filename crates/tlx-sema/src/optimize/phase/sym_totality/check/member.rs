@@ -32,8 +32,7 @@ impl<'a> TotalityChecker<'a> {
                     if !shape_self_comparable(&elem) || !shape_has_safe_set_cards(&elem, self.groups) {
                         return None;
                     }
-                    let bound = max_card
-                        .or_else(|| shape_universe_size(&elem, self.groups))
+                    let bound = tighten_card(max_card, shape_universe_size(&elem, self.groups))
                         .or_else(|| {
                             (self.allow_unbounded_seq_len
                                 && matches!(

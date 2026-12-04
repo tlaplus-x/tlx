@@ -32,7 +32,8 @@ use crate::{
     visit, Program,
 };
 
-pub(in crate::optimize::phase) use folds::{classify_ac_op, is_chooses_first_lambda, AcOpKind};
+pub(in crate::optimize::phase) use folds::{classify_ac_op, is_chooses_first_lambda};
+pub use folds::{classify_ac_op_body, match_rec_fold_let, AcOpKind, RecFoldStep};
 pub(in crate::optimize::phase) use helpers::{
     block_non_target, block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root,
 };
@@ -827,7 +828,11 @@ impl<'a> SymNormalizer<'a> {
             let sum_only = self.mode == NormMode::Choose;
             if let DefKind::Op(body) = &d.kind {
                 for (k, &s_local) in d.params.iter().enumerate() {
-                    if let Some(matched) = folds::match_rec_fold_body(self.program, id, s_local, Some((&d.params, k)), body, sum_only) {
+                    if let Some(matched) =
+                        folds::match_rec_fold_body(self.program, id, s_local, Some((&d.params, k)), body, sum_only, &|did| {
+                            self.overrides.replaces_body(did)
+                        })
+                    {
                         return self.expand_op_fold(id, k, s_local, &matched, args, env, op_env, cur_except, lex_at, span, depth);
                     }
                 }

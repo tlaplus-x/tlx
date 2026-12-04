@@ -642,7 +642,7 @@ impl<'a> TotalityChecker<'a> {
         if !shape_self_comparable(&res) || !shape_has_safe_set_cards(&res, self.groups) {
             return None;
         }
-        let card = card.or_else(|| shape_universe_size(&res, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
+        let card = tighten_card(card, shape_universe_size(&res, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
         Some(Shape::Set { elem: Box::new(res), finite: true, max_card: Some(card) })
     }
 

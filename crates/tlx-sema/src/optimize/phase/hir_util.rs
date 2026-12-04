@@ -69,7 +69,7 @@ pub(in crate::optimize::phase) fn collect_unchanged_excluding(
 }
 
 /// Strip any enclosing unary `TLCEval(...)` wrappers from `e`.
-pub(in crate::optimize::phase) fn unwrap_tlc_eval(mut e: &Expr) -> &Expr {
+pub fn unwrap_tlc_eval(mut e: &Expr) -> &Expr {
     while let ExprKind::Builtin { op: B::TLCEval, args } = &*e.kind {
         if args.len() == 1 {
             e = &args[0];
@@ -78,6 +78,62 @@ pub(in crate::optimize::phase) fn unwrap_tlc_eval(mut e: &Expr) -> &Expr {
         }
     }
     e
+}
+
+/// Binary integer extremum recognized from a conditional expression
+/// (`IF a >= b THEN a ELSE b` and its equivalent comparison/branch spellings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtremaKind {
+    Max,
+    Min,
+}
+
+fn expr_contains_volatile(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } if op.is_volatile() => true,
+        _ => {
+            let mut found = false;
+            visit::children(e, &mut |c| found |= expr_contains_volatile(c));
+            found
+        }
+    }
+}
+
+/// Classify a conditional `IF cond THEN then_br ELSE else_br` as binary integer
+/// `max(lhs, rhs)` or `min(lhs, rhs)` across all 8 comparison/branch spellings
+/// (stripping transparent `TLCEval` wrappers and optional unary `~` negations on
+/// `cond`), using alpha-equivalent structural equality on pure subexpressions.
+pub fn classify_extrema_ite<'a>(cond: &'a Expr, then_br: &'a Expr, else_br: &'a Expr) -> Option<(ExtremaKind, &'a Expr, &'a Expr)> {
+    let mut c = unwrap_tlc_eval(cond);
+    let mut negated = false;
+    while let ExprKind::Builtin { op: B::Not, args } = &*c.kind {
+        let [inner] = args.as_slice() else { return None };
+        negated = !negated;
+        c = unwrap_tlc_eval(inner);
+    }
+    let ExprKind::Builtin { op, args } = &*c.kind else { return None };
+    let [lhs, rhs] = args.as_slice() else { return None };
+    let is_ge_gt = match op {
+        B::Ge | B::Gt => !negated,
+        B::Le | B::Lt => negated,
+        _ => return None,
+    };
+    let lhs = unwrap_tlc_eval(lhs);
+    let rhs = unwrap_tlc_eval(rhs);
+    if expr_contains_volatile(lhs) || expr_contains_volatile(rhs) {
+        return None;
+    }
+    let then_br = unwrap_tlc_eval(then_br);
+    let else_br = unwrap_tlc_eval(else_br);
+    if expr_alpha_eq_strict_prime(then_br, lhs) && expr_alpha_eq_strict_prime(else_br, rhs) {
+        let kind = if is_ge_gt { ExtremaKind::Max } else { ExtremaKind::Min };
+        Some((kind, lhs, rhs))
+    } else if expr_alpha_eq_strict_prime(then_br, rhs) && expr_alpha_eq_strict_prime(else_br, lhs) {
+        let kind = if is_ge_gt { ExtremaKind::Min } else { ExtremaKind::Max };
+        Some((kind, lhs, rhs))
+    } else {
+        None
+    }
 }
 
 /// Whether `e` references any state variable accepted by `selected`.
@@ -265,12 +321,21 @@ pub(in crate::optimize::phase) fn expr_alpha_eq_with_locals(a: &Expr, b: &Expr, 
     expr_alpha_eq_primed(a, false, b, false, locals)
 }
 
+/// Alpha-equivalent structural equality on raw or normalized HIR expressions
+/// that treats `Prime` as a strict syntactic boundary (never distributing `'`
+/// across operator calls or operator parameters).
+fn expr_alpha_eq_strict_prime(a: &Expr, b: &Expr) -> bool {
+    let mut map = Vec::new();
+    let mut budget = 4096usize;
+    expr_alpha_eq_rec(a, false, b, false, false, &mut map, &mut budget)
+}
+
 /// Budgeted, bijective, prime-context-aware alpha-equivalent structural equality on HIR
 /// expressions (ignoring spans and transparent `TLCEval` wrappers).
 pub(in crate::optimize::phase) fn expr_alpha_eq_primed(a: &Expr, ap: bool, b: &Expr, bp: bool, locals: &[(LocalId, LocalId)]) -> bool {
     let mut map = locals.to_vec();
     let mut budget = 4096usize;
-    expr_alpha_eq_rec(a, ap, b, bp, &mut map, &mut budget)
+    expr_alpha_eq_rec(a, ap, b, bp, true, &mut map, &mut budget)
 }
 
 fn push_bound_vars_alpha(v1: &BoundVars, v2: &BoundVars, map: &mut Vec<(LocalId, LocalId)>) -> Option<usize> {
@@ -285,16 +350,32 @@ fn push_bound_vars_alpha(v1: &BoundVars, v2: &BoundVars, map: &mut Vec<(LocalId,
     }
 }
 
-fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(LocalId, LocalId)>, budget: &mut usize) -> bool {
+fn expr_alpha_eq_rec(
+    a: &Expr,
+    ap: bool,
+    b: &Expr,
+    bp: bool,
+    distribute_prime: bool,
+    map: &mut Vec<(LocalId, LocalId)>,
+    budget: &mut usize,
+) -> bool {
     if *budget == 0 {
         return false;
     }
     *budget -= 1;
     match (&*a.kind, &*b.kind) {
-        (ExprKind::Builtin { op: B::TLCEval, args }, _) if args.len() == 1 => expr_alpha_eq_rec(&args[0], ap, b, bp, map, budget),
-        (_, ExprKind::Builtin { op: B::TLCEval, args }) if args.len() == 1 => expr_alpha_eq_rec(a, ap, &args[0], bp, map, budget),
-        (ExprKind::Builtin { op: B::Prime, args: aa }, _) if !ap && aa.len() == 1 => expr_alpha_eq_rec(&aa[0], true, b, bp, map, budget),
-        (_, ExprKind::Builtin { op: B::Prime, args: ba }) if !bp && ba.len() == 1 => expr_alpha_eq_rec(a, ap, &ba[0], true, map, budget),
+        (ExprKind::Builtin { op: B::TLCEval, args }, _) if args.len() == 1 => {
+            expr_alpha_eq_rec(&args[0], ap, b, bp, distribute_prime, map, budget)
+        }
+        (_, ExprKind::Builtin { op: B::TLCEval, args }) if args.len() == 1 => {
+            expr_alpha_eq_rec(a, ap, &args[0], bp, distribute_prime, map, budget)
+        }
+        (ExprKind::Builtin { op: B::Prime, args: aa }, _) if distribute_prime && !ap && aa.len() == 1 => {
+            expr_alpha_eq_rec(&aa[0], true, b, bp, distribute_prime, map, budget)
+        }
+        (_, ExprKind::Builtin { op: B::Prime, args: ba }) if distribute_prime && !bp && ba.len() == 1 => {
+            expr_alpha_eq_rec(a, ap, &ba[0], true, distribute_prime, map, budget)
+        }
         (ExprKind::Var(v1), ExprKind::Var(v2)) => v1 == v2 && ap == bp,
         (ExprKind::Local(l1), ExprKind::Local(l2)) => {
             for &(x, y) in map.iter().rev() {
@@ -310,71 +391,85 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
         (ExprKind::Str(s1), ExprKind::Str(s2)) => s1 == s2,
         (ExprKind::Bool(b1), ExprKind::Bool(b2)) => b1 == b2,
         (ExprKind::CfgLiteral(v1), ExprKind::CfgLiteral(v2)) => v1 == v2,
-        (ExprKind::At, ExprKind::At) => true,
+        (ExprKind::At, ExprKind::At) => ap == bp,
         (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => {
-            f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, map, budget)
+            f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
         }
         (ExprKind::FnApp { func: f1, args: a1 }, ExprKind::FnApp { func: f2, args: a2 }) => {
             a1.len() == a2.len()
-                && expr_alpha_eq_rec(f1, ap, f2, bp, map, budget)
-                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, map, budget))
+                && expr_alpha_eq_rec(f1, ap, f2, bp, distribute_prime, map, budget)
+                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
         }
         (ExprKind::Tuple(a1), ExprKind::Tuple(a2))
         | (ExprKind::SetEnum(a1), ExprKind::SetEnum(a2))
         | (ExprKind::And(a1), ExprKind::And(a2))
         | (ExprKind::Or(a1), ExprKind::Or(a2)) => {
-            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, map, budget))
+            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
         }
         (ExprKind::Record(f1), ExprKind::Record(f2)) | (ExprKind::RecordSet(f1), ExprKind::RecordSet(f2)) => {
-            f1.len() == f2.len() && f1.iter().zip(f2).all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, map, budget))
+            f1.len() == f2.len()
+                && f1
+                    .iter()
+                    .zip(f2)
+                    .all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, distribute_prime, map, budget))
         }
         (ExprKind::FnSet { domain: d1, range: r1 }, ExprKind::FnSet { domain: d2, range: r2 }) => {
-            expr_alpha_eq_rec(d1, ap, d2, bp, map, budget) && expr_alpha_eq_rec(r1, ap, r2, bp, map, budget)
+            expr_alpha_eq_rec(d1, ap, d2, bp, distribute_prime, map, budget)
+                && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
         }
         (ExprKind::BoxAction { action: a1, sub: s1 }, ExprKind::BoxAction { action: a2, sub: s2 })
         | (ExprKind::AngleAction { action: a1, sub: s1 }, ExprKind::AngleAction { action: a2, sub: s2 }) => {
-            expr_alpha_eq_rec(a1, ap, a2, bp, map, budget) && expr_alpha_eq_rec(s1, ap, s2, bp, map, budget)
+            ap == bp
+                && expr_alpha_eq_rec(a1, ap, a2, bp, distribute_prime, map, budget)
+                && expr_alpha_eq_rec(s1, ap, s2, bp, distribute_prime, map, budget)
         }
         (ExprKind::If { cond: c1, then: t1, els: e1 }, ExprKind::If { cond: c2, then: t2, els: e2 }) => {
-            expr_alpha_eq_rec(c1, ap, c2, bp, map, budget)
-                && expr_alpha_eq_rec(t1, ap, t2, bp, map, budget)
-                && expr_alpha_eq_rec(e1, ap, e2, bp, map, budget)
+            expr_alpha_eq_rec(c1, ap, c2, bp, distribute_prime, map, budget)
+                && expr_alpha_eq_rec(t1, ap, t2, bp, distribute_prime, map, budget)
+                && expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget)
         }
         (ExprKind::Case { arms: a1, other: o1 }, ExprKind::Case { arms: a2, other: o2 }) => {
             a1.len() == a2.len()
                 && a1.iter().zip(a2).all(|((c1, v1), (c2, v2))| {
-                    expr_alpha_eq_rec(c1, ap, c2, bp, map, budget) && expr_alpha_eq_rec(v1, ap, v2, bp, map, budget)
+                    expr_alpha_eq_rec(c1, ap, c2, bp, distribute_prime, map, budget)
+                        && expr_alpha_eq_rec(v1, ap, v2, bp, distribute_prime, map, budget)
                 })
                 && match (o1, o2) {
-                    (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, map, budget),
+                    (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget),
                     (None, None) => true,
                     _ => false,
                 }
         }
         (ExprKind::Builtin { op: op1, args: a1 }, ExprKind::Builtin { op: op2, args: a2 }) => {
-            op1 == op2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, map, budget))
+            op1 == op2
+                && (!matches!(op1, B::Prime | B::Unchanged | B::Enabled) || ap == bp)
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
         }
         (ExprKind::Apply { op: op1, args: a1 }, ExprKind::Apply { op: op2, args: a2 }) => {
-            op1 == op2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, map, budget))
+            ap == bp
+                && op1 == op2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
         }
         (ExprKind::Lambda { params: p1, body: b1 }, ExprKind::Lambda { params: p2, body: b2 }) if p1.len() == p2.len() => {
             let saved = map.len();
             for (&x, &y) in p1.iter().zip(p2.iter()) {
                 map.push((x, y));
             }
-            let eq = expr_alpha_eq_rec(b1, ap, b2, bp, map, budget);
+            let eq = expr_alpha_eq_rec(b1, ap, b2, bp, distribute_prime, map, budget);
             map.truncate(saved);
             eq
         }
         (ExprKind::SetFilter { bound: b1, pred: p1 }, ExprKind::SetFilter { bound: b2, pred: p2 }) => {
-            if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, map, budget) {
+            if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget) {
                 return false;
             }
             let saved = map.len();
             if push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none() {
                 return false;
             }
-            let eq = expr_alpha_eq_rec(p1, ap, p2, bp, map, budget);
+            let eq = expr_alpha_eq_rec(p1, ap, p2, bp, distribute_prime, map, budget);
             map.truncate(saved);
             eq
         }
@@ -385,12 +480,14 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
             }
             let saved = map.len();
             for (b1, b2) in bs1.iter().zip(bs2.iter()) {
-                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, map, budget) || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none() {
+                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget)
+                    || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none()
+                {
                     map.truncate(saved);
                     return false;
                 }
             }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, map, budget);
+            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
             map.truncate(saved);
             eq
         }
@@ -399,18 +496,20 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
         {
             let saved = map.len();
             for (b1, b2) in bs1.iter().zip(bs2.iter()) {
-                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, map, budget) || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none() {
+                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget)
+                    || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none()
+                {
                     map.truncate(saved);
                     return false;
                 }
             }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, map, budget);
+            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
             map.truncate(saved);
             eq
         }
         (ExprKind::Choose { vars: v1, set: s1, body: e1 }, ExprKind::Choose { vars: v2, set: s2, body: e2 }) => {
             let sets_eq = match (s1, s2) {
-                (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, map, budget),
+                (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget),
                 (None, None) => true,
                 _ => false,
             };
@@ -421,23 +520,24 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &mut Vec<(Loca
             if push_bound_vars_alpha(v1, v2, map).is_none() {
                 return false;
             }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, map, budget);
+            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
             map.truncate(saved);
             eq
         }
         (ExprKind::Except { base: b1, updates: u1 }, ExprKind::Except { base: b2, updates: u2 }) => {
             u1.len() == u2.len()
-                && expr_alpha_eq_rec(b1, ap, b2, bp, map, budget)
+                && expr_alpha_eq_rec(b1, ap, b2, bp, distribute_prime, map, budget)
                 && u1.iter().zip(u2).all(|((p1, r1), (p2, r2))| {
                     p1.len() == p2.len()
                         && p1.iter().zip(p2).all(|(k1, k2)| match (k1, k2) {
                             (ExceptKey::Field(f1), ExceptKey::Field(f2)) => f1 == f2,
                             (ExceptKey::Index(x1), ExceptKey::Index(x2)) => {
-                                x1.len() == x2.len() && x1.iter().zip(x2).all(|(i1, i2)| expr_alpha_eq_rec(i1, ap, i2, bp, map, budget))
+                                x1.len() == x2.len()
+                                    && x1.iter().zip(x2).all(|(i1, i2)| expr_alpha_eq_rec(i1, ap, i2, bp, distribute_prime, map, budget))
                             }
                             _ => false,
                         })
-                        && expr_alpha_eq_rec(r1, ap, r2, bp, map, budget)
+                        && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
                 })
         }
         _ => false,
@@ -609,6 +709,35 @@ mod tests {
         assert!(expr_alpha_eq(&fn1, &fn2));
         assert!(!expr_alpha_eq(&local(1), &local(9)));
         assert!(expr_alpha_eq_with_locals(&local(1), &local(9), &[(LocalId(1), LocalId(9))]));
+    }
+
+    #[test]
+    fn prime_context_distinguishes_state_dependent_defs_and_raw_fold_params() {
+        let prime = |inner: Expr| e(ExprKind::Builtin { op: B::Prime, args: vec![inner] });
+        let apply_w = e(ExprKind::Apply { op: OpRef::Def(DefId(0)), args: vec![] });
+        let idx = local(1);
+        let w_app = e(ExprKind::FnApp { func: apply_w.clone(), args: vec![idx.clone()] });
+        let w_prime_app = e(ExprKind::FnApp { func: prime(apply_w.clone()), args: vec![idx.clone()] });
+        let param_app = e(ExprKind::FnApp { func: local(2), args: vec![idx.clone()] });
+        let param_prime_app = e(ExprKind::FnApp { func: prime(local(2)), args: vec![idx.clone()] });
+        let r = local(3);
+
+        // `expr_alpha_eq` must not equate primed and unprimed operator applications.
+        assert!(!expr_alpha_eq(&w_app, &w_prime_app));
+        assert!(expr_alpha_eq(&w_prime_app, &w_prime_app));
+        assert!(!expr_alpha_eq(&e(ExprKind::At), &prime(e(ExprKind::At))));
+
+        // `classify_extrema_ite` must reject mismatched primes on both defs (`Weights'[x]`)
+        // and operator parameters (`f'[x]`), while accepting identically primed operands.
+        let ge_w = e(ExprKind::Builtin { op: B::Ge, args: vec![w_app.clone(), r.clone()] });
+        assert!(classify_extrema_ite(&ge_w, &w_prime_app, &r).is_none());
+        let ge_wp = e(ExprKind::Builtin { op: B::Ge, args: vec![w_prime_app.clone(), r.clone()] });
+        assert_eq!(classify_extrema_ite(&ge_wp, &w_prime_app, &r).map(|(k, _, _)| k), Some(ExtremaKind::Max));
+
+        let ge_p = e(ExprKind::Builtin { op: B::Ge, args: vec![param_app.clone(), r.clone()] });
+        assert!(classify_extrema_ite(&ge_p, &param_prime_app, &r).is_none());
+        let ge_pp = e(ExprKind::Builtin { op: B::Ge, args: vec![param_prime_app.clone(), r.clone()] });
+        assert_eq!(classify_extrema_ite(&ge_pp, &param_prime_app, &r).map(|(k, _, _)| k), Some(ExtremaKind::Max));
     }
 
     #[test]

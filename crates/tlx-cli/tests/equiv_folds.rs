@@ -573,3 +573,568 @@ Inv == live = 0
         }
     }
 }
+
+const PAXOS_COMMIT_MAX_SPEC: &str = r#"---- MODULE PaxosCommitMax ----
+EXTENDS Integers, FiniteSets
+
+CONSTANTS RM, Acceptor, Majority, Ballot
+VARIABLES rmState, aState, msgs
+
+Message ==
+  [type : {"phase1a"}, ins : RM, bal : Ballot \ {0}]
+  \cup
+  [type : {"phase1b"}, ins : RM, mbal : Ballot \cup {-1},
+   mval : {"prepared", "aborted", "none"}, bal : Ballot, acc : Acceptor]
+  \cup
+  [type : {"phase2a"}, ins : RM, bal : Ballot, val : {"prepared", "aborted"}]
+  \cup
+  [type : {"phase2b"}, acc : Acceptor, ins : RM, bal : Ballot,
+   val : {"prepared", "aborted"}]
+  \cup
+  [type : {"Commit", "Abort"}]
+
+Maximum(S) ==
+  LET Max[T \in SUBSET S] ==
+        IF T = {} THEN -1
+                  ELSE LET n == CHOOSE n \in T : TRUE
+                           rmax == Max[T \ {n}]
+                       IN IF n >= rmax THEN n ELSE rmax
+  IN Max[S]
+
+Init ==
+  /\ rmState = [rm \in RM |-> "working"]
+  /\ aState = [ins \in RM |-> [acc \in Acceptor |-> [mbal |-> -1, mval |-> "none", bal |-> -1]]]
+  /\ msgs = {}
+
+Send(m) == msgs' = msgs \cup {m}
+
+RMPrepare(rm) ==
+  /\ rmState[rm] = "working"
+  /\ rmState' = [rmState EXCEPT ![rm] = "prepared"]
+  /\ Send([type |-> "phase2a", ins |-> rm, bal |-> 0, val |-> "prepared"])
+  /\ UNCHANGED aState
+
+Phase1a(rm, b) ==
+  /\ b \in Ballot \ {0}
+  /\ Send([type |-> "phase1a", ins |-> rm, bal |-> b])
+  /\ UNCHANGED <<rmState, aState>>
+
+Phase1b(acc) ==
+  \E m \in msgs :
+    /\ m.type = "phase1a"
+    /\ aState[m.ins][acc].bal < m.bal
+    /\ aState' = [aState EXCEPT ![m.ins][acc].bal = m.bal]
+    /\ Send([type |-> "phase1b", ins |-> m.ins,
+             mbal |-> aState[m.ins][acc].mbal,
+             mval |-> aState[m.ins][acc].mval,
+             bal |-> m.bal, acc |-> acc])
+    /\ UNCHANGED rmState
+
+Phase2a(rm, b) ==
+  /\ b \in Ballot \ {0}
+  /\ ~ \E m \in msgs : (m.type = "phase2a") /\ (m.bal = b) /\ (m.ins = rm)
+  /\ \E Q \in Majority :
+       LET S == {m \in msgs : /\ m.type = "phase1b"
+                              /\ m.ins = rm
+                              /\ m.bal = b
+                              /\ m.acc \in Q}
+       IN /\ \A a \in Q : \E m \in S : m.acc = a
+          /\ LET maxbal == Maximum({m.mbal : m \in S})
+             IN \E v \in {"prepared", "aborted"} :
+                  /\ (maxbal = -1 => v = "aborted")
+                  /\ (maxbal # -1 => \E m \in S : m.mbal = maxbal /\ m.mval = v)
+                  /\ Send([type |-> "phase2a", ins |-> rm, bal |-> b, val |-> v])
+  /\ UNCHANGED <<rmState, aState>>
+
+Phase2b(acc) ==
+  \E m \in msgs :
+    /\ m.type = "phase2a"
+    /\ aState[m.ins][acc].bal <= m.bal
+    /\ aState' = [aState EXCEPT ![m.ins][acc].mbal = m.bal,
+                                ![m.ins][acc].mval = m.val,
+                                ![m.ins][acc].bal = m.bal]
+    /\ Send([type |-> "phase2b", acc |-> acc, ins |-> m.ins, bal |-> m.bal, val |-> m.val])
+    /\ UNCHANGED rmState
+
+Decide ==
+  \/ /\ \A rm \in RM :
+          \E b \in Ballot, Q \in Majority :
+            \A a \in Q : [type |-> "phase2b", acc |-> a, ins |-> rm, bal |-> b, val |-> "prepared"] \in msgs
+     /\ Send([type |-> "Commit"])
+     /\ UNCHANGED <<rmState, aState>>
+  \/ /\ \E rm \in RM, b \in Ballot, Q \in Majority :
+          \A a \in Q : [type |-> "phase2b", acc |-> a, ins |-> rm, bal |-> b, val |-> "aborted"] \in msgs
+     /\ Send([type |-> "Abort"])
+     /\ UNCHANGED <<rmState, aState>>
+
+Next ==
+  \/ \E rm \in RM : RMPrepare(rm)
+  \/ \E rm \in RM, b \in Ballot : Phase1a(rm, b) \/ Phase2a(rm, b)
+  \/ \E acc \in Acceptor : Phase1b(acc) \/ Phase2b(acc)
+  \/ Decide
+
+TypeOK ==
+  /\ rmState \in [RM -> {"working", "prepared"}]
+  /\ aState \in [RM -> [Acceptor -> [mbal : Ballot \cup {-1}, mval : {"prepared", "aborted", "none"}, bal : Ballot \cup {-1}]]]
+  /\ msgs \subseteq Message
+
+Consistent ==
+  ~([type |-> "Commit"] \in msgs /\ [type |-> "Abort"] \in msgs)
+====
+"#;
+
+#[test]
+fn paxos_commit_maximum_certifies_product_symmetry_and_verifies_lean() {
+    let cfg = "\
+CONSTANTS
+  RM = {r1, r2}
+  Acceptor = {a1, a2, a3}
+  Majority = {{a1, a2}, {a1, a3}, {a2, a3}}
+  Ballot = {0, 1}
+INIT Init
+NEXT Next
+INVARIANTS
+  TypeOK
+  Consistent
+CHECK_DEADLOCK FALSE
+";
+    let dir = tlx_testkit::TempDir::with_spec("paxos-commit-max", PAXOS_COMMIT_MAX_SPEC, cfg);
+
+    // Unreduced baseline on a bounded 1-RM / 2-Acceptor / 2-Ballot config wouldn't test product symmetry;
+    // on RM=2, Acceptor=3, Ballot=0..1, cross-check against -noautosymmetry using a small depth/complete check.
+    let unreduced = tlx_testkit::tlx_default!()
+        .check("PaxosCommitMax.tla")
+        .args(["-compile", "-noautosymmetry", "-workers", "2"])
+        .env("TLX_CACHE", dir.join("cache-unred"))
+        .dir(&dir)
+        .timeout(Duration::from_secs(120))
+        .run();
+    assert_eq!(unreduced.code, 0, "unreduced failed:\n{}", unreduced.text());
+
+    let extract_distinct = |stdout: &str| -> u64 {
+        stdout
+            .lines()
+            .find_map(|l| {
+                let (_, rest) = l.split_once("states generated, ")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .unwrap_or_else(|| panic!("missing distinct state count in:\n{stdout}"))
+    };
+    let unreduced_distinct = extract_distinct(&unreduced.stdout);
+    assert_eq!(unreduced_distinct, 235_329, "unexpected unreduced distinct state count:\n{}", unreduced.text());
+
+    for (idx, (tier, args, env)) in [
+        ("interpreter", &["-interp"][..], &[][..]),
+        ("C backend", &["-compile"][..], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")][..]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let proof_dir = dir.join(format!("proofs-{idx}"));
+        let cache_dir = dir.join(format!("cache-{idx}"));
+        let run = tlx_testkit::tlx_default!()
+            .check("PaxosCommitMax.tla")
+            .args(["-workers", "1"])
+            .args(*args)
+            .envs(env.iter().copied())
+            .env("TLX_PARANOID", "1")
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_CACHE", &cache_dir)
+            .dir(&dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(run.code, 0, "{tier}: {}", run.text());
+        assert!(run.stdout.contains("Permutations(RM) x Permutations(Acceptor)"), "{tier}: {}", run.text());
+        assert!(run.stdout.contains("certificate generated"), "{tier}: {}", run.text());
+        assert!(run.stdout.contains("(symmetry-reduced)"), "{tier}: {}", run.text());
+        let reduced_distinct = extract_distinct(&run.stdout);
+        assert_eq!(
+            reduced_distinct, 21_646,
+            "{tier}: expected exact Permutations(RM) x Permutations(Acceptor) quotient size (got {reduced_distinct} vs unreduced {unreduced_distinct})"
+        );
+        let lean = read_single_lean(&proof_dir);
+        let gen = lean.split("namespace TlxOptimization.GeneratedEquivSymmetry").nth(1).expect("GeneratedEquivSymmetry");
+        assert!(gen.contains("ACOp.intMax"), "{tier}: expected ACOp.intMax in certificate");
+        if idx == 0 {
+            tlx_testkit::lean::verify_standalone_if_available(
+                "paxos-commit-max",
+                &lean,
+                &["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"],
+            );
+        }
+    }
+}
+
+#[test]
+fn int_max_min_fold_builtins_and_bags_certify_across_all_tiers() {
+    let spec = r#"---- MODULE ExtremaFolds ----
+EXTENDS Integers, FiniteSets, Functions, FiniteSetsExt, Folds, Bags, BagsExt
+
+CONSTANT Node
+VARIABLES val, bag
+
+Max2(a, b) == IF a >= b THEN a ELSE b
+Min2(a, b) == IF a <= b THEN a ELSE b
+
+Init ==
+  /\ val = [n \in Node |-> 0]
+  /\ bag = SetToBag({0, 1})
+
+Next ==
+  \E n \in Node :
+    /\ val[n] < 2
+    /\ BagCardinality(bag) < 8
+    /\ val' = [val EXCEPT ![n] = @ + 1]
+    /\ bag' = bag (+) SetToBag({val[n] + 1})
+
+Inv ==
+  /\ FoldSet(LAMBDA p, q : IF p >= q THEN p ELSE q, -1, {val[n] : n \in Node}) <= 2
+  /\ FoldSet(LAMBDA p, q : IF p <= q THEN p ELSE q, 10, {val[n] : n \in Node}) >= 0
+  /\ FoldFunction(Max2, -1, val) <= 2
+  /\ FoldFunction(Min2, 10, val) >= 0
+  /\ FoldFunctionOnSet(LAMBDA p, q : IF p > q THEN p ELSE q, -1, val, Node) = FoldFunction(Max2, -1, val)
+  /\ FoldFunctionOnSet(LAMBDA p, q : IF p < q THEN p ELSE q, 10, val, Node) = FoldFunction(Min2, 10, val)
+  /\ MapThenFoldSet(LAMBDA p, q : IF p >= q THEN p ELSE q, -1, LAMBDA x : val[x], LAMBDA s : CHOOSE y \in s : TRUE, Node) = FoldFunction(Max2, -1, val)
+  /\ MapThenFoldSet(LAMBDA p, q : IF p <= q THEN p ELSE q, 10, LAMBDA x : val[x], LAMBDA s : CHOOSE y \in s : TRUE, Node) = FoldFunction(Min2, 10, val)
+  /\ FoldBag(LAMBDA p, q : IF p >= q THEN p ELSE q, -1, bag) <= 2
+  /\ FoldBag(LAMBDA p, q : IF p <= q THEN p ELSE q, 10, bag) >= 0
+====
+"#;
+    let cfg = "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let dir = tlx_testkit::TempDir::with_spec("extrema-folds-builtins", spec, cfg);
+
+    let unreduced = tlx_testkit::tlx_default!()
+        .check("ExtremaFolds.tla")
+        .args(["-interp", "-noautosymmetry", "-workers", "1"])
+        .dir(&dir)
+        .timeout(Duration::from_secs(120))
+        .run();
+    assert_eq!(unreduced.code, 0, "{}", unreduced.text());
+
+    for (idx, (tier, args, env)) in ALL_TIERS.iter().enumerate() {
+        let proof_dir = dir.join(format!("proofs-{idx}"));
+        let cache_dir = dir.join(format!("cache-{idx}"));
+        let run = tlx_testkit::tlx_default!()
+            .check("ExtremaFolds.tla")
+            .args(["-workers", "1"])
+            .args(*args)
+            .envs(env.iter().copied())
+            .env("TLX_PARANOID", "1")
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_CACHE", &cache_dir)
+            .dir(&dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(run.code, 0, "{tier}: {}", run.text());
+        assert!(run.stdout.contains("Permutations(Node)"), "{tier}: {}", run.text());
+        assert!(run.stdout.contains("(symmetry-reduced)"), "{tier}: {}", run.text());
+        let lean = read_single_lean(&proof_dir);
+        let gen = lean.split("namespace TlxOptimization.GeneratedEquivSymmetry").nth(1).expect("GeneratedEquivSymmetry");
+        assert!(gen.contains("ACOp.intMax"), "{tier}: expected ACOp.intMax");
+        assert!(gen.contains("ACOp.intMin"), "{tier}: expected ACOp.intMin");
+        if idx == 0 {
+            tlx_testkit::lean::verify_standalone_if_available(
+                "extrema-folds-builtins",
+                &lean,
+                &["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"],
+            );
+        }
+    }
+}
+
+#[test]
+fn int_max_min_and_multi_let_syntactic_perturbation_invariance() {
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "max_ge_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n >= rmax THEN n ELSE rmax IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "max_gt_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n > rmax THEN n ELSE rmax IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "max_le_swapped_2let",
+            "1..3",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF rmax <= n THEN n ELSE rmax IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 3",
+            "ACOp.intMax",
+        ),
+        (
+            "max_lt_swapped_branches_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n < rmax THEN rmax ELSE n IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "max_not_lt_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF ~(n < rmax) THEN n ELSE rmax IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "min_le_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 100 ELSE LET n == CHOOSE y \\in T : TRUE\n rmin == M[T \\ {n}] IN IF n <= rmin THEN n ELSE rmin IN M[S]",
+            "Agg({val[n] : n \\in Node}) >= 0",
+            "ACOp.intMin",
+        ),
+        (
+            "min_lt_2let",
+            "1..3",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 100 ELSE LET n == CHOOSE y \\in T : TRUE\n rmin == M[T \\ {n}] IN IF n < rmin THEN n ELSE rmin IN M[S]",
+            "Agg({val[n] : n \\in Node}) >= 1",
+            "ACOp.intMin",
+        ),
+        (
+            "min_ge_swapped_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 100 ELSE LET n == CHOOSE y \\in T : TRUE\n rmin == M[T \\ {n}] IN IF rmin >= n THEN n ELSE rmin IN M[S]",
+            "Agg({val[n] : n \\in Node}) >= 0",
+            "ACOp.intMin",
+        ),
+        (
+            "min_gt_swapped_branches_2let",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 100 ELSE LET n == CHOOSE y \\in T : TRUE\n rmin == M[T \\ {n}] IN IF n > rmin THEN rmin ELSE n IN M[S]",
+            "Agg({val[n] : n \\in Node}) >= 0",
+            "ACOp.intMin",
+        ),
+        (
+            "max_1let_direct_rec_call",
+            "0..2",
+            "Agg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET x == CHOOSE y \\in T : TRUE IN IF val[x] >= M[T \\ {x}] THEN val[x] ELSE M[T \\ {x}] IN M[S]",
+            "Agg(Node) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "max_3let_with_helper_binding",
+            "0..2",
+            "Weight(x) == val[x] + 1\nAgg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET x == CHOOSE y \\in T : TRUE\n mapped == Weight(x)\n rmax == M[T \\ {x}] IN IF mapped >= rmax THEN mapped ELSE rmax IN M[S]",
+            "Agg(Node) <= 3",
+            "ACOp.intMax",
+        ),
+        (
+            "max_recursive_op_extra_param",
+            "0..2",
+            "RECURSIVE MaxOp(_, _)\nMaxOp(k, T) == IF T = {} THEN k ELSE LET x == CHOOSE y \\in T : TRUE\n w == val[x]\n r == MaxOp(k, T \\ {x}) IN IF w >= r THEN w ELSE r",
+            "MaxOp(-1, Node) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "max_helper_op_call_in_let",
+            "0..2",
+            "Max2(a, b) == IF a >= b THEN a ELSE b\nAgg(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN Max2(n, rmax) IN M[S]",
+            "Agg({val[n] : n \\in Node}) <= 2",
+            "ACOp.intMax",
+        ),
+        (
+            "bool_and_multi_let_rec_op",
+            "0..2",
+            "RECURSIVE AllOk(_)\nAllOk(T) == IF T = {} THEN TRUE ELSE LET x == CHOOSE y \\in T : TRUE\n ok == val[x] <= 2\n rest == AllOk(T \\ {x}) IN ok /\\ rest",
+            "AllOk(Node)",
+            "ACOp.boolAnd",
+        ),
+        (
+            "bool_or_multi_let_rec_fn",
+            "0..2",
+            "AnyOk(S) == LET F[T \\in SUBSET S] == IF T = {} THEN FALSE ELSE LET x == CHOOSE y \\in T : TRUE\n rest == F[T \\ {x}] IN (val[x] >= 0) \\/ rest IN F[S]",
+            "AnyOk(Node)",
+            "ACOp.boolOr",
+        ),
+    ];
+
+    for (name, range, def_src, inv_src, expected_ctor) in cases {
+        let init_val = range.split("..").next().unwrap();
+        let max_val = range.split("..").nth(1).unwrap();
+        let spec = format!(
+            "---- MODULE Perturb ----\n\
+             EXTENDS Integers, FiniteSets\n\
+             CONSTANT Node\n\
+             VARIABLE val\n\
+             {def_src}\n\
+             Init == val = [n \\in Node |-> {init_val}]\n\
+             Next == \\E n \\in Node : val[n] < {max_val} /\\ val' = [val EXCEPT ![n] = @ + 1]\n\
+             Inv == {inv_src}\n\
+             ====\n"
+        );
+        let cfg = "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let dir = tlx_testkit::TempDir::with_spec(&format!("perturb-{name}"), &spec, cfg);
+        let proof_dir = dir.join("proofs");
+        let run = tlx_testkit::tlx_default!()
+            .check("Perturb.tla")
+            .args(["-interp", "-workers", "1"])
+            .env("TLX_SYMMETRY_PARANOID", "1")
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(run.code, 0, "{name}: {}", run.text());
+        assert!(run.stdout.contains("Permutations(Node)"), "{name}: expected Permutations(Node):\n{}", run.text());
+        assert!(run.stdout.contains("10 distinct states found, 0 states left on queue (symmetry-reduced)."), "{name}: {}", run.text());
+        let lean = read_single_lean(&proof_dir);
+        let gen = lean.split("namespace TlxOptimization.GeneratedEquivSymmetry").nth(1).expect("GeneratedEquivSymmetry");
+        assert!(gen.contains(expected_ctor), "{name}: expected `{expected_ctor}` in generated Lean");
+        assert!(!lean.contains("sorry"), "{name}: generated Lean contains sorry");
+    }
+}
+
+#[test]
+fn int_max_min_and_multi_let_negative_soundness_and_totality_refusals() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "asymmetric_conditional_then_plus_one",
+            "VARIABLE val\n\
+             BadMax(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n >= rmax THEN n + 1 ELSE rmax IN M[S]\n\
+             Init == val \\in {[n \\in Node |-> IF n = r THEN 2 ELSE 1] : r \\in Node}\n\
+             Next == UNCHANGED val\n\
+             Inv == BadMax({val[n] : n \\in Node}) <= 10",
+            "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "let_helper_mentions_remaining_set",
+            "VARIABLE val\n\
+             BadHelper(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET n == CHOOSE y \\in T : TRUE\n k == Cardinality(T)\n rmax == M[T \\ {n}] IN IF val[n] + k >= rmax THEN val[n] + k ELSE rmax IN M[S]\n\
+             Init == val \\in {[n \\in Node |-> IF n = r THEN 2 ELSE 1] : r \\in Node}\n\
+             Next == UNCHANGED val\n\
+             Inv == BadHelper(Node) <= 10",
+            "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "term_references_rec_def",
+            "VARIABLE val\n\
+             BadRecTerm(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}]\n bad == val[n] + rmax IN IF bad >= rmax THEN bad ELSE rmax IN M[S]\n\
+             Init == val \\in {[n \\in Node |-> IF n = r THEN 2 ELSE 1] : r \\in Node}\n\
+             Next == UNCHANGED val\n\
+             Inv == BadRecTerm(Node) <= 10",
+            "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "subset_domain_overflow_card_31",
+            "VARIABLE val\n\
+             BigMax(S) == LET M[T \\in SUBSET S] == IF T = {} THEN -1 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n >= rmax THEN n ELSE rmax IN M[S]\n\
+             Init == val \\in {[n \\in Node |-> IF n = r THEN 1 ELSE 0] : r \\in Node}\n\
+             Next == UNCHANGED val\n\
+             Inv == BigMax(1..31) = 31",
+            "CONSTANT Node = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "int_scalarset_max_order_dependent",
+            "VARIABLE s\n\
+             MaxSet(S) == LET M[T \\in SUBSET S] == IF T = {} THEN 0 ELSE LET n == CHOOSE y \\in T : TRUE\n rmax == M[T \\ {n}] IN IF n >= rmax THEN n ELSE rmax IN M[S]\n\
+             Init == s \\in {{x} : x \\in Node}\n\
+             Next == UNCHANGED s\n\
+             Inv == MaxSet(s) <= 3",
+            "CONSTANT Node = {1, 2, 3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+
+    for (name, body, cfg) in cases {
+        let spec = format!("---- MODULE NegExtrema ----\nEXTENDS Integers, FiniteSets\nCONSTANT Node\n{body}\n====\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("neg-extrema-{name}"), &spec, cfg);
+        let unreduced = tlx_testkit::tlx_default!()
+            .check("NegExtrema.tla")
+            .args(["-interp", "-noautosymmetry", "-workers", "1"])
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        let default = tlx_testkit::tlx_default!()
+            .check("NegExtrema.tla")
+            .args(["-interp", "-workers", "1"])
+            .env("TLX_PROOF_DIR", dir.join("proofs"))
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_ne!(unreduced.code, 150, "{name}: fixture must parse cleanly:\n{}", unreduced.text());
+        assert_eq!(default.code, unreduced.code, "{name}: exit mismatch:\nDEFAULT:\n{}\nUNREDUCED:\n{}", default.text(), unreduced.text());
+        assert!(!default.stdout.contains("(symmetry-reduced)"), "{name}: must refuse automatic symmetry:\n{}", default.text());
+    }
+}
+
+#[test]
+fn prime_mismatch_in_extrema_fold_preserves_violation_verdict() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "def_prime_mismatch",
+            r#"---- MODULE PrimeFold ----
+EXTENDS Integers
+CONSTANT Node
+VARIABLES score, plan, result
+Weights == score
+RECURSIVE Agg(_)
+Agg(T) == IF T = {} THEN 0 ELSE LET x == CHOOSE n \in T : TRUE
+                                    r == Agg(T \ {x})
+                                IN IF Weights[x] >= r THEN Weights'[x] ELSE r
+Init == /\ score = [n \in Node |-> 1]
+        /\ plan \in {[n \in Node |-> IF n = a THEN 2 ELSE 3] : a \in Node}
+        /\ result = 0
+Next == /\ result = 0
+        /\ score' = plan
+        /\ result' = Agg(Node)
+        /\ UNCHANGED plan
+Inv == result # 2
+====
+"#,
+        ),
+        (
+            "param_prime_mismatch",
+            r#"---- MODULE PrimeFold ----
+EXTENDS Integers
+CONSTANT Node
+VARIABLES score, plan, result
+Agg(f, S) ==
+  LET Max[T \in SUBSET S] ==
+        IF T = {} THEN 0
+                  ELSE LET x == CHOOSE n \in T : TRUE
+                           r == Max[T \ {x}]
+                       IN IF f[x] >= r THEN f'[x] ELSE r
+  IN Max[S]
+Init == /\ score = [n \in Node |-> 1]
+        /\ plan \in {[n \in Node |-> IF n = a THEN 2 ELSE 3] : a \in Node}
+        /\ result = 0
+Next == /\ result = 0
+        /\ score' = plan
+        /\ result' = Agg(score, Node)
+        /\ UNCHANGED plan
+Inv == result # 2
+====
+"#,
+        ),
+    ];
+    let cfg = "CONSTANT Node = {n1, n2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    for (name, spec) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("prime-fold-{name}"), spec, cfg);
+        for tier in ["-interp", "-compile"] {
+            let unreduced = tlx_testkit::tlx_default!()
+                .check("PrimeFold.tla")
+                .args([tier, "-noautosymmetry", "-workers", "1"])
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            let default = tlx_testkit::tlx_default!()
+                .check("PrimeFold.tla")
+                .args([tier, "-workers", "1"])
+                .env("TLX_SYMMETRY_PARANOID", "1")
+                .env("TLX_PROOF_DIR", dir.join(format!("proofs-{tier}")))
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(unreduced.code, 12, "{name}/{tier} unreduced must violate Inv:\n{}", unreduced.text());
+            assert_eq!(default.code, 12, "{name}/{tier} default must match Inv violation:\n{}", default.text());
+            assert!(default.stdout.contains("Invariant Inv is violated"), "{name}/{tier}:\n{}", default.text());
+            assert!(default.stdout.contains("result = 2"), "{name}/{tier}:\n{}", default.text());
+            assert!(!default.stdout.contains("(symmetry-reduced)"), "{name}/{tier}: must refuse symmetry:\n{}", default.text());
+        }
+    }
+}

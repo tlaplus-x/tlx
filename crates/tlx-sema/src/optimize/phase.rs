@@ -51,6 +51,7 @@ pub use equiv_sym::{
     ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
 };
 pub use erasure::{unobserved_projection, unobserved_projection_with_spec};
+pub use hir_util::{classify_extrema_ite, unwrap_tlc_eval, ExtremaKind};
 pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
@@ -58,7 +59,9 @@ pub use spec::{
     CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec,
     AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
-pub use sym_norm::{infer_var_domains, proves_var_membership, SymNormalizer};
+pub use sym_norm::{
+    classify_ac_op_body, infer_var_domains, match_rec_fold_let, proves_var_membership, AcOpKind, RecFoldStep, SymNormalizer,
+};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
 pub use temporal_sym::{
     temporal_subgroup_symmetry_certificate_with_spec, temporal_subgroup_symmetry_certificate_with_spec_and_layout,
@@ -83,7 +86,7 @@ pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exac
 pub(in crate::optimize::phase) use hir_util::{
     atom_nat, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive, expr_alpha_eq,
     expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_any_var, mentions_local, mentions_prime_or_unchanged,
-    mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, unwrap_tlc_eval,
+    mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged,
 };
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,

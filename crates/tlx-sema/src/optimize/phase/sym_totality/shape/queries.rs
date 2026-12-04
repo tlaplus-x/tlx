@@ -555,6 +555,16 @@ pub(in crate::optimize::phase::sym_totality) fn shape_in_exact_domain(key: &Shap
     }
 }
 
+/// Tighten a static finite-set cardinality upper bound with the element shape's
+/// finite universe size: a set cannot contain more distinct elements than its
+/// element universe.
+pub(in crate::optimize::phase::sym_totality) fn tighten_card(card: Option<u32>, universe: Option<u32>) -> Option<u32> {
+    match (card, universe) {
+        (Some(c), Some(u)) => Some(c.min(u)),
+        (c, u) => c.or(u),
+    }
+}
+
 /// Sound static upper bound on the finite universe size of `s` (if `<= i32::MAX`).
 pub(in crate::optimize::phase::sym_totality) fn shape_universe_size(s: &Shape, groups: &[GroupInfo]) -> Option<u32> {
     match s {
