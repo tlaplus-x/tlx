@@ -795,7 +795,7 @@ impl Lowerer<'_> {
         }
         if mode == expr::SetMode::SetExt {
             if let ExprKind::Const(v) = &*x.kind {
-                if v.is_set() && typed::const_preserves_lazy(v, true) {
+                if v.is_set() && typed::const_preserves_lazy(v, expr::SetMode::SetExt) {
                     if let Some(enc) = self.const_bitset(v) {
                         if self.bitset_bound(enc.ty).is_some_and(|n| n as i64 <= tlx_value::limits::growth_limit()) {
                             return Some(enc);

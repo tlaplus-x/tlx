@@ -899,6 +899,23 @@ impl Lowerer<'_> {
                 LBind::Thunk(a.clone(), env.clone())
             } else {
                 let x = self.expr(a, env, st);
+                // Keep `lo..hi` structurally visible as `ValOp(DotDot, ..)` by
+                // sharing its integer bounds instead of boxing the interval into
+                // an opaque `Ty::Val` temp (so `\in`, quantifiers, and folds
+                // inside the callee still specialize it).
+                if !self.ip.is_builtin_overridden(B::DotDot) {
+                    if let ExprKind::ValOp { op: B::DotDot, args } = &*x.kind {
+                        if let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
+                            let (lo, blo) = self.share(lo);
+                            let (hi, bhi) = self.share(hi);
+                            lets.extend(blo);
+                            lets.extend(bhi);
+                            let iv = Expr::new(Ty::Val, ExprKind::ValOp { op: B::DotDot, args: vec![to_val(lo), to_val(hi)] });
+                            env2 = env2.bind(*p, LBind::Ir(iv));
+                            continue;
+                        }
+                    }
+                }
                 let (x, binding) = self.share(x);
                 lets.extend(binding);
                 LBind::Ir(x)

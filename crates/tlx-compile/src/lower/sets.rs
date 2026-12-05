@@ -15,7 +15,7 @@ use tlx_layout::layout::bitset_universe;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, ExprKind as H};
 
-pub(super) use lazy::EAGER_DEPTH;
+pub(super) use lazy::{const_preserves_lazy, has_non_reducible_lazy_set, EAGER_DEPTH};
 pub(super) use rank::is_composite_bitset_elem;
 pub(crate) use rank::{flat_radices, rankable, union_radices, word_ranked_set};
 
@@ -330,7 +330,7 @@ impl Lowerer<'_> {
         }
         if let ExprKind::Const(v) = &*set.kind {
             let reducible = tlx_value::ops::is_reducible(v);
-            if !typed::const_preserves_lazy(v, extensional) || (!extensional && !reducible) {
+            if !typed::const_preserves_lazy(v, mode) || (!extensional && !reducible) {
                 return None;
             }
             // A filter over a constant set: a bitset over its universe.
@@ -609,7 +609,7 @@ impl Lowerer<'_> {
                 &*x.kind,
                 ExprKind::Const(v)
                     if v.is_set()
-                        && typed::const_preserves_lazy(v, true)
+                        && typed::const_preserves_lazy(v, expr::SetMode::SetExt)
                         && tlx_value::ops::size_if_known(v).is_some_and(|n| n <= limit)
             )
             || self.constructs_eager_set(src, env, EAGER_DEPTH)
@@ -1122,7 +1122,7 @@ impl Lowerer<'_> {
                 Ty::Enc(s) if s == sid => m,
                 _ => {
                     let v = typed::const_of(&m)?;
-                    if !typed::const_preserves_lazy(&v, extensional) || (!extensional && v.enum_elements().is_none()) {
+                    if !typed::const_preserves_lazy(&v, mode) || (!extensional && v.enum_elements().is_none()) {
                         return None;
                     }
                     self.const_words(&v, sid)?

@@ -242,8 +242,8 @@ impl Lowerer<'_> {
                 if (self.constructs(e, env) || (self.typing.in_layout(sid) && self.builds(e, env, 4)))
                     && self.preserves_lazy_into_mode(e, env, self.typing.shape(sid), mode, st)
                     && self.const_value(e, env).is_none_or(|v| {
-                        const_preserves_lazy(&v, mode.is_extensional() && matches!(self.typing.shape(sid), Shape::Set { .. }))
-                            && self.const_words(&v, sid).is_some()
+                        let cmode = if matches!(self.typing.shape(sid), Shape::Set { .. }) { mode } else { expr::SetMode::Exact };
+                        const_preserves_lazy(&v, cmode) && self.const_words(&v, sid).is_some()
                     }) =>
             {
                 self.expr_into_mode(e, env, st, sid, mode)
@@ -407,7 +407,7 @@ impl Lowerer<'_> {
 
     /// Bring two conditional branches to one representation.
     fn unify_branches(&mut self, t: Expr, f: Expr, mode: expr::SetMode) -> (Expr, Expr) {
-        let extensional = mode.is_extensional();
+        let set_mode = |s: &Shape| if matches!(s, Shape::Set { .. }) { mode } else { expr::SetMode::Exact };
         // A failing branch (e.g. recursion beyond the unrolling) takes the
         // other branch's representation.
         let retype = |x: Expr, ty: Ty| match &*x.kind {
@@ -454,7 +454,7 @@ impl Lowerer<'_> {
             // instead of failing with a layout miss.)
             (Ty::Enc(a), _)
                 if matches!(&*f.kind, ExprKind::Const(v)
-                    if const_preserves_lazy(v, extensional && matches!(self.typing.shape(a), Shape::Set { .. }))
+                    if const_preserves_lazy(v, set_mode(self.typing.shape(a)))
                         && self.const_words(v, a).is_some()) =>
             {
                 let f = self.coerce_enc(f, a);
@@ -482,7 +482,7 @@ impl Lowerer<'_> {
                 // A constant and a scalar(-ish) value: meet at their join.
                 let (c, other_is_t) = if t.ty == Ty::Val { (t.clone(), false) } else { (f.clone(), true) };
                 let ExprKind::Const(v) = &*c.kind else { unreachable!() };
-                if !const_preserves_lazy(v, extensional && matches!(self.typing.shape(b), Shape::Set { .. })) {
+                if !const_preserves_lazy(v, set_mode(self.typing.shape(b))) {
                     return (to_val(t), to_val(f));
                 }
                 // The constant fits the other branch's encoding.
@@ -1195,47 +1195,7 @@ impl Lowerer<'_> {
     }
 }
 
-/// Whether `v` contains a non-reducible `LazySet` whose normalization into a
-/// `Shape::Set` would lose its lazy-set operand semantics under `\cap`/`\cup`/`\`.
-pub(super) fn has_non_reducible_lazy_set(v: &Value) -> bool {
-    match v {
-        Value::LazySet(ls) => match ls.as_ref() {
-            tlx_value::LazySet::Enum(es) => es.iter().any(has_non_reducible_lazy_set),
-            _ => !tlx_value::ops::is_reducible(v),
-        },
-        Value::Set(es) | Value::Tuple(es) => es.iter().any(has_non_reducible_lazy_set),
-        Value::Record(fs) => fs.iter().any(|(_, x)| has_non_reducible_lazy_set(x)),
-        Value::Fcn(ps, _) => ps.iter().any(|(k, x)| has_non_reducible_lazy_set(k) || has_non_reducible_lazy_set(x)),
-        _ => false,
-    }
-}
-
-/// Whether encoding constant `v` preserves all observable non-reducible
-/// `LazySet` values. When `extensional` is `true`, only the outermost set
-/// container may be a non-reducible `LazySet`; its elements must still contain
-/// no non-reducible `LazySet`.
-pub(super) fn const_preserves_lazy(v: &Value, extensional: bool) -> bool {
-    if !extensional {
-        return !has_non_reducible_lazy_set(v);
-    }
-    match v {
-        Value::Set(es) => !es.iter().any(has_non_reducible_lazy_set),
-        Value::Interval(..) => true,
-        Value::LazySet(ls) => match ls.as_ref() {
-            tlx_value::LazySet::Enum(es) => !es.iter().any(has_non_reducible_lazy_set),
-            tlx_value::LazySet::Subset(s) | tlx_value::LazySet::KSubset(_, s) | tlx_value::LazySet::Seq(s) => const_preserves_lazy(s, true),
-            tlx_value::LazySet::Product(ss) => ss.iter().all(|s| const_preserves_lazy(s, true)),
-            tlx_value::LazySet::RecordSet(fs) => fs.iter().all(|(_, s)| const_preserves_lazy(s, true)),
-            tlx_value::LazySet::FcnSet(dom, cod) => const_preserves_lazy(dom, true) && const_preserves_lazy(cod, true),
-            tlx_value::LazySet::Cap(a, b) | tlx_value::LazySet::Diff(a, b) => {
-                const_preserves_lazy(a, true) && const_preserves_lazy(b, true)
-            }
-            tlx_value::LazySet::Nat | tlx_value::LazySet::Int | tlx_value::LazySet::StringSet => true,
-            tlx_value::LazySet::Cup(_, _) | tlx_value::LazySet::Union(_) | tlx_value::LazySet::Any | tlx_value::LazySet::Custom(_) => false,
-        },
-        _ => !has_non_reducible_lazy_set(v),
-    }
-}
+pub(super) use super::sets::{const_preserves_lazy, has_non_reducible_lazy_set};
 
 /// The value of a constant expression (possibly converted).
 pub(super) fn const_of(x: &Expr) -> Option<Value> {
@@ -1465,5 +1425,15 @@ pub(super) fn comparable(s: &Shape, v: &Value) -> bool {
             (Some(x), Some(y)) => x.comparable_with(&y, |r, x| comparable(r, x)),
             _ => false,
         },
+    }
+}
+
+/// Whether TLC tests equality between every inhabitant of `s` and every
+/// element of normalized set `elems` without an incomparable-value error.
+pub(super) fn eq_comparable(s: &Shape, elems: &[Value]) -> bool {
+    match s {
+        Shape::Atom(u) => u.iter().all(|a| elems.iter().all(|e| tlx_value::order::eq_tlc(a, e).is_ok())),
+        Shape::Union(arms) => arms.iter().all(|a| eq_comparable(a, elems)),
+        _ => elems.iter().all(|e| comparable(s, e)),
     }
 }
