@@ -21,6 +21,7 @@ mod exec_region;
 mod exec_vs_native;
 mod exec_vs_native_random;
 mod field_comparability;
+mod fused_and_lut;
 mod industrial_lowering;
 mod interp_capture;
 #[cfg(feature = "jit")]
@@ -67,6 +68,7 @@ fn all_test_files_registered() {
         "exec_vs_native",
         "exec_vs_native_random",
         "field_comparability",
+        "fused_and_lut",
         "industrial_lowering",
         "integration",
         "interp_capture",

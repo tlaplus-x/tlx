@@ -31,6 +31,8 @@ fn operand_and_result_types() {
         Expr::new(Ty::Bool, ExprKind::Const(Value::Int(0))),
         Expr::new(Ty::Int, ExprKind::Not(boolean())),
         Expr::new(Ty::Bool, ExprKind::Not(int())),
+        Expr::new(Ty::Int, ExprKind::BoolLut { mask: 0b1000, inputs: Box::new([boolean(), boolean()]) }),
+        Expr::new(Ty::Bool, ExprKind::BoolLut { mask: 0b1000, inputs: Box::new([boolean(), int()]) }),
         Expr::new(Ty::Bool, ExprKind::Eq(int(), boolean())),
         Expr::new(Ty::Int, ExprKind::If(boolean(), int(), boolean())),
         Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Add, int(), boolean())),
@@ -38,6 +40,9 @@ fn operand_and_result_types() {
     ] {
         reject(&t, e, "type mismatch");
     }
+    reject(&t, Expr::new(Ty::Bool, ExprKind::BoolLut { mask: 0b10, inputs: Box::new([boolean()]) }), "arity");
+    reject(&t, Expr::new(Ty::Bool, ExprKind::BoolLut { mask: 0, inputs: vec![boolean(); 7].into_boxed_slice() }), "arity");
+    reject(&t, Expr::new(Ty::Bool, ExprKind::BoolLut { mask: 0x10, inputs: Box::new([boolean(), boolean()]) }), "outside arity");
 }
 #[test]
 fn shape_ids_and_variable_types() {

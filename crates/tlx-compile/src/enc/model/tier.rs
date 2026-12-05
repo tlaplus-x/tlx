@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tlx_native::mixed::MixedCx;
-use tlx_native::native::{Mixed, NativeLib};
+use tlx_native::native::{InvAllResult, Mixed, NativeLib, NextAllResult};
 use tlx_runtime::stats::{self, Path};
 use tlx_runtime::{Model, ModelError};
 
@@ -116,6 +116,13 @@ impl EncModel {
         })
     }
 
+    /// Fused `NativeLib::next_all_flat_bounded` on `s` for pure-native action models.
+    #[inline(always)]
+    pub(super) fn lib_next_all(&self, lib: &NativeLib, s: &EState, prio_count: u32, buf: &mut StateBatch) -> NextAllResult {
+        debug_assert_eq!(buf.stride(), lib.words());
+        buf.extend_from_flat_tagged(|words, runs| lib.next_all_flat_bounded(&s.words, prio_count, self.fused_word_budget, words, runs))
+    }
+
     /// `NativeLib::invariant_raw` (also constraints and liveness state
     /// atoms) on `s` at level `level`, with the library's regions if any.
     pub(super) fn lib_inv(&self, lib: &NativeLib, s: &EState, i: usize, level: u32) -> c_int {
@@ -123,6 +130,13 @@ impl EncModel {
             return lib.invariant_raw(&s.words, i as u32);
         }
         self.mixed(level, Some((STATE_PRED, i)), |m| lib.invariant_mixed(m, &s.words, i as u32))
+    }
+
+    /// Fused `NativeLib::invariants_all_raw` over pure-native invariants
+    /// `start .. start + count`.
+    #[inline(always)]
+    pub(super) fn lib_inv_all(&self, lib: &NativeLib, s: &EState, start: usize, count: usize) -> InvAllResult {
+        lib.invariants_all_raw(&s.words, start as u32, count as u32)
     }
 
     /// `NativeLib::action_property_raw` (also action constraints and

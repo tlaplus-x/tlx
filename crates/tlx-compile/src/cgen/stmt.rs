@@ -26,7 +26,10 @@ impl CGen<'_> {
                     };
                     writeln!(out, "{pad}{{ {flag} = {}; goto {label}; }}", idx + 1).unwrap();
                 }
-                None => writeln!(out, "{pad}if (h->emit(cx, s1, 0)) return TLX_STOP;").unwrap(),
+                None => match self.action_id {
+                    Some(id) => writeln!(out, "{pad}{{ emitted_ = 1; if (h->emit(cx, s1, {id}u)) return TLX_STOP; }}").unwrap(),
+                    None => writeln!(out, "{pad}if (h->emit(cx, s1, 0u)) return TLX_STOP;").unwrap(),
+                },
             },
             Stmt::Branches(bs) => {
                 for b in bs {

@@ -27,7 +27,7 @@ pub use live::{CurrentAction, LiveStats};
 pub use mem::MemBudget;
 pub use model::{
     admits, Caps, Checkpointed, Effects, ErrorContext, ErrorKind, GcEvent, GcResult, Model, ModelError, Persist, StateFormat, StoreGc,
-    StoreGcRetry,
+    StoreGcRetry, SuccessorEvent,
 };
 pub use queue::StateCodec;
 pub use simulate::{simulate, SimOptions, SimPhase, SimProgress};

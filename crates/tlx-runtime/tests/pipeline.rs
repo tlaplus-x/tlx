@@ -1,7 +1,7 @@
 //! Explorer parity, violation-order, boundary-straddling, and mid-ring
 //! safepoint-growth tests for software-pipelined successor probing.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tlx_runtime::fpset::MIN_SLOTS;
@@ -20,6 +20,8 @@ struct FanoutModel {
     action_constraint_parity: bool,
     use_inv_key: bool,
     error_at_j: Option<u32>,
+    error_action: Option<u32>,
+    a1_entered: Arc<AtomicBool>,
     extra_gen: Arc<AtomicU64>,
     prioritized: usize,
     inv_names: Vec<String>,
@@ -41,6 +43,8 @@ impl FanoutModel {
             action_constraint_parity: false,
             use_inv_key: false,
             error_at_j: None,
+            error_action: None,
+            a1_entered: Arc::new(AtomicBool::new(false)),
             extra_gen: Arc::new(AtomicU64::new(0)),
             prioritized: 0,
             inv_names: vec!["Inv".into()],
@@ -49,6 +53,9 @@ impl FanoutModel {
     }
 
     fn emit_action(&self, &(d, x): &(u32, u32), a: u32, out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<bool, ModelError> {
+        if a == 1 {
+            self.a1_entered.store(true, Ordering::Relaxed);
+        }
         if self.deadlock_at == Some((d, x)) || d >= self.max_depth {
             return Ok(true);
         }
@@ -59,7 +66,7 @@ impl FanoutModel {
         for j in 0..self.fanout_per_action {
             let next_x = (x.wrapping_mul(3).wrapping_add(a * 17 + j)) % self.mod_width;
             let next = (d + 1, next_x);
-            if self.error_at_j == Some(j) {
+            if self.error_at_j == Some(j) && self.error_action.is_none_or(|ea| ea == a) {
                 self.extra_gen.fetch_add(1, Ordering::Relaxed);
                 return Err(ModelError::new("later successor error").with_counted_generated());
             }
@@ -351,6 +358,26 @@ fn mid_action_error_after_buffered_violation_prefers_violation() {
     assert_eq!(r_err_pipe.outcome, r_err_base.outcome);
     assert_eq!(r_err_pipe.stats.generated, r_err_base.stats.generated);
     assert_eq!(r_err_pipe.stats.distinct, r_err_base.stats.distinct);
+
+    // 3) Cross-action boundary: Action 0's last successor (j = 3) violates Inv
+    //    while Action 1's first successor (j = 0) raises a counted generation
+    //    error. On single-worker runs, `Model::successors_pipelined` drains
+    //    `PipeRing` at the action boundary after Action 0, so Action 1 is NEVER
+    //    entered and exact `-workers 1` counts are preserved.
+    let mut cross_base = FanoutModel::new(false, 2, 4, 2, 100);
+    cross_base.bad = Some((1, 3));
+    cross_base.error_at_j = Some(0);
+    cross_base.error_action = Some(1);
+    let mut cross_pipe = cross_base.clone();
+    cross_pipe.pipeline = true;
+    cross_pipe.a1_entered = Arc::new(AtomicBool::new(false));
+    cross_pipe.extra_gen = Arc::new(AtomicU64::new(0));
+    let r_cb = explore(&cross_base, &opts);
+    let r_cp = explore(&cross_pipe, &opts);
+    assert_eq!(r_cp.outcome, Outcome::InvariantViolated("Inv".into()));
+    assert_eq!(r_cp.stats.generated, r_cb.stats.generated);
+    assert_eq!(r_cp.stats.distinct, r_cb.stats.distinct);
+    assert!(!cross_pipe.a1_entered.load(Ordering::Relaxed), "single-worker pipelined search must drain A0 violation before entering A1");
 }
 
 #[test]

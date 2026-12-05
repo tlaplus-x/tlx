@@ -23,6 +23,8 @@ use tlx_value::Value;
 pub use crate::coverage::{boxed_histogram_typed, Coverage};
 
 pub(crate) mod encoding;
+pub(crate) mod eq;
+pub(crate) mod lut;
 
 #[cfg(test)]
 mod metadata_tests;
@@ -222,6 +224,13 @@ pub enum ExprKind {
     /// Short-circuit conjunction / disjunction of booleans.
     And(Vec<Expr>),
     Or(Vec<Expr>),
+    /// Pure, total 2..=6-input boolean truth table: evaluates `inputs` to a
+    /// bit index `idx = sum_j ((inputs[j] as u32) << j)` and returns
+    /// `((mask >> idx) & 1) != 0`. Every input is statically total and pure.
+    BoolLut {
+        mask: u64,
+        inputs: Box<[Expr]>,
+    },
     If(Expr, Expr, Expr),
     IntBin(IntOp, Expr, Expr),
     IntCmp(CmpOp, Expr, Expr),
@@ -827,6 +836,7 @@ impl Expr {
             | ValOp { args: xs, .. }
             | RefOp { args: xs, .. }
             | Call { args: xs, .. } => xs.iter().for_each(f),
+            BoolLut { inputs, .. } => inputs.iter().for_each(f),
             If(a, b, c) => {
                 f(a);
                 f(b);
@@ -963,6 +973,7 @@ impl Expr {
             | ValOp { args: xs, .. }
             | RefOp { args: xs, .. }
             | Call { args: xs, .. } => xs.iter_mut().for_each(f),
+            BoolLut { inputs, .. } => inputs.iter_mut().for_each(f),
             If(a, b, c) => {
                 f(a);
                 f(b);

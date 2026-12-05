@@ -319,6 +319,7 @@ fn all_boxed(e: &Expr, interps: &mut usize) -> bool {
         | K::Not(_)
         | K::And(_)
         | K::Or(_)
+        | K::BoolLut { .. }
         | K::If(..)
         | K::Eq(..)
         | K::Let { .. }

@@ -30,14 +30,17 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.inst_results(call)[0]
     }
 
-    /// `h->emit(cx, s1, 0)`; return TLX_STOP if it asks to stop. The callback
-    /// and its signature come from the ABI owner like the other host calls.
+    /// `h->emit(cx, s1, act_id)`; return TLX_STOP if it asks to stop. The
+    /// callback and its signature come from the ABI owner like the other host calls.
     pub(in crate::jit) fn emit(&mut self) {
+        if let Some(v) = self.emitted {
+            let one = self.b.ins().iconst(I32, 1);
+            self.b.def_var(v, one);
+        }
         let sig = self.host_sig(HostFn::Emit);
         let h = self.h;
         let f = self.b.ins().load(I64, Self::flags(), h, HostFn::Emit.offset());
-        let a = self.b.ins().iconst(I32, 0);
-        let (hcx, s1) = (self.hcx, self.s1);
+        let (hcx, s1, a) = (self.hcx, self.s1, self.act_id);
         let call = self.b.ins().call_indirect(sig, f, &[hcx, s1, a]);
         let r = self.b.inst_results(call)[0];
         self.stop_if(r);

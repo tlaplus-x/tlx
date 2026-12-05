@@ -342,6 +342,15 @@ impl<'a> Check<'a> {
                 }
                 Ok(())
             }
+            BoolLut { mask, inputs } => {
+                same(e.ty, Ty::Bool)?;
+                require((2..=crate::ir::lut::MAX_LUT_INPUTS).contains(&inputs.len()), "bool LUT arity must be 2..=6")?;
+                require((*mask & !crate::ir::lut::all_ones(inputs.len())) == 0, "bool LUT mask has bits outside arity")?;
+                for x in inputs {
+                    self.expect(x, Ty::Bool)?;
+                }
+                Ok(())
+            }
             If(c, a, b) => {
                 self.expect(c, Ty::Bool)?;
                 self.expect(a, e.ty)?;

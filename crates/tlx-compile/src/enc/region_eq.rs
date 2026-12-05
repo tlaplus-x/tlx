@@ -148,51 +148,21 @@ impl Renaming<'_> {
         }
     }
 
-    fn all(&mut self, xs: &[Expr], ys: &[Expr]) -> bool {
-        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.expr(x, y))
-    }
-
     fn expr(&mut self, a: &Expr, b: &Expr) -> bool {
         use ExprKind::*;
-        if a.ty != b.ty {
-            return false;
+        if let Some(eq) = crate::ir::eq::same_binder_free(a, b, |x, y| self.expr(x, y)) {
+            return eq;
         }
         match (&*a.kind, &*b.kind) {
-            (OrderedSet { set: x, plan: a }, OrderedSet { set: y, plan: b }) => a == b && self.expr(x, y),
-            (SortedMapKeys { map: x, plan: a }, SortedMapKeys { map: y, plan: b }) => a == b && self.expr(x, y),
             (Const(x), Const(y)) => same_constant(x, y),
-            (ConstWords(x), ConstWords(y)) => x == y,
-            (Var(x), Var(y)) | (NextVar(x), NextVar(y)) => x == y,
             (Temp(x), Temp(y)) => self.temp(*x, *y),
-            (Subsets { set: x, min_card: a, max_card: b }, Subsets { set: y, min_card: c, max_card: d }) => {
-                a == c && b == d && self.expr(x, y)
-            }
-            (Not(x), Not(y))
-            | (Neg(x), Neg(y))
-            | (Convert(x), Convert(y))
-            | (BitCard(x), BitCard(y))
-            | (Rank(x), Rank(y))
-            | (SeqLen(x), SeqLen(y))
-            | (SortedMapDom(x), SortedMapDom(y)) => self.expr(x, y),
-            (And(xs), And(ys)) | (Or(xs), Or(ys)) | (Concat(xs), Concat(ys)) | (BitSet(xs), BitSet(ys)) | (Tuple(xs), Tuple(ys)) => {
-                self.all(xs, ys)
-            }
-            (Pack { locs: la, parts: xs }, Pack { locs: lb, parts: ys }) => la == lb && self.all(xs, ys),
-            (If(x1, x2, x3), If(y1, y2, y3)) => self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3),
-            (IntBin(o, x1, x2), IntBin(p, y1, y2)) => o == p && self.expr(x1, y1) && self.expr(x2, y2),
-            (IntCmp(o, x1, x2), IntCmp(p, y1, y2)) => o == p && self.expr(x1, y1) && self.expr(x2, y2),
-            (BitSetOp(o, x1, x2), BitSetOp(p, y1, y2)) => o == p && self.expr(x1, y1) && self.expr(x2, y2),
-            (Eq(x1, x2), Eq(y1, y2))
-            | (Apply(x1, x2), Apply(y1, y2))
-            | (IntRange(x1, x2), IntRange(y1, y2))
-            | (MapMerge(x1, x2), MapMerge(y1, y2))
-            | (SortedMapMerge(x1, x2), SortedMapMerge(y1, y2)) => self.expr(x1, y1) && self.expr(x2, y2),
             (Exists { bind: t, set: x1, body: x2 }, Exists { bind: u, set: y1, body: y2 })
             | (Forall { bind: t, set: x1, body: x2 }, Forall { bind: u, set: y1, body: y2 })
             | (Choose { bind: t, set: x1, body: x2 }, Choose { bind: u, set: y1, body: y2 })
             | (Let { temp: t, value: x1, body: x2 }, Let { temp: u, value: y1, body: y2 })
             | (Filter { bind: t, set: x1, pred: x2 }, Filter { bind: u, set: y1, pred: y2 })
-            | (Collect { bind: t, set: x1, elem: x2 }, Collect { bind: u, set: y1, elem: y2 }) => {
+            | (Collect { bind: t, set: x1, elem: x2 }, Collect { bind: u, set: y1, elem: y2 })
+            | (UnionFold { bind: t, set: x1, body: x2 }, UnionFold { bind: u, set: y1, body: y2 }) => {
                 self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (Fold { product: p, bind: t, set: x1, body: x2 }, Fold { product: q, bind: u, set: y1, body: y2 }) => {
@@ -200,9 +170,6 @@ impl Renaming<'_> {
             }
             (IterFold { acc: a1, init: i1, bind: t, set: x1, body: x2 }, IterFold { acc: a2, init: i2, bind: u, set: y1, body: y2 }) => {
                 self.expr(i1, i2) && self.expr(x1, y1) && self.with_bind(*a1, *a2, |m| m.with_bind(*t, *u, |m| m.expr(x2, y2)))
-            }
-            (UnionFold { bind: t, set: x1, body: x2 }, UnionFold { bind: u, set: y1, body: y2 }) => {
-                self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
             (MapSet { bind: t, set: x1, elem: x2, cond: x3 }, MapSet { bind: u, set: y1, elem: y2, cond: y3 }) => {
                 self.expr(x1, y1)
@@ -226,68 +193,6 @@ impl Renaming<'_> {
                 SortedMapBuild { bind: t, set: x1, key: x2, value: x3, witness: w1 },
                 SortedMapBuild { bind: u, set: y1, key: y2, value: y3, witness: w2 },
             ) => w1 == w2 && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2) && m.expr(x3, y3)),
-            (ValField(x, f), ValField(y, g)) => f == g && self.expr(x, y),
-            (Slice { base: x, loc: o }, Slice { base: y, loc: p }) => o == p && self.expr(x, y),
-            (Index { base: x1, arg: x2, map: m, slot: w }, Index { base: y1, arg: y2, map: n, slot: v }) => {
-                w == v && m == n && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (ExceptAt { base: x1, loc: o, value: x2 }, ExceptAt { base: y1, loc: p, value: y2 }) => {
-                o == p && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (
-                ExceptIndex { base: x1, arg: x2, map: m, slot: w, value: x3 },
-                ExceptIndex { base: y1, arg: y2, map: n, slot: v, value: y3 },
-            ) => w == v && m == n && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3),
-            (BitMember { set: x1, rank: x2 }, BitMember { set: y1, rank: y2 })
-            | (MapGet { base: x1, rank: x2 }, MapGet { base: y1, rank: y2 })
-            | (SortedMapGet { base: x1, key: x2 }, SortedMapGet { base: y1, key: y2 })
-            | (SortedMapMember { base: x1, key: x2 }, SortedMapMember { base: y1, key: y2 }) => self.expr(x1, y1) && self.expr(x2, y2),
-            (SeqIndex { base: x1, arg: x2, slot: w }, SeqIndex { base: y1, arg: y2, slot: v }) => {
-                w == v && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (SortedMember { set: x1, elem: x2, elem_words: w }, SortedMember { set: y1, elem: y2, elem_words: v }) => {
-                w == v && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (SeqTail { base: x, slot: w }, SeqTail { base: y, slot: v }) => w == v && self.expr(x, y),
-            (SeqAppend { base: x1, value: x2, slot: w, max_len: l }, SeqAppend { base: y1, value: y2, slot: v, max_len: k })
-            | (SeqConcat { a: x1, b: x2, slot: w, max_len: l }, SeqConcat { a: y1, b: y2, slot: v, max_len: k }) => {
-                w == v && l == k && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (
-                SortedInsert { set: x1, elem: x2, elem_words: w, max_card: l },
-                SortedInsert { set: y1, elem: y2, elem_words: v, max_card: k },
-            ) => w == v && l == k && self.expr(x1, y1) && self.expr(x2, y2),
-            (SeqSub { base: x1, lo: x2, hi: x3, slot: w }, SeqSub { base: y1, lo: y2, hi: y3, slot: v }) => {
-                w == v && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
-            }
-            (
-                SortedOp { op: o, a: x1, b: x2, elem_words: w, max_card: l },
-                SortedOp { op: p, a: y1, b: y2, elem_words: v, max_card: k },
-            ) => o == p && w == v && l == k && self.expr(x1, y1) && self.expr(x2, y2),
-            (UnionField { base: x, locs: o }, UnionField { base: y, locs: p }) => o == p && self.expr(x, y),
-            (UnionFieldInt { base: x, entries: o }, UnionFieldInt { base: y, entries: p }) => o == p && self.expr(x, y),
-            (ConstElems { elem: s, words: w, count: n }, ConstElems { elem: t, words: v, count: k }) => s == t && w == v && n == k,
-            (Fail(x), Fail(y)) => x == y,
-            (RankFlat { x, radices: r }, RankFlat { x: y, radices: s }) => r == s && self.expr(x, y),
-            (Recode { x, arm_base: a1, table: t1, words: w }, Recode { x: y, arm_base: a2, table: t2, words: v }) => {
-                a1 == a2 && t1 == t2 && w == v && self.expr(x, y)
-            }
-            (RankUnion { x, arms: r }, RankUnion { x: y, arms: s }) => r == s && self.expr(x, y),
-            (Lookup { x, table: r }, Lookup { x: y, table: s }) => r == s && self.expr(x, y),
-            (MapPut { base: x1, rank: x2, value: x3, plan: i }, MapPut { base: y1, rank: y2, value: y3, plan: j }) => {
-                i == j && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
-            }
-            (SortedMapPut { base: x1, key: x2, value: x3, plan: i }, SortedMapPut { base: y1, key: y2, value: y3, plan: j }) => {
-                i == j && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
-            }
-            (MapDel { base: x1, rank: x2, witness: w1 }, MapDel { base: y1, rank: y2, witness: w2 })
-            | (SortedMapDel { base: x1, key: x2, witness: w1 }, SortedMapDel { base: y1, key: y2, witness: w2 }) => {
-                w1 == w2 && self.expr(x1, y1) && self.expr(x2, y2)
-            }
-            (Call { func: f, args: xs }, Call { func: g, args: ys }) => f == g && self.all(xs, ys),
-            (ValOp { op: o, args: xs }, ValOp { op: p, args: ys }) => o == p && self.all(xs, ys),
-            (RefOp { op: o, args: xs }, RefOp { op: p, args: ys }) => o == p && self.all(xs, ys),
-            (RefElems(x), RefElems(y)) => self.expr(x, y),
             (Interp { expr: x, binds: xb, deferred: xd, env: xe }, Interp { expr: y, binds: yb, deferred: yd, env: ye }) => {
                 Arc::ptr_eq(&x.kind, &y.kind)
                     && x.span == y.span
@@ -297,89 +202,9 @@ impl Renaming<'_> {
                     && xd.iter().zip(yd).all(|(x, y)| same_deferred(x, y))
                     && xe.same_bindings(ye, self.prog)
             }
-            // Different kinds, or `ENABLED` (its statement tree is not
-            // compared: a region with one has no twin).
-            (
-                OrderedSet { .. }
-                | Const(_)
-                | ConstWords(_)
-                | Var(_)
-                | NextVar(_)
-                | Temp(_)
-                | Not(_)
-                | And(_)
-                | Or(_)
-                | If(..)
-                | IntBin(..)
-                | IntCmp(..)
-                | Neg(_)
-                | Eq(..)
-                | Convert(_)
-                | Exists { .. }
-                | Forall { .. }
-                | Choose { .. }
-                | Let { .. }
-                | Apply(..)
-                | ValField(..)
-                | Slice { .. }
-                | Index { .. }
-                | ExceptAt { .. }
-                | ExceptIndex { .. }
-                | BitMember { .. }
-                | BitSetOp(..)
-                | BitCard(_)
-                | Rank(_)
-                | Concat(_)
-                | Pack { .. }
-                | BitSet(_)
-                | SeqLen(_)
-                | SeqIndex { .. }
-                | SeqTail { .. }
-                | SeqAppend { .. }
-                | SeqSub { .. }
-                | SortedOp { .. }
-                | SeqFilter { .. }
-                | SeqConcat { .. }
-                | UnionField { .. }
-                | UnionFieldInt { .. }
-                | ConstElems { .. }
-                | IntRange(..)
-                | Subsets { .. }
-                | Fail(_)
-                | Filter { .. }
-                | MapSet { .. }
-                | Collect { .. }
-                | Fold { .. }
-                | IterFold { .. }
-                | UnionFold { .. }
-                | RankFlat { .. }
-                | Recode { .. }
-                | RankUnion { .. }
-                | Lookup { .. }
-                | SortedMember { .. }
-                | SortedInsert { .. }
-                | MapGet { .. }
-                | MapPut { .. }
-                | MapDel { .. }
-                | MapBuild { .. }
-                | MapMerge(..)
-                | SortedMapGet { .. }
-                | SortedMapMember { .. }
-                | SortedMapPut { .. }
-                | SortedMapDel { .. }
-                | SortedMapBuild { .. }
-                | SortedMapMerge(..)
-                | SortedMapDom(_)
-                | SortedMapKeys { .. }
-                | Enabled(_)
-                | Tuple(_)
-                | Call { .. }
-                | ValOp { .. }
-                | RefOp { .. }
-                | RefElems(_)
-                | Interp { .. },
-                _,
-            ) => false,
+            // `Enabled` (its statement tree is not compared: a region with one has no twin).
+            (Enabled(_), Enabled(_)) => false,
+            _ => unreachable!("same_binder_free already handled all other variants and mismatches"),
         }
     }
 }

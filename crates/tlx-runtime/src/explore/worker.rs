@@ -535,11 +535,13 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
 
     /// Expand `task` with a 16-slot software-pipelined `FpSet::prefetch` ring.
     ///
-    /// Multi-worker runs (and single-action models) pipeline across the whole
-    /// `model.successors` stream; single-worker multi-action runs drain the
-    /// ring at each action boundary so an earlier action's violation never
-    /// evaluates or counts a subsequent action, preserving exact `-workers 1`
-    /// `-tlc` counts.
+    /// Both single-worker and multi-worker runs stream through
+    /// `model.successors_pipelined` so fused native `tlx_next_all` dispatch
+    /// runs on default single-worker checks too. `PipeRing` delivers successors
+    /// in strict FIFO order, drains on `SuccessorEvent::Flush` before a fused
+    /// batch replays remaining actions, and rolls back any preempted
+    /// `counted_generated` error via `discarded_extra`, preserving exact
+    /// `-workers 1` `-tlc` counts.
     #[inline(never)]
     fn expand_pipelined<const STATS: bool, const COV: bool>(
         &mut self,
@@ -549,47 +551,23 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     ) -> Result<(), ModelError> {
         let model = self.shared.model;
         let mut ring: PipeRing<(M::State, u32, u64), PIPE_CAP> = PipeRing::new();
-        let n_actions = model.action_names().len();
-        if self.shared.slots.len() > 1 || n_actions <= 1 {
-            let res = model.successors(&task.state, &mut |t, a| self.push_pipe::<STATS, COV>(&mut ring, task, t, a, count, failure));
-            if failure.is_none() {
-                self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
-            }
-            if failure.is_some() {
-                if let Err(ref e) = res {
-                    if e.counted_generated {
-                        self.discarded_extra += 1;
-                    }
-                }
-                return Ok(());
-            }
-            res
-        } else {
-            let prio = model.prioritized_action_count();
-            for a in 0..n_actions as u32 {
-                let mut emitted = false;
-                let res = model.action_successors(&task.state, a, &mut |t, act| {
-                    emitted = true;
-                    self.push_pipe::<STATS, COV>(&mut ring, task, t, act, count, failure)
-                });
-                if failure.is_none() {
-                    self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
-                }
-                if failure.is_some() {
-                    if let Err(ref e) = res {
-                        if e.counted_generated {
-                            self.discarded_extra += 1;
-                        }
-                    }
-                    return Ok(());
-                }
-                let go = res?;
-                if !go || ((a as usize) < prio && emitted) {
-                    break;
-                }
-            }
-            Ok(())
+        let drain_actions = self.shared.slots.len() == 1;
+        let res = model.successors_pipelined(&task.state, drain_actions, &mut |ev| match ev {
+            crate::model::SuccessorEvent::Emit(t, a) => self.push_pipe::<STATS, COV>(&mut ring, task, t, a, count, failure),
+            crate::model::SuccessorEvent::Flush => self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure),
+        });
+        if failure.is_none() {
+            self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
         }
+        if failure.is_some() {
+            if let Err(ref e) = res {
+                if e.counted_generated {
+                    self.discarded_extra += 1;
+                }
+            }
+            return Ok(());
+        }
+        res
     }
 
     #[inline(never)]

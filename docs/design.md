@@ -598,6 +598,8 @@ int tlx_init(const tlx_host *h, tlx_ctx *cx);
 int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t action);      /* one action instance at a time */
 int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t inv);   /* 1 holds / 0 violated / negative = error or unsupported */
 int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i); /* optional symbol */
+int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out); /* optional fused actions */
+int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t start, uint32_t count, int *status_out); /* optional fused invariants */
 ```
 
 - A state is `words` `uint64_t`s; generated functions have no mutable global state and can be called by several workers concurrently. CONSTRAINT and liveness state atoms are compiled after the invariants; ACTION_CONSTRAINT and liveness action atoms after the action properties (`EncModel` records each start index).

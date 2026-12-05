@@ -333,6 +333,8 @@ impl Lowerer<'_> {
         }
         let id = self.typing.funcs.len() as u32;
         let ret = out.ty;
+        let mut out = out;
+        crate::ir::lut::fold_expr(&mut out, &self.typing);
         let name: Arc<str> = self.ip.prog.defs[d.idx()].name.clone();
         self.typing.funcs.push(FnDef { name, params: ptemps, temps, ret, body: out, budgeted: false });
         self.typing.funcs_changed();
@@ -674,7 +676,8 @@ impl Lowerer<'_> {
     }
 
     /// Record function `f` (being compiled at index `start`).
-    fn finish_fn(&mut self, start: usize, key: FnKey, f: FnDef) -> Option<(u32, Ty)> {
+    fn finish_fn(&mut self, start: usize, key: FnKey, mut f: FnDef) -> Option<(u32, Ty)> {
+        crate::ir::lut::fold_expr(&mut f.body, &self.typing);
         let r = f.ret;
         self.typing.funcs[start] = f;
         self.typing.funcs_changed();

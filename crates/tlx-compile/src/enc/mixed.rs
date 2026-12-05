@@ -542,6 +542,10 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         | K::SortedMapMerge(..)
         | K::SortedMapDom(_) => {}
         K::And(xs) | K::Or(xs) | K::Concat(xs) | K::BitSet(xs) | K::Tuple(xs) => h.u64(xs.len() as u64),
+        K::BoolLut { mask, inputs } => {
+            h.u64(*mask);
+            h.u64(inputs.len() as u64);
+        }
         K::Pack { locs, parts } => {
             h.u64(parts.len() as u64);
             locs.iter().for_each(|l| loc(h, *l));

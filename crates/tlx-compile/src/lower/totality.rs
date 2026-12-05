@@ -64,6 +64,7 @@ impl Lowerer<'_> {
             | ExprKind::RankUnion { x: base, .. }
             | ExprKind::SeqLen(base) => self.total_filter_predicate_in(base, ctx),
             ExprKind::Concat(xs) | ExprKind::Pack { parts: xs, .. } => xs.iter().all(|x| self.total_filter_predicate_in(x, ctx)),
+            ExprKind::BoolLut { inputs, .. } => inputs.iter().all(|x| self.total_filter_predicate_in(x, ctx)),
             ExprKind::And(xs) => {
                 let ne_len = ctx.nonempty.len();
                 let mut ok = true;

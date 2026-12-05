@@ -204,6 +204,8 @@ pub type InitFn = unsafe extern "C" fn(*const Host, *mut c_void) -> c_int;
 pub type NextFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, u32) -> c_int;
 pub type InvFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, u32) -> c_int;
 pub type APropFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, *const u64, u32) -> c_int;
+pub type NextAllFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, u32, *mut u32) -> c_int;
+pub type InvAllFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, u32, u32, *mut c_int) -> c_int;
 
 /// The entry points of an in-process implementation of the ABI (the
 /// Cranelift JIT, `TLX_JIT`), with the same contract as the symbols of a
@@ -214,6 +216,8 @@ pub struct EntryPoints {
     pub next: NextFn,
     pub inv: InvFn,
     pub aprop: Option<APropFn>,
+    pub next_all: Option<NextAllFn>,
+    pub inv_all: Option<InvAllFn>,
     pub n_regions: u32,
     pub regions_hash: u64,
     /// The value store operation table the code calls (None: none).
@@ -238,6 +242,8 @@ pub struct NativeLib {
     next: NextFn,
     inv: InvFn,
     aprop: Option<APropFn>,
+    next_all: Option<NextAllFn>,
+    inv_all: Option<InvAllFn>,
 }
 
 // `NativeLib` is `Send + Sync` (its fields are): calling its functions from
@@ -266,6 +272,41 @@ pub struct Mixed<'a> {
 pub struct FlatResult {
     pub rc: c_int,
     pub states: usize,
+}
+
+/// Default live word budget for fused `next_all_flat` expansion (65,536 words =
+/// 512 KiB). Once committed actions reach this budget, the next distinct action
+/// pauses at its first emit so callers can deliver the committed prefix and
+/// fall back to per-action expansion for the remaining actions.
+pub const DEFAULT_FUSED_WORD_BUDGET: usize = 65_536;
+
+/// Outcome of a fused `tlx_next_all` flat-slab call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextAllResult {
+    /// `OK`, `STOP`, or negative (`ERR`, `MISS`, `UNSUPPORTED`).
+    pub rc: c_int,
+    /// Number of committed states appended by this call (after discarding any
+    /// partial states emitted by `failed_action` or `paused_action`).
+    pub states: usize,
+    /// Total states accepted by `emit_cb` during this call before any trailing
+    /// partial-action rollback (equals `states` when nothing was rolled back).
+    pub raw_emitted: usize,
+    /// When `rc < 0`, the index of the first failing action.
+    pub failed_action: Option<u32>,
+    /// When the live word budget paused fused expansion (`rc == STOP`), the
+    /// exact action index to resume via per-action expansion (any partial
+    /// states emitted by that action have already been truncated from the slab).
+    pub paused_action: Option<u32>,
+}
+
+/// Outcome of a fused `tlx_inv_all` call over `start .. start + count`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvAllResult {
+    /// Every invariant in `start .. start + count` returned `1` (holds).
+    AllHold,
+    /// First invariant in `start .. start + count` that did not return `1`:
+    /// its index and raw status (`0` = violated, negative = error/unsupported).
+    Stopped { idx: u32, status: c_int },
 }
 
 /// Outcome of one call into generated code.
@@ -315,6 +356,16 @@ impl NativeLib {
     /// Read-only metadata of the loaded generated model.
     pub fn regions_hash(&self) -> u64 {
         self.regions_hash
+    }
+
+    /// Whether the library exports the fused `tlx_next_all` entry point.
+    pub fn has_next_all(&self) -> bool {
+        self.next_all.is_some()
+    }
+
+    /// Whether the library exports the fused `tlx_inv_all` entry point.
+    pub fn has_inv_all(&self) -> bool {
+        self.inv_all.is_some()
     }
 
     /// Load a library without host regions.
@@ -397,6 +448,8 @@ impl NativeLib {
             let next: NextFn = *lib.get::<NextFn>(b"tlx_next").map_err(|e| e.to_string())?;
             let inv: InvFn = *lib.get::<InvFn>(b"tlx_invariant").map_err(|e| e.to_string())?;
             let aprop: Option<APropFn> = lib.get::<APropFn>(b"tlx_action_property").ok().map(|f| *f);
+            let next_all: Option<NextAllFn> = lib.get::<NextAllFn>(b"tlx_next_all").ok().map(|f| *f);
+            let inv_all: Option<InvAllFn> = lib.get::<InvAllFn>(b"tlx_inv_all").ok().map(|f| *f);
             Ok(NativeLib {
                 words: info.words as usize,
                 action_names: strings(info.action_names, info.n_actions),
@@ -409,6 +462,8 @@ impl NativeLib {
                 next,
                 inv,
                 aprop,
+                next_all,
+                inv_all,
                 _lib: Box::new(lib),
             })
         }
@@ -440,6 +495,8 @@ impl NativeLib {
             next: e.next,
             inv: e.inv,
             aprop: e.aprop,
+            next_all: e.next_all,
+            inv_all: e.inv_all,
         }
     }
 
@@ -550,6 +607,95 @@ impl NativeLib {
         // SAFETY: as above; s has `words` elements.
         let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.next)(h, cx, s.as_ptr(), action)) };
         FlatResult { rc: c.rc, states: c.emitted }
+    }
+
+    /// Run all pure-native actions `0..action_names().len()` on `s` in a single
+    /// fused native call with [`DEFAULT_FUSED_WORD_BUDGET`], appending emitted
+    /// states contiguously to `out` and recording run-length
+    /// `(action_id, end_state_idx)` entries in `runs`.
+    pub fn next_all_flat(&self, s: &[u64], prio_count: u32, out: &mut Vec<u64>, runs: &mut Vec<(u32, usize)>) -> NextAllResult {
+        self.next_all_flat_bounded(s, prio_count, DEFAULT_FUSED_WORD_BUDGET, out, runs)
+    }
+
+    /// Like [`NativeLib::next_all_flat`], with an explicit live `word_budget`.
+    ///
+    /// If an action `a < prio_count` emits at least one state, stops early and
+    /// returns `OK`. Once at least one earlier action has emitted and total
+    /// emitted effective words reach `word_budget`, any subsequent action `k`
+    /// pauses immediately (`rc == STOP`, `paused_action: Some(k)`), discarding
+    /// any partial states emitted by `k` while keeping `0..k` committed intact.
+    /// If action `k` returns a negative code (`ERR`/`MISS`/`UNSUPPORTED`),
+    /// discards any partial states emitted by `k` while keeping `0..k` intact
+    /// and returns `failed_action: Some(k)`.
+    pub fn next_all_flat_bounded(
+        &self,
+        s: &[u64],
+        prio_count: u32,
+        word_budget: usize,
+        out: &mut Vec<u64>,
+        runs: &mut Vec<(u32, usize)>,
+    ) -> NextAllResult {
+        check_len(s, self.words);
+        let Some(f) = self.next_all else {
+            return NextAllResult { rc: UNSUPPORTED, states: 0, raw_emitted: 0, failed_action: Some(0), paused_action: None };
+        };
+        let base_count = runs.last().map_or(0, |&(_, end)| end);
+        let start_runs = runs.len();
+        let start_words = out.len();
+        assert!(
+            self.words == 0 || start_words == base_count * self.words,
+            "tagged slab word length ({start_words}) disagrees with run count ({base_count}) * stride ({})",
+            self.words
+        );
+        let mut failed_action = 0u32;
+        let mut paused_action = None;
+        // SAFETY: `s` has `words` elements (checked); `failed_action` is a valid
+        // writable `u32` for the duration of the call.
+        let c = unsafe {
+            self.call(
+                EmitSink::FlatTagged { out, runs, base_count, start_runs, count: 0, word_budget, paused_action: &mut paused_action },
+                |h, cx| f(h, cx, s.as_ptr(), prio_count, &mut failed_action),
+            )
+        };
+        let raw_emitted = c.emitted;
+        if c.rc < 0 {
+            let states = truncate_action_tail(out, runs, start_runs, start_words, base_count, self.words, failed_action, raw_emitted);
+            return NextAllResult { rc: c.rc, states, raw_emitted, failed_action: Some(failed_action), paused_action: None };
+        }
+        if let Some(k) = paused_action {
+            let states = truncate_action_tail(out, runs, start_runs, start_words, base_count, self.words, k, raw_emitted);
+            return NextAllResult { rc: c.rc, states, raw_emitted, failed_action: None, paused_action: Some(k) };
+        }
+        NextAllResult { rc: c.rc, states: raw_emitted, raw_emitted, failed_action: None, paused_action: None }
+    }
+
+    /// Evaluate pure-native invariants `start .. start + count` on `s` in
+    /// declaration order in a single fused native call.
+    pub fn invariants_all_raw(&self, s: &[u64], start: u32, count: u32) -> InvAllResult {
+        check_len(s, self.words);
+        if count == 0 {
+            return InvAllResult::AllHold;
+        }
+        if let Some(f) = self.inv_all {
+            let mut status: c_int = 1;
+            // SAFETY: `s` has `words` elements (checked); `status` is a valid
+            // writable `c_int` for the duration of the call.
+            let idx = unsafe { self.call(EmitSink::Discard, |h, cx| f(h, cx, s.as_ptr(), start, count, &mut status)).rc };
+            if idx < 0 {
+                return InvAllResult::AllHold;
+            }
+            return InvAllResult::Stopped { idx: idx as u32, status };
+        }
+        for k in 0..count {
+            let Some(i) = start.checked_add(k) else {
+                return InvAllResult::Stopped { idx: u32::MAX, status: UNSUPPORTED };
+            };
+            let rc = self.invariant_raw(s, i);
+            if rc != 1 {
+                return InvAllResult::Stopped { idx: i, status: rc };
+            }
+        }
+        InvAllResult::AllHold
     }
 
     /// Evaluate invariant `i` (1 = holds, 0 = violated, negative = error/unsupported).
@@ -675,11 +821,49 @@ impl NativeLib {
 // ---------------------------------------------------------------------------
 // Host callbacks
 
+/// Discard any partial trailing run belonging to `action` from `(out, runs)`
+/// while keeping the committed prefix `0..action` intact, returning the number
+/// of committed states appended by the current call.
+#[allow(clippy::too_many_arguments)]
+fn truncate_action_tail(
+    out: &mut Vec<u64>,
+    runs: &mut Vec<(u32, usize)>,
+    start_runs: usize,
+    start_words: usize,
+    base_count: usize,
+    words: usize,
+    action: u32,
+    raw_emitted: usize,
+) -> usize {
+    if runs.len() > start_runs && runs.last().is_some_and(|&(act, _)| act == action) {
+        runs.pop();
+        let committed_end = if runs.len() > start_runs { runs.last().unwrap().1 } else { base_count };
+        let states = committed_end - base_count;
+        out.truncate(start_words + states * words);
+        states
+    } else {
+        raw_emitted
+    }
+}
+
 /// Destination for states emitted by generated code through `host->emit`.
 enum EmitSink<'a> {
     /// Append `cx.words` words contiguously to `out` and count emitted states
     /// directly without `Box<[u64]>` allocation or per-transition `catch_unwind`.
     Flat { out: &'a mut Vec<u64>, count: usize },
+    /// Append `cx.words` words contiguously to `out` and record run-length
+    /// `(action_id, end_state_idx)` spans in `runs` for fused multi-action calls,
+    /// pausing cleanly at the next distinct action once `word_budget` effective
+    /// words have been committed.
+    FlatTagged {
+        out: &'a mut Vec<u64>,
+        runs: &'a mut Vec<(u32, usize)>,
+        base_count: usize,
+        start_runs: usize,
+        count: usize,
+        word_budget: usize,
+        paused_action: &'a mut Option<u32>,
+    },
     /// Invoke a host callback with a borrowed `&[u64]` slice under `catch_unwind`.
     Slice(&'a mut dyn FnMut(&[u64], u32) -> bool),
     /// Ignore emitted states (predicates never emit).
@@ -690,7 +874,7 @@ impl EmitSink<'_> {
     #[inline]
     fn emitted(&self) -> usize {
         match self {
-            EmitSink::Flat { count, .. } => *count,
+            EmitSink::Flat { count, .. } | EmitSink::FlatTagged { count, .. } => *count,
             EmitSink::Slice(_) | EmitSink::Discard => 0,
         }
     }
@@ -730,6 +914,33 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
                 out.extend_from_slice(s);
             }
             *count += 1;
+            OK
+        }
+        EmitSink::FlatTagged { out, runs, base_count, start_runs, count, word_budget, paused_action } => {
+            if (*count).saturating_mul(cx.words.max(1)) >= *word_budget
+                && runs.len() > *start_runs
+                && (runs.len() > *start_runs + 1 || runs.last().is_some_and(|&(prev_act, _)| prev_act != action))
+            {
+                **paused_action = Some(action);
+                return STOP;
+            }
+            if cx.words > 0 {
+                // SAFETY: see above (`cx.words > 0`, so `state` points to
+                // `cx.words` readable `u64`s for the duration of this callback).
+                let s = unsafe { std::slice::from_raw_parts(state, cx.words) };
+                out.extend_from_slice(s);
+            }
+            *count += 1;
+            let end = *base_count + *count;
+            if runs.len() > *start_runs {
+                if let Some((act, prev_end)) = runs.last_mut() {
+                    if *act == action {
+                        *prev_end = end;
+                        return OK;
+                    }
+                }
+            }
+            runs.push((action, end));
             OK
         }
         EmitSink::Slice(cb) => {

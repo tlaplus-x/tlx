@@ -115,22 +115,27 @@ impl Model for EncModel {
     }
 
     fn successors(&self, s: &EState, out: &mut dyn FnMut(EState, u32) -> bool) -> Result<(), ModelError> {
+        self.successors_pipelined(s, false, &mut |ev| match ev {
+            tlx_runtime::SuccessorEvent::Emit(t, a) => out(t, a),
+            tlx_runtime::SuccessorEvent::Flush => true,
+        })
+    }
+
+    fn successors_pipelined(
+        &self,
+        s: &EState,
+        drain_actions: bool,
+        out: &mut dyn FnMut(tlx_runtime::SuccessorEvent<EState>) -> bool,
+    ) -> Result<(), ModelError> {
         self.check_state_model(s);
         if self.base.symmetry_check_due() {
             self.base.check_symmetry_claim(&self.decode_current(s));
         }
         let prio = self.base.tau_action_count();
-        for i in 0..self.actions.len() {
-            let mut emitted = false;
-            let go = self.action_successors(s, i as u32, &mut |t, a| {
-                emitted = true;
-                out(t, a)
-            })?;
-            if !go || (i < prio && emitted) {
-                break;
-            }
+        if let Some(r) = self.run_fused_successors(s, prio, out) {
+            return r;
         }
-        Ok(())
+        tlx_runtime::model::sweep_actions_pipelined(self, s, 0..self.actions.len(), drain_actions, out)
     }
 
     fn prioritized_action_count(&self) -> usize {

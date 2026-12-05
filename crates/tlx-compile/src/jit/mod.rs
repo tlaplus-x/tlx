@@ -33,8 +33,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::function::FunctionStencil;
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, Signature, StackSlotData, StackSlotKind, UserFuncName};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Signature, StackSlotData, StackSlotKind, UserFuncName};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedMachReloc};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
@@ -376,12 +377,23 @@ pub(crate) fn library_with_cache(
         s
     };
     let words = ty.layout.words;
+    let n_user_invs = inv_names.len().min(inv_ids.len());
     let tlx_init = cx.trampoline(&mut ctx, &mut fbc, "tlx_init", sig(&cx, &[ptr, ptr], I32), init_id, &mut code_bytes)?;
     let tlx_next = cx.dispatch_actions(
         &mut ctx,
         &mut fbc,
         "tlx_next",
         sig(&cx, &[ptr, ptr, ptr, I32], I32),
+        &act_ids,
+        &native.actions,
+        words,
+        &mut code_bytes,
+    )?;
+    let tlx_next_all = cx.dispatch_next_all(
+        &mut ctx,
+        &mut fbc,
+        "tlx_next_all",
+        sig(&cx, &[ptr, ptr, ptr, I32, ptr], I32),
         &act_ids,
         &native.actions,
         words,
@@ -395,6 +407,16 @@ pub(crate) fn library_with_cache(
         &inv_ids,
         &native.invariants,
         &[0, 1, 2],
+        &mut code_bytes,
+    )?;
+    let tlx_inv_all = cx.dispatch_inv_all(
+        &mut ctx,
+        &mut fbc,
+        "tlx_inv_all",
+        sig(&cx, &[ptr, ptr, ptr, I32, I32, ptr], I32),
+        tlx_inv,
+        &inv_ids[..n_user_invs],
+        &native.invariants[..n_user_invs],
         &mut code_bytes,
     )?;
     let tlx_ap = cx.dispatch(
@@ -419,6 +441,8 @@ pub(crate) fn library_with_cache(
             next: std::mem::transmute::<*const u8, tlx_native::native::NextFn>(f(tlx_next)),
             inv: std::mem::transmute::<*const u8, tlx_native::native::InvFn>(f(tlx_inv)),
             aprop: Some(std::mem::transmute::<*const u8, tlx_native::native::APropFn>(f(tlx_ap))),
+            next_all: Some(std::mem::transmute::<*const u8, tlx_native::native::NextAllFn>(f(tlx_next_all))),
+            inv_all: Some(std::mem::transmute::<*const u8, tlx_native::native::InvAllFn>(f(tlx_inv_all))),
             n_regions,
             regions_hash,
             refops: refops.map(|t| t as std::sync::Arc<dyn tlx_native::mixed::RefOps>),
@@ -800,7 +824,7 @@ impl<'t> Cx<'t> {
                     b.ins().store(cranelift_codegen::ir::MemFlags::trusted(), z, s1, (w * 8) as i32);
                 }
             }
-            let args = [params[0], params[1], params[2], s1];
+            let args = [params[0], params[1], params[2], s1, sel];
             let default = b.create_block();
             let mut sw = Switch::new();
             let mut cases = Vec::new();
@@ -817,11 +841,243 @@ impl<'t> Cx<'t> {
                 let callee = self.module.declare_func_in_func(t, b.func);
                 let call = b.ins().call(callee, &args);
                 let r = b.inst_results(call)[0];
-                b.ins().return_(&[r]);
+                let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+                let zero = b.ins().iconst(I32, gen::OK);
+                let out = b.ins().select(is_emitted, zero, r);
+                b.ins().return_(&[out]);
             }
             b.switch_to_block(default);
             let u = b.ins().iconst(I32, UNSUPPORTED as i64);
             b.ins().return_(&[u]);
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        self.compile(ctx, id, code_bytes)?;
+        Ok(id)
+    }
+
+    /// `tlx_next_all(h, cx, s0, prio_count, failed_action_out)`: runs all
+    /// actions `0..targets.len()` in order using a single shared stack `s1`,
+    /// stopping early if action `i < prio_count` emitted a state or if any
+    /// action fails / returns `STOP` / is not native.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_next_all(
+        &mut self,
+        ctx: &mut Context,
+        fbc: &mut FunctionBuilderContext,
+        name: &str,
+        sig: Signature,
+        targets: &[FuncId],
+        native: &[bool],
+        words: usize,
+        code_bytes: &mut usize,
+    ) -> Result<FuncId, String> {
+        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            if targets.is_empty() {
+                let ok = b.ins().iconst(I32, gen::OK);
+                b.ins().return_(&[ok]);
+            } else {
+                let params = b.block_params(entry).to_vec();
+                let (h, hcx, s0, prio, failed_out) = (params[0], params[1], params[2], params[3], params[4]);
+                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
+                let s1 = b.ins().stack_addr(I64, ss, 0);
+                let ok_blk = b.create_block();
+                let stop_blk = b.create_block();
+                let failed_blk = b.create_block();
+                b.append_block_param(failed_blk, I32);
+                b.append_block_param(failed_blk, I32);
+
+                let mut terminated = false;
+                for (i, &t) in targets.iter().enumerate() {
+                    let idx_v = b.ins().iconst(I32, i as i64);
+                    if !native[i] {
+                        let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+                        b.ins().jump(failed_blk, &[idx_v.into(), unsup.into()]);
+                        terminated = true;
+                        break;
+                    }
+                    if !self.ty.layout.bit_words().is_empty() {
+                        let z = b.ins().iconst(I64, 0);
+                        for &(w, _) in self.ty.layout.bit_words() {
+                            b.ins().store(MemFlags::trusted(), z, s1, (w * 8) as i32);
+                        }
+                    }
+                    let callee = self.module.declare_func_in_func(t, b.func);
+                    let call = b.ins().call(callee, &[h, hcx, s0, s1, idx_v]);
+                    let r = b.inst_results(call)[0];
+                    let is_neg = b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
+                    let chk_stop = b.create_block();
+                    b.ins().brif(is_neg, failed_blk, &[idx_v.into(), r.into()], chk_stop, &[]);
+                    b.switch_to_block(chk_stop);
+                    let is_stop = b.ins().icmp_imm(IntCC::Equal, r, gen::STOP);
+                    let chk_prio = b.create_block();
+                    b.ins().brif(is_stop, stop_blk, &[], chk_prio, &[]);
+                    b.switch_to_block(chk_prio);
+                    let in_prio = b.ins().icmp(IntCC::UnsignedLessThan, idx_v, prio);
+                    let emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+                    let done_prio = b.ins().band(in_prio, emitted);
+                    let next_blk = b.create_block();
+                    b.ins().brif(done_prio, ok_blk, &[], next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                }
+                if !terminated {
+                    b.ins().jump(ok_blk, &[]);
+                }
+
+                b.switch_to_block(ok_blk);
+                let ok = b.ins().iconst(I32, gen::OK);
+                b.ins().return_(&[ok]);
+
+                b.switch_to_block(stop_blk);
+                let stop = b.ins().iconst(I32, gen::STOP);
+                b.ins().return_(&[stop]);
+
+                b.switch_to_block(failed_blk);
+                let idx_p = b.block_params(failed_blk)[0];
+                let rc_p = b.block_params(failed_blk)[1];
+                let has_out = b.ins().icmp_imm(IntCC::NotEqual, failed_out, 0);
+                let store_blk = b.create_block();
+                let ret_blk = b.create_block();
+                b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
+                b.switch_to_block(store_blk);
+                b.ins().store(MemFlags::trusted(), idx_p, failed_out, 0);
+                b.ins().jump(ret_blk, &[]);
+                b.switch_to_block(ret_blk);
+                b.ins().return_(&[rc_p]);
+            }
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        self.compile(ctx, id, code_bytes)?;
+        Ok(id)
+    }
+
+    /// `tlx_inv_all(h, cx, s0, start, count, status_out)`: checks invariants
+    /// `start .. start + count` in declaration order, with an unrolled direct
+    /// fast path for `0..user_targets.len()` and a general loop via `tlx_inv`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_inv_all(
+        &mut self,
+        ctx: &mut Context,
+        fbc: &mut FunctionBuilderContext,
+        name: &str,
+        sig: Signature,
+        tlx_inv: FuncId,
+        user_targets: &[FuncId],
+        user_native: &[bool],
+        code_bytes: &mut usize,
+    ) -> Result<FuncId, String> {
+        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let params = b.block_params(entry).to_vec();
+            let (h, hcx, s0, start, count, status_out) = (params[0], params[1], params[2], params[3], params[4], params[5]);
+
+            let all_hold_blk = b.create_block();
+            let stopped_blk = b.create_block();
+            b.append_block_param(stopped_blk, I32);
+            b.append_block_param(stopped_blk, I32);
+
+            let is_zero = b.ins().icmp_imm(IntCC::Equal, count, 0);
+            let body_blk = b.create_block();
+            b.ins().brif(is_zero, all_hold_blk, &[], body_blk, &[]);
+            b.switch_to_block(body_blk);
+
+            let loop_init = b.create_block();
+            if !user_targets.is_empty() && user_targets.len() <= 32 {
+                let start_zero = b.ins().icmp_imm(IntCC::Equal, start, 0);
+                let count_eq = b.ins().icmp_imm(IntCC::Equal, count, user_targets.len() as i64);
+                let fast = b.ins().band(start_zero, count_eq);
+                let fast_blk = b.create_block();
+                b.ins().brif(fast, fast_blk, &[], loop_init, &[]);
+                b.switch_to_block(fast_blk);
+                let mut terminated = false;
+                for (i, &t) in user_targets.iter().enumerate() {
+                    let idx_v = b.ins().iconst(I32, i as i64);
+                    if !user_native[i] {
+                        let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+                        b.ins().jump(stopped_blk, &[idx_v.into(), unsup.into()]);
+                        terminated = true;
+                        break;
+                    }
+                    let callee = self.module.declare_func_in_func(t, b.func);
+                    let call = b.ins().call(callee, &[h, hcx, s0]);
+                    let r = b.inst_results(call)[0];
+                    let not_hold = b.ins().icmp_imm(IntCC::NotEqual, r, 1);
+                    let next_blk = b.create_block();
+                    b.ins().brif(not_hold, stopped_blk, &[idx_v.into(), r.into()], next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                }
+                if !terminated {
+                    b.ins().jump(all_hold_blk, &[]);
+                }
+            } else {
+                b.ins().jump(loop_init, &[]);
+            }
+
+            // General loop over k in 0..count calling tlx_invariant(h, cx, s0, start + k).
+            b.switch_to_block(loop_init);
+            let loop_hdr = b.create_block();
+            b.append_block_param(loop_hdr, I32);
+            let zero_k = b.ins().iconst(I32, 0);
+            b.ins().jump(loop_hdr, &[zero_k.into()]);
+
+            b.switch_to_block(loop_hdr);
+            let k = b.block_params(loop_hdr)[0];
+            let done = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, k, count);
+            let ovf_chk = b.create_block();
+            b.ins().brif(done, all_hold_blk, &[], ovf_chk, &[]);
+
+            b.switch_to_block(ovf_chk);
+            let umax = b.ins().iconst(I32, u32::MAX as i64);
+            let max_k = b.ins().isub(umax, start);
+            let ovf = b.ins().icmp(IntCC::UnsignedGreaterThan, k, max_k);
+            let call_blk = b.create_block();
+            let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+            b.ins().brif(ovf, stopped_blk, &[umax.into(), unsup.into()], call_blk, &[]);
+
+            b.switch_to_block(call_blk);
+            let idx_v = b.ins().iadd(start, k);
+            let inv_fn = self.module.declare_func_in_func(tlx_inv, b.func);
+            let call = b.ins().call(inv_fn, &[h, hcx, s0, idx_v]);
+            let r = b.inst_results(call)[0];
+            let not_hold = b.ins().icmp_imm(IntCC::NotEqual, r, 1);
+            let step_blk = b.create_block();
+            b.ins().brif(not_hold, stopped_blk, &[idx_v.into(), r.into()], step_blk, &[]);
+
+            b.switch_to_block(step_blk);
+            let k_next = b.ins().iadd_imm(k, 1);
+            b.ins().jump(loop_hdr, &[k_next.into()]);
+
+            b.switch_to_block(all_hold_blk);
+            let neg1 = b.ins().iconst(I32, -1);
+            b.ins().return_(&[neg1]);
+
+            b.switch_to_block(stopped_blk);
+            let idx_p = b.block_params(stopped_blk)[0];
+            let st_p = b.block_params(stopped_blk)[1];
+            let has_out = b.ins().icmp_imm(IntCC::NotEqual, status_out, 0);
+            let store_blk = b.create_block();
+            let ret_blk = b.create_block();
+            b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
+            b.switch_to_block(store_blk);
+            b.ins().store(MemFlags::trusted(), st_p, status_out, 0);
+            b.ins().jump(ret_blk, &[]);
+            b.switch_to_block(ret_blk);
+            b.ins().return_(&[idx_p]);
+
             b.seal_all_blocks();
             b.finalize();
         }

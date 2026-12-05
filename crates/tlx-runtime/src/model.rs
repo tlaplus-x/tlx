@@ -398,6 +398,51 @@ pub enum GcEvent<S> {
     Collect { force_drop_archive: bool },
 }
 
+/// Event delivered by [`Model::successors_pipelined`].
+///
+/// Pipelined explorers buffer emitted successors in a FIFO prefetch ring; a
+/// model that pauses a fused batch (e.g. on a live buffer budget or partial
+/// bailout) emits [`SuccessorEvent::Flush`] before replaying subsequent actions
+/// so buffered earlier-action violations halt immediately without running large
+/// later actions.
+pub enum SuccessorEvent<S> {
+    /// Deliver one generated successor and its action index. Return `false` to
+    /// stop generation immediately.
+    Emit(S, u32),
+    /// Drain and check all buffered successors before continuing with later
+    /// actions. Return `false` if checking them halted expansion.
+    Flush,
+}
+
+/// Sweep `actions` in declaration order via [`Model::action_successors`],
+/// stopping on early consumer return (`false`) or after the first emitting
+/// prioritized action (`i < model.prioritized_action_count()`), and emitting
+/// [`SuccessorEvent::Flush`] between actions when `drain_actions` is `true`.
+pub fn sweep_actions_pipelined<M: Model + ?Sized>(
+    model: &M,
+    s: &M::State,
+    actions: std::ops::Range<usize>,
+    drain_actions: bool,
+    out: &mut dyn FnMut(SuccessorEvent<M::State>) -> bool,
+) -> Result<(), ModelError> {
+    let prio = model.prioritized_action_count();
+    let end = actions.end;
+    for i in actions {
+        let mut emitted = false;
+        let go = model.action_successors(s, i as u32, &mut |t, a| {
+            emitted = true;
+            out(SuccessorEvent::Emit(t, a))
+        })?;
+        if !go || (i < prio && emitted) {
+            break;
+        }
+        if drain_actions && i + 1 < end && !out(SuccessorEvent::Flush) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The optional capabilities of a model (`Model::caps`): None is "not
 /// supported". The accessors give the defaults of a model without a
 /// capability.
@@ -542,6 +587,28 @@ pub trait Model: Sync {
     /// `action` identifies the disjunct of Next that produced the successor
     /// (index into `action_names`).
     fn successors(&self, s: &Self::State, out: &mut dyn FnMut(Self::State, u32) -> bool) -> Result<(), ModelError>;
+
+    /// Like `successors`, for software-pipelined expansion.
+    ///
+    /// When `drain_actions` is `true` (single-worker multi-action runs), the
+    /// default implementation evaluates actions one at a time and emits
+    /// [`SuccessorEvent::Flush`] between actions so a buffered violation in an
+    /// earlier action halts before entering later actions (e.g. an expensive
+    /// interpreted `A1`). Models with a fused whole-state entry point override
+    /// this to run their fused path while still emitting [`SuccessorEvent::Flush`]
+    /// before replaying remaining actions after a budget pause or bailout.
+    fn successors_pipelined(
+        &self,
+        s: &Self::State,
+        drain_actions: bool,
+        out: &mut dyn FnMut(SuccessorEvent<Self::State>) -> bool,
+    ) -> Result<(), ModelError> {
+        let n_actions = self.action_names().len();
+        if !drain_actions || n_actions <= 1 {
+            return self.successors(s, &mut |t, a| out(SuccessorEvent::Emit(t, a)));
+        }
+        sweep_actions_pipelined(self, s, 0..n_actions, true, out)
+    }
 
     /// The successors of `s` under action `action` only (TLC's simulator
     /// evaluates one action at a time). Returns false when `out` stopped the
