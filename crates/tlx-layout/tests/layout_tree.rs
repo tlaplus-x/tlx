@@ -311,7 +311,7 @@ fn layout_state_matches_per_variable_encoding() {
     for _ in 0..300 {
         let vars: Vec<Shape> = (0..1 + rng.below_or_zero(4)).map(|_| shape(&mut rng, 1)).collect();
         let l = Layout::new(vars.clone());
-        assert_eq!(l.words, vars.iter().map(words).sum::<usize>());
+        assert!(l.words <= vars.iter().map(words).sum::<usize>());
         for _ in 0..10 {
             let vals: Vec<Value> = vars.iter().map(|s| value(&mut rng, s, 1)).collect();
             let mut out = vec![0u64; l.words];
@@ -319,23 +319,26 @@ fn layout_state_matches_per_variable_encoding() {
             let mut want = vec![0u64; l.words];
             let mut miss = None;
             for (i, (s, v)) in vars.iter().zip(&vals).enumerate() {
-                if let Err(m) = encode(s, v, &mut want[l.offsets[i]..]) {
+                if let Err(m) = l.encode_var(i, v, &mut want) {
                     miss = Some(i);
                     assert_eq!(res.as_ref().unwrap_err().var_index(), Some(i));
                     assert!(res.as_ref().unwrap_err().path.ends_with(&m.path));
                     break;
                 }
+                let mut standalone = vec![0u64; words(s)];
+                encode(s, v, &mut standalone).unwrap();
+                match l.var_loc(i) {
+                    tlx_layout::pack::FieldLoc::Words(o) => assert_eq!(&want[o..o + standalone.len()], standalone.as_slice()),
+                    tlx_layout::pack::FieldLoc::Bits(pos) => assert_eq!(pos.extract(&want), standalone[0]),
+                }
             }
             if miss.is_none() {
                 res.unwrap();
                 assert_eq!(out, want);
+                l.validate_canonical_words(&out).unwrap();
                 let back = l.decode_state(&out);
-                let direct: Vec<Value> = vars.iter().enumerate().map(|(i, s)| decode(s, &out[l.offsets[i]..])).collect();
+                let direct: Vec<Value> = (0..vars.len()).map(|i| l.decode_var(i, &out)).collect();
                 assert_eq!(back, direct);
-                #[allow(clippy::needless_range_loop)] // `i` indexes vars and l.offsets alike
-                for i in 0..vars.len() {
-                    assert_eq!(l.var_range(i), l.offsets[i]..l.offsets[i] + words(&vars[i]));
-                }
             }
         }
     }
@@ -464,7 +467,27 @@ fn transcode_states_match_fresh_encoding() {
                     continue;
                 }
                 let mut got = vec![0u64; ln.words];
-                let ok = (0..new.len()).all(|i| transcode(lo.node(i), ln.node(i), &src[lo.offsets[i]..], &mut got[ln.offsets[i]..]));
+                let ok = (0..new.len()).all(|i| {
+                    let src_tmp;
+                    let src_slice = match lo.var_loc(i) {
+                        tlx_layout::pack::FieldLoc::Words(o) => &src[o..],
+                        tlx_layout::pack::FieldLoc::Bits(pos) => {
+                            src_tmp = [pos.extract(&src)];
+                            &src_tmp[..]
+                        }
+                    };
+                    match ln.var_loc(i) {
+                        tlx_layout::pack::FieldLoc::Words(o) => transcode(lo.node(i), ln.node(i), src_slice, &mut got[o..]),
+                        tlx_layout::pack::FieldLoc::Bits(pos) => {
+                            let mut dst_tmp = [0u64];
+                            if !transcode(lo.node(i), ln.node(i), src_slice, &mut dst_tmp) {
+                                return false;
+                            }
+                            pos.insert(&mut got, dst_tmp[0]);
+                            true
+                        }
+                    }
+                });
                 // Reusing a dirty destination buffer must produce identical words.
                 plan_got.fill(0xdead_beef_u64);
                 let plan_ok = plan.transcode(&src, &mut plan_got);
@@ -948,4 +971,187 @@ fn slice_is_orbit_cmp_safe_handles_nested_unions_collections_and_soundness_guard
         Value::fcn_rcd_from_pairs(vec![(Value::ModelValue(s1), Value::Int(1)), (Value::ModelValue(s2), Value::str("none"))]).unwrap();
     assert!(check_slice(&map_node, &safe_map));
     assert!(!check_slice(&map_node, &bad_map));
+}
+
+#[test]
+fn top_level_packing_12_vars_padding_validation_and_dyn_ref_alignment() {
+    use tlx_layout::escape::EscapeLayout;
+    use tlx_layout::pack::FieldLoc;
+    use tlx_layout::store::StoreRef;
+
+    let atom3 = atoms(&["a", "b", "c"]);
+    let int_m2_5 = Shape::Int { lo: -2, hi: 5 }; // span 7 -> 3 bits
+
+    // 1. 12-variable scalar state: 4 Bool (4b) + 4 Atom(3) (8b) + 4 Int(-2..5) (12b) = 24 bits -> 1 u64 word!
+    let mut vars12 = Vec::new();
+    for _ in 0..4 {
+        vars12.push(Shape::Bool);
+    }
+    for _ in 0..4 {
+        vars12.push(atom3.clone());
+    }
+    for _ in 0..4 {
+        vars12.push(int_m2_5.clone());
+    }
+    let layout12 = Layout::new(vars12);
+    assert_eq!(layout12.words, 1, "12 narrow scalar variables must pack into 1 u64 word");
+    assert_eq!(layout12.bit_words().len(), 1);
+    assert_eq!(layout12.bit_words()[0].1, ((1u64 << 24) - 1) << 40);
+
+    let vals12 = vec![
+        Value::TRUE,
+        Value::FALSE,
+        Value::TRUE,
+        Value::FALSE,
+        Value::str("a"),
+        Value::str("b"),
+        Value::str("c"),
+        Value::str("b"),
+        Value::Int(-2),
+        Value::Int(0),
+        Value::Int(5),
+        Value::Int(-1),
+    ];
+    let mut encoded = vec![0u64; layout12.words];
+    layout12.encode_state(&vals12, &mut encoded).unwrap();
+    assert_eq!(layout12.decode_state(&encoded), vals12);
+    layout12.validate_words(&encoded).unwrap();
+    layout12.validate_canonical_words(&encoded).unwrap();
+
+    // Non-zero tail padding bits must be rejected by validate_canonical_words and validate_words.
+    let mut dirty_pad = encoded.clone();
+    dirty_pad[0] |= 1u64; // bit 0 is in unused tail padding (bits 0..40)
+    assert!(layout12.validate_canonical_words(&dirty_pad).is_err());
+    assert!(layout12.validate_words(&dirty_pad).is_err());
+
+    // Out-of-range value reports exact Miss::var_index().
+    let mut bad_vals = vals12.clone();
+    bad_vals[10] = Value::Int(99);
+    let miss = layout12.encode_state(&bad_vals, &mut encoded).unwrap_err();
+    assert_eq!(miss.var_index(), Some(10));
+
+    // 2. Mixed Dyn, Ref, 64-element Bitset, and narrow scalars/bitsets:
+    //    Dyn, Ref, and 64-element Bitset MUST stay word-aligned; narrow vars pack together.
+    let store = StoreRef::new(usize::MAX);
+    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10 };
+    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
+    let mixed = Layout::new(vec![Shape::Bool, Shape::Dyn, bset10.clone(), Shape::Ref(store.clone()), bset64.clone(), int_m2_5.clone()]);
+    // Word 0: Bool (1b) + bset10 (10b) + int_m2_5 (3b) = 14b; Words 1,2,3: Dyn, Ref, bset64.
+    assert_eq!(mixed.words, 4);
+    assert!(matches!(mixed.var_loc(0), FieldLoc::Bits(_)));
+    assert!(matches!(mixed.var_loc(2), FieldLoc::Bits(_)));
+    assert!(matches!(mixed.var_loc(5), FieldLoc::Bits(_)));
+    assert!(matches!(mixed.var_loc(1), FieldLoc::Words(_)), "Dyn must remain word-aligned");
+    assert!(matches!(mixed.var_loc(3), FieldLoc::Words(_)), "Ref must remain word-aligned");
+    assert!(matches!(mixed.var_loc(4), FieldLoc::Words(_)), "64-bit Bitset must remain word-aligned");
+
+    let mixed_vals = vec![
+        Value::TRUE,
+        Value::Interval(1, 5),
+        Value::set_from(vec![Value::Int(0), Value::Int(4), Value::Int(9)]).unwrap(),
+        Value::tuple(vec![Value::Int(7), Value::str("ref")]),
+        Value::set_from(vec![Value::Int(0), Value::Int(63)]).unwrap(),
+        Value::Int(3),
+    ];
+    let mut mixed_words = vec![0u64; mixed.words];
+    mixed.encode_state(&mixed_vals, &mut mixed_words).unwrap();
+    assert_eq!(mixed.decode_state(&mixed_words), mixed_vals);
+    mixed.validate_canonical_words(&mixed_words).unwrap();
+
+    // 3. EscapeLayout preserves sibling bits when one variable in a shared packed word escapes.
+    let esc_layout = EscapeLayout::new(Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 3 }, Shape::Bool, bset10])));
+    assert_eq!(esc_layout.layout.words, 1);
+    let inline_v = vec![Value::Int(2), Value::TRUE, Value::set_from(vec![Value::Int(1), Value::Int(7)]).unwrap()];
+    let escaped_v = vec![Value::Int(999), Value::TRUE, Value::set_from(vec![Value::Int(1), Value::Int(7)]).unwrap()];
+    let enc_inline = esc_layout.encode(&inline_v).unwrap();
+    let enc_escaped = esc_layout.encode(&escaped_v).unwrap();
+    let forced = esc_layout.force_escape(&inline_v).unwrap();
+    assert!(!esc_layout.is_escaped(&enc_inline));
+    assert!(esc_layout.is_escaped(&enc_escaped));
+    assert_eq!(esc_layout.decode(&enc_inline), inline_v);
+    assert_eq!(esc_layout.decode(&enc_escaped), escaped_v);
+    assert_eq!(esc_layout.decode(&forced), inline_v);
+    assert_eq!(esc_layout.key(&forced), esc_layout.key(&enc_inline));
+    esc_layout.validate(&enc_inline).unwrap();
+    esc_layout.validate(&enc_escaped).unwrap();
+    esc_layout.validate(&forced).unwrap();
+}
+
+#[test]
+fn top_level_packed_layout_transcoder_widening_round_trips() {
+    use tlx_layout::pack::FieldLoc;
+
+    let check_transcode = |old: &Layout, new: &Layout, vals: &[Value]| {
+        let mut src = vec![0u64; old.words];
+        old.encode_state(vals, &mut src).unwrap();
+        let mut want = vec![0u64; new.words];
+        new.encode_state(vals, &mut want).unwrap();
+        let tc = LayoutTranscoder::new(old, new);
+        let mut dst = vec![0xdead_beef_cafe_babe_u64; new.words];
+        assert!(tc.transcode(&src, &mut dst), "transcode failed for {vals:?}");
+        assert_eq!(dst, want, "transcode mismatch for {vals:?}");
+        new.validate_canonical_words(&dst).unwrap();
+        assert_eq!(new.decode_state(&dst), vals);
+
+        let mut dst_u = vec![0xaaaa_bbbb_cccc_dddd_u64; new.words];
+        // SAFETY: `src` was produced by `old.encode_state` above.
+        assert!(unsafe { tc.transcode_unchecked(&src, &mut dst_u) });
+        assert_eq!(dst_u, want);
+    };
+
+    // (a) Widen one Int { 0..3 } inside a 4-variable shared word to Int { 0..1000 } (stays packed)
+    //     and to full-64-bit Int (moves to word-aligned, exercising CopyMasked on remaining vars).
+    let old_a = Layout::new(vec![Shape::Bool, Shape::Int { lo: 0, hi: 3 }, Shape::Int { lo: -1, hi: 2 }, atoms(&["x", "y", "z"])]);
+    assert_eq!(old_a.words, 1);
+    let mid_a = Layout::new(vec![Shape::Bool, Shape::Int { lo: 0, hi: 1000 }, Shape::Int { lo: -1, hi: 2 }, atoms(&["x", "y", "z"])]);
+    assert_eq!(mid_a.words, 1);
+    let wide_a =
+        Layout::new(vec![Shape::Bool, Shape::Int { lo: i64::MIN, hi: i64::MAX }, Shape::Int { lo: -1, hi: 2 }, atoms(&["x", "y", "z"])]);
+    assert_eq!(wide_a.words, 2);
+    assert!(matches!(wide_a.var_loc(1), FieldLoc::Words(_)));
+    let vals_a = vec![Value::TRUE, Value::Int(3), Value::Int(-1), Value::str("z")];
+    check_transcode(&old_a, &mid_a, &vals_a);
+    check_transcode(&old_a, &wide_a, &vals_a);
+    check_transcode(&mid_a, &wide_a, &vals_a);
+
+    // (b) Widen one Atom variable inside a shared word to Shape::Dyn (and verify CopyMasked clears vacated bits).
+    let old_b = Layout::new(vec![Shape::Bool, Shape::Int { lo: 0, hi: 7 }, atoms(&["p1", "p2", "p3"])]);
+    assert_eq!(old_b.words, 1);
+    let new_b = Layout::new(vec![Shape::Bool, Shape::Int { lo: 0, hi: 7 }, Shape::Dyn]);
+    assert_eq!(new_b.words, 2);
+    assert!(matches!(new_b.var_loc(2), FieldLoc::Words(_)));
+    check_transcode(&old_b, &new_b, &[Value::TRUE, Value::Int(6), Value::str("p3")]);
+
+    // (c) Widen a 10-element Bitset (packed with a Bool) to:
+    //     - 64-element word-aligned Bitset (same lo and shifted lo)
+    //     - multi-word sorted Set (Int 0..5000)
+    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10 };
+    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
+    let bset64_shifted = Shape::Set { elem: Box::new(Shape::Int { lo: -4, hi: 59 }), max_card: 64 };
+    let sorted_set = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 10 };
+    let old_c = Layout::new(vec![bset10, Shape::Bool, Shape::Int { lo: 0, hi: 7 }]);
+    assert_eq!(old_c.words, 1);
+    assert!(matches!(old_c.var_loc(0), FieldLoc::Bits(_)));
+
+    let new_c64 = Layout::new(vec![bset64, Shape::Bool, Shape::Int { lo: 0, hi: 7 }]);
+    assert_eq!(new_c64.words, 2);
+    assert!(matches!(new_c64.var_loc(0), FieldLoc::Words(_)));
+
+    let new_c64_shift = Layout::new(vec![bset64_shifted, Shape::Bool, Shape::Int { lo: 0, hi: 7 }]);
+    assert_eq!(new_c64_shift.words, 2);
+
+    let new_csorted = Layout::new(vec![sorted_set, Shape::Bool, Shape::Int { lo: 0, hi: 7 }]);
+    assert!(matches!(new_csorted.var_loc(0), FieldLoc::Words(_)));
+
+    let vals_c = vec![Value::set_from(vec![Value::Int(0), Value::Int(3), Value::Int(9)]).unwrap(), Value::TRUE, Value::Int(5)];
+    check_transcode(&old_c, &new_c64, &vals_c);
+    check_transcode(&old_c, &new_c64_shift, &vals_c);
+    check_transcode(&old_c, &new_csorted, &vals_c);
+
+    // (d) Atom bitset widening (3 atoms -> 5 atoms) inside a packed word.
+    let old_ab = Layout::new(vec![Shape::Set { elem: Box::new(atoms(&["a", "c", "e"])), max_card: 3 }, Shape::Bool]);
+    let new_ab = Layout::new(vec![Shape::Set { elem: Box::new(atoms(&["a", "b", "c", "d", "e"])), max_card: 5 }, Shape::Bool]);
+    assert_eq!(old_ab.words, 1);
+    assert_eq!(new_ab.words, 1);
+    check_transcode(&old_ab, &new_ab, &[Value::set_from(vec![Value::str("a"), Value::str("e")]).unwrap(), Value::TRUE]);
 }

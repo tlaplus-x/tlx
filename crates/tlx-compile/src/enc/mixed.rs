@@ -970,11 +970,11 @@ impl HostRegions<'_> {
         let t = self.typing;
         if r.ctx != RegionCtx::Init {
             if let (Some(s0), Some(rd)) = (env.s0, &r.info.reads) {
-                rd.cur.iter().for_each(|&v| key.words.extend_from_slice(&s0[t.var_range(v as usize)]));
+                rd.cur.iter().for_each(|&v| t.layout.push_var_words(v as usize, s0, &mut key.words));
             }
         }
         if let (Some(s1), Some(reads)) = (env.s1, &self.table.s1_reads[rid as usize]) {
-            reads.iter().for_each(|&v| key.words.extend_from_slice(&s1[t.var_range(v as usize)]));
+            reads.iter().for_each(|&v| t.layout.push_var_words(v as usize, s1, &mut key.words));
         }
         if !keyed {
             memo::unkeyed(node, key);

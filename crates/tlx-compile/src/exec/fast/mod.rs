@@ -539,6 +539,22 @@ pub struct Fx<'a> {
     cache_primed: bool,
 }
 
+/// Prepare a reusable next-state buffer `s1` for `layout`: resize to
+/// `layout.words` and clear every packed word so stale padding bits from an
+/// earlier equal-width layout can never leak into masked `BitPos::insert`
+/// writes.
+#[inline]
+pub(super) fn prep_s1(s1: &mut Vec<u64>, layout: &tlx_layout::Layout) {
+    if s1.len() != layout.words {
+        s1.clear();
+        s1.resize(layout.words, 0);
+    } else {
+        for &(w, _) in layout.bit_words() {
+            s1[w] = 0;
+        }
+    }
+}
+
 impl<'a> Fx<'a> {
     fn new(r: &Run<'a>, frame: FrameSize, consts: &'a [u64], has_s1: bool) -> Fx<'a> {
         let b = BUFS.with(|b| b.borrow_mut().pop()).unwrap_or_default();
@@ -547,11 +563,7 @@ impl<'a> Fx<'a> {
         let nvars = r.ip.prog.vars.len();
         // (Every assignment is undone at the end of a run: `assigned` is
         // all false and `s1_dec` all None again.)
-        let words = r.typing.layout.words;
-        if s1.len() != words {
-            s1.clear();
-            s1.resize(words, 0);
-        }
+        prep_s1(&mut s1, &r.typing.layout);
         if assigned.len() != nvars {
             assigned.clear();
             assigned.resize(nvars, false);
@@ -597,7 +609,7 @@ impl<'a> Fx<'a> {
     fn composition_frame<'b>(&'b mut self, s0: &'b [u64], same_current: bool) -> Fx<'b> {
         let b = COMPOSITION_BUFS.with(|b| b.borrow_mut().pop()).unwrap_or_default();
         let Bufs { pool, mut s1, mut assigned, mut s1_dec, mut counts, spare_s1, .. } = b;
-        s1.resize(self.t.layout.words, 0);
+        prep_s1(&mut s1, &self.t.layout);
         assigned.clear();
         assigned.resize(self.assigned.len(), false);
         s1_dec.clear();
@@ -747,7 +759,7 @@ impl<'a> Fx<'a> {
             if assigned[i] && dec[i].is_none() {
                 dec[i] = Some(
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { t.layout.node(i).decode_unchecked(&w[t.var_range(i)]) },
+                    unsafe { t.layout.decode_var_unchecked(i, w) },
                 );
             }
         };

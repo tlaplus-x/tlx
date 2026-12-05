@@ -202,8 +202,7 @@ impl EncModel {
                             let words = e.codec.encode(&vals).map_err(|x| ModelError::new(format!("escape store: {x:?}")))?;
                             let key = e.codec.key(&words);
                             let cmp = order.iter().find_map(|&i| {
-                                let r = self.layout.var_range(i);
-                                let c = key[r.clone()].cmp(&best[r]);
+                                let c = self.layout.cmp_var_raw(i, &key, &best);
                                 let c = c.then_with(|| {
                                     key.get(self.layout.words + i).unwrap_or(&0).cmp(best.get(self.layout.words + i).unwrap_or(&0))
                                 });

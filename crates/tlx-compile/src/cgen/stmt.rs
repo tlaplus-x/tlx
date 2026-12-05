@@ -119,6 +119,28 @@ impl CGen<'_> {
                 out.push_str(&lp);
             }
             Stmt::Assign { var, value, body } => {
+                if let Some(run) = crate::types::collect_unchanged_run(self.ty, s, |_| false) {
+                    for &(_, w, mask, full) in &run.packed {
+                        if full {
+                            writeln!(out, "{pad}s1[{w}] = s0[{w}];").unwrap();
+                        } else {
+                            writeln!(out, "{pad}s1[{w}] = (s1[{w}] & 0x{:x}ULL) | (s0[{w}] & 0x{:x}ULL);", !mask, mask).unwrap();
+                        }
+                    }
+                    for &(i, _) in &run.words {
+                        let r = self.ty.var_word_range(i).expect("word-aligned unchanged var");
+                        if !r.is_empty() {
+                            writeln!(out, "{pad}memcpy(s1 + {}, s0 + {}, {} * 8);", r.start, r.start, r.len()).unwrap();
+                        }
+                    }
+                    let saved: Vec<(usize, bool)> = run.vars.iter().map(|&v| (v, std::mem::replace(&mut self.assigned[v], true))).collect();
+                    let r = self.stmt(run.rest, ind, out);
+                    for (v, was) in saved {
+                        self.assigned[v] = was;
+                    }
+                    r?;
+                    return Ok(());
+                }
                 // Computed in place into the next state (an update writes
                 // only its slots; `inplace`). The words of an unassigned
                 // variable are never read (`NextVar` reads assigned ones,
@@ -126,28 +148,51 @@ impl CGen<'_> {
                 // when all are assigned), so nothing is restored.
                 let i = *var as usize;
                 let sid = self.ty.var_sid[i];
-                let off = self.ty.var_offset(i);
-                let n = self.words(sid);
-                let d = format!("d{}", self.fresh());
-                let mut code = String::new();
-                let planned = if value.ty == Ty::Enc(sid) {
-                    let snap = self.snapshot();
-                    let r = self.plan_into(&crate::inplace::plan(value, self.ty), &d, ind.min(8) + 1, &mut code);
-                    if r.is_err() {
-                        self.rollback(snap);
-                        code.clear();
+                match self.ty.var_loc(i) {
+                    FieldLoc::Words(off) => {
+                        let n = self.words(sid);
+                        let d = format!("d{}", self.fresh());
+                        let mut code = String::new();
+                        let planned = if value.ty == Ty::Enc(sid) {
+                            let snap = self.snapshot();
+                            let r = self.plan_into(&crate::inplace::plan(value, self.ty), &d, ind.min(8) + 1, &mut code);
+                            if r.is_err() {
+                                self.rollback(snap);
+                                code.clear();
+                            }
+                            r.is_ok()
+                        } else {
+                            false
+                        };
+                        if !planned {
+                            let src = self.encoded(value, sid)?;
+                            writeln!(code, "{pad}  memmove({d}, {src}, {n} * 8);").unwrap();
+                        }
+                        writeln!(out, "{pad}{{ uint64_t *{d} = s1 + {off};").unwrap();
+                        out.push_str(&code);
+                        writeln!(out, "{pad}}}").unwrap();
                     }
-                    r.is_ok()
-                } else {
-                    false
-                };
-                if !planned {
-                    let src = self.encoded(value, sid)?;
-                    writeln!(code, "{pad}  memmove({d}, {src}, {n} * 8);").unwrap();
+                    FieldLoc::Bits(pos) => match (value.ty, self.ty.shape(sid).clone()) {
+                        (Ty::Int, Shape::Int { lo, hi }) => {
+                            let k = self.fresh();
+                            let v = self.expr(value)?;
+                            writeln!(
+                                out,
+                                "{pad}{{ int64_t v{k} = {v}; if (v{k} < {lo}LL || v{k} > {hi}LL) return TLX_ERR; tlx_bset(s1, {}, {}, {}, (uint64_t)(v{k} - ({lo}LL))); }}",
+                                pos.word, pos.shift, pos.bits
+                            )
+                            .unwrap();
+                        }
+                        (Ty::Bool, Shape::Bool) => {
+                            let v = self.expr(value)?;
+                            writeln!(out, "{pad}tlx_bset(s1, {}, {}, {}, ({v}) ? 1ULL : 0ULL);", pos.word, pos.shift, pos.bits).unwrap();
+                        }
+                        _ => {
+                            let src = self.encoded(value, sid)?;
+                            writeln!(out, "{pad}tlx_bset(s1, {}, {}, {}, ({src})[0]);", pos.word, pos.shift, pos.bits).unwrap();
+                        }
+                    },
                 }
-                writeln!(out, "{pad}{{ uint64_t *{d} = s1 + {off};").unwrap();
-                out.push_str(&code);
-                writeln!(out, "{pad}}}").unwrap();
                 let was = std::mem::replace(&mut self.assigned[i], true);
                 let r = self.stmt(body, ind, out);
                 self.assigned[i] = was;

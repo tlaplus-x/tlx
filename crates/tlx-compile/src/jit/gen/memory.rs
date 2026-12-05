@@ -86,11 +86,8 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.ins().iadd(p, off)
     }
 
-    /// Byte offset of state variable `var` (or total state bytes when
-    /// `var == nvars`) loaded from the module's read-only `var_offsets` table.
-    /// Loading from the module table keeps Cranelift IR identical across
-    /// layout-miss restarts even when earlier variables widen and shift offsets.
-    pub(in crate::jit) fn var_byte_off(&mut self, var: usize) -> Value {
+    /// Module-local global value pointing to the `var_offsets` table.
+    fn var_offsets_table(&mut self) -> Value {
         let gv = match self.var_offsets_gv {
             Some(gv) => gv,
             None => {
@@ -99,11 +96,25 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
                 gv
             }
         };
-        let table = self.b.ins().symbol_value(I64, gv);
-        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, (var * 8) as i32)
+        self.b.ins().symbol_value(I64, gv)
     }
 
-    /// Pointer to state variable `var` inside state buffer `state`.
+    /// Byte offset of state variable `var` (word offset for both `Words` and
+    /// `Bits` variables) loaded from the module's read-only `var_offsets` table.
+    /// Loading from the module table keeps Cranelift IR identical across
+    /// layout-miss restarts even when earlier variables widen and shift offsets.
+    pub(in crate::jit) fn var_byte_off(&mut self, var: usize) -> Value {
+        let table = self.var_offsets_table();
+        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, (var * 16) as i32)
+    }
+
+    /// Byte length of word-aligned state variable `var` loaded from `var_offsets`.
+    pub(in crate::jit) fn var_byte_len(&mut self, var: usize) -> Value {
+        let table = self.var_offsets_table();
+        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, (var * 16 + 8) as i32)
+    }
+
+    /// Pointer to state variable `var` (or its containing packed word) inside `state`.
     pub(in crate::jit) fn var_ptr(&mut self, state: Value, var: usize) -> Value {
         let off = self.var_byte_off(var);
         self.b.ins().iadd(state, off)

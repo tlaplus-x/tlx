@@ -1,21 +1,21 @@
 //! Sub-word bit-packing schema for fixed-width composite encodings (`Record`,
-//! `Tuple`, `Fcn`, `Map`, `Seq`).
+//! `Tuple`, `Fcn`, `Map`, `Seq`) and top-level state [`Layout`](crate::Layout)s.
 //!
-//! `tlx-layout` is the single authoritative owner of scalar bit widths, bit
-//! shifts, masks, field locations and homogeneous array slot layouts; lowered
-//! IR, the closure executor, C codegen and the Cranelift JIT all consume these
-//! descriptors directly without recomputing layout rules.
+//! `tlx-layout` is the single authoritative owner of scalar/bitset bit widths,
+//! bit shifts, masks, field locations and homogeneous array slot layouts;
+//! lowered IR, the closure executor, C codegen and the Cranelift JIT all
+//! consume these descriptors directly without recomputing layout rules.
 //!
-//! Within each shared `u64` word, sub-word fields and array elements are packed
-//! **MSB-first** (the first field/element occupies the most significant bits of
-//! word 0, down toward bit 0, never straddling a `u64` boundary), with all
-//! unused tail/padding bits canonicalized to `0`. Because every scalar's raw
-//! unsigned code (`0/1` for `Bool`, `v - lo` for `Int`, universe index for
-//! `Atom`) is monotone in TLC value order, plain unsigned `u64` slice
-//! comparison (`a[..w].cmp(&b[..w])`) on packed `Record`, `Tuple`, `Fcn` and
-//! `Seq` encodings preserves exact TLC lexicographic order.
+//! Within each shared `u64` word, sub-word fields, state variables and array
+//! elements are packed **MSB-first** (the first entry occupies the most
+//! significant bits of word 0, down toward bit 0, never straddling a `u64`
+//! boundary), with all unused tail/padding bits canonicalized to `0`. Because
+//! every scalar's raw unsigned code (`0/1` for `Bool`, `v - lo` for `Int`,
+//! universe index for `Atom`) is monotone in TLC value order, plain unsigned
+//! `u64` slice comparison (`a[..w].cmp(&b[..w])`) on packed `Record`, `Tuple`,
+//! `Fcn` and `Seq` encodings preserves exact TLC lexicographic order.
 
-use crate::layout::words;
+use crate::layout::{bitset_universe, words};
 use crate::Shape;
 
 /// Bit mask of `bits` (`1 <= bits <= 63`) low bits.
@@ -55,10 +55,6 @@ pub const fn bits_for_max(max_val: u64) -> u8 {
 /// composite shape, or `None` when `s` requires word-aligned storage (`1` full
 /// 64-bit word for full-span `Int`, `Dyn`, `Ref`, or `words(s)` words for
 /// composites).
-///
-/// Standalone state variables and temporaries of scalar `Shape` still occupy
-/// `words(s)` (`1` word, or `0` for `Never`), avoiding bit-extraction overhead
-/// on narrow scalar specs.
 pub fn scalar_bits(s: &Shape) -> Option<u8> {
     match s {
         Shape::Never => Some(0),
@@ -78,6 +74,29 @@ pub fn scalar_bits(s: &Shape) -> Option<u8> {
                 let span = (*hi as i128 - *lo as i128) as u128;
                 (span < (1u128 << 63)).then(|| bits_for_max(span as u64))
             }
+        }
+        _ => None,
+    }
+}
+
+/// Sub-word bit width (`0..=63`) when `s` is a packable top-level state
+/// variable: any inhabited packable scalar (`Bool`, bounded `Int`, `Atom`
+/// fitting in `1..=63` bits), any single-word `Set` bitset whose element
+/// universe fits in `0..=63` bits, or `Shape::Never` (`0` bits).
+///
+/// Full-64-bit scalars/bitsets, uninhabited 1-word scalar shapes (empty `Atom`
+/// / `Int { lo > hi }`, whose standalone `words(s)` is 1), multi-word shapes,
+/// `Dyn`, `Ref`, and shapes with dynamic witnesses return `None` and stay
+/// word-aligned.
+pub fn top_level_bits(s: &Shape) -> Option<u8> {
+    match s {
+        Shape::Never => Some(0),
+        Shape::Bool => Some(1),
+        Shape::Atom(u) if !u.is_empty() => scalar_bits(s),
+        Shape::Int { lo, hi } if lo <= hi => scalar_bits(s),
+        Shape::Set { elem, .. } if !s.has_dynamic_witness() => {
+            let n = bitset_universe(elem)?;
+            (n <= 63).then_some(n as u8)
         }
         _ => None,
     }
@@ -173,8 +192,25 @@ pub enum FieldGroup {
     Packed { word: usize, fields: Box<[(usize, BitPos)]> },
 }
 
-/// Precomputed field layout of a heterogeneous product (`Record`, `Tuple`) or
-/// fixed-domain `Fcn`.
+/// Packing strategy for [`FieldLayout::pack_entries`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackMode {
+    /// Preserve declaration order: consecutive sub-word fields share a word,
+    /// flushing on word-aligned fields. Required for composites (`Record`,
+    /// `Tuple`, `Fcn`) whose word slices must preserve TLC lexicographic order.
+    InOrder,
+    /// Group all sub-word (`1..=63`-bit) entries into shared MSB-first words
+    /// first (promoting any unshared singleton word to `FieldLoc::Words` to
+    /// avoid shift/mask overhead), followed by word-aligned entries in
+    /// declaration order. Used by top-level state [`Layout`](crate::Layout).
+    Grouped,
+    /// Place every entry word-aligned in declaration order without sub-word
+    /// packing.
+    Unpacked,
+}
+
+/// Precomputed field layout of a heterogeneous product (`Record`, `Tuple`),
+/// fixed-domain `Fcn`, or top-level state [`Layout`](crate::Layout).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FieldLayout {
     pub locs: Box<[FieldLoc]>,
@@ -186,73 +222,150 @@ pub struct FieldLayout {
     groups: Box<[FieldGroup]>,
 }
 
+/// Helper state for MSB-first bit-word packing shared by `InOrder` and `Grouped`.
+struct PackedWordBuilder {
+    cur_packed: Vec<(usize, BitPos)>,
+    cur_word: usize,
+    used_bits: u8,
+    promote_singletons: bool,
+}
+
+impl PackedWordBuilder {
+    fn new(promote_singletons: bool) -> Self {
+        Self { cur_packed: Vec::new(), cur_word: 0, used_bits: 0, promote_singletons }
+    }
+
+    fn flush(&mut self, locs: &mut [FieldLoc], bit_words: &mut Vec<(usize, u64)>, groups: &mut Vec<FieldGroup>) {
+        if self.cur_packed.is_empty() {
+            return;
+        }
+        let word = self.cur_word;
+        if self.promote_singletons && self.cur_packed.len() == 1 {
+            let (index, _) = self.cur_packed.pop().unwrap();
+            locs[index] = FieldLoc::Words(word);
+            groups.push(FieldGroup::Word { index, offset: word, words: 1 });
+        } else {
+            let mut mask = 0u64;
+            for &(index, pos) in &self.cur_packed {
+                locs[index] = FieldLoc::Bits(pos);
+                mask |= pos.shifted_mask();
+            }
+            bit_words.push((word, mask));
+            groups.push(FieldGroup::Packed { word, fields: std::mem::take(&mut self.cur_packed).into_boxed_slice() });
+        }
+        self.cur_word = self.cur_word.saturating_add(1);
+        self.used_bits = 0;
+    }
+
+    fn push_bits(
+        &mut self,
+        index: usize,
+        bits: u8,
+        locs: &mut [FieldLoc],
+        bit_words: &mut Vec<(usize, u64)>,
+        groups: &mut Vec<FieldGroup>,
+    ) {
+        debug_assert!((1..=63).contains(&bits));
+        if self.used_bits + bits > 64 {
+            self.flush(locs, bit_words, groups);
+        }
+        let shift = 64 - self.used_bits - bits;
+        let pos = BitPos::new(self.cur_word, shift, bits);
+        self.cur_packed.push((index, pos));
+        self.used_bits += bits;
+        if self.used_bits == 64 {
+            self.flush(locs, bit_words, groups);
+        }
+    }
+}
+
 impl FieldLayout {
-    /// Compute the packed layout of a sequence of child shapes.
-    pub fn of_shapes<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Self {
-        let mut locs = Vec::new();
+    /// Pack `(subword_bits, word_count)` entries into `FieldLoc`s using one
+    /// canonical MSB-first packer.
+    pub fn pack_entries(entries: &[(Option<u8>, usize)], mode: PackMode) -> Self {
+        let mut locs = vec![FieldLoc::Words(0); entries.len()];
         let mut bit_words: Vec<(usize, u64)> = Vec::new();
         let mut groups: Vec<FieldGroup> = Vec::new();
-        let mut cur_packed: Vec<(usize, BitPos)> = Vec::new();
-        let mut cur_word: usize = 0;
-        let mut used_bits: u8 = 0;
 
-        let flush_packed = |groups: &mut Vec<FieldGroup>, cur_packed: &mut Vec<(usize, BitPos)>, word: usize| {
-            if !cur_packed.is_empty() {
-                groups.push(FieldGroup::Packed { word, fields: std::mem::take(cur_packed).into_boxed_slice() });
-            }
-        };
-
-        for (index, s) in shapes.into_iter().enumerate() {
-            match scalar_bits(s) {
-                Some(0) => {
-                    locs.push(FieldLoc::Words(cur_word));
-                }
-                Some(b) => {
-                    if used_bits + b > 64 {
-                        flush_packed(&mut groups, &mut cur_packed, cur_word);
-                        cur_word = cur_word.saturating_add(1);
-                        used_bits = 0;
-                    }
-                    let shift = 64 - used_bits - b;
-                    let pos = BitPos::new(cur_word, shift, b);
-                    locs.push(FieldLoc::Bits(pos));
-                    cur_packed.push((index, pos));
-                    match bit_words.last_mut() {
-                        Some((w, mask)) if *w == cur_word => *mask |= pos.shifted_mask(),
-                        _ => bit_words.push((cur_word, pos.shifted_mask())),
-                    }
-                    used_bits += b;
-                    if used_bits == 64 {
-                        flush_packed(&mut groups, &mut cur_packed, cur_word);
-                        cur_word = cur_word.saturating_add(1);
-                        used_bits = 0;
-                    }
-                }
-                None => {
-                    let w = words(s);
-                    if w == 0 {
-                        locs.push(FieldLoc::Words(cur_word));
-                    } else {
-                        if used_bits > 0 {
-                            flush_packed(&mut groups, &mut cur_packed, cur_word);
-                            cur_word = cur_word.saturating_add(1);
-                            used_bits = 0;
+        match mode {
+            PackMode::InOrder => {
+                let mut pk = PackedWordBuilder::new(false);
+                for (index, &(bits, w)) in entries.iter().enumerate() {
+                    match bits {
+                        Some(0) => {
+                            locs[index] = FieldLoc::Words(pk.cur_word);
                         }
-                        locs.push(FieldLoc::Words(cur_word));
+                        Some(b) => {
+                            pk.push_bits(index, b, &mut locs, &mut bit_words, &mut groups);
+                        }
+                        None => {
+                            if w == 0 {
+                                locs[index] = FieldLoc::Words(pk.cur_word);
+                            } else {
+                                pk.flush(&mut locs, &mut bit_words, &mut groups);
+                                locs[index] = FieldLoc::Words(pk.cur_word);
+                                groups.push(FieldGroup::Word { index, offset: pk.cur_word, words: w });
+                                pk.cur_word = pk.cur_word.saturating_add(w);
+                            }
+                        }
+                    }
+                }
+                pk.flush(&mut locs, &mut bit_words, &mut groups);
+                FieldLayout {
+                    locs: locs.into_boxed_slice(),
+                    words: pk.cur_word,
+                    bit_words: bit_words.into_boxed_slice(),
+                    groups: groups.into_boxed_slice(),
+                }
+            }
+            PackMode::Grouped => {
+                let mut pk = PackedWordBuilder::new(true);
+                for (index, &(bits, _)) in entries.iter().enumerate() {
+                    if let Some(b) = bits {
+                        if b > 0 {
+                            pk.push_bits(index, b, &mut locs, &mut bit_words, &mut groups);
+                        }
+                    }
+                }
+                pk.flush(&mut locs, &mut bit_words, &mut groups);
+                let mut cur_word = pk.cur_word;
+                for (index, &(bits, w)) in entries.iter().enumerate() {
+                    if bits.is_none() && w > 0 {
+                        locs[index] = FieldLoc::Words(cur_word);
                         groups.push(FieldGroup::Word { index, offset: cur_word, words: w });
                         cur_word = cur_word.saturating_add(w);
                     }
                 }
+                FieldLayout {
+                    locs: locs.into_boxed_slice(),
+                    words: cur_word,
+                    bit_words: bit_words.into_boxed_slice(),
+                    groups: groups.into_boxed_slice(),
+                }
+            }
+            PackMode::Unpacked => {
+                let mut cur_word = 0usize;
+                for (index, &(_, w)) in entries.iter().enumerate() {
+                    locs[index] = FieldLoc::Words(cur_word);
+                    if w > 0 {
+                        groups.push(FieldGroup::Word { index, offset: cur_word, words: w });
+                        cur_word = cur_word.saturating_add(w);
+                    }
+                }
+                FieldLayout {
+                    locs: locs.into_boxed_slice(),
+                    words: cur_word,
+                    bit_words: bit_words.into_boxed_slice(),
+                    groups: groups.into_boxed_slice(),
+                }
             }
         }
-        flush_packed(&mut groups, &mut cur_packed, cur_word);
-        let total = cur_word.saturating_add(usize::from(used_bits > 0));
-        FieldLayout {
-            locs: locs.into_boxed_slice(),
-            words: total,
-            bit_words: bit_words.into_boxed_slice(),
-            groups: groups.into_boxed_slice(),
-        }
+    }
+
+    /// Compute the packed layout of a sequence of composite child shapes.
+    pub fn of_shapes<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Self {
+        let entries: Vec<(Option<u8>, usize)> = shapes.into_iter().map(|s| (scalar_bits(s), words(s))).collect();
+        Self::pack_entries(&entries, PackMode::InOrder)
     }
 
     /// Occupied word-aligned groups in physical word order, skipping
@@ -260,6 +373,11 @@ impl FieldLayout {
     #[inline]
     pub fn word_groups(&self) -> &[FieldGroup] {
         &self.groups
+    }
+
+    /// Consume into `(locs, words, bit_words, groups)`.
+    pub(crate) fn into_parts(self) -> (Box<[FieldLoc]>, usize, Box<[(usize, u64)]>, Box<[FieldGroup]>) {
+        (self.locs, self.words, self.bit_words, self.groups)
     }
 
     /// Field layout of a `Record`, `Tuple` or `Fcn` shape.

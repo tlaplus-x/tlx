@@ -148,7 +148,7 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     };
 
     let layout = Layout::new(vec![bitset_u9, fcn_tx_bitset, fcn_key_val, nested_snapshot, rec_pending, pair_set, wide_fcn]);
-    assert!(layout.var_range(6).len() > 16, "wide_fcn must exceed inline 16-word scratch");
+    assert!(layout.node(6).words() > 16, "wide_fcn must exceed inline 16-word scratch");
     let plans: Vec<FactorPlan> = layout.vars.iter().map(|s| FactorPlan::compile(s, &fg).unwrap()).collect();
     let fsym = FactorSymmetry::new(fg.clone(), plans, &layout);
     assert!(fsym.plain_words_orbit);

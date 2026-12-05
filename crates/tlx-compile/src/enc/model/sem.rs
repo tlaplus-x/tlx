@@ -37,9 +37,11 @@ impl SemFp {
         let mut v = Vec::new();
         let mut var_refs = Vec::with_capacity(layout.vars.len());
         if store.is_some() {
-            for (s, off) in layout.vars.iter().zip(&layout.offsets) {
+            for (i, s) in layout.vars.iter().enumerate() {
                 let start = state.len();
-                tlx_layout::layout::ref_offsets(s, *off, &mut state).expect("value store handles at fixed positions");
+                if let Some(r) = layout.var_word_range(i) {
+                    tlx_layout::layout::ref_offsets(s, r.start, &mut state).expect("value store handles at fixed positions");
+                }
                 var_refs.push(start..state.len());
             }
             if let Some(s) = view {

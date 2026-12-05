@@ -222,12 +222,28 @@ impl Gen<'_, '_, '_> {
             ExprKind::Var(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
                 let s0 = self.s0;
-                self.var_ptr(s0, *i as usize)
+                let idx = *i as usize;
+                match self.cx.ty.var_loc(idx) {
+                    FieldLoc::Words(_) => self.var_ptr(s0, idx),
+                    FieldLoc::Bits(pos) => {
+                        let wp = self.var_ptr(s0, idx);
+                        let raw = self.extract_bitpos(wp, BitPos::new(0, pos.shift, pos.bits));
+                        self.materialize(&[Known::Val(raw)])
+                    }
+                }
             }
             ExprKind::NextVar(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
                 let s1 = self.s1;
-                self.var_ptr(s1, *i as usize)
+                let idx = *i as usize;
+                match self.cx.ty.var_loc(idx) {
+                    FieldLoc::Words(_) => self.var_ptr(s1, idx),
+                    FieldLoc::Bits(pos) => {
+                        let wp = self.var_ptr(s1, idx);
+                        let raw = self.extract_bitpos(wp, BitPos::new(0, pos.shift, pos.bits));
+                        self.materialize(&[Known::Val(raw)])
+                    }
+                }
             }
             ExprKind::Temp(t) => self.temp(*t)?,
             ExprKind::Not(x) => {

@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 
 use super::{Kind, LayoutNode, MapLayout};
-use crate::layout::{FieldLoc, Layout, MapDims, SlotLayout, SortedMapDims};
+use crate::layout::{BitPos, FieldGroup, FieldLoc, Layout, MapDims, SlotLayout, SortedMapDims};
 use crate::shape::{values_exact_eq, FcnWitness};
 
 thread_local! {
@@ -28,36 +28,116 @@ pub struct LayoutTranscoder {
 }
 
 enum LayoutStep {
-    /// Contiguous span of unchanged variables (`old.node(v) == new.node(v)`).
+    /// Contiguous span of unchanged words (word-aligned variables or identical
+    /// packed words whose occupied bitmasks match).
     Copy { old_off: usize, new_off: usize, words: usize },
-    /// Single variable whose layout changed.
-    Transcode { old_off: usize, new_off: usize, new_words: usize, node: NodeTranscoder },
+    /// Single packed word whose fields kept identical `(shift, bits)` and shapes
+    /// from `old_word`, masked to clear bits from variables that widened out.
+    CopyMasked { old_word: usize, new_word: usize, mask: u64 },
+    /// Single word-aligned (or zero-word) variable whose layout or location changed.
+    TranscodeWord { old_loc: FieldLoc, new_off: usize, new_words: usize, node: NodeTranscoder },
+    /// Packed word in `new` whose constituent variables come from differing
+    /// locations or shapes in `old`.
+    TranscodePacked { new_word: usize, fields: Box<[PackedFieldStep]> },
+}
+
+enum PackedFieldStep {
+    Copy { old_loc: FieldLoc, new_pos: BitPos },
+    Transcode { old_loc: FieldLoc, new_pos: BitPos, node: NodeTranscoder },
+}
+
+fn push_copy(steps: &mut Vec<LayoutStep>, old_off: usize, new_off: usize, words: usize) {
+    if words == 0 {
+        return;
+    }
+    if let Some(LayoutStep::Copy { old_off: prev_old, new_off: prev_new, words: prev_words }) = steps.last_mut() {
+        if *prev_old + *prev_words == old_off && *prev_new + *prev_words == new_off {
+            *prev_words += words;
+            return;
+        }
+    }
+    steps.push(LayoutStep::Copy { old_off, new_off, words });
 }
 
 impl LayoutTranscoder {
     /// Build a reusable transcoder from `old` to `new` (same variable count).
     pub fn new(old: &Layout, new: &Layout) -> Self {
         assert_eq!(old.vars.len(), new.vars.len(), "layout variable count mismatch");
-        let mut steps: Vec<LayoutStep> = Vec::with_capacity(new.vars.len());
-        for i in 0..new.vars.len() {
-            let old_node = old.node(i);
-            let new_node = new.node(i);
-            let old_off = old.offsets[i];
-            let new_off = new.offsets[i];
-            let new_words = new_node.words();
-            if old_node == new_node {
-                if new_words == 0 {
-                    continue;
-                }
-                if let Some(LayoutStep::Copy { old_off: prev_old, new_off: prev_new, words }) = steps.last_mut() {
-                    if *prev_old + *words == old_off && *prev_new + *words == new_off {
-                        *words += new_words;
-                        continue;
+        let mut steps: Vec<LayoutStep> = Vec::with_capacity(new.word_groups().len());
+        for group in new.word_groups() {
+            match group {
+                FieldGroup::Word { index, offset: new_off, words: new_words } => {
+                    let i = *index;
+                    let old_node = old.node(i);
+                    let new_node = new.node(i);
+                    let old_loc = old.var_loc(i);
+                    if old_node == new_node {
+                        if let FieldLoc::Words(old_off) = old_loc {
+                            push_copy(&mut steps, old_off, *new_off, *new_words);
+                            continue;
+                        }
                     }
+                    steps.push(LayoutStep::TranscodeWord {
+                        old_loc,
+                        new_off: *new_off,
+                        new_words: *new_words,
+                        node: NodeTranscoder::new(old_node, new_node),
+                    });
                 }
-                steps.push(LayoutStep::Copy { old_off, new_off, words: new_words });
-            } else {
-                steps.push(LayoutStep::Transcode { old_off, new_off, new_words, node: NodeTranscoder::new(old_node, new_node) });
+                FieldGroup::Packed { word: new_word, fields } => {
+                    let mut same_old_word: Option<usize> = None;
+                    let mut all_same_bits = true;
+                    let mut new_mask = 0u64;
+                    for &(i, new_pos) in fields.iter() {
+                        new_mask |= new_pos.shifted_mask();
+                        match old.var_loc(i) {
+                            FieldLoc::Bits(old_pos)
+                                if old_pos.shift == new_pos.shift && old_pos.bits == new_pos.bits && old.node(i) == new.node(i) =>
+                            {
+                                match same_old_word {
+                                    None => same_old_word = Some(old_pos.word),
+                                    Some(w) if w == old_pos.word => {}
+                                    Some(_) => all_same_bits = false,
+                                }
+                            }
+                            _ => all_same_bits = false,
+                        }
+                    }
+                    if all_same_bits {
+                        if let Some(old_word) = same_old_word {
+                            if old.packed_word_mask(old_word) == Some(new_mask) {
+                                push_copy(&mut steps, old_word, *new_word, 1);
+                            } else {
+                                steps.push(LayoutStep::CopyMasked { old_word, new_word: *new_word, mask: new_mask });
+                            }
+                            continue;
+                        }
+                    }
+                    let field_steps: Box<[PackedFieldStep]> = fields
+                        .iter()
+                        .map(|&(i, new_pos)| {
+                            let old_loc = old.var_loc(i);
+                            if old.node(i) == new.node(i) {
+                                PackedFieldStep::Copy { old_loc, new_pos }
+                            } else {
+                                PackedFieldStep::Transcode { old_loc, new_pos, node: NodeTranscoder::new(old.node(i), new.node(i)) }
+                            }
+                        })
+                        .collect();
+                    steps.push(LayoutStep::TranscodePacked { new_word: *new_word, fields: field_steps });
+                }
+            }
+        }
+        // Check any zero-word variables in `new` whose shape changed from `old`
+        // (e.g., shrinking a non-empty variable to `Shape::Never` or an empty bitset).
+        for i in 0..new.vars.len() {
+            if new.node(i).words() == 0 && old.node(i) != new.node(i) {
+                steps.push(LayoutStep::TranscodeWord {
+                    old_loc: old.var_loc(i),
+                    new_off: 0,
+                    new_words: 0,
+                    node: NodeTranscoder::new(old.node(i), new.node(i)),
+                });
             }
         }
         Self { old_words: old.words, new_words: new.words, steps: steps.into() }
@@ -91,12 +171,53 @@ impl LayoutTranscoder {
                 LayoutStep::Copy { old_off, new_off, words } => {
                     dst[*new_off..*new_off + *words].copy_from_slice(&src[*old_off..*old_off + *words]);
                 }
-                LayoutStep::Transcode { old_off, new_off, new_words, node } => {
+                LayoutStep::CopyMasked { old_word, new_word, mask } => {
+                    dst[*new_word] = src[*old_word] & *mask;
+                }
+                LayoutStep::TranscodeWord { old_loc, new_off, new_words, node } => {
                     let dst_slice = &mut dst[*new_off..*new_off + *new_words];
                     dst_slice.fill(0);
+                    let src_tmp;
+                    let src_slice = match *old_loc {
+                        FieldLoc::Words(o) => &src[o..],
+                        FieldLoc::Bits(pos) => {
+                            src_tmp = [pos.extract(src)];
+                            &src_tmp[..]
+                        }
+                    };
                     // SAFETY: active variable slice inherits caller's contract.
-                    if !unsafe { node.exec::<TRUSTED>(&src[*old_off..], dst_slice) } {
+                    if !unsafe { node.exec::<TRUSTED>(src_slice, dst_slice) } {
                         return false;
+                    }
+                }
+                LayoutStep::TranscodePacked { new_word, fields } => {
+                    dst[*new_word] = 0;
+                    for f in fields.iter() {
+                        match f {
+                            PackedFieldStep::Copy { old_loc, new_pos } => {
+                                let raw = match *old_loc {
+                                    FieldLoc::Words(o) => src[o],
+                                    FieldLoc::Bits(pos) => pos.extract(src),
+                                };
+                                new_pos.set_zeroed(dst, raw);
+                            }
+                            PackedFieldStep::Transcode { old_loc, new_pos, node } => {
+                                let src_tmp;
+                                let src_slice = match *old_loc {
+                                    FieldLoc::Words(o) => &src[o..],
+                                    FieldLoc::Bits(pos) => {
+                                        src_tmp = [pos.extract(src)];
+                                        &src_tmp[..]
+                                    }
+                                };
+                                let mut d_buf = [0u64];
+                                // SAFETY: active variable slice inherits caller's contract.
+                                if !unsafe { node.exec::<TRUSTED>(src_slice, &mut d_buf) } {
+                                    return false;
+                                }
+                                new_pos.set_zeroed(dst, d_buf[0]);
+                            }
+                        }
                     }
                 }
             }
@@ -136,6 +257,8 @@ enum NodeOp {
     SortedMapCopy { entry_words: usize, max_card: usize, witness: WitnessOut },
     SortedMap { d0: SortedMapDims, d1: SortedMapDims, key: Box<NodeTranscoder>, range: Box<NodeTranscoder>, witness: WitnessOut },
     SetBitset { words: usize, max_card: usize },
+    SetBitsetShift { n0: u64, n1: u64, shift: i64, max_card: usize },
+    SetBitsetAtomMap { n0: u64, map: Box<[Option<u16>]>, max_card: usize },
     SortedSetCopy { elem_words: usize, max_card: usize },
     SortedSet { old_elem_words: usize, new_elem_words: usize, max_card: usize, elem: Box<NodeTranscoder> },
     Union { arms: Box<[UnionArmOp]> },
@@ -272,6 +395,55 @@ impl NodeTranscoder {
                 NodeOp::SetBitset { words, max_card } => {
                     dst[..*words].copy_from_slice(&src[..*words]);
                     src[..*words].iter().map(|x| x.count_ones() as usize).sum::<usize>() <= *max_card
+                }
+                NodeOp::SetBitsetShift { n0, n1, shift, max_card } => {
+                    let w0 = n0.div_ceil(64) as usize;
+                    let mut count = 0usize;
+                    for (wi, &word) in src[..w0].iter().enumerate() {
+                        let mut bits = word;
+                        while bits != 0 {
+                            let r = wi * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if (r as u64) >= *n0 {
+                                continue;
+                            }
+                            count += 1;
+                            if count > *max_card {
+                                return false;
+                            }
+                            let Some(q) =
+                                (r as i64).checked_add(*shift).and_then(|v| usize::try_from(v).ok()).filter(|&q| (q as u64) < *n1)
+                            else {
+                                return false;
+                            };
+                            dst[q / 64] |= 1u64 << (q % 64);
+                        }
+                    }
+                    true
+                }
+                NodeOp::SetBitsetAtomMap { n0, map, max_card } => {
+                    let w0 = n0.div_ceil(64) as usize;
+                    let mut count = 0usize;
+                    for (wi, &word) in src[..w0].iter().enumerate() {
+                        let mut bits = word;
+                        while bits != 0 {
+                            let r = wi * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if (r as u64) >= *n0 {
+                                continue;
+                            }
+                            count += 1;
+                            if count > *max_card {
+                                return false;
+                            }
+                            let Some(q) = map.get(r).copied().flatten() else {
+                                return false;
+                            };
+                            let q = q as usize;
+                            dst[q / 64] |= 1u64 << (q % 64);
+                        }
+                    }
+                    true
                 }
                 NodeOp::SortedSetCopy { elem_words, max_card } => {
                     let n = src[0] as usize;
@@ -503,6 +675,22 @@ fn compile_node(old: &LayoutNode, new: &LayoutNode) -> NodeOp {
         }
         (Kind::Set { elem: e0, bitset: b0, .. }, Kind::Set { elem: e1, max_card, bitset: b1, .. }) => match (b0, b1) {
             (Some(n), Some(_)) if e0 == e1 => NodeOp::SetBitset { words: n.div_ceil(64) as usize, max_card: *max_card },
+            (Some(n0), Some(n1)) => match (&e0.kind, &e1.kind) {
+                (Kind::Int { lo: l0, .. }, Kind::Int { lo: l1, .. }) => {
+                    if *l0 == *l1 && n0 <= n1 {
+                        NodeOp::SetBitset { words: n0.div_ceil(64) as usize, max_card: *max_card }
+                    } else if let Some(shift) = l0.checked_sub(*l1) {
+                        NodeOp::SetBitsetShift { n0: *n0, n1: *n1, shift, max_card: *max_card }
+                    } else {
+                        NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) }
+                    }
+                }
+                (Kind::Atom(u0), Kind::Atom(u1)) => {
+                    let map = u0.iter().map(|v| u1.binary_search(v).ok().and_then(|i| u16::try_from(i).ok())).collect();
+                    NodeOp::SetBitsetAtomMap { n0: *n0, map, max_card: *max_card }
+                }
+                _ => NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) },
+            },
             (None, None) if e0 == e1 => NodeOp::SortedSetCopy { elem_words: e0.words, max_card: *max_card },
             (None, None) => NodeOp::SortedSet {
                 old_elem_words: e0.words,

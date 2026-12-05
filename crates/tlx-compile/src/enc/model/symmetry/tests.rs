@@ -202,8 +202,17 @@ fn check_compound_orbits(atom: fn(Sym) -> SymAtom) {
         for p_plans in &explicit {
             let mut permuted = vec![0u64; layout.words];
             for (i, plan) in p_plans.iter().enumerate() {
-                let r = layout.var_range(i);
-                plan.apply(&words[r.clone()], &mut permuted[r]);
+                match layout.var_loc(i) {
+                    tlx_layout::pack::FieldLoc::Words(o) => {
+                        let r = o..o + layout.node(i).words();
+                        plan.apply(&words[r.clone()], &mut permuted[r]);
+                    }
+                    tlx_layout::pack::FieldLoc::Bits(pos) => {
+                        let mut tmp = [0u64];
+                        plan.apply(&[pos.extract(&words)], &mut tmp);
+                        pos.insert(&mut permuted, tmp[0]);
+                    }
+                }
             }
             let p_fp = orbit_fp_factorized(&fsym, &layout, &permuted, sem.as_ref());
             assert_eq!(p_fp, got, "orbit_fp must be invariant across the entire S_3 x S_2 orbit");

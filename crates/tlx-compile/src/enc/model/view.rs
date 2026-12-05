@@ -58,21 +58,29 @@ pub(super) enum View {
     Compiled(Box<CompiledView>),
 }
 
+/// Copy step from an encoded state into a [`ProjectedView`] fingerprint buffer.
+pub(super) enum ViewCopyStep {
+    /// Contiguous range of word-aligned state words.
+    Words(Range<usize>),
+    /// Single sub-word packed state variable extracted into one standalone word.
+    Bits(tlx_layout::pack::BitPos),
+}
+
 /// Zero-copy projection plan for a variable-tuple `VIEW`.
 ///
 /// A fixed variable-tuple `VIEW` has an identical tuple skeleton in every
 /// state, and each variable's `Layout` encoding is canonical once `Shape::Ref`
 /// handles are replaced by digests and dynamic witnesses / `Dyn` slots are
-/// canonicalized, so hashing the concatenated canonical words of `vars`
-/// preserves exact `VIEW` equality without compiling or evaluating a `VIEW`
-/// action.
+/// canonicalized, so hashing the concatenated canonical standalone words of
+/// `vars` preserves exact `VIEW` equality without compiling or evaluating a
+/// `VIEW` action.
 pub(super) struct ProjectedView {
     /// Ordered state-variable indices retained by the `VIEW`.
     pub(super) vars: Box<[usize]>,
-    /// Total encoded word count across `vars`.
+    /// Total standalone encoded word count across `vars`.
     pub(super) words: usize,
-    /// Coalesced state-word ranges to copy into the projected fingerprint buffer.
-    pub(super) spans: Box<[Range<usize>]>,
+    /// Coalesced state-word ranges and bitfield extractions into the projected buffer.
+    pub(super) steps: Box<[ViewCopyStep]>,
     /// Offsets within the projected buffer (`0..words`) holding `Shape::Ref` handles.
     pub(super) ref_offsets: Box<[usize]>,
     /// `(var_index, projected_word_offset)` for retained variables that need
@@ -86,12 +94,11 @@ impl ProjectedView {
             return None;
         }
         let vars: Box<[usize]> = base.tuple_view_vars()?.into_iter().map(|v| v.idx()).collect();
-        let mut spans: Vec<Range<usize>> = Vec::with_capacity(vars.len());
+        let mut steps: Vec<ViewCopyStep> = Vec::with_capacity(vars.len());
         let mut ref_offsets = Vec::new();
         let mut witness_vars = Vec::new();
         let mut words = 0usize;
         for &v in &vars {
-            let range = layout.var_range(v);
             let node = layout.node(v);
             if node.has_dynamic_witness() {
                 witness_vars.push((v, words));
@@ -99,15 +106,27 @@ impl ProjectedView {
             if tlx_layout::layout::has_ref(&layout.vars[v]) {
                 tlx_layout::layout::ref_offsets(&layout.vars[v], words, &mut ref_offsets).expect("value store handles at fixed positions");
             }
-            words += range.len();
-            if let Some(last) = spans.last_mut().filter(|prev| prev.end == range.start) {
-                last.end = range.end;
-            } else if !range.is_empty() {
-                spans.push(range);
+            match layout.var_loc(v) {
+                tlx_layout::pack::FieldLoc::Words(off) => {
+                    let w = node.words();
+                    let range = off..off + w;
+                    words += w;
+                    if let Some(ViewCopyStep::Words(last)) =
+                        steps.last_mut().filter(|prev| matches!(prev, ViewCopyStep::Words(r) if r.end == range.start))
+                    {
+                        last.end = range.end;
+                    } else if !range.is_empty() {
+                        steps.push(ViewCopyStep::Words(range));
+                    }
+                }
+                tlx_layout::pack::FieldLoc::Bits(pos) => {
+                    words += 1;
+                    steps.push(ViewCopyStep::Bits(pos));
+                }
             }
         }
         notes.push(format!("view: projected variable-tuple fingerprint ({}/{} vars, {} words)", vars.len(), layout.vars.len(), words));
-        Some(Self { vars, words, spans: spans.into(), ref_offsets: ref_offsets.into(), witness_vars: witness_vars.into() })
+        Some(Self { vars, words, steps: steps.into(), ref_offsets: ref_offsets.into(), witness_vars: witness_vars.into() })
     }
 }
 
@@ -156,7 +175,7 @@ impl ProjectionOrbit {
                 }
             }
         }
-        let layout = Layout::new(units);
+        let layout = Layout::unpacked(units);
         debug_assert_eq!(layout.words, fl.words);
         // Keep the existing by-value path for store-backed shapes. This
         // path compares only canonical encodings, never handle identities.
@@ -246,11 +265,9 @@ impl CompiledView {
             def_shapes[i].1 = shape.clone();
         }
         let orbit = if base.has_projected_symmetry() { Some(ProjectionOrbit::compile(base, &shape, notes)?) } else { None };
-        let mut vars = layout.vars.clone();
-        vars.push(shape.clone());
-        let ext = Arc::new(Layout::new(vars));
+        let ext = Arc::new(layout.extend_word_aligned(shape.clone()));
         let var = layout.vars.len();
-        let at = ext.offsets[var]..ext.words;
+        let at = layout.words..ext.words;
         let ip = base.ip.clone();
         let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(ext, &def_shapes));
         lw.set_compatibility(base.compatibility);
@@ -339,12 +356,14 @@ impl EncModel {
     /// retained variables' word slices, without compiling a `VIEW` action or
     /// heap-allocating per-state buffers.
     fn projected_view_fp(&self, p: &ProjectedView, words: &[u64], level: u32) -> Result<u64, ModelError> {
-        if p.spans.len() == 1 && p.ref_offsets.is_empty() && p.witness_vars.is_empty() {
-            let slice = &words[p.spans[0].clone()];
-            if self.paranoid {
-                self.check_projected_view(p, words, level, slice)?;
+        if let [ViewCopyStep::Words(span)] = p.steps.as_ref() {
+            if p.ref_offsets.is_empty() && p.witness_vars.is_empty() {
+                let slice = &words[span.clone()];
+                if self.paranoid {
+                    self.check_projected_view(p, words, level, slice)?;
+                }
+                return Ok(fp_words(slice));
             }
-            return Ok(fp_words(slice));
         }
         VIEW_BUF.with(|b| {
             let mut b = b.borrow_mut();
@@ -353,8 +372,11 @@ impl EncModel {
             if out.capacity() < p.words {
                 out.reserve(p.words - out.len());
             }
-            for r in &p.spans {
-                out.extend_from_slice(&words[r.clone()]);
+            for step in &p.steps {
+                match step {
+                    ViewCopyStep::Words(r) => out.extend_from_slice(&words[r.clone()]),
+                    ViewCopyStep::Bits(pos) => out.push(pos.extract(words)),
+                }
             }
             if !p.ref_offsets.is_empty() {
                 if let Some(store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {

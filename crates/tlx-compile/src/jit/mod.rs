@@ -265,14 +265,18 @@ pub(crate) fn library_with_cache(
     let (flags, isa_key) = isa_flags();
     let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(flags).map_err(|e| e.to_string())?;
     let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
-    // Declare the read-only variable byte-offset table first so it always has
-    // DataId(0) across restarts.
+    // Declare the read-only variable `(byte_offset, byte_len)` table first so
+    // it always has DataId(0) across restarts.
     let var_offsets = module.declare_data("var_offsets", Linkage::Local, false, false).map_err(|e| e.to_string())?;
-    let mut off_bytes = Vec::with_capacity((ty.layout.offsets.len() + 1) * 8);
-    for &o in &ty.layout.offsets {
-        off_bytes.extend_from_slice(&((o * 8) as u64).to_le_bytes());
+    let mut off_bytes = Vec::with_capacity(ty.layout.vars.len() * 16);
+    for i in 0..ty.layout.vars.len() {
+        let (word_off, word_len) = match ty.layout.var_loc(i) {
+            tlx_layout::pack::FieldLoc::Words(w) => (w, ty.words(ty.var_sid[i]) as usize),
+            tlx_layout::pack::FieldLoc::Bits(pos) => (pos.word, 0),
+        };
+        off_bytes.extend_from_slice(&((word_off * 8) as u64).to_le_bytes());
+        off_bytes.extend_from_slice(&((word_len * 8) as u64).to_le_bytes());
     }
-    off_bytes.extend_from_slice(&((ty.layout.words * 8) as u64).to_le_bytes());
     let mut dd = DataDescription::new();
     dd.define(off_bytes.into_boxed_slice());
     dd.set_align(8);
@@ -790,6 +794,12 @@ impl<'t> Cx<'t> {
             let sel = params[3];
             let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
             let s1 = b.ins().stack_addr(I64, ss, 0);
+            if !self.ty.layout.bit_words().is_empty() {
+                let z = b.ins().iconst(I64, 0);
+                for &(w, _) in self.ty.layout.bit_words() {
+                    b.ins().store(cranelift_codegen::ir::MemFlags::trusted(), z, s1, (w * 8) as i32);
+                }
+            }
             let args = [params[0], params[1], params[2], s1];
             let default = b.create_block();
             let mut sw = Switch::new();

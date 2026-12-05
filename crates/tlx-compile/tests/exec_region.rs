@@ -87,10 +87,16 @@ int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)
     assert_eq!(library.invariant_mixed(Mixed { cx: &mut context, regions: &regions, level: 1 }, &[0, 0], 0), 1);
 }
 
+fn encode_xy(layout: &Layout, x: i64, y: i64) -> Vec<u64> {
+    let mut w = vec![0u64; layout.words];
+    layout.encode_state(&[Value::Int(x), Value::Int(y)], &mut w).unwrap();
+    w
+}
+
 #[test]
 fn current_state_is_decoded_once_by_the_given_decoder() {
     let (ip, typing) = setup("decoder");
-    let s0 = [2u64, 3];
+    let s0 = encode_xy(&typing.layout, 2, 3);
     let calls = Cell::new(0);
     let decode = |words: &[u64]| {
         calls.set(calls.get() + 1);
@@ -114,6 +120,7 @@ fn current_state_is_decoded_once_by_the_given_decoder() {
 #[test]
 fn injected_current_state_values_are_used() {
     let (ip, typing) = setup("inject");
+    let zero = encode_xy(&typing.layout, 0, 0);
     let values: Arc<[Value]> = vec![Value::Int(1), Value::Int(2)].into();
     let decode = |_: &[u64]| values.clone();
     let program = fast::Program::new(&typing);
@@ -122,13 +129,13 @@ fn injected_current_state_values_are_used() {
         let run = fast::Run::words(&ip, &typing, &program, 1).with_decoder(&decode);
         assert!(matches!(
             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { fast::eval_region(&run, &expression, Some(&[0, 0]), None, None, args) },
+            unsafe { fast::eval_region(&run, &expression, Some(&zero), None, None, args) },
             Ok(Out::Val(Value::Bool(false)))
         ));
         let run = fast::Run::words(&ip, &typing, &program, 1);
         assert!(matches!(
             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { fast::eval_region(&run, &expression, Some(&[0, 0]), None, None, args) },
+            unsafe { fast::eval_region(&run, &expression, Some(&zero), None, None, args) },
             Ok(Out::Val(Value::Bool(true)))
         ));
     });
@@ -137,8 +144,8 @@ fn injected_current_state_values_are_used() {
 #[test]
 fn borrowed_next_state_and_read_set() {
     let (ip, typing) = setup("borrowed");
-    let s0 = [1u64, 0];
-    let s1 = [0u64, 2];
+    let s0 = encode_xy(&typing.layout, 1, 0);
+    let s1 = encode_xy(&typing.layout, 0, 2);
     let view = S1View { words: &s1, assigned: &[false, true] };
     let program = fast::Program::new(&typing);
     let next = program.expr(&typing, &[], &[], &interp_def(&ip, "Next")).unwrap();
@@ -185,8 +192,9 @@ fn borrowed_next_state_and_read_set() {
 #[test]
 fn assigning_inside_a_region_preserves_borrowed_next_state() {
     let (ip, typing) = setup("assign");
-    let s0 = [1u64, 0];
-    let s1 = [0u64, 2];
+    let s0 = encode_xy(&typing.layout, 1, 0);
+    let s1 = encode_xy(&typing.layout, 0, 2);
+    let s1_orig = s1.clone();
     let view = S1View { words: &s1, assigned: &[false, true] };
     let next_y = Expr::new(typing.var_ty(1), ExprKind::NextVar(1));
     let three = Expr::new(typing.var_ty(0), ExprKind::ConstWords(vec![3u64].into()));
@@ -222,7 +230,7 @@ fn assigning_inside_a_region_preserves_borrowed_next_state() {
             Ok(Out::Bool(true))
         ));
     });
-    assert_eq!(s1, [0, 2]);
+    assert_eq!(s1, s1_orig);
 }
 
 /// Region equivalence must use operational constant identity, recursively.

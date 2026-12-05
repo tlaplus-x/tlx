@@ -91,7 +91,7 @@ impl EncModel {
                 continue;
             }
             if matches!(self.layout.vars[i], Shape::Dyn) {
-                let h = words[self.layout.offsets[i]];
+                let h = words[self.layout.var_word_range(i).expect("Shape::Dyn is word-aligned").start];
                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
                 if !unsafe { dyn_is_orbit_cmp_safe(group_id, i, h, &self.base) } {
                     return false;
@@ -99,7 +99,14 @@ impl EncModel {
                 continue;
             }
             let has_int_key = var_layouts.and_then(|ls| ls.get(i)).is_some_and(|l| l.has_int_key());
-            let slice = &words[self.layout.var_range(i)];
+            let bit_tmp;
+            let slice = match self.layout.var_loc(i) {
+                tlx_layout::pack::FieldLoc::Words(o) => &words[o..o + node.words()],
+                tlx_layout::pack::FieldLoc::Bits(pos) => {
+                    bit_tmp = [pos.extract(words)];
+                    &bit_tmp[..]
+                }
+            };
             let mut check_dyn = |h: u64| {
                 if has_int_key {
                     return false;
@@ -138,7 +145,7 @@ impl EncModel {
         }
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
-        let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
+        let decode = |i: usize| unsafe { self.layout.decode_var_unchecked(i, words) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
         match engine {
             SymmetryEngine::Factorized(_) => {
@@ -176,7 +183,7 @@ impl EncModel {
             return;
         }
         let Some(store) = &sem.store else { return };
-        let var_lo = self.layout.offsets[var];
+        let var_lo = self.layout.var_word_range(var).expect("Ref variable is word-aligned").start;
         let pin = store.pin();
         for &ro in refs {
             dst[ro - var_lo] = pin.digest(dst[ro - var_lo]);
@@ -192,12 +199,19 @@ impl EncModel {
             out.resize(p.words, 0);
             let mut off = 0usize;
             for &var in &p.vars {
-                let r = self.layout.var_range(var);
-                let w = r.len();
-                let plan = &fsym.plans[var];
                 let node = self.layout.node(var);
+                let w = node.words();
+                let bit_tmp;
+                let src = match self.layout.var_loc(var) {
+                    tlx_layout::pack::FieldLoc::Words(o) => &words[o..o + w],
+                    tlx_layout::pack::FieldLoc::Bits(pos) => {
+                        bit_tmp = [pos.extract(words)];
+                        &bit_tmp[..]
+                    }
+                };
+                let plan = &fsym.plans[var];
                 if plan.is_identity() {
-                    out[off..off + w].copy_from_slice(&words[r]);
+                    out[off..off + w].copy_from_slice(src);
                     self.digest_var_refs(var, &mut out[off..off + w]);
                     if node.has_dynamic_witness() {
                         node.canonicalize_words(&mut out[off..off + w]);
@@ -207,13 +221,13 @@ impl EncModel {
                     // and zeroes trailing dynamic witness / key_variants words; without `Dyn`
                     // slots this matches `projected_view_fp` bit-for-bit.
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r], &mut out[off..off + w]) };
+                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, src, &mut out[off..off + w]) };
                     if node.has_dynamic_witness() {
                         node.canonicalize_orbit_words(&mut out[off..off + w]);
                     }
                 } else {
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_unchecked(&fsym.fg, img, &words[r], &mut out[off..off + w]) };
+                    unsafe { plan.apply_unchecked(&fsym.fg, img, src, &mut out[off..off + w]) };
                     if node.has_ref() {
                         if tlx_layout::store::take_full_hit() {
                             return None;
@@ -247,13 +261,20 @@ impl EncModel {
             out.resize(p.words, 0);
             let mut off = 0usize;
             for &var in &p.vars {
-                let r = self.layout.var_range(var);
-                let w = r.len();
-                let plan = &perm_plans[var];
                 let node = self.layout.node(var);
+                let w = node.words();
+                let bit_tmp;
+                let src = match self.layout.var_loc(var) {
+                    tlx_layout::pack::FieldLoc::Words(o) => &words[o..o + w],
+                    tlx_layout::pack::FieldLoc::Bits(pos) => {
+                        bit_tmp = [pos.extract(words)];
+                        &bit_tmp[..]
+                    }
+                };
+                let plan = &perm_plans[var];
                 if matches!(self.layout.vars[var], Shape::Ref(_)) && !plan.is_identity() {
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    let val = unsafe { node.decode_unchecked(&words[r]) };
+                    let val = unsafe { node.decode_unchecked(src) };
                     let permuted = self
                         .permute_var_value(var, &val, &|s| perm_map.get(&s).cloned())
                         .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
@@ -261,14 +282,14 @@ impl EncModel {
                     out[off] =
                         tlx_layout::store::digest_of_value(vref).map_err(|e| ModelError::new(format!("value store digest: {e:?}")))?;
                 } else if plan.is_identity() {
-                    out[off..off + w].copy_from_slice(&words[r]);
+                    out[off..off + w].copy_from_slice(src);
                     self.digest_var_refs(var, &mut out[off..off + w]);
                     if node.has_dynamic_witness() {
                         node.canonicalize_words(&mut out[off..off + w]);
                     }
                 } else {
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_unchecked(&words[r], &mut out[off..off + w]) };
+                    unsafe { plan.apply_unchecked(src, &mut out[off..off + w]) };
                     if node.has_ref() && tlx_layout::store::take_full_hit() {
                         return Ok(None);
                     }
@@ -358,7 +379,7 @@ impl EncModel {
         // (already factorized in `tlx-eval` and supports arbitrary group orders).
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
-        let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
+        let decode = |i: usize| unsafe { self.layout.decode_var_unchecked(i, words) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
         let least = self.base.least_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
         drop(vals);
@@ -467,7 +488,7 @@ impl EncModel {
         // Fallback: decode variables lazily and delegate to `InterpModel::least_perm`.
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
-        let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
+        let decode = |i: usize| unsafe { self.layout.decode_var_unchecked(i, words) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
         let least = self.base.least_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
         drop(vals);
@@ -511,20 +532,30 @@ impl EncModel {
         self.view_values_fp(v, &vals, level)
     }
 
-    /// Apply `plan` for state variable `var` into `dst[var_range]`, copying
-    /// directly when `plan` is identity.
+    /// Apply `plan` for state variable `var` into `dst`, copying directly when
+    /// `plan` is identity.
     ///
     /// # Safety
     /// `words` must be valid encoded state words for `self.layout`, with
     /// published `Dyn` handles.
     #[inline]
-    unsafe fn apply_var_perm(&self, plan: &PermPlan, var: usize, words: &[u64], dst: &mut [u64]) {
-        let r = self.layout.var_range(var);
+    pub(super) unsafe fn apply_var_perm(&self, plan: &PermPlan, var: usize, words: &[u64], dst: &mut [u64]) {
         if plan.is_identity() {
-            dst[r.clone()].copy_from_slice(&words[r]);
-        } else {
-            // SAFETY: caller upholds `PermPlan::apply_unchecked`'s valid-words and Dyn publication contract.
-            unsafe { plan.apply_unchecked(&words[r.clone()], &mut dst[r]) };
+            self.layout.copy_var(var, words, dst);
+            return;
+        }
+        match self.layout.var_loc(var) {
+            tlx_layout::pack::FieldLoc::Words(o) => {
+                let r = o..o + self.layout.node(var).words();
+                // SAFETY: caller upholds `PermPlan::apply_unchecked`'s valid-words and Dyn publication contract.
+                unsafe { plan.apply_unchecked(&words[r.clone()], &mut dst[r]) };
+            }
+            tlx_layout::pack::FieldLoc::Bits(pos) => {
+                let mut tmp = [0u64];
+                // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                unsafe { plan.apply_unchecked(&[pos.extract(words)], &mut tmp) };
+                pos.insert(dst, tmp[0]);
+            }
         }
     }
 
@@ -533,8 +564,7 @@ impl EncModel {
     fn fill_identity_prefix(&self, plans: &[PermPlan], prefix: &[usize], words: &[u64], dst: &mut [u64]) {
         for &j in prefix {
             if !self.layout.node(j).has_ref() && plans[j].is_identity() {
-                let rj = self.layout.var_range(j);
-                dst[rj.clone()].copy_from_slice(&words[rj]);
+                self.layout.copy_var(j, words, dst);
             }
         }
     }
@@ -595,7 +625,9 @@ impl EncModel {
         let group = &sym_plans.group;
         let id_atom_map = ExplicitAtomMap::identity();
         let is_moved = |a: tlx_value::SymAtom| sym_plans.moved_keys.binary_search(&a.compact_key()).is_ok();
+        best_buf.clear();
         best_buf.resize(words.len(), 0);
+        cand_buf.clear();
         cand_buf.resize(words.len(), 0);
         let mut best: Option<usize> = None;
         let mut best_computed: usize = 0;
@@ -604,13 +636,13 @@ impl EncModel {
         'perm: for &pi in &sym_plans.visit {
             let plans = &group[pi];
             for (k, &i) in order.iter().enumerate() {
-                let r = self.layout.var_range(i);
+                let loc = self.layout.var_loc(i);
                 let plan_id = plans[i].is_identity();
                 let node = self.layout.node(i);
                 if !node.has_dyn_or_ref() && plan_id && best.is_none_or(|bp| group[bp][i].is_identity()) {
                     // Identity vs identity on a non-Dyn/Ref variable is always Equal.
                     if best.is_some() && k == best_computed {
-                        best_buf[r.clone()].copy_from_slice(&words[r]);
+                        self.layout.copy_var(i, words, best_buf);
                         best_computed += 1;
                     }
                     continue;
@@ -632,7 +664,7 @@ impl EncModel {
                         None => &id_atom_map,
                         Some(bp) => sym_plans.atom_maps[bp].as_ref()?,
                     };
-                    let h = words[r.start];
+                    let h = words[self.layout.var_word_range(i).expect("Shape::Ref is word-aligned").start];
                     let pin = store.pin();
                     let facts = handle_orbit_facts_pin(&pin, sym_plans.id, h, &is_moved);
                     if !facts.orbit_cmp_safe {
@@ -659,22 +691,55 @@ impl EncModel {
                         }
                     }
                 }
-                let cand_var: &[u64] = if plan_id {
-                    &words[r.clone()]
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plans[i].apply_unchecked(&words[r.clone()], &mut cand_buf[r.clone()]) };
-                    &cand_buf[r.clone()]
-                };
-                let best_var: &[u64] = match best {
-                    None => &words[r.clone()],
-                    Some(bp) => {
-                        if k == best_computed {
+                let cand_tmp;
+                let best_tmp;
+                let (cand_var, best_var): (&[u64], &[u64]) = match loc {
+                    tlx_layout::pack::FieldLoc::Words(o) => {
+                        let r = o..o + node.words();
+                        let cv = if plan_id {
+                            &words[r.clone()]
+                        } else {
                             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                            unsafe { self.apply_var_perm(&group[bp][i], i, words, best_buf) };
-                            best_computed += 1;
-                        }
-                        &best_buf[r.clone()]
+                            unsafe { plans[i].apply_unchecked(&words[r.clone()], &mut cand_buf[r.clone()]) };
+                            &cand_buf[r.clone()]
+                        };
+                        let bv = match best {
+                            None => &words[r.clone()],
+                            Some(bp) => {
+                                if k == best_computed {
+                                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                    unsafe { self.apply_var_perm(&group[bp][i], i, words, best_buf) };
+                                    best_computed += 1;
+                                }
+                                &best_buf[r.clone()]
+                            }
+                        };
+                        (cv, bv)
+                    }
+                    tlx_layout::pack::FieldLoc::Bits(pos) => {
+                        let c_word = if plan_id {
+                            pos.extract(words)
+                        } else {
+                            let mut tmp = [0u64];
+                            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                            unsafe { plans[i].apply_unchecked(&[pos.extract(words)], &mut tmp) };
+                            pos.insert(cand_buf, tmp[0]);
+                            tmp[0]
+                        };
+                        let b_word = match best {
+                            None => pos.extract(words),
+                            Some(bp) => {
+                                if k == best_computed {
+                                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                    unsafe { self.apply_var_perm(&group[bp][i], i, words, best_buf) };
+                                    best_computed += 1;
+                                }
+                                pos.extract(best_buf)
+                            }
+                        };
+                        cand_tmp = [c_word];
+                        best_tmp = [b_word];
+                        (&cand_tmp[..], &best_tmp[..])
                     }
                 };
                 match node.cmp_tlc_words(cand_var, best_var)? {

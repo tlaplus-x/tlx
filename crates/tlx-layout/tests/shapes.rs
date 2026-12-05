@@ -649,8 +649,18 @@ fn observer_finalize() {
     assert_eq!(f[2], sseq(sint(0, 3), 3));
     assert_eq!(f[3], srec(&[("s", satom(vec![st("x"), st("y"), st("z")]))]));
     let l = Layout::new(f);
-    assert_eq!(l.offsets, vec![0, 1, 2, 4]);
-    assert_eq!(l.words, 5);
+    // f[0] (Int 0..6, 3 bits) and f[1] (3-element Bitset, 3 bits) share packed word 0;
+    // f[2] (Seq, 2 words) is at Words(1), f[3] (Record, 1 word) is at Words(3).
+    assert_eq!(
+        l.locs.as_ref(),
+        &[
+            tlx_layout::pack::FieldLoc::Bits(tlx_layout::pack::BitPos::new(0, 61, 3)),
+            tlx_layout::pack::FieldLoc::Bits(tlx_layout::pack::BitPos::new(0, 58, 3)),
+            tlx_layout::pack::FieldLoc::Words(1),
+            tlx_layout::pack::FieldLoc::Words(3),
+        ]
+    );
+    assert_eq!(l.words, 4);
     let st0 = [int(5), set(vec![mv("c")]), tup(vec![int(0), int(3), int(2)]), rec(&[("s", st("z"))])];
     let mut out = vec![0; l.words];
     l.encode_state(&st0, &mut out).unwrap();

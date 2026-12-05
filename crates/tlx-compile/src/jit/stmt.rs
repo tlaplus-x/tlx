@@ -127,33 +127,81 @@ impl Gen<'_, '_, '_> {
                 self.foreach(*bind, set, sorted, pred, spec, &mut |g| g.stmt(body))?;
             }
             Stmt::Assign { var, value, body } => {
+                if let Some(run) = crate::types::collect_unchanged_run(self.cx.ty, s, |e| self.mixing && self.cx.has_region_at(e)) {
+                    let (s0, s1) = (self.s0, self.s1);
+                    for &(rep_var, _, mask, full) in &run.packed {
+                        let sp = self.var_ptr(s0, rep_var);
+                        let dp = self.var_ptr(s1, rep_var);
+                        let sw = self.b.ins().load(I64, Self::flags(), sp, 0);
+                        if full {
+                            self.store(sw, dp, 0);
+                        } else {
+                            let dw = self.b.ins().load(I64, Self::flags(), dp, 0);
+                            let keep = self.b.ins().band_imm(dw, (!mask) as i64);
+                            let take = self.b.ins().band_imm(sw, mask as i64);
+                            let merged = self.b.ins().bor(keep, take);
+                            self.store(merged, dp, 0);
+                        }
+                    }
+                    for &(i, _) in &run.words {
+                        let sid = self.cx.ty.var_sid[i];
+                        let n = self.cx.ty.words(sid) as usize;
+                        if n == 0 {
+                            continue;
+                        }
+                        let src = self.var_ptr(s0, i);
+                        let dst = self.var_ptr(s1, i);
+                        if is_dynamic_copy_shape(self.cx.ty.shape(sid), n) {
+                            let bytes = self.var_byte_len(i);
+                            self.copy_dyn(dst, src, bytes);
+                        } else {
+                            self.copy(dst, src, n);
+                        }
+                    }
+                    let saved: Vec<(usize, bool)> = run.vars.iter().map(|&v| (v, std::mem::replace(&mut self.assigned[v], true))).collect();
+                    let res = self.stmt(run.rest);
+                    for (v, was) in saved {
+                        self.assigned[v] = was;
+                    }
+                    res?;
+                    return Ok(());
+                }
                 // Computed in place into the next state, nothing restored
                 // (as `cgen::stmt`).
                 let i = *var as usize;
                 let sid = self.cx.ty.var_sid[i];
-                let n = self.cx.ty.words(sid) as usize;
-                let unchanged_dynamic = matches!(&*value.kind, ExprKind::Var(u) if *u == *var)
-                    && value.ty == Ty::Enc(sid)
-                    && is_dynamic_copy_shape(self.cx.ty.shape(sid), n)
-                    && !(self.mixing && self.cx.has_region_at(value));
-                if unchanged_dynamic {
-                    let (s0, s1) = (self.s0, self.s1);
-                    let src = self.var_ptr(s0, i);
-                    let dst = self.var_ptr(s1, i);
-                    let o0 = self.var_byte_off(i);
-                    let o1 = self.var_byte_off(i + 1);
-                    let bytes = self.b.ins().isub(o1, o0);
-                    self.copy_dyn(dst, src, bytes);
-                } else if value.ty == Ty::Enc(sid) {
-                    let p = crate::inplace::plan(value, self.cx.ty);
-                    let s1 = self.s1;
-                    let dst = self.var_ptr(s1, i);
-                    self.plan_into(&p, dst)?;
-                } else {
-                    let src = self.encoded(value, sid)?;
-                    let s1 = self.s1;
-                    let dst = self.var_ptr(s1, i);
-                    self.copy(dst, src, n);
+                match self.cx.ty.var_loc(i) {
+                    FieldLoc::Words(_) => {
+                        let n = self.cx.ty.words(sid) as usize;
+                        let unchanged_dynamic = matches!(&*value.kind, ExprKind::Var(u) if *u == *var)
+                            && value.ty == Ty::Enc(sid)
+                            && is_dynamic_copy_shape(self.cx.ty.shape(sid), n)
+                            && !(self.mixing && self.cx.has_region_at(value));
+                        if unchanged_dynamic {
+                            let (s0, s1) = (self.s0, self.s1);
+                            let src = self.var_ptr(s0, i);
+                            let dst = self.var_ptr(s1, i);
+                            let bytes = self.var_byte_len(i);
+                            self.copy_dyn(dst, src, bytes);
+                        } else if value.ty == Ty::Enc(sid) {
+                            let p = crate::inplace::plan(value, self.cx.ty);
+                            let s1 = self.s1;
+                            let dst = self.var_ptr(s1, i);
+                            self.plan_into(&p, dst)?;
+                        } else {
+                            let src = self.encoded(value, sid)?;
+                            let s1 = self.s1;
+                            let dst = self.var_ptr(s1, i);
+                            self.copy(dst, src, n);
+                        }
+                    }
+                    FieldLoc::Bits(pos) => {
+                        let src = self.encoded(value, sid)?;
+                        let raw = self.load(src, 0);
+                        let s1 = self.s1;
+                        let wp = self.var_ptr(s1, i);
+                        self.store_bitpos(wp, BitPos::new(0, pos.shift, pos.bits), raw);
+                    }
                 }
                 let was = std::mem::replace(&mut self.assigned[i], true);
                 let res = self.stmt(body);

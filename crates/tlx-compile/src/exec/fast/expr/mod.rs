@@ -559,23 +559,44 @@ impl<'c> Compiler<'c> {
             ExprKind::Var(i) => {
                 let i = *i as usize;
                 match ty {
-                    Ty::Enc(sid) => self.fixed(Loc::s0(self.t.var_offset(i)), self.t.words(sid) as usize),
+                    Ty::Enc(sid) => match self.t.var_loc(i) {
+                        FieldLoc::Words(off) => self.fixed(Loc::s0(off), self.t.words(sid) as usize),
+                        FieldLoc::Bits(pos) => {
+                            let out = self.alloc(1);
+                            Code::E(
+                                Box::new(move |fx| {
+                                    fx.fr.w[out] = pos.extract(fx.s0);
+                                    Ok(Loc::frame(out))
+                                }),
+                                1,
+                            )
+                        }
+                    },
                     _ => Code::V(Box::new(move |fx| Ok(fx.s0_values()?[i].clone()))),
                 }
             }
             ExprKind::NextVar(i) => {
                 let i = *i as usize;
                 match ty {
-                    Ty::Enc(sid) => {
-                        let off = self.t.var_offset(i);
-                        Code::E(Box::new(move |_| Ok(Loc::s1(off))), self.t.words(sid) as usize)
-                    }
+                    Ty::Enc(sid) => match self.t.var_loc(i) {
+                        FieldLoc::Words(off) => Code::E(Box::new(move |_| Ok(Loc::s1(off))), self.t.words(sid) as usize),
+                        FieldLoc::Bits(pos) => {
+                            let out = self.alloc(1);
+                            Code::E(
+                                Box::new(move |fx| {
+                                    fx.fr.w[out] = pos.extract(fx.s1w());
+                                    Ok(Loc::frame(out))
+                                }),
+                                1,
+                            )
+                        }
+                    },
                     _ => Code::V(Box::new(move |fx| {
                         if fx.s1_dec[i].is_none() {
                             let t = fx.typing();
                             fx.s1_dec[i] = Some(
                                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                                unsafe { t.layout.node(i).decode_unchecked(&fx.s1w()[t.var_range(i)]) },
+                                unsafe { t.layout.decode_var_unchecked(i, fx.s1w()) },
                             );
                         }
                         Ok(fx.s1_dec[i].clone().expect("decoded above"))
@@ -762,10 +783,15 @@ impl<'c> Compiler<'c> {
                     // one's is restored afterwards; buffers are reused:
                     // a run undoes all its assignments).
                     let nvars = fx.assigned.len();
-                    let words = fx.t.layout.words;
                     let (mut w, mut a, mut d) = fx.spare_s1.pop().unwrap_or_default();
-                    if w.len() != words || a.len() != nvars {
-                        (w, a, d) = (vec![0; words], vec![false; nvars], vec![None; nvars]);
+                    super::prep_s1(&mut w, &fx.t.layout);
+                    if a.len() != nvars {
+                        a.clear();
+                        a.resize(nvars, false);
+                    }
+                    if d.len() != nvars {
+                        d.clear();
+                        d.resize(nvars, None);
                     }
                     let s1 = std::mem::replace(&mut fx.s1, w);
                     // (The next-state reads of an enclosing region do not
