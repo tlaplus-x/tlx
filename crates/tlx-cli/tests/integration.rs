@@ -28,6 +28,7 @@ mod config;
 mod constrained_reductions;
 mod continue_opt;
 mod coverage;
+mod default_projections;
 mod diagnostics;
 mod dump_trace;
 mod equiv_bags;
@@ -98,6 +99,7 @@ fn all_test_files_registered() {
         "constrained_reductions",
         "continue_opt",
         "coverage",
+        "default_projections",
         "diagnostics",
         "dump_trace",
         "equiv_bags",

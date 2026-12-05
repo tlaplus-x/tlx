@@ -512,8 +512,12 @@ Inv == (\A a \in Actors : pc[a] \in {"idle", "busy"} /\ (pc[a] = "busy" => buf[a
         assert_eq!(proj_only.code, 0, "{name} proj-only: {}", proj_only.text());
         let proj_distinct = parse_distinct(&proj_only.stdout);
 
-        let sym_only =
-            tlx_testkit::tlx_default!().check(&file).args(["-interp", "-workers", "1"]).dir(&dir).timeout(Duration::from_secs(60)).run();
+        let sym_only = tlx_testkit::tlx_default!()
+            .check(&file)
+            .args(["-interp", "-workers", "1", "-noproject"])
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
         assert_eq!(sym_only.code, 0, "{name} sym-only: {}", sym_only.text());
         let sym_distinct = parse_distinct(&sym_only.stdout);
 
@@ -656,7 +660,7 @@ Inv == /\ pc \in [Actors -> {"idle", "busy"}]
 
     let sym_only = tlx_testkit::tlx_default!()
         .check("MovedKeySentinel.tla")
-        .args(["-interp", "-workers", "1"])
+        .args(["-interp", "-workers", "1", "-noproject"])
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();
@@ -748,7 +752,7 @@ CHECK_DEADLOCK FALSE
 
     let sym_only = tlx_testkit::tlx_default!()
         .check("FieldSymConstrained.tla")
-        .args(["-interp", "-workers", "1"])
+        .args(["-interp", "-workers", "1", "-noproject"])
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();

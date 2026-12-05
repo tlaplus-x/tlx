@@ -140,7 +140,7 @@ fn certified_symmetry_labels_dumps_and_statistics() {
     .unwrap();
     std::fs::write(dir.join("Spec.cfg"), "CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
     let r = tlx_testkit::tlx_default!()
-        .args(["check", "Spec.tla", "-dump", "states", "-stats", "json=stats.json", "-tool"])
+        .args(["check", "Spec.tla", "-noproject", "-dump", "states", "-stats", "json=stats.json", "-tool"])
         .env("TLX_PROOF_DIR", dir.join("proofs"))
         .dir(&dir)
         .timeout(Duration::from_secs(30))
@@ -194,7 +194,7 @@ fn unproved_choice_symmetry_is_refused_in_every_tier() {
             ("-compile", vec![("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
             ("-compile", vec![("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")]),
         ] {
-            let r = run(&body, "INVARIANT Inv", &[tier], &env);
+            let r = run(&body, "INVARIANT Inv", &[tier, "-noproject"], &env);
             assert_eq!(r.code, 0, "{}", r.text());
             assert!(!r.stdout.contains("(runtime guard; safety"), "{}", r.text());
             assert!(!r.stdout.contains("(symmetry-reduced)"), "{}", r.text());
@@ -217,7 +217,7 @@ fn certified_choice_symmetry_reduces_in_every_tier() {
             ("-compile", vec![("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
             ("-compile", vec![("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")]),
         ] {
-            let r = run(&body, "INVARIANT Inv", &[tier], &env);
+            let r = run(&body, "INVARIANT Inv", &[tier, "-noproject"], &env);
             assert_eq!(r.code, 0, "{}", r.text());
             assert!(!r.stdout.contains("(runtime guard; safety"), "{}", r.text());
             assert!(r.stdout.contains("certificate generated"), "{}", r.text());
@@ -822,7 +822,7 @@ fn multi_group_subset_search_picks_largest_order_despite_many_small_sets() {
     std::fs::write(dir.join("ManyGroups.cfg"), cfg).unwrap();
 
     let r = tlx_testkit::tlx_default!()
-        .args(["check", "ManyGroups.tla", "-interp"])
+        .args(["check", "ManyGroups.tla", "-interp", "-noproject"])
         .env("TLX_PROOF_DIR", dir.join("proofs"))
         .dir(&dir)
         .timeout(Duration::from_secs(60))
@@ -951,7 +951,7 @@ fn budget_fallback_recovers_certifiable_product_behind_uncertifiable_proven_sets
     std::fs::write(dir.join("BudgetProductFallback.cfg"), cfg).unwrap();
 
     let r = tlx_testkit::tlx_default!()
-        .args(["check", "BudgetProductFallback.tla", "-interp", "-stats"])
+        .args(["check", "BudgetProductFallback.tla", "-interp", "-noproject", "-stats"])
         .env("TLX_PROOF_DIR", dir.join("proofs"))
         .dir(&dir)
         .timeout(Duration::from_secs(60))
@@ -1009,7 +1009,7 @@ INVARIANT Inv
     );
 
     let def = tlx_testkit::tlx_default!()
-        .args(["check", "PinnedBigAdvice.tla", "-interp"])
+        .args(["check", "PinnedBigAdvice.tla", "-interp", "-noproject"])
         .env("TLX_PROOF_DIR", dir.join("proofs"))
         .dir(&dir)
         .timeout(Duration::from_secs(60))
@@ -1392,7 +1392,7 @@ fn opaque_string_scalarsets_fail_closed_on_breakers() {
         let expected = distinct_count(&tlc.stdout);
         for tier in ["-interp", "-compile"] {
             let r = tlx_testkit::tlx_default!()
-                .args(["check", &format!("{name}.tla"), tier])
+                .args(["check", &format!("{name}.tla"), tier, "-noproject"])
                 .env("TLX_PROOF_DIR", dir.join("proofs"))
                 .env("TLX_PARANOID", "1")
                 .env("TLX_SYMMETRY_PARANOID", "1")

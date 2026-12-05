@@ -57,7 +57,8 @@ const STAGED_CFG: &str =
 fn phase_measure_reduces_identically_across_interp_compile_and_workers() {
     let dir = tlx_testkit::TempDir::with_spec("conf-staged", STAGED_SPEC, STAGED_CFG);
 
-    let base = tlx_testkit::tlx_default!().check("Staged.tla").args(["-interp", "-workers", "1", "-noautosymmetry"]).dir(&dir).run();
+    let base =
+        tlx_testkit::tlx_default!().check("Staged.tla").args(["-interp", "-workers", "1", "-noautosymmetry", "-noproject"]).dir(&dir).run();
     assert_eq!(base.code, 0, "{}", base.text());
     let (base_gen, base_dist) = extract_counts(&base.stdout);
 
@@ -123,7 +124,11 @@ Inv ==
     let cfg = "CONSTANTS Workers = {w1, w2, w3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let dir = tlx_testkit::TempDir::with_spec("conf-gc", spec, cfg);
 
-    let base = tlx_testkit::tlx_default!().check("GcConfluence.tla").args(["-interp", "-workers", "1", "-noautosymmetry"]).dir(&dir).run();
+    let base = tlx_testkit::tlx_default!()
+        .check("GcConfluence.tla")
+        .args(["-interp", "-workers", "1", "-noautosymmetry", "-noproject"])
+        .dir(&dir)
+        .run();
     assert_eq!(base.code, 0, "{}", base.text());
     let (_, base_dist) = extract_counts(&base.stdout);
 
@@ -180,7 +185,7 @@ Inv == n \in Nat /\ x <= 3
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let dir = tlx_testkit::TempDir::with_spec("conf-nat-dec", dec_spec, cfg);
-    let base = tlx_testkit::tlx_default!().check("NatDec.tla").args(["-interp", "-noautosymmetry"]).dir(&dir).run();
+    let base = tlx_testkit::tlx_default!().check("NatDec.tla").args(["-interp", "-noautosymmetry", "-noproject"]).dir(&dir).run();
     assert_eq!(base.code, 0, "{}", base.text());
     let (_, base_dist) = extract_counts(&base.stdout);
 
@@ -211,7 +216,7 @@ Inv == n \in Nat /\ x <= 3
 ====
 "#;
     let dir2 = tlx_testkit::TempDir::with_spec("conf-nat-inc", inc_spec, cfg);
-    let base2 = tlx_testkit::tlx_default!().check("NatInc.tla").args(["-interp", "-noautosymmetry"]).dir(&dir2).run();
+    let base2 = tlx_testkit::tlx_default!().check("NatInc.tla").args(["-interp", "-noautosymmetry", "-noproject"]).dir(&dir2).run();
     assert_eq!(base2.code, 0, "{}", base2.text());
     let (_, base2_dist) = extract_counts(&base2.stdout);
 
@@ -478,7 +483,7 @@ Inv == shared <= 2
 "#;
     let mp_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let dir_mp = tlx_testkit::TempDir::with_spec("conf-multiparam", multiparam_spec, mp_cfg);
-    let base_mp = tlx_testkit::tlx_default!().check("MultiParam.tla").args(["-interp", "-noautosymmetry"]).dir(&dir_mp).run();
+    let base_mp = tlx_testkit::tlx_default!().check("MultiParam.tla").args(["-interp", "-noautosymmetry", "-noproject"]).dir(&dir_mp).run();
     assert_eq!(base_mp.code, 0, "{}", base_mp.text());
     let opt_mp = tlx_testkit::tlx_default!()
         .check("MultiParam.tla")

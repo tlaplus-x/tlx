@@ -17,7 +17,7 @@ use super::product::{candidate_keys, certify_choose_groups, certify_groups, elig
 use super::subgroup::certify_subgroups;
 use super::{analyze, sym_group_from_atoms, Analysis, SetResult, Verdict};
 use crate::model::symcheck::{self, Bounds};
-use crate::model::{InterpModel, ReducedProbe};
+use crate::model::{InterpModel, ProjectionMode, ReducedProbe};
 
 /// The time the bounded cross-check of an applied group may take.
 pub(super) const CROSS_CHECK_TIME: Duration = Duration::from_millis(20);
@@ -39,14 +39,20 @@ const COMPARE_PROBE_DEPTH: u32 = 8;
 const COMPARE_PROBE_EDGES: usize = 20_000;
 const COMPARE_PROBE_TIME: Duration = Duration::from_millis(20);
 
-/// Options controlling automatic symmetry and `-optimize` projection selection.
+/// Options controlling automatic symmetry, default-mode Class-A projections,
+/// and `-optimize` projection selection.
 #[derive(Clone, Debug, Default)]
 pub struct ReductionOptions {
     /// `-tlc`: compute suggestion only; do not apply any reduction.
     pub tlc: bool,
     /// `-noautosymmetry`: disable default-mode automatic symmetry.
     pub noautosymmetry: bool,
-    /// `-optimize`: enable certified state projections.
+    /// `-noproject`: disable automatic default-mode state projections and
+    /// tau-confluence prioritization (while keeping automatic symmetry active
+    /// and allowing explicit `-optimize`).
+    pub noproject: bool,
+    /// `-optimize`: enable the full certified state-projection suite (including
+    /// mathematical-integer reductions).
     pub optimize: bool,
     /// Testing override (`TLX_AUTOSYM_FORCE`): candidate names treated as proven.
     pub forced: Vec<String>,
@@ -167,17 +173,24 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     // states. Pass eligible proven symmetry keys into state projection so
     // dead-field sentinels avoid moved keys and preserve VIEW equivariance.
     // When a projection does not compose with an eligible certified symmetry
-    // group, compare both reduced graphs on a bounded probe so `-optimize`
-    // does not displace a stronger certified symmetry.
+    // group, compare both reduced graphs on a bounded probe so no projection
+    // displaces a stronger certified symmetry.
     let sym_eligible = !opts.noautosymmetry && not_applicable(model, &an).is_none();
     let eligible_sets = if sym_eligible { eligible_proven(&an) } else { Vec::new() };
     let sym_keys = collect_sym_keys(&eligible_sets, sym_eligible, &an);
 
-    let unprojected = (opts.optimize && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
-    let mut projection = opts
-        .optimize
-        .then(|| model.project_state_with_sym_keys(&sym_keys))
-        .flatten()
+    let proj_mode = if opts.optimize {
+        Some(ProjectionMode::FullOptimize)
+    } else if !opts.tlc && !opts.noproject {
+        Some(ProjectionMode::DefaultSafe)
+    } else {
+        None
+    };
+
+    let unprojected =
+        (proj_mode.is_some() && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
+    let mut projection = proj_mode
+        .and_then(|mode| model.project_state_with_sym_keys(&sym_keys, mode))
         .map(|(rule, omitted)| ProjectionApplied { rule, omitted });
     let reusable = if projection.is_none() { precertified.take() } else { None };
     let forced_refs: Vec<&str> = opts.forced.iter().map(String::as_str).collect();
@@ -192,12 +205,7 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
             }
         };
 
-    if applied.is_none()
-        && matches!(
-            projection.as_ref().map(|p| p.rule),
-            Some("phase-field-projection" | "threshold-counter-projection" | "tau-confluence-prioritization")
-        )
-    {
+    if applied.is_none() && projection.is_some() {
         if let Some(sym_model) = unprojected {
             let proj_rule = projection.as_ref().map_or("projection", |p| p.rule);
             let mut sym_report = ReductionReport::default();

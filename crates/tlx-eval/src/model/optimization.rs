@@ -72,6 +72,26 @@ impl AsRef<str> for SymmetryCertificate {
     }
 }
 
+/// Which certified state-projection and partial-order reductions may be applied.
+///
+/// Single policy owner (`ARCH-02`) separating Class-A machine-integer-preserving
+/// default-mode reductions from the broader `-optimize` suite that may apply
+/// mathematical-integer overflow elimination (`docs/compat.md` §0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionMode {
+    /// Class-A default-mode certified reductions that preserve exact 32-bit
+    /// machine-integer overflow semantics: `unobserved-state-projection`,
+    /// statically `i32`-bounded `threshold-counter-projection` (with merge
+    /// witness), `phase-field-projection` (with merge witness), and
+    /// `tau-confluence-prioritization`.
+    DefaultSafe,
+    /// Full `-optimize` suite, additionally permitting mathematical-integer
+    /// counter saturation and heavier structural rewrite projections
+    /// (`relative-age-projection`, `history-summary-projection`,
+    /// `ordered-allocation-projection`, `sequence-length-projection`).
+    FullOptimize,
+}
+
 /// Bounded BFS summary of a model's reduced state space, used to compare
 /// mutually exclusive certified reductions (such as `phase-field-projection`
 /// vs. automatic symmetry) without guessing from static counts alone.
@@ -375,18 +395,20 @@ impl InterpModel {
 
     /// Forget proved irrelevant values in fingerprints, retaining concrete
     /// values and original actions for execution and counterexample replay.
-    /// Certified mathematical allocation may eliminate eventual overflow.
+    /// Runs the full `-optimize` rule suite (`ProjectionMode::FullOptimize`);
+    /// certified mathematical allocation may eliminate eventual overflow.
     /// Safety only. Existing VIEWs and symmetry exclude automatic projection.
     pub fn project_state(&mut self) -> Option<(&'static str, Vec<String>)> {
-        self.project_state_with_sym_keys(&std::collections::BTreeSet::new())
+        self.project_state_with_sym_keys(&std::collections::BTreeSet::new(), ProjectionMode::FullOptimize)
     }
 
-    /// Like [`Self::project_state`], while avoiding any model value in `sym_keys`
-    /// as a dead-field sentinel so a phase-field `VIEW` stays equivariant under
-    /// permutations moving `sym_keys`.
+    /// Like [`Self::project_state`], parameterized by [`ProjectionMode`] while
+    /// avoiding any model value in `sym_keys` as a dead-field sentinel so a
+    /// phase-field `VIEW` stays equivariant under permutations moving `sym_keys`.
     pub fn project_state_with_sym_keys(
         &mut self,
         sym_keys: &std::collections::BTreeSet<std::sync::Arc<str>>,
+        mode: ProjectionMode,
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if !self.live.is_empty()
@@ -396,9 +418,11 @@ impl InterpModel {
             || self.alias.is_some()
             || !self.group.is_empty()
             || cfg.symmetry.is_some()
+            || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
         {
             return None;
         }
+        let full = mode == ProjectionMode::FullOptimize;
         if self.cfg_constants_allow_certification() {
             if let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) {
                 let init_props = self.init_prop_exprs();
@@ -408,18 +432,28 @@ impl InterpModel {
                     ("unobserved-state-projection", opt::unobserved_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
                 })
                 .chain(std::iter::once_with(|| {
-                    ("relative-age-projection", opt::age_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    (
+                        "relative-age-projection",
+                        full.then(|| opt::age_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                    )
                 }))
                 .chain(std::iter::once_with(|| {
-                    ("history-summary-projection", opt::history_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    (
+                        "history-summary-projection",
+                        full.then(|| opt::history_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                    )
                 }))
                 .chain(std::iter::once_with(|| {
-                    ("ordered-allocation-projection", opt::ordered_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    (
+                        "ordered-allocation-projection",
+                        full.then(|| opt::ordered_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                    )
                 }))
                 .chain(std::iter::once_with(|| {
                     (
                         "threshold-counter-projection",
-                        opt::threshold_counter_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec),
+                        opt::threshold_counter_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)
+                            .filter(|p| full || !p.mathematical_counter_arithmetic),
                     )
                 }))
                 .chain(std::iter::once_with(|| {
@@ -429,7 +463,10 @@ impl InterpModel {
                     )
                 }))
                 .chain(std::iter::once_with(|| {
-                    ("sequence-length-projection", opt::sequence_length_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    (
+                        "sequence-length-projection",
+                        full.then(|| opt::sequence_length_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                    )
                 }));
                 for (rule, candidate) in candidates {
                     let Some(projection) = candidate else { continue };
@@ -445,9 +482,12 @@ impl InterpModel {
                     // A saturation whose caps no reachable counter value exceeds merges
                     // nothing, so its `VIEW` is pure overhead. The static bound on Init,
                     // `Next` and `CONSTRAINT` cannot see guards that bound a counter only
-                    // in some control phases, so this rule additionally requires a
-                    // bounded merge witness instead of trusting the static estimate.
-                    let needs_merge_witness = (newly_enabled && spec.has_action_checks()) || rule == "threshold-counter-projection";
+                    // in some control phases, so threshold counters always require a
+                    // bounded merge witness; in `DefaultSafe` mode, `phase-field-projection`
+                    // also requires a merge witness so non-merging views are never installed.
+                    let needs_merge_witness = (newly_enabled && spec.has_action_checks())
+                        || rule == "threshold-counter-projection"
+                        || (!full && rule == "phase-field-projection");
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
@@ -484,6 +524,7 @@ impl InterpModel {
             || !self.cfg_constants_allow_symmetry()
             || self.actions.len() < 2
             || self.actions.iter().any(|a| a.at.is_some())
+            || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
         {
             return None;
         }

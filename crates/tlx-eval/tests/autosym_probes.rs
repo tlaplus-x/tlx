@@ -333,9 +333,10 @@ fn subgroup_selection_is_invariant_under_reordered_cfg_constants() {
 
     let mut expected_distinct = None;
     let mut expected_cert_kind = None;
+    let sym_only_opts = ReductionOptions { noproject: true, ..ReductionOptions::default() };
     for cfg in &cfgs {
         let mut model = load_model("SubgroupPerturb", &tla, cfg);
-        let outcome = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no witness");
+        let outcome = autosym::apply_reductions(&mut model, &sym_only_opts).expect("no witness");
         let applied = match outcome.kind {
             ReductionKind::Applied { projection: None, symmetry: Some(a) } => a,
             other => panic!("expected applied subgroup symmetry, got {other:?}"),
@@ -438,5 +439,124 @@ fn projection_vs_symmetry_selection_is_invariant_under_reordered_cfg_constants()
         } else {
             expected_proj_distinct = Some(distinct);
         }
+    }
+}
+
+#[test]
+fn default_mode_gates_optimize_only_projections_and_races_uncomposable_erasure_vs_symmetry() {
+    let _shared = STATS_LOCK.read().unwrap_or_else(|e| e.into_inner());
+
+    // 1. OptimizeOnly projections (`relative-age`, `history-summary`, `ordered-allocation`,
+    //    `sequence-length`) must remain off in default mode and activate with `optimize: true`.
+    let opt_only_cases: &[(&str, &str, &str, &str)] = &[
+        ("Age", include_str!("../../../proofs/age/Age.tla"), include_str!("../../../proofs/age/Age.cfg"), "relative-age-projection"),
+        (
+            "Feedback",
+            include_str!("../../../proofs/history/Feedback.tla"),
+            include_str!("../../../proofs/history/Feedback.cfg"),
+            "history-summary-projection",
+        ),
+        (
+            "Nested",
+            include_str!("../../../proofs/ordered/Nested.tla"),
+            include_str!("../../../proofs/ordered/Nested.cfg"),
+            "ordered-allocation-projection",
+        ),
+        (
+            "SeqLen",
+            r#"---- MODULE SeqLen ----
+EXTENDS Naturals, Sequences
+VARIABLE log
+Init == log = <<>>
+Grow == Len(log) < 3 /\ \E v \in {0, 1} : log' = Append(log, v)
+Reset == Len(log) = 3 /\ log' = <<>>
+Next == Grow \/ Reset
+Inv == log \in Seq({0, 1})
+====
+"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "sequence-length-projection",
+        ),
+    ];
+
+    let default_no_sym = ReductionOptions { noautosymmetry: true, ..ReductionOptions::default() };
+    let full_no_sym = ReductionOptions { noautosymmetry: true, optimize: true, ..ReductionOptions::default() };
+    for (module, tla, cfg, rule) in opt_only_cases {
+        let mut def_model = load_model(module, tla, cfg);
+        let def_out = autosym::apply_reductions(&mut def_model, &default_no_sym).expect("no witness");
+        match def_out.kind {
+            ReductionKind::Applied { projection: None, symmetry: None } => {}
+            other => panic!("{module}: default mode must not apply OptimizeOnly rule {rule}, got {other:?}"),
+        }
+
+        let mut opt_model = load_model(module, tla, cfg);
+        let opt_out = autosym::apply_reductions(&mut opt_model, &full_no_sym).expect("no witness");
+        match opt_out.kind {
+            ReductionKind::Applied { projection: Some(proj), symmetry: None } => {
+                assert_eq!(proj.rule, *rule, "{module}");
+            }
+            other => panic!("{module}: -optimize should apply {rule}, got {other:?}"),
+        }
+    }
+
+    // 2. Broadened `race_projection_vs_symmetry` in default mode: an uncomposable
+    //    `unobserved-state-projection` (erasing 2-valued `ghost` while `ChooseSymCertificate`
+    //    proves 4-actor `Permutations(Actors)` with order 24) must lose the bounded probe to
+    //    `Permutations(Actors)` instead of displacing the stronger symmetry group.
+    let uncomposable_erasure = r#"---- MODULE UncomposableErasure ----
+EXTENDS Integers
+CONSTANT Actors
+VARIABLES st, ghost
+Init == st = [a \in Actors |-> 0] /\ ghost = 0
+Flip(a) == /\ (CHOOSE x \in Actors : x = a) = a
+           /\ st' = [st EXCEPT ![a] = 1 - @]
+           /\ ghost' = 1 - ghost
+Next == \E a \in Actors : Flip(a)
+Inv == st \in [Actors -> {0, 1}]
+====
+"#;
+    let erasure_cfg = "CONSTANT Actors = {a1, a2, a3, a4}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut race_model = load_model("UncomposableErasure", uncomposable_erasure, erasure_cfg);
+    let race_out = autosym::apply_reductions(&mut race_model, &ReductionOptions::default()).expect("no witness");
+    assert!(
+        race_out.report.phases.iter().any(|(name, _)| *name == "projection vs symmetry probe"),
+        "expected uncomposable unobserved-state-projection to race against symmetry: {:?}",
+        race_out.report.phases
+    );
+    match race_out.kind {
+        ReductionKind::Applied { projection: None, symmetry: Some(sym) } => {
+            assert_eq!(sym.group, "Permutations(Actors)");
+        }
+        other => panic!("expected stronger Permutations(Actors) to beat uncomposable 2x erasure, got {other:?}"),
+    }
+
+    // 3. `DefaultSafe` declines a certified but non-merging `phase-field-projection`
+    //    (zero-gain VIEW): `buf` ranges over `{0, 1}` so `phase_projection` certifies it,
+    //    yet `Finish` only returns to `"idle"` when `buf = 0`, so no two reachable states
+    //    merge; `-optimize` installs it while `DefaultSafe` declines it via `projection_merges`.
+    let no_merge = r#"---- MODULE NoMergePhase ----
+EXTENDS Integers
+VARIABLES pc, buf
+Init == pc = "idle" /\ buf = 0
+Start == \E v \in {0, 1} : pc = "idle" /\ pc' = "busy" /\ buf' = v
+Finish == pc = "busy" /\ buf = 0 /\ pc' = "idle" /\ UNCHANGED buf
+Next == Start \/ Finish
+Inv == pc \in {"idle", "busy"} /\ buf \in {0, 1}
+====
+"#;
+    let nm_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mut nm_opt = load_model("NoMergePhase", no_merge, nm_cfg);
+    let nm_opt_out = autosym::apply_reductions(&mut nm_opt, &full_no_sym).expect("no witness");
+    match nm_opt_out.kind {
+        ReductionKind::Applied { projection: Some(proj), symmetry: None } => {
+            assert_eq!(proj.rule, "phase-field-projection");
+        }
+        other => panic!("expected FullOptimize to certify NoMergePhase, got {other:?}"),
+    }
+    let mut nm_model = load_model("NoMergePhase", no_merge, nm_cfg);
+    let nm_out = autosym::apply_reductions(&mut nm_model, &default_no_sym).expect("no witness");
+    match nm_out.kind {
+        ReductionKind::Applied { projection: None, symmetry: None } => {}
+        other => panic!("expected DefaultSafe to decline non-merging phase-field-projection, got {other:?}"),
     }
 }

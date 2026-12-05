@@ -342,7 +342,7 @@ Limit == c < 2
         "/\\ c = 2",
     ];
     assert_eq!(trace_lines(&tlc.stdout), expected_inv_trace, "{}", tlc.text());
-    for tr in run_all_tiers(&dir, "UnadmittedInvViolation.tla", &[], true) {
+    for tr in run_all_tiers(&dir, "UnadmittedInvViolation.tla", &["-noproject"], true) {
         assert_eq!(tr.run.code, 12, "{}: {}", tr.tier, tr.run.text());
         assert!(tr.run.stdout.contains("Optimizations: symmetry"), "{}: {}", tr.tier, tr.run.text());
         assert_eq!(trace_lines(&tr.run.stdout), expected_inv_trace, "{}: {}", tr.tier, tr.run.text());
@@ -409,7 +409,7 @@ Limit == c = 0
     assert_eq!(tlc.code, 13, "{}", tlc.text());
     let expected_init_trace = ["/\\ state = (n1 :> 0 @@ n2 :> 0 @@ n3 :> 0)", "/\\ c = 1"];
     assert_eq!(trace_lines(&tlc.stdout), expected_init_trace, "{}", tlc.text());
-    for tr in run_all_tiers(&dir, "UnadmittedInitProp.tla", &[], true) {
+    for tr in run_all_tiers(&dir, "UnadmittedInitProp.tla", &["-noproject"], true) {
         assert_eq!(tr.run.code, 13, "{}: {}", tr.tier, tr.run.text());
         assert!(tr.run.stdout.contains("Optimizations: symmetry"), "{}: {}", tr.tier, tr.run.text());
         assert_eq!(trace_lines(&tr.run.stdout), expected_init_trace, "{}: {}", tr.tier, tr.run.text());
@@ -429,7 +429,7 @@ Limit == c <= 1
     let dir = tlx_testkit::TempDir::with_spec("admitted-deadlock", dead_tla, dead_cfg);
     let tlc = tlx_testkit::tlx_default!().check("AdmittedDeadlock.tla").args(["-tlc", "-interp", "-workers", "1"]).dir(&dir).run();
     assert_eq!(tlc.code, 11, "{}", tlc.text());
-    for tr in run_all_tiers(&dir, "AdmittedDeadlock.tla", &[], true) {
+    for tr in run_all_tiers(&dir, "AdmittedDeadlock.tla", &["-noproject"], true) {
         assert_eq!(tr.run.code, 11, "{}: {}", tr.tier, tr.run.text());
         assert!(tr.run.stdout.contains("Optimizations: symmetry"), "{}: {}", tr.tier, tr.run.text());
         assert_eq!(trace_lines(&tr.run.stdout), trace_lines(&tlc.stdout), "{}: {}", tr.tier, tr.run.text());
@@ -702,7 +702,7 @@ fn phase_field_projection_certifies_endpoint_action_checks_across_all_tiers() {
     let dir = tlx_testkit::TempDir::with_spec("act-field", ACT_FIELD_TLA, ACT_FIELD_CFG);
     let baseline = tlx_testkit::tlx_default!()
         .check("ActField.tla")
-        .args(["-interp", "-workers", "1"])
+        .args(["-interp", "-workers", "1", "-noproject"])
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();
@@ -924,7 +924,7 @@ fn field_action_checks_keep_the_bound_key_and_gate_their_gain_across_tiers() {
         let dir = tlx_testkit::TempDir::with_spec(&format!("act-key-{constraint}"), ACT_KEY_TLA, &cfg);
         let baseline = tlx_testkit::tlx_default!()
             .check("ActKey.tla")
-            .args(["-interp", "-workers", "1", "-noautosymmetry"])
+            .args(["-interp", "-workers", "1", "-noautosymmetry", "-noproject"])
             .dir(&dir)
             .timeout(Duration::from_secs(60))
             .run();
@@ -962,7 +962,7 @@ fn field_projection_zero_gain_action_constraint_keeps_counts_and_verdict() {
     let dir = tlx_testkit::TempDir::with_spec("act-field-zero-gain", &spec, ACT_FIELD_CFG);
     let baseline = tlx_testkit::tlx_default!()
         .check("ActField.tla")
-        .args(["-interp", "-workers", "1"])
+        .args(["-interp", "-workers", "1", "-noproject"])
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();
