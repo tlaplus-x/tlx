@@ -79,12 +79,14 @@ fn hits_depend_on_the_variables_read_and_the_inputs() {
     .collect();
     let program = fast::Program::new(&typing);
     let compiled: Vec<_> = expressions.iter().map(|expression| program.expr(&typing, &[], &[], expression).unwrap()).collect();
-    let eval = |s0: [u64; 2], index: usize| {
+    let eval = |s0: [i64; 2], index: usize| {
+        let mut state = vec![0u64; typing.layout.words];
+        typing.layout.encode_state(&[Value::Int(s0[0]), Value::Int(s0[1])], &mut state).unwrap();
         let mut words = Vec::new();
 
         // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
         unsafe {
-            fast::eval_words(&fast::Run::words(&ip, &typing, &program, 1).with_memo(scope.exec_id()), &compiled[index], &s0, &mut words)
+            fast::eval_words(&fast::Run::words(&ip, &typing, &program, 1).with_memo(scope.exec_id()), &compiled[index], &state, &mut words)
         }
         .unwrap();
         assert_eq!(words.len(), 1);
@@ -123,10 +125,12 @@ fn off_unless_enabled() {
         body: Expr::new(Ty::Bool, ExprKind::Eq(pure, Expr::new(Ty::Val, ExprKind::Const(Value::Int(2))))),
     };
     let predicate = program.predicate(&typing, &predicate).expect("closure compilation");
+    let mut state = vec![0u64; typing.layout.words];
+    typing.layout.encode_state(&[Value::Int(1), Value::Int(0)], &mut state).unwrap();
     for _ in 0..2 {
         assert!(
             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { fast::eval_pred_words(&fast::Run::words(&ip, &typing, &program, 1).with_memo(scope.exec_id()), &predicate, &[1, 0]) }
+            unsafe { fast::eval_pred_words(&fast::Run::words(&ip, &typing, &program, 1).with_memo(scope.exec_id()), &predicate, &state) }
                 .unwrap()
         );
     }

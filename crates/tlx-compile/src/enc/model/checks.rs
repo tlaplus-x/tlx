@@ -60,7 +60,10 @@ impl EncModel {
         if refs.is_empty() || want.len() != compiled.len() {
             return Ok(());
         }
-        let mut got: Vec<Vec<u64>> = compiled.iter().map(|w| refs.iter().map(|&i| w[self.layout.offsets[i]]).collect()).collect();
+        let mut got: Vec<Vec<u64>> = compiled
+            .iter()
+            .map(|w| refs.iter().map(|&i| w[self.layout.var_word_range(i).expect("Shape::Ref is word-aligned").start]).collect())
+            .collect();
         let mut exp: Vec<Vec<u64>> = Vec::with_capacity(want.len());
         for s in want {
             let mut row = Vec::with_capacity(refs.len());

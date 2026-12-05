@@ -194,6 +194,10 @@ impl<'a> CGen<'a> {
         let aprops = self.verified.transitions();
         let words = self.ty.layout.words;
         let s1 = format!("  uint64_t s1[{}];\n", words.max(1));
+        let mut s1_act = s1.clone();
+        for &(w, _) in self.ty.layout.bit_words() {
+            writeln!(s1_act, "  s1[{w}] = 0;").unwrap();
+        }
         let mut funcs = self.functions();
         let mut native = NativeSet::default();
 
@@ -212,7 +216,7 @@ impl<'a> CGen<'a> {
             let body = a.as_ref().ok_or(Unsupported("not lowered".into())).and_then(|f| self.action(f, RegionCtx::Action));
             let sig = format!("static int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
             let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
-            let ok = self.define(&mut funcs, &sig, body, &s1, "  return TLX_OK;\n", what);
+            let ok = self.define(&mut funcs, &sig, body, &s1_act, "  return TLX_OK;\n", what);
             native.actions.push(ok);
             native.mixed_actions.push(ok && self.regions.len() > r0);
         }

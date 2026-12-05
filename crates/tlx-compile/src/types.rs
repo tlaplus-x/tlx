@@ -289,15 +289,70 @@ impl Typing {
         Ty::Enc(self.var_sid[v])
     }
 
-    pub fn var_offset(&self, v: usize) -> usize {
-        self.layout.offsets[v]
+    pub fn var_loc(&self, v: usize) -> tlx_layout::pack::FieldLoc {
+        self.layout.var_loc(v)
     }
 
-    /// Word range of variable `v` in an encoded state.
-    pub fn var_range(&self, v: usize) -> Range<usize> {
-        let off = self.var_offset(v);
-        off..off + self.words(self.var_sid[v]) as usize
+    /// Word range of word-aligned variable `v` (`None` if bit-packed).
+    pub fn var_word_range(&self, v: usize) -> Option<Range<usize>> {
+        self.layout.var_word_range(v)
     }
+}
+
+/// A maximal run of pure `UNCHANGED` variable assignments
+/// (`Stmt::Assign { var, value: Var(var), body }`) with packed bitfields
+/// coalesced per shared `u64` word.
+pub(crate) struct UnchangedRun<'a> {
+    pub(crate) vars: Vec<usize>,
+    pub(crate) words: Vec<(usize, &'a crate::ir::Expr)>,
+    /// `(rep_var, word_index, combined_mask, covers_entire_packed_word)`.
+    pub(crate) packed: Vec<(usize, usize, u64, bool)>,
+    pub(crate) rest: &'a crate::ir::Stmt,
+}
+
+/// Collect a maximal consecutive run of pure `UNCHANGED` assignments starting
+/// at `s` when at least one packed (`FieldLoc::Bits`) variable is present.
+pub(crate) fn collect_unchanged_run<'a>(
+    ty: &Typing,
+    mut s: &'a crate::ir::Stmt,
+    skip_expr: impl Fn(&'a crate::ir::Expr) -> bool,
+) -> Option<UnchangedRun<'a>> {
+    use crate::ir::{ExprKind, Stmt};
+    use tlx_layout::pack::FieldLoc;
+
+    let mut vars = Vec::new();
+    let mut words = Vec::new();
+    let mut packed: Vec<(usize, usize, u64, bool)> = Vec::new();
+    while let Stmt::Assign { var, value, body } = s {
+        let i = *var as usize;
+        let is_unchanged = matches!(&*value.kind, ExprKind::Var(u) if *u == *var)
+            && value.ty == Ty::Enc(ty.var_sid[i])
+            && !skip_expr(value)
+            && !vars.contains(&i);
+        if !is_unchanged {
+            break;
+        }
+        vars.push(i);
+        match ty.var_loc(i) {
+            FieldLoc::Words(_) => words.push((i, value)),
+            FieldLoc::Bits(pos) => {
+                let m = pos.shifted_mask();
+                if let Some(entry) = packed.iter_mut().find(|e| e.1 == pos.word) {
+                    entry.2 |= m;
+                } else {
+                    packed.push((i, pos.word, m, false));
+                }
+            }
+        }
+        s = body;
+    }
+    if packed.is_empty() {
+        return None;
+    }
+    for entry in &mut packed {
+        entry.3 = ty.layout.packed_word_mask(entry.1) == Some(entry.2);
+    }
+    Some(UnchangedRun { vars, words, packed, rest: s })
 }
 
 /// The encoding of dense map shape `s` (None: not a dense map shape).

@@ -154,7 +154,7 @@ fn layout_round_trip() {
         let back = ser::read_layout(&mut rd).unwrap();
         rd.finish().unwrap();
         assert_eq!(back.vars, l.vars);
-        assert_eq!(back.offsets, l.offsets);
+        assert_eq!(back.locs, l.locs);
         assert_eq!(back.words, l.words);
     }
 }

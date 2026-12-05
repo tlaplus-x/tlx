@@ -30,6 +30,20 @@ impl CGen<'_> {
         }
     }
 
+    /// Direct `tlx_bget(...)` expression when `x` is a packed `Var`/`NextVar`,
+    /// avoiding a 1-word scratch buffer for scalar `Convert` reads.
+    fn packed_var_bget(&self, x: &Expr) -> Option<String> {
+        let (base, idx) = match &*x.kind {
+            ExprKind::Var(i) => ("s0", *i as usize),
+            ExprKind::NextVar(i) => ("s1", *i as usize),
+            _ => return None,
+        };
+        match self.ty.var_loc(idx) {
+            FieldLoc::Bits(pos) => Some(format!("tlx_bget({base}, {}, {}, {})", pos.word, pos.shift, pos.bits)),
+            FieldLoc::Words(_) => None,
+        }
+    }
+
     /// Pointer to an encoding of `e` in shape `sid`.
     pub(super) fn encoded(&mut self, e: &Expr, sid: ShapeId) -> R<String> {
         if e.ty == Ty::Enc(sid) {
@@ -132,11 +146,23 @@ impl CGen<'_> {
             }
             ExprKind::Var(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
-                format!("(s0 + {})", self.ty.var_offset(*i as usize))
+                match self.ty.var_loc(*i as usize) {
+                    FieldLoc::Words(off) => format!("(s0 + {off})"),
+                    FieldLoc::Bits(pos) => {
+                        let b = self.buf(1);
+                        format!("({{ {b}[0] = tlx_bget(s0, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
+                    }
+                }
             }
             ExprKind::NextVar(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
-                format!("(s1 + {})", self.ty.var_offset(*i as usize))
+                match self.ty.var_loc(*i as usize) {
+                    FieldLoc::Words(off) => format!("(s1 + {off})"),
+                    FieldLoc::Bits(pos) => {
+                        let b = self.buf(1);
+                        format!("({{ {b}[0] = tlx_bget(s1, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
+                    }
+                }
             }
             ExprKind::Temp(t) => {
                 self.c_ty(self.temps[*t as usize])?;
@@ -203,7 +229,10 @@ impl CGen<'_> {
             },
             ExprKind::Convert(x) => match (x.ty, e.ty) {
                 (Ty::Enc(sid), Ty::Int) => match self.ty.shape(sid) {
-                    Shape::Int { lo, .. } => format!("((int64_t)({})[0] + ({lo}LL))", self.expr(x)?),
+                    Shape::Int { lo, .. } => match self.packed_var_bget(x) {
+                        Some(r) => format!("((int64_t)({r}) + ({lo}LL))"),
+                        None => format!("((int64_t)({})[0] + ({lo}LL))", self.expr(x)?),
+                    },
                     Shape::Dyn => {
                         let k = self.fresh();
                         let h = format!("({})[0]", self.expr(x)?);
@@ -212,7 +241,10 @@ impl CGen<'_> {
                     _ => return no("conversion to integer"),
                 },
                 (Ty::Enc(sid), Ty::Bool) => match self.ty.shape(sid) {
-                    Shape::Bool => format!("(({})[0] != 0)", self.expr(x)?),
+                    Shape::Bool => match self.packed_var_bget(x) {
+                        Some(r) => format!("(({r}) != 0)"),
+                        None => format!("(({})[0] != 0)", self.expr(x)?),
+                    },
                     Shape::Dyn => {
                         let k = self.fresh();
                         let h = format!("({})[0]", self.expr(x)?);

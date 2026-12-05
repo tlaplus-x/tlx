@@ -571,7 +571,46 @@ impl Compiler<'_> {
                 let body = self.stmt(body)?;
                 Box::new(move |fx, emit| src.run(fx, slot, &mut |fx| body(fx, emit)))
             }
-            Stmt::Assign { var, value, body } => self.assign(*var as usize, value, body)?,
+            Stmt::Assign { var, value, body } => {
+                if let Some(run) = crate::types::collect_unchanged_run(self.t, s, |_| false) {
+                    let word_ranges: Box<[(usize, usize)]> = run
+                        .words
+                        .iter()
+                        .filter_map(|&(i, _)| {
+                            let r = self.t.var_word_range(i).expect("word-aligned unchanged var");
+                            (!r.is_empty()).then_some((r.start, r.len()))
+                        })
+                        .collect();
+                    let packed: Box<[(usize, u64, bool)]> = run.packed.iter().map(|&(_, w, mask, full)| (w, mask, full)).collect();
+                    let vars: Box<[usize]> = run.vars.into_boxed_slice();
+                    let rest = self.stmt(run.rest)?;
+                    Box::new(move |fx, emit| {
+                        for &(w, mask, full) in packed.iter() {
+                            if full {
+                                fx.s1[w] = fx.s0[w];
+                            } else {
+                                fx.s1[w] = (fx.s1[w] & !mask) | (fx.s0[w] & mask);
+                            }
+                        }
+                        for &(off, n) in word_ranges.iter() {
+                            copy_words(&mut fx.s1[off..off + n], &fx.s0[off..off + n]);
+                        }
+                        for &v in vars.iter() {
+                            debug_assert!(!fx.assigned[v], "IR assigned variable {v} twice on one path");
+                            fx.assigned[v] = true;
+                            fx.s1_dec[v] = None;
+                        }
+                        let r = rest(fx, emit);
+                        for &v in vars.iter() {
+                            fx.assigned[v] = false;
+                            fx.s1_dec[v] = None;
+                        }
+                        r
+                    })
+                } else {
+                    self.assign(*var as usize, value, body)?
+                }
+            }
             Stmt::Error(msg) => {
                 let msg = msg.clone();
                 Box::new(move |_, _| Err(EvalError::new(msg.to_string())))
@@ -589,7 +628,7 @@ impl Compiler<'_> {
                             let mut mid = inner.s1.clone();
                             for (i, a) in inner.assigned.iter().enumerate() {
                                 if !a {
-                                    mid[inner.t.var_range(i)].copy_from_slice(&inner.s0[inner.t.var_range(i)]);
+                                    inner.t.layout.copy_var(i, inner.s0, &mut mid);
                                 }
                             }
                             mids.push(mid);
@@ -617,13 +656,9 @@ impl Compiler<'_> {
                             let mut compatible = true;
                             for (i, a) in assigned.iter().enumerate() {
                                 if *a && fx.assigned[i] {
-                                    let range = fx.t.var_range(i);
                                     // SAFETY: both buffers were encoded by the verified program.
                                     let (a, b) = unsafe {
-                                        (
-                                            fx.t.layout.node(i).decode_unchecked(&fx.s1w()[range.clone()]),
-                                            fx.t.layout.node(i).decode_unchecked(&fin[range]),
-                                        )
+                                        (fx.t.layout.decode_var_unchecked(i, fx.s1w()), fx.t.layout.decode_var_unchecked(i, &fin))
                                     };
                                     if a != b {
                                         compatible = false;
@@ -638,7 +673,7 @@ impl Compiler<'_> {
                             let saved_assigned = fx.assigned.clone();
                             for (i, a) in assigned.iter().enumerate() {
                                 if *a {
-                                    fx.s1[fx.t.var_range(i)].copy_from_slice(&fin[fx.t.var_range(i)]);
+                                    fx.t.layout.copy_var(i, &fin, &mut fx.s1);
                                     fx.assigned[i] = true;
                                 }
                             }
@@ -696,46 +731,58 @@ impl Compiler<'_> {
     fn assign(&mut self, var: usize, value: &Expr, body: &Stmt) -> C<StmtF> {
         let vt = value.ty;
         let t = self.t;
-        if vt == Ty::Enc(t.var_sid[var]) && !value.contains_enabled() {
-            // `x' = [f EXCEPT ...]`: built in the next state itself.
-            let p = inplace::plan(value, t);
-            if !p.is_copy() {
-                let off = t.var_range(var).start;
-                let put = self.into_s1(&p)?;
-                return self.assigned_body(var, Box::new(move |fx| put(fx, off)), body);
+        let loc = t.var_loc(var);
+        if let FieldLoc::Words(off) = loc {
+            if vt == Ty::Enc(t.var_sid[var]) && !value.contains_enabled() {
+                // `x' = [f EXCEPT ...]`: built in the next state itself.
+                let p = inplace::plan(value, t);
+                if !p.is_copy() {
+                    let put = self.into_s1(&p)?;
+                    return self.assigned_body(var, Box::new(move |fx| put(fx, off)), body);
+                }
             }
         }
         let code = self.expr(value)?;
         let sid = t.var_sid[var];
-        let range = t.var_range(var);
-        let (off, n) = (range.start, range.len());
+        let n = t.words(sid) as usize;
         let shape = t.shape(sid).clone();
-        // Writes the value into s1[off..off + n].
+        // Writes the value into variable `var`'s slot in `s1`.
         let encode = move |fx: &mut Fx, v: &Value| -> R<()> {
-            let w = &mut fx.s1[off..off + n];
-            w.fill(0);
-            fx.t.node(sid).encode(v, w).map_err(|m| EvalError::new(format!("layout miss at {}", m.path)))
+            fx.t.layout.encode_var(var, v, &mut fx.s1).map_err(|m| EvalError::new(format!("layout miss at {}", m.path)))
+        };
+        // Writes a single raw scalar word into `s1` at `loc`.
+        let write_scalar = move |s1: &mut [u64], val: u64| match loc {
+            FieldLoc::Words(off) => s1[off] = val,
+            FieldLoc::Bits(pos) => pos.insert(s1, val),
         };
         let put: Put = match code {
             Code::E(f, m) if vt == Ty::Enc(sid) && m == n => {
                 let f = self.loc_f(f);
-                Box::new(move |fx| {
-                    let l = f.at(fx)?;
-                    let src = l.off();
-                    match l.space() {
-                        super::SP_FRAME => copy_words(&mut fx.s1[off..off + n], &fx.fr.w[src..src + n]),
-                        super::SP_S0 => copy_words(&mut fx.s1[off..off + n], &fx.s0[src..src + n]),
-                        super::SP_S1 => move_words(&mut fx.s1, src, n, off),
-                        _ => copy_words(&mut fx.s1[off..off + n], &fx.consts[src..src + n]),
-                    }
-                    Ok(())
-                })
+                match loc {
+                    FieldLoc::Words(off) => Box::new(move |fx| {
+                        let l = f.at(fx)?;
+                        let src = l.off();
+                        match l.space() {
+                            super::SP_FRAME => copy_words(&mut fx.s1[off..off + n], &fx.fr.w[src..src + n]),
+                            super::SP_S0 => copy_words(&mut fx.s1[off..off + n], &fx.s0[src..src + n]),
+                            super::SP_S1 => move_words(&mut fx.s1, src, n, off),
+                            _ => copy_words(&mut fx.s1[off..off + n], &fx.consts[src..src + n]),
+                        }
+                        Ok(())
+                    }),
+                    FieldLoc::Bits(pos) => Box::new(move |fx| {
+                        let l = f.at(fx)?;
+                        let val = fx.word(l, 0);
+                        pos.insert(&mut fx.s1, val);
+                        Ok(())
+                    }),
+                }
             }
             Code::I(f) => Box::new(move |fx| {
                 let i = f(fx)?;
                 match &shape {
                     Shape::Int { lo, hi } if i >= *lo && i <= *hi => {
-                        fx.s1[off] = (i - lo) as u64;
+                        write_scalar(&mut fx.s1, (i - lo) as u64);
                         Ok(())
                     }
                     _ => encode(fx, &Value::Int(i)),
@@ -745,7 +792,7 @@ impl Compiler<'_> {
                 let b = f(fx)?;
                 match &shape {
                     Shape::Bool => {
-                        fx.s1[off] = b as u64;
+                        write_scalar(&mut fx.s1, b as u64);
                         Ok(())
                     }
                     _ => encode(fx, &Value::Bool(b)),

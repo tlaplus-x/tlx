@@ -49,7 +49,7 @@ fn shape_ids_and_variable_types() {
 #[test]
 fn layout_offsets_widths_and_shapes() {
     let mut t = typing();
-    Arc::make_mut(&mut t.layout).offsets[0] = usize::MAX;
+    Arc::make_mut(&mut t.layout).locs[0] = FieldLoc::Words(usize::MAX);
     assert!(super::typing(&t).unwrap_err().contains("offset"));
     let mut t = typing();
     Arc::make_mut(&mut t.layout).words += 1;

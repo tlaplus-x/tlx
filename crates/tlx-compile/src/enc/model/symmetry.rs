@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use tlx_eval::InterpModel;
+use tlx_layout::pack::{FieldGroup, FieldLoc};
 use tlx_layout::permute::{AtomPerm, DomMap, FactorGroupSpec, FactorPlan, PermPlan};
 use tlx_layout::store::{handle_orbit_facts_pin, ExplicitAtomMap, StoreRef};
 use tlx_layout::Layout;
@@ -136,8 +137,9 @@ impl FactorSymmetry {
         let (ref_store, ref_offsets) = if all_orbit_cmp_safe_modulo_ref && !all_orbit_cmp_safe {
             let store = tlx_layout::layout::store_of(layout.vars.iter());
             let mut offs = Vec::new();
-            for (s, &off) in layout.vars.iter().zip(&layout.offsets) {
+            for (i, s) in layout.vars.iter().enumerate() {
                 if tlx_layout::layout::has_ref(s) {
+                    let off = layout.var_word_range(i).expect("Shape::Ref is word-aligned").start;
                     tlx_layout::layout::ref_offsets(s, off, &mut offs).expect("orbit_cmp_safe_modulo_ref guarantees fixed Ref offsets");
                 }
             }
@@ -174,9 +176,8 @@ fn refinement_tier(plan: &FactorPlan) -> u8 {
 }
 
 fn build_orbit_order(layout: &Layout, plans: &[FactorPlan]) -> Box<[usize]> {
-    let width = |i: usize| layout.offsets.get(i + 1).copied().unwrap_or(layout.words) - layout.offsets[i];
     let mut order: Vec<usize> = (0..plans.len()).filter(|&i| !plans[i].is_identity()).collect();
-    order.sort_by_key(|&i| (refinement_tier(&plans[i]), width(i), i));
+    order.sort_by_key(|&i| (refinement_tier(&plans[i]), layout.node(i).words(), i));
     order.into()
 }
 
@@ -265,9 +266,8 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
 /// often pinning all factors before wide variables are touched.
 pub(super) fn symmetry_order(layout: &Layout) -> Vec<usize> {
     let n = layout.vars.len();
-    let width = |i: usize| layout.offsets.get(i + 1).copied().unwrap_or(layout.words) - layout.offsets[i];
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (width(i), i));
+    order.sort_by_key(|&i| (layout.node(i).words(), i));
     order
 }
 
@@ -283,17 +283,64 @@ thread_local! {
     static FACTOR_SCRATCH: RefCell<FactorScratch> = RefCell::new(FactorScratch::default());
 }
 
+/// Permute one packed word group `(word, fields)` of `words` into zeroed `dst`.
+///
+/// # Safety
+/// `words` must hold valid encoded state words for the matching layout.
+#[inline]
+unsafe fn apply_factor_packed_group<const ORBIT: bool>(
+    fsym: &FactorSymmetry,
+    img: &[u16],
+    word: usize,
+    fields: &[(usize, tlx_layout::pack::BitPos)],
+    words: &[u64],
+    dst: &mut [u64],
+) {
+    if fields.iter().all(|&(i, _)| fsym.plans[i].is_identity()) {
+        dst[word] = words[word];
+        return;
+    }
+    for &(i, pos) in fields {
+        let raw = pos.extract(words);
+        let plan = &fsym.plans[i];
+        let out_w = if plan.is_identity() {
+            raw
+        } else {
+            let mut tmp = [0u64];
+            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+            if ORBIT {
+                unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &[raw], &mut tmp) };
+            } else {
+                unsafe { plan.apply_unchecked(&fsym.fg, img, &[raw], &mut tmp) };
+            }
+            tmp[0]
+        };
+        pos.set_zeroed(dst, out_w);
+    }
+}
+
 /// Apply factorized flat image table `img` to all variables of `words` into
 /// `dst` (exact encoding permutation, preserving handles and dynamic witnesses).
 pub(super) fn apply_factor_img(fsym: &FactorSymmetry, layout: &Layout, img: &[u16], words: &[u64], dst: &mut Vec<u64>) {
+    dst.clear();
     dst.resize(words.len(), 0);
-    for (i, plan) in fsym.plans.iter().enumerate() {
-        let r = layout.var_range(i);
-        if plan.is_identity() {
-            dst[r.clone()].copy_from_slice(&words[r]);
-        } else {
-            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { plan.apply_unchecked(&fsym.fg, img, &words[r.clone()], &mut dst[r]) };
+    for group in layout.word_groups() {
+        match group {
+            FieldGroup::Word { index, offset, words: w } => {
+                let i = *index;
+                let r = *offset..*offset + *w;
+                let plan = &fsym.plans[i];
+                if plan.is_identity() {
+                    dst[r.clone()].copy_from_slice(&words[r]);
+                } else {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_unchecked(&fsym.fg, img, &words[r.clone()], &mut dst[r]) };
+                }
+            }
+            FieldGroup::Packed { word, fields } => {
+                // SAFETY: valid words from the matching encoder/program; `dst` was zeroed above.
+                unsafe { apply_factor_packed_group::<false>(fsym, img, *word, fields, words, dst) };
+            }
         }
     }
 }
@@ -388,43 +435,64 @@ pub(super) fn orbit_fp_factorized(fsym: &FactorSymmetry, layout: &Layout, words:
             };
         }
         let mut out_buf = std::mem::take(&mut scratch.out_buf);
+        out_buf.clear();
         out_buf.resize(words.len(), 0);
         let img = if non_id { scratch.img.as_slice() } else { &fsym.id_img };
         if fsym.plain_words_orbit && sem.is_none() {
-            for (i, plan) in fsym.plans.iter().enumerate() {
-                let r = layout.var_range(i);
-                if plan.is_identity() {
-                    out_buf[r.clone()].copy_from_slice(&words[r]);
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r]) };
+            for group in layout.word_groups() {
+                match group {
+                    FieldGroup::Word { index, offset, words: w } => {
+                        let i = *index;
+                        let r = *offset..*offset + *w;
+                        let plan = &fsym.plans[i];
+                        if plan.is_identity() {
+                            out_buf[r.clone()].copy_from_slice(&words[r]);
+                        } else {
+                            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                            unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r]) };
+                        }
+                    }
+                    FieldGroup::Packed { word, fields } => {
+                        // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
+                        unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, &mut out_buf) };
+                    }
                 }
             }
         } else {
-            for (i, plan) in fsym.plans.iter().enumerate() {
-                let r = layout.var_range(i);
-                let node = layout.node(i);
-                if plan.is_identity() {
-                    out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
-                    if let Some(s) = sem {
-                        if let Some(store) = &s.store {
-                            let refs = &s.state[s.var_refs[i].clone()];
-                            if !refs.is_empty() {
-                                let pin = store.pin();
-                                for &off in refs {
-                                    out_buf[off] = pin.digest(out_buf[off]);
+            for group in layout.word_groups() {
+                match group {
+                    FieldGroup::Word { index, offset, words: w } => {
+                        let i = *index;
+                        let r = *offset..*offset + *w;
+                        let plan = &fsym.plans[i];
+                        let node = layout.node(i);
+                        if plan.is_identity() {
+                            out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
+                            if let Some(s) = sem {
+                                if let Some(store) = &s.store {
+                                    let refs = &s.state[s.var_refs[i].clone()];
+                                    if !refs.is_empty() {
+                                        let pin = store.pin();
+                                        for &off in refs {
+                                            out_buf[off] = pin.digest(out_buf[off]);
+                                        }
+                                    }
+                                }
+                                if node.has_dynamic_witness() {
+                                    node.canonicalize_orbit_words(&mut out_buf[r]);
                                 }
                             }
-                        }
-                        if node.has_dynamic_witness() {
-                            node.canonicalize_orbit_words(&mut out_buf[r]);
+                        } else {
+                            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                            unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r.clone()]) };
+                            if node.has_dynamic_witness() {
+                                node.canonicalize_orbit_words(&mut out_buf[r]);
+                            }
                         }
                     }
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r.clone()]) };
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_orbit_words(&mut out_buf[r]);
+                    FieldGroup::Packed { word, fields } => {
+                        // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
+                        unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, &mut out_buf) };
                     }
                 }
             }
@@ -448,7 +516,6 @@ pub(super) fn orbit_fp_explicit(
     sem: Option<&SemFp>,
     ref_digests: Option<&RefDigests<'_>>,
 ) -> Result<u64, ModelError> {
-    let offs = &layout.offsets;
     ORBIT_BUF.with(|b| {
         let mut b = b.borrow_mut();
         let (best, buf) = &mut *b;
@@ -461,43 +528,67 @@ pub(super) fn orbit_fp_explicit(
             }
             None => words,
         };
+        buf.clear();
         buf.resize(words.len(), 0);
         best.clear();
         'perm: for (pi, plans) in group.iter().enumerate() {
             let cur: &[u64] = if best.is_empty() { start } else { best };
             let mut less = false;
             for &i in order {
-                let (lo, hi) = (offs[i], offs.get(i + 1).copied().unwrap_or(words.len()));
-                let ref_digest = ref_digests.filter(|_| sem.is_some_and(|s| s.ref_vars[i]));
-                match ref_digest {
-                    Some(rd) => {
-                        debug_assert_eq!(hi, lo + 1, "a value store slot is one handle");
-                        buf[lo] = rd.digest(i, pi)?;
-                    }
-                    None => {
-                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                        unsafe { plans[i].apply_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
-                        if let Some(s) = sem {
-                            if let Some(store) = &s.store {
-                                let refs = &s.state[s.var_refs[i].clone()];
-                                if !refs.is_empty() {
-                                    let pin = store.pin();
-                                    for &off in refs {
-                                        buf[off] = pin.digest(buf[off]);
+                match layout.var_loc(i) {
+                    FieldLoc::Words(lo) => {
+                        let hi = lo + layout.node(i).words();
+                        let ref_digest = ref_digests.filter(|_| sem.is_some_and(|s| s.ref_vars[i]));
+                        match ref_digest {
+                            Some(rd) => {
+                                debug_assert_eq!(hi, lo + 1, "a value store slot is one handle");
+                                buf[lo] = rd.digest(i, pi)?;
+                            }
+                            None => {
+                                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                unsafe { plans[i].apply_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
+                                if let Some(s) = sem {
+                                    if let Some(store) = &s.store {
+                                        let refs = &s.state[s.var_refs[i].clone()];
+                                        if !refs.is_empty() {
+                                            let pin = store.pin();
+                                            for &off in refs {
+                                                buf[off] = pin.digest(buf[off]);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        if sem.is_some() && layout.node(i).has_dynamic_witness() {
+                            layout.node(i).canonicalize_words(&mut buf[lo..hi]);
+                        }
+                        if !less {
+                            match buf[lo..hi].cmp(&cur[lo..hi]) {
+                                Ordering::Greater => continue 'perm,
+                                Ordering::Less => less = true,
+                                Ordering::Equal => {}
+                            }
+                        }
                     }
-                }
-                if sem.is_some() && layout.node(i).has_dynamic_witness() {
-                    layout.node(i).canonicalize_words(&mut buf[lo..hi]);
-                }
-                if !less {
-                    match buf[lo..hi].cmp(&cur[lo..hi]) {
-                        Ordering::Greater => continue 'perm,
-                        Ordering::Less => less = true,
-                        Ordering::Equal => {}
+                    FieldLoc::Bits(pos) => {
+                        let raw = pos.extract(words);
+                        let out_w = if plans[i].is_identity() {
+                            raw
+                        } else {
+                            let mut tmp = [0u64];
+                            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                            unsafe { plans[i].apply_unchecked(&[raw], &mut tmp) };
+                            tmp[0]
+                        };
+                        pos.insert(buf, out_w);
+                        if !less {
+                            match out_w.cmp(&pos.extract(cur)) {
+                                Ordering::Greater => continue 'perm,
+                                Ordering::Less => less = true,
+                                Ordering::Equal => {}
+                            }
+                        }
                     }
                 }
             }
@@ -537,7 +628,7 @@ impl<'a> RefDigests<'a> {
                 tlx_layout::Shape::Ref(_) => {
                     // SAFETY: valid words from the matching encoder/program,
                     // with published Dyn handles.
-                    Some(unsafe { layout.node(i).decode_unchecked(&words[layout.offsets[i]..]) })
+                    Some(unsafe { layout.decode_var_unchecked(i, words) })
                 }
                 _ => None,
             })

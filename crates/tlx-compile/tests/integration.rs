@@ -30,6 +30,7 @@ mod mixed_cgen;
 mod mixed_regions;
 mod operation_matrix;
 mod ordered_function_sets;
+mod packed_top_level;
 mod raw_state;
 mod read_only_inputs;
 mod recursive_ops;
@@ -75,6 +76,7 @@ fn all_test_files_registered() {
         "mixed_regions",
         "operation_matrix",
         "ordered_function_sets",
+        "packed_top_level",
         "raw_state",
         "read_only_inputs",
         "recursive_ops",

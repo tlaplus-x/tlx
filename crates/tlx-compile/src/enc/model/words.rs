@@ -527,7 +527,9 @@ mod tests {
         let src =
             "---- MODULE InjectBatch ----\nEXTENDS Integers\nVARIABLES a, b\nInit == a = 0 /\\ b = 0\nNext == a' = a /\\ b' = b\n====\n";
         let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\n"));
-        let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 10 }, Shape::Int { lo: 0, hi: 10 }]));
+        let wide_int = Shape::Int { lo: 0, hi: i64::MAX };
+        let layout = Arc::new(Layout::new(vec![wide_int.clone(), wide_int]));
+        assert_eq!(layout.words, 2);
 
         for (kind, expected) in
             [("drop", vec![vec![1u64, 2]]), ("dup", vec![vec![1, 2], vec![3, 4], vec![3, 4]]), ("stale", vec![vec![1, 2], vec![9, 8]])]
@@ -811,16 +813,23 @@ V == bag @@ (K(100 + tag) :> tag)
                 min_distinct: 4,
             },
             Case {
+                name: "4-var-packed-1-word",
+                src: "---- MODULE FourVarPacked ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\nInit == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\nNext == \\E k \\in {0, 1} : /\\ a' = (a + 1) % 3\n                           /\\ b' = (b + k) % 3\n                           /\\ c' = (c + 1) % 2\n                           /\\ d' = (a + b + c + k) % 4\n====\n",
+                layout: vec![Shape::Int { lo: 0, hi: 3 }; 4],
+                expected_words: 1,
+                min_distinct: 10,
+            },
+            Case {
                 name: "4-word-inline-max",
                 src: "---- MODULE FourWord ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\nInit == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\nNext == \\E k \\in {0, 1} : /\\ a' = (a + 1) % 3\n                           /\\ b' = (b + k) % 3\n                           /\\ c' = (c + 1) % 2\n                           /\\ d' = (a + b + c + k) % 4\n====\n",
-                layout: vec![Shape::Int { lo: 0, hi: 3 }; 4],
+                layout: vec![Shape::Int { lo: 0, hi: i64::MAX }; 4],
                 expected_words: 4,
                 min_distinct: 10,
             },
             Case {
                 name: "8-word-heap",
                 src: "---- MODULE EightWord ----\nEXTENDS Naturals\nVARIABLES v0, v1, v2, v3, v4, v5, v6, v7\nInit == v0 = 0 /\\ v1 = 0 /\\ v2 = 0 /\\ v3 = 0 /\\ v4 = 0 /\\ v5 = 0 /\\ v6 = 0 /\\ v7 = 0\nNext == \\E k \\in {0, 1} : /\\ v0' = (v0 + 1) % 3\n                           /\\ v1' = (v1 + k) % 3\n                           /\\ v2' = (v2 + 1) % 2\n                           /\\ v3' = v0\n                           /\\ v4' = v1\n                           /\\ v5' = v2\n                           /\\ v6' = (v0 + v1 + k) % 5\n                           /\\ v7' = (v2 + v6) % 5\n====\n",
-                layout: vec![Shape::Int { lo: 0, hi: 5 }; 8],
+                layout: vec![Shape::Int { lo: 0, hi: i64::MAX }; 8],
                 expected_words: 8,
                 min_distinct: 10,
             },
@@ -872,5 +881,17 @@ V == bag @@ (K(100 + tag) :> tag)
                 assert_eq!(rep.stats.depth, interp.stats.depth, "{} depth on {backend}", case.name);
             }
         }
+
+        // Verify a 12-variable narrow scalar/bitset state packs into 1 word and hits
+        // StateWords inline storage (zero heap allocation per state).
+        let mut vars12 = vec![Shape::Bool; 4];
+        let mut atoms = vec![tlx_value::Value::model_value("a"), tlx_value::Value::model_value("b"), tlx_value::Value::model_value("c")];
+        atoms.sort();
+        vars12.extend(std::iter::repeat_n(Shape::Atom(atoms.into()), 4));
+        vars12.extend(std::iter::repeat_n(Shape::Int { lo: -2, hi: 5 }, 4));
+        let l12 = Layout::new(vars12);
+        assert_eq!(l12.words, 1);
+        let sw12 = StateWords::from_slice(&[0u64; 1]);
+        assert!(sw12.is_inline(), "12-variable packed state must stay inline in StateWords");
     }
 }

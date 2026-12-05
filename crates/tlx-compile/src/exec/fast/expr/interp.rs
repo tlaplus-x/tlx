@@ -125,7 +125,7 @@ impl InterpNode {
         }
         if keyed {
             let t = fx.typing();
-            vars.iter().for_each(|&i| key.words.extend_from_slice(&fx.s0[t.var_range(i as usize)]));
+            vars.iter().for_each(|&i| t.layout.push_var_words(i as usize, fx.s0, &mut key.words));
         }
         if !keyed {
             // Snapshots refer to ranges in key.words; decode them before

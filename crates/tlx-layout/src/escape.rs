@@ -51,9 +51,8 @@ impl EscapeLayout {
         assert_eq!(vals.len(), self.layout.vars.len());
         let mut words = vec![0; self.words()];
         for (i, v) in vals.iter().enumerate() {
-            let range = self.layout.var_range(i);
-            if force || self.layout.node(i).encode(v, &mut words[range.clone()]).is_err() {
-                words[range].fill(0);
+            if force || self.layout.encode_var(i, v, &mut words).is_err() {
+                self.layout.zero_var(i, &mut words);
                 words[self.layout.words + i] = self.store().freeze(v)?;
             }
         }
@@ -66,7 +65,7 @@ impl EscapeLayout {
     pub fn decode(&self, words: &[u64]) -> Vec<Value> {
         (0..self.layout.vars.len())
             .map(|i| match words.get(self.layout.words + i).copied().unwrap_or(0) {
-                0 => self.layout.node(i).decode(&words[self.layout.var_range(i)]),
+                0 => self.layout.decode_var(i, words),
                 h => self.store().thaw(h),
             })
             .collect()
@@ -87,18 +86,17 @@ impl EscapeLayout {
         let mut outlier = false;
         for i in 0..self.layout.vars.len() {
             let h = out[self.layout.words + i];
-            let range = self.layout.var_range(i);
             if h == 0 {
                 if self.layout.has_dynamic_witness {
-                    self.layout.node(i).canonicalize_words(&mut out[range]);
+                    self.layout.canonicalize_var(i, &mut out);
                 }
                 continue;
             }
             let v = self.store().thaw(h);
-            if self.layout.node(i).encode_semantic(&v, &mut out[range.clone()]).is_ok() {
+            if self.layout.encode_var_semantic(i, &v, &mut out).is_ok() {
                 out[self.layout.words + i] = 0;
             } else {
-                out[range].fill(0);
+                self.layout.zero_var(i, &mut out);
                 outlier = true;
                 out[self.layout.words + i] = self.store().digest(h);
             }
@@ -127,10 +125,11 @@ impl EscapeLayout {
         if words.len() != self.words() && words.len() != self.layout.words {
             return Err("invalid escape state width".into());
         }
+        self.layout.validate_bit_padding(words)?;
         for i in 0..self.layout.vars.len() {
             let h = words.get(self.layout.words + i).copied().unwrap_or(0);
             if h == 0 {
-                self.layout.node(i).validate_canonical_words(&words[self.layout.var_range(i)])?;
+                self.layout.validate_var_canonical(i, words)?;
             } else if !self.store.get().is_some_and(|s| s.is_valid(h)) {
                 return Err("invalid escape handle".into());
             }

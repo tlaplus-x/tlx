@@ -31,9 +31,10 @@ fn setup(name: &str) -> (Arc<Interp>, Typing) {
 /// Run `let t0 = value in stop` on state `words` (where variable `u` has
 /// union tag `tag`): the executor's result.
 fn eval_in(ip: &Arc<Interp>, typing: &Typing, value: Expr, tag: u64) -> Result<(), String> {
-    let mut words = vec![0u64; typing.var_offset(1) + typing.words(sid(typing.var_ty(1))) as usize];
-    words[typing.var_offset(0)] = tag;
-    words[typing.var_offset(0) + 1] = 1;
+    let mut words = vec![0u64; typing.layout.words];
+    let off0 = typing.var_word_range(0).expect("union variable is word-aligned").start;
+    words[off0] = tag;
+    words[off0 + 1] = 1;
     let f = ActionFn { name: "test".into(), temps: vec![value.ty], body: Stmt::Let { temp: 0, value, body: Box::new(Stmt::Stop) } };
     let program = fast::Program::new(typing);
     let action = program.action(typing, &f).expect("closure compilation");
@@ -42,13 +43,6 @@ fn eval_in(ip: &Arc<Interp>, typing: &Typing, value: Expr, tag: u64) -> Result<(
     unsafe { fast::run_action_words(&fast::Run::words(ip, typing, &program, 1), &action, &words, &mut |_| Ok(true)) }
         .map(|_| ())
         .map_err(|error| error.into_message())
-}
-
-fn sid(ty: Ty) -> u32 {
-    match ty {
-        Ty::Enc(s) => s,
-        _ => panic!("not encoded"),
-    }
 }
 
 #[test]

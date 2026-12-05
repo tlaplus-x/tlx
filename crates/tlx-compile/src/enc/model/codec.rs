@@ -449,7 +449,9 @@ mod tests {
     #[test]
     fn decode_into_trusted_reuses_heap_buffer_and_transitions_inline_heap() {
         // 1. Wide (> 4 words) layout: decode_into_trusted reuses old.words heap allocation.
-        let wide = test_model(vec![Shape::Int { lo: 0, hi: 100 }; 6], false);
+        //    Each full-span Int (lo=0, hi=i64::MAX -> 63 bits) occupies its own word.
+        let wide_int = Shape::Int { lo: 0, hi: i64::MAX };
+        let wide = test_model(vec![wide_int.clone(); 6], false);
         assert_eq!(wide.layout.words, 6);
         let a = [1u64, 2, 3, 4, 5, 6];
         let b = [10u64, 20, 30, 40, 50, 60];
@@ -466,7 +468,9 @@ mod tests {
 
         // 2. Escape mode with 3-word inline layout (escaped queue width = 3 + 3 = 6 > 4):
         //    transitions cleanly between inline (<= 4) and escaped heap (> 4) forms.
-        let esc = test_model(vec![Shape::Int { lo: 0, hi: 10 }; 3], true);
+        //    Use 64-bit full-span Int for the first two slots so layout stays 3 words
+        //    while slot 2 (`Int 0..10`) still triggers escape on `99`.
+        let esc = test_model(vec![wide_int.clone(), wide_int, Shape::Int { lo: 0, hi: 10 }], true);
         let codec = &esc.escape.as_ref().unwrap().codec;
         assert_eq!(esc.layout.words, 3);
         assert_eq!(codec.words(), 6);

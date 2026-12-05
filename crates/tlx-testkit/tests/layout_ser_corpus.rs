@@ -79,7 +79,7 @@ fn check_model(tla: &Path, cfg: &Path) -> Outcome {
     let b = w.into_bytes();
     let mut r = Reader::new(&b);
     match ser::read_layout(&mut r) {
-        Ok(back) if back.vars == layout.vars && back.offsets == layout.offsets && r.finish().is_ok() => {}
+        Ok(back) if back.vars == layout.vars && back.locs == layout.locs && r.finish().is_ok() => {}
         Ok(_) => failures.push("layout round trip differs".into()),
         Err(e) => failures.push(format!("layout: {e}")),
     }

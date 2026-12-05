@@ -20,9 +20,9 @@
 //! | 10 | `Union` | uvar n, n arms |
 //! | 11 | `Dyn` | — |
 //!
-//! A layout is its variable shapes (uvar n, n shapes); offsets and widths
-//! are recomputed by `Layout::new`, so the rebuilt layout (and the C code
-//! generated from it) is identical.
+//! A layout is its variable shapes (uvar n, n shapes); packed variable
+//! locations and widths are recomputed deterministically by `Layout::new`, so
+//! the rebuilt layout (and the C code generated from it) is identical.
 //!
 //! The `Dyn` interner snapshot is uvar shard count, then per shard uvar n
 //! and its n values in index order. Restoring it (after the string intern

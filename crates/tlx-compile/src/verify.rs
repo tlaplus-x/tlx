@@ -1008,18 +1008,44 @@ pub fn typing(t: &Typing) -> Result {
 }
 
 fn check_typing(t: &Typing, parts: (&[StateContract], &[bool])) -> Result {
-    require(t.var_sid.len() == t.layout.vars.len() && t.layout.offsets.len() == t.var_sid.len(), "state layout variable count mismatch")?;
+    require(t.var_sid.len() == t.layout.vars.len() && t.layout.locs.len() == t.var_sid.len(), "state layout variable count mismatch")?;
     for sid in t.def_sid.values() {
         require((*sid as usize) < t.num_shapes(), "unknown materialized shape")?;
     }
-    let mut offset = 0usize;
+    let mut word_used = vec![0u64; t.layout.words];
+    let mut full_word = vec![false; t.layout.words];
     for (i, sid) in t.var_sid.iter().enumerate() {
         require((*sid as usize) < t.num_shapes(), "unknown variable shape")?;
         require(t.shape(*sid) == &t.layout.vars[i], "variable shape differs from layout")?;
-        require(t.layout.offsets[i] == offset, "state layout offset mismatch")?;
-        offset = offset.checked_add(t.words(*sid) as usize).ok_or("state layout width overflow")?;
+        let w = t.words(*sid) as usize;
+        match t.layout.var_loc(i) {
+            FieldLoc::Words(off) => {
+                let end = off.checked_add(w).ok_or("state layout offset overflow")?;
+                require(end <= t.layout.words, "state layout offset out of bounds")?;
+                for slot in off..end {
+                    require(!full_word[slot] && word_used[slot] == 0, "state layout offset overlap")?;
+                    full_word[slot] = true;
+                }
+            }
+            FieldLoc::Bits(pos) => {
+                require(pos.valid_in(t.layout.words), "state layout offset bit position invalid")?;
+                require(w == 1 && tlx_layout::pack::top_level_bits(t.shape(*sid)) == Some(pos.bits), "state layout packed width mismatch")?;
+                require(!full_word[pos.word], "state layout offset overlap")?;
+                let mask = pos.shifted_mask();
+                require((word_used[pos.word] & mask) == 0, "state layout bit overlap")?;
+                word_used[pos.word] |= mask;
+            }
+        }
     }
-    require(offset == t.layout.words, "state layout width mismatch")?;
+    let mut packed_word_count = 0usize;
+    for (w, (&full, &bits)) in full_word.iter().zip(&word_used).enumerate() {
+        require(full || bits != 0, "state layout width mismatch")?;
+        if bits != 0 {
+            packed_word_count += 1;
+            require(t.layout.packed_word_mask(w) == Some(bits), "state layout packed mask mismatch")?;
+        }
+    }
+    require(t.layout.bit_words().len() == packed_word_count, "state layout packed mask count mismatch")?;
     for f in &t.funcs {
         let mut c = Check::new(t, parts, &f.temps, Context::Transition)?;
         c.ty(f.ret)?;

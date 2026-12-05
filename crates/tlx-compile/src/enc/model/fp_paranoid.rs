@@ -34,7 +34,7 @@ impl EncModel {
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
         let original = unsafe { self.layout.decode_state_unchecked(words) };
-        let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
+        let decode = |i: usize| unsafe { self.layout.decode_var_unchecked(i, words) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
         let want = self.base.least_perm(&mut vals);
         drop(vals);
@@ -80,9 +80,8 @@ impl EncModel {
         if let Some(p) = word_least {
             let mut want_words = vec![0u64; words.len()];
             for (i, plan) in group[p].iter().enumerate() {
-                let r = self.layout.var_range(i);
                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                unsafe { plan.apply_unchecked(&words[r.clone()], &mut want_words[r]) };
+                unsafe { self.apply_var_perm(plan, i, words, &mut want_words) };
             }
             if best_buf != want_words.as_slice() {
                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
@@ -181,10 +180,10 @@ impl EncModel {
         let vals = unsafe { self.layout.decode_state_unchecked(words) };
         let mut buf = vec![0u64; words.len()];
         for (plans, m) in group.iter().zip(self.base.symmetry_maps()) {
+            buf.fill(0);
             for (i, p) in plans.iter().enumerate() {
-                let r = self.layout.var_range(i);
                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                unsafe { p.apply_unchecked(&words[r.clone()], &mut buf[r.clone()]) };
+                unsafe { self.apply_var_perm(p, i, words, &mut buf) };
             }
             if has_store && tlx_layout::store::peek_full_hit() {
                 return;

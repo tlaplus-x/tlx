@@ -91,16 +91,33 @@ fn check_model(tla: &Path, cfg: &Path) -> Outcome {
 fn compare_tree(layout: &Layout, states: &[Arc<[Value]>], failures: &mut Vec<String>) -> (Duration, Duration) {
     let mut tree = vec![0u64; layout.words];
     let mut old = vec![0u64; layout.words];
+    let mut scratch = Vec::new();
     for (i, s) in states.iter().enumerate() {
         layout.encode_state(s, &mut tree).unwrap();
+        old.fill(0);
         for (j, (sh, v)) in layout.vars.iter().zip(s.iter()).enumerate() {
-            encode(sh, v, &mut old[layout.offsets[j]..]).unwrap();
+            match layout.var_loc(j) {
+                tlx_layout::pack::FieldLoc::Words(o) => encode(sh, v, &mut old[o..]).unwrap(),
+                tlx_layout::pack::FieldLoc::Bits(pos) => {
+                    let mut tmp = [0u64];
+                    encode(sh, v, &mut tmp).unwrap();
+                    pos.set_zeroed(&mut old, tmp[0]);
+                }
+            }
         }
         if tree != old {
             failures.push(format!("state {i}: the layout tree's encoding differs"));
             return Default::default();
         }
-        let back: Vec<Value> = layout.vars.iter().zip(&layout.offsets).map(|(sh, &o)| decode(sh, &old[o..])).collect();
+        let back: Vec<Value> = layout
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(j, sh)| match layout.var_loc(j) {
+                tlx_layout::pack::FieldLoc::Words(o) => decode(sh, &old[o..]),
+                tlx_layout::pack::FieldLoc::Bits(pos) => decode(sh, &[pos.extract(&old)]),
+            })
+            .collect();
         if back != layout.decode_state(&tree) {
             failures.push(format!("state {i}: the layout tree's decoding differs"));
             return Default::default();
@@ -110,11 +127,23 @@ fn compare_tree(layout: &Layout, states: &[Arc<[Value]>], failures: &mut Vec<Str
     for _ in 0..3 {
         let t = Instant::now();
         for s in states {
+            old.fill(0);
             for (j, (sh, v)) in layout.vars.iter().zip(s.iter()).enumerate() {
-                encode(sh, v, &mut old[layout.offsets[j]..]).unwrap();
+                match layout.var_loc(j) {
+                    tlx_layout::pack::FieldLoc::Words(o) => encode(sh, v, &mut old[o..]).unwrap(),
+                    tlx_layout::pack::FieldLoc::Bits(pos) => {
+                        let mut tmp = [0u64];
+                        encode(sh, v, &mut tmp).unwrap();
+                        pos.set_zeroed(&mut old, tmp[0]);
+                    }
+                }
             }
-            let back: Vec<Value> = layout.vars.iter().zip(&layout.offsets).map(|(sh, &o)| decode(sh, &old[o..])).collect();
-            std::hint::black_box(back);
+            scratch.clear();
+            scratch.extend(layout.vars.iter().enumerate().map(|(j, sh)| match layout.var_loc(j) {
+                tlx_layout::pack::FieldLoc::Words(o) => decode(sh, &old[o..]),
+                tlx_layout::pack::FieldLoc::Bits(pos) => decode(sh, &[pos.extract(&old)]),
+            }));
+            std::hint::black_box(&scratch);
         }
         t_old = t_old.min(t.elapsed());
         let t = Instant::now();

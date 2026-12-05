@@ -931,7 +931,6 @@ pub(super) fn choose_factorized_words(
     scratch: &mut FactorScratch,
 ) -> bool {
     let fg = &fsym.fg;
-    let offs = &layout.offsets;
     let mut part = std::mem::take(&mut scratch.part);
     let mut var_canon_buf = std::mem::take(&mut scratch.var_canon_buf);
     part.reset(fg);
@@ -947,9 +946,15 @@ pub(super) fn choose_factorized_words(
             RefineResult::Complete(imgs) if imgs.len() <= 1 => break,
             _ => {}
         }
-        let (lo, hi) = (offs[i], offs.get(i + 1).copied().unwrap_or(raw_words.len()));
-        let raw_slice = &raw_words[lo..hi];
         let node = layout.node(i);
+        let bit_tmp;
+        let (raw_slice, lo) = match layout.var_loc(i) {
+            tlx_layout::pack::FieldLoc::Words(o) => (&raw_words[o..o + node.words()], o),
+            tlx_layout::pack::FieldLoc::Bits(pos) => {
+                bit_tmp = [pos.extract(raw_words)];
+                (&bit_tmp[..], 0)
+            }
+        };
         // Canonicalize only variables that actually carry `Dyn`, `Ref` handles,
         // or dynamic witnesses (avoiding copying the whole state into a scratch
         // buffer when an unrelated `Copy` variable triggered `sem`).

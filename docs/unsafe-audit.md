@@ -33,7 +33,7 @@ Locations name files and functions (line numbers drift).
 | # | Location | What | Invariant relied on | Status |
 |---|---|---|---|---|
 | 1 | `tlx-value/src/intern.rs`: `write_entry`, `entry`, `Sym::from_id` | append-only segmented table, read without a lock | an entry is initialized once under its shard lock before publishing a `Sym`; `unsafe Sym::from_id` requires an existing published symbol; safe `Sym::try_from_id` locks every shard before checking NEXT, so it waits for allocated but unwritten ids; segment pointers use Release/Acquire | Safety contracts; concurrent interning and checked-publication tests |
-| 2 | `tlx-layout/src/dynval.rs`: `lookup_unchecked`; `layout.rs`: `decode_unchecked`, `Layout::decode_state_unchecked`; `layout_tree/mod.rs`: `LayoutNode::decode_unchecked`; `layout_tree/transcode.rs`: `LayoutTranscoder::transcode_unchecked`, `NodeTranscoder::transcode_unchecked`, `transcode_unchecked`; `permute/explicit.rs`, `permute/factor.rs`: `apply_unchecked` | trusted raw words become `Value`/`Sym` | active Dyn handles originate in this process's `intern`, or tables restored in symbol-then-Dyn order, and are published through synchronization; unchecked recursive decoding preserves this contract for active child slots | unsafe raw entry points with Safety contracts; safe lookup/decode/permute/transcode reject invalid handles before materializing a value; `raw_handles` tests and Miri |
+| 2 | `tlx-layout/src/dynval.rs`: `lookup_unchecked`; `layout.rs`: `decode_unchecked`, `Layout::decode_var_unchecked`, `Layout::decode_state_unchecked`; `layout_tree/mod.rs`: `LayoutNode::decode_unchecked`; `layout_tree/transcode.rs`: `LayoutTranscoder::transcode_unchecked`, `NodeTranscoder::transcode_unchecked`, `transcode_unchecked`; `permute/explicit.rs`, `permute/factor.rs`: `apply_unchecked` | trusted raw words become `Value`/`Sym` | active Dyn handles originate in this process's `intern`, or tables restored in symbol-then-Dyn order, and are published through synchronization; unchecked recursive decoding and packed top-level scalar/bitset extraction preserve this contract for active child slots (`Dyn`/`Ref` remain word-aligned) | unsafe raw entry points with Safety contracts; safe lookup/decode/permute/transcode reject invalid handles and non-zero packed padding bits before materializing a value; `raw_handles` tests and Miri |
 
 ### tlx-runtime
 
@@ -245,6 +245,7 @@ still requires local contract and audit-row review; file equality cannot detect 
 | `crates/tlx-compile/tests/jit_mixed.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/tests/mixed_cgen.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/tests/mixed_regions.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
+| `crates/tlx-compile/tests/packed_top_level.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/tests/regions.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-eval/src/builtins.rs` | reviewed | Initialized tuple prefix or published named-register symbols (rows 30-31). |
 | `crates/tlx-eval/src/code.rs` | reviewed | Initialized tuple prefix or published named-register symbols (rows 30-31). |
@@ -256,6 +257,7 @@ still requires local contract and audit-row review; file equality cannot detect 
 | `crates/tlx-layout/src/permute/explicit.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
 | `crates/tlx-layout/src/permute/factor.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
 | `crates/tlx-layout/src/permute/tests.rs` | reviewed | Trusted active-handle provenance and checked alternatives (row 2). |
+| `crates/tlx-layout/tests/layout_tree.rs` | reviewed | Trusted `LayoutTranscoder::transcode_unchecked` round-trip over freshly encoded state words (row 2). |
 | `crates/tlx-live/tests/direct_memory.rs` | reviewed | Test-only `GlobalAlloc` wrapper around `std::alloc::System` recording the live-heap high-water mark in atomics synchronously; every method delegates with the caller's pointer and layout and the accounting allocates nothing (isolated liveness memory fixture). |
 | `crates/tlx-runtime/src/explore/checkpoint/recover.rs` | reviewed | Exclusive fpset access, scoped callbacks, mapped I/O and codecs (rows 3-16). |
 | `crates/tlx-runtime/src/explore/checkpoint/write.rs` | reviewed | Exclusive fpset access, scoped callbacks, mapped I/O and codecs (rows 3-16). |

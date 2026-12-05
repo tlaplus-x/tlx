@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 use crate::layout_tree::LayoutNode;
 pub use crate::pack::{
-    bit_mask, bits_for_max, extract_bits, insert_bits, scalar_bits, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout,
+    bit_mask, bits_for_max, extract_bits, insert_bits, scalar_bits, top_level_bits, BitPos, FieldGroup, FieldLayout, FieldLoc, PackMode,
+    SlotLayout,
 };
 use crate::shape::{FcnWitness, Shape, MAX_BITSET_UNIVERSE};
 use tlx_value::Value;
@@ -67,12 +68,18 @@ impl Miss {
     }
 }
 
-/// Layout of a whole state: one shape per variable, concatenated.
+/// Layout of a whole state: one shape per variable, with narrow top-level
+/// scalars and `<= 63`-bit bitsets packed MSB-first into shared `u64` words.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub vars: Vec<Shape>,
-    /// Word offset of each variable.
-    pub offsets: Vec<usize>,
+    /// Physical storage location of each variable (`FieldLoc::Words` or `FieldLoc::Bits`).
+    pub locs: Box<[FieldLoc]>,
+    /// `(word_index, used_bitmask)` for every word containing `FieldLoc::Bits`
+    /// variables. Unused bits (`!used_bitmask`) must be `0`.
+    bit_words: Box<[(usize, u64)]>,
+    /// Occupied word-aligned groups in physical word order.
+    groups: Box<[FieldGroup]>,
     pub words: usize,
     /// Whether any variable's shape carries a dynamic function-domain witness.
     pub has_dynamic_witness: bool,
@@ -84,13 +91,47 @@ impl Layout {
     pub fn new(vars: Vec<Shape>) -> Layout {
         let nodes: Vec<LayoutNode> = vars.iter().map(LayoutNode::new).collect();
         let has_dynamic_witness = nodes.iter().any(LayoutNode::has_dynamic_witness);
-        let mut offsets = Vec::with_capacity(vars.len());
-        let mut total = 0;
-        for n in &nodes {
-            offsets.push(total);
-            total += n.words();
+        let entries: Vec<(Option<u8>, usize)> = vars.iter().zip(&nodes).map(|(s, n)| (top_level_bits(s), n.words())).collect();
+        let (locs, words, bit_words, groups) = FieldLayout::pack_entries(&entries, PackMode::Grouped).into_parts();
+        Layout { vars, locs, bit_words, groups, words, has_dynamic_witness, nodes }
+    }
+
+    /// Word-aligned layout with no sub-word variable packing (used when
+    /// overlaying an existing tuple's [`FieldLayout::word_groups`]).
+    pub fn unpacked(vars: Vec<Shape>) -> Layout {
+        let nodes: Vec<LayoutNode> = vars.iter().map(LayoutNode::new).collect();
+        let has_dynamic_witness = nodes.iter().any(LayoutNode::has_dynamic_witness);
+        let entries: Vec<(Option<u8>, usize)> = nodes.iter().map(|n| (None, n.words())).collect();
+        let (locs, words, bit_words, groups) = FieldLayout::pack_entries(&entries, PackMode::Unpacked).into_parts();
+        Layout { vars, locs, bit_words, groups, words, has_dynamic_witness, nodes }
+    }
+
+    /// Append one extra word-aligned variable at `self.words` without altering
+    /// any existing variable's [`FieldLoc`] (used by compiled `VIEW` actions).
+    pub fn extend_word_aligned(&self, extra: Shape) -> Layout {
+        let extra_node = LayoutNode::new(&extra);
+        let extra_words = extra_node.words();
+        let mut vars = self.vars.clone();
+        let extra_idx = vars.len();
+        vars.push(extra);
+        let mut nodes = self.nodes.clone();
+        let has_dynamic_witness = self.has_dynamic_witness || extra_node.has_dynamic_witness();
+        nodes.push(extra_node);
+        let mut locs = self.locs.to_vec();
+        locs.push(FieldLoc::Words(self.words));
+        let mut groups = self.groups.to_vec();
+        if extra_words > 0 {
+            groups.push(FieldGroup::Word { index: extra_idx, offset: self.words, words: extra_words });
         }
-        Layout { vars, offsets, words: total, has_dynamic_witness, nodes }
+        Layout {
+            vars,
+            locs: locs.into_boxed_slice(),
+            bit_words: self.bit_words.clone(),
+            groups: groups.into_boxed_slice(),
+            words: self.words.saturating_add(extra_words),
+            has_dynamic_witness,
+            nodes,
+        }
     }
 
     /// Zero every trailing dynamic function-domain witness word in an encoded
@@ -99,21 +140,217 @@ impl Layout {
         if !self.has_dynamic_witness {
             return;
         }
-        for (n, &o) in self.nodes.iter().zip(&self.offsets) {
-            if n.has_dynamic_witness() {
-                n.canonicalize_words(&mut words[o..]);
-            }
+        for i in 0..self.nodes.len() {
+            self.canonicalize_var(i, words);
+        }
+    }
+
+    /// Zero any trailing dynamic witness words of variable `i` in `state_words`.
+    #[inline]
+    pub fn canonicalize_var(&self, i: usize, state_words: &mut [u64]) {
+        if !self.nodes[i].has_dynamic_witness() {
+            return;
+        }
+        if let FieldLoc::Words(o) = self.locs[i] {
+            self.nodes[i].canonicalize_words(&mut state_words[o..]);
         }
     }
 
     /// The layout tree of variable `i`.
+    #[inline]
     pub fn node(&self, i: usize) -> &LayoutNode {
         &self.nodes[i]
     }
 
-    /// Word range of variable `i` in an encoded state.
-    pub fn var_range(&self, i: usize) -> std::ops::Range<usize> {
-        self.offsets[i]..self.offsets[i] + self.nodes[i].words()
+    /// Physical storage location of variable `i`.
+    #[inline]
+    pub fn var_loc(&self, i: usize) -> FieldLoc {
+        self.locs[i]
+    }
+
+    /// Word range of word-aligned variable `i` (`None` if bit-packed).
+    #[inline]
+    pub fn var_word_range(&self, i: usize) -> Option<std::ops::Range<usize>> {
+        match self.locs[i] {
+            FieldLoc::Words(o) => Some(o..o + self.nodes[i].words()),
+            FieldLoc::Bits(_) => None,
+        }
+    }
+
+    /// `(word_index, used_bitmask)` for every packed word in this layout.
+    #[inline]
+    pub fn bit_words(&self) -> &[(usize, u64)] {
+        &self.bit_words
+    }
+
+    /// Occupied bitmask of packed word `word` (`None` if not a packed word).
+    #[inline]
+    pub fn packed_word_mask(&self, word: usize) -> Option<u64> {
+        self.bit_words.iter().find_map(|&(w, mask)| (w == word).then_some(mask))
+    }
+
+    /// Occupied word-aligned groups in physical word order.
+    #[inline]
+    pub fn word_groups(&self) -> &[FieldGroup] {
+        &self.groups
+    }
+
+    /// Encode a single variable `i` into `state_words`, preserving sibling
+    /// bits when `i` shares a packed word. On `Err(Miss)`, bit-packed sibling
+    /// bits remain intact.
+    pub fn encode_var(&self, i: usize, v: &Value, state_words: &mut [u64]) -> Result<(), Miss> {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = n.words();
+                let slot = &mut state_words[o..o + w];
+                slot.fill(0);
+                n.encode(v, slot)
+            }
+            FieldLoc::Bits(pos) => {
+                let mut tmp = [0u64];
+                n.encode(v, &mut tmp)?;
+                pos.insert(state_words, tmp[0]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Encode a single variable `i` semantically (zeroing dynamic witnesses)
+    /// into `state_words`, preserving sibling bits on packed words.
+    pub fn encode_var_semantic(&self, i: usize, v: &Value, state_words: &mut [u64]) -> Result<(), Miss> {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = n.words();
+                let slot = &mut state_words[o..o + w];
+                slot.fill(0);
+                n.encode_semantic(v, slot)
+            }
+            FieldLoc::Bits(pos) => {
+                let mut tmp = [0u64];
+                n.encode_semantic(v, &mut tmp)?;
+                pos.insert(state_words, tmp[0]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Decode variable `i` from `state_words` (checked).
+    pub fn decode_var(&self, i: usize, state_words: &[u64]) -> Value {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => n.decode(&state_words[o..]),
+            FieldLoc::Bits(pos) => {
+                let tmp = [pos.extract(state_words)];
+                n.decode(&tmp)
+            }
+        }
+    }
+
+    /// Decode variable `i` from trusted `state_words`.
+    ///
+    /// # Safety
+    /// Variable `i` in `state_words` must satisfy `LayoutNode::decode_unchecked`'s
+    /// valid-encoding and Dyn handle publication contract.
+    pub unsafe fn decode_var_unchecked(&self, i: usize, state_words: &[u64]) -> Value {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            // SAFETY: caller upholds `decode_unchecked`'s contract for variable `i`.
+            FieldLoc::Words(o) => unsafe { n.decode_unchecked(&state_words[o..]) },
+            FieldLoc::Bits(pos) => {
+                let tmp = [pos.extract(state_words)];
+                // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                unsafe { n.decode_unchecked(&tmp) }
+            }
+        }
+    }
+
+    /// Copy variable `i`'s encoded representation from `src_state` into
+    /// `dst_state`, preserving sibling bits in shared packed words.
+    #[inline]
+    pub fn copy_var(&self, i: usize, src_state: &[u64], dst_state: &mut [u64]) {
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = self.nodes[i].words();
+                if w > 0 {
+                    dst_state[o..o + w].copy_from_slice(&src_state[o..o + w]);
+                }
+            }
+            FieldLoc::Bits(pos) => {
+                pos.insert(dst_state, pos.extract(src_state));
+            }
+        }
+    }
+
+    /// Clear variable `i`'s bits/words in `state_words` to `0`, preserving
+    /// sibling bits in shared packed words.
+    #[inline]
+    pub fn zero_var(&self, i: usize, state_words: &mut [u64]) {
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = self.nodes[i].words();
+                if w > 0 {
+                    state_words[o..o + w].fill(0);
+                }
+            }
+            FieldLoc::Bits(pos) => {
+                pos.insert(state_words, 0);
+            }
+        }
+    }
+
+    /// Append variable `i`'s standalone encoded words to `out` (1 extracted
+    /// word for `FieldLoc::Bits`, or `node.words()` words for `FieldLoc::Words`).
+    #[inline]
+    pub fn push_var_words(&self, i: usize, state_words: &[u64], out: &mut Vec<u64>) {
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = self.nodes[i].words();
+                if w > 0 {
+                    out.extend_from_slice(&state_words[o..o + w]);
+                }
+            }
+            FieldLoc::Bits(pos) => out.push(pos.extract(state_words)),
+        }
+    }
+
+    /// Compare variable `i`'s raw encoded representation between two states.
+    #[inline]
+    pub fn cmp_var_raw(&self, i: usize, a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+        match self.locs[i] {
+            FieldLoc::Words(o) => {
+                let w = self.nodes[i].words();
+                a[o..o + w].cmp(&b[o..o + w])
+            }
+            FieldLoc::Bits(pos) => pos.extract(a).cmp(&pos.extract(b)),
+        }
+    }
+
+    /// Check that all unused padding bits in packed words of `state_words` are `0`.
+    pub fn validate_bit_padding(&self, state_words: &[u64]) -> Result<(), String> {
+        if state_words.len() < self.words {
+            return Err("short encoded state".into());
+        }
+        for &(w, mask) in self.bit_words.iter() {
+            if (state_words[w] & !mask) != 0 {
+                return Err("non-zero padding bits in packed state word".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict canonical validation of a single variable `i` in `state_words`.
+    pub fn validate_var_canonical(&self, i: usize, state_words: &[u64]) -> Result<(), String> {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => n.validate_canonical_words(state_words.get(o..o + n.words()).ok_or("short encoded state")?),
+            FieldLoc::Bits(pos) => {
+                let w = *state_words.get(pos.word).ok_or("short encoded state")?;
+                let raw = [extract_bits(w, pos.shift, pos.bits)];
+                n.validate_canonical_words(&raw)
+            }
+        }
     }
 
     /// Encode a state (values in variable order) into `out` (length `words`).
@@ -125,29 +362,47 @@ impl Layout {
         let out = &mut out[..self.words];
         out.fill(0);
         for (i, (n, v)) in self.nodes.iter().zip(vals).enumerate() {
-            let o = self.offsets[i];
-            n.enc(v, &mut out[o..]).map_err(|m| m.under(format_args!("#{i}")))?;
+            match self.locs[i] {
+                FieldLoc::Words(o) => {
+                    n.enc(v, &mut out[o..]).map_err(|m| m.under(format_args!("#{i}")))?;
+                }
+                FieldLoc::Bits(pos) => {
+                    let mut tmp = [0u64];
+                    n.enc(v, &mut tmp).map_err(|m| m.under(format_args!("#{i}")))?;
+                    pos.set_zeroed(out, tmp[0]);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn decode_state(&self, words: &[u64]) -> Vec<Value> {
-        self.nodes.iter().zip(&self.offsets).map(|(n, &o)| n.decode(&words[o..])).collect()
+        (0..self.nodes.len()).map(|i| self.decode_var(i, words)).collect()
     }
 
-    /// Check active handles before accepting external encoded state words.
+    /// Check active handles and packed padding bits before accepting external
+    /// encoded state words.
     pub fn validate_words(&self, words: &[u64]) -> Result<(), String> {
-        for (n, &o) in self.nodes.iter().zip(&self.offsets) {
-            n.validate_words(words.get(o..).ok_or("short encoded state")?)?;
+        self.validate_bit_padding(words)?;
+        for (i, n) in self.nodes.iter().enumerate() {
+            match self.locs[i] {
+                FieldLoc::Words(o) => n.validate_words(words.get(o..).ok_or("short encoded state")?)?,
+                FieldLoc::Bits(pos) => {
+                    let raw = [pos.extract(words)];
+                    n.validate_words(&raw)?;
+                }
+            }
         }
         Ok(())
     }
 
     /// Strict canonical validation for checkpoint/external state boundaries:
-    /// also rejects non-zero inactive tail and absent map slot words.
+    /// also rejects non-zero inactive tail, absent map slot words, and unused
+    /// packed-word padding bits.
     pub fn validate_canonical_words(&self, words: &[u64]) -> Result<(), String> {
-        for (n, &o) in self.nodes.iter().zip(&self.offsets) {
-            n.validate_canonical_words(words.get(o..).ok_or("short encoded state")?)?;
+        self.validate_bit_padding(words)?;
+        for i in 0..self.nodes.len() {
+            self.validate_var_canonical(i, words)?;
         }
         Ok(())
     }
@@ -158,8 +413,8 @@ impl Layout {
     /// Each variable must satisfy `LayoutNode::decode_unchecked`'s contract
     /// for this layout, including publication of all active Dyn handles.
     pub unsafe fn decode_state_unchecked(&self, words: &[u64]) -> Vec<Value> {
-        // SAFETY: node offsets partition the caller's valid state encoding.
-        self.nodes.iter().zip(&self.offsets).map(|(n, &o)| unsafe { n.decode_unchecked(&words[o..]) }).collect()
+        // SAFETY: `locs` partition the caller's valid state encoding.
+        (0..self.nodes.len()).map(|i| unsafe { self.decode_var_unchecked(i, words) }).collect()
     }
 }
 
