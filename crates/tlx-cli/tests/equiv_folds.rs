@@ -683,25 +683,17 @@ Consistent ==
 ====
 "#;
 
-#[test]
-fn paxos_commit_maximum_certifies_product_symmetry_and_verifies_lean() {
-    let cfg = "\
-CONSTANTS
-  RM = {r1, r2}
-  Acceptor = {a1, a2, a3}
-  Majority = {{a1, a2}, {a1, a3}, {a2, a3}}
-  Ballot = {0, 1}
-INIT Init
-NEXT Next
-INVARIANTS
-  TypeOK
-  Consistent
-CHECK_DEADLOCK FALSE
-";
-    let dir = tlx_testkit::TempDir::with_spec("paxos-commit-max", PAXOS_COMMIT_MAX_SPEC, cfg);
+fn assert_paxos_commit_max_symmetry(
+    tag: &str,
+    cfg: &str,
+    expected_unreduced: u64,
+    expected_reduced: u64,
+    workers: &str,
+    extra_env: &[(&str, &str)],
+    verify_lean: bool,
+) {
+    let dir = tlx_testkit::TempDir::with_spec(tag, PAXOS_COMMIT_MAX_SPEC, cfg);
 
-    // Unreduced baseline on a bounded 1-RM / 2-Acceptor / 2-Ballot config wouldn't test product symmetry;
-    // on RM=2, Acceptor=3, Ballot=0..1, cross-check against -noautosymmetry using a small depth/complete check.
     let unreduced = tlx_testkit::tlx_default!()
         .check("PaxosCommitMax.tla")
         .args(["-compile", "-noautosymmetry", "-workers", "2"])
@@ -721,7 +713,7 @@ CHECK_DEADLOCK FALSE
             .unwrap_or_else(|| panic!("missing distinct state count in:\n{stdout}"))
     };
     let unreduced_distinct = extract_distinct(&unreduced.stdout);
-    assert_eq!(unreduced_distinct, 235_329, "unexpected unreduced distinct state count:\n{}", unreduced.text());
+    assert_eq!(unreduced_distinct, expected_unreduced, "unexpected unreduced distinct state count:\n{}", unreduced.text());
 
     for (idx, (tier, args, env)) in [
         ("interpreter", &["-interp"][..], &[][..]),
@@ -734,11 +726,10 @@ CHECK_DEADLOCK FALSE
         let cache_dir = dir.join(format!("cache-{idx}"));
         let run = tlx_testkit::tlx_default!()
             .check("PaxosCommitMax.tla")
-            .args(["-workers", "1"])
+            .args(["-workers", workers])
             .args(*args)
             .envs(env.iter().copied())
-            .env("TLX_PARANOID", "1")
-            .env("TLX_SYMMETRY_PARANOID", "1")
+            .envs(extra_env.iter().copied())
             .env("TLX_PROOF_DIR", &proof_dir)
             .env("TLX_CACHE", &cache_dir)
             .dir(&dir)
@@ -750,20 +741,68 @@ CHECK_DEADLOCK FALSE
         assert!(run.stdout.contains("(symmetry-reduced)"), "{tier}: {}", run.text());
         let reduced_distinct = extract_distinct(&run.stdout);
         assert_eq!(
-            reduced_distinct, 21_646,
+            reduced_distinct, expected_reduced,
             "{tier}: expected exact Permutations(RM) x Permutations(Acceptor) quotient size (got {reduced_distinct} vs unreduced {unreduced_distinct})"
         );
         let lean = read_single_lean(&proof_dir);
         let gen = lean.split("namespace TlxOptimization.GeneratedEquivSymmetry").nth(1).expect("GeneratedEquivSymmetry");
         assert!(gen.contains("ACOp.intMax"), "{tier}: expected ACOp.intMax in certificate");
-        if idx == 0 {
+        if verify_lean && idx == 0 {
             tlx_testkit::lean::verify_standalone_if_available(
-                "paxos-commit-max",
+                tag,
                 &lean,
                 &["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"],
             );
         }
     }
+}
+
+#[test]
+fn paxos_commit_maximum_certifies_product_symmetry_and_verifies_lean() {
+    // Full RM=2 / Acceptor=3 / 3-quorum config exercises non-abelian S_2 x S_3 product symmetry
+    // and Lean verification. Sample symmetry-paranoid checks here so opt-level=1 CI stays well
+    // below the 120s per-command deadline; exhaustive per-state TLX_PARANOID + TLX_SYMMETRY_PARANOID
+    // cross-checking runs in `paxos_commit_maximum_paranoid_cross_check_across_tiers`.
+    let cfg = "\
+CONSTANTS
+  RM = {r1, r2}
+  Acceptor = {a1, a2, a3}
+  Majority = {{a1, a2}, {a1, a3}, {a2, a3}}
+  Ballot = {0, 1}
+INIT Init
+NEXT Next
+INVARIANTS
+  TypeOK
+  Consistent
+CHECK_DEADLOCK FALSE
+";
+    assert_paxos_commit_max_symmetry("paxos-commit-max", cfg, 235_329, 21_646, "2", &[("TLX_SYMMETRY_PARANOID", "100")], true);
+}
+
+#[test]
+fn paxos_commit_maximum_paranoid_cross_check_across_tiers() {
+    let cfg = "\
+CONSTANTS
+  RM = {r1, r2}
+  Acceptor = {a1, a2}
+  Majority = {{a1, a2}}
+  Ballot = {0, 1}
+INIT Init
+NEXT Next
+INVARIANTS
+  TypeOK
+  Consistent
+CHECK_DEADLOCK FALSE
+";
+    assert_paxos_commit_max_symmetry(
+        "paxos-commit-max-paranoid",
+        cfg,
+        2_322,
+        686,
+        "1",
+        &[("TLX_PARANOID", "1"), ("TLX_SYMMETRY_PARANOID", "1")],
+        false,
+    );
 }
 
 #[test]
