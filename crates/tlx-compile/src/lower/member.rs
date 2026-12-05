@@ -297,9 +297,14 @@ impl Lowerer<'_> {
                 let checked = Expr::new(Ty::Bool, ExprKind::If(in_dom, to_bool(inner), fail));
                 Some(let_in([(t, a)], checked))
             }
-            H::Builtin { op: B::Subset, args } if args.len() == 1 => {
+            H::Builtin { op: B::Subset, args } if args.len() == 1 && !self.ip.is_builtin_overridden(B::Subset) => {
                 // x \in SUBSET T <=> x \subseteq T.
                 let xl = self.expr(x, xenv, st);
+                if self.const_value(&args[0], &senv).is_none() {
+                    if let Some(m) = self.member_space_hir(xl.clone(), &set, &senv, st, depth) {
+                        return Some(m);
+                    }
+                }
                 self.subseteq_lowered(xl, &args[0], &senv, st)
             }
             H::SetEnum(es) if !es.is_empty() && es.len() <= 8 && self.const_value(&set, &senv).is_none() => {
@@ -322,12 +327,14 @@ impl Lowerer<'_> {
                 }
                 Some(let_in(binds.into_iter().rev(), or(parts)))
             }
-            H::FnSet { .. } if self.const_value(&set, &senv).is_none() => {
+            H::FnSet { .. } | H::RecordSet(_) | H::Builtin { op: B::Times | B::Seq, .. } if self.const_value(&set, &senv).is_none() => {
+                let mark = self.frame.snapshot();
                 let xl = self.expr(x, xenv, st);
-                if xl.ty == Ty::Val {
-                    return None;
+                if let Some(m) = self.member_space_hir(xl, &set, &senv, st, depth) {
+                    return Some(m);
                 }
-                Some(self.member_of(xl, &set, &senv, st))
+                self.frame.restore(mark);
+                None
             }
             H::Let { .. } | H::Builtin { op: B::DotDot | B::Cup | B::Cap | B::SetMinus, .. } if self.const_value(&set, &senv).is_none() => {
                 let mark = self.frame.snapshot();
@@ -439,35 +446,43 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Membership of a lowered `x` in `set`, structurally for `LET`/intervals/
-    /// set binary operations (`\cup`, `\cap`, `\`) and function sets with a
-    /// map `x`, else in the lowered set.
+    /// Membership of a lowered `x` in `set`, structurally for composite set
+    /// spaces, `LET`/intervals/set binary operations (`\cup`, `\cap`, `\`),
+    /// else in the lowered set.
     pub(super) fn member_of(&mut self, x: Expr, set: &hir::Expr, env: &LEnv, st: &St) -> Expr {
-        if let Some((s, senv)) = self.peel_call(set, env) {
-            match &*s.kind {
-                H::FnSet { domain, range } if self.map_parts(x.ty).is_some() => {
-                    if let Some(m) = self.map_in_fn_set_hir(x.clone(), domain, range, &senv, st) {
-                        return m;
+        self.member_of_at(x, set, env, st, 0)
+    }
+
+    pub(super) fn member_of_at(&mut self, x: Expr, set: &hir::Expr, env: &LEnv, st: &St, depth: usize) -> Expr {
+        if depth <= 8 {
+            if let Some((s, senv)) = self.peel_call(set, env) {
+                match &*s.kind {
+                    H::FnSet { .. } | H::RecordSet(_) | H::Builtin { op: B::Times | B::Seq | B::Subset, .. }
+                        if x.ty != Ty::Val && self.const_value(&s, &senv).is_none() =>
+                    {
+                        if let Some(m) = self.member_space_hir(x.clone(), &s, &senv, st, depth) {
+                            return m;
+                        }
                     }
-                }
-                H::Let { .. } | H::Builtin { op: B::DotDot | B::Cup | B::Cap | B::SetMinus, .. }
-                    if x.ty != Ty::Val && self.const_value(&s, &senv).is_none() =>
-                {
-                    if let Some(m) = self.member_decomposed_lowered(x.clone(), &s, &senv, st) {
-                        return m;
+                    H::Let { .. } | H::Builtin { op: B::DotDot | B::Cup | B::Cap | B::SetMinus, .. }
+                        if x.ty != Ty::Val && self.const_value(&s, &senv).is_none() =>
+                    {
+                        if let Some(m) = self.member_decomposed_lowered(x.clone(), &s, &senv, st) {
+                            return m;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-        let s = self.expr(set, env, st);
+        let s = self.extensional_set_expr(set, env, st);
         self.member_lowered(x, None, s, env, st)
     }
 
     /// Lower `xs \in lo..hi` with `lo` and `hi` already converted to `Ty::Int`,
     /// evaluating both bounds unconditionally (preserving TLC's interval bound
     /// type/evaluation errors).
-    fn member_dotdot_expr(&mut self, xs: &Expr, lo: Expr, hi: Expr) -> Option<Expr> {
+    pub(super) fn member_dotdot_expr(&mut self, xs: &Expr, lo: Expr, hi: Expr) -> Option<Expr> {
         let untyped_mv = matches!(
             self.shape_of(xs.ty),
             Some(Shape::Atom(vs)) if vs.iter().all(|v| matches!(v, Value::ModelValue(m) if m.model_value_type().is_none()))
@@ -741,21 +756,24 @@ impl Lowerer<'_> {
         let shape = self.typing.shape(sid).clone();
         if let Shape::Union(arms) = &shape {
             if !matches!(set, Value::Set(_)) {
-                return self.member_union(x, arms, set, depth);
+                return self.member_union_with(x, arms, |this, payload, asid| this.member_any(payload, asid, set, depth + 1));
             }
         }
         // An untyped model value is in no set of functions, records,
         // tuples, sequences or numbers (no error), e.g. the model-value arm
         // of a union in a set of records.
-        if matches!(&shape, Shape::Atom(vs) if vs.iter().all(|v| matches!(v, Value::ModelValue(m) if m.model_value_type().is_none())))
+        if member_space::is_untyped_mv_only(&shape)
             && matches!(set, Value::LazySet(l) if matches!(**l, LazySet::FcnSet(..) | LazySet::RecordSet(_) | LazySet::Product(_) | LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet))
         {
             return Some(bool_lit(false));
         }
         match set {
             Value::LazySet(l) => match &**l {
+                LazySet::Enum(elems) => self.member_enum(x, sid, &shape, elems),
                 LazySet::Union(outer) => {
-                    // UNION {S1, S2, ...}: in some Si.
+                    // UNION {S1, S2, ...}: in some Si. Preserve outer-set
+                    // normalization so incomparable outer members error as in
+                    // `tlx_value::ops::for_each_element`.
                     let inner = tlx_value::ops::enumerate_normalized(outer).ok()?;
                     if inner.len() > 64 {
                         return None;
@@ -763,97 +781,18 @@ impl Lowerer<'_> {
                     let parts = inner.iter().map(|s| self.member_any(x, sid, s, depth + 1)).collect::<Option<Vec<_>>>()?;
                     Some(or_any(parts.into_iter().filter(|p| !is_false(p)).collect()))
                 }
-                LazySet::FcnSet(dom, range) if matches!(shape, Shape::Seq { .. }) => {
-                    // A sequence in [1..n -> R]: length n, elements in R.
-                    let Shape::Seq { elem, max_len } = &shape else { unreachable!() };
-                    let n = match dom {
-                        Value::Interval(1, n) => *n,
-                        Value::Interval(lo, hi) if hi < lo => 0,
-                        _ => return None,
-                    };
-                    if n < 0 || n as usize > *max_len {
-                        return Some(bool_lit(false));
-                    }
-                    let len_ok = eq(Expr::new(Ty::Int, ExprKind::SeqLen(x.clone())), int_lit(n));
-                    let esid = self.sid(elem);
-                    let slot = SlotLayout::of(elem);
-                    let mut parts = vec![len_ok];
-                    for i in 1..=n {
-                        let xi = Expr::new(Ty::Enc(esid), ExprKind::SeqIndex { base: x.clone(), arg: int_lit(i), slot });
-                        parts.push(self.member_any(&xi, esid, range, depth + 1)?);
-                    }
-                    Some(and_all(parts))
-                }
-                LazySet::Seq(t) => match &shape {
-                    // \A i \in 1..Len(x) : x[i] \in T
-                    Shape::Seq { elem, .. } => {
-                        let esid = self.sid(elem);
-                        let slot = SlotLayout::of(elem);
-                        let i = self.temp(Ty::Int);
-                        let len = Expr::new(Ty::Int, ExprKind::SeqLen(x.clone()));
-                        let range = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), len));
-                        let xi = Expr::new(Ty::Enc(esid), ExprKind::SeqIndex { base: x.clone(), arg: temp_ref(Ty::Int, i), slot });
-                        let body = self.member_any(&xi, esid, t, depth + 1)?;
-                        Some(Expr::new(Ty::Bool, ExprKind::Forall { bind: i, set: range, body }))
-                    }
-                    Shape::Tuple(_) => {
-                        let slots = self.slots(&shape)?;
-                        let parts = slots.iter().map(|(_, off, sh)| self.slot_member(x, *off, sh, t, depth)).collect::<Option<_>>()?;
-                        Some(and_all(parts))
-                    }
-                    _ => None,
-                },
+                LazySet::Seq(t) => self.member_seq_with(x, &shape, |this, slot, ssid| this.member_any(&slot, ssid, t, depth + 1)),
                 LazySet::FcnSet(dom, range) if matches!(shape, Shape::Map { .. }) => self.map_in_fcn_set(x, &shape, dom, range, depth),
                 LazySet::FcnSet(dom, range) => {
-                    let slots = self.slots(&shape)?;
-                    let actual_dom = match &shape {
-                        Shape::Tuple(_) => Value::Interval(1, slots.len() as i64),
-                        _ => Value::set_from(slots.iter().map(|(k, _, _)| k.clone()).collect()).ok()?,
-                    };
-                    let dom_ok = match &shape {
-                        Shape::Tuple(_) => tlx_value::order::eq_tlc(&actual_dom, dom).ok()?,
-                        _ => tlx_value::order::eq_tlc(dom, &actual_dom).ok()?,
-                    };
-                    if !dom_ok {
-                        return Some(bool_lit(false));
-                    }
-                    let parts = slots.iter().map(|(_, off, sh)| self.slot_member(x, *off, sh, range, depth)).collect::<Option<_>>()?;
-                    Some(and_all(parts))
+                    self.member_fn_set_fixed_with(x, &shape, &member_space::FnSpaceDomain::Const(dom), |this, slot, ssid| {
+                        this.member_any(&slot, ssid, range, depth + 1)
+                    })
                 }
                 LazySet::RecordSet(fields) => {
-                    if let Shape::Tuple(es) = &shape {
-                        return es.is_empty().then(|| bool_lit(fields.is_empty()));
-                    }
-                    if !matches!(shape, Shape::Record(_)) {
-                        return None;
-                    }
-                    let slots = self.slots(&shape)?;
-                    if slots.len() != fields.len() {
-                        return Some(bool_lit(false));
-                    }
-                    let mut parts = Vec::new();
-                    for ((k, off, sh), (name, fset)) in slots.iter().zip(fields.iter()) {
-                        if *k != Value::Str(*name) {
-                            return parts.is_empty().then(|| bool_lit(false));
-                        }
-                        parts.push(self.slot_member(x, *off, sh, fset, depth)?);
-                    }
-                    Some(and_all(parts))
+                    self.member_record_set_with(x, &shape, fields, |this, slot, ssid, fset| this.member_any(&slot, ssid, fset, depth + 1))
                 }
                 LazySet::Product(sets) => {
-                    if !matches!(shape, Shape::Tuple(_)) {
-                        return None;
-                    }
-                    let slots = self.slots(&shape)?;
-                    if slots.len() != sets.len() {
-                        return Some(bool_lit(false));
-                    }
-                    let parts = slots
-                        .iter()
-                        .zip(sets.iter())
-                        .map(|((_, off, sh), s)| self.slot_member(x, *off, sh, s, depth))
-                        .collect::<Option<_>>()?;
-                    Some(and_all(parts))
+                    self.member_product_with(x, &shape, sets, |this, slot, ssid, s| this.member_any(&slot, ssid, s, depth + 1))
                 }
                 LazySet::Subset(t) => self.member_subset(x, sid, &shape, t, depth),
                 LazySet::Nat | LazySet::Int => {
@@ -885,9 +824,7 @@ impl Lowerer<'_> {
                 _ => None,
             },
             // Untyped model values are in no interval (no error).
-            Value::Interval(..) if matches!(&shape, Shape::Atom(vs) if vs.iter().all(|v| matches!(v, Value::ModelValue(m) if m.model_value_type().is_none()))) => {
-                Some(bool_lit(false))
-            }
+            Value::Interval(..) if member_space::is_untyped_mv_only(&shape) => Some(bool_lit(false)),
             Value::Interval(..) => {
                 let xi = self.as_int(x.clone()).ok()?;
                 self.member_const_int(&xi, set)
@@ -907,23 +844,6 @@ impl Lowerer<'_> {
             }
         }
         self.member_const(x, sid, set, depth)
-    }
-
-    /// A union-encoded value: dispatch on the arm index (word 0); the
-    /// arm's encoding follows.
-    fn member_union(&mut self, x: &Expr, arms: &[Shape], set: &Value, depth: usize) -> Option<Expr> {
-        let tag = self.int_word(x.clone(), 0, arms.len() as i64 - 1);
-        let mut alts = Vec::new();
-        for (i, arm) in arms.iter().enumerate() {
-            let asid = self.sid(arm);
-            let payload = Expr::new(Ty::Enc(asid), ExprKind::Slice { base: x.clone(), loc: FieldLoc::Words(1) });
-            let m = self.member_any(&payload, asid, set, depth + 1)?;
-            if is_false(&m) {
-                continue;
-            }
-            alts.push(and_all(vec![eq(tag.clone(), int_lit(i as i64)), m]));
-        }
-        Some(or_any(alts))
     }
 
     /// Slots of an encoded function/tuple/record, as (key, location, slot shape).
@@ -954,15 +874,8 @@ impl Lowerer<'_> {
         Some(out)
     }
 
-    /// The slot of `x` at `loc` (of shape `sh`) is in `set`.
-    fn slot_member(&mut self, x: &Expr, loc: FieldLoc, sh: &Shape, set: &Value, depth: usize) -> Option<Expr> {
-        let ssid = self.sid(sh);
-        let slot = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: x.clone(), loc });
-        self.member_any(&slot, ssid, set, depth + 1)
-    }
-
     /// `x \in SUBSET t` for a bitset `x`: no element outside `t`'s mask.
-    fn member_subset(&mut self, x: &Expr, sid: ShapeId, shape: &Shape, t: &Value, depth: usize) -> Option<Expr> {
+    pub(super) fn member_subset(&mut self, x: &Expr, sid: ShapeId, shape: &Shape, t: &Value, depth: usize) -> Option<Expr> {
         let Shape::Set { elem, .. } = shape else { return None };
         let Some(n) = bitset_universe(elem) else {
             // Not a bitset: every element is in `t`.
@@ -972,9 +885,12 @@ impl Lowerer<'_> {
                 return None;
             }
             let e = self.temp(ety);
-            let m = self.member_const(&temp_ref(ety, e), esid, t, depth + 1)?;
+            let m = self.member_any(&temp_ref(ety, e), esid, t, depth + 1)?;
             return Some(Expr::new(Ty::Bool, ExprKind::Forall { bind: e, set: src, body: m }));
         };
+        if n == 0 {
+            return Some(bool_lit(true));
+        }
         let mut mask = vec![0u64; self.words(sid) as usize];
         let elem_node = tlx_layout::LayoutNode::new(elem);
         for r in 0..n {
@@ -993,7 +909,7 @@ impl Lowerer<'_> {
     fn member_enum(&mut self, x: &Expr, sid: ShapeId, shape: &Shape, elems: &[Value]) -> Option<Expr> {
         // Elements outside the shape count as unequal: only if comparing
         // them with `x` is no TLC error.
-        if !elems.iter().all(|e| typed::comparable(shape, e)) {
+        if !typed::eq_comparable(shape, elems) {
             return None;
         }
         if shape.is_scalar() {
@@ -1058,7 +974,7 @@ struct SetMemberPlan {
 
 /// Whether `e` still relies on a boxed `ValOp` membership/interval, boxed
 /// equality, or an interpreter fallback (`Interp`).
-fn has_boxed_member(e: &Expr) -> bool {
+pub(super) fn has_boxed_member(e: &Expr) -> bool {
     let mut found = match &*e.kind {
         ExprKind::Interp { .. } | ExprKind::ValOp { op: B::In | B::DotDot, .. } => true,
         ExprKind::Eq(a, _) => a.ty == Ty::Val,
@@ -1075,7 +991,7 @@ fn set_bit(mask: &mut [u64], r: u64) {
 }
 
 /// A constant, variable or temp, or a fixed slice of one.
-fn is_slice_path(x: &Expr) -> bool {
+pub(super) fn is_slice_path(x: &Expr) -> bool {
     match &*x.kind {
         ExprKind::Slice { base, .. } => is_slice_path(base),
         ExprKind::Const(_) | ExprKind::ConstWords(_) | ExprKind::Var(_) | ExprKind::NextVar(_) | ExprKind::Temp(_) => true,

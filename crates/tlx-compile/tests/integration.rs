@@ -42,6 +42,7 @@ mod seq_family;
 mod set_comparison;
 mod set_family;
 mod set_ranking_order_union;
+mod set_space_and_subset_fold;
 mod structural_member;
 mod union_construction;
 mod union_of_ranges;
@@ -68,6 +69,7 @@ fn all_test_files_registered() {
         "exec_vs_native",
         "exec_vs_native_random",
         "field_comparability",
+        "fold_max_set_size",
         "fused_and_lut",
         "industrial_lowering",
         "integration",
@@ -89,6 +91,7 @@ fn all_test_files_registered() {
         "set_comparison",
         "set_family",
         "set_ranking_order_union",
+        "set_space_and_subset_fold",
         "structural_member",
         "union_construction",
         "union_of_ranges",

@@ -106,6 +106,84 @@ fn value_has_lazy_or_interval(v: &Value) -> bool {
     }
 }
 
+/// Whether `v` contains a non-reducible `LazySet` whose normalization into a
+/// `Shape::Set` would lose its lazy-set operand semantics under `\cap`/`\cup`/`\`.
+pub(in crate::lower) fn has_non_reducible_lazy_set(v: &Value) -> bool {
+    match v {
+        Value::LazySet(ls) => match ls.as_ref() {
+            tlx_value::LazySet::Enum(es) => es.iter().any(has_non_reducible_lazy_set),
+            _ => !tlx_value::ops::is_reducible(v),
+        },
+        Value::Set(es) | Value::Tuple(es) => es.iter().any(has_non_reducible_lazy_set),
+        Value::Record(fs) => fs.iter().any(|(_, x)| has_non_reducible_lazy_set(x)),
+        Value::Fcn(ps, _) => ps.iter().any(|(k, x)| has_non_reducible_lazy_set(k) || has_non_reducible_lazy_set(x)),
+        _ => false,
+    }
+}
+
+/// Whether encoding constant `v` preserves all observable non-reducible
+/// `LazySet` values under `mode`: `Exact` rejects any non-reducible lazy set;
+/// `ActionIter` permits duplicate-free outer lazy containers (rejecting `Cup`
+/// and `Union` to preserve enumeration multiplicity); `SetExt` also permits
+/// `Cup` and finite `Union` whose elements contain no non-reducible lazy set.
+pub(in crate::lower) fn const_preserves_lazy(v: &Value, mode: expr::SetMode) -> bool {
+    const_preserves_lazy_at(v, mode, 0)
+}
+
+fn const_preserves_lazy_at(v: &Value, mode: expr::SetMode, depth: usize) -> bool {
+    if mode == expr::SetMode::Exact {
+        return !has_non_reducible_lazy_set(v);
+    }
+    if depth > 16 {
+        return false;
+    }
+    match v {
+        Value::Set(es) => !es.iter().any(has_non_reducible_lazy_set),
+        Value::Interval(..) => true,
+        Value::LazySet(ls) => match ls.as_ref() {
+            tlx_value::LazySet::Enum(es) => !es.iter().any(has_non_reducible_lazy_set),
+            tlx_value::LazySet::Subset(s) | tlx_value::LazySet::KSubset(_, s) | tlx_value::LazySet::Seq(s) => {
+                const_preserves_lazy_at(s, mode, depth + 1)
+            }
+            tlx_value::LazySet::Product(ss) => ss.iter().all(|s| const_preserves_lazy_at(s, mode, depth + 1)),
+            tlx_value::LazySet::RecordSet(fs) => fs.iter().all(|(_, s)| const_preserves_lazy_at(s, mode, depth + 1)),
+            tlx_value::LazySet::FcnSet(dom, cod) => {
+                const_preserves_lazy_at(dom, mode, depth + 1) && const_preserves_lazy_at(cod, mode, depth + 1)
+            }
+            tlx_value::LazySet::Cap(a, b) | tlx_value::LazySet::Diff(a, b) => {
+                const_preserves_lazy_at(a, mode, depth + 1) && const_preserves_lazy_at(b, mode, depth + 1)
+            }
+            tlx_value::LazySet::Cup(a, b) if mode == expr::SetMode::SetExt => {
+                a.is_set() && b.is_set() && const_preserves_lazy_at(a, mode, depth + 1) && const_preserves_lazy_at(b, mode, depth + 1)
+            }
+            tlx_value::LazySet::Union(outer) if mode == expr::SetMode::SetExt => union_outer_preserves_lazy(outer, depth + 1),
+            tlx_value::LazySet::Nat | tlx_value::LazySet::Int | tlx_value::LazySet::StringSet => true,
+            tlx_value::LazySet::Cup(_, _) | tlx_value::LazySet::Union(_) | tlx_value::LazySet::Any | tlx_value::LazySet::Custom(_) => false,
+        },
+        _ => !has_non_reducible_lazy_set(v),
+    }
+}
+
+fn union_outer_preserves_lazy(outer: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match outer {
+        Value::Set(es) => es.iter().all(|s| s.is_set() && const_preserves_lazy_at(s, expr::SetMode::SetExt, depth + 1)),
+        Value::LazySet(ls) => match ls.as_ref() {
+            tlx_value::LazySet::Enum(es) => es.iter().all(|s| s.is_set() && const_preserves_lazy_at(s, expr::SetMode::SetExt, depth + 1)),
+            tlx_value::LazySet::Cup(a, b) | tlx_value::LazySet::Cap(a, b) | tlx_value::LazySet::Diff(a, b) => {
+                union_outer_preserves_lazy(a, depth + 1) && union_outer_preserves_lazy(b, depth + 1)
+            }
+            tlx_value::LazySet::Subset(s) | tlx_value::LazySet::KSubset(_, s) => {
+                const_preserves_lazy_at(s, expr::SetMode::SetExt, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl Lowerer<'_> {
     /// Whether `e` syntactically evaluates to an eager `Value::Set` on every
     /// path within `depth` steps (returning `false` when the budget expires,
@@ -191,15 +269,15 @@ impl Lowerer<'_> {
 
     /// Whether an already-lowered IR expression `x` cannot hold any lazy set
     /// or interval whose representation `target` would lose.
-    fn ir_preserves_lazy(&self, x: &Expr, target: &Shape, extensional: bool) -> bool {
+    fn ir_preserves_lazy(&self, x: &Expr, target: &Shape, mode: expr::SetMode) -> bool {
         match x.ty {
             Ty::Bool | Ty::Int => true,
             Ty::Enc(xsid) => shape_preserves_lazy(self.typing.shape(xsid), target),
             Ty::Val => match &*x.kind {
                 ExprKind::Const(v) => {
-                    let ext_set = extensional && matches!(target, Shape::Set { .. });
-                    typed::const_preserves_lazy(v, ext_set)
-                        && (!matches!(target, Shape::Set { .. }) || ext_set || matches!(v, Value::Set(_)))
+                    let is_set = matches!(target, Shape::Set { .. });
+                    let cmode = if is_set { mode } else { expr::SetMode::Exact };
+                    const_preserves_lazy(v, cmode) && (!is_set || mode.is_extensional() || matches!(v, Value::Set(_)))
                 }
                 _ => false,
             },
@@ -307,9 +385,9 @@ impl Lowerer<'_> {
             return false;
         }
         if let Some(v) = self.const_value(e, env) {
-            let ext_set = extensional && matches!(shape, Shape::Set { .. });
-            return typed::const_preserves_lazy(&v, ext_set)
-                && (!matches!(shape, Shape::Set { .. }) || ext_set || matches!(v, Value::Set(_)));
+            let is_set = matches!(shape, Shape::Set { .. });
+            let cmode = if is_set { mode } else { expr::SetMode::Exact };
+            return const_preserves_lazy(&v, cmode) && (!is_set || extensional || matches!(v, Value::Set(_)));
         }
         let (p, penv) = self.peel(e, env).unwrap_or_else(|| (e.clone(), env.clone()));
         match &*p.kind {
@@ -319,13 +397,13 @@ impl Lowerer<'_> {
             }
             H::Local(l) => {
                 if let Some(LBind::Ir(x)) = penv.lookup(*l, &self.ip.prog) {
-                    return self.ir_preserves_lazy(&x, shape, extensional);
+                    return self.ir_preserves_lazy(&x, shape, mode);
                 }
             }
             H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() => {
                 if !primed {
                     if let Some(LBind::Ir(x)) = penv.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog) {
-                        return self.ir_preserves_lazy(&x, shape, extensional);
+                        return self.ir_preserves_lazy(&x, shape, mode);
                     }
                 } else if let Some((params, body, base, _)) = self.def_target(*d, &penv) {
                     if params.is_empty() {
@@ -336,7 +414,7 @@ impl Lowerer<'_> {
             H::At => match at {
                 AtLazy::Outer => {
                     if let Some(at_ir) = &self.at {
-                        return self.ir_preserves_lazy(at_ir, shape, extensional);
+                        return self.ir_preserves_lazy(at_ir, shape, mode);
                     }
                 }
                 AtLazy::Inner(s) => return shape_preserves_lazy(s, shape),

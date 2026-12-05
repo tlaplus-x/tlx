@@ -57,6 +57,7 @@ mod frame;
 mod maps;
 mod materialize;
 mod member;
+mod member_space;
 mod quant_opt;
 mod refs;
 mod regions;

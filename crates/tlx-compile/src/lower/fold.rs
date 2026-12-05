@@ -119,25 +119,198 @@ impl Lowerer<'_> {
         Some(Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Add, b, sum)))
     }
 
-    /// `FoldFunctionOnSet(op, base, fun, indices)` with `indices` the whole
-    /// (fixed) domain of an encoded `fun` (e.g. `SumFunction`): as
-    /// `FoldFunction(op, base, fun)`, which folds over the domain in the
-    /// same order.
+    /// `FoldFunctionOnSet(op, base, fun, indices)` over a fixed-domain encoded
+    /// `fun` (`Shape::Fcn` without `FcnWitness::Dynamic`, `Shape::Tuple`,
+    /// `Shape::Record`, `<= 64` slots):
+    /// - Case 1: `indices` peels to `{i \in S : P(i)}` with constant `S \subseteq dom`
+    ///   (evaluates `P(i)` in TLC order without materializing an intermediate set);
+    /// - Case 2: `indices` lowers to a constant subset `iv \subseteq dom`;
+    /// - Case 3: `indices` lowers to `lo..hi` or an encoded `Shape::Set`
+    ///   (emits an upfront `indices \subseteq dom` check preserving out-of-domain
+    ///   errors, then guards each slot in ascending TLC order).
     pub(super) fn typed_fold_function_on_set(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, fun, indices] = args else { return None };
+        let op = self.op_arg(op, env).ok()?;
+        if self.is_literal_op(&op, env) {
+            return None;
+        }
+        let mark = self.frame.snapshot();
+        let res = self.typed_fold_function_on_set_inner(&op, base, fun, indices, env, st);
+        if res.is_none() {
+            self.frame.restore(mark);
+        }
+        res
+    }
+
+    fn typed_fold_function_on_set_inner(
+        &mut self,
+        op: &LOp,
+        base: &hir::Expr,
+        fun: &hir::Expr,
+        indices: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+    ) -> Option<Expr> {
         let f = self.expr(fun, env, st);
         let f = self.encode_const_fn(f);
         let shape = self.shape_of(f.ty)?.clone();
-        if !matches!(shape, Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_)) {
+        let fixed_ok = match &shape {
+            Shape::Fcn { witness, .. } => *witness != tlx_layout::FcnWitness::Dynamic,
+            Shape::Tuple(_) | Shape::Record(_) => true,
+            _ => false,
+        };
+        if !fixed_ok {
             return None;
         }
-        let dom = Value::set_from(self.slots(&shape)?.into_iter().map(|(d, _, _)| d).collect()).ok()?;
-        let idx = self.expr(indices, env, st);
-        let ExprKind::Const(iv) = &*idx.kind else { return None };
-        if iv.normalize().ok()? != dom.normalize().ok()? {
+        let (f, f_bind) = self.share(f);
+        let ordered = self.ordered_fixed_slots(&f, &shape)?;
+        let mut pre_binds: Vec<(Temp, Expr)> = f_bind.into_iter().collect();
+
+        // Case 1: HIR `{i \in S : P(i)}` over a constant subset `S \subseteq dom`.
+        let filter_mark = self.frame.snapshot();
+        let (subset_ok, elems) = if let Some(elems) = self.fold_on_set_filter(indices, env, st, &ordered, &mut pre_binds) {
+            (None, elems)
+        } else {
+            self.frame.restore(filter_mark);
+            self.fold_on_set_lowered(indices, env, st, &ordered, &mut pre_binds)?
+        };
+        let mut acc = self.unroll_guarded_fold(op, base, elems, env, st)?;
+        if let Some(ok) = subset_ok {
+            let fail = Expr::new(acc.ty, ExprKind::Fail("Attempted to apply function to an argument not in its domain.".into()));
+            acc = Expr::new(acc.ty, ExprKind::If(ok, acc, fail));
+        }
+        Some(let_in(pre_binds.into_iter().rev(), acc))
+    }
+
+    /// Case 1 of `typed_fold_function_on_set`: `indices` peels to
+    /// `{i \in S : P(i)}` with a single binder over constant `S \subseteq dom`.
+    /// Pre-binds every `P(k)` in ascending TLC order before the fold loop so
+    /// predicate errors run eagerly before fold steps, matching TLC.
+    fn fold_on_set_filter(
+        &mut self,
+        indices: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        ordered: &[(Value, Expr)],
+        pre_binds: &mut Vec<(Temp, Expr)>,
+    ) -> Option<Vec<(Expr, Option<Expr>)>> {
+        let (p, penv) = self.peel_call(indices, env)?;
+        let H::SetFilter { bound, pred } = &*p.kind else { return None };
+        if !binders::single_binder(bound) || self.volatile_expr(pred, &penv) {
             return None;
         }
-        self.typed_fold_function(&[op.clone(), base.clone(), fun.clone()], env, st)
+        let sv = self.const_value(&bound.set, &penv)?;
+        let limit = (ordered.len() as i64).min(tlx_value::limits::growth_limit());
+        let s_elems = enumerate_bounded_subset(&sv, limit)?;
+        let mut matched = Vec::with_capacity(s_elems.len());
+        for k in &s_elems {
+            let (_, slot) = ordered.iter().find(|(d, _)| tlx_value::order::eq_tlc(d, k) == Ok(true))?;
+            matched.push((k, slot));
+        }
+        let saved_len = pre_binds.len();
+        let mut elems = Vec::with_capacity(matched.len());
+        for (k, slot) in matched {
+            let Some(kenv) = binders::bind_const(&bound.vars, k, &penv) else {
+                pre_binds.truncate(saved_len);
+                return None;
+            };
+            let g = self.bool_expr(pred, &kenv, st);
+            let (g, bg) = self.share(g);
+            pre_binds.extend(bg);
+            if is_false(&g) {
+                continue;
+            }
+            let guard = (!matches!(&*g.kind, ExprKind::Const(Value::Bool(true)))).then_some(g);
+            elems.push((slot.clone(), guard));
+        }
+        Some(elems)
+    }
+
+    /// Cases 2 & 3 of `typed_fold_function_on_set`: lowered constant subset,
+    /// `lo..hi` interval, or encoded `Shape::Set`.
+    fn fold_on_set_lowered(
+        &mut self,
+        indices: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        ordered: &[(Value, Expr)],
+        pre_binds: &mut Vec<(Temp, Expr)>,
+    ) -> Option<(Option<Expr>, Vec<(Expr, Option<Expr>)>)> {
+        let mut idx = self.extensional_set_expr(indices, env, st);
+        while let ExprKind::Let { temp, value, body } = &*idx.kind {
+            pre_binds.push((*temp, value.clone()));
+            idx = body.clone();
+        }
+        // Case 2: compile-time constant subset `iv \subseteq dom`.
+        if let ExprKind::Const(iv) = &*idx.kind {
+            let iv_elems = enumerate_bounded_subset(iv, ordered.len() as i64)?;
+            let mut elems = Vec::with_capacity(iv_elems.len());
+            for k in &iv_elems {
+                let (_, slot) = ordered.iter().find(|(d, _)| tlx_value::order::eq_tlc(d, k) == Ok(true))?;
+                elems.push((slot.clone(), None));
+            }
+            return Some((None, elems));
+        }
+        // Case 3a: dynamic integer interval `lo..hi`.
+        if !self.ip.is_builtin_overridden(B::DotDot) {
+            if let ExprKind::ValOp { op: B::DotDot, args } = &*idx.kind {
+                let dom_ints: Vec<i64> = ordered
+                    .iter()
+                    .map(|(k, _)| match k {
+                        Value::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                let lo = self.as_int(args[0].clone()).ok()?;
+                let hi = self.as_int(args[1].clone()).ok()?;
+                let (lo, blo) = self.share(lo);
+                let (hi, bhi) = self.share(hi);
+                pre_binds.extend(blo);
+                pre_binds.extend(bhi);
+                let mut disj = vec![Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, lo.clone(), hi.clone()))];
+                for (r_lo, r_hi) in contiguous_int_runs(&dom_ints) {
+                    disj.push(and(vec![
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, lo.clone(), int_lit(r_lo))),
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, hi.clone(), int_lit(r_hi))),
+                    ]));
+                }
+                let elems = dom_ints
+                    .into_iter()
+                    .zip(ordered.iter())
+                    .map(|(k, (_, slot))| {
+                        let g = and(vec![
+                            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, lo.clone(), int_lit(k))),
+                            Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(k), hi.clone())),
+                        ]);
+                        (slot.clone(), Some(g))
+                    })
+                    .collect();
+                return Some((Some(or(disj)), elems));
+            }
+        }
+        // Case 3b: encoded `Shape::Set` subset.
+        let Ty::Enc(isid) = idx.ty else { return None };
+        let idx_shape = self.typing.shape(isid).clone();
+        if !matches!(idx_shape, Shape::Set { .. }) {
+            return None;
+        }
+        let dom_val = Value::set_from(ordered.iter().map(|(k, _)| k.clone()).collect()).ok()?;
+        let (idx, b_idx) = self.share(idx);
+        pre_binds.extend(b_idx);
+        let subset_ok = self.member_subset(&idx, isid, &idx_shape, &dom_val, 0)?;
+        let mut elems = Vec::with_capacity(ordered.len());
+        for (k, slot) in ordered {
+            let g = to_bool(self.member_lowered(const_expr(k.clone()), None, idx.clone(), env, st));
+            if member::has_boxed_member(&g) {
+                return None;
+            }
+            if is_false(&g) {
+                continue;
+            }
+            let guard = (!matches!(&*g.kind, ExprKind::Const(Value::Bool(true)))).then_some(g);
+            elems.push((slot.clone(), guard));
+        }
+        Some((Some(subset_ok), elems))
     }
 
     /// `FoldFunction(op, base, fun)` and `FoldSeq(op, base, fun)`: unrolled
@@ -150,9 +323,13 @@ impl Lowerer<'_> {
         if self.is_literal_op(&op, env) {
             return None;
         }
+        let mark = self.frame.snapshot();
         let f = self.expr(fun, env, st);
         let f = self.encode_const_fn(f);
-        let shape = self.shape_of(f.ty)?.clone();
+        let Some(shape) = self.shape_of(f.ty).cloned() else {
+            self.frame.restore(mark);
+            return None;
+        };
         let (f, f_bind) = self.share(f);
         // The elements f[i] in TLC's order of the domain, each with an
         // optional guard.
@@ -160,6 +337,7 @@ impl Lowerer<'_> {
         let elems: Vec<(Expr, Option<Expr>)> = match &shape {
             Shape::Seq { elem, max_len } => {
                 if *max_len > 64 {
+                    self.frame.restore(mark);
                     return None;
                 }
                 let (len, bind) = self.share(Expr::new(Ty::Int, ExprKind::SeqLen(f.clone())));
@@ -172,25 +350,48 @@ impl Lowerer<'_> {
                     .collect()
             }
             Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_) => {
-                let slots = self.slots(&shape)?;
-                if slots.len() > 64 {
+                let Some(ordered) = self.ordered_fixed_slots(&f, &shape) else {
+                    self.frame.restore(mark);
                     return None;
-                }
-                let dom = Value::set_from(slots.iter().map(|(d, _, _)| d.clone()).collect()).ok()?;
-                let order = tlx_value::ops::enumerate_normalized(&dom).ok()?;
-                let mut out = Vec::with_capacity(order.len());
-                for k in order {
-                    let (_, loc, sh) = slots.iter().find(|(d, _, _)| *d == k)?;
-                    let ssid = self.sid(sh);
-                    out.push((Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: f.clone(), loc: *loc }), None));
-                }
-                out
+                };
+                ordered.into_iter().map(|(_, slot)| (slot, None)).collect()
             }
-            _ => return None,
+            _ => {
+                self.frame.restore(mark);
+                return None;
+            }
         };
-        let binds = |x: Expr| let_in(f_bind.clone().into_iter().chain(len_bind.clone()), x);
+        let Some(acc) = self.unroll_guarded_fold(&op, base, elems, env, st) else {
+            self.frame.restore(mark);
+            return None;
+        };
+        Some(let_in(f_bind.into_iter().chain(len_bind), acc))
+    }
+
+    /// Slots `(key, slice_expr)` of a fixed-domain encoded function, tuple, or
+    /// record (`<= 64` slots), ordered in ascending TLC domain order.
+    fn ordered_fixed_slots(&mut self, f: &Expr, shape: &Shape) -> Option<Vec<(Value, Expr)>> {
+        let slots = self.slots(shape)?;
+        if slots.len() > 64 {
+            return None;
+        }
+        let dom = Value::set_from(slots.iter().map(|(d, _, _)| d.clone()).collect()).ok()?;
+        let order = tlx_value::ops::enumerate_normalized(&dom).ok()?;
+        let mut out = Vec::with_capacity(order.len());
+        for k in order {
+            let (_, loc, sh) = slots.iter().find(|(d, _, _)| *d == k)?;
+            let ssid = self.sid(sh);
+            out.push((k, Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: f.clone(), loc: *loc })));
+        }
+        Some(out)
+    }
+
+    /// Unroll `acc = op(x_i, acc)` over `elems` in order, skipping any element
+    /// whose optional guard evaluates to `FALSE`, starting from `base`.
+    /// Shared by `typed_fold_function` and `typed_fold_function_on_set`.
+    fn unroll_guarded_fold(&mut self, op: &LOp, base: &hir::Expr, elems: Vec<(Expr, Option<Expr>)>, env: &LEnv, st: &St) -> Option<Expr> {
         let Some((first, _)) = elems.first() else {
-            return Some(binds(self.expr(base, env, st)));
+            return Some(self.expr(base, env, st));
         };
         let Ty::Enc(esid) = first.ty else { return None };
         // The accumulator: an unboxed integer or boolean when the base is
@@ -229,7 +430,7 @@ impl Lowerer<'_> {
                 Ty::Enc(s) => Some(s),
                 _ => None,
             };
-            let step = self.apply_op_lowered(&op, vec![x, prev.clone()], env, st, into)?;
+            let step = self.apply_op_lowered(op, vec![x, prev.clone()], env, st, into)?;
             let step = fit(self, step)?;
             let next = match guard {
                 Some(g) => Expr::new(step.ty, ExprKind::If(g, step, prev)),
@@ -237,7 +438,7 @@ impl Lowerer<'_> {
             };
             acc = let_in(bind, next);
         }
-        Some(binds(acc))
+        Some(acc)
     }
 
     /// `op` is a lambda or user operator whose body is a bare numeric or
@@ -308,6 +509,36 @@ impl Lowerer<'_> {
         };
         Some(let_in(binds.into_iter().rev(), out))
     }
+}
+
+/// Enumerate `v` in TLC's normalized order only when its size is statically
+/// known without materializing it (`size_if_known`) and at most `max_len`.
+fn enumerate_bounded_subset(v: &Value, max_len: i64) -> Option<Vec<Value>> {
+    let n = tlx_value::ops::size_if_known(v)?;
+    if n > max_len {
+        return None;
+    }
+    let elems = tlx_value::ops::enumerate_normalized(v).ok()?;
+    (elems.len() as i64 <= max_len).then_some(elems)
+}
+
+/// Decompose a strictly ascending slice of integers into maximal contiguous
+/// inclusive runs `[lo, hi]`.
+fn contiguous_int_runs(ints: &[i64]) -> Vec<(i64, i64)> {
+    let mut runs = Vec::new();
+    let Some(&first) = ints.first() else { return runs };
+    let (mut lo, mut hi) = (first, first);
+    for &n in &ints[1..] {
+        if hi.checked_add(1) == Some(n) {
+            hi = n;
+        } else {
+            runs.push((lo, hi));
+            lo = n;
+            hi = n;
+        }
+    }
+    runs.push((lo, hi));
+    runs
 }
 
 /// `s` with the integer ranges of its record and tuple components widened

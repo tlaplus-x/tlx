@@ -12,7 +12,11 @@ autotests = false
 name = "integration"
 path = "tests/integration.rs"
 
-# Process-wide TLX_VALUE_STORE / TLX_NATIVE_SYNC mutations stay in their own binaries.
+# Process-wide TLX_VALUE_STORE / TLX_NATIVE_SYNC / -maxSetSize mutations stay in their own binaries.
+[[test]]
+name = "fold_max_set_size"
+path = "tests/fold_max_set_size.rs"
+
 [[test]]
 name = "value_store_runs"
 path = "tests/value_store_runs.rs"
