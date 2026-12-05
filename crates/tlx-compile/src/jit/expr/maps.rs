@@ -32,9 +32,11 @@ impl Gen<'_, '_, '_> {
                 }
             }
             ExprKind::MapPut { base, rank, value, plan } => self.map_put(e.ty, base, rank, value, plan)?,
+            ExprKind::MapDel { base, rank, witness } => self.map_del(e.ty, base, rank, *witness)?,
             ExprKind::SortedMapGet { base, key } => self.sorted_map_get(base, key)?,
             ExprKind::SortedMapMember { base, key } => self.sorted_map_member(base, key)?,
             ExprKind::SortedMapPut { base, key, value, plan } => self.sorted_map_put(e.ty, base, key, value, plan)?,
+            ExprKind::SortedMapDel { base, key, witness } => self.sorted_map_del(e.ty, base, key, *witness)?,
             ExprKind::SortedMapBuild { bind, set, key, value, witness } => self.sorted_map_build(e.ty, *bind, set, key, value, *witness)?,
             ExprKind::SortedMapMerge(a, b) => self.sorted_map_merge(e.ty, a, b)?,
             ExprKind::SortedMapDom(m) => self.sorted_map_dom(e.ty, m)?,
@@ -200,6 +202,60 @@ impl Gen<'_, '_, '_> {
             self.b.ins().jump(after, &[]);
         }
         self.switch(after);
+        Ok(self.addr(buf))
+    }
+
+    fn map_del(&mut self, ty: Ty, base: &Expr, rank: &Expr, witness: Option<u64>) -> R<Value> {
+        let MapDims { universe: u, bitset_words: bw, slot } = self.map_dims(ty)?;
+        let (n, buf) = self.result_buf(ty, "boxed map")?;
+        let b = self.expr(base)?;
+        let r = self.int_expr(rank)?;
+        let bp = self.addr(buf);
+        self.copy(bp, b, n);
+        let present = self.bit(bp, bw, r);
+        let inside = self.cmp_imm(IntCC::SignedLessThan, r, u as i64);
+        let inside = self.b2i(inside);
+        let cond = self.b.ins().band(present, inside);
+        let (yes, after) = (self.b.create_block(), self.b.create_block());
+        self.brif(cond, yes, &[], after, &[]);
+        self.switch(yes);
+        let bp = self.addr(buf);
+        self.clear_bit(bp, r);
+        let p = self.offset(bp, bw);
+        match slot {
+            SlotLayout::Words(w) => {
+                let dst = self.index(p, r, w);
+                self.zero(dst, w);
+            }
+            SlotLayout::Bits(bits) => {
+                let z = self.iconst(0);
+                self.store_slot_bits(p, bits, r, z);
+            }
+        }
+        self.b.ins().jump(after, &[]);
+        self.switch(after);
+        if let Some(wv) = witness {
+            let bp = self.addr(buf);
+            let wval = self.iconst(wv as i64);
+            self.store(wval, bp, n - 1);
+        }
+        Ok(self.addr(buf))
+    }
+
+    fn sorted_map_del(&mut self, ty: Ty, base: &Expr, key: &Expr, witness: Option<u64>) -> R<Value> {
+        let d = self.sorted_map_dims(ty)?;
+        let (n, buf) = self.result_buf(ty, "boxed map")?;
+        let (b, k) = (self.expr(base)?, self.expr(key)?);
+        let bp = self.addr(buf);
+        let nw = self.iconst(n as i64);
+        let kwv = self.iconst(d.key_words as i64);
+        let rwv = self.iconst(d.range_words as i64);
+        let _ = self.call_rt(super::super::rt::sorted_map_del as *const u8, &[bp, nw, b, k, kwv, rwv]);
+        if let Some(wv) = witness {
+            let bp = self.addr(buf);
+            let wval = self.iconst(wv as i64);
+            self.store(wval, bp, n - 1);
+        }
         Ok(self.addr(buf))
     }
 

@@ -166,6 +166,10 @@ impl Lowerer<'_> {
             }
             H::Builtin { op: Cardinality, args } if !overridden(Cardinality) => Some(self.typed_cardinality(&args[0], env, st)),
             H::Builtin { op: Union, args } if !overridden(Union) => self.typed_big_union(&args[0], env, st, mode),
+            H::Builtin {
+                op: op @ (IsABag | BagCardinality | BagIn | CopiesIn | BagCup | BagDiff | SqSubseteq | BagToSet | SetToBag | FoldBag),
+                args,
+            } if !overridden(*op) => self.typed_bag_op(*op, args, env, st, mode),
             _ => None,
         }
     }
@@ -1341,7 +1345,7 @@ fn pair_comparable(a: &Shape, b: &Shape, unequal: bool) -> bool {
 /// could be in both shapes (a tuple and a sequence, two records of one
 /// field set, two sets of other element encodings) and for the two empty
 /// values, which TLC compares as equal whatever their kind.
-fn no_common_value(a: &Shape, b: &Shape) -> bool {
+pub(super) fn no_common_value(a: &Shape, b: &Shape) -> bool {
     use Shape as S;
     match (a, b) {
         (S::Union(arms), _) => arms.iter().all(|x| no_common_value(x, b)),

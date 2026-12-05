@@ -71,45 +71,48 @@ pub fn is_boxed(e: &Expr) -> bool {
     }
 }
 
-/// The parts of a binding construct of an expression: the bound temp, the
-/// iteration source and the expressions evaluated per element (in order).
-fn loop_parts(e: &Expr) -> Option<(Temp, &Expr, Vec<&Expr>)> {
+/// The parts of a binding construct of an expression: the bound temp, an
+/// optional accumulator temp (`IterFold`), the iteration source, and the
+/// expressions evaluated per element (in order).
+fn loop_parts(e: &Expr) -> Option<(Temp, Option<Temp>, &Expr, Vec<&Expr>)> {
     use ExprKind as K;
     Some(match &*e.kind {
         K::Exists { bind, set, body }
         | K::Forall { bind, set, body }
         | K::Choose { bind, set, body }
         | K::Fold { bind, set, body, .. }
-        | K::UnionFold { bind, set, body } => (*bind, set, vec![body]),
-        K::Filter { bind, set, pred } => (*bind, set, vec![pred]),
-        K::SeqFilter { bind, seq, pred, .. } => (*bind, seq, vec![pred]),
-        K::Collect { bind, set, elem } => (*bind, set, vec![elem]),
-        K::MapSet { bind, set, elem, cond } => (*bind, set, cond.iter().chain([elem]).collect()),
-        K::MapBuild { bind, set, rank, value, .. } => (*bind, set, vec![rank, value]),
-        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, set, vec![key, value]),
+        | K::UnionFold { bind, set, body } => (*bind, None, set, vec![body]),
+        K::IterFold { acc, bind, set, body, .. } => (*bind, Some(*acc), set, vec![body]),
+        K::Filter { bind, set, pred } => (*bind, None, set, vec![pred]),
+        K::SeqFilter { bind, seq, pred, .. } => (*bind, None, seq, vec![pred]),
+        K::Collect { bind, set, elem } => (*bind, None, set, vec![elem]),
+        K::MapSet { bind, set, elem, cond } => (*bind, None, set, cond.iter().chain([elem]).collect()),
+        K::MapBuild { bind, set, rank, value, .. } => (*bind, None, set, vec![rank, value]),
+        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, None, set, vec![key, value]),
         _ => return None,
     })
 }
 
 /// `loop_parts` with mutable access; the bodies are the ones evaluated on
 /// every element (for a `MapSet` with a condition, only the condition).
-fn loop_parts_mut(e: &mut Expr) -> Option<(Temp, &mut Expr, Vec<&mut Expr>)> {
+fn loop_parts_mut(e: &mut Expr) -> Option<(Temp, Option<Temp>, &mut Expr, Vec<&mut Expr>)> {
     use ExprKind as K;
     Some(match &mut *e.kind {
         K::Exists { bind, set, body }
         | K::Forall { bind, set, body }
         | K::Choose { bind, set, body }
         | K::Fold { bind, set, body, .. }
-        | K::UnionFold { bind, set, body } => (*bind, set, vec![body]),
-        K::Filter { bind, set, pred } => (*bind, set, vec![pred]),
-        K::SeqFilter { bind, seq, pred, .. } => (*bind, seq, vec![pred]),
-        K::Collect { bind, set, elem } => (*bind, set, vec![elem]),
+        | K::UnionFold { bind, set, body } => (*bind, None, set, vec![body]),
+        K::IterFold { acc, bind, set, body, .. } => (*bind, Some(*acc), set, vec![body]),
+        K::Filter { bind, set, pred } => (*bind, None, set, vec![pred]),
+        K::SeqFilter { bind, seq, pred, .. } => (*bind, None, seq, vec![pred]),
+        K::Collect { bind, set, elem } => (*bind, None, set, vec![elem]),
         K::MapSet { bind, set, elem, cond } => match cond {
-            Some(c) => (*bind, set, vec![c]),
-            None => (*bind, set, vec![elem]),
+            Some(c) => (*bind, None, set, vec![c]),
+            None => (*bind, None, set, vec![elem]),
         },
-        K::MapBuild { bind, set, rank, value, .. } => (*bind, set, vec![rank, value]),
-        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, set, vec![key, value]),
+        K::MapBuild { bind, set, rank, value, .. } => (*bind, None, set, vec![rank, value]),
+        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, None, set, vec![key, value]),
         _ => return None,
     })
 }
@@ -123,8 +126,11 @@ fn bound_temps(e: &Expr, out: &mut HashSet<Temp>) {
         }
         K::Enabled(s) => stmt_bound_temps(s, out),
         _ => {
-            if let Some((b, _, _)) = loop_parts(e) {
+            if let Some((b, acc, _, _)) = loop_parts(e) {
                 out.insert(b);
+                if let Some(a) = acc {
+                    out.insert(a);
+                }
             }
         }
     }
@@ -259,7 +265,7 @@ fn hir_iteration(e: &hir::Expr) -> bool {
         | H::SetFilter { .. }
         | H::SetMap { .. }
         | H::FnConstruct { .. }
-        | H::Builtin { op: B::MapThenFoldSet | B::FoldSet | B::FoldFunctionOnSet | B::FoldFunction | B::FoldSeq, .. } => true,
+        | H::Builtin { op: B::MapThenFoldSet | B::FoldSet | B::FoldFunctionOnSet | B::FoldFunction | B::FoldSeq | B::FoldBag, .. } => true,
         H::Builtin { op: B::Union, args } => matches!(&args[..], [a] if hir_iteration(a)),
         _ => false,
     }
@@ -339,8 +345,11 @@ fn has_dependent_loop_region(x: &Expr, shield: bool) -> bool {
     if matches!(&*x.kind, ExprKind::Interp { .. }) {
         return false;
     }
-    if let Some((bind, _, bodies)) = loop_parts(x) {
+    if let Some((bind, acc, _, bodies)) = loop_parts(x) {
         let mut bound = HashSet::from([bind]);
+        if let Some(a) = acc {
+            bound.insert(a);
+        }
         for b in &bodies {
             bound_temps(b, &mut bound);
         }
@@ -512,12 +521,12 @@ impl Lowerer<'_> {
             return;
         }
         let split = match loop_parts(e) {
-            Some((_, src, _)) => self.memoizable_interp(src),
+            Some((_, _, src, _)) => self.memoizable_interp(src),
             None => false,
         };
         if split {
             *found = true;
-            let (_, src, _) = loop_parts_mut(e).expect("binding construct");
+            let (_, _, src, _) = loop_parts_mut(e).expect("binding construct");
             let t = self.temp(src.ty);
             let r = std::mem::replace(src, temp_ref(src.ty, t));
             let body = std::mem::replace(e, bool_lit(false));
@@ -558,18 +567,21 @@ impl Lowerer<'_> {
     /// when the source has an element.
     pub(super) fn hoist_typed(&mut self, e: &mut Expr) {
         e.for_each_child_mut(&mut |c| self.hoist_typed(c));
-        let Some((bind, src, bodies)) = loop_parts(e) else { return };
+        let Some((bind, acc, src, bodies)) = loop_parts(e) else { return };
         if matches!(&*src.kind, ExprKind::ConstElems { count: 0, .. }) {
             return;
         }
         let mut bound = HashSet::from([bind]);
+        if let Some(a) = acc {
+            bound.insert(a);
+        }
         for b in bodies {
             bound_temps(b, &mut bound);
         }
         let all_conjuncts = matches!(&*e.kind, ExprKind::Choose { .. });
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
         {
-            let (_, _, bodies) = loop_parts_mut(e).expect("binding construct");
+            let (_, _, _, bodies) = loop_parts_mut(e).expect("binding construct");
             for b in bodies {
                 self.extract_typed(b, &bound, &mut hoisted, all_conjuncts);
             }
@@ -592,7 +604,10 @@ impl Lowerer<'_> {
             return;
         }
         if loop_parts(e).is_some() {
-            if let Some((_, src, _)) = loop_parts_mut(e) {
+            if let K::IterFold { init, set, .. } = &mut *e.kind {
+                self.extract_typed(init, bound, out, false);
+                self.extract_typed(set, bound, out, false);
+            } else if let Some((_, _, src, _)) = loop_parts_mut(e) {
                 self.extract_typed(src, bound, out, false);
             }
             return;
@@ -625,19 +640,22 @@ impl Lowerer<'_> {
         }
         // Inner constructs first: what they hoist may then leave the outer one.
         e.for_each_child_mut(&mut |c| self.hoist_expr(c));
-        let Some((bind, src, _)) = loop_parts(e) else { return };
+        let Some((bind, acc, src, _)) = loop_parts(e) else { return };
         if matches!(&*src.kind, ExprKind::ConstElems { count: 0, .. }) {
             return;
         }
         let mut bound = HashSet::from([bind]);
-        if let Some((_, _, bodies)) = loop_parts(e) {
+        if let Some(a) = acc {
+            bound.insert(a);
+        }
+        if let Some((_, _, _, bodies)) = loop_parts(e) {
             for b in bodies {
                 bound_temps(b, &mut bound);
             }
         }
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
         {
-            let (_, _, bodies) = loop_parts_mut(e).expect("binding construct");
+            let (_, _, _, bodies) = loop_parts_mut(e).expect("binding construct");
             for b in bodies {
                 self.extract_invariant(b, &bound, &mut hoisted);
             }
@@ -651,13 +669,13 @@ impl Lowerer<'_> {
     /// Bind the expressions `hoisted` (taken out of the binding construct
     /// `e`) before `e`.
     fn wrap_hoisted(&mut self, e: &mut Expr, hoisted: Vec<(Temp, Expr)>) {
-        let elem_ty = loop_parts(e).map(|(bind, _, _)| self.temps[bind as usize]).expect("binding construct");
+        let elem_ty = loop_parts(e).map(|(bind, _, _, _)| self.temps[bind as usize]).expect("binding construct");
         // Evaluate the source once; compute the hoisted expressions only if
         // it has an element (they would not be evaluated otherwise: an
         // error in them must not turn into a failure of the whole
         // construct).
         let is_seq = matches!(&*e.kind, ExprKind::SeqFilter { .. });
-        let (_, src, _) = loop_parts_mut(e).expect("binding construct");
+        let (_, _, src, _) = loop_parts_mut(e).expect("binding construct");
         let mut outer: Vec<(Temp, Expr)> = Vec::new();
         let guard = match &mut *src.kind {
             ExprKind::ConstElems { .. } => None,
@@ -695,7 +713,7 @@ impl Lowerer<'_> {
                     let r = temp_ref(value.ty, t);
                     outer.push((t, std::mem::replace(value, r)));
                 }
-                let (_, src, _) = loop_parts(e).expect("binding construct");
+                let (_, _, src, _) = loop_parts(e).expect("binding construct");
                 let s = src.clone();
                 Some(if is_seq {
                     Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, Expr::new(Ty::Int, ExprKind::SeqLen(s)), int_lit(0)))
@@ -762,7 +780,10 @@ impl Lowerer<'_> {
             return;
         }
         if loop_parts(e).is_some() {
-            if let Some((_, src, _)) = loop_parts_mut(e) {
+            if let K::IterFold { init, set, .. } = &mut *e.kind {
+                self.extract_invariant(init, bound, out);
+                self.extract_invariant(set, bound, out);
+            } else if let Some((_, _, src, _)) = loop_parts_mut(e) {
                 self.extract_invariant(src, bound, out);
             }
             return;

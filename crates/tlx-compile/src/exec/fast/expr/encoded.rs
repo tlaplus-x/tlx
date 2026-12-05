@@ -18,6 +18,7 @@ impl<'c> Compiler<'c> {
             | ExprKind::Filter { .. }
             | ExprKind::MapSet { .. }
             | ExprKind::Fold { .. }
+            | ExprKind::IterFold { .. }
             | ExprKind::UnionFold { .. }
             | ExprKind::Collect { .. }
             | ExprKind::SeqLen(_)
@@ -32,9 +33,11 @@ impl<'c> Compiler<'c> {
             | ExprKind::MapPut { .. }
             | ExprKind::MapBuild { .. }
             | ExprKind::MapMerge(..)
+            | ExprKind::MapDel { .. }
             | ExprKind::SortedMapGet { .. }
             | ExprKind::SortedMapMember { .. }
             | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapDel { .. }
             | ExprKind::SortedMapBuild { .. }
             | ExprKind::SortedMapMerge(..)
             | ExprKind::SortedMapDom(_) => self.map_expr(e),

@@ -1440,7 +1440,9 @@ fn tuple_component(t: Expr, i: usize) -> Expr {
 fn native_path_count(e: &Expr) -> bool {
     match &*e.kind {
         ExprKind::Fold { product: true, .. } => return false,
-        ExprKind::Fold { set, .. } | ExprKind::Exists { set, .. } | ExprKind::Forall { set, .. } if !set.is_typed_source() => {
+        ExprKind::Fold { set, .. } | ExprKind::IterFold { set, .. } | ExprKind::Exists { set, .. } | ExprKind::Forall { set, .. }
+            if !set.is_typed_source() =>
+        {
             return false;
         }
         _ => {}

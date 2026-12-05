@@ -196,6 +196,29 @@ pub fn sorted_map_insert(
     }
 }
 
+/// Remove `key` from sorted-array map `m` writing into `out` (`m.len()` words;
+/// `tlx_smap_del`). Leaves entries unchanged when `key` is absent.
+pub fn sorted_map_del(out: &mut [u64], m: &[u64], key: &[u64], kw: usize, rw: usize) {
+    let ew = kw + rw;
+    let len = m[0] as usize;
+    match map_search(m, key, kw, ew) {
+        Ok(pos) => {
+            out.fill(0);
+            out[0] = (len - 1) as u64;
+            out[1..1 + pos * ew].copy_from_slice(&m[1..1 + pos * ew]);
+            let src = 1 + (pos + 1) * ew;
+            let dst = 1 + pos * ew;
+            let tail = (len - pos - 1) * ew;
+            out[dst..dst + tail].copy_from_slice(&m[src..src + tail]);
+        }
+        Err(_) => {
+            let copy_len = m.len().min(out.len());
+            out[..copy_len].copy_from_slice(&m[..copy_len]);
+            out[copy_len..].fill(0);
+        }
+    }
+}
+
 /// Insert/overwrite `(key, val)` into sorted-array map `m` in place (`tlx_smap_add`).
 /// Returns `false` if inserting a new key would exceed `max_card`.
 pub fn sorted_map_add(m: &mut [u64], key: &[u64], val: &[u64], kw: usize, rw: usize, max_card: u64) -> bool {

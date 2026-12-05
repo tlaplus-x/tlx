@@ -437,6 +437,16 @@ pub enum ExprKind {
         set: Expr,
         body: Expr,
     },
+    /// General left-fold over the iteration source `set`: starts with `acc =
+    /// init`, then for each element bound to `bind` evaluates `body` and
+    /// assigns it back to `acc`. `ty == init.ty == body.ty != Ty::Val`.
+    IterFold {
+        acc: Temp,
+        init: Expr,
+        bind: Temp,
+        set: Expr,
+        body: Expr,
+    },
     /// The union of the encoded bitsets `body` over the iteration source
     /// `set` bound to `bind`, in iteration order (the node's own bitset
     /// shape). Every element is evaluated, as TLC builds the set of sets
@@ -525,6 +535,14 @@ pub enum ExprKind {
     },
     /// `f @@ g` on two maps of `ty`'s shape (`f`'s entries take precedence).
     MapMerge(Expr, Expr),
+    /// The dense map `base` (of `ty`'s shape) with the key of rank `rank`
+    /// removed (absent or out-of-range rank leaves entries unchanged). For
+    /// `FcnWitness::Dynamic`, `witness` sets the trailing witness word.
+    MapDel {
+        base: Expr,
+        rank: Expr,
+        witness: Option<u64>,
+    },
     /// `m[k]` on a sorted-array encoded map (`SortedMapDims`): binary search
     /// over canonical key words (`key` has the map's key encoding; absent =
     /// runtime error). `ty` is the range's encoding.
@@ -545,6 +563,14 @@ pub enum ExprKind {
         key: Expr,
         value: Expr,
         plan: SortedMapPutPlan,
+    },
+    /// The sorted-array map `base` (of `ty`'s shape) with `key` removed
+    /// (absent key leaves entries unchanged). For `FcnWitness::Dynamic`,
+    /// `witness` sets the trailing witness word.
+    SortedMapDel {
+        base: Expr,
+        key: Expr,
+        witness: Option<u64>,
     },
     /// `[bind \in set |-> value]` built into the sorted-array map shape of `ty`.
     SortedMapBuild {
@@ -868,6 +894,19 @@ impl Expr {
                 f(set);
                 f(body);
             }
+            IterFold { init, set, body, .. } => {
+                f(init);
+                f(set);
+                f(body);
+            }
+            MapDel { base, rank, .. } => {
+                f(base);
+                f(rank);
+            }
+            SortedMapDel { base, key, .. } => {
+                f(base);
+                f(key);
+            }
             Collect { set, elem, .. } => {
                 f(set);
                 f(elem);
@@ -947,9 +986,11 @@ impl Expr {
             | Filter { set: a, pred: b, .. }
             | Let { value: a, body: b, .. }
             | MapGet { base: a, rank: b }
+            | MapDel { base: a, rank: b, .. }
             | MapMerge(a, b)
             | SortedMapGet { base: a, key: b }
             | SortedMapMember { base: a, key: b }
+            | SortedMapDel { base: a, key: b, .. }
             | SortedMapMerge(a, b)
             | SortedOp { a, b, .. }
             | SeqFilter { seq: a, pred: b, .. }
@@ -963,6 +1004,7 @@ impl Expr {
             | SortedMapPut { base: a, key: b, value: c, .. }
             | MapBuild { set: a, rank: b, value: c, .. }
             | SortedMapBuild { set: a, key: b, value: c, .. }
+            | IterFold { init: a, set: b, body: c, .. }
             | SeqSub { base: a, lo: b, hi: c, .. }
             | ExceptIndex { base: a, arg: b, value: c, .. } => {
                 f(a);

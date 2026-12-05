@@ -204,6 +204,63 @@ impl<'c> Compiler<'c> {
                     Ok(acc)
                 }))
             }
+            ExprKind::IterFold { acc, init, bind, set, body } => {
+                let acc_slot = self.slots[*acc as usize];
+                let bind = self.slots[*bind as usize];
+                match ty {
+                    Ty::Bool => {
+                        let Slot::I(ai) = acc_slot else { return Err("IterFold bool acc slot mismatch".into()) };
+                        let init = self.bool_(init)?;
+                        let src = self.src(set, false)?;
+                        let body = self.bool_(body)?;
+                        Code::B(Box::new(move |fx| {
+                            fx.fr.iv[ai] = init(fx)? as i64;
+                            src.run(fx, bind, &mut |fx| {
+                                fx.fr.iv[ai] = body(fx)? as i64;
+                                Ok(true)
+                            })?;
+                            Ok(fx.fr.iv[ai] != 0)
+                        }))
+                    }
+                    Ty::Int => {
+                        let Slot::I(ai) = acc_slot else { return Err("IterFold int acc slot mismatch".into()) };
+                        let init = self.int_(init)?;
+                        let src = self.src(set, false)?;
+                        let body = self.int_(body)?;
+                        Code::I(Box::new(move |fx| {
+                            fx.fr.iv[ai] = init(fx)?;
+                            src.run(fx, bind, &mut |fx| {
+                                fx.fr.iv[ai] = body(fx)?;
+                                Ok(true)
+                            })?;
+                            Ok(fx.fr.iv[ai])
+                        }))
+                    }
+                    Ty::Enc(_) => {
+                        let Slot::W(off, n) = acc_slot else { return Err("IterFold enc acc slot mismatch".into()) };
+                        let (init, _) = self.enc(init)?;
+                        let src = self.src(set, false)?;
+                        let (body, _) = self.enc(body)?;
+                        let out = self.alloc(n);
+                        self.fresh(
+                            Box::new(move |fx| {
+                                let l0 = init.at(fx)?;
+                                fx.copy_to(l0, off, n);
+                                src.run(fx, bind, &mut |fx| {
+                                    let lv = body.at(fx)?;
+                                    fx.copy_to(lv, off, n);
+                                    Ok(true)
+                                })?;
+                                fx.copy_to(Loc::frame(off), out, n);
+                                Ok(Loc::frame(out))
+                            }),
+                            n,
+                            out,
+                        )
+                    }
+                    Ty::Val => return Err("IterFold with boxed accumulator".into()),
+                }
+            }
             ExprKind::UnionFold { bind, set, body } => {
                 let n = self.words(ty)?;
                 let src = self.src(set, false)?;

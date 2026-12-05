@@ -140,6 +140,20 @@ static inline int tlx_smap_insert(uint64_t *out, uint32_t words, const uint64_t 
   memcpy(out + 1 + (pos + 1) * ew, m + 1 + pos * ew, (len - pos) * ew * 8);
   return 1;
 }
+static inline void tlx_smap_del(uint64_t *out, uint32_t words, const uint64_t *m, const uint64_t *k, uint32_t kw, uint32_t rw) {
+  uint32_t ew = kw + rw;
+  uint64_t len = m[0];
+  int found = 0;
+  uint64_t pos = tlx_smap_search(m, k, kw, ew, &found);
+  if (!found) {
+    memcpy(out, m, words * 8);
+    return;
+  }
+  memset(out, 0, words * 8);
+  out[0] = len - 1;
+  memcpy(out + 1, m + 1, pos * ew * 8);
+  memcpy(out + 1 + pos * ew, m + 1 + (pos + 1) * ew, (len - pos - 1) * ew * 8);
+}
 static inline int tlx_smap_add(uint64_t *m, const uint64_t *k, const uint64_t *v, uint32_t kw, uint32_t rw, uint64_t max_card) {
   uint32_t ew = kw + rw;
   uint64_t len = m[0];

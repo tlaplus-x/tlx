@@ -156,3 +156,34 @@ fn combinations() {
     .unwrap();
     assert_eq!(upper, [vec![], vec![0], vec![1], vec![2]]);
 }
+
+#[test]
+fn sorted_map_del_removes_present_and_preserves_absent() {
+    let mut m = [0u64; 7]; // len + 3 entries of (kw=1, rw=1)
+    assert!(sorted_map_add(&mut m, &[10], &[1], 1, 1, 3));
+    assert!(sorted_map_add(&mut m, &[20], &[2], 1, 1, 3));
+    assert!(sorted_map_add(&mut m, &[30], &[3], 1, 1, 3));
+    assert_eq!(m, [3, 10, 1, 20, 2, 30, 3]);
+
+    // Absent key leaves map unchanged.
+    let mut out = [99u64; 7];
+    sorted_map_del(&mut out, &m, &[15], 1, 1);
+    assert_eq!(out, [3, 10, 1, 20, 2, 30, 3]);
+
+    // Delete middle entry.
+    sorted_map_del(&mut out, &m, &[20], 1, 1);
+    assert_eq!(out, [2, 10, 1, 30, 3, 0, 0]);
+
+    // Delete first entry.
+    let mut out2 = [99u64; 7];
+    sorted_map_del(&mut out2, &out, &[10], 1, 1);
+    assert_eq!(out2, [1, 30, 3, 0, 0, 0, 0]);
+
+    // Delete last remaining entry -> empty zero-padded map.
+    sorted_map_del(&mut out, &out2, &[30], 1, 1);
+    assert_eq!(out, [0, 0, 0, 0, 0, 0, 0]);
+
+    // Delete from empty map stays empty.
+    sorted_map_del(&mut out2, &out, &[30], 1, 1);
+    assert_eq!(out2, [0, 0, 0, 0, 0, 0, 0]);
+}

@@ -376,6 +376,13 @@ impl<'a> Check<'a> {
                 let ty = self.source(set)?;
                 self.bind(*bind, ty, |c| c.expect(body, Ty::Int))
             }
+            IterFold { acc, init, bind, set, body } => {
+                require(e.ty != Ty::Val, "IterFold with boxed accumulator")?;
+                require(acc != bind, "IterFold acc and bind temps must be distinct")?;
+                self.expect(init, e.ty)?;
+                let ty = self.source(set)?;
+                self.bind(*acc, e.ty, |c| c.bind(*bind, ty, |c| c.expect(body, e.ty)))
+            }
             UnionFold { bind, set, body } => {
                 // The fold is the word-wise or of the members' encodings: it is
                 // the union of the members only where a set is a bitset of one
@@ -697,6 +704,18 @@ impl<'a> Check<'a> {
                 self.expect(a, e.ty)?;
                 self.expect(b, e.ty)
             }
+            MapDel { base, rank, witness: w } => {
+                self.expr(base)?;
+                same(e.ty, base.ty)?;
+                self.expect(rank, Ty::Int)?;
+                let s = self.shape(base.ty)?;
+                require(crate::types::map_dims(s).is_some(), "dense map del on non-dense map")?;
+                let Shape::Map { witness, .. } = s else {
+                    return Err("map del on non-map".into());
+                };
+                require(w.is_some() == (*witness == tlx_layout::FcnWitness::Dynamic), "map del dynamic witness mismatch")?;
+                require(w.is_none_or(|v| v <= 1), "invalid map del witness value")
+            }
             SortedMapGet { base, key } => {
                 self.expr(base)?;
                 let s = self.shape(base.ty)?;
@@ -729,6 +748,16 @@ impl<'a> Check<'a> {
                 }
                 self.expect(key, self.shape_ty(ks)?)?;
                 self.expect(value, self.shape_ty(range)?)
+            }
+            SortedMapDel { base, key, witness: w } => {
+                self.expr(base)?;
+                same(e.ty, base.ty)?;
+                let s = self.shape(base.ty)?;
+                require(crate::types::sorted_map_dims(s).is_some(), "sorted map del on non-sorted map")?;
+                let Shape::Map { key: ks, witness, .. } = s else { unreachable!() };
+                require(w.is_some() == (*witness == tlx_layout::FcnWitness::Dynamic), "sorted map del dynamic witness mismatch")?;
+                require(w.is_none_or(|v| v <= 1), "invalid sorted map del witness value")?;
+                self.expect(key, self.shape_ty(ks)?)
             }
             SortedMapBuild { bind, set, key, value, witness: w } => {
                 let s = self.shape(e.ty)?;

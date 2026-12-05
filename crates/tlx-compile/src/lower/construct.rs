@@ -51,6 +51,17 @@ impl Lowerer<'_> {
             (H::Builtin { op: B::AtAt, args }, Shape::Fcn { .. }) if !self.ip.is_builtin_overridden(B::AtAt) => {
                 self.fcn_merge_into(&args[0], &args[1], env, st, sid)
             }
+            (H::Builtin { op: op @ (B::SetToBag | B::BagCup | B::BagDiff), args }, Shape::Map { .. })
+                if !self.ip.is_builtin_overridden(*op) =>
+            {
+                self.bag_into(*op, args, env, st, sid)
+            }
+            (H::Builtin { op: B::BagToSet, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::BagToSet) => {
+                self.bag_to_set_into(&args[0], env, st, sid, mode)
+            }
+            (H::Builtin { op: B::FoldBag, args }, _) if !self.ip.is_builtin_overridden(B::FoldBag) => {
+                self.typed_fold_bag(args, env, st, Some(sid))
+            }
             (H::SetMap { expr: f, bounds }, Shape::Set { elem, .. }) => self.set_map_into(f, bounds, elem, env, st, sid),
             (H::Builtin { op: B::Union, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Union) => {
                 self.big_union_into(&args[0], sid, env, st)
@@ -1406,6 +1417,7 @@ pub(super) fn is_constructor(e: &hir::Expr) -> bool {
         H::Let { body, .. } => is_constructor(body),
         // `UNION {f(x) : x \in S}` builds the destination's set directly.
         H::Builtin { op: B::Union, args } => matches!(&*args[0].kind, H::SetMap { .. }),
+        H::Builtin { op: B::SetToBag | B::BagCup | B::BagDiff | B::FoldBag, .. } => true,
         k => matches!(
             k,
             H::Record(_)

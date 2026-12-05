@@ -50,6 +50,7 @@ pub(crate) fn label(e: &Expr) -> String {
         Call { func, .. } => format!("call f{func}"),
         Collect { bind, .. } => format!("collect t{bind}"),
         Fold { product, bind, .. } => format!("{} t{bind}", if *product { "product" } else { "sum" }),
+        IterFold { acc, bind, .. } => format!("iterfold t{acc} t{bind}"),
         UnionFold { bind, .. } => format!("union t{bind}"),
         MapBuild { bind, .. } => format!("mapbuild t{bind}"),
         SortedMapBuild { bind, .. } => format!("smapbuild t{bind}"),

@@ -80,7 +80,7 @@ impl Lowerer<'_> {
 
     /// Empty map encoding of shape `sid`, setting the trailing dynamic witness
     /// word to `1` when `insert_w == Some(1)` (enumerated witness).
-    fn empty_map_enc(&self, sid: ShapeId, insert_w: Option<u64>) -> Expr {
+    pub(super) fn empty_map_enc(&self, sid: ShapeId, insert_w: Option<u64>) -> Expr {
         if insert_w == Some(1) {
             let mut words = vec![0u64; self.words(sid) as usize];
             *words.last_mut().unwrap() = 1;
@@ -143,12 +143,13 @@ impl Lowerer<'_> {
         Some(Expr::new(Ty::Enc(dsid), ExprKind::SortedMapDom(m)))
     }
 
-    /// If `e` is `DOMAIN m` for an enumerated sorted map `m` (either `SortedMapDom(m)`
-    /// or a boxed `ValOp(Domain, [m])` when `m`'s key has a bitset universe), return `m`.
+    /// If `e` is `DOMAIN m` (or `BagToSet(m)`) for an enumerated sorted map `m`
+    /// (either `SortedMapDom(m)` or a boxed `ValOp(Domain | BagToSet, [m])` when
+    /// `m`'s key has a bitset universe), return `m`.
     pub(super) fn peel_sorted_map_domain(&self, e: &Expr) -> Option<Expr> {
         match &*e.kind {
             ExprKind::SortedMapDom(m) => Some(m.clone()),
-            ExprKind::ValOp { op: B::Domain, args } if !self.ip.is_builtin_overridden(B::Domain) && args.len() == 1 => {
+            ExprKind::ValOp { op: op @ (B::Domain | B::BagToSet), args } if !self.ip.is_builtin_overridden(*op) && args.len() == 1 => {
                 let m = match &*args[0].kind {
                     ExprKind::Convert(inner) if args[0].ty == Ty::Val => inner,
                     _ => &args[0],

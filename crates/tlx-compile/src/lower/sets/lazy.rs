@@ -255,6 +255,18 @@ impl Lowerer<'_> {
                 self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
                     && self.expr_free_of_lazy_in(&args[1], &penv, depth - 1, primed, st, at)
             }
+            H::Builtin { op: op @ (B::EmptyBag | B::BagCardinality | B::CopiesIn | B::BagIn | B::IsABag | B::SqSubseteq), .. }
+                if !self.ip.is_builtin_overridden(*op) =>
+            {
+                true
+            }
+            H::Builtin { op: B::SetToBag, args } if !self.ip.is_builtin_overridden(B::SetToBag) && args.len() == 1 => {
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
+            }
+            H::Builtin { op: op @ (B::BagCup | B::BagDiff), args } if !self.ip.is_builtin_overridden(*op) && args.len() == 2 => {
+                self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
+                    && self.expr_free_of_lazy_in(&args[1], &penv, depth - 1, primed, st, at)
+            }
             H::Record(fs) => fs.iter().all(|(_, fe)| self.expr_free_of_lazy_in(fe, &penv, depth - 1, primed, st, at)),
             H::Tuple(es) | H::SetEnum(es) => es.iter().all(|x| self.expr_free_of_lazy_in(x, &penv, depth - 1, primed, st, at)),
             H::Except { base, updates } => {
@@ -493,13 +505,43 @@ impl Lowerer<'_> {
                 self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
                     && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
+            (H::Builtin { op: B::EmptyBag, .. }, Shape::Map { .. } | Shape::Ref(_)) if !self.ip.is_builtin_overridden(B::EmptyBag) => true,
+            (H::Builtin { op: B::SetToBag, args }, Shape::Map { key, .. })
+                if !self.ip.is_builtin_overridden(B::SetToBag) && args.len() == 1 =>
+            {
+                !shape_may_hold_set(key)
+                    || self.preserves_lazy_into_in(
+                        &args[0],
+                        &penv,
+                        &Shape::Set { elem: key.clone(), max_card: usize::MAX },
+                        depth - 1,
+                        expr::SetMode::SetExt,
+                        primed,
+                        st,
+                        at,
+                        seen,
+                    )
+            }
+            (H::Builtin { op: op @ (B::BagCup | B::BagDiff), args }, Shape::Map { .. })
+                if !self.ip.is_builtin_overridden(*op) && args.len() == 2 =>
+            {
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
+            }
+            (H::Builtin { op: B::BagToSet, args }, Shape::Set { elem, .. })
+                if !self.ip.is_builtin_overridden(B::BagToSet) && args.len() == 1 =>
+            {
+                !shape_may_hold_set(elem) || self.expr_free_of_lazy_in(&args[0], &penv, depth - 1, primed, st, at)
+            }
             (H::Record(fs), Shape::Ref(_)) => {
                 fs.iter().all(|(_, fe)| self.preserves_lazy_into_in(fe, &penv, shape, depth - 1, exact, primed, st, at, seen))
             }
             (H::Tuple(es) | H::SetEnum(es), Shape::Ref(_)) => {
                 es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
             }
-            (H::Builtin { op: B::ColonGt | B::AtAt, args }, Shape::Ref(_)) => {
+            (H::Builtin { op: op @ (B::ColonGt | B::AtAt | B::SetToBag | B::BagCup | B::BagDiff), args }, Shape::Ref(_))
+                if !self.ip.is_builtin_overridden(*op) =>
+            {
                 args.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
             }
             (
@@ -537,6 +579,11 @@ impl Lowerer<'_> {
                 },
                 Shape::Ref(_),
             ) => true,
+            (H::Builtin { op: op @ (B::BagCardinality | B::CopiesIn | B::BagIn | B::IsABag | B::SqSubseteq), .. }, Shape::Ref(_))
+                if !self.ip.is_builtin_overridden(*op) =>
+            {
+                true
+            }
             _ => false,
         }
     }

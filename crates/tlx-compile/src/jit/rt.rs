@@ -268,6 +268,29 @@ pub extern "C" fn sorted_map_insert(
     encops::sorted_map_insert(o, src, k, v, kw, rw, max_card as u64, overwrite != 0) as i64
 }
 
+/// `tlx_smap_del(out, nwords, m, key, kw, rw)`.
+pub extern "C" fn sorted_map_del(out: i64, nwords: i64, m: i64, key: i64, kw: i64, rw: i64) -> i64 {
+    let (nw, kw, rw) = (nwords as usize, kw as usize, rw as usize);
+    let copy;
+    // SAFETY: m spans its initialized entries and key spans kw initialized words.
+    // Copy both inputs if out overlaps either before borrowing out mutably.
+    let (src, k) = unsafe {
+        let mv = sorted_map(m, kw, rw);
+        let kv = words(key, kw);
+        if overlap(out, nw, m, mv.len()) || overlap(out, nw, key, kw) {
+            copy = (mv.to_vec(), kv.to_vec());
+            (&copy.0[..], &copy.1[..])
+        } else {
+            (mv, kv)
+        }
+    };
+    // SAFETY: out spans nw exclusive writable words; overlapping inputs were
+    // copied above. Initialize before creating the mutable output slice.
+    let o = unsafe { output_words(out, nw) };
+    encops::sorted_map_del(o, src, k, kw, rw);
+    0
+}
+
 /// `tlx_smap_add(m, key, val, kw, rw, max_card)`: insert or overwrite in place.
 pub extern "C" fn sorted_map_add(m: i64, key: i64, val: i64, kw: i64, rw: i64, max_card: i64) -> i64 {
     let (kw, rw) = (kw as usize, rw as usize);

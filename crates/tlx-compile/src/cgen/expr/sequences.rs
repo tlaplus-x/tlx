@@ -127,6 +127,36 @@ impl CGen<'_> {
                 let lp = self.foreach(*bind, set, &inner, 3, h0, None, None)?;
                 format!("({{ int64_t {r} = {}; {{\n{lp} }} {r}_done: ; {r}; }})", *product as i32)
             }
+            ExprKind::IterFold { acc, init, bind, set, body } => {
+                let at = temp(*acc);
+                match e.ty {
+                    Ty::Bool | Ty::Int => {
+                        let v0 = self.expr(init)?;
+                        let h0 = self.loop_start(set)?;
+                        let b = self.expr(body)?;
+                        let inner = format!("      {at} = {b};\n");
+                        let lp = self.foreach(*bind, set, &inner, 3, h0, None, None)?;
+                        format!("({{ int64_t {at} = {v0}; {{\n{lp} }} {at}; }})")
+                    }
+                    Ty::Enc(sid) => {
+                        let n = self.words(sid);
+                        let buf = self.buf(n);
+                        let v0 = self.expr(init)?;
+                        let h0 = self.loop_start(set)?;
+                        let b = self.expr(body)?;
+                        let k = self.fresh();
+                        let init_copy = if n > 0 { format!("memcpy({buf}, {v0}, {n} * 8); ") } else { format!("(void)({v0}); ") };
+                        let step_copy = if n > 0 {
+                            format!("      {{ const uint64_t *v{k}_ = {b}; if (v{k}_ != {buf}) memcpy({buf}, v{k}_, {n} * 8); }}\n")
+                        } else {
+                            format!("      (void)({b});\n")
+                        };
+                        let lp = self.foreach(*bind, set, &step_copy, 3, h0, None, None)?;
+                        format!("({{ {init_copy}const uint64_t *{at} = {buf}; {{\n{lp} }} (const uint64_t *){buf}; }})")
+                    }
+                    Ty::Val => return no("boxed IterFold"),
+                }
+            }
             ExprKind::UnionFold { bind, set, body } => {
                 let Ty::Enc(sid) = e.ty else { return no("boxed union") };
                 let n = self.words(sid);

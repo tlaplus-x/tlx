@@ -110,6 +110,23 @@ impl CGen<'_> {
                      while (B{k}) {{ uint64_t r{k} = w{k} * 64 + (uint64_t)__builtin_ctzll(B{k}); B{k} &= B{k} - 1; {copy_slot} }} }}{set_w} (const uint64_t *){buf}; }})"
                 )
             }
+            ExprKind::MapDel { base, rank, witness } => {
+                let MapDims { universe: u, bitset_words: bw, slot } = self.map_dims(e.ty)?;
+                let (n, buf) = self.result_buf(e.ty, "boxed map")?;
+                let (b, r) = (self.expr(base)?, self.int_expr(rank)?);
+                let k = self.fresh();
+                let clear_slot = match slot {
+                    SlotLayout::Words(w) => format!("memset({buf} + {bw} + r{k} * {w}, 0, {w} * 8);"),
+                    SlotLayout::Bits(bits) => format!("tlx_sset({buf} + {bw}, {bits}, (uint64_t)r{k}, 0ULL);"),
+                };
+                let set_w = match witness {
+                    Some(wv) => format!(" {buf}[{}] = {wv}ULL;", n - 1),
+                    None => String::new(),
+                };
+                format!(
+                    "({{ const uint64_t *bm{k} = {b}; int64_t r{k} = {r}; memcpy({buf}, bm{k}, {n} * 8); if (tlx_bit({buf}, {bw}, r{k}) && r{k} < {u}) {{ {buf}[r{k} >> 6] &= ~(1ULL << (r{k} & 63)); {clear_slot} }}{set_w} (const uint64_t *){buf}; }})"
+                )
+            }
             ExprKind::SortedMapGet { base, key } => {
                 let d = self.sorted_map_dims(base.ty)?;
                 let (kw, rw, ew) = (d.key_words, d.range_words, d.entry_words());
@@ -165,6 +182,20 @@ impl CGen<'_> {
                         "({{ const uint64_t *bm{k} = {b}; const uint64_t *km{k} = {ke}; memcpy({buf}, bm{k}, {n} * 8); int64_t im{k} = tlx_smap_find({buf}, km{k}, {kw}, {rw}); if (im{k} >= 0) {{ {write_val} }}{miss} (const uint64_t *){buf}; }})"
                     )
                 }
+            }
+            ExprKind::SortedMapDel { base, key, witness } => {
+                let d = self.sorted_map_dims(e.ty)?;
+                let (n, buf) = self.result_buf(e.ty, "boxed map")?;
+                let (kw, rw) = (d.key_words, d.range_words);
+                let (b, ke) = (self.expr(base)?, self.expr(key)?);
+                let k = self.fresh();
+                let set_w = match witness {
+                    Some(wv) => format!(" {buf}[{}] = {wv}ULL;", n - 1),
+                    None => String::new(),
+                };
+                format!(
+                    "({{ const uint64_t *bm{k} = {b}; const uint64_t *km{k} = {ke}; tlx_smap_del({buf}, {n}, bm{k}, km{k}, {kw}, {rw});{set_w} (const uint64_t *){buf}; }})"
+                )
             }
             ExprKind::SortedMapBuild { bind, set, key, value, witness } => {
                 let Ty::Enc(ksid) = key.ty else { return no("boxed map key") };
