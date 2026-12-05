@@ -485,10 +485,13 @@ one line `compile: no JIT and no C compiler (cc not found): checking with the in
 **Modes.** `-tlc` asks for TLC-compatible results: verdicts, violated names, state counts, depth and
 shortest-trace length as TLC's ([compat.md](compat.md) section 0). Without it, the default mode may
 use optimizations TLC does not have; they keep the verdicts sound (a violation is reported exactly
-when one exists, with a genuine counterexample) but may change counts, depth or the counterexample.
-Automatic symmetry applies only within its connected certificate coverage
-([section 6.3](#63-automatic-symmetry-in-the-default-mode)). Every run in the default mode names
-the optimizations it used in an `Optimizations:` line.
+when one exists, with a genuine counterexample, preserving exact 32-bit machine-integer overflow)
+but may change counts, depth or the counterexample. Default mode applies certified automatic
+symmetry ([section 6.3](#63-automatic-symmetry-in-the-default-mode)) and Class-A
+machine-integer-preserving certified state projections and tau-confluence prioritization
+([section 6.4](#64-certified-state-projections--optimize-and-tlx-optimize), disabled with
+`-noproject`). Every run in the default mode names the optimizations it used in an `Optimizations:`
+line.
 
 ---
 
@@ -777,32 +780,45 @@ are marked `symmetry-reduced`. With no certified automatic reduction, it reports
 
 ### 6.4. Certified state projections (`-optimize` and `tlx optimize`)
 
-`tlx check Spec.tla -optimize [-proofdir DIR]` enables rule-based certified state projections for
-safety and deadlock checking:
+In the default mode (without `-tlc` or `-noproject`), safety runs automatically apply Class-A
+machine-integer-preserving certified reductions: `unobserved-state-projection`, merge-witnessed
+`phase-field-projection`, statically `i32`-bounded `threshold-counter-projection`, and
+`tau-confluence-prioritization`. Each composes with automatic symmetry when certified and otherwise
+races against it on a bounded probe so it never displaces a stronger symmetry group. Pass
+`-noproject` to disable automatic default-mode projections while keeping automatic symmetry active.
+
+`tlx check Spec.tla -optimize [-proofdir DIR]` enables the full rule-based certified state
+projection suite for safety and deadlock checking, adding mathematical-integer counter saturation
+and heavier structural rewrite projections:
 
 ```sh
 tlx check Spec.tla -optimize
 tlx check Spec.tla -optimize -proofdir proofs/
 ```
 
-- **Rules applied when certified**: unobserved-variable erasure, relative ages, finite histories,
-  phase-dependent fields, sequence lengths, scalar or fixed-nested ordered allocation with
-  supported immutable-version collection, and threshold-counter saturation. Concrete state values
-  are retained for execution and counterexample traces; certified unobserved-variable erasure,
-  phase-field masking, and threshold-counter saturation can compose with automatic keyed or
-  equivariant symmetry (`ErasedKeyedCertificate`, `ErasedEquivCertificate`, `FieldSymCertificate`,
-  `ThresholdSymCertificate`) over one shared source model.
-- **Lean certificate output**: every `-optimize` run writes standalone `Optimization.lean` under
-  `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
-  `~/.cache/tlx/proofs/<hash>/Optimization.lean`, including a no-pass record when no rule applies)
-  and prints its path without invoking Lean.
-- **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); skipped when the
-  configuration uses temporal properties, `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, declared
-  `VIEW`/`SYMMETRY`, or a constraint/action-property shape the connected `ConstrainedCertificate`
-  cannot lower. State `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and
-  `[][A]_v` action-property conjuncts are accepted when their checks factor through the retained
-  representative. Incompatible with simulation
-  (`-simulate`, `-generate`), `-checksymmetry`, `-coverage`, and checkpoints or `-recover` (exit 2).
+- **Default-mode Class-A rules (machine-integer-preserving)**: unobserved-variable erasure,
+  merge-witnessed phase-dependent field masking, statically `i32`-bounded threshold-counter
+  saturation, and well-founded tau-confluence action prioritization (unconstrained safety).
+- **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
+  may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
+  finite histories, sequence lengths, and scalar or fixed-nested ordered allocation with supported
+  immutable-version collection. Concrete state values are retained for execution and counterexample
+  traces; certified unobserved-variable erasure, phase-field masking, and threshold-counter
+  saturation can compose with automatic keyed or equivariant symmetry (`ErasedKeyedCertificate`,
+  `ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared source
+  model.
+- **Lean certificate output**: every applied certified projection (default mode or `-optimize`) and
+  every `-optimize` run (including a no-pass record when no rule applies) writes standalone
+  `Optimization.lean` under `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
+  `~/.cache/tlx/proofs/<hash>/Optimization.lean`) and prints its path without invoking Lean.
+- **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); automatic
+  default-mode projections are disabled by `-noproject`; skipped when the configuration uses
+  temporal properties, `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, declared `VIEW`/`SYMMETRY`, or a
+  constraint/action-property shape the connected `ConstrainedCertificate` cannot lower. State
+  `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and `[][A]_v`
+  action-property conjuncts are accepted when their checks factor through the retained
+  representative. Explicit `-optimize` is incompatible with simulation (`-simulate`, `-generate`),
+  `-checksymmetry`, `-coverage`, and checkpoints or `-recover` (exit 2).
 
 To export a standalone finite TLA+ abstraction without running model checking, use `tlx optimize`:
 
@@ -1276,7 +1292,7 @@ Command-line options are not part of the compatibility contract, but tlx follows
 | `-DTLA-Library` | `-I dir` or `TLX_PATH` |
 
 tlx-only options: `-I`, `-progress`, `-compile`, `-interp`, `-tlc`, `-optimize`, `-proofdir`,
-`-noautosymmetry`, `-checksymmetry`, `-suggest`, `-symmetrystates`, `-symmetrydepth`,
+`-noautosymmetry`, `-noproject`, `-checksymmetry`, `-suggest`, `-symmetrystates`, `-symmetrydepth`,
 `-symmetryperms`, `-symmetryedges`, `-maxmem`, `-spill`, `-maxdisk`, `-stats`. The
 full matrix is [features.md](features.md) section 1; the contract, the intentional differences
 (random numbers D-4, several workers D-3, liveness counterexamples under VIEW D-10, `-coverage`

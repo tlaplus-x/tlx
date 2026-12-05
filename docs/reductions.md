@@ -42,9 +42,14 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
 
 ### 1.3 Classes
 
-- **Class A, default-eligible.** Sound, exhaustive, and proven to apply with a connected Lean
-  certificate. Certified automatic symmetry is enabled in the default mode and has an explicit off
-  switch (`-noautosymmetry`) for diagnosis.
+- **Class A, default-eligible.** Sound, exhaustive, machine-integer-preserving, and proven to
+  apply with a connected Lean certificate. Certified automatic symmetry (`-noautosymmetry`) and
+  Class-A state reductions (`unobserved-state-projection`, merge-witnessed `phase-field-projection`,
+  statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`,
+  disabled independently with `-noproject`) are enabled in the default mode; projections compose
+  with automatic symmetry when certified and otherwise race against it on a bounded probe so they
+  never displace a stronger certified symmetry. Mathematical-integer overflow-eliminating reductions
+  and heavier structural projections remain opt-in under `-optimize`.
 - **Class B, explicit.** Gives up exhaustiveness, or rests on an unproven assumption. It needs a
   flag that names what is given up, and a "no violation found" result is labelled incomplete. No
   class B technique is implemented, so no such flag exists today (§5).
@@ -317,8 +322,9 @@ Searching the CLI option table and the tree for the spellings of the rest of the
 them: `-nosleep`, `-nopor`, `-maxlevel`, `-swarm`, `-bitstate`, `-recheck` and `-symmetry trust` are
 not options (an unknown option is rejected with exit 2), and there is no sleep set, general
 partial-order reduction, bounded search, swarm mode, bitstate storage or incremental re-check in any
-crate. (Opt-in `-optimize` includes Lean-certified well-founded tau-confluence action prioritization
-for unconstrained safety via `ConfluenceCertificate.lean`; see
+crate. (Default mode and `-optimize` include Lean-certified well-founded tau-confluence action
+prioritization for unconstrained safety via `ConfluenceCertificate.lean`, disabled by `-noproject`
+or `-tlc`; see
 [optimization.md](optimization.md#well-founded-tau-confluence-action-prioritization).) The
 incomplete-search exit code 4 that a class B technique would use is likewise a proposal: it is unused
 by TLC and by tlx, and no code produces it. Sleep sets, partial-order reduction and bounded search

@@ -45,9 +45,13 @@ fn spec_dir(tag: &str, src: &str) -> tlx_testkit::TempDir {
     tlx_testkit::TempDir::with_spec(tag, src, CFG)
 }
 
+/// Run `Archive.tla` with `-noproject`: these synthetic layout-closure specs
+/// intentionally omit invariants (`CHECK_DEADLOCK FALSE`), so default-mode
+/// `unobserved-state-projection` would legitimately collapse their state space
+/// before reaching the target layout shapes and misses.
 fn run(dir: &Path, tier: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let mut cmd = tlx_testkit::tlx_default!();
-    cmd.check("Archive.tla").args(["-config", "Archive.cfg", "-workers", "1"]).args(tier).dir(dir);
+    cmd.check("Archive.tla").args(["-config", "Archive.cfg", "-workers", "1", "-noproject"]).args(tier).dir(dir);
     let out = cmd.envs(env.iter().copied()).run();
     (out.code, out.text())
 }
@@ -327,12 +331,10 @@ Next == /\ n < 1000
     let dir = spec_dir("store-budget", src);
     for paranoid in ["0", "1"] {
         let mut cmd = tlx_testkit::tlx_default!();
-        cmd.check("Archive.tla").args(["-config", "Archive.cfg", "-workers", "1", "-compile", "-stats", "-maxmem", "4M"]).dir(&dir).envs([
-            ("TLX_VALUE_STORE", "all"),
-            ("TLX_PRERUN", "1"),
-            ("TLX_PRERUN_REUSE", "0"),
-            ("TLX_PARANOID", paranoid),
-        ]);
+        cmd.check("Archive.tla")
+            .args(["-config", "Archive.cfg", "-workers", "1", "-noproject", "-compile", "-stats", "-maxmem", "4M"])
+            .dir(&dir)
+            .envs([("TLX_VALUE_STORE", "all"), ("TLX_PRERUN", "1"), ("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", paranoid)]);
         let out = cmd.run();
         let text = out.text();
         assert_ne!(out.code, 0, "paranoid={paranoid}: expected budget stop: {text}");

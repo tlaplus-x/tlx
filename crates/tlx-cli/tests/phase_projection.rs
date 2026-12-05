@@ -21,7 +21,7 @@ const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 fn certified_phase_projection_reduces_states_in_every_tier() {
     let dir = tlx_testkit::TempDir::with_spec("phase-projection", SPEC, CFG);
     for (tier, args, env) in tlx_testkit::cli::TIERS {
-        for (flags, count) in [(vec![], 4), (vec!["-optimize"], 3), (vec!["-optimize", "-tlc"], 4)] {
+        for (flags, count) in [(vec!["-noproject"], 4), (vec![], 3), (vec!["-optimize"], 3), (vec!["-optimize", "-tlc"], 4)] {
             let run = tlx_testkit::tlx_default!()
                 .check("Phase.tla")
                 .args(args)
@@ -56,11 +56,15 @@ fn certified_map_field_projection_reduces_each_entry() {
             );
         let dir = tlx_testkit::TempDir::with_spec(&format!("phase-map-{label}"), &spec, CFG);
         for (tier, args, env) in tlx_testkit::cli::TIERS {
-            for optimize in [false, true] {
+            for (flags, expected) in [
+                (vec!["-noproject"], "16 distinct states found"),
+                (vec![], "9 distinct states found"),
+                (vec!["-optimize"], "9 distinct states found"),
+            ] {
                 let run = tlx_testkit::tlx_default!()
                     .check("Phase.tla")
                     .args(args)
-                    .args(if optimize { vec!["-optimize"] } else { vec![] })
+                    .args(flags)
                     .arg("-noautosymmetry")
                     .envs(env.iter().copied())
                     .env("TLX_PARANOID", "1")
@@ -69,11 +73,7 @@ fn certified_map_field_projection_reduces_each_entry() {
                     .timeout(Duration::from_secs(60))
                     .run();
                 assert_eq!(run.code, 0, "{label}/{tier}: {}", run.text());
-                assert!(
-                    run.stdout.contains(if optimize { "9 distinct states found" } else { "16 distinct states found" }),
-                    "{label}/{tier}: {}",
-                    run.text()
-                );
+                assert!(run.stdout.contains(expected), "{label}/{tier}: {}", run.text());
             }
         }
     }
@@ -111,7 +111,7 @@ fn certified_model_value_phases_erase_dead_sequence_contents() {
     let cfg = format!("{CFG}CONSTANTS Idle = Idle Busy = Busy\n");
     let dir = tlx_testkit::TempDir::with_spec("phase-model-values", &spec, &cfg);
     for (tier, args, env) in tlx_testkit::cli::TIERS {
-        for (flags, count) in [(vec![], 4), (vec!["-optimize"], 3), (vec!["-optimize", "-tlc"], 4)] {
+        for (flags, count) in [(vec!["-noproject"], 4), (vec![], 3), (vec!["-optimize"], 3), (vec!["-optimize", "-tlc"], 4)] {
             let run = tlx_testkit::tlx_default!()
                 .check("Phase.tla")
                 .args(args)
@@ -151,7 +151,8 @@ fn declared_symmetry_stays_separate_while_automatic_symmetry_composes() {
             // leaves three local states (9 concrete projected states) and
             // six multisets of two actors when composed with automatic symmetry.
             for (flags, count, expect_composed) in [
-                (vec![], 10, false),
+                (vec!["-noproject"], 10, false),
+                (vec![], if declared { 10 } else { 6 }, !declared),
                 (vec!["-optimize"], if declared { 10 } else { 6 }, !declared),
                 (vec!["-optimize", "-noautosymmetry"], if declared { 10 } else { 9 }, false),
                 (vec!["-optimize", "-tlc"], if declared { 10 } else { 16 }, false),
@@ -340,7 +341,7 @@ Inv == r \in [{1, 2} -> [mode: {"idle", "busy"}, data: {0, 1}]]
 "#;
     let dir = tlx_testkit::TempDir::with_spec("phase-whole-map", whole_map, CFG);
     for (tier, args, env) in ALL_FOUR_TIERS {
-        for (flags, count) in [(vec![], 16), (vec!["-optimize"], 9), (vec!["-optimize", "-tlc"], 16)] {
+        for (flags, count) in [(vec!["-noproject"], 16), (vec![], 9), (vec!["-optimize"], 9), (vec!["-optimize", "-tlc"], 16)] {
             let run = tlx_testkit::tlx_default!()
                 .check("WholeMap.tla")
                 .args(args)
@@ -385,7 +386,7 @@ Inv == /\ pc \in [{1, 2} -> {"idle", "busy"}]
         let base = tlx_testkit::tlx_default!()
             .check("ParallelMaps.tla")
             .args(args)
-            .args(["-workers", "1", "-noautosymmetry"])
+            .args(["-workers", "1", "-noautosymmetry", "-noproject"])
             .envs(env.iter().copied())
             .env("TLX_PARANOID", "1")
             .dir(&dir)
@@ -654,7 +655,7 @@ Inv == /\ pc \in [Actors -> {"idle", "busy"}]
         let base = tlx_testkit::tlx_default!()
             .check("ParallelSym.tla")
             .args(args)
-            .args(["-workers", "1"])
+            .args(["-workers", "1", "-noproject"])
             .envs(env.iter().copied())
             .env("TLX_PARANOID", "1")
             .env("TLX_SYMMETRY_PARANOID", "1")
@@ -732,7 +733,7 @@ Inv == /\ boot \in 0..8
         let base = tlx_testkit::tlx_default!()
             .check("ParallelStartupSym.tla")
             .args(args)
-            .args(["-workers", "1"])
+            .args(["-workers", "1", "-noproject"])
             .envs(env.iter().copied())
             .env("TLX_PARANOID", "1")
             .env("TLX_SYMMETRY_PARANOID", "1")

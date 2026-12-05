@@ -240,6 +240,7 @@ const ACCEPTED_CHECK_OPTIONS: &[&str] = &[
     "-metadir",
     "-noGenerateSpecTE",
     "-noautosymmetry",
+    "-noproject",
     "-nowarning",
     "-optimize",
     "-postCondition",

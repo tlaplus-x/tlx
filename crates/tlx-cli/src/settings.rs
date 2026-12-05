@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use tlx_base::knobs;
 
 /// The first line of the usage message.
-pub const USAGE: &str = "usage: tlx check Spec.tla [-config Spec.cfg] [-workers N|auto] [-deadlock] [-continue] [-I dir]... [-inv EXPR]... [-invlevel N]... [-postCondition MOD!OPER]... [-progress] [-tool] [-nowarning] [-compile|-interp] [-tlc] [-optimize] [-proofdir DIR] [-noautosymmetry] [-checksymmetry [-suggest]] [-symmetrystates N] [-symmetrydepth D] [-symmetryperms N] [-symmetryedges N] [-maxSetSize N] [-maxmem MiB|fraction] [-spill auto|off|always] [-metadir DIR] [-maxdisk MiB] [-checkpoint MIN] [-recover DIR] [-fpmem MiB|fraction] [-fpbits N] [-simulate|-generate [num=N]] [-depth N] [-seed N] [-dump [dot[,actionlabels][,colorize]] file] [-dumpTrace json|tla file]... [-view] [-difftrace] [-coverage N] [-stats [json[=FILE]]]";
+pub const USAGE: &str = "usage: tlx check Spec.tla [-config Spec.cfg] [-workers N|auto] [-deadlock] [-continue] [-I dir]... [-inv EXPR]... [-invlevel N]... [-postCondition MOD!OPER]... [-progress] [-tool] [-nowarning] [-compile|-interp] [-tlc] [-optimize] [-proofdir DIR] [-noautosymmetry] [-noproject] [-checksymmetry [-suggest]] [-symmetrystates N] [-symmetrydepth D] [-symmetryperms N] [-symmetryedges N] [-maxSetSize N] [-maxmem MiB|fraction] [-spill auto|off|always] [-metadir DIR] [-maxdisk MiB] [-checkpoint MIN] [-recover DIR] [-fpmem MiB|fraction] [-fpbits N] [-simulate|-generate [num=N]] [-depth N] [-seed N] [-dump [dot[,actionlabels][,colorize]] file] [-dumpTrace json|tla file]... [-view] [-difftrace] [-coverage N] [-stats [json[=FILE]]]";
 
 /// `tlx check -h`.
 const HELP_OPTIONS: &str = "\
@@ -137,17 +137,20 @@ tlx options:
   -tlc                 TLC-compatible results: verdicts, violated names,
                        state counts, depth and shortest-trace length as
                        TLC's (docs/compat.md). The default mode may use
-                       optimizations TLC does not have (it reports a
-                       violation exactly when there is one, with a genuine
-                       counterexample, but counts may differ): it applies
-                       a symmetry of sets of model values that tlx proves
-                       (safety checks only; the Optimizations line names
-                       it)
-  -optimize            apply proven state reductions; emit Lean, never run it (disabled by -tlc)
+                       sound Lean-certified reductions (automatic symmetry
+                       and machine-integer-preserving Class-A projections
+                       and tau-confluence prioritization; safety checks
+                       only, named on the Optimizations line)
+  -optimize            apply the full certified state-projection suite,
+                       including mathematical-integer reductions; emit Lean,
+                       never run it (disabled by -tlc)
   -proofdir DIR        directory for generated Lean certificates (default:
                        ~/.cache/tlx/proofs, or $TLX_CACHE/proofs; TLX_PROOF_DIR
                        is a synonym)
   -noautosymmetry      apply no symmetry tlx proves (default mode)
+  -noproject           disable automatic default-mode state projections and
+                       tau-confluence prioritization (keeps automatic
+                       symmetry active; explicit -optimize still opts in)
   -stats [json[=FILE]] report where the time and work went (phases, search
                        work, worker utilization, native/IR/interpreter runs
                        per action and predicate) on stderr when tlx exits;

@@ -19,11 +19,17 @@ space and equivalent counterexamples. Command line and output format are outside
   counterexamples (a violation is reported exactly when one exists, with a genuine counterexample);
   counts, depth and which counterexample may then differ. Automatic reductions require connected
   generated Lean certificates: default-mode checking applies certified automatic symmetry
-  ([usage.md](usage.md) section 6.3), and `-optimize` adds certified state projections; active
-  reductions are named in an `Optimizations:` line. The parity tests run with `-tlc`; the
+  ([usage.md](usage.md) section 6.3) and Class-A machine-integer-preserving certified reductions
+  (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, statically `i32`-bounded
+  `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by `-noproject`),
+  while `-optimize` adds mathematical-integer counter saturation and the heavier structural
+  projections (`relative-age-projection`, `history-summary-projection`,
+  `ordered-allocation-projection`, `sequence-length-projection`); active reductions are named in an
+  `Optimizations:` line. The parity tests run with `-tlc`; the
   default mode is compared with TLC by verdict (`--default-mode` of spectest and difftest).
   Explicit `-optimize` additionally permits proved reductions over mathematical integers to
-  eliminate eventual machine-integer overflow. This exception is scoped below; `-tlc` disables it.
+  eliminate eventual machine-integer overflow. This exception is scoped below; default mode without
+  `-optimize` and `-tlc` both preserve exact 32-bit machine-integer overflow verdicts.
 - **Must match**: sections 0 and 1. A difference is a bug and fails the tests (unless it is a
   documented difference D-n, marked `xfail` in the test).
 - **Outside the contract**: section 2. tlx keeps its current output format (its own test scripts parse

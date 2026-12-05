@@ -188,8 +188,8 @@ fn projection_merges_states_in_every_tier_and_tlc_bypasses_it() {
     for cfg in [CFG.to_string(), CFG.replace("INIT Init\nNEXT Next", "SPECIFICATION Spec")] {
         dir.write("Counter.cfg", &cfg);
         for (tier, args, env) in tlx_testkit::cli::TIERS {
-            for flags in [vec![], vec!["-optimize"], vec!["-tlc", "-optimize"], vec!["-optimize", "-tlc"]] {
-                let reduced = flags == ["-optimize"];
+            for flags in [vec!["-noproject"], vec![], vec!["-optimize"], vec!["-tlc", "-optimize"], vec!["-optimize", "-tlc"]] {
+                let reduced = flags.is_empty() || flags == ["-optimize"];
                 let run = tlx_testkit::tlx_default!()
                     .check("Counter.tla")
                     .args(args)
@@ -306,11 +306,15 @@ Inv == x \in {0, 1}
 "#;
     let dir = tlx_testkit::TempDir::with_spec("projection-cycle", spec, CFG);
     for (tier, args, env) in tlx_testkit::cli::TIERS {
-        for optimize in [false, true] {
+        for (flags, expected) in [
+            (vec!["-noproject"], "4 distinct states found"),
+            (vec![], "2 distinct states found"),
+            (vec!["-optimize"], "2 distinct states found"),
+        ] {
             let run = tlx_testkit::tlx_default!()
                 .check("Counter.tla")
                 .args(args)
-                .args(if optimize { vec!["-optimize"] } else { vec![] })
+                .args(flags)
                 .arg("-noautosymmetry")
                 .envs(env.iter().copied())
                 .env("TLX_PARANOID", "1")
@@ -318,11 +322,7 @@ Inv == x \in {0, 1}
                 .timeout(Duration::from_secs(60))
                 .run();
             assert_eq!(run.code, 0, "{tier}: {}", run.text());
-            assert!(
-                run.stdout.contains(if optimize { "2 distinct states found" } else { "4 distinct states found" }),
-                "{tier}: {}",
-                run.text()
-            );
+            assert!(run.stdout.contains(expected), "{tier}: {}", run.text());
         }
     }
 }

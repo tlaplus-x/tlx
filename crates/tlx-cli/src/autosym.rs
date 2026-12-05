@@ -35,7 +35,7 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
     }
     let forced_env = tlx_base::knobs::Env::process().string_or_default("TLX_AUTOSYM_FORCE");
     let forced: Vec<String> = forced_env.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect();
-    let opts = ReductionOptions { tlc: a.tlc, noautosymmetry: a.noautosymmetry, optimize: a.optimize, forced };
+    let opts = ReductionOptions { tlc: a.tlc, noautosymmetry: a.noautosymmetry, noproject: a.noproject, optimize: a.optimize, forced };
 
     let outcome = match autosym::apply_reductions(model, &opts) {
         Ok(outcome) => outcome,

@@ -61,6 +61,9 @@ pub(crate) struct Args {
     pub(crate) proofdir: Option<PathBuf>,
     /// `-noautosymmetry`: the default mode applies no symmetry of its own.
     pub(crate) noautosymmetry: bool,
+    /// `-noproject`: disable automatic default-mode state projections and
+    /// tau-confluence prioritization (while keeping automatic symmetry active).
+    pub(crate) noproject: bool,
     pub(crate) checksymmetry: bool,
     /// `-checksymmetry -suggest`: check the candidate sets of model values
     /// instead of the declared SYMMETRY.
@@ -308,6 +311,7 @@ pub(crate) fn parse_args() -> Args {
         optimize: false,
         proofdir: None,
         noautosymmetry: false,
+        noproject: false,
         checksymmetry: false,
         suggest: false,
         symmetry: Default::default(),
@@ -372,6 +376,7 @@ pub(crate) fn parse_args() -> Args {
             "-optimize" => a.optimize = true,
             "-proofdir" => a.proofdir = Some(opt_value(&x, it.next(), |v| Some(PathBuf::from(v)))),
             "-noautosymmetry" => a.noautosymmetry = true,
+            "-noproject" => a.noproject = true,
             "-checksymmetry" => a.checksymmetry = true,
             "-suggest" => a.suggest = true,
             "-symmetrystates" => a.symmetry.states = opt_value(&x, it.next(), |v| v.parse().ok().filter(|n| *n > 0)),

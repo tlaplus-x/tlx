@@ -53,13 +53,27 @@ fn scalar_threshold_projection_reduces_in_all_tiers_and_respects_tlc() {
         let baseline = tlx_testkit::tlx_default!()
             .check("ThresholdScalar.tla")
             .args(args)
-            .arg("-noautosymmetry")
+            .args(["-noautosymmetry", "-noproject"])
             .envs(env.iter().copied())
             .env("TLX_PARANOID", "1")
             .dir(&dir)
             .timeout(Duration::from_secs(60))
             .run();
         assert_eq!(baseline.code, 0, "{tier} baseline: {}", baseline.text());
+
+        let default_mode = tlx_testkit::tlx_default!()
+            .check("ThresholdScalar.tla")
+            .args(args)
+            .arg("-noautosymmetry")
+            .envs(env.iter().copied())
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(default_mode.code, 0, "{tier} default: {}", default_mode.text());
+        assert!(default_mode.stdout.contains("threshold-counter-projection"), "{tier}: {}", default_mode.text());
+        assert!(!default_mode.stdout.contains("mathematical counter arithmetic"), "{tier}: {}", default_mode.text());
+        assert!(default_mode.stdout.contains("6 distinct states found"), "{tier}: {}", default_mode.text());
 
         let reduced = tlx_testkit::tlx_default!()
             .check("ThresholdScalar.tla")
