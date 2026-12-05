@@ -60,7 +60,12 @@ pub(super) fn extract_finite_lit_domain(s: &Shape) -> Option<BTreeSet<LitVal>> {
     }
 }
 
-fn narrow_lit_set_from_guards(checker: &TotalityChecker<'_>, place: &Expr, base: &BTreeSet<LitVal>, guards: &[Expr]) -> BTreeSet<LitVal> {
+pub(super) fn narrow_lit_set_from_guards(
+    checker: &TotalityChecker<'_>,
+    place: &Expr,
+    base: &BTreeSet<LitVal>,
+    guards: &[Expr],
+) -> BTreeSet<LitVal> {
     let mut cur = base.clone();
     for g in guards {
         narrow_lit_set_from_expr(checker, place, g, true, &mut cur);
@@ -141,7 +146,7 @@ fn narrow_lit_set_from_expr(checker: &TotalityChecker<'_>, place: &Expr, g: &Exp
 
 /// Collect possible literal post-values of a DAG slot RHS; returns `false` if unrecognized.
 /// `may_be_unchanged` signals that a branch leaves the slot unchanged (adds no transition edge).
-fn collect_dag_rhs_lits(
+pub(super) fn collect_dag_rhs_lits(
     checker: &TotalityChecker<'_>,
     guards: &[Expr],
     e: &Expr,

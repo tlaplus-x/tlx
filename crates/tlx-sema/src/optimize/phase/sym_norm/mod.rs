@@ -18,6 +18,7 @@
 //! All modes enforce `Enumerator::target` / `Enumerator::unchanged` assignment
 //! preservation via [`block_non_target`] and [`block_unchanged_tuple`].
 
+mod enabled;
 mod folds;
 mod helpers;
 mod rec;
@@ -120,10 +121,24 @@ impl<'a> SymNormalizer<'a> {
         }
     }
 
-    /// Normalize a root expression. Returns `None` on unsupported constructs or
-    /// budget/depth exhaustion.
+    /// Normalize a root expression without eliminating `ENABLED` (safe for `Init`
+    /// and constant contexts where no complete current state `s0` is guaranteed).
+    /// Returns `None` on unsupported constructs or budget/depth exhaustion.
     pub fn normalize(&mut self, e: &Expr) -> Option<Expr> {
         self.expand(e, &HashMap::new(), &HashMap::new(), None, None, 0)
+    }
+
+    /// Normalize a root expression evaluated against a complete current state `s0`
+    /// (`Next`, invariants, state/action constraints, init/action properties).
+    /// After full operator/`LET`/`LAMBDA` expansion, eliminates deterministic
+    /// `ENABLED A` nodes occurring outside primed/subscript/composed contexts.
+    pub(in crate::optimize::phase) fn normalize_with_current_state(&mut self, e: &Expr) -> Option<Expr> {
+        let expanded = self.expand(e, &HashMap::new(), &HashMap::new(), None, None, 0)?;
+        if matches!(self.mode, NormMode::Equiv | NormMode::Choose) {
+            Some(enabled::eliminate_deterministic_enabled(&expanded))
+        } else {
+            Some(expanded)
+        }
     }
 
     pub(in crate::optimize::phase) fn attach_const_subst(&self, cert: super::OpenCert) -> Option<String> {
@@ -393,11 +408,7 @@ impl<'a> SymNormalizer<'a> {
                 return self.apply_builtin(*op, args, env, op_env, cur_except, lex_at, e.span, depth);
             }
             ExprKind::Builtin { op: B::Enabled, args } => {
-                let prev = self.in_enabled;
-                self.in_enabled = true;
-                let expanded = args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>();
-                self.in_enabled = prev;
-                ExprKind::Builtin { op: B::Enabled, args: expanded? }
+                return self.expand_enabled(args, env, op_env, cur_except, lex_at, e.span, depth);
             }
             ExprKind::OpArg(_) | ExprKind::Lambda { .. } | ExprKind::QuantUnbounded { .. } | ExprKind::TemporalQuant { .. } => {
                 return None;
@@ -715,13 +726,30 @@ impl<'a> SymNormalizer<'a> {
                 _ => {}
             }
         }
-        let prev = self.in_enabled;
         if op == B::Enabled {
-            self.in_enabled = true;
+            return self.expand_enabled(args, env, op_env, cur_except, lex_at, span, depth);
         }
         let expanded: Option<Vec<_>> = args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect();
-        self.in_enabled = prev;
         Some(Expr::new(ExprKind::Builtin { op, args: expanded? }, span))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_enabled(
+        &mut self,
+        args: &[Expr],
+        env: &EnvMap,
+        op_env: &HashMap<LocalId, OpBinding>,
+        cur_except: Option<usize>,
+        lex_at: Option<usize>,
+        span: Span,
+        depth: usize,
+    ) -> Option<Expr> {
+        let prev = self.in_enabled;
+        self.in_enabled = true;
+        let expanded: Option<Vec<_>> = args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect();
+        self.in_enabled = prev;
+        let expanded = expanded?;
+        Some(Expr::new(ExprKind::Builtin { op: B::Enabled, args: expanded }, span))
     }
 
     #[allow(clippy::too_many_arguments)]

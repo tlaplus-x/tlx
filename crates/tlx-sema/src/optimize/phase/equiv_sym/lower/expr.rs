@@ -44,7 +44,11 @@ impl LowerCtx<'_> {
         if let Some(s) = self.lower_expr_rec_inner(e, allow_prime, in_prime) {
             return Some(s);
         }
-        self.try_lower_subgroup_const(e, false)
+        if self.subgroup_generators.is_some() {
+            self.try_lower_subgroup_const(e, false)
+        } else {
+            self.try_lower_key_free_const(e)
+        }
     }
 
     fn lower_expr_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {

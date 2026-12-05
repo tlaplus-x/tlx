@@ -294,24 +294,51 @@ fn extract_seq_len_offset_rec(checker: &TotalityChecker<'_>, e: &Expr, depth: us
     }
 }
 
-fn negate_cmp(op: B) -> B {
+pub(in crate::optimize::phase::sym_totality) fn negate_cmp(op: B) -> B {
     match op {
         B::Lt => B::Ge,
         B::Le => B::Gt,
         B::Gt => B::Le,
         B::Ge => B::Lt,
-        _ => unreachable!(),
+        B::Eq => B::Neq,
+        B::Neq => B::Eq,
+        other => other,
     }
 }
 
-fn flip_cmp(op: B) -> B {
+pub(in crate::optimize::phase::sym_totality) fn flip_cmp(op: B) -> B {
     match op {
         B::Lt => B::Gt,
         B::Le => B::Ge,
         B::Gt => B::Lt,
         B::Ge => B::Le,
-        _ => unreachable!(),
+        other => other,
     }
+}
+
+/// Restrict a closed `i32` interval `(lo, hi)` by `x <op> k`.
+/// Returns `None` iff no `i32` value in `[lo, hi]` satisfies `x <op> k`.
+pub(in crate::optimize::phase::sym_totality) fn restrict_int_interval((mut lo, mut hi): (i32, i32), op: B, k: i32) -> Option<(i32, i32)> {
+    match op {
+        B::Lt => hi = hi.min(k.checked_sub(1)?),
+        B::Le => hi = hi.min(k),
+        B::Gt => lo = lo.max(k.checked_add(1)?),
+        B::Ge => lo = lo.max(k),
+        B::Eq => {
+            lo = lo.max(k);
+            hi = hi.min(k);
+        }
+        B::Neq => {
+            if lo == k {
+                lo = lo.checked_add(1)?;
+            }
+            if hi == k {
+                hi = hi.checked_sub(1)?;
+            }
+        }
+        _ => return Some((lo, hi)),
+    }
+    (lo <= hi).then_some((lo, hi))
 }
 
 fn append_set_residuals(origin: &mut DomOrigin, extra: &Expr) -> bool {
@@ -582,6 +609,9 @@ impl<'a> TotalityChecker<'a> {
                     self.apply_fact_with_vars(item, false, in_prime, vars, env);
                 }
             }
+            ExprKind::Field { record, field } => {
+                self.narrow_bool_tag_field(record, field, positive, in_prime, vars, env);
+            }
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
                 self.apply_fact_with_vars(&args[0], positive, in_prime, vars, env);
             }
@@ -697,6 +727,16 @@ impl<'a> TotalityChecker<'a> {
                 env.unreachable = true;
             }
             self.write_place(elem_expr, in_prime, vars, narrowed, origin, env);
+        } else if !matches!(elem, Shape::Top | Shape::Bottom) {
+            let mut steps = 2000;
+            let cur = self.infer_expr(elem_expr, in_prime, vars, env, &mut steps);
+            let narrowed = narrow_shape(&cur, &elem);
+            if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
+                env.unreachable = true;
+            }
+            if narrowed != cur {
+                env.expr_overrides.push((elem_expr.clone(), in_prime, narrowed));
+            }
         }
     }
 
@@ -721,6 +761,9 @@ impl<'a> TotalityChecker<'a> {
         // Sound tagged-record union narrowing: `m.field = lit` or `m.field /= lit`
         // filters variants of a `Shape::Union` of `Shape::Record`s held in `m`.
         if let ExprKind::Field { record, field } = &*place.kind {
+            if let ExprKind::Bool(b) = &*other.kind {
+                self.narrow_bool_tag_field(record, field, if eq { *b } else { !*b }, in_prime, vars, env);
+            }
             if let Some(cur) = self.read_place(record, in_prime, vars, env) {
                 let mut steps = 2000;
                 let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
@@ -835,6 +878,38 @@ impl<'a> TotalityChecker<'a> {
         }
     }
 
+    fn narrow_bool_tag_field(
+        &self,
+        record: &Expr,
+        field: &std::sync::Arc<str>,
+        positive: bool,
+        in_prime: bool,
+        vars: &[Shape],
+        env: &mut CheckEnv,
+    ) {
+        if in_prime {
+            return;
+        }
+        let var = match &*record.kind {
+            ExprKind::Var(v) if matches!(vars.get(v.idx()), Some(Shape::Record(_))) => Some(*v),
+            ExprKind::FnApp { func, .. } => match &*func.kind {
+                ExprKind::Var(v) if matches!(vars.get(v.idx()), Some(Shape::Func { .. })) => Some(*v),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(v) = var else { return };
+        let Some((when_false, when_true)) = self.bool_tags.get(&(v, field.clone())) else { return };
+        let target = if positive { when_true } else { when_false };
+        if let Some(cur) = self.read_place(record, in_prime, vars, env) {
+            let narrowed = narrow_shape(&cur, target);
+            if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
+                env.unreachable = true;
+            }
+            self.write_place(record, in_prime, vars, narrowed, None, env);
+        }
+    }
+
     fn narrow_non_place_eq(&self, place: &Expr, other: &Expr, eq: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
         if matches!(&*place.kind, ExprKind::FnApp { .. }) {
             let mut steps = 2000;
@@ -898,32 +973,26 @@ impl<'a> TotalityChecker<'a> {
         }
         let Some(Shape::Int(bounds)) = self.read_place(place, in_prime, vars, env) else {
             let mut steps = 2000;
-            if let Shape::Int(Some((lo, hi))) = self.infer_expr(place, in_prime, vars, env, &mut steps) {
-                let (nlo, nhi) = match op {
-                    B::Lt => (lo, hi.min(k.saturating_sub(1))),
-                    B::Le => (lo, hi.min(k)),
-                    B::Gt => (lo.max(k.saturating_add(1)), hi),
-                    B::Ge => (lo.max(k), hi),
-                    _ => return,
-                };
-                if nlo > nhi {
+            if let Shape::Int(Some(b)) = self.infer_expr(place, in_prime, vars, env, &mut steps) {
+                if restrict_int_interval(b, op, k).is_none() {
                     env.unreachable = true;
                 }
             }
             return;
         };
-        let (lo, hi) = bounds.unwrap_or((i32::MIN, i32::MAX));
-        let (nlo, nhi) = match op {
-            B::Lt => (lo, hi.min(k.saturating_sub(1))),
-            B::Le => (lo, hi.min(k)),
-            B::Gt => (lo.max(k.saturating_add(1)), hi),
-            B::Ge => (lo.max(k), hi),
-            _ => return,
-        };
-        if nlo <= nhi {
-            self.write_place(place, in_prime, vars, Shape::Int(Some((nlo, nhi))), None, env);
-        } else {
-            env.unreachable = true;
+        match bounds {
+            Some(b) => match restrict_int_interval(b, op, k) {
+                Some(next) => self.write_place(place, in_prime, vars, Shape::Int(Some(next)), None, env),
+                None => env.unreachable = true,
+            },
+            // Unbounded `Shape::Int(None)` ranges over mathematical integers (not just `i32`):
+            // if `x < i32::MIN` or `x > i32::MAX` yields `None`, leave the place unbounded rather
+            // than marking the branch unreachable.
+            None => {
+                if let Some(next) = restrict_int_interval((i32::MIN, i32::MAX), op, k) {
+                    self.write_place(place, in_prime, vars, Shape::Int(Some(next)), None, env);
+                }
+            }
         }
     }
 

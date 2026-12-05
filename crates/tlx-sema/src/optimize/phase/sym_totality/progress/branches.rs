@@ -13,17 +13,17 @@ use crate::{builtins::Builtin as B, hir::*};
 const MAX_BRANCHES: usize = 128;
 
 #[derive(Clone)]
-pub(super) enum VarUpdate {
+pub(in crate::optimize::phase::sym_totality) enum VarUpdate {
     Unchanged,
     Expr(Expr),
     Other,
 }
 
 #[derive(Clone)]
-pub(super) struct ActionBranch {
-    pub(super) locals: Vec<(LocalId, Expr, Shape)>,
-    pub(super) guards: Vec<Expr>,
-    pub(super) updates: Vec<Option<VarUpdate>>,
+pub(in crate::optimize::phase::sym_totality) struct ActionBranch {
+    pub(in crate::optimize::phase::sym_totality) locals: Vec<(LocalId, Expr, Shape)>,
+    pub(in crate::optimize::phase::sym_totality) guards: Vec<Expr>,
+    pub(in crate::optimize::phase::sym_totality) updates: Vec<Option<VarUpdate>>,
 }
 
 // ---- Constant & branch-guard boolean evaluation ----
@@ -212,7 +212,11 @@ fn eval_branch_bool_rec(checker: &TotalityChecker<'_>, guards: &[Expr], expr: &E
 
 /// Peel `TLCEval` wrappers and resolve `IF` conditions whose truth value is
 /// established by constants or `guards`.
-pub(super) fn unwrap_branch_if<'a>(checker: &TotalityChecker<'_>, guards: &[Expr], mut e: &'a Expr) -> &'a Expr {
+pub(in crate::optimize::phase::sym_totality) fn unwrap_branch_if<'a>(
+    checker: &TotalityChecker<'_>,
+    guards: &[Expr],
+    mut e: &'a Expr,
+) -> &'a Expr {
     loop {
         match &*e.kind {
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
@@ -306,7 +310,11 @@ fn guards_prove_empty_set(guards: &[Expr], set: &Expr) -> bool {
 
 // ---- Action branch decomposition ----
 
-pub(super) fn collect_action_branches(checker: &TotalityChecker<'_>, next: &Expr, cur_shapes: &[Shape]) -> Option<Vec<ActionBranch>> {
+pub(in crate::optimize::phase::sym_totality) fn collect_action_branches(
+    checker: &TotalityChecker<'_>,
+    next: &Expr,
+    cur_shapes: &[Shape],
+) -> Option<Vec<ActionBranch>> {
     let n = checker.program.vars.len();
     let seed = ActionBranch { locals: Vec::new(), guards: Vec::new(), updates: vec![None; n] };
     let mut out = Vec::new();

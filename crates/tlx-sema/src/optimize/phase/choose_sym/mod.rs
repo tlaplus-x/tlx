@@ -114,9 +114,9 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     let mut norm = SymNormalizer::for_choose_with_config(program, cfg);
     let initial = norm.normalize(init)?;
     let init_branches = split_branches(&initial)?;
-    let next_norm = norm.normalize(next)?;
+    let next_norm = norm.normalize_with_current_state(next)?;
     let steps = split_branches(&next_norm)?;
-    let owned_spec = spec.try_map(|o| norm.normalize(o))?;
+    let owned_spec = spec.try_map(|o| norm.normalize_with_current_state(o))?;
     let norm_spec = owned_spec.as_spec();
 
     if norm_spec.action_constraints.iter().chain(norm_spec.action_props).any(expr_has_choose) {

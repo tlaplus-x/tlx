@@ -3065,3 +3065,305 @@ Inv == clock * 2 >= 2
         assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify map-of-sets conditional grow-set");
     }
 }
+
+#[test]
+fn deterministic_enabled_and_bulleted_choose_certify_and_preserve_soundness() {
+    let cfg = "CONSTANTS Person = {p1, p2}\n Elevator = {e1, e2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let group = &[vec!["p1".into(), "p2".into()]];
+
+    // 1. Positive: `~ENABLED` / `ENABLED` over existential + multi-var EXCEPT + UNCHANGED + Or + duplicate prime + IF/CASE/=>,
+    //    plus bulleted single-conjunct extremum CHOOSE witnesses (`<=` and reversed `>=`).
+    let good_tla = r#"---- MODULE EnabledAndBulletedChoose ----
+EXTENDS Integers
+CONSTANTS Person, Elevator
+VARIABLES loc, doors, busy
+Dist[a, b \in 1..2] == IF a > b THEN a - b ELSE b - a
+Enter(e) ==
+  /\ doors[e]
+  /\ \E p \in Person :
+      /\ loc[p] = 1
+      /\ loc' = [loc EXCEPT ![p] = 2]
+      /\ busy' = [busy EXCEPT ![e] = TRUE]
+      /\ UNCHANGED doors
+LeaveOrReset(e) ==
+  \/ (/\ doors[e]
+      /\ \E p \in Person :
+          /\ loc[p] = 2
+          /\ loc' = [loc EXCEPT ![p] = 1]
+          /\ loc' = [loc EXCEPT ![p] = 1]
+          /\ [loc EXCEPT ![p] = 1] = loc'
+          /\ UNCHANGED <<doors, busy>>)
+  \/ (/\ ~doors[e]
+      /\ busy[e]
+      /\ busy' = [busy EXCEPT ![e] = FALSE]
+      /\ UNCHANGED <<loc, doors>>)
+CloseDoors(e) ==
+  /\ ~ENABLED Enter(e)
+  /\ ~ENABLED LeaveOrReset(e)
+  /\ doors[e]
+  /\ doors' = [doors EXCEPT ![e] = FALSE]
+  /\ UNCHANGED <<loc, busy>>
+OpenWithChoose ==
+  /\ LET best == CHOOSE e \in Elevator :
+          /\ \A e2 \in Elevator :
+              /\ Dist[1, IF doors[e] THEN 1 ELSE 2] <= Dist[1, IF doors[e2] THEN 1 ELSE 2]
+         worst == CHOOSE e \in Elevator :
+          /\ \A e2 \in Elevator :
+              /\ Dist[1, IF doors[e] THEN 1 ELSE 2] >= Dist[1, IF doors[e2] THEN 1 ELSE 2]
+     IN /\ doors' = [doors EXCEPT ![best] = TRUE, ![worst] = doors[worst]]
+        /\ UNCHANGED <<loc, busy>>
+Init ==
+  /\ loc = [p \in Person |-> 1]
+  /\ doors = [e \in Elevator |-> FALSE]
+  /\ busy = [e \in Elevator |-> FALSE]
+Next ==
+  \/ \E e \in Elevator : Enter(e)
+  \/ \E e \in Elevator : LeaveOrReset(e)
+  \/ \E e \in Elevator : CloseDoors(e)
+  \/ OpenWithChoose
+Inv ==
+  /\ \A p \in Person : loc[p] \in 1..2
+  /\ \A e \in Elevator : doors[e] \in BOOLEAN /\ busy[e] \in BOOLEAN
+====
+"#;
+    assert!(
+        certify_equiv_direct("EnabledAndBulletedChoose", good_tla, cfg, group).is_some(),
+        "deterministic ENABLED + bulleted extremum CHOOSE should certify"
+    );
+
+    // 2. Negative: ENABLED wrapping nondeterministic `x' \in S` must fail closed.
+    let nondet_tla = r#"---- MODULE EnabledNondet ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLE loc
+Step == \E p \in Person : loc' \in [Person -> 1..2]
+Init == loc = [p \in Person |-> 1]
+Next == (ENABLED Step) /\ loc' = loc
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    let p_cfg = "CONSTANTS Person = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert!(certify_equiv_direct("EnabledNondet", nondet_tla, p_cfg, group).is_none());
+
+    // 3. Negative: ENABLED with prime-dependent RHS (`loc' = loc'`) must fail closed.
+    let self_prime_tla = r#"---- MODULE EnabledSelfPrime ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLE loc
+Step == loc' = loc'
+Init == loc = [p \in Person |-> 1]
+Next == (ENABLED Step) /\ loc' = loc
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    assert!(certify_equiv_direct("EnabledSelfPrime", self_prime_tla, p_cfg, group).is_none());
+
+    // 4. Negative: ENABLED with unassigned RHS prime (`loc = loc'`) must fail closed.
+    let rhs_unassigned_tla = r#"---- MODULE EnabledRhsUnassigned ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLE loc
+Step == loc = loc'
+Init == loc = [p \in Person |-> 1]
+Next == (ENABLED Step) /\ loc' = loc
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    assert!(certify_equiv_direct("EnabledRhsUnassigned", rhs_unassigned_tla, p_cfg, group).is_none());
+
+    // 5. Negative: ENABLED RHS containing division by zero (`1 \div 0`) or out-of-domain FnApp
+    //    must still be rejected by TotalityChecker even though `v'` is unread.
+    let div_zero_tla = r#"---- MODULE EnabledDivZero ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLES loc, tmp
+Step == tmp' = (1 \div 0) /\ UNCHANGED loc
+Init == loc = [p \in Person |-> 1] /\ tmp = 0
+Next == (ENABLED Step) /\ UNCHANGED <<loc, tmp>>
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    assert!(certify_equiv_direct("EnabledDivZero", div_zero_tla, p_cfg, group).is_none());
+
+    let oob_fn_tla = r#"---- MODULE EnabledOobFn ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLES loc, tmp
+F[i \in 1..2] == i + 1
+Step == tmp' = F[3] /\ UNCHANGED loc
+Init == loc = [p \in Person |-> 1] /\ tmp = 0
+Next == (ENABLED Step) /\ UNCHANGED <<loc, tmp>>
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    assert!(certify_equiv_direct("EnabledOobFn", oob_fn_tla, p_cfg, group).is_none());
+
+    // 6. Negative: ENABLED RHS containing symmetry-breaking constant `p1` must be rejected
+    //    even when the assigned primed variable `tmp'` is never read again.
+    let pinned_rhs_tla = r#"---- MODULE EnabledPinnedRhs ----
+EXTENDS Integers
+CONSTANTS Person, p1
+VARIABLES loc, tmp
+Step == tmp' = loc[p1] /\ UNCHANGED loc
+Init == loc = [p \in Person |-> 1] /\ tmp = 1
+Next == (ENABLED Step) /\ UNCHANGED <<loc, tmp>>
+Inv == \A p \in Person : loc[p] \in 1..2
+====
+"#;
+    let p_cfg_pinned = "CONSTANTS Person = {p1, p2}\n p1 = p1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert!(certify_equiv_direct("EnabledPinnedRhs", pinned_rhs_tla, p_cfg_pinned, group).is_none());
+
+    // 7. Negative: `(ENABLED Can)'` inside a primed context (direct, via operator parameter, via LET,
+    //    or via UNCHANGED/BoxAction subscript) must NOT be rewritten because `Interp::enabled` reads
+    //    `cx.s0` even under `cx.primed()`, whereas the rewritten predicate inside Prime reads `cx.s1`.
+    for (name, next_body) in [
+        ("EnabledPrimedDirect", "ready' = TRUE /\\ UNCHANGED loc /\\ (ENABLED Can)'"),
+        ("EnabledPrimedParam", "ready' = TRUE /\\ UNCHANGED loc /\\ PrimeIt(ENABLED Can)"),
+        ("EnabledPrimedLet", "LET e == ENABLED Can IN ready' = TRUE /\\ UNCHANGED loc /\\ e'"),
+        ("EnabledUnchangedSub", "ready' = TRUE /\\ UNCHANGED loc /\\ UNCHANGED (ENABLED Can)"),
+        ("EnabledBoxSub", "[ready' = TRUE /\\ UNCHANGED loc]_(ENABLED Can)"),
+        ("EnabledNested", "ready' = TRUE /\\ UNCHANGED loc /\\ ENABLED (ENABLED Can)"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nCONSTANTS Person\nVARIABLES loc, ready\n\
+             Can == ready /\\ ready' = FALSE\n\
+             PrimeIt(x) == x'\n\
+             Init == loc = [p \\in Person |-> FALSE] /\\ ready = FALSE\n\
+             Next == {next_body}\n\
+             Inv == ready \\in BOOLEAN /\\ \\A p \\in Person : loc[p] \\in BOOLEAN\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &tla, p_cfg, group).is_none(), "{name} must refuse ENABLED in primed/subscript/nested context");
+    }
+
+    // 8. Negative: `ENABLED` inside `Init` (either between assignments or after all assignments)
+    //    must NOT be rewritten because `Init` has no current state (`cx.s0 = None`).
+    for (name, init_body) in [
+        ("EnabledInitPartial", "loc = [p \\in Person |-> FALSE] /\\ ENABLED (ready' = TRUE) /\\ ready = FALSE"),
+        ("EnabledInitComplete", "loc = [p \\in Person |-> FALSE] /\\ ready = FALSE /\\ ENABLED (ready' = TRUE)"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nCONSTANTS Person\nVARIABLES loc, ready\n\
+             Init == {init_body}\n\
+             Next == ready' = ~ready /\\ UNCHANGED loc\n\
+             Inv == ready \\in BOOLEAN /\\ \\A p \\in Person : loc[p] \\in BOOLEAN\n====\n"
+        );
+        assert!(certify_equiv_direct(name, &tla, p_cfg, group).is_none(), "{name} must refuse ENABLED in Init");
+    }
+
+    // 9. Positive: unprimed `ENABLED Can` on the RHS of a primed assignment (`ready' = ENABLED Can`)
+    //    evaluates against `cx.s0` (`!cx.primed`) and certifies cleanly.
+    let rhs_enabled_tla = r#"---- MODULE EnabledUnprimedRhs ----
+CONSTANTS Person
+VARIABLES loc, ready
+Can == ready /\ ready' = FALSE
+Init == loc = [p \in Person |-> FALSE] /\ ready = FALSE
+Next == ready' = (ENABLED Can) /\ UNCHANGED loc
+Inv == ready \in BOOLEAN /\ \A p \in Person : loc[p] \in BOOLEAN
+====
+"#;
+    assert!(
+        certify_equiv_direct("EnabledUnprimedRhs", rhs_enabled_tla, p_cfg, group).is_some(),
+        "unprimed ENABLED on RHS of assignment should certify"
+    );
+}
+
+#[test]
+fn bool_tag_record_correlation_and_exact_record_set_domain_soundness() {
+    let cfg = "CONSTANTS Person = {p1, p2}\n Elevator = {e1, e2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let group = &[vec!["p1".into(), "p2".into()]];
+
+    // 1. Positive: boolean-tag record correlation (`~st[p].waiting => st[p].loc \in 1..2`) +
+    //    exact `RecordSet`-domain `FnConstruct` (`CanServe[e, c]`), across both nested `EXCEPT`
+    //    and chained `![p].waiting` syntactic perturbations.
+    for (name, call_upd) in [
+        ("BoolTagNestedExcept", "st' = [st EXCEPT ![p] = [@ EXCEPT !.waiting = TRUE]]"),
+        ("BoolTagFieldExcept", "st' = [st EXCEPT ![p].waiting = TRUE]"),
+    ] {
+        let spec = format!(
+            r#"---- MODULE {name} ----
+EXTENDS Integers
+CONSTANTS Person, Elevator
+VARIABLES st, calls
+Floor == 1..2
+Dir == {{"Up", "Down"}}
+Call == [floor : Floor, dir : Dir]
+GetDir[a, b \in Floor] == IF b > a THEN "Up" ELSE "Down"
+CanServe[e \in Elevator, c \in Call] == c.floor \in Floor /\ e \in Elevator
+Init ==
+  /\ st \in [Person -> [loc : Floor, dest : Floor, waiting : {{FALSE}}]]
+  /\ calls = {{}}
+CallElev(p) ==
+  /\ ~st[p].waiting
+  /\ LET c == [floor |-> st[p].loc, dir |-> GetDir[st[p].loc, st[p].dest]]
+     IN /\ calls' = IF \E e \in Elevator : CanServe[e, c] THEN calls \cup {{c}} ELSE calls
+        /\ {call_upd}
+Board(e) ==
+  /\ st' = [p \in Person |-> IF p \in {{q \in Person : st[q].waiting}} THEN [st[p] EXCEPT !.loc = e] ELSE st[p]]
+  /\ UNCHANGED calls
+Exit(e) ==
+  /\ st' = [p \in Person |-> IF st[p].loc = e THEN [st[p] EXCEPT !.loc = 1, !.waiting = FALSE] ELSE st[p]]
+  /\ UNCHANGED calls
+Next ==
+  \/ \E p \in Person : CallElev(p)
+  \/ \E e \in Elevator : Board(e)
+  \/ \E e \in Elevator : Exit(e)
+Inv == \A c \in calls : c \in Call
+====
+"#
+        );
+        assert!(certify_equiv_direct(name, &spec, cfg, group).is_some(), "{name} should certify");
+    }
+
+    // 2. Negative: mutating Exit so `waiting = FALSE` without resetting `loc` to `Floor` breaks
+    //    `~st[p].waiting => st[p].loc \in Floor` and must fail closed.
+    let broken_corr_tla = r#"---- MODULE BrokenBoolTag ----
+EXTENDS Integers
+CONSTANTS Person, Elevator
+VARIABLES st, calls
+Floor == 1..2
+Dir == {"Up", "Down"}
+Call == [floor : Floor, dir : Dir]
+GetDir[a, b \in Floor] == IF b > a THEN "Up" ELSE "Down"
+Init ==
+  /\ st \in [Person -> [loc : Floor, dest : Floor, waiting : {FALSE}]]
+  /\ calls = {}
+CallElev(p) ==
+  /\ ~st[p].waiting
+  /\ calls' = calls \cup {[floor |-> st[p].loc, dir |-> GetDir[st[p].loc, st[p].dest]]}
+  /\ st' = [st EXCEPT ![p] = [@ EXCEPT !.waiting = TRUE]]
+Board(e) ==
+  /\ st' = [p \in Person |-> IF st[p].waiting THEN [st[p] EXCEPT !.loc = e] ELSE st[p]]
+  /\ UNCHANGED calls
+BadExit(e) ==
+  /\ st' = [p \in Person |-> IF st[p].loc = e THEN [st[p] EXCEPT !.waiting = FALSE] ELSE st[p]]
+  /\ UNCHANGED calls
+Next ==
+  \/ \E p \in Person : CallElev(p)
+  \/ \E e \in Elevator : Board(e)
+  \/ \E e \in Elevator : BadExit(e)
+Inv == \A c \in calls : c \in Call
+====
+"#;
+    assert!(
+        certify_equiv_direct("BrokenBoolTag", broken_corr_tla, cfg, group).is_none(),
+        "broken boolean-tag correlation must fail closed"
+    );
+
+    // 3. Negative: non-exact `SetEnum` of records `{[a |-> 1, b |-> 1], [a |-> 2, b |-> 2]}` must NOT
+    //    be treated as an exact `RecordSet` domain (otherwise applying to `[a |-> 1, b |-> 2]` would error).
+    let non_exact_rec_dom = r#"---- MODULE NonExactRecDom ----
+EXTENDS Integers
+CONSTANTS Person
+VARIABLE x
+PartialFn[r \in {[a |-> 1, b |-> 1], [a |-> 2, b |-> 2]}] == r.a
+Init == x \in [Person -> [a : 1..2, b : 1..2]]
+Next == \E p \in Person : PartialFn[x[p]] \in 1..2 /\ x' = x
+Inv == \A p \in Person : x[p].a \in 1..2
+====
+"#;
+    let p_cfg = "CONSTANTS Person = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert!(
+        certify_equiv_direct("NonExactRecDom", non_exact_rec_dom, p_cfg, group).is_none(),
+        "non-exact record SetEnum domain must fail closed"
+    );
+}

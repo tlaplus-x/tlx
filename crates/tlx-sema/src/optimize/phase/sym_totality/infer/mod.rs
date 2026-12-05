@@ -1,7 +1,10 @@
 //! State-variable fixed-point shape inference and constant shape queries for
 //! `TotalityChecker`.
 
+mod bool_tag;
 mod expr;
+
+pub(super) use bool_tag::BoolTagMap;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -21,6 +24,21 @@ const MAX_PROGRESS_PASSES: usize = 4;
 
 impl<'a> TotalityChecker<'a> {
     // ---- Fixed-point shape inference (Init + Next with verified post-fixed-point closure) ----
+
+    pub(super) fn infer_and_store_shapes(&mut self, init: &Expr, next: &Expr) {
+        let mut cur = self.infer_var_shapes(init, next);
+        let tags = bool_tag::infer_bool_tag_shapes(self, init, next, &cur);
+        if !tags.is_empty() {
+            self.bool_tags = tags;
+            let tightened = self.infer_var_shapes(init, next);
+            if !tightened.iter().any(|s| matches!(s, Shape::Top)) {
+                cur = tightened;
+            } else {
+                self.bool_tags.clear();
+            }
+        }
+        self.var_shapes = cur;
+    }
 
     pub(super) fn infer_var_shapes(&self, init: &Expr, next: &Expr) -> Vec<Shape> {
         let n = self.program.vars.len();
@@ -239,7 +257,7 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Let { .. } | ExprKind::Apply { .. } => out.fill(Shape::Top),
             ExprKind::FnApp { func, .. }
                 if matches!(&*func.kind, ExprKind::Apply { .. } | ExprKind::Let { .. })
-                    || (matches!(&*func.kind, ExprKind::FnConstruct { .. }) && !self.is_stateless_closed_expr(func))
+                    || (matches!(&*func.kind, ExprKind::FnConstruct { .. }) && self.fn_construct_may_assign(func, primed))
                     || matches!(&*func.kind, ExprKind::Local(l) if !env.locals.contains_key(l)) =>
             {
                 out.fill(Shape::Top);
@@ -314,8 +332,40 @@ impl<'a> TotalityChecker<'a> {
         consts_stateless(&self.consts, e)
     }
 
+    /// True iff executing a `FnConstruct` body through `Enumerator::fn_app` in
+    /// action position could assign any target variable (`Init` when `!primed`,
+    /// `Next` when `primed`). Prime-free state-dependent helper functions (such
+    /// as `CanServiceCall[e, c]`) can never assign primed variables during `Next`.
+    fn fn_construct_may_assign(&self, func: &Expr, primed: bool) -> bool {
+        if self.is_stateless_closed_expr(func) {
+            return false;
+        }
+        if !primed {
+            return true;
+        }
+        fn contains_prime_or_unexpanded(e: &Expr) -> bool {
+            match &*e.kind {
+                ExprKind::Apply { .. }
+                | ExprKind::Let { .. }
+                | ExprKind::InstVar { .. }
+                | ExprKind::BoxAction { .. }
+                | ExprKind::AngleAction { .. } => return true,
+                ExprKind::Builtin { op: B::Prime | B::Unchanged | B::Compose | B::Enabled, .. } => return true,
+                _ => {}
+            }
+            let mut found = false;
+            crate::visit::children(e, &mut |c| {
+                if !found {
+                    found = contains_prime_or_unexpanded(c);
+                }
+            });
+            found
+        }
+        contains_prime_or_unexpanded(func)
+    }
+
     pub(super) fn try_closed_const_shape(&self, e: &Expr) -> Option<Shape> {
-        let val = super::super::equiv_sym::const_eval::eval_closed_const_lifted(
+        let val = super::super::equiv_sym::const_eval::eval_stabilized_closed_const(
             self.groups,
             self.all_keys,
             &|cid| match self.consts.get(&cid) {
@@ -508,6 +558,7 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::Times, args } if args.len() >= 2 => {
                 args.iter().all(|a| self.is_exact_static_set_inner(a, seen, depth + 1))
             }
+            ExprKind::RecordSet(fs) => fs.iter().all(|(_, set)| self.is_exact_static_set_inner(set, seen, depth + 1)),
             ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
                 if !self.is_exact_static_set_inner(&args[0], seen, depth + 1) || !self.is_exact_static_set_inner(&args[1], seen, depth + 1)
                 {

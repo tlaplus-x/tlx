@@ -388,9 +388,14 @@ impl<'a> TotalityChecker<'a> {
     /// verified shape contains an unbounded `Shape::Str { unmoved: None, .. }` so
     /// unmoved strings remain provably disjoint from moved `Str` keys.
     pub(super) fn check_expr(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
-        let shape = self
+        let mut shape = self
             .check_expr_inner(e, allow_prime, in_prime, env, steps)
-            .or_else(|| self.subgroup_generators.and_then(|_| self.try_closed_const_shape(e)))?;
+            .or_else(|| (*steps > 0).then(|| self.try_closed_const_shape(e)).flatten())?;
+        for (oe, op, os) in &env.expr_overrides {
+            if expr_alpha_eq(e, in_prime, oe, *op) {
+                shape = narrow_shape(&shape, os);
+            }
+        }
         if self.has_str_groups() && shape_has_unbounded_str(&shape) {
             return None;
         }
@@ -469,16 +474,8 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::SetEnum(es) => self.check_set_enum(e, es, allow_prime, in_prime, env, steps),
             ExprKind::SetFilter { bound, pred } => self.check_set_filter(bound, pred, allow_prime, in_prime, env, steps),
             ExprKind::SetMap { expr, bounds } => self.check_set_map(expr, bounds, allow_prime, in_prime, env, steps),
-            ExprKind::FnConstruct { bounds, body } => self.check_fn_construct(e, bounds, body, allow_prime, in_prime, env, steps),
-            ExprKind::FnApp { func, args } => {
-                let mut res = self.check_fn_app_base(func, args, allow_prime, in_prime, env, steps)?;
-                for (oe, op, os) in &env.expr_overrides {
-                    if expr_alpha_eq(e, in_prime, oe, *op) {
-                        res = narrow_shape(&res, os);
-                    }
-                }
-                Some(res)
-            }
+            ExprKind::FnConstruct { bounds, body } => self.check_fn_construct(bounds, body, allow_prime, in_prime, env, steps),
+            ExprKind::FnApp { func, args } => self.check_fn_app_base(func, args, allow_prime, in_prime, env, steps),
             ExprKind::Except { base, updates } => self.check_except_expr(e, base, updates, allow_prime, in_prime, env, steps),
             ExprKind::If { .. } | ExprKind::Case { .. } => self.check_if_or_case(e, allow_prime, in_prime, env, steps),
             ExprKind::FnSet { .. } | ExprKind::RecordSet(_) => self.check_fn_or_record_set(e, allow_prime, in_prime, env, steps),
@@ -520,9 +517,6 @@ impl<'a> TotalityChecker<'a> {
                 Some(joined)
             }
             ExprKind::Case { arms, other } => {
-                if other.is_none() {
-                    return self.try_closed_const_shape(e);
-                }
                 let o = other.as_ref()?;
                 let mut acc = self.check_expr(o, allow_prime, in_prime, env, steps)?;
                 for (c, b) in arms {
@@ -575,11 +569,9 @@ impl<'a> TotalityChecker<'a> {
             let card = u32::try_from(self.groups[gi].int_keys.len()).ok().filter(|&v| v <= MAX_I32_U32)?;
             return Some(Shape::Set { elem: Box::new(Shape::IntKey { groups: 1u16 << gi }), finite: true, max_card: Some(card) });
         }
-        if self.subgroup_generators.is_some() && self.has_int_groups() {
+        if self.subgroup_generators.is_some() {
             if let Some(sh) = self.try_closed_const_shape(e) {
-                if shape_has_int_key(&sh) {
-                    return Some(sh);
-                }
+                return Some(sh);
             }
         }
         let mut elem = Shape::Bottom;
@@ -649,7 +641,6 @@ impl<'a> TotalityChecker<'a> {
     #[allow(clippy::too_many_arguments)]
     fn check_fn_construct(
         &self,
-        e: &Expr,
         bounds: &[Bound],
         body: &Expr,
         allow_prime: bool,
@@ -657,33 +648,30 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
         steps: &mut usize,
     ) -> Option<Shape> {
-        (|| {
-            let mut local_env = env.clone();
-            let mut doms = Vec::new();
-            let mut max_dom: Option<u32> = Some(1);
-            for b in bounds {
-                let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, &local_env, steps)?;
-                self.bind_bound_vars_checked(&b.vars, &b.set, elem.clone(), in_prime, &mut local_env)?;
-                match &b.vars {
-                    BoundVars::Many(ids) => {
-                        for _ in ids {
-                            doms.push(elem.clone());
-                            max_dom = max_dom.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
-                        }
-                    }
-                    BoundVars::Tuple(_) => {
-                        doms.push(elem);
+        let mut local_env = env.clone();
+        let mut doms = Vec::new();
+        let mut max_dom: Option<u32> = Some(1);
+        for b in bounds {
+            let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, &local_env, steps)?;
+            self.bind_bound_vars_checked(&b.vars, &b.set, elem.clone(), in_prime, &mut local_env)?;
+            match &b.vars {
+                BoundVars::Many(ids) => {
+                    for _ in ids {
+                        doms.push(elem.clone());
                         max_dom = max_dom.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
                     }
                 }
+                BoundVars::Tuple(_) => {
+                    doms.push(elem);
+                    max_dom = max_dom.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
+                }
             }
-            let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
-            let range = self.check_expr(body, allow_prime, in_prime, &local_env, steps)?;
-            let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
-            let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
-            Some(Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom: Some(max_dom) })
-        })()
-        .or_else(|| self.try_closed_const_shape(e))
+        }
+        let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
+        let range = self.check_expr(body, allow_prime, in_prime, &local_env, steps)?;
+        let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
+        let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
+        Some(Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom: Some(max_dom) })
     }
 
     #[allow(clippy::too_many_arguments)]

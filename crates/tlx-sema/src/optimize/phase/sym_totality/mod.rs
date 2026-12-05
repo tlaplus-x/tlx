@@ -27,8 +27,8 @@ mod progress;
 mod shape;
 
 use narrow::{discharge_origin_by_elem, discharge_origin_by_set, expr_mentions_free_at, DomOrigin, SeqAffineBound};
-pub(in crate::optimize::phase) use shape::join_shape as join_shape_pub;
 use shape::*;
+pub(in crate::optimize::phase) use shape::{disjoint_shapes, join_shape as join_shape_pub};
 
 const MAX_STEPS: usize = 80_000;
 const MAX_I32_U32: u32 = i32::MAX as u32;
@@ -593,21 +593,18 @@ pub(crate) struct TotalityChecker<'a> {
     allow_choose_folds: Option<&'a HashMap<LocalId, Option<Expr>>>,
     /// Recognized bounded finite `RECURSIVE` operators normalized in `NormMode::Equiv`.
     rec_ops: HashMap<DefId, RecOpKind>,
-    /// Scoped to state-projection emitters: permits reading `Len(seq)` and
-    /// iterating `1..Len(seq)` on unbounded sequences while keeping all arithmetic
-    /// strictly 32-bit overflow-checked.
+    /// Scoped to state-projection emitters: allows `Len(seq)`/`1..Len(seq)` on unbounded sequences.
     allow_unbounded_seq_len: bool,
-    /// Scoped strictly to certified relative-age clock projections: permits
-    /// `(stamp + d) cmp clock` comparisons on the proven mathematical clock variable.
+    /// Scoped to certified relative-age clock projections: allows `(stamp + d) cmp clock`.
     age_clock: Option<VarId>,
-    /// Scoped strictly to certified threshold-counter/symmetry compositions:
-    /// permits non-negative constant increments on proven mathematical Nat counters.
+    /// Scoped to certified threshold-counter/symmetry compositions: allows non-negative Nat increments.
     threshold_counters: BTreeSet<VarId>,
-    /// Active subgroup generators when checking a constant-stabilizing subgroup
-    /// (enables orbit-complete `IntKey` lifting on closed subgroup constants).
+    /// Active subgroup generators (enables orbit-complete `IntKey` lifting on closed subgroup constants).
     subgroup_generators: Option<&'a [Vec<Vec<usize>>]>,
     /// Optional `tlx-eval` constant-evaluation oracle for closed HIR subexpressions.
     const_oracle: Option<&'a dyn super::ConstOracle>,
+    /// Inductive `(var, bool_field) -> (when_false, when_true)` record correlations from `Init`+`Next`.
+    bool_tags: infer::BoolTagMap,
 }
 
 /// True if `cfg` contains any definition override (`Def = v`, `Def <- Other`, or module-scoped
@@ -1016,8 +1013,9 @@ impl<'a> TotalityChecker<'a> {
             threshold_counters: BTreeSet::new(),
             subgroup_generators,
             const_oracle,
+            bool_tags: BTreeMap::new(),
         };
-        checker.var_shapes = checker.infer_var_shapes(init_norm, next_norm);
+        checker.infer_and_store_shapes(init_norm, next_norm);
         checker
     }
 

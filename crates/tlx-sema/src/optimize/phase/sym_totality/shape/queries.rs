@@ -550,6 +550,9 @@ pub(in crate::optimize::phase::sym_totality) fn shape_in_exact_domain(key: &Shap
             (kg & !dg) == 0 && ku.is_subset(du)
         }
         (Shape::Tuple(ks), Shape::Tuple(ds)) if ks.len() == ds.len() => ks.iter().zip(ds).all(|(k, d)| shape_in_exact_domain(k, d)),
+        (Shape::Record(ks), Shape::Record(ds)) if ks.len() == ds.len() => {
+            ks.iter().all(|(name, k)| ds.get(name).is_some_and(|d| shape_in_exact_domain(k, d)))
+        }
         (k, Shape::Union(ds)) => ds.iter().any(|d| shape_in_exact_domain(k, d)),
         _ => false,
     }

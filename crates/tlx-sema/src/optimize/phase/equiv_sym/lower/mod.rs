@@ -180,7 +180,7 @@ impl<'a> LowerCtx<'a> {
     /// contains at least one `SymGroupKind::Int` key.
     pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr, require_int_key: bool) -> Option<String> {
         let gens = self.subgroup_generators?;
-        let val = const_eval::eval_closed_const_lifted(
+        let val = const_eval::eval_stabilized_closed_const(
             self.groups,
             self.all_keys,
             &|cid| self.consts.get(&cid).copied(),
@@ -189,9 +189,6 @@ impl<'a> LowerCtx<'a> {
             e,
         )?;
         if require_int_key && (val.used_groups() & self.int_groups_mask()) == 0 {
-            return None;
-        }
-        if !gens.iter().all(|g| val.fixed_by(g)) {
             return None;
         }
         self.used_groups |= val.used_groups();
@@ -204,6 +201,75 @@ impl<'a> LowerCtx<'a> {
             id
         };
         Some(format!("(Expr.var (.inr ⟨{cid}, by decide⟩))"))
+    }
+
+    /// In full-product mode (`subgroup_generators.is_none()`), lower a closed
+    /// key-free constant expression (`val.used_groups() == 0`) directly into
+    /// `EquivRule.Expr` literals so totality and lowering stay lockstep.
+    pub(super) fn try_lower_key_free_const(&mut self, e: &Expr) -> Option<String> {
+        if self.subgroup_generators.is_some() {
+            return None;
+        }
+        let val = const_eval::eval_stabilized_closed_const(
+            self.groups,
+            self.all_keys,
+            &|cid| self.consts.get(&cid).copied(),
+            self.const_oracle,
+            None,
+            e,
+        )?;
+        self.lower_key_free_const_val(&val)
+    }
+
+    fn lower_key_free_const_val(&mut self, val: &ConstVal) -> Option<String> {
+        self.bump()?;
+        match val {
+            ConstVal::Key(_, _) => None,
+            ConstVal::Atom(a) => {
+                if let AtomKey::Str(s) = a {
+                    let id = self.str_atom_id(s)?;
+                    return Some(format!("(Expr.atom {id})"));
+                }
+                if let AtomKey::Model(m) = a {
+                    if self.all_keys.contains_model(m) {
+                        return None;
+                    }
+                }
+                let id = self.atom_id(a.clone());
+                Some(format!("(Expr.atom {id})"))
+            }
+            ConstVal::Seq(xs) => {
+                let items: Vec<_> = xs.iter().map(|x| self.lower_key_free_const_val(x)).collect::<Option<_>>()?;
+                self.charge(format!("(Expr.seqLit [{}])", items.join(", ")))
+            }
+            ConstVal::Set(xs) => {
+                let items: Vec<_> = xs.iter().map(|x| self.lower_key_free_const_val(x)).collect::<Option<_>>()?;
+                self.charge(format!("(Expr.setEnum [{}])", items.join(", ")))
+            }
+            ConstVal::Fn(map) => {
+                if map.is_empty() {
+                    return Some("(Expr.seqLit [])".to_string());
+                }
+                if const_eval::is_record_map(map) {
+                    let mut pairs = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        let ConstVal::Atom(AtomKey::Str(name)) = k else { return None };
+                        let fid = self.str_atom_id(name)?;
+                        let ev = self.lower_key_free_const_val(v)?;
+                        pairs.push(format!("({fid}, {ev})"));
+                    }
+                    return self.charge(format!("(Expr.recLit [{}])", pairs.join(", ")));
+                }
+                let mut iter = map.iter();
+                let (k0, v0) = iter.next()?;
+                let mut acc = format!("(Expr.colonGt {} {})", self.lower_key_free_const_val(k0)?, self.lower_key_free_const_val(v0)?);
+                for (k, v) in iter {
+                    let entry = format!("(Expr.colonGt {} {})", self.lower_key_free_const_val(k)?, self.lower_key_free_const_val(v)?);
+                    acc = self.charge(format!("(Expr.atAt {acc} {entry})"))?;
+                }
+                self.charge(acc)
+            }
+        }
     }
 
     pub(super) fn var_lean_idx(&self, v: VarId) -> Option<usize> {

@@ -11,8 +11,9 @@
 //! checked invariants) and fails closed on any unrecognized action shape, cycle,
 //! unguarded growth, or potential exceeding `MAX_PROGRESS_BOUND`.
 
-mod branches;
+pub(super) mod branches;
 mod dag;
+mod phase_counter;
 mod sets;
 
 use super::shape::*;
@@ -35,6 +36,7 @@ const MAX_PROGRESS_BOUND: u32 = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProgressBound {
     IntUpper { lo: i32, hi: i32 },
+    FuncIntUpper { lo: i32, hi: i32 },
     SeqMaxLen(u32),
     FuncSeqMaxLen(u32),
 }
@@ -50,6 +52,11 @@ pub(super) fn merge_progress_bounds(prev: &[Option<ProgressBound>], next: &[Opti
                 let hi = (*a_hi).min(*b_hi);
                 Some(if lo <= hi { ProgressBound::IntUpper { lo, hi } } else { ProgressBound::IntUpper { lo: *a_lo, hi: *a_hi } })
             }
+            (Some(ProgressBound::FuncIntUpper { lo: a_lo, hi: a_hi }), Some(ProgressBound::FuncIntUpper { lo: b_lo, hi: b_hi })) => {
+                let lo = (*a_lo).max(*b_lo);
+                let hi = (*a_hi).min(*b_hi);
+                Some(if lo <= hi { ProgressBound::FuncIntUpper { lo, hi } } else { ProgressBound::FuncIntUpper { lo: *a_lo, hi: *a_hi } })
+            }
             (Some(ProgressBound::SeqMaxLen(a)), Some(ProgressBound::SeqMaxLen(b))) => Some(ProgressBound::SeqMaxLen((*a).min(*b))),
             (Some(ProgressBound::FuncSeqMaxLen(a)), Some(ProgressBound::FuncSeqMaxLen(b))) => {
                 Some(ProgressBound::FuncSeqMaxLen((*a).min(*b)))
@@ -62,6 +69,12 @@ pub(super) fn merge_progress_bounds(prev: &[Option<ProgressBound>], next: &[Opti
 pub(super) fn seed_progress_bound(shape: &Shape, bound: &ProgressBound) -> Shape {
     match (shape, bound) {
         (Shape::Int(_), ProgressBound::IntUpper { lo, hi }) => Shape::Int(Some((*lo, *hi))),
+        (Shape::Func { dom, exact_dom, range, max_dom }, ProgressBound::FuncIntUpper { lo, hi }) => Shape::Func {
+            dom: dom.clone(),
+            exact_dom: *exact_dom,
+            range: Box::new(seed_progress_bound(range, &ProgressBound::IntUpper { lo: *lo, hi: *hi })),
+            max_dom: *max_dom,
+        },
         (Shape::Seq { elem, min_len, .. }, ProgressBound::SeqMaxLen(cap)) => {
             Shape::Seq { elem: elem.clone(), min_len: *min_len, max_len: Some(*cap) }
         }
@@ -87,6 +100,12 @@ pub(super) fn apply_progress_bound(shape: &Shape, bound: &ProgressBound) -> Shap
                 Shape::Int(Some((*lo, *hi)))
             }
         }
+        (Shape::Func { dom, exact_dom, range, max_dom }, ProgressBound::FuncIntUpper { lo, hi }) => Shape::Func {
+            dom: dom.clone(),
+            exact_dom: *exact_dom,
+            range: Box::new(apply_progress_bound(range, &ProgressBound::IntUpper { lo: *lo, hi: *hi })),
+            max_dom: *max_dom,
+        },
         (Shape::Seq { elem, min_len, max_len }, ProgressBound::SeqMaxLen(cap)) => {
             Shape::Seq { elem: elem.clone(), min_len: *min_len, max_len: Some(max_len.map_or(*cap, |m| m.min(*cap))) }
         }
@@ -128,9 +147,12 @@ pub(super) fn infer_progress_bounds(
         return empty;
     }
 
+    let mut out = vec![None; n];
+    phase_counter::infer_phase_counter_bounds(checker, init_shapes, cur_shapes, &branches, &mut out);
+
     let candidates = collect_candidates(checker, init_shapes, cur_shapes, &branches);
     if candidates.is_empty() {
-        return empty;
+        return out;
     }
 
     // Refine branches by case-splitting on branch-scoped IF conditions inside candidate/potential updates.
@@ -147,13 +169,13 @@ pub(super) fn infer_progress_bounds(
     let shrink_comps = find_shrink_set_components(checker, init_shapes, cur_shapes, &refined_branches, &dag_comps, &grow_comps);
 
     if dag_comps.is_empty() && grow_comps.is_empty() && shrink_comps.is_empty() {
-        return empty;
+        return out;
     }
 
     let Some((dag_weights, grow_weights, shrink_weights, bound)) =
         compute_component_weights_and_bound(checker, cur_shapes, &refined_branches, &dag_comps, &grow_comps, &shrink_comps)
     else {
-        return empty;
+        return out;
     };
 
     let Some(branch_deltas) = compute_branch_deltas(
@@ -167,11 +189,10 @@ pub(super) fn infer_progress_bounds(
         &shrink_comps,
         &shrink_weights,
     ) else {
-        return empty;
+        return out;
     };
 
     // Certify each candidate whose EVERY mutating branch has `delta_phi <= -1`.
-    let mut out = vec![None; n];
     for cand in candidates {
         let mut all_ok = true;
         for (branch, &delta) in refined_branches.iter().zip(&branch_deltas) {
@@ -336,8 +357,9 @@ fn has_widened_candidate(init_shapes: &[Shape], cur_shapes: &[Shape]) -> bool {
             || matches!(
                 (init, cur),
                 (Shape::Func { range: r1, .. }, Shape::Func { range: r2, .. })
-                    if seq_elem_bounds(r1).is_some_and(|(_, _, hi)| hi.is_some())
-                        && matches!(&**r2, Shape::Seq { max_len: None, .. })
+                    if (matches!((&**r1, &**r2), (Shape::Int(Some(_)), Shape::Int(None)))
+                        || (seq_elem_bounds(r1).is_some_and(|(_, _, hi)| hi.is_some())
+                            && matches!(&**r2, Shape::Seq { max_len: None, .. })))
             )
     })
 }
