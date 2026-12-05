@@ -19,6 +19,8 @@
 //! - `typed`: typed fast paths (dispatch, arithmetic, equality, conditionals,
 //!   action operators in expressions);
 //! - `select`: function application, record fields, EXCEPT, sequences;
+//! - `const_proj`: compile-time column projection of constant indexed tables;
+//! - `quant_opt`: boolean quantifier pruning, guard hoisting, and subset narrowing;
 //! - `sets`: set operators, bitsets and sorted-array sets, iteration;
 //! - `totality`: conservative IR totality analysis for materializing lazy
 //!   filters (`SUBSET`, constant products, lazy domains);
@@ -44,6 +46,7 @@ mod binder_narrow;
 mod binders;
 mod calls;
 mod choose;
+mod const_proj;
 mod construct;
 mod consts;
 mod count;
@@ -54,6 +57,7 @@ mod frame;
 mod maps;
 mod materialize;
 mod member;
+mod quant_opt;
 mod refs;
 mod regions;
 mod select;

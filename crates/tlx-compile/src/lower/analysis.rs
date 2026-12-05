@@ -162,6 +162,9 @@ impl Lowerer<'_> {
             }
             let hir::DefKind::Op(b) = &self.ip.prog.defs[d.idx()].kind else { continue };
             let b = b.clone();
+            if self.is_const_table_spine(&b, &env2, st) && !self.hir_volatile(&b, &env2, 0) && self.let_def_all_projected(*d, defs, body) {
+                continue;
+            }
             let v = if let_ext.as_ref().is_some_and(|xs| xs[idx]) {
                 self.extensional_set_expr(&b, &env2, st)
             } else {
@@ -902,13 +905,19 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn peel(&self, e: &hir::Expr, env: &LEnv) -> Option<(hir::Expr, LEnv)> {
+        self.peel_in(e, env, self.primed)
+    }
+
+    /// `peel` under an explicit `primed` context (never reading an unprimed
+    /// `let_temps` cache when `primed` is true).
+    pub(super) fn peel_in(&self, e: &hir::Expr, env: &LEnv, primed: bool) -> Option<(hir::Expr, LEnv)> {
         let (mut e, mut env) = (e.clone(), env.clone());
         for _ in 0..16 {
             match &*e.kind {
                 H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
                     // A LET definition computed once at its LET (see
                     // `let_temps`): not re-evaluated where it is used.
-                    if !self.primed && matches!(env.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog), Some(LBind::Ir(_))) {
+                    if !primed && matches!(env.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog), Some(LBind::Ir(_))) {
                         return Some((e, env));
                     }
                     let (params, body, base, def) = self.def_target(*d, &env)?;

@@ -66,8 +66,9 @@ Send ==
     /\ UNCHANGED seen
 Next == Send \/ Receive
 Check == \A m \in Msg : (m \in bcast) => m.sndr \in 1..4
+CheckWiden == \A m \in Msg : (m \in bcast) \/ (m \notin bcast)
 "#;
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Check\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Check CheckWiden\n";
     let wide_rec =
         rec_shape(vec![("sndr", Shape::Int { lo: 0, hi: 6 }), ("type", atom_shape(&["A", "B"])), ("value", atom_shape(&["X", "Y"]))]);
     let bcast_shape = Shape::Set { elem: Box::new(wide_rec), max_card: 28 };

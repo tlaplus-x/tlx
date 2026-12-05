@@ -298,6 +298,13 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether `set` is a conservative total iteration source (cannot raise a
+    /// runtime error during domain evaluation or enumeration).
+    pub(super) fn is_total_iter_source(&mut self, set: &Expr) -> bool {
+        let mut ctx = TotalCtx::default();
+        self.total_iter_source(set, &mut ctx)
+    }
+
     fn total_iter_source(&mut self, set: &Expr, ctx: &mut TotalCtx) -> bool {
         match &*set.kind {
             ExprKind::ConstElems { .. } => true,
