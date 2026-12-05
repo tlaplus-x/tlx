@@ -6,12 +6,13 @@
 //! attempt fails or is unsupported. The GC-aware variants retry in place so
 //! interpreter side effects happen exactly once.
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tlx_eval::model::State as VState;
-use tlx_native::native::OK;
-use tlx_runtime::stats::Path;
-use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry};
+use tlx_native::native::{OK, STOP};
+use tlx_runtime::stats::{self, Path};
+use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 
 use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, TransientFallbackScope, MISS_MSG};
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
@@ -233,7 +234,7 @@ impl EncModel {
 
     #[cold]
     #[inline(never)]
-    fn retry_predicate_gc(
+    pub(super) fn retry_predicate_gc(
         &self,
         p: PredAt<'_>,
         steps: &impl Fn() -> Option<bool>,
@@ -601,24 +602,38 @@ impl EncModel {
     }
 
     /// Hand compiled states in `batch` to `out` strictly in order; false if
-    /// exploration is to stop.
-    pub(super) fn emit_compiled(
+    /// exploration is to stop. Pass `Some(action)` for a single-action batch
+    /// (without touching `batch.runs()`), or `None` for a fused tagged batch
+    /// whose per-state action IDs live in `batch.runs()`.
+    fn emit_compiled_batch(
         &self,
         batch: BatchLease,
         level: u32,
-        action: u32,
+        fixed_action: Option<u32>,
         out: &mut dyn FnMut(EState, u32) -> bool,
     ) -> Result<bool, ModelError> {
         if batch.is_empty() {
             return Ok(true);
         }
         if batch.len() == 1 {
+            let action = fixed_action.unwrap_or_else(|| batch.runs().first().map_or(0, |&(a, _)| a));
             let t = self.finish_slice(batch.get(0), level)?;
             drop(batch);
             return Ok(out(t, action));
         }
         if self.value_store().is_none() {
-            for w in batch.iter() {
+            let mut run_idx = 0usize;
+            for (pos, w) in batch.iter().enumerate() {
+                let action = match fixed_action {
+                    Some(a) => a,
+                    None => {
+                        let runs = batch.runs();
+                        while run_idx < runs.len() && pos >= runs[run_idx].1 {
+                            run_idx += 1;
+                        }
+                        runs.get(run_idx).map_or(0, |&(a, _)| a)
+                    }
+                };
                 let t = self.finish_slice(w, level)?;
                 if !out(t, action) {
                     return Ok(false);
@@ -630,7 +645,14 @@ impl EncModel {
         // state at a time in order so `out` sees the first failure before later
         // states' VIEW/SYMMETRY fingerprints are evaluated.
         let guard = EmitGuard::push_batch(self.id, batch.into_batch());
-        while let Some(w) = guard.peek_state() {
+        loop {
+            let next = match fixed_action {
+                Some(a) => guard.peek_state().map(|w| (w, a)),
+                None => guard.peek_state_tagged(),
+            };
+            let Some((w, action)) = next else {
+                break;
+            };
             let fp = self.compute_compiled_fp(&w, level)?;
             let t = self.finish_with_fp(w, level, fp);
             guard.advance();
@@ -639,6 +661,96 @@ impl EncModel {
             }
         }
         Ok(true)
+    }
+
+    /// Hand compiled states in `batch` to `out` strictly in order; false if
+    /// exploration is to stop.
+    pub(super) fn emit_compiled(
+        &self,
+        batch: BatchLease,
+        level: u32,
+        action: u32,
+        out: &mut dyn FnMut(EState, u32) -> bool,
+    ) -> Result<bool, ModelError> {
+        self.emit_compiled_batch(batch, level, Some(action), out)
+    }
+
+    /// Hand compiled states in a fused tagged `batch` (`tlx_next_all`) to `out`
+    /// strictly in order with each state's recorded `action_id`; false if
+    /// exploration is to stop.
+    pub(super) fn emit_compiled_tagged(
+        &self,
+        batch: BatchLease,
+        level: u32,
+        out: &mut dyn FnMut(EState, u32) -> bool,
+    ) -> Result<bool, ModelError> {
+        self.emit_compiled_batch(batch, level, None, out)
+    }
+
+    /// Fused whole-state native action expansion (`tlx_next_all`) when all
+    /// actions are pure-native. Returns `None` if the fused path is ineligible
+    /// so `EncModel::successors*` falls through to the per-action loop.
+    pub(super) fn run_fused_successors(
+        &self,
+        s: &EState,
+        prio: usize,
+        sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
+    ) -> Option<Result<(), ModelError>> {
+        if !self.can_fuse_actions || tlx_runtime::live::generating() || stats::on() || self.inject.is_some() || self.escaped(s) {
+            return None;
+        }
+        let lib = self.native_lib(|_| true).filter(|l| l.has_next_all())?;
+        if !self.fused_next_ran.load(Ordering::Relaxed) {
+            self.fused_next_ran.store(true, Ordering::Relaxed);
+        }
+        tlx_eval::Interp::begin_random_scope();
+        let has_store = self.value_store().is_some();
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        let mut buf = BatchLease::acquire(self.layout.words);
+        let res = self.lib_next_all(lib, s, prio as u32, &mut buf);
+        if res.rc == OK || (res.rc == STOP && res.paused_action.is_none()) {
+            if self.paranoid {
+                if let Err(e) = self.cross_check_fused(s, prio, self.actions.len(), true, &buf) {
+                    return Some(Err(e));
+                }
+            }
+            return Some(self.emit_compiled_tagged(buf, s.level + 1, &mut |t, a| sink(SuccessorEvent::Emit(t, a))).map(|_| ()));
+        }
+        // Either the live word budget paused at action `k` (truncating any
+        // speculative partial batch of `k`), or action `k` bailed out (`rc < 0`,
+        // likewise truncating `k`): in both cases `buf` holds the exact prefix `0..k`.
+        let (k, store_full) = if let Some(k) = res.paused_action {
+            if !self.fused_budget_paused.load(Ordering::Relaxed) {
+                self.fused_budget_paused.store(true, Ordering::Relaxed);
+            }
+            let discarded = res.raw_emitted.saturating_sub(res.states) as u64;
+            if discarded > 0 {
+                self.fused_discarded_emits.fetch_add(discarded, Ordering::Relaxed);
+            }
+            (k as usize, false)
+        } else {
+            (res.failed_action.unwrap_or(0) as usize, has_store && tlx_layout::store::take_full_hit())
+        };
+        if self.paranoid {
+            if let Err(e) = self.cross_check_fused(s, prio, k, false, &buf) {
+                return Some(Err(e));
+            }
+        }
+        let go = match self.emit_compiled_tagged(buf, s.level + 1, &mut |t, a| sink(SuccessorEvent::Emit(t, a))) {
+            Ok(go) => go,
+            Err(e) => return Some(Err(e)),
+        };
+        // Drain any buffered earlier-action successors (e.g. in `PipeRing`)
+        // before deciding whether to replay remaining actions `k..n`.
+        if !go || !sink(SuccessorEvent::Flush) {
+            return Some(Ok(()));
+        }
+        if store_full {
+            return Some(Err(self.store_full_error()));
+        }
+        Some(tlx_runtime::model::sweep_actions_pipelined(self, s, k..self.actions.len(), true, sink))
     }
 
     /// GC-aware ordered emission of compiled successors: finishes and delivers

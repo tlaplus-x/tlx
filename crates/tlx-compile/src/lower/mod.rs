@@ -387,6 +387,7 @@ impl<'a> Lowerer<'a> {
             let st = St::new(this.nvars(), init, false);
             let mut body = this.go(e, &env, &Cont::default(), &st)?;
             this.hoist_stmt(&mut body);
+            crate::ir::lut::fold_stmt(&mut body, &this.typing);
             // The action's temps are the frame's; `ActionFn` keeps them and
             // the caller's frame comes back.
             let temps = std::mem::take(&mut this.frame.temps);
@@ -415,6 +416,7 @@ impl<'a> Lowerer<'a> {
         let v = self.coerce_enc(v, sid);
         let mut value = self.wrap_materialized(v);
         self.hoist_pred(&mut value);
+        crate::ir::lut::fold_expr(&mut value, &self.typing);
         let temps = std::mem::take(&mut self.frame.temps);
         self.frame = outer;
         Some(ActionFn { name: name.into(), temps, body: Stmt::Assign { var: var as u32, value, body: Box::new(Stmt::Emit) } })
@@ -433,6 +435,7 @@ impl<'a> Lowerer<'a> {
         let body = self.bool_expr(e, &env, &st);
         let mut body = self.wrap_materialized(body);
         self.hoist_pred(&mut body);
+        crate::ir::lut::fold_expr(&mut body, &self.typing);
         let temps = std::mem::take(&mut self.frame.temps);
         self.frame = outer;
         PredFn { name: name.into(), temps, body }

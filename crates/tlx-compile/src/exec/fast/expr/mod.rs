@@ -639,6 +639,19 @@ impl<'c> Compiler<'c> {
                     Ok(false)
                 }))
             }
+            ExprKind::BoolLut { mask, inputs } => {
+                let fs: Box<[BoolF]> = inputs.iter().map(|x| self.bool_(x)).collect::<C<Vec<_>>>()?.into_boxed_slice();
+                let mask = *mask;
+                Code::B(Box::new(move |fx| {
+                    let mut idx = 0u32;
+                    for (j, f) in fs.iter().enumerate() {
+                        if f(fx)? {
+                            idx |= 1u32 << j;
+                        }
+                    }
+                    Ok(((mask >> idx) & 1) != 0)
+                }))
+            }
             ExprKind::If(c, a, b) => {
                 let c = self.bool_(c)?;
                 match (self.typed(a, ty)?, self.typed(b, ty)?) {

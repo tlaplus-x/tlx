@@ -195,6 +195,16 @@ fn abi_header_matches_the_rust_descriptor() {
     for (t, bits) in widths {
         probe.push_str(&format!("_Static_assert(sizeof({t}) * CHAR_BIT == {bits}, \"width of {t}\");\n"));
     }
+    for (sym, proto) in [
+        ("tlx_init", "int (*)(const tlx_host *, tlx_ctx *)"),
+        ("tlx_next", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t)"),
+        ("tlx_invariant", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t)"),
+        ("tlx_action_property", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, const uint64_t *, uint32_t)"),
+        ("tlx_next_all", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t, uint32_t *)"),
+        ("tlx_inv_all", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t, uint32_t, int *)"),
+    ] {
+        probe.push_str(&format!("_Static_assert(_Generic(&{sym}, {proto}: 1, default: 0), \"prototype of {sym}\");\n"));
+    }
     let probe_path = dir.join("probe.c");
     std::fs::write(&probe_path, probe).expect("write the probe");
     let out = std::process::Command::new(&opts.cc)
@@ -283,4 +293,210 @@ int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)
     })
     .unwrap();
     assert_eq!(count, 2, "early STOP in 0-word slice callback must halt remaining emissions");
+}
+
+#[test]
+fn fused_next_all_and_inv_all_partial_bailout_and_prio() {
+    use tlx_native::native::{InvAllResult, NextAllResult, ERR, MISS, OK, STOP, UNSUPPORTED};
+
+    const FUSED: &str = r#"
+#include "tlx_abi.h"
+static const char *acts[] = {"A0", "A1", "A2"};
+static const char *invs[] = {"I0", "I1", "I2"};
+static const char *errs[] = {"boom"};
+static const tlx_spec_info info = {TLX_ABI_VERSION, 1, 3, 3, acts, invs, 1, errs};
+const tlx_spec_info *tlx_info(void) { return &info; }
+int tlx_init(const tlx_host *h, tlx_ctx *cx) {
+  uint64_t s = 0;
+  return h->emit(cx, &s, 0) ? TLX_STOP : TLX_OK;
+}
+int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {
+  uint64_t t = s[0] + a + 1;
+  if (h->emit(cx, &t, a)) return TLX_STOP;
+  return TLX_OK;
+}
+int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio, uint32_t *failed_out) {
+  uint64_t mode = s[0];
+  /* Action 0: emits 2 states when mode != 10 */
+  if (mode != 10) {
+    uint64_t t1 = 100, t2 = 101;
+    if (h->emit(cx, &t1, 0)) return TLX_STOP;
+    if (h->emit(cx, &t2, 0)) return TLX_STOP;
+    if (0u < prio) return TLX_OK;
+  }
+  /* Action 1: emits 1 partial state and fails on mode == 2 (MISS) or mode == 3 (ERR) or returns UNSUPPORTED on mode == 4 */
+  if (mode == 2 || mode == 3) {
+    uint64_t partial = 999;
+    if (h->emit(cx, &partial, 1)) return TLX_STOP;
+    if (failed_out) *failed_out = 1;
+    if (mode == 2) { h->miss(cx, 0); return TLX_MISS; }
+    h->error(cx, 0);
+    return TLX_ERR;
+  }
+  if (mode == 4) {
+    if (failed_out) *failed_out = 1;
+    return -3;
+  }
+  {
+    uint64_t t3 = 200;
+    if (h->emit(cx, &t3, 1)) return TLX_STOP;
+    if (1u < prio) return TLX_OK;
+  }
+  /* Action 2 */
+  {
+    uint64_t t4 = 300;
+    if (h->emit(cx, &t4, 2)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i) {
+  (void)h; (void)cx;
+  if (s[0] == 1 && i == 1) return 0;
+  if (s[0] == 2 && i == 1) return -3;
+  if (s[0] == 2 && i == 2) return 0;
+  return 1;
+}
+int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t start, uint32_t count, int *status_out) {
+  for (uint32_t k = 0; k < count; k++) {
+    uint32_t i = start + k;
+    int r = tlx_invariant(h, cx, s, i);
+    if (r != 1) {
+      if (status_out) *status_out = r;
+      return (int)i;
+    }
+  }
+  return -1;
+}
+"#;
+    let path = build(FUSED, &BuildOptions::default()).expect("build fused");
+    // SAFETY: FUSED has static metadata, 1-word states, and valid ABI entry points;
+    // compiler/cache are trusted.
+    let lib = unsafe { NativeLib::load(&path) }.expect("load fused");
+    assert!(lib.has_next_all());
+    assert!(lib.has_inv_all());
+
+    // Normal full multi-action batch (prio = 0).
+    let (mut slab, mut runs) = (Vec::new(), Vec::new());
+    let r = lib.next_all_flat(&[0], 0, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: OK, states: 4, raw_emitted: 4, failed_action: None, paused_action: None });
+    assert_eq!(slab, vec![100, 101, 200, 300]);
+    assert_eq!(runs, vec![(0, 2), (1, 3), (2, 4)]);
+
+    // Action-boundary live word budget:
+    // - Budget 2 words: A0 commits 2 states (2 words >= 2), A1 pauses cleanly at its first emit!
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat_bounded(&[0], 0, 2, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: STOP, states: 2, raw_emitted: 2, failed_action: None, paused_action: Some(1) });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    // - Budget 3 words: A0 (2) + A1 (1) commit 3 states (3 words >= 3), A2 pauses at its first emit!
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat_bounded(&[0], 0, 3, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: STOP, states: 3, raw_emitted: 3, failed_action: None, paused_action: Some(2) });
+    assert_eq!(slab, vec![100, 101, 200]);
+    assert_eq!(runs, vec![(0, 2), (1, 3)]);
+
+    // - Budget 0 words: A0 still finishes completely (single-action peak), then A1 pauses.
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat_bounded(&[0], 0, 0, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: STOP, states: 2, raw_emitted: 2, failed_action: None, paused_action: Some(1) });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    // Tau-prioritized short-circuit on action 0 (prio = 1).
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat(&[0], 1, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: OK, states: 2, raw_emitted: 2, failed_action: None, paused_action: None });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    // Tau-prioritized action 0 emits nothing (mode = 10) -> action 1 emits and short-circuits (prio = 2).
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat(&[10], 2, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: OK, states: 1, raw_emitted: 1, failed_action: None, paused_action: None });
+    assert_eq!(slab, vec![200]);
+    assert_eq!(runs, vec![(1, 1)]);
+
+    // Partial bailout on MISS (mode = 2): action 0's 2 states kept, action 1's partial state discarded.
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat(&[2], 0, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: MISS, states: 2, raw_emitted: 3, failed_action: Some(1), paused_action: None });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    // Partial bailout on ERR (mode = 3) and UNSUPPORTED (mode = 4).
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat(&[3], 0, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: ERR, states: 2, raw_emitted: 3, failed_action: Some(1), paused_action: None });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    slab.clear();
+    runs.clear();
+    let r = lib.next_all_flat(&[4], 0, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: UNSUPPORTED, states: 2, raw_emitted: 2, failed_action: Some(1), paused_action: None });
+    assert_eq!(slab, vec![100, 101]);
+    assert_eq!(runs, vec![(0, 2)]);
+
+    // Mid-action live word budget pause on a large second action:
+    // A0 emits 1 state (1 word); A1 attempts 100,000 emits; with word_budget = 5,
+    // A1 pauses on its 5th emit (after 4 speculative emits), discards all 4, and
+    // keeps A0's 1 state intact!
+    const BIG_A1: &str = r#"
+#include "tlx_abi.h"
+static const char *acts[] = {"A0", "A1"};
+static const char *invs[] = {"I0"};
+static const char *errs[] = {"boom"};
+static const tlx_spec_info info = {TLX_ABI_VERSION, 1, 2, 1, acts, invs, 1, errs};
+const tlx_spec_info *tlx_info(void) { return &info; }
+int tlx_init(const tlx_host *h, tlx_ctx *cx) {
+  uint64_t s = 0;
+  return h->emit(cx, &s, 0) ? TLX_STOP : TLX_OK;
+}
+int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {
+  (void)s;
+  if (a == 0) {
+    uint64_t t = 100;
+    return h->emit(cx, &t, 0) ? TLX_STOP : TLX_OK;
+  }
+  for (uint64_t k = 0; k < 100000; k++) {
+    uint64_t t = 1000 + k;
+    if (h->emit(cx, &t, 1)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio, uint32_t *failed_out) {
+  (void)prio; (void)failed_out;
+  int r = tlx_next(h, cx, s, 0);
+  if (r != TLX_OK) return r;
+  return tlx_next(h, cx, s, 1);
+}
+int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i) {
+  (void)h; (void)cx; (void)s; (void)i;
+  return 1;
+}
+"#;
+    let big_path = build(BIG_A1, &BuildOptions::default()).expect("build big_a1");
+    // SAFETY: BIG_A1 has static metadata, 1-word states, and valid ABI entry points.
+    let big = unsafe { NativeLib::load(&big_path) }.expect("load big_a1");
+    slab.clear();
+    runs.clear();
+    let r = big.next_all_flat_bounded(&[0], 0, 5, &mut slab, &mut runs);
+    assert_eq!(r, NextAllResult { rc: STOP, states: 1, raw_emitted: 5, failed_action: None, paused_action: Some(1) });
+    assert_eq!(slab, vec![100]);
+    assert_eq!(runs, vec![(0, 1)]);
+
+    // Fused invariants: all hold, violation at 1, unsupported at 1 with violation at 2.
+    assert_eq!(lib.invariants_all_raw(&[0], 0, 3), InvAllResult::AllHold);
+    assert_eq!(lib.invariants_all_raw(&[1], 0, 3), InvAllResult::Stopped { idx: 1, status: 0 });
+    assert_eq!(lib.invariants_all_raw(&[2], 0, 3), InvAllResult::Stopped { idx: 1, status: UNSUPPORTED });
+    assert_eq!(lib.invariants_all_raw(&[2], 2, 1), InvAllResult::Stopped { idx: 2, status: 0 });
 }

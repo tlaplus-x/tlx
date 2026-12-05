@@ -3,9 +3,9 @@
 
 use std::cell::RefCell;
 use std::ffi::c_int;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
-use tlx_native::native::FlatResult;
+use tlx_native::native::{FlatResult, NextAllResult};
 
 /// Maximum number of `u64` words stored inline inside [`StateWords`] without
 /// heap allocation (256 bits).
@@ -15,6 +15,9 @@ pub const INLINE_WORDS: usize = 4;
 /// buffer. Larger transient batches are dropped on release so worker RSS stays
 /// bounded under `-maxmem` (`CODE-15`).
 pub(super) const MAX_RETAINED_WORDS: usize = 8192;
+
+/// Maximum retained capacity of a pooled run-length action-tag table.
+pub(super) const MAX_RETAINED_RUNS: usize = 256;
 
 /// Maximum number of flat batch buffers retained per worker thread.
 pub(super) const MAX_POOLED_BUFFERS: usize = 4;
@@ -176,18 +179,21 @@ impl From<Vec<u64>> for StateWords {
 
 /// Flat strided batch of compiled encoded states (`count` states of `stride`
 /// `u64` words each). Tracking `count` explicitly preserves exact multiplicity
-/// even for 0-word states (`stride == 0`).
+/// even for 0-word states (`stride == 0`). For fused multi-action batches
+/// (`tlx_next_all`), `runs` holds run-length `(action_id, end_state_idx)` spans.
 pub(super) struct StateBatch {
     words: Vec<u64>,
+    runs: Vec<(u32, usize)>,
     stride: usize,
     count: usize,
 }
 
 impl StateBatch {
     #[inline]
-    pub(super) fn new(stride: usize, mut words: Vec<u64>) -> Self {
+    pub(super) fn new(stride: usize, mut words: Vec<u64>, mut runs: Vec<(u32, usize)>) -> Self {
         words.clear();
-        Self { words, stride, count: 0 }
+        runs.clear();
+        Self { words, runs, stride, count: 0 }
     }
 
     #[inline]
@@ -206,8 +212,14 @@ impl StateBatch {
     }
 
     #[inline]
+    pub(super) fn runs(&self) -> &[(u32, usize)] {
+        &self.runs
+    }
+
+    #[inline]
     pub(super) fn clear(&mut self) {
         self.words.clear();
+        self.runs.clear();
         self.count = 0;
     }
 
@@ -236,6 +248,15 @@ impl StateBatch {
         }
         self.count -= 1;
         self.words.truncate(self.count * self.stride);
+        if let Some((_, end)) = self.runs.last_mut() {
+            if *end > self.count {
+                *end = self.count;
+            }
+        }
+        let prev_end = if self.runs.len() >= 2 { self.runs[self.runs.len() - 2].1 } else { 0 };
+        if self.runs.last().is_some_and(|&(_, end)| end <= prev_end) {
+            self.runs.pop();
+        }
         true
     }
 
@@ -248,6 +269,9 @@ impl StateBatch {
             self.words.extend_from_within(start..start + self.stride);
         }
         self.count += 1;
+        if let Some((_, end)) = self.runs.last_mut() {
+            *end = self.count;
+        }
     }
 
     /// Overwrite the last state in the batch (`TLX_INJECT_MISMATCH=stale`).
@@ -280,25 +304,56 @@ impl StateBatch {
         res.rc
     }
 
+    /// Run a fused multi-action native emitter (`tlx_next_all`) that appends
+    /// `res.states` states directly into `words` and records `(action_id, end)`
+    /// runs in `runs`.
+    #[inline]
+    pub(super) fn extend_from_flat_tagged(
+        &mut self,
+        f: impl FnOnce(&mut Vec<u64>, &mut Vec<(u32, usize)>) -> NextAllResult,
+    ) -> NextAllResult {
+        let before = self.words.len();
+        let res = f(&mut self.words, &mut self.runs);
+        debug_assert_eq!(
+            self.words.len() - before,
+            res.states * self.stride,
+            "tagged flat native call appended {} words for {} states of stride {}",
+            self.words.len() - before,
+            res.states,
+            self.stride,
+        );
+        self.count += res.states;
+        debug_assert_eq!(self.runs.last().map_or(0, |&(_, end)| end), self.count);
+        res
+    }
+
     #[inline]
     pub(super) fn iter(&self) -> StateBatchIter<'_> {
-        self.iter_from(0)
+        self.iter_range(0..self.count)
     }
 
     #[inline]
     pub(super) fn iter_from(&self, start: usize) -> StateBatchIter<'_> {
-        StateBatchIter { batch: self, pos: start.min(self.count) }
+        self.iter_range(start.min(self.count)..self.count)
     }
 
     #[inline]
-    pub(super) fn into_words(self) -> Vec<u64> {
-        self.words
+    pub(super) fn iter_range(&self, range: Range<usize>) -> StateBatchIter<'_> {
+        let end = range.end.min(self.count);
+        let pos = range.start.min(end);
+        StateBatchIter { batch: self, pos, end }
+    }
+
+    #[inline]
+    pub(super) fn into_buffers(self) -> (Vec<u64>, Vec<(u32, usize)>) {
+        (self.words, self.runs)
     }
 }
 
 pub(super) struct StateBatchIter<'a> {
     batch: &'a StateBatch,
     pos: usize,
+    end: usize,
 }
 
 impl<'a> Iterator for StateBatchIter<'a> {
@@ -306,7 +361,7 @@ impl<'a> Iterator for StateBatchIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a [u64]> {
-        if self.pos >= self.batch.count {
+        if self.pos >= self.end {
             return None;
         }
         let w = self.batch.get(self.pos);
@@ -316,30 +371,42 @@ impl<'a> Iterator for StateBatchIter<'a> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.batch.count - self.pos;
+        let rem = self.end - self.pos;
         (rem, Some(rem))
     }
 }
 
 impl ExactSizeIterator for StateBatchIter<'_> {}
 
+type PooledBatch = (Vec<u64>, Vec<(u32, usize)>);
+
 thread_local! {
     /// Per-worker pool of reusable flat `u64` transition buffers (`BatchLease`).
-    static BATCH_POOL: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+    static BATCH_POOL: RefCell<Vec<PooledBatch>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Return a backing word buffer to the calling thread's `BATCH_POOL` when its
-/// capacity is within [`MAX_RETAINED_WORDS`] and the pool is not full.
+/// Return backing batch buffers to the calling thread's `BATCH_POOL` when their
+/// capacities are within [`MAX_RETAINED_WORDS`] / [`MAX_RETAINED_RUNS`] and the
+/// pool is not full.
 #[inline]
-pub(super) fn recycle_words(mut words: Vec<u64>) {
-    if words.capacity() == 0 || words.capacity() > MAX_RETAINED_WORDS {
+pub(super) fn recycle_batch((mut words, mut runs): PooledBatch) {
+    if words.capacity() > MAX_RETAINED_WORDS {
+        words = Vec::new();
+    } else {
+        words.clear();
+    }
+    if runs.capacity() > MAX_RETAINED_RUNS {
+        runs = Vec::new();
+    } else {
+        runs.clear();
+    }
+    if words.capacity() == 0 && runs.capacity() == 0 {
         return;
     }
-    words.clear();
     let _ = BATCH_POOL.try_with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut() {
             if pool.len() < MAX_POOLED_BUFFERS {
-                pool.push(words);
+                pool.push((words, runs));
             }
         }
     });
@@ -355,8 +422,9 @@ pub(super) struct BatchLease {
 impl BatchLease {
     #[inline]
     pub(super) fn acquire(stride: usize) -> Self {
-        let words = BATCH_POOL.try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop())).ok().flatten().unwrap_or_default();
-        Self { batch: StateBatch::new(stride, words) }
+        let (words, runs) =
+            BATCH_POOL.try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop())).ok().flatten().unwrap_or_default();
+        Self { batch: StateBatch::new(stride, words, runs) }
     }
 
     /// Transfer ownership of the underlying [`StateBatch`] (e.g. into
@@ -364,7 +432,7 @@ impl BatchLease {
     #[inline]
     pub(super) fn into_batch(mut self) -> StateBatch {
         let stride = self.batch.stride;
-        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new()))
+        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new()))
     }
 
     /// Temporarily move out the [`StateBatch`] (leaving an empty same-stride
@@ -372,7 +440,7 @@ impl BatchLease {
     #[inline]
     pub(super) fn take_batch(&mut self) -> StateBatch {
         let stride = self.batch.stride;
-        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new()))
+        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new()))
     }
 
     /// Restore a [`StateBatch`] previously moved out with [`Self::take_batch`].
@@ -403,7 +471,8 @@ impl Drop for BatchLease {
     #[inline]
     fn drop(&mut self) {
         let words = std::mem::take(&mut self.batch.words);
-        recycle_words(words);
+        let runs = std::mem::take(&mut self.batch.runs);
+        recycle_batch((words, runs));
     }
 }
 

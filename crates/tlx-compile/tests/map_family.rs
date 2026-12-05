@@ -183,7 +183,7 @@ fn seq_domain_set_map_c_is_inline() {
     // (`h->eval`, the mixed-mode call site of `cgen/region.rs`): the
     // `Convert` from the map shape to the sequence shape is gone.
     let field = h.base.action_names().iter().position(|n| n == "Field").expect("the Field action");
-    let body = fn_body(&c, &format!("static int act_{field}("));
+    let body = fn_body(&c, &format!("int act_{field}("));
     assert!(!body.contains("TLX_UNSUPPORTED"), "the Field action is not native: {body}");
     assert!(body.contains("memcpy("), "the sequence slots are not moved wordwise: {body}");
     assert!(!body.contains("h->eval("), "the sequence domain set map was sent to the host: {body}");
@@ -197,7 +197,7 @@ fn seq_domain_set_map_c_is_inline() {
 fn fn_body(c: &str, sig: &str) -> String {
     let start = c.rfind(sig).expect("the function is defined");
     let rest = &c[start..];
-    let end = rest[1..].find("\nstatic int ").map_or(rest.len(), |p| p + 1);
+    let end = rest[1..].find("\nstatic ").map_or(rest.len(), |p| p + 1);
     rest[..end].to_string()
 }
 

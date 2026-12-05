@@ -120,6 +120,7 @@ fn scan(e: &Expr, external: bool, out: &mut Summary, edges: &mut Vec<Edge>, leaf
         | ExprKind::Not(_)
         | ExprKind::And(_)
         | ExprKind::Or(_)
+        | ExprKind::BoolLut { .. }
         | ExprKind::If(..)
         | ExprKind::IntBin(..)
         | ExprKind::IntCmp(..)

@@ -1217,6 +1217,7 @@ pub fn expr_kinds(e: &Expr, out: &mut BTreeSet<&'static str>) {
         Not(_) => "Not",
         And(_) => "And",
         Or(_) => "Or",
+        BoolLut { .. } => "BoolLut",
         If(..) => "If",
         IntBin(..) => "IntBin",
         IntCmp(..) => "IntCmp",

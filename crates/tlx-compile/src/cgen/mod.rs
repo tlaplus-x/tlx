@@ -129,6 +129,8 @@ pub struct CGen<'a> {
     loop_region: bool,
     /// The value store operations the code may call (`host->ref_op`).
     refops: Option<Arc<crate::exec::refops::RefOpTable>>,
+    /// Current action index when generating `act_i` (`None` in `init_fn`).
+    action_id: Option<u32>,
 }
 
 /// C name of an IR temporary.
@@ -168,6 +170,7 @@ impl<'a> CGen<'a> {
             stmt_loops: Vec::new(),
             loop_region: false,
             refops: None,
+            action_id: None,
         }
     }
 
@@ -203,6 +206,7 @@ impl<'a> CGen<'a> {
 
         // (A function is mixed if it is native and made regions.)
         let r0 = self.regions.len();
+        self.action_id = None;
         let body = init.ok_or(Unsupported("not lowered".into())).and_then(|f| self.action(f, RegionCtx::Init));
         // No current state (regions take one).
         let prologue = format!("{s1}  memset(s1, 0, sizeof s1);\n  const uint64_t *s0 = 0; (void)s0;\n");
@@ -211,25 +215,59 @@ impl<'a> CGen<'a> {
                 "Init".into()
             });
         native.mixed_init = native.init && self.regions.len() > r0;
+
+        let mut act_bodies: Vec<R<String>> = Vec::with_capacity(actions.len());
+        let mut act_total_bytes = 0usize;
         for (i, a) in actions.iter().enumerate() {
             let r0 = self.regions.len();
+            self.action_id = Some(i as u32);
             let body = a.as_ref().ok_or(Unsupported("not lowered".into())).and_then(|f| self.action(f, RegionCtx::Action));
-            let sig = format!("static int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
-            let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
-            let ok = self.define(&mut funcs, &sig, body, &s1_act, "  return TLX_OK;\n", what);
+            let ok = body.is_ok();
+            if let Ok(b) = &body {
+                act_total_bytes += b.len();
+            }
             native.actions.push(ok);
             native.mixed_actions.push(ok && self.regions.len() > r0);
+            act_bodies.push(body);
         }
+        self.action_id = None;
+        let inline_acts = actions.len() <= INLINE_MAX_FNS && act_total_bytes <= INLINE_MAX_TOTAL_BYTES;
+        let act_prologue = format!("{s1_act}  int emitted_ = 0;\n");
+        for (i, body) in act_bodies.into_iter().enumerate() {
+            let qual = if inline_acts && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES) { "static inline" } else { "static" };
+            let sig = format!("{qual} int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
+            let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
+            let _ = self.define(&mut funcs, &sig, body, &act_prologue, "  return emitted_ ? ACT_OK_EMITTED : TLX_OK;\n", what);
+        }
+
+        let n_user_invs = inv_names.len().min(invariants.len());
+        let mut inv_bodies: Vec<R<String>> = Vec::with_capacity(invariants.len());
+        let mut user_inv_total_bytes = 0usize;
         for (i, p) in invariants.iter().enumerate() {
             let r0 = self.regions.len();
             let body = self.pred(p, RegionCtx::StatePred);
-            let sig = format!("static int inv_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
+            let ok = body.is_ok();
+            if i < n_user_invs {
+                if let Ok(b) = &body {
+                    user_inv_total_bytes += b.len();
+                }
+            }
+            native.invariants.push(ok);
+            native.mixed_invariants.push(ok && self.regions.len() > r0);
+            inv_bodies.push(body);
+        }
+        let inline_invs = n_user_invs <= INLINE_MAX_FNS && user_inv_total_bytes <= INLINE_MAX_TOTAL_BYTES;
+        for (i, body) in inv_bodies.into_iter().enumerate() {
+            let qual = if i < n_user_invs && inline_invs && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES) {
+                "static inline"
+            } else {
+                "static"
+            };
+            let sig = format!("{qual} int inv_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
             let what = || format!("invariant {}", inv_names.get(i).map_or("?", |s| s.as_str()));
             // No next state (compiled functions and regions take one).
             let prologue = "  const uint64_t *s1 = 0; (void)s1;\n";
-            let ok = self.define(&mut funcs, &sig, body, prologue, "", what);
-            native.invariants.push(ok);
-            native.mixed_invariants.push(ok && self.regions.len() > r0);
+            let _ = self.define(&mut funcs, &sig, body, prologue, "", what);
         }
         for (i, p) in aprops.iter().enumerate() {
             let r0 = self.regions.len();
@@ -254,7 +292,7 @@ impl<'a> CGen<'a> {
             writeln!(src, "/* value store operations:\n{}*/", t.text()).unwrap();
         }
         src.push_str("#include <stdint.h>\n#include <string.h>\n#include \"tlx_abi.h\"\n");
-        writeln!(src, "#define TLX_UNSUPPORTED ({UNSUPPORTED})\n").unwrap();
+        writeln!(src, "#define TLX_UNSUPPORTED ({UNSUPPORTED})\n#define ACT_OK_EMITTED 2\n").unwrap();
         src.push_str(RUNTIME);
         src.push_str(&self.statics);
         src.push_str(&funcs);
@@ -282,9 +320,8 @@ impl<'a> CGen<'a> {
         .unwrap();
         src.push_str("const tlx_spec_info *tlx_info(void) { return &info; }\n");
         src.push_str("int tlx_init(const tlx_host *h, tlx_ctx *cx) { return init_fn(h, cx); }\n");
-        dispatch(&mut src, "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a)", "a", actions.len(), |i| {
-            format!("act_{i}(h, cx, s)")
-        });
+        emit_next(&mut src, actions.len());
+        emit_next_all(&mut src, actions.len());
         dispatch(
             &mut src,
             "int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)",
@@ -292,6 +329,7 @@ impl<'a> CGen<'a> {
             invariants.len(),
             |i| format!("inv_{i}(h, cx, s)"),
         );
+        emit_inv_all(&mut src, n_user_invs);
         dispatch(
             &mut src,
             "int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i)",
@@ -605,6 +643,13 @@ impl<'a> CGen<'a> {
     }
 }
 
+/// Compile-time inlining caps for `static inline` helpers in `tlx_next_all` and
+/// `tlx_inv_all` so Clang CSEs shared loads/extractions without blowing up C
+/// compile time on very large specs.
+const INLINE_MAX_FNS: usize = 32;
+const INLINE_MAX_ONE_BYTES: usize = 8 * 1024;
+const INLINE_MAX_TOTAL_BYTES: usize = 48 * 1024;
+
 /// `sig { switch (sel) { case i: return call(i); ... } }` over `n` cases.
 fn dispatch(src: &mut String, sig: &str, sel: &str, n: usize, call: impl Fn(usize) -> String) {
     writeln!(src, "{sig} {{\n  switch ({sel}) {{").unwrap();
@@ -612,4 +657,55 @@ fn dispatch(src: &mut String, sig: &str, sel: &str, n: usize, call: impl Fn(usiz
         writeln!(src, "  case {i}: return {};", call(i)).unwrap();
     }
     src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n}\n");
+}
+
+/// Emit `tlx_next`, normalizing internal `ACT_OK_EMITTED` back to `TLX_OK`.
+fn emit_next(src: &mut String, n: usize) {
+    src.push_str("int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {\n");
+    if n == 0 {
+        src.push_str("  (void)h; (void)cx; (void)s; (void)a;\n  return TLX_UNSUPPORTED;\n}\n");
+        return;
+    }
+    src.push_str("  int r_;\n  switch (a) {\n");
+    for i in 0..n {
+        writeln!(src, "  case {i}: r_ = act_{i}(h, cx, s); break;").unwrap();
+    }
+    src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n  return r_ == ACT_OK_EMITTED ? TLX_OK : r_;\n}\n");
+}
+
+/// Emit fused `tlx_next_all` calling `act_0 .. act_{n-1}` in declaration order.
+fn emit_next_all(src: &mut String, n: usize) {
+    src.push_str(
+        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {\n",
+    );
+    src.push_str("  (void)h; (void)cx; (void)s; (void)prio_count; (void)failed_action_out;\n");
+    if n > 0 {
+        src.push_str("  int r_;\n");
+        for i in 0..n {
+            writeln!(
+                src,
+                "  r_ = act_{i}(h, cx, s);\n  if (r_ < 0) {{ if (failed_action_out) *failed_action_out = {i}u; return r_; }}\n  if (r_ == TLX_STOP) return TLX_STOP;\n  if ({i}u < prio_count && r_ == ACT_OK_EMITTED) return TLX_OK;"
+            )
+            .unwrap();
+        }
+    }
+    src.push_str("  return TLX_OK;\n}\n");
+}
+
+/// Emit fused `tlx_inv_all` with a straight-line fast path for `0..n_user_invs`
+/// (enabling Clang CSE across inlined `inv_i` helpers) and a general fallback
+/// loop for any `(start, count)` range.
+fn emit_inv_all(src: &mut String, n_user_invs: usize) {
+    src.push_str("int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t start, uint32_t count, int *status_out) {\n");
+    src.push_str("  if (count == 0) return -1;\n");
+    if n_user_invs > 0 && n_user_invs <= INLINE_MAX_FNS {
+        writeln!(src, "  if (start == 0 && count == {n_user_invs}u) {{\n    int r_;").unwrap();
+        for i in 0..n_user_invs {
+            writeln!(src, "    r_ = inv_{i}(h, cx, s);\n    if (r_ != 1) {{ if (status_out) *status_out = r_; return {i}; }}").unwrap();
+        }
+        src.push_str("    return -1;\n  }\n");
+    }
+    src.push_str(
+        "  for (uint32_t k_ = 0; k_ < count; k_++) {\n    uint32_t i_;\n    int r_;\n    if (k_ > UINT32_MAX - start) {\n      i_ = UINT32_MAX;\n      r_ = TLX_UNSUPPORTED;\n    } else {\n      i_ = start + k_;\n      r_ = tlx_invariant(h, cx, s, i_);\n    }\n    if (r_ != 1) { if (status_out) *status_out = r_; return (int)i_; }\n  }\n  return -1;\n}\n",
+    );
 }

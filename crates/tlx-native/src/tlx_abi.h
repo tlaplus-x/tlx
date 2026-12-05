@@ -106,6 +106,20 @@ int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t in
 /* Action property `i` on the transition s -> t (optional symbol).
    1 = holds, 0 = violated, negative = error/unsupported. */
 int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i);
+/* Run all actions 0..n_actions in order on s (optional symbol).
+   If action a < prio_count emits at least one state, stops early and returns
+   TLX_OK. If an action returns a negative code (TLX_ERR/TLX_MISS/TLX_UNSUPPORTED),
+   writes that action index to *failed_action_out (when non-NULL) and returns
+   that negative code. */
+int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
+                 uint32_t prio_count, uint32_t *failed_action_out);
+/* Check invariants start .. start + count in declaration order (optional symbol).
+   Returns -1 if all hold; otherwise returns the first index i in
+   [start, start + count) whose check did not return 1, and writes its raw
+   status (0 = violated, negative = error/unsupported) to *status_out
+   (when non-NULL). */
+int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
+                uint32_t start, uint32_t count, int *status_out);
 
 /* Fingerprint reference (64-bit mixing over words): the host's `fp_words`
  * and the JIT's `fp_words_ir` are checked against this compiled by cc. */

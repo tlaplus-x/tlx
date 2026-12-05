@@ -251,6 +251,23 @@ impl Gen<'_, '_, '_> {
                 let c = self.cmp_imm(IntCC::Equal, v, 0);
                 self.b2i(c)
             }
+            ExprKind::BoolLut { mask, inputs } => {
+                let mut idx: Option<Value> = None;
+                for (j, x) in inputs.iter().enumerate() {
+                    let v = self.bool_expr(x)?;
+                    let b = self.cmp_imm(IntCC::NotEqual, v, 0);
+                    let bit = self.b2i(b);
+                    let shifted = if j == 0 { bit } else { self.b.ins().ishl_imm(bit, j as i64) };
+                    idx = Some(match idx {
+                        None => shifted,
+                        Some(acc) => self.b.ins().bor(acc, shifted),
+                    });
+                }
+                let idx = idx.unwrap_or_else(|| self.iconst(0));
+                let tbl = self.iconst(*mask as i64);
+                let shifted = self.b.ins().ushr(tbl, idx);
+                self.b.ins().band_imm(shifted, 1)
+            }
             ExprKind::And(xs) | ExprKind::Or(xs) => {
                 let and = matches!(&*e.kind, ExprKind::And(_));
                 // Runs of cheap operands that cannot fail (`pure`) are
@@ -563,40 +580,15 @@ impl Gen<'_, '_, '_> {
     /// and has no effect (no check, call or region), so that evaluating it
     /// when a short-circuit would skip it is harmless.
     fn pure(&self, e: &Expr) -> bool {
-        if self.mixing && self.cx.has_region_at(e) {
-            return false;
-        }
-        let enc_words = |ty: Ty| match ty {
-            Ty::Enc(sid) => Some(self.words_of(sid)),
-            _ => None,
-        };
-        match &*e.kind {
-            ExprKind::Const(_) | ExprKind::ConstWords(_) => e.ty != Ty::Val,
-            ExprKind::Var(_) | ExprKind::NextVar(_) => enc_words(e.ty).is_some(),
-            ExprKind::Temp(t) => e.ty != Ty::Val && self.temps.get(*t as usize).is_some_and(|t| *t != Ty::Val),
-            ExprKind::Slice { base, .. } | ExprKind::Rank(base) | ExprKind::SeqLen(base) | ExprKind::RankFlat { x: base, .. } => {
-                self.pure(base)
+        crate::ir::lut::is_total_pure_expr_with(e, self.cx.ty, &|n| {
+            if self.mixing && self.cx.has_region_at(n) {
+                return false;
             }
-            ExprKind::Convert(x) => match (x.ty, e.ty) {
-                (Ty::Enc(sid), Ty::Int | Ty::Bool) => {
-                    matches!((self.cx.ty.shape(sid), e.ty), (Shape::Int { .. }, Ty::Int) | (Shape::Bool, Ty::Bool)) && self.pure(x)
-                }
-                _ => false,
-            },
-            ExprKind::Not(x) => self.pure(x),
-            ExprKind::And(xs) | ExprKind::Or(xs) => xs.iter().all(|x| self.pure(x)),
-            ExprKind::IntCmp(_, a, b) => self.pure(a) && self.pure(b),
-            ExprKind::Eq(a, b) => {
-                let ok = match (a.ty, b.ty) {
-                    (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) => true,
-                    (Ty::Enc(x), Ty::Enc(y)) => x == y && self.words_of(x) <= 8,
-                    _ => false,
-                };
-                ok && self.pure(a) && self.pure(b)
+            match &*n.kind {
+                ExprKind::Temp(t) => self.temps.get(*t as usize).is_some_and(|ty| *ty != Ty::Val),
+                _ => true,
             }
-            ExprKind::BitMember { set, rank } => enc_words(set.ty).is_some() && self.pure(set) && self.pure(rank),
-            _ => false,
-        }
+        })
     }
 
     /// `{bind \in s : pred}` over the sorted-array set / sequence `s` of

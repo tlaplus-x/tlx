@@ -16,7 +16,7 @@
 //! emission and fallback scopes.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tlx_eval::model::liveness::StateAtom;
@@ -59,7 +59,7 @@ pub(super) use sem::SemFp;
 use symmetry::{compile_symmetry, symmetry_order};
 use view::View;
 pub use words::StateWords;
-use words::{recycle_words, BatchLease, StateBatch};
+use words::{recycle_batch, BatchLease, StateBatch};
 
 /// Lowered Init (None if it is interpreted) and actions (None for each
 /// interpreted one), with a note on each that could not be lowered.
@@ -224,6 +224,24 @@ pub struct EncModel {
     /// The invariants are a pure function of the state (see
     /// `Model::invariant_key`).
     pure_invariants: bool,
+    /// All actions are pure-native (non-mixed, non-volatile), enabling the
+    /// fused `tlx_next_all` fast path in `EncModel::successors`.
+    can_fuse_actions: bool,
+    /// Live word budget for fused `tlx_next_all` expansion (defaults to
+    /// `DEFAULT_FUSED_WORD_BUDGET`).
+    fused_word_budget: usize,
+    /// Latched on the first fused `tlx_next_all` invocation on this model.
+    fused_next_ran: AtomicBool,
+    /// Latched when `tlx_next_all` paused on the live word budget and handed
+    /// remaining actions to per-action expansion.
+    fused_budget_paused: AtomicBool,
+    /// Speculative emissions truncated from a paused action on the cold
+    /// live-word-budget path (0 on normal unpaused expansions).
+    fused_discarded_emits: AtomicU64,
+    /// Leading count of user invariants (`0..pure_native_inv_prefix`) that are
+    /// pure-native (non-mixed, non-volatile), enabling the fused `tlx_inv_all`
+    /// fast path in `invariants_violated_from*`.
+    pure_native_inv_prefix: usize,
     /// Action runs that fell back to the interpreter (striped: incremented
     /// by every worker, read once at the end).
     pub bailouts: tlx_base::counter::Striped,
@@ -413,6 +431,21 @@ impl EncModel {
         }
         let irreversible_actions =
             settings.escape.then(|| actions.iter().map(|a| a.as_ref().is_some_and(|f| lw.stmt_volatile_beyond_output(&f.body))).collect());
+        let can_fuse_actions = !actions.is_empty()
+            && native.as_deref().is_some_and(|n| {
+                n.has.actions.len() == actions.len()
+                    && (0..actions.len()).all(|i| n.has.actions[i] && !n.has.mixed_actions[i] && !prints[i])
+            });
+        let n_user_invs = base.invariant_names().len().min(invariants.len());
+        let pure_native_inv_prefix = native.as_deref().map_or(0, |n| {
+            (0..n_user_invs)
+                .take_while(|&i| {
+                    n.has.invariants.get(i).copied().unwrap_or(false)
+                        && !n.has.mixed_invariants.get(i).copied().unwrap_or(true)
+                        && !crate::native_plan::RegionOracle::expr_volatile(&lw, &invariants[i].body)
+                })
+                .count()
+        });
         let typing = lw.into_typing();
         let symmetry = compile_symmetry(&base, &layout, &mut notes);
         let bijective_view = symmetry.is_some() && !base.has_projected_symmetry() && view::is_bijective_tuple(&base);
@@ -524,6 +557,12 @@ impl EncModel {
             def_shapes,
             def_miss: Mutex::new(None),
             pure_invariants,
+            can_fuse_actions,
+            fused_word_budget: tlx_native::native::DEFAULT_FUSED_WORD_BUDGET,
+            fused_next_ran: AtomicBool::new(false),
+            fused_budget_paused: AtomicBool::new(false),
+            fused_discarded_emits: AtomicU64::new(0),
+            pure_native_inv_prefix,
             bailouts: tlx_base::counter::Striped::new(),
             notes,
             id,
@@ -598,6 +637,29 @@ impl EncModel {
         var.map(|(i, v)| Miss::Var(i, v)).or(def.map(|(i, v)| Miss::Def(i, v)))
     }
 
+    /// Override the live word budget used by fused `tlx_next_all` expansion.
+    pub fn with_fused_word_budget(mut self, words: usize) -> Self {
+        self.fused_word_budget = words;
+        self
+    }
+
+    /// Whether the fused `tlx_next_all` entry point has been invoked on this model.
+    pub fn fused_next_ran(&self) -> bool {
+        self.fused_next_ran.load(Ordering::Relaxed)
+    }
+
+    /// Whether fused `tlx_next_all` paused on the live word budget and handed
+    /// remaining actions to per-action expansion.
+    pub fn fused_budget_paused(&self) -> bool {
+        self.fused_budget_paused.load(Ordering::Relaxed)
+    }
+
+    /// Number of speculative states truncated from a later action when fused
+    /// `tlx_next_all` paused on the live word budget.
+    pub fn fused_discarded_emits(&self) -> u64 {
+        self.fused_discarded_emits.load(Ordering::Relaxed)
+    }
+
     /// Record the first layout miss (later ones are ignored).
     fn record_miss(slot: &Mutex<Option<(usize, Value)>>, i: usize, v: Value) -> ModelError {
         let mut slot = slot.lock().unwrap();
@@ -644,6 +706,8 @@ struct PendingEmit {
     /// Index of the next state in `batch` not yet delivered to `out`/`sink`.
     /// All states `cursor..batch.len()` remain rooted across GC safepoints.
     cursor: usize,
+    /// Current index in `batch.runs()` for O(1) amortized tagged lookup.
+    run_cursor: usize,
 }
 
 struct EmitGuard {
@@ -657,7 +721,7 @@ impl EmitGuard {
         let _depth = PENDING_EMIT.with(|p| {
             let mut p = p.borrow_mut();
             let d = p.len();
-            p.push(PendingEmit { model_id, batch, cursor: 0 });
+            p.push(PendingEmit { model_id, batch, cursor: 0, run_cursor: 0 });
             d
         });
         EmitGuard {
@@ -678,6 +742,27 @@ impl EmitGuard {
             debug_assert_eq!(p.len(), self.depth + 1);
             let entry = p.last()?;
             (entry.cursor < entry.batch.len()).then(|| StateWords::from_slice(entry.batch.get(entry.cursor)))
+        })
+    }
+
+    /// Like [`Self::peek_state`], also returning the recorded action id from a
+    /// tagged fused batch.
+    fn peek_state_tagged(&self) -> Option<(StateWords, u32)> {
+        debug_assert!(self.active);
+        PENDING_EMIT.with(|p| {
+            let mut p = p.borrow_mut();
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(p.len(), self.depth + 1);
+            let entry = p.last_mut()?;
+            if entry.cursor >= entry.batch.len() {
+                return None;
+            }
+            let runs = entry.batch.runs();
+            while entry.run_cursor < runs.len() && entry.cursor >= runs[entry.run_cursor].1 {
+                entry.run_cursor += 1;
+            }
+            let action = runs.get(entry.run_cursor).map_or(0, |&(act, _)| act);
+            Some((StateWords::from_slice(entry.batch.get(entry.cursor)), action))
         })
     }
 
@@ -720,7 +805,7 @@ impl Drop for EmitGuard {
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(p.len(), self.depth + 1);
                 if let Some(entry) = p.pop() {
-                    recycle_words(entry.batch.into_words());
+                    recycle_batch(entry.batch.into_buffers());
                 }
             }
         });

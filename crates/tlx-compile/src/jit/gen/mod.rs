@@ -24,9 +24,11 @@ use cranelift_codegen::ir::types;
 use super::{no, Cx, I32, I64, R};
 use crate::ir::*;
 
-/// Return codes (tlx_abi.h).
+/// Return codes (tlx_abi.h) plus internal `OK_EMITTED` (normalized to `OK`
+/// by `tlx_next` and consumed by `tlx_next_all` for tau prioritization).
 pub(super) const OK: i64 = 0;
 pub(super) const STOP: i64 = 1;
+pub(super) const OK_EMITTED: i64 = 2;
 pub(super) const ERR: i64 = -1;
 
 /// Inline copies / clears / comparisons up to this many words.
@@ -51,11 +53,14 @@ pub(crate) enum Kind {
 impl Kind {
     pub(super) fn try_signature(self, cx: &Cx) -> R<Signature> {
         let mut s = cx.module.make_signature();
-        let n = match self {
-            Kind::Init => 2,
-            Kind::Action => 4,
-            Kind::Invariant => 3,
-            Kind::ActionProperty => 4,
+        match self {
+            Kind::Init => s.params.extend((0..2).map(|_| AbiParam::new(I64))),
+            Kind::Action => {
+                s.params.extend((0..4).map(|_| AbiParam::new(I64)));
+                s.params.push(AbiParam::new(I32));
+            }
+            Kind::Invariant => s.params.extend((0..3).map(|_| AbiParam::new(I64))),
+            Kind::ActionProperty => s.params.extend((0..4).map(|_| AbiParam::new(I64))),
             Kind::Func(i) => {
                 let f = &cx.ty.funcs[i as usize];
                 for p in &f.params {
@@ -66,10 +71,10 @@ impl Kind {
                 if f.ret == Ty::Val {
                     return no("boxed result");
                 }
-                4 + f.params.len() + 1
+                let n = 4 + f.params.len() + 1;
+                s.params.extend((0..n).map(|_| AbiParam::new(I64)));
             }
-        };
-        s.params.extend((0..n).map(|_| AbiParam::new(I64)));
+        }
         s.returns.push(AbiParam::new(I32));
         Ok(s)
     }
@@ -189,6 +194,10 @@ pub(crate) struct Gen<'c, 't, 'f> {
     pub(super) hcx: Value,
     pub(super) s0: Value,
     pub(super) s1: Value,
+    /// Action index parameter (i32) passed to `host->emit` for `Kind::Action`.
+    pub(super) act_id: Value,
+    /// Whether this `Kind::Action` call has emitted at least one state (i32 0/1).
+    pub(super) emitted: Option<Variable>,
     /// Compiled functions: call depth, budget counter, parameters, result.
     pub(super) depth: Value,
     pub(super) calls: Value,
@@ -251,13 +260,14 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             b.ins().stack_addr(I64, ss, 0)
         };
         let (mut h, mut hcx, mut s0, mut s1, mut depth, mut calls, mut out) = (zero, zero, zero, zero, zero, zero, zero);
+        let mut act_id = b.ins().iconst(I32, 0);
         let mut params = Vec::new();
         match kind {
             Kind::Init => {
                 (h, hcx) = (p[0], p[1]);
                 s1 = local_state(&mut b);
             }
-            Kind::Action => (h, hcx, s0, s1) = (p[0], p[1], p[2], p[3]),
+            Kind::Action => (h, hcx, s0, s1, act_id) = (p[0], p[1], p[2], p[3], p[4]),
             Kind::Invariant => (h, hcx, s0) = (p[0], p[1], p[2]),
             Kind::ActionProperty => (h, hcx, s0, s1) = (p[0], p[1], p[2], p[3]),
             Kind::Func(_) => {
@@ -266,6 +276,12 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
                 out = p[p.len() - 1];
             }
         }
+        let emitted = matches!(kind, Kind::Action).then(|| {
+            let v = b.declare_var(I32);
+            let z = b.ins().iconst(I32, 0);
+            b.def_var(v, z);
+            v
+        });
         let err = b.create_block();
         let stop = b.create_block();
         b.set_cold_block(err);
@@ -278,6 +294,8 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             hcx,
             s0,
             s1,
+            act_id,
+            emitted,
             depth,
             calls,
             params,
@@ -593,7 +611,14 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
     pub(super) fn action(&mut self, f: &ActionFn) -> R<()> {
         self.set_temps(&f.temps);
         self.stmt(&f.body)?;
-        self.ret(OK);
+        if let Some(v) = self.emitted {
+            let e = self.b.use_var(v);
+            let rc = self.b.ins().ishl_imm(e, 1);
+            self.b.ins().return_(&[rc]);
+            self.dead();
+        } else {
+            self.ret(OK);
+        }
         Ok(())
     }
 

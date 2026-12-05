@@ -185,6 +185,18 @@ impl CGen<'_> {
                     format!("({})", parts.join(" || "))
                 }
             }
+            ExprKind::BoolLut { mask, inputs } => {
+                let parts: Vec<String> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| {
+                        let c = self.bool_expr(x)?;
+                        Ok(if j == 0 { format!("(uint64_t)(({c}) != 0)") } else { format!("((uint64_t)(({c}) != 0) << {j})") })
+                    })
+                    .collect::<R<_>>()?;
+                let idx = if parts.is_empty() { "0ULL".to_string() } else { parts.join(" | ") };
+                format!("((({mask}ULL >> ({idx})) & 1ULL) != 0)")
+            }
             ExprKind::If(c, t, f) => {
                 if t.ty != f.ty {
                     return no("conditional with mixed representations");

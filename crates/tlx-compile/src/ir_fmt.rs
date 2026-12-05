@@ -63,6 +63,7 @@ pub(crate) fn label(e: &Expr) -> String {
         RefOp { op, .. } => format!("refop {op:?}"),
         ValField(_, f) => format!("field {f:?}"),
         Fail(m) => format!("fail {m:?}"),
+        BoolLut { mask, inputs } => format!("boollut 0x{mask:x} x{}", inputs.len()),
         ConstElems { count, elem, .. } => format!("constelems #{elem} x{count}"),
         Interp { expr, .. } => {
             let d = format!("{:?}", expr.kind);

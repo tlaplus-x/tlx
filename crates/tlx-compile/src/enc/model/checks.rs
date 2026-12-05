@@ -1,8 +1,10 @@
 //! Encoded-model checks and paranoid equivalence with the interpreter.
 
 use std::cell::OnceCell;
+use std::ops::Range;
 
 use tlx_eval::EvalError;
+use tlx_native::native::InvAllResult;
 use tlx_runtime::stats;
 use tlx_runtime::{Model, ModelError};
 use tlx_value::Value;
@@ -10,10 +12,24 @@ use tlx_value::Value;
 use super::{EState, EncModel, PredAt, StateBatch};
 use crate::paranoid::{compare_states, mismatch, state_list};
 
+/// Outcome of attempting the fused `tlx_inv_all` fast path over
+/// `start..self.pure_native_inv_prefix`.
+enum FusedInvStep {
+    ContinueAt(usize),
+    Violated(usize),
+    StoreFullAt(usize),
+}
+
 impl EncModel {
     /// Paranoid: compare the compiled successors of `s` by action `i` with
     /// the interpreter's (as multisets: TLC counts duplicates as generated).
     pub(super) fn cross_check(&self, s: &EState, i: usize, compiled: &StateBatch) -> Result<(), ModelError> {
+        self.cross_check_range(s, i, compiled, 0..compiled.len())
+    }
+
+    /// Paranoid: compare `compiled[range]` against the interpreter's successors
+    /// of `s` by action `i`.
+    pub(super) fn cross_check_range(&self, s: &EState, i: usize, compiled: &StateBatch, range: Range<usize>) -> Result<(), ModelError> {
         let vs = self.decode_current(s);
         let mut want: Vec<Vec<Value>> = Vec::new();
         // Not `successors_of`: that also fingerprints the successors (VIEW)
@@ -21,7 +37,7 @@ impl EncModel {
         // (The compiled run had the side effects.)
         let r = self.base.ip.without_effects(|| self.base.successor_values_of(&vs, i, &mut |t| want.push(t.to_vec())));
         let got: Vec<Vec<Value>> = compiled
-            .iter()
+            .iter_range(range.clone())
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
             .map(|w| unsafe { self.layout.decode_state_unchecked(w) })
@@ -38,8 +54,53 @@ impl EncModel {
                 state_list(&self.base, &got)
             ));
         }
-        self.check_store_slots(&what, &want, compiled)?;
+        self.check_store_slots_range(&what, &want, compiled, range)?;
         compare_states(&self.base, &what, want, got);
+        Ok(())
+    }
+
+    /// Paranoid: verify every action `0..stop_at` emitted by `tlx_next_all`
+    /// against `self.base` (exact per-action multiset + tau short-circuiting).
+    pub(super) fn cross_check_fused(
+        &self,
+        s: &EState,
+        prio: usize,
+        stop_at: usize,
+        completed: bool,
+        compiled: &StateBatch,
+    ) -> Result<(), ModelError> {
+        let runs = compiled.runs();
+        let mut run_idx = 0usize;
+        let mut prev_end = 0usize;
+        for a in 0..stop_at {
+            let range = if let Some(&(act, end)) = runs.get(run_idx) {
+                if act as usize == a {
+                    run_idx += 1;
+                    let r = prev_end..end;
+                    prev_end = end;
+                    r
+                } else {
+                    prev_end..prev_end
+                }
+            } else {
+                prev_end..prev_end
+            };
+            let emitted = !range.is_empty();
+            self.cross_check_range(s, a, compiled, range)?;
+            if a < prio && emitted {
+                if run_idx != runs.len() {
+                    mismatch(format_args!(
+                        "tlx_next_all emitted extra actions after prioritized action {} ({} trailing run(s))",
+                        self.base.action_names()[a],
+                        runs.len() - run_idx
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        if completed && run_idx != runs.len() {
+            mismatch(format_args!("tlx_next_all recorded unexpected trailing runs: {:?}", &runs[run_idx..]));
+        }
         Ok(())
     }
 
@@ -54,14 +115,24 @@ impl EncModel {
         want: &[Vec<Value>],
         compiled: &StateBatch,
     ) -> Result<(), ModelError> {
+        self.check_store_slots_range(what, want, compiled, 0..compiled.len())
+    }
+
+    fn check_store_slots_range(
+        &self,
+        what: &dyn Fn() -> String,
+        want: &[Vec<Value>],
+        compiled: &StateBatch,
+        range: Range<usize>,
+    ) -> Result<(), ModelError> {
         let Some(sem) = &self.sem else { return Ok(()) };
         let Some(store) = &sem.store else { return Ok(()) };
         let refs: Vec<usize> = (0..self.layout.vars.len()).filter(|&i| sem.ref_vars[i]).collect();
-        if refs.is_empty() || want.len() != compiled.len() {
+        if refs.is_empty() || want.len() != range.len() {
             return Ok(());
         }
         let mut got: Vec<Vec<u64>> = compiled
-            .iter()
+            .iter_range(range)
             .map(|w| refs.iter().map(|&i| w[self.layout.var_word_range(i).expect("Shape::Ref is word-aligned").start]).collect())
             .collect();
         let mut exp: Vec<Vec<u64>> = Vec::with_capacity(want.len());
@@ -125,11 +196,75 @@ impl EncModel {
         Ok(())
     }
 
+    /// Attempt the fused `tlx_inv_all` fast path over `start..self.pure_native_inv_prefix`,
+    /// cross-checking every evaluated invariant against `self.base` under `TLX_PARANOID=1`.
+    fn try_fused_invariants(
+        &self,
+        s: &EState,
+        start: usize,
+        decoded: &OnceCell<tlx_eval::model::State>,
+    ) -> Result<FusedInvStep, ModelError> {
+        let has_store = self.value_store().is_some();
+        if start >= self.pure_native_inv_prefix
+            || self.escaped(s)
+            || stats::on()
+            || self.inject.is_some()
+            || (has_store && Self::transient_fallback())
+        {
+            return Ok(FusedInvStep::ContinueAt(start));
+        }
+        let Some(lib) = self.native_lib(|_| true).filter(|l| l.has_inv_all()) else {
+            return Ok(FusedInvStep::ContinueAt(start));
+        };
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        let check_inv = |i: usize, verdict: bool| {
+            self.check_verdict(verdict, self.base.check_invariant(decoded.get_or_init(|| self.decode(s)), i).map(|v| v.is_none()), || {
+                format!("invariant {} on state\n{}", self.base.invariant_names()[i], self.render(s))
+            });
+        };
+        match self.lib_inv_all(lib, s, start, self.pure_native_inv_prefix - start) {
+            InvAllResult::AllHold => {
+                if self.paranoid {
+                    for i in start..self.pure_native_inv_prefix {
+                        check_inv(i, true);
+                    }
+                }
+                Ok(FusedInvStep::ContinueAt(self.pure_native_inv_prefix))
+            }
+            InvAllResult::Stopped { idx, status } => {
+                let idx = idx as usize;
+                if self.paranoid {
+                    for i in start..idx {
+                        check_inv(i, true);
+                    }
+                }
+                if status == 0 {
+                    if self.paranoid {
+                        check_inv(idx, false);
+                    }
+                    return Ok(FusedInvStep::Violated(idx));
+                }
+                if has_store && tlx_layout::store::take_full_hit() {
+                    return Ok(FusedInvStep::StoreFullAt(idx));
+                }
+                let _ = self.native_verdict(status, &[s])?;
+                Ok(FusedInvStep::ContinueAt(idx))
+            }
+        }
+    }
+
     /// The first invariant at or after `start` violated by `s`, if any.
     #[inline(never)]
     pub(super) fn invariants_violated_from(&self, s: &EState, start: usize) -> Result<Option<usize>, ModelError> {
         let decoded = OnceCell::new();
-        for i in start..self.base.invariant_names().len() {
+        let next_start = match self.try_fused_invariants(s, start, &decoded)? {
+            FusedInvStep::Violated(i) => return Ok(Some(i)),
+            FusedInvStep::StoreFullAt(_) => return Err(self.store_full_error()),
+            FusedInvStep::ContinueAt(next) => next,
+        };
+        for i in next_start..self.base.invariant_names().len() {
             let span = stats::span();
             let (holds, path) = self.predicate(
                 PredAt { idx: i, s, t: None, level: s.level, inject: true },
@@ -156,7 +291,26 @@ impl EncModel {
         collect: &mut dyn FnMut(bool) -> bool,
     ) -> Result<Option<usize>, ModelError> {
         let decoded = OnceCell::new();
-        for i in start..self.base.invariant_names().len() {
+        let next_start = match self.try_fused_invariants(s, start, &decoded)? {
+            FusedInvStep::Violated(i) => return Ok(Some(i)),
+            FusedInvStep::StoreFullAt(i) => {
+                let first_err = self.store_full_error();
+                let (holds, _) = self.retry_predicate_gc(
+                    PredAt { idx: i, s, t: None, level: s.level, inject: true },
+                    &|| None,
+                    &|| Ok(self.base.check_invariant(decoded.get_or_init(|| self.decode(s)), i)?.is_none()),
+                    &|_| format!("invariant {} on state\n{}", self.base.invariant_names()[i], self.render(s)),
+                    collect,
+                    first_err,
+                )?;
+                if !holds {
+                    return Ok(Some(i));
+                }
+                i + 1
+            }
+            FusedInvStep::ContinueAt(next) => next,
+        };
+        for i in next_start..self.base.invariant_names().len() {
             let span = stats::span();
             let (holds, path) = self.predicate_gc(
                 PredAt { idx: i, s, t: None, level: s.level, inject: true },
