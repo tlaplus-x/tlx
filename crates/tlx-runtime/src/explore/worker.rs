@@ -9,6 +9,7 @@ use super::frontier::{Local, Task};
 use super::history::Shard;
 use super::levels::run_levels;
 use super::order::OrderLocal;
+use super::pipe::{PipeRing, PIPE_CAP};
 use super::safepoint::STOP;
 use super::tracelog::{log_ref, LogRef, NO_PARENT};
 use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, Shared, SP_GROW};
@@ -84,6 +85,11 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     obs_admitted: Vec<(M::State, u32, u64)>,
     /// The allocator purge epochs this worker observed (see `crate::mem`).
     purge: WorkerPurge,
+    /// Cached `Model::can_pipeline_successors` for this run.
+    can_pipeline: bool,
+    /// Failing states already counted in `Model::extra_generated()` whose
+    /// `ModelError` was preempted by an earlier buffered failure in `PipeRing`.
+    discarded_extra: u64,
 }
 
 /// Deferred queue push/offer for multi-worker filtered observed searches so
@@ -124,6 +130,9 @@ pub(super) struct WorkerOut<'m, S> {
     /// `level` (if counting).
     pub(super) cov: Vec<u64>,
     pub(super) level_cov: Vec<u64>,
+    /// Preempted `Model::extra_generated()` counts from discarded later
+    /// generation errors in `expand_pipelined`.
+    pub(super) discarded_extra: u64,
 }
 
 impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
@@ -158,6 +167,8 @@ impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
             obs_pending: Vec::new(),
             obs_admitted: Vec::new(),
             purge: WorkerPurge::new(&shared.budget),
+            can_pipeline: shared.model.can_pipeline_successors(),
+            discarded_extra: 0,
         }
     }
 }
@@ -451,6 +462,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.observed_successors::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
         } else if self.shared.store_gc.is_some() {
             self.expand_with_store_gc::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
+        } else if !ORDERED && self.can_pipeline && self.shard.edges.is_none() {
+            self.expand_pipelined::<STATS, COV>(task, &mut count, &mut failure)
         } else {
             model.successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, false>(task, t, a, &mut count, &mut failure, 0))
         };
@@ -478,6 +491,105 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             edge_error(model, r, task.log)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn push_pipe<const STATS: bool, const COV: bool>(
+        &mut self,
+        ring: &mut PipeRing<(M::State, u32, u64), PIPE_CAP>,
+        task: &Task<M::State>,
+        t: M::State,
+        a: u32,
+        count: &mut u64,
+        failure: &mut Option<Failure>,
+    ) -> bool {
+        let fp = self.shared.model.fingerprint(&t);
+        self.shared.seen.prefetch(fp);
+        if ring.is_full() {
+            if let Some((old_t, old_a, old_fp)) = ring.pop_front() {
+                if !self.successor_with_fp::<STATS, false, COV, false>(task, old_t, old_a, old_fp, count, failure, 0) {
+                    ring.clear();
+                    return false;
+                }
+            }
+        }
+        ring.push((t, a, fp));
+        true
+    }
+
+    fn drain_pipe<const STATS: bool, const COV: bool>(
+        &mut self,
+        ring: &mut PipeRing<(M::State, u32, u64), PIPE_CAP>,
+        task: &Task<M::State>,
+        count: &mut u64,
+        failure: &mut Option<Failure>,
+    ) -> bool {
+        while let Some((old_t, old_a, old_fp)) = ring.pop_front() {
+            if !self.successor_with_fp::<STATS, false, COV, false>(task, old_t, old_a, old_fp, count, failure, 0) {
+                ring.clear();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Expand `task` with a 16-slot software-pipelined `FpSet::prefetch` ring.
+    ///
+    /// Multi-worker runs (and single-action models) pipeline across the whole
+    /// `model.successors` stream; single-worker multi-action runs drain the
+    /// ring at each action boundary so an earlier action's violation never
+    /// evaluates or counts a subsequent action, preserving exact `-workers 1`
+    /// `-tlc` counts.
+    #[inline(never)]
+    fn expand_pipelined<const STATS: bool, const COV: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        count: &mut u64,
+        failure: &mut Option<Failure>,
+    ) -> Result<(), ModelError> {
+        let model = self.shared.model;
+        let mut ring: PipeRing<(M::State, u32, u64), PIPE_CAP> = PipeRing::new();
+        let n_actions = model.action_names().len();
+        if self.shared.slots.len() > 1 || n_actions <= 1 {
+            let res = model.successors(&task.state, &mut |t, a| self.push_pipe::<STATS, COV>(&mut ring, task, t, a, count, failure));
+            if failure.is_none() {
+                self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
+            }
+            if failure.is_some() {
+                if let Err(ref e) = res {
+                    if e.counted_generated {
+                        self.discarded_extra += 1;
+                    }
+                }
+                return Ok(());
+            }
+            res
+        } else {
+            let prio = model.prioritized_action_count();
+            for a in 0..n_actions as u32 {
+                let mut emitted = false;
+                let res = model.action_successors(&task.state, a, &mut |t, act| {
+                    emitted = true;
+                    self.push_pipe::<STATS, COV>(&mut ring, task, t, act, count, failure)
+                });
+                if failure.is_none() {
+                    self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
+                }
+                if failure.is_some() {
+                    if let Err(ref e) = res {
+                        if e.counted_generated {
+                            self.discarded_extra += 1;
+                        }
+                    }
+                    return Ok(());
+                }
+                let go = res?;
+                if !go || ((a as usize) < prio && emitted) {
+                    break;
+                }
+            }
+            Ok(())
+        }
     }
 
     #[inline(never)]
@@ -605,7 +717,25 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         failure: &mut Option<Failure>,
         from: u64,
     ) -> bool {
-        self.successor_checked::<STATS, ORDERED, COV, OBS>(task, t, a, count, failure, from, None)
+        let fp = self.shared.model.fingerprint(&t);
+        self.successor_checked::<STATS, ORDERED, COV, OBS>(task, t, a, fp, count, failure, from, None)
+    }
+
+    /// Like `successor`, reusing precomputed `fp = model.fingerprint(&t)` from
+    /// the prefetch pipeline.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn successor_with_fp<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        t: M::State,
+        a: u32,
+        fp: u64,
+        count: &mut u64,
+        failure: &mut Option<Failure>,
+        from: u64,
+    ) -> bool {
+        self.successor_checked::<STATS, ORDERED, COV, OBS>(task, t, a, fp, count, failure, from, None)
     }
 
     #[inline(always)]
@@ -615,6 +745,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         task: &Task<M::State>,
         t: M::State,
         a: u32,
+        fp: u64,
         count: &mut u64,
         failure: &mut Option<Failure>,
         from: u64,
@@ -622,7 +753,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     ) -> bool {
         if OBS {
             if let Some(o) = self.shared.observer {
-                o.on_edge(from, self.shared.model.fingerprint(&t), a);
+                o.on_edge(from, fp, a);
             }
         }
         *count += 1;
@@ -637,7 +768,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         self.generated += 1;
         self.slot.generated.store(self.generated, Ordering::Relaxed);
         let span = if STATS { stats::span() } else { stats::Span::Off };
-        let r = self.add_successor::<STATS, ORDERED, COV, OBS>(task, t, a, *count, from, filter);
+        let r = self.add_successor::<STATS, ORDERED, COV, OBS>(task, t, a, fp, *count, from, filter);
         span.end(T::Successor);
         match r {
             // (The observer may stop the search after each successor.)
@@ -758,7 +889,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         let res = model
             .successors_gc(&task.state, &mut |ev| match ev {
                 crate::model::GcEvent::Emit(t, act) => {
-                    self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, count, failure, from, Some(&mut filter))
+                    let fp = model.fingerprint(&t);
+                    self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut filter))
                 }
                 crate::model::GcEvent::Collect { force_drop_archive } => {
                     self.park_for_store_gc(&[&task.state], force_drop_archive);
@@ -852,11 +984,13 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     /// set, invariants, then action properties. (`from`: the fingerprint of
     /// `task`'s state if `OBS`.)
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn add_successor<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
         &mut self,
         task: &Task<M::State>,
         t: M::State,
         action: u32,
+        fp: u64,
         idx: u64,
         from: u64,
         filter: Option<&mut FilteredObs<'m, M::State>>,
@@ -870,9 +1004,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         span.end(T::Constraint);
         let in_model = match in_model {
             Ok(b) => b,
-            Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, model.fingerprint(&t)))),
+            Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, fp))),
         };
-        let fp = model.fingerprint(&t);
         if let Some(edges) = &mut self.shard.edges {
             let r = match edges.successor(&task.state, &t, fp, action, in_model) {
                 Err(e) if e.is_store_full() => {
@@ -1104,6 +1237,7 @@ fn run_worker_in<'s, 'm, M: Model>(
         level_start: w.level_start,
         cov,
         level_cov: w.level_cov,
+        discarded_extra: w.discarded_extra,
     }
 }
 

@@ -9,6 +9,7 @@ mod fpset_disk;
 mod liveness;
 mod observer;
 mod ordered_edges;
+mod pipeline;
 mod queue;
 mod quotient_liveness;
 mod safepoint;
@@ -28,6 +29,7 @@ fn all_test_files_registered() {
         "liveness",
         "observer",
         "ordered_edges",
+        "pipeline",
         "queue",
         "quotient_liveness",
         "safepoint",

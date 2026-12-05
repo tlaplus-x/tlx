@@ -488,6 +488,12 @@ impl Compact {
     }
 
     #[inline(always)]
+    fn prefetch(&self, fp: u64) {
+        let (home, _) = self.quot.split(fp);
+        super::prefetch::prefetch_line((self.line(home / SLOTS_48) as *const Line).cast());
+    }
+
+    #[inline(always)]
     fn want_hi(&self, d: usize, q_hi: u16) -> u16 {
         let tag = if d < self.d_inline_max { self.tag_base + d as u16 } else { self.d_max_tag };
         (tag << self.q_hi_bits) | q_hi
@@ -1012,6 +1018,11 @@ impl Raw64 {
     }
 
     #[inline(always)]
+    fn prefetch(&self, fp: u64) {
+        super::prefetch::prefetch_line((self.slot(self.home(fp)) as *const AtomicU64).cast());
+    }
+
+    #[inline(always)]
     fn insert_with(
         &self,
         fp: u64,
@@ -1318,6 +1329,14 @@ impl Table {
             Storage::Compact48(t) => t.count_cluster_excess(d_max),
         };
         Overflow::bytes_for_entries(excess)
+    }
+
+    #[inline(always)]
+    pub(super) fn prefetch(&self, fp: u64) {
+        match &self.storage {
+            Storage::Raw64(t) => t.prefetch(fp),
+            Storage::Compact48(t) => t.prefetch(fp),
+        }
     }
 
     #[inline(always)]

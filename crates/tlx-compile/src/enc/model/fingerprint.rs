@@ -174,7 +174,7 @@ impl EncModel {
         match &self.fp {
             Fingerprint::View(v) => self.escape_view_fp(v, &vals, level),
             Fingerprint::SymView { view, .. } => {
-                let least = self.base.least_state_in_orbit(&vals).inspect_err(|_| self.base.count_generated())?;
+                let least = self.base.least_state_in_orbit(&vals).map_err(|e| self.base.count_generated_error(e))?;
                 let vals = least.unwrap_or(vals);
                 self.escape_view_fp(view, &vals, level)
             }
@@ -182,7 +182,7 @@ impl EncModel {
                 if (*check_tlc_errors || self.base.has_view())
                     && !vals.iter().enumerate().all(|(i, v)| self.base.value_is_orbit_cmp_safe(i, v))
                 {
-                    let _ = self.base.least_state_in_orbit(&vals).inspect_err(|_| self.base.count_generated())?;
+                    let _ = self.base.least_state_in_orbit(&vals).map_err(|e| self.base.count_generated_error(e))?;
                 }
                 let key = e.codec.key(words);
                 if key.len() == self.layout.words {
@@ -220,7 +220,7 @@ impl EncModel {
             Fingerprint::Words => Ok(fp_words(&e.codec.key(words))),
             Fingerprint::Values => {
                 let vals: Vec<_> = vals.into_iter().map(Some).collect();
-                self.base.make_state_counted(&vals, level, "state").map(|s| s.fp).map_err(|x| self.base.error(x))
+                self.base.make_state_counted(&vals, level, "state").map(|s| s.fp)
             }
         }
     }
@@ -231,10 +231,12 @@ impl EncModel {
             View::Compiled(c) => c,
         };
         let expr = self.base.view_expr().expect("VIEW");
-        let val = self.base.ip.eval(expr, &Env::default(), &Ctx::state(vals, level)).and_then(|x| Ok(x.normalize()?)).map_err(|x| {
-            self.base.count_generated();
-            self.base.error(x)
-        })?;
+        let val = self
+            .base
+            .ip
+            .eval(expr, &Env::default(), &Ctx::state(vals, level))
+            .and_then(|x| Ok(x.normalize()?))
+            .map_err(|x| self.base.count_generated_error(self.base.error(x)))?;
         let node = v.result_node();
         let mut out = vec![0; node.words()];
         if node.encode_semantic(&val, &mut out).is_err() {

@@ -15,6 +15,10 @@ impl Model for InterpModel {
         self.ip.uses_trace()
     }
 
+    fn can_pipeline_successors(&self) -> bool {
+        !self.ip.uses_trace() && self.possible.is_empty() && !self.step_has_effects_or_compose()
+    }
+
     fn trace_replay_limit(&self) -> Option<&'static str> {
         autosym::trace_replay_limit(self)
     }
@@ -44,7 +48,7 @@ impl Model for InterpModel {
                 err = Some(e);
                 return Ok(true);
             }
-            match self.make_state_counted(s1, 1, "The initial state").map_err(|e| self.error(e)) {
+            match self.make_state_counted(s1, 1, "The initial state") {
                 Ok(st) => Ok(out(st)),
                 Err(e) => {
                     let msg = e.message.clone();
@@ -61,11 +65,11 @@ impl Model for InterpModel {
     }
 
     fn successors(&self, s: &State, out: &mut dyn FnMut(State, u32) -> bool) -> Result<(), ModelError> {
-        if self.symmetry_check_due() {
-            self.check_symmetry_claim(s);
-        }
         // (With statistics, each action is timed on its own.)
         if stats::on() || self.actions.len() <= 1 {
+            if self.actions.is_empty() && self.symmetry_check_due() {
+                self.check_symmetry_claim(s);
+            }
             let prio = self.tau_action_count;
             for i in 0..self.actions.len() {
                 let mut emitted = false;
@@ -79,6 +83,9 @@ impl Model for InterpModel {
             }
             return Ok(());
         }
+        if self.symmetry_check_due() {
+            self.check_symmetry_claim(s);
+        }
         self.successors_all(s, out)
     }
 
@@ -87,6 +94,9 @@ impl Model for InterpModel {
     }
 
     fn action_successors(&self, s: &State, action: u32, out: &mut dyn FnMut(State, u32) -> bool) -> Result<bool, ModelError> {
+        if action == 0 && self.symmetry_check_due() {
+            self.check_symmetry_claim(s);
+        }
         let span = stats::span();
         let r = self.successors_of(s, action as usize, out);
         span.action(action as usize, stats::Path::Interp);

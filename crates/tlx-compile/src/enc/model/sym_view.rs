@@ -142,10 +142,10 @@ impl EncModel {
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
         match engine {
             SymmetryEngine::Factorized(_) => {
-                let _ = self.base.least_factor_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+                let _ = self.base.least_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
             }
             SymmetryEngine::Explicit(_) => {
-                let _ = self.base.least_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+                let _ = self.base.least_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
             }
         }
         Ok(())
@@ -360,7 +360,7 @@ impl EncModel {
         // Active Dyn handles were published before this call.
         let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
-        let least = self.base.least_factor_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+        let least = self.base.least_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
         drop(vals);
         let Some(img) = least else {
             return self.view_fp(v, words, level);
@@ -469,7 +469,7 @@ impl EncModel {
         // Active Dyn handles were published before this call.
         let decode = |i: usize| unsafe { self.layout.node(i).decode_unchecked(&words[self.layout.offsets[i]..]) };
         let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
-        let least = self.base.least_perm(&mut vals).inspect_err(|_| self.base.count_generated())?;
+        let least = self.base.least_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
         drop(vals);
         let Some(p) = least else {
             return self.view_fp(v, words, level);

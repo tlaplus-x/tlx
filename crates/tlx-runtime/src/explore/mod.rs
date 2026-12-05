@@ -34,6 +34,7 @@ mod levels;
 mod observer;
 mod order;
 mod periodic;
+mod pipe;
 mod relief;
 mod resume;
 mod run;

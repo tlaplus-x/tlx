@@ -507,8 +507,7 @@ impl EncModel {
         let e = self.base.view_expr().expect("VIEW");
         self.base.ip.eval(e, &Env::default(), &Ctx::state(vals, level)).and_then(|x| Ok(x.normalize()?)).map_err(|e| {
             // (A state whose VIEW fails counts as generated.)
-            self.base.count_generated();
-            self.base.error(e)
+            self.base.count_generated_error(self.base.error(e))
         })
     }
 

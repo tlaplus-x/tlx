@@ -6,7 +6,7 @@ use crate::explore::AtomBits;
 use crate::queue::StateCodec;
 
 /// Error raised while evaluating the model (TLC "evaluation error").
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ModelError {
     pub message: String,
     /// The class of the error, which decides how TLC reports it (message
@@ -14,7 +14,20 @@ pub struct ModelError {
     pub kind: ErrorKind,
     /// What was being evaluated when the error occurred.
     pub context: ErrorContext,
+    /// Whether the model already incremented `Model::extra_generated()` for
+    /// this failing state (e.g., an incomplete successor or a `VIEW`/symmetry
+    /// error). Used by pipelined expansion to avoid over-counting when an
+    /// earlier buffered successor already stopped the search.
+    pub counted_generated: bool,
 }
+
+impl PartialEq for ModelError {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message && self.kind == other.kind && self.context == other.context
+    }
+}
+
+impl Eq for ModelError {}
 
 /// What was being evaluated when an error occurred, as far as it changes
 /// how TLC reports the error.
@@ -86,7 +99,14 @@ impl ModelError {
     }
 
     pub fn of_kind(kind: ErrorKind, message: impl Into<String>) -> ModelError {
-        ModelError { message: message.into(), kind, context: ErrorContext::Other }
+        ModelError { message: message.into(), kind, context: ErrorContext::Other, counted_generated: false }
+    }
+
+    /// Mark that the model already counted the failing state in
+    /// `Model::extra_generated()`.
+    pub fn with_counted_generated(mut self) -> ModelError {
+        self.counted_generated = true;
+        self
     }
 
     /// Whether this is a layout miss of a compiled model (`ErrorKind::LayoutMiss`).
@@ -581,6 +601,19 @@ pub trait Model: Sync {
     /// Whether the model evaluates `TLCExt!Trace`: the search then keeps
     /// the path to each state it has yet to expand (`live::current_path`).
     fn uses_trace(&self) -> bool {
+        false
+    }
+
+    /// Whether the explorer may buffer a small window of generated successors
+    /// in a fixed-size ring buffer to overlap `FpSet::prefetch` latency before
+    /// probing the seen set and running state/transition checks.
+    ///
+    /// Return `true` only when actions, invariants, constraints, action
+    /// properties, and view evaluation have no observable side effects (no
+    /// `TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random choices, `_POSSIBLE`
+    /// witnesses, or `TLCExt!Trace`) and do not increment `extra_generated()`
+    /// via action composition.
+    fn can_pipeline_successors(&self) -> bool {
         false
     }
 
