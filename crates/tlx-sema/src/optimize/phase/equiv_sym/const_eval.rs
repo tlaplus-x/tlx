@@ -351,6 +351,33 @@ fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
     }
 }
 
+/// Return `true` iff `val` is fixed by every subgroup generator when subgroup
+/// generators are supplied, or is completely key-free (`used_groups() == 0`)
+/// in full-product mode (trivially fixed by all full-group permutations).
+pub(in crate::optimize::phase) fn const_val_fixed_by_generators(val: &ConstVal, subgroup_generators: Option<&[Vec<Vec<usize>>]>) -> bool {
+    match subgroup_generators {
+        Some(gens) => gens.iter().all(|g| val.fixed_by(g)),
+        None => val.used_groups() == 0,
+    }
+}
+
+/// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`],
+/// lifting orbit-complete `SymGroupKind::Int` leaf positions when applicable,
+/// and verify stabilization under `subgroup_generators` (or key-freeness in
+/// full-product mode). Shared by `sym_totality` (`infer`, `check`) and
+/// `equiv_sym::lower` (`CODE-08`).
+pub(in crate::optimize::phase) fn eval_stabilized_closed_const<'a, 'c>(
+    groups: &'a [GroupInfo],
+    all_keys: &'a MovedKeys,
+    resolve_const: &dyn Fn(ConstId) -> Option<&'c CfgValue>,
+    oracle: Option<&dyn ConstOracle>,
+    subgroup_generators: Option<&[Vec<Vec<usize>>]>,
+    e: &Expr,
+) -> Option<ConstVal> {
+    let val = eval_closed_const_lifted(groups, all_keys, resolve_const, oracle, subgroup_generators, e)?;
+    const_val_fixed_by_generators(&val, subgroup_generators).then_some(val)
+}
+
 /// Evaluate a closed normalized HIR expression into a bounded [`ConstVal`],
 /// optionally lifting orbit-complete `SymGroupKind::Int` scalarset leaf positions
 /// to `ConstVal::Key(g, idx)` whenever `subgroup_generators` is supplied and the
@@ -631,7 +658,7 @@ fn raw_to_const_val(raw: &RawConst, groups: &[GroupInfo], all_keys: &MovedKeys, 
     }
 }
 
-fn is_record_map(m: &BTreeMap<ConstVal, ConstVal>) -> bool {
+pub(in crate::optimize::phase) fn is_record_map(m: &BTreeMap<ConstVal, ConstVal>) -> bool {
     !m.is_empty() && m.keys().all(|k| matches!(k, ConstVal::Atom(AtomKey::Str(_))))
 }
 
@@ -850,8 +877,12 @@ fn vals_comparable(groups: &[GroupInfo], a: &ConstVal, b: &ConstVal, budget: &mu
         | (ConstVal::Atom(AtomKey::Bool(_)), ConstVal::Atom(AtomKey::Bool(_)))
         | (ConstVal::Atom(AtomKey::Decimal(_)), ConstVal::Atom(AtomKey::Decimal(_)))
         | (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Atom(AtomKey::Str(_))) => true,
-        (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Key(g, _)) | (ConstVal::Key(g, _), ConstVal::Atom(AtomKey::Str(_))) => {
-            groups.get(*g).is_some_and(|gi| gi.kind == SymGroupKind::Str)
+        (ConstVal::Atom(AtomKey::Str(_)), ConstVal::Key(g, i)) | (ConstVal::Key(g, i), ConstVal::Atom(AtomKey::Str(_))) => {
+            match groups.get(*g).map(|gi| gi.kind) {
+                Some(SymGroupKind::Str) => true,
+                Some(SymGroupKind::Model) => key_mv_type(groups, *g, *i) == Some(MvType::Untyped),
+                _ => false,
+            }
         }
         (ConstVal::Key(g1, i1), ConstVal::Key(g2, i2)) => match (groups.get(*g1).map(|g| g.kind), groups.get(*g2).map(|g| g.kind)) {
             (Some(SymGroupKind::Int), Some(SymGroupKind::Int)) => g1 == g2,
@@ -994,6 +1025,22 @@ fn exact_shape_cardinality(sh: &Shape, groups: &[GroupInfo]) -> Option<usize> {
                 prod = prod.checked_mul(exact_shape_cardinality(t, groups)?)?;
             }
             Some(prod)
+        }
+        Shape::Record(fs) => {
+            let mut prod = 1usize;
+            for s in fs.values() {
+                prod = prod.checked_mul(exact_shape_cardinality(s, groups)?)?;
+            }
+            Some(prod)
+        }
+        Shape::Union(us)
+            if us.iter().enumerate().all(|(i, a)| us[i + 1..].iter().all(|b| super::super::sym_totality::disjoint_shapes(a, b))) =>
+        {
+            let mut total = 0usize;
+            for u in us {
+                total = total.checked_add(exact_shape_cardinality(u, groups)?)?;
+            }
+            Some(total)
         }
         _ => None,
     }

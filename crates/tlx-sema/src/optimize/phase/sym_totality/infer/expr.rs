@@ -20,6 +20,9 @@ impl<'a> TotalityChecker<'a> {
             return Shape::Top;
         }
         *steps -= 1;
+        if let Some((_, _, ov)) = env.expr_overrides.iter().rev().find(|(oe, op, _)| expr_alpha_eq(e, in_prime, oe, *op)) {
+            return ov.clone();
+        }
         if matches!(&*e.kind, ExprKind::Builtin { op: B::AtAt, .. } | ExprKind::Case { other: None, .. }) {
             if let Some(sh) = self.try_closed_const_shape(e) {
                 return sh;
@@ -89,7 +92,7 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::SetMap { expr, bounds } => self.infer_set_map(expr, bounds, in_prime, vars, env, steps),
             ExprKind::FnConstruct { bounds, body } => self.infer_fn_construct(e, bounds, body, in_prime, vars, env, steps),
-            ExprKind::FnApp { func, args } => self.infer_fn_app(e, func, args, in_prime, vars, env, steps),
+            ExprKind::FnApp { func, args } => self.infer_fn_app(func, args, in_prime, vars, env, steps),
             ExprKind::Except { base, updates } => self.infer_except(base, updates, in_prime, vars, env, steps),
             ExprKind::If { cond, then, els } => {
                 let mut t_env = env.clone();
@@ -147,11 +150,9 @@ impl<'a> TotalityChecker<'a> {
                 max_card: u32::try_from(self.groups[gi].int_keys.len()).ok(),
             };
         }
-        if self.subgroup_generators.is_some() && self.has_int_groups() {
+        if self.subgroup_generators.is_some() {
             if let Some(sh) = self.try_closed_const_shape(e) {
-                if shape_has_int_key(&sh) {
-                    return sh;
-                }
+                return sh;
             }
         }
         let mut elem = Shape::Bottom;
@@ -249,19 +250,7 @@ impl<'a> TotalityChecker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn infer_fn_app(
-        &self,
-        e: &Expr,
-        func: &Expr,
-        args: &[Expr],
-        in_prime: bool,
-        vars: &[Shape],
-        env: &CheckEnv,
-        steps: &mut usize,
-    ) -> Shape {
-        if let Some((_, _, ov)) = env.expr_overrides.iter().rev().find(|(oe, op, _)| expr_alpha_eq(e, in_prime, oe, *op)) {
-            return ov.clone();
-        }
+    fn infer_fn_app(&self, func: &Expr, args: &[Expr], in_prime: bool, vars: &[Shape], env: &CheckEnv, steps: &mut usize) -> Shape {
         if let Some(key) = fn_app_place(func, args, in_prime) {
             if let Some(ov) = env.fn_app_overrides.get(&key) {
                 return ov.clone();

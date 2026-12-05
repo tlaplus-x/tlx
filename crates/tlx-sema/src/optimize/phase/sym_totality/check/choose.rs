@@ -140,11 +140,9 @@ impl<'a> TotalityChecker<'a> {
         if env.unreachable {
             return true;
         }
+        let body = peel_singleton_connectives(body);
         match &*body.kind {
             ExprKind::Bool(true) => true,
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
-                self.choose_witness_exists(vars, set, &args[0], allow_prime, in_prime, env, local_env, steps)
-            }
             ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
                 let BoundVars::Many(ids) = vars else { return false };
                 let [x] = ids.as_slice() else { return false };
@@ -167,7 +165,7 @@ impl<'a> TotalityChecker<'a> {
             // Equivalent negated-existential extremum:
             //   `~(\E u \in S : k(u) < k(x))` / `~(\E u \in S : k(x) > k(u))` / `~(\E u \in S : u # x /\ k(u) < k(x))`
             ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
-                let inner = peel_tlceval(&args[0]);
+                let inner = peel_singleton_connectives(&args[0]);
                 let ExprKind::Quant { kind: QuantKind::Exists, bounds, body: qbody } = &*inner.kind else {
                     return false;
                 };
@@ -345,19 +343,20 @@ impl<'a> TotalityChecker<'a> {
     }
 }
 
-fn peel_tlceval(mut e: &Expr) -> &Expr {
-    while let ExprKind::Builtin { op: B::TLCEval, args } = &*e.kind {
-        if args.len() == 1 {
-            e = &args[0];
-        } else {
-            break;
+/// Peel `TLCEval` wrappers and 1-element bulleted `And([single])` / `Or([single])`
+/// connectives without altering Boolean semantics.
+fn peel_singleton_connectives(mut e: &Expr) -> &Expr {
+    loop {
+        match &*e.kind {
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
+            ExprKind::And(es) | ExprKind::Or(es) if es.len() == 1 => e = &es[0],
+            _ => return e,
         }
     }
-    e
 }
 
 fn is_var_pair_cmp(e: &Expr, expected_op: B, x_vars: &[LocalId], u_vars: &[LocalId]) -> bool {
-    let inner = peel_tlceval(e);
+    let inner = peel_singleton_connectives(e);
     if let ExprKind::Builtin { op: B::Not, args } = &*inner.kind {
         if args.len() == 1 {
             let flipped = match expected_op {
@@ -395,12 +394,12 @@ fn is_var_pair_cmp(e: &Expr, expected_op: B, x_vars: &[LocalId], u_vars: &[Local
 /// - Under `~\E` (`negated_exists == true`): strict `<` / `>`, or `~(a <= b)` / `~(a >= b)`,
 ///   optionally conjoined with `u # x /\ ...`.
 fn extract_extremum_cmp_pair<'a>(e: &'a Expr, x_vars: &[LocalId], u_vars: &[LocalId], strict: bool) -> Option<(&'a Expr, &'a Expr)> {
-    let e = peel_tlceval(e);
+    let e = peel_singleton_connectives(e);
     match &*e.kind {
         ExprKind::Builtin { op: B::Le | B::Ge, args } if !strict && args.len() == 2 => Some((&args[0], &args[1])),
         ExprKind::Builtin { op: B::Lt | B::Gt, args } if strict && args.len() == 2 => Some((&args[0], &args[1])),
         ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
-            let inner = peel_tlceval(&args[0]);
+            let inner = peel_singleton_connectives(&args[0]);
             match &*inner.kind {
                 ExprKind::Builtin { op: B::Lt | B::Gt, args } if !strict && args.len() == 2 => Some((&args[0], &args[1])),
                 ExprKind::Builtin { op: B::Le | B::Ge, args } if strict && args.len() == 2 => Some((&args[0], &args[1])),

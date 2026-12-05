@@ -458,14 +458,7 @@ pub(super) fn narrow_record_field_eq(cur: &Shape, field: &str, other: &Shape, eq
             continue;
         };
         if eq {
-            if disjoint_shapes(fval, other)
-                || matches!(
-                    (fval, other),
-                    (Shape::Str { groups: g1, unmoved: Some(a) }, Shape::Str { groups: g2, unmoved: Some(b) })
-                        if (g1 & g2) == 0 && a.is_disjoint(b)
-                )
-                || matches!((fval, other), (Shape::Int(Some((a1, a2))), Shape::Int(Some((b1, b2)))) if a2 < b1 || b2 < a1)
-            {
+            if disjoint_shapes(fval, other) {
                 changed = true;
             } else {
                 kept.push(u.clone());
@@ -592,27 +585,33 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
     }
 }
 
-pub(super) fn disjoint_shapes(a: &Shape, b: &Shape) -> bool {
+pub(in crate::optimize::phase) fn disjoint_shapes(a: &Shape, b: &Shape) -> bool {
     match (a, b) {
+        (Shape::Bottom, _) | (_, Shape::Bottom) => true,
+        (Shape::Top, _) | (_, Shape::Top) => false,
+        (Shape::Union(us), other) | (other, Shape::Union(us)) => us.iter().all(|u| disjoint_shapes(u, other)),
         (Shape::Bool, Shape::Bool)
-        | (Shape::Int(_), Shape::Int(_))
         | (Shape::IntKey { .. }, Shape::Int(_))
         | (Shape::Int(_), Shape::IntKey { .. })
-        | (Shape::Str { .. }, Shape::Str { .. })
-        | (Shape::Model { .. }, Shape::Model { .. })
         | (Shape::Set { .. }, Shape::Set { .. })
         // In TLA+, Func, Tuple, Seq, and Record are all extensionally equal function values
         // (e.g. `<<0>> = [i \in 1..1 |-> 0]`, `[a |-> 1] = ("a" :> 1)`, `<<>> = [x \in {} |-> 0]`).
         | (Shape::Func { .. }, Shape::Func { .. } | Shape::Tuple(_) | Shape::Seq { .. } | Shape::Record(_))
         | (Shape::Tuple(_) | Shape::Seq { .. } | Shape::Record(_), Shape::Func { .. })
         | (Shape::Seq { .. }, Shape::Seq { .. } | Shape::Tuple(_) | Shape::Record(_))
-        | (Shape::Tuple(_) | Shape::Record(_), Shape::Seq { .. })
-        | (Shape::Top, _)
-        | (_, Shape::Top)
-        | (Shape::Union(_), _)
-        | (_, Shape::Union(_)) => false,
-        (Shape::Tuple(t1), Shape::Tuple(t2)) => t1.len() != t2.len(),
+        | (Shape::Tuple(_) | Shape::Record(_), Shape::Seq { .. }) => false,
+        (Shape::Int(Some((a1, b1))), Shape::Int(Some((a2, b2)))) => b1 < a2 || b2 < a1,
+        (Shape::Int(_), Shape::Int(_)) => false,
+        (Shape::Str { groups: g1, unmoved: Some(u1) }, Shape::Str { groups: g2, unmoved: Some(u2) }) => {
+            (g1 & g2) == 0 && u1.is_disjoint(u2)
+        }
+        (Shape::Str { .. }, Shape::Str { .. }) => false,
+        (Shape::Model { groups: g1, unmoved: Some(u1), .. }, Shape::Model { groups: g2, unmoved: Some(u2), .. }) => {
+            (g1 & g2) == 0 && u1.is_disjoint(u2)
+        }
+        (Shape::Model { .. }, Shape::Model { .. }) => false,
         (Shape::IntKey { groups: g1 }, Shape::IntKey { groups: g2 }) => (g1 & g2) == 0,
+        (Shape::Tuple(t1), Shape::Tuple(t2)) => t1.len() != t2.len(),
         (Shape::Tuple(ts), Shape::Record(r)) | (Shape::Record(r), Shape::Tuple(ts)) => !(ts.is_empty() && r.is_empty()),
         (Shape::Record(r1), Shape::Record(r2)) => !(r1.len() == r2.len() && r1.keys().eq(r2.keys())),
         _ => true,

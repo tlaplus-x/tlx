@@ -194,8 +194,8 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
     let init_norm = norm.normalize(init)?;
-    let next_norm = norm.normalize(next)?;
-    let owned_spec = spec.try_map(|e| norm.normalize(e))?;
+    let next_norm = norm.normalize_with_current_state(next)?;
+    let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e))?;
     let norm_spec = owned_spec.as_spec();
 
     let const_info = super::sym_totality::collect_const_info(program, cfg);
@@ -279,8 +279,8 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
     let init_norm = norm.normalize(init)?;
-    let next_norm = norm.normalize(next)?;
-    let owned_spec = spec.try_map(|e| norm.normalize(e))?;
+    let next_norm = norm.normalize_with_current_state(next)?;
+    let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e))?;
     let norm_spec = owned_spec.as_spec();
 
     let const_info = super::sym_totality::collect_const_info(program, cfg);
@@ -434,8 +434,8 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
     let init_norm = norm.normalize(init)?;
-    let next_norm = norm.normalize(next)?;
-    let owned_spec = spec.try_map(|e| norm.normalize(e))?;
+    let next_norm = norm.normalize_with_current_state(next)?;
+    let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e))?;
     let norm_spec = owned_spec.as_spec();
 
     let const_info = super::sym_totality::collect_const_info(program, cfg);

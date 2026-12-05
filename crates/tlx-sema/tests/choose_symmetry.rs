@@ -844,3 +844,54 @@ Inv == round = 0
         );
     }
 }
+
+#[test]
+fn choose_sym_eliminates_deterministic_enabled_in_next_and_invariants_only() {
+    let base_spec = r#"---- MODULE SmokersEnabled ----
+EXTENDS Integers, FiniteSets
+CONSTANT Ingredients, Offers
+VARIABLES smokers, dealer
+TypeOK == /\ smokers \in [Ingredients -> [smoking: BOOLEAN]]
+          /\ dealer \in Offers \/ dealer = {}
+ChooseOne(S, P(_)) == CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
+CanClearDealer == /\ dealer /= {}
+                  /\ dealer' = {}
+                  /\ UNCHANGED smokers
+Init == /\ smokers = [r \in Ingredients |-> [smoking |-> FALSE]]
+        /\ dealer \in Offers
+startSmoking == /\ ENABLED CanClearDealer
+                /\ smokers' = [r \in Ingredients |-> [smoking |-> {r} \cup dealer = Ingredients]]
+                /\ dealer' = {}
+stopSmoking == /\ ~ENABLED CanClearDealer
+               /\ LET r == ChooseOne(Ingredients, LAMBDA x : smokers[x].smoking)
+                  IN smokers' = [smokers EXCEPT ![r].smoking = FALSE]
+               /\ dealer' \in Offers
+Next == startSmoking \/ stopSmoking
+AtMostOne == /\ Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
+             /\ (ENABLED CanClearDealer) \/ dealer = {}
+====
+"#;
+    let cfg = "CONSTANTS\n  Ingredients = {matches, paper, tobacco}\n  Offers = {{matches, paper}, {matches, tobacco}, {paper, tobacco}}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK AtMostOne\n";
+    let group = &[vec!["matches".into(), "paper".into(), "tobacco".into()]];
+    let proof = cert_with_invs("SmokersEnabled", base_spec, cfg, &["TypeOK", "AtMostOne"], group)
+        .expect("Smokers with deterministic ENABLED guard should certify through ChooseSym");
+    assert!(proof.contains("namespace TlxOptimization.GeneratedChooseSymmetry"));
+
+    // Negative: `ENABLED` in `Init` must remain rejected through ChooseSym.
+    let init_enabled = base_spec
+        .replace("MODULE SmokersEnabled", "MODULE SmokersEnabledInit")
+        .replace("dealer \\in Offers\nstartSmoking", "ENABLED CanClearDealer /\\ dealer \\in Offers\nstartSmoking");
+    assert!(
+        cert_with_invs("SmokersEnabledInit", &init_enabled, cfg, &["TypeOK", "AtMostOne"], group).is_none(),
+        "ENABLED inside Init must refuse in ChooseSym"
+    );
+
+    // Negative: `(ENABLED ...)'` in a primed context must remain rejected through ChooseSym.
+    let primed_enabled = base_spec
+        .replace("MODULE SmokersEnabled", "MODULE SmokersEnabledPrimed")
+        .replace("dealer' = {}\nstopSmoking", "dealer' = {} /\\ (ENABLED CanClearDealer)'\nstopSmoking");
+    assert!(
+        cert_with_invs("SmokersEnabledPrimed", &primed_enabled, cfg, &["TypeOK", "AtMostOne"], group).is_none(),
+        "primed (ENABLED ...)' must refuse in ChooseSym"
+    );
+}

@@ -477,3 +477,218 @@ Inv == x \in Node
     let unstab_model = load_model("UnstabConst", unstab_tla, cfg);
     assert!(unstab_model.subgroup_symmetry_certificate(&swap).is_none());
 }
+
+#[test]
+fn certifies_coupled_hostof_choose_3sort_4sort_and_phase_counter_with_lean() {
+    // 1. 3-sort coupled HostMapping + CHOOSE HostOf + CASE-without-OTHER over ProcSet +
+    //    phase-counter bounded loop (`pc` + `loopVariant < MaxIter`).
+    let cfg_3 = "CONSTANTS Node = {n1, n2, n3}\n LoopProc = {l1, l2, l3}\n QueryProc = {q1, q2, q3}\n\
+                 n1 = n1\n n2 = n2\n n3 = n3\n l1 = l1\n l2 = l2\n l3 = l3\n q1 = q1\n q2 = q2\n q3 = q3\n\
+                 MaxIter = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let s3_3sort = SymSubgroup {
+        groups: vec![
+            SymGroup::model(vec!["n1".into(), "n2".into(), "n3".into()]),
+            SymGroup::model(vec!["l1".into(), "l2".into(), "l3".into()]),
+            SymGroup::model(vec!["q1".into(), "q2".into(), "q3".into()]),
+        ],
+        generators: vec![vec![vec![1, 0, 2], vec![1, 0, 2], vec![1, 0, 2]], vec![vec![1, 2, 0], vec![1, 2, 0], vec![1, 2, 0]]],
+    };
+
+    let slush_style_tla = r#"---- MODULE CoupledHostOf3Sort ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Node, LoopProc, QueryProc, n1, n2, n3, l1, l2, l3, q1, q2, q3, MaxIter
+VARIABLES pc, loopVar, msgs
+ProcSet == LoopProc \cup QueryProc \cup {"Client"}
+HostMapping == n1 :> {l1, q1} @@ n2 :> {l2, q2} @@ n3 :> {l3, q3}
+HostOf == [p \in LoopProc \cup QueryProc |-> CHOOSE n \in Node : p \in HostMapping[n]]
+PairOwner == [n \in Node, l \in LoopProc |-> l \in HostMapping[n]]
+Init ==
+  /\ pc = [self \in ProcSet |-> CASE self = "Client" -> "ClientLoop"
+                                  [] self \in LoopProc -> "LoopHead"
+                                  [] self \in QueryProc -> "QueryWait"]
+  /\ loopVar = [self \in LoopProc |-> 0]
+  /\ msgs = {}
+LoopHead(self) ==
+  /\ pc[self] = "LoopHead"
+  /\ IF loopVar[self] < MaxIter
+     THEN /\ pc' = [pc EXCEPT ![self] = "Tally"]
+          /\ msgs' = msgs \cup {[src |-> HostOf[self], ok |-> PairOwner[HostOf[self], self]]}
+          /\ UNCHANGED loopVar
+     ELSE /\ pc' = [pc EXCEPT ![self] = "Done"]
+          /\ UNCHANGED <<loopVar, msgs>>
+Tally(self) ==
+  /\ pc[self] = "Tally"
+  /\ loopVar' = [loopVar EXCEPT ![self] = loopVar[self] + 1]
+  /\ pc' = [pc EXCEPT ![self] = "LoopHead"]
+  /\ UNCHANGED msgs
+QueryStep(self) ==
+  /\ pc[self] = "QueryWait"
+  /\ msgs' = msgs \cup {[src |-> HostOf[self], ok |-> TRUE]}
+  /\ UNCHANGED <<pc, loopVar>>
+ClientStep ==
+  /\ pc["Client"] = "ClientLoop"
+  /\ pc' = [pc EXCEPT !["Client"] = "Done"]
+  /\ UNCHANGED <<loopVar, msgs>>
+Next ==
+  \/ ClientStep
+  \/ \E self \in LoopProc : LoopHead(self) \/ Tally(self)
+  \/ \E self \in QueryProc : QueryStep(self)
+Inv ==
+  /\ \A self \in LoopProc : loopVar[self] \in 0..MaxIter
+  /\ \A m \in msgs : m.src \in Node /\ m.ok \in BOOLEAN
+====
+"#;
+    let model_3 = load_model("CoupledHostOf3Sort", slush_style_tla, cfg_3);
+    let cert_3 = model_3.subgroup_symmetry_certificate(&s3_3sort).expect("3-sort HostOf CHOOSE + phase counter should certify under S_3");
+    verify_lean_if_available(
+        "coupled-hostof-3sort",
+        &model_3,
+        &cert_3,
+        &["generators_valid", "generated_subgroup_sound", "optimization_correct"],
+    );
+
+    // 2. Syntactic perturbation: reversed CHOOSE predicate (`HostMapping[n] \cap {p} # {}`).
+    let perturbed_tla = slush_style_tla
+        .replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfPerturbed")
+        .replace("CHOOSE n \\in Node : p \\in HostMapping[n]", "CHOOSE n \\in Node : HostMapping[n] \\cap {p} # {}");
+    let cert_pert = load_model("CoupledHostOfPerturbed", &perturbed_tla, cfg_3)
+        .subgroup_symmetry_certificate(&s3_3sort)
+        .expect("syntactically perturbed CHOOSE HostOf should certify identically");
+    assert_eq!(extract_consts_block(&cert_pert), extract_consts_block(&cert_3));
+
+    // 3. Negative mutation: asymmetric hyperedge (`n1 :> {l1, q1, l2}`) breaks S_3 and must reject.
+    let asym_tla =
+        slush_style_tla.replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfAsym").replace("n1 :> {l1, q1}", "n1 :> {l1, q1, l2}");
+    assert!(
+        load_model("CoupledHostOfAsym", &asym_tla, cfg_3).subgroup_symmetry_certificate(&s3_3sort).is_none(),
+        "asymmetric HostMapping hyperedge must reject S_3"
+    );
+
+    // 4. Negative mutation: removing `loopVar[self] < MaxIter` makes `loopVar` unbounded and must fail closed.
+    let unbounded_tla = slush_style_tla
+        .replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfUnbounded")
+        .replace("IF loopVar[self] < MaxIter", "IF TRUE");
+    assert!(
+        load_model("CoupledHostOfUnbounded", &unbounded_tla, cfg_3).subgroup_symmetry_certificate(&s3_3sort).is_none(),
+        "unguarded loop counter must fail closed"
+    );
+
+    // 5. 4-sort coupled hyperedge (`Node`, `LoopProc`, `QueryProc`, `ClientProc`) certifies and verifies in Lean.
+    let cfg_4 = "CONSTANTS Node = {n1, n2}\n LoopProc = {l1, l2}\n QueryProc = {q1, q2}\n ClientProc = {c1, c2}\n\
+                 n1 = n1\n n2 = n2\n l1 = l1\n l2 = l2\n q1 = q1\n q2 = q2\n c1 = c1\n c2 = c2\n\
+                 INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let s2_4sort = SymSubgroup {
+        groups: vec![
+            SymGroup::model(vec!["n1".into(), "n2".into()]),
+            SymGroup::model(vec!["l1".into(), "l2".into()]),
+            SymGroup::model(vec!["q1".into(), "q2".into()]),
+            SymGroup::model(vec!["c1".into(), "c2".into()]),
+        ],
+        generators: vec![vec![vec![1, 0], vec![1, 0], vec![1, 0], vec![1, 0]]],
+    };
+    let tla_4 = r#"---- MODULE CoupledHostOf4Sort ----
+EXTENDS TLC, Naturals
+CONSTANTS Node, LoopProc, QueryProc, ClientProc, n1, n2, l1, l2, q1, q2, c1, c2
+VARIABLE active
+HostMap == n1 :> {l1, q1, c1} @@ n2 :> {l2, q2, c2}
+HostOf == [p \in LoopProc \cup QueryProc \cup ClientProc |-> CHOOSE n \in Node : p \in HostMap[n]]
+Init == active = [n \in Node |-> FALSE]
+Next == \E p \in LoopProc \cup QueryProc \cup ClientProc : active' = [active EXCEPT ![HostOf[p]] = TRUE]
+Inv == \A n \in Node : active[n] \in BOOLEAN
+====
+"#;
+    let model_4 = load_model("CoupledHostOf4Sort", tla_4, cfg_4);
+    let cert_4 = model_4.subgroup_symmetry_certificate(&s2_4sort).expect("4-sort HostOf should certify");
+    verify_lean_if_available("coupled-hostof-4sort", &model_4, &cert_4, &["generators_valid", "generated_subgroup_sound"]);
+}
+
+#[test]
+fn certifies_enabled_choose_record_set_and_bool_tag_equiv_with_lean_and_verdict_parity() {
+    let tla = r#"---- MODULE MiniElevator ----
+EXTENDS Integers
+CONSTANTS Person, Elevator
+VARIABLES PersonState, ActiveCalls, ElevState
+Floor == 1..2
+Dir == {"Up", "Down"}
+Call == [floor : Floor, dir : Dir]
+GetDist[a, b \in Floor] == IF a > b THEN a - b ELSE b - a
+GetDir[a, b \in Floor] == IF b > a THEN "Up" ELSE "Down"
+CanServe[e \in Elevator, c \in Call] ==
+  /\ c.floor = ElevState[e].floor
+  /\ c.dir = ElevState[e].dir
+Waiting[f \in Floor, d \in Dir] ==
+  {p \in Person :
+    /\ PersonState[p].loc = f
+    /\ PersonState[p].waiting
+    /\ GetDir[PersonState[p].loc, PersonState[p].dest] = d}
+CallElev(p) ==
+  LET ps == PersonState[p]
+      c == [floor |-> ps.loc, dir |-> GetDir[ps.loc, ps.dest]]
+  IN /\ ~ps.waiting
+     /\ ps.loc /= ps.dest
+     /\ ActiveCalls' = IF \E e \in Elevator : CanServe[e, c] /\ ElevState[e].open THEN ActiveCalls ELSE ActiveCalls \cup {c}
+     /\ PersonState' = [PersonState EXCEPT ![p] = [@ EXCEPT !.waiting = TRUE]]
+     /\ UNCHANGED ElevState
+Enter(e) ==
+  LET es == ElevState[e]
+      on == Waiting[es.floor, es.dir]
+  IN /\ es.open
+     /\ es.dir /= "Idle"
+     /\ on /= {}
+     /\ PersonState' = [p \in Person |-> IF p \in on THEN [PersonState[p] EXCEPT !.loc = e] ELSE PersonState[p]]
+     /\ UNCHANGED <<ActiveCalls, ElevState>>
+Exit(e) ==
+  LET es == ElevState[e]
+      off == {p \in Person : PersonState[p].loc = e /\ PersonState[p].dest = es.floor}
+  IN /\ es.open
+     /\ off /= {}
+     /\ PersonState' = [p \in Person |-> IF p \in off THEN [PersonState[p] EXCEPT !.loc = es.floor, !.waiting = FALSE] ELSE PersonState[p]]
+     /\ UNCHANGED <<ActiveCalls, ElevState>>
+Close(e) ==
+  /\ ~ENABLED Enter(e)
+  /\ ~ENABLED Exit(e)
+  /\ ElevState[e].open
+  /\ ElevState' = [ElevState EXCEPT ![e] = [@ EXCEPT !.open = FALSE]]
+  /\ UNCHANGED <<PersonState, ActiveCalls>>
+Dispatch(c) ==
+  LET idle == {e \in Elevator : ElevState[e].dir = "Idle"}
+  IN /\ c \in ActiveCalls
+     /\ idle /= {}
+     /\ ElevState' =
+        LET best == CHOOSE e \in idle :
+              /\ \A e2 \in idle :
+                  /\ GetDist[ElevState[e].floor, c.floor] <= GetDist[ElevState[e2].floor, c.floor]
+        IN [ElevState EXCEPT ![best] = [@ EXCEPT !.floor = c.floor, !.dir = c.dir, !.open = TRUE]]
+     /\ ActiveCalls' = ActiveCalls \ {c}
+     /\ UNCHANGED PersonState
+Init ==
+  /\ PersonState \in [Person -> [loc : Floor, dest : Floor, waiting : {FALSE}]]
+  /\ ActiveCalls = {}
+  /\ ElevState = [e \in Elevator |-> [floor |-> 1, dir |-> "Idle", open |-> FALSE]]
+Next ==
+  \/ \E p \in Person : CallElev(p)
+  \/ \E e \in Elevator : Enter(e) \/ Exit(e) \/ Close(e)
+  \/ \E c \in Call : Dispatch(c)
+Inv == \A c \in ActiveCalls : Waiting[c.floor, c.dir] /= {}
+====
+"#;
+    let cfg = "CONSTANTS Person = {p1, p2}\n Elevator = {e1, e2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let model = load_model("MiniElevator", tla, cfg);
+    let (cert, _) = model
+        .symmetry_certificate_with_layout(&[SymGroup::model(vec!["p1".into(), "p2".into()])])
+        .expect("MiniElevator should certify Permutations(Person)");
+    verify_lean_if_available("mini-elevator", &model, &cert, &["optimization_correct", "counterexample_lifts"]);
+
+    // Elevator symmetry must be rejected because of CHOOSE over `idle`.
+    assert!(model.symmetry_certificate_with_layout(&[SymGroup::model(vec!["e1".into(), "e2".into()])]).is_none());
+
+    // Violated-invariant variant still certifies counterexample_lifts cleanly.
+    let bad_inv_tla = tla
+        .replace("MODULE MiniElevator", "MODULE MiniElevatorBadInv")
+        .replace("Inv == \\A c \\in ActiveCalls : Waiting[c.floor, c.dir] /= {}", "Inv == ActiveCalls = {}");
+    let bad_model = load_model("MiniElevatorBadInv", &bad_inv_tla, cfg);
+    let (bad_cert, _) = bad_model
+        .symmetry_certificate_with_layout(&[SymGroup::model(vec!["p1".into(), "p2".into()])])
+        .expect("violated invariant spec should still certify counterexample lifting");
+    verify_lean_if_available("mini-elevator-bad-inv", &bad_model, &bad_cert, &["counterexample_lifts"]);
+}
