@@ -13,9 +13,11 @@ impl<'c> Compiler<'c> {
         Ok(match &*e.kind {
             ExprKind::MapGet { base, rank } => self.map_get(base, rank)?,
             ExprKind::MapPut { base, rank, value, plan } => self.map_put(ty, base, rank, value, plan)?,
+            ExprKind::MapDel { base, rank, witness } => self.map_del(ty, base, rank, *witness)?,
             ExprKind::SortedMapGet { base, key } => self.sorted_map_get(base, key)?,
             ExprKind::SortedMapMember { base, key } => self.sorted_map_member(base, key)?,
             ExprKind::SortedMapPut { base, key, value, plan } => self.sorted_map_put(ty, base, key, value, plan)?,
+            ExprKind::SortedMapDel { base, key, witness } => self.sorted_map_del(ty, base, key, *witness)?,
             ExprKind::SortedMapBuild { bind, set, key, value, witness } => self.sorted_map_build(ty, *bind, set, key, value, *witness)?,
             ExprKind::SortedMapMerge(a, b) => self.sorted_map_merge(ty, a, b)?,
             ExprKind::SortedMapDom(m) => self.sorted_map_dom(ty, m)?,
@@ -182,6 +184,67 @@ impl<'c> Compiler<'c> {
                     {
                         return err("Attempted to access tuple at a non integral index");
                     }
+                }
+                Ok(Loc::frame(out))
+            }),
+            n,
+            out,
+        ))
+    }
+
+    fn map_del(&mut self, ty: Ty, base: &Expr, rank: &Expr, witness: Option<u64>) -> C<Code> {
+        let MapDims { universe: u, bitset_words: bw, slot } = self.map_dims(ty)?;
+        let n = self.words(ty)?;
+        let (b, _) = self.enc(base)?;
+        let place = self.last;
+        let r = self.int_(rank)?;
+        let out = self.out_slot(place, n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                let l = b.at(fx)?;
+                let r = r(fx)?;
+                fx.copy_to(l, out, n);
+                if r >= 0 && (r as usize) < u && words::bit_test(&fx.fr.w[out..out + bw], r) {
+                    let ru = r as usize;
+                    words::bit_clear(&mut fx.fr.w[out..out + bw], ru);
+                    match slot {
+                        SlotLayout::Words(w) => {
+                            fx.fr.w[out + bw + ru * w..out + bw + (ru + 1) * w].fill(0);
+                        }
+                        SlotLayout::Bits(bits) => {
+                            SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], ru, 0);
+                        }
+                    }
+                }
+                if let Some(wv) = witness {
+                    fx.fr.w[out + n - 1] = wv;
+                }
+                Ok(Loc::frame(out))
+            }),
+            n,
+            out,
+        ))
+    }
+
+    fn sorted_map_del(&mut self, ty: Ty, base: &Expr, key: &Expr, witness: Option<u64>) -> C<Code> {
+        let d = self.sorted_map_dims(ty)?;
+        let n = self.words(ty)?;
+        let (kw, rw) = (d.key_words, d.range_words);
+        let (b, _) = self.enc(base)?;
+        let (k, _) = self.enc(key)?;
+        let kstage = self.alloc(kw);
+        let mstage = self.alloc(n);
+        let out = self.alloc(n);
+        Ok(self.fresh(
+            Box::new(move |fx| {
+                let lm = b.at(fx)?;
+                fx.copy_to(lm, mstage, n);
+                let lk = k.at(fx)?;
+                fx.copy_to(lk, kstage, kw);
+                let (lo, hi) = fx.fr.w.split_at_mut(out);
+                crate::exec::encops::sorted_map_del(&mut hi[..n], &lo[mstage..mstage + n], &lo[kstage..kstage + kw], kw, rw);
+                if let Some(wv) = witness {
+                    hi[n - 1] = wv;
                 }
                 Ok(Loc::frame(out))
             }),

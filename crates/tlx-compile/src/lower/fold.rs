@@ -243,7 +243,7 @@ impl Lowerer<'_> {
     /// `op` is a lambda or user operator whose body is a bare numeric or
     /// string literal, which TLC's native overrides reject upfront
     /// (`Interp::native_op_val`).
-    fn is_literal_op(&self, op: &LOp, env: &LEnv) -> bool {
+    pub(super) fn is_literal_op(&self, op: &LOp, env: &LEnv) -> bool {
         match op {
             LOp::Lambda(_, body, _) => matches!(&*body.kind, H::Num(_) | H::Str(_)),
             LOp::Ref(OpRef::Def(d)) => self.def_target(*d, env).is_some_and(|(_, body, _, _)| matches!(&*body.kind, H::Num(_) | H::Str(_))),
@@ -312,7 +312,7 @@ impl Lowerer<'_> {
 
 /// `s` with the integer ranges of its record and tuple components widened
 /// to all TLC integers.
-fn widen_ints(s: &Shape) -> Shape {
+pub(super) fn widen_ints(s: &Shape) -> Shape {
     match s {
         Shape::Int { .. } => Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 },
         Shape::Record(fs) => Shape::Record(fs.iter().map(|(n, f)| (*n, widen_ints(f))).collect()),

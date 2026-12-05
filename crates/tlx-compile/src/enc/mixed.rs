@@ -559,8 +559,15 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(*bind as u64);
             h.u64(witness.map_or(u64::MAX, |w| w));
         }
+        K::MapDel { witness, .. } | K::SortedMapDel { witness, .. } => {
+            h.u64(witness.map_or(u64::MAX, |w| w));
+        }
         K::MapSet { bind, cond, .. } => h.u64((*bind as u64) << 1 | cond.is_some() as u64),
         K::Fold { product, bind, .. } => h.u64((*bind as u64) << 1 | *product as u64),
+        K::IterFold { acc, bind, .. } => {
+            h.u64(*acc as u64);
+            h.u64(*bind as u64);
+        }
         K::Let { temp, .. } => h.u64(*temp as u64),
         K::ValField(_, f) => h.str(&format!("{f:?}")),
         K::RefOp { op, args } => {

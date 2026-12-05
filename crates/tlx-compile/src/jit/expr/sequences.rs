@@ -240,6 +240,37 @@ impl Gen<'_, '_, '_> {
                 self.switch(done);
                 self.b.use_var(acc)
             }
+            ExprKind::IterFold { acc, init, bind, set, body } => match e.ty {
+                Ty::Bool | Ty::Int => {
+                    let v0 = self.expr(init)?;
+                    let acc_var = self.var(v0);
+                    let spec = self.spec_exprs(&[body], *bind);
+                    self.foreach(*bind, set, None, None, spec, &mut |g| {
+                        let cur = g.b.use_var(acc_var);
+                        let next = g.with_temp(*acc, cur, |g| g.expr(body))?;
+                        g.b.def_var(acc_var, next);
+                        Ok(())
+                    })?;
+                    self.b.use_var(acc_var)
+                }
+                Ty::Enc(sid) => {
+                    let n = self.words_of(sid);
+                    let buf = self.buf(n);
+                    let v0 = self.expr(init)?;
+                    let bp = self.addr(buf);
+                    self.copy(bp, v0, n);
+                    let spec = self.spec_exprs(&[body], *bind);
+                    self.foreach(*bind, set, None, None, spec, &mut |g| {
+                        let bp = g.addr(buf);
+                        let next = g.with_temp(*acc, bp, |g| g.expr(body))?;
+                        let bp = g.addr(buf);
+                        g.copy(bp, next, n);
+                        Ok(())
+                    })?;
+                    self.addr(buf)
+                }
+                Ty::Val => return no("boxed IterFold"),
+            },
             ExprKind::UnionFold { bind, set, body } => {
                 let Ty::Enc(sid) = e.ty else { return no("boxed union") };
                 let n = self.words_of(sid);

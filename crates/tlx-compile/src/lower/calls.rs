@@ -977,6 +977,7 @@ fn expr_has_loop(e: &Expr) -> bool {
             | ExprKind::Filter { .. }
             | ExprKind::SeqFilter { .. }
             | ExprKind::Fold { .. }
+            | ExprKind::IterFold { .. }
             | ExprKind::UnionFold { .. }
             | ExprKind::Collect { .. }
             | ExprKind::MapBuild { .. }

@@ -25,6 +25,11 @@ pub fn bit_set(w: &mut [u64], r: usize) {
     w[r / 64] |= 1 << (r % 64);
 }
 
+/// Remove rank `r` (checked by the caller to be inside the universe).
+pub fn bit_clear(w: &mut [u64], r: usize) {
+    w[r / 64] &= !(1 << (r % 64));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

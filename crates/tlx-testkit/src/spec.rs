@@ -55,7 +55,11 @@ pub fn try_load_with(src: &str, extra: &[&str], cfg: &str) -> Result<InterpModel
         dir.write(&format!("{n}.tla"), m);
     }
     let tla = dir.write(&format!("{name}.tla"), src);
-    let prog = Program::load(&tla, &library_paths()).map_err(|es| es.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+    // Search `library_paths()` after the bundled stdlib/community modules
+    // (`TLX_CLASSPATH` order) so `third_party/tlapm/library/Bags.tla` does
+    // not shadow the standard `Bags` module (which defines `CopiesIn`).
+    let prog = Program::load_with_late(&tla, &[], &library_paths())
+        .map_err(|es| es.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
     let cfg = tlx_front::cfg::parse_cfg(cfg).map_err(|e| format!("cfg: {e:?}"))?;
     Interp::new(prog, cfg).and_then(InterpModel::new).map_err(|e| e.into_message())
 }

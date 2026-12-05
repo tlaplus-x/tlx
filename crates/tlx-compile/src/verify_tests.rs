@@ -194,13 +194,27 @@ fn sorted_map_ops_verify() {
     let plan = t.sorted_map_put_plan(smap.ty, Absent::Insert, true, None).unwrap();
     expression(&t, &[], &[], &Expr::new(smap.ty, ExprKind::SortedMapPut { base: smap.clone(), key: k.clone(), value: v.clone(), plan }))
         .unwrap();
+    expression(&t, &[], &[], &Expr::new(smap.ty, ExprKind::SortedMapDel { base: smap.clone(), key: k.clone(), witness: None })).unwrap();
+    expression(&t, &[], &[], &Expr::new(dense.ty, ExprKind::MapDel { base: dense.clone(), rank: int(), witness: None })).unwrap();
     expression(&t, &[], &[], &Expr::new(smap.ty, ExprKind::SortedMapMerge(smap.clone(), smap.clone()))).unwrap();
     expression(&t, &[], &[], &Expr::new(dom_ty, ExprKind::SortedMapDom(smap.clone()))).unwrap();
     let keys_src = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: smap.clone(), plan: None });
     expression(&t, &[k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: keys_src.clone(), body: boolean() })).unwrap();
+    let iter_fold = Expr::new(
+        Ty::Int,
+        ExprKind::IterFold { acc: 0, init: int(), bind: 1, set: keys_src.clone(), body: Expr::new(Ty::Int, ExprKind::Temp(0)) },
+    );
+    expression(&t, &[Ty::Int, k.ty], &[], &iter_fold).unwrap();
+    let bad_iter_fold = Expr::new(
+        Ty::Int,
+        ExprKind::IterFold { acc: 0, init: int(), bind: 0, set: keys_src.clone(), body: Expr::new(Ty::Int, ExprKind::Temp(0)) },
+    );
+    assert!(expression(&t, &[Ty::Int], &[], &bad_iter_fold).unwrap_err().contains("distinct"));
 
-    // Rejections: dense map in SortedMapGet, SortedMapKeys used as value, malformed plan.
-    reject(&t, Expr::new(v.ty, ExprKind::SortedMapGet { base: dense, key: k.clone() }), "non-sorted map");
+    // Rejections: dense map in SortedMapGet/SortedMapDel, sorted map in MapDel, SortedMapKeys used as value, malformed plan.
+    reject(&t, Expr::new(v.ty, ExprKind::SortedMapGet { base: dense.clone(), key: k.clone() }), "non-sorted map");
+    reject(&t, Expr::new(dense.ty, ExprKind::SortedMapDel { base: dense.clone(), key: k.clone(), witness: None }), "non-sorted map");
+    reject(&t, Expr::new(smap.ty, ExprKind::MapDel { base: smap.clone(), rank: int(), witness: None }), "non-dense map");
     reject(&t, keys_src, "iteration source used as a value");
     let bad_keys = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: smap, plan: Some(vec![0, 1].into()) });
     assert!(expression(&t, &[k.ty], &[], &Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: bad_keys, body: boolean() }))

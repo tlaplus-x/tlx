@@ -39,6 +39,7 @@
 //! keep it stable when moving code around.
 
 mod analysis;
+mod bags;
 mod binder_narrow;
 mod binders;
 mod calls;

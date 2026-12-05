@@ -427,4 +427,15 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         let word = self.b.ins().bor(word, m);
         self.b.ins().store(Self::flags(), word, p, 0);
     }
+
+    pub(in crate::jit) fn clear_bit(&mut self, s: Value, r: Value) {
+        let w = self.b.ins().ushr_imm(r, 6);
+        let p = self.index(s, w, 1);
+        let word = self.b.ins().load(I64, Self::flags(), p, 0);
+        let one = self.iconst(1);
+        let sh = self.b.ins().band_imm(r, 63);
+        let m = self.b.ins().ishl(one, sh);
+        let word = self.b.ins().band_not(word, m);
+        self.b.ins().store(Self::flags(), word, p, 0);
+    }
 }

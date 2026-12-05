@@ -6,6 +6,7 @@
 //! process-wide environment variables.
 
 mod atom_equality;
+mod bags;
 mod composition;
 mod const_set_shapes;
 mod dedup_and_reuse;
@@ -49,6 +50,7 @@ mod volatile;
 fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
         "atom_equality",
+        "bags",
         "composition",
         "const_set_shapes",
         "dedup_and_reuse",

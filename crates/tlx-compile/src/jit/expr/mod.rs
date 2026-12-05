@@ -497,9 +497,11 @@ impl Gen<'_, '_, '_> {
             | ExprKind::MapPut { .. }
             | ExprKind::MapBuild { .. }
             | ExprKind::MapMerge { .. }
+            | ExprKind::MapDel { .. }
             | ExprKind::SortedMapGet { .. }
             | ExprKind::SortedMapMember { .. }
             | ExprKind::SortedMapPut { .. }
+            | ExprKind::SortedMapDel { .. }
             | ExprKind::SortedMapBuild { .. }
             | ExprKind::SortedMapMerge { .. }
             | ExprKind::SortedMapDom(_)
@@ -510,6 +512,7 @@ impl Gen<'_, '_, '_> {
             | ExprKind::RankFlat { .. }
             | ExprKind::MapSet { .. }
             | ExprKind::Fold { .. }
+            | ExprKind::IterFold { .. }
             | ExprKind::UnionFold { .. }
             | ExprKind::Collect { .. }
             | ExprKind::SortedInsert { .. }

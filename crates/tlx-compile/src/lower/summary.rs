@@ -161,6 +161,7 @@ fn scan(e: &Expr, external: bool, out: &mut Summary, edges: &mut Vec<Edge>, leaf
         | ExprKind::MapSet { .. }
         | ExprKind::Collect { .. }
         | ExprKind::Fold { .. }
+        | ExprKind::IterFold { .. }
         | ExprKind::UnionFold { .. }
         | ExprKind::RankFlat { .. }
         | ExprKind::Recode { .. }
@@ -170,11 +171,13 @@ fn scan(e: &Expr, external: bool, out: &mut Summary, edges: &mut Vec<Edge>, leaf
         | ExprKind::SortedInsert { .. }
         | ExprKind::MapGet { .. }
         | ExprKind::MapPut { .. }
+        | ExprKind::MapDel { .. }
         | ExprKind::MapBuild { .. }
         | ExprKind::MapMerge { .. }
         | ExprKind::SortedMapGet { .. }
         | ExprKind::SortedMapMember { .. }
         | ExprKind::SortedMapPut { .. }
+        | ExprKind::SortedMapDel { .. }
         | ExprKind::SortedMapBuild { .. }
         | ExprKind::SortedMapMerge { .. }
         | ExprKind::SortedMapDom(_)

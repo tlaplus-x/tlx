@@ -198,6 +198,9 @@ impl Renaming<'_> {
             (Fold { product: p, bind: t, set: x1, body: x2 }, Fold { product: q, bind: u, set: y1, body: y2 }) => {
                 p == q && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
+            (IterFold { acc: a1, init: i1, bind: t, set: x1, body: x2 }, IterFold { acc: a2, init: i2, bind: u, set: y1, body: y2 }) => {
+                self.expr(i1, i2) && self.expr(x1, y1) && self.with_bind(*a1, *a2, |m| m.with_bind(*t, *u, |m| m.expr(x2, y2)))
+            }
             (UnionFold { bind: t, set: x1, body: x2 }, UnionFold { bind: u, set: y1, body: y2 }) => {
                 self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
             }
@@ -277,6 +280,10 @@ impl Renaming<'_> {
             (SortedMapPut { base: x1, key: x2, value: x3, plan: i }, SortedMapPut { base: y1, key: y2, value: y3, plan: j }) => {
                 i == j && self.expr(x1, y1) && self.expr(x2, y2) && self.expr(x3, y3)
             }
+            (MapDel { base: x1, rank: x2, witness: w1 }, MapDel { base: y1, rank: y2, witness: w2 })
+            | (SortedMapDel { base: x1, key: x2, witness: w1 }, SortedMapDel { base: y1, key: y2, witness: w2 }) => {
+                w1 == w2 && self.expr(x1, y1) && self.expr(x2, y2)
+            }
             (Call { func: f, args: xs }, Call { func: g, args: ys }) => f == g && self.all(xs, ys),
             (ValOp { op: o, args: xs }, ValOp { op: p, args: ys }) => o == p && self.all(xs, ys),
             (RefOp { op: o, args: xs }, RefOp { op: p, args: ys }) => o == p && self.all(xs, ys),
@@ -343,6 +350,7 @@ impl Renaming<'_> {
                 | MapSet { .. }
                 | Collect { .. }
                 | Fold { .. }
+                | IterFold { .. }
                 | UnionFold { .. }
                 | RankFlat { .. }
                 | Recode { .. }
@@ -352,11 +360,13 @@ impl Renaming<'_> {
                 | SortedInsert { .. }
                 | MapGet { .. }
                 | MapPut { .. }
+                | MapDel { .. }
                 | MapBuild { .. }
                 | MapMerge(..)
                 | SortedMapGet { .. }
                 | SortedMapMember { .. }
                 | SortedMapPut { .. }
+                | SortedMapDel { .. }
                 | SortedMapBuild { .. }
                 | SortedMapMerge(..)
                 | SortedMapDom(_)
