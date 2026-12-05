@@ -52,7 +52,8 @@ pub(super) fn finalize<'m, M: Model>(
     }
     stats.outdegree = outdegree.summary();
 
-    let extra = model.extra_generated() - extra_at_start;
+    let discarded_extra: u64 = outs.iter().map(|o| o.discarded_extra).sum();
+    let extra = (model.extra_generated() - extra_at_start).saturating_sub(discarded_extra);
     stats.generated = stats.init_generated + shared.worker_generated() + extra;
     let coverage = counting.then(|| shared.coverage());
     stats.distinct = shared.seen.len() as u64;

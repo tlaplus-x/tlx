@@ -102,7 +102,7 @@ impl EncModel {
             let words: StateWords = e.codec.encode(&v.vals).map_err(|x| ModelError::new(format!("escape store: {x:?}")))?.into();
             let fp = if matches!(self.fp, Fingerprint::Values) {
                 let vals: Vec<_> = v.vals.iter().cloned().map(Some).collect();
-                self.base.make_state_counted(&vals, v.level, "state").map_err(|x| self.base.error(x))?.fp
+                self.base.make_state_counted(&vals, v.level, "state")?.fp
             } else {
                 self.words_fp(&words, v.level)?
             };
@@ -122,7 +122,7 @@ impl EncModel {
             Ok(()) => {
                 let fp = if matches!(self.fp, Fingerprint::Values) {
                     let vals: Vec<_> = v.vals.iter().cloned().map(Some).collect();
-                    self.base.make_state_counted(&vals, v.level, "state").map_err(|x| self.base.error(x))?.fp
+                    self.base.make_state_counted(&vals, v.level, "state")?.fp
                 } else {
                     self.words_fp(&words, v.level)?
                 };
@@ -195,7 +195,7 @@ impl EncModel {
             // SAFETY: the matching encoder/program produced these words.
             // Active Dyn handles were published before this call.
             let vals: Vec<Option<Value>> = unsafe { self.layout.decode_state_unchecked(words) }.into_iter().map(Some).collect();
-            self.base.make_state_counted(&vals, level, "state").map_err(|e| self.base.error(e)).map(|s| s.fp)
+            self.base.make_state_counted(&vals, level, "state").map(|s| s.fp)
         } else {
             self.words_fp(words, level)
         }

@@ -180,7 +180,7 @@ fn prerun_shapes_inner(
     // (One thread when volatile builtins run, or for the random walks
     // after it: the walks follow the sequential pre-run.)
     let mut threads = budget.workers.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    if budget.walk_depth > 0 || search_is_volatile(base) {
+    if budget.walk_depth > 0 || base.search_is_volatile() {
         threads = 1;
     }
     let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
@@ -491,26 +491,6 @@ impl Observed<'_> {
     }
 }
 
-/// Whether the search evaluates volatile builtins (`Builtin::is_volatile`:
-/// random choices, TLCGet/TLCSet registers, printing, files, IOExec): their
-/// effects and registers are per thread, so the pre-run then stays on one
-/// thread.
-fn search_is_volatile(base: &InterpModel) -> bool {
-    let mut roots: Vec<hir::Expr> = vec![base.init_expr().clone()];
-    roots.extend(base.actions().iter().map(|a| a.expr.clone()));
-    for es in [base.constraint_exprs(), base.action_constraint_exprs(), base.invariant_exprs(), base.action_property_exprs()] {
-        roots.extend(es.iter().cloned());
-    }
-    roots.extend(base.view_expr().cloned());
-    volatile(base, roots)
-}
-
-/// Whether checking the invariants may evaluate volatile builtins (then
-/// every check counts, see `Model::invariant_key`).
-pub(super) fn invariants_volatile(base: &InterpModel) -> bool {
-    volatile(base, base.invariant_exprs().to_vec())
-}
-
 /// The liveness atoms: the predicates the search evaluates on the states
 /// and steps of the behavior graph it records.
 fn live_atoms(base: &InterpModel) -> impl Iterator<Item = &hir::Expr> {
@@ -540,46 +520,6 @@ fn search_exprs(base: &InterpModel) -> impl Iterator<Item = (&hir::Expr, &Env)> 
         .chain(base.action_property_exprs())
         .chain(base.view_expr());
     base.actions().iter().map(|a| (&a.expr, &a.env)).chain(checks.map(move |e| (e, empty)))
-}
-
-/// Whether evaluating `roots` may evaluate volatile builtins (see
-/// `search_is_volatile`).
-fn volatile(base: &InterpModel, mut stack: Vec<hir::Expr>) -> bool {
-    use tlx_sema::hir::{DefKind, ExprKind as H, OpRef};
-    let ip = &base.ip;
-    let mut seen = HashSet::new();
-    while let Some(e) = stack.pop() {
-        let def = match &*e.kind {
-            H::Builtin { op, .. } | H::Apply { op: OpRef::Builtin(op), .. } | H::OpArg(OpRef::Builtin(op))
-                if ip.is_effectful_builtin(*op) =>
-            {
-                return true
-            }
-            H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => Some(*d),
-            H::Apply { op: OpRef::Const(c), .. } | H::OpArg(OpRef::Const(c)) => match ip.const_op_ref(*c) {
-                Some(OpRef::Def(d)) => Some(d),
-                Some(OpRef::Builtin(op)) if ip.is_effectful_builtin(op) => return true,
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(d) = def.map(|d| ip.redirect_def(d)).filter(|d| seen.insert(*d)) {
-            let def = &ip.prog.defs[d.idx()];
-            if def.builtin.is_some_and(|b| ip.is_effectful_builtin(b)) {
-                return true;
-            }
-            match &def.kind {
-                DefKind::Op(b) => stack.push(b.clone()),
-                DefKind::Fn { body, bounds } => {
-                    stack.push(body.clone());
-                    stack.extend(bounds.iter().map(|b| b.set.clone()));
-                }
-                DefKind::Pending => return true,
-            }
-        }
-        tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
-    }
-    false
 }
 
 /// The BFS of a pre-run (not faithful, see `search_makes_strings`) on
@@ -935,8 +875,8 @@ fn reuse_ok(base: &InterpModel, opts: &Options) -> bool {
         && !opts.coverage
         && opts.spill.mode() != SpillMode::Always
         && !opts.fp.fixed
-        && !search_is_volatile(base)
-        && !volatile(base, live_atoms(base).cloned().collect())
+        && !base.search_is_volatile()
+        && !base.exprs_are_volatile(live_atoms(base).cloned().collect())
 }
 
 /// Whether generating the states may create strings: in the initial

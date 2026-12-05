@@ -54,6 +54,7 @@ mod bloom;
 mod count;
 mod disk;
 mod overflow;
+mod prefetch;
 mod table;
 
 use std::cell::UnsafeCell;
@@ -343,6 +344,17 @@ impl FpSet {
     unsafe fn disk_mut(&self) -> Option<&mut Disk> {
         // SAFETY: this function's contract.
         unsafe { (*self.disk.get()).as_deref_mut() }
+    }
+
+    /// Issue an L1 cache-line prefetch hint for the home slot of `fp` in the
+    /// active table.
+    ///
+    /// Safe to call concurrently with `insert`, `insert_by`, and `contains`
+    /// (subject to `FpSet`'s usual exclusive-access contract for `grow` and
+    /// `rotate`).
+    #[inline(always)]
+    pub fn prefetch(&self, fp: u64) {
+        self.table().prefetch(norm(fp));
     }
 
     /// Insert `fp`; returns `Ok(true)` if it was not present before.

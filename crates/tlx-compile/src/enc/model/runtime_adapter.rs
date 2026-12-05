@@ -24,6 +24,10 @@ impl Model for EncModel {
         self.base.uses_trace()
     }
 
+    fn can_pipeline_successors(&self) -> bool {
+        self.base.can_pipeline_successors()
+    }
+
     fn trace_replay_limit(&self) -> Option<&'static str> {
         self.base.trace_replay_limit()
     }

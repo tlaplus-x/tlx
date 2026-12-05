@@ -453,7 +453,7 @@ impl EncModel {
                 _ => None,
             },
         );
-        let pure_invariants = !base.invariant_names().is_empty() && !super::speculate::invariants_volatile(&base);
+        let pure_invariants = !base.invariant_names().is_empty() && !base.invariants_volatile();
         match fp {
             Fingerprint::Symmetry { .. } if bijective_view => notes.push("symmetry: permuting encodings (bijective tuple VIEW)".into()),
             Fingerprint::Symmetry { .. } => notes.push("symmetry: permuting encodings".into()),

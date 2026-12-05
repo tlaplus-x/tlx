@@ -525,3 +525,178 @@ fn subst(ip: &Interp, e: &mut Expr, map: &HashMap<LocalId, Expr>, names: &mut Na
     }
     tlx_sema::visit::try_rewrite_locals(e, &mut Vec::new(), 0, &mut SpecSubst { ip, map, names })
 }
+
+/// Whether any expression in `stack` or operator/thunk binding in `envs`
+/// transitively reaches a builtin matching `matches_builtin` (or an unresolved
+/// `DefKind::Pending`).
+fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], mut matches_builtin: impl FnMut(B) -> bool) -> bool {
+    use crate::env::{Binding, OpVal};
+    use std::collections::HashSet;
+
+    let mut seen_defs: HashSet<DefId> = HashSet::new();
+    let mut seen_envs: HashSet<usize> = HashSet::new();
+    let mut env_stack: Vec<Env> = Vec::new();
+    for env in envs {
+        if !env.is_empty() && seen_envs.insert(env.ptr_id()) {
+            env_stack.push((*env).clone());
+        }
+    }
+
+    let push_def = |d: DefId, seen_defs: &mut HashSet<DefId>, stack: &mut Vec<Expr>, matches_builtin: &mut dyn FnMut(B) -> bool| -> bool {
+        let d = ip.redirect_def(d);
+        if !seen_defs.insert(d) {
+            return false;
+        }
+        let def = &ip.prog.defs[d.idx()];
+        if def.builtin.is_some_and(&mut *matches_builtin) {
+            return true;
+        }
+        match &def.kind {
+            DefKind::Op(b) => stack.push(b.clone()),
+            DefKind::Fn { body, bounds } => {
+                stack.push(body.clone());
+                stack.extend(bounds.iter().map(|b| b.set.clone()));
+            }
+            DefKind::Pending => return true,
+        }
+        false
+    };
+
+    while let Some(env) = env_stack.pop() {
+        let mut hit = false;
+        env.any_binding(&mut |binding| {
+            match binding {
+                Binding::Op(OpVal::Ref(OpRef::Builtin(op))) if matches_builtin(*op) => {
+                    hit = true;
+                    return true;
+                }
+                Binding::Op(OpVal::Ref(OpRef::Def(d))) => {
+                    if push_def(*d, &mut seen_defs, &mut stack, &mut matches_builtin) {
+                        hit = true;
+                        return true;
+                    }
+                }
+                Binding::Op(OpVal::Ref(OpRef::Const(c))) => match ip.const_op_ref(*c) {
+                    Some(OpRef::Builtin(op)) if matches_builtin(op) => {
+                        hit = true;
+                        return true;
+                    }
+                    Some(OpRef::Def(d)) => {
+                        if push_def(d, &mut seen_defs, &mut stack, &mut matches_builtin) {
+                            hit = true;
+                            return true;
+                        }
+                    }
+                    _ => {}
+                },
+                Binding::Op(OpVal::Lambda { body, env, .. }) => {
+                    stack.push(body.clone());
+                    if !env.is_empty() && seen_envs.insert(env.ptr_id()) {
+                        env_stack.push(env.clone());
+                    }
+                }
+                Binding::Thunk(t) => {
+                    stack.push(t.expr.clone());
+                    if !t.env.is_empty() && seen_envs.insert(t.env.ptr_id()) {
+                        env_stack.push(t.env.clone());
+                    }
+                }
+                Binding::Name(id, e) => {
+                    stack.push(ip.prog.arena_expr(*id).clone());
+                    if !e.is_empty() && seen_envs.insert(e.ptr_id()) {
+                        env_stack.push(e.clone());
+                    }
+                }
+                Binding::Val(v) if v.has_lazy_callable() => {
+                    hit = true;
+                    return true;
+                }
+                Binding::Val(_)
+                | Binding::LetCache(_)
+                | Binding::Op(OpVal::Ref(OpRef::Param(_)))
+                | Binding::Op(OpVal::Ref(OpRef::Builtin(_))) => {}
+            }
+            false
+        });
+        if hit {
+            return true;
+        }
+    }
+
+    while let Some(e) = stack.pop() {
+        let def = match &*e.kind {
+            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op))
+                if matches_builtin(*op) =>
+            {
+                return true;
+            }
+            ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => Some(*d),
+            ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => match ip.const_op_ref(*c) {
+                Some(OpRef::Def(d)) => Some(d),
+                Some(OpRef::Builtin(op)) if matches_builtin(op) => return true,
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(d) = def {
+            if push_def(d, &mut seen_defs, &mut stack, &mut matches_builtin) {
+                return true;
+            }
+        }
+        tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
+    }
+    false
+}
+
+impl super::InterpModel {
+    /// Whether evaluating `roots` may evaluate volatile builtins
+    /// (`Interp::is_effectful_builtin`).
+    pub fn exprs_are_volatile(&self, roots: Vec<Expr>) -> bool {
+        reaches_builtin(&self.ip, roots, &[], |op| self.ip.is_effectful_builtin(op))
+    }
+
+    /// Whether checking the invariants may evaluate volatile builtins (then
+    /// every check counts, see `Model::invariant_key`).
+    pub fn invariants_volatile(&self) -> bool {
+        self.exprs_are_volatile(self.invariants.clone())
+    }
+
+    /// Expressions evaluated during state expansion (actions, constraints,
+    /// invariants, action properties, and `VIEW`).
+    fn step_roots(&self, extra_cap: usize) -> Vec<Expr> {
+        let mut roots = Vec::with_capacity(
+            extra_cap
+                + self.actions.len()
+                + self.constraints.len()
+                + self.action_constraints.len()
+                + self.invariants.len()
+                + self.action_props.len()
+                + usize::from(self.view.is_some()),
+        );
+        roots.extend(self.actions.iter().map(|a| a.expr.clone()));
+        for es in [&self.constraints, &self.action_constraints, &self.invariants, &self.action_props] {
+            roots.extend(es.iter().cloned());
+        }
+        roots.extend(self.view.iter().cloned());
+        roots
+    }
+
+    /// Whether the search (`Init`, actions, constraints, invariants, action
+    /// properties, or `VIEW`) may evaluate volatile builtins (random choices,
+    /// `TLCGet`/`TLCSet` registers, printing, files, `IOExec`).
+    pub fn search_is_volatile(&self) -> bool {
+        let mut roots = self.step_roots(1);
+        roots.push(self.init.clone());
+        let envs: Vec<&Env> = self.actions.iter().map(|a| &a.env).collect();
+        reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
+    }
+
+    /// Whether state-expansion steps (actions, constraints, action constraints,
+    /// invariants, action properties, or `VIEW`) may evaluate any effectful
+    /// builtin or action composition (`\cdot`, which mutates `extra_generated`).
+    pub(super) fn step_has_effects_or_compose(&self) -> bool {
+        let roots = self.step_roots(0);
+        let envs: Vec<&Env> = self.actions.iter().map(|a| &a.env).collect();
+        reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op) || op == B::Compose)
+    }
+}
