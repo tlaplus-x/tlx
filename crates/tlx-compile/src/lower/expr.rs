@@ -200,6 +200,21 @@ impl Lowerer<'_> {
         if self.some_bound_empty(bounds, env) {
             return Some(bool_lit(kind == QuantKind::Forall));
         }
+        if let Some(opt) = self.opt_quant_expr(kind, bounds, body, env, st) {
+            return Some(opt);
+        }
+        self.quant_expr_plain(kind, bounds, body, env, st)
+    }
+
+    /// Lower a boolean quantifier without high-level binder simplifications.
+    pub(super) fn quant_expr_plain(
+        &mut self,
+        kind: QuantKind,
+        bounds: &[hir::Bound],
+        body: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+    ) -> Option<Expr> {
         let plain = self.quant_loops(kind, bounds, body, env, st);
         // A boxed body over a set that depends on an outer binder: unrolled
         // over that binder's constant set if that leaves fewer boxed nodes.
@@ -507,7 +522,7 @@ impl Lowerer<'_> {
 
     /// Expand one quantifier or `SetMap` binder `vars` over lowered domain
     /// `(set, ety)` into `(temp, set, tuple_check)` slots, updating `env`.
-    fn push_quant_slots(
+    pub(super) fn push_quant_slots(
         &mut self,
         vars: &BoundVars,
         set: Expr,
@@ -665,25 +680,39 @@ impl Lowerer<'_> {
 
     /// `quant_expr` as nested loops.
     fn quant_loops(&mut self, kind: QuantKind, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        // (temp, set, tuple binder check) per slot, in binding order.
-        let mut slots = Vec::new();
-        let mut env2 = env.clone();
-        let sets: Vec<(Expr, Ty)> = bounds
+        let bound_sets: Vec<(BoundVars, (Expr, Ty))> = bounds
             .iter()
             .map(|b| {
                 let set = self.extensional_set_expr(&b.set, env, st);
-                self.typed_iter_in(set, true)
+                (b.vars.clone(), self.typed_iter_in(set, true))
             })
             .collect();
-        let multi = bounds.len() > 1;
+        self.quant_loops_with(kind, bound_sets, env, |this, env2| this.bool_expr(body, env2, st))
+    }
+
+    /// Build nested `Exists`/`Forall` loops over already-typed `(vars, (set, ety))`
+    /// bounds, handling left-to-right domain validation, streamed-domain probes,
+    /// slot binding, and empty-domain guards in one shared owner.
+    pub(super) fn quant_loops_with(
+        &mut self,
+        kind: QuantKind,
+        bound_sets: Vec<(BoundVars, (Expr, Ty))>,
+        env: &LEnv,
+        lower_body: impl FnOnce(&mut Self, &LEnv) -> Expr,
+    ) -> Option<Expr> {
+        // (temp, set, tuple binder check) per slot, in binding order.
+        let mut slots = Vec::new();
+        let mut env2 = env.clone();
+        let multi = bound_sets.len() > 1;
         // When multiple bounds include a streamed (`SUBSET`/`kSubset`),
         // powerset, or dynamically boxed domain, probe earlier domains upfront
         // so a dynamically empty earlier bound skips outer streamed loops while
         // preserving left-to-right domain evaluation and validation order.
-        let check_empty = multi && sets.iter().any(|(s, _)| self.bound_may_stream(s));
+        let check_empty = multi && bound_sets.iter().any(|(_, (s, _))| self.bound_may_stream(s));
         let mut guards = super::stmt::BoundGuards::new(multi, check_empty);
-        for (idx, (b, (set, ety))) in bounds.iter().zip(sets).enumerate() {
-            let is_last = idx + 1 == bounds.len();
+        let len = bound_sets.len();
+        for (idx, (vars, (set, ety))) in bound_sets.into_iter().enumerate() {
+            let is_last = idx + 1 == len;
             // Fall back to the interpreter when an earlier bound is not
             // statically a valid enumerable set or when a constant final bound
             // is invalid.
@@ -691,9 +720,9 @@ impl Lowerer<'_> {
                 return None;
             }
             let set = self.hoist_bound_set(set, ety, is_last, &mut guards);
-            self.push_quant_slots(&b.vars, set, ety, &mut env2, &mut slots)?;
+            self.push_quant_slots(&vars, set, ety, &mut env2, &mut slots)?;
         }
-        let body = self.bool_expr(body, &env2, st);
+        let body = lower_body(self, &env2);
         // First slot fastest = innermost loop, matching TLC's ContextEnumerator
         // and `tlx_eval::Interp::for_each_binding`.
         let looped = wrap_quant_slots(kind, &slots, body);
@@ -1380,7 +1409,7 @@ struct IntervalPart {
 
 /// Wrap `body` in nested `Exists`/`Forall` quantifiers over `slots` (first
 /// slot innermost, matching TLC's `ContextEnumerator`).
-fn wrap_quant_slots(kind: QuantKind, slots: &[(Temp, Expr, Option<Expr>)], body: Expr) -> Expr {
+pub(super) fn wrap_quant_slots(kind: QuantKind, slots: &[(Temp, Expr, Option<Expr>)], body: Expr) -> Expr {
     slots.iter().fold(body, |body, (bind, set, check)| {
         let body = binders::checked(check.clone(), body);
         let k = match kind {

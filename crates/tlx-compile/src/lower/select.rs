@@ -35,6 +35,9 @@ impl Lowerer<'_> {
                 }
             }
         }
+        if let Some(x) = self.try_const_table_field(record, field, env, st) {
+            return x;
+        }
         let r = self.expr(record, env, st);
         let sym = Sym::new(field);
         if self.is_ref(r.ty) {
@@ -192,6 +195,9 @@ impl Lowerer<'_> {
         }
         if let Some((c, cenv)) = self.literal_component(func, arg, env) {
             return self.expr(&c, &cenv, st);
+        }
+        if let Some(x) = self.try_const_table_subscript(func, arg, env, st) {
+            return x;
         }
         let prev_lazy = std::mem::replace(&mut self.keep_lazy, true);
         let f = self.expr(func, env, st);
@@ -1024,6 +1030,9 @@ impl Lowerer<'_> {
 
     /// `Len(s)`.
     pub(super) fn typed_len(&mut self, s: &hir::Expr, env: &LEnv, st: &St) -> Expr {
+        if let Some(x) = self.try_const_table_len(s, env, st) {
+            return x;
+        }
         let s = self.expr(s, env, st);
         if self.is_ref(s.ty) {
             return self.ref_op(crate::ir::RefOp::Len, vec![s]);
@@ -1292,7 +1301,7 @@ impl Lowerer<'_> {
     }
 }
 
-fn has_dyn_or_ref(s: &Shape) -> bool {
+pub(super) fn has_dyn_or_ref(s: &Shape) -> bool {
     let mut found = matches!(s, Shape::Dyn | Shape::Ref(_));
     if !found {
         s.for_each_child(|c| found |= has_dyn_or_ref(c));

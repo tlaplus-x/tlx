@@ -340,7 +340,7 @@ fn subset_base<'a>(ip: &Interp, set: &'a hir::Expr) -> Option<&'a hir::Expr> {
 }
 
 /// Whether `l` occurs syntactically in `e` (including LET bodies).
-fn local_used_in_body(prog: &tlx_sema::Program, e: &hir::Expr, l: LocalId) -> bool {
+pub(super) fn local_used_in_body(prog: &tlx_sema::Program, e: &hir::Expr, l: LocalId) -> bool {
     super::expr::local_uses(prog, e, l) > 0
 }
 

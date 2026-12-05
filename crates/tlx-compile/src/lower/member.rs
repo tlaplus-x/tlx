@@ -25,6 +25,9 @@ impl Lowerer<'_> {
         if let Some((p, penv)) = self.peel(set, env) {
             if let H::Builtin { op: B::Domain, args } = &*p.kind {
                 if args.len() == 1 && !self.ip.is_builtin_overridden(B::Domain) {
+                    if let Some(m) = self.try_const_table_in_domain(x, &args[0], env, &penv, st) {
+                        return m;
+                    }
                     let f = self.expr(&args[0], &penv, st);
                     if self.is_ref(f.ty) {
                         return self.ref_member(x, f, true, env, st);
