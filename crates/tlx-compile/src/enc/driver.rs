@@ -1,6 +1,7 @@
 //! The compiled-tier driver: speculate a layout, explore, and on a layout
 //! miss widen the offending shape and restart.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tlx_layout::decisions::{in_slot, note_for, summary, Slot};
@@ -41,7 +42,18 @@ fn log(text: impl std::fmt::Display) {
 /// The search is always compiled (its pre-run is never the search, see
 /// `check_from`).
 pub fn check(base: Arc<InterpModel>, opts: &Options, max_restarts: usize) -> Result<(EncModel, Report<EState>), String> {
-    match run_check(base, opts, max_restarts, None, false)? {
+    check_with_settings(base, opts, Settings::global(), max_restarts)
+}
+
+/// Like `check`, with explicit compiler [`Settings`] (e.g. `Jit::Off` to force
+/// standalone C without mutating process-wide environment variables).
+pub fn check_with_settings(
+    base: Arc<InterpModel>,
+    opts: &Options,
+    settings: &Settings,
+    max_restarts: usize,
+) -> Result<(EncModel, Report<EState>), String> {
+    match run_check(base, opts, settings, max_restarts, None, false)? {
         Checked::Compiled(m, r) => Ok((m, r)),
         Checked::Interpreted(_) => unreachable!("the pre-run is not the search"),
     }
@@ -67,18 +79,18 @@ pub enum Checked {
 /// (`Checked::Interpreted`).
 pub fn check_from(base: Arc<InterpModel>, opts: &Options, max_restarts: usize, recover: Option<&Recovery>) -> Result<Checked, String> {
     let settings = Settings::global();
-    run_check(base, opts, max_restarts, recover, settings.prerun_reuse && !settings.paranoid)
+    run_check(base, opts, settings, max_restarts, recover, settings.prerun_reuse && !settings.paranoid)
 }
 
 /// `check_from`; `reuse`: the pre-run may be the search.
 fn run_check(
     base: Arc<InterpModel>,
     opts: &Options,
+    raw_settings: &Settings,
     max_restarts: usize,
     mut recover: Option<&Recovery>,
     reuse: bool,
 ) -> Result<Checked, String> {
-    let raw_settings = Settings::global();
     // `TLX_ESCAPE` replaces the layouts value-store slots would sit in, so
     // the store stays off whenever `TLX_ESCAPE` is enabled (the pair is not
     // refused on fresh runs; recovering a store checkpoint under `TLX_ESCAPE`
@@ -155,8 +167,11 @@ fn run_check(
     let mut searched = Duration::ZERO;
     let mut repeated = 0;
     let mut archive_lost = false;
+    let mut prefer_standalone = recover.is_none() && super::standalone_run::opts_eligible(&base, opts, settings);
+    let mut standalone_miss_retries = 0u32;
+    let mut init_announced = false;
     for attempt in first.. {
-        let mut m = spec.model(&base, settings, attempt);
+        let mut m = spec.model_with(&base, settings, attempt, prefer_standalone && resume.is_none());
         m.restartable = !spec.fallback;
         if attempt > first {
             m.note_restart();
@@ -257,7 +272,110 @@ fn run_check(
             (None, Some(c)) => Start::Resume(c),
             (None, None) => Start::Init,
         };
-        let (r, resume_point) = explore_from(&m, opts, start, retain);
+        let mut ran_standalone = false;
+        let (r, resume_point) = if matches!(start, Start::Init) {
+            let warmup_report = if super::standalone_run::needs_cold_warmup(&m, settings) {
+                struct StandaloneWarmup {
+                    deadline: Instant,
+                    max_distinct: u64,
+                    ticks: AtomicU64,
+                    stopped: AtomicBool,
+                }
+                impl<S> tlx_runtime::SearchObserver<S> for StandaloneWarmup {
+                    fn quiet(&self) -> bool {
+                        true
+                    }
+                    fn complete_results(&self) -> bool {
+                        true
+                    }
+                    fn stop(&self, _init: bool, distinct: u64) -> bool {
+                        if distinct >= self.max_distinct {
+                            self.stopped.store(true, Ordering::Relaxed);
+                            return true;
+                        }
+                        if self.ticks.fetch_add(1, Ordering::Relaxed).is_multiple_of(1024) && Instant::now() >= self.deadline {
+                            self.stopped.store(true, Ordering::Relaxed);
+                            return true;
+                        }
+                        false
+                    }
+                }
+                let jit_settings = Settings { jit: crate::settings::Jit::Only, ..settings.clone() };
+                let mut m_jit = spec.model_with(&base, &jit_settings, attempt, false);
+                m_jit.restartable = !spec.fallback;
+                if attempt > first {
+                    m_jit.note_restart();
+                }
+                m_jit.speculation = spec.encode(attempt);
+                m_jit.checkpoint_store = spec.store.clone();
+                let probe_opts = Options { progress: None, checkpoint: None, ..opts.clone() };
+                let probe = StandaloneWarmup {
+                    deadline: Instant::now() + Duration::from_millis(150),
+                    max_distinct: 250_000,
+                    ticks: AtomicU64::new(0),
+                    stopped: AtomicBool::new(false),
+                };
+                let wr = tlx_runtime::explore_observed(&m_jit, &probe_opts, &probe);
+                if matches!(&wr.outcome, Outcome::Error(e) if e.is_layout_miss()) || !probe.stopped.load(Ordering::Relaxed) {
+                    if !matches!(&wr.outcome, Outcome::Error(e) if e.is_layout_miss()) && !init_announced && !wr.in_init {
+                        init_announced = true;
+                        if let Some(p) = &opts.progress {
+                            (p.init_done)(wr.stats.init_generated, wr.stats.init_distinct);
+                        }
+                    }
+                    m = m_jit;
+                    Some(wr)
+                } else {
+                    base.ip.effects_rollback_run()?;
+                    base.ip.restore_registers(&registers);
+                    base.ip.new_workers();
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(wr) = warmup_report {
+                (wr, None)
+            } else {
+                ran_standalone = m.standalone_src.is_some();
+                match super::standalone_run::try_run(&m, opts, settings, &mut init_announced) {
+                    super::standalone_run::StandaloneOutcome::Done(report) => {
+                        m.standalone_executed = true;
+                        (*report, None)
+                    }
+                    other => {
+                        if matches!(other, super::standalone_run::StandaloneOutcome::Unavailable) {
+                            prefer_standalone = false;
+                        }
+                        if m.standalone_src.is_some() && m.native.is_none() && !settings.no_native {
+                            m = spec.model_with(&base, settings, attempt, false);
+                            m.restartable = !spec.fallback;
+                            if attempt > first {
+                                m.note_restart();
+                            }
+                            m.speculation = spec.encode(attempt);
+                            m.checkpoint_store = spec.store.clone();
+                        }
+                        let fallback_opts = (init_announced && opts.progress.is_some()).then(|| {
+                            let p = opts.progress.as_ref().unwrap();
+                            Options {
+                                progress: Some(tlx_runtime::Progress {
+                                    first: p.first,
+                                    every: p.every,
+                                    report: p.report.clone(),
+                                    init_done: Arc::new(|_, _| {}),
+                                }),
+                                ..opts.clone()
+                            }
+                        });
+                        let run_opts = fallback_opts.as_ref().unwrap_or(opts);
+                        explore_from(&m, run_opts, start, retain)
+                    }
+                }
+            }
+        } else {
+            explore_from(&m, opts, start, retain)
+        };
         // Check store exhaustion before classifying a miss as a refuted
         // closed-layout proof: a full value store surfaces through `Miss`,
         // which is a hard budget stop rather than a layout-widening miss.
@@ -281,7 +399,14 @@ fn run_check(
         }
         repeated = r.stats.distinct.saturating_sub(r.stats.left);
         archive_lost = resume_point.is_none() && !r.in_init && retain;
-        resume = resume_point.map(|c| (c, m.layout.clone()));
+        if prefer_standalone && m.standalone_src.is_some() && standalone_miss_retries < 5 && searched < Duration::from_secs(15) {
+            if ran_standalone {
+                standalone_miss_retries += 1;
+            }
+            resume = None;
+        } else {
+            resume = resume_point.map(|c| (c, m.layout.clone()));
+        }
     }
     unreachable!()
 }
@@ -568,10 +693,14 @@ impl Speculation {
 
     /// The model of attempt `attempt` (in the current shapes).
     fn model(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize) -> EncModel {
+        self.model_with(base, settings, attempt, false)
+    }
+
+    fn model_with(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize, prefer_standalone: bool) -> EncModel {
         let (shapes, defs) = self.layout_shapes();
         let layout = Arc::new(Layout::new(shapes));
         let t0 = Instant::now();
-        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache));
+        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache), prefer_standalone);
         log(format_args!("lowering and code generation: {:.2}s", t0.elapsed().as_secs_f64()));
         stats::set("state words", Metric::Count(m.layout.words as u64));
         stats::add_secs("model build (lowering, C generation)", t0.elapsed());

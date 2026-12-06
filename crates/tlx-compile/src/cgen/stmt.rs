@@ -26,9 +26,11 @@ impl CGen<'_> {
                     };
                     writeln!(out, "{pad}{{ {flag} = {}; goto {label}; }}", idx + 1).unwrap();
                 }
-                None => match self.action_id {
-                    Some(id) => writeln!(out, "{pad}{{ emitted_ = 1; if (h->emit(cx, s1, {id}u)) return TLX_STOP; }}").unwrap(),
-                    None => writeln!(out, "{pad}if (h->emit(cx, s1, 0u)) return TLX_STOP;").unwrap(),
+                None => match (self.emit_fn, self.action_id) {
+                    (Some(fn_name), Some(_)) => writeln!(out, "{pad}{{ emitted_ = 1; if ({fn_name}(w_, s1)) return TLX_STOP; }}").unwrap(),
+                    (Some(fn_name), None) => writeln!(out, "{pad}if ({fn_name}(w_, s1)) return TLX_STOP;").unwrap(),
+                    (None, Some(id)) => writeln!(out, "{pad}{{ emitted_ = 1; if (h->emit(cx, s1, {id}u)) return TLX_STOP; }}").unwrap(),
+                    (None, None) => writeln!(out, "{pad}if (h->emit(cx, s1, 0u)) return TLX_STOP;").unwrap(),
                 },
             },
             Stmt::Branches(bs) => {
@@ -123,6 +125,17 @@ impl CGen<'_> {
             }
             Stmt::Assign { var, value, body } => {
                 if let Some(run) = crate::types::collect_unchanged_run(self.ty, s, |_| false) {
+                    let all_unchanged_emit = self.emit_target.is_none()
+                        && self.emit_fn.is_some()
+                        && self.action_id.is_some()
+                        && matches!(run.rest, Stmt::Emit)
+                        && self.assigned.iter().all(|&a| !a)
+                        && run.vars.len() == self.ty.layout.vars.len();
+                    if all_unchanged_emit {
+                        writeln!(out, "#if TLX_N_APROPS == 0 && TLX_N_ACONSTRAINTS == 0").unwrap();
+                        writeln!(out, "{pad}{{ emitted_ = 1; tlx_emit_stutter_direct(w_); }}").unwrap();
+                        writeln!(out, "#else").unwrap();
+                    }
                     for &(_, w, mask, full) in &run.packed {
                         if full {
                             writeln!(out, "{pad}s1[{w}] = s0[{w}];").unwrap();
@@ -142,6 +155,9 @@ impl CGen<'_> {
                         self.assigned[v] = was;
                     }
                     r?;
+                    if all_unchanged_emit {
+                        writeln!(out, "#endif").unwrap();
+                    }
                     return Ok(());
                 }
                 // Computed in place into the next state (an update writes

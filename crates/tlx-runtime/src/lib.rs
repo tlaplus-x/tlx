@@ -17,10 +17,10 @@ pub mod stats;
 
 pub use dump::{DumpObserver, DumpOptions};
 pub use explore::{
-    explore, explore_from, explore_observed, explore_resumable, ActionMasks, AfterCommit, AtomBits, Bits, CheckpointConfig,
-    CheckpointEvent, Checkpointer, ContinuedViolation, Coverage, CoverageReport, Csr, ExpandedBatch, Fps, Ids, LiveGraph, Offsets, Options,
-    Outcome, Outdegree, Progress, Recovery, Report, ResumePoint, SearchObserver, SliceBuf, Start, Stats, Stutter, TraceStep,
-    TranscodeError,
+    explore, explore_from, explore_observed, explore_resumable, outdegree_from_counts, rebuild_trace_from_fps, ActionMasks, AfterCommit,
+    AtomBits, Bits, CheckpointConfig, CheckpointEvent, Checkpointer, ContinuedViolation, Coverage, CoverageReport, Csr, ExpandedBatch, Fps,
+    Ids, LiveGraph, Offsets, Options, Outcome, Outdegree, Progress, Recovery, Report, ResumePoint, SearchObserver, SliceBuf, Start, Stats,
+    Stutter, TraceStep, TranscodeError,
 };
 pub use fpset::FpConfig;
 pub use live::{CurrentAction, LiveStats};

@@ -43,6 +43,7 @@ mod set_comparison;
 mod set_family;
 mod set_ranking_order_union;
 mod set_space_and_subset_fold;
+mod standalone_c;
 mod structural_member;
 mod union_construction;
 mod union_of_ranges;
@@ -92,6 +93,7 @@ fn all_test_files_registered() {
         "set_family",
         "set_ranking_order_union",
         "set_space_and_subset_fold",
+        "standalone_c",
         "structural_member",
         "union_construction",
         "union_of_ranges",

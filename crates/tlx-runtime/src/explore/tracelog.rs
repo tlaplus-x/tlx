@@ -152,6 +152,21 @@ pub(super) fn rebuild_trace<M: Model>(
     Ok(rebuilt)
 }
 
+/// Reconstruct a safety counterexample trace from an ordered fingerprint chain
+/// `fps` (initial state first, offending state last).
+pub fn rebuild_trace_from_fps<M: Model>(model: &M, fps: &[u64], outcome: &Outcome) -> (Vec<TraceStep<M::State>>, Option<String>) {
+    let rebuilt =
+        if model.coarse_fingerprint() { replay_classes(model, fps, outcome, None, &[], false) } else { replay(model, fps, None, &[]) };
+    match rebuilt {
+        TraceBuild::Rebuilt(r) => {
+            let note = (!r.complete).then(|| model.trace_replay_limit().unwrap_or("trace reconstruction stopped early").to_string());
+            (r.trace, note)
+        }
+        TraceBuild::Unavailable => (Vec::new(), Some("could not reconstruct counterexample trace".into())),
+        TraceBuild::StoreFull(e) => (Vec::new(), Some(e.message)),
+    }
+}
+
 /// Reclaim transient value-store allocations during single-threaded trace
 /// reconstruction, keeping `trace`, `prefix`, `extra_traces`, `extra`, and any
 /// buffered thread-local emit handles rooted.

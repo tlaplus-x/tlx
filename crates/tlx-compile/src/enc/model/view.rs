@@ -59,7 +59,7 @@ pub(super) enum View {
 }
 
 /// Copy step from an encoded state into a [`ProjectedView`] fingerprint buffer.
-pub(super) enum ViewCopyStep {
+pub(crate) enum ViewCopyStep {
     /// Contiguous range of word-aligned state words.
     Words(Range<usize>),
     /// Single sub-word packed state variable extracted into one standalone word.
@@ -224,6 +224,43 @@ impl View {
 
     pub(super) fn shape(&self) -> Option<&Shape> {
         self.compiled_view().and_then(|v| v.typing.layout.vars.last())
+    }
+
+    /// Generate standalone C fingerprint code for `Fingerprint::View` (`sym = None`)
+    /// or `Fingerprint::SymView` (`sym = Some((group, visit, order))`).
+    pub(super) fn standalone_fp_c(
+        &self,
+        sym: Option<(&[Vec<tlx_layout::permute::PermPlan>], &[usize], &[usize])>,
+        layout: &Layout,
+    ) -> Option<(String, bool)> {
+        match self {
+            View::Projected(p) => {
+                if !p.ref_offsets.is_empty() || !p.witness_vars.is_empty() {
+                    return None;
+                }
+                crate::cgen::standalone_sym::generate_view_fp_c(
+                    sym,
+                    layout,
+                    crate::cgen::standalone_sym::StandaloneView::Projected { steps: &p.steps, words: p.words },
+                )
+            }
+            View::Compiled(cv) => {
+                if cv.orbit.is_some()
+                    || cv.typing.layout.vars.iter().any(tlx_layout::layout::has_ref)
+                    || cv.result_node().has_dyn_or_ref()
+                    || cv.result_node().has_dynamic_witness()
+                {
+                    return None;
+                }
+                let view_words = cv.at.len();
+                let view_c_defs = crate::cgen::standalone::generate_compiled_view_c(&cv.typing, &cv.action, layout.words, view_words)?;
+                crate::cgen::standalone_sym::generate_view_fp_c(
+                    sym,
+                    layout,
+                    crate::cgen::standalone_sym::StandaloneView::Compiled { view_words, view_c_defs },
+                )
+            }
+        }
     }
 }
 

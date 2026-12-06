@@ -734,6 +734,12 @@ impl InterpModel {
         Ok(())
     }
 
+    /// Whether runtime symmetry verification (`TLX_SYMMETRY_PARANOID`) is active.
+    #[inline]
+    pub fn has_symmetry_check(&self) -> bool {
+        self.claim.is_some()
+    }
+
     /// Whether the state being expanded is to be checked against the
     /// symmetry `apply_symmetry` applied (`TLX_SYMMETRY_PARANOID`).
     #[inline]
