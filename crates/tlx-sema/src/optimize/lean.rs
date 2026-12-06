@@ -68,6 +68,8 @@ pub fn projection_lean(
                     "The certified full temporal key-permutation group is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
                 } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
                     "The certified constant-stabilizing permutation subgroup is closed and canonicalized at the fingerprint boundary via SubgroupSymCertificate."
+                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedKeyedChooseSymmetry")) {
+                    "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via keyed functional-dependency CHOOSE agreement."
                 } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
                     "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
                 } else {
@@ -79,6 +81,8 @@ pub fn projection_lean(
                 "The afterViewHIR expression saturates threshold counters at uniform per-group caps before full-group orbit canonicalization at the fingerprint boundary."
             } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
                 "The afterViewHIR expression projects to retained variables before equivariant full-group orbit canonicalization at the fingerprint boundary."
+            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluenceSymmetry")) {
+                "Certified well-founded tau-confluence prioritization is lifted onto the certified orbit quotient so both symmetry canonicalization and tau prioritization apply simultaneously."
             } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluence")) {
                 "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
             } else if ordered.is_some() {

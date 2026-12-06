@@ -49,7 +49,8 @@ impl Emitter<'_> {
     }
 
     fn output(&self, initial: &Expr, init_cases: &[InitCase], step_cases: &[StepCase], obs: &ObsBundle<'_>, inv: &InvPlan) -> OpenCert {
-        let mut out = String::from(include_str!("../../ChooseSymCertificate.lean"));
+        let mut out = String::from(include_str!("../../ChooseSymPrelude.lean"));
+        out.push_str(include_str!("../../ChooseSymCertificate.lean"));
         self.write_header_and_metadata(&mut out, initial, init_cases.len(), step_cases, inv);
         self.write_branches_and_model(&mut out, init_cases, step_cases, obs);
         OpenCert::new(out, include_str!("certificate.lean"), "GeneratedChooseSymmetry", obs.constrained, false, true)
@@ -58,7 +59,7 @@ impl Emitter<'_> {
     fn write_header_and_metadata(&self, out: &mut String, initial: &Expr, init_len: usize, step_cases: &[StepCase], inv: &InvPlan) {
         out.push_str("\nnamespace TlxOptimization.GeneratedChooseSymmetry\n");
         out.push_str(
-            "open TlxOptimization ChooseSymRule\n\
+            "open TlxOptimization ChooseSymPrelude ChooseSymRule\n\
              noncomputable section\n\
              set_option linter.unusedVariables false\n\
              set_option maxRecDepth 10000\n",

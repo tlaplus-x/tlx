@@ -469,6 +469,31 @@ impl<'a> LowerCtx<'a> {
         self.check_env.bind_local(id, shape, origin);
     }
 
+    pub(in crate::optimize::phase) fn push_sym_key_local(&mut self, id: LocalId, group_idx: usize) {
+        use super::super::sym_totality::MvType;
+        use std::collections::BTreeSet;
+        let mask: GroupMask = 1u16 << group_idx;
+        let g = &self.groups[group_idx];
+        let shape = match g.kind {
+            SymGroupKind::Model => {
+                let mut mv_type = MvType::of_name(&g.keys[0]);
+                for k in &g.keys[1..] {
+                    let t = MvType::of_name(k);
+                    if t != mv_type {
+                        mv_type = MvType::Unknown;
+                        break;
+                    }
+                }
+                Shape::Model { groups: mask, mv_type, unmoved: Some(BTreeSet::new()) }
+            }
+            SymGroupKind::Str => Shape::Str { groups: mask, unmoved: Some(BTreeSet::new()) },
+            SymGroupKind::Int => Shape::IntKey { groups: mask },
+        };
+        self.locals.push(Slot::Local(id, AtomKind::Unknown));
+        self.check_env.bind_local(id, shape, None);
+        self.mark_group_used(mask);
+    }
+
     pub(in crate::optimize::phase) fn push_temp_local(&mut self) {
         self.locals.push(Slot::Temp);
     }

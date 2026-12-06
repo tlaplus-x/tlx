@@ -43,6 +43,10 @@ pub(super) struct TauCandidate {
     pub orig_index: usize,
     pub phase_exprs: Vec<PhaseExpr>,
     pub nat_ops: Vec<TauNatOpWithBound>,
+    pub guard_expr: Expr,
+    pub cond_exprs: BTreeMap<usize, Expr>,
+    pub data_exprs: BTreeMap<usize, Expr>,
+    pub nat_other_exprs: BTreeMap<usize, Expr>,
 }
 
 // =========================================================================
@@ -51,7 +55,7 @@ pub(super) struct TauCandidate {
 
 enum TauTree {
     Leaf(Vec<Expr>),
-    Branch { cond_id: usize, then_branch: Box<TauTree>, els_branch: Box<TauTree> },
+    Branch { cond_id: usize, cond: Expr, then_branch: Box<TauTree>, els_branch: Box<TauTree> },
 }
 
 fn build_tau_tree(e: &Expr, next_cond_id: &mut usize, leaves: &mut usize, depth: usize) -> Option<TauTree> {
@@ -74,7 +78,7 @@ fn build_tau_tree(e: &Expr, next_cond_id: &mut usize, leaves: &mut usize, depth:
             *next_cond_id += 1;
             let yes = build_tau_tree(then, next_cond_id, leaves, depth + 1)?;
             let no = build_tau_tree(els, next_cond_id, leaves, depth + 1)?;
-            Some(TauTree::Branch { cond_id: cid, then_branch: Box::new(yes), els_branch: Box::new(no) })
+            Some(TauTree::Branch { cond_id: cid, cond: cond.clone(), then_branch: Box::new(yes), els_branch: Box::new(no) })
         }
         ExprKind::And(es) => {
             let mut flat = Vec::new();
@@ -97,7 +101,12 @@ fn build_tau_tree(e: &Expr, next_cond_id: &mut usize, leaves: &mut usize, depth:
                         *next_cond_id += 1;
                         let yes = build_tau_tree(then, next_cond_id, leaves, depth + 1)?;
                         let no = build_tau_tree(els, next_cond_id, leaves, depth + 1)?;
-                        branch_ifs.push(TauTree::Branch { cond_id: cid, then_branch: Box::new(yes), els_branch: Box::new(no) });
+                        branch_ifs.push(TauTree::Branch {
+                            cond_id: cid,
+                            cond: cond.clone(),
+                            then_branch: Box::new(yes),
+                            els_branch: Box::new(no),
+                        });
                     }
                     ExprKind::Or(_) | ExprKind::Quant { .. } if mentions_prime_or_unchanged(x) => {
                         return None;
@@ -128,17 +137,17 @@ fn compose_tau_trees(a: TauTree, b: TauTree, leaves: &mut usize) -> Option<TauTr
                 terms.extend(more);
                 Some(TauTree::Leaf(terms))
             }
-            TauTree::Branch { cond_id, then_branch, els_branch } => {
+            TauTree::Branch { cond_id, cond, then_branch, els_branch } => {
                 let yes = prepend_terms_to_tree(&terms, *then_branch, leaves)?;
                 let no = prepend_terms_to_tree(&terms, *els_branch, leaves)?;
-                Some(TauTree::Branch { cond_id, then_branch: Box::new(yes), els_branch: Box::new(no) })
+                Some(TauTree::Branch { cond_id, cond, then_branch: Box::new(yes), els_branch: Box::new(no) })
             }
         },
-        TauTree::Branch { cond_id, then_branch, els_branch } => {
+        TauTree::Branch { cond_id, cond, then_branch, els_branch } => {
             let b_clone = clone_tau_tree(&b);
             let yes = compose_tau_trees(*then_branch, b, leaves)?;
             let no = compose_tau_trees(*els_branch, b_clone, leaves)?;
-            Some(TauTree::Branch { cond_id, then_branch: Box::new(yes), els_branch: Box::new(no) })
+            Some(TauTree::Branch { cond_id, cond, then_branch: Box::new(yes), els_branch: Box::new(no) })
         }
     }
 }
@@ -150,14 +159,14 @@ fn prepend_terms_to_tree(prefix: &[Expr], tree: TauTree, leaves: &mut usize) -> 
             merged.append(&mut terms);
             Some(TauTree::Leaf(merged))
         }
-        TauTree::Branch { cond_id, then_branch, els_branch } => {
+        TauTree::Branch { cond_id, cond, then_branch, els_branch } => {
             *leaves += 1;
             if *leaves > MAX_TAU_PATHS {
                 return None;
             }
             let yes = prepend_terms_to_tree(prefix, *then_branch, leaves)?;
             let no = prepend_terms_to_tree(prefix, *els_branch, leaves)?;
-            Some(TauTree::Branch { cond_id, then_branch: Box::new(yes), els_branch: Box::new(no) })
+            Some(TauTree::Branch { cond_id, cond, then_branch: Box::new(yes), els_branch: Box::new(no) })
         }
     }
 }
@@ -165,8 +174,9 @@ fn prepend_terms_to_tree(prefix: &[Expr], tree: TauTree, leaves: &mut usize) -> 
 fn clone_tau_tree(t: &TauTree) -> TauTree {
     match t {
         TauTree::Leaf(ts) => TauTree::Leaf(ts.clone()),
-        TauTree::Branch { cond_id, then_branch, els_branch } => TauTree::Branch {
+        TauTree::Branch { cond_id, cond, then_branch, els_branch } => TauTree::Branch {
             cond_id: *cond_id,
+            cond: cond.clone(),
             then_branch: Box::new(clone_tau_tree(then_branch)),
             els_branch: Box::new(clone_tau_tree(els_branch)),
         },
@@ -183,6 +193,16 @@ enum LeafBinding {
 struct LeafAnalysis {
     phase_exprs: Vec<PhaseExpr>,
     nat_ops: Vec<TauNatOpWithBound>,
+    guard_expr: Expr,
+    data_exprs: BTreeMap<usize, Expr>,
+    nat_other_exprs: BTreeMap<usize, Expr>,
+}
+
+struct TreeEvalOut {
+    phase_exprs: Vec<PhaseExpr>,
+    guard_expr: Expr,
+    data_exprs: BTreeMap<usize, Expr>,
+    nat_other_exprs: BTreeMap<usize, Expr>,
 }
 
 pub(super) fn extract_tau_candidate(
@@ -198,7 +218,8 @@ pub(super) fn extract_tau_candidate(
     let tree = build_tau_tree(&act.expr, &mut next_cond_id, &mut leaves, 0)?;
 
     let mut leaf_nat_ops: Vec<Vec<TauNatOpWithBound>> = Vec::new();
-    let phase_exprs = eval_tau_tree(program, ctx, layout, &tree, &act.aliases, rw, &mut next_cond_id, &mut leaf_nat_ops)?;
+    let mut cond_exprs: BTreeMap<usize, Expr> = BTreeMap::new();
+    let out = eval_tau_tree(program, ctx, layout, &tree, &act.aliases, rw, &mut next_cond_id, &mut leaf_nat_ops, &mut cond_exprs)?;
 
     if leaf_nat_ops.is_empty() {
         return None;
@@ -221,7 +242,35 @@ pub(super) fn extract_tau_candidate(
         }
     }
 
-    Some(TauCandidate { orig_index, phase_exprs, nat_ops })
+    Some(TauCandidate {
+        orig_index,
+        phase_exprs: out.phase_exprs,
+        nat_ops,
+        guard_expr: out.guard_expr,
+        cond_exprs,
+        data_exprs: out.data_exprs,
+        nat_other_exprs: out.nat_other_exprs,
+    })
+}
+
+fn merge_opt_slot_exprs(cond: &Expr, mut yes: BTreeMap<usize, Expr>, mut no: BTreeMap<usize, Expr>) -> BTreeMap<usize, Expr> {
+    let mut out = BTreeMap::new();
+    let keys: std::collections::BTreeSet<usize> = yes.keys().chain(no.keys()).copied().collect();
+    for k in keys {
+        match (yes.remove(&k), no.remove(&k)) {
+            (Some(y), Some(n)) => {
+                out.insert(k, Expr::new(ExprKind::If { cond: cond.clone(), then: y, els: n }, cond.span));
+            }
+            (Some(y), None) => {
+                out.insert(k, y);
+            }
+            (None, Some(n)) => {
+                out.insert(k, n);
+            }
+            (None, None) => {}
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)] // tree traversal carries shared context and accumulators
@@ -234,29 +283,40 @@ fn eval_tau_tree(
     rw: &ActionRw,
     next_cond_id: &mut usize,
     leaf_nat_ops: &mut Vec<Vec<TauNatOpWithBound>>,
-) -> Option<Vec<PhaseExpr>> {
+    cond_exprs: &mut BTreeMap<usize, Expr>,
+) -> Option<TreeEvalOut> {
     match tree {
         TauTree::Leaf(terms) => {
-            let la = analyze_tau_leaf(program, ctx, layout, terms, aliases, rw, next_cond_id)?;
+            let la = analyze_tau_leaf(program, ctx, layout, terms, aliases, rw, next_cond_id, cond_exprs)?;
             leaf_nat_ops.push(la.nat_ops);
-            Some(la.phase_exprs)
+            Some(TreeEvalOut {
+                phase_exprs: la.phase_exprs,
+                guard_expr: la.guard_expr,
+                data_exprs: la.data_exprs,
+                nat_other_exprs: la.nat_other_exprs,
+            })
         }
-        TauTree::Branch { cond_id, then_branch, els_branch } => {
-            let yes = eval_tau_tree(program, ctx, layout, then_branch, aliases, rw, next_cond_id, leaf_nat_ops)?;
-            let no = eval_tau_tree(program, ctx, layout, els_branch, aliases, rw, next_cond_id, leaf_nat_ops)?;
-            let mut merged = Vec::with_capacity(yes.len());
-            for (i, (y, n)) in yes.into_iter().zip(no.into_iter()).enumerate() {
+        TauTree::Branch { cond_id, cond, then_branch, els_branch } => {
+            cond_exprs.insert(*cond_id, cond.clone());
+            let yes = eval_tau_tree(program, ctx, layout, then_branch, aliases, rw, next_cond_id, leaf_nat_ops, cond_exprs)?;
+            let no = eval_tau_tree(program, ctx, layout, els_branch, aliases, rw, next_cond_id, leaf_nat_ops, cond_exprs)?;
+            let mut merged = Vec::with_capacity(yes.phase_exprs.len());
+            for (i, (y, n)) in yes.phase_exprs.into_iter().zip(no.phase_exprs).enumerate() {
                 if !rw.writes_phase[i] {
                     merged.push(PhaseExpr::Const(0));
                 } else {
                     merged.push(PhaseExpr::Ite { cond_id: *cond_id, yes: Box::new(y), no: Box::new(n) });
                 }
             }
-            Some(merged)
+            let guard_expr = Expr::new(ExprKind::If { cond: cond.clone(), then: yes.guard_expr, els: no.guard_expr }, cond.span);
+            let data_exprs = merge_opt_slot_exprs(cond, yes.data_exprs, no.data_exprs);
+            let nat_other_exprs = merge_opt_slot_exprs(cond, yes.nat_other_exprs, no.nat_other_exprs);
+            Some(TreeEvalOut { phase_exprs: merged, guard_expr, data_exprs, nat_other_exprs })
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_tau_leaf(
     program: &Program,
     ctx: EvalCtx<'_>,
@@ -265,9 +325,10 @@ fn analyze_tau_leaf(
     aliases: &BTreeMap<LocalId, Atom>,
     rw: &ActionRw,
     next_cond_id: &mut usize,
+    cond_exprs: &mut BTreeMap<usize, Expr>,
 ) -> Option<LeafAnalysis> {
     let (bindings, guards) = collect_leaf_bindings(program, ctx, layout, terms, aliases)?;
-    extract_leaf_updates(ctx, layout, bindings, &guards, aliases, rw, next_cond_id)
+    extract_leaf_updates(ctx, layout, bindings, &guards, aliases, rw, next_cond_id, cond_exprs)
 }
 
 fn collect_leaf_bindings<'a>(
@@ -356,6 +417,7 @@ fn classify_leaf_rhs(ctx: EvalCtx<'_>, layout: &SlotLayout, v: VarId, rhs: &Expr
     LeafBinding::Assign(rhs.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_leaf_updates(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
@@ -364,9 +426,12 @@ fn extract_leaf_updates(
     aliases: &BTreeMap<LocalId, Atom>,
     rw: &ActionRw,
     next_cond_id: &mut usize,
+    cond_exprs: &mut BTreeMap<usize, Expr>,
 ) -> Option<LeafAnalysis> {
     let mut phase_exprs = vec![PhaseExpr::Const(0); layout.phase_slot_count()];
     let mut nat_ops = vec![TauNatOpWithBound::Keep; layout.nat_count];
+    let mut data_exprs = BTreeMap::new();
+    let mut nat_other_exprs = BTreeMap::new();
 
     for (v_idx, binding) in bindings.into_iter().enumerate() {
         let vid = VarId(v_idx as u32);
@@ -394,8 +459,11 @@ fn extract_leaf_updates(
                     aliases,
                     rw,
                     next_cond_id,
+                    cond_exprs,
                     &mut phase_exprs,
                     &mut nat_ops,
+                    &mut data_exprs,
+                    &mut nat_other_exprs,
                 )?;
             }
             (VarSlots::Map(map), LeafBinding::ExceptMap(updates)) => {
@@ -412,8 +480,11 @@ fn extract_leaf_updates(
                             aliases,
                             rw,
                             next_cond_id,
+                            cond_exprs,
                             &mut phase_exprs,
                             &mut nat_ops,
+                            &mut data_exprs,
+                            &mut nat_other_exprs,
                         )?;
                     } else if let SlotRef::Phase(p) = slot {
                         if rw.writes_phase[p] {
@@ -437,7 +508,12 @@ fn extract_leaf_updates(
         }
     }
 
-    Some(LeafAnalysis { phase_exprs, nat_ops })
+    let guard_expr = match guards {
+        [] => Expr::new(ExprKind::Bool(true), Span::default()),
+        [single] => (*single).clone(),
+        many => Expr::new(ExprKind::And(many.iter().map(|e| (*e).clone()).collect()), many[0].span),
+    };
+    Some(LeafAnalysis { phase_exprs, nat_ops, guard_expr, data_exprs, nat_other_exprs })
 }
 
 #[allow(clippy::too_many_arguments)] // passes slot identity and mutable output slices directly
@@ -452,18 +528,26 @@ fn extract_slot_update(
     aliases: &BTreeMap<LocalId, Atom>,
     rw: &ActionRw,
     next_cond_id: &mut usize,
+    cond_exprs: &mut BTreeMap<usize, Expr>,
     phase_exprs: &mut [PhaseExpr],
     nat_ops: &mut [TauNatOpWithBound],
+    data_exprs: &mut BTreeMap<usize, Expr>,
+    nat_other_exprs: &mut BTreeMap<usize, Expr>,
 ) -> Option<()> {
     match slot {
         SlotRef::Phase(p) => {
             if !rw.writes_phase[p] {
                 return Some(());
             }
-            phase_exprs[p] = extract_phase_expr(ctx, layout, p, rhs, aliases, next_cond_id, 0)?;
+            phase_exprs[p] = extract_phase_expr(ctx, layout, p, rhs, aliases, next_cond_id, cond_exprs, 0)?;
             Some(())
         }
-        SlotRef::Data(_) => Some(()),
+        SlotRef::Data(j) => {
+            if rw.writes_data[j] {
+                data_exprs.insert(j, rhs.clone());
+            }
+            Some(())
+        }
         SlotRef::Nat(k) => {
             if !rw.writes_nat[k] {
                 return Some(());
@@ -481,11 +565,13 @@ fn extract_slot_update(
                 }
             }
             nat_ops[k] = TauNatOpWithBound::Other;
+            nat_other_exprs.insert(k, rhs.clone());
             Some(())
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_phase_expr(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
@@ -493,6 +579,7 @@ fn extract_phase_expr(
     rhs: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
     next_cond_id: &mut usize,
+    cond_exprs: &mut BTreeMap<usize, Expr>,
     depth: usize,
 ) -> Option<PhaseExpr> {
     if depth >= 8 {
@@ -503,11 +590,12 @@ fn extract_phase_expr(
         let idx = layout.atom_index(p, &atom)?;
         return Some(PhaseExpr::Const(idx));
     }
-    if let ExprKind::If { cond: _, then, els } = &*rhs.kind {
+    if let ExprKind::If { cond, then, els } = &*rhs.kind {
         let cid = *next_cond_id;
         *next_cond_id += 1;
-        let yes = extract_phase_expr(ctx, layout, p, then, aliases, next_cond_id, depth + 1)?;
-        let no = extract_phase_expr(ctx, layout, p, els, aliases, next_cond_id, depth + 1)?;
+        cond_exprs.insert(cid, cond.clone());
+        let yes = extract_phase_expr(ctx, layout, p, then, aliases, next_cond_id, cond_exprs, depth + 1)?;
+        let no = extract_phase_expr(ctx, layout, p, els, aliases, next_cond_id, cond_exprs, depth + 1)?;
         return Some(PhaseExpr::Ite { cond_id: cid, yes: Box::new(yes), no: Box::new(no) });
     }
     None

@@ -259,7 +259,8 @@ impl SymNormalizer<'_> {
         span: Span,
         depth: usize,
     ) -> Option<Expr> {
-        let base = if self.mode == NormMode::Equiv {
+        let emit_map_then_fold = self.mode == NormMode::Equiv || matches!(matched.step.ac, AcOpKind::IntMax | AcOpKind::IntMin);
+        let base = if emit_map_then_fold {
             self.stack.push(sum_id);
             let b = self.expand(&matched.base_raw, scope, op_scope, cur_except, def_at, depth + 1);
             self.stack.pop();
@@ -279,7 +280,7 @@ impl SymNormalizer<'_> {
         if mentions_local(&term, s_local) {
             return None;
         }
-        if self.mode == NormMode::Equiv {
+        if emit_map_then_fold {
             Some(self.build_equiv_map_then_fold(matched.step.ac, base.unwrap(), elem_var, term, target_set, dom_superset, span))
         } else {
             self.fold_vars.insert(elem_var, dom_superset);
@@ -464,7 +465,7 @@ pub(super) fn match_rec_fold_body(
     s_local: LocalId,
     op_params: Option<(&[LocalId], usize)>,
     body: &Expr,
-    sum_only: bool,
+    choose_mode: bool,
     is_overridden: &impl Fn(DefId) -> bool,
 ) -> Option<RecFoldMatch> {
     let ExprKind::If { cond, then, els } = &*unwrap_tlc_eval(body).kind else { return None };
@@ -475,13 +476,18 @@ pub(super) fn match_rec_fold_body(
     } else {
         return None;
     };
-    if sum_only && !matches!(&*unwrap_tlc_eval(base_raw).kind, ExprKind::Num(0)) {
-        return None;
-    }
     let ExprKind::Let { defs, body: op_body } = &*unwrap_tlc_eval(step_branch).kind else { return None };
     let step = match_rec_fold_let(program, sum_id, s_local, op_params, defs, op_body, is_overridden)?;
-    if sum_only && step.ac != AcOpKind::IntAdd {
-        return None;
+    if choose_mode {
+        match step.ac {
+            AcOpKind::IntAdd => {
+                if !matches!(&*unwrap_tlc_eval(base_raw).kind, ExprKind::Num(0)) {
+                    return None;
+                }
+            }
+            AcOpKind::IntMax | AcOpKind::IntMin => {}
+            _ => return None,
+        }
     }
     Some(RecFoldMatch { base_raw: base_raw.clone(), step })
 }

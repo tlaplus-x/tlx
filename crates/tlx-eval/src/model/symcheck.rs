@@ -294,6 +294,7 @@ pub struct Mismatch {
 /// each successor of `s` must be a successor of the image, and the other
 /// way round), and the action constraints and action properties of each
 /// edge.
+#[allow(clippy::too_many_arguments)]
 fn compare(
     m: &InterpModel,
     s: &State,
@@ -302,6 +303,7 @@ fn compare(
     layouts: Option<&[ScalarsetLayout]>,
     initial: bool,
     edges: usize,
+    tau_count: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
     let ps = image(m, s, f, layouts)?;
     if let Some(part) = state_difference(m, s, &ps, f, layouts, initial)? {
@@ -319,6 +321,10 @@ fn compare(
     let us = successors(m, &ps, edges)?;
     let actual: HashSet<_> = us.iter().map(|(u, _)| u.fp).collect();
     let expected: HashSet<_> = pts.iter().map(|(u, _)| u.fp).collect();
+    let tau_actual: HashSet<_> =
+        if tau_count > 0 { us.iter().filter(|(_, a)| (*a as usize) < tau_count).map(|(u, _)| u.fp).collect() } else { HashSet::new() };
+    let tau_expected: HashSet<_> =
+        if tau_count > 0 { pts.iter().filter(|(_, a)| (*a as usize) < tau_count).map(|(u, _)| u.fp).collect() } else { HashSet::new() };
     let at_edge = |part: String, t: &State, pt: &State| Mismatch {
         part,
         image: ps.clone(),
@@ -351,27 +357,38 @@ fn compare(
         if !actual.contains(&pt.fp) {
             return Ok(Some(at_edge(format!("successor of s has no permuted counterpart (action {action})"), t, pt)));
         }
+        if (*a as usize) < tau_count && !tau_actual.contains(&pt.fp) {
+            return Ok(Some(at_edge(format!("tau successor of s has no permuted tau counterpart (action {action})"), t, pt)));
+        }
     }
     if let Some((u, a)) = us.iter().find(|(u, _)| !expected.contains(&u.fp)) {
         let part = format!("successor of p(s) has no counterpart in p(Next(s)) (action {})", m.action_names[*a as usize]);
         // Only an actual successor of the image exists.
         return Ok(Some(Mismatch { part, image: ps, edge: Some(Edge::ExtraSuccessor(u.clone())) }));
     }
+    if tau_count > 0 {
+        if let Some((u, a)) = us.iter().find(|(u, a)| (*a as usize) < tau_count && !tau_expected.contains(&u.fp)) {
+            let part = format!("tau successor of p(s) has no counterpart in p(tauAll(s)) (action {})", m.action_names[*a as usize]);
+            return Ok(Some(Mismatch { part, image: ps, edge: Some(Edge::ExtraSuccessor(u.clone())) }));
+        }
+    }
     Ok(None)
 }
 
 /// `compare` of state `s` with its image under each permutation of `perms`
-/// (`m` unreduced): the label of the first permutation that differs, and how.
+/// (`m` unreduced, `tau_action_count == 0`): the label of the first
+/// permutation that differs, and how.
 pub(super) fn compare_state(
     m: &InterpModel,
     s: &State,
     perms: &[Perm],
     layouts: Option<&[ScalarsetLayout]>,
     edges: usize,
+    tau_count: usize,
 ) -> Result<Option<(String, Mismatch)>, ModelError> {
     let ts = successors(m, s, edges)?;
     for p in perms {
-        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, edges)? {
+        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, edges, tau_count)? {
             return Ok(Some((label(p), d)));
         }
     }
@@ -414,6 +431,7 @@ pub fn check_perms_with_layout(
         fast: Vec<symmetry::FastPerm>,
         layouts: Option<&'a [ScalarsetLayout]>,
         bounds: &'a Bounds,
+        tau_count: usize,
         nodes: Vec<Node>,
         report: Report,
     }
@@ -465,7 +483,7 @@ pub fn check_perms_with_layout(
             let ts = successors(m, s, self.bounds.edges)?;
             let is_initial = self.nodes[idx].parent.is_none();
             for (p, f) in self.perms.iter().zip(&self.fast) {
-                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.bounds.edges)? {
+                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.bounds.edges, self.tau_count)? {
                     self.report.witness = Some(witness(&self.nodes, idx, p, d.image, d.part, d.edge));
                     return Ok(Visit::Stop);
                 }
@@ -478,10 +496,21 @@ pub fn check_perms_with_layout(
         }
     }
 
+    let tau_count = model.tau_action_count;
+    let unprioritized;
+    let target = if tau_count > 0 {
+        let mut m = model.clone();
+        m.tau_action_count = 0;
+        unprioritized = m;
+        &unprioritized
+    } else {
+        model
+    };
     let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
     let report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
-    let mut visitor = CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, bounds, nodes: Vec::new(), report };
-    probe::bfs(model, FpMode::Plain, &mut visitor)?;
+    let mut visitor =
+        CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, bounds, tau_count, nodes: Vec::new(), report };
+    probe::bfs(target, FpMode::Plain, &mut visitor)?;
     Ok(visitor.report)
 }
 

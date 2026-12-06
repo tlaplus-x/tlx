@@ -14,6 +14,7 @@ mod bounds;
 mod domain_infer;
 mod expressions;
 mod invariant;
+mod keyed_fd;
 mod output;
 mod pure_expr;
 mod step;
@@ -133,11 +134,45 @@ pub fn choose_symmetry_certificate_with_typed_groups(
         return None;
     }
 
-    let domains = Domains::infer_with_folds(program, cfg, &init_branches, &steps, &norm.fold_vars)?;
+    let cert =
+        certify_classic(program, cfg, typed_groups, &groups, &all_keys, &norm, &initial, &init_branches, &next_norm, &steps, norm_spec)
+            .or_else(|| {
+                keyed_fd::certify(
+                    program,
+                    cfg,
+                    typed_groups,
+                    &groups,
+                    &all_keys,
+                    &norm,
+                    &initial,
+                    &init_branches,
+                    &next_norm,
+                    &steps,
+                    norm_spec,
+                )
+            })?;
+    norm.attach_const_subst(cert)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_classic(
+    program: &Program,
+    cfg: &Config,
+    typed_groups: &[super::SymGroup],
+    groups: &[GroupInfo],
+    all_keys: &BTreeSet<Atom>,
+    norm: &SymNormalizer<'_>,
+    initial: &Expr,
+    init_branches: &[Branch],
+    next_norm: &Expr,
+    steps: &[Branch],
+    norm_spec: super::CheckSpec<'_>,
+) -> Option<super::OpenCert> {
+    let domains = Domains::infer_with_folds(program, cfg, init_branches, steps, &norm.fold_vars)?;
 
     let mut proj_fields: HashMap<VarId, BTreeSet<Arc<str>>> = HashMap::new();
-    collect_projected_fields(&initial, &norm.fold_vars, &mut proj_fields);
-    collect_projected_fields(&next_norm, &norm.fold_vars, &mut proj_fields);
+    collect_projected_fields(initial, &norm.fold_vars, &mut proj_fields);
+    collect_projected_fields(next_norm, &norm.fold_vars, &mut proj_fields);
     for o in norm_spec.all_exprs() {
         collect_projected_fields(o, &norm.fold_vars, &mut proj_fields);
     }
@@ -152,8 +187,8 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     for (vi, d) in domains.vars.iter().enumerate() {
         let var = VarId(vi as u32);
         let shape = classify_var(
-            &groups,
-            &all_keys,
+            groups,
+            all_keys,
             d,
             proj_fields.get(&var),
             &mut num_maps,
@@ -170,15 +205,15 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     }
 
     let (equiv_groups, equiv_all_keys) = super::equiv_sym::validate_typed_groups(typed_groups)?;
-    let model_bounds = infer_model_bounds(program, cfg, &domains, &shapes, &norm.fold_vars, &groups, &init_branches, &steps);
+    let model_bounds = infer_model_bounds(program, cfg, &domains, &shapes, &norm.fold_vars, groups, init_branches, steps);
     let bound_hints: Vec<Option<super::sym_totality::IntBoundHint>> = model_bounds.vars.iter().map(val_bound_to_hint).collect();
     let totality = super::sym_totality::build_choose_totality_checker(
         program,
         cfg,
         &equiv_groups,
         &equiv_all_keys,
-        &initial,
-        &next_norm,
+        initial,
+        next_norm,
         norm_spec,
         &norm.fold_vars,
         &bound_hints,
@@ -186,8 +221,8 @@ pub fn choose_symmetry_certificate_with_typed_groups(
 
     let next_local = norm
         .local
-        .max(max_local_in_branches(&init_branches))
-        .max(max_local_in_branches(&steps))
+        .max(max_local_in_branches(init_branches))
+        .max(max_local_in_branches(steps))
         .max(norm_spec.all_exprs().map(max_local).max().unwrap_or(0))
         + 1;
 
@@ -201,8 +236,8 @@ pub fn choose_symmetry_certificate_with_typed_groups(
         step_local_bounds: LocalBounds::new(),
         step_check_env: super::sym_totality::CheckEnv::default(),
         fold_vars: &norm.fold_vars,
-        groups: &groups,
-        all_keys: &all_keys,
+        groups,
+        all_keys,
         shapes,
         num_maps,
         num_slots,
@@ -219,7 +254,7 @@ pub fn choose_symmetry_certificate_with_typed_groups(
         req_uniform_msgs: BTreeSet::new(),
     };
 
-    norm.attach_const_subst(e.finish(&initial, &init_branches, &steps, norm_spec)?)
+    e.finish(initial, init_branches, steps, norm_spec)
 }
 
 pub(super) fn mentions_any_local(e: &Expr) -> bool {

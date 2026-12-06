@@ -530,16 +530,7 @@ impl InterpModel {
         }
         let Ok(Behavior::Full { next, within: None, .. }) = behavior(&self.ip, cfg) else { return None };
 
-        let mut inputs = Vec::with_capacity(self.actions.len());
-        for (act, name) in self.actions.iter().zip(&self.action_names) {
-            let val_bindings = act.env.value_bindings()?;
-            let mut bindings = Vec::with_capacity(val_bindings.len());
-            for (lid, val) in val_bindings {
-                let cfg_val = value_to_cfg_scalar(&val)?;
-                bindings.push((lid, cfg_val));
-            }
-            inputs.push(tlx_sema::optimize::ConfluenceActionInput { name: name.clone(), expr: act.expr.clone(), bindings });
-        }
+        let inputs = self.confluence_action_inputs()?;
 
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
@@ -674,6 +665,22 @@ impl InterpModel {
         false
     }
 
+    /// Materialize the model's current action list in `ConfluenceActionInput`
+    /// form (preserving exact runtime action order and ground scalar bindings).
+    fn confluence_action_inputs(&self) -> Option<Vec<tlx_sema::optimize::ConfluenceActionInput>> {
+        let mut inputs = Vec::with_capacity(self.actions.len());
+        for (act, name) in self.actions.iter().zip(&self.action_names) {
+            let val_bindings = act.env.value_bindings()?;
+            let mut bindings = Vec::with_capacity(val_bindings.len());
+            for (lid, val) in val_bindings {
+                let cfg_val = value_to_cfg_scalar(&val)?;
+                bindings.push((lid, cfg_val));
+            }
+            inputs.push(tlx_sema::optimize::ConfluenceActionInput { name: name.clone(), expr: act.expr.clone(), bindings });
+        }
+        Some(inputs)
+    }
+
     fn symmetry_cert_next(&self) -> Option<Expr> {
         self.symmetry_cert_next_with(false)
     }
@@ -684,10 +691,19 @@ impl InterpModel {
     /// (`augmented_symmetry_certificate`).
     fn symmetry_cert_next_with(&self, declared: bool) -> Option<Expr> {
         let cfg = &self.ip.cfg;
+        let confluence_unsupported = self.tau_action_count > 0
+            && (declared
+                || !self.live.is_empty()
+                || self.has_view()
+                || self.state_projection
+                || self.has_constraints()
+                || self.has_action_constraints()
+                || !self.action_props.is_empty()
+                || !self.init_props.is_empty());
         if (!self.live.is_empty() && (self.state_projection || (self.has_view() && !self.view_retains_all())))
             || (self.has_view() && !self.state_projection && self.tuple_view_vars().is_none())
             || self.ordered_projection.is_some()
-            || self.tau_action_count > 0
+            || confluence_unsupported
             || (!declared && (!self.group.is_empty() || cfg.symmetry.is_some()))
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
@@ -866,6 +882,24 @@ impl InterpModel {
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let oracle = InterpConstOracle::new(&self.ip);
+        if self.tau_action_count > 0 {
+            if has_int {
+                return None;
+            }
+            let inputs = self.confluence_action_inputs()?;
+            let cert = tlx_sema::optimize::confluence_symmetry_certificate(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                &next,
+                &inputs,
+                self.tau_action_count,
+                spec,
+                groups,
+                Some(&oracle),
+            )?;
+            return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None));
+        }
         if !self.live.is_empty() {
             let reified = self.live.reify_temporal(&self.ip)?;
             let mut fair_buf = Vec::new();
@@ -970,6 +1004,21 @@ impl InterpModel {
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let oracle = InterpConstOracle::new(&self.ip);
+        if self.tau_action_count > 0 {
+            let inputs = self.confluence_action_inputs()?;
+            let cert = tlx_sema::optimize::confluence_subgroup_symmetry_certificate(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                &next,
+                &inputs,
+                self.tau_action_count,
+                spec,
+                subgroup,
+                Some(&oracle),
+            )?;
+            return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None));
+        }
         let (kind, certified) = if !self.live.is_empty() {
             let reified = self.live.reify_temporal(&self.ip)?;
             let mut fair_buf = Vec::new();
@@ -1050,7 +1099,7 @@ impl InterpModel {
     /// choice-symmetry certificate (`ChooseSymCertificate`), which proves
     /// `Init` equivariance as well as `CHOOSE` invariance. This does not install it.
     pub fn choose_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        if !self.live.is_empty() || self.state_projection {
+        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
             return None;
         }
         // Choice symmetry has no erasure counterpart, so a declared `VIEW` that

@@ -25,11 +25,14 @@ pub(super) fn emit(_program: &Program, analysis: &ConfluenceAnalysis) -> Option<
 }
 
 fn emit_header_and_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
-    let layout = &analysis.layout;
     out.push_str(include_str!("../../ConfluenceCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedConfluence\n");
     out.push_str("open TlxOptimization.ConfluenceRule\n\n");
+    emit_slot_tables(out, analysis);
+}
 
+pub(super) fn emit_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
+    let layout = &analysis.layout;
     writeln!(out, "abbrev PCount : Nat := {}", layout.phase_slot_count()).unwrap();
     writeln!(out, "abbrev PhaseCount : Nat := {}", layout.phase_count).unwrap();
     writeln!(out, "abbrev DCount : Nat := {}", layout.data_count).unwrap();
@@ -140,26 +143,11 @@ fn emit_tau_and_obs_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
     emit_bool_vec(out, "obsNat", "NCount", &analysis.obs_nat);
 }
 
-fn emit_slot_model_section(out: &mut String) {
+pub(super) fn emit_slot_spec(out: &mut String) {
     out.push_str(
-        "structure Semantics (V W : Type) where\n\
-         \x20 defaultVal : V\n\
-         \x20 initial : State V PCount PhaseCount DCount NCount → Prop\n\
-         \x20 tauGuard : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
-         \x20 tauCond : Fin TauCount → Nat → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
-         \x20 tauData : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin DCount → V\n\
-         \x20 tauNatOther : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin NCount → Nat\n\
-         \x20 actGuard : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
-         \x20 actPhase : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin PCount → Fin PhaseCount\n\
-         \x20 actData : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin DCount → V\n\
-         \x20 actNat : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin NCount → Nat\n\
-         \x20 observe : (Fin PCount → Nat) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\n\
-         section\n\
-         variable {V W : Type} (sem : Semantics V W)\n\n\
-         def model : SlotModel V W PCount PhaseCount DCount NCount ActCount TauCount where\n\
+        "def slotSpec : SlotSpec PCount PhaseCount DCount NCount ActCount TauCount where\n\
          \x20 tauLe := by decide\n\
          \x20 defaultPhase := defaultPhase\n\
-         \x20 defaultVal := sem.defaultVal\n\
          \x20 readsPhase := readsPhase\n\
          \x20 writesPhase := writesPhase\n\
          \x20 readsData := readsData\n\
@@ -178,7 +166,30 @@ fn emit_slot_model_section(out: &mut String) {
          \x20 tauNatConsistent := by decide\n\
          \x20 allCommute := by decide\n\
          \x20 allMeasureDecrease := by decide\n\
-         \x20 allObsPreserved := by decide\n\
+         \x20 allObsPreserved := by decide\n\n",
+    );
+}
+
+fn emit_slot_model_section(out: &mut String) {
+    emit_slot_spec(out);
+    out.push_str(
+        "structure Semantics (V W : Type) where\n\
+         \x20 defaultVal : V\n\
+         \x20 initial : State V PCount PhaseCount DCount NCount → Prop\n\
+         \x20 tauGuard : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
+         \x20 tauCond : Fin TauCount → Nat → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
+         \x20 tauData : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin DCount → V\n\
+         \x20 tauNatOther : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin NCount → Nat\n\
+         \x20 actGuard : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\
+         \x20 actPhase : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin PCount → Fin PhaseCount\n\
+         \x20 actData : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin DCount → V\n\
+         \x20 actNat : Fin ActCount → W → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Fin NCount → Nat\n\
+         \x20 observe : (Fin PCount → Nat) → (Fin DCount → V) → (Fin NCount → Nat) → Prop\n\n\
+         section\n\
+         variable {V W : Type} (sem : Semantics V W)\n\n\
+         def model : SlotModel V W PCount PhaseCount DCount NCount ActCount TauCount where\n\
+         \x20 toSlotSpec := slotSpec\n\
+         \x20 defaultVal := sem.defaultVal\n\
          \x20 initial := sem.initial\n\
          \x20 tauGuard := sem.tauGuard\n\
          \x20 tauCond := sem.tauCond\n\
@@ -249,7 +260,7 @@ fn emit_bool_matrix<T>(out: &mut String, name: &str, rows_ty: &str, cols_ty: &st
     writeln!(out, "  | _, _ => false\n").unwrap();
 }
 
-fn emit_bool_vec(out: &mut String, name: &str, len_ty: &str, vals: &[bool]) {
+pub(super) fn emit_bool_vec(out: &mut String, name: &str, len_ty: &str, vals: &[bool]) {
     writeln!(out, "def {name} (i : Fin {len_ty}) : Bool :=").unwrap();
     writeln!(out, "  match i.val with").unwrap();
     for (idx, &b) in vals.iter().enumerate() {

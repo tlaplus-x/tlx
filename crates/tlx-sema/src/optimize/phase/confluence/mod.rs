@@ -15,7 +15,10 @@
 mod analyze;
 mod footprint;
 mod output;
+mod sym_compose;
 mod tau;
+
+pub use sym_compose::{confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate};
 
 use std::collections::BTreeMap;
 
@@ -77,6 +80,27 @@ pub fn confluence_reduction(
     }
 
     let mut expand = Normalizer::with_config(program, cfg);
+    let analysis = prepare_confluence_analysis(program, cfg, &mut expand, init, next, actions, spec, oracle)?;
+    let open_cert = output::emit(program, &analysis)?;
+    let certificate = expand.attach_const_subst(open_cert)?;
+    let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
+    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate })
+}
+
+/// Shared confluence normalization, HIR gate, domain inference, and analysis
+/// pipeline used by both standalone `confluence_reduction` and symmetry-composed
+/// `confluence_subgroup_symmetry_certificate`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_confluence_analysis(
+    program: &Program,
+    cfg: &Config,
+    expand: &mut Normalizer<'_>,
+    init: &Expr,
+    next: &Expr,
+    actions: &[ConfluenceActionInput],
+    spec: CheckSpec<'_>,
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<analyze::ConfluenceAnalysis> {
     let init_norm = expand.root(init)?;
     let next_norm = expand.root(next)?;
     let invs_norm: Vec<Expr> = spec.invariants.iter().map(|e| expand.root(e)).collect::<Option<_>>()?;
@@ -106,12 +130,7 @@ pub fn confluence_reduction(
     let next_branches = branches_with_if(&next_norm).or_else(|| branches(&next_norm))?;
     let domains = Domains::infer(program, cfg, &init_branches, &next_branches)?;
     let ctx = EvalCtx::new(&domains, oracle);
-
-    let analysis = analyze::analyze(program, ctx, &init_branches, &norm_actions, &invs_norm)?;
-    let open_cert = output::emit(program, &analysis)?;
-    let certificate = expand.attach_const_subst(open_cert)?;
-    let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
-    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate })
+    analyze::analyze(program, ctx, &init_branches, &norm_actions, &invs_norm)
 }
 
 fn summarize_action_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
