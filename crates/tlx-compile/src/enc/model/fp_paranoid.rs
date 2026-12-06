@@ -3,10 +3,11 @@
 
 use tlx_eval::StateVals;
 use tlx_layout::permute::PermPlan;
+use tlx_native::fp_words;
 use tlx_runtime::{Model, ModelError};
 use tlx_value::Value;
 
-use super::symmetry::{apply_factor_img, orbit_fp_factorized, FactorSymmetry};
+use super::symmetry::{apply_factor_img, orbit_fp_explicit_plans, orbit_fp_factorized, FactorSymmetry, SymmetryPlans};
 use super::view::{CompiledView, ProjectedView, ViewEncoded};
 use super::{EState, EncModel};
 use crate::paranoid::{mismatch, state_list};
@@ -172,13 +173,15 @@ impl EncModel {
     }
 
     /// Paranoid: each permutation plan applied to `words` gives the
-    /// encoding of the permuted values.
-    pub(super) fn check_permutations(&self, group: &[Vec<PermPlan>], words: &[u64]) {
+    /// encoding of the permuted values, and (when `check_orbit` is set for
+    /// bijective plain-word explicit symmetry) preserves `orbit_fp_explicit_plans`.
+    pub(super) fn check_permutations(&self, group: &[Vec<PermPlan>], words: &[u64], check_orbit: Option<(&SymmetryPlans, &[usize], u64)>) {
         let has_store = self.value_store().is_some();
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
         let vals = unsafe { self.layout.decode_state_unchecked(words) };
         let mut buf = vec![0u64; words.len()];
+        let mut found_orbit_fp = check_orbit.is_some_and(|(_, _, expected_fp)| fp_words(words) == expected_fp);
         for (plans, m) in group.iter().zip(self.base.symmetry_maps()) {
             buf.fill(0);
             for (i, p) in plans.iter().enumerate() {
@@ -198,6 +201,25 @@ impl EncModel {
                     state_list(&self.base, std::slice::from_ref(&vals)),
                     state_list(&self.base, &[got]),
                     state_list(&self.base, &[want])
+                ));
+            }
+            if let Some((sym_plans, order, expected_fp)) = check_orbit {
+                found_orbit_fp |= fp_words(&buf) == expected_fp;
+                let perm_fp =
+                    orbit_fp_explicit_plans(sym_plans, order, &self.layout, &buf, self.sem.as_ref(), None).expect("plain-word orbit_fp");
+                if perm_fp != expected_fp {
+                    mismatch(format_args!(
+                        "SYMMETRY (explicit): orbit_fp not invariant under permutation {m:?} on\n{}\noriginal fp: {expected_fp:#018x}\npermuted fp: {perm_fp:#018x}",
+                        state_list(&self.base, std::slice::from_ref(&vals))
+                    ));
+                }
+            }
+        }
+        if let Some((_, _, expected_fp)) = check_orbit {
+            if !found_orbit_fp {
+                mismatch(format_args!(
+                    "SYMMETRY (explicit): orbit_fp {expected_fp:#018x} does not match any orbit member of\n{}",
+                    state_list(&self.base, std::slice::from_ref(&vals))
                 ));
             }
         }

@@ -29,8 +29,8 @@ impl Gen<'_, '_, '_> {
                 let sl = self.slot(arg, map, true)?;
                 match *slot {
                     SlotLayout::Words(elem_words) => self.index(b, sl, elem_words),
-                    SlotLayout::Bits(bits) => {
-                        let v = self.load_slot_bits(b, bits, sl);
+                    SlotLayout::Bits { bits, top } => {
+                        let v = self.load_slot_bits(b, bits, top, sl);
                         self.materialize(&[Known::Val(v)])
                     }
                 }
@@ -99,9 +99,9 @@ impl Gen<'_, '_, '_> {
                         let dst = self.index(bp, sl, ew);
                         self.copy(dst, v, ew);
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let val = self.load(v, 0);
-                        self.store_slot_bits(bp, bits, sl, val);
+                        self.store_slot_bits(bp, bits, top, sl, val);
                     }
                 }
                 self.b.ins().jump(after, &[]);
@@ -149,13 +149,13 @@ impl Gen<'_, '_, '_> {
                 self.zero(bp, n);
                 match *slot {
                     SlotLayout::Words(elem_words) => self.filter_sorted(*bind, s, pred, elem_words, buf)?,
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let zero = self.iconst(0);
                         let l = self.var(zero);
                         let len = self.load(s, 0);
                         self.for_range(zero, len, false, &mut |g, i| {
                             let base = g.offset(s, 1);
-                            let val = g.load_slot_bits(base, bits, i);
+                            let val = g.load_slot_bits(base, bits, top, i);
                             let t = g.materialize(&[Known::Val(val)]);
                             let sc = g.scope();
                             let p = g.with_temp(*bind, t, |g| g.bool_expr(pred))?;
@@ -166,7 +166,7 @@ impl Gen<'_, '_, '_> {
                             let lv = g.b.use_var(l);
                             let bp = g.addr(buf);
                             let d0 = g.offset(bp, 1);
-                            g.store_slot_bits(d0, bits, lv, val);
+                            g.store_slot_bits(d0, bits, top, lv, val);
                             let l1 = g.b.ins().iadd_imm(lv, 1);
                             g.b.def_var(l, l1);
                             g.b.ins().jump(after, &[]);
@@ -310,9 +310,9 @@ impl Gen<'_, '_, '_> {
                             let dst = g.index(p, len, ew);
                             g.copy(dst, x, ew);
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { bits, top } => {
                             let val = g.load(x, 0);
-                            g.store_slot_bits(p, bits, len, val);
+                            g.store_slot_bits(p, bits, top, len, val);
                         }
                     }
                     let l1 = g.b.ins().iadd_imm(len, 1);
@@ -334,8 +334,8 @@ impl Gen<'_, '_, '_> {
                 let p = self.offset(s, 1);
                 match *slot {
                     SlotLayout::Words(elem_words) => self.index(p, i1, elem_words),
-                    SlotLayout::Bits(bits) => {
-                        let v = self.load_slot_bits(p, bits, i1);
+                    SlotLayout::Bits { bits, top } => {
+                        let v = self.load_slot_bits(p, bits, top, i1);
                         self.materialize(&[Known::Val(v)])
                     }
                 }
@@ -360,17 +360,17 @@ impl Gen<'_, '_, '_> {
                         self.store(l1, bp, 0);
                         bp
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let bp = self.addr(buf);
                         self.zero(bp, n);
                         let zero = self.iconst(0);
                         self.for_range(zero, l1, false, &mut |g, j| {
                             let sp = g.offset(s, 1);
                             let j1 = g.b.ins().iadd_imm(j, 1);
-                            let v = g.load_slot_bits(sp, bits, j1);
+                            let v = g.load_slot_bits(sp, bits, top, j1);
                             let bp = g.addr(buf);
                             let dp = g.offset(bp, 1);
-                            g.store_slot_bits(dp, bits, j, v);
+                            g.store_slot_bits(dp, bits, top, j, v);
                             Ok(())
                         })?;
                         let bp = self.addr(buf);
@@ -407,15 +407,15 @@ impl Gen<'_, '_, '_> {
                         let bytes = self.b.ins().imul_imm(cnt, (ew * 8) as i64);
                         self.copy_dyn(dst, src, bytes);
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let zero = self.iconst(0);
                         self.for_range(zero, cnt, false, &mut |g, j| {
                             let sp = g.offset(s, 1);
                             let si = g.b.ins().iadd(m1, j);
-                            let v = g.load_slot_bits(sp, bits, si);
+                            let v = g.load_slot_bits(sp, bits, top, si);
                             let bp = g.addr(buf);
                             let dp = g.offset(bp, 1);
-                            g.store_slot_bits(dp, bits, j, v);
+                            g.store_slot_bits(dp, bits, top, j, v);
                             Ok(())
                         })?;
                     }
@@ -444,15 +444,15 @@ impl Gen<'_, '_, '_> {
                         let bytes = self.b.ins().imul_imm(lb, (ew * 8) as i64);
                         self.copy_dyn(dst, src, bytes);
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let zero = self.iconst(0);
                         self.for_range(zero, lb, false, &mut |g, j| {
                             let sp = g.offset(b, 1);
-                            let v = g.load_slot_bits(sp, bits, j);
+                            let v = g.load_slot_bits(sp, bits, top, j);
                             let bp = g.addr(buf);
                             let dp = g.offset(bp, 1);
                             let di = g.b.ins().iadd(la, j);
-                            g.store_slot_bits(dp, bits, di, v);
+                            g.store_slot_bits(dp, bits, top, di, v);
                             Ok(())
                         })?;
                     }
@@ -477,9 +477,9 @@ impl Gen<'_, '_, '_> {
                         let dst = self.index(d0, len, ew);
                         self.copy(dst, v, ew);
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let val = self.load(v, 0);
-                        self.store_slot_bits(d0, bits, len, val);
+                        self.store_slot_bits(d0, bits, top, len, val);
                     }
                 }
                 let l1 = self.b.ins().iadd_imm(len, 1);

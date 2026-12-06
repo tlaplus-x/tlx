@@ -45,6 +45,7 @@ pub(crate) mod schema {
         SORTED_SET: u64 = 4,
         BITSET_RANKED: u64 = 5,
         UNION_RANKED: u64 = 6,
+        PACKED_WORD: u64 = 7,
         OPCODE: usize = 0,
         WIDTH: usize = 1,
         SPAN: usize = 2,
@@ -93,10 +94,14 @@ pub(crate) fn order_safe(s: &Shape) -> bool {
 }
 
 /// Word-aligned child of a `PRODUCT`, `UNION`, or `SORTED_SET` ordering plan.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Part<'a> {
-    /// A single `u64` word of packed MSB-first scalars (compared directly via `WORDS`).
+    /// A single `u64` word of packed MSB-first `order_safe` values (compared directly via `WORDS`).
     PackedWord,
+    /// A single `u64` word containing packed sub-word fields where at least one
+    /// field is not `order_safe` (e.g. a `<= 63`-bit `Set` bitset), compared
+    /// field-by-field in declaration order via `PACKED_WORD`.
+    PackedFields(Vec<(layout::BitPos, &'a Shape)>),
     /// `n` words holding a rank-ordered presence bitset (compared via `SET`).
     SetWords(usize),
     /// A word-aligned child shape.
@@ -122,15 +127,41 @@ fn product_parts<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Option<Vec<
         match g {
             layout::FieldGroup::Word { index, .. } => parts.push(Part::Shape(shapes[*index])),
             layout::FieldGroup::Packed { fields, .. } => {
-                // Every sub-word packed scalar must be TLC-comparable in code order.
-                if !fields.iter().all(|(idx, _)| order_safe(shapes[*idx])) {
-                    return None;
+                if fields.iter().all(|(idx, _)| order_safe(shapes[*idx])) {
+                    parts.push(Part::PackedWord);
+                } else if let [(idx, pos)] = &**fields {
+                    if pos.shift == 0 {
+                        parts.push(Part::Shape(shapes[*idx]));
+                    } else {
+                        parts.push(Part::PackedFields(vec![(*pos, shapes[*idx])]));
+                    }
+                } else {
+                    let entries = fields.iter().map(|&(idx, pos)| (pos, shapes[idx])).collect();
+                    parts.push(Part::PackedFields(entries));
                 }
-                parts.push(Part::PackedWord);
             }
         }
     }
     Some(parts)
+}
+
+fn slot_parts<'a>(slot: layout::SlotLayout, len: usize, elem: &'a Shape) -> Vec<Part<'a>> {
+    match slot {
+        layout::SlotLayout::Words(_) => vec![Part::Shape(elem); len],
+        layout::SlotLayout::Bits { .. } => {
+            let nwords = slot.array_words(len);
+            if order_safe(elem) {
+                vec![Part::PackedWord; nwords]
+            } else {
+                let mut per_word: Vec<Vec<(layout::BitPos, &'a Shape)>> = vec![Vec::new(); nwords];
+                for i in 0..len {
+                    let layout::FieldLoc::Bits(pos) = slot.loc(0, i) else { unreachable!() };
+                    per_word[pos.word].push((pos, elem));
+                }
+                per_word.into_iter().map(Part::PackedFields).collect()
+            }
+        }
+    }
 }
 
 /// The wire structure for `s`, shared by construction and validation.
@@ -157,13 +188,14 @@ fn node_spec(s: &Shape) -> Option<NodeSpec<'_>> {
         Shape::Tuple(es) => NodeSpec::Product(product_parts(es.iter())?),
         // One slot per domain element, in the shape's domain order.
         Shape::Fcn { dom, range, witness, key_variants } if *witness != tlx_layout::FcnWitness::Dynamic && key_variants.is_empty() => {
-            NodeSpec::Product(product_parts(std::iter::repeat_n(&**range, dom.len()))?)
+            let slot = layout::SlotLayout::of_fixed(range, dom.len());
+            NodeSpec::Product(slot_parts(slot, dom.len(), range))
         }
         // A dense map over a rank-ordered key universe without a trailing
         // dynamic witness word: TLC compares domain cardinality then sorted
         // keys (`SET` on the presence bitset), then values in key order
-        // (absent slots are zero in both operands, so `product_parts` compares
-        // present slots in ascending key order).
+        // (absent slots are zero in both operands, so `slot_parts` compares
+        // present slots in ascending key order using `dims.slot`).
         Shape::Map { key, range, witness, .. }
             if *witness != tlx_layout::FcnWitness::Dynamic
                 && layout::dense_map_dims(key, range, *witness).is_some()
@@ -172,7 +204,7 @@ fn node_spec(s: &Shape) -> Option<NodeSpec<'_>> {
             let dims = layout::dense_map_dims(key, range, *witness).unwrap();
             let mut parts = Vec::with_capacity(1 + dims.universe);
             parts.push(Part::SetWords(dims.bitset_words));
-            parts.extend(product_parts(std::iter::repeat_n(&**range, dims.universe))?);
+            parts.extend(slot_parts(dims.slot, dims.universe, range));
             NodeSpec::Product(parts)
         }
         Shape::Union(arms) => {
@@ -209,6 +241,16 @@ pub(crate) fn plan(s: &Shape) -> Option<Arc<[u64]>> {
         match p {
             Part::PackedWord => {
                 out.extend([WORDS, 1, HEADER as u64, 0]);
+                Some(())
+            }
+            Part::PackedFields(entries) => {
+                let start = out.len();
+                out.extend([PACKED_WORD, 1, 0, entries.len() as u64]);
+                for (pos, fs) in entries {
+                    out.push(((pos.shift as u64) << 8) | (pos.bits as u64));
+                    node(Part::Shape(fs), out)?;
+                }
+                out[start + SPAN] = (out.len() - start) as u64;
                 Some(())
             }
             Part::SetWords(w) => {
@@ -294,6 +336,30 @@ impl<'a> CheckedPlan<'a> {
             let plan = plan.get(..span).filter(|_| span >= HEADER).ok_or("ordered iteration plan length mismatch")?;
             let (expected_width, spec) = match part {
                 Part::PackedWord => (1usize, NodeSpec::Words),
+                Part::PackedFields(entries) => {
+                    if header[OPCODE] != PACKED_WORD || header[WIDTH] != 1 || header[CHILDREN] != entries.len() as u64 {
+                        return Err("ordered iteration plan opcode mismatch");
+                    }
+                    let mut offset = HEADER;
+                    for (pos, fs) in entries {
+                        let desc = *plan.get(offset).ok_or("ordered iteration packed field desc out of range")?;
+                        let expected_desc = ((pos.shift as u64) << 8) | (pos.bits as u64);
+                        if desc != expected_desc {
+                            return Err("ordered iteration packed field descriptor mismatch");
+                        }
+                        offset += 1;
+                        let rest = plan.get(offset..).ok_or("ordered iteration child span out of range")?;
+                        let size = node(rest, Part::Shape(fs))?;
+                        if rest[WIDTH] != 1 {
+                            return Err("ordered iteration packed field width mismatch");
+                        }
+                        offset = offset.checked_add(size).ok_or("ordered iteration child span overflow")?;
+                    }
+                    if offset != span {
+                        return Err("ordered iteration plan child spans do not fill node");
+                    }
+                    return Ok(span);
+                }
                 Part::SetWords(w) => (w, NodeSpec::Set),
                 Part::Shape(shape) => (layout::words(shape), node_spec(shape).ok_or("ordered iteration shape has no ordering plan")?),
             };
@@ -543,6 +609,29 @@ pub(crate) fn compare(p: &[u64], a: &[u64], b: &[u64]) -> Ordering {
             }
             compare(&p[child..], &a[1..], &b[1..])
         }
+        PACKED_WORD => {
+            let (wa, wb) = (a[0], b[0]);
+            if wa == wb {
+                return Ordering::Equal;
+            }
+            let mut child = HEADER;
+            for _ in 0..p[CHILDREN] {
+                let desc = p[child];
+                let shift = (desc >> 8) as u32;
+                let bits = (desc & 0xff) as u32;
+                let mask = (1u64 << bits) - 1;
+                let fa = (wa >> shift) & mask;
+                let fb = (wb >> shift) & mask;
+                if fa != fb {
+                    let c = compare(&p[child + 1..], &[fa], &[fb]);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                child += 1 + p[child + 1 + SPAN] as usize;
+            }
+            Ordering::Equal
+        }
         _ => unreachable!("invalid encoded order plan"),
     }
 }
@@ -700,16 +789,29 @@ mod tests {
 
     #[test]
     fn mixed_packed_scalars_and_sets_follow_tlc_order() {
+        // Sub-word packed record (1 + 2 + 3 + 1 = 7 bits -> 1 word with PACKED_WORD).
         let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
         let shape = Shape::Record(Arc::from(vec![
             (Sym::new("a"), Shape::Bool),
             (Sym::new("b"), Shape::Int { lo: 0, hi: 2 }),
-            (Sym::new("s"), set),
+            (Sym::new("s"), set.clone()),
             (Sym::new("c"), Shape::Bool),
         ]));
         assert!(!order_safe(&shape));
-        assert_eq!(layout::words(&shape), 3);
+        assert_eq!(layout::words(&shape), 1);
         assert_plan_matches_tlc(&shape);
+
+        // Multi-word record mixing packed word + word-aligned non-order-safe set.
+        let big_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 2 };
+        let multi = Shape::Record(Arc::from(vec![
+            (Sym::new("a"), Shape::Bool),
+            (Sym::new("s"), set),
+            (Sym::new("big"), big_set),
+            (Sym::new("c"), Shape::Bool),
+        ]));
+        assert!(!order_safe(&multi));
+        assert_eq!(layout::words(&multi), 3);
+        assert!(plan(&multi).is_some());
     }
 
     #[test]

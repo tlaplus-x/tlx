@@ -290,12 +290,19 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                 for_each_moved_words(fg, elem, &raw[1 + i * ew..1 + (i + 1) * ew], f);
             }
         }
-        FactorPlan::SeqBits { bits, table, .. } => {
+        FactorPlan::SeqBits { bits, elem, .. } => {
             let len = raw[0] as usize;
-            for i in 0..len {
-                let c = SlotLayout::extract(*bits, &raw[1..], i) as usize;
-                if let Some((g, k)) = table.code_to_key[c] {
-                    f(g as usize, k as usize);
+            if let FactorPlan::Atom(table) = elem.as_ref() {
+                for i in 0..len {
+                    let c = SlotLayout::extract(*bits, &raw[1..], i) as usize;
+                    if let Some((g, k)) = table.code_to_key[c] {
+                        f(g as usize, k as usize);
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let w = [SlotLayout::extract(*bits, &raw[1..], i)];
+                    for_each_moved_words(fg, elem, &w, f);
                 }
             }
         }
@@ -311,6 +318,9 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                             if let Some((g, k)) = t.code_to_key[pos.extract(raw) as usize] {
                                 f(g as usize, k as usize);
                             }
+                        } else {
+                            let w = [pos.extract(raw)];
+                            for_each_moved_words(fg, fp, &w, f);
                         }
                     }
                 }
@@ -325,13 +335,18 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                             for_each_moved_words(fg, range, &raw[i * rw..(i + 1) * rw], f);
                         }
                     }
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { .. } => {
                         if let FactorPlan::Atom(t) = range.as_ref() {
                             for i in 0..dom.len() {
-                                let c = SlotLayout::extract(bits, raw, i) as usize;
+                                let c = slot.extract_at(raw, i) as usize;
                                 if let Some((g, k)) = t.code_to_key[c] {
                                     f(g as usize, k as usize);
                                 }
+                            }
+                        } else {
+                            for i in 0..dom.len() {
+                                let w = [slot.extract_at(raw, i)];
+                                for_each_moved_words(fg, range, &w, f);
                             }
                         }
                     }
@@ -352,12 +367,15 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                                 let o = bw + r * rw;
                                 for_each_moved_words(fg, range, &raw[o..o + rw], f);
                             }
-                            SlotLayout::Bits(bits) => {
+                            SlotLayout::Bits { .. } => {
                                 if let FactorPlan::Atom(t) = range.as_ref() {
-                                    let c = SlotLayout::extract(bits, &raw[bw..], r) as usize;
+                                    let c = dims.slot.extract_at(&raw[bw..], r) as usize;
                                     if let Some((g, k)) = t.code_to_key[c] {
                                         f(g as usize, k as usize);
                                     }
+                                } else {
+                                    let w = [dims.slot.extract_at(&raw[bw..], r)];
+                                    for_each_moved_words(fg, range, &w, f);
                                 }
                             }
                         }

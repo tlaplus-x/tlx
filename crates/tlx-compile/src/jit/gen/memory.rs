@@ -219,8 +219,14 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.ins().store(Self::flags(), nw, p, off);
     }
 
-    /// `(word_ptr, shift)` of 0-based element `idx` in a `SlotLayout::Bits(bits)` array at `p`.
-    fn slot_word_and_shift(&mut self, p: Value, bits: u8, idx: Value) -> (Value, Value) {
+    /// `(word_ptr, shift)` of 0-based element `idx` in a `SlotLayout::Bits { bits, top }` array at `p`.
+    fn slot_word_and_shift(&mut self, p: Value, bits: u8, top: u8, idx: Value) -> (Value, Value) {
+        if top < 64 {
+            let ib = self.b.ins().imul_imm(idx, bits as i64);
+            let ctb = self.iconst((top - bits) as i64);
+            let sh = self.b.ins().isub(ctb, ib);
+            return (p, sh);
+        }
         let pw = SlotLayout::per_word(bits) as i64;
         let (w, rem) = if pw == 1 {
             (idx, self.iconst(0))
@@ -231,19 +237,20 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             (self.b.ins().udiv_imm(idx, pw), self.b.ins().urem_imm(idx, pw))
         };
         let rb = self.b.ins().imul_imm(rem, bits as i64);
-        let c64b = self.iconst((64 - bits) as i64);
-        let sh = self.b.ins().isub(c64b, rb);
+        let ctb = self.iconst((top - bits) as i64);
+        let sh = self.b.ins().isub(ctb, rb);
         (self.index(p, w, 1), sh)
     }
 
-    /// Extract 0-based element `idx` of a `SlotLayout::Bits(bits)` array at `p`.
-    pub(in crate::jit) fn load_slot_bits(&mut self, p: Value, bits: u8, idx: Value) -> Value {
-        if let Some(k) = self.konst(idx).filter(|&k| (0..1 << 24).contains(&k)) {
-            let (w, sh) = SlotLayout::bit_pos(bits, k as usize);
+    /// Extract 0-based element `idx` of a `SlotLayout::Bits { bits, top }` array at `p`.
+    pub(in crate::jit) fn load_slot_bits(&mut self, p: Value, bits: u8, top: u8, idx: Value) -> Value {
+        let max_k = if top < 64 { (top / bits) as i64 } else { 1 << 24 };
+        if let Some(k) = self.konst(idx).filter(|&k| k >= 0 && k < max_k) {
+            let (w, sh) = SlotLayout::bit_pos_top(bits, top, k as usize);
             return self.extract_bitpos(p, BitPos::new(w, sh, bits));
         }
-        let (wp, sh) = self.slot_word_and_shift(p, bits, idx);
-        let word = self.b.ins().load(I64, Self::flags(), wp, 0);
+        let (wp, sh) = self.slot_word_and_shift(p, bits, top, idx);
+        let word = if top < 64 { self.load(p, 0) } else { self.b.ins().load(I64, Self::flags(), wp, 0) };
         let shifted = self.b.ins().ushr(word, sh);
         let m = tlx_layout::layout::bit_mask(bits);
         let res = self.b.ins().band_imm(shifted, m as i64);
@@ -251,14 +258,15 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         res
     }
 
-    /// Store `val` into 0-based element `idx` of a `SlotLayout::Bits(bits)` array at `p`.
-    pub(in crate::jit) fn store_slot_bits(&mut self, p: Value, bits: u8, idx: Value, val: Value) {
-        if let Some(k) = self.konst(idx).filter(|&k| (0..1 << 24).contains(&k)) {
-            let (w, sh) = SlotLayout::bit_pos(bits, k as usize);
+    /// Store `val` into 0-based element `idx` of a `SlotLayout::Bits { bits, top }` array at `p`.
+    pub(in crate::jit) fn store_slot_bits(&mut self, p: Value, bits: u8, top: u8, idx: Value, val: Value) {
+        let max_k = if top < 64 { (top / bits) as i64 } else { 1 << 24 };
+        if let Some(k) = self.konst(idx).filter(|&k| k >= 0 && k < max_k) {
+            let (w, sh) = SlotLayout::bit_pos_top(bits, top, k as usize);
             self.store_bitpos(p, BitPos::new(w, sh, bits), val);
             return;
         }
-        let (wp, sh) = self.slot_word_and_shift(p, bits, idx);
+        let (wp, sh) = self.slot_word_and_shift(p, bits, top, idx);
         let word = self.b.ins().load(I64, Self::flags(), wp, 0);
         let m = tlx_layout::layout::bit_mask(bits) as i64;
         let mask = self.iconst(m);

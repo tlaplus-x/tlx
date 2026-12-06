@@ -505,9 +505,9 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(0);
             h.u64(w as u64);
         }
-        crate::ir::SlotLayout::Bits(b) => {
+        crate::ir::SlotLayout::Bits { bits, top } => {
             h.u64(1);
-            h.u64(b as u64);
+            h.u64((bits as u64) << 8 | top as u64);
         }
     };
     match &*e.kind {

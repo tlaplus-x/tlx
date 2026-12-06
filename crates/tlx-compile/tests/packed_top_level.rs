@@ -219,7 +219,7 @@ Inv == a >= {lo} /\ a <= {hi}
     let (sa1, sb1, sc1) = narrow_for(1, 4);
     let l3 = Arc::new(Layout::new(vec![sa1, big_map_shape, sb1, sc1]));
 
-    assert_eq!(l1.words, 2, "a, b, c share word 0; big_map takes word 1");
+    assert_eq!(l1.words, 1, "a, b, c (7 bits) and big_map (8 bits) share packed word 0");
     assert_eq!(l2.words, l1.words, "declaration order must not increase packed layout width");
     assert_eq!(l3.words, l1.words, "1..4 vs 0..3 range must pack identically");
 

@@ -24,9 +24,9 @@ impl CGen<'_> {
                 let sl = self.slot(arg, map)?;
                 match *slot {
                     SlotLayout::Words(elem_words) => format!("({b} + ({sl}) * {elem_words})"),
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let buf = self.buf(1);
-                        format!("({{ const uint64_t *b_ = {b}; uint64_t sl_ = (uint64_t)({sl}); {buf}[0] = tlx_sget(b_, {bits}, sl_); (const uint64_t *){buf}; }})")
+                        format!("({{ const uint64_t *b_ = {b}; uint64_t sl_ = (uint64_t)({sl}); {buf}[0] = tlx_sget(b_, {bits}, {top}, sl_); (const uint64_t *){buf}; }})")
                     }
                 }
             }
@@ -60,8 +60,8 @@ impl CGen<'_> {
                     SlotLayout::Words(elem_words) => format!(
                         "({{ int64_t sl_ = {sl}; memcpy({buf}, {b}, {n} * 8); if (sl_ >= 0) {{ const uint64_t *v_ = {v}; memcpy({buf} + sl_ * {elem_words}, v_, {elem_words} * 8); }} {buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
-                        "({{ int64_t sl_ = {sl}; memcpy({buf}, {b}, {n} * 8); if (sl_ >= 0) {{ const uint64_t *v_ = {v}; tlx_sset({buf}, {bits}, (uint64_t)sl_, v_[0]); }} (const uint64_t *){buf}; }})"
+                    SlotLayout::Bits { bits, top } => format!(
+                        "({{ int64_t sl_ = {sl}; memcpy({buf}, {b}, {n} * 8); if (sl_ >= 0) {{ const uint64_t *v_ = {v}; tlx_sset({buf}, {bits}, {top}, (uint64_t)sl_, v_[0]); }} (const uint64_t *){buf}; }})"
                     ),
                 }
             }
@@ -182,8 +182,8 @@ impl CGen<'_> {
                     SlotLayout::Words(ew) => format!(
                         "      {{ const uint64_t *x_ = {x}; if ({buf}[0] >= {max_len}) return TLX_ERR; memcpy({buf} + 1 + {buf}[0] * {ew}, x_, {ew} * 8); {buf}[0]++; }}\n"
                     ),
-                    SlotLayout::Bits(bits) => format!(
-                        "      {{ const uint64_t *x_ = {x}; if ({buf}[0] >= {max_len}) return TLX_ERR; tlx_sset({buf} + 1, {bits}, {buf}[0], x_[0]); {buf}[0]++; }}\n"
+                    SlotLayout::Bits { bits, top } => format!(
+                        "      {{ const uint64_t *x_ = {x}; if ({buf}[0] >= {max_len}) return TLX_ERR; tlx_sset({buf} + 1, {bits}, {top}, {buf}[0], x_[0]); {buf}[0]++; }}\n"
                     ),
                 };
                 let lp = self.foreach(*bind, set, &body, 3, h0, None, None)?;
@@ -196,10 +196,10 @@ impl CGen<'_> {
                     SlotLayout::Words(elem_words) => format!(
                         "({{ const uint64_t *s_ = {b}; int64_t i_ = {i}; if (i_ < 1 || (uint64_t)i_ > s_[0]) return TLX_ERR; s_ + 1 + (i_ - 1) * {elem_words}; }})"
                     ),
-                    SlotLayout::Bits(bits) => {
+                    SlotLayout::Bits { bits, top } => {
                         let buf = self.buf(1);
                         format!(
-                            "({{ const uint64_t *s_ = {b}; int64_t i_ = {i}; if (i_ < 1 || (uint64_t)i_ > s_[0]) return TLX_ERR; {buf}[0] = tlx_sget(s_ + 1, {bits}, (uint64_t)(i_ - 1)); (const uint64_t *){buf}; }})"
+                            "({{ const uint64_t *s_ = {b}; int64_t i_ = {i}; if (i_ < 1 || (uint64_t)i_ > s_[0]) return TLX_ERR; {buf}[0] = tlx_sget(s_ + 1, {bits}, {top}, (uint64_t)(i_ - 1)); (const uint64_t *){buf}; }})"
                         )
                     }
                 }
@@ -211,8 +211,8 @@ impl CGen<'_> {
                     SlotLayout::Words(elem_words) => format!(
                         "({{ const uint64_t *s_ = {b}; if (s_[0] == 0) return TLX_ERR; memcpy({buf}, s_, {n} * 8); uint64_t l_ = s_[0]; memmove({buf} + 1, {buf} + 1 + {elem_words}, (l_ - 1) * {elem_words} * 8); memset({buf} + 1 + (l_ - 1) * {elem_words}, 0, {elem_words} * 8); {buf}[0] = l_ - 1; (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
-                        "({{ const uint64_t *s_ = {b}; if (s_[0] == 0) return TLX_ERR; uint64_t l_ = s_[0]; memset({buf}, 0, {n} * 8); for (uint64_t j_ = 0; j_ < l_ - 1; j_++) tlx_sset({buf} + 1, {bits}, j_, tlx_sget(s_ + 1, {bits}, j_ + 1)); {buf}[0] = l_ - 1; (const uint64_t *){buf}; }})"
+                    SlotLayout::Bits { bits, top } => format!(
+                        "({{ const uint64_t *s_ = {b}; if (s_[0] == 0) return TLX_ERR; uint64_t l_ = s_[0]; memset({buf}, 0, {n} * 8); for (uint64_t j_ = 0; j_ < l_ - 1; j_++) tlx_sset({buf} + 1, {bits}, {top}, j_, tlx_sget(s_ + 1, {bits}, {top}, j_ + 1)); {buf}[0] = l_ - 1; (const uint64_t *){buf}; }})"
                     ),
                 }
             }
@@ -225,9 +225,9 @@ impl CGen<'_> {
                         "({{ const uint64_t *s_ = {b}; int64_t m_ = {m}, n_ = {k}; memset({buf}, 0, {n} * 8); \
                          if (n_ >= m_) {{ if (m_ < 1 || n_ > (int64_t)s_[0]) return TLX_ERR; memcpy({buf} + 1, s_ + 1 + (m_ - 1) * {elem_words}, (n_ - m_ + 1) * {elem_words} * 8); {buf}[0] = n_ - m_ + 1; }} (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
+                    SlotLayout::Bits { bits, top } => format!(
                         "({{ const uint64_t *s_ = {b}; int64_t m_ = {m}, n_ = {k}; memset({buf}, 0, {n} * 8); \
-                         if (n_ >= m_) {{ if (m_ < 1 || n_ > (int64_t)s_[0]) return TLX_ERR; uint64_t c_ = (uint64_t)(n_ - m_ + 1); for (uint64_t j_ = 0; j_ < c_; j_++) tlx_sset({buf} + 1, {bits}, j_, tlx_sget(s_ + 1, {bits}, (uint64_t)(m_ - 1) + j_)); {buf}[0] = c_; }} (const uint64_t *){buf}; }})"
+                         if (n_ >= m_) {{ if (m_ < 1 || n_ > (int64_t)s_[0]) return TLX_ERR; uint64_t c_ = (uint64_t)(n_ - m_ + 1); for (uint64_t j_ = 0; j_ < c_; j_++) tlx_sset({buf} + 1, {bits}, {top}, j_, tlx_sget(s_ + 1, {bits}, {top}, (uint64_t)(m_ - 1) + j_)); {buf}[0] = c_; }} (const uint64_t *){buf}; }})"
                     ),
                 }
             }
@@ -244,9 +244,9 @@ impl CGen<'_> {
                         "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); uint64_t L{k} = 0; for (uint64_t i{k} = 0; i{k} < S{k}[0]; i{k}++) {{ \
                          const uint64_t *{t} = S{k} + 1 + i{k} * {elem_words}; if ({p}) {{ memcpy({buf} + 1 + L{k} * {elem_words}, {t}, {elem_words} * 8); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
+                    SlotLayout::Bits { bits, top } => format!(
                         "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); uint64_t L{k} = 0; for (uint64_t i{k} = 0; i{k} < S{k}[0]; i{k}++) {{ \
-                         uint64_t E{k}[1] = {{tlx_sget(S{k} + 1, {bits}, i{k})}}; const uint64_t *{t} = E{k}; if ({p}) {{ tlx_sset({buf} + 1, {bits}, L{k}, E{k}[0]); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
+                         uint64_t E{k}[1] = {{tlx_sget(S{k} + 1, {bits}, {top}, i{k})}}; const uint64_t *{t} = E{k}; if ({p}) {{ tlx_sset({buf} + 1, {bits}, {top}, L{k}, E{k}[0]); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
                     ),
                 }
             }
@@ -257,8 +257,8 @@ impl CGen<'_> {
                     SlotLayout::Words(elem_words) => format!(
                         "({{ const uint64_t *a_ = {a}; const uint64_t *b_ = {b}; if (a_[0] + b_[0] > {max_len}) return TLX_ERR; memcpy({buf}, a_, {n} * 8); memcpy({buf} + 1 + a_[0] * {elem_words}, b_ + 1, b_[0] * {elem_words} * 8); {buf}[0] = a_[0] + b_[0]; (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
-                        "({{ const uint64_t *a_ = {a}; const uint64_t *b_ = {b}; if (a_[0] + b_[0] > {max_len}) return TLX_ERR; memcpy({buf}, a_, {n} * 8); for (uint64_t j_ = 0; j_ < b_[0]; j_++) tlx_sset({buf} + 1, {bits}, a_[0] + j_, tlx_sget(b_ + 1, {bits}, j_)); {buf}[0] = a_[0] + b_[0]; (const uint64_t *){buf}; }})"
+                    SlotLayout::Bits { bits, top } => format!(
+                        "({{ const uint64_t *a_ = {a}; const uint64_t *b_ = {b}; if (a_[0] + b_[0] > {max_len}) return TLX_ERR; memcpy({buf}, a_, {n} * 8); for (uint64_t j_ = 0; j_ < b_[0]; j_++) tlx_sset({buf} + 1, {bits}, {top}, a_[0] + j_, tlx_sget(b_ + 1, {bits}, {top}, j_)); {buf}[0] = a_[0] + b_[0]; (const uint64_t *){buf}; }})"
                     ),
                 }
             }
@@ -270,8 +270,8 @@ impl CGen<'_> {
                     SlotLayout::Words(elem_words) => format!(
                         "({{ const uint64_t *s_ = {b}; const uint64_t *v_ = {v}; if (s_[0] >= {max_len}) return TLX_ERR; memcpy({buf}, s_, {n} * 8); memcpy({buf} + 1 + s_[0] * {elem_words}, v_, {elem_words} * 8); {buf}[0] = s_[0] + 1; (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits(bits) => format!(
-                        "({{ const uint64_t *s_ = {b}; const uint64_t *v_ = {v}; if (s_[0] >= {max_len}) return TLX_ERR; memcpy({buf}, s_, {n} * 8); tlx_sset({buf} + 1, {bits}, s_[0], v_[0]); {buf}[0] = s_[0] + 1; (const uint64_t *){buf}; }})"
+                    SlotLayout::Bits { bits, top } => format!(
+                        "({{ const uint64_t *s_ = {b}; const uint64_t *v_ = {v}; if (s_[0] >= {max_len}) return TLX_ERR; memcpy({buf}, s_, {n} * 8); tlx_sset({buf} + 1, {bits}, {top}, s_[0], v_[0]); {buf}[0] = s_[0] + 1; (const uint64_t *){buf}; }})"
                     ),
                 }
             }

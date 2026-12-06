@@ -24,6 +24,7 @@ struct Vector {
 fn vectors() -> Vec<Vector> {
     let scalar = Shape::Int { lo: 0, hi: 10000 };
     let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
+    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4 };
     vec![
         Vector {
             name: "empty",
@@ -51,9 +52,17 @@ fn vectors() -> Vec<Vector> {
         },
         Vector {
             name: "product child widths and spans",
-            shape: Shape::Tuple(vec![set.clone(), scalar].into()),
+            shape: Shape::Tuple(vec![wide_set, scalar.clone()].into()),
             tree: vec![2, 2, 12, 2, 1, 1, 4, 0, 0, 1, 4, 0],
             values: vec![vec![6, 0], vec![9, 9], vec![9, 1], vec![0, 999]],
+            sorted: vec![3, 2, 1, 0],
+            order: vec![3, 2, 1, 0],
+        },
+        Vector {
+            name: "packed subword product",
+            shape: Shape::Tuple(vec![set.clone(), scalar].into()),
+            tree: vec![2, 1, 18, 1, 7, 1, 14, 2, (14 << 8) | 4, 1, 1, 4, 0, 14, 0, 1, 4, 0],
+            values: vec![vec![6 << 14], vec![(9 << 14) | 9], vec![(9 << 14) | 1], vec![999]],
             sorted: vec![3, 2, 1, 0],
             order: vec![3, 2, 1, 0],
         },
@@ -145,8 +154,8 @@ fn common_comparison_and_index_vectors() {
     }
     c.push_str("return 0; }\n");
     run_c(&c);
-    assert_eq!(comparisons, 104);
-    eprintln!("ordered vectors: 104 pair comparisons and 6 stable index sorts per Rust/C backend");
+    assert_eq!(comparisons, 120);
+    eprintln!("ordered vectors: 120 pair comparisons and 7 stable index sorts per Rust/C backend");
 }
 
 #[test]

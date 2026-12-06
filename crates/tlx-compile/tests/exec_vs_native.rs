@@ -1039,7 +1039,7 @@ fn except_index_error_in_index() {
             base: Expr::new(Ty::Enc(f), ExprKind::Var(0)),
             arg,
             map: IndexMap::IntRange { lo: 1, n: 3 },
-            slot: SlotLayout::Bits(2),
+            slot: SlotLayout::of_fixed(&elem, 3),
             value,
         };
         let body = Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(f), except), body: Box::new(Stmt::Emit) };

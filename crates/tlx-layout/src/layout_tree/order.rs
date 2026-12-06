@@ -298,17 +298,7 @@ impl LayoutNode {
     fn cmp_loc(&self, a: &[u64], b: &[u64], loc: FieldLoc) -> Option<Ordering> {
         match loc {
             FieldLoc::Words(o) => self.cmp_words(&a[o..], &b[o..]),
-            FieldLoc::Bits(pos) => self.cmp_scalar_raw(pos.extract(a), pos.extract(b)),
-        }
-    }
-
-    #[inline]
-    fn cmp_scalar_raw(&self, a: u64, b: u64) -> Option<Ordering> {
-        match &self.kind {
-            Kind::Bool | Kind::Int { .. } => Some(a.cmp(&b)),
-            Kind::Atom(_) if self.order.raw_word_order => Some(a.cmp(&b)),
-            Kind::Atom(u) => cmp_atom(u, a, b),
-            _ => None,
+            FieldLoc::Bits(pos) => self.cmp_words(&[pos.extract(a)], &[pos.extract(b)]),
         }
     }
 }
@@ -770,7 +760,9 @@ impl LayoutNode {
         }
         match &self.kind {
             Kind::Never => false,
-            Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => self.scalar_raw_valid(words[0]),
+            Kind::Bool => words[0] <= 1,
+            Kind::Int { lo, hi } => lo <= hi && (words[0] as u128) <= (*hi as i128 - *lo as i128) as u128,
+            Kind::Atom(u) => words[0] < u.len() as u64,
             Kind::Dyn => (ctx.check_dyn)(words[0]),
             Kind::Ref(store) => (ctx.check_ref)(store, words[0]),
             Kind::Record { fields, .. } => fields.iter().all(|(_, n, loc)| n.loc_orbit_safe(words, *loc, ctx)),
@@ -794,25 +786,21 @@ impl LayoutNode {
         }
         match loc {
             FieldLoc::Words(o) => self.node_slice_orbit_safe(&words[o..], ctx),
-            FieldLoc::Bits(pos) => self.scalar_raw_valid(pos.extract(words)),
+            FieldLoc::Bits(pos) => self.node_slice_orbit_safe(&[pos.extract(words)], ctx),
         }
     }
 
-    #[inline]
-    fn scalar_raw_valid(&self, raw: u64) -> bool {
+    fn packed_words_mutually_orbit_compatible(&self, raw_words: impl Iterator<Item = u64>, ctx: &OrbitSafeCtx<'_>) -> bool {
         match &self.kind {
-            Kind::Bool => raw <= 1,
-            Kind::Int { lo, hi } => lo <= hi && (raw as u128) <= (*hi as i128 - *lo as i128) as u128,
-            Kind::Atom(u) => raw < u.len() as u64,
-            _ => false,
-        }
-    }
-
-    fn scalar_indices_compatible(&self, indices: impl Iterator<Item = u64>) -> bool {
-        match &self.kind {
-            Kind::Atom(u) => atom_raw_indices_compatible(u, indices),
             Kind::Bool | Kind::Int { .. } => true,
-            _ => false,
+            Kind::Atom(u) => atom_raw_indices_compatible(u, raw_words),
+            _ => {
+                let vals: Vec<u64> = raw_words.collect();
+                if vals.len() <= 1 {
+                    return true;
+                }
+                with_mapped_slices(vals.len(), |i| std::slice::from_ref(&vals[i]), |s| self.items_mutually_orbit_compatible(s, ctx))
+            }
         }
     }
 
@@ -857,7 +845,9 @@ impl LayoutNode {
             SlotLayout::Words(rw) => {
                 with_mapped_slices(count, |i| &words[base + i * rw..], |s| self.items_mutually_orbit_compatible(s, ctx))
             }
-            SlotLayout::Bits(b) => self.scalar_indices_compatible((0..count).map(|i| SlotLayout::extract(b, &words[base..], i))),
+            SlotLayout::Bits { .. } => {
+                self.packed_words_mutually_orbit_compatible((0..count).map(|i| slot.extract_at(&words[base..], i)), ctx)
+            }
         }
     }
 
@@ -867,7 +857,7 @@ impl LayoutNode {
         }
         match loc {
             FieldLoc::Words(o) => with_mapped_slices(items.len(), |i| &items[i][o..], |s| self.items_mutually_orbit_compatible(s, ctx)),
-            FieldLoc::Bits(pos) => self.scalar_indices_compatible(items.iter().map(|w| pos.extract(w))),
+            FieldLoc::Bits(pos) => self.packed_words_mutually_orbit_compatible(items.iter().map(|w| pos.extract(w)), ctx),
         }
     }
 }
@@ -1030,9 +1020,10 @@ fn map_slice_orbit_safe(
                             |i| &words[dims.bitset_words + active[i] * rw..],
                             |s| range.items_mutually_orbit_compatible(s, ctx),
                         ),
-                        SlotLayout::Bits(b) => {
-                            range.scalar_indices_compatible(active.iter().map(|&r| SlotLayout::extract(b, &words[dims.bitset_words..], r)))
-                        }
+                        SlotLayout::Bits { .. } => range.packed_words_mutually_orbit_compatible(
+                            active.iter().map(|&r| dims.slot.extract_at(&words[dims.bitset_words..], r)),
+                            ctx,
+                        ),
                     }
                 },
             )
@@ -1158,9 +1149,10 @@ fn fcn_items_mutually_orbit_compatible(
                     let all: Vec<&[u64]> = items.iter().flat_map(|&w| (0..dom.len()).map(move |j| &w[j * rw..])).collect();
                     range.items_mutually_orbit_compatible(&all, ctx)
                 }
-                SlotLayout::Bits(b) => {
-                    range.scalar_indices_compatible(items.iter().flat_map(|w| (0..dom.len()).map(move |j| SlotLayout::extract(b, w, j))))
-                }
+                SlotLayout::Bits { .. } => range.packed_words_mutually_orbit_compatible(
+                    items.iter().flat_map(|w| (0..dom.len()).map(move |j| slot.extract_at(w, j))),
+                    ctx,
+                ),
             }
         },
     )
@@ -1238,7 +1230,9 @@ fn map_items_mutually_orbit_compatible(
                     if !visit_bitset_ranks(&w[..dims.bitset_words], universe, |r| {
                         match dims.slot {
                             SlotLayout::Words(rw) => vals.push(&w[dims.bitset_words + r * rw..]),
-                            SlotLayout::Bits(b) => bits_raw.push(SlotLayout::extract(b, &w[dims.bitset_words..], r)),
+                            SlotLayout::Bits { .. } => {
+                                bits_raw.push(dims.slot.extract_at(&w[dims.bitset_words..], r));
+                            }
                         }
                         true
                     }) {
@@ -1247,7 +1241,7 @@ fn map_items_mutually_orbit_compatible(
                 }
                 match dims.slot {
                     SlotLayout::Words(_) => range.items_mutually_orbit_compatible(&vals, ctx),
-                    SlotLayout::Bits(_) => range.scalar_indices_compatible(bits_raw.into_iter()),
+                    SlotLayout::Bits { .. } => range.packed_words_mutually_orbit_compatible(bits_raw.into_iter(), ctx),
                 }
             },
         ),

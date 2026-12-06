@@ -12,12 +12,13 @@ mod factor_tests;
 mod order;
 mod refine;
 mod scratch;
+mod small_orbit;
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 use branch::choose_factorized_words;
 use order::WordOrder;
 use scratch::FactorScratch;
+use small_orbit::SmallOrbitTable;
 
 use super::SemFp;
 
@@ -110,10 +112,18 @@ pub(super) struct FactorSymmetry {
     /// Fixed word offsets across the state holding `Shape::Ref` handles (only
     /// populated when `all_orbit_cmp_safe_modulo_ref && !all_orbit_cmp_safe`).
     ref_offsets: Box<[usize]>,
+    /// Precompiled word-level orbit canonicalizer for small plain-word
+    /// factor groups (`2 <= |G| <= 256`).
+    small_table: Option<Box<SmallOrbitTable>>,
 }
 
 impl FactorSymmetry {
+    #[cfg(test)]
     fn new(fg: FactorGroupSpec, plans: Vec<FactorPlan>, layout: &Layout) -> Self {
+        Self::new_with_layouts(fg, plans, layout, None)
+    }
+
+    fn new_with_layouts(fg: FactorGroupSpec, plans: Vec<FactorPlan>, layout: &Layout, var_layouts: Option<&[ScalarsetLayout]>) -> Self {
         let id = NEXT_SYM_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let id_img: Box<[u16]> = fg.identity_img().into();
         let wide_bitset: Box<[bool]> = plans.iter().map(FactorPlan::has_wide_bitset).collect();
@@ -147,6 +157,8 @@ impl FactorSymmetry {
         } else {
             (None, Box::from([]))
         };
+        let small_table =
+            if plain_words_orbit { SmallOrbitTable::from_factor_group(&fg, layout, &plans, var_layouts).map(Box::new) } else { None };
         Self {
             id,
             fg,
@@ -161,6 +173,7 @@ impl FactorSymmetry {
             all_orbit_cmp_safe_modulo_ref,
             ref_store,
             ref_offsets,
+            small_table,
         }
     }
 }
@@ -199,6 +212,12 @@ pub(super) struct SymmetryPlans {
     /// Whether every permutation preserves atom TLC comparison kind
     /// (`SymAtom::same_kind`), required for `orbit_cmp_safe` shortcuts.
     pub(super) kind_preserving: bool,
+    /// Whether every map in `group` is a bijection on its moved atoms (closed
+    /// under inverses, so any total word order induces the same orbit partition).
+    pub(super) bijective: bool,
+    /// Precompiled word-level orbit canonicalizer for small plain-word
+    /// explicit subgroups (`2 <= |G| <= 256`).
+    small_table: Option<Box<SmallOrbitTable>>,
 }
 
 /// Compile encoded-word SYMMETRY support for `layout` (`None` if the model has
@@ -219,7 +238,7 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
                 }
             }
         }
-        return Some(SymmetryEngine::Factorized(FactorSymmetry::new(fg, plans, layout)));
+        return Some(SymmetryEngine::Factorized(FactorSymmetry::new_with_layouts(fg, plans, layout, var_layouts)));
     }
     let maps = base.symmetry_maps();
     if maps.is_empty() {
@@ -258,7 +277,21 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
     moved_keys.sort_unstable();
     moved_keys.dedup();
     let kind_preserving = maps.iter().all(|m| m.iter().all(|(&k, v)| SymAtom::from_any_value(v).is_some_and(|img| k.same_kind(img))));
-    Some(SymmetryEngine::Explicit(SymmetryPlans { id, group, visit, atom_maps, moved_keys: moved_keys.into(), kind_preserving }))
+    let bijective = maps.iter().all(|m| {
+        let mut seen = HashSet::with_capacity(m.len());
+        m.values().all(|v| SymAtom::from_any_value(v).is_some_and(|a| m.contains_key(&a) && seen.insert(a)))
+    });
+    let small_table = bijective.then(|| SmallOrbitTable::from_explicit_plans(layout, &group)).flatten().map(Box::new);
+    Some(SymmetryEngine::Explicit(SymmetryPlans {
+        id,
+        group,
+        visit,
+        atom_maps,
+        moved_keys: moved_keys.into(),
+        kind_preserving,
+        bijective,
+        small_table,
+    }))
 }
 
 /// The variables in the order `orbit_fp` compares them: by increasing
@@ -307,7 +340,7 @@ unsafe fn apply_factor_packed_group<const ORBIT: bool>(
             raw
         } else {
             let mut tmp = [0u64];
-            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+            // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
             if ORBIT {
                 unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &[raw], &mut tmp) };
             } else {
@@ -419,11 +452,38 @@ pub(super) fn orbit_fp(
 ) -> Result<u64, ModelError> {
     match engine {
         SymmetryEngine::Factorized(fsym) => Ok(orbit_fp_factorized(fsym, layout, words, sem)),
-        SymmetryEngine::Explicit(plans) => orbit_fp_explicit(&plans.group, order, layout, words, sem, ref_digests),
+        SymmetryEngine::Explicit(plans) => orbit_fp_explicit_plans(plans, order, layout, words, sem, ref_digests),
     }
 }
 
+pub(super) fn orbit_fp_explicit_plans(
+    plans: &SymmetryPlans,
+    order: &[usize],
+    layout: &Layout,
+    words: &[u64],
+    sem: Option<&SemFp>,
+    ref_digests: Option<&RefDigests<'_>>,
+) -> Result<u64, ModelError> {
+    let sem = sem.filter(|s| s.state_needs_canonical(layout));
+    if sem.is_none() && ref_digests.is_none() {
+        if let Some(table) = &plans.small_table {
+            return Ok(table.orbit_fp(words));
+        }
+    }
+    orbit_fp_explicit(&plans.group, order, layout, words, sem, ref_digests)
+}
+
 pub(super) fn orbit_fp_factorized(fsym: &FactorSymmetry, layout: &Layout, words: &[u64], sem: Option<&SemFp>) -> u64 {
+    let sem = sem.filter(|s| s.state_needs_canonical(layout));
+    if sem.is_none() {
+        if let Some(table) = &fsym.small_table {
+            return table.orbit_fp(words);
+        }
+    }
+    orbit_fp_factorized_search(fsym, layout, words, sem)
+}
+
+pub(super) fn orbit_fp_factorized_search(fsym: &FactorSymmetry, layout: &Layout, words: &[u64], sem: Option<&SemFp>) -> u64 {
     let sem = sem.filter(|s| s.state_needs_canonical(layout));
     FACTOR_SCRATCH.with(|s| {
         let mut scratch = s.borrow_mut();
@@ -577,7 +637,7 @@ pub(super) fn orbit_fp_explicit(
                             raw
                         } else {
                             let mut tmp = [0u64];
-                            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                            // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
                             unsafe { plans[i].apply_unchecked(&[raw], &mut tmp) };
                             tmp[0]
                         };

@@ -10,7 +10,44 @@ use tlx_value::{Sym, SymAtom, Value};
 
 use super::scratch::FactorScratch;
 use super::tests::{all_factor_imgs, build_explicit_group, model_atoms, mv};
-use super::{apply_factor_img, choose_least_factor_img, orbit_fp_explicit, orbit_fp_factorized, FactorSymmetry, FACTOR_SCRATCH};
+use super::{
+    apply_factor_img, choose_least_factor_img, orbit_fp_explicit, orbit_fp_factorized, orbit_fp_factorized_search, FactorSymmetry,
+    FACTOR_SCRATCH,
+};
+
+fn expected_small_table_fp(fsym: &FactorSymmetry, layout: &Layout, words: &[u64]) -> u64 {
+    let table = fsym.small_table.as_ref().expect("small table");
+    let ranges = table.active_word_ranges();
+    let mut best = words.to_vec();
+    let mut cand = vec![0u64; words.len()];
+    for img in all_factor_imgs(&fsym.fg) {
+        apply_factor_img(fsym, layout, &img, words, &mut cand);
+        let cmp = ranges.iter().fold(std::cmp::Ordering::Equal, |acc, r| acc.then_with(|| cand[r.clone()].cmp(&best[r.clone()])));
+        if cmp == std::cmp::Ordering::Less {
+            best.copy_from_slice(&cand);
+        }
+    }
+    tlx_native::fp_words(&best)
+}
+
+fn assert_factor_orbit_fp(
+    fsym: &FactorSymmetry,
+    explicit: &[Vec<tlx_layout::permute::PermPlan>],
+    layout: &Layout,
+    words: &[u64],
+    label: &str,
+) {
+    let want_search = orbit_fp_explicit(explicit, &fsym.orbit_order, layout, words, None, None).unwrap();
+    let got_search = orbit_fp_factorized_search(fsym, layout, words, None);
+    assert_eq!(got_search, want_search, "{label}: branch-and-bound orbit_fp mismatch");
+    let got = orbit_fp_factorized(fsym, layout, words, None);
+    if fsym.small_table.is_some() {
+        let want_small = expected_small_table_fp(fsym, layout, words);
+        assert_eq!(got, want_small, "{label}: SmallOrbitTable orbit_fp mismatch");
+    } else {
+        assert_eq!(got, want_search, "{label}: orbit_fp mismatch");
+    }
+}
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -192,16 +229,19 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     let mut words = vec![0u64; layout.words];
     layout.encode_state(&state, &mut words).unwrap();
 
-    // Cross-check correctness against explicit enumeration first.
+    // Cross-check correctness against explicit enumeration first (both SmallOrbitTable and search).
     let explicit = build_explicit_group(&fg, &layout);
-    let expected_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &words, None, None).unwrap();
+    let expected_search_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &words, None, None).unwrap();
+    let expected_fp = if fsym.small_table.is_some() { expected_small_table_fp(&fsym, &layout, &words) } else { expected_search_fp };
     let tlc_order: Vec<usize> = (0..layout.vars.len()).collect();
     let expected_least = brute_least_state(&fg, &tlc_order, &layout, &words);
 
-    // Warmup: 1 call each for orbit_fp_factorized and choose_least_factor_img.
+    // Warmup: 1 call each for orbit_fp_factorized, orbit_fp_factorized_search, and choose_least_factor_img.
     let mut img_out = Vec::new();
     let warm_fp = orbit_fp_factorized(&fsym, &layout, &words, None);
     assert_eq!(warm_fp, expected_fp);
+    let warm_search_fp = orbit_fp_factorized_search(&fsym, &layout, &words, None);
+    assert_eq!(warm_search_fp, expected_search_fp);
     let warm_non_id = choose_least_factor_img(&fsym, &tlc_order, &layout, &words, &mut img_out).unwrap();
     assert!(warm_non_id, "state must require a non-identity permutation");
     let mut applied = Vec::new();
@@ -209,19 +249,29 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     assert_eq!(layout.decode_state(&applied), expected_least);
 
     let caps_before = FACTOR_SCRATCH.with(|s| s.borrow().pool_caps());
-    assert!(!caps_before.0.is_empty(), "warmup must populate FactorScratch cand_pool");
+    let img_caps_before = FACTOR_SCRATCH.with(|s| s.borrow().img_pool_caps());
+    assert!(!caps_before.0.is_empty() || !img_caps_before.is_empty(), "warmup must populate FactorScratch cand_pool or img_pool");
 
-    // 1,000 consecutive orbit_fp_factorized calls: 0 heap allocations.
+    // 1,000 consecutive orbit_fp_factorized calls (SmallOrbitTable): 0 heap allocations.
     let orbit_allocs = crate::exec::fast::allocations(|| {
         for _ in 0..1_000 {
             let fp = orbit_fp_factorized(&fsym, &layout, &words, None);
             assert_eq!(fp, expected_fp);
         }
     });
+    assert_eq!(orbit_allocs, 0, "1,000 steady-state orbit_fp_factorized calls must perform 0 heap allocations");
+
+    // 1,000 consecutive branch-and-bound orbit_fp_factorized_search calls: 0 heap allocations.
+    let search_allocs = crate::exec::fast::allocations(|| {
+        for _ in 0..1_000 {
+            let fp = orbit_fp_factorized_search(&fsym, &layout, &words, None);
+            assert_eq!(fp, expected_search_fp);
+        }
+    });
     let caps_mid = FACTOR_SCRATCH.with(|s| s.borrow().pool_caps());
     assert_eq!(
-        orbit_allocs, 0,
-        "1,000 steady-state orbit_fp_factorized calls must perform 0 heap allocations (caps before={caps_before:?}, mid={caps_mid:?})"
+        search_allocs, 0,
+        "1,000 steady-state orbit_fp_factorized_search calls must perform 0 heap allocations (caps before={caps_before:?}, mid={caps_mid:?})"
     );
 
     // 1,000 consecutive choose_least_factor_img calls: 0 heap allocations.
@@ -254,16 +304,20 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     let wide_state = vec![sym_empty.clone(), sym_written, sym_store, sym_snap, sym_rec, sym_empty, wide_break];
     let mut wide_words = vec![0u64; layout.words];
     layout.encode_state(&wide_state, &mut wide_words).unwrap();
-    let expected_wide_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &wide_words, None, None).unwrap();
+    let expected_wide_search_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &wide_words, None, None).unwrap();
+    let expected_wide_fp =
+        if fsym.small_table.is_some() { expected_small_table_fp(&fsym, &layout, &wide_words) } else { expected_wide_search_fp };
     assert_eq!(orbit_fp_factorized(&fsym, &layout, &wide_words, None), expected_wide_fp);
+    assert_eq!(orbit_fp_factorized_search(&fsym, &layout, &wide_words, None), expected_wide_search_fp);
     let wide_caps_before = FACTOR_SCRATCH.with(|s| s.borrow().pool_caps());
     assert!(!wide_caps_before.1.is_empty(), "wide-variable tie-breaking must populate FactorScratch word_pool");
     let wide_allocs = crate::exec::fast::allocations(|| {
         for _ in 0..1_000 {
             assert_eq!(orbit_fp_factorized(&fsym, &layout, &wide_words, None), expected_wide_fp);
+            assert_eq!(orbit_fp_factorized_search(&fsym, &layout, &wide_words, None), expected_wide_search_fp);
         }
     });
-    assert_eq!(wide_allocs, 0, "1,000 steady-state wide-variable orbit_fp_factorized calls must perform 0 heap allocations");
+    assert_eq!(wide_allocs, 0, "1,000 steady-state wide-variable orbit_fp calls must perform 0 heap allocations");
     assert_eq!(FACTOR_SCRATCH.with(|s| s.borrow().pool_caps()), wide_caps_before);
 
     // Verify zero-allocation steady state across the 16-to-17 (and 20) pending-child
@@ -708,9 +762,7 @@ fn equivariant_keyed_functions_avoid_factorial_blowup_and_preserve_tie_breaking(
         for chosen in 0..3 {
             let st = vec![f_interleaved.clone(), n(chosen)];
             layout.encode_state(&st, &mut words).unwrap();
-            let got_fp = orbit_fp_factorized(&fsym, &layout, &words, None);
-            let want_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &words, None, None).unwrap();
-            assert_eq!(got_fp, want_fp, "interleaved S_3 chosen={chosen}: orbit_fp mismatch");
+            assert_factor_orbit_fp(&fsym, &explicit, &layout, &words, &format!("interleaved S_3 chosen={chosen}"));
 
             let non_id = choose_least_factor_img(&fsym, &tlc_order, &layout, &words, &mut img).unwrap();
             let got_vals = if non_id {
@@ -944,9 +996,7 @@ fn equivariant_keyed_functions_avoid_factorial_blowup_and_preserve_tie_breaking(
                     let sub_t = Value::set_from(vec![t3((st_i + 1) % 3)]).unwrap();
                     let st = vec![f_bij.clone(), t3(st_i), w3v(sw_i), sub_t];
                     lay3.encode_state(&st, &mut buf3).unwrap();
-                    let got_fp = orbit_fp_factorized(&fs3, &lay3, &buf3, None);
-                    let want_fp = orbit_fp_explicit(&exp3, &fs3.orbit_order, &lay3, &buf3, None, None).unwrap();
-                    assert_eq!(got_fp, want_fp, "S_3 x S_3 bijection {assignment:?} ({st_i},{sw_i}): orbit_fp mismatch");
+                    assert_factor_orbit_fp(&fs3, &exp3, &lay3, &buf3, &format!("S_3 x S_3 bijection {assignment:?} ({st_i},{sw_i})"));
 
                     let non_id = choose_least_factor_img(&fs3, &tlc4, &lay3, &buf3, &mut img3).unwrap();
                     let got_vals = if non_id {
@@ -976,9 +1026,7 @@ fn equivariant_keyed_functions_avoid_factorial_blowup_and_preserve_tie_breaking(
             for sw_i in 0..4 {
                 let st = vec![f_inj.clone(), t3(st_i), w4v(sw_i)];
                 lay34.encode_state(&st, &mut buf34).unwrap();
-                let got_fp = orbit_fp_factorized(&fs34, &lay34, &buf34, None);
-                let want_fp = orbit_fp_explicit(&exp34, &fs34.orbit_order, &lay34, &buf34, None, None).unwrap();
-                assert_eq!(got_fp, want_fp, "S_3 x S_4 injection ({st_i},{sw_i}): orbit_fp mismatch");
+                assert_factor_orbit_fp(&fs34, &exp34, &lay34, &buf34, &format!("S_3 x S_4 injection ({st_i},{sw_i})"));
 
                 let non_id = choose_least_factor_img(&fs34, &tlc3, &lay34, &buf34, &mut img3).unwrap();
                 let got_vals = if non_id {
@@ -1002,7 +1050,7 @@ fn equivariant_keyed_functions_avoid_factorial_blowup_and_preserve_tie_breaking(
         let n = |i: usize| Value::ModelValue(syms[i]);
         let fcn12 = Shape::Fcn { dom, range: Box::new(s_node.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
         let lay12 = Layout::new(vec![fcn12, s_node]);
-        assert_eq!(lay12.words, 2);
+        assert_eq!(lay12.words, 1);
         let pl12: Vec<FactorPlan> = lay12.vars.iter().map(|s| FactorPlan::compile(s, &fg12).unwrap()).collect();
         let fs12 = FactorSymmetry::new(fg12.clone(), pl12, &lay12);
         // 4 disjoint 3-cycles: (0,1,2)(3,4,5)(6,7,8)(9,10,11).
@@ -1059,9 +1107,7 @@ fn check_layout_and_states(fg: &FactorGroupSpec, base_shapes: Vec<Shape>, states
         for (si, st) in states.iter().enumerate() {
             let reordered: Vec<Value> = vperm.iter().map(|&i| st[i].clone()).collect();
             layout.encode_state(&reordered, &mut words).unwrap();
-            let got_fp = orbit_fp_factorized(&fsym, &layout, &words, None);
-            let want_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &words, None, None).unwrap();
-            assert_eq!(got_fp, want_fp, "{label} order={pi} state={si}: orbit_fp mismatch");
+            assert_factor_orbit_fp(&fsym, &explicit, &layout, &words, &format!("{label} order={pi} state={si}"));
 
             if fsym.all_orbit_cmp_safe {
                 let non_id = choose_least_factor_img(&fsym, &tlc_order, &layout, &words, &mut img).unwrap();

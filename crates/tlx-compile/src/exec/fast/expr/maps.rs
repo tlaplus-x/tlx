@@ -47,7 +47,7 @@ impl<'c> Compiler<'c> {
                                 SlotLayout::Words(w) => {
                                     fx.copy_to(lv, out + bw + r as usize * w, w);
                                 }
-                                SlotLayout::Bits(bits) => {
+                                SlotLayout::Bits { bits, .. } => {
                                     let val = fx.word(lv, 0);
                                     SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], r as usize, val);
                                 }
@@ -84,7 +84,7 @@ impl<'c> Compiler<'c> {
                                     let off = bw + r * w;
                                     m[off..off + w].copy_from_slice(&f[off..off + w]);
                                 }
-                                SlotLayout::Bits(bits) => {
+                                SlotLayout::Bits { bits, .. } => {
                                     let val = SlotLayout::extract(bits, &f[bw..], r);
                                     SlotLayout::insert(bits, &mut m[bw..], r, val);
                                 }
@@ -119,7 +119,7 @@ impl<'c> Compiler<'c> {
                 }),
                 w,
             ),
-            SlotLayout::Bits(bits) => {
+            SlotLayout::Bits { bits, .. } => {
                 let out = self.alloc(1);
                 self.fresh(
                     Box::new(move |fx| {
@@ -168,7 +168,7 @@ impl<'c> Compiler<'c> {
                         SlotLayout::Words(w) => {
                             fx.copy_to(lv, out + bw + r as usize * w, w);
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { bits, .. } => {
                             let val = fx.word(lv, 0);
                             SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], r as usize, val);
                         }
@@ -211,7 +211,7 @@ impl<'c> Compiler<'c> {
                         SlotLayout::Words(w) => {
                             fx.fr.w[out + bw + ru * w..out + bw + (ru + 1) * w].fill(0);
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { bits, .. } => {
                             SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], ru, 0);
                         }
                     }
