@@ -126,11 +126,19 @@ impl CGen<'_> {
                 }
                 match e.ty {
                     Ty::Bool | Ty::Int => {
-                        format!("({{ {start}int64_t r_; if (fn_{func}({}, &r_)) return TLX_ERR; r_; }})", parts.join(", "))
+                        format!(
+                            "({{ {start}int64_t r_; if ({}fn_{func}({}, &r_)) return TLX_ERR; r_; }})",
+                            self.sym_prefix,
+                            parts.join(", ")
+                        )
                     }
                     Ty::Enc(sid) => {
                         let b = self.buf(self.words(sid));
-                        format!("({{ {start}if (fn_{func}({}, {b})) return TLX_ERR; (const uint64_t *){b}; }})", parts.join(", "))
+                        format!(
+                            "({{ {start}if ({}fn_{func}({}, {b})) return TLX_ERR; (const uint64_t *){b}; }})",
+                            self.sym_prefix,
+                            parts.join(", ")
+                        )
                     }
                     Ty::Val => return no("boxed call"),
                 }

@@ -30,12 +30,13 @@ mod diag;
 mod driver;
 mod escape;
 pub mod mixed;
-mod model;
+pub(crate) mod model;
 mod native;
 pub(crate) mod region_eq;
 mod speculate;
+mod standalone_run;
 
-pub use driver::{check, check_from, simulate, Checked};
+pub use driver::{check, check_from, check_with_settings, simulate, Checked};
 pub use model::{EState, EncModel};
 pub use native::native_unavailable;
 pub use speculate::{hints, materialize_candidates, prerun_shapes, Prerun, PrerunBudget};

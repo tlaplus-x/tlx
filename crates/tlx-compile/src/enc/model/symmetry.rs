@@ -74,6 +74,42 @@ impl SymmetryEngine {
             SymmetryEngine::Explicit(e) => e.kind_preserving,
         }
     }
+
+    /// Generate C code for `tlx_state_fp(const uint64_t *s)` matching
+    /// [`orbit_fp`] bit-for-bit, when the symmetry group fits standalone C.
+    pub(super) fn standalone_fp_c(&self, base: &InterpModel, order: &[usize], layout: &Layout) -> Option<String> {
+        match self {
+            SymmetryEngine::Explicit(e) => crate::cgen::standalone_sym::generate_sym_fp_c(&e.group, order, layout, None),
+            SymmetryEngine::Factorized(f) => {
+                if !f.plain_words_orbit {
+                    return None;
+                }
+                let group = crate::cgen::standalone_sym::expand_factor_group(&f.fg, base, layout)?;
+                crate::cgen::standalone_sym::generate_sym_fp_c(&group, &f.orbit_order, layout, Some(&f.plans))
+            }
+        }
+    }
+
+    /// Expanded `(group, visit)` for standalone C `SymView` canonicalization
+    /// (exact TLC order), gated on static orbit-comparison safety.
+    pub(super) fn standalone_sym_view_group(&self, base: &InterpModel, layout: &Layout) -> Option<(Vec<Vec<PermPlan>>, Vec<usize>)> {
+        match self {
+            SymmetryEngine::Explicit(e) => {
+                if !e.kind_preserving {
+                    return None;
+                }
+                Some((e.group.clone(), e.visit.clone()))
+            }
+            SymmetryEngine::Factorized(f) => {
+                if !f.plain_words_orbit || !f.all_orbit_cmp_safe {
+                    return None;
+                }
+                let group = crate::cgen::standalone_sym::expand_factor_group(&f.fg, base, layout)?;
+                let visit = (0..group.len()).collect();
+                Some((group, visit))
+            }
+        }
+    }
 }
 
 /// Per-variable factorized symmetry plans for `prod_g Sym(K_g)`.

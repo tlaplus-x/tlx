@@ -19,3 +19,5 @@ pub(crate) mod rankmask;
 pub mod settings;
 pub mod types;
 pub mod verify;
+
+pub use tlx_native::build::terminate_active_children;

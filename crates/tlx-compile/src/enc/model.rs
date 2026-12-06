@@ -42,7 +42,7 @@ mod sem;
 mod sym_view;
 mod symmetry;
 mod tier;
-mod view;
+pub(crate) mod view;
 mod view_shape;
 mod words;
 
@@ -169,10 +169,16 @@ pub struct EncModel {
     /// ACTION_CONSTRAINTs after the action properties.
     constraint_at: usize,
     action_constraint_at: usize,
+    /// Generated standalone whole-program C executable source (None if not
+    /// pure-C eligible or value-store / VIEW / unsupported symmetry is active).
+    pub(super) standalone_src: Option<String>,
+    /// Whether the whole-program standalone C executable actually ran and
+    /// produced the final report for this model.
+    pub(super) standalone_executed: bool,
     /// Generated native code (None if disabled, nothing is native or the
     /// C build failed); built in the background, so it may not be loaded
     /// yet.
-    native: Option<NativeHandle>,
+    pub(super) native: Option<NativeHandle>,
     /// Actions worth running in the IR executor when not native: without
     /// interpreter-fallback nodes (those re-enter the interpreter per node,
     /// without its caches, and can be slower than interpreting the action).
@@ -268,7 +274,7 @@ pub struct EncModel {
 
 impl EncModel {
     pub fn new(base: Arc<InterpModel>, layout: Arc<Layout>, def_shapes: Vec<(DefId, Shape)>, settings: &Settings) -> EncModel {
-        Self::new_with_cache(base, layout, def_shapes, settings, None)
+        Self::new_with_cache(base, layout, def_shapes, settings, None, false)
     }
 
     pub(super) fn new_with_cache(
@@ -277,6 +283,7 @@ impl EncModel {
         def_shapes: Vec<(DefId, Shape)>,
         settings: &Settings,
         mut cache: Option<&mut super::cache::CompileCache>,
+        prefer_standalone: bool,
     ) -> EncModel {
         let lowering_start = std::time::Instant::now();
         let ip = base.ip.clone();
@@ -407,7 +414,87 @@ impl EncModel {
         for (index, eligible) in aprop_exec_ok.iter_mut().enumerate() {
             *eligible &= fast.aprops[index].is_some();
         }
-        let native = if settings.no_native {
+        let pure_invariants = !base.invariant_names().is_empty() && !base.invariants_volatile();
+        let symmetry = compile_symmetry(&base, &layout, &mut notes);
+        let bijective_view = symmetry.is_some() && !base.has_projected_symmetry() && view::is_bijective_tuple(&base);
+        let view = if bijective_view { None } else { View::compile(&base, &layout, &def_shapes, settings, &mut notes) };
+        let has_symmetry = base.has_symmetry();
+        let fp = match (symmetry, view) {
+            (_, Some(view)) if base.has_projected_symmetry() => Fingerprint::View(view),
+            (Some(engine), Some(view)) => Fingerprint::SymView { engine, order: base.var_order(layout.vars.len()).to_vec(), view },
+            (Some(engine), None) if bijective_view => {
+                let check_tlc_errors = !engine.is_kind_preserving()
+                    || !(0..layout.vars.len()).all(|i| {
+                        let n = layout.node(i);
+                        !n.has_dyn_or_ref() && n.is_orbit_cmp_safe()
+                    });
+                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors }
+            }
+            (Some(engine), None) if !base.has_view() => {
+                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors: false }
+            }
+            (None, Some(view)) if !has_symmetry => Fingerprint::View(view),
+            _ if base.has_view_or_symmetry() => Fingerprint::Values,
+            _ => Fingerprint::Words,
+        };
+        let sem = SemFp::of(
+            &layout,
+            match &fp {
+                Fingerprint::View(v) | Fingerprint::SymView { view: v, .. } => v.shape(),
+                _ => None,
+            },
+        );
+        let standalone_src = if prefer_standalone
+            && !settings.no_native
+            && !settings.paranoid
+            && settings.inject.is_none()
+            && !settings.escape
+            && base.live.is_empty()
+            && !base.has_init_properties()
+            && !base.uses_trace()
+            && !base.coverage
+            && base.can_pipeline_successors()
+            && !layout.vars.iter().any(tlx_layout::layout::has_ref)
+            && !sem.as_ref().is_some_and(|s| s.state_needs_canonical(&layout))
+        {
+            let standalone_fp_ok: Option<(Option<String>, bool)> = match &fp {
+                Fingerprint::Words => Some((None, false)),
+                Fingerprint::Symmetry { engine, order, check_tlc_errors: false } => {
+                    engine.standalone_fp_c(&base, order, &layout).map(|c| (Some(c), false))
+                }
+                Fingerprint::View(view) if sem.is_none() => view.standalone_fp_c(None, &layout).map(|(c, f)| (Some(c), f)),
+                Fingerprint::SymView { engine, order, view } if sem.is_none() => engine
+                    .standalone_sym_view_group(&base, &layout)
+                    .and_then(|(group, visit)| view.standalone_fp_c(Some((&group, &visit, order)), &layout))
+                    .map(|(c, f)| (Some(c), f)),
+                _ => None,
+            };
+            let rep_order = base.needs_representative_order()
+                && base.action_property_names().is_empty()
+                && base.constraint_exprs().is_empty()
+                && base.action_constraint_exprs().is_empty();
+            standalone_fp_ok.and_then(|(symmetry_fp_c, fp_fallible)| {
+                verified.as_ref().ok().and_then(|v| {
+                    let spec = crate::cgen::standalone::StandaloneSpec {
+                        n_user_invs: base.invariant_names().len().min(invariants.len()),
+                        constraint_at,
+                        n_constraints: base.constraint_exprs().len(),
+                        n_user_aprops: base.action_property_names().len().min(aprops.len()),
+                        action_constraint_at,
+                        n_aconstraints: base.action_constraint_exprs().len(),
+                        prio_count: base.tau_action_count(),
+                        pure_invariants,
+                        symmetry_fp_c,
+                        fp_fallible,
+                        rep_order,
+                    };
+                    crate::cgen::standalone::generate(v, &spec)
+                })
+            })
+        } else {
+            None
+        };
+        let native = if settings.no_native || (prefer_standalone && standalone_src.is_some()) {
             None
         } else if let Ok(verified) = &verified {
             let mixed = settings.mixed.then_some(crate::native_plan::Mixed { oracle: &lw, force: settings.mixed_force, loops: true });
@@ -447,46 +534,10 @@ impl EncModel {
                 .count()
         });
         let typing = lw.into_typing();
-        let symmetry = compile_symmetry(&base, &layout, &mut notes);
-        let bijective_view = symmetry.is_some() && !base.has_projected_symmetry() && view::is_bijective_tuple(&base);
-        let view = if bijective_view { None } else { View::compile(&base, &layout, &def_shapes, settings, &mut notes) };
         let fast_regions = match native.as_deref().and_then(|n| n.regions.as_ref()) {
             Some(t) => FastRegions::compile(t, &typing, &fast.prog),
             _ => Vec::new(),
         };
-        let has_symmetry = base.has_symmetry();
-        let fp = match (symmetry, view) {
-            (_, Some(view)) if base.has_projected_symmetry() => Fingerprint::View(view),
-            // VIEW with SYMMETRY: TLC takes the VIEW of the orbit's least
-            // state in TLC's value order (`base.var_order`), found directly on
-            // encoded words with fallback to by-value selection when needed.
-            (Some(engine), Some(view)) => Fingerprint::SymView { engine, order: base.var_order(layout.vars.len()).to_vec(), view },
-            // Full-retention bijective tuple VIEW under SYMMETRY: V(least(s1)) =
-            // V(least(s2)) <=> s1 ~_G s2 whenever TLC orbit comparison cannot
-            // raise an error, so `orbit_fp` induces the exact same quotient.
-            (Some(engine), None) if bijective_view => {
-                let check_tlc_errors = !engine.is_kind_preserving()
-                    || !(0..layout.vars.len()).all(|i| {
-                        let n = layout.node(i);
-                        !n.has_dyn_or_ref() && n.is_orbit_cmp_safe()
-                    });
-                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors }
-            }
-            (Some(engine), None) if !base.has_view() => {
-                Fingerprint::Symmetry { engine, order: symmetry_order(&layout), check_tlc_errors: false }
-            }
-            (None, Some(view)) if !has_symmetry => Fingerprint::View(view),
-            _ if base.has_view_or_symmetry() => Fingerprint::Values,
-            _ => Fingerprint::Words,
-        };
-        let sem = SemFp::of(
-            &layout,
-            match &fp {
-                Fingerprint::View(v) | Fingerprint::SymView { view: v, .. } => v.shape(),
-                _ => None,
-            },
-        );
-        let pure_invariants = !base.invariant_names().is_empty() && !base.invariants_volatile();
         match fp {
             Fingerprint::Symmetry { .. } if bijective_view => notes.push("symmetry: permuting encodings (bijective tuple VIEW)".into()),
             Fingerprint::Symmetry { .. } => notes.push("symmetry: permuting encodings".into()),
@@ -549,6 +600,8 @@ impl EncModel {
             adapt: settings.mixed && settings.mixed_adapt && settings.mixed_force == 0,
             fast,
             fast_regions,
+            standalone_src,
+            standalone_executed: false,
             native,
             paranoid: settings.paranoid,
             inject: settings.inject,
@@ -813,6 +866,16 @@ impl Drop for EmitGuard {
 }
 
 impl EncModel {
+    /// Generated standalone C source when this model is eligible for whole-program C execution.
+    pub fn standalone_src(&self) -> Option<&str> {
+        self.standalone_src.as_deref()
+    }
+
+    /// Whether the standalone C executable actually executed and produced this check's report.
+    pub fn standalone_executed(&self) -> bool {
+        self.standalone_executed
+    }
+
     pub(super) fn set_transient_fallback(on: bool) {
         TRANSIENT_FALLBACK.with(|f| f.set(on));
     }

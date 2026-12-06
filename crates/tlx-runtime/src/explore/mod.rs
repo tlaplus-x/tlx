@@ -74,6 +74,7 @@ pub use self::edges::{
 };
 pub use self::observer::{ExpandedBatch, SearchObserver};
 pub use self::resume::{ResumePoint, TranscodeError};
+pub use self::tracelog::rebuild_trace_from_fps;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -232,6 +233,11 @@ impl OutdegreeHist {
         let mean = (sum as f64 / total as f64).round() as u64;
         Outdegree { min, max, mean, p95 }
     }
+}
+
+/// Summarize a 32-bucket outdegree histogram into TLC's `Outdegree` report.
+pub fn outdegree_from_counts(counts: [u64; 32]) -> Outdegree {
+    OutdegreeHist { counts }.summary()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

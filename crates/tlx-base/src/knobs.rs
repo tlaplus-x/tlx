@@ -160,6 +160,8 @@ pub static KNOBS: &[Knob] = &[
     // ---- developer: the compiled tier
     flag("TLX_PARANOID", D, COMPILE, "-compile: cross-check every compiled result against the interpreter, fail at the first difference (implies TLX_NATIVE_SYNC)"),
     flag("TLX_NO_NATIVE", D, COMPILE, "-compile: run lowered IR only, no generated C"),
+    flag("TLX_NO_STANDALONE", D, COMPILE, "-compile: disable the whole-program standalone C engine and use the in-process explorer"),
+    flag("TLX_PGO", D, COMPILE, "-compile: build the standalone C executable with profile-guided optimization (two-pass cc build)"),
     flag("TLX_NATIVE_SYNC", D, COMPILE, "-compile: build the native code before exploring"),
     Knob::new("TLX_JIT", Kind::Choice { values: &["tier", "1", "only", "0", "off"], fold: false }, D, COMPILE, "-compile: native code tiers: tier (default: the Cranelift JIT, replaced by the C -O2 library built in the background), 1 (JIT only), 0 (C only)")
         .meta("MODE")

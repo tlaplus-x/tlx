@@ -286,6 +286,7 @@ fn spawn_signal_thread(set: libc::sigset_t) {
             // path never returns to normal execution or restores SIGPIPE.
             unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
             bounded_output(crate::stats::interrupted);
+            tlx_compile::terminate_active_children();
             let kept = tlx_runtime::io::cleanup_dir_on_signal();
             if !kept.is_empty() {
                 bounded_output(move || {
