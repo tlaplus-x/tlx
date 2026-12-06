@@ -277,6 +277,51 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.ins().store(Self::flags(), nw, wp, 0);
     }
 
+    /// Extract 0-based element `idx` of a `SlotLayout::SubWord { bits, total }` at `p`.
+    pub(in crate::jit) fn load_slot_subword(&mut self, p: Value, bits: u8, total: u8, idx: Value) -> Value {
+        if let Some(k) = self.konst(idx).filter(|&k| k >= 0 && ((k as usize + 1) * bits as usize) <= total as usize) {
+            let sh = SlotLayout::subword_shift(bits, total, k as usize);
+            return self.extract_bitpos(p, BitPos::new(0, sh, bits));
+        }
+        let ib = self.b.ins().imul_imm(idx, bits as i64);
+        let ctb = self.iconst((total - bits) as i64);
+        let sh = self.b.ins().isub(ctb, ib);
+        let word = self.load(p, 0);
+        let shifted = self.b.ins().ushr(word, sh);
+        let m = tlx_layout::layout::bit_mask(bits);
+        let res = self.b.ins().band_imm(shifted, m as i64);
+        self.set_bound(res, m + 1);
+        res
+    }
+
+    /// Store `val` into 0-based element `idx` of a `SlotLayout::SubWord { bits, total }` at `p`.
+    pub(in crate::jit) fn store_slot_subword(&mut self, p: Value, bits: u8, total: u8, idx: Value, val: Value) {
+        if let Some(k) = self.konst(idx).filter(|&k| k >= 0 && ((k as usize + 1) * bits as usize) <= total as usize) {
+            let sh = SlotLayout::subword_shift(bits, total, k as usize);
+            self.store_bitpos(p, BitPos::new(0, sh, bits), val);
+            return;
+        }
+        let ib = self.b.ins().imul_imm(idx, bits as i64);
+        let ctb = self.iconst((total - bits) as i64);
+        let sh = self.b.ins().isub(ctb, ib);
+        let word = self.b.ins().load(I64, Self::flags(), p, 0);
+        let m = tlx_layout::layout::bit_mask(bits) as i64;
+        let mask = self.iconst(m);
+        let smask = self.b.ins().ishl(mask, sh);
+        let cleared = self.b.ins().band_not(word, smask);
+        let mv = match self.mask_bits(val, bits) {
+            Known::Const(0) => {
+                self.b.ins().store(Self::flags(), cleared, p, 0);
+                return;
+            }
+            Known::Const(c) => self.iconst(c as i64),
+            Known::Val(v) => v,
+        };
+        let sv = self.b.ins().ishl(mv, sh);
+        let nw = self.b.ins().bor(cleared, sv);
+        self.b.ins().store(Self::flags(), nw, p, 0);
+    }
+
     /// A function-scope buffer of `n` words.
     pub(in crate::jit) fn buf(&mut self, n: usize) -> Buf {
         Buf(self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (n.max(1) * 8) as u32, 3)))

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
 
-use tlx_base::partition::{FactorLayout, Partition, INLINE_KEYS};
+use tlx_base::partition::{for_each_non_identity_factor_img, next_lex_perm, FactorLayout, Partition, INLINE_KEYS};
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{DefKind, Expr, ExprKind, OpRef};
 use tlx_value::{ops, FactorGroupSpec, SymAtom, Value};
@@ -367,33 +367,19 @@ impl FactorizedGroup {
     /// lexicographical order matching `rank_of` (only called when `order <= 720`).
     pub(super) fn materialize_perms(&self) -> Vec<Perm> {
         debug_assert!(self.order <= MAX_MATERIALIZED_ORDER);
-        let per_factor: Vec<Vec<Vec<u16>>> = self.factors.iter().map(|f| lex_permutations(f.keys.len())).collect();
         let mut out = Vec::with_capacity(self.order.saturating_sub(1) as usize);
-        let mut chosen: Vec<usize> = vec![0; self.factors.len()];
-        fn emit(fg: &FactorizedGroup, per_factor: &[Vec<Vec<u16>>], rev_g: usize, chosen: &mut [usize], out: &mut Vec<Perm>) {
-            if rev_g == 0 {
-                if chosen.iter().all(|&i| i == 0) {
-                    return;
-                }
-                let mut m = HashMap::new();
-                for (fi, f) in fg.factors.iter().enumerate() {
-                    let img = &per_factor[fi][chosen[fi]];
-                    for (k, &t) in img.iter().enumerate() {
-                        if t as usize != k {
-                            m.insert(f.keys[k], f.values[t as usize].clone());
-                        }
+        for_each_non_identity_factor_img(self, |img| {
+            let mut m = HashMap::new();
+            for f in &self.factors {
+                let slice = &img[f.offset..f.offset + f.keys.len()];
+                for (k, &t) in slice.iter().enumerate() {
+                    if t as usize != k {
+                        m.insert(f.keys[k], f.values[t as usize].clone());
                     }
                 }
-                out.push(m);
-                return;
             }
-            let g = rev_g - 1;
-            for i in 0..per_factor[g].len() {
-                chosen[g] = i;
-                emit(fg, per_factor, g, chosen, out);
-            }
-        }
-        emit(self, &per_factor, self.factors.len(), &mut chosen, &mut out);
+            out.push(m);
+        });
         out
     }
 
@@ -498,7 +484,7 @@ impl FactorizedGroup {
                         for i in 0..n {
                             img[off + i] = i as u16;
                         }
-                        while next_permutation(&mut img[off..off + n]) {
+                        while next_lex_perm(&mut img[off..off + n]) {
                             if visit_round(fg, w - 1, g + 1, img, visit)?.is_break() {
                                 return Ok(ControlFlow::Break(()));
                             }
@@ -533,7 +519,7 @@ impl FactorizedGroup {
                         })
                         .collect();
                     let mut p: Vec<u16> = (0..s.len() as u16).collect();
-                    while next_permutation(&mut p) {
+                    while next_lex_perm(&mut p) {
                         let mut img = id_img.clone();
                         for (idx, &t) in p.iter().enumerate() {
                             img[mapped[idx].0] = mapped[t as usize].1;
@@ -645,37 +631,17 @@ thread_local! {
     pub(super) static BFS_COMPOSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 pub(super) fn lex_permutations(n: usize) -> Vec<Vec<u16>> {
     let mut cur: Vec<u16> = (0..n as u16).collect();
     let mut out = Vec::new();
     loop {
         out.push(cur.clone());
-        if !next_permutation(&mut cur) {
+        if !next_lex_perm(&mut cur) {
             break;
         }
     }
     out
-}
-
-fn next_permutation(a: &mut [u16]) -> bool {
-    let n = a.len();
-    if n < 2 {
-        return false;
-    }
-    let mut i = n - 2;
-    while a[i] >= a[i + 1] {
-        if i == 0 {
-            return false;
-        }
-        i -= 1;
-    }
-    let mut j = n - 1;
-    while a[j] <= a[i] {
-        j -= 1;
-    }
-    a.swap(i, j);
-    a[i + 1..].reverse();
-    true
 }
 
 fn lehmer_rank(img: &[u16]) -> usize {

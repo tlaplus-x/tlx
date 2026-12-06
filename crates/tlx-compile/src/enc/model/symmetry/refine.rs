@@ -24,7 +24,10 @@ fn product_children<'a>(fields: &'a [(FieldLoc, FactorPlan)], item: WorkItem<'a>
         match *loc {
             FieldLoc::Bits(pos) => match fp {
                 FactorPlan::Atom(table) => Some(PendingItem::PackedAtom { table, raw_code: pos.extract(item.raw) }),
-                _ => None,
+                _ => {
+                    let child_node = item.node.product_child(idx).expect("product child node");
+                    Some(PendingItem::PackedSub { plan: fp, node: child_node, raw_word: pos.extract(item.raw), group_id: item.group_id })
+                }
             },
             FieldLoc::Words(o) => {
                 let w = fp.words();
@@ -96,6 +99,11 @@ fn advance_ordered_children<'a>(
                     }
                     RefineResult::One(p)
                 }
+                PendingItem::PackedSub { plan, node, raw_word, group_id } => {
+                    let w = [raw_word];
+                    let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
+                    refine_item(fg, p, sub, mode, scratch)
+                }
                 PendingItem::Word(sub) => refine_item(fg, p, sub, mode, scratch),
             },
             RefineResult::Many(cs) => {
@@ -166,6 +174,11 @@ pub(super) fn filter_complete_imgs_in_place(
     };
     match pending {
         PendingItem::PackedAtom { table, raw_code } => filter_atom(imgs, table, raw_code),
+        PendingItem::PackedSub { plan, node, raw_word, group_id } => {
+            let w = [raw_word];
+            let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
+            filter_complete_imgs_in_place(fg, imgs, PendingItem::Word(sub), mode, scratch);
+        }
         PendingItem::Word(item) => {
             if item.plan.is_identity() {
                 return;
@@ -467,18 +480,29 @@ pub(super) fn refine_item(
             }
         }
         FactorPlan::Product { fields, .. } => refine_ordered_children(fg, part, product_children(fields, item), mode, scratch),
-        FactorPlan::SeqBits { bits, table, .. } => {
+        FactorPlan::SeqBits { bits, elem, .. } => {
             let len = item.raw[0] as usize;
-            for i in 0..len {
-                if part.is_complete() {
-                    break;
+            if let FactorPlan::Atom(table) = elem.as_ref() {
+                for i in 0..len {
+                    if part.is_complete() {
+                        break;
+                    }
+                    let c = SlotLayout::extract(*bits, &item.raw[1..], i) as usize;
+                    if let Some((g, k)) = table.code_to_key[c] {
+                        part.pin_smallest(fg, g as usize, k as usize);
+                    }
                 }
-                let c = SlotLayout::extract(*bits, &item.raw[1..], i) as usize;
-                if let Some((g, k)) = table.code_to_key[c] {
-                    part.pin_smallest(fg, g as usize, k as usize);
-                }
+                RefineResult::One(part)
+            } else {
+                let elem_node = item.node.seq_elem().expect("seq elem node");
+                let children = (0..len).map(|i| PendingItem::PackedSub {
+                    plan: elem,
+                    node: elem_node,
+                    raw_word: SlotLayout::extract(*bits, &item.raw[1..], i),
+                    group_id: item.group_id,
+                });
+                refine_ordered_children(fg, part, children, mode, scratch)
             }
-            RefineResult::One(part)
         }
         FactorPlan::Seq { elem, elem_words, .. } => refine_ordered_children(fg, part, seq_children(elem, *elem_words, item), mode, scratch),
         FactorPlan::Union { arms, .. } => refine_item(fg, part, union_child(arms, item), mode, scratch),
@@ -551,19 +575,28 @@ fn refine_fixed_slots(
         return RefineResult::One(part);
     }
     match slot {
-        SlotLayout::Bits(bits) => {
+        SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
             if let FactorPlan::Atom(table) = range {
                 for i in 0..len {
                     if part.is_complete() {
                         break;
                     }
-                    let c = SlotLayout::extract(bits, item.raw, i) as usize;
+                    let c = slot.extract_at(item.raw, i) as usize;
                     if let Some((g, k)) = table.code_to_key[c] {
                         part.pin_smallest(fg, g as usize, k as usize);
                     }
                 }
+                RefineResult::One(part)
+            } else {
+                let range_node = item.node.range_node().expect("fcn range node");
+                let children = (0..len).map(|i| PendingItem::PackedSub {
+                    plan: range,
+                    node: range_node,
+                    raw_word: slot.extract_at(item.raw, i),
+                    group_id: item.group_id,
+                });
+                refine_ordered_children(fg, part, children, mode, scratch)
             }
-            RefineResult::One(part)
         }
         SlotLayout::Words(rw) => {
             let range_node = item.node.range_node().expect("fcn range node");
@@ -599,19 +632,28 @@ fn refine_fixed_map_slots(
     }
     let bw = dims.bitset_words;
     match dims.slot {
-        SlotLayout::Bits(bits) => {
+        SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
             if let FactorPlan::Atom(table) = range {
                 for r in crate::exec::words::bit_ranks(&item.raw[..bw]) {
                     if part.is_complete() {
                         return RefineResult::One(part);
                     }
-                    let c = SlotLayout::extract(bits, &item.raw[bw..], r) as usize;
+                    let c = dims.slot.extract_at(&item.raw[bw..], r) as usize;
                     if let Some((g, k)) = table.code_to_key[c] {
                         part.pin_smallest(fg, g as usize, k as usize);
                     }
                 }
+                RefineResult::One(part)
+            } else {
+                let range_node = item.node.range_node().expect("map range node");
+                let children = crate::exec::words::bit_ranks(&item.raw[..bw]).map(|r| PendingItem::PackedSub {
+                    plan: range,
+                    node: range_node,
+                    raw_word: dims.slot.extract_at(&item.raw[bw..], r),
+                    group_id: item.group_id,
+                });
+                refine_ordered_children(fg, part, children, mode, scratch)
             }
-            RefineResult::One(part)
         }
         SlotLayout::Words(rw) => {
             let range_node = item.node.range_node().expect("map range node");
@@ -652,16 +694,29 @@ fn refine_keyed_slots(
 
     if range.is_identity() {
         match slot {
-            SlotLayout::Bits(bits) => {
-                part.refine_by_cmp(
-                    fg,
-                    g,
-                    is_present,
-                    |k1, k2| {
-                        SlotLayout::extract(bits, payload_canon, k1 as usize).cmp(&SlotLayout::extract(bits, payload_canon, k2 as usize))
-                    },
-                    &mut scratch.sort,
-                );
+            SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
+                let range_node = item.node.range_node().expect("range node");
+                if mode == WordOrder::Orbit || range_node.is_raw_word_order() {
+                    part.refine_by_cmp(
+                        fg,
+                        g,
+                        is_present,
+                        |k1, k2| slot.extract_at(payload_canon, k1 as usize).cmp(&slot.extract_at(payload_canon, k2 as usize)),
+                        &mut scratch.sort,
+                    );
+                } else {
+                    part.refine_by_cmp(
+                        fg,
+                        g,
+                        is_present,
+                        |k1, k2| {
+                            let w1 = [slot.extract_at(payload_canon, k1 as usize)];
+                            let w2 = [slot.extract_at(payload_canon, k2 as usize)];
+                            cmp_words_mode(mode, range, range_node, false, &w1, &w2)
+                        },
+                        &mut scratch.sort,
+                    );
+                }
             }
             SlotLayout::Words(rw) => {
                 let range_node = item.node.range_node().expect("range node");
@@ -692,13 +747,13 @@ fn refine_keyed_slots(
 
     // Check if any present slot payload contains an unpinned atom.
     let payloads_have_unpinned = match slot {
-        SlotLayout::Bits(bits) => match range {
+        SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => match range {
             FactorPlan::Atom(table) => (0..n).any(|k| {
                 is_present(k)
-                    && table.code_to_key[SlotLayout::extract(bits, payload_raw, k) as usize]
+                    && table.code_to_key[slot.extract_at(payload_raw, k) as usize]
                         .is_some_and(|(cg, ck)| !part.is_pinned(fg, cg as usize, ck as usize))
             }),
-            _ => false,
+            _ => (0..n).any(|k| is_present(k) && has_unpinned_words(fg, range, &[slot.extract_at(payload_raw, k)], &part)),
         },
         SlotLayout::Words(rw) => (0..n).any(|k| is_present(k) && has_unpinned_words(fg, range, &payload_raw[k * rw..(k + 1) * rw], &part)),
     };
@@ -710,16 +765,53 @@ fn refine_keyed_slots(
         part.fill_img_buf(fg, &mut scratch.img);
         let img = scratch.img.as_slice();
         match slot {
-            SlotLayout::Bits(bits) => {
-                let FactorPlan::Atom(table) = range else { unreachable!() };
+            SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
+                let range_node = item.node.range_node().expect("range node");
+                if let FactorPlan::Atom(table) = range {
+                    if mode == WordOrder::Orbit || range_node.is_raw_word_order() {
+                        part.refine_by_cmp(
+                            fg,
+                            g,
+                            is_present,
+                            |k1, k2| {
+                                let v1 = table.map_code(fg, img, slot.extract_at(payload_raw, k1 as usize));
+                                let v2 = table.map_code(fg, img, slot.extract_at(payload_raw, k2 as usize));
+                                v1.cmp(&v2)
+                            },
+                            &mut scratch.sort,
+                        );
+                        return RefineResult::One(part);
+                    }
+                }
+                scratch.payload_buf.resize(n, 0);
+                for k in 0..n {
+                    if is_present(k) {
+                        let raw_w = [slot.extract_at(payload_raw, k)];
+                        let sub = WorkItem {
+                            plan: range,
+                            node: range_node,
+                            raw: &raw_w,
+                            canon: &raw_w,
+                            wide_bitset: false,
+                            group_id: item.group_id,
+                        };
+                        apply_item(mode, fg, img, sub, &mut scratch.payload_buf[k..k + 1]);
+                    }
+                }
+                let pbuf = &scratch.payload_buf;
                 part.refine_by_cmp(
                     fg,
                     g,
                     is_present,
                     |k1, k2| {
-                        let v1 = table.map_code(fg, img, SlotLayout::extract(bits, payload_raw, k1 as usize));
-                        let v2 = table.map_code(fg, img, SlotLayout::extract(bits, payload_raw, k2 as usize));
-                        v1.cmp(&v2)
+                        cmp_words_mode(
+                            mode,
+                            range,
+                            range_node,
+                            false,
+                            &pbuf[k1 as usize..k1 as usize + 1],
+                            &pbuf[k2 as usize..k2 as usize + 1],
+                        )
                     },
                     &mut scratch.sort,
                 );
@@ -790,18 +882,27 @@ fn refine_keyed_slots(
         }
         let ordered: &[(u16, usize)] = if n <= INLINE_KEYS { &ord_inline[..ord_len] } else { &ord_heap };
         match slot {
-            SlotLayout::Bits(bits) => {
-                let FactorPlan::Atom(table) = range else { unreachable!() };
-                for &(_, k) in ordered {
-                    if part.is_complete() {
-                        break;
+            SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
+                if let FactorPlan::Atom(table) = range {
+                    for &(_, k) in ordered {
+                        if part.is_complete() {
+                            break;
+                        }
+                        let c = slot.extract_at(payload_raw, k) as usize;
+                        if let Some((cg, ck)) = table.code_to_key[c] {
+                            part.pin_smallest(fg, cg as usize, ck as usize);
+                        }
                     }
-                    let c = SlotLayout::extract(bits, payload_raw, k) as usize;
-                    if let Some((cg, ck)) = table.code_to_key[c] {
-                        part.pin_smallest(fg, cg as usize, ck as usize);
-                    }
+                    return RefineResult::One(part);
                 }
-                return RefineResult::One(part);
+                let range_node = item.node.range_node().expect("range node");
+                let children = ordered.iter().map(|&(_, k)| PendingItem::PackedSub {
+                    plan: range,
+                    node: range_node,
+                    raw_word: slot.extract_at(payload_raw, k),
+                    group_id: item.group_id,
+                });
+                return refine_ordered_children(fg, part, children, mode, scratch);
             }
             SlotLayout::Words(rw) => {
                 let range_node = item.node.range_node().expect("range node");
@@ -897,7 +998,7 @@ fn try_couple_keyed_atom_bijection(
     let off = fg.factors[g].offset;
     let raw_code = |k: usize| -> usize {
         match slot {
-            SlotLayout::Bits(bits) => SlotLayout::extract(bits, payload_raw, k) as usize,
+            SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => slot.extract_at(payload_raw, k) as usize,
             SlotLayout::Words(_) => payload_raw[k] as usize,
         }
     };
@@ -1172,6 +1273,11 @@ pub(super) fn minimize_across_candidates(
             }
             scratch.recycle_cands(candidates);
             best.finish(fg, scratch)
+        }
+        PendingItem::PackedSub { plan, node, raw_word, group_id } => {
+            let w = [raw_word];
+            let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
+            minimize_across_candidates(fg, candidates, PendingItem::Word(sub), mode, scratch)
         }
         PendingItem::Word(item) => {
             if item.plan.is_identity() {

@@ -102,11 +102,22 @@ fn pack_bounds_and_overlaps() {
         Expr::new(
             tup.ty,
             ExprKind::Pack {
-                locs: vec![FieldLoc::Bits(BitPos::new(0, 62, 2)), FieldLoc::Bits(BitPos::new(0, 61, 2))].into(),
+                locs: vec![FieldLoc::Bits(BitPos::new(0, 62, 1)), FieldLoc::Bits(BitPos::new(0, 61, 2))].into(),
                 parts: vec![b.clone(), x.clone()],
             },
         ),
         "overlapping",
+    );
+    reject(
+        &t,
+        Expr::new(
+            tup.ty,
+            ExprKind::Pack {
+                locs: vec![FieldLoc::Bits(BitPos::new(0, 62, 2)), FieldLoc::Bits(BitPos::new(0, 60, 2))].into(),
+                parts: vec![b.clone(), x.clone()],
+            },
+        ),
+        "width mismatch",
     );
     reject(
         &t,
@@ -123,15 +134,18 @@ fn pack_bounds_and_overlaps() {
 #[test]
 fn index_spans_widths_and_tables() {
     let mut t = typing();
-    let x = enc(&mut t, Shape::Tuple(vec![Shape::Int { lo: 0, hi: 2 }; 2].into()));
+    let elem = Shape::Int { lo: 0, hi: 2 };
+    let x = enc(&mut t, Shape::Tuple(vec![elem.clone(); 2].into()));
     let atom = enc(&mut t, Shape::Bool);
+    let ok_slot = SlotLayout::of_fixed(&elem, 2);
     for (arg, map, slot, why) in [
-        (int(), IndexMap::IntRange { lo: 0, n: 3 }, SlotLayout::Bits(2), "span"),
-        (int(), IndexMap::IntRange { lo: i64::MAX, n: 2 }, SlotLayout::Bits(2), "overflow"),
+        (int(), IndexMap::IntRange { lo: 0, n: 3 }, ok_slot, "span"),
+        (int(), IndexMap::IntRange { lo: i64::MAX, n: 2 }, ok_slot, "overflow"),
         (int(), IndexMap::IntRange { lo: 0, n: 2 }, SlotLayout::Words(2), "width"),
+        (int(), IndexMap::IntRange { lo: 0, n: 2 }, SlotLayout::Bits(2), "width"),
         (int(), IndexMap::IntRange { lo: 0, n: 2 }, SlotLayout::Bits(3), "width"),
-        (atom.clone(), IndexMap::Table(vec![0, 2].into()), SlotLayout::Bits(2), "outside base"),
-        (atom, IndexMap::Table(vec![-2, 0].into()), SlotLayout::Bits(2), "outside base"),
+        (atom.clone(), IndexMap::Table(vec![0, 2].into()), ok_slot, "outside base"),
+        (atom, IndexMap::Table(vec![-2, 0].into()), ok_slot, "outside base"),
     ] {
         reject(&t, Expr::new(Ty::Enc(0), ExprKind::Index { base: x.clone(), arg, map, slot }), why);
     }
@@ -347,11 +361,15 @@ fn ordered_plan_rank_cardinality_and_permutation() {
 fn ordered_plan_wire_fixtures() {
     let scalar = Shape::Int { lo: 0, hi: 10000 };
     let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
+    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4 };
     let union = Shape::Union(vec![Shape::Atom(vec![Value::model_value("NULL")].into()), set.clone()].into());
     for (elem, tree) in [
         (scalar.clone(), vec![0, 1, 4, 0]),
         (set.clone(), vec![1, 1, 4, 0]),
-        (Shape::Tuple(vec![set, scalar].into()), vec![2, 2, 12, 2, 1, 1, 4, 0, 0, 1, 4, 0]),
+        // 4-bit set + 14-bit scalar pack into 1 word (`PACKED_WORD` opcode 7).
+        (Shape::Tuple(vec![set, scalar.clone()].into()), vec![2, 1, 18, 1, 7, 1, 14, 2, (14 << 8) | 4, 1, 1, 4, 0, 14, 0, 1, 4, 0]),
+        // 64-bit set + 14-bit scalar stay word-aligned (2 words, `PRODUCT` of `SET` + `WORDS`).
+        (Shape::Tuple(vec![wide_set, scalar].into()), vec![2, 2, 12, 2, 1, 1, 4, 0, 0, 1, 4, 0]),
         (union, vec![3, 2, 12, 2, 0, 1, 4, 0, 1, 1, 4, 0]),
         (Shape::Tuple(vec![].into()), vec![0, 0, 4, 0]),
     ] {

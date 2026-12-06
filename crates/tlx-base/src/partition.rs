@@ -1096,12 +1096,64 @@ impl Partition {
 
 /// Fill `dst` (`dst.len() >= fg.total_keys()`) with the identity image table
 /// (`dst[off + k] = k` for each factor `g`).
-pub fn fill_identity_img(fg: &impl FactorLayout, dst: &mut [u16]) {
+pub fn fill_identity_img(fg: &(impl FactorLayout + ?Sized), dst: &mut [u16]) {
     for g in 0..fg.num_factors() {
         let (off, len) = fg.factor_range(g);
         for i in 0..len {
             dst[off + i] = i as u16;
         }
+    }
+}
+
+/// Advance `a` in place to its next lexicographical permutation, returning
+/// `false` if `a` is already the lexicographically largest permutation.
+pub fn next_lex_perm(a: &mut [u16]) -> bool {
+    let n = a.len();
+    if n < 2 {
+        return false;
+    }
+    let mut i = n - 2;
+    while a[i] >= a[i + 1] {
+        if i == 0 {
+            return false;
+        }
+        i -= 1;
+    }
+    let mut j = n - 1;
+    while a[j] <= a[i] {
+        j -= 1;
+    }
+    a.swap(i, j);
+    a[i + 1..].reverse();
+    true
+}
+
+/// Visit every non-identity flat factor permutation image of `fg` in exact
+/// mixed-radix lexicographical order (factor `0` advancing fastest, matching
+/// mixed-radix Lehmer ranking).
+pub fn for_each_non_identity_factor_img(fg: &(impl FactorLayout + ?Sized), mut visit: impl FnMut(&[u16])) {
+    let nf = fg.num_factors();
+    if nf == 0 {
+        return;
+    }
+    let mut cur = vec![0u16; fg.total_keys()];
+    fill_identity_img(fg, &mut cur);
+    loop {
+        let mut advanced = false;
+        for g in 0..nf {
+            let (off, len) = fg.factor_range(g);
+            if next_lex_perm(&mut cur[off..off + len]) {
+                advanced = true;
+                break;
+            }
+            for (i, slot) in cur[off..off + len].iter_mut().enumerate() {
+                *slot = i as u16;
+            }
+        }
+        if !advanced {
+            break;
+        }
+        visit(&cur);
     }
 }
 

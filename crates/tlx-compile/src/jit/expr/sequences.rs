@@ -33,6 +33,10 @@ impl Gen<'_, '_, '_> {
                         let v = self.load_slot_bits(b, bits, sl);
                         self.materialize(&[Known::Val(v)])
                     }
+                    SlotLayout::SubWord { bits, total } => {
+                        let v = self.load_slot_subword(b, bits, total, sl);
+                        self.materialize(&[Known::Val(v)])
+                    }
                 }
             }
             ExprKind::ExceptAt { base, loc, value } => {
@@ -102,6 +106,10 @@ impl Gen<'_, '_, '_> {
                     SlotLayout::Bits(bits) => {
                         let val = self.load(v, 0);
                         self.store_slot_bits(bp, bits, sl, val);
+                    }
+                    SlotLayout::SubWord { bits, total } => {
+                        let val = self.load(v, 0);
+                        self.store_slot_subword(bp, bits, total, sl, val);
                     }
                 }
                 self.b.ins().jump(after, &[]);
@@ -177,6 +185,7 @@ impl Gen<'_, '_, '_> {
                         let bp = self.addr(buf);
                         self.store(lv, bp, 0);
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
                 self.addr(buf)
             }
@@ -314,6 +323,7 @@ impl Gen<'_, '_, '_> {
                             let val = g.load(x, 0);
                             g.store_slot_bits(p, bits, len, val);
                         }
+                        SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                     }
                     let l1 = g.b.ins().iadd_imm(len, 1);
                     g.store(l1, bp, 0);
@@ -338,6 +348,7 @@ impl Gen<'_, '_, '_> {
                         let v = self.load_slot_bits(p, bits, i1);
                         self.materialize(&[Known::Val(v)])
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
             }
             ExprKind::SeqTail { base, slot } => {
@@ -377,6 +388,7 @@ impl Gen<'_, '_, '_> {
                         self.store(l1, bp, 0);
                         bp
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
             }
             ExprKind::SeqSub { base, lo, hi, slot } => {
@@ -419,6 +431,7 @@ impl Gen<'_, '_, '_> {
                             Ok(())
                         })?;
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
                 let bp = self.addr(buf);
                 self.store(cnt, bp, 0);
@@ -456,6 +469,7 @@ impl Gen<'_, '_, '_> {
                             Ok(())
                         })?;
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
                 let bp = self.addr(buf);
                 self.store(l, bp, 0);
@@ -481,6 +495,7 @@ impl Gen<'_, '_, '_> {
                         let val = self.load(v, 0);
                         self.store_slot_bits(d0, bits, len, val);
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
                 let l1 = self.b.ins().iadd_imm(len, 1);
                 self.store(l1, bp, 0);

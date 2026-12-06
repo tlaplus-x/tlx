@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 mod order;
 mod static_order;
 mod transcode;
+mod validate;
 
 pub use static_order::{atom_all_comparable, cmp_static_union_arms_shape, union_arm_tlc_ranks};
 pub use transcode::{transcode, transcode_unchecked, LayoutTranscoder, NodeTranscoder};
@@ -208,7 +209,7 @@ impl LayoutNode {
                 (words, Kind::Set { elem, max_card: *max_card, bitset, rank })
             }
             Shape::Fcn { dom, range: range_shape, witness, key_variants } => {
-                let slot = SlotLayout::of(range_shape);
+                let slot = SlotLayout::of_fixed(range_shape, dom.len());
                 let range = Box::new(LayoutNode::new_impl::<WITH_ORDER>(range_shape));
                 (
                     slot.array_words(dom.len()) + witness.extra_words() + key_variants.len(),
@@ -779,20 +780,6 @@ impl LayoutNode {
         }
     }
 
-    #[inline]
-    fn validate_scalar_raw(&self, raw: u64) -> Result<(), String> {
-        match &self.kind {
-            Kind::Never => Err("no value has shape Never".into()),
-            Kind::Bool if raw <= 1 => Ok(()),
-            Kind::Bool => Err("invalid Bool encoding".into()),
-            Kind::Int { lo, hi } if lo <= hi && (raw as u128) <= (*hi as i128 - *lo as i128) as u128 => Ok(()),
-            Kind::Int { .. } => Err("Int encoding out of range".into()),
-            Kind::Atom(u) if raw < u.len() as u64 => Ok(()),
-            Kind::Atom(_) => Err("Atom encoding out of range".into()),
-            _ => Err("non-scalar in packed bitfield".into()),
-        }
-    }
-
     /// Decode raw words, validating every active Dyn handle first.
     /// Panics for an invalid encoding; no invalid symbol can be constructed.
     pub fn decode(&self, words: &[u64]) -> Value {
@@ -810,218 +797,6 @@ impl LayoutNode {
         // SAFETY: validation checks all active Dyn payloads and synchronizes
         // with their writers; other reads use checked Rust indexing.
         unsafe { self.decode_unchecked_oneshot(words) }
-    }
-
-    /// Validate the word layout, scalar ranges, bitfield padding and every
-    /// active dynamic handle. Word-aligned inactive sequence/map slots are not
-    /// values and need not contain valid handles, whereas unused bits in
-    /// sub-word packed words must be zero.
-    pub fn validate_words(&self, words: &[u64]) -> Result<(), String> {
-        self.validate_words_impl::<false>(words)
-    }
-
-    /// Strict canonical validation for untrusted external/checkpoint states:
-    /// runs all checks of [`Self::validate_words`] and additionally requires
-    /// zero words in all inactive word-aligned sequence/set/union tails and
-    /// absent map slots.
-    pub fn validate_canonical_words(&self, words: &[u64]) -> Result<(), String> {
-        self.validate_words_impl::<true>(words)
-    }
-
-    fn validate_words_impl<const STRICT: bool>(&self, words: &[u64]) -> Result<(), String> {
-        let words = words.get(..self.words).ok_or("short encoded value")?;
-        match &self.kind {
-            Kind::Never => return Err("no value has shape Never".into()),
-            Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => self.validate_scalar_raw(words[0])?,
-            Kind::Dyn => {
-                dynval::try_lookup(words[0]).ok_or("invalid Dyn handle")?;
-            }
-            Kind::Ref(store) => {
-                if !store.is_valid(words[0]) {
-                    return Err("invalid value store handle".into());
-                }
-            }
-            Kind::Set { max_card, bitset: Some(n), .. } => {
-                let rem = (*n % 64) as u32;
-                if rem != 0 && (words[self.words - 1] >> rem) != 0 {
-                    return Err("non-zero padding bits in bitset".into());
-                }
-                let ones: usize = words.iter().map(|w| w.count_ones() as usize).sum();
-                if ones > *max_card {
-                    return Err("set cardinality exceeds max_card".into());
-                }
-            }
-            Kind::Set { elem, max_card, bitset: None, .. } => {
-                let n = usize::try_from(words[0]).map_err(|_| "invalid set length")?;
-                if n > *max_card {
-                    return Err("invalid set length".into());
-                }
-                for i in 0..n {
-                    elem.validate_words_impl::<STRICT>(&words[1 + i * elem.words..])?;
-                }
-                if STRICT && words[1 + n * elem.words..].iter().any(|&w| w != 0) {
-                    return Err("non-zero inactive set tail words".into());
-                }
-            }
-            Kind::Seq { elem, max_len, slot, .. } => {
-                let n = usize::try_from(words[0]).map_err(|_| "invalid sequence length")?;
-                if n > *max_len {
-                    return Err("invalid sequence length".into());
-                }
-                match *slot {
-                    SlotLayout::Words(ew) => {
-                        for i in 0..n {
-                            elem.validate_words_impl::<STRICT>(&words[1 + i * ew..])?;
-                        }
-                        if STRICT && words[1 + n * ew..].iter().any(|&w| w != 0) {
-                            return Err("non-zero inactive sequence tail words".into());
-                        }
-                    }
-                    SlotLayout::Bits(b) => {
-                        let data = &words[1..];
-                        for (w, &word) in data.iter().enumerate() {
-                            if (word & !SlotLayout::word_active_mask(b, n, w)) != 0 {
-                                return Err("non-zero padding bits in packed sequence".into());
-                            }
-                        }
-                        for i in 0..n {
-                            elem.validate_scalar_raw(SlotLayout::extract(b, data, i))?;
-                        }
-                    }
-                }
-            }
-            Kind::Fcn { dom, range, slot, witness, key_variants } => {
-                let payload_words = slot.array_words(dom.len());
-                match *slot {
-                    SlotLayout::Words(rw) => {
-                        for i in 0..dom.len() {
-                            range.validate_words_impl::<STRICT>(&words[i * rw..])?;
-                        }
-                    }
-                    SlotLayout::Bits(b) => {
-                        for (w, &word) in words[..payload_words].iter().enumerate() {
-                            if (word & !SlotLayout::word_active_mask(b, dom.len(), w)) != 0 {
-                                return Err("non-zero padding bits in packed function".into());
-                            }
-                        }
-                        for i in 0..dom.len() {
-                            range.validate_scalar_raw(SlotLayout::extract(b, &words[..payload_words], i))?;
-                        }
-                    }
-                }
-                if *witness == FcnWitness::Dynamic && words[payload_words] > 1 {
-                    return Err("invalid function witness".into());
-                }
-                let kv_base = payload_words + witness.extra_words();
-                for (kv_slot, (_, variants)) in key_variants.iter().enumerate() {
-                    if words[kv_base + kv_slot] >= variants.len() as u64 {
-                        return Err("invalid function key variant".into());
-                    }
-                }
-            }
-            Kind::Map { key, range, max_card, layout, witness } => match layout {
-                MapLayout::Dense { universe, dims } => {
-                    let rem = (*universe % 64) as u32;
-                    if rem != 0 && dims.bitset_words > 0 && (words[dims.bitset_words - 1] >> rem) != 0 {
-                        return Err("non-zero padding bits in map domain".into());
-                    }
-                    let ones: usize = words[..dims.bitset_words].iter().map(|w| w.count_ones() as usize).sum();
-                    if ones > *max_card {
-                        return Err("map cardinality exceeds max_card".into());
-                    }
-                    match dims.slot {
-                        SlotLayout::Words(rw) => {
-                            for r in 0..*universe as usize {
-                                let start = dims.bitset_words + r * rw;
-                                if words[r / 64] >> (r % 64) & 1 != 0 {
-                                    range.validate_words_impl::<STRICT>(&words[start..])?;
-                                } else if STRICT && words[start..start + rw].iter().any(|&w| w != 0) {
-                                    return Err("non-zero absent map slot words".into());
-                                }
-                            }
-                        }
-                        SlotLayout::Bits(b) => {
-                            let data = &words[dims.bitset_words..dims.words()];
-                            let mut active_masks = vec![0u64; data.len()];
-                            for r in 0..*universe as usize {
-                                if words[r / 64] >> (r % 64) & 1 != 0 {
-                                    let (w, shift) = SlotLayout::bit_pos(b, r);
-                                    active_masks[w] |= crate::layout::bit_mask(b) << shift;
-                                    range.validate_scalar_raw(SlotLayout::extract(b, data, r))?;
-                                }
-                            }
-                            for (&word, &mask) in data.iter().zip(active_masks.iter()) {
-                                if (word & !mask) != 0 {
-                                    return Err("non-zero padding or absent-slot bits in packed map".into());
-                                }
-                            }
-                        }
-                    }
-                    if *witness == FcnWitness::Dynamic && words[dims.words()] > 1 {
-                        return Err("invalid function witness".into());
-                    }
-                }
-                MapLayout::Sorted { dims } => {
-                    let n = usize::try_from(words[0]).map_err(|_| "invalid map length")?;
-                    if n > *max_card {
-                        return Err("invalid map length".into());
-                    }
-                    let kw = dims.key_words;
-                    for i in 0..n {
-                        let ko = dims.key_offset(i);
-                        key.validate_words_impl::<STRICT>(&words[ko..])?;
-                        if i > 0 {
-                            let prev = dims.key_offset(i - 1);
-                            if words[prev..prev + kw] >= words[ko..ko + kw] {
-                                return Err("unsorted or duplicate sorted-map keys".into());
-                            }
-                        }
-                        range.validate_words_impl::<STRICT>(&words[dims.val_offset(i)..])?;
-                    }
-                    if STRICT && words[1 + n * dims.entry_words()..dims.words()].iter().any(|&w| w != 0) {
-                        return Err("non-zero inactive map tail words".into());
-                    }
-                    if *witness == FcnWitness::Dynamic && words[dims.words()] > 1 {
-                        return Err("invalid function witness".into());
-                    }
-                }
-            },
-            Kind::Record { fields, bit_words } => {
-                for &(w, mask) in bit_words.iter() {
-                    if (words[w] & !mask) != 0 {
-                        return Err("non-zero padding bits in packed record".into());
-                    }
-                }
-                for (_, n, loc) in fields.iter() {
-                    match *loc {
-                        FieldLoc::Words(o) => n.validate_words_impl::<STRICT>(&words[o..])?,
-                        FieldLoc::Bits(pos) => n.validate_scalar_raw(pos.extract(words))?,
-                    }
-                }
-            }
-            Kind::Tuple { elems, bit_words } => {
-                for &(w, mask) in bit_words.iter() {
-                    if (words[w] & !mask) != 0 {
-                        return Err("non-zero padding bits in packed tuple".into());
-                    }
-                }
-                for (n, loc) in elems.iter() {
-                    match *loc {
-                        FieldLoc::Words(o) => n.validate_words_impl::<STRICT>(&words[o..])?,
-                        FieldLoc::Bits(pos) => n.validate_scalar_raw(pos.extract(words))?,
-                    }
-                }
-            }
-            Kind::Union { arms, .. } => {
-                let i = usize::try_from(words[0]).map_err(|_| "invalid union tag")?;
-                let arm = arms.get(i).ok_or("invalid union tag")?;
-                arm.validate_words_impl::<STRICT>(&words[1..1 + arm.words])?;
-                if STRICT && words[1 + arm.words..].iter().any(|&w| w != 0) {
-                    return Err("non-zero union padding words".into());
-                }
-            }
-        }
-        Ok(())
     }
 
     #[inline]

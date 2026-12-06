@@ -29,6 +29,7 @@ impl Gen<'_, '_, '_> {
                         let v = self.load_slot_bits(p, bits, r);
                         self.materialize(&[Known::Val(v)])
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                 }
             }
             ExprKind::MapPut { base, rank, value, plan } => self.map_put(e.ty, base, rank, value, plan)?,
@@ -70,6 +71,7 @@ impl Gen<'_, '_, '_> {
                             let val = g.load(v, 0);
                             g.store_slot_bits(p, bits, r, val);
                         }
+                        SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                     }
                     Ok(())
                 })?;
@@ -101,6 +103,7 @@ impl Gen<'_, '_, '_> {
                             let val = g.load_slot_bits(sp, bits, r);
                             g.store_slot_bits(dp, bits, r, val);
                         }
+                        SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                     }
                     Ok(())
                 })?;
@@ -151,6 +154,7 @@ impl Gen<'_, '_, '_> {
                 let val = self.load(v, 0);
                 self.store_slot_bits(p, bits, r, val);
             }
+            SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
         }
         if let Some(wv) = plan.insert_witness {
             let wval = self.iconst(wv as i64);
@@ -231,6 +235,7 @@ impl Gen<'_, '_, '_> {
                 let z = self.iconst(0);
                 self.store_slot_bits(p, bits, r, z);
             }
+            SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
         }
         self.b.ins().jump(after, &[]);
         self.switch(after);

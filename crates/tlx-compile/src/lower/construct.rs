@@ -396,7 +396,11 @@ impl Lowerer<'_> {
                 let n = es.len() as i64;
                 let (x, bind) = self.share(x.clone());
                 let len = Expr::new(Ty::Int, ExprKind::SeqLen(x.clone()));
-                let payload = Expr::new(Ty::Enc(sid), ExprKind::Slice { base: x, loc: FieldLoc::Words(1) });
+                let loc = match SlotLayout::of_fixed(elem, es.len()) {
+                    SlotLayout::SubWord { total, .. } => FieldLoc::Bits(BitPos::new(1, 64 - total, total)),
+                    SlotLayout::Words(_) | SlotLayout::Bits(_) => FieldLoc::Words(1),
+                };
+                let payload = Expr::new(Ty::Enc(sid), ExprKind::Slice { base: x, loc });
                 let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("sequence of an unexpected length".into()));
                 Some(let_in(bind, Expr::new(Ty::Enc(sid), ExprKind::If(eq(len, int_lit(n)), payload, fail))))
             }
@@ -417,10 +421,21 @@ impl Lowerer<'_> {
                 }
             }
             (Shape::Tuple(es), Shape::Seq { elem, max_len }) if es.iter().all(|e| e == &**elem) && es.len() <= *max_len => {
-                let pad = self.words(sid) as usize - 1 - self.words(from) as usize;
-                let mut parts = vec![self.raw_word(es.len() as u64), x.clone()];
-                parts.extend(self.zero_pad(pad));
-                Some(Expr::new(Ty::Enc(sid), ExprKind::Concat(parts)))
+                match SlotLayout::of_fixed(elem, es.len()) {
+                    SlotLayout::SubWord { total, .. } => Some(Expr::new(
+                        Ty::Enc(sid),
+                        ExprKind::Pack {
+                            locs: vec![FieldLoc::Words(0), FieldLoc::Bits(BitPos::new(1, 64 - total, total))].into(),
+                            parts: vec![self.raw_word(es.len() as u64), x.clone()],
+                        },
+                    )),
+                    SlotLayout::Words(_) | SlotLayout::Bits(_) => {
+                        let pad = self.words(sid) as usize - 1 - self.words(from) as usize;
+                        let mut parts = vec![self.raw_word(es.len() as u64), x.clone()];
+                        parts.extend(self.zero_pad(pad));
+                        Some(Expr::new(Ty::Enc(sid), ExprKind::Concat(parts)))
+                    }
+                }
             }
             // Other element shapes (e.g. a sequence of `0..6` into a tuple
             // of `1..4`): through the tuple of the source's (or
@@ -710,6 +725,7 @@ impl Lowerer<'_> {
                 }
                 Some(Expr::new(Ty::Enc(sid), ExprKind::Pack { locs: locs.into(), parts }))
             }
+            SlotLayout::SubWord { .. } => unreachable!("SlotLayout::of never returns SubWord"),
         }
     }
 

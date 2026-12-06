@@ -44,6 +44,7 @@ mod set_family;
 mod set_ranking_order_union;
 mod set_space_and_subset_fold;
 mod structural_member;
+mod subword_composites_and_small_sym;
 mod union_construction;
 mod union_of_ranges;
 mod union_record_except_lowering;
@@ -93,6 +94,7 @@ fn all_test_files_registered() {
         "set_ranking_order_union",
         "set_space_and_subset_fold",
         "structural_member",
+        "subword_composites_and_small_sym",
         "union_construction",
         "union_of_ranges",
         "union_record_except_lowering",
