@@ -495,6 +495,7 @@ impl<'c, S> Queue<'c, S> {
     /// writing new blocks after them).
     pub(crate) fn blocks<'w>(&self, w: &'w mut Writer<S>) -> &'w [Block<S>] {
         w.close_objects();
+        w.close_flat();
         w.close_block();
         w.freeze(self);
         &w.blocks

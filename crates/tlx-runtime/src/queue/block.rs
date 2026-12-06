@@ -104,6 +104,16 @@ pub(crate) enum Block<S> {
     Objects {
         tasks: Vec<Task<S>>,
     },
+    /// Contiguous flat array of encoded states of width `width` words, all at
+    /// `depth`, with parallel `logs` and `fps`. Avoids per-state heap
+    /// allocations and allows direct C batch reading/writing.
+    Flat {
+        words: Vec<u64>,
+        logs: Vec<u64>,
+        fps: Vec<u64>,
+        width: usize,
+        depth: u32,
+    },
     /// Bytes `start..end` of `seg`: `n` records of `kind`.
     Encoded {
         seg: Arc<Seg>,
@@ -119,6 +129,7 @@ impl<S> Block<S> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Block::Objects { tasks, .. } => tasks.len(),
+            Block::Flat { logs, .. } => logs.len(),
             Block::Encoded { n, .. } => *n as usize,
         }
     }
@@ -127,13 +138,14 @@ impl<S> Block<S> {
     pub(crate) fn depth(&self) -> u32 {
         match self {
             Block::Objects { tasks, .. } => tasks.first().map_or(0, |t| t.depth),
+            Block::Flat { depth, .. } => *depth,
             Block::Encoded { depth, .. } => *depth,
         }
     }
 
     /// Whether the states are encoded.
     pub(crate) fn encoded(&self) -> bool {
-        matches!(self, Block::Encoded { .. })
+        matches!(self, Block::Encoded { .. } | Block::Flat { .. })
     }
 
     /// Another handle on the records of an encoded block (sharing its
@@ -141,6 +153,9 @@ impl<S> Block<S> {
     pub(crate) fn share(&self) -> Option<Block<S>> {
         match self {
             Block::Objects { .. } => None,
+            Block::Flat { words, logs, fps, width, depth } => {
+                Some(Block::Flat { words: words.clone(), logs: logs.clone(), fps: fps.clone(), width: *width, depth: *depth })
+            }
             Block::Encoded { seg, start, end, n, kind, depth } => {
                 Some(Block::Encoded { seg: seg.clone(), start: *start, end: *end, n: *n, kind: *kind, depth: *depth })
             }
@@ -151,7 +166,7 @@ impl<S> Block<S> {
     pub(crate) fn into_tasks(self) -> Vec<Task<S>> {
         match self {
             Block::Objects { tasks, .. } => tasks,
-            Block::Encoded { .. } => Vec::new(),
+            Block::Flat { .. } | Block::Encoded { .. } => Vec::new(),
         }
     }
 
@@ -164,6 +179,7 @@ impl<S> Block<S> {
                     tasks.into_iter().map(|t| Ok(Task { state: f(t.state)?, log: t.log, depth: t.depth })).collect::<Result<_, E>>()?;
                 Block::Objects { tasks }
             }
+            Block::Flat { words, logs, fps, width, depth } => Block::Flat { words, logs, fps, width, depth },
             Block::Encoded { seg, start, end, n, kind, depth } => Block::Encoded { seg, start, end, n, kind, depth },
         })
     }
@@ -180,6 +196,15 @@ impl<S> Block<S> {
         prev: &mut XorPrev,
         mut f: impl FnMut(u64, u64, &[u64]) -> Result<(), E>,
     ) -> Result<Result<(), E>, IoError> {
+        if let Block::Flat { words, logs, fps, width, .. } = self {
+            for (i, (&log, &fp)) in logs.iter().zip(fps.iter()).enumerate() {
+                let w = if *width == 0 { &[][..] } else { &words[i * *width..(i + 1) * *width] };
+                if let Err(e) = f(log, fp, w) {
+                    return Ok(Err(e));
+                }
+            }
+            return Ok(Ok(()));
+        }
         let Block::Encoded { seg, start, n, kind, .. } = self else { return Ok(Ok(())) };
         if !cache.seg.as_ref().is_some_and(|c| Arc::ptr_eq(c, seg)) {
             cache.bytes = None;
@@ -248,6 +273,15 @@ impl<S> Block<S> {
                 }
                 Ok(())
             }
+            Block::Flat { words, logs, width, .. } => {
+                let total = logs.len();
+                let skip = total.saturating_sub(left);
+                for i in skip..total {
+                    let w = if *width == 0 { &[][..] } else { &words[i * *width..(i + 1) * *width] };
+                    visit(StateRef::Words(w));
+                }
+                Ok(())
+            }
             Block::Encoded { seg, start, n, kind, .. } => {
                 let total = *n as usize;
                 let skip = total.saturating_sub(left);
@@ -289,7 +323,7 @@ impl<S> Block<S> {
     /// The segment of an encoded block.
     pub(super) fn seg(&self) -> Option<&Arc<Seg>> {
         match self {
-            Block::Objects { .. } => None,
+            Block::Objects { .. } | Block::Flat { .. } => None,
             Block::Encoded { seg, .. } => Some(seg),
         }
     }
@@ -307,6 +341,16 @@ impl<S> Block<S> {
             Block::Objects { mut tasks } => {
                 let last = tasks.split_off(tasks.len() - k);
                 (Block::Objects { tasks }, Block::Objects { tasks: last })
+            }
+            Block::Flat { mut words, mut logs, mut fps, width, depth } => {
+                let split = logs.len() - k;
+                let last_words = if width == 0 { Vec::new() } else { words.split_off(split * width) };
+                let last_logs = logs.split_off(split);
+                let last_fps = fps.split_off(split);
+                (
+                    Block::Flat { words, logs, fps, width, depth },
+                    Block::Flat { words: last_words, logs: last_logs, fps: last_fps, width, depth },
+                )
             }
             Block::Encoded { seg, start, end, n, kind, depth } => {
                 let size = (end - start) / n;

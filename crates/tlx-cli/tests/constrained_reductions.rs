@@ -175,6 +175,8 @@ fn check_tier_execution(tier: &str, run: &tlx_testkit::cli::Run, stats_path: &Pa
     let Some(phases) = root.get("phases").and_then(Value::as_object) else {
         return Err("missing `phases` object in stats JSON".into());
     };
+    let has_opt_c =
+        phases.keys().any(|k| k.starts_with("native -O") && !k.starts_with("native -O0") && k.ends_with(" ready at (since start)"));
     match tier {
         "interpreter" => {
             if run.stdout.contains("compile:") {
@@ -189,10 +191,7 @@ fn check_tier_execution(tier: &str, run: &tlx_testkit::cli::Run, stats_path: &Pa
             Ok(())
         }
         "compiled IR" => {
-            if run.stdout.contains("native code")
-                || phases.contains_key("JIT code bytes")
-                || phases.contains_key("native -O2 ready at (since start)")
-            {
+            if run.stdout.contains("native code") || phases.contains_key("JIT code bytes") || has_opt_c {
                 return Err("unexpected native phase in compiled IR tier".into());
             }
             check_compiled_rows(&root, false)
@@ -204,8 +203,8 @@ fn check_tier_execution(tier: &str, run: &tlx_testkit::cli::Run, stats_path: &Pa
             if phases.get("JIT code bytes").and_then(Value::as_u64).is_none_or(|n| n == 0) {
                 return Err("missing positive `JIT code bytes` in JIT phases".into());
             }
-            if phases.contains_key("native -O2 ready at (since start)") {
-                return Err("unexpected C `-O2` load in JIT tier".into());
+            if has_opt_c {
+                return Err("unexpected C optimized load in JIT tier".into());
             }
             check_compiled_rows(&root, true)
         }
@@ -216,8 +215,8 @@ fn check_tier_execution(tier: &str, run: &tlx_testkit::cli::Run, stats_path: &Pa
             if run.stdout.contains("native code (JIT) ready") || phases.contains_key("JIT code bytes") {
                 return Err("unexpected JIT execution in C backend tier".into());
             }
-            if !phases.contains_key("native -O2 ready at (since start)") {
-                return Err("missing `native -O2 ready at (since start)` in C phases".into());
+            if !has_opt_c {
+                return Err("missing `native -O* ready at (since start)` in C phases".into());
             }
             check_compiled_rows(&root, true)
         }

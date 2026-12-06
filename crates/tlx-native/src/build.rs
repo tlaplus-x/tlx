@@ -1,10 +1,13 @@
 //! Compile generated C into a shared library, cached by content hash.
 
+use std::collections::HashMap;
 use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 /// How often `Build::wait_or_cancel` checks whether the build finished (a C
@@ -26,7 +29,8 @@ const SANITIZER_CFLAGS: &str = "-O1 -g -fsanitize=address,undefined";
 pub struct BuildOptions {
     /// Compiler executable (default: `$CC` or `cc`).
     pub cc: String,
-    /// Optimization flags (default `-O2`).
+    /// Optimization flags (default `-O3 -march=native` on x86_64 or
+    /// `-O3 -mcpu=native` on aarch64 when supported by `cc`, else `-O3`).
     pub opt: String,
     /// Debug build with sanitizers (default: whether `$TLX_CC_SANITIZE` is
     /// set). The host process must then load the sanitizer runtimes, e.g.
@@ -43,7 +47,61 @@ impl Default for BuildOptions {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
             home.join(".cache").join("tlx")
         });
-        BuildOptions { cc: env.string_or_default("CC"), opt: "-O2".into(), debug: env.flag("TLX_CC_SANITIZE"), cache_dir }
+        let cc = env.string_or_default("CC");
+        let debug = env.flag("TLX_CC_SANITIZE");
+        let opt = if debug { "-O3".into() } else { default_opt_flags(&cc) };
+        BuildOptions { cc, opt, debug, cache_dir }
+    }
+}
+
+/// Probe `cc` once per process for native target tuning flags (`-O3 -march=native`
+/// on x86_64, `-O3 -mcpu=native` on aarch64), falling back to `-O3`.
+fn default_opt_flags(cc: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(flags) = guard.get(cc) {
+            return flags.clone();
+        }
+    }
+    let flags = probe_opt_flags(cc);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cc.to_string(), flags.clone());
+    }
+    flags
+}
+
+fn probe_opt_flags(cc: &str) -> String {
+    let candidate = if cfg!(target_arch = "x86_64") {
+        "-O3 -march=native"
+    } else if cfg!(target_arch = "aarch64") {
+        "-O3 -mcpu=native"
+    } else {
+        return "-O3".into();
+    };
+    if !compiler_available(cc) {
+        return "-O3".into();
+    }
+    let mut cmd = Command::new(cc);
+    without_sanitizer_preload(&mut cmd);
+    cmd.args(candidate.split_whitespace())
+        .args(["-std=c11", "-fPIC", "-S", "-x", "c", "-", "-o", "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let ok = cmd
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"int tlx_probe(void) { return 0; }\n");
+            }
+            child.wait()
+        })
+        .is_ok_and(|s| s.success());
+    if ok {
+        candidate.into()
+    } else {
+        "-O3".into()
     }
 }
 

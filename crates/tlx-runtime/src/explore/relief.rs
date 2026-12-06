@@ -295,8 +295,14 @@ impl<M: Model> Shared<'_, M> {
         }
         if used <= total {
             b.reset_cache_yield();
-            // (Some slack before compressing, and spilling, no more.)
-            if used < total / 8 * 7 && self.opts.spill.mode() != SpillMode::Always {
+            // Proactively XOR-compress new frontier blocks once usage passes
+            // 75% of the budget so wide levels do not accumulate unspillable
+            // uncompressed blocks before reaching 100%, with 50% hysteresis.
+            if used >= total / 4 * 3 {
+                if !self.frontier.squeezed() {
+                    self.frontier.squeeze(true);
+                }
+            } else if used < total / 2 && self.opts.spill.mode() != SpillMode::Always {
                 if self.frontier.squeezed() {
                     self.frontier.squeeze(false);
                     self.frontier.spill_queue(false);
@@ -336,22 +342,20 @@ impl<M: Model> Shared<'_, M> {
         } else {
             b.reach(if self.live_atoms.is_some() { Stage::LiveEdges } else { Stage::TraceLog });
         }
-        // Stage 4: the queue's new blocks are compressed, and the
-        // representatives' candidates (VIEW/SYMMETRY) go to disk; if that is
-        // not enough (the next period), the queue's segments go to disk.
+        // Stage 4: compress new blocks, spill representatives' candidates
+        // (VIEW/SYMMETRY) and spill queue segments to disk together so wide
+        // levels cannot overshoot -maxmem across multiple monitor ticks.
         b.reach(Stage::Frontier);
         if let Some(o) = &self.order {
             o.shrink();
         }
-        if self.spill_candidates() {
-            return;
-        }
+        let started_cands = self.spill_candidates();
         if !self.frontier.squeezed() {
             self.frontier.squeeze(true);
-            return;
         }
         let already_spilling = self.frontier.queue_spilling();
-        if self.spill_frontier() && !already_spilling {
+        let started_frontier = self.spill_frontier() && !already_spilling;
+        if started_cands || started_frontier {
             return;
         }
         // Every stage is reached: what is left over budget the components

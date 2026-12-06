@@ -31,6 +31,11 @@ pub(crate) struct Writer<S> {
     len: usize,
     /// The open block of objects.
     tasks: Vec<Task<S>>,
+    /// The open flat block (contiguous encoded words when uncompressed with a codec).
+    flat_words: Vec<u64>,
+    flat_logs: Vec<u64>,
+    flat_fps: Vec<u64>,
+    flat_depth: u32,
     /// The open segment, its finished blocks and its open block.
     seg: Vec<u8>,
     seg_blocks: Vec<Open>,
@@ -52,6 +57,10 @@ impl<S> Writer<S> {
             blocks: Vec::new(),
             len: 0,
             tasks: Vec::new(),
+            flat_words: Vec::new(),
+            flat_logs: Vec::new(),
+            flat_fps: Vec::new(),
+            flat_depth: 0,
             seg: Vec::new(),
             seg_blocks: Vec::new(),
             open: None,
@@ -81,6 +90,7 @@ impl<S> Writer<S> {
         self.len += 1;
         match q.codec {
             Some(codec) if self.encode_next(q, t.depth) => self.push_encoded(q, codec, &t),
+            Some(codec) if q.cfg.kinds == BlockKinds::Auto => self.push_flat(q, codec, &t),
             _ => self.push_object(q, t),
         }
     }
@@ -106,6 +116,7 @@ impl<S> Writer<S> {
     /// Append the finished block `b` (after the states written so far).
     pub(super) fn append(&mut self, q: &Queue<'_, S>, b: Block<S>) {
         self.close_objects();
+        self.close_flat();
         self.close_block();
         self.freeze(q);
         self.len += b.len();
@@ -120,6 +131,10 @@ impl<S> Writer<S> {
             if (o.n as usize) < BLOCK && o.depth == depth {
                 return true;
             }
+        } else if !self.flat_logs.is_empty() {
+            if self.flat_logs.len() < BLOCK && self.flat_depth == depth {
+                return false;
+            }
         } else if let Some(l) = self.tasks.last() {
             if self.tasks.len() < BLOCK && l.depth == depth {
                 return false;
@@ -128,11 +143,57 @@ impl<S> Writer<S> {
         match q.cfg.kinds {
             BlockKinds::Raw | BlockKinds::Xor => true,
             BlockKinds::Objects => false,
-            BlockKinds::Auto => q.squeeze.load(Ordering::Relaxed),
+            BlockKinds::Auto => q.squeeze.load(Ordering::Relaxed) || q.words >= 64,
+        }
+    }
+
+    fn push_flat(&mut self, q: &Queue<'_, S>, codec: &dyn StateCodec<S>, t: &Task<S>) {
+        self.close_objects();
+        if self.open.is_some() || !self.seg_blocks.is_empty() {
+            self.close_block();
+            self.freeze(q);
+        }
+        if self.flat_logs.len() == BLOCK || (!self.flat_logs.is_empty() && self.flat_depth != t.depth) {
+            self.close_flat();
+        }
+        let w = self.prev.words.len();
+        if self.flat_logs.is_empty() {
+            self.flat_depth = t.depth;
+            if self.flat_logs.capacity() == 0 {
+                let init = BLOCK.min(16);
+                self.flat_logs.reserve(init);
+                self.flat_fps.reserve(init);
+                if w > 0 {
+                    self.flat_words.reserve(init * w);
+                }
+            }
+        }
+        let off = self.flat_words.len();
+        if w > 0 {
+            self.flat_words.resize(off + w, 0);
+        }
+        let fp = codec.encode(&t.state, &mut self.flat_words[off..off + w]);
+        self.flat_logs.push(t.log);
+        self.flat_fps.push(fp);
+    }
+
+    pub(super) fn close_flat(&mut self) {
+        if !self.flat_logs.is_empty() {
+            let mut words = std::mem::take(&mut self.flat_words);
+            let mut logs = std::mem::take(&mut self.flat_logs);
+            let mut fps = std::mem::take(&mut self.flat_fps);
+            if logs.len() * 2 < logs.capacity() {
+                words.shrink_to_fit();
+                logs.shrink_to_fit();
+                fps.shrink_to_fit();
+            }
+            let width = self.prev.words.len();
+            self.blocks.push(Block::Flat { words, logs, fps, width, depth: self.flat_depth });
         }
     }
 
     fn push_object(&mut self, q: &Queue<'_, S>, t: Task<S>) {
+        self.close_flat();
         if self.open.is_some() || !self.seg_blocks.is_empty() {
             // (The encoded blocks come first.)
             self.close_block();
@@ -176,8 +237,9 @@ impl<S> Writer<S> {
     /// (opening one of kind `new` if needed, and a segment): the kind of
     /// the open block.
     fn begin_record(&mut self, q: &Queue<'_, S>, new: Kind, depth: u32) -> Kind {
-        // (The objects come first.)
+        // (The objects / flat blocks come first.)
         self.close_objects();
+        self.close_flat();
         if self.open.as_ref().is_some_and(|o| o.n as usize == BLOCK || o.depth != depth) {
             self.close_block();
         }
@@ -239,6 +301,7 @@ impl<S> Writer<S> {
     /// Take all blocks written (closing the open ones).
     pub(crate) fn take(&mut self, q: &Queue<'_, S>) -> Vec<Block<S>> {
         self.close_objects();
+        self.close_flat();
         self.close_block();
         self.freeze(q);
         self.len = 0;
@@ -261,6 +324,11 @@ impl<S> Writer<S> {
         }
         for t in &self.tasks {
             visit(super::StateRef::Obj(&t.state));
+        }
+        let w = self.prev.words.len();
+        for i in 0..self.flat_logs.len() {
+            let sl = if w == 0 { &[][..] } else { &self.flat_words[i * w..(i + 1) * w] };
+            visit(super::StateRef::Words(sl));
         }
         for o in self.seg_blocks.iter().chain(self.open.iter()) {
             let mut pos = o.start;

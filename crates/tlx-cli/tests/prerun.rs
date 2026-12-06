@@ -281,7 +281,7 @@ fn geometric_headroom_hits_native_cache_across_nearby_prerun_counts() {
         assert_eq!(hit.code, 0, "-workers {workers}:\n{text}");
         assert!(text.contains("641 distinct states found"), "-workers {workers}:\n{text}");
         assert!(
-            text.lines().any(|l| l.contains("C build -O2 cache") && l.contains("hit")),
+            text.lines().any(|l| l.contains("C build -O") && l.contains("cache") && l.contains("hit")),
             "expected C-cache hit for -workers {workers}:\n{text}"
         );
         assert_eq!(cache_slots(), slots, "unexpected new cache slot for -workers {workers}");
