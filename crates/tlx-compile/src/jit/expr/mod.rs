@@ -332,6 +332,9 @@ impl Gen<'_, '_, '_> {
                 if t.ty == Ty::Val && !self.mixing {
                     return no("boxed value");
                 }
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*c.kind {
+                    return self.expr(if *b { t } else { f });
+                }
                 let c = self.bool_expr(c)?;
                 if let Some(k) = self.konst(c) {
                     let (live, dead) = if k != 0 { (t, f) } else { (f, t) };

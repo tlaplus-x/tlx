@@ -53,6 +53,12 @@ impl Gen<'_, '_, '_> {
                 }
             }
             Stmt::Guard { cond, then } => {
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*cond.kind {
+                    if *b {
+                        self.stmt(then)?;
+                    }
+                    return Ok(());
+                }
                 let c = self.bool_expr(cond)?;
                 let (yes, after) = (self.b.create_block(), self.b.create_block());
                 self.brif(c, yes, &[], after, &[]);
@@ -62,6 +68,9 @@ impl Gen<'_, '_, '_> {
                 self.switch(after);
             }
             Stmt::If { cond, then, els } => {
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*cond.kind {
+                    return self.stmt(if *b { then } else { els });
+                }
                 let c = self.bool_expr(cond)?;
                 let (yes, no_, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.brif(c, yes, &[], no_, &[]);

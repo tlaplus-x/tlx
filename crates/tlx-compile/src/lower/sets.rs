@@ -981,6 +981,14 @@ impl Lowerer<'_> {
             return None;
         }
         let s = self.extensional_set_expr(&b.set, &penv, st);
+        if self.bound_is_valid_set(&s)
+            && !self.hir_volatile(&b.set, &penv, 0)
+            && self.total_empty_domain(&s)
+            && self.iter_bound(&s) == Some(0)
+        {
+            let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
+            return Some(self.zero_enc(empty_sid));
+        }
         let (src, ety) = self.typed_iter_in(s, true);
         if !src.is_typed_source() {
             return None;
@@ -1021,6 +1029,13 @@ impl Lowerer<'_> {
             return None;
         }
         let s = self.extensional_set_expr(&b.set, &penv, st);
+        if self.bound_is_valid_set(&s)
+            && !self.hir_volatile(&b.set, &penv, 0)
+            && self.total_empty_domain(&s)
+            && self.iter_bound(&s) == Some(0)
+        {
+            return Some(self.zero_enc(sid));
+        }
         let (src, ety) = self.typed_iter_in(s, true);
         if !src.is_typed_source() {
             return None;
@@ -1052,6 +1067,10 @@ impl Lowerer<'_> {
         const MAX_UNIVERSE: u64 = 256;
         let s = self.expr_with_mode(arg, env, st, mode);
         let s = self.set_operand(s);
+        if self.bound_is_valid_set(&s) && !self.hir_volatile(arg, env, 0) && self.total_empty_domain(&s) && self.iter_bound(&s) == Some(0) {
+            let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
+            return Some(self.zero_enc(empty_sid));
+        }
         let Some(Shape::Set { elem: inner, .. }) = self.shape_of(s.ty).cloned() else { return None };
         let Shape::Set { elem, .. } = &*inner else { return None };
         let n = bitset_universe(elem).filter(|&n| n <= MAX_UNIVERSE)?;
@@ -1212,11 +1231,23 @@ impl Lowerer<'_> {
             return None;
         }
         let s = self.extensional_set_expr(&b.set, env, st);
+        if self.bound_is_valid_set(&s)
+            && !self.hir_volatile(&b.set, env, 0)
+            && self.total_empty_domain(&s)
+            && self.iter_bound(&s) == Some(0)
+        {
+            let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
+            return Some(self.zero_enc(empty_sid));
+        }
         let (src, ety) = self.typed_iter_in(s, true);
         if !src.is_typed_source() {
             return None;
         }
         let bound = self.iter_bound(&src)?;
+        if bound == 0 && !self.hir_volatile(&b.set, env, 0) && self.total_filter_predicate(&src) {
+            let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
+            return Some(self.zero_enc(empty_sid));
+        }
         // TLC's `{e : x \in S}` appends once per iteration, before
         // deduplication, so `-maxSetSize` applies to the domain's size: lower
         // natively only when the iteration cannot exceed it (the shared

@@ -39,6 +39,9 @@ impl Lowerer<'_> {
             return x;
         }
         let r = self.expr(record, env, st);
+        if matches!(&*r.kind, ExprKind::Fail(_)) {
+            return r;
+        }
         let sym = Sym::new(field);
         if self.is_ref(r.ty) {
             return self.ref_op(crate::ir::RefOp::Field(sym), vec![r]);
@@ -325,6 +328,7 @@ impl Lowerer<'_> {
         if applicable.is_empty() {
             return None;
         }
+        let mark = self.frame.snapshot();
         let (fb, bind) = self.share(f.clone());
         let (a, abind) = if applicable.len() > 1 { self.share(a.clone()) } else { (a.clone(), None) };
         let mut results: Vec<(usize, Expr)> = Vec::new();
@@ -334,17 +338,68 @@ impl Lowerer<'_> {
             let r = self.apply_enc(payload, a.clone());
             match &*r.kind {
                 ExprKind::Fail(_) => continue,
-                _ if r.ty == Ty::Val => return None,
+                _ if r.ty == Ty::Val => {
+                    self.frame.restore(mark);
+                    return None;
+                }
                 _ => results.push((i, r)),
             }
         }
         if results.is_empty() {
+            self.frame.restore(mark);
             return None;
         }
         if results.windows(2).any(|w| w[0].1.ty != w[1].1.ty) {
             // Integers of different ranges: unboxed.
-            let ints: Option<Vec<(usize, Expr)>> = results.iter().map(|(i, r)| self.as_int(r.clone()).ok().map(|x| (*i, x))).collect();
-            results = ints?;
+            if let Some(ints) = results.iter().map(|(i, r)| self.as_int(r.clone()).ok().map(|x| (*i, x))).collect::<Option<Vec<_>>>() {
+                results = ints;
+            } else {
+                // Coerce arms with differing encoded shapes (e.g. per-arm Atom
+                // universes in a union of tuples) into their joined shape,
+                // mirroring `union_field_joined`.
+                let mut joined = Shape::Never;
+                for (_, r) in &results {
+                    let s = match r.ty {
+                        Ty::Enc(sid) => self.typing.shape(sid).clone(),
+                        Ty::Bool => Shape::Bool,
+                        Ty::Int | Ty::Val => {
+                            self.frame.restore(mark);
+                            return None;
+                        }
+                    };
+                    joined = joined.join(&s);
+                }
+                if matches!(joined, Shape::Dyn | Shape::Never | Shape::Ref(_))
+                    || has_dyn_or_ref(&joined)
+                    || tlx_layout::layout::words(&joined) > 4096
+                {
+                    self.frame.restore(mark);
+                    return None;
+                }
+                if let Shape::Union(u_arms) = &joined {
+                    for u_arm in u_arms.iter() {
+                        self.sid(u_arm);
+                    }
+                }
+                let tsid = self.sid(&joined);
+                let mut coerced = Vec::with_capacity(results.len());
+                for (i, r) in results {
+                    let value = if r.ty == Ty::Enc(tsid) {
+                        r
+                    } else if let Some(wrapped) = self.union_arm_coerce(&r, tsid) {
+                        wrapped
+                    } else {
+                        let c = self.coerce_enc(r, tsid);
+                        if c.ty != Ty::Enc(tsid) || matches!(&*c.kind, ExprKind::Convert(y) if matches!(y.ty, Ty::Enc(_) | Ty::Val)) {
+                            self.frame.restore(mark);
+                            return None;
+                        }
+                        c
+                    };
+                    coerced.push((i, value));
+                }
+                results = coerced;
+            }
         }
         let ty = results[0].1.ty;
         let tag = self.int_word(fb, 0, arms.len() as i64 - 1);
@@ -531,10 +586,114 @@ impl Lowerer<'_> {
         if !matches!(cur.ty, Ty::Enc(_)) {
             return None;
         }
+        if let Some(widened) = self.except_record_widen(&cur, updates, env, st) {
+            return Some(widened);
+        }
         for (keys, val) in updates {
             cur = self.except_path(cur, keys, val, env, st)?;
         }
         Some(cur)
+    }
+
+    /// `[r EXCEPT !.f1 = v1, ...]` on an encoded `Record` when at least one
+    /// updated field currently has an empty-set shape (`Set { Never, 0 }`)
+    /// from a state variable that stays empty in reachable states, while the
+    /// local update supplies a non-empty set (e.g. a temporary record passed to
+    /// a helper that discards it before storing back into state). Widens that
+    /// field in the result record's shape instead of failing at runtime.
+    fn except_record_widen(&mut self, base: &Expr, updates: &[(Vec<hir::ExceptKey>, hir::Expr)], env: &LEnv, st: &St) -> Option<Expr> {
+        let Some(Shape::Record(fs)) = self.shape_of(base.ty).cloned() else { return None };
+        if updates.is_empty() || !updates.iter().all(|(ks, _)| matches!(ks.as_slice(), [hir::ExceptKey::Field(_)])) {
+            return None;
+        }
+        let has_empty_target = updates.iter().any(|(ks, _)| {
+            let [hir::ExceptKey::Field(f)] = ks.as_slice() else { return false };
+            let sym = Sym::new(f);
+            fs.iter().any(|(n, s)| *n == sym && matches!(s, Shape::Set { elem, max_card: 0 } if elem.cardinality() == Some(0)))
+        });
+        if !has_empty_target {
+            return None;
+        }
+        let fl = FieldLayout::of_shape(&Shape::Record(fs.clone()))?;
+        let mark = self.frame.snapshot();
+        let (base_s, bind_base) = self.share(base.clone());
+        let mut fields: Vec<(Sym, Shape, Expr)> = fs
+            .iter()
+            .enumerate()
+            .map(|(i, (n, s))| {
+                let fsid = self.sid(s);
+                let e = Expr::new(Ty::Enc(fsid), ExprKind::Slice { base: base_s.clone(), loc: fl.locs[i] });
+                (*n, s.clone(), e)
+            })
+            .collect();
+        let mut widened = false;
+        let mut extra_binds = Vec::new();
+        for (ks, val) in updates {
+            let [hir::ExceptKey::Field(f)] = ks.as_slice() else { unreachable!() };
+            let sym = Sym::new(f);
+            let Some(idx) = fields.iter().position(|(n, _, _)| *n == sym) else { continue };
+            let is_empty_set = matches!(&fields[idx].1, Shape::Set { elem, max_card: 0 } if elem.cardinality() == Some(0));
+            let saved = self.at.replace(fields[idx].2.clone());
+            let new_val = if is_empty_set {
+                let v = self.expr(val, env, st);
+                self.at = saved;
+                if let ExprKind::Const(cv) = &*v.kind {
+                    if cv.is_set() && tlx_value::ops::cardinality(cv).ok() == Some(0) {
+                        let fsid = self.sid(&fields[idx].1);
+                        self.zero_enc(fsid)
+                    } else {
+                        self.frame.restore(mark);
+                        return None;
+                    }
+                } else if let Ty::Enc(vsid) = v.ty {
+                    let vshape = self.typing.shape(vsid).clone();
+                    if matches!(vshape, Shape::Set { .. }) && !has_dyn_or_ref(&vshape) {
+                        if vshape != fields[idx].1 {
+                            fields[idx].1 = vshape;
+                            widened = true;
+                        }
+                        v
+                    } else {
+                        self.frame.restore(mark);
+                        return None;
+                    }
+                } else {
+                    self.frame.restore(mark);
+                    return None;
+                }
+            } else {
+                let fsid = self.sid(&fields[idx].1);
+                let ok = self.preserves_lazy_into(val, env, self.typing.shape(fsid), st);
+                let v = if ok {
+                    let e = self.expr_into(val, env, st, fsid);
+                    Some(self.coerce_enc(e, fsid))
+                } else {
+                    None
+                };
+                self.at = saved;
+                let Some(v) = v else {
+                    self.frame.restore(mark);
+                    return None;
+                };
+                v
+            };
+            let (shared, bind) = self.share(new_val);
+            extra_binds.extend(bind);
+            fields[idx].2 = shared;
+        }
+        if !widened {
+            self.frame.restore(mark);
+            return None;
+        }
+        let new_shape = Shape::Record(fields.iter().map(|(n, s, _)| (*n, s.clone())).collect());
+        if tlx_layout::layout::words(&new_shape) > 4096 {
+            self.frame.restore(mark);
+            return None;
+        }
+        let new_sid = self.sid(&new_shape);
+        let parts: Vec<Expr> = fields.into_iter().map(|(_, _, e)| e).collect();
+        let packed = self.pack_shape(new_sid, parts);
+        Some(let_in(extra_binds.into_iter().rev().chain(bind_base), packed))
     }
 
     /// `f[<<k1, ..., kn>>]` on a function whose domain is a product of

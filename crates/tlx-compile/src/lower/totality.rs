@@ -44,6 +44,32 @@ impl Lowerer<'_> {
         self.total_filter_predicate_in(e, &mut ctx)
     }
 
+    /// Whether `e` is safe to erase during empty-domain folding: total in
+    /// itself AND does not read any non-total `let_temps` binding whose
+    /// evaluation demand would be dropped once its last reference disappears.
+    pub(super) fn total_empty_domain(&mut self, e: &Expr) -> bool {
+        self.total_filter_predicate(e) && !self.expr_uses_non_total_let_temp(e)
+    }
+
+    fn expr_uses_non_total_let_temp(&self, e: &Expr) -> bool {
+        if self.non_total_let_temps.is_empty() {
+            return false;
+        }
+        fn walk(e: &Expr, bad: &std::collections::HashSet<Temp>) -> bool {
+            if let ExprKind::Temp(t) = &*e.kind {
+                return bad.contains(t);
+            }
+            let mut found = false;
+            e.for_each_child(&mut |c| {
+                if !found && walk(c, bad) {
+                    found = true;
+                }
+            });
+            found
+        }
+        walk(e, &self.non_total_let_temps)
+    }
+
     /// Check totality of the filter condition of `mapped` (`ExprKind::MapSet`),
     /// seeding exact integer bounds from its `ConstElems` domain.
     pub(super) fn total_map_set_cond(&mut self, mapped: &Expr) -> bool {

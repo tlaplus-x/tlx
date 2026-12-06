@@ -176,6 +176,9 @@ impl Lowerer<'_> {
             }
             let t = self.temp(v.ty);
             self.note_temp(t, &v);
+            if !self.total_filter_predicate(&v) {
+                self.non_total_let_temps.insert(t);
+            }
             env2 = env2.bind(tlx_eval::env::let_cache_key(*d), LBind::Ir(temp_ref(v.ty, t)));
             lets.push((t, v));
         }

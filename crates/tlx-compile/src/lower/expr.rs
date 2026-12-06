@@ -170,8 +170,11 @@ impl Lowerer<'_> {
             },
             H::Let { defs, body } => {
                 let (env2, lets) = self.let_temps(defs, body, env, st, Some(mode));
-                let out = self.expr_with_mode(body, &env2, st, mode);
-                let_in(lets.into_iter().rev(), out)
+                let mut out = self.expr_with_mode(body, &env2, st, mode);
+                for (t, v) in lets.into_iter().rev() {
+                    out = sink_expr_let(t, v, out);
+                }
+                out
             }
             _ => self.interp(e, env),
         }
@@ -197,7 +200,7 @@ impl Lowerer<'_> {
     /// Tuple binders bind the components of typed elements (None if an
     /// element has no typed components).
     fn quant_expr(&mut self, kind: QuantKind, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        if self.some_bound_empty(bounds, env) {
+        if self.some_bound_empty(bounds, env) || self.some_typed_bound_empty(bounds, env, st) {
             return Some(bool_lit(kind == QuantKind::Forall));
         }
         if let Some(opt) = self.opt_quant_expr(kind, bounds, body, env, st) {
@@ -1448,4 +1451,53 @@ fn loops_native(e: &Expr) -> bool {
     let mut ok = here;
     e.for_each_child(&mut |c| ok = ok && loops_native(c));
     ok
+}
+
+/// Sink a pure, state-level `LET` binding past leading short-circuiting
+/// `And`/`Or` operands (or into the single using branch of `If`) that do not
+/// reference `temp`, matching TLC's lazy `LET` evaluation order.
+fn sink_expr_let(temp: Temp, value: Expr, body: Expr) -> Expr {
+    if !super::stmt::expr_uses_temp(&body, temp) {
+        return body;
+    }
+    let ty = body.ty;
+    match &*body.kind {
+        ExprKind::And(xs) if xs.len() >= 2 => {
+            let split = xs.iter().take_while(|x| !super::stmt::expr_uses_temp(x, temp)).count();
+            if split > 0 && split < xs.len() {
+                let mut out = Vec::with_capacity(split + 1);
+                out.extend_from_slice(&xs[..split]);
+                let tail = if xs.len() - split == 1 { xs[split].clone() } else { Expr::new(ty, ExprKind::And(xs[split..].to_vec())) };
+                out.push(sink_expr_let(temp, value, tail));
+                return Expr::new(ty, ExprKind::And(out));
+            }
+        }
+        ExprKind::Or(xs) if xs.len() >= 2 => {
+            let split = xs.iter().take_while(|x| !super::stmt::expr_uses_temp(x, temp)).count();
+            if split > 0 && split < xs.len() {
+                let mut out = Vec::with_capacity(split + 1);
+                out.extend_from_slice(&xs[..split]);
+                let tail = if xs.len() - split == 1 { xs[split].clone() } else { Expr::new(ty, ExprKind::Or(xs[split..].to_vec())) };
+                out.push(sink_expr_let(temp, value, tail));
+                return Expr::new(ty, ExprKind::Or(out));
+            }
+        }
+        ExprKind::If(c, t, f) if !super::stmt::expr_uses_temp(c, temp) => {
+            let in_t = super::stmt::expr_uses_temp(t, temp);
+            let in_f = super::stmt::expr_uses_temp(f, temp);
+            if in_t && !in_f {
+                return Expr::new(ty, ExprKind::If(c.clone(), sink_expr_let(temp, value, t.clone()), f.clone()));
+            }
+            if !in_t && in_f {
+                return Expr::new(ty, ExprKind::If(c.clone(), t.clone(), sink_expr_let(temp, value, f.clone())));
+            }
+        }
+        ExprKind::Let { temp: t2, value: v2, body: inner }
+            if *t2 != temp && !super::stmt::expr_uses_temp(v2, temp) && !super::stmt::expr_uses_temp(&value, *t2) =>
+        {
+            return Expr::new(ty, ExprKind::Let { temp: *t2, value: v2.clone(), body: sink_expr_let(temp, value, inner.clone()) });
+        }
+        _ => {}
+    }
+    Expr::new(ty, ExprKind::Let { temp, value, body })
 }

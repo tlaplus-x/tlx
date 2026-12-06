@@ -882,6 +882,8 @@ fn to_val(x: Expr) -> Expr {
 fn to_bool(x: Expr) -> Expr {
     if x.ty == Ty::Bool {
         x
+    } else if let ExprKind::Fail(m) = &*x.kind {
+        Expr::new(Ty::Bool, ExprKind::Fail(m.clone()))
     } else {
         Expr::new(Ty::Bool, ExprKind::Convert(x))
     }
@@ -960,6 +962,7 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         lw.frame.temp_ranges.insert(0, (1, 2));
         lw.frame.temp_cards.insert(0, 3);
         lw.frame.temp_words.insert(0, vec![1u64, 2].into());
+        lw.frame.non_total_let_temps.insert(0);
         lw.frame.mat = Some(Materialized::default());
         lw.frame.at = Some(int_lit(7));
         lw.frame.inline_stack = vec![hir::DefId(0)];
@@ -973,6 +976,7 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert_eq!(lw.frame.temp_ranges.get(&0), Some(&(1, 2)), "temp_ranges");
         assert_eq!(lw.frame.temp_cards.get(&0), Some(&3), "temp_cards");
         assert!(lw.frame.temp_words.contains_key(&0), "temp_words");
+        assert!(lw.frame.non_total_let_temps.contains(&0), "non_total_let_temps");
         assert!(lw.frame.mat.is_some(), "mat");
         assert!(lw.frame.at.is_some(), "at");
         assert_eq!(lw.frame.inline_stack, vec![hir::DefId(0)], "inline_stack");
@@ -986,6 +990,7 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert!(lw.frame.temp_ranges.is_empty(), "temp_ranges");
         assert!(lw.frame.temp_cards.is_empty(), "temp_cards");
         assert!(lw.frame.temp_words.is_empty(), "temp_words");
+        assert!(lw.frame.non_total_let_temps.is_empty(), "non_total_let_temps");
         assert!(lw.frame.mat.is_none(), "mat");
         assert!(lw.frame.at.is_none(), "at");
         assert!(lw.frame.inline_stack.is_empty(), "inline_stack");

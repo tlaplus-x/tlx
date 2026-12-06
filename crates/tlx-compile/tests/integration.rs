@@ -26,6 +26,7 @@ mod industrial_lowering;
 mod interp_capture;
 #[cfg(feature = "jit")]
 mod jit_mixed;
+mod lower_unbox;
 mod map_family;
 mod mixed_cgen;
 mod mixed_regions;
@@ -75,6 +76,7 @@ fn all_test_files_registered() {
         "integration",
         "interp_capture",
         "jit_mixed",
+        "lower_unbox",
         "map_family",
         "mixed_cgen",
         "mixed_regions",
