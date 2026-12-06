@@ -51,6 +51,7 @@ impl<'c> Compiler<'c> {
                                     let val = fx.word(lv, 0);
                                     SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], r as usize, val);
                                 }
+                                SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                             }
                             Ok(true)
                         })?;
@@ -88,6 +89,7 @@ impl<'c> Compiler<'c> {
                                     let val = SlotLayout::extract(bits, &f[bw..], r);
                                     SlotLayout::insert(bits, &mut m[bw..], r, val);
                                 }
+                                SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                             }
                         }
                         if dyn_witness {
@@ -136,6 +138,7 @@ impl<'c> Compiler<'c> {
                     out,
                 )
             }
+            SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
         })
     }
 
@@ -172,6 +175,7 @@ impl<'c> Compiler<'c> {
                             let val = fx.word(lv, 0);
                             SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], r as usize, val);
                         }
+                        SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                     }
                     if let Some(wv) = insert_witness {
                         fx.fr.w[out + n - 1] = wv;
@@ -214,6 +218,7 @@ impl<'c> Compiler<'c> {
                         SlotLayout::Bits(bits) => {
                             SlotLayout::insert(bits, &mut fx.fr.w[out + bw..out + n], ru, 0);
                         }
+                        SlotLayout::SubWord { .. } => unreachable!("Map uses SlotLayout::of"),
                     }
                 }
                 if let Some(wv) = witness {

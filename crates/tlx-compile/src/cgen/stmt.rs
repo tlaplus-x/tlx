@@ -285,13 +285,15 @@ impl CGen<'_> {
                         self.plan_into(value, &format!("d{k}"), ind + 1, out)?;
                         writeln!(out, "{pad}}} }}").unwrap();
                     }
-                    crate::inplace::IndexUpdate::Bits { bits, value: Some(ve) } => {
+                    crate::inplace::IndexUpdate::Bits { slot, value: Some(ve) } => {
                         let v = self.expr(ve)?;
-                        writeln!(
-                            out,
-                            "{pad}{{ int64_t sl{k} = {sl}; if (sl{k} >= 0) {{ const uint64_t *v{k} = {v}; tlx_sset({d}, {bits}, (uint64_t)sl{k}, v{k}[0]); }} }}"
-                        )
-                        .unwrap();
+                        let set_call = match *slot {
+                            SlotLayout::Bits(bits) => format!("tlx_sset({d}, {bits}, (uint64_t)sl{k}, v{k}[0]);"),
+                            SlotLayout::SubWord { bits, total } => format!("tlx_swset({d}, {bits}, {total}, (uint64_t)sl{k}, v{k}[0]);"),
+                            SlotLayout::Words(_) => unreachable!("word slot in IndexUpdate::Bits"),
+                        };
+                        writeln!(out, "{pad}{{ int64_t sl{k} = {sl}; if (sl{k} >= 0) {{ const uint64_t *v{k} = {v}; {set_call} }} }}")
+                            .unwrap();
                     }
                     crate::inplace::IndexUpdate::Bits { value: None, .. } => {
                         writeln!(out, "{pad}(void)({sl});").unwrap();
@@ -581,6 +583,10 @@ impl CGen<'_> {
     /// C code writing the encoding of the value of rank `q` (a variable it
     /// may modify) of rankable shape `s` into `R{k}[off..]`.
     fn unrank_nested(&mut self, s: &Shape, q: &str, off: usize, k: usize, fresh: &mut usize, d: &mut String) -> R<()> {
+        self.unrank_nested_into(s, q, (&format!("R{k}"), off), k, fresh, d)
+    }
+
+    fn unrank_nested_into(&mut self, s: &Shape, q: &str, (dst, off): (&str, usize), k: usize, fresh: &mut usize, d: &mut String) -> R<()> {
         let var = |fresh: &mut usize| {
             *fresh += 1;
             format!("q{k}_{fresh}")
@@ -588,14 +594,14 @@ impl CGen<'_> {
         match s {
             Shape::Int { .. } | Shape::Atom(_) | Shape::Bool => {
                 if tlx_layout::layout::words(s) > 0 {
-                    write!(d, "R{k}[{off}] = {q}; ").unwrap();
+                    write!(d, "{dst}[{off}] = {q}; ").unwrap();
                 }
             }
             // A set whose rank is its bitset (none: a set over an empty
             // universe has no words).
             Shape::Set { .. } if crate::lower::word_ranked_set(s) => {
                 if self.words(self.find_sid(s)?) > 0 {
-                    write!(d, "R{k}[{off}] = {q}; ").unwrap();
+                    write!(d, "{dst}[{off}] = {q}; ").unwrap();
                 }
             }
             Shape::Tuple(_) | Shape::Record(_) => {
@@ -611,11 +617,18 @@ impl CGen<'_> {
                     write!(d, "uint64_t {v} = {q} % {c}ULL; {q} /= {c}ULL; ").unwrap();
                     match loc {
                         FieldLoc::Bits(pos) => {
-                            write!(d, "tlx_bset(R{k}, {}, {}, {}, {v}); ", off + pos.word, pos.shift, pos.bits).unwrap();
+                            if p.is_scalar() || crate::lower::word_ranked_set(p) {
+                                write!(d, "tlx_bset({dst}, {}, {}, {}, {v}); ", off + pos.word, pos.shift, pos.bits).unwrap();
+                            } else {
+                                let sub = var(fresh);
+                                write!(d, "uint64_t {sub}[1] = {{0}}; ").unwrap();
+                                self.unrank_nested_into(p, &v, (&sub, 0), k, fresh, d)?;
+                                write!(d, "tlx_bset({dst}, {}, {}, {}, {sub}[0]); ", off + pos.word, pos.shift, pos.bits).unwrap();
+                            }
                         }
                         FieldLoc::Words(w) => {
                             if tlx_layout::layout::words(p) > 0 {
-                                self.unrank_nested(p, &v, off + w, k, fresh, d)?;
+                                self.unrank_nested_into(p, &v, (dst, off + w), k, fresh, d)?;
                             }
                         }
                     }
@@ -624,8 +637,8 @@ impl CGen<'_> {
             Shape::Union(arms) => {
                 for (i, a) in arms.iter().enumerate() {
                     let Some(c) = a.cardinality() else { return no("unranked arm without cardinality") };
-                    write!(d, "if ({q} < {c}ULL) {{ R{k}[{off}] = {i}; ").unwrap();
-                    self.unrank_nested(a, q, off + 1, k, fresh, d)?;
+                    write!(d, "if ({q} < {c}ULL) {{ {dst}[{off}] = {i}; ").unwrap();
+                    self.unrank_nested_into(a, q, (dst, off + 1), k, fresh, d)?;
                     write!(d, "}} else {{ {q} -= {c}ULL; ").unwrap();
                 }
                 d.push_str(&"} ".repeat(arms.len()));

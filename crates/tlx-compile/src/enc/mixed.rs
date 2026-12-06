@@ -509,6 +509,10 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(1);
             h.u64(b as u64);
         }
+        crate::ir::SlotLayout::SubWord { bits, total } => {
+            h.u64(2);
+            h.u64((bits as u64) << 8 | total as u64);
+        }
     };
     match &*e.kind {
         K::Const(v) => h.value(v),

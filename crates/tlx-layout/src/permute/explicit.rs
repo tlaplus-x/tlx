@@ -7,6 +7,8 @@
 //! and re-interned.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -17,6 +19,9 @@ use crate::layout::{
     bitset_universe, dense_map_dims, rank, unrank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout, SortedMapDims,
 };
 use crate::Shape;
+
+/// Maximum integer interval length compiled into an explicit `PermPlan::Atom` table.
+const INT_PERM_MAX_LEN: usize = 4096;
 
 /// Numbers of the `PermPlan::Dyn` plans (from 1: 0 marks an empty memo
 /// entry).
@@ -56,17 +61,17 @@ pub enum PermPlan {
     Slots { src: Box<[usize]>, dst: Box<[usize]>, plans: Box<[PermPlan]> },
     /// A sequence: length word, then elements.
     Seq { elem: Box<PermPlan>, elem_words: usize, words: usize },
-    /// A sequence of packed sub-word atoms: length word, then `bits`-wide elements.
-    SeqBits { bits: u8, map: Arc<[u64]>, words: usize },
+    /// A sequence of packed sub-word elements: length word, then `bits`-wide elements.
+    SeqBits { bits: u8, elem: Box<PermPlan>, words: usize },
     /// A union: arm index word, then the arm's payload (padded).
     Union { arms: Box<[PermPlan]>, words: usize },
     /// A map: presence bitset (`bitset_words`) over the key universe, then
     /// one `range_words` slot per key, plus an optional trailing witness word.
     /// Key rank `r` moves to `keys[r]`.
     Map { keys: Box<[u32]>, bitset_words: usize, range: Box<PermPlan>, range_words: usize, words: usize, dynamic_witness: bool },
-    /// A map with sub-word packed values (`bits`-wide, mapped through `map` if atoms),
+    /// A map with sub-word packed values (`bits`-wide, permuted by `range`),
     /// plus an optional trailing witness word.
-    MapBits { keys: Box<[u32]>, bitset_words: usize, bits: u8, map: Option<Arc<[u64]>>, words: usize, dynamic_witness: bool },
+    MapBits { keys: Box<[u32]>, bitset_words: usize, bits: u8, range: Box<PermPlan>, words: usize, dynamic_witness: bool },
     /// A sorted-entries map: permute keys and values, then re-sort entries by key words.
     SortedMap { key: Box<PermPlan>, range: Box<PermPlan>, dims: SortedMapDims, words: usize, dynamic_witness: bool },
     /// A `Dyn` handle: permute the interned value and re-intern it (memoized
@@ -91,6 +96,8 @@ pub enum FlatOp {
     BitCopy { src: BitPos, dst: BitPos },
     /// Map sub-word atom bitfield `src` through `map` into zeroed `dst`.
     BitAtom { src: BitPos, dst: BitPos, map: Arc<[u64]> },
+    /// Permute sub-word bitset `src` (bit `r` -> bit `map[r]`) into zeroed `dst`.
+    BitPerm { src: BitPos, dst: BitPos, map: Box<[u8]> },
 }
 
 impl std::fmt::Debug for PermPlan {
@@ -103,10 +110,10 @@ impl std::fmt::Debug for PermPlan {
             PermPlan::Sorted { elem, .. } => write!(f, "Sorted({elem:?})"),
             PermPlan::Slots { src, dst, plans } => write!(f, "Slots({src:?} -> {dst:?}, {plans:?})"),
             PermPlan::Seq { elem, .. } => write!(f, "Seq({elem:?})"),
-            PermPlan::SeqBits { bits, map, .. } => write!(f, "SeqBits({bits}, {map:?})"),
+            PermPlan::SeqBits { bits, elem, .. } => write!(f, "SeqBits({bits}, {elem:?})"),
             PermPlan::Union { arms, .. } => write!(f, "Union({arms:?})"),
             PermPlan::Map { keys, range, .. } => write!(f, "Map({keys:?}, {range:?})"),
-            PermPlan::MapBits { keys, bits, map, .. } => write!(f, "MapBits({keys:?}, {bits}, {map:?})"),
+            PermPlan::MapBits { keys, bits, range, .. } => write!(f, "MapBits({keys:?}, {bits}, {range:?})"),
             PermPlan::SortedMap { key, range, .. } => write!(f, "SortedMap({key:?}, {range:?})"),
             PermPlan::Dyn(..) => write!(f, "Dyn"),
             PermPlan::Ref(..) => write!(f, "Ref"),
@@ -140,7 +147,7 @@ impl PermPlan {
                     PermPlan::Copy(n)
                 } else {
                     let len = hi.checked_sub(*lo).and_then(|d| d.checked_add(1))?;
-                    if len <= 0 || len > 4096 {
+                    if len <= 0 || len as usize > INT_PERM_MAX_LEN {
                         return None;
                     }
                     let mut map = Vec::with_capacity(len as usize);
@@ -184,10 +191,7 @@ impl PermPlan {
                 PermPlan::Copy(_) => PermPlan::Copy(n),
                 p => match SlotLayout::of(elem) {
                     SlotLayout::Words(ew) => PermPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
-                    SlotLayout::Bits(bits) => {
-                        let PermPlan::Atom(map) = p else { unreachable!("packed non-copy scalar must be Atom") };
-                        PermPlan::SeqBits { bits, map, words: n }
-                    }
+                    SlotLayout::Bits(bits) | SlotLayout::SubWord { bits, .. } => PermPlan::SeqBits { bits, elem: Box::new(p), words: n },
                 },
             },
             Shape::Record(fs) => {
@@ -248,14 +252,14 @@ impl PermPlan {
                                 words: n,
                                 dynamic_witness,
                             },
-                            SlotLayout::Bits(bits) => {
-                                let map = match range_plan {
-                                    PermPlan::Copy(_) => None,
-                                    PermPlan::Atom(m) => Some(m),
-                                    _ => unreachable!("packed scalar plan must be Copy or Atom"),
-                                };
-                                PermPlan::MapBits { keys: keys.into(), bitset_words: d.bitset_words, bits, map, words: n, dynamic_witness }
-                            }
+                            SlotLayout::Bits(bits) | SlotLayout::SubWord { bits, .. } => PermPlan::MapBits {
+                                keys: keys.into(),
+                                bitset_words: d.bitset_words,
+                                bits,
+                                range: Box::new(range_plan),
+                                words: n,
+                                dynamic_witness,
+                            },
                         }
                     }
                 } else {
@@ -285,6 +289,66 @@ impl PermPlan {
     /// Whether the plan leaves every value unchanged.
     pub fn is_identity(&self) -> bool {
         matches!(self, PermPlan::Copy(_))
+    }
+
+    /// Conservative pre-allocation byte estimate for compiling one non-identity
+    /// `PermPlan` of `(shape, layout)`, mirroring `compile_with_layout`'s
+    /// representation and flattening decisions without allocating any plan.
+    /// Returns `None` on arithmetic overflow.
+    pub fn estimate_bytes(shape: &Shape, layout: &ScalarsetLayout) -> Option<usize> {
+        let (shared, per_slot) = estimate_plan_bytes(shape, layout)?;
+        shared.checked_add(per_slot)
+    }
+
+    /// Actual heap bytes owned by this compiled `PermPlan`, counting each
+    /// shared `Arc<[u64]>` atom/integer map once.
+    pub fn retained_bytes(&self) -> usize {
+        let mut seen_arcs = HashSet::new();
+        self.retained_bytes_inner(&mut seen_arcs)
+    }
+
+    fn retained_bytes_inner(&self, seen_arcs: &mut HashSet<usize>) -> usize {
+        let mut arc_bytes = |m: &Arc<[u64]>| -> usize {
+            let key = Arc::as_ptr(m) as *const u64 as usize;
+            if seen_arcs.insert(key) {
+                m.len() * size_of::<u64>()
+            } else {
+                0
+            }
+        };
+        match self {
+            PermPlan::Copy(_) | PermPlan::Dyn(..) | PermPlan::Ref(..) => 0,
+            PermPlan::Atom(m) => arc_bytes(m),
+            PermPlan::Flat(ops) => {
+                let mut extra = 0usize;
+                for op in ops.iter() {
+                    match op {
+                        FlatOp::Atom { map, .. } | FlatOp::BitAtom { map, .. } => extra += arc_bytes(map),
+                        FlatOp::BitPerm { map, .. } => extra += map.len(),
+                        FlatOp::Zero { .. } | FlatOp::Copy { .. } | FlatOp::BitCopy { .. } => {}
+                    }
+                }
+                ops.len() * size_of::<FlatOp>() + extra
+            }
+            PermPlan::Bitset { map, .. } => map.len() * size_of::<u32>(),
+            PermPlan::Sorted { elem, .. } | PermPlan::Seq { elem, .. } | PermPlan::SeqBits { elem, .. } => {
+                size_of::<PermPlan>() + elem.retained_bytes_inner(seen_arcs)
+            }
+            PermPlan::Slots { src, dst, plans } => {
+                (src.len() + dst.len()) * size_of::<usize>()
+                    + plans.len() * size_of::<PermPlan>()
+                    + plans.iter().map(|p| p.retained_bytes_inner(seen_arcs)).sum::<usize>()
+            }
+            PermPlan::Union { arms, .. } => {
+                arms.len() * size_of::<PermPlan>() + arms.iter().map(|p| p.retained_bytes_inner(seen_arcs)).sum::<usize>()
+            }
+            PermPlan::Map { keys, range, .. } | PermPlan::MapBits { keys, range, .. } => {
+                keys.len() * size_of::<u32>() + size_of::<PermPlan>() + range.retained_bytes_inner(seen_arcs)
+            }
+            PermPlan::SortedMap { key, range, .. } => {
+                2 * size_of::<PermPlan>() + key.retained_bytes_inner(seen_arcs) + range.retained_bytes_inner(seen_arcs)
+            }
+        }
     }
 
     /// Write the permutation of `src` (an encoding of the plan's shape)
@@ -344,13 +408,14 @@ impl PermPlan {
                     }
                     dst[1 + n * ew..*words].fill(0);
                 }
-                PermPlan::SeqBits { bits, map, words } => {
+                PermPlan::SeqBits { bits, elem, words } => {
                     let n = src[0] as usize;
                     dst[0] = src[0];
                     dst[1..*words].fill(0);
                     for i in 0..n {
                         let raw = SlotLayout::extract(*bits, &src[1..], i);
-                        SlotLayout::set_zeroed(*bits, &mut dst[1..], i, map[raw as usize]);
+                        let mapped = apply_packed_plan::<TRUSTED>(elem, raw);
+                        SlotLayout::set_zeroed(*bits, &mut dst[1..], i, mapped);
                     }
                 }
                 PermPlan::Slots { src: so, dst: d, plans } => {
@@ -380,7 +445,7 @@ impl PermPlan {
                         dst[*words - 1] = src[*words - 1];
                     }
                 }
-                PermPlan::MapBits { keys, bitset_words, bits, map, words, dynamic_witness } => {
+                PermPlan::MapBits { keys, bitset_words, bits, range, words, dynamic_witness } => {
                     let bw = *bitset_words;
                     dst[..*words].fill(0);
                     for (i, &w) in src[..bw].iter().enumerate() {
@@ -391,7 +456,7 @@ impl PermPlan {
                             let t = keys[r] as usize;
                             dst[t / 64] |= 1 << (t % 64);
                             let raw = SlotLayout::extract(*bits, &src[bw..], r);
-                            let mapped = map.as_ref().map_or(raw, |m| m[raw as usize]);
+                            let mapped = apply_packed_plan::<TRUSTED>(range, raw);
                             SlotLayout::set_zeroed(*bits, &mut dst[bw..], t, mapped);
                         }
                     }
@@ -488,6 +553,20 @@ impl PermPlan {
     }
 }
 
+#[inline]
+unsafe fn apply_packed_plan<const TRUSTED: bool>(plan: &PermPlan, raw: u64) -> u64 {
+    match plan {
+        PermPlan::Copy(_) => raw,
+        PermPlan::Atom(map) => map[raw as usize],
+        _ => {
+            let mut tmp = [0u64];
+            // SAFETY: packed sub-word plans are witness-free, Dyn/Ref-free 1-word plans.
+            unsafe { plan.apply_impl::<TRUSTED>(&[raw], &mut tmp) };
+            tmp[0]
+        }
+    }
+}
+
 fn apply_flat(ops: &[FlatOp], src: &[u64], dst: &mut [u64]) {
     for op in ops {
         match op {
@@ -510,6 +589,16 @@ fn apply_flat(ops: &[FlatOp], src: &[u64], dst: &mut [u64]) {
             FlatOp::Atom { src: s, dst: d, map } => dst[*d as usize] = map[src[*s as usize] as usize],
             FlatOp::BitCopy { src: s, dst: d } => d.set_zeroed(dst, s.extract(src)),
             FlatOp::BitAtom { src: s, dst: d, map } => d.set_zeroed(dst, map[s.extract(src) as usize]),
+            FlatOp::BitPerm { src: s, dst: d, map } => {
+                let mut b = s.extract(src);
+                let mut out = 0u64;
+                while b != 0 {
+                    let r = b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    out |= 1u64 << map[r];
+                }
+                d.set_zeroed(dst, out);
+            }
         }
     }
 }
@@ -556,16 +645,17 @@ fn product_slots(parts: &[(&Shape, &ScalarsetLayout)], perm: &AtomPerm, n: usize
                     let mut bops = vec![FlatOp::Zero { dst: 0, len: 1 }];
                     for &(i, pos) in fields.iter() {
                         let rel = BitPos::new(0, pos.shift, pos.bits);
-                        match &plans[i] {
-                            PermPlan::Copy(_) => bops.push(FlatOp::BitCopy { src: rel, dst: rel }),
-                            PermPlan::Atom(map) => bops.push(FlatOp::BitAtom { src: rel, dst: rel, map: map.clone() }),
-                            _ => unreachable!("packed scalar plan must be Copy or Atom"),
+                        if !flatten_into_bitpos(&plans[i], rel, rel, &mut bops) {
+                            return None;
                         }
                     }
                     unit_plans.push(PermPlan::Flat(bops.into()));
                 }
             }
         }
+    }
+    if unit_plans.len() == 1 && unit_offs[0] == 0 && n == 1 {
+        return Some(unit_plans.pop().unwrap());
     }
     let mut ops = Vec::new();
     if unit_plans.iter().zip(&unit_offs).all(|(p, &o)| flatten(p, o, o, &mut ops)) {
@@ -592,7 +682,7 @@ fn fcn_slots(
     if identity_moves && rp.is_identity() {
         return Some(PermPlan::Copy(n));
     }
-    let slot = SlotLayout::of(range);
+    let slot = SlotLayout::of_fixed(range, len);
     let payload_words = slot.array_words(len);
     match slot {
         SlotLayout::Words(rw) => {
@@ -615,15 +705,13 @@ fn fcn_slots(
             }
             Some(PermPlan::Slots { src: offs.into(), dst: dst.into(), plans: plans.into() })
         }
-        SlotLayout::Bits(bits) => {
+        SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
             let mut ops = vec![FlatOp::Zero { dst: 0, len: payload_words as u32 }];
             for (i, &target) in moved.iter().enumerate() {
-                let FieldLoc::Bits(s) = SlotLayout::Bits(bits).loc(0, i) else { unreachable!() };
-                let FieldLoc::Bits(d) = SlotLayout::Bits(bits).loc(0, target) else { unreachable!() };
-                match &rp {
-                    PermPlan::Copy(_) => ops.push(FlatOp::BitCopy { src: s, dst: d }),
-                    PermPlan::Atom(map) => ops.push(FlatOp::BitAtom { src: s, dst: d, map: map.clone() }),
-                    _ => unreachable!("packed scalar plan must be Copy or Atom"),
+                let FieldLoc::Bits(s) = slot.loc(0, i) else { unreachable!() };
+                let FieldLoc::Bits(d) = slot.loc(0, target) else { unreachable!() };
+                if !flatten_into_bitpos(&rp, s, d, &mut ops) {
+                    return None;
                 }
             }
             if extra > 0 {
@@ -631,6 +719,62 @@ fn fcn_slots(
             }
             Some(PermPlan::Flat(merge_flat_ops(ops).into()))
         }
+    }
+}
+
+/// Flatten a 1-word sub-word plan `p` moving from `src` to `dst` (`src.bits == dst.bits`)
+/// into direct leaf `FlatOp`s (recursively shifting inner bit-ops for nested composites).
+fn flatten_into_bitpos(p: &PermPlan, src: BitPos, dst: BitPos, ops: &mut Vec<FlatOp>) -> bool {
+    debug_assert_eq!(src.bits, dst.bits);
+    match p {
+        PermPlan::Copy(1) => {
+            ops.push(FlatOp::BitCopy { src, dst });
+            true
+        }
+        PermPlan::Atom(map) => {
+            ops.push(FlatOp::BitAtom { src, dst, map: map.clone() });
+            true
+        }
+        PermPlan::Bitset { map, words: 1 } if map.len() <= src.bits as usize => {
+            ops.push(FlatOp::BitPerm { src, dst, map: map.iter().map(|&r| r as u8).collect() });
+            true
+        }
+        PermPlan::Flat(inner) => {
+            for op in inner.iter() {
+                match op {
+                    FlatOp::Zero { dst: 0, len: 1 } => {}
+                    FlatOp::Copy { src: 0, dst: 0, len: 1 } => {
+                        ops.push(FlatOp::BitCopy { src, dst });
+                    }
+                    FlatOp::Atom { src: 0, dst: 0, map } => {
+                        ops.push(FlatOp::BitAtom { src, dst, map: map.clone() });
+                    }
+                    FlatOp::BitCopy { src: is, dst: id } if is.word == 0 && id.word == 0 => {
+                        ops.push(FlatOp::BitCopy {
+                            src: BitPos::new(src.word, src.shift + is.shift, is.bits),
+                            dst: BitPos::new(dst.word, dst.shift + id.shift, id.bits),
+                        });
+                    }
+                    FlatOp::BitAtom { src: is, dst: id, map } if is.word == 0 && id.word == 0 => {
+                        ops.push(FlatOp::BitAtom {
+                            src: BitPos::new(src.word, src.shift + is.shift, is.bits),
+                            dst: BitPos::new(dst.word, dst.shift + id.shift, id.bits),
+                            map: map.clone(),
+                        });
+                    }
+                    FlatOp::BitPerm { src: is, dst: id, map } if is.word == 0 && id.word == 0 => {
+                        ops.push(FlatOp::BitPerm {
+                            src: BitPos::new(src.word, src.shift + is.shift, is.bits),
+                            dst: BitPos::new(dst.word, dst.shift + id.shift, id.bits),
+                            map: map.clone(),
+                        });
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -662,6 +806,9 @@ fn flatten(p: &PermPlan, s: usize, d: usize, ops: &mut Vec<FlatOp>) -> bool {
                     FlatOp::BitCopy { src, dst } => Some(FlatOp::BitCopy { src: src.offset_words(s), dst: dst.offset_words(d) }),
                     FlatOp::BitAtom { src, dst, map } => {
                         Some(FlatOp::BitAtom { src: src.offset_words(s), dst: dst.offset_words(d), map: map.clone() })
+                    }
+                    FlatOp::BitPerm { src, dst, map } => {
+                        Some(FlatOp::BitPerm { src: src.offset_words(s), dst: dst.offset_words(d), map: map.clone() })
                     }
                 };
                 let Some(shifted) = shifted else { return false };
@@ -712,6 +859,86 @@ pub(super) fn sort_entries(w: &mut [u64], ew: usize, kw: usize) {
                 w.swap((j - 1) * ew + k, j * ew + k);
             }
             j -= 1;
+        }
+    }
+}
+
+/// Estimate `(arc_shared_bytes, per_slot_bytes)` for one compiled `PermPlan` of
+/// `(s, layout)` in a single `O(nodes(s))` pass. `arc_shared_bytes` holds
+/// `Arc<[u64]>` atom/int tables reused across domain slots; `per_slot_bytes`
+/// scales with enclosing `Shape::Fcn` domain cardinality.
+fn estimate_plan_bytes(s: &Shape, layout: &ScalarsetLayout) -> Option<(usize, usize)> {
+    let flat_op = size_of::<FlatOp>();
+    let plan_node = size_of::<PermPlan>();
+    match s {
+        Shape::Never | Shape::Bool | Shape::Dyn | Shape::Ref(_) => Some((0, flat_op)),
+        Shape::Int { lo, hi } => {
+            if !layout.is_int_key() {
+                Some((0, flat_op))
+            } else {
+                let len = hi.checked_sub(*lo).and_then(|d| d.checked_add(1)).and_then(|d| usize::try_from(d).ok())?;
+                Some((len.min(INT_PERM_MAX_LEN).checked_mul(size_of::<u64>())?, flat_op))
+            }
+        }
+        Shape::Atom(u) => Some((u.len().checked_mul(size_of::<u64>())?, flat_op)),
+        Shape::Set { elem, .. } => match bitset_universe(elem) {
+            Some(u) => {
+                let u = usize::try_from(u).ok()?;
+                Some((0, flat_op.checked_add(u.checked_mul(size_of::<u32>())?)?))
+            }
+            None => {
+                let (sh, fl) = estimate_plan_bytes(elem, layout.set_elem())?;
+                Some((0, sh.checked_add(fl)?.checked_add(plan_node)?))
+            }
+        },
+        Shape::Seq { elem, .. } => {
+            let (sh, fl) = estimate_plan_bytes(elem, layout.seq_elem())?;
+            Some((0, sh.checked_add(fl)?.checked_add(plan_node)?))
+        }
+        Shape::Record(fs) => {
+            let syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
+            let (mut sh_sum, mut fl_sum) = (0usize, 0usize);
+            for (k, f) in fs.iter() {
+                let (sh, fl) = estimate_plan_bytes(f, layout.record_field_by_syms(*k, &syms))?;
+                sh_sum = sh_sum.checked_add(sh)?;
+                fl_sum = fl_sum.checked_add(fl)?;
+            }
+            Some((sh_sum, fl_sum.max(flat_op)))
+        }
+        Shape::Tuple(es) => {
+            let (mut sh_sum, mut fl_sum) = (0usize, 0usize);
+            for (i, e) in es.iter().enumerate() {
+                let (sh, fl) = estimate_plan_bytes(e, layout.tuple_elem(i, es.len()))?;
+                sh_sum = sh_sum.checked_add(sh)?;
+                fl_sum = fl_sum.checked_add(fl)?;
+            }
+            Some((sh_sum, fl_sum.max(flat_op)))
+        }
+        Shape::Fcn { dom, range, .. } => {
+            let (_, rng_l) = layout.fcn_parts();
+            let (sh, fl) = estimate_plan_bytes(range, rng_l)?;
+            let total_fl = dom.len().checked_mul(fl.max(flat_op))?;
+            Some((sh, total_fl.max(flat_op)))
+        }
+        Shape::Map { key, range, witness, .. } => {
+            let (dom_l, rng_l) = layout.fcn_parts();
+            let (r_sh, r_fl) = estimate_plan_bytes(range, rng_l)?;
+            let key_bytes = match dense_map_dims(key, range, *witness) {
+                Some(d) => d.universe.checked_mul(size_of::<u32>())?,
+                None => {
+                    let (k_sh, k_fl) = estimate_plan_bytes(key, dom_l)?;
+                    k_sh.checked_add(k_fl)?
+                }
+            };
+            Some((0, key_bytes.checked_add(r_sh)?.checked_add(r_fl)?.checked_add(plan_node)?))
+        }
+        Shape::Union(arms) => {
+            let mut total = plan_node;
+            for a in arms.iter() {
+                let (sh, fl) = estimate_plan_bytes(a, layout)?;
+                total = total.checked_add(sh)?.checked_add(fl)?;
+            }
+            Some((0, total))
         }
     }
 }

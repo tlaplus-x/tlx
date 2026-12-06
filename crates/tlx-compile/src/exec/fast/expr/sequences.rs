@@ -77,14 +77,14 @@ impl<'c> Compiler<'c> {
                             n,
                         )
                     }
-                    SlotLayout::Bits(bits) => {
+                    slot @ (SlotLayout::Bits(_) | SlotLayout::SubWord { .. }) => {
                         let out = self.alloc(1);
                         if let Some(l) = known {
                             return Ok(self.fresh(
                                 Box::new(move |fx| match slot_fn(fx)? {
                                     Some(s) => {
-                                        let (w, sh) = SlotLayout::bit_pos(bits, s);
-                                        fx.fr.w[out] = tlx_layout::layout::extract_bits(fx.word(l, w), sh, bits);
+                                        let FieldLoc::Bits(pos) = slot.loc(0, s) else { unreachable!() };
+                                        fx.fr.w[out] = tlx_layout::layout::extract_bits(fx.word(l, pos.word), pos.shift, pos.bits);
                                         Ok(Loc::frame(out))
                                     }
                                     None => err(NOT_IN_DOMAIN),
@@ -98,8 +98,8 @@ impl<'c> Compiler<'c> {
                                 let l = b.at(fx)?;
                                 match slot_fn(fx)? {
                                     Some(s) => {
-                                        let (w, sh) = SlotLayout::bit_pos(bits, s);
-                                        fx.fr.w[out] = tlx_layout::layout::extract_bits(fx.word(l, w), sh, bits);
+                                        let FieldLoc::Bits(pos) = slot.loc(0, s) else { unreachable!() };
+                                        fx.fr.w[out] = tlx_layout::layout::extract_bits(fx.word(l, pos.word), pos.shift, pos.bits);
                                         Ok(Loc::frame(out))
                                     }
                                     None => err(NOT_IN_DOMAIN),
@@ -169,14 +169,14 @@ impl<'c> Compiler<'c> {
                             out,
                         )
                     }
-                    SlotLayout::Bits(bits) => self.fresh(
+                    slot @ (SlotLayout::Bits(_) | SlotLayout::SubWord { .. }) => self.fresh(
                         Box::new(move |fx| {
                             let l = b.at(fx)?;
                             fx.copy_to(l, out, nb);
                             let Some(s) = slot_fn(fx)? else { return Ok(Loc::frame(out)) };
                             let lv = v.at(fx)?;
                             let val = fx.word(lv, 0);
-                            SlotLayout::insert(bits, &mut fx.fr.w[out..out + nb], s, val);
+                            slot.insert_at(&mut fx.fr.w[out..out + nb], s, val);
                             Ok(Loc::frame(out))
                         }),
                         nb,
@@ -309,6 +309,7 @@ impl<'c> Compiler<'c> {
                                     let val = fx.word(l, 0);
                                     SlotLayout::set_zeroed(bits, &mut fx.fr.w[out + 1..out + n], len, val);
                                 }
+                                SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                             }
                             len += 1;
                             Ok(true)
@@ -363,6 +364,7 @@ impl<'c> Compiler<'c> {
                             out,
                         )
                     }
+                    SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                 }
             }
             ExprKind::SeqTail { base, slot } => {
@@ -393,6 +395,7 @@ impl<'c> Compiler<'c> {
                                 }
                                 SlotLayout::insert(bits, elems, len - 1, 0);
                             }
+                            SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                         }
                         w[0] -= 1;
                         Ok(Loc::frame(out))
@@ -426,6 +429,7 @@ impl<'c> Compiler<'c> {
                                 let val = fx.word(lv, 0);
                                 SlotLayout::insert(bits, &mut fx.fr.w[out + 1..out + n], len, val);
                             }
+                            SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                         }
                         fx.fr.w[out] += 1;
                         Ok(Loc::frame(out))
@@ -466,6 +470,7 @@ impl<'c> Compiler<'c> {
                                         SlotLayout::set_zeroed(bits, &mut fx.fr.w[out + 1..out + n], j, val);
                                     }
                                 }
+                                SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                             }
                             fx.fr.w[out] = c as u64;
                         }
@@ -513,6 +518,7 @@ impl<'c> Compiler<'c> {
                                     }
                                 }
                             }
+                            SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                         }
                         fx.fr.w[out] = len as u64;
                         Ok(Loc::frame(out))
@@ -549,6 +555,7 @@ impl<'c> Compiler<'c> {
                                     SlotLayout::insert(bits, &mut fx.fr.w[out + 1..out + n], x + j, val);
                                 }
                             }
+                            SlotLayout::SubWord { .. } => unreachable!("Seq uses SlotLayout::of"),
                         }
                         fx.fr.w[out] = (x + y) as u64;
                         Ok(Loc::frame(out))

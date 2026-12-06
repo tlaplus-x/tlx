@@ -552,7 +552,7 @@ impl EncModel {
             }
             tlx_layout::pack::FieldLoc::Bits(pos) => {
                 let mut tmp = [0u64];
-                // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
                 unsafe { plan.apply_unchecked(&[pos.extract(words)], &mut tmp) };
                 pos.insert(dst, tmp[0]);
             }
@@ -721,7 +721,7 @@ impl EncModel {
                             pos.extract(words)
                         } else {
                             let mut tmp = [0u64];
-                            // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                            // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
                             unsafe { plans[i].apply_unchecked(&[pos.extract(words)], &mut tmp) };
                             pos.insert(cand_buf, tmp[0]);
                             tmp[0]

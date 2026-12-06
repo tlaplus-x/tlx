@@ -959,15 +959,15 @@ impl Compiler<'_> {
                 slot_fn(fx)?;
                 Ok(())
             }),
-            crate::inplace::IndexUpdate::Bits { bits, value: Some(ve) } => {
-                let bits = *bits;
+            crate::inplace::IndexUpdate::Bits { slot, value: Some(ve) } => {
+                let slot = *slot;
                 let (vf, _) = self.enc(ve)?;
                 Box::new(move |fx, d| {
                     b(fx, d)?;
                     if let Some(s) = slot_fn(fx)? {
                         let lv = vf.at(fx)?;
                         let val = fx.word(lv, 0);
-                        SlotLayout::insert(bits, &mut fx.s1[d..], s, val);
+                        slot.insert_at(&mut fx.s1[d..], s, val);
                     }
                     Ok(())
                 })

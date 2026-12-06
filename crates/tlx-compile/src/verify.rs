@@ -268,8 +268,11 @@ impl<'a> Check<'a> {
                 require(offset.checked_add(val_width).is_some_and(|end| end <= base_width), "encoding slice outside base")
             }
             FieldLoc::Bits(pos) => {
-                require(val_width == 1 && self.shape(value)?.is_scalar(), "bitfield slice value width mismatch")?;
-                require(pos.valid_in(base_width), "encoding slice outside base")
+                require(pos.valid_in(base_width), "encoding slice outside base")?;
+                require(
+                    val_width == 1 && tlx_layout::pack::pack_bits(self.shape(value)?) == Some(pos.bits),
+                    "bitfield slice value width mismatch",
+                )
             }
         }
     }
@@ -278,17 +281,19 @@ impl<'a> Check<'a> {
         self.expr(arg)?;
         let val_shape = self.shape(value)?;
         let val_width = self.width(value)?;
-        require(SlotLayout::of(val_shape) == slot, "index element width mismatch")?;
-        match slot {
-            SlotLayout::Words(w) => require(val_width == w, "index element width mismatch")?,
-            SlotLayout::Bits(_) => require(val_width == 1 && val_shape.is_scalar(), "index element width mismatch")?,
-        }
         let slots: Vec<&Shape> = match self.shape(base.ty)? {
             Shape::Tuple(parts) => parts.iter().collect(),
             Shape::Record(fields) => fields.iter().map(|(_, s)| s).collect(),
             Shape::Fcn { dom, range, .. } => vec![range; dom.len()],
             _ => return Err("indexed base has no fixed slots".into()),
         };
+        require(SlotLayout::of_fixed(val_shape, slots.len()) == slot, "index element width mismatch")?;
+        match slot {
+            SlotLayout::Words(w) => require(val_width == w, "index element width mismatch")?,
+            SlotLayout::Bits(b) | SlotLayout::SubWord { bits: b, .. } => {
+                require(val_width == 1 && tlx_layout::pack::pack_bits(val_shape) == Some(b), "index element width mismatch")?;
+            }
+        }
         require(slots.iter().all(|s| **s == *val_shape), "index slot shape mismatch")?;
         match map {
             IndexMap::IntRange { lo, n } => {
@@ -500,10 +505,13 @@ impl<'a> Check<'a> {
                             }
                         }
                         FieldLoc::Bits(pos) => {
-                            require(pw == 1 && self.shape(part.ty)?.is_scalar(), "pack bitfield part width mismatch")?;
                             require(pos.valid_in(total), "pack bitfield outside target")?;
                             let sm = pos.shifted_mask();
                             require(word_used[pos.word] & sm == 0, "pack overlapping bitfields")?;
+                            require(
+                                pw == 1 && tlx_layout::pack::pack_bits(self.shape(part.ty)?) == Some(pos.bits),
+                                "pack bitfield part width mismatch",
+                            )?;
                             word_used[pos.word] |= sm;
                         }
                     }
@@ -608,7 +616,10 @@ impl<'a> Check<'a> {
                                 require(off.checked_add(w).is_some_and(|end| end <= aw), "union field outside arm")?;
                             }
                             FieldLoc::Bits(pos) => {
-                                require(w == 1 && self.shape(e.ty)?.is_scalar(), "union field width mismatch")?;
+                                require(
+                                    w == 1 && tlx_layout::pack::pack_bits(self.shape(e.ty)?) == Some(pos.bits),
+                                    "union field width mismatch",
+                                )?;
                                 require(pos.valid_in(aw), "union field outside arm")?;
                             }
                         }

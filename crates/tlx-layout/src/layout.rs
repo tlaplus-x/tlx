@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use crate::layout_tree::LayoutNode;
 pub use crate::pack::{
-    bit_mask, bits_for_max, extract_bits, insert_bits, scalar_bits, top_level_bits, BitPos, FieldGroup, FieldLayout, FieldLoc, PackMode,
-    SlotLayout,
+    bit_mask, bits_for_max, extract_bits, insert_bits, pack_bits, scalar_bits, top_level_bits, BitPos, FieldGroup, FieldLayout, FieldLoc,
+    PackMode, SlotLayout,
 };
 use crate::shape::{FcnWitness, Shape, MAX_BITSET_UNIVERSE};
 use tlx_value::Value;
@@ -96,13 +96,13 @@ impl Layout {
         Layout { vars, locs, bit_words, groups, words, has_dynamic_witness, nodes }
     }
 
-    /// Word-aligned layout with no sub-word variable packing (used when
-    /// overlaying an existing tuple's [`FieldLayout::word_groups`]).
-    pub fn unpacked(vars: Vec<Shape>) -> Layout {
+    /// Build a layout whose physical word/bit positions match `Shape::Tuple(vars)`
+    /// exactly (`FieldLayout::of_shapes`), used when canonicalizing a projected
+    /// tuple value in place without re-packing.
+    pub fn from_tuple_parts(vars: Vec<Shape>) -> Layout {
         let nodes: Vec<LayoutNode> = vars.iter().map(LayoutNode::new).collect();
         let has_dynamic_witness = nodes.iter().any(LayoutNode::has_dynamic_witness);
-        let entries: Vec<(Option<u8>, usize)> = nodes.iter().map(|n| (None, n.words())).collect();
-        let (locs, words, bit_words, groups) = FieldLayout::pack_entries(&entries, PackMode::Unpacked).into_parts();
+        let (locs, words, bit_words, groups) = FieldLayout::of_shapes(vars.iter()).into_parts();
         Layout { vars, locs, bit_words, groups, words, has_dynamic_witness, nodes }
     }
 
@@ -260,7 +260,7 @@ impl Layout {
             FieldLoc::Words(o) => unsafe { n.decode_unchecked(&state_words[o..]) },
             FieldLoc::Bits(pos) => {
                 let tmp = [pos.extract(state_words)];
-                // SAFETY: packed variables are scalars or `<= 63`-bit bitsets (never `Dyn` or `Ref`).
+                // SAFETY: packed variables are witness-free `<= 63`-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
                 unsafe { n.decode_unchecked(&tmp) }
             }
         }
@@ -424,19 +424,25 @@ pub fn bitset_universe(elem: &Shape) -> Option<u64> {
     elem.cardinality().filter(|&n| n <= MAX_BITSET_UNIVERSE)
 }
 
-/// Dense bitset-indexed encoding of a `Shape::Map` when `key` has a compact
-/// finite universe in TLC order and fits within `MAX_MAP_WORDS` (`None`: use
-/// [`SortedMapDims`]).
-pub fn dense_map_dims(key: &Shape, range: &Shape, witness: FcnWitness) -> Option<MapDims> {
+/// Dense bitset-indexed encoding of a `Shape::Map` using a precomputed range
+/// [`SlotLayout`], avoiding redundant range shape traversals.
+pub(crate) fn dense_map_dims_with_slot(key: &Shape, range_slot: SlotLayout, witness: FcnWitness) -> Option<MapDims> {
     if !crate::shape::map_key_ok(key) {
         return None;
     }
     let u = bitset_universe(key)? as usize;
-    let dims = MapDims::new(u, SlotLayout::of(range));
+    let dims = MapDims::new(u, range_slot);
     if dims.words().saturating_add(witness.extra_words()) > crate::shape::MAX_MAP_WORDS {
         return None;
     }
     Some(dims)
+}
+
+/// Dense bitset-indexed encoding of a `Shape::Map` when `key` has a compact
+/// finite universe in TLC order and fits within `MAX_MAP_WORDS` (`None`: use
+/// [`SortedMapDims`]).
+pub fn dense_map_dims(key: &Shape, range: &Shape, witness: FcnWitness) -> Option<MapDims> {
+    dense_map_dims_with_slot(key, SlotLayout::of(range), witness)
 }
 
 /// The encoding of a dense map (`Shape::Map`): a presence bitset over the key
@@ -570,22 +576,7 @@ impl MapRepr {
 
 /// Number of words used by values of this shape.
 pub fn words(s: &Shape) -> usize {
-    match s {
-        Shape::Never => 0,
-        Shape::Bool | Shape::Int { .. } | Shape::Atom(_) | Shape::Dyn | Shape::Ref(_) => 1,
-        Shape::Set { elem, max_card } => match bitset_universe(elem) {
-            Some(n) => n.div_ceil(64) as usize,
-            None => 1usize.saturating_add(max_card.saturating_mul(words(elem))),
-        },
-        Shape::Fcn { dom, range, witness, key_variants } => {
-            SlotLayout::of(range).array_words(dom.len()) + witness.extra_words() + key_variants.len()
-        }
-        Shape::Map { key, range, max_card, witness } => MapRepr::of_parts(key, range, *max_card, *witness).words() + witness.extra_words(),
-        Shape::Record(fs) => FieldLayout::of_shapes(fs.iter().map(|(_, f)| f)).words,
-        Shape::Tuple(es) => FieldLayout::of_shapes(es.iter()).words,
-        Shape::Seq { elem, max_len } => 1usize.saturating_add(SlotLayout::of(elem).array_words(*max_len)),
-        Shape::Union(arms) => 1 + arms.iter().map(words).max().unwrap_or(0),
-    }
+    crate::pack::shape_metrics(s).words
 }
 
 /// The word offsets (from `base`) of the value store handles in encodings
@@ -613,7 +604,7 @@ pub fn ref_offsets(s: &Shape, base: usize, out: &mut Vec<usize>) -> Option<()> {
             }
         }
         Shape::Fcn { dom, range, .. } => {
-            if let SlotLayout::Words(w) = SlotLayout::of(range) {
+            if let SlotLayout::Words(w) = SlotLayout::of_fixed(range, dom.len()) {
                 for i in 0..dom.len() {
                     ref_offsets(range, base + i * w, out)?;
                 }

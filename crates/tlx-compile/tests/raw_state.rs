@@ -62,8 +62,8 @@ fn safe_state_codec_rejects_corrupted_packed_scalars_and_padding() {
     let decoded = StateCodec::decode(&m, &good, 1, 0);
     assert_eq!(decoded.words(), &good);
 
-    // 1. Non-zero unused tail padding bit in packed record word.
-    let bad_pad = [good[0] | 1];
+    // 1. Non-zero unused high padding bit above the 5-bit LSB-aligned packed record word.
+    let bad_pad = [good[0] | (1u64 << 5)];
     assert!(m.validate(&bad_pad).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| StateCodec::decode(&m, &bad_pad, 1, 0))).is_err());
 

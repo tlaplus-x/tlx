@@ -57,7 +57,7 @@ fn except_index_reports_an_index_error() {
             base: f.clone(),
             arg,
             map: IndexMap::IntRange { lo: 1, n: 3 },
-            slot: SlotLayout::Bits(1),
+            slot: SlotLayout::of_fixed(&Shape::Int { lo: 0, hi: 1 }, 3),
             value: value.clone(),
         };
         Expr::new(f.ty, kind)

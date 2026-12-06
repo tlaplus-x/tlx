@@ -521,7 +521,7 @@ unsafe fn exec_field<const TRUSTED: bool>(
     new_loc: FieldLoc,
 ) -> bool {
     // SAFETY: active child slots inherit caller's contract; packed bitfields
-    // are always scalars (never Dyn/Ref handles).
+    // are witness-free <=63-bit scalars, bitsets, or fixed-width composites (never Dyn/Ref handles).
     unsafe {
         let src_tmp;
         let src_slice = match old_loc {

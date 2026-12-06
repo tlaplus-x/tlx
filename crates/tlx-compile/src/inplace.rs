@@ -38,11 +38,11 @@ pub enum AtUpdate<'e> {
 
 /// How to update one dynamically indexed slot inside [`Plan::AtIndex`]:
 /// word-aligned slots run any nested plan, whereas packed sub-word slots either
-/// keep their existing bits (`None`) or evaluate and insert a scalar (`Some`).
+/// keep their existing bits (`None`) or evaluate and insert a 1-word value (`Some`).
 #[derive(Debug)]
 pub enum IndexUpdate<'e> {
     Words { elem_words: usize, value: Box<Plan<'e>> },
-    Bits { bits: u8, value: Option<&'e Expr> },
+    Bits { slot: SlotLayout, value: Option<&'e Expr> },
 }
 
 /// How to compute an encoded expression into a destination of its size.
@@ -256,7 +256,9 @@ impl<'e> Planner<'e, '_> {
                 let before = self.st.clone();
                 let update = match *slot {
                     SlotLayout::Words(elem_words) => IndexUpdate::Words { elem_words, value: Box::new(self.plan(value, inner.as_ref())?) },
-                    SlotLayout::Bits(bits) => IndexUpdate::Bits { bits, value: self.plan_bits(value, inner.as_ref())? },
+                    SlotLayout::Bits(_) | SlotLayout::SubWord { .. } => {
+                        IndexUpdate::Bits { slot: *slot, value: self.plan_bits(value, inner.as_ref())? }
+                    }
                 };
                 self.join(&before);
                 Some(Plan::AtIndex { base: Box::new(b), arg, map, update })

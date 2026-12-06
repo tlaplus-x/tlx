@@ -630,3 +630,33 @@ fn partial_coupling_block_level_ring_queries_and_ring_pin_restore() {
     assert_eq!(from_packed.pinned_target(&fg, 1, 3), Some(2));
     assert_eq!(from_packed.pinned_target(&fg, 2, 1), Some(0));
 }
+
+#[test]
+fn for_each_non_identity_factor_img_preserves_mixed_radix_order() {
+    // Factor 0 (len 2) advances fastest, factor 1 (len 3) advances slower -> 2! * 3! - 1 = 11 images.
+    let fg = TestLayout::new(&[2, 3]);
+    let mut visited = Vec::new();
+    for_each_non_identity_factor_img(&fg, |img| visited.push(img.to_vec()));
+    assert_eq!(
+        visited,
+        vec![
+            vec![1, 0, 0, 1, 2],
+            vec![0, 1, 0, 2, 1],
+            vec![1, 0, 0, 2, 1],
+            vec![0, 1, 1, 0, 2],
+            vec![1, 0, 1, 0, 2],
+            vec![0, 1, 1, 2, 0],
+            vec![1, 0, 1, 2, 0],
+            vec![0, 1, 2, 0, 1],
+            vec![1, 0, 2, 0, 1],
+            vec![0, 1, 2, 1, 0],
+            vec![1, 0, 2, 1, 0],
+        ]
+    );
+
+    // Empty and all-singleton factor layouts visit 0 non-identity images.
+    let mut empty_count = 0usize;
+    for_each_non_identity_factor_img(&TestLayout::new(&[]), |_| empty_count += 1);
+    for_each_non_identity_factor_img(&TestLayout::new(&[1, 1]), |_| empty_count += 1);
+    assert_eq!(empty_count, 0);
+}

@@ -25,6 +25,7 @@ fn fmt_slot(slot: SlotLayout) -> String {
     match slot {
         SlotLayout::Words(w) => format!("w{w}"),
         SlotLayout::Bits(b) => format!("b{b}"),
+        SlotLayout::SubWord { bits, total } => format!("sw{bits}/{total}"),
     }
 }
 
