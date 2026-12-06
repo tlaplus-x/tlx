@@ -1027,6 +1027,9 @@ impl Lowerer<'_> {
 
     /// `a = b` in the cheapest common representation.
     pub(super) fn typed_eq(&mut self, a: Expr, b: Expr) -> Expr {
+        if let ExprKind::Fail(m) = &*a.kind {
+            return Expr::new(Ty::Bool, ExprKind::Fail(m.clone()));
+        }
         // Two constants: compared now (unless that is an error).
         if let Some(Value::Bool(r)) = self.fold_op(B::Eq, &[a.clone(), b.clone()]) {
             return bool_lit(r);

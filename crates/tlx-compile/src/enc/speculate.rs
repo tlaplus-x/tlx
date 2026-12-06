@@ -165,7 +165,7 @@ fn prerun_shapes_inner(
     base.init_states_until(&mut |s| {
         if seen.insert(s.fp) {
             obs.state(&chooser, &s.vals);
-            if budget.walk_depth > 0 {
+            if budget.walk_depth > 0 || (budget.settle > 0 && inits.len() < 64) {
                 inits.push(s.clone());
             }
             queue.push_back(s);
@@ -183,9 +183,17 @@ fn prerun_shapes_inner(
     if budget.walk_depth > 0 || base.search_is_volatile() {
         threads = 1;
     }
-    let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
+    let (states, rest, errored, frontier_sample) =
+        generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
     if !errored && budget.walk_depth > 0 {
-        random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
+        random_walks(base, &inits, budget.walk_depth, start + budget.time, usize::MAX, constrain, &mut |v| obs.state(&chooser, v));
+    } else if !errored && rest && budget.settle > 0 && !base.search_is_volatile() && budget.states > states {
+        let seeds = if !frontier_sample.is_empty() { &frontier_sample } else { &inits };
+        if !seeds.is_empty() {
+            let walk_deadline = (Instant::now() + Duration::from_millis(60)).min(start + budget.time);
+            let max_obs = budget.states - states;
+            random_walks(base, seeds, 64, walk_deadline, max_obs, constrain, &mut |v| obs.state(&chooser, v));
+        }
     }
     let settled = !errored && chooser.settled() && rest;
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
@@ -545,7 +553,7 @@ fn generation_bfs<'a>(
     obs: &mut Observed<'a>,
     (seen, mut frontier): (HashSet<u64>, Vec<State>),
     within: &(dyn Fn(usize) -> bool + Sync),
-) -> Result<(usize, bool, bool), ModelError> {
+) -> Result<(usize, bool, bool, Vec<State>), ModelError> {
     const SHARDS: usize = 64;
     let eager = threads <= 1;
     let mut shards: Vec<Mutex<HashSet<u64>>> = (0..SHARDS).map(|_| Mutex::new(HashSet::new())).collect();
@@ -660,18 +668,29 @@ fn generation_bfs<'a>(
             if n == 0 {
                 return Err(e);
             }
-            return Ok((n, false, true));
+            return Ok((n, false, true, Vec::new()));
         }
         if miss && !eager && chooser.settle > 0 {
             obs.chosen = Some(chooser.choose(&obs.watch));
         }
         // (A sequential queue also holds the states found before it stopped.)
         if unexpanded || (eager && halted && !next.is_empty()) {
-            return Ok((count.load(Ordering::Relaxed), true, false));
+            let sample_src = if !next.is_empty() { &next } else { &frontier };
+            return Ok((count.load(Ordering::Relaxed), true, false, sample_frontier(sample_src, 64)));
         }
         frontier = next;
     }
-    Ok((count.load(Ordering::Relaxed), !frontier.is_empty(), false))
+    let has_more = !frontier.is_empty();
+    let sample = if has_more { sample_frontier(&frontier, 64) } else { Vec::new() };
+    Ok((count.load(Ordering::Relaxed), has_more, false, sample))
+}
+
+fn sample_frontier(states: &[State], limit: usize) -> Vec<State> {
+    if states.len() <= limit {
+        return states.to_vec();
+    }
+    let step = states.len() / limit;
+    (0..limit).map(|i| states[i * step].clone()).collect()
 }
 
 /// The pre-run's result from what `w` observed in `states` distinct states
@@ -798,6 +817,7 @@ fn random_walks(
     inits: &[State],
     depth: u32,
     deadline: Instant,
+    max_obs: usize,
     constrain: bool,
     observe: &mut dyn FnMut(&[Value]) -> bool,
 ) {
@@ -805,29 +825,48 @@ fn random_walks(
     let mut last_change = start;
     let mut rng = tlx_base::rng::SplitMix64::new(0x2545_f491_4f6c_dd1d);
     let mut below = |n: usize| rng.below(n);
-    while !inits.is_empty() && Instant::now() < deadline {
+    let mut total_obs = 0usize;
+    while !inits.is_empty() && total_obs < max_obs && Instant::now() < deadline {
         let mut s = inits[below(inits.len())].clone();
         for _ in 0..depth {
+            if total_obs >= max_obs || Instant::now() >= deadline || base.stop_requested() {
+                break;
+            }
             if constrain && base.has_constraints() && !matches!(base.constraint(&s), Ok(true)) {
                 break;
             }
-            let mut next = Vec::new();
+            let mut chosen: Option<State> = None;
+            let mut valid = 0usize;
+            let mut budget_hit = false;
             let r = base.successors(&s, &mut |t, _| {
+                total_obs += 1;
                 if observe(&t.vals) {
                     last_change = process_cpu();
                 }
                 if !constrain || !base.has_action_constraints() || matches!(base.action_constraint(&s, &t), Ok(true)) {
-                    next.push(t);
+                    valid += 1;
+                    if valid == 1 || below(valid) == 0 {
+                        chosen = Some(t);
+                    }
+                }
+                if total_obs >= max_obs || (total_obs.is_multiple_of(64) && (Instant::now() >= deadline || base.stop_requested())) {
+                    budget_hit = true;
+                    return false;
                 }
                 true
             });
-            if r.is_err() || next.is_empty() || Instant::now() >= deadline {
+            let Some(next_state) = chosen else {
+                break;
+            };
+            if r.is_err() || budget_hit || Instant::now() >= deadline {
                 break;
             }
-            s = next.swap_remove(below(next.len()));
+            s = next_state;
         }
         let now = process_cpu();
-        if base.stop_requested() || now.saturating_sub(last_change) > now.saturating_sub(start).div_f64(2.0).max(Duration::from_millis(50))
+        if total_obs >= max_obs
+            || base.stop_requested()
+            || now.saturating_sub(last_change) > now.saturating_sub(start).div_f64(2.0).max(Duration::from_millis(50))
         {
             return;
         }

@@ -39,12 +39,22 @@ impl CGen<'_> {
                 }
             }
             Stmt::Guard { cond, then } => {
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*cond.kind {
+                    if *b {
+                        self.stmt(then, ind, out)?;
+                    }
+                    return Ok(());
+                }
                 let c = self.bool_expr(cond)?;
                 writeln!(out, "{pad}if ({c}) {{").unwrap();
                 self.stmt(then, ind + 1, out)?;
                 writeln!(out, "{pad}}}").unwrap();
             }
             Stmt::If { cond, then, els } => {
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*cond.kind {
+                    self.stmt(if *b { then } else { els }, ind, out)?;
+                    return Ok(());
+                }
                 let c = self.bool_expr(cond)?;
                 writeln!(out, "{pad}if ({c}) {{").unwrap();
                 self.stmt(then, ind + 1, out)?;

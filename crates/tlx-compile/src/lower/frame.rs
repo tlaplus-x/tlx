@@ -20,7 +20,7 @@
 //! that one swaps it out as well - but restoring keeps one frame's temps and
 //! context from being carried along at all.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tlx_sema::hir;
@@ -51,6 +51,9 @@ pub struct Frame {
     /// The possible one-word encodings of binder temps that iterate over a
     /// constant list (see `iter_temp`).
     pub(super) temp_words: HashMap<Temp, Arc<[u64]>>,
+    /// Cached `let_temps` bindings whose RHS is not provably total, so
+    /// downstream empty-domain folding cannot erase their evaluation demand.
+    pub(super) non_total_let_temps: HashSet<Temp>,
     /// While lowering a predicate: its materialized definitions.
     pub(super) mat: Option<Materialized>,
     /// The value of `@` while lowering an EXCEPT update.
@@ -90,6 +93,7 @@ impl Frame {
         self.temp_ranges.retain(|t, _| (*t as usize) < mark.temps);
         self.temp_cards.retain(|t, _| (*t as usize) < mark.temps);
         self.temp_words.retain(|t, _| (*t as usize) < mark.temps);
+        self.non_total_let_temps.retain(|t| (*t as usize) < mark.temps);
         self.mat = mark.mat;
     }
 }

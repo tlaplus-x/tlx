@@ -234,6 +234,12 @@ impl Lowerer<'_> {
         if let Some(r) = self.set_recode(&x, sid) {
             return r;
         }
+        if let Ty::Enc(from) = x.ty {
+            let (src, dst) = (self.typing.shape(from), self.typing.shape(sid));
+            if matches!((src, dst), (Shape::Tuple(a), Shape::Tuple(b)) if a.len() != b.len()) {
+                return self.after_eval(x, Expr::new(Ty::Enc(sid), ExprKind::Fail("value outside the layout".into())));
+            }
+        }
         // Re-encode scalars through their unboxed form.
         let x = match self.shape_of(Ty::Enc(sid)) {
             Some(Shape::Int { .. }) => either(self.as_int(x)),
@@ -569,6 +575,12 @@ impl Lowerer<'_> {
         };
         if e1.cardinality() == Some(0) {
             return Some(self.after_eval(x.clone(), self.zero_enc(sid)));
+        }
+        if e2.cardinality() == Some(0) {
+            let (xs, bind) = self.share(x.clone());
+            let nonempty = self.nonempty(xs)?;
+            let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("element outside the layout".into()));
+            return Some(let_in(bind, Expr::new(Ty::Enc(sid), ExprKind::If(nonempty, fail, self.zero_enc(sid)))));
         }
         let scalarish = is_scalarish(&e1) && is_scalarish(&e2);
         if !(scalarish || rankable(&e2)) || !self.is_bitset(Ty::Enc(sid)) {
@@ -1316,14 +1328,24 @@ impl Lowerer<'_> {
         if !binders::single_binder(b) {
             return None;
         }
+        let s = self.extensional_set_expr(&b.set, env, st);
+        if self.bound_is_valid_set(&s)
+            && !self.hir_volatile(&b.set, env, 0)
+            && self.total_empty_domain(&s)
+            && self.iter_bound(&s) == Some(0)
+        {
+            return Some(self.zero_enc(sid));
+        }
         let bits = bitset_universe(elem).is_some();
         if bits && !rankable(elem) {
             return None;
         }
-        let s = self.extensional_set_expr(&b.set, env, st);
         let (src, ety) = self.typed_iter_in(s, true);
         if !src.is_typed_source() {
             return None;
+        }
+        if self.iter_bound(&src) == Some(0) && !self.hir_volatile(&b.set, env, 0) && self.total_empty_domain(&src) {
+            return Some(self.zero_enc(sid));
         }
         let t = self.iter_temp(ety, &src);
         let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
@@ -1360,11 +1382,18 @@ impl Lowerer<'_> {
         if elem.has_dynamic_witness() || !binders::single_binder(bound) {
             return None;
         }
+        let s = self.extensional_set_expr(&bound.set, env, st);
+        if self.bound_is_valid_set(&s)
+            && !self.hir_volatile(&bound.set, env, 0)
+            && self.total_empty_domain(&s)
+            && self.iter_bound(&s) == Some(0)
+        {
+            return Some(self.zero_enc(sid));
+        }
         let bits = bitset_universe(elem).is_some();
         if bits && !rankable(elem) {
             return None;
         }
-        let s = self.extensional_set_expr(&bound.set, env, st);
         let (src, ety) = self.typed_iter_in(s, true);
         if !src.is_typed_source() {
             return None;

@@ -170,7 +170,7 @@ impl Lowerer<'_> {
                 Ok(Stmt::Branches(branches))
             }
             H::Quant { kind: QuantKind::Exists, bounds, body } => {
-                if self.some_bound_empty(bounds, env) {
+                if self.some_bound_empty(bounds, env) || self.some_typed_bound_empty(bounds, env, st) {
                     return Ok(Stmt::Stop);
                 }
                 let (narrow, body) = self.narrow_exists(bounds, body, env, st, k)?;
@@ -201,7 +201,7 @@ impl Lowerer<'_> {
                 let (env2, lets) = self.let_temps(defs, body, env, st, None);
                 let mut s = self.go(body, &env2, k, st)?;
                 for (t, v) in lets.into_iter().rev() {
-                    s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
+                    s = sink_stmt_let(t, v, s);
                 }
                 Ok(s)
             }
@@ -575,7 +575,7 @@ impl Lowerer<'_> {
                 let (env2, lets) = self.let_temps(defs, body, env, st, None);
                 let mut s = self.go_unchanged(body, &env2, k, st)?;
                 for (t, v) in lets.into_iter().rev() {
-                    s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
+                    s = sink_stmt_let(t, v, s);
                 }
                 Ok(s)
             }
@@ -700,6 +700,35 @@ impl Lowerer<'_> {
             }
         }
         empty
+    }
+
+    /// All domains of `bounds` are pure, total, valid encoded sets under the
+    /// current layout and at least one has static cardinality bound 0 (e.g. a
+    /// state variable currently shaped `Set { elem: Never, max_card: 0 }`).
+    pub(super) fn some_typed_bound_empty(&mut self, bounds: &[hir::Bound], env: &LEnv, st: &St) -> bool {
+        if bounds.is_empty() || bounds.iter().any(|b| self.hir_volatile(&b.set, env, 0)) {
+            return false;
+        }
+        let mark = self.frame.snapshot();
+        let mut empty = false;
+        let mut ok = true;
+        for b in bounds {
+            let raw = self.extensional_set_expr(&b.set, env, st);
+            if self.bound_is_valid_set(&raw) && self.total_empty_domain(&raw) && self.iter_bound(&raw) == Some(0) {
+                empty = true;
+                continue;
+            }
+            let (typed, _) = self.typed_iter_in(raw, true);
+            if !self.bound_is_valid_set(&typed) || !self.total_empty_domain(&typed) {
+                ok = false;
+                break;
+            }
+            if self.iter_bound(&typed) == Some(0) {
+                empty = true;
+            }
+        }
+        self.frame.restore(mark);
+        ok && empty
     }
 
     /// `set` is statically known to be a valid finite enumerable set (cannot
@@ -1465,5 +1494,95 @@ pub(super) fn cont_volatile(lw: &Lowerer<'_>, k: &Cont) -> bool {
             };
             here || cont_volatile(lw, &node.1)
         }
+    }
+}
+
+/// Whether `e` references temporary `temp`.
+pub(super) fn expr_uses_temp(e: &Expr, temp: Temp) -> bool {
+    if matches!(&*e.kind, ExprKind::Temp(t) if *t == temp) {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(&mut |c| {
+        if !found && expr_uses_temp(c, temp) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `s` references temporary `temp` anywhere in its expressions or sub-statements.
+fn stmt_uses_temp(s: &Stmt, temp: Temp) -> bool {
+    if s.expr().is_some_and(|e| expr_uses_temp(e, temp)) {
+        return true;
+    }
+    let mut found = false;
+    s.for_each_sub_stmt(&mut |b| {
+        if !found && stmt_uses_temp(b, temp) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `e` reads any next-state variable (`ExprKind::NextVar`).
+fn expr_has_next_var(e: &Expr) -> bool {
+    if matches!(&*e.kind, ExprKind::NextVar(_)) {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(&mut |c| {
+        if !found && expr_has_next_var(c) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Sink a pure, state-level `LET` binding (`let_cacheable`: deterministic,
+/// side-effect-free, no next-state references) past leading guards, independent
+/// `Let`/`Assign` nodes, and into a single using branch of `Branches`.
+///
+/// Matches TLC's lazy `LET` evaluation order: a binding like `LET t == m.to IN
+/// m.kind = "prep" /\ phase[t] = "serving"` is not evaluated until after
+/// `m.kind = "prep"` passes, avoiding spurious `TLX_ERR` interpreter fallbacks
+/// on union arms that lack `.to` and skipping unused work on rejected guards.
+fn sink_stmt_let(temp: Temp, value: Expr, body: Stmt) -> Stmt {
+    match body {
+        Stmt::Stop => Stmt::Stop,
+        Stmt::Emit => Stmt::Emit,
+        Stmt::Guard { cond, then } if !expr_uses_temp(&cond, temp) => {
+            Stmt::Guard { cond, then: Box::new(sink_stmt_let(temp, value, *then)) }
+        }
+        Stmt::Let { temp: t2, value: v2, body: inner } if t2 != temp && !expr_uses_temp(&v2, temp) && !expr_uses_temp(&value, t2) => {
+            Stmt::Let { temp: t2, value: v2, body: Box::new(sink_stmt_let(temp, value, *inner)) }
+        }
+        Stmt::Assign { var, value: aval, body: inner } if !expr_uses_temp(&aval, temp) && !expr_has_next_var(&value) => {
+            Stmt::Assign { var, value: aval, body: Box::new(sink_stmt_let(temp, value, *inner)) }
+        }
+        Stmt::Branches(mut branches) => {
+            let mut using: Option<usize> = None;
+            let mut count = 0usize;
+            for (i, b) in branches.iter().enumerate() {
+                if stmt_uses_temp(b, temp) {
+                    using = Some(i);
+                    count += 1;
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                Stmt::Branches(branches)
+            } else if count == 1 {
+                let idx = using.unwrap();
+                let arm = std::mem::replace(&mut branches[idx], Stmt::Stop);
+                branches[idx] = sink_stmt_let(temp, value, arm);
+                Stmt::Branches(branches)
+            } else {
+                Stmt::Let { temp, value, body: Box::new(Stmt::Branches(branches)) }
+            }
+        }
+        other => Stmt::Let { temp, value, body: Box::new(other) },
     }
 }
