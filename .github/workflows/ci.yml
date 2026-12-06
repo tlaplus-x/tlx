@@ -129,13 +129,13 @@ jobs:
           python3 scripts/bench.py report --check
 
   lean:
-    name: Lean 4 certificates (${{ matrix.shard }}/4)
+    name: Lean 4 certificates (${{ matrix.shard }}/6)
     needs: [changes]
     if: needs.changes.outputs.lean == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -178,7 +178,7 @@ jobs:
         run: cargo build --profile test-release -p tlx --locked
       - name: Lean 4 certificate and negative-mutation checks
         run: |
-          python3 proofs/check_generated.py --lean "$LEAN_BIN" --negative --shard "${{ matrix.shard }}/4"
+          python3 proofs/check_generated.py --lean "$LEAN_BIN" --negative --shard "${{ matrix.shard }}/6"
           if [ "${{ matrix.shard }}" = "1" ]; then
             "$LEAN_BIN" -t0 -DwarningAsError=true -R proofs/ordered proofs/ordered/HiddenAnchor.lean
           fi

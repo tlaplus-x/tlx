@@ -100,6 +100,17 @@ emitters:
   (direct and `LET`-bound), and recursive `CHOOSE` integer set-sum fold
   (`TotalVotes`) certified by `ChooseSymCertificate`. 81 concrete states become
   22 classes.
+- [KeyedFdChoose.tla](KeyedFdChoose.tla) ([KeyedFdChoose.cfg](KeyedFdChoose.cfg)):
+  keyed functional-dependency `CHOOSE` agreement (PaxosCommit-style message sets,
+  provenance maps, `Majority` `k`-subset families, and recursive `CHOOSE`
+  `Maximum` folds) certified by `KeyedFdChooseCertificate` under
+  `Permutations(RM) x Permutations(Acceptor)`. 1,681 concrete states become 201
+  classes.
+- [ConfluenceSubgroup.tla](ConfluenceSubgroup.tla)
+  ([ConfluenceSubgroup.cfg](ConfluenceSubgroup.cfg)): sequential composition of
+  well-founded `tau-confluence-prioritization` with coupled subgroup symmetry
+  `Aut(Node, Loop; order 6)` certified by `ConfluenceSymCertificate` (`9`
+  distinct states, `16` generated).
 - [TupleView.tla](TupleView.tla) ([TupleView.cfg](TupleView.cfg)): a nested,
   reordered **declared** tuple `VIEW` built from zero-arity variable-group
   definitions (`View == <<logVars, serverVars>>`) that retains every variable, so

@@ -190,6 +190,13 @@ pub(super) struct ConfluenceAnalysis {
     pub obs_data: Vec<bool>,
     /// Nat observation mask (`NCount`).
     pub obs_nat: Vec<bool>,
+    /// Reordered original action indices (`len == act_count`, leading `0..tau_count` are tau).
+    pub action_order: Vec<usize>,
+    /// Per-tau semantic ASTs (unprimed guard, branch conditions, data/nat RHSs).
+    pub tau_guard_exprs: Vec<Expr>,
+    pub tau_cond_exprs: Vec<BTreeMap<usize, Expr>>,
+    pub tau_data_exprs: Vec<BTreeMap<usize, Expr>>,
+    pub tau_nat_other_exprs: Vec<BTreeMap<usize, Expr>>,
 }
 
 struct ObsTables {
@@ -420,6 +427,11 @@ fn build_reordered_analysis(
     let tau_phase_exprs = active.iter().map(|c| c.phase_exprs.clone()).collect();
     let tau_nat_ops = active.iter().map(|c| c.nat_ops.iter().map(|op| op.op()).collect()).collect();
 
+    let tau_guard_exprs = active.iter().map(|c| c.guard_expr.clone()).collect();
+    let tau_cond_exprs = active.iter().map(|c| c.cond_exprs.clone()).collect();
+    let tau_data_exprs = active.iter().map(|c| c.data_exprs.clone()).collect();
+    let tau_nat_other_exprs = active.iter().map(|c| c.nat_other_exprs.clone()).collect();
+
     ConfluenceAnalysis {
         layout,
         tau_original_indices,
@@ -432,6 +444,11 @@ fn build_reordered_analysis(
         obs_phase_class: obs.phase_class,
         obs_data: obs.data,
         obs_nat: obs.nat,
+        action_order: order,
+        tau_guard_exprs,
+        tau_cond_exprs,
+        tau_data_exprs,
+        tau_nat_other_exprs,
     }
 }
 

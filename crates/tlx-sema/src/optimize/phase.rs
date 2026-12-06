@@ -40,7 +40,9 @@ pub use cert::{
     symmetry_projection_certificate, symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups,
 };
 pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
-pub use confluence::{confluence_reduction, ConfluenceActionInput, ConfluencePlan};
+pub use confluence::{
+    confluence_reduction, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, ConfluenceActionInput, ConfluencePlan,
+};
 pub use equiv_sym::{
     is_closed_expr, subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate as equiv_symmetry_certificate,

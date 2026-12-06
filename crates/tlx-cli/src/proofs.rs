@@ -48,8 +48,14 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
         "parametric phase-field rule-IR certificate; lowering and runtime remain trusted"
     } else if rule == Some("sequence-length-projection") && model.projection_certificate().is_some() {
         "parametric sequence-length rule-IR certificate; lowering and runtime remain trusted"
+    } else if rule == Some("tau-confluence-prioritization")
+        && model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluenceSymmetry"))
+    {
+        "parametric tau-confluence/symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("tau-confluence-prioritization") && model.projection_certificate().is_some() {
         "parametric well-founded tau-confluence rule-IR certificate; lowering and runtime remain trusted"
+    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedKeyedChooseSymmetry")) {
+        "parametric keyed-FD choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {
         "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some() {

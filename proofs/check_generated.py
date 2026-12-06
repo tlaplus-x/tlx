@@ -27,6 +27,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedEquivSymmetry",
     "GeneratedSubgroupSymmetry",
     "GeneratedChooseSymmetry",
+    "GeneratedKeyedChooseSymmetry",
     "GeneratedNested",
     "GeneratedLive",
     "GeneratedErasedSymmetry",
@@ -37,6 +38,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedTemporalSymmetry",
     "GeneratedTemporalSubgroupSymmetry",
     "GeneratedConfluence",
+    "GeneratedConfluenceSymmetry",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -83,6 +85,7 @@ DEFAULT_CASES = (
     ("GeneratedTemporalSubgroupSymmetry", "check", "proofs/symmetry/TemporalSubgroup.tla", None, ("-interp",), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
+    ("GeneratedKeyedChooseSymmetry", "check", "proofs/symmetry/KeyedFdChoose.tla", None, ("-interp",), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedLive", "check", "proofs/ordered/LiveVersions.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize"), (0,)),
@@ -100,6 +103,8 @@ DEFAULT_CASES = (
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedConfluenceSymmetry", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedConfluenceSymmetry", "check", "proofs/symmetry/ConfluenceSubgroup.tla", None, ("-interp",), (0,)),
     ("GeneratedFieldSymmetry", "check", "proofs/field/ActionChecks.tla", None, ("-interp", "-optimize"), (0,)),
     (
         "GeneratedFieldSymmetry",
@@ -333,8 +338,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
-    if namespace == "GeneratedChooseSymmetry":
+    if namespace in {"GeneratedChooseSymmetry", "GeneratedKeyedChooseSymmetry"}:
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
+    if namespace == "GeneratedConfluenceSymmetry":
+        theorems |= {"generators_valid", "symmetry_certificate", "confluence_quotient_certificate", "orbit_key_equivalent"}
     if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
     if namespace in {"GeneratedTemporalSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
@@ -499,6 +506,11 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
                 ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
             ] if namespace == "GeneratedChooseSymmetry" else [
+                ("maps := fun m ks => st.maps m (ks.map p.invFun)", "maps := fun m ks => st.maps m ks", "failed to permute keyed map keys"),
+                ("msgs := fun ms => (st.msgs ms).map (renameMsgRec p)", "msgs := fun ms => st.msgs ms", "failed to permute message-set keys"),
+                ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
+                ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
+            ] if namespace == "GeneratedKeyedChooseSymmetry" else [
                 ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
                 ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),
                 ("next a b := ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "discarded quotient successors"),
@@ -559,6 +571,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
                 ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
             ] if namespace == "GeneratedConfluence" else [
+                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
+                ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
+                ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
+                ("fun q₁ q₂ => ∃ s u, oq.symProject s = q₁ ∧ tauAll s u ∧ oq.symProject u = q₂", "fun q₁ q₂ => False ∧ ∃ s u, oq.symProject s = q₁ ∧ tauAll s u ∧ oq.symProject u = q₂", "dropped lifted tauAllQ relation"),
+                ("fun q₁ q₂ => ∃ u, tauPrio (rep q₁) u ∧ oq.symProject u = q₂", "fun q₁ q₂ => False ∧ ∃ u, tauPrio (rep q₁) u ∧ oq.symProject u = q₂", "dropped lifted tauPrioQ relation"),
+            ] if namespace == "GeneratedConfluenceSymmetry" else [
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
             ])
@@ -630,7 +649,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "observed dead field in a dead phase",
                 )
 
-            if namespace == "GeneratedConfluence":
+            if namespace in {"GeneratedConfluence", "GeneratedConfluenceSymmetry"}:
                 # 1. Non-commuting actions: force every action to read every slot so
                 #    disjointness fails on every non-mutex sibling pair.
                 add_gen_decl_mutation(
@@ -710,10 +729,11 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "corrupted varSort hiding an IntKey variable as anyKeyFree",
                 )
 
-            if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
+            if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry", "GeneratedConfluenceSymmetry"}:
                 group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
                 sizes = [int(sz) for _, sz in re.findall(r"(?m)^  \| (\d+) => (\d+)$", gen_block.split("def groupSizes", 1)[1].split("abbrev VarId", 1)[0])]
-                if group_count >= 2:
+                has_consts = not has_decl_line(gen_block, "def consts : List (ConstVal groupSizes) := []")
+                if group_count >= 2 and (namespace != "GeneratedConfluenceSymmetry" or has_consts):
                     # Break coupling by replacing the first moved sort's table in the first
                     # generator with the identity while keeping the remaining sort(s) permuted.
                     def _decouple_first_gen(m):
@@ -734,7 +754,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         _decouple_first_gen,
                         "decoupled non-automorphic generator violating coupled constants",
                     )
-                elif sizes and sizes[0] >= 3:
+                elif sizes and sizes[0] >= 3 and (namespace != "GeneratedConfluenceSymmetry" or has_consts):
                     # Single-sort non-full subgroup (e.g. Z_N or D_N): an adjacent swap
                     # `[1, 0, 2, ...]` breaks directed/undirected ring adjacency.
                     swap = list(range(sizes[0]))
@@ -766,7 +786,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "asymmetric per-key counter cap",
                     )
 
-            if namespace in {"GeneratedFieldSymmetry", "GeneratedThresholdSymmetry"}:
+            if namespace in {"GeneratedFieldSymmetry", "GeneratedThresholdSymmetry", "GeneratedConfluenceSymmetry"}:
                 add_gen_decl_mutation(
                     r"^def intermediate := \(model sem\)\.intermediate$",
                     lambda _: "def intermediate := { (model sem).intermediate with next := fun _ _ => False }",
@@ -779,12 +799,18 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "disconnected constrained intermediate model",
                     )
 
-            after_pat = (
-                r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
-                if namespace == "GeneratedConfluence"
-                else r"^def after := \(model sem\)\.reduced$"
-            )
-            after_base = "reduced (before sem) (tauPrio sem)" if namespace == "GeneratedConfluence" else "(model sem).reduced"
+            if namespace == "GeneratedConfluenceSymmetry":
+                after_pat = r"^def after \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → \(model sem\)\.SlotState\) := \(model sem\)\.reduced rep$"
+                after_lhs = "def after (rep : Quotient (model sem).orbitQuotient.setoid → (model sem).SlotState)"
+                after_base = "(model sem).reduced rep"
+            elif namespace == "GeneratedConfluence":
+                after_pat = r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
+                after_lhs = "def after"
+                after_base = "reduced (before sem) (tauPrio sem)"
+            else:
+                after_pat = r"^def after := \(model sem\)\.reduced$"
+                after_lhs = "def after"
+                after_base = "(model sem).reduced"
             if namespace == "GeneratedLive":
                 add_gen_decl_mutation(
                     after_pat,
@@ -802,7 +828,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 # there, so the mutation would be inert rather than rejected.
                 add_gen_decl_mutation(
                     after_pat,
-                    lambda _, base=after_base: f"def after := {{ {base} with safe := fun _ => True }}",
+                    lambda _, lhs=after_lhs, base=after_base: f"{lhs} := {{ {base} with safe := fun _ => True }}",
                     "changed reduced observation",
                 )
             if is_constrained:

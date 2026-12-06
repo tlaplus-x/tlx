@@ -205,6 +205,7 @@ abbrev State (V : Type) (PCount PhaseCount DCount NCount : Nat) :=
 inductive PhaseExpr (PhaseCount : Nat) where
   | const (ph : Fin PhaseCount)
   | ite (condId : Nat) (yes no : PhaseExpr PhaseCount)
+  deriving DecidableEq
 
 def PhaseExpr.eval {PhaseCount : Nat} (cond : Nat → Prop) : PhaseExpr PhaseCount → Fin PhaseCount
   | .const ph => ph
@@ -306,10 +307,12 @@ theorem finAny_eq_true {n : Nat} {p : Fin n → Bool} (h : finAny n p = true) :
 def maskNat {NCount : Nat} (mask : Fin NCount → Bool) (n : Fin NCount → Nat) : Fin NCount → Nat :=
   fun k => if mask k then n k else 0
 
-structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCount : Nat) where
+/-- Shared finite slot tables and kernel-checked confluence structural
+obligations, consumed by both standalone `SlotModel` and symmetry-composed
+`ConfluenceSymRule.Model`. -/
+structure SlotSpec (PCount PhaseCount DCount NCount ActCount TauCount : Nat) where
   tauLe : TauCount ≤ ActCount
   defaultPhase : Fin PhaseCount
-  defaultVal : V
   -- Per-action slot read/write masks (actions `0 .. TauCount-1` are prioritized tau actions).
   readsPhase : Fin ActCount → Fin PCount → Bool
   writesPhase : Fin ActCount → Fin PCount → Bool
@@ -416,6 +419,10 @@ structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCo
       let dataOk := finAll DCount (fun j => !(writesData ta j && obsData j))
       let natOk := finAll NCount (fun k => !(writesNat ta k && obsNat k))
       phaseOk && dataOk && natOk) = true
+
+structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCount : Nat)
+    extends SlotSpec PCount PhaseCount DCount NCount ActCount TauCount where
+  defaultVal : V
   -- Semantic leaves (total over masked read views).
   initial : State V PCount PhaseCount DCount NCount → Prop
   tauGuard : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop
