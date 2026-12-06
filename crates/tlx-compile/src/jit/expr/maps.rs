@@ -25,8 +25,8 @@ impl Gen<'_, '_, '_> {
                 let p = self.offset(m, bw);
                 match slot {
                     SlotLayout::Words(w) => self.index(p, r, w),
-                    SlotLayout::Bits(bits) => {
-                        let v = self.load_slot_bits(p, bits, r);
+                    SlotLayout::Bits { bits, top } => {
+                        let v = self.load_slot_bits(p, bits, top, r);
                         self.materialize(&[Known::Val(v)])
                     }
                 }
@@ -66,9 +66,9 @@ impl Gen<'_, '_, '_> {
                             let dst = g.index(p, r, w);
                             g.copy(dst, v, w);
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { bits, top } => {
                             let val = g.load(v, 0);
-                            g.store_slot_bits(p, bits, r, val);
+                            g.store_slot_bits(p, bits, top, r, val);
                         }
                     }
                     Ok(())
@@ -97,9 +97,9 @@ impl Gen<'_, '_, '_> {
                             let src = g.index(sp, r, w);
                             g.copy(dst, src, w);
                         }
-                        SlotLayout::Bits(bits) => {
-                            let val = g.load_slot_bits(sp, bits, r);
-                            g.store_slot_bits(dp, bits, r, val);
+                        SlotLayout::Bits { bits, top } => {
+                            let val = g.load_slot_bits(sp, bits, top, r);
+                            g.store_slot_bits(dp, bits, top, r, val);
                         }
                     }
                     Ok(())
@@ -147,9 +147,9 @@ impl Gen<'_, '_, '_> {
                 let dst = self.index(p, r, w);
                 self.copy(dst, v, w);
             }
-            SlotLayout::Bits(bits) => {
+            SlotLayout::Bits { bits, top } => {
                 let val = self.load(v, 0);
-                self.store_slot_bits(p, bits, r, val);
+                self.store_slot_bits(p, bits, top, r, val);
             }
         }
         if let Some(wv) = plan.insert_witness {
@@ -227,9 +227,9 @@ impl Gen<'_, '_, '_> {
                 let dst = self.index(p, r, w);
                 self.zero(dst, w);
             }
-            SlotLayout::Bits(bits) => {
+            SlotLayout::Bits { bits, top } => {
                 let z = self.iconst(0);
-                self.store_slot_bits(p, bits, r, z);
+                self.store_slot_bits(p, bits, top, r, z);
             }
         }
         self.b.ins().jump(after, &[]);

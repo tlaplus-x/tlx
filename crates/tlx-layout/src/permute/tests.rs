@@ -508,3 +508,140 @@ fn atom_table_factor_masks_1w_cover_unified_boundary_and_wide_universes() {
     let t65 = AtomTable::compile(&u65_univ, &fg).unwrap().unwrap();
     assert!(t65.factor_masks_1w.is_empty());
 }
+
+#[test]
+fn word_perm_matches_perm_plan_and_value_permute_across_all_shapes() {
+    use crate::pack::FieldGroup;
+
+    let a3 = ["wp_a0", "wp_a1", "wp_a2"].map(mv);
+    let b4 = ["wp_b0", "wp_b1", "wp_b2", "wp_b3"].map(mv);
+    let mut big_u: Vec<Value> = (0..300usize).map(|i| mv(&format!("wp_big_{i:03}"))).collect();
+    big_u.sort();
+    let mut wide_bs_u: Vec<Value> = (0..12usize).map(|i| mv(&format!("wp_bs_{i:02}"))).collect();
+    wide_bs_u.sort();
+
+    let rot: AtomPerm = {
+        let a3_c = a3.clone();
+        let b4_c = b4.clone();
+        let big_c = big_u.clone();
+        let wbs_c = wide_bs_u.clone();
+        Arc::new(move |v| {
+            if let Some(i) = a3_c.iter().position(|x| x == v) {
+                return a3_c[(i + 1) % 3].clone();
+            }
+            if let Some(i) = b4_c.iter().position(|x| x == v) {
+                return b4_c[(i + 2) % 4].clone();
+            }
+            if let Some(i) = big_c.iter().position(|x| x == v) {
+                return big_c[(i + 7) % 300].clone();
+            }
+            if let Some(i) = wbs_c.iter().position(|x| x == v) {
+                return wbs_c[(i + 3) % 12].clone();
+            }
+            v.clone()
+        })
+    };
+
+    let s_a3 = Shape::Atom(a3.clone().into());
+    let s_b4 = Shape::Atom(b4.clone().into());
+    let s_fcn_a3 =
+        Shape::Fcn { dom: a3.clone().into(), range: Box::new(s_a3.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+    let s_nested = Shape::Fcn {
+        dom: vec![b4[0].clone(), b4[1].clone(), b4[2].clone(), b4[3].clone()].into(),
+        range: Box::new(Shape::Set { elem: Box::new(s_a3.clone()), max_card: 3 }),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let s_bs4 = Shape::Set { elem: Box::new(s_b4.clone()), max_card: 4 };
+    let s_bs12 = Shape::Set { elem: Box::new(Shape::Atom(wide_bs_u.clone().into())), max_card: 12 };
+    let s_big = Shape::Atom(big_u.clone().into());
+
+    // 1. Standalone 1-word plans: Atom(3), 4-bit bitset, 12-bit (>8) bitset, wide Atom(300), nested sub-word Fcn.
+    let standalone_cases: Vec<(Shape, Value)> = vec![
+        (s_a3.clone(), a3[2].clone()),
+        (s_bs4.clone(), Value::set_from(vec![b4[0].clone(), b4[3].clone()]).unwrap()),
+        (s_bs12.clone(), Value::set_from(vec![wide_bs_u[0].clone(), wide_bs_u[5].clone(), wide_bs_u[11].clone()]).unwrap()),
+        (s_big.clone(), big_u[295].clone()),
+        (
+            s_nested.clone(),
+            Value::fcn_rcd_from_pairs(vec![
+                (b4[0].clone(), Value::set_from(vec![a3[0].clone()]).unwrap()),
+                (b4[1].clone(), Value::set_from(vec![a3[1].clone(), a3[2].clone()]).unwrap()),
+                (b4[2].clone(), Value::empty_set()),
+                (b4[3].clone(), Value::set_from(vec![a3[2].clone()]).unwrap()),
+            ])
+            .unwrap(),
+        ),
+    ];
+
+    let mut builder = WordPermBuilder::default();
+    let mut compiled = Vec::new();
+    for (shape, val) in &standalone_cases {
+        let plan = PermPlan::compile(shape, &rot).expect("plan");
+        let wp = builder.compile_plan(&plan).expect("WordPerm");
+        compiled.push((shape.clone(), val.clone(), plan, wp));
+    }
+
+    // 2. Packed multi-field word combining Atom(3) + Fcn(a3->a3) + Bitset(4) + Bitset(12) + wide Atom(300) + fixed Bool.
+    let packed_layout = crate::Layout::new(vec![s_fcn_a3, s_bs4, s_bs12, s_big, s_a3, Shape::Bool]);
+    assert_eq!(packed_layout.words, 1, "all 6 fields fit into 1 packed word (6+4+12+9+2+1 = 34 bits)");
+    let packed_plans: Vec<PermPlan> = packed_layout.vars.iter().map(|s| PermPlan::compile(s, &rot).unwrap()).collect();
+    let FieldGroup::Packed { fields, .. } = &packed_layout.word_groups()[0] else { panic!("expected packed group") };
+    let packed_wp = builder.compile_packed_word(fields, |i| &packed_plans[i]).expect("packed WordPerm");
+    let pool = builder.finish();
+    assert!(pool.retained_bytes() > 0);
+
+    for (shape, val, plan, wp) in &compiled {
+        let lay = crate::Layout::new(vec![shape.clone()]);
+        assert_eq!(lay.words, 1);
+        let mut w = [0u64];
+        lay.encode_state(std::slice::from_ref(val), &mut w).unwrap();
+        let mut via_plan = [0u64];
+        plan.apply(&w, &mut via_plan);
+        let via_wp = wp.eval(&pool, w[0]);
+        assert_eq!(via_wp, via_plan[0], "WordPerm must equal PermPlan::apply for {shape:?}");
+        let want_val = tlx_value::ops::permute(val, &|a| Some(rot(&a.to_value()))).unwrap();
+        assert_eq!(lay.decode_state(&[via_wp]), vec![want_val]);
+    }
+
+    let packed_state = vec![
+        Value::fcn_rcd_from_pairs(vec![(a3[0].clone(), a3[2].clone()), (a3[1].clone(), a3[0].clone()), (a3[2].clone(), a3[1].clone())])
+            .unwrap(),
+        Value::set_from(vec![b4[1].clone(), b4[2].clone()]).unwrap(),
+        Value::set_from(vec![wide_bs_u[1].clone(), wide_bs_u[9].clone(), wide_bs_u[10].clone()]).unwrap(),
+        big_u[298].clone(),
+        a3[1].clone(),
+        Value::Bool(true),
+    ];
+    let mut pw = [0u64];
+    packed_layout.encode_state(&packed_state, &mut pw).unwrap();
+    let got_word = packed_wp.eval(&pool, pw[0]);
+    let want_state: Vec<Value> = packed_state.iter().map(|v| tlx_value::ops::permute(v, &|a| Some(rot(&a.to_value()))).unwrap()).collect();
+    assert_eq!(packed_layout.decode_state(&[got_word]), want_state);
+}
+
+#[test]
+fn non_injective_map_rejected_for_fcn_and_dense_map() {
+    let a = mv("nb_a");
+    let b = mv("nb_b");
+    let (a_c, b_c) = (a.clone(), b.clone());
+    let collapse: AtomPerm = Arc::new(move |v| if v == &a_c { b_c.clone() } else { v.clone() });
+    let mut dom = vec![a, b];
+    dom.sort();
+    let s_atom = Shape::Atom(dom.clone().into());
+    let s_fcn = Shape::Fcn {
+        dom: dom.into(),
+        range: Box::new(Shape::Int { lo: 0, hi: 3 }),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let s_map = Shape::Map {
+        key: Box::new(s_atom.clone()),
+        range: Box::new(Shape::Int { lo: 0, hi: 3 }),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    };
+    assert!(PermPlan::compile(&s_fcn, &collapse).is_none(), "non-injective domain map must not compile Shape::Fcn");
+    assert!(PermPlan::compile(&s_map, &collapse).is_none(), "non-injective domain map must not compile dense Shape::Map");
+    assert!(PermPlan::compile(&s_atom, &collapse).is_some(), "atom collapse still compiles for explicit fallback");
+}

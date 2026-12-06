@@ -2,7 +2,8 @@
 //! factorized `SYMMETRY` canonicalization.
 
 use tlx_base::partition::{unpack_img_u64, ImgBuf, Partition};
-use tlx_layout::permute::{AtomTable, FactorGroupSpec};
+use tlx_layout::permute::{AtomTable, FactorGroupSpec, FactorPlan};
+use tlx_layout::LayoutNode;
 
 use super::order::WorkItem;
 
@@ -360,4 +361,5 @@ impl CandStorage {
 pub(super) enum PendingItem<'a> {
     Word(WorkItem<'a>),
     PackedAtom { table: &'a AtomTable, raw_code: u64 },
+    PackedSub { plan: &'a FactorPlan, node: &'a LayoutNode, raw_word: u64, group_id: u64 },
 }

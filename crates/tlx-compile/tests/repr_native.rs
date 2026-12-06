@@ -383,11 +383,11 @@ InvMsgs ==
     );
     let cfg = "CONSTANTS S1 = s1 S2 = s2 S3 = s3\nINIT Init\nNEXT Next\nINVARIANTS InvRec InvSeqMap InvMsgs\n";
     let h = Harness::new(&src, cfg);
-    // Verify packed widths (22 words unpacked -> 8 words packed):
-    // rec: 4 scalar fields in 1 word; fn_var: 3 * 3-bit ints in 1 word;
+    // Verify packed widths (22 words unpacked -> 7 words packed):
+    // rec (10 bits) and fn_var (9 bits) share word 0;
     // mp: 1 bitset word + 1 packed slot word = 2 words; seq: 1 len word + 1 packed elem word = 2 words;
     // msgs: bitset over 66-element union of packed message records = 2 words.
-    assert_eq!(h.layout.words, 8, "unexpected unpacked layout: {:?}", h.layout.vars);
+    assert_eq!(h.layout.words, 7, "unexpected unpacked layout: {:?}", h.layout.vars);
     assert!(h.not_native().is_empty(), "not native: {:?} (notes: {:?})", h.not_native(), h.notes);
     let mut rep = h.run_reachable(120);
     h.run_random(&mut tlx_testkit::Rng::new(0x715_c0de), 200, &mut rep);

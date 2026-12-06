@@ -9,7 +9,7 @@ mod sequences;
 mod sets;
 
 #[cfg(test)]
-pub(crate) use self::interp::tests::allocations;
+pub(crate) use self::interp::tests::{allocation_bytes, allocations};
 pub(crate) use self::refs::elems_store as refs_store;
 
 use std::sync::Arc;

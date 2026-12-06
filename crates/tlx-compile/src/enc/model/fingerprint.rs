@@ -14,7 +14,7 @@ use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::ModelError;
 use tlx_value::{SymAtom, Value, ValueError};
 
-use super::symmetry::{orbit_fp, orbit_fp_explicit, orbit_fp_factorized, RefDigests, SymmetryEngine};
+use super::symmetry::{orbit_fp, orbit_fp_explicit, orbit_fp_explicit_plans, orbit_fp_factorized, RefDigests, SymmetryEngine};
 use super::{EncModel, View};
 
 /// How an `EncModel` fingerprints its states.
@@ -100,19 +100,20 @@ impl EncModel {
                         if has_store && self.store_pressure() {
                             return self.symmetry_fp_values(&plans.group, order, words);
                         }
-                        if self.paranoid {
-                            self.check_permutations(&plans.group, words);
-                            if has_store && tlx_layout::store::take_full_hit() {
-                                return self.symmetry_fp_values(&plans.group, order, words);
-                            }
-                        }
-                        let fp = orbit_fp_explicit(&plans.group, order, &self.layout, words, self.sem.as_ref(), None)?;
+                        let fp = orbit_fp_explicit_plans(plans, order, &self.layout, words, self.sem.as_ref(), None)?;
                         if has_store && tlx_layout::store::take_full_hit() {
                             // The failed insertion requested a collection: subsequent
                             // fingerprints take the digest path until it runs. Finish
                             // this one from decoded values instead of rematerializing
                             // the image on a retry.
                             return self.symmetry_fp_values(&plans.group, order, words);
+                        }
+                        if self.paranoid {
+                            let check_orbit = (plans.bijective && self.sem.is_none()).then_some((plans, order.as_slice(), fp));
+                            self.check_permutations(&plans.group, words, check_orbit);
+                            if has_store && tlx_layout::store::take_full_hit() {
+                                return self.symmetry_fp_values(&plans.group, order, words);
+                            }
                         }
                         Ok(fp)
                     }

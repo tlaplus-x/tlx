@@ -126,16 +126,16 @@ fn input_errors_still_precede_a_memo_hit() {
 struct CountingAllocator;
 
 thread_local! {
-    static ALLOCS: Cell<Option<usize>> = const { Cell::new(None) };
+    static ALLOCS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn allocated() {
+fn allocated(bytes: usize) {
     let _ = ALLOCS.try_with(|n| {
-        if let Some(count) = n.get() {
-            n.set(Some(count + 1));
+        if let Some((count, total)) = n.get() {
+            n.set(Some((count + 1, total.saturating_add(bytes))));
         }
     });
 }
@@ -143,7 +143,7 @@ fn allocated() {
 // SAFETY: all operations delegate to System with the original arguments.
 unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        allocated();
+        allocated(layout.size());
         // SAFETY: the caller supplied a valid allocation layout.
         unsafe { std::alloc::System.alloc(layout) }
     }
@@ -154,22 +154,28 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        allocated();
+        allocated(layout.size());
         // SAFETY: the caller supplied a valid allocation layout.
         unsafe { std::alloc::System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        allocated();
+        allocated(size);
         // SAFETY: the caller supplied a live allocation and a valid new size.
         unsafe { std::alloc::System.realloc(ptr, layout, size) }
     }
 }
 
 pub(crate) fn allocations(f: impl FnOnce()) -> usize {
-    ALLOCS.with(|n| n.set(Some(0)));
+    ALLOCS.with(|n| n.set(Some((0, 0))));
     f();
-    ALLOCS.with(|n| n.replace(None).unwrap())
+    ALLOCS.with(|n| n.replace(None).unwrap().0)
+}
+
+pub(crate) fn allocation_bytes(f: impl FnOnce()) -> usize {
+    ALLOCS.with(|n| n.set(Some((0, 0))));
+    f();
+    ALLOCS.with(|n| n.replace(None).unwrap().1)
 }
 
 #[test]

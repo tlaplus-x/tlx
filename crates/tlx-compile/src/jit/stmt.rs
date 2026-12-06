@@ -324,14 +324,17 @@ impl Gen<'_, '_, '_> {
                         self.b.ins().jump(after, &[]);
                         self.switch(after);
                     }
-                    crate::inplace::IndexUpdate::Bits { bits, value: Some(ve) } => {
+                    crate::inplace::IndexUpdate::Bits { slot, value: Some(ve) } => {
                         let (yes, after) = (self.b.create_block(), self.b.create_block());
                         let c = self.cmp_imm(IntCC::SignedGreaterThanOrEqual, sl, 0);
                         self.brif(c, yes, &[], after, &[]);
                         self.switch(yes);
                         let v = self.expr(ve)?;
                         let val = self.load(v, 0);
-                        self.store_slot_bits(d, *bits, sl, val);
+                        let SlotLayout::Bits { bits, top } = *slot else {
+                            unreachable!("word slot in IndexUpdate::Bits");
+                        };
+                        self.store_slot_bits(d, bits, top, sl, val);
                         self.b.ins().jump(after, &[]);
                         self.switch(after);
                     }
@@ -929,7 +932,19 @@ impl Gen<'_, '_, '_> {
                     let v = self.b.ins().urem_imm(q, c as i64);
                     q = self.b.ins().udiv_imm(q, c as i64);
                     match loc {
-                        FieldLoc::Bits(pos) => self.store_bitpos(out, pos.offset_words(off), v),
+                        FieldLoc::Bits(pos) => {
+                            if p.is_scalar() || crate::lower::word_ranked_set(p) {
+                                self.store_bitpos(out, pos.offset_words(off), v);
+                            } else {
+                                let tmp = self.buf(1);
+                                let tp = self.addr(tmp);
+                                let z = self.iconst(0);
+                                self.store(z, tp, 0);
+                                self.unrank_nested(p, v, tp, 0)?;
+                                let packed = self.load(tp, 0);
+                                self.store_bitpos(out, pos.offset_words(off), packed);
+                            }
+                        }
                         FieldLoc::Words(w) => {
                             if tlx_layout::layout::words(p) > 0 {
                                 self.unrank_nested(p, v, out, off + w)?;

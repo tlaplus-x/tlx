@@ -683,9 +683,9 @@ pub enum ProductUnit {
     /// `FactorPlan::Product::fields[field_idx]`.
     Word { field_idx: usize, offset: usize },
     /// One packed `u64` word at `word`: invariant bits are preserved via
-    /// `src[word] & fixed_mask`, and each `(pos, field_idx)` atom bitfield
-    /// indexes its owned `FactorPlan::Atom` in `FactorPlan::Product::fields`.
-    Packed { word: usize, fixed_mask: u64, atoms: Box<[(BitPos, usize)]> },
+    /// `src[word] & fixed_mask`, and each `(pos, field_idx)` bitfield
+    /// indexes its owned sub-word `FactorPlan` in `FactorPlan::Product::fields`.
+    Packed { word: usize, fixed_mask: u64, fields: Box<[(BitPos, usize)]> },
 }
 
 /// Factorized per-shape permutation plan compiled once per variable for a
@@ -705,8 +705,8 @@ pub enum FactorPlan {
     Sorted { elem: Box<FactorPlan>, elem_words: usize, words: usize },
     /// A sequence of word-aligned elements.
     Seq { elem: Box<FactorPlan>, elem_words: usize, words: usize },
-    /// A sequence of packed sub-word atoms.
-    SeqBits { bits: u8, table: Arc<AtomTable>, words: usize },
+    /// A sequence of packed sub-word elements (`bits`-wide, permuted by `elem`).
+    SeqBits { bits: u8, elem: Box<FactorPlan>, words: usize },
     /// A record or tuple: `fields` in field order for refinement, and merged
     /// word-aligned `units` for fast permutation application.
     Product { fields: Box<[(FieldLoc, FactorPlan)]>, units: Box<[ProductUnit]>, words: usize },
@@ -767,12 +767,7 @@ impl FactorPlan {
                 FactorPlan::Copy(_) => FactorPlan::Copy(n),
                 p => match SlotLayout::of(elem) {
                     SlotLayout::Words(ew) => FactorPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
-                    SlotLayout::Bits(bits) => {
-                        let FactorPlan::Atom(table) = p else {
-                            unreachable!("packed non-copy scalar must be Atom");
-                        };
-                        FactorPlan::SeqBits { bits, table, words: n }
-                    }
+                    SlotLayout::Bits { bits, .. } => FactorPlan::SeqBits { bits, elem: Box::new(p), words: n },
                 },
             },
             Shape::Record(fs) => {
@@ -801,7 +796,7 @@ impl FactorPlan {
                     DomMap::Fixed(dom.len())
                 };
                 let rp = FactorPlan::compile_with_layout(range, fg, rng_l)?;
-                let slot = SlotLayout::of(range);
+                let slot = SlotLayout::of_fixed(range, dom.len());
                 if (dm.is_identity() && rp.is_identity()) || matches!(slot, SlotLayout::Words(0)) {
                     FactorPlan::Copy(n)
                 } else {
@@ -989,13 +984,14 @@ impl FactorPlan {
                     }
                     dst[1 + n * ew..*words].fill(0);
                 }
-                FactorPlan::SeqBits { bits, table, words } => {
+                FactorPlan::SeqBits { bits, elem, words } => {
                     let n = src[0] as usize;
                     dst[0] = src[0];
                     dst[1..*words].fill(0);
                     for i in 0..n {
                         let raw = SlotLayout::extract(*bits, &src[1..], i);
-                        SlotLayout::set_zeroed(*bits, &mut dst[1..], i, table.map_code(fg, img, raw));
+                        let mapped = apply_packed_factor::<TRUSTED, ORBIT_CANON>(elem, fg, img, raw);
+                        SlotLayout::set_zeroed(*bits, &mut dst[1..], i, mapped);
                     }
                 }
                 FactorPlan::Product { fields, units, .. } => {
@@ -1009,15 +1005,13 @@ impl FactorPlan {
                             ProductUnit::Word { field_idx, offset } => {
                                 fields[*field_idx].1.apply_impl::<TRUSTED, ORBIT_CANON>(fg, img, &src[*offset..], &mut dst[*offset..]);
                             }
-                            ProductUnit::Packed { word, fixed_mask, atoms } => {
+                            ProductUnit::Packed { word, fixed_mask, fields: packed } => {
                                 let sw = src[*word];
                                 let mut w = sw & *fixed_mask;
-                                for &(pos, field_idx) in atoms.iter() {
-                                    let FactorPlan::Atom(table) = &fields[field_idx].1 else {
-                                        unreachable!("packed atom unit must reference Atom field");
-                                    };
+                                for &(pos, field_idx) in packed.iter() {
                                     let raw = (sw >> pos.shift) & pos.mask();
-                                    w |= table.map_code(fg, img, raw) << pos.shift;
+                                    let mapped = apply_packed_factor::<TRUSTED, ORBIT_CANON>(&fields[field_idx].1, fg, img, raw);
+                                    w |= mapped << pos.shift;
                                 }
                                 dst[*word] = w;
                             }
@@ -1039,17 +1033,13 @@ impl FactorPlan {
                                 );
                             }
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { .. } => {
                             dst[..payload_words].fill(0);
                             for i in 0..len {
                                 let t = dom.map_slot(fg, img, i);
-                                let raw = SlotLayout::extract(bits, src, i);
-                                let mapped = match range.as_ref() {
-                                    FactorPlan::Copy(_) => raw,
-                                    FactorPlan::Atom(table) => table.map_code(fg, img, raw),
-                                    _ => unreachable!("packed scalar plan must be Copy or Atom"),
-                                };
-                                SlotLayout::set_zeroed(bits, dst, t, mapped);
+                                let raw = slot.extract_at(src, i);
+                                let mapped = apply_packed_factor::<TRUSTED, ORBIT_CANON>(range, fg, img, raw);
+                                slot.set_zeroed_at(dst, t, mapped);
                             }
                         }
                     }
@@ -1083,7 +1073,7 @@ impl FactorPlan {
                                 }
                             }
                         }
-                        SlotLayout::Bits(bits) => {
+                        SlotLayout::Bits { .. } => {
                             for (i, &w) in src[..bw].iter().enumerate() {
                                 let mut b = w;
                                 while b != 0 {
@@ -1091,13 +1081,9 @@ impl FactorPlan {
                                     b &= b - 1;
                                     let t = key.map_rank(fg, img, r as u64) as usize;
                                     dst[t / 64] |= 1u64 << (t % 64);
-                                    let raw = SlotLayout::extract(bits, &src[bw..], r);
-                                    let mapped = match range.as_ref() {
-                                        FactorPlan::Copy(_) => raw,
-                                        FactorPlan::Atom(table) => table.map_code(fg, img, raw),
-                                        _ => unreachable!("packed scalar plan must be Copy or Atom"),
-                                    };
-                                    SlotLayout::set_zeroed(bits, &mut dst[bw..], t, mapped);
+                                    let raw = dims.slot.extract_at(&src[bw..], r);
+                                    let mapped = apply_packed_factor::<TRUSTED, ORBIT_CANON>(range, fg, img, raw);
+                                    dims.slot.set_zeroed_at(&mut dst[bw..], t, mapped);
                                 }
                             }
                         }
@@ -1175,6 +1161,26 @@ impl FactorPlan {
     }
 }
 
+/// Apply a 1-word sub-word `FactorPlan` to `raw` (`0..bits`) directly in registers.
+#[inline]
+unsafe fn apply_packed_factor<const TRUSTED: bool, const ORBIT_CANON: bool>(
+    plan: &FactorPlan,
+    fg: &FactorGroupSpec,
+    img: &[u16],
+    raw: u64,
+) -> u64 {
+    match plan {
+        FactorPlan::Copy(_) => raw,
+        FactorPlan::Atom(table) => table.map_code(fg, img, raw),
+        _ => {
+            let mut tmp = [0u64];
+            // SAFETY: sub-word packed plans are witness-free, Dyn/Ref-free 1-word plans.
+            unsafe { plan.apply_impl::<TRUSTED, ORBIT_CANON>(fg, img, &[raw], &mut tmp) };
+            tmp[0]
+        }
+    }
+}
+
 /// Merge adjacent `Identity` factors in a `RankPlan::Product` so mixed-radix
 /// decomposition does the minimum number of divisions per rank.
 fn compact_rank_product(cards: Vec<u64>, plans: Vec<RankPlan>) -> RankPlan {
@@ -1232,18 +1238,18 @@ fn compile_factor_product(parts: &[(&Shape, &ScalarsetLayout)], fg: &FactorGroup
             }
             FieldGroup::Packed { word, fields } => {
                 let mut fixed_mask = 0u64;
-                let mut atoms = Vec::new();
+                let mut moved = Vec::new();
                 for &(i, pos) in fields.iter() {
-                    match &plans[i] {
-                        FactorPlan::Copy(_) => fixed_mask |= pos.shifted_mask(),
-                        FactorPlan::Atom(_) => atoms.push((pos, i)),
-                        _ => unreachable!("packed scalar plan must be Copy or Atom"),
+                    if plans[i].is_identity() {
+                        fixed_mask |= pos.shifted_mask();
+                    } else {
+                        moved.push((pos, i));
                     }
                 }
-                if atoms.is_empty() {
+                if moved.is_empty() {
                     push_copy(&mut units, *word, 1);
                 } else {
-                    units.push(ProductUnit::Packed { word: *word, fixed_mask, atoms: atoms.into() });
+                    units.push(ProductUnit::Packed { word: *word, fixed_mask, fields: moved.into() });
                 }
             }
         }

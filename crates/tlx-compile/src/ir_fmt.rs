@@ -24,7 +24,8 @@ fn fmt_loc(loc: FieldLoc) -> String {
 fn fmt_slot(slot: SlotLayout) -> String {
     match slot {
         SlotLayout::Words(w) => format!("w{w}"),
-        SlotLayout::Bits(b) => format!("b{b}"),
+        SlotLayout::Bits { bits, top: 64 } => format!("b{bits}"),
+        SlotLayout::Bits { bits, top } => format!("b{bits}/{top}"),
     }
 }
 

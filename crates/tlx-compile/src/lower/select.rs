@@ -55,7 +55,7 @@ impl Lowerer<'_> {
             // (`[k \in {"a", "b"} |-> e]`): the slot of the key.
             Some(Shape::Fcn { dom, range, .. }) => {
                 if let Some(i) = dom.iter().position(|k| matches!(k, Value::Str(s) if *s == sym)) {
-                    let loc = SlotLayout::of(&range).loc(0, i);
+                    let loc = SlotLayout::of_fixed(&range, dom.len()).loc(0, i);
                     let fsid = self.sid(&range);
                     return Expr::new(Ty::Enc(fsid), ExprKind::Slice { base: r, loc });
                 }
@@ -412,7 +412,7 @@ impl Lowerer<'_> {
                 }
                 let table: Vec<i32> =
                     univ.iter().map(|u| fields.iter().position(|(n, _)| *u == Value::Str(*n)).map_or(-1, |p| p as i32)).collect();
-                let slot = SlotLayout::of(&first);
+                let slot = SlotLayout::of_fixed(&first, fields.len());
                 Some((Sel::Index(IndexMap::Table(table.into()), slot), self.sid(&first)))
             }
             Shape::Tuple(elems) => {
@@ -432,11 +432,11 @@ impl Lowerer<'_> {
                 if elems.iter().any(|e| *e != first) || !self.int_like(a) {
                     return None;
                 }
-                let slot = SlotLayout::of(&first);
+                let slot = SlotLayout::of_fixed(&first, elems.len());
                 Some((Sel::Index(IndexMap::IntRange { lo: 1, n: elems.len() as u32 }, slot), self.sid(&first)))
             }
             Shape::Fcn { dom, range, .. } => {
-                let slot = SlotLayout::of(&range);
+                let slot = SlotLayout::of_fixed(&range, dom.len());
                 let rsid = self.sid(&range);
                 if let Some(k) = konst {
                     let pos = dom.iter().position(|d| d == k)?;
@@ -544,7 +544,7 @@ impl Lowerer<'_> {
         let Some(Shape::Fcn { dom, range, .. }) = self.shape_of(f.ty).cloned() else { return None };
         let (pos, valid, binds) = self.product_key(&dom, comps)?;
         let rsid = self.sid(&range);
-        let slot_layout = SlotLayout::of(&range);
+        let slot_layout = SlotLayout::of_fixed(&range, dom.len());
         let map = IndexMap::IntRange { lo: 0, n: dom.len() as u32 };
         let slot = Expr::new(Ty::Enc(rsid), ExprKind::Index { base: f, arg: pos, map, slot: slot_layout });
         let fail = Expr::new(Ty::Enc(rsid), ExprKind::Fail("Attempted to apply a function to an argument not in its domain.".into()));
@@ -723,7 +723,7 @@ impl Lowerer<'_> {
                             } else if !enum_ok && !canon_ok {
                                 Some(fail())
                             } else if enum_ok {
-                                let w_off = SlotLayout::of(range).array_words(dom.len());
+                                let w_off = SlotLayout::of_fixed(range, dom.len()).array_words(dom.len());
                                 let w_word = self.int_word(b.clone(), w_off, 1);
                                 Some(let_in(bind_b, Expr::new(Ty::Enc(bsid), ExprKind::If(eq(w_word, int_lit(1)), b, fail()))))
                             } else {
@@ -816,7 +816,7 @@ impl Lowerer<'_> {
         if !arms.iter().all(|arm| dom.iter().all(|d| typed::comparable(arm, d))) {
             return None;
         }
-        let slot = SlotLayout::of(&range);
+        let slot = SlotLayout::of_fixed(&range, dom.len());
         let rsid = self.sid(&range);
         let mut arm_positions: Vec<(usize, Expr)> = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
@@ -949,7 +949,7 @@ impl Lowerer<'_> {
         if witness == tlx_layout::FcnWitness::Dynamic {
             let wsid = self.sid(&Shape::Int { lo: 0, hi: 1 });
             let one = Expr::new(Ty::Enc(wsid), ExprKind::ConstWords(vec![1u64].into()));
-            let w_off = SlotLayout::of(&range).array_words(dom.len());
+            let w_off = SlotLayout::of_fixed(&range, dom.len()).array_words(dom.len());
             out = Expr::new(Ty::Enc(sid), ExprKind::ExceptAt { base: out, loc: FieldLoc::Words(w_off), value: one });
         }
         Some(let_in(bind_b, out))
@@ -980,12 +980,38 @@ impl Lowerer<'_> {
         let lsid = self.sid(&Shape::Int { lo: 0, hi: max_len as i64 });
         let ssid = self.sid(&Shape::Tuple(vec![elem.clone(); max_len].into()));
         let len_word = Expr::new(Ty::Enc(lsid), ExprKind::Slice { base: b.clone(), loc: FieldLoc::Words(0) });
-        let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc: FieldLoc::Words(1) });
-        let upd = Expr::new(
-            Ty::Enc(ssid),
-            ExprKind::ExceptIndex { base: slots, arg: i.clone(), map: IndexMap::IntRange { lo: 1, n: max_len as u32 }, slot, value: v },
-        );
-        let new = Expr::new(Ty::Enc(bsid), ExprKind::Concat(vec![len_word, upd]));
+        let tup_slot = SlotLayout::of_fixed(elem, max_len);
+        let new = match tup_slot {
+            SlotLayout::Bits { top, .. } if top < 64 => {
+                let loc = FieldLoc::Bits(BitPos::new(1, 64 - top, top));
+                let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc });
+                let upd = Expr::new(
+                    Ty::Enc(ssid),
+                    ExprKind::ExceptIndex {
+                        base: slots,
+                        arg: i.clone(),
+                        map: IndexMap::IntRange { lo: 1, n: max_len as u32 },
+                        slot: tup_slot,
+                        value: v,
+                    },
+                );
+                Expr::new(Ty::Enc(bsid), ExprKind::Pack { locs: vec![FieldLoc::Words(0), loc].into(), parts: vec![len_word, upd] })
+            }
+            SlotLayout::Words(_) | SlotLayout::Bits { .. } => {
+                let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc: FieldLoc::Words(1) });
+                let upd = Expr::new(
+                    Ty::Enc(ssid),
+                    ExprKind::ExceptIndex {
+                        base: slots,
+                        arg: i.clone(),
+                        map: IndexMap::IntRange { lo: 1, n: max_len as u32 },
+                        slot,
+                        value: v,
+                    },
+                );
+                Expr::new(Ty::Enc(bsid), ExprKind::Concat(vec![len_word, upd]))
+            }
+        };
         let len = Expr::new(Ty::Int, ExprKind::SeqLen(b.clone()));
         let inside = and(vec![
             Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, i.clone(), int_lit(1))),
@@ -1011,7 +1037,7 @@ impl Lowerer<'_> {
         let (pos, valid, binds) = self.product_key(&dom, comps)?;
         let (pos, bind_p) = self.share(pos);
         let rsid = self.sid(&range);
-        let slot = SlotLayout::of(&range);
+        let slot = SlotLayout::of_fixed(&range, dom.len());
         let map = IndexMap::IntRange { lo: 0, n: dom.len() as u32 };
         let old = Expr::new(Ty::Enc(rsid), ExprKind::Index { base: b.clone(), arg: pos.clone(), map: map.clone(), slot });
         let v = self.except_path(old, &keys[1..], val, env, st)?;

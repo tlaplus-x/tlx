@@ -39,16 +39,16 @@ static inline void tlx_bset(uint64_t *p, uint32_t word, uint32_t shift, uint32_t
   uint64_t m = (1ULL << bits) - 1ULL;
   p[word] = (p[word] & ~(m << shift)) | ((val & m) << shift);
 }
-static inline uint64_t tlx_sget(const uint64_t *p, uint32_t bits, uint64_t idx) {
+static inline uint64_t tlx_sget(const uint64_t *p, uint32_t bits, uint32_t top, uint64_t idx) {
   uint32_t per = 64u / bits;
   uint64_t w = idx / per;
-  uint32_t sh = 64u - ((uint32_t)(idx % per) + 1u) * bits;
+  uint32_t sh = top - ((uint32_t)(idx % per) + 1u) * bits;
   return (p[w] >> sh) & ((1ULL << bits) - 1ULL);
 }
-static inline void tlx_sset(uint64_t *p, uint32_t bits, uint64_t idx, uint64_t val) {
+static inline void tlx_sset(uint64_t *p, uint32_t bits, uint32_t top, uint64_t idx, uint64_t val) {
   uint32_t per = 64u / bits;
   uint64_t w = idx / per;
-  uint32_t sh = 64u - ((uint32_t)(idx % per) + 1u) * bits;
+  uint32_t sh = top - ((uint32_t)(idx % per) + 1u) * bits;
   uint64_t m = (1ULL << bits) - 1ULL;
   p[w] = (p[w] & ~(m << sh)) | ((val & m) << sh);
 }
@@ -206,6 +206,7 @@ static inline int64_t tlx_card(const uint64_t *s, int64_t n) {
 enum {
   TLXC_ORDER_WORDS = 0, TLXC_ORDER_SET = 1, TLXC_ORDER_PRODUCT = 2, TLXC_ORDER_UNION = 3,
   TLXC_ORDER_SORTED_SET = 4, TLXC_ORDER_BITSET_RANKED = 5, TLXC_ORDER_UNION_RANKED = 6,
+  TLXC_ORDER_PACKED_WORD = 7,
   TLXC_ORDER_OPCODE = 0, TLXC_ORDER_WIDTH = 1, TLXC_ORDER_SPAN = 2,
   TLXC_ORDER_CHILDREN = 3, TLXC_ORDER_HEADER = 4,
   TLXC_ORDER_MAX_SORTED_SET_CARD = 64
@@ -273,6 +274,25 @@ static int tlx_order_compare(const uint64_t *p, const uint64_t *a, const uint64_
       uint64_t ba = (a[r >> 6] >> (r & 63)) & 1ULL;
       uint64_t bb = (b[r >> 6] >> (r & 63)) & 1ULL;
       if (ba != bb) return ba ? -1 : 1;
+    }
+    return 0;
+  }
+  if (op == TLXC_ORDER_PACKED_WORD) {
+    uint64_t wa = a[0], wb = b[0];
+    if (wa == wb) return 0;
+    const uint64_t *c = p + TLXC_ORDER_HEADER;
+    for (uint64_t i = 0; i < p[TLXC_ORDER_CHILDREN]; i++) {
+      uint64_t desc = c[0];
+      uint32_t sh = (uint32_t)(desc >> 8);
+      uint32_t bits = (uint32_t)(desc & 0xffULL);
+      uint64_t mask = (1ULL << bits) - 1ULL;
+      uint64_t fa = (wa >> sh) & mask, fb = (wb >> sh) & mask;
+      const uint64_t *sub = c + 1;
+      if (fa != fb) {
+        int cmp = tlx_order_compare(sub, &fa, &fb);
+        if (cmp) return cmp;
+      }
+      c = sub + sub[TLXC_ORDER_SPAN];
     }
     return 0;
   }

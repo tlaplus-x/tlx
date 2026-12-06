@@ -21,7 +21,7 @@ mod expr;
 mod stmt;
 
 #[cfg(test)]
-pub(crate) use self::expr::allocations;
+pub(crate) use self::expr::{allocation_bytes, allocations};
 
 use std::cell::RefCell;
 use std::sync::Arc;
