@@ -11,18 +11,42 @@ use tlx_value::{ops, CustomSet, LazyFcn, LazySet, Value, ValueError};
 
 use crate::env::{let_cache_key, Binding, Env, LetCell};
 use crate::error::{EResult, EvalError};
-use crate::eval::{fn_domain, Ctx};
+use crate::eval::{fn_domain, Ctx, StateRef};
 use crate::interp::Interp;
 use crate::seqfilter::SeqPred;
 use crate::subsetfilter::SubsetPred;
 
+/// Owned copy of `StateRef` captured inside a `Snap`.
+#[derive(Clone)]
+enum OwnedState {
+    Full(Arc<[Value]>),
+    Partial(Arc<[Option<Value>]>),
+}
+
+impl OwnedState {
+    fn of(s: StateRef<'_>) -> Self {
+        match s {
+            StateRef::Full(v) => Self::Full(Arc::from(v)),
+            StateRef::Partial(v) => Self::Partial(Arc::from(v)),
+        }
+    }
+
+    fn as_ref(&self) -> StateRef<'_> {
+        match self {
+            Self::Full(v) => StateRef::Full(v),
+            Self::Partial(v) => StateRef::Partial(v),
+        }
+    }
+}
+
 /// Owned snapshot of an evaluation context.
 #[derive(Clone)]
 pub(crate) struct Snap {
-    s0: Option<Arc<[Value]>>,
+    s0: Option<OwnedState>,
     s1: Option<Arc<[Option<Value>]>>,
     primed: bool,
     init: bool,
+    shifted: bool,
     level: u32,
     keep_lazy: bool,
 }
@@ -30,10 +54,11 @@ pub(crate) struct Snap {
 impl Snap {
     pub(crate) fn of(cx: &Ctx) -> Snap {
         Snap {
-            s0: cx.s0.map(Arc::from),
+            s0: cx.s0.map(OwnedState::of),
             s1: cx.s1.map(Arc::from),
             primed: cx.primed,
             init: cx.init,
+            shifted: cx.shifted,
             level: cx.level,
             keep_lazy: cx.keep_lazy,
         }
@@ -41,10 +66,11 @@ impl Snap {
 
     pub(crate) fn ctx(&self) -> Ctx<'_> {
         Ctx {
-            s0: self.s0.as_deref(),
+            s0: self.s0.as_ref().map(OwnedState::as_ref),
             s1: self.s1.as_deref(),
             primed: self.primed,
             init: self.init,
+            shifted: self.shifted,
             level: self.level,
             cache: None,
             keep_lazy: self.keep_lazy,

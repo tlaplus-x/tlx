@@ -745,7 +745,7 @@ PrimedSum == x + y
         let vars: Vec<VarId> = (0..ip.prog.vars.len() as u32).map(VarId).collect();
         let s0 = vec![Value::Int(0), Value::Int(0)];
         let s1 = vec![Some(Value::Int(10)), Some(Value::Int(32))];
-        let cx = Ctx { s0: Some(&s0), s1: Some(&s1), primed: true, init: false, ..Ctx::NONE };
+        let cx = Ctx::action(&s0, &s1, 0).primed();
         let p1 = ip.call_primed_def_memo(d_primed, &vars, &s1, &cx, Default::default()).unwrap();
         let p2 = ip.call_primed_def_memo(d_primed, &vars, &s1, &cx, Default::default()).unwrap();
         assert_eq!(p1, Value::Int(42));

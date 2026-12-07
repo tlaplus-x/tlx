@@ -74,7 +74,7 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     let args = [Expr::new(ExprKind::Var(VarId(0)), Span::default())];
     let state = [Value::Int(42)];
     let next = [Some(Value::Int(43))];
-    let cx = Ctx { s0: Some(&state), ..Ctx::NONE };
+    let cx = Ctx::state(&state, 0);
     let bound = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), true, true).unwrap();
     let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("cached expression") };
     assert!(thunk.memo.as_ref().unwrap().get().is_none());

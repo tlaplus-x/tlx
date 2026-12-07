@@ -697,7 +697,13 @@ impl Interp {
                 }
                 s1.iter().map(|v| v.clone().expect("assigned")).collect()
             }
-            (false, Some(s0), _) => s0.to_vec(),
+            (false, Some(s0), _) => match s0.to_vec_if_complete() {
+                Some(v) => v,
+                None => {
+                    let missing: Vec<&str> = (0..vars.len()).filter(|&i| s0.get(i).is_none()).map(|i| &*vars[i].name).collect();
+                    return Err(unassigned(missing));
+                }
+            },
             _ => return Err(unassigned(vars.iter().map(|d| &*d.name).collect())),
         };
         let sim = self.is_simulation();
@@ -1061,8 +1067,9 @@ impl Interp {
         let (Some(s0), Some(s1), false) = (cx.s0, cx.s1, cx.init) else {
             return Err(EvalError::at("action composition evaluated in a non-action context", span));
         };
-        for mid in crate::enumerate::composition_mids(self, s0, cx.level, a, env)? {
-            if self.eval_bool(b, env, &Ctx::action(&mid, s1, cx.level))? {
+        let origin = crate::enumerate::StateOrigin { s0, level: cx.level, shifted: cx.shifted };
+        for mid in crate::enumerate::composition_mids(self, origin, a, env)? {
+            if self.eval_bool(b, env, &Ctx::action_ref(crate::eval::StateRef::Partial(&mid), s1, cx.level).with_shifted(true))? {
                 return Ok(true);
             }
         }

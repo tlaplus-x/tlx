@@ -44,8 +44,9 @@ enum AssignedVal {
 /// with a complete current state (`Next`, invariants, state/action constraints,
 /// init/action properties — NEVER `Init`). Stops before entering `B::Prime`,
 /// `B::Unchanged`, `B::Compose`, `BoxAction::sub`, `AngleAction::sub`, nested
-/// `B::Enabled`, or temporal operators because `Interp::enabled` always reads
-/// `cx.s0` even under `cx.primed()`.
+/// `B::Enabled`, or temporal operators because under a prime `ENABLED` evaluates
+/// over the next state `s1` rather than `s0`, and `Init`/nested contexts may
+/// run over partial states.
 pub(super) fn eliminate_deterministic_enabled(e: &Expr) -> Expr {
     eliminate_rec(e, 0)
 }

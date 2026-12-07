@@ -893,14 +893,8 @@ impl TableCx<'_, '_, '_> {
         if is_boxed(e) && !is_leaf(e) {
             let summary = self.lw.expression_summary(e);
             let info = RegionInfo { func: self.func.clone(), enabled: self.enabled, pure: !summary.effects.volatile, reads: summary.reads };
-            let r = Region {
-                expr: e.clone(),
-                temps: self.temps.clone(),
-                inputs: free_temps(e),
-                ctx: self.ctx,
-                assigned: assigned.into(),
-                info,
-            };
+            let ctx = if self.enabled { RegionCtx::Action } else { self.ctx };
+            let r = Region { expr: e.clone(), temps: self.temps.clone(), inputs: free_temps(e), ctx, assigned: assigned.into(), info };
             self.out.push(r);
             return;
         }
