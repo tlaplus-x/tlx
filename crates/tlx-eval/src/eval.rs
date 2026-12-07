@@ -20,7 +20,7 @@ use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
 use crate::lazy::{LambdaFcn, RecursiveFcn};
 pub(crate) use context::count_def_eval;
-pub use context::{Ctx, DefCache, MemoSource, StateMemo};
+pub use context::{Ctx, DefCache, MemoSource, StateMemo, StateRef};
 
 pub(crate) use crate::env::AT;
 
@@ -200,7 +200,13 @@ impl Interp {
             return Err(EvalError::at(format!("In evaluation, the identifier {shown} is either undefined or not an operator."), span));
         }
         match cx.s0 {
-            Some(s0) => Ok(s0[v.idx()].clone()),
+            Some(s0) => match s0.get(v.idx()) {
+                Some(x) => Ok(x.clone()),
+                None => Err(EvalError::at(
+                    format!("In evaluation, the identifier {} is either undefined or not an operator.", self.var_name(v)),
+                    span,
+                )),
+            },
             None => Err(EvalError::at(format!("Attempted to evaluate variable {} in a constant context.", self.var_name(v)), span)),
         }
     }
@@ -255,7 +261,7 @@ impl Interp {
         }
         match &*e.kind {
             ExprKind::Var(v) => {
-                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.map(|s0| &s0[v.idx()]) };
+                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.and_then(|s0| s0.get(v.idx())) };
                 match r {
                     Some(x) => Ok(Cow::Ref(x)),
                     None => self.eval(e, env, cx).map(Cow::Own),
@@ -555,7 +561,7 @@ impl Interp {
             // unprimed evaluation serves the later ones. Under KeepLazy only
             // a part of it may be needed (e.g. the applied points of a
             // function constructor): evaluated lazily, not kept.
-            Some(Binding::Thunk(t)) if !cx.primed && t.memo.as_ref().is_some_and(|m| m.get().is_some() || !cx.keep_lazy) => {
+            Some(Binding::Thunk(t)) if !cx.primed && !cx.shifted && t.memo.as_ref().is_some_and(|m| m.get().is_some() || !cx.keep_lazy) => {
                 let memo = t.memo.as_ref().unwrap();
                 if let Some(v) = memo.get() {
                     return Ok(v.clone());
@@ -581,7 +587,7 @@ impl Interp {
         // `UNCHANGED <<x, y, ...>>` of variables with values in both
         // states: the tuples compare element by element (`eq_seq`), so the
         // variables are compared in order without building the tuples.
-        if let (ExprKind::Tuple(es), Some(s0), Some(s1), false, false) = (&*e.kind, cx.s0, cx.s1, cx.primed, cx.init) {
+        if let (ExprKind::Tuple(es), Some(StateRef::Full(s0)), Some(s1), false, false) = (&*e.kind, cx.s0, cx.s1, cx.primed, cx.init) {
             let var = |x: &Expr| match &*x.kind {
                 ExprKind::Var(v) if v.idx() < s0.len() && s1.get(v.idx()).is_some_and(Option::is_some) => Some(*v),
                 _ => None,
@@ -1200,6 +1206,7 @@ impl Interp {
         let memo = cx.cache.and_then(|c| c.memo(cx)).is_some() && self.def_state_cacheable[d.idx()];
         let let_cache = self.let_cacheable[d.idx()]
             && !cx.primed
+            && !cx.shifted
             && matches!(env.lookup(crate::env::let_cache_key(d)), Some(Binding::LetCache(c)) if c.get().is_some());
         if memo || let_cache {
             if let Ok(v) = self.call_def_cached(d, env, &cx.lazy(false), span) {
@@ -1242,7 +1249,7 @@ impl Interp {
                 }
             }
         }
-        if self.let_cacheable[d.idx()] && !cx.primed {
+        if self.let_cacheable[d.idx()] && !cx.primed && !cx.shifted {
             if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
                 Binding::LetCache(c) => c.get(),
                 _ => None,

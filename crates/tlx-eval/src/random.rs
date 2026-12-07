@@ -114,7 +114,10 @@ impl Interp {
     /// Run `f` with the generator for context `cx`.
     pub(crate) fn with_random<T>(&self, cx: &Ctx, f: impl FnOnce(&mut JavaRandom) -> T) -> EResult<T> {
         let key = if let Some(s0) = cx.s0 {
-            Key::State(tlx_value::fingerprint::fingerprint(&Value::tuple(s0.to_vec()))?)
+            match s0.to_vec_if_complete() {
+                Some(v) => Key::State(tlx_value::fingerprint::fingerprint(&Value::tuple(v))?),
+                None => Key::Init,
+            }
         } else if cx.init {
             Key::Init
         } else {

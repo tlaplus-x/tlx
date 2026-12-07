@@ -41,7 +41,7 @@ impl Interp {
     /// The state and environment half of [`Self::expr_or_state_has_lazy_callable`],
     /// for callers that test several expressions in one context.
     pub(crate) fn state_or_env_has_lazy_callable(&self, env: &Env, cx: &Ctx) -> bool {
-        cx.s0.is_some_and(|s| s.iter().any(Value::has_lazy_callable))
+        cx.s0.is_some_and(|s| s.any(Value::has_lazy_callable))
             || cx.s1.is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable))
             || self.env_has_lazy_callable(env, cx, 0)
     }

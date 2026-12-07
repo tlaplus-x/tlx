@@ -11,17 +11,69 @@ use tlx_value::Value;
 
 use crate::error::EResult;
 
+/// Reference to the current state `s0`: either complete (`&[Value]`, the fast
+/// common case) or partial (`&[Option<Value>]`, e.g. `ENABLED` evaluated over
+/// a partial `Init` or primed `Next` state).
+#[derive(Clone, Copy)]
+pub enum StateRef<'a> {
+    Full(&'a [Value]),
+    Partial(&'a [Option<Value>]),
+}
+
+impl<'a> StateRef<'a> {
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&'a Value> {
+        match *self {
+            StateRef::Full(s) => s.get(idx),
+            StateRef::Partial(s) => s.get(idx).and_then(Option::as_ref),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match *self {
+            StateRef::Full(s) => s.len(),
+            StateRef::Partial(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn to_vec_if_complete(&self) -> Option<Vec<Value>> {
+        match *self {
+            StateRef::Full(s) => Some(s.to_vec()),
+            StateRef::Partial(s) => s.iter().cloned().collect(),
+        }
+    }
+
+    #[inline]
+    pub fn any(&self, f: impl FnMut(&Value) -> bool) -> bool {
+        match *self {
+            StateRef::Full(s) => s.iter().any(f),
+            StateRef::Partial(s) => s.iter().flatten().any(f),
+        }
+    }
+}
+
 /// Which states variables are read from.
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
-    /// Current state (unprimed variables in Next).
-    pub s0: Option<&'a [Value]>,
+    /// Current state (unprimed variables in Next, or the snapshot `ENABLED`
+    /// runs over — possibly partial in `Init` or under a prime).
+    pub s0: Option<StateRef<'a>>,
     /// Next state (primed variables in Next) or the partial initial state (Init).
     pub s1: Option<&'a [Option<Value>]>,
     /// Inside `e'`: unprimed variables are read from `s1`.
     pub primed: bool,
     /// Evaluating Init: variables are read from `s1`.
     pub init: bool,
+    /// `s0` was switched away from the enclosing context's state (e.g. a
+    /// primed `ENABLED` or the right-hand side of `A \cdot B`), so outer
+    /// `LetCache` and memoized `Thunk` entries in `env` do not apply.
+    pub shifted: bool,
     /// BFS level of the current state (`TLCGet("level")`); 0 in constant and Init contexts.
     pub level: u32,
     /// Values of 0-ary state-level definitions for this (complete) context.
@@ -152,24 +204,36 @@ impl<'a> DefCache<'a> {
 
 impl<'a> Ctx<'a> {
     /// Constant-level context (no state).
-    pub const NONE: Ctx<'static> = Ctx { s0: None, s1: None, primed: false, init: false, level: 0, cache: None, keep_lazy: false };
+    pub const NONE: Ctx<'static> =
+        Ctx { s0: None, s1: None, primed: false, init: false, shifted: false, level: 0, cache: None, keep_lazy: false };
 
     pub fn state(s0: &'a [Value], level: u32) -> Ctx<'a> {
-        Ctx { s0: Some(s0), s1: None, primed: false, init: false, level, cache: None, keep_lazy: false }
+        Ctx { s0: Some(StateRef::Full(s0)), s1: None, primed: false, init: false, shifted: false, level, cache: None, keep_lazy: false }
     }
 
     pub fn action(s0: &'a [Value], s1: &'a [Option<Value>], level: u32) -> Ctx<'a> {
-        Ctx { s0: Some(s0), s1: Some(s1), primed: false, init: false, level, cache: None, keep_lazy: false }
+        Ctx { s0: Some(StateRef::Full(s0)), s1: Some(s1), primed: false, init: false, shifted: false, level, cache: None, keep_lazy: false }
+    }
+
+    /// Action context over a complete or partial current state `s0`.
+    pub(crate) fn action_ref(s0: StateRef<'a>, s1: &'a [Option<Value>], level: u32) -> Ctx<'a> {
+        Ctx { s0: Some(s0), s1: Some(s1), primed: false, init: false, shifted: false, level, cache: None, keep_lazy: false }
     }
 
     /// Context for enumerating Init over the partial state `s1`.
     pub fn init(s1: &'a [Option<Value>]) -> Ctx<'a> {
-        Ctx { s0: None, s1: Some(s1), primed: false, init: true, level: 0, cache: None, keep_lazy: false }
+        Ctx { s0: None, s1: Some(s1), primed: false, init: true, shifted: false, level: 0, cache: None, keep_lazy: false }
     }
 
     /// The same context inside `e'`: unprimed variables are read from `s1`.
     pub(crate) fn primed(&self) -> Ctx<'a> {
         Ctx { primed: true, ..*self }
+    }
+
+    /// The same context with `shifted` set (outer `LetCache` / `Thunk` memos
+    /// do not apply to this `s0`).
+    pub(crate) fn with_shifted(self, shifted: bool) -> Ctx<'a> {
+        Ctx { shifted, ..self }
     }
 
     /// Memoize 0-ary state-level definitions in `c` (the context's states

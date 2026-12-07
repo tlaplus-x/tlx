@@ -552,7 +552,7 @@ mod lazy_tests {
         let lazy = ip.eval(lazy_body, &Env::default(), &Ctx::NONE).unwrap();
         assert!(matches!(lazy, Value::LazyFcn(_)), "the test needs a lazy function value: {lazy}");
         let state = [lazy, Value::Int(0)];
-        let cx = Ctx { s0: Some(&state), ..Ctx::NONE };
+        let cx = Ctx::state(&state, 0);
         reset(&ip, reset_body);
         let walked = ip.eval_tree(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
         reset(&ip, reset_body);
@@ -566,7 +566,7 @@ mod lazy_tests {
         let (ip, bodies) = bodies(&["Reset", "ByDomain"]);
         let (reset_body, inv) = (&bodies[0], &bodies[1]);
         let state = [Value::Set(Arc::from([])), Value::Int(0)];
-        let cx = Ctx { s0: Some(&state), ..Ctx::NONE };
+        let cx = Ctx::state(&state, 0);
         reset(&ip, reset_body);
         let walked = ip.eval_tree(&super::tests::walked(inv), &Env::default(), &cx).unwrap();
         reset(&ip, reset_body);
@@ -606,7 +606,7 @@ mod let_tests {
         let (reset, next) = (body("Reset"), body("Next"));
         let ip = Interp::new(prog, Default::default()).unwrap();
         let (s0, s1) = ([Value::Int(0)], [Some(Value::Int(0))]);
-        let cx = Ctx { s0: Some(&s0), s1: Some(&s1), ..Ctx::NONE };
+        let cx = Ctx::action(&s0, &s1, 0);
         let reset_it = || ip.eval(&reset, &Env::default(), &Ctx::NONE).unwrap();
         reset_it();
         let walked = ip.eval(&super::tests::walked(&next), &Env::default(), &cx).unwrap();

@@ -255,3 +255,26 @@ fn region_reads_follow_compiled_functions() {
     let call = find_call(&p.body).unwrap_or_else(|| panic!("Grow compiled to a function: {:?}", p.body));
     assert_eq!(lw.region_reads(&call), Some(Reads { cur: vec![1], next: vec![] }), "{call:?}");
 }
+
+#[test]
+fn pred_regions_inside_enabled_use_action_context() {
+    let spec = r#"---- MODULE PredEnabledRegion ----
+EXTENDS Integers
+VARIABLE x
+Inc == x < 2 /\ x' = x + 1
+Init == x = 0
+Next == UNCHANGED x
+Inv == ENABLED (Inc /\ (ENABLED Inc)')
+====
+"#;
+    let model = tlx_testkit::spec::load(spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let typing = Typing::new(Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }])));
+    let mut lw = Lowerer::with_typing(&model.ip, typing);
+    let p = lw.lower_pred("Inv", &model.invariant_exprs()[0]);
+    let mut regions = Vec::new();
+    lw.pred_regions(&p, false, &mut regions);
+    assert_eq!(regions.len(), 1, "expected one host region for inner primed ENABLED: {:?}", p.body);
+    assert!(regions[0].info.enabled);
+    assert_eq!(regions[0].ctx, tlx_compile::enc::mixed::RegionCtx::Action);
+    assert_eq!(&*regions[0].assigned, &[true]);
+}

@@ -126,7 +126,7 @@ impl<'a> Enumerator<'a> {
         // bounds over a snapshot of the target state.
         let s1 = self.s1.clone();
         let cache = self.cache.clone();
-        let cx = ctx_over(self.s0, self.level, &s1, &cache);
+        let cx = ctx_over(self.s0, self.level, &s1, &cache, self.shifted);
         if self.random {
             let mut envs = Vec::new();
             ip.for_each_binding(bounds, env, &cx, &mut |env2| {

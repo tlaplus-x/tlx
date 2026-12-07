@@ -20,7 +20,7 @@ use crate::apply::{apply_tail, field_tail, Cow};
 use crate::builtins::{builtin1, compare2, is_compare2, is_plain1, is_plain2};
 use crate::env::{Binding, Env, AT};
 use crate::error::EResult;
-use crate::eval::{as_bool, Ctx};
+use crate::eval::{as_bool, Ctx, StateRef};
 use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
@@ -991,7 +991,7 @@ impl Interp {
                 }
             }
             Node::Var(v) if !cx.primed && !cx.init => {
-                if let Some(s0) = cx.s0 {
+                if let Some(StateRef::Full(s0)) = cx.s0 {
                     return Ok(Cow::Ref(&s0[v.idx()]));
                 }
             }
@@ -1005,7 +1005,7 @@ impl Interp {
         match &c.node {
             Node::Lit(v) | Node::Shared(v, _) => Ok(Cow::Ref(v)),
             Node::Var(v) => {
-                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.map(|s0| &s0[v.idx()]) };
+                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.and_then(|s0| s0.get(v.idx())) };
                 match r {
                     Some(x) => Ok(Cow::Ref(x)),
                     None => self.exec(c, env, cx).map(Cow::Own),

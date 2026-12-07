@@ -31,6 +31,7 @@ mod coverage;
 mod default_projections;
 mod diagnostics;
 mod dump_trace;
+mod enabled_eval;
 mod equiv_bags;
 mod equiv_folds;
 mod equiv_soundness;
@@ -102,6 +103,7 @@ fn all_test_files_registered() {
         "default_projections",
         "diagnostics",
         "dump_trace",
+        "enabled_eval",
         "equiv_bags",
         "equiv_folds",
         "equiv_soundness",

@@ -13,13 +13,15 @@ impl<'a> Enumerator<'a> {
     /// after it on both steps: compat.md D-19.)
     pub(super) fn compose(&mut self, a: &Expr, b: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
         let s0 = self.s0.expect("composition in Next");
-        let mids = composition_mids_for(self.ip, s0, self.level, a, env, self.enabled)?;
+        let origin = StateOrigin { s0, level: self.level, shifted: self.shifted };
+        let mids = composition_mids_for(self.ip, origin, a, env, self.enabled)?;
         // TLC counts the intermediate states as generated.
         if self.count_composed {
             self.ip.count_composed_states(mids.len() as u64);
         }
         for mid in mids {
-            for fin in partial_successors_for(self.ip, &mid, self.level, b, env, usize::MAX, self.enabled)?.unwrap_or_default() {
+            let mid_origin = StateOrigin { s0: StateRef::Partial(&mid), level: self.level, shifted: true };
+            for fin in partial_successors_for(self.ip, mid_origin, b, env, usize::MAX, self.enabled)?.unwrap_or_default() {
                 let mut conflict = false;
                 for (x, y) in self.s1.iter().zip(&fin) {
                     if let (Some(x), Some(y)) = (x, y) {
