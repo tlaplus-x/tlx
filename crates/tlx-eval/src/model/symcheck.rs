@@ -294,6 +294,7 @@ pub struct Mismatch {
 /// each successor of `s` must be a successor of the image, and the other
 /// way round), and the action constraints and action properties of each
 /// edge.
+#[allow(clippy::too_many_arguments)] // passes unreduced model, state, successors, permutation, layout, tau count, and edge cap
 fn compare(
     m: &InterpModel,
     s: &State,
@@ -301,6 +302,7 @@ fn compare(
     f: &symmetry::FastPerm,
     layouts: Option<&[ScalarsetLayout]>,
     initial: bool,
+    tau_count: usize,
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
     let ps = image(m, s, f, layouts)?;
@@ -357,6 +359,25 @@ fn compare(
         // Only an actual successor of the image exists.
         return Ok(Some(Mismatch { part, image: ps, edge: Some(Edge::ExtraSuccessor(u.clone())) }));
     }
+    if tau_count > 0 {
+        let tau_actual: HashSet<_> = us.iter().filter(|(_, a)| (*a as usize) < tau_count).map(|(u, _)| u.fp).collect();
+        let tau_expected: HashSet<_> = pts.iter().filter(|(_, a)| (*a as usize) < tau_count).map(|(u, _)| u.fp).collect();
+        for ((t, a), (pt, _)) in ts.iter().zip(&pts) {
+            if (*a as usize) < tau_count && !tau_actual.contains(&pt.fp) {
+                let action = &m.action_names[*a as usize];
+                return Ok(Some(at_edge(
+                    format!("prioritized tau successor of s has no tau counterpart at p(s) (action {action})"),
+                    t,
+                    pt,
+                )));
+            }
+        }
+        if let Some((u, a)) = us.iter().find(|(u, a)| (*a as usize) < tau_count && !tau_expected.contains(&u.fp)) {
+            let part =
+                format!("prioritized tau successor of p(s) has no counterpart in p(tau(s)) (action {})", m.action_names[*a as usize]);
+            return Ok(Some(Mismatch { part, image: ps, edge: Some(Edge::ExtraSuccessor(u.clone())) }));
+        }
+    }
     Ok(None)
 }
 
@@ -367,11 +388,12 @@ pub(super) fn compare_state(
     s: &State,
     perms: &[Perm],
     layouts: Option<&[ScalarsetLayout]>,
+    tau_count: usize,
     edges: usize,
 ) -> Result<Option<(String, Mismatch)>, ModelError> {
     let ts = successors(m, s, edges)?;
     for p in perms {
-        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, edges)? {
+        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, tau_count, edges)? {
             return Ok(Some((label(p), d)));
         }
     }
@@ -413,6 +435,7 @@ pub fn check_perms_with_layout(
         perms: Vec<Perm>,
         fast: Vec<symmetry::FastPerm>,
         layouts: Option<&'a [ScalarsetLayout]>,
+        tau_count: usize,
         bounds: &'a Bounds,
         nodes: Vec<Node>,
         report: Report,
@@ -465,7 +488,7 @@ pub fn check_perms_with_layout(
             let ts = successors(m, s, self.bounds.edges)?;
             let is_initial = self.nodes[idx].parent.is_none();
             for (p, f) in self.perms.iter().zip(&self.fast) {
-                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.bounds.edges)? {
+                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.tau_count, self.bounds.edges)? {
                     self.report.witness = Some(witness(&self.nodes, idx, p, d.image, d.part, d.edge));
                     return Ok(Visit::Stop);
                 }
@@ -478,10 +501,14 @@ pub fn check_perms_with_layout(
         }
     }
 
+    let tau_count = model.tau_action_count;
+    let unprioritized = (tau_count > 0).then(|| InterpModel { tau_action_count: 0, ..model.clone() });
+    let target = unprioritized.as_ref().unwrap_or(model);
     let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
     let report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
-    let mut visitor = CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, bounds, nodes: Vec::new(), report };
-    probe::bfs(model, FpMode::Plain, &mut visitor)?;
+    let mut visitor =
+        CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, tau_count, bounds, nodes: Vec::new(), report };
+    probe::bfs(target, FpMode::Plain, &mut visitor)?;
     Ok(visitor.report)
 }
 
@@ -649,5 +676,34 @@ AsymAction == []<>(<<Step(p1)>>_pc)
         let r = check_perms(&asym_act, p1_p2_swap(), &Bounds::default()).unwrap();
         let w = r.witness.expect("asymmetric temporal action atom must be flagged");
         assert!(w.part.contains("temporal action atom"), "{}", w.part);
+    }
+
+    #[test]
+    fn detects_asymmetric_tau_prioritization_claim() {
+        let spec = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES pc, shared
+Init == pc = [p \in Proc |-> "prep"] /\ shared = 0
+Prep(p) == pc[p] = "prep" /\ pc' = [pc EXCEPT ![p] = "ready"] /\ UNCHANGED shared
+Commit(p) == pc[p] = "ready" /\ shared' = (shared + 1) % 2 /\ pc' = [pc EXCEPT ![p] = "prep"]
+Next == \E p \in Proc : Prep(p) \/ Commit(p)
+Inv == shared < 2
+====
+"#;
+        let cfg = "CONSTANTS\n  Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let mut model = load(spec, cfg);
+        assert!(model.apply_confluence().is_some(), "expected tau-confluence to install 2 Prep actions");
+        assert_eq!(model.tau_action_count, 2);
+
+        // Symmetric tau set (`tau_action_count = 2`) passes symcheck cleanly.
+        let ok = check_perms_with_layout(&model, p1_p2_swap(), None, &Bounds::default()).unwrap();
+        assert!(ok.witness.is_none(), "symmetric tau set must pass symcheck: {:?}", ok.witness.map(|w| w.part));
+
+        // Artificially forcing an asymmetric tau prefix (`tau_action_count = 1`) must be caught.
+        model.tau_action_count = 1;
+        let bad = check_perms_with_layout(&model, p1_p2_swap(), None, &Bounds::default()).unwrap();
+        let w = bad.witness.expect("asymmetric tau_count = 1 must be caught by symcheck");
+        assert!(w.part.contains("prioritized tau successor"), "unexpected witness: {}", w.part);
     }
 }

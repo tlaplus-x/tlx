@@ -205,6 +205,7 @@ abbrev State (V : Type) (PCount PhaseCount DCount NCount : Nat) :=
 inductive PhaseExpr (PhaseCount : Nat) where
   | const (ph : Fin PhaseCount)
   | ite (condId : Nat) (yes no : PhaseExpr PhaseCount)
+  deriving DecidableEq
 
 def PhaseExpr.eval {PhaseCount : Nat} (cond : Nat → Prop) : PhaseExpr PhaseCount → Fin PhaseCount
   | .const ph => ph
@@ -214,6 +215,10 @@ def PhaseExpr.eval {PhaseCount : Nat} (cond : Nat → Prop) : PhaseExpr PhaseCou
 def PhaseExpr.allTargets {PhaseCount : Nat} (P : Fin PhaseCount → Bool) : PhaseExpr PhaseCount → Bool
   | .const ph => P ph
   | .ite _ yes no => yes.allTargets P && no.allTargets P
+
+def PhaseExpr.allCondIds {PhaseCount : Nat} (P : Nat → Bool) : PhaseExpr PhaseCount → Bool
+  | .const _ => true
+  | .ite cid yes no => P cid && yes.allCondIds P && no.allCondIds P
 
 theorem PhaseExpr.eval_satisfies {PhaseCount : Nat} (cond : Nat → Prop)
     (P : Fin PhaseCount → Bool) (e : PhaseExpr PhaseCount)
@@ -226,6 +231,21 @@ theorem PhaseExpr.eval_satisfies {PhaseCount : Nat} (cond : Nat → Prop)
     split
     · exact ihy h.1
     · exact ihn h.2
+
+theorem PhaseExpr.eval_congr {PhaseCount : Nat} (c1 c2 : Nat → Prop)
+    (e : PhaseExpr PhaseCount) (P : Nat → Bool)
+    (hAll : e.allCondIds P = true)
+    (hEq : ∀ cid, P cid = true → (c1 cid ↔ c2 cid)) :
+    e.eval c1 = e.eval c2 := by
+  induction e with
+  | const _ => rfl
+  | ite cid yes no ihy ihn =>
+    simp only [PhaseExpr.allCondIds, Bool.and_eq_true] at hAll
+    simp only [PhaseExpr.eval]
+    rw [propext (hEq cid hAll.1.1)]
+    split
+    · exact ihy hAll.1.2
+    · exact ihn hAll.2
 
 inductive NatMeasureKind where
   | none
@@ -248,7 +268,7 @@ inductive TauNatOp where
 def foldlAdd {α : Type} (f : α → Nat) (xs : List α) : Nat :=
   xs.foldl (fun acc x => acc + f x) 0
 
-private theorem foldlAdd_shift {α : Type} (f : α → Nat) (xs : List α) (base : Nat) :
+theorem foldlAdd_shift {α : Type} (f : α → Nat) (xs : List α) (base : Nat) :
     xs.foldl (fun acc x => acc + f x) base = base + foldlAdd f xs := by
   induction xs generalizing base with
   | nil => simp [foldlAdd]
@@ -306,10 +326,9 @@ theorem finAny_eq_true {n : Nat} {p : Fin n → Bool} (h : finAny n p = true) :
 def maskNat {NCount : Nat} (mask : Fin NCount → Bool) (n : Fin NCount → Nat) : Fin NCount → Nat :=
   fun k => if mask k then n k else 0
 
-structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCount : Nat) where
+structure SlotSpec (PCount PhaseCount DCount NCount ActCount TauCount : Nat) where
   tauLe : TauCount ≤ ActCount
   defaultPhase : Fin PhaseCount
-  defaultVal : V
   -- Per-action slot read/write masks (actions `0 .. TauCount-1` are prioritized tau actions).
   readsPhase : Fin ActCount → Fin PCount → Bool
   writesPhase : Fin ActCount → Fin PCount → Bool
@@ -416,6 +435,10 @@ structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCo
       let dataOk := finAll DCount (fun j => !(writesData ta j && obsData j))
       let natOk := finAll NCount (fun k => !(writesNat ta k && obsNat k))
       phaseOk && dataOk && natOk) = true
+
+structure SlotModel (V W : Type) (PCount PhaseCount DCount NCount ActCount TauCount : Nat)
+    extends SlotSpec PCount PhaseCount DCount NCount ActCount TauCount where
+  defaultVal : V
   -- Semantic leaves (total over masked read views).
   initial : State V PCount PhaseCount DCount NCount → Prop
   tauGuard : Fin TauCount → (Fin PCount → Fin PhaseCount) → (Fin DCount → V) → (Fin NCount → Nat) → Prop

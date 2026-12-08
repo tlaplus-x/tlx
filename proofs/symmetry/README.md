@@ -130,6 +130,14 @@ emitters:
   `NextNode` whose cyclic automorphism subgroup `Aut(Node; order 4)` (`Z_4`) is
   automatically deduced, explicitly canonicalized, and certified by
   `SubgroupSymCertificate`.
+- [ConfluenceSubgroup.tla](ConfluenceSubgroup.tla)
+  ([ConfluenceSubgroup.cfg](ConfluenceSubgroup.cfg)): coupled two-sort pipeline
+  `Assigned == w1 :> s1 @@ w2 :> s2 @@ w3 :> s3` whose deterministic local
+  `Prep`/`Drain` tau steps compose with the diagonal automorphism subgroup
+  `Aut(Worker, Slot; order 6)` under `ConfluenceSymCertificate.lean`
+  (`GeneratedConfluenceSymmetry`), lifting well-founded tau-confluence onto
+  `EquivRule.OrbitQuotient` for both full-product (`../confluence/StagedPipeline.tla`)
+  and constant-stabilizing subgroup symmetry.
 
 A declared `.cfg` `SYMMETRY` that already factors into disjoint `Permutations(...)`
 groups is enlarged by the same certified analysis in the default mode

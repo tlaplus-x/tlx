@@ -15,9 +15,13 @@
 mod analyze;
 mod footprint;
 mod output;
+mod sym_compose;
 mod tau;
 
-use std::collections::BTreeMap;
+pub use sym_compose::{confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate};
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use tlx_front::cfg::{CfgValue, Config};
 
@@ -65,6 +69,23 @@ pub fn confluence_reduction(
     spec: CheckSpec<'_>,
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<ConfluencePlan> {
+    confluence_reduction_avoiding(program, cfg, init, next, actions, spec, oracle, &BTreeSet::new())
+}
+
+/// Like [`confluence_reduction`], avoiding `avoid_phase_keys` in phase-slot
+/// value domains so variables ranging over symmetric key sets (such as `Colors`)
+/// become `Data` slots compatible with composed `GeneratedConfluenceSymmetry`.
+#[allow(clippy::too_many_arguments)] // mirrors confluence_reduction plus symmetry-key filter
+pub fn confluence_reduction_avoiding(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    actions: &[ConfluenceActionInput],
+    spec: CheckSpec<'_>,
+    oracle: Option<&dyn ConstOracle>,
+    avoid_phase_keys: &BTreeSet<Arc<str>>,
+) -> Option<ConfluencePlan> {
     // Stage 12 covers strictly unconstrained safety (`System State`).
     if spec.is_constrained() {
         return None;
@@ -92,26 +113,53 @@ pub fn confluence_reduction(
         norm_actions.push(analyze::NormalizedAction { name: act.name.clone(), expr, aliases });
     }
 
+    let moved = if avoid_phase_keys.is_empty() {
+        None
+    } else {
+        let mut mk = super::equiv_sym::MovedKeys::default();
+        for k in avoid_phase_keys {
+            mk.model.insert(k.clone());
+            mk.str.insert(k.clone());
+        }
+        Some(mk)
+    };
+    let analysis = prepare_confluence_analysis(program, cfg, &init_norm, &next_norm, &invs_norm, &norm_actions, oracle, moved.as_ref())?;
+    let open_cert = output::emit(program, &analysis)?;
+    let certificate = expand.attach_const_subst(open_cert)?;
+    let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
+    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate })
+}
+
+/// Shared confluence HIR gate, forward domain inference, and slot analysis
+/// reused by both standalone `GeneratedConfluence` and composed
+/// `GeneratedConfluenceSymmetry` (`CODE-08`).
+#[allow(clippy::too_many_arguments)] // passes normalized spec components and optional symmetry-key filter
+fn prepare_confluence_analysis(
+    program: &Program,
+    cfg: &Config,
+    init_norm: &Expr,
+    next_norm: &Expr,
+    invs_norm: &[Expr],
+    norm_actions: &[analyze::NormalizedAction],
+    oracle: Option<&dyn ConstOracle>,
+    avoid_phase_keys: Option<&super::equiv_sym::MovedKeys>,
+) -> Option<analyze::ConfluenceAnalysis> {
     // Fail closed on impure, temporal, or unsupported HIR constructs anywhere
     // in the normalized model.
-    if !is_supported_hir(&init_norm)
-        || !is_supported_hir(&next_norm)
+    if !is_supported_hir(init_norm)
+        || !is_supported_hir(next_norm)
         || !invs_norm.iter().all(is_supported_hir)
         || !norm_actions.iter().all(|a| is_supported_hir(&a.expr))
     {
         return None;
     }
 
-    let init_branches = branches_with_if(&init_norm).or_else(|| branches(&init_norm))?;
-    let next_branches = branches_with_if(&next_norm).or_else(|| branches(&next_norm))?;
+    let init_branches = branches_with_if(init_norm).or_else(|| branches(init_norm))?;
+    let next_branches = branches_with_if(next_norm).or_else(|| branches(next_norm))?;
     let domains = Domains::infer(program, cfg, &init_branches, &next_branches)?;
     let ctx = EvalCtx::new(&domains, oracle);
 
-    let analysis = analyze::analyze(program, ctx, &init_branches, &norm_actions, &invs_norm)?;
-    let open_cert = output::emit(program, &analysis)?;
-    let certificate = expand.attach_const_subst(open_cert)?;
-    let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
-    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate })
+    analyze::analyze(program, ctx, &init_branches, norm_actions, invs_norm, avoid_phase_keys)
 }
 
 fn summarize_action_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {

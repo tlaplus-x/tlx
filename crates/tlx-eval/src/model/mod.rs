@@ -200,8 +200,11 @@ pub struct InterpModel {
 
 /// A symmetry applied by tlx on its own, and how often it is checked.
 struct Claim {
-    /// The unreduced model.
+    /// The unreduced model (with `tau_action_count = 0` so full `Next` is checked).
     plain: InterpModel,
+    /// Number of leading prioritized tau actions (`0..tau_count`) whose union
+    /// `tauAll` must be closed under every symmetry generator.
+    tau_count: usize,
     /// Generators of the group.
     gens: Vec<Perm>,
     /// Position-directed layouts when `Int` scalarsets are active.
@@ -686,10 +689,11 @@ impl InterpModel {
         let mut group = Group::from_generators(gens.clone())?;
         group.set_var_layouts(layouts);
         let var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
+        let tau_count = self.tau_action_count;
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
-            let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, gens, var_layouts, every, seen: Default::default() })
+            let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
+            Arc::new(Claim { plain, tau_count, gens, var_layouts, every, seen: Default::default() })
         });
         self.group = group;
         // Any prior projection-only certificate no longer covers the combined
@@ -723,8 +727,8 @@ impl InterpModel {
         self.live.next_steps.clear();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
-            let plain = InterpModel { claim: None, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, gens, var_layouts: None, every, seen: Default::default() })
+            let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
+            Arc::new(Claim { plain, tau_count: 0, gens, var_layouts: None, every, seen: Default::default() })
         });
         self.group = symmetry::Group::from_factor_sets(factors)?;
         self.symmetry_cert_kind = None;
@@ -752,7 +756,7 @@ impl InterpModel {
     pub fn check_symmetry_claim(&self, s: &State) {
         let Some(c) = &self.claim else { return };
         // (An evaluation error is the search's to report.)
-        if let Ok(Some((perm, d))) = symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), usize::MAX) {
+        if let Ok(Some((perm, d))) = symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX) {
             let edge = match &d.edge {
                 Some(symcheck::Edge::Images { original, image }) => {
                     format!("\nsuccessor t:\n{}\np(t):\n{}", c.plain.render(original), c.plain.render(image))

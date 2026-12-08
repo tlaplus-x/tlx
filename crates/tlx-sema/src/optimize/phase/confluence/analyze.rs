@@ -8,6 +8,7 @@ use crate::hir::*;
 use crate::Program;
 
 use super::super::domain::{atoms_mutually_comparable, Atom, Domain};
+use super::super::equiv_sym::MovedKeys;
 use super::super::{
     compute_dag_ranks, detect_nat_counter_vars, eval_const_atom, eval_const_exact_set, is_inductively_nonneg, unwrap_tlc_eval, Branch,
     EvalCtx,
@@ -72,7 +73,7 @@ impl SlotLayout {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PhaseExpr {
     Const(usize),
     Ite { cond_id: usize, yes: Box<PhaseExpr>, no: Box<PhaseExpr> },
@@ -91,10 +92,17 @@ impl PhaseExpr {
         }
     }
 
-    fn all_targets(&self, f: &impl Fn(usize) -> bool) -> bool {
+    pub(super) fn all_targets(&self, f: &impl Fn(usize) -> bool) -> bool {
         match self {
             Self::Const(ph) => f(*ph),
             Self::Ite { yes, no, .. } => yes.all_targets(f) && no.all_targets(f),
+        }
+    }
+
+    pub(super) fn all_cond_ids(&self, f: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Const(_) => true,
+            Self::Ite { cond_id, yes, no } => f(*cond_id) && yes.all_cond_ids(f) && no.all_cond_ids(f),
         }
     }
 }
@@ -172,6 +180,8 @@ pub(super) struct ConfluenceAnalysis {
     pub layout: SlotLayout,
     /// Original action indices placed in `0..tau_count` (prioritized tau actions).
     pub tau_original_indices: Vec<usize>,
+    /// Reordered original action indices (`0..tau_count` are tau, `tau_count..act_count` are non-tau).
+    pub action_order: Vec<usize>,
     /// Reordered action names (`0..tau_count` are tau, `tau_count..act_count` are non-tau).
     pub action_names: Vec<String>,
     /// Reordered per-action RW + guard tables (`len == act_count`).
@@ -180,6 +190,14 @@ pub(super) struct ConfluenceAnalysis {
     pub tau_phase_exprs: Vec<Vec<PhaseExpr>>,
     /// Per-tau `TauNatOp` table (`len == tau_count`, inner `len == NCount`).
     pub tau_nat_ops: Vec<Vec<TauNatOp>>,
+    /// Per-tau enabling guard HIR expressions (`len == tau_count`).
+    pub tau_guard_exprs: Vec<Expr>,
+    /// Per-tau condition HIR expressions keyed by `cond_id` (`len == tau_count`).
+    pub tau_cond_exprs: Vec<BTreeMap<usize, Expr>>,
+    /// Per-tau written data slot RHS HIR expressions (`len == tau_count`, inner `len == DCount`).
+    pub tau_data_exprs: Vec<Vec<Option<Expr>>>,
+    /// Per-tau written nat slot RHS HIR expressions (`len == tau_count`, inner `len == NCount`).
+    pub tau_nat_exprs: Vec<Vec<Option<Expr>>>,
     /// Synthesized phase ranks (`PCount × PhaseCount`).
     pub phase_rank: Vec<Vec<usize>>,
     /// Synthesized nat measure kinds (`NCount`).
@@ -204,12 +222,13 @@ pub(super) fn analyze(
     init_branches: &[Branch],
     actions: &[NormalizedAction],
     invariants: &[Expr],
+    avoid_phase_keys: Option<&MovedKeys>,
 ) -> Option<ConfluenceAnalysis> {
     if program.vars.is_empty() || actions.len() < 2 {
         return None;
     }
 
-    let layout = build_slot_layout(program, ctx, init_branches, actions)?;
+    let layout = build_slot_layout(program, ctx, init_branches, actions, avoid_phase_keys)?;
     let rws = extract_action_footprints(program, ctx, &layout, actions);
     let obs = analyze_observations(ctx, &layout, invariants);
     let candidates = screen_tau_candidates(program, ctx, &layout, actions, &rws, &obs);
@@ -419,14 +438,23 @@ fn build_reordered_analysis(
     let reordered_rws = order.iter().map(|&i| rws[i].clone()).collect();
     let tau_phase_exprs = active.iter().map(|c| c.phase_exprs.clone()).collect();
     let tau_nat_ops = active.iter().map(|c| c.nat_ops.iter().map(|op| op.op()).collect()).collect();
+    let tau_guard_exprs = active.iter().map(|c| c.guard_expr.clone()).collect();
+    let tau_cond_exprs = active.iter().map(|c| c.cond_exprs.clone()).collect();
+    let tau_data_exprs = active.iter().map(|c| c.data_exprs.clone()).collect();
+    let tau_nat_exprs = active.iter().map(|c| c.nat_exprs.clone()).collect();
 
     ConfluenceAnalysis {
         layout,
         tau_original_indices,
+        action_order: order,
         action_names,
         actions: reordered_rws,
         tau_phase_exprs,
         tau_nat_ops,
+        tau_guard_exprs,
+        tau_cond_exprs,
+        tau_data_exprs,
+        tau_nat_exprs,
         phase_rank,
         nat_measure_kind,
         obs_phase_class: obs.phase_class,
@@ -435,7 +463,22 @@ fn build_reordered_analysis(
     }
 }
 
-fn build_slot_layout(program: &Program, ctx: EvalCtx<'_>, init_branches: &[Branch], actions: &[NormalizedAction]) -> Option<SlotLayout> {
+fn atom_is_moved_key(atom: &Atom, moved: &MovedKeys) -> bool {
+    match atom {
+        Atom::Model(m) => moved.contains_model(m),
+        Atom::Str(s) => moved.contains_str(s),
+        Atom::Num(n) => i32::try_from(*n).is_ok_and(|k| moved.int.contains(&k)),
+        Atom::Bool(_) => false,
+    }
+}
+
+fn build_slot_layout(
+    program: &Program,
+    ctx: EvalCtx<'_>,
+    init_branches: &[Branch],
+    actions: &[NormalizedAction],
+    avoid_phase_keys: Option<&MovedKeys>,
+) -> Option<SlotLayout> {
     // First decide scalar vs per-key map expansion for each state variable.
     let mut raw_entries: Vec<(VarId, Option<Atom>, Domain)> = Vec::new();
     let mut var_is_map: Vec<Option<Vec<Atom>>> = Vec::with_capacity(program.vars.len());
@@ -475,8 +518,13 @@ fn build_slot_layout(program: &Program, ctx: EvalCtx<'_>, init_branches: &[Branc
     let mut slot_refs: Vec<SlotRef> = Vec::with_capacity(raw_entries.len());
 
     for (vid, key, dom) in &raw_entries {
-        let is_small_atoms =
-            matches!(dom, Domain::Atoms(atoms) if !atoms.is_empty() && atoms.len() <= MAX_PHASES && atoms_mutually_comparable(atoms));
+        let phase_atoms_ok = |atoms: &BTreeSet<Atom>| {
+            !atoms.is_empty()
+                && atoms.len() <= MAX_PHASES
+                && atoms_mutually_comparable(atoms)
+                && avoid_phase_keys.is_none_or(|moved| atoms.iter().all(|a| !atom_is_moved_key(a, moved)))
+        };
+        let is_small_atoms = matches!(dom, Domain::Atoms(atoms) if phase_atoms_ok(atoms));
         let is_nonneg_int = dom.is_nonneg_int()
             || (dom.integer_min().is_some()
                 && nat_counter_vars.contains(vid)
@@ -486,7 +534,7 @@ fn build_slot_layout(program: &Program, ctx: EvalCtx<'_>, init_branches: &[Branc
             nat_count += 1;
             slot_refs.push(SlotRef::Nat(id));
         } else if let Domain::Atoms(atoms) = dom {
-            if !atoms.is_empty() && atoms.len() <= MAX_PHASES && atoms_mutually_comparable(atoms) {
+            if phase_atoms_ok(atoms) {
                 let id = phase_domains.len();
                 phase_domains.push(atoms.iter().cloned().collect());
                 slot_refs.push(SlotRef::Phase(id));
