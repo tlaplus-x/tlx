@@ -25,6 +25,7 @@ mod classpath;
 mod cli_formulas;
 mod compile_point_bugs;
 mod config;
+mod confluence_symmetry;
 mod constrained_reductions;
 mod continue_opt;
 mod coverage;
@@ -97,6 +98,7 @@ fn all_test_files_registered() {
         "cli_formulas",
         "compile_point_bugs",
         "config",
+        "confluence_symmetry",
         "constrained_reductions",
         "continue_opt",
         "coverage",

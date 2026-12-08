@@ -1,8 +1,9 @@
 //! Apply frontend state-reduction proofs through the existing VIEW machinery.
 
+mod confluence;
 mod const_oracle;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use tlx_front::cfg::ConstBinding;
@@ -501,177 +502,7 @@ impl InterpModel {
                 }
             }
         }
-        self.apply_confluence()
-    }
-
-    /// Derive and install certified well-founded tau-confluence action
-    /// prioritization for unconstrained safety models. Reorders certified tau
-    /// actions to leading indices `0..tau_action_count` so both `-interp` and
-    /// `-compile` skip remaining `Next` disjuncts whenever a tau action fires.
-    pub fn apply_confluence(&mut self) -> Option<(&'static str, Vec<String>)> {
-        let cfg = &self.ip.cfg;
-        if !self.live.is_empty()
-            || self.has_view()
-            || !self.possible.is_empty()
-            || !self.postconditions.is_empty()
-            || self.alias.is_some()
-            || !self.group.is_empty()
-            || cfg.symmetry.is_some()
-            || self.has_constraints()
-            || self.has_action_constraints()
-            || !self.action_props.is_empty()
-            || !self.init_props.is_empty()
-            || !self.cfg_constants_allow_symmetry()
-            || self.actions.len() < 2
-            || self.actions.iter().any(|a| a.at.is_some())
-            || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
-        {
-            return None;
-        }
-        let Ok(Behavior::Full { next, within: None, .. }) = behavior(&self.ip, cfg) else { return None };
-
-        let mut inputs = Vec::with_capacity(self.actions.len());
-        for (act, name) in self.actions.iter().zip(&self.action_names) {
-            let val_bindings = act.env.value_bindings()?;
-            let mut bindings = Vec::with_capacity(val_bindings.len());
-            for (lid, val) in val_bindings {
-                let cfg_val = value_to_cfg_scalar(&val)?;
-                bindings.push((lid, cfg_val));
-            }
-            inputs.push(tlx_sema::optimize::ConfluenceActionInput { name: name.clone(), expr: act.expr.clone(), bindings });
-        }
-
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        let plan = tlx_sema::optimize::confluence_reduction(&self.ip.prog, cfg, &self.init, &next, &inputs, spec, Some(&oracle))?;
-        if !self.confluence_skips(&plan.tau_actions) {
-            return None;
-        }
-
-        let tau_set: HashSet<usize> = plan.tau_actions.iter().copied().collect();
-        let mut order = plan.tau_actions.clone();
-        for i in 0..self.actions.len() {
-            if !tau_set.contains(&i) {
-                order.push(i);
-            }
-        }
-        let old_actions = std::mem::take(&mut self.actions);
-        let old_names = std::mem::take(&mut self.action_names);
-        let mut opt_actions: Vec<Option<super::Action>> = old_actions.into_iter().map(Some).collect();
-        let mut opt_names: Vec<Option<String>> = old_names.into_iter().map(Some).collect();
-        self.actions = order.iter().map(|&i| opt_actions[i].take().unwrap()).collect();
-        self.action_names = order.iter().map(|&i| opt_names[i].take().unwrap()).collect();
-        self.tau_action_count = plan.tau_actions.len();
-        self.projection_certificate = Some(plan.certificate.into());
-        Some(("tau-confluence-prioritization", plan.names))
-    }
-
-    /// Bounded BFS probe verifying that at least one reachable state has both
-    /// a prioritized tau action and at least one other action enabled (so
-    /// prioritization actually skips work rather than acting as a no-op).
-    /// Runs under [`probe::ProbeScope`] so counters and `-stats` are always
-    /// restored on every exit path (`CODE-12`).
-    fn confluence_skips(&self, tau_actions: &[usize]) -> bool {
-        use std::time::{Duration, Instant};
-        use tlx_runtime::Model;
-        const MAX_STATES: usize = 1024;
-        const MAX_EDGES: usize = 20_000;
-        const MAX_TIME: Duration = Duration::from_millis(20);
-
-        let _scope = probe::ProbeScope::enter(self);
-        let started = Instant::now();
-        let mut plain = self.with_fp_mode(FpMode::Plain);
-        plain.claim = None;
-        let tau_set: HashSet<usize> = tau_actions.iter().copied().collect();
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut queue: VecDeque<State> = VecDeque::new();
-        let mut hit_budget = false;
-        if plain
-            .init_states_while(&mut |s| {
-                if started.elapsed() >= MAX_TIME || seen.len() >= MAX_STATES {
-                    hit_budget = true;
-                    return false;
-                }
-                if seen.insert(s.fp) {
-                    queue.push_back(s);
-                }
-                true
-            })
-            .is_err()
-            || hit_budget
-        {
-            return false;
-        }
-        let mut edges = 0usize;
-        while let Some(s) = queue.pop_front() {
-            if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
-                return false;
-            }
-            // Try tau actions in priority order first.
-            let mut fired_tau: Option<(usize, State)> = None;
-            for &t_idx in tau_actions {
-                let mut succ: Option<State> = None;
-                let r = plain.successors_of(&s, t_idx, &mut |t, _| {
-                    edges += 1;
-                    succ = Some(t);
-                    false
-                });
-                if r.is_err() {
-                    return false;
-                }
-                if let Some(u) = succ {
-                    fired_tau = Some((t_idx, u));
-                    break;
-                }
-            }
-            if let Some((t_idx, u)) = fired_tau {
-                // Check whether any other action is also enabled on `s`.
-                for b_idx in 0..plain.actions.len() {
-                    if b_idx == t_idx {
-                        continue;
-                    }
-                    if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
-                        return false;
-                    }
-                    let mut sibling_fired = false;
-                    let r = plain.successors_of(&s, b_idx, &mut |_, _| {
-                        edges += 1;
-                        sibling_fired = true;
-                        false
-                    });
-                    if r.is_err() {
-                        return false;
-                    }
-                    if sibling_fired {
-                        return true;
-                    }
-                }
-                if seen.len() < MAX_STATES && seen.insert(u.fp) {
-                    queue.push_back(u);
-                }
-            } else {
-                for b_idx in 0..plain.actions.len() {
-                    if tau_set.contains(&b_idx) {
-                        continue;
-                    }
-                    if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
-                        return false;
-                    }
-                    let r = plain.successors_of(&s, b_idx, &mut |t, _| {
-                        edges += 1;
-                        if seen.len() < MAX_STATES && seen.insert(t.fp) {
-                            queue.push_back(t);
-                        }
-                        edges < MAX_EDGES && started.elapsed() < MAX_TIME
-                    });
-                    if r.is_err() {
-                        return false;
-                    }
-                }
-            }
-        }
-        false
+        self.apply_confluence_avoiding(sym_keys)
     }
 
     fn symmetry_cert_next(&self) -> Option<Expr> {
@@ -687,7 +518,7 @@ impl InterpModel {
         if (!self.live.is_empty() && (self.state_projection || (self.has_view() && !self.view_retains_all())))
             || (self.has_view() && !self.state_projection && self.tuple_view_vars().is_none())
             || self.ordered_projection.is_some()
-            || self.tau_action_count > 0
+            || (self.tau_action_count > 0 && (declared || !self.confluence_symmetry_eligible()))
             || (!declared && (!self.group.is_empty() || cfg.symmetry.is_some()))
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
@@ -862,6 +693,12 @@ impl InterpModel {
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
         let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
         let next = self.symmetry_cert_next()?;
+        if self.tau_action_count > 0 {
+            if has_int {
+                return None;
+            }
+            return self.confluence_symmetry_certificate(&next, groups).map(|cert| (cert, None));
+        }
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
@@ -966,6 +803,9 @@ impl InterpModel {
             return None;
         }
         let next = self.symmetry_cert_next()?;
+        if self.tau_action_count > 0 {
+            return self.confluence_subgroup_symmetry_certificate(&next, subgroup).map(|cert| (cert, None));
+        }
         let cfg = &self.ip.cfg;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
@@ -1050,7 +890,7 @@ impl InterpModel {
     /// choice-symmetry certificate (`ChooseSymCertificate`), which proves
     /// `Init` equivariance as well as `CHOOSE` invariance. This does not install it.
     pub fn choose_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        if !self.live.is_empty() || self.state_projection {
+        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
             return None;
         }
         // Choice symmetry has no erasure counterpart, so a declared `VIEW` that

@@ -37,6 +37,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedTemporalSymmetry",
     "GeneratedTemporalSubgroupSymmetry",
     "GeneratedConfluence",
+    "GeneratedConfluenceSymmetry",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -100,6 +101,8 @@ DEFAULT_CASES = (
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedConfluenceSymmetry", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedConfluenceSymmetry", "check", "proofs/symmetry/ConfluenceSubgroup.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedFieldSymmetry", "check", "proofs/field/ActionChecks.tla", None, ("-interp", "-optimize"), (0,)),
     (
         "GeneratedFieldSymmetry",
@@ -337,6 +340,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
     if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
+    if namespace == "GeneratedConfluenceSymmetry":
+        theorems |= {
+            "generators_valid",
+            "generated_subgroup_sound",
+            "symmetry_certificate",
+            "quotient_confluence_certificate",
+            "orbit_key_equivalent",
+        }
     if namespace in {"GeneratedTemporalSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {
             "trace_projects",
@@ -559,6 +570,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
                 ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
             ] if namespace == "GeneratedConfluence" else [
+                ("∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "False ∧ ∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "discarded quotient tauAll transitions"),
+                ("∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "False ∧ ∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "discarded quotient tauPrio transitions"),
+                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
+                ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded orbit quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded orbit quotient initialization"),
+            ] if namespace == "GeneratedConfluenceSymmetry" else [
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
             ])
@@ -630,7 +649,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "observed dead field in a dead phase",
                 )
 
-            if namespace == "GeneratedConfluence":
+            if namespace in {"GeneratedConfluence", "GeneratedConfluenceSymmetry"}:
                 # 1. Non-commuting actions: force every action to read every slot so
                 #    disjointness fails on every non-mutex sibling pair.
                 add_gen_decl_mutation(
@@ -652,6 +671,55 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true",
                     "invariant-hiding tau diamond",
                 )
+
+            def add_decouple_first_gen_mutation():
+                # Break coupling by replacing the first moved sort's table in the first
+                # generator with the identity while keeping the remaining sort(s) permuted.
+                def _decouple_first_gen(m):
+                    prefix, tables_str = m.group(1), m.group(2)
+                    tables = json.loads(tables_str)
+                    mut = [list(row) for row in tables]
+                    mut_idx = next((i for i, row in enumerate(mut) if row != list(range(len(row)))), 0)
+                    mut[mut_idx] = list(range(len(mut[mut_idx])))
+                    inv = []
+                    for row in mut:
+                        inv_row = [0] * len(row)
+                        for s, d in enumerate(row):
+                            inv_row[d] = s
+                        inv.append(inv_row)
+                    return f"{prefix}{json.dumps(mut)} {json.dumps(inv)}"
+
+                add_gen_decl_mutation(
+                    r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) \[\[[^\n]+\]\]",
+                    _decouple_first_gen,
+                    "decoupled non-automorphic generator violating coupled constants",
+                )
+
+            def add_corrupt_finperm_inv_mutation():
+                # Corrupt inverse table so FinPerm.isValid fails.
+                def _corrupt_inv(m):
+                    prefix, to_str, inv_str = m.group(1), m.group(2), m.group(3)
+                    inv = json.loads(inv_str)
+                    inv[0] = [0] * len(inv[0])
+                    return f"{prefix}{to_str} {json.dumps(inv)}"
+
+                add_gen_decl_mutation(
+                    r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])",
+                    _corrupt_inv,
+                    "corrupted FinPerm inverse table",
+                )
+
+            if namespace == "GeneratedConfluenceSymmetry":
+                # Asymmetric tau guard family breaks `allGensEquiv`.
+                add_gen_decl_mutation(
+                    r"^def tauGuardId \(i : Fin TauCount\) : Nat :=[\s\S]*?(?=^def tauGuardForms)",
+                    lambda _: "def tauGuardId (i : Fin TauCount) : Nat :=\n  i.val\n",
+                    "asymmetric tau guard across symmetric actions",
+                )
+                add_corrupt_finperm_inv_mutation()
+                cs_group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
+                if cs_group_count >= 2 and "def consts : List (ConstVal groupSizes) := [\n" in gen_block:
+                    add_decouple_first_gen_mutation()
 
             if has_int_sorts:
                 int_group_match = re.search(
@@ -714,26 +782,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
                 sizes = [int(sz) for _, sz in re.findall(r"(?m)^  \| (\d+) => (\d+)$", gen_block.split("def groupSizes", 1)[1].split("abbrev VarId", 1)[0])]
                 if group_count >= 2:
-                    # Break coupling by replacing the first moved sort's table in the first
-                    # generator with the identity while keeping the remaining sort(s) permuted.
-                    def _decouple_first_gen(m):
-                        prefix, tables_str = m.group(1), m.group(2)
-                        tables = json.loads(tables_str)
-                        mut = [list(row) for row in tables]
-                        mut_idx = next((i for i, row in enumerate(mut) if row != list(range(len(row)))), 0)
-                        mut[mut_idx] = list(range(len(mut[mut_idx])))
-                        inv = []
-                        for row in mut:
-                            inv_row = [0] * len(row)
-                            for s, d in enumerate(row):
-                                inv_row[d] = s
-                            inv.append(inv_row)
-                        return f"{prefix}{json.dumps(mut)} {json.dumps(inv)}"
-                    add_gen_decl_mutation(
-                        r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) \[\[[^\n]+\]\]",
-                        _decouple_first_gen,
-                        "decoupled non-automorphic generator violating coupled constants",
-                    )
+                    add_decouple_first_gen_mutation()
                 elif sizes and sizes[0] >= 3:
                     # Single-sort non-full subgroup (e.g. Z_N or D_N): an adjacent swap
                     # `[1, 0, 2, ...]` breaks directed/undirected ring adjacency.
@@ -744,17 +793,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         lambda m, sw=swap: f"{m.group(1)}{json.dumps([sw])} {json.dumps([sw])}",
                         "non-automorphic adjacent swap violating ring constants",
                     )
-                # Corrupt inverse table so FinPerm.isValid fails.
-                def _corrupt_inv(m):
-                    prefix, to_str, inv_str = m.group(1), m.group(2), m.group(3)
-                    inv = json.loads(inv_str)
-                    inv[0] = [0] * len(inv[0])
-                    return f"{prefix}{to_str} {json.dumps(inv)}"
-                add_gen_decl_mutation(
-                    r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])",
-                    _corrupt_inv,
-                    "corrupted FinPerm inverse table",
-                )
+                add_corrupt_finperm_inv_mutation()
 
             if namespace == "GeneratedThresholdSymmetry":
                 sym_slot_match = re.search(r"(?m)^  \| (\d+) => some \(", gen_block)
@@ -796,7 +835,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: "def after := { (model sem).reduced with initial := fun _ => False }",
                     "discarded live-version initialization",
                 )
-            if not is_constrained:
+            if namespace == "GeneratedConfluenceSymmetry":
+                add_gen_decl_mutation(
+                    r"^(def after \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount\) :=\n)  \(model sem\)\.reduced rep$",
+                    lambda m: f"{m.group(1)}  {{ (model sem).reduced rep with safe := fun _ => True }}",
+                    "changed reduced observation",
+                )
+            elif not is_constrained:
                 # A constrained certificate's obligations run through
                 # `constrainedAfter`; the uncoupled `after` record may be unused
                 # there, so the mutation would be inert rather than rejected.

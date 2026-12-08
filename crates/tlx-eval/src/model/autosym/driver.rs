@@ -495,11 +495,7 @@ fn apply_symmetry(
     let mut pending_notes = Vec::new();
     let full_choice = select_full_product(model, &eligible, forced, precertified, &mut pending_notes, phases);
     let full_order = full_choice.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
-    let sub_choice = if has_subgroups
-        && !model.has_automatic_projection()
-        && model.tau_action_count() == 0
-        && (!model.has_view() || model.view_retains_all())
-    {
+    let sub_choice = if has_subgroups && !model.has_automatic_projection() && (!model.has_view() || model.view_retains_all()) {
         certify_subgroups(model, &an.subgroups, &eligible, full_order)
     } else {
         None

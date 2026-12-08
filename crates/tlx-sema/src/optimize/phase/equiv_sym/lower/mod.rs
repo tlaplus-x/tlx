@@ -4,14 +4,14 @@
 
 mod expr;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
 use super::const_eval::{self, ConstOracle, ConstVal};
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
-use crate::optimize::phase::sym_totality::{CheckEnv, Shape, TotalityChecker};
+use crate::optimize::phase::sym_totality::{CheckEnv, MvType, Shape, TotalityChecker};
 use crate::optimize::phase::SymGroupKind;
 use crate::{builtins::Builtin as B, hir::*, Program};
 
@@ -467,6 +467,30 @@ impl<'a> LowerCtx<'a> {
         let (shape, origin) = set_expr.map(|s| self.totality.bound_elem_info(s, false, &self.check_env)).unwrap_or((Shape::Top, None));
         self.locals.push(Slot::Local(id, ak));
         self.check_env.bind_local(id, shape, origin);
+    }
+
+    pub(in crate::optimize::phase) fn push_sym_key_local(&mut self, id: LocalId, group_idx: usize) {
+        let mask: GroupMask = 1u16 << group_idx;
+        let g = &self.groups[group_idx];
+        let shape = match g.kind {
+            SymGroupKind::Model => {
+                let mut mv_type: Option<MvType> = None;
+                for k in &g.keys {
+                    let t = MvType::of_name(k);
+                    mv_type = Some(match mv_type {
+                        None => t,
+                        Some(prev) if prev == t => prev,
+                        Some(_) => MvType::Unknown,
+                    });
+                }
+                Shape::Model { groups: mask, mv_type: mv_type.unwrap_or(MvType::Untyped), unmoved: Some(BTreeSet::new()) }
+            }
+            SymGroupKind::Str => Shape::Str { groups: mask, unmoved: Some(BTreeSet::new()) },
+            SymGroupKind::Int => Shape::IntKey { groups: mask },
+        };
+        self.used_groups |= mask;
+        self.locals.push(Slot::Local(id, AtomKind::Unknown));
+        self.check_env.bind_local(id, shape, None);
     }
 
     pub(in crate::optimize::phase) fn push_temp_local(&mut self) {

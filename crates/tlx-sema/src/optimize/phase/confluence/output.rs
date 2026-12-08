@@ -18,18 +18,18 @@ pub(super) fn emit(_program: &Program, analysis: &ConfluenceAnalysis) -> Option<
     }
 
     let mut out = String::new();
-    emit_header_and_slot_tables(&mut out, analysis);
+    out.push_str(include_str!("../../ConfluenceCertificate.lean"));
+    out.push_str("\nnamespace TlxOptimization.GeneratedConfluence\n");
+    out.push_str("open TlxOptimization.ConfluenceRule\n\n");
+    emit_slot_tables(&mut out, analysis);
+    emit_slot_spec(&mut out);
     emit_slot_model_section(&mut out);
     let tail = build_theorem_tail();
     Some(OpenCert::new_confluence(out, &tail, "GeneratedConfluence"))
 }
 
-fn emit_header_and_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
+pub(super) fn emit_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
     let layout = &analysis.layout;
-    out.push_str(include_str!("../../ConfluenceCertificate.lean"));
-    out.push_str("\nnamespace TlxOptimization.GeneratedConfluence\n");
-    out.push_str("open TlxOptimization.ConfluenceRule\n\n");
-
     writeln!(out, "abbrev PCount : Nat := {}", layout.phase_slot_count()).unwrap();
     writeln!(out, "abbrev PhaseCount : Nat := {}", layout.phase_count).unwrap();
     writeln!(out, "abbrev DCount : Nat := {}", layout.data_count).unwrap();
@@ -56,6 +56,33 @@ fn emit_header_and_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) 
 
     emit_guard_and_measure_tables(out, analysis);
     emit_tau_and_obs_tables(out, analysis);
+}
+
+pub(super) fn emit_slot_spec(out: &mut String) {
+    out.push_str(
+        "def slotSpec : SlotSpec PCount PhaseCount DCount NCount ActCount TauCount where\n\
+         \x20 tauLe := by decide\n\
+         \x20 defaultPhase := defaultPhase\n\
+         \x20 readsPhase := readsPhase\n\
+         \x20 writesPhase := writesPhase\n\
+         \x20 readsData := readsData\n\
+         \x20 writesData := writesData\n\
+         \x20 readsNat := readsNat\n\
+         \x20 writesNat := writesNat\n\
+         \x20 guardPhase := guardPhase\n\
+         \x20 phaseRank := phaseRank\n\
+         \x20 natMeasureKind := natMeasureKind\n\
+         \x20 tauPhaseExpr := tauPhaseExpr\n\
+         \x20 tauNatOp := tauNatOp\n\
+         \x20 obsPhaseClass := obsPhaseClass\n\
+         \x20 obsData := obsData\n\
+         \x20 obsNat := obsNat\n\
+         \x20 guardReadsOk := by decide\n\
+         \x20 tauNatConsistent := by decide\n\
+         \x20 allCommute := by decide\n\
+         \x20 allMeasureDecrease := by decide\n\
+         \x20 allObsPreserved := by decide\n\n",
+    );
 }
 
 fn emit_guard_and_measure_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
@@ -157,28 +184,8 @@ fn emit_slot_model_section(out: &mut String) {
          section\n\
          variable {V W : Type} (sem : Semantics V W)\n\n\
          def model : SlotModel V W PCount PhaseCount DCount NCount ActCount TauCount where\n\
-         \x20 tauLe := by decide\n\
-         \x20 defaultPhase := defaultPhase\n\
+         \x20 toSlotSpec := slotSpec\n\
          \x20 defaultVal := sem.defaultVal\n\
-         \x20 readsPhase := readsPhase\n\
-         \x20 writesPhase := writesPhase\n\
-         \x20 readsData := readsData\n\
-         \x20 writesData := writesData\n\
-         \x20 readsNat := readsNat\n\
-         \x20 writesNat := writesNat\n\
-         \x20 guardPhase := guardPhase\n\
-         \x20 phaseRank := phaseRank\n\
-         \x20 natMeasureKind := natMeasureKind\n\
-         \x20 tauPhaseExpr := tauPhaseExpr\n\
-         \x20 tauNatOp := tauNatOp\n\
-         \x20 obsPhaseClass := obsPhaseClass\n\
-         \x20 obsData := obsData\n\
-         \x20 obsNat := obsNat\n\
-         \x20 guardReadsOk := by decide\n\
-         \x20 tauNatConsistent := by decide\n\
-         \x20 allCommute := by decide\n\
-         \x20 allMeasureDecrease := by decide\n\
-         \x20 allObsPreserved := by decide\n\
          \x20 initial := sem.initial\n\
          \x20 tauGuard := sem.tauGuard\n\
          \x20 tauCond := sem.tauCond\n\
