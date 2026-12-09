@@ -1497,8 +1497,10 @@ def Val.mem {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (x : Val
         rcases h2 b hb with ⟨a, ha, hab⟩
         exact ⟨a, ha, Quotient.sound hab⟩))
 
-theorem Val.mem_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (x s : Val sizes A) :
+section
+variable {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+
+theorem Val.mem_rename (p : GroupPerm sizes) (x s : Val sizes A) :
     Val.mem (renameVal p x) (renameVal p s) ↔ Val.mem x s := by
   induction s using Quotient.ind with
   | _ sr =>
@@ -1514,7 +1516,7 @@ theorem Val.mem_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom 
         exact ⟨renameRaw p y, List.mem_map_of_mem hy, rfl⟩
     | _ => rfl
 
-def Val.mapsTo {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (f k v : Val sizes A) : Prop :=
+def Val.mapsTo (f k v : Val sizes A) : Prop :=
   Quotient.liftOn f (fun fr => match rawFnPairs fr with | some ps => ∃ kv ∈ ps, mkVal kv.1 = k ∧ mkVal kv.2 = v | none => False) (by
     intro f1 f2 h
     have hs := ValEq.rawFnPairs_some h
@@ -1533,8 +1535,7 @@ def Val.mapsTo {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (f k 
         rcases h2 b hb with ⟨a, ha, h1e, h2e⟩
         exact ⟨a, ha, Quotient.sound h1e, Quotient.sound h2e⟩)
 
-theorem Val.mapsTo_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f k v : Val sizes A) :
+theorem Val.mapsTo_rename (p : GroupPerm sizes) (f k v : Val sizes A) :
     Val.mapsTo (renameVal p f) (renameVal p k) (renameVal p v) ↔ Val.mapsTo f k v := by
   induction f using Quotient.ind with
   | _ fr =>
@@ -1552,11 +1553,10 @@ theorem Val.mapsTo_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAt
       · rintro ⟨kv, hkv, rfl, rfl⟩
         exact ⟨(renameRaw p kv.1, renameRaw p kv.2), List.mem_map_of_mem hkv, rfl, rfl⟩
 
-def Val.isSingleValuedFn {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (v : Val sizes A) : Prop :=
+def Val.isSingleValuedFn (v : Val sizes A) : Prop :=
   Val.isFn v ∧ ∀ k w1 w2, Val.mapsTo v k w1 → Val.mapsTo v k w2 → w1 = w2
 
-theorem Val.isSingleValuedFn_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (p : GroupPerm sizes) (v : Val sizes A) :
+theorem Val.isSingleValuedFn_rename (p : GroupPerm sizes) (v : Val sizes A) :
     Val.isSingleValuedFn (renameVal p v) ↔ Val.isSingleValuedFn v := by
   unfold Val.isSingleValuedFn
   apply and_congr (Val.isFn_rename p v)
@@ -1578,12 +1578,11 @@ theorem Val.isSingleValuedFn_rename {d : Nat} {sizes : Fin d → Nat} {A : Type}
     rw [← renameVal_right p w1, ← renameVal_right p w2, heq]
 
 -- Unique functional lookup
-def Val.fnLookup {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (f k : Val sizes A) : Option (Val sizes A) := by
+def Val.fnLookup (f k : Val sizes A) : Option (Val sizes A) := by
   classical
   exact if h : ∃ v, Val.mapsTo f k v ∧ ∀ w, Val.mapsTo f k w → w = v then some (Classical.choose h) else none
 
-theorem Val.fnLookup_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f k : Val sizes A) :
+theorem Val.fnLookup_rename (p : GroupPerm sizes) (f k : Val sizes A) :
     Val.fnLookup (renameVal p f) (renameVal p k) = (Val.fnLookup f k).map (renameVal p) := by
   classical
   unfold Val.fnLookup
@@ -1622,19 +1621,16 @@ theorem Val.fnLookup_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNat
         rw [← renameVal_inverse p w, heq]
     simp only [h, h', ↓reduceDIte, Option.map_none]
 
-def Val.apply {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (f k : Val sizes A) : Val sizes A :=
+def Val.apply (f k : Val sizes A) : Val sizes A :=
   (Val.fnLookup f k).getD Val.err
 
-theorem Val.apply_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f k : Val sizes A) :
+theorem Val.apply_rename (p : GroupPerm sizes) (f k : Val sizes A) :
     Val.apply (renameVal p f) (renameVal p k) = renameVal p (Val.apply f k) := by
   unfold Val.apply
   rw [Val.fnLookup_rename]
   cases Val.fnLookup f k <;> rfl
 
-def Val.domain {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] :
-    Val sizes A → Val sizes A :=
+def Val.domain : Val sizes A → Val sizes A :=
   Quotient.lift (fun fr => match rawFnPairs fr with
     | some ps => Val.set (ps.map (fun kv => mkVal kv.1))
     | none => Val.err) (by
@@ -1657,8 +1653,7 @@ def Val.domain {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] :
         rcases h2 b hb with ⟨a, ha, h1e, _⟩
         exact ⟨a, ha, Quotient.sound h1e⟩)
 
-theorem Val.domain_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f : Val sizes A) :
+theorem Val.domain_rename (p : GroupPerm sizes) (f : Val sizes A) :
     Val.domain (renameVal p f) = renameVal p (Val.domain f) := by
   induction f using Quotient.ind with
   | _ fr =>
@@ -1672,8 +1667,7 @@ theorem Val.domain_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAt
       rw [Val.rename_set, renameRawPairs_eq_map, List.map_map, List.map_map]
       rfl
 
-def Val.update {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (f k newV : Val sizes A) : Val sizes A := by
+def Val.update (f k newV : Val sizes A) : Val sizes A := by
   classical
   exact Quotient.liftOn f (fun fr => match rawFnPairs fr with
     | some ps => Val.fn (ps.map (fun kv => (mkVal kv.1, if mkVal kv.1 = k then newV else mkVal kv.2)))
@@ -1701,8 +1695,7 @@ def Val.update {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
         have e2 : mkVal a.2 = mkVal b.2 := Quotient.sound h2e
         exact ⟨a, ha, by rw [e1, e2]⟩)
 
-theorem Val.update_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f k newV : Val sizes A) :
+theorem Val.update_rename (p : GroupPerm sizes) (f k newV : Val sizes A) :
     Val.update (renameVal p f) (renameVal p k) (renameVal p newV) =
       renameVal p (Val.update f k newV) := by
   classical
@@ -1731,8 +1724,7 @@ theorem Val.update_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAt
       · have hk' : renameVal p (mkVal kv.1) ≠ renameVal p k := fun h => hk ((renameVal_injective p).mp h)
         simp only [hk, hk', ↓reduceIte]
 
-theorem Val.update_seq_oob {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (v w : Val sizes A) :
+theorem Val.update_seq_oob (v w : Val sizes A) :
     Val.update (Val.seq [v]) (Val.atom (HasNatAtom.natAtom 2)) w = Val.seq [v] := by
   classical
   have hne : Val.atom (sizes := sizes) (HasNatAtom.natAtom (A := A) 1) ≠
@@ -1747,7 +1739,7 @@ theorem Val.update_seq_oob {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
     Val.fn [(Val.atom (HasNatAtom.natAtom (A := A) 1), v)]
   simp only [valOut_eq, hne, ↓reduceIte]
 
-def Val.merge {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (f g : Val sizes A) : Val sizes A := by
+def Val.merge (f g : Val sizes A) : Val sizes A := by
   classical
   exact Quotient.liftOn₂ f g (fun fr gr => match rawFnPairs fr, rawFnPairs gr with
     | some ps, some qs =>
@@ -1799,8 +1791,7 @@ def Val.merge {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (f g :
             have e1 : mkVal a.1 = mkVal b.1 := Quotient.sound h1e
             exact ⟨a, ⟨ha, fun h => hnb ((hdom _).mp (e1 ▸ h))⟩, Prod.ext e1 (Quotient.sound h2e)⟩)
 
-theorem Val.merge_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (f g : Val sizes A) :
+theorem Val.merge_rename (p : GroupPerm sizes) (f g : Val sizes A) :
     Val.merge (renameVal p f) (renameVal p g) = renameVal p (Val.merge f g) := by
   classical
   induction f using Quotient.ind with
@@ -1846,7 +1837,7 @@ theorem Val.merge_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAto
               rintro ⟨r', ⟨r, hr, rfl⟩, heq⟩
               exact hna ⟨r, hr, (renameVal_injective p).mp heq⟩
 
-def Val.card {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] : Val sizes A → Option Nat := by
+def Val.card : Val sizes A → Option Nat := by
   classical
   exact Quotient.lift (fun s => match s with
     | .set xs => some (dedupList (xs.map mkVal)).length
@@ -1867,8 +1858,7 @@ def Val.card {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] : Val s
         rcases h2 b hb with ⟨a, ha, hab⟩
         exact ⟨a, ha, Quotient.sound hab⟩))
 
-theorem Val.card_seq_fn_singleton {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (v : Val sizes A) :
+theorem Val.card_seq_fn_singleton (v : Val sizes A) :
     Val.card (Val.set [Val.seq [v], Val.fn [(Val.atom (HasNatAtom.natAtom 1), v)]]) = some 1 := by
   classical
   rw [← Val.seq_singleton_eq_fn]
@@ -1876,7 +1866,7 @@ theorem Val.card_seq_fn_singleton {d : Nat} {sizes : Fin d → Nat} {A : Type} [
   simp only [List.map_cons, List.map_nil, valOut_eq, dedupList, List.mem_singleton, ↓reduceIte,
     List.not_mem_nil, List.length_singleton]
 
-theorem Val.card_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes) (s : Val sizes A) :
+theorem Val.card_rename (p : GroupPerm sizes) (s : Val sizes A) :
     Val.card (renameVal p s) = Val.card s := by
   classical
   induction s using Quotient.ind with
@@ -1897,7 +1887,7 @@ theorem Val.card_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom
       simpa only [List.length_map] using hlen
     | _ => rfl
 
-def Val.cup {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (a b : Val sizes A) : Val sizes A :=
+def Val.cup (a b : Val sizes A) : Val sizes A :=
   Quotient.liftOn₂ a b (fun ar br => match ar, br with
     | .set xs, .set ys => Val.set (xs.map mkVal ++ ys.map mkVal)
     | _, _ => Val.err)
@@ -1916,7 +1906,7 @@ def Val.cup {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (a b : V
         · left; rcases ha2 x hx with ⟨x', hx', he⟩; exact ⟨x', hx', Quotient.sound he⟩
         · right; rcases hb2 y hy with ⟨y', hy', he⟩; exact ⟨y', hy', Quotient.sound he⟩))
 
-theorem Val.cup_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (p : GroupPerm sizes) (a b : Val sizes A) :
+theorem Val.cup_rename (p : GroupPerm sizes) (a b : Val sizes A) :
     Val.cup (renameVal p a) (renameVal p b) = renameVal p (Val.cup a b) := by
   induction a using Quotient.ind with
   | _ ar =>
@@ -1932,6 +1922,85 @@ theorem Val.cup_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom 
           rfl
         | _ => rfl
       | _ => rfl
+
+theorem Val.key_inj {k1 k2 : Key sizes} (h : Val.key (A := A) k1 = Val.key k2) : k1 = k2 :=
+  @Quotient.exact _ (valSetoid (Key sizes) A) (.key k1) (.key k2) h
+
+theorem Val.err_ne_atom (a : A) : Val.err (sizes := sizes) ≠ Val.atom a :=
+  fun h => @Quotient.exact _ (valSetoid (Key sizes) A) .err (.atom a) h
+
+theorem Val.mem_rename_inv (p : GroupPerm sizes) (x s : Val sizes A) :
+    Val.mem (renameVal p.inverse x) s ↔ Val.mem x (renameVal p s) := by
+  simpa only [renameVal_right] using (Val.mem_rename p (renameVal p.inverse x) s).symm
+
+theorem Val.isSet_set (xs : List (Val sizes A)) : Val.isSet (Val.set xs) := trivial
+
+theorem Val.mem_set_iff (x : Val sizes A) (xs : List (Val sizes A)) : Val.mem x (Val.set xs) ↔ x ∈ xs :=
+  ⟨fun ⟨_, hy, h⟩ => by rcases List.mem_map.mp hy with ⟨z, hz, rfl⟩; rwa [← h, valOut_eq],
+   fun hx => ⟨valOut x, List.mem_map_of_mem hx, valOut_eq x⟩⟩
+
+theorem Val.mapsTo_fn_iff (ps : List (Val sizes A × Val sizes A)) (k v : Val sizes A) :
+    Val.mapsTo (Val.fn ps) k v ↔ (k, v) ∈ ps :=
+  ⟨fun ⟨_, hkv, h1, h2⟩ => by
+     rcases List.mem_map.mp hkv with ⟨⟨a, b⟩, hab, rfl⟩; rw [valOut_eq] at h1 h2; subst h1; subst h2; exact hab,
+   fun hm => ⟨(valOut k, valOut v), List.mem_map_of_mem hm, valOut_eq k, valOut_eq v⟩⟩
+
+theorem Val.fnLookup_unique {f k v : Val sizes A} (hm : Val.mapsTo f k v) (hu : ∀ w, Val.mapsTo f k w → w = v) :
+    Val.fnLookup f k = some v := by
+  classical
+  have hex : ∃ x, Val.mapsTo f k x ∧ ∀ w, Val.mapsTo f k w → w = x := ⟨v, hm, hu⟩
+  unfold Val.fnLookup; simp only [hex, ↓reduceDIte]
+  exact congrArg some (hu _ (Classical.choose_spec hex).1)
+
+theorem Val.isFn_update {r : Val sizes A} (hfn : Val.isFn r) (k newV : Val sizes A) : Val.isFn (Val.update r k newV) := by
+  induction r using Quotient.ind with
+  | _ rr => cases rr with | fn _ | seq _ => change Val.isFn (Val.fn _); rfl | _ => cases hfn
+
+theorem Val.update_not_isFn {r : Val sizes A} (hnfn : ¬ Val.isFn r) (k newV : Val sizes A) : Val.update r k newV = Val.err := by
+  induction r using Quotient.ind with
+  | _ rr => cases rr with | fn _ | seq _ => exact False.elim (hnfn rfl) | _ => rfl
+
+theorem Val.mapsTo_update_iff {r : Val sizes A} (hfn : Val.isFn r) (k newV k' w : Val sizes A) :
+    Val.mapsTo (Val.update r k newV) k' w ↔
+      (k' = k ∧ w = newV ∧ ∃ old, Val.mapsTo r k old) ∨ (k' ≠ k ∧ Val.mapsTo r k' w) := by
+  classical
+  induction r using Quotient.ind with
+  | _ rr =>
+    have hps : ∃ ps, rawFnPairs rr = some ps := by
+      cases rr with | fn ps => exact ⟨ps, rfl⟩ | seq xs => exact ⟨seqPairs xs, rfl⟩ | _ => cases hfn
+    rcases hps with ⟨ps, hps⟩
+    have hup : Val.update (Quotient.mk _ rr) k newV = Val.fn (ps.map fun kv => (mkVal kv.1, if mkVal kv.1 = k then newV else mkVal kv.2)) := by
+      change (match rawFnPairs rr with | some ps => Val.fn (ps.map fun (kv : _ × _) => (mkVal kv.1, if mkVal kv.1 = k then newV else mkVal kv.2)) | none => Val.err) = _; rw [hps]
+    have hmt : ∀ a b, Val.mapsTo (Quotient.mk _ rr) a b ↔ ∃ kv ∈ ps, mkVal kv.1 = a ∧ mkVal kv.2 = b := fun a b => by
+      change (match rawFnPairs rr with | some ps => ∃ kv ∈ ps, mkVal kv.1 = a ∧ mkVal kv.2 = b | none => False) ↔ _; rw [hps]
+    rw [hup, Val.mapsTo_fn_iff]
+    constructor
+    · intro hm; rcases List.mem_map.mp hm with ⟨kv, hkv, heq⟩; injection heq with h1 h2
+      by_cases hkk : mkVal kv.1 = k
+      · simp only [hkk, ↓reduceIte] at h2
+        exact Or.inl ⟨h1.symm.trans hkk, h2.symm, mkVal kv.2, (hmt _ _).mpr ⟨kv, hkv, hkk, rfl⟩⟩
+      · simp only [hkk, ↓reduceIte] at h2
+        exact Or.inr ⟨fun he => hkk (h1.trans he), (hmt _ _).mpr ⟨kv, hkv, h1, h2⟩⟩
+    · rintro (⟨rfl, rfl, old, hold⟩ | ⟨hne, hmt'⟩)
+      · rcases (hmt _ _).mp hold with ⟨kv, hkv, h1, _⟩; exact List.mem_map.mpr ⟨kv, hkv, by simp only [h1, ↓reduceIte]⟩
+      · rcases (hmt _ _).mp hmt' with ⟨kv, hkv, h1, h2⟩; exact List.mem_map.mpr ⟨kv, hkv, by simp only [h1, h2, hne, ↓reduceIte]⟩
+
+theorem Val.isSet_cup {a b : Val sizes A} (ha : Val.isSet a) (hb : Val.isSet b) : Val.isSet (Val.cup a b) := by
+  induction a using Quotient.ind with
+  | _ ar => induction b using Quotient.ind with
+    | _ br => cases ar <;> cases br <;> first | exact trivial | exact False.elim ha | exact False.elim hb
+
+theorem Val.mem_cup_iff {a b : Val sizes A} (ha : Val.isSet a) (hb : Val.isSet b) (x : Val sizes A) :
+    Val.mem x (Val.cup a b) ↔ Val.mem x a ∨ Val.mem x b := by
+  induction a using Quotient.ind with
+  | _ ar => induction b using Quotient.ind with
+    | _ br =>
+      cases ar <;> try exact False.elim ha
+      cases br <;> try exact False.elim hb
+      change Val.mem x (Val.set (_ ++ _)) ↔ _
+      rw [Val.mem_set_iff, List.mem_append, List.mem_map, List.mem_map]; exact Iff.rfl
+
+end
 
 def Val.setFilter {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (s : Val sizes A)
     (pred : Val sizes A → Prop) : Val sizes A := by

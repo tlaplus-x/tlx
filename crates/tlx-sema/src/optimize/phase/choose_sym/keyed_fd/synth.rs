@@ -1,5 +1,6 @@
 //! Structural inductive-invariant synthesis (`SourceSpec`, `OneShotSpec`, `ProvMapSpec`,
-//! `DerivedSpec`) and proof-justification assignment matching `KeyedChooseEquivRule.checkOpsValid`.
+//! `DerivedSpec`) and single-pass proof-justification assignment matching
+//! `KeyedChooseEquivRule.checkOpsValid`.
 
 use std::collections::BTreeSet;
 
@@ -70,6 +71,14 @@ pub(super) struct FDInvSpec {
     pub derived: Vec<DerivedSpec>,
 }
 
+/// Synthesized invariant together with per-`ProvMapSpec` step justifications computed
+/// once during synthesis so finalization does not re-search `MapStep` branches.
+#[derive(Clone, Debug, Default)]
+struct SynthPlan {
+    inv: FDInvSpec,
+    prov_map_steps: Vec<Vec<ProvUpdateJust>>,
+}
+
 /// Synthesize `FDInvSpec` and populate every branch/site justification in `model`.
 /// Returns `None` if any `CHOOSE` site cannot be justified inductively.
 pub(super) fn synthesize_inv(schema: &ModelSchema, model: &mut LoweredModel) -> Option<FDInvSpec> {
@@ -77,31 +86,41 @@ pub(super) fn synthesize_inv(schema: &ModelSchema, model: &mut LoweredModel) -> 
         return None;
     }
 
-    let mut inv = FDInvSpec::default();
+    let mut plan = SynthPlan::default();
     let demands = collect_choose_demands(model);
     if demands.is_empty() {
         return None;
     }
 
     for demand in demands {
+        let pinned_set: BTreeSet<usize> = demand.pinned_field_ids.iter().copied().collect();
         // First try direct `SourceSpec`, otherwise try `DerivedSpec` (via `ProvMapSpec` or direct `SourceSpec` forwarding).
-        if ensure_source_for_demand(schema, model, &mut inv, &demand).is_none() {
-            ensure_derived_for_demand(schema, model, &mut inv, &demand)?;
+        if try_synthesize_source(
+            schema,
+            model,
+            &mut plan.inv,
+            demand.msid,
+            demand.tag_field,
+            demand.tag_atom,
+            demand.proj_field,
+            Some(&pinned_set),
+        )
+        .is_none()
+        {
+            ensure_derived_for_demand(schema, model, &mut plan, &demand)?;
         }
     }
 
     // Promote matching one-shot guards in step branches, reorder matching `guardKeyAbsent`
-    // key lists to match `SourceSpec.key_fields`, and assign all `RecAdd`, `MapStep`, and
-    // `ChooseSite` justifications.
-    promote_one_shot_guards(model, &inv);
-    align_key_absent_guards(model, &inv);
-    assign_prov_map_justifications(model, &inv)?;
-    assign_rec_add_justifications(schema, model, &inv)?;
-    finalize_choose_sites(model, &inv)?;
-    verify_init_branches(model, &inv)?;
-    verify_one_shot_map_steps(model, &inv)?;
+    // key lists to match `SourceSpec.key_fields`, and attach planned `MapStep`, `RecAdd`,
+    // and `ChooseSite` justifications.
+    promote_one_shot_guards(model, &plan.inv);
+    align_key_absent_guards(model, &plan.inv);
+    apply_prov_map_justifications(model, &plan)?;
+    assign_rec_add_justifications(schema, model, &plan.inv)?;
+    finalize_choose_sites(model, &plan.inv)?;
 
-    Some(inv)
+    Some(plan.inv)
 }
 
 #[derive(Clone, Debug)]
@@ -114,30 +133,79 @@ struct ChooseDemand {
     active_candidates: Vec<(usize, usize)>,
 }
 
+fn for_each_choose_site(model: &LoweredModel, mut f: impl FnMut(&RawChooseSite, &[(usize, SimpleExpr, usize)])) {
+    for sb in &model.step_branches {
+        for it in &sb.items {
+            if let StepItemLowered::Choose(site) = it {
+                f(site, &sb.neq_atoms);
+            }
+        }
+    }
+    for site in model.observation.choices.iter().chain(&model.init_observation.choices).chain(&model.constraint_test.choices) {
+        f(site, &[]);
+    }
+}
+
+fn for_each_choose_site_mut(
+    model: &mut LoweredModel,
+    mut f: impl FnMut(&mut RawChooseSite, &[(usize, SimpleExpr, usize)]) -> Option<()>,
+) -> Option<()> {
+    for sb in &mut model.step_branches {
+        let neq_atoms = &sb.neq_atoms;
+        for it in &mut sb.items {
+            if let StepItemLowered::Choose(site) = it {
+                f(site, neq_atoms)?;
+            }
+        }
+    }
+    for site in model.observation.choices.iter_mut().chain(&mut model.init_observation.choices).chain(&mut model.constraint_test.choices) {
+        f(site, &[])?;
+    }
+    Some(())
+}
+
+fn collect_site_pin_neqs(site: &RawChooseSite, neq_atoms: &[(usize, SimpleExpr, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if let Some((_, Some(cond_simp), sa)) = &site.cond_expr {
+        for p in &site.pinned_fields {
+            if p.expr_simple.as_ref() == Some(cond_simp) {
+                out.push((p.field_id, *sa));
+            }
+        }
+    }
+    for (at_d, fe, sa) in neq_atoms {
+        if *at_d <= site.at_depth {
+            let shifted = fe.shift(site.at_depth - *at_d);
+            for p in &site.pinned_fields {
+                if p.expr_simple.as_ref() == Some(&shifted) {
+                    out.push((p.field_id, *sa));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_site_active_guard(
+    site: &RawChooseSite,
+    dr_active: Option<(usize, usize)>,
+    dr_key_fields: &[usize],
+    neq_atoms: &[(usize, SimpleExpr, usize)],
+) -> Option<Option<(usize, usize)>> {
+    let Some((af, sa)) = dr_active else { return Some(None) };
+    if site.active_neqs.contains(&(af, sa)) {
+        return Some(Some((af, sa)));
+    }
+    let by_pin = dr_key_fields.contains(&af) && collect_site_pin_neqs(site, neq_atoms).contains(&(af, sa));
+    by_pin.then_some(None)
+}
+
 fn collect_choose_demands(model: &LoweredModel) -> Vec<ChooseDemand> {
     let mut out = Vec::new();
-    let mut push_site = |site: &RawChooseSite, branch: Option<&StepBranchLowered>| {
+    for_each_choose_site(model, |site, neq_atoms| {
         let pinned_field_ids: Vec<usize> = site.pinned_fields.iter().map(|p| p.field_id).collect();
         let mut active_candidates = site.active_neqs.clone();
-        if let Some((_, Some(cond_simp), sa)) = &site.cond_expr {
-            for p in &site.pinned_fields {
-                if p.expr_simple.as_ref() == Some(cond_simp) {
-                    active_candidates.push((p.field_id, *sa));
-                }
-            }
-        }
-        if let Some(sb) = branch {
-            for (at_d, fe, sa) in &sb.neq_atoms {
-                if *at_d <= site.at_depth {
-                    let shifted = fe.shift(site.at_depth - *at_d);
-                    for p in &site.pinned_fields {
-                        if p.expr_simple.as_ref() == Some(&shifted) {
-                            active_candidates.push((p.field_id, *sa));
-                        }
-                    }
-                }
-            }
-        }
+        active_candidates.extend(collect_site_pin_neqs(site, neq_atoms));
         out.push(ChooseDemand {
             msid: site.msid,
             tag_field: site.tag_field,
@@ -146,74 +214,34 @@ fn collect_choose_demands(model: &LoweredModel) -> Vec<ChooseDemand> {
             pinned_field_ids,
             active_candidates,
         });
-    };
-    for sb in &model.step_branches {
-        for it in &sb.items {
-            if let StepItemLowered::Choose(site) = it {
-                push_site(site, Some(sb));
-            }
-        }
-    }
-    for site in &model.observation.choices {
-        push_site(site, None);
-    }
-    for site in &model.init_observation.choices {
-        push_site(site, None);
-    }
-    for site in &model.constraint_test.choices {
-        push_site(site, None);
-    }
+    });
     out
 }
 
-fn find_or_insert_source(inv: &mut FDInvSpec, spec: SourceSpec) -> usize {
-    if let Some(i) = inv.sources.iter().position(|s| s == &spec) {
+fn find_or_insert<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
+    if let Some(i) = list.iter().position(|x| x == &item) {
         return i;
     }
-    let idx = inv.sources.len();
-    inv.sources.push(spec);
+    let idx = list.len();
+    list.push(item);
     idx
 }
 
-fn find_or_insert_one_shot(inv: &mut FDInvSpec, spec: OneShotSpec) -> usize {
-    if let Some(i) = inv.one_shots.iter().position(|o| o == &spec) {
-        return i;
-    }
-    let idx = inv.one_shots.len();
-    inv.one_shots.push(spec);
-    idx
-}
-
-fn find_or_insert_prov_map(inv: &mut FDInvSpec, spec: ProvMapSpec) -> usize {
-    if let Some(i) = inv.prov_maps.iter().position(|p| p == &spec) {
-        return i;
-    }
-    let idx = inv.prov_maps.len();
-    inv.prov_maps.push(spec);
-    idx
-}
-
-fn find_or_insert_derived(inv: &mut FDInvSpec, spec: DerivedSpec) -> usize {
-    if let Some(i) = inv.derived.iter().position(|d| d == &spec) {
-        return i;
-    }
-    let idx = inv.derived.len();
-    inv.derived.push(spec);
-    idx
-}
-
-fn ensure_source_for_demand(schema: &ModelSchema, model: &LoweredModel, inv: &mut FDInvSpec, demand: &ChooseDemand) -> Option<usize> {
-    if let Some(idx) = inv.sources.iter().position(|s| {
-        s.msid == demand.msid
-            && s.tag_field == demand.tag_field
-            && s.tag_atom == demand.tag_atom
-            && s.val_field == demand.proj_field
-            && s.key_fields.iter().all(|kf| demand.pinned_field_ids.contains(kf))
-    }) {
-        return Some(idx);
-    }
-    let pinned_set: BTreeSet<usize> = demand.pinned_field_ids.iter().copied().collect();
-    try_synthesize_source(schema, model, inv, demand.msid, demand.tag_field, demand.tag_atom, demand.proj_field, Some(&pinned_set))
+fn collect_senders(
+    model: &LoweredModel,
+    msid: usize,
+    tag_field: usize,
+    tag_atom: usize,
+) -> Vec<(usize, &StepBranchLowered, &RecAddLowered)> {
+    model
+        .step_branches
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, sb)| {
+            let rec = sb.msg_adds.get(msid)?.as_ref()?;
+            (lookup_rec_atom(rec, tag_field) == Some(tag_atom)).then_some((bi, sb, rec))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,25 +265,11 @@ fn try_synthesize_source(
         return Some(idx);
     }
 
-    // Collect all sending branches for `(msid, tag_field = tag_atom)`.
-    let senders: Vec<(usize, &StepBranchLowered, &RecAddLowered)> = model
-        .step_branches
-        .iter()
-        .enumerate()
-        .filter_map(|(bi, sb)| {
-            let rec = sb.msg_adds.get(msid)?.as_ref()?;
-            if lookup_rec_atom(rec, tag_field) == Some(tag_atom) {
-                Some((bi, sb, rec))
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    let senders = collect_senders(model, msid, tag_field, tag_atom);
     if senders.is_empty() {
         // No branch ever sends this tag: vacuous source FD with any allowed key subset.
         let key_fields = allowed_keys.map(|s| s.iter().copied().collect()).unwrap_or_default();
-        return Some(find_or_insert_source(inv, SourceSpec { msid, tag_field, tag_atom, key_fields, val_field }));
+        return Some(find_or_insert(&mut inv.sources, SourceSpec { msid, tag_field, tag_atom, key_fields, val_field }));
     }
 
     // Candidate key field tuples from `guardKeyAbsent` facts on senders.
@@ -275,12 +289,14 @@ fn try_synthesize_source(
     // Also consider one-shot-only sources (no `guardKeyAbsent` sender at all): key fields from
     // `allowed_keys` or all non-tag, non-val fields of the first sender.
     if candidate_key_lists.is_empty() {
-        let mut fallback = Vec::new();
-        for (fid, _, _) in &senders[0].2.fields {
-            if *fid != tag_field && *fid != val_field && allowed_keys.is_none_or(|ak| ak.contains(fid)) {
-                fallback.push(*fid);
-            }
-        }
+        let fallback: Vec<usize> = senders[0]
+            .2
+            .fields
+            .iter()
+            .filter_map(|(fid, _, _)| {
+                (*fid != tag_field && *fid != val_field && allowed_keys.is_none_or(|ak| ak.contains(fid))).then_some(*fid)
+            })
+            .collect();
         if !fallback.is_empty() {
             candidate_key_lists.push(fallback);
         }
@@ -292,6 +308,67 @@ fn try_synthesize_source(
         }
     }
     None
+}
+
+fn eval_key_slots(key_match: &[KeySlotSpec], map_keys: &[SimpleExpr]) -> Option<Vec<SimpleExpr>> {
+    key_match
+        .iter()
+        .map(|ks| match ks {
+            KeySlotSpec::MapKey(i) => map_keys.get(*i).cloned(),
+            KeySlotSpec::ConstAtom(a) => Some(SimpleExpr::Atom(*a)),
+        })
+        .collect()
+}
+
+fn msg_field_expr(lidx: usize, fid: usize) -> SimpleExpr {
+    SimpleExpr::FnApp(Box::new(SimpleExpr::LocalVar(lidx)), Box::new(SimpleExpr::Atom(fid)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_source_add_just(
+    sb: &StepBranchLowered,
+    msid: usize,
+    rec: &RecAddLowered,
+    src_idx: usize,
+    src: &SourceSpec,
+    one_shots: &[OneShotSpec],
+    os_facts: &[(usize, usize, &[SimpleExpr])],
+    exact_key_order: bool,
+) -> Option<SourceAddJust> {
+    if msid != src.msid {
+        return Some(SourceAddJust::DiffTag);
+    }
+    if lookup_rec_atom(rec, src.tag_field)? != src.tag_atom {
+        return Some(SourceAddJust::DiffTag);
+    }
+    let rkes = collect_rec_simples(rec, &src.key_fields)?;
+    let ka_ok = sb.key_absents.iter().any(|ka| {
+        ka.msid == src.msid
+            && ka.tag_field == src.tag_field
+            && ka.tag_atom == src.tag_atom
+            && if exact_key_order {
+                ka.key_fields == src.key_fields
+                    && ka.key_exprs.iter().map(|e| e.shift(sb.final_depth - ka.at_depth)).collect::<Vec<_>>() == rkes
+            } else {
+                perm_matches_key_absent(sb.final_depth, &src.key_fields, &rkes, ka)
+            }
+    });
+    if ka_ok {
+        return Some(SourceAddJust::ByKeyAbsent);
+    }
+    let os_idx = one_shots.iter().enumerate().find_map(|(os_idx, os)| {
+        if os.source_idx != src_idx {
+            return None;
+        }
+        os_facts.iter().find_map(|&(at_d, oi, kes)| {
+            if oi != os_idx {
+                return None;
+            }
+            let shifted: Vec<SimpleExpr> = kes.iter().map(|e| e.shift(sb.final_depth - at_d)).collect();
+            (eval_key_slots(&os.key_match, &shifted).as_deref() == Some(rkes.as_slice())).then_some(os_idx)
+        })
+    })?;
+    Some(SourceAddJust::ByOneShot(os_idx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,48 +383,35 @@ fn try_verify_source_with_keys(
     val_field: usize,
     senders: &[(usize, &StepBranchLowered, &RecAddLowered)],
 ) -> Option<usize> {
-    let mut needed_one_shots: Vec<OneShotSpec> = Vec::new();
     let tentative_src_idx = inv.sources.len();
+    let src = SourceSpec { msid, tag_field, tag_atom, key_fields: key_fields.to_vec(), val_field };
+    let mut needed_one_shots: Vec<OneShotSpec> = Vec::new();
 
     for &(_, sb, rec) in senders {
-        let rkes = collect_rec_simples(rec, key_fields)?;
-        // Check if covered by `guardKeyAbsent` (up to permutation of `key_fields`).
-        let has_ka = sb.key_absents.iter().any(|ka| {
-            ka.msid == msid
-                && ka.tag_field == tag_field
-                && ka.tag_atom == tag_atom
-                && perm_matches_key_absent(sb.final_depth, key_fields, &rkes, ka)
-        });
-        if has_ka {
+        if matches!(select_source_add_just(sb, msid, rec, tentative_src_idx, &src, &[], &[], false), Some(SourceAddJust::ByKeyAbsent)) {
             continue;
         }
-        // Otherwise must be covered by a `OneShotSpec` on this branch!
-        let os = infer_one_shot_for_sender(schema, model, tentative_src_idx, msid, tag_field, tag_atom, key_fields, sb, rec, &rkes)?;
+        let rkes = collect_rec_simples(rec, key_fields)?;
+        let os = infer_one_shot_for_sender(schema, model, tentative_src_idx, &src, sb, &rkes)?;
         if !needed_one_shots.contains(&os) {
             needed_one_shots.push(os);
         }
     }
 
-    let src = SourceSpec { msid, tag_field, tag_atom, key_fields: key_fields.to_vec(), val_field };
-    let src_idx = find_or_insert_source(inv, src);
+    let src_idx = find_or_insert(&mut inv.sources, src);
     for mut os in needed_one_shots {
         os.source_idx = src_idx;
-        find_or_insert_one_shot(inv, os);
+        find_or_insert(&mut inv.one_shots, os);
     }
     Some(src_idx)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn infer_one_shot_for_sender(
     schema: &ModelSchema,
     model: &LoweredModel,
     src_idx: usize,
-    msid: usize,
-    tag_field: usize,
-    tag_atom: usize,
-    key_fields: &[usize],
+    src: &SourceSpec,
     sb: &StepBranchLowered,
-    _rec: &RecAddLowered,
     rkes: &[SimpleExpr],
 ) -> Option<OneShotSpec> {
     let mut cur_depth = 0usize;
@@ -359,21 +423,21 @@ fn infer_one_shot_for_sender(
             StepItemLowered::Guard { one_shot_cand: Some(cand), .. } => {
                 let shifted_guard_keys: Vec<SimpleExpr> =
                     cand.key_exprs_simple.iter().map(|e| e.shift(sb.final_depth - cur_depth)).collect();
-                let mut key_match = Vec::with_capacity(key_fields.len());
-                let mut ok = true;
-                for rke in rkes {
-                    if let Some(pos) = shifted_guard_keys.iter().position(|gk| gk == rke) {
-                        key_match.push(KeySlotSpec::MapKey(pos));
-                    } else if let SimpleExpr::Atom(a) = rke {
-                        key_match.push(KeySlotSpec::ConstAtom(*a));
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
+                let Some(key_match) = rkes
+                    .iter()
+                    .map(|rke| {
+                        if let Some(pos) = shifted_guard_keys.iter().position(|gk| gk == rke) {
+                            Some(KeySlotSpec::MapKey(pos))
+                        } else if let SimpleExpr::Atom(a) = rke {
+                            Some(KeySlotSpec::ConstAtom(*a))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
                     continue;
-                }
+                };
                 // `checkInvWellFormed` requires every map key dimension `i` to appear in `key_match`.
                 let dim = schema.maps[cand.map_id].key_groups.len();
                 if !(0..dim).all(|i| key_match.contains(&KeySlotSpec::MapKey(i))) {
@@ -386,7 +450,7 @@ fn infer_one_shot_for_sender(
                     fresh_atom: cand.fresh_atom,
                     key_match,
                 };
-                if one_shot_preserved_globally(model, &os, msid, tag_field, tag_atom, key_fields) {
+                if one_shot_preserved_globally(model, &os, src) {
                     return Some(os);
                 }
             }
@@ -396,25 +460,11 @@ fn infer_one_shot_for_sender(
     None
 }
 
-fn one_shot_preserved_globally(
-    model: &LoweredModel,
-    os: &OneShotSpec,
-    msid: usize,
-    tag_field: usize,
-    tag_atom: usize,
-    key_fields: &[usize],
-) -> bool {
-    for sb in &model.step_branches {
-        if !one_shot_map_step_preserved(os, &sb.map_steps[os.map_id]) {
-            return false;
-        }
-        if let Some(rec) = &sb.msg_adds[msid] {
-            if !one_shot_rec_add_ok(os, tag_field, tag_atom, key_fields, sb, rec) {
-                return false;
-            }
-        }
-    }
-    true
+fn one_shot_preserved_globally(model: &LoweredModel, os: &OneShotSpec, src: &SourceSpec) -> bool {
+    model.step_branches.iter().all(|sb| {
+        one_shot_map_step_preserved(os, &sb.map_steps[os.map_id])
+            && sb.msg_adds[src.msid].as_ref().is_none_or(|rec| one_shot_rec_add_ok(os, src, sb, rec))
+    })
 }
 
 fn one_shot_map_step_preserved(os: &OneShotSpec, ms: &MapStepLowered) -> bool {
@@ -447,19 +497,12 @@ fn check_non_fresh_write<'a>(os: &OneShotSpec, ms: &'a MapStepLowered) -> Option
     }
 }
 
-fn one_shot_rec_add_ok(
-    os: &OneShotSpec,
-    tag_field: usize,
-    tag_atom: usize,
-    key_fields: &[usize],
-    sb: &StepBranchLowered,
-    rec: &RecAddLowered,
-) -> bool {
-    let Some(t) = lookup_rec_atom(rec, tag_field) else { return false };
-    if t != tag_atom {
+fn one_shot_rec_add_ok(os: &OneShotSpec, src: &SourceSpec, sb: &StepBranchLowered, rec: &RecAddLowered) -> bool {
+    let Some(t) = lookup_rec_atom(rec, src.tag_field) else { return false };
+    if t != src.tag_atom {
         return true;
     }
-    let Some(rkes) = collect_rec_simples(rec, key_fields) else { return false };
+    let Some(rkes) = collect_rec_simples(rec, &src.key_fields) else { return false };
     // Option 1: disjoint constant key slot (`rke = atom b != a` or `facts.neq_atoms` proves `rke != a`).
     let disjoint = os.key_match.iter().zip(&rkes).any(|(ks, rke)| match ks {
         KeySlotSpec::MapKey(_) => false,
@@ -473,19 +516,11 @@ fn one_shot_rec_add_ok(
     }
     // Option 2: branch clears the one-shot map at the exact matching key.
     let Some(wkes) = check_non_fresh_write(os, &sb.map_steps[os.map_id]) else { return false };
-    let expected: Option<Vec<SimpleExpr>> = os
-        .key_match
-        .iter()
-        .map(|ks| match ks {
-            KeySlotSpec::MapKey(i) => wkes.get(*i).cloned(),
-            KeySlotSpec::ConstAtom(a) => Some(SimpleExpr::Atom(*a)),
-        })
-        .collect();
-    expected.is_some_and(|exp| exp == rkes)
+    eval_key_slots(&os.key_match, wkes).as_deref() == Some(rkes.as_slice())
 }
 
-fn ensure_derived_for_demand(schema: &ModelSchema, model: &LoweredModel, inv: &mut FDInvSpec, demand: &ChooseDemand) -> Option<usize> {
-    if let Some(idx) = inv.derived.iter().position(|d| {
+fn ensure_derived_for_demand(schema: &ModelSchema, model: &LoweredModel, plan: &mut SynthPlan, demand: &ChooseDemand) -> Option<usize> {
+    if let Some(idx) = plan.inv.derived.iter().position(|d| {
         d.msid == demand.msid
             && d.tag_field == demand.tag_field
             && d.tag_atom == demand.tag_atom
@@ -495,40 +530,26 @@ fn ensure_derived_for_demand(schema: &ModelSchema, model: &LoweredModel, inv: &m
         return Some(idx);
     }
 
-    // Find all branches sending `(demand.msid, demand.tag_field = demand.tag_atom)`.
-    let senders: Vec<(usize, &StepBranchLowered, &RecAddLowered)> = model
-        .step_branches
-        .iter()
-        .enumerate()
-        .filter_map(|(bi, sb)| {
-            let rec = sb.msg_adds.get(demand.msid)?.as_ref()?;
-            if lookup_rec_atom(rec, demand.tag_field) == Some(demand.tag_atom) {
-                Some((bi, sb, rec))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let senders = collect_senders(model, demand.msid, demand.tag_field, demand.tag_atom);
     if senders.is_empty() {
         return None;
     }
 
     // Try Provenance-Map derivation first (e.g. `Phase1b` reading `aState[ins][acc].mbal/.mval`).
-    if let Some(dr_idx) = try_synthesize_derived_via_prov_map(schema, model, inv, demand, &senders) {
+    if let Some(dr_idx) = try_synthesize_derived_via_prov_map(schema, model, plan, demand, &senders) {
         return Some(dr_idx);
     }
     // Otherwise try direct forwarding from a bound source message (`DerivedAddJust::FromSourceMsg`).
-    try_synthesize_derived_direct(schema, model, inv, demand, &senders)
+    try_synthesize_derived_direct(schema, model, &mut plan.inv, demand, &senders)
 }
 
 fn try_synthesize_derived_via_prov_map(
     schema: &ModelSchema,
     model: &LoweredModel,
-    inv: &mut FDInvSpec,
+    plan: &mut SynthPlan,
     demand: &ChooseDemand,
     senders: &[(usize, &StepBranchLowered, &RecAddLowered)],
 ) -> Option<usize> {
-    // Inspect the first active sender's `proj_field` expression for `mapVar[k1]...[kd].pm_val_field`.
     let mut candidate_maps: Vec<(usize, usize)> = Vec::new();
     for &(_, _, rec) in senders {
         if let Some(val_se) = lookup_rec_simple(rec, demand.proj_field) {
@@ -541,96 +562,73 @@ fn try_synthesize_derived_via_prov_map(
     }
 
     for (mid, pm_val_field) in candidate_maps {
-        let mut trial_inv = inv.clone();
-        if let Some(dr_idx) = try_build_prov_map_chain(schema, model, &mut trial_inv, demand, senders, mid, pm_val_field) {
-            *inv = trial_inv;
+        let mut trial_plan = plan.clone();
+        if let Some(dr_idx) = try_build_prov_map_chain(schema, model, &mut trial_plan, demand, senders, mid, pm_val_field) {
+            *plan = trial_plan;
             return Some(dr_idx);
         }
     }
     None
 }
 
+fn check_prov_map_init(model: &LoweredModel, mid: usize, record_fields: &[usize], active_field: usize, sentinel_atom: usize) -> bool {
+    !model.init_branches.is_empty()
+        && model.init_branches.iter().all(|ib| match ib.map_inits.get(mid) {
+            Some(MapInitLowered::ConstRec(fs)) => {
+                fs.len() == record_fields.len()
+                    && fs.iter().zip(record_fields).all(|((f, _, _), rf)| f == rf)
+                    && fs.iter().any(|(f, _, se)| *f == active_field && matches!(se, Some(SimpleExpr::Atom(a)) if *a == sentinel_atom))
+            }
+            _ => false,
+        })
+}
+
+fn plan_prov_map_steps(model: &LoweredModel, pm: &ProvMapSpec, src: &SourceSpec) -> Option<Vec<ProvUpdateJust>> {
+    model.step_branches.iter().map(|sb| select_prov_update_just(sb, pm, src)).collect()
+}
+
 fn try_build_prov_map_chain(
     schema: &ModelSchema,
     model: &LoweredModel,
-    inv: &mut FDInvSpec,
+    plan: &mut SynthPlan,
     demand: &ChooseDemand,
     senders: &[(usize, &StepBranchLowered, &RecAddLowered)],
     mid: usize,
     pm_val_field: usize,
 ) -> Option<usize> {
-    // 1. Every InitBranch must initialize `mid` as `ConstRec` with the exact same field list.
-    let init_fields: Vec<(usize, Option<usize>)> = match model.init_branches.first()?.map_inits.get(mid)? {
-        MapInitLowered::ConstRec(fs) => fs
-            .iter()
-            .map(|(f, _, se)| {
-                (
-                    *f,
-                    match se {
-                        Some(SimpleExpr::Atom(a)) => Some(*a),
-                        _ => None,
-                    },
-                )
-            })
-            .collect(),
+    // 1. Extract the constant-record field list of `mid` from the first `InitBranch`.
+    let record_fields: Vec<usize> = match model.init_branches.first()?.map_inits.get(mid)? {
+        MapInitLowered::ConstRec(fs) => fs.iter().map(|(f, _, _)| *f).collect(),
         MapInitLowered::Expr(_) => return None,
     };
-    let record_fields: Vec<usize> = init_fields.iter().map(|(f, _)| *f).collect();
-    for ib in &model.init_branches {
-        let MapInitLowered::ConstRec(fs) = ib.map_inits.get(mid)? else { return None };
-        let fids: Vec<usize> = fs.iter().map(|(f, _, _)| *f).collect();
-        if fids != record_fields {
-            return None;
-        }
-    }
 
     // 2. Find every StepBranch that writes `pm_val_field` on `mid` and extract the upstream source message.
     let mut src_candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
     for sb in &model.step_branches {
         let MapStepLowered::UpdateFields { updates, .. } = &sb.map_steps[mid] else { continue };
         let Some((_, _, Some(val_se))) = updates.iter().find(|(f, _, _)| *f == pm_val_field) else { continue };
-        let (bd, src_msid, src_tf, src_ta, src_vf) = match_bound_msg_field(sb, val_se)?;
-        let _ = bd;
+        let (_, src_msid, src_tf, src_ta, src_vf) = match_bound_msg_field(sb, val_se)?;
         let key = (src_msid, src_tf, src_ta, src_vf);
         if !src_candidates.contains(&key) {
             src_candidates.push(key);
         }
     }
-    if src_candidates.len() != 1 {
-        return None;
-    }
-    let (src_msid, src_tf, src_ta, src_vf) = src_candidates[0];
+    let [(src_msid, src_tf, src_ta, src_vf)] = src_candidates.as_slice() else { return None };
 
-    // 3. Synthesize the upstream `SourceSpec`.
-    let src_idx = try_synthesize_source(schema, model, inv, src_msid, src_tf, src_ta, src_vf, None)?;
-    let src = inv.sources[src_idx].clone();
-
-    // 4. Infer all candidate `pm.key_bindings` from the `fromSourceMsg` writer branch(es) on `mid`
-    //    (e.g. when a writer copies a source key into two record fields like `mbal` and `bal`).
+    // 3. Synthesize the upstream `SourceSpec` and candidate `pm.key_bindings`.
+    let src_idx = try_synthesize_source(schema, model, &mut plan.inv, *src_msid, *src_tf, *src_ta, *src_vf, None)?;
+    let src = plan.inv.sources[src_idx].clone();
     let key_binding_candidates = infer_prov_map_key_binding_candidates(model, mid, pm_val_field, &src)?;
 
-    // 5. Infer `(pm_active_field, sentinel_atom, dr_active_field, dr_key_fields)` from `demand.active_candidates`
-    //    and the senders of `demand`.
+    // 4. Infer `(pm_active_field, sentinel_atom, dr_active_field, dr_key_fields)` from `demand.active_candidates`.
     for &(dr_af, sa) in &demand.active_candidates {
-        // Check which `pm` record field is copied to `dr_af` in active senders and initialized to `sa` in Init.
-        let mut pm_af_opt: Option<usize> = None;
-        for &(_, _, rec) in senders {
-            if let Some(se) = lookup_rec_simple(rec, dr_af) {
-                if let Some((rmid, _, rf)) = match_simple_map_field_read(schema, se) {
-                    if rmid == mid {
-                        pm_af_opt = Some(rf);
-                        break;
-                    }
-                }
-            }
-        }
-        let Some(pm_af) = pm_af_opt else { continue };
-        // Verify every InitBranch initializes `pm_af` to `sa`.
-        let init_ok = model.init_branches.iter().all(|ib| match &ib.map_inits[mid] {
-            MapInitLowered::ConstRec(fs) => fs.iter().any(|(f, _, se)| *f == pm_af && matches!(se, Some(SimpleExpr::Atom(a)) if *a == sa)),
-            MapInitLowered::Expr(_) => false,
+        let pm_af = senders.iter().find_map(|&(_, _, rec)| {
+            let se = lookup_rec_simple(rec, dr_af)?;
+            let (rmid, _, rf) = match_simple_map_field_read(schema, se)?;
+            (rmid == mid).then_some(rf)
         });
-        if !init_ok {
+        let Some(pm_af) = pm_af else { continue };
+        if !check_prov_map_init(model, mid, &record_fields, pm_af, sa) {
             continue;
         }
         for key_bindings in &key_binding_candidates {
@@ -643,10 +641,7 @@ fn try_build_prov_map_chain(
                 key_bindings: key_bindings.clone(),
                 val_field: pm_val_field,
             };
-            if !prov_map_steps_valid(model, &pm, &src) {
-                continue;
-            }
-            // Infer `dr.key_fields` matching `pm.key_bindings` from active senders, constrained to `demand.pinned_field_ids`.
+            let Some(step_justs) = plan_prov_map_steps(model, &pm, &src) else { continue };
             let Some(dr_key_fields) = infer_derived_key_fields_from_prov_map(schema, senders, &pm, &demand.pinned_field_ids) else {
                 continue;
             };
@@ -660,17 +655,19 @@ fn try_build_prov_map_chain(
                 key_fields: dr_key_fields,
                 val_field: demand.proj_field,
             };
-            let mut trial_pms = inv.prov_maps.clone();
+            let mut trial_pms = plan.inv.prov_maps.clone();
             if !trial_pms.contains(&pm) {
                 trial_pms.push(pm.clone());
             }
-            // Verify all senders of `dr` are justified (`inactiveSentinel` or `fromProvMap`) before committing to `inv`.
             let all_ok =
-                senders.iter().all(|&(_, sb, rec)| choose_derived_add_just(schema, sb, &inv.sources, &trial_pms, &dr, rec).is_some());
+                senders.iter().all(|&(_, sb, rec)| select_derived_add_just(schema, sb, &plan.inv.sources, &trial_pms, &dr, rec).is_some());
             if all_ok {
-                find_or_insert_prov_map(inv, pm);
-                let dr_idx = find_or_insert_derived(inv, dr);
-                return Some(dr_idx);
+                let prev_len = plan.inv.prov_maps.len();
+                let pm_idx = find_or_insert(&mut plan.inv.prov_maps, pm);
+                if pm_idx == prev_len {
+                    plan.prov_map_steps.push(step_justs);
+                }
+                return Some(find_or_insert(&mut plan.inv.derived, dr));
             }
         }
     }
@@ -698,7 +695,7 @@ fn infer_prov_map_key_binding_candidates(
         let lidx = sb.final_depth.checked_sub(1 + bd)?;
         let mut branch_slots: Vec<Vec<MapKeyBinding>> = Vec::with_capacity(src.key_fields.len());
         for &skf in &src.key_fields {
-            let expected = SimpleExpr::FnApp(Box::new(SimpleExpr::LocalVar(lidx)), Box::new(SimpleExpr::Atom(skf)));
+            let expected = msg_field_expr(lidx, skf);
             let mut opts = Vec::new();
             for (pos, k) in kes.iter().enumerate() {
                 if k == &expected {
@@ -733,26 +730,19 @@ fn infer_prov_map_key_binding_candidates(
     let mut combos: Vec<Vec<MapKeyBinding>> = vec![Vec::with_capacity(slots.len())];
     for opts in slots {
         let mut next = Vec::new();
-        for prefix in &combos {
+        'outer: for prefix in &combos {
             for opt in &opts {
                 let mut c = prefix.clone();
                 c.push(opt.clone());
                 next.push(c);
                 if next.len() >= 64 {
-                    break;
+                    break 'outer;
                 }
-            }
-            if next.len() >= 64 {
-                break;
             }
         }
         combos = next;
     }
     (!combos.is_empty()).then_some(combos)
-}
-
-fn prov_map_steps_valid(model: &LoweredModel, pm: &ProvMapSpec, src: &SourceSpec) -> bool {
-    model.step_branches.iter().all(|sb| select_prov_update_just(sb, pm, src).is_some())
 }
 
 fn select_prov_update_just(sb: &StepBranchLowered, pm: &ProvMapSpec, src: &SourceSpec) -> Option<ProvUpdateJust> {
@@ -761,9 +751,7 @@ fn select_prov_update_just(sb: &StepBranchLowered, pm: &ProvMapSpec, src: &Sourc
         MapStepLowered::SetEntry { .. } => None,
         MapStepLowered::UpdateFields { key_exprs_simple, updates, .. } => {
             // 1. Untouched?
-            let mut sensitive: BTreeSet<usize> = BTreeSet::new();
-            sensitive.insert(pm.active_field);
-            sensitive.insert(pm.val_field);
+            let mut sensitive: BTreeSet<usize> = [pm.active_field, pm.val_field].into_iter().collect();
             for kb in &pm.key_bindings {
                 if let MapKeyBinding::EntryField(ef) = kb {
                     sensitive.insert(*ef);
@@ -786,20 +774,17 @@ fn select_prov_update_just(sb: &StepBranchLowered, pm: &ProvMapSpec, src: &Sourc
                 return None;
             }
             for &(bd, msid) in &sb.msg_locals {
-                if msid != src.msid || bd >= sb.final_depth {
-                    continue;
-                }
-                if !sb.msg_tags.contains(&(bd, src.tag_field, src.tag_atom)) {
+                if msid != src.msid || bd >= sb.final_depth || !sb.msg_tags.contains(&(bd, src.tag_field, src.tag_atom)) {
                     continue;
                 }
                 let lidx = sb.final_depth - 1 - bd;
-                let msg_field = |fid: usize| SimpleExpr::FnApp(Box::new(SimpleExpr::LocalVar(lidx)), Box::new(SimpleExpr::Atom(fid)));
-                let val_ok = updates.iter().any(|(f, _, ue)| *f == pm.val_field && ue.as_ref() == Some(&msg_field(src.val_field)));
+                let val_ok =
+                    updates.iter().any(|(f, _, ue)| *f == pm.val_field && ue.as_ref() == Some(&msg_field_expr(lidx, src.val_field)));
                 if !val_ok {
                     continue;
                 }
                 let keys_ok = pm.key_bindings.iter().zip(&src.key_fields).all(|(kb, &skf)| {
-                    let want = msg_field(skf);
+                    let want = msg_field_expr(lidx, skf);
                     match kb {
                         MapKeyBinding::MapKey(i) => kes.get(*i) == Some(&want),
                         MapKeyBinding::EntryField(ef) => {
@@ -814,6 +799,17 @@ fn select_prov_update_just(sb: &StepBranchLowered, pm: &ProvMapSpec, src: &Sourc
             None
         }
     }
+}
+
+fn eval_map_key_bindings(map_var_idx: usize, key_bindings: &[MapKeyBinding], kes: &[SimpleExpr]) -> Option<Vec<SimpleExpr>> {
+    let entry = apply_chain_simple(SimpleExpr::Var(map_var_idx), kes);
+    key_bindings
+        .iter()
+        .map(|kb| match kb {
+            MapKeyBinding::MapKey(i) => kes.get(*i).cloned(),
+            MapKeyBinding::EntryField(ef) => Some(SimpleExpr::FnApp(Box::new(entry.clone()), Box::new(SimpleExpr::Atom(*ef)))),
+        })
+        .collect()
 }
 
 fn infer_derived_key_fields_from_prov_map(
@@ -837,22 +833,14 @@ fn infer_derived_key_fields_from_prov_map(
         if rmid != pm.map_id || vf != pm.val_field {
             continue;
         }
-        let mut dr_kfs = Vec::with_capacity(pm.key_bindings.len());
-        for kb in &pm.key_bindings {
-            let expected = match kb {
-                MapKeyBinding::MapKey(i) => kes.get(*i)?.clone(),
-                MapKeyBinding::EntryField(ef) => {
-                    let entry = apply_chain_simple(SimpleExpr::Var(map_var_idx), &kes);
-                    SimpleExpr::FnApp(Box::new(entry), Box::new(SimpleExpr::Atom(*ef)))
-                }
-            };
-            let matched_fid = rec
-                .fields
-                .iter()
-                .find_map(|(fid, _, se)| (pinned_field_ids.contains(fid) && se.as_ref() == Some(&expected)).then_some(*fid))?;
-            dr_kfs.push(matched_fid);
-        }
-        return Some(dr_kfs);
+        let expected_keys = eval_map_key_bindings(map_var_idx, &pm.key_bindings, &kes)?;
+        let dr_kfs: Option<Vec<usize>> = expected_keys
+            .iter()
+            .map(|expected| {
+                rec.fields.iter().find_map(|(fid, _, se)| (pinned_field_ids.contains(fid) && se.as_ref() == Some(expected)).then_some(*fid))
+            })
+            .collect();
+        return dr_kfs;
     }
     None
 }
@@ -864,7 +852,6 @@ fn try_synthesize_derived_direct(
     demand: &ChooseDemand,
     senders: &[(usize, &StepBranchLowered, &RecAddLowered)],
 ) -> Option<usize> {
-    // Check if the first sender copies `demand.proj_field` directly from a bound message `w`.
     let (_, sb0, rec0) = senders[0];
     let val_se = lookup_rec_simple(rec0, demand.proj_field)?;
     let (bd0, src_msid, src_tf, src_ta, src_vf) = match_bound_msg_field(sb0, val_se)?;
@@ -873,7 +860,7 @@ fn try_synthesize_derived_direct(
     let lidx0 = sb0.final_depth.checked_sub(1 + bd0)?;
     let mut dr_kfs = Vec::with_capacity(src.key_fields.len());
     for &skf in &src.key_fields {
-        let want = SimpleExpr::FnApp(Box::new(SimpleExpr::LocalVar(lidx0)), Box::new(SimpleExpr::Atom(skf)));
+        let want = msg_field_expr(lidx0, skf);
         let fid =
             rec0.fields.iter().find_map(|(f, _, se)| (demand.pinned_field_ids.contains(f) && se.as_ref() == Some(&want)).then_some(*f))?;
         dr_kfs.push(fid);
@@ -888,8 +875,8 @@ fn try_synthesize_derived_direct(
         key_fields: dr_kfs,
         val_field: demand.proj_field,
     };
-    let all_ok = senders.iter().all(|&(_, sb, rec)| choose_derived_add_just(schema, sb, &inv.sources, &inv.prov_maps, &dr, rec).is_some());
-    all_ok.then(|| find_or_insert_derived(inv, dr))
+    let all_ok = senders.iter().all(|&(_, sb, rec)| select_derived_add_just(schema, sb, &inv.sources, &inv.prov_maps, &dr, rec).is_some());
+    all_ok.then(|| find_or_insert(&mut inv.derived, dr))
 }
 
 fn promote_one_shot_guards(model: &mut LoweredModel, inv: &FDInvSpec) {
@@ -908,184 +895,115 @@ fn promote_one_shot_guards(model: &mut LoweredModel, inv: &FDInvSpec) {
     }
 }
 
+fn reorder_key_fields<T: Clone>(target: &[usize], cur_fields: &mut Vec<usize>, cur_vals: &mut Vec<T>) {
+    let reordered: Option<Vec<T>> =
+        target.iter().map(|&kf| cur_fields.iter().position(|f| *f == kf).map(|pos| cur_vals[pos].clone())).collect();
+    if let Some(new_vals) = reordered {
+        *cur_fields = target.to_vec();
+        *cur_vals = new_vals;
+    }
+}
+
 fn align_key_absent_guards(model: &mut LoweredModel, inv: &FDInvSpec) {
+    let find_src = |msid: usize, tf: usize, ta: usize, kfs: &[usize]| {
+        inv.sources.iter().find(|s| s.msid == msid && s.tag_field == tf && s.tag_atom == ta && same_field_set(&s.key_fields, kfs))
+    };
     for sb in &mut model.step_branches {
         for it in &mut sb.items {
             if let StepItemLowered::GuardKeyAbsent { msid, tag_field, tag_atom, key_fields, key_exprs_lean } = it {
-                if let Some(src) = inv.sources.iter().find(|s| {
-                    s.msid == *msid && s.tag_field == *tag_field && s.tag_atom == *tag_atom && same_field_set(&s.key_fields, key_fields)
-                }) {
-                    let mut new_leans = Vec::with_capacity(src.key_fields.len());
-                    for &kf in &src.key_fields {
-                        if let Some(pos) = key_fields.iter().position(|f| *f == kf) {
-                            new_leans.push(key_exprs_lean[pos].clone());
-                        }
-                    }
-                    if new_leans.len() == src.key_fields.len() {
-                        *key_fields = src.key_fields.clone();
-                        *key_exprs_lean = new_leans;
-                    }
+                if let Some(src) = find_src(*msid, *tag_field, *tag_atom, key_fields) {
+                    reorder_key_fields(&src.key_fields, key_fields, key_exprs_lean);
                 }
             }
         }
         for ka in &mut sb.key_absents {
-            if let Some(src) = inv.sources.iter().find(|s| {
-                s.msid == ka.msid
-                    && s.tag_field == ka.tag_field
-                    && s.tag_atom == ka.tag_atom
-                    && same_field_set(&s.key_fields, &ka.key_fields)
-            }) {
-                let mut new_es = Vec::with_capacity(src.key_fields.len());
-                for &kf in &src.key_fields {
-                    if let Some(pos) = ka.key_fields.iter().position(|f| *f == kf) {
-                        new_es.push(ka.key_exprs[pos].clone());
-                    }
-                }
-                if new_es.len() == src.key_fields.len() {
-                    ka.key_fields = src.key_fields.clone();
-                    ka.key_exprs = new_es;
-                }
+            if let Some(src) = find_src(ka.msid, ka.tag_field, ka.tag_atom, &ka.key_fields) {
+                reorder_key_fields(&src.key_fields, &mut ka.key_fields, &mut ka.key_exprs);
             }
         }
     }
 }
 
-fn assign_prov_map_justifications(model: &mut LoweredModel, inv: &FDInvSpec) -> Option<()> {
-    for sb in &mut model.step_branches {
+fn apply_prov_map_justifications(model: &mut LoweredModel, plan: &SynthPlan) -> Option<()> {
+    for (bi, sb) in model.step_branches.iter_mut().enumerate() {
         let mut assigned: Vec<Option<ProvUpdateJust>> = vec![None; sb.map_steps.len()];
-        for pm in &inv.prov_maps {
-            let src = &inv.sources[pm.source_idx];
-            let just = select_prov_update_just(sb, pm, src)?;
+        for (pm_idx, pm) in plan.inv.prov_maps.iter().enumerate() {
+            let just = &plan.prov_map_steps[pm_idx][bi];
             if let MapStepLowered::UpdateFields { prov_just, .. } = &mut sb.map_steps[pm.map_id] {
                 if let Some(prev) = &assigned[pm.map_id] {
-                    if prev != &just {
+                    if prev != just {
                         return None;
                     }
                 } else {
                     assigned[pm.map_id] = Some(just.clone());
-                    *prov_just = just;
+                    *prov_just = just.clone();
                 }
             }
         }
     }
     Some(())
+}
+
+fn collect_promoted_one_shot_facts(sb: &StepBranchLowered) -> Vec<(usize, usize, &[SimpleExpr])> {
+    let mut os_facts = Vec::new();
+    let mut d = 0usize;
+    for it in &sb.items {
+        match it {
+            StepItemLowered::BindSet(_) | StepItemLowered::BindMsg(_) | StepItemLowered::LetExpr(_) | StepItemLowered::Choose(_) => {
+                d += 1;
+            }
+            StepItemLowered::Guard { one_shot_cand: Some(cand), promoted_one_shot: Some((os_idx, _)), .. } => {
+                os_facts.push((d, *os_idx, cand.key_exprs_simple.as_slice()));
+            }
+            _ => {}
+        }
+    }
+    os_facts
 }
 
 fn assign_rec_add_justifications(schema: &ModelSchema, model: &mut LoweredModel, inv: &FDInvSpec) -> Option<()> {
     for sb in &mut model.step_branches {
-        // Pre-collect promoted one-shot facts in this branch: `(at_depth, os_idx, key_exprs_simple)`.
-        let mut os_facts: Vec<(usize, usize, Vec<SimpleExpr>)> = Vec::new();
-        let mut d = 0usize;
-        for it in &sb.items {
-            match it {
-                StepItemLowered::BindSet(_) | StepItemLowered::BindMsg(_) | StepItemLowered::LetExpr(_) | StepItemLowered::Choose(_) => {
-                    d += 1;
-                }
-                StepItemLowered::Guard { one_shot_cand: Some(cand), promoted_one_shot: Some((os_idx, _)), .. } => {
-                    os_facts.push((d, *os_idx, cand.key_exprs_simple.clone()));
-                }
-                _ => {}
+        let planned: Vec<Option<(Vec<SourceAddJust>, Vec<DerivedAddJust>)>> = {
+            let os_facts = collect_promoted_one_shot_facts(sb);
+            sb.msg_adds
+                .iter()
+                .enumerate()
+                .map(|(msid, rec_opt)| {
+                    let Some(rec) = rec_opt.as_ref() else { return Some(None) };
+                    let src_justs: Vec<SourceAddJust> = inv
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .map(|(src_idx, src)| select_source_add_just(sb, msid, rec, src_idx, src, &inv.one_shots, &os_facts, true))
+                        .collect::<Option<_>>()?;
+                    let dr_justs: Vec<DerivedAddJust> = inv
+                        .derived
+                        .iter()
+                        .map(|dr| {
+                            if msid != dr.msid {
+                                Some(DerivedAddJust::DiffTag)
+                            } else {
+                                select_derived_add_just(schema, sb, &inv.sources, &inv.prov_maps, dr, rec)
+                            }
+                        })
+                        .collect::<Option<_>>()?;
+                    Some(Some((src_justs, dr_justs)))
+                })
+                .collect::<Option<_>>()?
+        };
+        for (rec_opt, justs_opt) in sb.msg_adds.iter_mut().zip(planned) {
+            if let (Some(rec), Some((src_justs, dr_justs))) = (rec_opt.as_mut(), justs_opt) {
+                rec.src_justs = src_justs;
+                rec.dr_justs = dr_justs;
             }
-        }
-
-        let final_depth = sb.final_depth;
-        let key_absents = sb.key_absents.clone();
-        let msg_locals = sb.msg_locals.clone();
-        let msg_tags = sb.msg_tags.clone();
-        let in_map_doms = sb.in_map_doms.clone();
-
-        for (msid, rec_opt) in sb.msg_adds.iter_mut().enumerate() {
-            let Some(rec) = rec_opt.as_mut() else { continue };
-            let mut src_justs = Vec::with_capacity(inv.sources.len());
-            for (src_idx, src) in inv.sources.iter().enumerate() {
-                if msid != src.msid {
-                    src_justs.push(SourceAddJust::DiffTag);
-                    continue;
-                }
-                let t = lookup_rec_atom(rec, src.tag_field)?;
-                if t != src.tag_atom {
-                    src_justs.push(SourceAddJust::DiffTag);
-                    continue;
-                }
-                let rkes = collect_rec_simples(rec, &src.key_fields)?;
-                let ka_ok = key_absents.iter().any(|ka| {
-                    ka.msid == src.msid
-                        && ka.tag_field == src.tag_field
-                        && ka.tag_atom == src.tag_atom
-                        && ka.key_fields == src.key_fields
-                        && ka.key_exprs.iter().map(|e| e.shift(final_depth - ka.at_depth)).collect::<Vec<_>>() == rkes
-                });
-                if ka_ok {
-                    src_justs.push(SourceAddJust::ByKeyAbsent);
-                    continue;
-                }
-                let os_ok = inv.one_shots.iter().enumerate().find_map(|(os_idx, os)| {
-                    if os.source_idx != src_idx {
-                        return None;
-                    }
-                    os_facts.iter().find_map(|(at_d, oi, kes)| {
-                        if *oi != os_idx {
-                            return None;
-                        }
-                        let shifted: Vec<SimpleExpr> = kes.iter().map(|e| e.shift(final_depth - *at_d)).collect();
-                        let expected: Option<Vec<SimpleExpr>> = os
-                            .key_match
-                            .iter()
-                            .map(|ks| match ks {
-                                KeySlotSpec::MapKey(i) => shifted.get(*i).cloned(),
-                                KeySlotSpec::ConstAtom(a) => Some(SimpleExpr::Atom(*a)),
-                            })
-                            .collect();
-                        (expected.as_deref() == Some(rkes.as_slice())).then_some(os_idx)
-                    })
-                })?;
-                src_justs.push(SourceAddJust::ByOneShot(os_ok));
-            }
-            rec.src_justs = src_justs;
-
-            let mut dr_justs = Vec::with_capacity(inv.derived.len());
-            for dr in &inv.derived {
-                if msid != dr.msid {
-                    dr_justs.push(DerivedAddJust::DiffTag);
-                    continue;
-                }
-                let j = choose_derived_add_just_from_parts(
-                    schema,
-                    final_depth,
-                    &msg_locals,
-                    &msg_tags,
-                    &in_map_doms,
-                    &inv.sources,
-                    &inv.prov_maps,
-                    dr,
-                    rec,
-                )?;
-                dr_justs.push(j);
-            }
-            rec.dr_justs = dr_justs;
         }
     }
     Some(())
 }
 
-fn choose_derived_add_just(
+fn select_derived_add_just(
     schema: &ModelSchema,
     sb: &StepBranchLowered,
-    sources: &[SourceSpec],
-    prov_maps: &[ProvMapSpec],
-    dr: &DerivedSpec,
-    rec: &RecAddLowered,
-) -> Option<DerivedAddJust> {
-    choose_derived_add_just_from_parts(schema, sb.final_depth, &sb.msg_locals, &sb.msg_tags, &sb.in_map_doms, sources, prov_maps, dr, rec)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn choose_derived_add_just_from_parts(
-    schema: &ModelSchema,
-    final_depth: usize,
-    msg_locals: &[(usize, usize)],
-    msg_tags: &[(usize, usize, usize)],
-    in_map_doms: &[(usize, usize, Vec<SimpleExpr>)],
     sources: &[SourceSpec],
     prov_maps: &[ProvMapSpec],
     dr: &DerivedSpec,
@@ -1114,26 +1032,18 @@ fn choose_derived_add_just_from_parts(
         }
         let Some(rae) = lookup_rec_simple(rec, daf) else { continue };
         let map_var_idx = schema.maps[pm.map_id].var.idx();
-        for (at_d, mid, dkes) in in_map_doms {
+        for (at_d, mid, dkes) in &sb.in_map_doms {
             if *mid != pm.map_id {
                 continue;
             }
-            let shifted_kes: Vec<SimpleExpr> = dkes.iter().map(|e| e.shift(final_depth - *at_d)).collect();
+            let shifted_kes: Vec<SimpleExpr> = dkes.iter().map(|e| e.shift(sb.final_depth - *at_d)).collect();
             let entry = apply_chain_simple(SimpleExpr::Var(map_var_idx), &shifted_kes);
             let want_act = SimpleExpr::FnApp(Box::new(entry.clone()), Box::new(SimpleExpr::Atom(pm.active_field)));
             let want_val = SimpleExpr::FnApp(Box::new(entry.clone()), Box::new(SimpleExpr::Atom(pm.val_field)));
             if rae != &want_act || rve != &want_val {
                 continue;
             }
-            let expected_keys: Option<Vec<SimpleExpr>> = pm
-                .key_bindings
-                .iter()
-                .map(|kb| match kb {
-                    MapKeyBinding::MapKey(i) => shifted_kes.get(*i).cloned(),
-                    MapKeyBinding::EntryField(ef) => Some(SimpleExpr::FnApp(Box::new(entry.clone()), Box::new(SimpleExpr::Atom(*ef)))),
-                })
-                .collect();
-            if expected_keys.as_deref() == Some(rkes.as_slice()) {
+            if eval_map_key_bindings(map_var_idx, &pm.key_bindings, &shifted_kes).as_deref() == Some(rkes.as_slice()) {
                 return Some(DerivedAddJust::FromProvMap { pm_idx, key_exprs_lean: shifted_kes.iter().map(SimpleExpr::to_lean).collect() });
             }
         }
@@ -1141,14 +1051,13 @@ fn choose_derived_add_just_from_parts(
 
     // Option 2: Direct forwarding from a bound source message.
     let src = &sources[dr.source_idx];
-    for &(bd, smsid) in msg_locals {
-        if smsid != src.msid || bd >= final_depth || !msg_tags.contains(&(bd, src.tag_field, src.tag_atom)) {
+    for &(bd, smsid) in &sb.msg_locals {
+        if smsid != src.msid || bd >= sb.final_depth || !sb.msg_tags.contains(&(bd, src.tag_field, src.tag_atom)) {
             continue;
         }
-        let lidx = final_depth - 1 - bd;
-        let msg_field = |fid: usize| SimpleExpr::FnApp(Box::new(SimpleExpr::LocalVar(lidx)), Box::new(SimpleExpr::Atom(fid)));
-        let want_keys: Vec<SimpleExpr> = src.key_fields.iter().map(|&f| msg_field(f)).collect();
-        if rkes == want_keys && rve == &msg_field(src.val_field) {
+        let lidx = sb.final_depth - 1 - bd;
+        let want_keys: Vec<SimpleExpr> = src.key_fields.iter().map(|&f| msg_field_expr(lidx, f)).collect();
+        if rkes == want_keys && rve == &msg_field_expr(lidx, src.val_field) {
             return Some(DerivedAddJust::FromSourceMsg(bd));
         }
     }
@@ -1156,24 +1065,7 @@ fn choose_derived_add_just_from_parts(
 }
 
 fn finalize_choose_sites(model: &mut LoweredModel, inv: &FDInvSpec) -> Option<()> {
-    for sb in &mut model.step_branches {
-        let neq_atoms = sb.neq_atoms.clone();
-        for it in &mut sb.items {
-            if let StepItemLowered::Choose(site) = it {
-                finalize_one_site(site, inv, &neq_atoms)?;
-            }
-        }
-    }
-    for site in &mut model.observation.choices {
-        finalize_one_site(site, inv, &[])?;
-    }
-    for site in &mut model.init_observation.choices {
-        finalize_one_site(site, inv, &[])?;
-    }
-    for site in &mut model.constraint_test.choices {
-        finalize_one_site(site, inv, &[])?;
-    }
-    Some(())
+    for_each_choose_site_mut(model, |site, neq_atoms| finalize_one_site(site, inv, neq_atoms))
 }
 
 fn finalize_one_site(site: &mut RawChooseSite, inv: &FDInvSpec, neq_atoms: &[(usize, SimpleExpr, usize)]) -> Option<()> {
@@ -1201,32 +1093,7 @@ fn finalize_one_site(site: &mut RawChooseSite, inv: &FDInvSpec, neq_atoms: &[(us
         {
             continue;
         }
-        let active_ok = match (dr.active_field, dr.sentinel_atom) {
-            (None, _) | (_, None) => Some(None),
-            (Some(af), Some(sa)) => {
-                if site.active_neqs.contains(&(af, sa)) {
-                    Some(Some((af, sa)))
-                } else {
-                    let key_simple = dr
-                        .key_fields
-                        .contains(&af)
-                        .then(|| site.pinned_fields.iter().find(|p| p.field_id == af).and_then(|p| p.expr_simple.as_ref()))
-                        .flatten();
-                    let by_cond = matches!((&site.cond_expr, key_simple), (Some((_, Some(ce), csa)), Some(ks)) if *csa == sa && ce == ks);
-                    let by_fact = key_simple.is_some_and(|ks| {
-                        neq_atoms
-                            .iter()
-                            .any(|(at_d, fe, fsa)| *at_d <= site.at_depth && *fsa == sa && &fe.shift(site.at_depth - *at_d) == ks)
-                    });
-                    if by_cond || by_fact {
-                        Some(None)
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-        if let Some(chosen_active_neq) = active_ok {
+        if let Some(chosen_active_neq) = resolve_site_active_guard(site, dr.active_field.zip(dr.sentinel_atom), &dr.key_fields, neq_atoms) {
             partition_site_pins(site, &dr.key_fields, chosen_active_neq);
             site.just = Some(ChooseJust::Derived(dr_idx));
             return Some(());
@@ -1260,41 +1127,6 @@ fn partition_site_pins(site: &mut RawChooseSite, key_fields: &[usize], chosen_ac
     site.final_key_exprs = final_key_exprs;
     site.final_active_neq = chosen_active_neq;
     site.final_extra_pred = fold_conj(extra_forms);
-}
-
-fn verify_init_branches(model: &LoweredModel, inv: &FDInvSpec) -> Option<()> {
-    for ib in &model.init_branches {
-        for pm in &inv.prov_maps {
-            let MapInitLowered::ConstRec(fields) = ib.map_inits.get(pm.map_id)? else { return None };
-            let fids: Vec<usize> = fields.iter().map(|(f, _, _)| *f).collect();
-            if fids != pm.record_fields {
-                return None;
-            }
-            let act_ok =
-                fields.iter().any(|(f, _, se)| *f == pm.active_field && matches!(se, Some(SimpleExpr::Atom(a)) if *a == pm.sentinel_atom));
-            if !act_ok {
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
-fn verify_one_shot_map_steps(model: &LoweredModel, inv: &FDInvSpec) -> Option<()> {
-    for sb in &model.step_branches {
-        for os in &inv.one_shots {
-            if !one_shot_map_step_preserved(os, &sb.map_steps[os.map_id]) {
-                return None;
-            }
-            let src = &inv.sources[os.source_idx];
-            if let Some(rec) = &sb.msg_adds[src.msid] {
-                if !one_shot_rec_add_ok(os, src.tag_field, src.tag_atom, &src.key_fields, sb, rec) {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(())
 }
 
 fn lookup_rec_simple(rec: &RecAddLowered, fid: usize) -> Option<&SimpleExpr> {

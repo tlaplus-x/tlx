@@ -1,6 +1,7 @@
 //! State-variable shape classification, k-subset family matching, and choice-aware
 //! branch splitting for `choose_sym`.
 
+pub(super) use super::super::hir_util::mentions_primed_var;
 pub(super) use super::super::sym_groups::{comparable, group_mask_exact, independent, mask_atoms_domain, validate_typed_groups, GroupInfo};
 use super::super::{
     domain::{self, Atom, Domain},
@@ -203,18 +204,6 @@ pub(super) fn collect_primed_vars(e: &Expr, in_prime: bool, out: &mut BTreeSet<V
             }
         }
         _ => visit::children(e, &mut |c| collect_primed_vars(c, in_prime, out)),
-    }
-}
-
-pub(super) fn mentions_primed_var(e: &Expr, in_prime: bool, target: VarId) -> bool {
-    match &*e.kind {
-        ExprKind::Var(v) => in_prime && *v == target,
-        ExprKind::Builtin { op: B::Prime | B::Unchanged, args } => args.iter().any(|a| mentions_primed_var(a, true, target)),
-        _ => {
-            let mut found = false;
-            visit::children(e, &mut |c| found |= mentions_primed_var(c, in_prime, target));
-            found
-        }
     }
 }
 

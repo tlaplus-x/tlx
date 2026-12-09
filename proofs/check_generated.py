@@ -708,8 +708,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
             ] if namespace == "GeneratedChooseSymmetry" else [
                 ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
-                ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
             ] if namespace == "GeneratedKeyedChooseSymmetry" else [
                 ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
                 ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),

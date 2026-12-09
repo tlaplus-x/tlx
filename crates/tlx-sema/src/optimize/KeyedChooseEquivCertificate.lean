@@ -22,62 +22,13 @@ set_option linter.unusedSimpArgs false
 noncomputable section
 open TlxOptimization EquivRule
 
-/-! ### Section 1: EquivRule.Val helper lemmas -/
+/-! ### Section 1: Set-element helpers & order-dependent projected CHOOSE -/
 
-theorem Val.key_inj {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {k1 k2 : Key sizes} (h : Val.key (A := A) k1 = Val.key k2) : k1 = k2 := by
-  have hq : ValEq (K := Key sizes) (A := A) (.key k1) (.key k2) := Quotient.exact h
-  have hd : rawDepth (.key k1 : RawVal (Key sizes) A) < 1 := Nat.zero_lt_one
-  exact (ValEq_iff_aux (n := 1) hd).mp hq
-
-theorem Val.isSet_set {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (xs : List (Val sizes A)) : Val.isSet (Val.set xs) := trivial
-
-theorem Val.mem_set_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (x : Val sizes A) (xs : List (Val sizes A)) :
-    Val.mem x (Val.set xs) ↔ x ∈ xs := by
-  change (∃ y ∈ xs.map valOut, mkVal y = x) ↔ x ∈ xs
-  constructor
-  · rintro ⟨y, hy, rfl⟩
-    rcases List.mem_map.mp hy with ⟨z, hz, rfl⟩
-    rwa [valOut_eq]
-  · intro hx
-    exact ⟨valOut x, List.mem_map_of_mem hx, valOut_eq x⟩
-
-theorem Val.isSet_cup {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {a b : Val sizes A} (ha : Val.isSet a) (hb : Val.isSet b) : Val.isSet (Val.cup a b) := by
-  induction a using Quotient.ind with
-  | _ ar =>
-    induction b using Quotient.ind with
-    | _ br =>
-      cases ar with
-      | set xs =>
-        cases br with
-        | set ys => exact Val.isSet_set _
-        | _ => exact False.elim hb
-      | _ => exact False.elim ha
-
-theorem Val.mem_cup_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {a b : Val sizes A} (ha : Val.isSet a) (hb : Val.isSet b) (x : Val sizes A) :
-    Val.mem x (Val.cup a b) ↔ Val.mem x a ∨ Val.mem x b := by
-  induction a using Quotient.ind with
-  | _ ar =>
-    induction b using Quotient.ind with
-    | _ br =>
-      cases ar with
-      | set xs =>
-        cases br with
-        | set ys =>
-          change Val.mem x (Val.set (xs.map mkVal ++ ys.map mkVal)) ↔
-            (∃ y ∈ xs, mkVal y = x) ∨ (∃ y ∈ ys, mkVal y = x)
-          rw [Val.mem_set_iff, List.mem_append, List.mem_map, List.mem_map]
-        | _ => exact False.elim hb
-      | _ => exact False.elim ha
-
-theorem Val.mem_cup_left {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {a b : Val sizes A} (ha : Val.isSet a) (hb : Val.isSet b) {x : Val sizes A}
-    (hx : Val.mem x a) : Val.mem x (Val.cup a b) :=
-  (Val.mem_cup_iff ha hb x).mpr (Or.inl hx)
+private theorem iff_of_rename_imp {d : Nat} {sizes : Fin d → Nat} {α : Type}
+    (act : GroupPerm sizes → α → α) (hinv : ∀ p x, act p.inverse (act p x) = x)
+    (P : α → Prop) (himp : ∀ p x, P x → P (act p x)) (p : GroupPerm sizes) (x : α) :
+    P (act p x) ↔ P x :=
+  ⟨fun h => hinv p x ▸ himp p.inverse _ h, himp p x⟩
 
 def setElemList {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (v : Val sizes A) : Option (List (Val sizes A)) :=
@@ -92,37 +43,10 @@ theorem setElemList_eq_none_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [Ha
   cases hr : valOut v with
   | set rs =>
     rw [hr] at hvo
-    constructor
-    · intro h; cases h
-    · intro hns
-      exfalso; apply hns
-      rw [← hvo]
-      exact trivial
-  | err =>
+    exact ⟨fun h => (by cases h), fun hns => False.elim (by rw [← hvo] at hns; exact hns trivial)⟩
+  | _ =>
     rw [hr] at hvo
-    constructor
-    · intro _ hs; rw [← hvo] at hs; exact hs
-    · intro _; rfl
-  | atom _ =>
-    rw [hr] at hvo
-    constructor
-    · intro _ hs; rw [← hvo] at hs; exact hs
-    · intro _; rfl
-  | key _ =>
-    rw [hr] at hvo
-    constructor
-    · intro _ hs; rw [← hvo] at hs; exact hs
-    · intro _; rfl
-  | seq _ =>
-    rw [hr] at hvo
-    constructor
-    · intro _ hs; rw [← hvo] at hs; exact hs
-    · intro _; rfl
-  | fn _ =>
-    rw [hr] at hvo
-    constructor
-    · intro _ hs; rw [← hvo] at hs; exact hs
-    · intro _; rfl
+    exact ⟨fun _ hs => by rw [← hvo] at hs; exact hs, fun _ => rfl⟩
 
 theorem mem_setElemList_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     {v : Val sizes A} {xs : List (Val sizes A)} (h : setElemList v = some xs) (x : Val sizes A) :
@@ -132,16 +56,9 @@ theorem mem_setElemList_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNat
   cases hr : valOut v with
   | set rs =>
     rw [hr] at h hvo
-    injection h with hxs
-    subst hxs
-    rw [← hvo]
-    change x ∈ rs.map mkVal ↔ ∃ y ∈ rs, mkVal y = x
+    injection h with hxs; subst hxs; rw [← hvo]
     exact List.mem_map
-  | err => rw [hr] at h; cases h
-  | atom _ => rw [hr] at h; cases h
-  | key _ => rw [hr] at h; cases h
-  | seq _ => rw [hr] at h; cases h
-  | fn _ => rw [hr] at h; cases h
+  | _ => rw [hr] at h; cases h
 
 -- Order-dependent projected CHOOSE over an arbitrary un-permuted `valRank`.
 def chooseKeyedProj {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
@@ -168,20 +85,21 @@ theorem chooseKeyedProj_equivariant {d : Nat} {sizes : Fin d → Nat} {A : Type}
   cases hs : setElemList sv with
   | none =>
     have hns : ¬ Val.isSet sv := (setElemList_eq_none_iff sv).mp hs
-    have hns' : ¬ Val.isSet (renameVal p sv) := fun h => hns ((Val.isSet_rename p sv).mp h)
-    rw [(setElemList_eq_none_iff (renameVal p sv)).mpr hns']
-    rfl
+    rw [(setElemList_eq_none_iff _).mpr (fun h => hns ((Val.isSet_rename p sv).mp h))]; rfl
   | some xs =>
     have his : Val.isSet sv := Classical.byContradiction fun hns => by
-      have := (setElemList_eq_none_iff sv).mpr hns
-      rw [hs] at this; cases this
-    have his' : Val.isSet (renameVal p sv) := (Val.isSet_rename p sv).mpr his
+      have := (setElemList_eq_none_iff sv).mpr hns; rw [hs] at this; cases this
     cases hs' : setElemList (renameVal p sv) with
-    | none => exact absurd ((setElemList_eq_none_iff _).mp hs') (fun h => h his')
+    | none => exact absurd ((Val.isSet_rename p sv).mpr his) ((setElemList_eq_none_iff _).mp hs')
     | some xs' =>
       dsimp only []
       let cands := xs.filter (fun m => @decide (P m) (Classical.propDecidable _))
       let cands' := xs'.filter (fun m => @decide (P' m) (Classical.propDecidable _))
+      have hback : ∀ w', w' ∈ cands' → Val.mem (renameVal p.inverse w') sv ∧ P (renameVal p.inverse w') := by
+        intro w' hw'
+        have hm' := List.mem_filter.mp hw'
+        exact ⟨(Val.mem_rename_inv p w' sv).mpr ((mem_setElemList_iff hs' w').mp hm'.1),
+          (hP (renameVal p.inverse w')).mp (by rw [renameVal_right]; exact of_decide_eq_true hm'.2)⟩
       change (match ChooseSymPrelude.chooseMinBy (fun m => valRank (valOut m)) cands' with
         | none => none | some w => some (Val.apply w (Val.atom fieldAtom))) =
         (match ChooseSymPrelude.chooseMinBy (fun m => valRank (valOut m)) cands with
@@ -189,60 +107,29 @@ theorem chooseKeyedProj_equivariant {d : Nat} {sizes : Fin d → Nat} {A : Type}
       cases hc : ChooseSymPrelude.chooseMinBy (fun m => valRank (valOut m)) cands with
       | none =>
         have hnil : cands = [] := (ChooseSymPrelude.chooseMinBy_eq_none _ _).mp hc
-        have hnil' : cands' = [] := by
-          rw [List.eq_nil_iff_forall_not_mem]
-          intro w' hw'
-          have hmem' := List.mem_filter.mp hw'
-          have hv' : Val.mem w' (renameVal p sv) := (mem_setElemList_iff hs' w').mp hmem'.1
-          have hp' : P' w' := of_decide_eq_true hmem'.2
-          let w0 := renameVal p.inverse w'
-          have hv0 : Val.mem w0 sv := by
-            have := (Val.mem_rename p w0 sv).mp
-            rw [renameVal_right] at this
-            exact this hv'
-          have hp0 : P w0 := by
-            have := (hP w0).mp
-            rw [renameVal_right] at this
-            exact this hp'
-          have hw0_in : w0 ∈ cands := List.mem_filter.mpr
-            ⟨(mem_setElemList_iff hs w0).mpr hv0, decide_eq_true hp0⟩
-          rw [hnil] at hw0_in
-          exact List.not_mem_nil hw0_in
-        rw [(ChooseSymPrelude.chooseMinBy_eq_none _ _).mpr hnil']
-        rfl
+        have hnil' : cands' = [] := List.eq_nil_iff_forall_not_mem.mpr fun w' hw' => by
+          rcases hback w' hw' with ⟨hv0, hp0⟩
+          have hin : renameVal p.inverse w' ∈ cands :=
+            List.mem_filter.mpr ⟨(mem_setElemList_iff hs _).mpr hv0, decide_eq_true hp0⟩
+          rw [hnil] at hin; exact List.not_mem_nil hin
+        rw [(ChooseSymPrelude.chooseMinBy_eq_none _ _).mpr hnil']; rfl
       | some w =>
         have hw_mem := List.mem_filter.mp (ChooseSymPrelude.chooseMinBy_mem _ hc)
         have hvw : Val.mem w sv := (mem_setElemList_iff hs w).mp hw_mem.1
         have hpw : P w := of_decide_eq_true hw_mem.2
-        have hne' : cands' ≠ [] := by
-          intro hnil'
-          have hmem_pw : renameVal p w ∈ cands' := List.mem_filter.mpr
-            ⟨(mem_setElemList_iff hs' (renameVal p w)).mpr ((Val.mem_rename p w sv).mpr hvw),
-             decide_eq_true ((hP w).mpr hpw)⟩
-          rw [hnil'] at hmem_pw
-          exact List.not_mem_nil hmem_pw
         cases hc' : ChooseSymPrelude.chooseMinBy (fun m => valRank (valOut m)) cands' with
-        | none => exact absurd ((ChooseSymPrelude.chooseMinBy_eq_none _ _).mp hc') hne'
+        | none =>
+          have hnil' := (ChooseSymPrelude.chooseMinBy_eq_none _ _).mp hc'
+          have hin : renameVal p w ∈ cands' := List.mem_filter.mpr
+            ⟨(mem_setElemList_iff hs' _).mpr ((Val.mem_rename p w sv).mpr hvw),
+             decide_eq_true ((hP w).mpr hpw)⟩
+          rw [hnil'] at hin; exact False.elim (List.not_mem_nil hin)
         | some w' =>
-          have hw'_mem := List.mem_filter.mp (ChooseSymPrelude.chooseMinBy_mem _ hc')
-          have hvw' : Val.mem w' (renameVal p sv) := (mem_setElemList_iff hs' w').mp hw'_mem.1
-          have hpw' : P' w' := of_decide_eq_true hw'_mem.2
-          let w0 := renameVal p.inverse w'
-          have hvw0 : Val.mem w0 sv := by
-            have := (Val.mem_rename p w0 sv).mp
-            rw [renameVal_right] at this
-            exact this hvw'
-          have hpw0 : P w0 := by
-            have := (hP w0).mp
-            rw [renameVal_right] at this
-            exact this hpw'
-          have hval_eq : Val.apply w0 (Val.atom fieldAtom) = Val.apply w (Val.atom fieldAtom) :=
-            hagree w0 w hvw0 hpw0 hvw hpw
-          simp only [Option.map_some]
-          congr 1
-          have hren := Val.apply_rename p w0 (Val.atom fieldAtom)
+          rcases hback w' (ChooseSymPrelude.chooseMinBy_mem _ hc') with ⟨hvw0, hpw0⟩
+          simp only [Option.map_some]; congr 1
+          have hren := Val.apply_rename p (renameVal p.inverse w') (Val.atom fieldAtom)
           rw [renameVal_right, Val.rename_atom] at hren
-          rw [hren, hval_eq]
+          rw [hren, hagree _ w hvw0 hpw0 hvw hpw]
 
 /-! ### Section 2: Record fields & field updates with injective atom table -/
 
@@ -261,14 +148,27 @@ theorem getField_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom
   have h := Val.apply_rename p v (Val.atom (ops.atomVal fid))
   rwa [Val.rename_atom] at h
 
+theorem getField_rename_atom_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (p : GroupPerm sizes) (ops : AtomOps A) (v : Val sizes A) (fid a : Nat) :
+    getField ops (renameVal p v) fid = Val.atom (ops.atomVal a) ↔
+      getField ops v fid = Val.atom (ops.atomVal a) := by
+  rw [getField_rename]
+  exact ⟨fun h => (renameVal_injective p).mp h, fun h => by rw [h]; rfl⟩
+
+theorem getField_rename_inv_atom {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (p : GroupPerm sizes) (ops : AtomOps A) (v : Val sizes A) (fid a : Nat)
+    (h : getField ops v fid = Val.atom (ops.atomVal a)) :
+    getField ops (renameVal p.inverse v) fid = Val.atom (ops.atomVal a) := by
+  have h1 := (getField_rename_atom_iff p ops (renameVal p.inverse v) fid a).mp
+  rw [renameVal_right] at h1
+  exact h1 h
+
 theorem getFields_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (p : GroupPerm sizes) (ops : AtomOps A) (v : Val sizes A) (fids : List Nat) :
     getFields ops (renameVal p v) fids = (getFields ops v fids).map (renameVal p) := by
   unfold getFields
   rw [List.map_map]
-  apply List.map_congr_left
-  intro fid _
-  exact getField_rename p ops v fid
+  exact List.map_congr_left fun fid _ => getField_rename p ops v fid
 
 def hasRecordFields {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (v : Val sizes A) (fids : List Nat) : Prop :=
@@ -276,58 +176,24 @@ def hasRecordFields {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
 
 theorem hasRecordFields_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (p : GroupPerm sizes) (ops : AtomOps A) (v : Val sizes A) (fids : List Nat) :
-    hasRecordFields ops (renameVal p v) fids ↔ hasRecordFields ops v fids := by
-  unfold hasRecordFields
-  apply and_congr (Val.isSingleValuedFn_rename p v)
-  constructor
-  · intro h f hf
-    rcases h f hf with ⟨w, hw⟩
-    refine ⟨renameVal p.inverse w, ?_⟩
-    have := (Val.mapsTo_rename p v (Val.atom (ops.atomVal f)) (renameVal p.inverse w)).mp
-    rw [Val.rename_atom, renameVal_right] at this
-    exact this hw
-  · intro h f hf
-    rcases h f hf with ⟨w, hw⟩
-    refine ⟨renameVal p w, ?_⟩
-    have := (Val.mapsTo_rename p v (Val.atom (ops.atomVal f)) w).mpr hw
-    rwa [Val.rename_atom] at this
-
-theorem Val.mapsTo_fn_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (ps : List (Val sizes A × Val sizes A)) (k v : Val sizes A) :
-    Val.mapsTo (Val.fn ps) k v ↔ (k, v) ∈ ps := by
-  change (∃ kv ∈ ps.map (fun x => (valOut x.1, valOut x.2)), mkVal kv.1 = k ∧ mkVal kv.2 = v) ↔ (k, v) ∈ ps
-  constructor
-  · rintro ⟨kv, hkv, h1, h2⟩
-    rcases List.mem_map.mp hkv with ⟨⟨a, b⟩, hab, rfl⟩
-    simp only [valOut_eq] at h1 h2
-    subst h1; subst h2
-    exact hab
-  · intro hmem
-    exact ⟨(valOut k, valOut v), List.mem_map_of_mem hmem, valOut_eq k, valOut_eq v⟩
+    hasRecordFields ops (renameVal p v) fids ↔ hasRecordFields ops v fids :=
+  iff_of_rename_imp renameVal renameVal_inverse (fun x => hasRecordFields ops x fids)
+    (fun q x ⟨hfn, hfs⟩ => ⟨(Val.isSingleValuedFn_rename q x).mpr hfn, fun f hf => by
+      rcases hfs f hf with ⟨w, hw⟩
+      exact ⟨renameVal q w, by simpa only [Val.rename_atom] using (Val.mapsTo_rename q x (Val.atom (ops.atomVal f)) w).mpr hw⟩⟩)
+    p v
 
 private theorem nodup_fst_unique {α β : Type} :
     ∀ {ps : List (α × β)} {k : α} {v1 v2 : β},
       (ps.map Prod.fst).Nodup → (k, v1) ∈ ps → (k, v2) ∈ ps → v1 = v2
   | [], _, _, _, _, h1, _ => nomatch h1
-  | (a, b) :: rest, k, v1, v2, hnd, h1, h2 => by
+  | (_, _) :: _, _, _, _, hnd, h1, h2 => by
     rw [List.map_cons, List.nodup_cons] at hnd
     rcases List.mem_cons.mp h1 with he1 | ht1 <;> rcases List.mem_cons.mp h2 with he2 | ht2
     · injection he1 with _ hb1; injection he2 with _ hb2; rw [hb1, hb2]
-    · injection he1 with ha _; subst ha
-      exact absurd (List.mem_map.mpr ⟨(k, v2), ht2, rfl⟩) hnd.1
-    · injection he2 with ha _; subst ha
-      exact absurd (List.mem_map.mpr ⟨(k, v1), ht1, rfl⟩) hnd.1
+    · injection he1 with ha _; subst ha; exact absurd (List.mem_map.mpr ⟨(_, _), ht2, rfl⟩) hnd.1
+    · injection he2 with ha _; subst ha; exact absurd (List.mem_map.mpr ⟨(_, _), ht1, rfl⟩) hnd.1
     · exact nodup_fst_unique hnd.2 ht1 ht2
-
-theorem Val.fnLookup_unique {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {f k v : Val sizes A} (hm : Val.mapsTo f k v) (hu : ∀ w, Val.mapsTo f k w → w = v) :
-    Val.fnLookup f k = some v := by
-  classical
-  unfold Val.fnLookup
-  have hex : ∃ x, Val.mapsTo f k x ∧ ∀ w, Val.mapsTo f k w → w = x := ⟨v, hm, hu⟩
-  simp only [hex, ↓reduceDIte]
-  congr 1
-  exact hu _ (Classical.choose_spec hex).1
 
 theorem getField_recLit {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j)
@@ -345,8 +211,7 @@ theorem getField_recLit {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom
     have hff : f' = f := hinj f' f (Val.atom_inj hf_eq)
     subst hff; subst hw_eq
     exact nodup_fst_unique hnd hf'w' hmem
-  rw [Val.fnLookup_unique hm hu]
-  rfl
+  rw [Val.fnLookup_unique hm hu]; rfl
 
 theorem hasRecordFields_recLit {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j)
@@ -357,103 +222,35 @@ theorem hasRecordFields_recLit {d : Nat} {sizes : Fin d → Nat} {A : Type} [Has
   · intro k w1 w2 h1 h2
     rcases List.mem_map.mp ((Val.mapsTo_fn_iff qps k w1).mp h1) with ⟨⟨f1, v1⟩, hm1, heq1⟩
     rcases List.mem_map.mp ((Val.mapsTo_fn_iff qps k w2).mp h2) with ⟨⟨f2, v2⟩, hm2, heq2⟩
-    injection heq1 with hk1 hv1
-    injection heq2 with hk2 hv2
+    injection heq1 with hk1 hv1; injection heq2 with hk2 hv2
     have hff : f1 = f2 := hinj f1 f2 (Val.atom_inj (hk1.trans hk2.symm))
     subst hff; subst hv1; subst hv2
     exact nodup_fst_unique hnd hm1 hm2
   · intro f hf
     rcases List.mem_map.mp hf with ⟨⟨f', v'⟩, hm, heq⟩
-    dsimp only at heq
-    subst heq
+    dsimp only at heq; subst heq
     exact ⟨v', (Val.mapsTo_fn_iff qps _ _).mpr (List.mem_map_of_mem hm)⟩
-
-theorem Val.mapsTo_update_iff {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {r : Val sizes A} (hfn : Val.isFn r) (k newV k' w : Val sizes A) :
-    Val.mapsTo (Val.update r k newV) k' w ↔
-      (k' = k ∧ w = newV ∧ ∃ old, Val.mapsTo r k old) ∨ (k' ≠ k ∧ Val.mapsTo r k' w) := by
-  classical
-  induction r using Quotient.ind with
-  | _ rr =>
-    have hsome : ∃ ps, rawFnPairs rr = some ps := by
-      cases rr with
-      | fn ps => exact ⟨ps, rfl⟩
-      | seq xs => exact ⟨seqPairs xs, rfl⟩
-      | err => cases hfn
-      | atom _ => cases hfn
-      | key _ => cases hfn
-      | set _ => cases hfn
-    rcases hsome with ⟨ps, hps⟩
-    have hup : Val.update (mkVal rr) k newV =
-        Val.fn (ps.map (fun kv : RawVal (Key sizes) A × RawVal (Key sizes) A =>
-          (mkVal kv.1, if mkVal kv.1 = k then newV else mkVal kv.2))) := by
-      unfold Val.update
-      change (match rawFnPairs rr with
-        | some ps => Val.fn (ps.map (fun kv : RawVal (Key sizes) A × RawVal (Key sizes) A =>
-            (mkVal kv.1, if mkVal kv.1 = k then newV else mkVal kv.2)))
-        | none => Val.err) = _
-      rw [hps]
-    have hmt : ∀ a b, Val.mapsTo (mkVal rr) a b ↔ ∃ kv ∈ ps, mkVal kv.1 = a ∧ mkVal kv.2 = b := by
-      intro a b
-      change (match rawFnPairs rr with
-        | some ps => ∃ kv ∈ ps, mkVal kv.1 = a ∧ mkVal kv.2 = b
-        | none => False) ↔ _
-      rw [hps]
-    change Val.mapsTo (Val.update (mkVal rr) k newV) k' w ↔
-      (k' = k ∧ w = newV ∧ ∃ old, Val.mapsTo (mkVal rr) k old) ∨ (k' ≠ k ∧ Val.mapsTo (mkVal rr) k' w)
-    rw [hup, Val.mapsTo_fn_iff]
-    constructor
-    · intro hm
-      rcases List.mem_map.mp hm with ⟨kv, hkv, heq⟩
-      injection heq with h1 h2
-      by_cases hkk : mkVal kv.1 = k
-      · left
-        simp only [hkk, ↓reduceIte] at h2
-        refine ⟨h1.symm.trans hkk, h2.symm, mkVal kv.2, (hmt k (mkVal kv.2)).mpr ⟨kv, hkv, hkk, rfl⟩⟩
-      · right
-        simp only [hkk, ↓reduceIte] at h2
-        refine ⟨fun he => hkk (h1.trans he), (hmt k' w).mpr ⟨kv, hkv, h1, h2⟩⟩
-    · rintro (⟨hk', hw', old, hold⟩ | ⟨hne, hmt'⟩)
-      · subst hk'; subst hw'
-        rcases (hmt k' old).mp hold with ⟨kv, hkv, h1, _⟩
-        refine List.mem_map.mpr ⟨kv, hkv, ?_⟩
-        simp only [h1, ↓reduceIte]
-      · rcases (hmt k' w).mp hmt' with ⟨kv, hkv, h1, h2⟩
-        refine List.mem_map.mpr ⟨kv, hkv, ?_⟩
-        have hkk : mkVal kv.1 ≠ k := fun he => hne (h1.symm.trans he)
-        simp only [hkk, ↓reduceIte]
-        rw [h1, h2]
 
 theorem hasRecordFields_update {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) {r : Val sizes A} {fids : List Nat}
     (hr : hasRecordFields ops r fids) (f : Nat) (newV : Val sizes A) :
     hasRecordFields ops (Val.update r (Val.atom (ops.atomVal f)) newV) fids := by
   have hfn : Val.isFn r := hr.1.1
-  have hisfn : Val.isFn (Val.update r (Val.atom (ops.atomVal f)) newV) := by
-    induction r using Quotient.ind with
-    | _ rr =>
-      cases rr with
-      | fn ps => change Val.isFn (Val.fn _); rfl
-      | seq xs => change Val.isFn (Val.fn _); rfl
-      | err => cases hfn
-      | atom _ => cases hfn
-      | key _ => cases hfn
-      | set _ => cases hfn
-  refine ⟨⟨hisfn, ?_⟩, ?_⟩
+  refine ⟨⟨Val.isFn_update hfn _ _, ?_⟩, ?_⟩
   · intro k w1 w2 h1 h2
     rw [Val.mapsTo_update_iff hfn] at h1 h2
     rcases h1 with ⟨rfl, rfl, _⟩ | ⟨hne, hm1⟩
-    · rcases h2 with ⟨_, rfl, _⟩ | ⟨hne, _⟩
+    · rcases h2 with ⟨_, rfl, _⟩ | ⟨hne2, _⟩
       · rfl
-      · exact absurd rfl hne
+      · exact absurd rfl hne2
     · rcases h2 with ⟨rfl, _, _⟩ | ⟨_, hm2⟩
       · exact absurd rfl hne
       · exact hr.1.2 k w1 w2 hm1 hm2
   · intro fid hfid
     rcases hr.2 fid hfid with ⟨old, hold⟩
     by_cases hEq : Val.atom (sizes := sizes) (ops.atomVal fid) = Val.atom (ops.atomVal f)
-    · refine ⟨newV, (Val.mapsTo_update_iff hfn _ _ _ _).mpr (Or.inl ⟨hEq, rfl, old, hEq ▸ hold⟩)⟩
-    · refine ⟨old, (Val.mapsTo_update_iff hfn _ _ _ _).mpr (Or.inr ⟨hEq, hold⟩)⟩
+    · exact ⟨newV, (Val.mapsTo_update_iff hfn _ _ _ _).mpr (Or.inl ⟨hEq, rfl, old, hEq ▸ hold⟩)⟩
+    · exact ⟨old, (Val.mapsTo_update_iff hfn _ _ _ _).mpr (Or.inr ⟨hEq, hold⟩)⟩
 
 theorem getField_update_eq {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) {r : Val sizes A} {fids : List Nat}
@@ -464,13 +261,11 @@ theorem getField_update_eq {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
   rcases hr.2 f hf with ⟨old, hold⟩
   have hm : Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f)) newV :=
     (Val.mapsTo_update_iff hfn _ _ _ _).mpr (Or.inl ⟨rfl, rfl, old, hold⟩)
-  have hu : ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f)) w → w = newV := by
-    intro w hw
+  have hu : ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f)) w → w = newV := fun w hw => by
     rcases (Val.mapsTo_update_iff hfn _ _ _ _).mp hw with ⟨_, rfl, _⟩ | ⟨hne, _⟩
     · rfl
     · exact absurd rfl hne
-  rw [Val.fnLookup_unique hm hu]
-  rfl
+  rw [Val.fnLookup_unique hm hu]; rfl
 
 theorem getField_update_ne {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j)
@@ -479,24 +274,17 @@ theorem getField_update_ne {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
   have hat_ne : Val.atom (sizes := sizes) (ops.atomVal f') ≠ Val.atom (ops.atomVal f) :=
     fun h => hne (hinj f' f (Val.atom_inj h))
   have hmt : ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f')) w ↔
-      Val.mapsTo r (Val.atom (ops.atomVal f')) w := by
-    intro w
+      Val.mapsTo r (Val.atom (ops.atomVal f')) w := fun w => by
     rw [Val.mapsTo_update_iff hfn]
-    constructor
-    · rintro (⟨he, _, _⟩ | ⟨_, hm⟩)
-      · exact absurd he hat_ne
-      · exact hm
-    · intro hm; exact Or.inr ⟨hat_ne, hm⟩
+    exact ⟨fun | Or.inl ⟨he, _, _⟩ => absurd he hat_ne | Or.inr ⟨_, hm⟩ => hm, fun hm => Or.inr ⟨hat_ne, hm⟩⟩
   unfold getField Val.apply
   by_cases hex : ∃ v, Val.mapsTo r (Val.atom (ops.atomVal f')) v ∧ ∀ w, Val.mapsTo r (Val.atom (ops.atomVal f')) w → w = v
   · rcases hex with ⟨v, hv, hu⟩
     rw [Val.fnLookup_unique ((hmt v).mpr hv) (fun w hw => hu w ((hmt w).mp hw)), Val.fnLookup_unique hv hu]
   · have hex' : ¬ ∃ v, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f')) v ∧
-        ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f')) w → w = v := by
-      rintro ⟨v, hv, hu⟩
-      exact hex ⟨v, (hmt v).mp hv, fun w hw => hu w ((hmt w).mpr hw)⟩
-    unfold Val.fnLookup
-    simp only [hex, hex', ↓reduceDIte]
+        ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal f)) newV) (Val.atom (ops.atomVal f')) w → w = v :=
+      fun ⟨v, hv, hu⟩ => hex ⟨v, (hmt v).mp hv, fun w hw => hu w ((hmt w).mpr hw)⟩
+    unfold Val.fnLookup; simp only [hex, hex', ↓reduceDIte]
 
 def applyFieldUpdates {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (r : Val sizes A) : List (Nat × Val sizes A) → Val sizes A
@@ -512,8 +300,7 @@ theorem applyFieldUpdates_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [H
   | r, (f, v) :: rest => by
     simp only [List.map_cons, applyFieldUpdates]
     have hu := Val.update_rename p r (Val.atom (ops.atomVal f)) v
-    rw [Val.rename_atom] at hu
-    rw [hu]
+    rw [Val.rename_atom] at hu; rw [hu]
     exact applyFieldUpdates_rename p ops _ rest
 
 theorem hasRecordFields_applyFieldUpdates {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
@@ -521,8 +308,7 @@ theorem hasRecordFields_applyFieldUpdates {d : Nat} {sizes : Fin d → Nat} {A :
     ∀ {r : Val sizes A} (us : List (Nat × Val sizes A)),
       hasRecordFields ops r fids → hasRecordFields ops (applyFieldUpdates ops r us) fids
   | _, [], hr => hr
-  | r, (f, v) :: rest, hr =>
-    hasRecordFields_applyFieldUpdates ops rest (hasRecordFields_update ops hr f v)
+  | _, (f, v) :: rest, hr => hasRecordFields_applyFieldUpdates ops rest (hasRecordFields_update ops hr f v)
 
 theorem getField_applyFieldUpdates_not_mem {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j) {fids : List Nat} :
@@ -530,7 +316,7 @@ theorem getField_applyFieldUpdates_not_mem {d : Nat} {sizes : Fin d → Nat} {A 
       hasRecordFields ops r fids → f' ∉ us.map Prod.fst →
       getField ops (applyFieldUpdates ops r us) f' = getField ops r f'
   | _, [], _, _, _ => rfl
-  | r, (f, v) :: rest, f', hr, hnm => by
+  | _, (f, v) :: rest, _, hr, hnm => by
     simp only [List.map_cons, List.mem_cons, not_or] at hnm
     simp only [applyFieldUpdates]
     rw [getField_applyFieldUpdates_not_mem ops hinj rest (hasRecordFields_update ops hr f v) hnm.2]
@@ -542,15 +328,85 @@ theorem getField_applyFieldUpdates_mem {d : Nat} {sizes : Fin d → Nat} {A : Ty
       hasRecordFields ops r fids → (us.map Prod.fst).Nodup → f ∈ fids → (f, v) ∈ us →
       getField ops (applyFieldUpdates ops r us) f = v
   | _, [], _, _, _, _, _, hmem => nomatch hmem
-  | r, (f0, v0) :: rest, f, v, hr, hnd, hf, hmem => by
+  | _, (f0, v0) :: rest, _, v, hr, hnd, hf, hmem => by
     rw [List.map_cons, List.nodup_cons] at hnd
     simp only [applyFieldUpdates]
     rcases List.mem_cons.mp hmem with heq | htail
-    · injection heq with hf0 hv0
-      subst hf0; subst hv0
-      rw [getField_applyFieldUpdates_not_mem ops hinj rest (hasRecordFields_update ops hr f v) hnd.1]
+    · injection heq with hf0 hv0; subst hf0; subst hv0
+      rw [getField_applyFieldUpdates_not_mem ops hinj rest (hasRecordFields_update ops hr _ v) hnd.1]
       exact getField_update_eq ops hr hf v
     · exact getField_applyFieldUpdates_mem ops hinj rest (hasRecordFields_update ops hr f0 v0) hnd.2 hf htail
+
+private theorem getField_err {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (f : Nat) : getField ops (Val.err (sizes := sizes) (A := A)) f = Val.err := by
+  unfold getField Val.apply Val.fnLookup
+  split
+  · rename_i hex; exact False.elim (Classical.choose_spec hex).1
+  · rfl
+
+private theorem applyFieldUpdates_mapsTo_of_not_mem {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j)
+    {gf : Nat} {v : Val sizes A} :
+    ∀ (r : Val sizes A) (l : List (Nat × Val sizes A)),
+      gf ∉ l.map Prod.fst →
+      (∀ w, Val.mapsTo r (Val.atom (ops.atomVal gf)) w → w = v) →
+      ∀ w, Val.mapsTo (applyFieldUpdates ops r l) (Val.atom (ops.atomVal gf)) w → w = v
+  | _, [], _, h, w, hw => h w hw
+  | r, (f1, v1) :: rest, hnm, h, w, hw => by
+    simp only [List.map_cons, List.mem_cons, not_or] at hnm
+    refine applyFieldUpdates_mapsTo_of_not_mem ops hinj _ rest hnm.2 (fun u hu => ?_) w hw
+    have hne : Val.atom (sizes := sizes) (ops.atomVal gf) ≠ Val.atom (ops.atomVal f1) :=
+      fun hx => hnm.1 (hinj gf f1 (Val.atom_inj hx))
+    by_cases hfn : Val.isFn r
+    · rcases (Val.mapsTo_update_iff hfn _ _ _ _).mp hu with ⟨he, _, _⟩ | ⟨_, hm⟩
+      · exact absurd he hne
+      · exact h u hm
+    · rw [Val.update_not_isFn hfn] at hu; exact False.elim hu
+
+private theorem applyFieldUpdates_getField_mem_ne_atom {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j)
+    {gf a b : Nat} (hne : a ≠ b) :
+    ∀ (r : Val sizes A) (l : List (Nat × Val sizes A)),
+      (l.map Prod.fst).Nodup → (gf, Val.atom (ops.atomVal a)) ∈ l →
+      getField ops (applyFieldUpdates ops r l) gf ≠ Val.atom (ops.atomVal b)
+  | _, [], _, hm => nomatch hm
+  | r, (f0, v0) :: tl, hnd, hm => by
+    rw [List.map_cons, List.nodup_cons] at hnd
+    simp only [applyFieldUpdates]
+    rcases List.mem_cons.mp hm with heq | htl
+    · injection heq with hf0 hv0; subst hf0; subst hv0
+      have hstep1 : ∀ w, Val.mapsTo (Val.update r (Val.atom (ops.atomVal gf)) (Val.atom (ops.atomVal a)))
+          (Val.atom (ops.atomVal gf)) w → w = Val.atom (ops.atomVal a) := fun w hw => by
+        by_cases hfn : Val.isFn r
+        · rcases (Val.mapsTo_update_iff hfn _ _ _ _).mp hw with ⟨_, rfl, _⟩ | ⟨hneq, _⟩
+          · rfl
+          · exact absurd rfl hneq
+        · rw [Val.update_not_isFn hfn] at hw; exact False.elim hw
+      have hall := applyFieldUpdates_mapsTo_of_not_mem ops hinj _ tl hnd.1 hstep1
+      intro hbad
+      unfold getField Val.apply Val.fnLookup at hbad
+      split at hbad
+      · rename_i hex
+        simp only [Option.getD_some] at hbad
+        rw [hall _ (Classical.choose_spec hex).1] at hbad
+        exact hne (hinj a b (Val.atom_inj hbad))
+      · exact Val.err_ne_atom _ hbad
+    · exact applyFieldUpdates_getField_mem_ne_atom ops hinj hne _ tl hnd.2 htl
+
+private theorem applyFieldUpdates_getField_not_mem_eq_atom {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (hinj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j) {gf a : Nat} :
+    ∀ (r : Val sizes A) (l : List (Nat × Val sizes A)),
+      gf ∉ l.map Prod.fst →
+      getField ops (applyFieldUpdates ops r l) gf = Val.atom (ops.atomVal a) →
+      getField ops r gf = Val.atom (ops.atomVal a)
+  | _, [], _, h => h
+  | r, (f1, v1) :: tl, hnm, h => by
+    simp only [List.map_cons, List.mem_cons, not_or] at hnm
+    have hstep := applyFieldUpdates_getField_not_mem_eq_atom ops hinj _ tl hnm.2 h
+    by_cases hfn : Val.isFn r
+    · rwa [getField_update_ne ops hinj hfn hnm.1] at hstep
+    · rw [Val.update_not_isFn hfn, getField_err] at hstep
+      exact absurd hstep (Val.err_ne_atom _)
 
 /-! ### Section 3: N-dimensional keyed maps (`MapKey` & `buildNestedMap`) -/
 
@@ -575,6 +431,11 @@ theorem mem_maskKeys {d : Nat} {sizes : Fin d → Nat} {mask : GroupMask d}
 def renameMaskKey {d : Nat} {sizes : Fin d → Nat} {mask : GroupMask d}
     (p : GroupPerm sizes) (k : MaskKey sizes mask) : MaskKey sizes mask :=
   ⟨p.toFun k.val, k.property⟩
+
+private theorem renameMaskKey_left {d : Nat} {sizes : Fin d → Nat} {mask : GroupMask d}
+    (p : GroupPerm sizes) (k : MaskKey sizes mask) :
+    renameMaskKey p.inverse (renameMaskKey p k) = k :=
+  Subtype.ext (p.left k.val)
 
 def MapKey {d : Nat} (sizes : Fin d → Nat) : List (GroupMask d) → Type
   | [] => Unit
@@ -601,23 +462,17 @@ theorem renameMapKey_left {d : Nat} {sizes : Fin d → Nat} (p : GroupPerm sizes
     ∀ {ms : List (GroupMask d)} (k : MapKey sizes ms),
       renameMapKey p.inverse (renameMapKey p k) = k
   | [], () => rfl
-  | _ :: _, (⟨⟨g, i⟩, hk⟩, ks) => by
-    apply Prod.ext
-    · apply Subtype.ext
-      change (⟨g, (p g).invFun ((p g).toFun i)⟩ : Key sizes) = ⟨g, i⟩
-      rw [(p g).left]
-    · exact renameMapKey_left p ks
+  | _ :: _, (k, ks) => Prod.ext (renameMaskKey_left p k) (renameMapKey_left p ks)
 
-theorem renameMapKey_right {d : Nat} {sizes : Fin d → Nat} (p : GroupPerm sizes) :
-    ∀ {ms : List (GroupMask d)} (k : MapKey sizes ms),
-      renameMapKey p (renameMapKey p.inverse k) = k
-  | [], () => rfl
-  | _ :: _, (⟨⟨g, i⟩, hk⟩, ks) => by
-    apply Prod.ext
-    · apply Subtype.ext
-      change (⟨g, (p g).toFun ((p g).invFun i)⟩ : Key sizes) = ⟨g, i⟩
-      rw [(p g).right]
-    · exact renameMapKey_right p ks
+theorem renameMapKey_right {d : Nat} {sizes : Fin d → Nat} (p : GroupPerm sizes)
+    {ms : List (GroupMask d)} (k : MapKey sizes ms) :
+    renameMapKey p (renameMapKey p.inverse k) = k :=
+  renameMapKey_left p.inverse k
+
+private theorem renameMapKey_eq_iff {d : Nat} {sizes : Fin d → Nat} (p : GroupPerm sizes)
+    {ms : List (GroupMask d)} (k' k : MapKey sizes ms) :
+    k' = renameMapKey p k ↔ renameMapKey p.inverse k' = k :=
+  ⟨fun h => by rw [h, renameMapKey_left], fun h => by rw [← h, renameMapKey_right]⟩
 
 def mapKeyToVals {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] :
     {ms : List (GroupMask d)} → MapKey sizes ms → List (Val sizes A)
@@ -660,26 +515,12 @@ theorem buildNestedMap_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasN
     simp only [List.mem_map, Function.comp_def]
     constructor
     · rintro ⟨k, _, rfl⟩
-      refine ⟨renameMaskKey p k, mem_maskKeys _, ?_⟩
-      exact Prod.ext rfl (by
-        dsimp only
-        rw [buildNestedMap_rename p ms]
-        congr 1
-        funext ks
-        have hkl : renameMaskKey p.inverse (renameMaskKey p k) = k := by
-          rcases k with ⟨⟨g, i⟩, hk⟩
-          apply Subtype.ext
-          change (⟨g, (p g).invFun ((p g).toFun i)⟩ : Key sizes) = ⟨g, i⟩
-          rw [(p g).left]
-        simp only [renameMapKey, hkl])
+      refine ⟨renameMaskKey p k, mem_maskKeys _, Prod.ext rfl ?_⟩
+      dsimp only; rw [buildNestedMap_rename p ms]
+      congr 1; funext ks; simp only [renameMapKey, renameMaskKey_left]
     · rintro ⟨k, _, rfl⟩
-      refine ⟨renameMaskKey p.inverse k, mem_maskKeys _, ?_⟩
-      apply Prod.ext
-      · rcases k with ⟨⟨g, i⟩, hk⟩
-        change Val.key (A := A) ⟨g, (p g).toFun ((p g).invFun i)⟩ = Val.key ⟨g, i⟩
-        rw [(p g).right]
-      · rw [buildNestedMap_rename p ms]
-        rfl
+      refine ⟨renameMaskKey p.inverse k, mem_maskKeys _,
+        Prod.ext (by change Val.key (A := A) (p.toFun (p.invFun k.val)) = _; rw [p.right]) (by rw [buildNestedMap_rename p ms]; rfl)⟩
 
 def applyChain {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (base : Val sizes A) : List (Val sizes A) → Val sizes A
@@ -970,6 +811,69 @@ theorem lookupFieldExpr_mem {d : Nat} {V : Type} :
     | false =>
       simp only [hbeq] at h
       exact List.mem_cons_of_mem _ (lookupFieldExpr_mem h)
+
+theorem not_mem_of_lookupFieldExpr_none {d : Nat} {V : Type} {fields : List (Nat × Expr d V)} {fid : Nat}
+    (h : lookupFieldExpr fields fid = none) : fid ∉ fields.map Prod.fst := by
+  intro hm
+  rcases List.mem_map.mp hm with ⟨⟨f0, e0⟩, hm0, hf0⟩
+  dsimp only at hf0; subst hf0
+  unfold lookupFieldExpr at h
+  cases hf : fields.find? (fun kv => kv.1 == f0) with
+  | some _ => rw [hf] at h; cases h
+  | none =>
+    have hall := List.find?_eq_none.mp hf (f0, e0) hm0
+    simp only [beq_self_eq_true, not_true_eq_false] at hall
+
+theorem lookupFieldExpr_atom_eq_true {d : Nat} {V : Type} {fields : List (Nat × Expr d V)} {fid b : Nat}
+    (h : (match lookupFieldExpr fields fid with | some (.atom a) => a == b | _ => false) = true) :
+    lookupFieldExpr fields fid = some (.atom b) := by
+  cases hl : lookupFieldExpr fields fid with
+  | none => rw [hl] at h; cases h
+  | some e =>
+    rw [hl] at h
+    cases e with
+    | atom a => simp only [beq_iff_eq] at h; subst h; rfl
+    | _ => cases h
+
+theorem lookupFieldExpr_atom_bne_true {d : Nat} {V : Type} {fields : List (Nat × Expr d V)} {fid b : Nat}
+    (h : (match lookupFieldExpr fields fid with | some (.atom a) => a != b | _ => false) = true) :
+    ∃ a, lookupFieldExpr fields fid = some (.atom a) ∧ a ≠ b := by
+  cases hl : lookupFieldExpr fields fid with
+  | none => rw [hl] at h; cases h
+  | some e =>
+    rw [hl] at h
+    cases e with
+    | atom a => exact ⟨a, rfl, by simp only [bne_iff_ne] at h; exact h⟩
+    | _ => cases h
+
+theorem lookupFieldExpr_exprEqSimple_true {d : Nat} {V : Type} [DecidableEq V]
+    {fields : List (Nat × Expr d V)} {fid : Nat} {target : Expr d V}
+    (h : (match lookupFieldExpr fields fid with | some e => exprEqSimple e target | none => false) = true) :
+    lookupFieldExpr fields fid = some target := by
+  cases hl : lookupFieldExpr fields fid with
+  | none => rw [hl] at h; cases h
+  | some e => rw [hl] at h; rw [exprEqSimple_sound h]
+
+private theorem list_mapM_option_map {α β γ : Type} (f : α → Option β) (g : β → γ) (h : α → γ)
+    (hstep : ∀ a b, f a = some b → g b = h a) :
+    ∀ {xs : List α} {out : List β}, xs.mapM f = some out → out.map g = xs.map h
+  | [], _, hm => by simp only [List.mapM_nil, pure, Option.some.injEq] at hm; subst hm; rfl
+  | a :: xs, _, hm => by
+    simp only [List.mapM_cons, bind, Option.bind] at hm
+    cases hf : f a with
+    | none => rw [hf] at hm; cases hm
+    | some b =>
+      rw [hf] at hm
+      cases hr : xs.mapM f with
+      | none => rw [hr] at hm; cases hm
+      | some rest =>
+        rw [hr] at hm; injection hm with hout; subst hout
+        exact congr (congrArg List.cons (hstep a b hf)) (list_mapM_option_map f g h hstep hr)
+
+private theorem mapKeyToVals_length {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] :
+    ∀ {ms : List (GroupMask d)} (k : MapKey sizes ms), (mapKeyToVals (A := A) k).length = ms.length
+  | [], () => rfl
+  | _ :: _, (_, ks) => by simp only [mapKeyToVals, List.length_cons, mapKeyToVals_length ks]
 
 def collectFieldExprs {d : Nat} {V : Type} (fields : List (Nat × Expr d V)) (fids : List Nat) : Option (List (Expr d V)) :=
   fids.mapM (lookupFieldExpr fields)
@@ -1526,97 +1430,70 @@ private theorem isActiveEntry_rename (p : GroupPerm sizes) (v : Val sizes A) (af
   | some f =>
     cases sa with
     | none => exact Iff.rfl
-    | some a =>
-      dsimp only
-      rw [getField_rename]
-      constructor
-      · intro h he; apply h; rw [he]; rfl
-      · intro h he; apply h; exact (renameVal_injective p).mp he
+    | some a => exact not_congr (getField_rename_atom_iff p m.sem.ops v f a)
 
 private theorem list_map_renameVal_inj (p : GroupPerm sizes) :
     ∀ {xs ys : List (Val sizes A)}, xs.map (renameVal p) = ys.map (renameVal p) → xs = ys
   | [], [], _ => rfl
-  | a :: xs, b :: ys, h => by
+  | _ :: _, _ :: _, h => by
     simp only [List.map_cons, List.cons.injEq] at h
     exact congr (congrArg List.cons ((renameVal_injective p).mp h.1)) (list_map_renameVal_inj p h.2)
+
+private theorem evalExpr_map_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A) (es : List (Expr d FullVar)) :
+    es.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
+      (es.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
+  rw [m.toEquivState_rename, List.map_map]
+  exact List.map_congr_left fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e
 
 theorem valid_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
     m.valid (m.renameFD p s) := by
   rcases hv with ⟨hset, hsrc, hos, hpm, hdr⟩
   refine ⟨fun msid => (Val.isSet_rename p _).mpr (hset msid), ?_, ?_, ?_, ?_⟩
   · intro src hsrc_mem m1 m2 hm1 hm2 ht1 ht2 hkeq
-    let a1 := renameVal p.inverse m1
-    let a2 := renameVal p.inverse m2
-    have ha1 : Val.mem a1 (s.msgs src.msid) := by
-      have := (Val.mem_rename p a1 (s.msgs src.msid)).mp; rw [renameVal_right] at this; exact this hm1
-    have ha2 : Val.mem a2 (s.msgs src.msid) := by
-      have := (Val.mem_rename p a2 (s.msgs src.msid)).mp; rw [renameVal_right] at this; exact this hm2
-    have hta1 : getField m.sem.ops a1 src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) := by
-      apply (renameVal_injective p).mp
-      rw [← getField_rename, renameVal_right]; exact ht1
-    have hta2 : getField m.sem.ops a2 src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) := by
-      apply (renameVal_injective p).mp
-      rw [← getField_rename, renameVal_right]; exact ht2
-    have hka : getFields m.sem.ops a1 src.keyFields = getFields m.sem.ops a2 src.keyFields := by
+    have hka : getFields m.sem.ops (renameVal p.inverse m1) src.keyFields =
+        getFields m.sem.ops (renameVal p.inverse m2) src.keyFields := by
       apply list_map_renameVal_inj p
       rw [← getFields_rename, ← getFields_rename, renameVal_right, renameVal_right]; exact hkeq
-    have hve := hsrc src hsrc_mem a1 a2 ha1 ha2 hta1 hta2 hka
+    have hve := hsrc src hsrc_mem _ _ ((Val.mem_rename_inv p _ _).mpr hm1) ((Val.mem_rename_inv p _ _).mpr hm2)
+      (getField_rename_inv_atom p m.sem.ops m1 _ _ ht1) (getField_rename_inv_atom p m.sem.ops m2 _ _ ht2) hka
     have := congrArg (renameVal p) hve
     rwa [← getField_rename, ← getField_rename, renameVal_right, renameVal_right] at this
   · intro os hos_mem src hsrc_at k hfresh msg hm htag hkeq
     have hfresh0 : m.entryVal (s.maps os.mapId (renameMapKey p.inverse k)) os.guardField =
-        Val.atom (m.sem.ops.atomVal os.freshAtom) := by
-      apply (renameVal_injective p).mp
-      rw [← m.entryVal_rename]; exact hfresh
-    let msg0 := renameVal p.inverse msg
-    have hm0 : Val.mem msg0 (s.msgs src.msid) := by
-      have := (Val.mem_rename p msg0 (s.msgs src.msid)).mp; rw [renameVal_right] at this; exact this hm
-    have ht0 : getField m.sem.ops msg0 src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) := by
-      apply (renameVal_injective p).mp
-      rw [← getField_rename, renameVal_right]; exact htag
-    have hk0 : getFields m.sem.ops msg0 src.keyFields =
+        Val.atom (m.sem.ops.atomVal os.freshAtom) :=
+      (renameVal_injective p).mp (by rw [← m.entryVal_rename]; exact hfresh)
+    have hk0 : getFields m.sem.ops (renameVal p.inverse msg) src.keyFields =
         os.keyMatch.map (m.evalKeySlot (mapKeyToVals (renameMapKey p.inverse k))) := by
       apply list_map_renameVal_inj p
       rw [← getFields_rename, renameVal_right, hkeq, List.map_map]
-      apply List.map_congr_left
-      intro ks _
-      dsimp only [Function.comp_def]
-      rw [← m.evalKeySlot_rename, ← mapKeyToVals_rename, renameMapKey_right]
-    exact hos os hos_mem src hsrc_at (renameMapKey p.inverse k) hfresh0 msg0 hm0 ht0 hk0
+      exact List.map_congr_left fun ks _ => by
+        dsimp only [Function.comp_def]; rw [← m.evalKeySlot_rename, ← mapKeyToVals_rename, renameMapKey_right]
+    exact hos os hos_mem src hsrc_at _ hfresh0 _ ((Val.mem_rename_inv p _ _).mpr hm)
+      (getField_rename_inv_atom p m.sem.ops msg _ _ htag) hk0
   · intro pm hpm_mem src hsrc_at
     rcases hpm pm hpm_mem src hsrc_at with ⟨hrf, hwit⟩
-    refine ⟨fun k => (hasRecordFields_rename p m.sem.ops _ _).mpr (hrf (renameMapKey p.inverse k)), ?_⟩
-    intro k hact
+    refine ⟨fun k => (hasRecordFields_rename p m.sem.ops _ _).mpr (hrf _), fun k hact => ?_⟩
     have hact0 : getField m.sem.ops (s.maps pm.mapId (renameMapKey p.inverse k)) pm.activeField ≠
-        Val.atom (m.sem.ops.atomVal pm.sentinelAtom) := by
-      intro he; apply hact
-      change getField m.sem.ops (renameVal p _) _ = _
-      rw [getField_rename, he]; rfl
+        Val.atom (m.sem.ops.atomVal pm.sentinelAtom) :=
+      fun he => hact ((getField_rename_atom_iff p m.sem.ops _ _ _).mpr he)
     rcases hwit (renameMapKey p.inverse k) hact0 with ⟨w, hw, hwt, hwk, hwv⟩
-    refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw, ?_, ?_, ?_⟩
-    · rw [getField_rename, hwt]; rfl
+    refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw,
+      (getField_rename_atom_iff p m.sem.ops w _ _).mpr hwt, ?_, ?_⟩
     · rw [getFields_rename, hwk, List.map_map]
-      apply List.map_congr_left
-      intro b _
-      change renameVal p (m.evalMapKeyBinding _ _ b) = m.evalMapKeyBinding (mapKeyToVals k) (renameVal p _) b
-      rw [← m.evalMapKeyBinding_rename, ← mapKeyToVals_rename, renameMapKey_right]
+      exact List.map_congr_left fun b _ => by
+        change renameVal p (m.evalMapKeyBinding _ _ b) = m.evalMapKeyBinding (mapKeyToVals k) (renameVal p _) b
+        rw [← m.evalMapKeyBinding_rename, ← mapKeyToVals_rename, renameMapKey_right]
     · change getField m.sem.ops (renameVal p w) src.valField = getField m.sem.ops (renameVal p _) pm.valField
       rw [getField_rename, getField_rename, hwv]
   · intro dr hdr_mem src hsrc_at msg hm htag hact
-    let msg0 := renameVal p.inverse msg
-    have hm0 : Val.mem msg0 (s.msgs dr.msid) := by
-      have := (Val.mem_rename p msg0 (s.msgs dr.msid)).mp; rw [renameVal_right] at this; exact this hm
-    have ht0 : getField m.sem.ops msg0 dr.tagField = Val.atom (m.sem.ops.atomVal dr.tagAtom) := by
-      apply (renameVal_injective p).mp
-      rw [← getField_rename, renameVal_right]; exact htag
-    have ha0 : m.isActiveEntry msg0 dr.activeField dr.sentinelAtom := by
-      have := (m.isActiveEntry_rename p msg0 dr.activeField dr.sentinelAtom).mp
-      rw [renameVal_right] at this; exact this hact
-    rcases hdr dr hdr_mem src hsrc_at msg0 hm0 ht0 ha0 with ⟨w, hw, hwt, hwk, hwv⟩
-    refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw, ?_, ?_, ?_⟩
-    · rw [getField_rename, hwt]; rfl
-    · rw [getFields_rename, hwk, ← getFields_rename, renameVal_right]
-    · rw [getField_rename, hwv, ← getField_rename, renameVal_right]
+    have ha0 : m.isActiveEntry (renameVal p.inverse msg) dr.activeField dr.sentinelAtom :=
+      (m.isActiveEntry_rename p _ _ _).mp (by rw [renameVal_right]; exact hact)
+    rcases hdr dr hdr_mem src hsrc_at _ ((Val.mem_rename_inv p _ _).mpr hm)
+      (getField_rename_inv_atom p m.sem.ops msg _ _ htag) ha0 with ⟨w, hw, hwt, hwk, hwv⟩
+    refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw,
+      (getField_rename_atom_iff p m.sem.ops w _ _).mpr hwt,
+      by rw [getFields_rename, hwk, ← getFields_rename, renameVal_right],
+      by rw [getField_rename, hwv, ← getField_rename, renameVal_right]⟩
 
 /-! ### Section 10: Concrete Semantics & Equivariance of ChooseSite and StepItems -/
 
@@ -1629,41 +1506,28 @@ def sitePred (s : m.RState) (env : Env sizes A) (site : KeyedChooseSite d FullVa
    | none => True) ∧
   evalForm m.sem.ops (m.toEquivState s) (m.toEquivState s) (push env msg) site.extraPred
 
+private theorem renameEnv_inverse {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (p : GroupPerm sizes) (e : Env sizes A) : renameEnv p.inverse (renameEnv p e) = e :=
+  funext fun i => renameVal_inverse p (e i)
+
 theorem sitePred_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
     (site : KeyedChooseSite d FullVar MsgSetId) (msg : Val sizes A) :
-    m.sitePred (m.renameFD p s) (renameEnv p env) site (renameVal p msg) ↔ m.sitePred s env site msg := by
-  unfold sitePred
-  rw [m.toEquivState_rename]
-  apply and_congr
-  · rw [getField_rename]
-    constructor
-    · intro h; exact (renameVal_injective p).mp h
-    · intro h; rw [h]; rfl
-  apply and_congr
-  · rw [getFields_rename]
-    have hmap : site.keyExprs.map (evalExpr m.sem.ops (renameState p (m.toEquivState s))
-          (renameState p (m.toEquivState s)) (renameEnv p env)) =
-        (site.keyExprs.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-      rw [List.map_map]
-      apply List.map_congr_left
-      intro e _
-      exact evalExpr_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState s) env e
-    rw [hmap]
-    constructor
-    · exact list_map_renameVal_inj p
-    · intro h; rw [h]
-  apply and_congr
-  · cases site.activeFieldNeq with
-    | none => exact Iff.rfl
-    | some paf =>
-      rcases paf with ⟨af, sa⟩
-      dsimp only
-      rw [getField_rename]
-      constructor
-      · intro h he; apply h; rw [he]; rfl
-      · intro h he; apply h; exact (renameVal_injective p).mp he
-  · rw [← renameEnv_push]
-    exact evalForm_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState s) (push env msg) site.extraPred
+    m.sitePred (m.renameFD p s) (renameEnv p env) site (renameVal p msg) ↔ m.sitePred s env site msg :=
+  iff_of_rename_imp
+    (fun q (x : m.RState × Env sizes A × Val sizes A) => (m.renameFD q x.1, renameEnv q x.2.1, renameVal q x.2.2))
+    (fun q ⟨x, e, v⟩ => Prod.ext (m.renameFD_inverse q x) (Prod.ext (renameEnv_inverse q e) (renameVal_inverse q v)))
+    (fun x => m.sitePred x.1 x.2.1 site x.2.2)
+    (fun q ⟨x, e, v⟩ ⟨ht, hk, hact, hex⟩ => ⟨
+      (getField_rename_atom_iff q m.sem.ops v _ _).mpr ht,
+      by rw [getFields_rename, m.evalExpr_map_rename, hk],
+      by cases hne : site.activeFieldNeq with
+         | none => trivial
+         | some paf =>
+           rw [hne] at hact
+           exact fun h => hact ((getField_rename_atom_iff q m.sem.ops v paf.1 paf.2).mp h),
+      by rw [m.toEquivState_rename, ← renameEnv_push]
+         exact (evalForm_equivariant q m.sem.ops _ _ (push e v) site.extraPred).mpr hex⟩)
+    p (s, env, msg)
 
 def evalChooseSite (s : m.RState) (env : Env sizes A)
     (site : KeyedChooseSite d FullVar MsgSetId) : Option (Val sizes A) :=
@@ -1713,30 +1577,37 @@ private theorem factsHold_empty (s : m.RState) (env : Env sizes A) : m.factsHold
    fun _ _ _ h => False.elim (List.not_mem_nil h),
    fun _ _ _ h => False.elim (List.not_mem_nil h)⟩
 
+private theorem factsHold_msg_witness {s : m.RState} {env : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {bd : Nat} {src : SourceSpec MsgSetId}
+    (hf : m.factsHold s env facts)
+    (hml : facts.msgLocals.any (fun (b, mid) => b == bd && decide (mid = src.msid)) = true)
+    (hmt : facts.msgTags.any (fun (b, tf, ta) => b == bd && tf == src.tagField && ta == src.tagAtom) = true) :
+    Val.mem (env (facts.depth - 1 - bd)) (s.msgs src.msid) ∧
+      getField m.sem.ops (env (facts.depth - 1 - bd)) src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) := by
+  simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hml hmt
+  rcases hml with ⟨⟨_, _⟩, hm1, rfl, rfl⟩
+  rcases hmt with ⟨⟨_, _, _⟩, hm2, ⟨rfl, rfl⟩, rfl⟩
+  exact ⟨(hf.1 _ _ hm1).2, (hf.2.1 _ _ _ hm2).2⟩
+
 private theorem shiftSimple_zero {d : Nat} {V : Type} :
     ∀ {e : Expr d V}, isSimple e = true → shiftSimple 0 e = e
-  | .atom _, _ => rfl
-  | .var _, _ => rfl
-  | .localVar _, _ => rfl
-  | .fnApp f a, h => by
+  | .atom _, _ | .var _, _ | .localVar _, _ => rfl
+  | .fnApp _ _, h => by
     simp only [isSimple, Bool.and_eq_true] at h
     simp only [shiftSimple, shiftSimple_zero h.1, shiftSimple_zero h.2]
 
 private theorem shiftSimple_succ {d : Nat} {V : Type} (k : Nat) :
     ∀ {e : Expr d V}, isSimple e = true → shiftSimple (k + 1) e = shiftSimple 1 (shiftSimple k e)
-  | .atom _, _ => rfl
-  | .var _, _ => rfl
-  | .localVar i, _ => by simp only [shiftSimple]; exact congrArg Expr.localVar (by omega)
-  | .fnApp f a, h => by
+  | .atom _, _ | .var _, _ => rfl
+  | .localVar _, _ => by simp only [shiftSimple]; exact congrArg Expr.localVar (by omega)
+  | .fnApp _ _, h => by
     simp only [isSimple, Bool.and_eq_true] at h
     simp only [shiftSimple, shiftSimple_succ k h.1, shiftSimple_succ k h.2]
 
 private theorem isSimple_shiftSimple {d : Nat} {V : Type} (k : Nat) :
     ∀ {e : Expr d V}, isSimple e = true → isSimple (shiftSimple k e) = true
-  | .atom _, _ => rfl
-  | .var _, _ => rfl
-  | .localVar _, _ => rfl
-  | .fnApp f a, h => by
+  | .atom _, _ | .var _, _ | .localVar _, _ => rfl
+  | .fnApp _ _, h => by
     simp only [isSimple, Bool.and_eq_true] at h
     simp only [shiftSimple, isSimple, isSimple_shiftSimple k h.1, isSimple_shiftSimple k h.2, Bool.and_self]
 
@@ -1750,65 +1621,115 @@ private theorem factsHold_push {s : m.RState} {env : Env sizes A} {facts : StepF
     intro atD e hle hs
     have hsub : facts.depth + 1 - atD = (facts.depth - atD) + 1 := by omega
     rw [hsub, shiftSimple_succ (facts.depth - atD) hs]
-    exact evalExpr_shiftSimple m.sem.ops (m.toEquivState s) (m.toEquivState s) env (push env w) 1
-      (fun _ => rfl) (shiftSimple (facts.depth - atD) e) (isSimple_shiftSimple _ hs)
+    exact evalExpr_shiftSimple m.sem.ops _ _ env (push env w) 1 (fun _ => rfl) _ (isSimple_shiftSimple _ hs)
   have hshiftList : ∀ (atD : Nat) (kes : List (Expr d FullVar)), atD ≤ facts.depth → kes.all isSimple = true →
       (kes.map (shiftSimple (facts.depth + 1 - atD))).map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) (push env w)) =
       (kes.map (shiftSimple (facts.depth - atD))).map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) := by
     intro atD kes hle hall
     rw [List.map_map, List.map_map]
-    apply List.map_congr_left
-    intro e he
-    exact hshift atD e hle (List.all_eq_true.mp hall e he)
+    exact List.map_congr_left fun e he => hshift atD e hle (List.all_eq_true.mp hall e he)
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro bd msid hm
-    rcases hml bd msid hm with ⟨hlt, hmem⟩
-    dsimp only
-    have hidx : facts.depth + 1 - 1 - bd = (facts.depth - 1 - bd) + 1 := by omega
-    refine ⟨by omega, ?_⟩
-    rw [hidx]; exact hmem
-  · intro bd tf ta hm
-    rcases hmt bd tf ta hm with ⟨hlt, htag⟩
-    dsimp only
-    have hidx : facts.depth + 1 - 1 - bd = (facts.depth - 1 - bd) + 1 := by omega
-    refine ⟨by omega, ?_⟩
-    rw [hidx]; exact htag
-  · intro atD msid tf ta kfs kes hm
-    rcases hka atD msid tf ta kfs kes hm with ⟨hle, hbody⟩
-    dsimp only
-    refine ⟨by omega, fun hall => ?_⟩
-    rw [hshiftList atD kes hle hall]
-    exact hbody hall
-  · intro atD osIdx kes hm
-    rcases hos atD osIdx kes hm with ⟨hle, hbody⟩
-    dsimp only
-    refine ⟨by omega, fun hall => ?_⟩
-    rw [hshiftList atD kes hle hall]
-    exact hbody hall
-  · intro atD fe fa hm
-    rcases hna atD fe fa hm with ⟨hle, hbody⟩
-    dsimp only
-    refine ⟨by omega, fun hs => ?_⟩
-    rw [hshift atD fe hle hs]
-    exact hbody hs
-  · intro atD mid kes hm
-    rcases hdom atD mid kes hm with ⟨hle, hbody⟩
-    dsimp only
-    refine ⟨by omega, fun hall => ?_⟩
-    rw [hshiftList atD kes hle hall]
-    exact hbody hall
+  · intro bd msid hm; rcases hml bd msid hm with ⟨hlt, hmem⟩; dsimp only
+    exact ⟨by omega, by have h : facts.depth + 1 - 1 - bd = (facts.depth - 1 - bd) + 1 := (by omega); rw [h]; exact hmem⟩
+  · intro bd tf ta hm; rcases hmt bd tf ta hm with ⟨hlt, htag⟩; dsimp only
+    exact ⟨by omega, by have h : facts.depth + 1 - 1 - bd = (facts.depth - 1 - bd) + 1 := (by omega); rw [h]; exact htag⟩
+  · intro atD msid tf ta kfs kes hm; rcases hka atD msid tf ta kfs kes hm with ⟨hle, hbody⟩; dsimp only
+    exact ⟨by omega, fun hall => by rw [hshiftList atD kes hle hall]; exact hbody hall⟩
+  · intro atD osIdx kes hm; rcases hos atD osIdx kes hm with ⟨hle, hbody⟩; dsimp only
+    exact ⟨by omega, fun hall => by rw [hshiftList atD kes hle hall]; exact hbody hall⟩
+  · intro atD fe fa hm; rcases hna atD fe fa hm with ⟨hle, hbody⟩; dsimp only
+    exact ⟨by omega, fun hs => by rw [hshift atD fe hle hs]; exact hbody hs⟩
+  · intro atD mid kes hm; rcases hdom atD mid kes hm with ⟨hle, hbody⟩; dsimp only
+    exact ⟨by omega, fun hall => by rw [hshiftList atD kes hle hall]; exact hbody hall⟩
 
 private theorem zip_mem_eq_of_map_eq {α β : Type} :
     ∀ {xs : List α} {ys : List β} {f : α → Val sizes A} {g : β → Val sizes A},
       xs.map f = ys.map g → ∀ {x y}, (x, y) ∈ xs.zip ys → f x = g y
   | [], _, _, _, _, _, _, hm => by simp at hm
   | _, [], _, _, _, _, _, hm => by simp at hm
-  | a :: xs, b :: ys, f, g, hmap, x, y, hm => by
+  | _ :: _, _ :: _, _, _, hmap, _, _, hm => by
     simp only [List.map_cons, List.cons.injEq] at hmap
     simp only [List.zip_cons_cons, List.mem_cons] at hm
     rcases hm with heq | htail
     · injection heq with hx hy; subst hx; subst hy; exact hmap.1
     · exact zip_mem_eq_of_map_eq hmap.2 htail
+
+private theorem checkChooseSiteValid_sound {s : m.RState} {env : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {site : KeyedChooseSite d FullVar MsgSetId}
+    (hv : m.valid s) (hf : m.factsHold s env facts)
+    (hvalid : checkChooseSiteValid m.ops.inv facts site = true)
+    (hcond : ∀ ce sa, site.condExpr = some (ce, sa) →
+      evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce ≠ Val.atom (m.sem.ops.atomVal sa)) :
+    ∀ m1 m2, Val.mem m1 (s.msgs site.msid) → m.sitePred s env site m1 →
+      Val.mem m2 (s.msgs site.msid) → m.sitePred s env site m2 →
+      Val.apply m1 (Val.atom (m.sem.ops.atomVal site.projField)) =
+        Val.apply m2 (Val.atom (m.sem.ops.atomVal site.projField)) := by
+  have hwf := m.opsValid
+  simp only [checkOpsValid, checkInvWellFormed, Bool.and_eq_true] at hwf
+  intro m1 m2 hm1 hp1 hm2 hp2
+  unfold checkChooseSiteValid at hvalid
+  cases hj : site.just with
+  | source srcIdx =>
+    rw [hj] at hvalid; dsimp only at hvalid
+    cases hsrc_at : m.ops.inv.sources[srcIdx]? with
+    | none => rw [hsrc_at] at hvalid; cases hvalid
+    | some src =>
+      rw [hsrc_at] at hvalid; dsimp only at hvalid
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hvalid
+      rcases hvalid with ⟨⟨⟨⟨⟨hmsid, htf⟩, hta⟩, hkfs⟩, hpf⟩, _⟩
+      unfold sitePred at hp1 hp2
+      rw [hmsid] at hm1 hm2; rw [htf, hta, hkfs] at hp1 hp2; rw [hpf]
+      exact hv.2.1 src (List.mem_of_getElem? hsrc_at) m1 m2 hm1 hm2 hp1.1 hp2.1 (hp1.2.1.trans hp2.2.1.symm)
+  | derived drIdx =>
+    rw [hj] at hvalid; dsimp only at hvalid
+    cases hdr_at : m.ops.inv.derived[drIdx]? with
+    | none => rw [hdr_at] at hvalid; cases hvalid
+    | some dr =>
+      rw [hdr_at] at hvalid; dsimp only at hvalid
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hvalid
+      rcases hvalid with ⟨⟨⟨⟨⟨⟨hmsid, htf⟩, hta⟩, hkfs⟩, hpf⟩, _⟩, hactOk⟩
+      have hdr_mem := List.mem_of_getElem? hdr_at
+      have hlt : dr.sourceIdx < m.ops.inv.sources.length :=
+        of_decide_eq_true (List.all_eq_true.mp hwf.1.1.1.1.1.2.2 dr hdr_mem)
+      have hsrc_at := List.getElem?_eq_getElem hlt
+      have hact_of : ∀ msg, m.sitePred s env site msg → m.isActiveEntry msg dr.activeField dr.sentinelAtom := by
+        intro msg hpm
+        unfold isActiveEntry
+        cases haf : dr.activeField with
+        | none => trivial
+        | some af =>
+          cases hsa : dr.sentinelAtom with
+          | none => trivial
+          | some sa =>
+            rw [haf, hsa] at hactOk; simp only [Bool.or_eq_true] at hactOk
+            rcases hactOk with (hbyPred | hbyCond) | hbyFact
+            · cases hafn : site.activeFieldNeq with
+              | none => rw [hafn] at hbyPred; cases hbyPred
+              | some paf =>
+                rw [hafn] at hbyPred; simp only [Bool.and_eq_true, beq_iff_eq] at hbyPred
+                rcases paf with ⟨_, _⟩; rcases hbyPred with ⟨rfl, rfl⟩
+                have hne := hpm.2.2.1; rwa [hafn] at hne
+            · cases hce : site.condExpr with
+              | none => rw [hce] at hbyCond; cases hbyCond
+              | some pce =>
+                rcases pce with ⟨condE, condSa⟩
+                rw [hce] at hbyCond; simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hbyCond
+                rcases hbyCond with ⟨rfl, ⟨⟨_, ke⟩, hzip, rfl, heq⟩⟩
+                have heq' := exprEqSimple_sound heq; subst heq'
+                dsimp only
+                rw [zip_mem_eq_of_map_eq (f := getField m.sem.ops msg) (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) hpm.2.1 hzip]
+                exact hcond condE condSa hce
+            · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hbyFact
+              rcases hbyFact with ⟨⟨atD, fe, fsa⟩, hmem_na, ⟨rfl, hsimp⟩, ⟨⟨_, ke⟩, hzip, rfl, heq⟩⟩
+              have heq' := exprEqSimple_sound heq; subst heq'
+              dsimp only
+              rw [zip_mem_eq_of_map_eq (f := getField m.sem.ops msg) (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) hpm.2.1 hzip]
+              exact (hf.2.2.2.2.1 atD fe fsa hmem_na).2 hsimp
+      have ha1 := hact_of m1 hp1; have ha2 := hact_of m2 hp2
+      unfold sitePred at hp1 hp2
+      rw [hmsid] at hm1 hm2; rw [htf, hta, hkfs] at hp1 hp2; rw [hpf]
+      exact m.holdsDerived_uniformVal (hv.2.1 _ (List.getElem_mem hlt)) (hv.2.2.2.2 dr hdr_mem _ hsrc_at)
+        hm1 hm2 hp1.1 hp2.1 ha1 ha2 (hp1.2.1.trans hp2.2.1.symm)
 
 theorem evalChooseSite_equivariant (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
     (facts : StepFacts d FullVar MapId MsgSetId) (site : KeyedChooseSite d FullVar MsgSetId)
@@ -1816,308 +1737,139 @@ theorem evalChooseSite_equivariant (p : GroupPerm sizes) (s : m.RState) (env : E
     (hvalid : checkChooseSiteValid m.ops.inv facts site = true) :
     m.evalChooseSite (m.renameFD p s) (renameEnv p env) site =
       (m.evalChooseSite s env site).map (renameVal p) := by
-  have hwf := m.opsValid
-  simp only [checkOpsValid, checkInvWellFormed, Bool.and_eq_true] at hwf
-  have hagree : ∀ (hcond : ∀ ce sa, site.condExpr = some (ce, sa) →
-        evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce ≠ Val.atom (m.sem.ops.atomVal sa)),
-      ∀ m1 m2, Val.mem m1 (s.msgs site.msid) → m.sitePred s env site m1 →
-        Val.mem m2 (s.msgs site.msid) → m.sitePred s env site m2 →
-        Val.apply m1 (Val.atom (m.sem.ops.atomVal site.projField)) =
-          Val.apply m2 (Val.atom (m.sem.ops.atomVal site.projField)) := by
-    intro hcond m1 m2 hm1 hp1 hm2 hp2
-    unfold checkChooseSiteValid at hvalid
-    cases hj : site.just with
-    | source srcIdx =>
-      rw [hj] at hvalid; dsimp only at hvalid
-      cases hsrc_at : m.ops.inv.sources[srcIdx]? with
-      | none => rw [hsrc_at] at hvalid; cases hvalid
-      | some src =>
-        rw [hsrc_at] at hvalid; dsimp only at hvalid
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hvalid
-        rcases hvalid with ⟨⟨⟨⟨⟨hmsid, htf⟩, hta⟩, hkfs⟩, hpf⟩, _⟩
-        have hsrc_mem : src ∈ m.ops.inv.sources := List.mem_of_getElem? hsrc_at
-        have hs := hv.2.1 src hsrc_mem
-        unfold sitePred at hp1 hp2
-        rw [hmsid] at hm1 hm2
-        rw [htf, hta, hkfs] at hp1 hp2
-        rw [hpf]
-        exact hs m1 m2 hm1 hm2 hp1.1 hp2.1 (hp1.2.1.trans hp2.2.1.symm)
-    | derived drIdx =>
-      rw [hj] at hvalid; dsimp only at hvalid
-      cases hdr_at : m.ops.inv.derived[drIdx]? with
-      | none => rw [hdr_at] at hvalid; cases hvalid
-      | some dr =>
-        rw [hdr_at] at hvalid; dsimp only at hvalid
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hvalid
-        rcases hvalid with ⟨⟨⟨⟨⟨⟨hmsid, htf⟩, hta⟩, hkfs⟩, hpf⟩, _⟩, hactOk⟩
-        have hdr_mem : dr ∈ m.ops.inv.derived := List.mem_of_getElem? hdr_at
-        have hlt : dr.sourceIdx < m.ops.inv.sources.length :=
-          of_decide_eq_true (List.all_eq_true.mp hwf.1.1.1.1.1.2.2 dr hdr_mem)
-        have hsrc_at : m.ops.inv.sources[dr.sourceIdx]? = some (m.ops.inv.sources[dr.sourceIdx]'hlt) :=
-          List.getElem?_eq_getElem hlt
-        have hsrc_mem : m.ops.inv.sources[dr.sourceIdx]'hlt ∈ m.ops.inv.sources := List.getElem_mem hlt
-        have hs := hv.2.1 _ hsrc_mem
-        have hd := hv.2.2.2.2 dr hdr_mem _ hsrc_at
-        have hact_of : ∀ msg, m.sitePred s env site msg → m.isActiveEntry msg dr.activeField dr.sentinelAtom := by
-          intro msg hpm
-          unfold isActiveEntry
-          cases haf : dr.activeField with
-          | none => trivial
-          | some af =>
-            cases hsa : dr.sentinelAtom with
-            | none => trivial
-            | some sa =>
-              rw [haf, hsa] at hactOk
-              simp only [Bool.or_eq_true] at hactOk
-              rcases hactOk with (hbyPred | hbyCond) | hbyFact
-              · cases hafn : site.activeFieldNeq with
-                | none => rw [hafn] at hbyPred; cases hbyPred
-                | some paf =>
-                  rw [hafn] at hbyPred
-                  simp only [Bool.and_eq_true, beq_iff_eq] at hbyPred
-                  rcases paf with ⟨af', sa'⟩
-                  rcases hbyPred with ⟨rfl, rfl⟩
-                  have hne := hpm.2.2.1
-                  rw [hafn] at hne
-                  exact hne
-              · cases hce : site.condExpr with
-                | none => rw [hce] at hbyCond; cases hbyCond
-                | some pce =>
-                  rcases pce with ⟨condE, condSa⟩
-                  rw [hce] at hbyCond
-                  simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hbyCond
-                  rcases hbyCond with ⟨rfl, ⟨⟨kf, ke⟩, hzip, hkf, heq⟩⟩
-                  have heq' : condE = ke := exprEqSimple_sound heq
-                  subst hkf; subst heq'
-                  have hget := zip_mem_eq_of_map_eq (f := getField m.sem.ops msg)
-                    (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) hpm.2.1 hzip
-                  dsimp only
-                  rw [hget]
-                  exact hcond condE condSa hce
-              · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hbyFact
-                rcases hbyFact with ⟨⟨atD, fe, fsa⟩, hmem_na, ⟨rfl, hsimp⟩, ⟨⟨kf, ke⟩, hzip, hkf, heq⟩⟩
-                have heq' : shiftSimple (facts.depth - atD) fe = ke := exprEqSimple_sound heq
-                subst hkf; subst heq'
-                have hget := zip_mem_eq_of_map_eq (f := getField m.sem.ops msg)
-                  (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) hpm.2.1 hzip
-                dsimp only
-                rw [hget]
-                exact (hf.2.2.2.2.1 atD fe fsa hmem_na).2 hsimp
-        have ha1 := hact_of m1 hp1
-        have ha2 := hact_of m2 hp2
-        unfold sitePred at hp1 hp2
-        rw [hmsid] at hm1 hm2
-        rw [htf, hta, hkfs] at hp1 hp2
-        rw [hpf]
-        exact m.holdsDerived_uniformVal hs hd hm1 hm2 hp1.1 hp2.1 ha1 ha2 (hp1.2.1.trans hp2.2.1.symm)
   unfold evalChooseSite
   cases hce : site.condExpr with
   | none =>
-    change chooseKeyedProj m.sem.valRank (renameVal p (s.msgs site.msid))
-        (m.sitePred (m.renameFD p s) (renameEnv p env) site) (m.sem.ops.atomVal site.projField) = _
-    exact chooseKeyedProj_equivariant p m.sem.valRank (s.msgs site.msid)
-      (m.sitePred s env site) (m.sitePred (m.renameFD p s) (renameEnv p env) site)
-      (m.sem.ops.atomVal site.projField)
-      (fun msg => m.sitePred_rename p s env site msg)
-      (hagree (fun _ _ hc => by rw [hce] at hc; cases hc))
+    exact chooseKeyedProj_equivariant p m.sem.valRank (s.msgs site.msid) _ _ _
+      (m.sitePred_rename p s env site)
+      (m.checkChooseSiteValid_sound hv hf hvalid (fun _ _ hc => by rw [hce] at hc; cases hc))
   | some pce =>
     rcases pce with ⟨ce, sa⟩
     dsimp only
     rw [m.toEquivState_rename, evalExpr_equivariant, evalExpr_equivariant]
     have hiff : renameVal p (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce) =
         Val.atom (m.sem.ops.atomVal sa) ↔
-        evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce = Val.atom (m.sem.ops.atomVal sa) := by
-      constructor
-      · intro h; exact (renameVal_injective p).mp h
-      · intro h; rw [h]; rfl
+        evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce = Val.atom (m.sem.ops.atomVal sa) :=
+      ⟨fun h => (renameVal_injective p).mp h, fun h => by rw [h]; rfl⟩
     by_cases hc : evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce = Val.atom (m.sem.ops.atomVal sa)
-    · have hc' := hiff.mpr hc
-      rw [ite_eq_left_of_eq_true _ _ (eq_true hc'), ite_eq_left_of_eq_true _ _ (eq_true hc)]; rfl
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true (hiff.mpr hc)), ite_eq_left_of_eq_true _ _ (eq_true hc)]; rfl
     · have hc' : ¬ (renameVal p (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ce) =
           Val.atom (m.sem.ops.atomVal sa)) := fun h => hc (hiff.mp h)
       rw [ite_eq_right_of_eq_false _ _ (eq_false hc'), ite_eq_right_of_eq_false _ _ (eq_false hc)]
-      change chooseKeyedProj m.sem.valRank (renameVal p (s.msgs site.msid))
-          (m.sitePred (m.renameFD p s) (renameEnv p env) site) (m.sem.ops.atomVal site.projField) = _
-      exact chooseKeyedProj_equivariant p m.sem.valRank (s.msgs site.msid)
-        (m.sitePred s env site) (m.sitePred (m.renameFD p s) (renameEnv p env) site)
-        (m.sem.ops.atomVal site.projField)
-        (fun msg => m.sitePred_rename p s env site msg)
-        (hagree (fun ce' sa' h => by rw [hce] at h; injection h with heq; injection heq with h1 h2; subst h1; subst h2; exact hc))
+      exact chooseKeyedProj_equivariant p m.sem.valRank (s.msgs site.msid) _ _ _
+        (m.sitePred_rename p s env site)
+        (m.checkChooseSiteValid_sound hv hf hvalid
+          (fun _ _ h => by rw [hce] at h; injection h with heq; injection heq with h1 h2; subst h1; subst h2; exact hc))
 
--- Evaluate a list of StepItems producing either a witness-bound final env (`evalStepItems`)
--- or an empty-witness CHOOSE error (`stepItemsError`).
-def evalStepItems (s : m.RState) :
-    Env sizes A → List (StepItem d FullVar MapId MsgSetId) → Env sizes A → Prop
-  | env, [], envOut => envOut = env
-  | env, item :: rest, envOut =>
-    let sE := m.toEquivState s
-    match item with
-    | .bindSet sp => ∃ w, evalSetPred m.sem.ops sE sE env sp w ∧ evalStepItems s (push env w) rest envOut
-    | .bindMsg msid => ∃ w, Val.mem w (s.msgs msid) ∧ evalStepItems s (push env w) rest envOut
-    | .letExpr e => evalStepItems s (push env (evalExpr m.sem.ops sE sE env e)) rest envOut
-    | .guard f => evalForm m.sem.ops sE sE env f ∧ evalStepItems s env rest envOut
-    | .guardKeyAbsent msid tf ta kfs kes =>
-      (∀ msg, Val.mem msg (s.msgs msid) →
-        getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
-        getFields m.sem.ops msg kfs ≠ kes.map (evalExpr m.sem.ops sE sE env)) ∧
-      evalStepItems s env rest envOut
-    | .guardMsgTag lidx tf ta =>
-      getField m.sem.ops (env lidx) tf = Val.atom (m.sem.ops.atomVal ta) ∧
-      evalStepItems s env rest envOut
-    | .guardOneShot osIdx kes =>
-      (∀ os, m.ops.inv.oneShots[osIdx]? = some os →
-        ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
-          mapKeyToVals k = kes.map (evalExpr m.sem.ops sE sE env) ∧
-          m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) ∧
-      evalStepItems s env rest envOut
-    | .guardNeqAtom e a =>
-      evalExpr m.sem.ops sE sE env e ≠ Val.atom (m.sem.ops.atomVal a) ∧
-      evalStepItems s env rest envOut
-    | .guardInMapDom mid kes =>
-      (∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
-        mapKeyToVals k = kes.map (evalExpr m.sem.ops sE sE env)) ∧
-      evalStepItems s env rest envOut
-    | .choose site =>
-      match m.evalChooseSite s env site with
-      | none => False
-      | some v => evalStepItems s (push env v) rest envOut
-
-def stepItemsError (s : m.RState) :
+-- Evaluate a list of StepItems parameterized by completion (`onNil`) and empty-witness (`onChooseNone`).
+private def runStepItems (onNil : Env sizes A → Prop) (onChooseNone : Prop) (s : m.RState) :
     Env sizes A → List (StepItem d FullVar MapId MsgSetId) → Prop
-  | _, [] => False
+  | env, [] => onNil env
   | env, item :: rest =>
     let sE := m.toEquivState s
     match item with
-    | .bindSet sp => ∃ w, evalSetPred m.sem.ops sE sE env sp w ∧ stepItemsError s (push env w) rest
-    | .bindMsg msid => ∃ w, Val.mem w (s.msgs msid) ∧ stepItemsError s (push env w) rest
-    | .letExpr e => stepItemsError s (push env (evalExpr m.sem.ops sE sE env e)) rest
-    | .guard f => evalForm m.sem.ops sE sE env f ∧ stepItemsError s env rest
+    | .bindSet sp => ∃ w, evalSetPred m.sem.ops sE sE env sp w ∧ runStepItems onNil onChooseNone s (push env w) rest
+    | .bindMsg msid => ∃ w, Val.mem w (s.msgs msid) ∧ runStepItems onNil onChooseNone s (push env w) rest
+    | .letExpr e => runStepItems onNil onChooseNone s (push env (evalExpr m.sem.ops sE sE env e)) rest
+    | .guard f => evalForm m.sem.ops sE sE env f ∧ runStepItems onNil onChooseNone s env rest
     | .guardKeyAbsent msid tf ta kfs kes =>
       (∀ msg, Val.mem msg (s.msgs msid) →
         getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
         getFields m.sem.ops msg kfs ≠ kes.map (evalExpr m.sem.ops sE sE env)) ∧
-      stepItemsError s env rest
+      runStepItems onNil onChooseNone s env rest
     | .guardMsgTag lidx tf ta =>
       getField m.sem.ops (env lidx) tf = Val.atom (m.sem.ops.atomVal ta) ∧
-      stepItemsError s env rest
+      runStepItems onNil onChooseNone s env rest
     | .guardOneShot osIdx kes =>
       (∀ os, m.ops.inv.oneShots[osIdx]? = some os →
         ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
           mapKeyToVals k = kes.map (evalExpr m.sem.ops sE sE env) ∧
           m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) ∧
-      stepItemsError s env rest
+      runStepItems onNil onChooseNone s env rest
     | .guardNeqAtom e a =>
       evalExpr m.sem.ops sE sE env e ≠ Val.atom (m.sem.ops.atomVal a) ∧
-      stepItemsError s env rest
+      runStepItems onNil onChooseNone s env rest
     | .guardInMapDom mid kes =>
       (∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
         mapKeyToVals k = kes.map (evalExpr m.sem.ops sE sE env)) ∧
-      stepItemsError s env rest
+      runStepItems onNil onChooseNone s env rest
     | .choose site =>
       match m.evalChooseSite s env site with
-      | none => True
-      | some v => stepItemsError s (push env v) rest
+      | none => onChooseNone
+      | some v => runStepItems onNil onChooseNone s (push env v) rest
+
+def evalStepItems (s : m.RState) (env : Env sizes A) (items : List (StepItem d FullVar MapId MsgSetId))
+    (envOut : Env sizes A) : Prop :=
+  m.runStepItems (fun e => envOut = e) False s env items
+
+def stepItemsError (s : m.RState) (env : Env sizes A) (items : List (StepItem d FullVar MapId MsgSetId)) : Prop :=
+  m.runStepItems (fun _ => False) True s env items
 
 private theorem map_shiftSimple_zero {d : Nat} {V : Type} :
     ∀ {kes : List (Expr d V)}, kes.all isSimple = true → kes.map (shiftSimple 0) = kes
   | [], _ => rfl
-  | e :: rest, hall => by
+  | _ :: _, hall => by
     simp only [List.all_cons, Bool.and_eq_true] at hall
     simp only [List.map_cons, shiftSimple_zero hall.1, map_shiftSimple_zero hall.2]
 
-private theorem factsHold_bindMsg {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {msid : MsgSetId} {w : Val sizes A}
-    (hf : m.factsHold s env fIn) (hw : Val.mem w (s.msgs msid)) :
-    m.factsHold s (push env w)
-      { fIn with depth := fIn.depth + 1, msgLocals := (fIn.depth, msid) :: fIn.msgLocals } := by
-  have hf' := m.factsHold_push hf w
-  refine ⟨?_, hf'.2.1, hf'.2.2.1, hf'.2.2.2.1, hf'.2.2.2.2.1, hf'.2.2.2.2.2⟩
-  intro bd mid hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · injection heq with hbd hmid; subst hbd; subst hmid
-    refine ⟨by omega, ?_⟩
-    have h0 : fIn.depth + 1 - 1 - fIn.depth = 0 := by omega
-    rw [h0]; exact hw
-  · exact hf'.1 bd mid htail
+private theorem mem_cons_intro {α : Type} {x : α} {xs : List α} {P : α → Prop}
+    (hx : P x) (hxs : ∀ y ∈ xs, P y) : ∀ y ∈ x :: xs, P y :=
+  fun _ h => (List.mem_cons.mp h).elim (fun he => he ▸ hx) (hxs _)
 
-private theorem factsHold_guardKeyAbsent {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {msid : MsgSetId} {tf ta : Nat}
-    {kfs : List Nat} {kes : List (Expr d FullVar)}
-    (hf : m.factsHold s env fIn)
-    (h : ∀ msg, Val.mem msg (s.msgs msid) →
-      getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
-      getFields m.sem.ops msg kfs ≠ kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) :
-    m.factsHold s env { fIn with keyAbsents := (fIn.depth, msid, tf, ta, kfs, kes) :: fIn.keyAbsents } := by
-  refine ⟨hf.1, hf.2.1, ?_, hf.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
-  intro atD mid tf' ta' kfs' kes' hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · rcases heq with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-    refine ⟨Nat.le_refl _, fun hall => ?_⟩
-    rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h
-  · exact hf.2.2.1 atD mid tf' ta' kfs' kes' htail
-
-private theorem factsHold_guardMsgTag {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {lidx tf ta : Nat}
-    (hf : m.factsHold s env fIn) (hlt : lidx < fIn.depth)
-    (h : getField m.sem.ops (env lidx) tf = Val.atom (m.sem.ops.atomVal ta)) :
-    m.factsHold s env { fIn with msgTags := (fIn.depth - 1 - lidx, tf, ta) :: fIn.msgTags } := by
-  refine ⟨hf.1, ?_, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
-  intro bd tf' ta' hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · rcases heq with ⟨rfl, rfl, rfl⟩
-    refine ⟨by omega, ?_⟩
-    have hidx : fIn.depth - 1 - (fIn.depth - 1 - lidx) = lidx := by omega
-    rw [hidx]; exact h
-  · exact hf.2.1 bd tf' ta' htail
-
-private theorem factsHold_guardOneShot {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {osIdx : Nat} {kes : List (Expr d FullVar)}
-    (hf : m.factsHold s env fIn)
-    (h : ∀ os, m.ops.inv.oneShots[osIdx]? = some os →
-      ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
-        mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) ∧
-        m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) :
-    m.factsHold s env { fIn with oneShots := (fIn.depth, osIdx, kes) :: fIn.oneShots } := by
-  refine ⟨hf.1, hf.2.1, hf.2.2.1, ?_, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
-  intro atD oi kes' hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · rcases heq with ⟨rfl, rfl, rfl⟩
-    refine ⟨Nat.le_refl _, fun hall => ?_⟩
-    rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h
-  · exact hf.2.2.2.1 atD oi kes' htail
-
-private theorem factsHold_guardNeqAtom {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {e : Expr d FullVar} {a : Nat}
-    (hf : m.factsHold s env fIn)
-    (h : evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e ≠ Val.atom (m.sem.ops.atomVal a)) :
-    m.factsHold s env { fIn with neqAtoms := (fIn.depth, e, a) :: fIn.neqAtoms } := by
-  refine ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, ?_, hf.2.2.2.2.2⟩
-  intro atD fe fa hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · rcases heq with ⟨rfl, rfl, rfl⟩
-    refine ⟨Nat.le_refl _, fun hs => ?_⟩
-    rw [Nat.sub_self, shiftSimple_zero hs]; exact h
-  · exact hf.2.2.2.2.1 atD fe fa htail
-
-private theorem factsHold_guardInMapDom {s : m.RState} {env : Env sizes A}
-    {fIn : StepFacts d FullVar MapId MsgSetId} {mid : MapId} {kes : List (Expr d FullVar)}
-    (hf : m.factsHold s env fIn)
-    (h : ∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
-      mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) :
-    m.factsHold s env { fIn with inMapDoms := (fIn.depth, mid, kes) :: fIn.inMapDoms } := by
-  refine ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1, ?_⟩
-  intro atD mid' kes' hmem
-  dsimp only at hmem ⊢
-  rcases List.mem_cons.mp hmem with heq | htail
-  · rcases heq with ⟨rfl, rfl, rfl⟩
-    refine ⟨Nat.le_refl _, fun hall => ?_⟩
-    rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h
-  · exact hf.2.2.2.2.2 atD mid' kes' htail
+private theorem evalStepItems_factsHold_step {s : m.RState} {env : Env sizes A}
+    {fIn : StepFacts d FullVar MapId MsgSetId}
+    (hf : m.factsHold s env fIn) :
+    (∀ msid w, Val.mem w (s.msgs msid) →
+      m.factsHold s (push env w) { fIn with depth := fIn.depth + 1, msgLocals := (fIn.depth, msid) :: fIn.msgLocals }) ∧
+    (∀ msid tf ta kfs kes,
+      (∀ msg, Val.mem msg (s.msgs msid) → getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
+        getFields m.sem.ops msg kfs ≠ kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) →
+      m.factsHold s env { fIn with keyAbsents := (fIn.depth, msid, tf, ta, kfs, kes) :: fIn.keyAbsents }) ∧
+    (∀ lidx tf ta, lidx < fIn.depth →
+      getField m.sem.ops (env lidx) tf = Val.atom (m.sem.ops.atomVal ta) →
+      m.factsHold s env { fIn with msgTags := (fIn.depth - 1 - lidx, tf, ta) :: fIn.msgTags }) ∧
+    (∀ osIdx kes,
+      (∀ os, m.ops.inv.oneShots[osIdx]? = some os →
+        ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
+          mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) ∧
+          m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) →
+      m.factsHold s env { fIn with oneShots := (fIn.depth, osIdx, kes) :: fIn.oneShots }) ∧
+    (∀ e a, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e ≠ Val.atom (m.sem.ops.atomVal a) →
+      m.factsHold s env { fIn with neqAtoms := (fIn.depth, e, a) :: fIn.neqAtoms }) ∧
+    (∀ mid kes,
+      (∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
+        mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) →
+      m.factsHold s env { fIn with inMapDoms := (fIn.depth, mid, kes) :: fIn.inMapDoms }) := by
+  refine ⟨fun msid w hw => ?_, fun _ _ _ _ _ h => ?_, fun lidx _ _ hlt h => ?_, fun _ _ h => ?_, fun _ _ h => ?_, fun _ _ h => ?_⟩
+  · have hf' := m.factsHold_push hf w
+    exact ⟨fun bd mid hm => mem_cons_intro (P := fun p => p.1 < fIn.depth + 1 ∧ Val.mem (push env w (fIn.depth + 1 - 1 - p.1)) (s.msgs p.2))
+        ⟨by omega, by have h0 : fIn.depth + 1 - 1 - fIn.depth = 0 := (by omega); rw [h0]; exact hw⟩ (fun ⟨b, id⟩ => hf'.1 b id) (bd, mid) hm,
+      hf'.2.1, hf'.2.2.1, hf'.2.2.2.1, hf'.2.2.2.2.1, hf'.2.2.2.2.2⟩
+  · exact ⟨hf.1, hf.2.1, fun atD mid tf' ta' kfs' kes' hm => by
+        rcases List.mem_cons.mp hm with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ | ht
+        · exact ⟨Nat.le_refl _, fun hall => by rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h⟩
+        · exact hf.2.2.1 atD mid tf' ta' kfs' kes' ht,
+      hf.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
+  · exact ⟨hf.1, fun bd tf' ta' hm => by
+        dsimp only at hm ⊢
+        rcases List.mem_cons.mp hm with ⟨rfl, rfl, rfl⟩ | ht
+        · exact ⟨by omega, by have hi : fIn.depth - 1 - (fIn.depth - 1 - lidx) = lidx := (by omega); rw [hi]; exact h⟩
+        · exact hf.2.1 bd tf' ta' ht,
+      hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
+  · exact ⟨hf.1, hf.2.1, hf.2.2.1, fun atD oi kes' hm => by
+        rcases List.mem_cons.mp hm with ⟨rfl, rfl, rfl⟩ | ht
+        · exact ⟨Nat.le_refl _, fun hall => by rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h⟩
+        · exact hf.2.2.2.1 atD oi kes' ht,
+      hf.2.2.2.2.1, hf.2.2.2.2.2⟩
+  · exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, fun atD fe fa hm => by
+        rcases List.mem_cons.mp hm with ⟨rfl, rfl, rfl⟩ | ht
+        · exact ⟨Nat.le_refl _, fun hs => by rw [Nat.sub_self, shiftSimple_zero hs]; exact h⟩
+        · exact hf.2.2.2.2.1 atD fe fa ht,
+      hf.2.2.2.2.2⟩
+  · exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1, fun atD mid' kes' hm => by
+        rcases List.mem_cons.mp hm with ⟨rfl, rfl, rfl⟩ | ht
+        · exact ⟨Nat.le_refl _, fun hall => by rw [Nat.sub_self, map_shiftSimple_zero hall]; exact h⟩
+        · exact hf.2.2.2.2.2 atD mid' kes' ht⟩
 
 theorem evalStepItems_factsHold {s : m.RState} :
     ∀ {items : List (StepItem d FullVar MapId MsgSetId)} {env envOut : Env sizes A}
@@ -2126,272 +1878,117 @@ theorem evalStepItems_factsHold {s : m.RState} :
       checkStepItems m.ops.inv fIn items = some fOut →
       m.evalStepItems s env items envOut →
       m.factsHold s envOut fOut
-  | [], env, envOut, fIn, fOut, hf, hc, hev => by
-    simp only [checkStepItems, Option.some.injEq] at hc
-    subst hc
-    simp only [evalStepItems] at hev
-    subst hev
-    exact hf
-  | item :: rest, env, envOut, fIn, fOut, hf, hc, hev => by
+  | [], _, _, _, _, hf, hc, hev => by
+    simp only [checkStepItems, Option.some.injEq] at hc; subst hc
+    simp only [evalStepItems, runStepItems] at hev; subst hev; exact hf
+  | item :: _, env, _, _, _, hf, hc, hev => by
+    have hstep := m.evalStepItems_factsHold_step hf
     cases item with
-    | bindSet sp =>
-      rcases hev with ⟨w, _, hrest⟩
-      exact evalStepItems_factsHold (m.factsHold_push hf w) hc hrest
-    | bindMsg msid =>
-      rcases hev with ⟨w, hw, hrest⟩
-      exact evalStepItems_factsHold (m.factsHold_bindMsg hf hw) hc hrest
-    | letExpr e =>
-      exact evalStepItems_factsHold (m.factsHold_push hf _) hc hev
-    | guard f =>
+    | bindSet _ => rcases hev with ⟨w, _, hrest⟩; exact evalStepItems_factsHold (m.factsHold_push hf w) hc hrest
+    | bindMsg msid => rcases hev with ⟨w, hw, hrest⟩; exact evalStepItems_factsHold (hstep.1 msid w hw) hc hrest
+    | letExpr _ => exact evalStepItems_factsHold (m.factsHold_push hf _) hc hev
+    | guard _ => unfold checkStepItems at hc; dsimp only at hc; exact evalStepItems_factsHold hf hc hev.2
+    | guardKeyAbsent msid tf ta kfs kes => exact evalStepItems_factsHold (hstep.2.1 msid tf ta kfs kes hev.1) hc hev.2
+    | guardMsgTag lidx tf ta =>
       unfold checkStepItems at hc; dsimp only at hc
-      exact evalStepItems_factsHold hf hc hev.2
-    | guardKeyAbsent msid tf ta kfs kes =>
-      exact evalStepItems_factsHold (m.factsHold_guardKeyAbsent hf hev.1) hc hev.2
-    | guardMsgTag lidx tf ta =>
-      unfold checkStepItems at hc
-      dsimp only at hc
       split at hc
-      · rename_i hlt
-        exact evalStepItems_factsHold (m.factsHold_guardMsgTag hf hlt hev.1) hc hev.2
+      · rename_i hlt; exact evalStepItems_factsHold (hstep.2.2.1 lidx tf ta hlt hev.1) hc hev.2
       · cases hc
-    | guardOneShot osIdx kes =>
-      exact evalStepItems_factsHold (m.factsHold_guardOneShot hf hev.1) hc hev.2
-    | guardNeqAtom e a =>
-      exact evalStepItems_factsHold (m.factsHold_guardNeqAtom hf hev.1) hc hev.2
-    | guardInMapDom mid kes =>
-      exact evalStepItems_factsHold (m.factsHold_guardInMapDom hf hev.1) hc hev.2
+    | guardOneShot osIdx kes => exact evalStepItems_factsHold (hstep.2.2.2.1 osIdx kes hev.1) hc hev.2
+    | guardNeqAtom e a => exact evalStepItems_factsHold (hstep.2.2.2.2.1 e a hev.1) hc hev.2
+    | guardInMapDom mid kes => exact evalStepItems_factsHold (hstep.2.2.2.2.2 mid kes hev.1) hc hev.2
     | choose site =>
-      unfold checkStepItems at hc
-      dsimp only at hc
+      unfold checkStepItems at hc; dsimp only at hc
       split at hc
-      · simp only [evalStepItems] at hev
+      · simp only [evalStepItems, runStepItems] at hev
         cases hcs : m.evalChooseSite s env site with
         | none => rw [hcs] at hev; exact False.elim hev
-        | some v =>
-          rw [hcs] at hev
-          exact evalStepItems_factsHold (m.factsHold_push hf v) hc hev
+        | some v => rw [hcs] at hev; exact evalStepItems_factsHold (m.factsHold_push hf v) hc hev
       · cases hc
 
--- Helper: equivariance of guards inside StepItems.
-private theorem guardKeyAbsent_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
-    (msid : MsgSetId) (tf ta : Nat) (kfs : List Nat) (kes : List (Expr d FullVar)) :
-    (∀ msg, Val.mem msg (renameVal p (s.msgs msid)) →
-      getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
-      getFields m.sem.ops msg kfs ≠
-        kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env))) ↔
-    (∀ msg, Val.mem msg (s.msgs msid) →
-      getField m.sem.ops msg tf = Val.atom (m.sem.ops.atomVal ta) →
-      getFields m.sem.ops msg kfs ≠
-        kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) := by
-  have hmap : kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
-      (kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-    rw [m.toEquivState_rename, List.map_map]
-    exact List.map_congr_left (fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e)
-  rw [hmap]
-  constructor
-  · intro h msg hm ht hke
-    apply h (renameVal p msg) ((Val.mem_rename p msg _).mpr hm)
-    · rw [getField_rename, ht]; rfl
-    · rw [getFields_rename, hke]
-  · intro h msg hm ht hke
-    let msg0 := renameVal p.inverse msg
-    have hm0 : Val.mem msg0 (s.msgs msid) := by
-      have := (Val.mem_rename p msg0 (s.msgs msid)).mp; rw [renameVal_right] at this; exact this hm
-    have ht0 : getField m.sem.ops msg0 tf = Val.atom (m.sem.ops.atomVal ta) := by
-      apply (renameVal_injective p).mp; rw [← getField_rename, renameVal_right]; exact ht
-    have hk0 : getFields m.sem.ops msg0 kfs = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) := by
-      apply list_map_renameVal_inj p; rw [← getFields_rename, renameVal_right]; exact hke
-    exact h msg0 hm0 ht0 hk0
-
-private theorem guardInMapDom_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
-    (mid : MapId) (kes : List (Expr d FullVar)) :
-    (∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
-      mapKeyToVals k =
-        kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env))) ↔
-    (∃ k : MapKey sizes (m.ops.mapSchema mid).keyGroups,
-      mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) := by
-  have hmap : kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
-      (kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-    rw [m.toEquivState_rename, List.map_map]
-    exact List.map_congr_left (fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e)
-  rw [hmap]
-  constructor
-  · rintro ⟨k, hk⟩
-    refine ⟨renameMapKey p.inverse k, ?_⟩
-    apply list_map_renameVal_inj p
-    rw [← mapKeyToVals_rename, renameMapKey_right, hk]
-  · rintro ⟨k, hk⟩
-    exact ⟨renameMapKey p k, (mapKeyToVals_rename p k).trans (congrArg (List.map (renameVal p)) hk)⟩
-
-private theorem guardOneShot_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
-    (osIdx : Nat) (kes : List (Expr d FullVar)) :
-    (∀ os, m.ops.inv.oneShots[osIdx]? = some os →
-      ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
-        mapKeyToVals k =
-          kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) ∧
-        m.entryVal ((m.renameFD p s).maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) ↔
-    (∀ os, m.ops.inv.oneShots[osIdx]? = some os →
-      ∃ k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups,
-        mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) ∧
-        m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) := by
-  have hmap : kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
-      (kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-    rw [m.toEquivState_rename, List.map_map]
-    exact List.map_congr_left (fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e)
-  rw [hmap]
-  constructor
-  · intro h os hos
-    rcases h os hos with ⟨k, hk, hfr⟩
-    refine ⟨renameMapKey p.inverse k, ?_, ?_⟩
-    · apply list_map_renameVal_inj p; rw [← mapKeyToVals_rename, renameMapKey_right, hk]
-    · apply (renameVal_injective p).mp
-      rw [← m.entryVal_rename]; exact hfr
-  · intro h os hos
-    rcases h os hos with ⟨k, hk, hfr⟩
-    refine ⟨renameMapKey p k, (mapKeyToVals_rename p k).trans (congrArg (List.map (renameVal p)) hk), ?_⟩
-    change m.entryVal (renameVal p (s.maps os.mapId (renameMapKey p.inverse (renameMapKey p k)))) os.guardField = _
-    rw [renameMapKey_left, m.entryVal_rename, hfr]; rfl
-
-theorem evalStepItems_rename_imp (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
-    ∀ {items : List (StepItem d FullVar MapId MsgSetId)} {env envOut : Env sizes A}
-      {fIn fOut : StepFacts d FullVar MapId MsgSetId},
-      m.factsHold s env fIn →
-      checkStepItems m.ops.inv fIn items = some fOut →
-      m.evalStepItems s env items envOut →
-      m.evalStepItems (m.renameFD p s) (renameEnv p env) items (renameEnv p envOut)
-  | [], env, envOut, fIn, fOut, _, _, hev => by
-    simp only [evalStepItems] at hev ⊢
-    subst hev; rfl
-  | item :: rest, env, envOut, fIn, fOut, hf, hc, hev => by
-    cases item with
-    | bindSet sp =>
-      rcases hev with ⟨w, hw, hrest⟩
-      refine ⟨renameVal p w, ?_, ?_⟩
-      · rw [m.toEquivState_rename]
-        exact (evalSetPred_equivariant p m.sem.ops _ _ env sp w).mpr hw
-      · rw [← renameEnv_push]
-        exact evalStepItems_rename_imp p s hv (m.factsHold_push hf w) hc hrest
-    | bindMsg msid =>
-      rcases hev with ⟨w, hw, hrest⟩
-      refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw, ?_⟩
-      rw [← renameEnv_push]
-      exact evalStepItems_rename_imp p s hv (m.factsHold_bindMsg hf hw) hc hrest
-    | letExpr e =>
-      change m.evalStepItems (m.renameFD p s) (push (renameEnv p env)
-        (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env) e))
-        rest (renameEnv p envOut)
-      rw [m.toEquivState_rename, evalExpr_equivariant, ← renameEnv_push]
-      exact evalStepItems_rename_imp p s hv (m.factsHold_push hf _) hc hev
-    | guard f =>
-      refine ⟨?_, evalStepItems_rename_imp p s hv hf hc hev.2⟩
-      rw [m.toEquivState_rename]
-      exact (evalForm_equivariant p m.sem.ops _ _ env f).mpr hev.1
-    | guardKeyAbsent msid tf ta kfs kes =>
-      exact ⟨(m.guardKeyAbsent_rename p s env msid tf ta kfs kes).mpr hev.1,
-             evalStepItems_rename_imp p s hv (m.factsHold_guardKeyAbsent hf hev.1) hc hev.2⟩
-    | guardMsgTag lidx tf ta =>
-      unfold checkStepItems at hc
-      dsimp only at hc
-      split at hc
-      · rename_i hlt
-        refine ⟨?_, evalStepItems_rename_imp p s hv (m.factsHold_guardMsgTag hf hlt hev.1) hc hev.2⟩
-        change getField m.sem.ops (renameVal p (env lidx)) tf = Val.atom (m.sem.ops.atomVal ta)
-        rw [getField_rename, hev.1]; rfl
-      · cases hc
-    | guardOneShot osIdx kes =>
-      exact ⟨(m.guardOneShot_rename p s env osIdx kes).mpr hev.1,
-             evalStepItems_rename_imp p s hv (m.factsHold_guardOneShot hf hev.1) hc hev.2⟩
-    | guardNeqAtom e a =>
-      refine ⟨?_, evalStepItems_rename_imp p s hv (m.factsHold_guardNeqAtom hf hev.1) hc hev.2⟩
-      rw [m.toEquivState_rename, evalExpr_equivariant]
-      intro h; exact hev.1 ((renameVal_injective p).mp h)
-    | guardInMapDom mid kes =>
-      exact ⟨(m.guardInMapDom_rename p s env mid kes).mpr hev.1,
-             evalStepItems_rename_imp p s hv (m.factsHold_guardInMapDom hf hev.1) hc hev.2⟩
-    | choose site =>
-      unfold checkStepItems at hc
-      dsimp only at hc
-      split at hc
-      · rename_i hsiteOk
-        simp only [evalStepItems] at hev ⊢
-        rw [m.evalChooseSite_equivariant p s env fIn site hv hf hsiteOk]
-        cases hcs : m.evalChooseSite s env site with
-        | none => rw [hcs] at hev; exact False.elim hev
-        | some v =>
-          rw [hcs] at hev
-          simp only [Option.map_some]
-          rw [← renameEnv_push]
-          exact evalStepItems_rename_imp p s hv (m.factsHold_push hf v) hc hev
-      · cases hc
-
-theorem stepItemsError_rename_imp (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
+private theorem runStepItems_rename_imp (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s)
+    {onNil onNil' : Env sizes A → Prop} {onChooseNone : Prop}
+    (hNil : ∀ e, onNil e → onNil' (renameEnv p e)) :
     ∀ {items : List (StepItem d FullVar MapId MsgSetId)} {env : Env sizes A}
       {fIn fOut : StepFacts d FullVar MapId MsgSetId},
       m.factsHold s env fIn →
       checkStepItems m.ops.inv fIn items = some fOut →
-      m.stepItemsError s env items →
-      m.stepItemsError (m.renameFD p s) (renameEnv p env) items
-  | [], _, _, _, _, _, herr => False.elim herr
-  | item :: rest, env, fIn, fOut, hf, hc, herr => by
+      m.runStepItems onNil onChooseNone s env items →
+      m.runStepItems onNil' onChooseNone (m.renameFD p s) (renameEnv p env) items
+  | [], env, _, _, _, _, hev => hNil env hev
+  | item :: _, env, fIn, _, hf, hc, hev => by
+    have hstep := m.evalStepItems_factsHold_step hf
     cases item with
     | bindSet sp =>
-      rcases herr with ⟨w, hw, hrest⟩
-      refine ⟨renameVal p w, ?_, ?_⟩
-      · rw [m.toEquivState_rename]
-        exact (evalSetPred_equivariant p m.sem.ops _ _ env sp w).mpr hw
-      · rw [← renameEnv_push]
-        exact stepItemsError_rename_imp p s hv (m.factsHold_push hf w) hc hrest
+      rcases hev with ⟨w, hw, hrest⟩
+      refine ⟨renameVal p w, ?_, by rw [← renameEnv_push]; exact runStepItems_rename_imp p s hv hNil (m.factsHold_push hf w) hc hrest⟩
+      rw [m.toEquivState_rename]; exact (evalSetPred_equivariant p m.sem.ops _ _ env sp w).mpr hw
     | bindMsg msid =>
-      rcases herr with ⟨w, hw, hrest⟩
-      refine ⟨renameVal p w, (Val.mem_rename p w _).mpr hw, ?_⟩
-      rw [← renameEnv_push]
-      exact stepItemsError_rename_imp p s hv (m.factsHold_bindMsg hf hw) hc hrest
+      rcases hev with ⟨w, hw, hrest⟩
+      exact ⟨renameVal p w, (Val.mem_rename p w _).mpr hw,
+        by rw [← renameEnv_push]; exact runStepItems_rename_imp p s hv hNil (hstep.1 msid w hw) hc hrest⟩
     | letExpr e =>
-      change m.stepItemsError (m.renameFD p s) (push (renameEnv p env)
-        (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env) e)) rest
+      change m.runStepItems onNil' onChooseNone (m.renameFD p s) (push (renameEnv p env)
+        (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env) e)) _
       rw [m.toEquivState_rename, evalExpr_equivariant, ← renameEnv_push]
-      exact stepItemsError_rename_imp p s hv (m.factsHold_push hf _) hc herr
+      exact runStepItems_rename_imp p s hv hNil (m.factsHold_push hf _) hc hev
     | guard f =>
-      refine ⟨?_, stepItemsError_rename_imp p s hv hf hc herr.2⟩
-      rw [m.toEquivState_rename]
-      exact (evalForm_equivariant p m.sem.ops _ _ env f).mpr herr.1
+      exact ⟨by rw [m.toEquivState_rename]; exact (evalForm_equivariant p m.sem.ops _ _ env f).mpr hev.1,
+             runStepItems_rename_imp p s hv hNil hf hc hev.2⟩
     | guardKeyAbsent msid tf ta kfs kes =>
-      exact ⟨(m.guardKeyAbsent_rename p s env msid tf ta kfs kes).mpr herr.1,
-             stepItemsError_rename_imp p s hv (m.factsHold_guardKeyAbsent hf herr.1) hc herr.2⟩
+      refine ⟨fun msg hm ht hke => ?_, runStepItems_rename_imp p s hv hNil (hstep.2.1 msid tf ta kfs kes hev.1) hc hev.2⟩
+      rw [m.evalExpr_map_rename] at hke
+      exact hev.1 _ ((Val.mem_rename_inv p _ _).mpr hm) (getField_rename_inv_atom p m.sem.ops msg _ _ ht)
+        (list_map_renameVal_inj p (by rw [← getFields_rename, renameVal_right]; exact hke))
     | guardMsgTag lidx tf ta =>
-      unfold checkStepItems at hc
-      dsimp only at hc
+      unfold checkStepItems at hc; dsimp only at hc
       split at hc
       · rename_i hlt
-        refine ⟨?_, stepItemsError_rename_imp p s hv (m.factsHold_guardMsgTag hf hlt herr.1) hc herr.2⟩
-        change getField m.sem.ops (renameVal p (env lidx)) tf = Val.atom (m.sem.ops.atomVal ta)
-        rw [getField_rename, herr.1]; rfl
+        exact ⟨(getField_rename_atom_iff p m.sem.ops (env lidx) tf ta).mpr hev.1,
+               runStepItems_rename_imp p s hv hNil (hstep.2.2.1 lidx tf ta hlt hev.1) hc hev.2⟩
       · cases hc
     | guardOneShot osIdx kes =>
-      exact ⟨(m.guardOneShot_rename p s env osIdx kes).mpr herr.1,
-             stepItemsError_rename_imp p s hv (m.factsHold_guardOneShot hf herr.1) hc herr.2⟩
+      refine ⟨fun os hos => ?_, runStepItems_rename_imp p s hv hNil (hstep.2.2.2.1 osIdx kes hev.1) hc hev.2⟩
+      rcases hev.1 os hos with ⟨k, hk, hfr⟩
+      refine ⟨renameMapKey p k, by rw [m.evalExpr_map_rename, mapKeyToVals_rename, hk], ?_⟩
+      change m.entryVal (renameVal p (s.maps os.mapId (renameMapKey p.inverse (renameMapKey p k)))) os.guardField = _
+      rw [renameMapKey_left, m.entryVal_rename, hfr]; rfl
     | guardNeqAtom e a =>
-      refine ⟨?_, stepItemsError_rename_imp p s hv (m.factsHold_guardNeqAtom hf herr.1) hc herr.2⟩
+      refine ⟨?_, runStepItems_rename_imp p s hv hNil (hstep.2.2.2.2.1 e a hev.1) hc hev.2⟩
       rw [m.toEquivState_rename, evalExpr_equivariant]
-      intro h; exact herr.1 ((renameVal_injective p).mp h)
+      exact fun h => hev.1 ((renameVal_injective p).mp h)
     | guardInMapDom mid kes =>
-      exact ⟨(m.guardInMapDom_rename p s env mid kes).mpr herr.1,
-             stepItemsError_rename_imp p s hv (m.factsHold_guardInMapDom hf herr.1) hc herr.2⟩
+      refine ⟨?_, runStepItems_rename_imp p s hv hNil (hstep.2.2.2.2.2 mid kes hev.1) hc hev.2⟩
+      rcases hev.1 with ⟨k, hk⟩
+      exact ⟨renameMapKey p k, by rw [m.evalExpr_map_rename, mapKeyToVals_rename, hk]⟩
     | choose site =>
-      unfold checkStepItems at hc
-      dsimp only at hc
+      unfold checkStepItems at hc; dsimp only at hc
       split at hc
       · rename_i hsiteOk
-        simp only [stepItemsError] at herr ⊢
+        simp only [runStepItems] at hev ⊢
         rw [m.evalChooseSite_equivariant p s env fIn site hv hf hsiteOk]
         cases hcs : m.evalChooseSite s env site with
-        | none => trivial
+        | none => rw [hcs] at hev; exact hev
         | some v =>
-          rw [hcs] at herr
-          simp only [Option.map_some]
-          rw [← renameEnv_push]
-          exact stepItemsError_rename_imp p s hv (m.factsHold_push hf v) hc herr
+          rw [hcs] at hev; simp only [Option.map_some]; rw [← renameEnv_push]
+          exact runStepItems_rename_imp p s hv hNil (m.factsHold_push hf v) hc hev
       · cases hc
+
+theorem evalStepItems_rename_imp (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s)
+    {items : List (StepItem d FullVar MapId MsgSetId)} {env envOut : Env sizes A}
+    {fIn fOut : StepFacts d FullVar MapId MsgSetId}
+    (hf : m.factsHold s env fIn) (hc : checkStepItems m.ops.inv fIn items = some fOut)
+    (hev : m.evalStepItems s env items envOut) :
+    m.evalStepItems (m.renameFD p s) (renameEnv p env) items (renameEnv p envOut) :=
+  m.runStepItems_rename_imp p s hv (fun _ h => h ▸ rfl) hf hc hev
+
+theorem stepItemsError_rename_imp (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s)
+    {items : List (StepItem d FullVar MapId MsgSetId)} {env : Env sizes A}
+    {fIn fOut : StepFacts d FullVar MapId MsgSetId}
+    (hf : m.factsHold s env fIn) (hc : checkStepItems m.ops.inv fIn items = some fOut)
+    (herr : m.stepItemsError s env items) :
+    m.stepItemsError (m.renameFD p s) (renameEnv p env) items :=
+  m.runStepItems_rename_imp p s hv (fun _ h => h) hf hc herr
 
 /-! ### Section 11: Map/Msg Step Semantics, Inductive Invariant Proofs & Equivariance -/
 
@@ -2464,58 +2061,50 @@ def rawConcrete : System m.RState where
   safe s :=
     m.evalObs s m.ops.observation ∧ ∀ b, ¬ m.branchHasError b s
 
+private abbrev evalFieldPairs (s : m.RState) (env : Env sizes A) (fs : List (Nat × Expr d FullVar)) :
+    List (Nat × Val sizes A) :=
+  fs.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e))
+
+private theorem evalFieldPairs_fst (s : m.RState) (env : Env sizes A) (fs : List (Nat × Expr d FullVar)) :
+    (m.evalFieldPairs s env fs).map Prod.fst = fs.map Prod.fst := by
+  rw [List.map_map]; rfl
+
 theorem initial_valid (s : m.RState) (hi : m.rawConcrete.initial s) : m.valid s := by
   rcases hi with ⟨ib, ws, _, _, hmi, hmsgs⟩
   have hv := m.opsValid
   simp only [checkOpsValid, Bool.and_eq_true] at hv
   have hib := List.all_eq_true.mp hv.1.1.1.1.2 ib (m.completeIB ib)
-  refine ⟨fun msid => by rw [hmsgs msid]; exact Val.isSet_set [], ?_, ?_, ?_, ?_⟩
-  · intro src _ m1 _ hm1
-    rw [hmsgs src.msid, Val.mem_set_iff] at hm1; cases hm1
-  · intro os _ src _ _ _ msg hm
-    rw [hmsgs src.msid, Val.mem_set_iff] at hm; cases hm
-  · intro pm hpm src _
-    have hpmOk := List.all_eq_true.mp hib pm hpm
-    have hinit := hmi pm.mapId
-    unfold evalMapInit at hinit
-    cases hm : (m.ops.initBranch ib).mapInits pm.mapId with
-    | expr _ => rw [hm] at hpmOk; cases hpmOk
-    | constRec fields =>
-      rw [hm] at hpmOk hinit
-      simp only [Bool.and_eq_true, beq_iff_eq] at hpmOk
-      rcases hpmOk with ⟨⟨hnd, hfids⟩, hlu⟩
-      have hnd' : (fields.map Prod.fst).Nodup := listNodupNat_sound hnd
-      cases hl : lookupFieldExpr fields pm.activeField with
-      | none => rw [hl] at hlu; cases hlu
-      | some ae =>
-        rw [hl] at hlu
-        cases ae with
-        | atom a =>
-          simp only [beq_iff_eq] at hlu
-          subst hlu
-          have hmem_af : (pm.activeField, Expr.atom pm.sentinelAtom) ∈ fields := lookupFieldExpr_mem hl
-          refine ⟨fun k => ?_, fun k hne => ?_⟩
-          · rw [hinit k]
-            let ps := fields.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s)
-              (pushList (pushList emptyEnv ws) (mapKeyToVals k)) e))
-            have hps_fst : ps.map Prod.fst = fields.map Prod.fst := by
-              rw [List.map_map]; rfl
-            have hhr := hasRecordFields_recLit m.sem.ops m.sem.atomVal_inj ps (hps_fst ▸ hnd')
-            rw [hps_fst, hfids] at hhr
-            simpa only [ps, List.map_map, Function.comp_def] using hhr
-          · exfalso; apply hne
-            rw [hinit k]
-            let ps := fields.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s)
-              (pushList (pushList emptyEnv ws) (mapKeyToVals k)) e))
-            have hps_fst : ps.map Prod.fst = fields.map Prod.fst := by
-              rw [List.map_map]; rfl
-            have hmem_ps : (pm.activeField, Val.atom (m.sem.ops.atomVal pm.sentinelAtom)) ∈ ps :=
-              List.mem_map.mpr ⟨(pm.activeField, Expr.atom pm.sentinelAtom), hmem_af, rfl⟩
-            have hg := getField_recLit m.sem.ops m.sem.atomVal_inj ps (hps_fst ▸ hnd') hmem_ps
-            simpa only [ps, List.map_map, Function.comp_def] using hg
-        | _ => cases hlu
-  · intro dr _ src _ msg hm
-    rw [hmsgs dr.msid, Val.mem_set_iff] at hm; cases hm
+  refine ⟨fun msid => (by rw [hmsgs msid]; exact Val.isSet_set []),
+    fun src _ _ _ hm => (by rw [hmsgs src.msid, Val.mem_set_iff] at hm; cases hm),
+    fun _ _ src _ _ _ _ hm => (by rw [hmsgs src.msid, Val.mem_set_iff] at hm; cases hm),
+    ?_,
+    fun dr _ _ _ _ hm => (by rw [hmsgs dr.msid, Val.mem_set_iff] at hm; cases hm)⟩
+  intro pm hpm src _
+  have hpmOk := List.all_eq_true.mp hib pm hpm
+  have hinit := hmi pm.mapId
+  unfold evalMapInit at hinit
+  cases hm : (m.ops.initBranch ib).mapInits pm.mapId with
+  | expr _ => rw [hm] at hpmOk; cases hpmOk
+  | constRec fields =>
+    rw [hm] at hpmOk hinit
+    simp only [Bool.and_eq_true, beq_iff_eq] at hpmOk
+    rcases hpmOk with ⟨⟨hnd, hfids⟩, hlu⟩
+    have hnd' : (fields.map Prod.fst).Nodup := listNodupNat_sound hnd
+    have hmem_af : (pm.activeField, Expr.atom pm.sentinelAtom) ∈ fields :=
+      lookupFieldExpr_mem (lookupFieldExpr_atom_eq_true hlu)
+    refine ⟨fun k => ?_, fun k hne => ?_⟩
+    · rw [hinit k]
+      have hhr := hasRecordFields_recLit m.sem.ops m.sem.atomVal_inj
+        (m.evalFieldPairs s (pushList (pushList emptyEnv ws) (mapKeyToVals k)) fields)
+        (m.evalFieldPairs_fst .. ▸ hnd')
+      rw [m.evalFieldPairs_fst, hfids] at hhr
+      simpa only [evalFieldPairs, List.map_map, Function.comp_def] using hhr
+    · exfalso; apply hne; rw [hinit k]
+      have hmem_ps : (pm.activeField, Val.atom (m.sem.ops.atomVal pm.sentinelAtom)) ∈
+          m.evalFieldPairs s (pushList (pushList emptyEnv ws) (mapKeyToVals k)) fields :=
+        List.mem_map.mpr ⟨(pm.activeField, Expr.atom pm.sentinelAtom), hmem_af, rfl⟩
+      simpa only [evalFieldPairs, List.map_map, Function.comp_def] using
+        getField_recLit m.sem.ops m.sem.atomVal_inj _ (m.evalFieldPairs_fst .. ▸ hnd') hmem_ps
 
 -- Helper lemmas for `next_valid`.
 private theorem mem_evalMsgAdds_iff {s : m.RState} {env : Env sizes A} {msid : MsgSetId}
@@ -2527,20 +2116,8 @@ private theorem mem_evalMsgAdds_iff {s : m.RState} {env : Env sizes A} {msid : M
   | some r =>
     unfold evalMsgAdds
     rw [Val.mem_cup_iff hset (Val.isSet_set _), Val.mem_set_iff, List.mem_singleton]
-    constructor
-    · rintro (h | rfl)
-      · exact Or.inl h
-      · exact Or.inr ⟨r, rfl, rfl⟩
-    · rintro (h | ⟨r', hr', rfl⟩)
-      · exact Or.inl h
-      · injection hr' with hr; subst hr; exact Or.inr rfl
-
-private theorem isSet_evalMsgAdds {s : m.RState} {env : Env sizes A} {msid : MsgSetId}
-    {recOpt : Option (RecAdd d FullVar)} (hset : Val.isSet (s.msgs msid)) :
-    Val.isSet (m.evalMsgAdds s env msid recOpt) := by
-  cases recOpt with
-  | none => exact hset
-  | some _ => exact Val.isSet_cup hset (Val.isSet_set _)
+    exact ⟨fun | Or.inl h => Or.inl h | Or.inr h => Or.inr ⟨r, rfl, h⟩,
+           fun | Or.inl h => Or.inl h | Or.inr ⟨_, hr', h⟩ => Or.inr (Option.some.inj hr' ▸ h)⟩
 
 private theorem recAdd_getField {s : m.RState} {env : Env sizes A} {rec : RecAdd d FullVar}
     (hnd : listNodupNat (rec.fields.map Prod.fst) = true) {fid : Nat} {e : Expr d FullVar}
@@ -2548,94 +2125,71 @@ private theorem recAdd_getField {s : m.RState} {env : Env sizes A} {rec : RecAdd
     getField m.sem.ops (m.evalRecAddVal s env rec) fid =
       evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e := by
   unfold evalRecAddVal
-  let ps := rec.fields.map (fun (f, ex) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ex))
-  have hfst : ps.map Prod.fst = rec.fields.map Prod.fst := by rw [List.map_map]; rfl
-  have hmem : (fid, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e) ∈ ps :=
+  have hmem : (fid, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e) ∈ m.evalFieldPairs s env rec.fields :=
     List.mem_map.mpr ⟨(fid, e), lookupFieldExpr_mem hlu, rfl⟩
-  have hg := getField_recLit m.sem.ops m.sem.atomVal_inj ps (hfst ▸ listNodupNat_sound hnd) hmem
-  simpa only [ps, List.map_map, Function.comp_def] using hg
+  simpa only [evalFieldPairs, List.map_map, Function.comp_def] using
+    getField_recLit m.sem.ops m.sem.atomVal_inj _ (m.evalFieldPairs_fst .. ▸ listNodupNat_sound hnd) hmem
+
+private theorem recAdd_tag_ne_false {s : m.RState} {env : Env sizes A} {rec : RecAdd d FullVar}
+    (hnd : listNodupNat (rec.fields.map Prod.fst) = true) {fid a b : Nat}
+    (hlu : lookupFieldExpr rec.fields fid = some (.atom a)) (hne : a ≠ b)
+    (htag : getField m.sem.ops (m.evalRecAddVal s env rec) fid = Val.atom (m.sem.ops.atomVal b)) : False := by
+  rw [m.recAdd_getField hnd hlu] at htag
+  exact hne (m.sem.atomVal_inj a b (Val.atom_inj htag))
 
 private theorem recAdd_getFields {s : m.RState} {env : Env sizes A} {rec : RecAdd d FullVar}
-    (hnd : listNodupNat (rec.fields.map Prod.fst) = true) :
-    ∀ {fids : List Nat} {es : List (Expr d FullVar)},
-      collectFieldExprs rec.fields fids = some es →
-      getFields m.sem.ops (m.evalRecAddVal s env rec) fids =
-        es.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)
-  | [], es, h => by
-    simp only [collectFieldExprs, List.mapM_nil, pure, Option.some.injEq] at h
-    subst h; rfl
-  | f :: fs, es, h => by
-    simp only [collectFieldExprs, List.mapM_cons, bind, Option.bind] at h
-    cases hl : lookupFieldExpr rec.fields f with
-    | none => rw [hl] at h; cases h
-    | some e =>
-      rw [hl] at h
-      cases hr : fs.mapM (lookupFieldExpr rec.fields) with
-      | none => rw [hr] at h; cases h
-      | some rest =>
-        rw [hr] at h
-        injection h with hes
-        subst hes
-        simp only [getFields, List.map_cons]
-        exact congr (congrArg List.cons (m.recAdd_getField hnd hl)) (recAdd_getFields hnd hr)
+    (hnd : listNodupNat (rec.fields.map Prod.fst) = true) {fids : List Nat} {es : List (Expr d FullVar)}
+    (h : collectFieldExprs rec.fields fids = some es) :
+    getFields m.sem.ops (m.evalRecAddVal s env rec) fids =
+      es.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) :=
+  (list_mapM_option_map (lookupFieldExpr rec.fields)
+    (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)
+    (getField m.sem.ops (m.evalRecAddVal s env rec))
+    (fun _ _ hl => (m.recAdd_getField hnd hl).symm) h).symm
 
 private theorem evalKeySlotExpr_eval {s : m.RState} {env : Env sizes A}
-    {wkes : List (Expr d FullVar)} :
-    ∀ {ks : List KeySlotSpec} {out : List (Expr d FullVar)},
-      ks.mapM (evalKeySlotExpr wkes) = some out →
-      out.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) =
-        ks.map (m.evalKeySlot (wkes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)))
-  | [], out, h => by
-    simp only [List.mapM_nil, pure, Option.some.injEq] at h; subst h; rfl
-  | k :: ks, out, h => by
-    simp only [List.mapM_cons, bind, Option.bind] at h
-    cases hk : evalKeySlotExpr wkes k with
-    | none => rw [hk] at h; cases h
-    | some e =>
-      rw [hk] at h
-      cases hr : ks.mapM (evalKeySlotExpr wkes) with
-      | none => rw [hr] at h; cases h
-      | some rest =>
-        rw [hr] at h; injection h with hout; subst hout
-        simp only [List.map_cons]
-        refine congr (congrArg List.cons ?_) (evalKeySlotExpr_eval hr)
-        cases k with
-        | constAtom a =>
-          simp only [evalKeySlotExpr, Option.some.injEq] at hk; subst hk; rfl
-        | mapKey i =>
-          simp only [evalKeySlotExpr] at hk
-          simp only [evalKeySlot, List.getD_eq_getElem?_getD, List.getElem?_map, hk, Option.map_some, Option.getD_some]
+    {wkes : List (Expr d FullVar)} {ks : List KeySlotSpec} {out : List (Expr d FullVar)}
+    (h : ks.mapM (evalKeySlotExpr wkes) = some out) :
+    out.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) =
+      ks.map (m.evalKeySlot (wkes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env))) :=
+  list_mapM_option_map (evalKeySlotExpr wkes)
+    (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)
+    (m.evalKeySlot (wkes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)))
+    (fun k e hk => by
+      cases k with
+      | constAtom _ => simp only [evalKeySlotExpr, Option.some.injEq] at hk; subst hk; rfl
+      | mapKey _ =>
+        simp only [evalKeySlotExpr] at hk
+        simp only [evalKeySlot, List.getD_eq_getElem?_getD, List.getElem?_map, hk, Option.map_some, Option.getD_some])
+    h
+
+private theorem eval_mapVar_field {s : m.RState} {env : Env sizes A} {mid : MapId}
+    {kes : List (Expr d FullVar)} {k : MapKey sizes (m.ops.mapSchema mid).keyGroups}
+    (hk : mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) (fid : Nat) :
+    evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env
+      (.fnApp (applyChainExpr (.var (m.ops.mapVar mid)) kes) (.atom fid)) =
+      getField m.sem.ops (s.maps mid k) fid := by
+  simp only [evalExpr, evalExpr_applyChainExpr, m.toEquivState_mapVar, ← hk, buildNestedMap_apply]; rfl
 
 private theorem evalMapKeyBindingExpr_eval {s : m.RState} {env : Env sizes A}
     {mid : MapId} {kes : List (Expr d FullVar)} {k : MapKey sizes (m.ops.mapSchema mid).keyGroups}
-    (hk : mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)) :
-    ∀ {bs : List MapKeyBinding} {out : List (Expr d FullVar)},
-      bs.mapM (evalMapKeyBindingExpr (m.ops.mapVar mid) kes) = some out →
-      out.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) =
-        bs.map (m.evalMapKeyBinding (mapKeyToVals k) (s.maps mid k))
-  | [], out, h => by
-    simp only [List.mapM_nil, pure, Option.some.injEq] at h; subst h; rfl
-  | b :: bs, out, h => by
-    simp only [List.mapM_cons, bind, Option.bind] at h
-    cases hb : evalMapKeyBindingExpr (m.ops.mapVar mid) kes b with
-    | none => rw [hb] at h; cases h
-    | some e =>
-      rw [hb] at h
-      cases hr : bs.mapM (evalMapKeyBindingExpr (m.ops.mapVar mid) kes) with
-      | none => rw [hr] at h; cases h
-      | some rest =>
-        rw [hr] at h; injection h with hout; subst hout
-        simp only [List.map_cons]
-        refine congr (congrArg List.cons ?_) (evalMapKeyBindingExpr_eval hk hr)
-        cases b with
-        | mapKey i =>
-          simp only [evalMapKeyBindingExpr] at hb
-          simp only [evalMapKeyBinding, hk, List.getD_eq_getElem?_getD, List.getElem?_map, hb, Option.map_some, Option.getD_some]
-        | entryField fid =>
-          simp only [evalMapKeyBindingExpr, Option.some.injEq] at hb
-          subst hb
-          simp only [evalExpr, evalExpr_applyChainExpr, m.toEquivState_mapVar, ← hk, buildNestedMap_apply]
-          rfl
+    (hk : mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env))
+    {bs : List MapKeyBinding} {out : List (Expr d FullVar)}
+    (h : bs.mapM (evalMapKeyBindingExpr (m.ops.mapVar mid) kes) = some out) :
+    out.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env) =
+      bs.map (m.evalMapKeyBinding (mapKeyToVals k) (s.maps mid k)) :=
+  list_mapM_option_map (evalMapKeyBindingExpr (m.ops.mapVar mid) kes)
+    (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)
+    (m.evalMapKeyBinding (mapKeyToVals k) (s.maps mid k))
+    (fun b e hb => by
+      cases b with
+      | mapKey _ =>
+        simp only [evalMapKeyBindingExpr] at hb
+        simp only [evalMapKeyBinding, hk, List.getD_eq_getElem?_getD, List.getElem?_map, hb, Option.map_some, Option.getD_some]
+      | entryField fid =>
+        simp only [evalMapKeyBindingExpr, Option.some.injEq] at hb; subst hb
+        exact m.eval_mapVar_field hk fid)
+    h
 
 private theorem checkNonFreshWrite_sound {s t : m.RState} {env : Env sizes A}
     {os : OneShotSpec MapId} {ms : MapStep d FullVar} {wkes : List (Expr d FullVar)}
@@ -2649,27 +2203,20 @@ private theorem checkNonFreshWrite_sound {s t : m.RState} {env : Env sizes A}
   cases hgf : os.guardField with
   | none =>
     cases ms with
-    | keep => rw [hgf] at hcheck; cases hcheck
-    | updateFields _ _ _ => rw [hgf] at hcheck; cases hcheck
     | setEntry kes valE =>
       cases valE with
       | atom a =>
         rw [hgf] at hcheck; dsimp only at hcheck
         split at hcheck
-        · rename_i hne
-          injection hcheck with hw; subst hw
-          rcases hstep with ⟨k, hk, hup⟩
+        · rename_i hne; injection hcheck with hw; subst hw; rcases hstep with ⟨k, hk, hup⟩
           refine ⟨k, hk, ?_, fun k' hne' => by simp only [hup k', hne', ↓reduceIte]⟩
           simp only [entryVal, hgf, hup k, ↓reduceIte, evalExpr]
-          intro he
-          have : a = os.freshAtom := m.sem.atomVal_inj a os.freshAtom (Val.atom_inj he)
-          simp only [bne_iff_ne] at hne; exact hne this
+          exact fun he => by simp only [bne_iff_ne] at hne; exact hne (m.sem.atomVal_inj a os.freshAtom (Val.atom_inj he))
         · cases hcheck
       | _ => rw [hgf] at hcheck; dsimp only at hcheck; cases hcheck
+    | _ => rw [hgf] at hcheck; cases hcheck
   | some gf =>
     cases ms with
-    | keep => rw [hgf] at hcheck; cases hcheck
-    | setEntry _ _ => rw [hgf] at hcheck; simp only at hcheck; cases hcheck
     | updateFields kes us pj =>
       rw [hgf] at hcheck; dsimp only at hcheck
       split at hcheck
@@ -2681,101 +2228,28 @@ private theorem checkNonFreshWrite_sound {s t : m.RState} {env : Env sizes A}
           | atom a =>
             rw [hlu] at hcheck; dsimp only at hcheck
             split at hcheck
-            · rename_i hne
-              injection hcheck with hw; subst hw
-              rcases hstep with ⟨k, hk, hup⟩
+            · rename_i hne; injection hcheck with hw; subst hw; rcases hstep with ⟨k, hk, hup⟩
               refine ⟨k, hk, ?_, fun k' hne' => by simp only [hup k', hne', ↓reduceIte]⟩
               simp only [entryVal, hgf, hup k, ↓reduceIte]
-              intro he
-              have hval_ne : ∀ r : Val sizes A,
-                  getField m.sem.ops (applyFieldUpdates m.sem.ops r
-                    (us.map (fun (f, ex) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ex)))) gf ≠
-                    Val.atom (m.sem.ops.atomVal os.freshAtom) := by
-                intro r
-                have hnd' := listNodupNat_sound hnd
-                have hmem : (gf, Val.atom (m.sem.ops.atomVal a)) ∈
-                    us.map (fun (f, ex) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ex)) :=
-                  List.mem_map.mpr ⟨(gf, Expr.atom a), lookupFieldExpr_mem hlu, rfl⟩
-                have haux : ∀ (r0 : Val sizes A) (l : List (Nat × Val sizes A)),
-                    (l.map Prod.fst).Nodup → (gf, Val.atom (m.sem.ops.atomVal a)) ∈ l →
-                    getField m.sem.ops (applyFieldUpdates m.sem.ops r0 l) gf ≠ Val.atom (m.sem.ops.atomVal os.freshAtom) := by
-                  intro r0 l
-                  induction l generalizing r0 with
-                  | nil => intro _ hm; cases hm
-                  | cons hd tl ih =>
-                    rcases hd with ⟨f0, v0⟩
-                    intro hnd_l hm_l
-                    rw [List.map_cons, List.nodup_cons] at hnd_l
-                    simp only [applyFieldUpdates]
-                    rcases List.mem_cons.mp hm_l with heq | htl
-                    · injection heq with hf0 hv0; subst hf0; subst hv0
-                      have hkeep : ∀ (r1 : Val sizes A) (tl' : List (Nat × Val sizes A)),
-                          gf ∉ tl'.map Prod.fst →
-                          (∀ w, Val.mapsTo r1 (Val.atom (m.sem.ops.atomVal gf)) w → w = Val.atom (m.sem.ops.atomVal a)) →
-                          ∀ w, Val.mapsTo (applyFieldUpdates m.sem.ops r1 tl') (Val.atom (m.sem.ops.atomVal gf)) w →
-                            w = Val.atom (m.sem.ops.atomVal a) := by
-                        intro r1 tl'
-                        induction tl' generalizing r1 with
-                        | nil => intro _ h w hw; exact h w hw
-                        | cons p1 rest ih1 =>
-                          rcases p1 with ⟨f1, v1⟩
-                          intro hnm h
-                          simp only [List.map_cons, List.mem_cons, not_or] at hnm
-                          apply ih1 _ hnm.2
-                          intro w hw
-                          have hne_at : Val.atom (sizes := sizes) (m.sem.ops.atomVal gf) ≠ Val.atom (m.sem.ops.atomVal f1) :=
-                            fun hx => hnm.1 (m.sem.atomVal_inj gf f1 (Val.atom_inj hx))
-                          by_cases hfn1 : Val.isFn r1
-                          · rcases (Val.mapsTo_update_iff hfn1 _ _ _ _).mp hw with ⟨he1, _, _⟩ | ⟨_, hm1⟩
-                            · exact absurd he1 hne_at
-                            · exact h w hm1
-                          · exfalso
-                            have herr : Val.update r1 (Val.atom (m.sem.ops.atomVal f1)) v1 = Val.err := by
-                              induction r1 using Quotient.ind with
-                              | _ rr =>
-                                cases rr with
-                                | fn _ => exact False.elim (hfn1 rfl)
-                                | seq _ => exact False.elim (hfn1 rfl)
-                                | _ => rfl
-                            rw [herr] at hw; exact hw
-                      have hstep1 : ∀ w, Val.mapsTo (Val.update r0 (Val.atom (m.sem.ops.atomVal gf)) (Val.atom (m.sem.ops.atomVal a)))
-                          (Val.atom (m.sem.ops.atomVal gf)) w → w = Val.atom (m.sem.ops.atomVal a) := by
-                        intro w hw
-                        by_cases hfn0 : Val.isFn r0
-                        · rcases (Val.mapsTo_update_iff hfn0 _ _ _ _).mp hw with ⟨_, rfl, _⟩ | ⟨hne0, _⟩
-                          · rfl
-                          · exact absurd rfl hne0
-                        · exfalso
-                          have herr : Val.update r0 (Val.atom (m.sem.ops.atomVal gf)) (Val.atom (m.sem.ops.atomVal a)) = Val.err := by
-                            induction r0 using Quotient.ind with
-                            | _ rr =>
-                              cases rr with
-                              | fn _ => exact False.elim (hfn0 rfl)
-                              | seq _ => exact False.elim (hfn0 rfl)
-                              | _ => rfl
-                          rw [herr] at hw; exact hw
-                      have hall := hkeep _ tl hnd_l.1 hstep1
-                      intro hbad
-                      unfold getField Val.apply Val.fnLookup at hbad
-                      split at hbad
-                      · rename_i hex
-                        simp only [Option.getD_some] at hbad
-                        have heq_a := hall _ (Classical.choose_spec hex).1
-                        rw [heq_a] at hbad
-                        have : a = os.freshAtom := m.sem.atomVal_inj a os.freshAtom (Val.atom_inj hbad)
-                        simp only [bne_iff_ne] at hne; exact hne this
-                      · simp only [Option.getD_none] at hbad
-                        have hq : ValEq (K := Key sizes) (A := A) .err (.atom (m.sem.ops.atomVal os.freshAtom)) := Quotient.exact hbad
-                        have hd : rawDepth (.err : RawVal (Key sizes) A) < 1 := Nat.zero_lt_one
-                        exact (ValEq_iff_aux (n := 1) hd).mp hq
-                    · exact ih _ hnd_l.2 htl
-                have hfst_map : (us.map (fun (f, ex) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ex))).map Prod.fst =
-                    us.map Prod.fst := by rw [List.map_map]; rfl
-                exact haux r _ (hfst_map ▸ hnd') hmem
-              exact hval_ne (s.maps os.mapId k) he
+              exact applyFieldUpdates_getField_mem_ne_atom m.sem.ops m.sem.atomVal_inj
+                (by simp only [bne_iff_ne] at hne; exact hne) (s.maps os.mapId k) (m.evalFieldPairs s env us)
+                (m.evalFieldPairs_fst .. ▸ listNodupNat_sound hnd)
+                (List.mem_map.mpr ⟨(gf, Expr.atom a), lookupFieldExpr_mem hlu, rfl⟩)
             · cases hcheck
           | _ => rw [hlu] at hcheck; dsimp only at hcheck; cases hcheck
       · cases hcheck
+    | _ => rw [hgf] at hcheck; simp only at hcheck; cases hcheck
+
+private theorem entryVal_fresh_of_nonFreshWrite {s t : m.RState} {env : Env sizes A}
+    {os : OneShotSpec MapId} {ms : MapStep d FullVar} {wkes : List (Expr d FullVar)}
+    (hnf : checkNonFreshWrite os ms = some wkes) (hstep : m.evalMapStep s t env os.mapId ms)
+    (k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups)
+    (hfresh : m.entryVal (t.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom)) :
+    m.entryVal (s.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom) := by
+  rcases m.checkNonFreshWrite_sound hnf hstep with ⟨k0, _, hne0, hoth⟩
+  by_cases heqk : k = k0
+  · subst heqk; exact absurd hfresh hne0
+  · rwa [hoth k heqk] at hfresh
 
 private theorem checkOneShotMapStepPreserved_sound {s t : m.RState} {env : Env sizes A}
     {os : OneShotSpec MapId} {ms : MapStep d FullVar}
@@ -2787,781 +2261,455 @@ private theorem checkOneShotMapStepPreserved_sound {s t : m.RState} {env : Env s
   unfold checkOneShotMapStepPreserved at hcheck
   cases hgf : os.guardField with
   | none =>
-    rw [hgf] at hfresh
     cases ms with
-    | keep => rw [hstep] at hfresh; exact hfresh
+    | keep => rw [hgf] at hfresh; rw [hstep] at hfresh; exact hfresh
     | setEntry kes valE =>
       cases valE with
       | atom a =>
         rw [hgf] at hcheck; dsimp only at hcheck
-        have hne : a ≠ os.freshAtom := by simp only [bne_iff_ne] at hcheck; exact hcheck
-        rcases hstep with ⟨k0, _, hup⟩
-        have hk := hup k
-        by_cases heqk : k = k0
-        · subst heqk
-          rw [hk] at hfresh
-          simp only [entryVal, ↓reduceIte, evalExpr] at hfresh
-          exact absurd (m.sem.atomVal_inj a os.freshAtom (Val.atom_inj hfresh)) hne
-        · simp only [hk, heqk, ↓reduceIte] at hfresh; exact hfresh
+        rw [← hgf]
+        exact m.entryVal_fresh_of_nonFreshWrite (wkes := kes)
+          (by unfold checkNonFreshWrite; simp only [hgf, hcheck, ↓reduceIte]) hstep k hfresh
       | _ => rw [hgf] at hcheck; try dsimp only at hcheck; cases hcheck
     | updateFields _ _ _ => rw [hgf] at hcheck; try dsimp only at hcheck; cases hcheck
   | some gf =>
-    rw [hgf] at hfresh
     cases ms with
-    | keep => rw [hstep] at hfresh; exact hfresh
+    | keep => rw [hgf] at hfresh; rw [hstep] at hfresh; exact hfresh
     | setEntry _ _ => rw [hgf] at hcheck; simp only at hcheck; cases hcheck
     | updateFields kes us pj =>
-      rw [hgf] at hcheck; dsimp only at hcheck
-      simp only [Bool.and_eq_true] at hcheck
+      rw [hgf] at hcheck; dsimp only at hcheck; simp only [Bool.and_eq_true] at hcheck
       rcases hcheck with ⟨hnd, hluOk⟩
       cases hlu : lookupFieldExpr us gf with
       | none =>
+        rw [hgf] at hfresh
         rcases hstep with ⟨k0, _, hup⟩
-        have hk := hup k
         by_cases heqk : k = k0
-        · subst heqk
-          simp only [entryVal, hk, ↓reduceIte] at hfresh ⊢
-          have hnm : gf ∉ us.map Prod.fst := by
-            intro hm
-            rcases List.mem_map.mp hm with ⟨⟨f0, e0⟩, hm0, hf0⟩
-            dsimp only at hf0; subst hf0
-            have hfind : ∃ p, us.find? (fun kv => kv.1 == f0) = some p := by
-              cases hf : us.find? (fun kv => kv.1 == f0) with
-              | some p => exact ⟨p, rfl⟩
-              | none =>
-                exfalso
-                have hall := List.find?_eq_none.mp hf (f0, e0) hm0
-                simp only [beq_self_eq_true, not_true_eq_false] at hall
-            rcases hfind with ⟨p, hp⟩
-            unfold lookupFieldExpr at hlu; rw [hp] at hlu; cases hlu
-          have hkeep_ne : ∀ (r0 : Val sizes A) (l : List (Nat × Val sizes A)),
-              gf ∉ l.map Prod.fst →
-              getField m.sem.ops (applyFieldUpdates m.sem.ops r0 l) gf = Val.atom (m.sem.ops.atomVal os.freshAtom) →
-              getField m.sem.ops r0 gf = Val.atom (m.sem.ops.atomVal os.freshAtom) := by
-            intro r0 l
-            induction l generalizing r0 with
-            | nil => intro _ h; exact h
-            | cons p1 tl ih =>
-              rcases p1 with ⟨f1, v1⟩
-              intro hnm1 h
-              simp only [List.map_cons, List.mem_cons, not_or] at hnm1
-              have hstep1 := ih _ hnm1.2 h
-              by_cases hfn0 : Val.isFn r0
-              · rwa [getField_update_ne m.sem.ops m.sem.atomVal_inj hfn0 hnm1.1] at hstep1
-              · exfalso
-                have herr : Val.update r0 (Val.atom (m.sem.ops.atomVal f1)) v1 = Val.err := by
-                  induction r0 using Quotient.ind with
-                  | _ rr =>
-                    cases rr with
-                    | fn _ => exact False.elim (hfn0 rfl)
-                    | seq _ => exact False.elim (hfn0 rfl)
-                    | _ => rfl
-                rw [herr] at hstep1
-                have herr2 : getField m.sem.ops (Val.err (sizes := sizes) (A := A)) gf = Val.err := by
-                  unfold getField Val.apply Val.fnLookup
-                  split
-                  · rename_i hex; exfalso; exact (Classical.choose_spec hex).1
-                  · rfl
-                rw [herr2] at hstep1
-                have hq : ValEq (K := Key sizes) (A := A) .err (.atom (m.sem.ops.atomVal os.freshAtom)) := Quotient.exact hstep1
-                have hd : rawDepth (.err : RawVal (Key sizes) A) < 1 := Nat.zero_lt_one
-                exact (ValEq_iff_aux (n := 1) hd).mp hq
-          have hfst_map : (us.map (fun (f, ex) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env ex))).map Prod.fst =
-              us.map Prod.fst := by rw [List.map_map]; rfl
-          exact hkeep_ne (s.maps os.mapId k) _ (hfst_map ▸ hnm) hfresh
-        · simp only [hk, heqk, ↓reduceIte] at hfresh; exact hfresh
+        · subst heqk; simp only [entryVal, hup k, ↓reduceIte] at hfresh ⊢
+          exact applyFieldUpdates_getField_not_mem_eq_atom m.sem.ops m.sem.atomVal_inj (s.maps os.mapId k)
+            (m.evalFieldPairs s env us) (m.evalFieldPairs_fst .. ▸ not_mem_of_lookupFieldExpr_none hlu) hfresh
+        · simp only [hup k, heqk, ↓reduceIte] at hfresh; exact hfresh
       | some e =>
         cases e with
         | atom a =>
           rw [hlu] at hluOk; dsimp only at hluOk
-          have hnf : checkNonFreshWrite os (.updateFields kes us pj) = some kes := by
-            unfold checkNonFreshWrite
-            simp only [hgf, hnd, ↓reduceIte, hlu, hluOk]
-          rcases m.checkNonFreshWrite_sound hnf hstep with ⟨k0, _, hne0, hoth⟩
-          rw [hgf] at hne0
-          by_cases heqk : k = k0
-          · subst heqk; exact absurd hfresh hne0
-          · rw [hoth k heqk] at hfresh; exact hfresh
+          rw [← hgf]
+          exact m.entryVal_fresh_of_nonFreshWrite (wkes := kes)
+            (by unfold checkNonFreshWrite; simp only [hgf, hnd, ↓reduceIte, hlu, hluOk]) hstep k hfresh
         | _ => rw [hlu] at hluOk; dsimp only at hluOk; cases hluOk
 
-private theorem next_valid_source {b : StepB} {s t : m.RState} {envOut : Env sizes A}
-    {facts : StepFacts d FullVar MapId MsgSetId}
-    (hv : m.valid s)
-    (hfacts : m.factsHold s envOut facts)
-    (hmsgsOk : m.allMsgs.all (fun msid =>
-      match (m.ops.stepBranch b).msgAdds msid with
-      | none => true
-      | some r => checkRecAdd m.ops.mapVar m.ops.inv facts (m.ops.stepBranch b).mapSteps msid r) = true)
-    (hmsgSteps : ∀ msid, t.msgs msid = m.evalMsgAdds s envOut msid ((m.ops.stepBranch b).msgAdds msid)) :
-    ∀ src ∈ m.ops.inv.sources, m.holdsSource t src := by
-  intro src hsrc_mem m1 m2 hm1 hm2 ht1 ht2 hk12
-  rw [hmsgSteps src.msid, m.mem_evalMsgAdds_iff (hv.1 src.msid)] at hm1 hm2
-  have hsrcIdx : ∃ idx, idx < m.ops.inv.sources.length ∧ m.ops.inv.sources[idx]? = some src := by
-    rcases List.getElem_of_mem hsrc_mem with ⟨idx, hlt, heq⟩
-    exact ⟨idx, hlt, by rw [List.getElem?_eq_getElem hlt, heq]⟩
-  rcases hsrcIdx with ⟨srcIdx, hsrcLt, hsrcAt⟩
-  have hrec_absent : ∀ r, (m.ops.stepBranch b).msgAdds src.msid = some r →
-      getField m.sem.ops (m.evalRecAddVal s envOut r) src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) →
-      ∀ old, Val.mem old (s.msgs src.msid) →
-        getField m.sem.ops old src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) →
-        getFields m.sem.ops old src.keyFields ≠ getFields m.sem.ops (m.evalRecAddVal s envOut r) src.keyFields := by
-    intro r hr hrtag old hold hotag
-    have hmsOk := List.all_eq_true.mp hmsgsOk src.msid (m.completeMsgs src.msid)
-    rw [hr] at hmsOk
-    have hrOk := hmsOk
-    unfold checkRecAdd at hrOk
-    simp only [Bool.and_eq_true, beq_iff_eq] at hrOk
-    rcases hrOk with ⟨⟨⟨⟨⟨hnd, hlenSrc⟩, _⟩, hsrcAll⟩, _⟩, _⟩
-    have hltJ : srcIdx < r.srcJusts.length := hlenSrc ▸ hsrcLt
-    have hzipMem : (srcIdx, (src, r.srcJusts[srcIdx]'hltJ)) ∈
-        (List.range m.ops.inv.sources.length).zip (m.ops.inv.sources.zip r.srcJusts) := by
-      rw [List.mem_iff_getElem]
-      refine ⟨srcIdx, by simp only [List.length_zip, List.length_range]; omega, ?_⟩
-      have hsrcEq : m.ops.inv.sources[srcIdx]'hsrcLt = src := by
-        have := List.getElem?_eq_getElem hsrcLt; rw [hsrcAt] at this; exact Option.some.inj this.symm
-      simp [hsrcEq]
-    have hjOk := List.all_eq_true.mp hsrcAll _ hzipMem
-    unfold checkSourceRecAdd at hjOk
-    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hjOk
-    cases hjj : r.srcJusts[srcIdx]'hltJ with
-    | diffTag =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases hlu : lookupFieldExpr r.fields src.tagField with
-      | none => rw [hlu] at hjOk; cases hjOk
-      | some te =>
-        rw [hlu] at hjOk; try dsimp only at hjOk
-        cases te with
-        | atom t =>
-          simp only [bne_iff_ne] at hjOk
-          have htg := m.recAdd_getField (s := s) (env := envOut) hnd hlu
-          rw [htg] at hrtag
-          exact absurd (m.sem.atomVal_inj t src.tagAtom (Val.atom_inj hrtag)) hjOk
-        | _ => cases hjOk
-    | byKeyAbsent =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases hlu : lookupFieldExpr r.fields src.tagField with
-      | none => rw [hlu] at hjOk; cases hjOk
-      | some te =>
-        cases hck : collectFieldExprs r.fields src.keyFields with
-        | none => rw [hlu, hck] at hjOk; simp only at hjOk; cases te <;> cases hjOk
-        | some rkes =>
-          rw [hlu, hck] at hjOk; try dsimp only at hjOk
-          cases te with
-          | atom t =>
-            simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true, decide_eq_true_eq] at hjOk
-            rcases hjOk with ⟨_, ⟨⟨atD, mid', tf', ta', kfs', kes'⟩, hkaMem, ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hsimp⟩, heq⟩⟩⟩
-            have heq' := listExprEqSimple_sound heq
-            rw [m.recAdd_getFields hnd hck, ← heq']
-            exact (hfacts.2.2.1 atD src.msid src.tagField src.tagAtom src.keyFields kes' hkaMem).2 hsimp old hold hotag
-          | _ => cases hjOk
-    | byOneShot osIdx =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases hosAt : m.ops.inv.oneShots[osIdx]? with
-      | none => rw [hosAt] at hjOk; try dsimp only at hjOk; cases hjOk
-      | some os =>
-        cases hlu : lookupFieldExpr r.fields src.tagField with
-        | none => rw [hosAt, hlu] at hjOk; simp only at hjOk; cases hjOk
-        | some te =>
-          cases hck : collectFieldExprs r.fields src.keyFields with
-          | none => rw [hosAt, hlu, hck] at hjOk; simp only at hjOk; cases te <;> cases hjOk
-          | some rkes =>
-            rw [hosAt, hlu, hck] at hjOk; try dsimp only at hjOk
-            cases te with
-            | atom t =>
-              simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hjOk
-              rcases hjOk with ⟨⟨hsi, _⟩, ⟨⟨atD, oi, kes'⟩, hosMem, hpair⟩⟩
-              simp only [Bool.and_eq_true, beq_iff_eq] at hpair
-              rcases hpair with ⟨⟨rfl, hsimp⟩, hmatch⟩
-              cases hkm : os.keyMatch.mapM (evalKeySlotExpr (kes'.map (shiftSimple (facts.depth - atD)))) with
-              | none => rw [hkm] at hmatch; cases hmatch
-              | some expected =>
-                rw [hkm] at hmatch
-                have heq' := listExprEqSimple_sound hmatch
-                rcases (hfacts.2.2.2.1 atD oi kes' hosMem).2 hsimp os hosAt with ⟨k, hk, hfresh⟩
-                have hosInv := hv.2.2.1 os (List.mem_of_getElem? hosAt) src (hsi ▸ hsrcAt)
-                have hkey_eq : getFields m.sem.ops (m.evalRecAddVal s envOut r) src.keyFields =
-                    os.keyMatch.map (m.evalKeySlot (mapKeyToVals k)) := by
-                  rw [m.recAdd_getFields hnd hck, ← heq', m.evalKeySlotExpr_eval hkm, ← hk]
-                rw [hkey_eq]
-                exact hosInv k hfresh old hold hotag
-            | _ => cases hjOk
-  rcases hm1 with h1 | ⟨r1, hr1, rfl⟩ <;> rcases hm2 with h2 | ⟨r2, hr2, rfl⟩
-  · exact hv.2.1 src hsrc_mem m1 m2 h1 h2 ht1 ht2 hk12
-  · exact absurd hk12 (hrec_absent r2 hr2 ht2 m1 h1 ht1)
-  · exact absurd hk12.symm (hrec_absent r1 hr1 ht1 m2 h2 ht2)
-  · rw [hr1] at hr2; injection hr2 with hrr; subst hrr; rfl
+private theorem checkSourceRecAdd_sound {s : m.RState} {envOut : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {srcIdx : Nat} {src : SourceSpec MsgSetId}
+    {r : RecAdd d FullVar} {j : SourceAddJust}
+    (hv : m.valid s) (hfacts : m.factsHold s envOut facts)
+    (hsrcAt : m.ops.inv.sources[srcIdx]? = some src)
+    (hnd : listNodupNat (r.fields.map Prod.fst) = true)
+    (hjOk : checkSourceRecAdd m.ops.inv facts src.msid srcIdx src r j = true)
+    (hrtag : getField m.sem.ops (m.evalRecAddVal s envOut r) src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom)) :
+    ∀ old, Val.mem old (s.msgs src.msid) →
+      getField m.sem.ops old src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) →
+      getFields m.sem.ops old src.keyFields ≠ getFields m.sem.ops (m.evalRecAddVal s envOut r) src.keyFields := by
+  intro old hold hotag
+  unfold checkSourceRecAdd at hjOk
+  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hjOk
+  cases j with
+  | diffTag =>
+    rcases lookupFieldExpr_atom_bne_true hjOk with ⟨_, hlu, hne⟩
+    exact False.elim (m.recAdd_tag_ne_false hnd hlu hne hrtag)
+  | byKeyAbsent =>
+    cases hlu : lookupFieldExpr r.fields src.tagField <;> rw [hlu] at hjOk
+    · cases hjOk
+    · rename_i te; cases te <;> try cases hjOk
+      cases hck : collectFieldExprs r.fields src.keyFields <;> rw [hck] at hjOk
+      · cases hjOk
+      · simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true, decide_eq_true_eq] at hjOk
+        rcases hjOk with ⟨_, ⟨⟨atD, _, _, _, _, kes'⟩, hkaMem, ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hsimp⟩, heq⟩⟩⟩
+        rw [m.recAdd_getFields hnd hck, ← listExprEqSimple_sound heq]
+        exact (hfacts.2.2.1 atD src.msid src.tagField src.tagAtom src.keyFields kes' hkaMem).2 hsimp old hold hotag
+  | byOneShot osIdx =>
+    dsimp only at hjOk
+    cases hosAt : m.ops.inv.oneShots[osIdx]? <;> rw [hosAt] at hjOk
+    · cases hjOk
+    · rename_i os
+      cases hlu : lookupFieldExpr r.fields src.tagField <;> rw [hlu] at hjOk
+      · cases hjOk
+      · rename_i te; cases te <;> try cases hjOk
+        cases hck : collectFieldExprs r.fields src.keyFields <;> rw [hck] at hjOk
+        · cases hjOk
+        · simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hjOk
+          rcases hjOk with ⟨⟨hsi, _⟩, ⟨⟨atD, oi, kes'⟩, hosMem, ⟨rfl, hsimp⟩, hmatch⟩⟩
+          cases hkm : os.keyMatch.mapM (evalKeySlotExpr (kes'.map (shiftSimple (facts.depth - atD)))) <;> rw [hkm] at hmatch
+          · cases hmatch
+          · rcases (hfacts.2.2.2.1 atD oi kes' hosMem).2 hsimp os hosAt with ⟨k, hk, hfresh⟩
+            rw [m.recAdd_getFields hnd hck, ← listExprEqSimple_sound hmatch, m.evalKeySlotExpr_eval hkm, ← hk]
+            exact hv.2.2.1 os (List.mem_of_getElem? hosAt) src (hsi ▸ hsrcAt) k hfresh old hold hotag
 
-private theorem next_valid_oneShot {b : StepB} {s t : m.RState} {envOut : Env sizes A}
-    {facts : StepFacts d FullVar MapId MsgSetId}
-    (hv : m.valid s)
-    (hosWfAll : m.ops.inv.oneShots.all (fun os =>
-      os.sourceIdx < m.ops.inv.sources.length &&
-      (List.range (m.ops.mapSchema os.mapId).keyGroups.length).all (fun i =>
-        os.keyMatch.any (fun ks => match ks with | .mapKey j => j == i | .constAtom _ => false))) = true)
+private theorem checkOneShotRecAdd_sound {s t : m.RState} {envOut : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {os : OneShotSpec MapId} {src : SourceSpec MsgSetId}
+    {mapSteps : MapId → MapStep d FullVar} {r : RecAdd d FullVar}
+    (hosWf : (List.range (m.ops.mapSchema os.mapId).keyGroups.length).all (fun i =>
+      os.keyMatch.any (fun ks => match ks with | .mapKey j => j == i | .constAtom _ => false)) = true)
     (hfacts : m.factsHold s envOut facts)
-    (hosStepOk : m.ops.inv.oneShots.all (fun os =>
-      checkOneShotMapStepPreserved os ((m.ops.stepBranch b).mapSteps os.mapId)) = true)
-    (hmsgsOk : m.allMsgs.all (fun msid =>
-      match (m.ops.stepBranch b).msgAdds msid with
-      | none => true
-      | some r => checkRecAdd m.ops.mapVar m.ops.inv facts (m.ops.stepBranch b).mapSteps msid r) = true)
-    (hmapSteps : ∀ mid, m.evalMapStep s t envOut mid ((m.ops.stepBranch b).mapSteps mid))
-    (hmsgSteps : ∀ msid, t.msgs msid = m.evalMsgAdds s envOut msid ((m.ops.stepBranch b).msgAdds msid)) :
-    ∀ os ∈ m.ops.inv.oneShots, ∀ src, m.ops.inv.sources[os.sourceIdx]? = some src → m.holdsOneShot t os src := by
-  intro os hos_mem src hsrc_at k hfresh msg hmsg htag
-  have hosStep := List.all_eq_true.mp hosStepOk os hos_mem
-  have hfresh_s := m.checkOneShotMapStepPreserved_sound hosStep (hmapSteps os.mapId) k hfresh
-  rw [hmsgSteps src.msid, m.mem_evalMsgAdds_iff (hv.1 src.msid)] at hmsg
-  rcases hmsg with hold | ⟨r, hr, rfl⟩
-  · exact hv.2.2.1 os hos_mem src hsrc_at k hfresh_s msg hold htag
-  · have hmsOk := List.all_eq_true.mp hmsgsOk src.msid (m.completeMsgs src.msid)
-    rw [hr] at hmsOk
-    unfold checkRecAdd at hmsOk
-    simp only [Bool.and_eq_true] at hmsOk
-    rcases hmsOk with ⟨⟨⟨⟨⟨hnd, _⟩, _⟩, _⟩, hosRecAll⟩, _⟩
-    have hosRec := List.all_eq_true.mp hosRecAll os hos_mem
-    rw [hsrc_at] at hosRec
-    dsimp only at hosRec
-    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hosRec
-    unfold checkOneShotRecAdd at hosRec
-    cases hlu : lookupFieldExpr r.fields src.tagField with
-    | none => rw [hlu] at hosRec; try dsimp only at hosRec; cases hosRec
-    | some te =>
-      rw [hlu] at hosRec; try dsimp only at hosRec
-      cases te with
-      | atom t =>
-        dsimp only at hosRec
-        by_cases hne_t : (t != src.tagAtom) = true
-        · simp only [bne_iff_ne] at hne_t
-          have htg := m.recAdd_getField (s := s) (env := envOut) hnd hlu
-          rw [htg] at htag
-          exact absurd (m.sem.atomVal_inj t src.tagAtom (Val.atom_inj htag)) hne_t
-        · rw [ite_eq_right_of_eq_false _ _ (eq_false hne_t)] at hosRec
-          cases hck : collectFieldExprs r.fields src.keyFields with
-          | none => rw [hck] at hosRec; cases hosRec
-          | some rkes =>
-            rw [hck] at hosRec
-            simp only [Bool.or_eq_true] at hosRec
-            rcases hosRec with hdisj | hclear
-            · simp only [List.any_eq_true] at hdisj
-              rcases hdisj with ⟨⟨ks, rke⟩, hzip, hksOk⟩
-              cases ks with
-              | mapKey _ => cases hksOk
-              | constAtom a =>
-                intro hkeq
-                rw [m.recAdd_getFields hnd hck] at hkeq
-                have hcoord := zip_mem_eq_of_map_eq
-                  (f := m.evalKeySlot (mapKeyToVals k))
-                  (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut) hkeq.symm hzip
-                simp only [evalKeySlot] at hcoord
-                simp only [Bool.or_eq_true] at hksOk
-                rcases hksOk with hlit | hna
-                · cases rke with
-                  | atom b =>
-                    simp only [bne_iff_ne] at hlit
-                    exact hlit (m.sem.atomVal_inj b a (Val.atom_inj hcoord.symm))
-                  | _ => cases hlit
-                · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hna
-                  rcases hna with ⟨⟨atD, fe, fa⟩, hnaMem, ⟨rfl, hsimp⟩, heq⟩
-                  have heq' := exprEqSimple_sound heq
-                  have hne := (hfacts.2.2.2.2.1 atD fe fa hnaMem).2 hsimp
-                  rw [heq', ← hcoord] at hne
-                  exact hne rfl
-            · cases hnf : checkNonFreshWrite os ((m.ops.stepBranch b).mapSteps os.mapId) with
-              | none => rw [hnf] at hclear; cases hclear
-              | some wkes =>
-                rw [hnf] at hclear; dsimp only at hclear
-                cases hkm : os.keyMatch.mapM (evalKeySlotExpr wkes) with
-                | none => rw [hkm] at hclear; cases hclear
-                | some expected =>
-                  rw [hkm] at hclear; dsimp only at hclear
-                  have heq' := listExprEqSimple_sound hclear
-                  rcases m.checkNonFreshWrite_sound hnf (hmapSteps os.mapId) with ⟨k0, hk0, hne0, _⟩
-                  intro hkeq
-                  rw [m.recAdd_getFields hnd hck, heq', m.evalKeySlotExpr_eval hkm, ← hk0] at hkeq
-                  have hosWf := List.all_eq_true.mp hosWfAll os hos_mem
-                  simp only [Bool.and_eq_true] at hosWf
-                  have hlenVals : ∀ {ms : List (GroupMask d)} (kx : MapKey sizes ms),
-                      (mapKeyToVals (A := A) kx).length = ms.length := by
-                    intro ms kx
-                    induction ms with
-                    | nil => rfl
-                    | cons _ _ ih => rcases kx with ⟨_, ks⟩; simp only [mapKeyToVals, List.length_cons, ih]
-                  have hvalsEq : mapKeyToVals (A := A) k = mapKeyToVals (A := A) k0 := by
-                    apply List.ext_getElem (by rw [hlenVals k, hlenVals k0])
-                    intro idx hi1 hi2
-                    have hiLen : idx < (m.ops.mapSchema os.mapId).keyGroups.length := by
-                      rwa [hlenVals k] at hi1
-                    have hallIdx := List.all_eq_true.mp hosWf.2 idx (List.mem_range.mpr hiLen)
-                    simp only [List.any_eq_true] at hallIdx
-                    rcases hallIdx with ⟨ks, hksMem, hksEq⟩
-                    cases ks with
-                    | constAtom _ => cases hksEq
-                    | mapKey j =>
-                      simp only [beq_iff_eq] at hksEq; subst hksEq
-                      rcases List.getElem_of_mem hksMem with ⟨pos, hposLt, hposEq⟩
-                      have hposElem := congrArg (fun l => l[pos]?) hkeq
-                      simp only [List.getElem?_map, List.getElem?_eq_getElem hposLt, hposEq, Option.map_some,
-                        Option.some.injEq, evalKeySlot, List.getD_eq_getElem?_getD,
-                        List.getElem?_eq_getElem hi1, List.getElem?_eq_getElem hi2, Option.getD_some] at hposElem
-                      exact hposElem.symm
-                  have hkk0 : k = k0 := mapKeyToVals_injective hvalsEq
-                  subst hkk0
-                  exact absurd hfresh hne0
-      | _ => cases hosRec
+    (hmapStep : m.evalMapStep s t envOut os.mapId (mapSteps os.mapId))
+    (hnd : listNodupNat (r.fields.map Prod.fst) = true)
+    (hosRec : checkOneShotRecAdd os src facts mapSteps r = true)
+    {k : MapKey sizes (m.ops.mapSchema os.mapId).keyGroups}
+    (hfresh : m.entryVal (t.maps os.mapId k) os.guardField = Val.atom (m.sem.ops.atomVal os.freshAtom))
+    (htag : getField m.sem.ops (m.evalRecAddVal s envOut r) src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom)) :
+    getFields m.sem.ops (m.evalRecAddVal s envOut r) src.keyFields ≠ os.keyMatch.map (m.evalKeySlot (mapKeyToVals k)) := by
+  unfold checkOneShotRecAdd at hosRec
+  cases hlu : lookupFieldExpr r.fields src.tagField <;> rw [hlu] at hosRec
+  · cases hosRec
+  · rename_i te; cases te <;> try cases hosRec
+    rename_i tv; dsimp only at hosRec
+    by_cases hne_t : (tv != src.tagAtom) = true
+    · exact False.elim (m.recAdd_tag_ne_false hnd hlu (bne_iff_ne.mp hne_t) htag)
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hne_t)] at hosRec
+      cases hck : collectFieldExprs r.fields src.keyFields <;> rw [hck] at hosRec
+      · cases hosRec
+      · simp only [Bool.or_eq_true] at hosRec
+        intro hkeq; rw [m.recAdd_getFields hnd hck] at hkeq
+        rcases hosRec with hdisj | hclear
+        · simp only [List.any_eq_true] at hdisj
+          rcases hdisj with ⟨⟨ks, rke⟩, hzip, hksOk⟩
+          cases ks with
+          | mapKey _ => cases hksOk
+          | constAtom a =>
+            have hcoord := zip_mem_eq_of_map_eq (f := m.evalKeySlot (mapKeyToVals k))
+              (g := evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut) hkeq.symm hzip
+            simp only [evalKeySlot] at hcoord; simp only [Bool.or_eq_true] at hksOk
+            rcases hksOk with hlit | hna
+            · cases rke <;> try cases hlit
+              rename_i b; exact (bne_iff_ne.mp hlit) (m.sem.atomVal_inj b a (Val.atom_inj hcoord.symm))
+            · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hna
+              rcases hna with ⟨⟨atD, fe, fa⟩, hnaMem, ⟨rfl, hsimp⟩, heq⟩
+              have hne := (hfacts.2.2.2.2.1 atD fe fa hnaMem).2 hsimp
+              rw [exprEqSimple_sound heq, ← hcoord] at hne; exact hne rfl
+        · cases hnf : checkNonFreshWrite os (mapSteps os.mapId) <;> rw [hnf] at hclear
+          · cases hclear
+          · dsimp only at hclear
+            cases hkm : os.keyMatch.mapM (evalKeySlotExpr _) <;> rw [hkm] at hclear
+            · cases hclear
+            · dsimp only at hclear
+              rcases m.checkNonFreshWrite_sound hnf hmapStep with ⟨k0, hk0, hne0, _⟩
+              rw [listExprEqSimple_sound hclear, m.evalKeySlotExpr_eval hkm, ← hk0] at hkeq
+              have hvalsEq : mapKeyToVals (A := A) k = mapKeyToVals (A := A) k0 := by
+                apply List.ext_getElem (by rw [mapKeyToVals_length k, mapKeyToVals_length k0])
+                intro idx hi1 hi2
+                have hallIdx := List.all_eq_true.mp hosWf idx (List.mem_range.mpr (by rwa [mapKeyToVals_length k] at hi1))
+                simp only [List.any_eq_true] at hallIdx
+                rcases hallIdx with ⟨ks, hksMem, hksEq⟩
+                cases ks with
+                | constAtom _ => cases hksEq
+                | mapKey j =>
+                  simp only [beq_iff_eq] at hksEq; subst hksEq
+                  rcases List.getElem_of_mem hksMem with ⟨pos, hposLt, hposEq⟩
+                  have hposElem := congrArg (fun l => l[pos]?) hkeq
+                  simp only [List.getElem?_map, List.getElem?_eq_getElem hposLt, hposEq, Option.map_some,
+                    Option.some.injEq, evalKeySlot, List.getD_eq_getElem?_getD,
+                    List.getElem?_eq_getElem hi1, List.getElem?_eq_getElem hi2, Option.getD_some] at hposElem
+                  exact hposElem.symm
+              exact absurd hfresh (mapKeyToVals_injective hvalsEq ▸ hne0)
 
-private theorem next_valid_provMap {b : StepB} {s t : m.RState} {envOut : Env sizes A}
-    {facts : StepFacts d FullVar MapId MsgSetId}
-    (hv : m.valid s)
-    (hfacts : m.factsHold s envOut facts)
-    (hpmStepOk : m.ops.inv.provMaps.all (fun pm =>
-      checkProvMapStep m.ops.inv facts pm ((m.ops.stepBranch b).mapSteps pm.mapId)) = true)
-    (hmapSteps : ∀ mid, m.evalMapStep s t envOut mid ((m.ops.stepBranch b).mapSteps mid))
+private theorem checkProvMapStep_sound {s t : m.RState} {envOut : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {pm : ProvMapSpec MapId} {src : SourceSpec MsgSetId}
+    {ms : MapStep d FullVar}
+    (hpm_s : m.holdsProvMap s pm src) (hfacts : m.factsHold s envOut facts)
+    (hsrc_at : m.ops.inv.sources[pm.sourceIdx]? = some src)
+    (hpmStep : checkProvMapStep m.ops.inv facts pm ms = true)
+    (hstep : m.evalMapStep s t envOut pm.mapId ms)
     (hmono : ∀ msid msg, Val.mem msg (s.msgs msid) → Val.mem msg (t.msgs msid)) :
-    ∀ pm ∈ m.ops.inv.provMaps, ∀ src, m.ops.inv.sources[pm.sourceIdx]? = some src → m.holdsProvMap t pm src := by
-  intro pm hpm_mem src hsrc_at
-  have hpmStep := List.all_eq_true.mp hpmStepOk pm hpm_mem
-  have hpm_s := hv.2.2.2.1 pm hpm_mem src hsrc_at
-  have hstep := hmapSteps pm.mapId
+    m.holdsProvMap t pm src := by
   unfold checkProvMapStep at hpmStep
-  cases hms : (m.ops.stepBranch b).mapSteps pm.mapId with
+  cases ms with
   | keep =>
-    rw [hms] at hstep
     refine ⟨fun k => by rw [hstep]; exact hpm_s.1 k, fun k hact => ?_⟩
     rw [hstep] at hact ⊢
     rcases hpm_s.2 k hact with ⟨w, hw, hwt, hwk, hwv⟩
     exact ⟨w, hmono src.msid w hw, hwt, hwk, hwv⟩
-  | setEntry _ _ => rw [hms] at hpmStep; cases hpmStep
+  | setEntry _ _ => cases hpmStep
   | updateFields kes us just =>
-    rw [hms] at hpmStep hstep
     simp only [Bool.and_eq_true] at hpmStep
     rcases hpmStep with ⟨hndUs, hjOk⟩
     rcases hstep with ⟨k0, hk0, hup⟩
-    let evalUs := us.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut e))
-    have hfstUs : evalUs.map Prod.fst = us.map Prod.fst := by rw [List.map_map]; rfl
+    let evalUs := m.evalFieldPairs s envOut us
+    have hfstUs : evalUs.map Prod.fst = us.map Prod.fst := m.evalFieldPairs_fst ..
     refine ⟨fun k => ?_, fun k hact => ?_⟩
-    · rw [hup k]
-      split
+    · rw [hup k]; split
       · subst_vars; exact hasRecordFields_applyFieldUpdates m.sem.ops evalUs (hpm_s.1 k)
       · exact hpm_s.1 k
     · by_cases heqk : k = k0
-      · subst heqk
-        simp only [hup k, ↓reduceIte] at hact ⊢
+      · subst heqk; simp only [hup k, ↓reduceIte] at hact ⊢
         cases just with
         | untouched =>
           have hall := List.all_eq_true.mp hjOk
-          have hnot_in : ∀ f, f ∈ (pm.activeField :: pm.valField ::
-              pm.keyBindings.filterMap (fun b => match b with | .entryField ef => some ef | .mapKey _ => none)) →
-              f ∉ evalUs.map Prod.fst := by
-            intro f hf hmem
+          let tracked := pm.activeField :: pm.valField ::
+            pm.keyBindings.filterMap (fun b => match b with | .entryField ef => some ef | .mapKey _ => none)
+          have hnot_in : ∀ f, f ∈ tracked → f ∉ evalUs.map Prod.fst := fun f hf hmem => by
             rw [hfstUs] at hmem
-            rcases List.mem_map.mp hmem with ⟨⟨f', e'⟩, hm', hf'⟩
-            dsimp only at hf'; subst hf'
-            have hno := hall (f', e') hm'
-            simp only [Bool.not_eq_true'] at hno
-            have hc : (pm.activeField :: pm.valField ::
-                pm.keyBindings.filterMap (fun b => match b with | .entryField ef => some ef | .mapKey _ => none)).contains f' = true :=
-              List.elem_eq_true_of_mem hf
-            rw [hno] at hc; cases hc
+            rcases List.mem_map.mp hmem with ⟨⟨f', e'⟩, hm', hf'⟩; dsimp only at hf'; subst hf'
+            have hno := hall (f', e') hm'; simp only [Bool.not_eq_true'] at hno
+            have hc : tracked.contains f' = true := List.elem_eq_true_of_mem hf
+            dsimp only [tracked] at hc; rw [hno] at hc; cases hc
           have haf_nm := hnot_in pm.activeField (List.mem_cons_self ..)
           have hvf_nm := hnot_in pm.valField (List.mem_cons_of_mem _ (List.mem_cons_self ..))
           rw [getField_applyFieldUpdates_not_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k) haf_nm] at hact
           rcases hpm_s.2 k hact with ⟨w, hw, hwt, hwk, hwv⟩
-          refine ⟨w, hmono src.msid w hw, hwt, ?_, ?_⟩
-          · rw [hwk]
-            apply List.map_congr_left
-            intro kb hkb
+          refine ⟨w, hmono src.msid w hw, hwt, ?_,
+            by rw [getField_applyFieldUpdates_not_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k) hvf_nm, hwv]⟩
+          rw [hwk]
+          exact List.map_congr_left fun kb hkb => by
             cases kb with
-            | mapKey i => rfl
+            | mapKey _ => rfl
             | entryField ef =>
-              have hef_nm : ef ∉ evalUs.map Prod.fst := hnot_in ef (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              have hef_nm := hnot_in ef (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
                 (List.mem_filterMap.mpr ⟨.entryField ef, hkb, rfl⟩)))
               exact (getField_applyFieldUpdates_not_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k) hef_nm).symm
-          · rw [getField_applyFieldUpdates_not_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k) hvf_nm, hwv]
         | resetSentinel =>
-          simp only [Bool.and_eq_true] at hjOk
-          rcases hjOk with ⟨hafIn, hlu⟩
-          cases hl : lookupFieldExpr us pm.activeField with
-          | none => rw [hl] at hlu; cases hlu
-          | some ae =>
-            rw [hl] at hlu
-            cases ae with
-            | atom a =>
-              simp only [beq_iff_eq] at hlu; subst hlu
-              have hmem_eval : (pm.activeField, Val.atom (m.sem.ops.atomVal pm.sentinelAtom)) ∈ evalUs :=
-                List.mem_map.mpr ⟨(pm.activeField, Expr.atom pm.sentinelAtom), lookupFieldExpr_mem hl, rfl⟩
-              have hg := getField_applyFieldUpdates_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k)
-                (hfstUs ▸ listNodupNat_sound hndUs) (List.mem_of_elem_eq_true hafIn) hmem_eval
-              exact absurd hg hact
-            | _ => cases hlu
+          simp only [Bool.and_eq_true] at hjOk; rcases hjOk with ⟨hafIn, hlu⟩
+          have hmem_eval : (pm.activeField, Val.atom (m.sem.ops.atomVal pm.sentinelAtom)) ∈ evalUs :=
+            List.mem_map.mpr ⟨(pm.activeField, Expr.atom pm.sentinelAtom), lookupFieldExpr_mem (lookupFieldExpr_atom_eq_true hlu), rfl⟩
+          exact absurd (getField_applyFieldUpdates_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k)
+            (hfstUs ▸ listNodupNat_sound hndUs) (List.mem_of_elem_eq_true hafIn) hmem_eval) hact
         | fromSourceMsg bd =>
-          rw [hsrc_at] at hjOk; try dsimp only at hjOk
-          simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, beq_iff_eq, and_assoc] at hjOk
-          rcases hjOk with ⟨_, ⟨⟨b1, mid1⟩, hml1, hb1, hmid1⟩, ⟨⟨b2, tf2, ta2⟩, hmt2, hb2, htf2, hta2⟩, hlenKb, hkbAll, hvfIn, hvfLu⟩
-          have hml1' : (bd, src.msid) ∈ facts.msgLocals := by rw [← hb1, ← hmid1]; exact hml1
-          have hmt2' : (bd, src.tagField, src.tagAtom) ∈ facts.msgTags := by rw [← hb2, ← htf2, ← hta2]; exact hmt2
-          have hmlH := hfacts.1 bd src.msid hml1'
-          have hmtH := hfacts.2.1 bd src.tagField src.tagAtom hmt2'
+          rw [hsrc_at] at hjOk; dsimp only at hjOk
+          simp only [Bool.and_eq_true, beq_iff_eq, and_assoc] at hjOk
+          rcases hjOk with ⟨_, hml, hmt, hlenKb, hkbAll, hvfIn, hvfLu⟩
+          rcases m.factsHold_msg_witness hfacts hml hmt with ⟨hwMem, hwTag⟩
           let w := envOut (facts.depth - 1 - bd)
-          refine ⟨w, hmono src.msid w hmlH.2, hmtH.2, ?_, ?_⟩
-          · apply List.ext_getElem (by simp only [getFields, List.length_map, hlenKb])
-            intro i hi1 hi2
-            simp only [getFields, List.getElem_map]
-            have hiKb : i < pm.keyBindings.length := by simpa only [List.length_map] using hi2
-            have hiSf : i < src.keyFields.length := by simpa only [getFields, List.length_map] using hi1
-            have hzipMem : (pm.keyBindings[i]'hiKb, src.keyFields[i]'hiSf) ∈ pm.keyBindings.zip src.keyFields := by
-              rw [List.mem_iff_getElem]; refine ⟨i, by simp only [List.length_zip]; omega, by simp⟩
-            have hpair := List.all_eq_true.mp hkbAll _ hzipMem
-            cases hkb_i : pm.keyBindings[i]'hiKb with
-            | mapKey idx =>
-              rw [hkb_i] at hpair; try dsimp only at hpair
-              cases hke_i : kes[idx]? with
-              | none => rw [hke_i] at hpair; try dsimp only at hpair; cases hpair
-              | some ke =>
-                rw [hke_i] at hpair; try dsimp only at hpair
-                have heq := exprEqSimple_sound hpair
-                simp only [evalMapKeyBinding, hk0, List.getD_eq_getElem?_getD, List.getElem?_map, hke_i,
-                  Option.map_some, Option.getD_some, heq, evalExpr]
-                rfl
-            | entryField ef =>
-              rw [hkb_i] at hpair; try dsimp only at hpair
-              simp only [Bool.and_eq_true] at hpair
-              rcases hpair with ⟨hefIn, hluEf⟩
-              cases hlu : lookupFieldExpr us ef with
-              | none => rw [hlu] at hluEf; try dsimp only at hluEf; cases hluEf
-              | some ue =>
-                rw [hlu] at hluEf; try dsimp only at hluEf
-                have heq := exprEqSimple_sound hluEf
-                have hmem_eval : (ef, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut ue) ∈ evalUs :=
-                  List.mem_map.mpr ⟨(ef, ue), lookupFieldExpr_mem hlu, rfl⟩
-                have hg := getField_applyFieldUpdates_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k)
-                  (hfstUs ▸ listNodupNat_sound hndUs) (List.mem_of_elem_eq_true hefIn) hmem_eval
-                change getField m.sem.ops w (src.keyFields[i]'hiSf) =
-                  getField m.sem.ops (applyFieldUpdates m.sem.ops (s.maps pm.mapId k) evalUs) ef
-                rw [hg, heq]; rfl
-          · cases hlu : lookupFieldExpr us pm.valField with
-            | none => rw [hlu] at hvfLu; try dsimp only at hvfLu; cases hvfLu
-            | some ve =>
-              rw [hlu] at hvfLu; try dsimp only at hvfLu
-              have heq := exprEqSimple_sound hvfLu
-              have hmem_eval : (pm.valField, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut ve) ∈ evalUs :=
-                List.mem_map.mpr ⟨(pm.valField, ve), lookupFieldExpr_mem hlu, rfl⟩
-              have hg := getField_applyFieldUpdates_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k)
-                (hfstUs ▸ listNodupNat_sound hndUs) (List.mem_of_elem_eq_true hvfIn) hmem_eval
-              change getField m.sem.ops w src.valField =
-                getField m.sem.ops (applyFieldUpdates m.sem.ops (s.maps pm.mapId k) evalUs) pm.valField
-              rw [hg, heq]; rfl
+          have hfieldUp : ∀ {fid target : Nat}, pm.recordFields.contains fid = true →
+              (match lookupFieldExpr us fid with | some ue => exprEqSimple ue (.fnApp (.localVar (facts.depth - 1 - bd)) (.atom target)) | none => false) = true →
+              getField m.sem.ops w target = getField m.sem.ops (applyFieldUpdates m.sem.ops (s.maps pm.mapId k) evalUs) fid := by
+            intro fid target hfin hlu
+            have hmem_eval : (fid, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) envOut (.fnApp (.localVar (facts.depth - 1 - bd)) (.atom target))) ∈ evalUs :=
+              List.mem_map.mpr ⟨(fid, _), lookupFieldExpr_mem (lookupFieldExpr_exprEqSimple_true hlu), rfl⟩
+            rw [getField_applyFieldUpdates_mem m.sem.ops m.sem.atomVal_inj evalUs (hpm_s.1 k)
+              (hfstUs ▸ listNodupNat_sound hndUs) (List.mem_of_elem_eq_true hfin) hmem_eval]; rfl
+          refine ⟨w, hmono src.msid w hwMem, hwTag, ?_, hfieldUp hvfIn hvfLu⟩
+          apply List.ext_getElem (by simp only [getFields, List.length_map, hlenKb])
+          intro i hi1 hi2; simp only [getFields, List.getElem_map]
+          have hiKb : i < pm.keyBindings.length := by simpa only [List.length_map] using hi2
+          have hiSf : i < src.keyFields.length := by simpa only [getFields, List.length_map] using hi1
+          have hpair := List.all_eq_true.mp hkbAll (pm.keyBindings[i]'hiKb, src.keyFields[i]'hiSf)
+            (List.mem_iff_getElem.mpr ⟨i, by simp only [List.length_zip]; omega, by simp⟩)
+          cases hkb_i : pm.keyBindings[i]'hiKb with
+          | mapKey idx =>
+            rw [hkb_i] at hpair; dsimp only at hpair
+            cases hke_i : kes[idx]? <;> rw [hke_i] at hpair
+            · cases hpair
+            · simp only [evalMapKeyBinding, hk0, List.getD_eq_getElem?_getD, List.getElem?_map, hke_i,
+                Option.map_some, Option.getD_some, exprEqSimple_sound hpair, evalExpr]; rfl
+          | entryField ef =>
+            rw [hkb_i] at hpair; simp only [Bool.and_eq_true] at hpair; exact hfieldUp hpair.1 hpair.2
       · simp only [hup k, heqk, ↓reduceIte] at hact ⊢
         rcases hpm_s.2 k hact with ⟨w, hw, hwt, hwk, hwv⟩
         exact ⟨w, hmono src.msid w hw, hwt, hwk, hwv⟩
 
-private theorem next_valid_derived {b : StepB} {s t : m.RState} {envOut : Env sizes A}
-    {facts : StepFacts d FullVar MapId MsgSetId}
-    (hv : m.valid s)
-    (hfacts : m.factsHold s envOut facts)
-    (hmsgsOk : m.allMsgs.all (fun msid =>
-      match (m.ops.stepBranch b).msgAdds msid with
-      | none => true
-      | some r => checkRecAdd m.ops.mapVar m.ops.inv facts (m.ops.stepBranch b).mapSteps msid r) = true)
-    (hmsgSteps : ∀ msid, t.msgs msid = m.evalMsgAdds s envOut msid ((m.ops.stepBranch b).msgAdds msid))
-    (hmono : ∀ msid msg, Val.mem msg (s.msgs msid) → Val.mem msg (t.msgs msid)) :
-    ∀ dr ∈ m.ops.inv.derived, ∀ src, m.ops.inv.sources[dr.sourceIdx]? = some src → m.holdsDerived t dr src := by
-  intro dr hdr_mem src hsrc_at msg hmsg htag hact
-  rw [hmsgSteps dr.msid, m.mem_evalMsgAdds_iff (hv.1 dr.msid)] at hmsg
-  rcases hmsg with hold | ⟨r, hr, rfl⟩
-  · rcases hv.2.2.2.2 dr hdr_mem src hsrc_at msg hold htag hact with ⟨w, hw, hwt, hwk, hwv⟩
-    exact ⟨w, hmono src.msid w hw, hwt, hwk, hwv⟩
-  · have hmsOk := List.all_eq_true.mp hmsgsOk dr.msid (m.completeMsgs dr.msid)
-    rw [hr] at hmsOk
-    unfold checkRecAdd at hmsOk
-    simp only [Bool.and_eq_true, beq_iff_eq] at hmsOk
-    rcases hmsOk with ⟨⟨⟨⟨⟨hnd, _⟩, hlenDr⟩, _⟩, _⟩, hdrAll⟩
-    rcases List.getElem_of_mem hdr_mem with ⟨drIdx, hdrLt, hdrEq⟩
-    have hltJ : drIdx < r.drJusts.length := hlenDr ▸ hdrLt
-    have hzipMem : (dr, r.drJusts[drIdx]'hltJ) ∈ m.ops.inv.derived.zip r.drJusts := by
-      rw [List.mem_iff_getElem]; refine ⟨drIdx, by simp only [List.length_zip]; omega, by simp [hdrEq]⟩
-    have hjOk := List.all_eq_true.mp hdrAll _ hzipMem
-    unfold checkDerivedRecAdd at hjOk
-    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hjOk
-    cases hjj : r.drJusts[drIdx]'hltJ with
-    | diffTag =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases hlu : lookupFieldExpr r.fields dr.tagField with
-      | none => rw [hlu] at hjOk; cases hjOk
-      | some te =>
-        rw [hlu] at hjOk; try dsimp only at hjOk
-        cases te with
-        | atom t =>
-          simp only [bne_iff_ne] at hjOk
-          have htg := m.recAdd_getField (s := s) (env := envOut) hnd hlu
-          rw [htg] at htag
-          exact absurd (m.sem.atomVal_inj t dr.tagAtom (Val.atom_inj htag)) hjOk
-        | _ => cases hjOk
-    | inactiveSentinel =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases haf : dr.activeField with
-      | none => rw [haf] at hjOk; try dsimp only at hjOk; cases hjOk
-      | some af =>
-        cases hsa : dr.sentinelAtom with
-        | none => rw [haf, hsa] at hjOk; try dsimp only at hjOk; cases hjOk
-        | some sa =>
-          rw [haf, hsa] at hjOk; try dsimp only at hjOk
-          cases hlu : lookupFieldExpr r.fields af with
-          | none => rw [hlu] at hjOk; try dsimp only at hjOk; cases hjOk
-          | some ae =>
-            rw [hlu] at hjOk; try dsimp only at hjOk
-            cases ae with
-            | atom a =>
-              simp only [beq_iff_eq] at hjOk; subst hjOk
-              have hgf := m.recAdd_getField (s := s) (env := envOut) hnd hlu
-              unfold isActiveEntry at hact
-              rw [haf, hsa] at hact
-              exact absurd hgf hact
-            | _ => cases hjOk
-    | fromProvMap pmIdx kes =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      cases hpmAt : m.ops.inv.provMaps[pmIdx]? with
-      | none => rw [hpmAt] at hjOk; try dsimp only at hjOk; cases hjOk
-      | some pm =>
-        cases hck : collectFieldExprs r.fields dr.keyFields with
-        | none => rw [hpmAt, hck] at hjOk; try dsimp only at hjOk; cases hjOk
-        | some rkes =>
-          cases hluV : lookupFieldExpr r.fields dr.valField with
-          | none => rw [hpmAt, hck, hluV] at hjOk; try dsimp only at hjOk; cases hjOk
-          | some rve =>
-            rw [hpmAt, hck, hluV] at hjOk; try dsimp only at hjOk
-            simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true, decide_eq_true_eq, and_assoc] at hjOk
-            rcases hjOk with ⟨hsi, ⟨⟨atD, mid', dkes⟩, hdomMem, hmidEq, hsimp, hdomEq⟩, hactMatch, hkeysMatch, hveEq⟩
-            have hdomMem' : (atD, pm.mapId, dkes) ∈ facts.inMapDoms := by rw [← hmidEq]; exact hdomMem
-            have hdomEq' := listExprEqSimple_sound hdomEq
-            rcases (hfacts.2.2.2.2.2 atD pm.mapId dkes hdomMem').2 hsimp with ⟨k, hk⟩
-            rw [hdomEq'] at hk
-            have hpmInv := hv.2.2.2.1 pm (List.mem_of_getElem? hpmAt) src (hsi ▸ hsrc_at)
-            have hpmAct : getField m.sem.ops (s.maps pm.mapId k) pm.activeField ≠
-                Val.atom (m.sem.ops.atomVal pm.sentinelAtom) := by
-              cases haf : dr.activeField with
-              | none => rw [haf] at hactMatch; cases hactMatch
-              | some daf =>
-                cases hsa : dr.sentinelAtom with
-                | none => rw [haf, hsa] at hactMatch; cases hactMatch
-                | some dsa =>
-                  rw [haf, hsa] at hactMatch
-                  simp only [Bool.and_eq_true, beq_iff_eq] at hactMatch
-                  rcases hactMatch with ⟨rfl, hluA⟩
-                  cases hluAf : lookupFieldExpr r.fields daf with
-                  | none => rw [hluAf] at hluA; cases hluA
-                  | some rae =>
-                    rw [hluAf] at hluA
-                    have haeEq := exprEqSimple_sound hluA
-                    unfold isActiveEntry at hact
-                    rw [haf, hsa] at hact; dsimp only at hact
-                    have hgf := m.recAdd_getField (s := s) (env := envOut) hnd hluAf
-                    rw [haeEq] at hgf
-                    simp only [evalExpr, evalExpr_applyChainExpr, m.toEquivState_mapVar, ← hk, buildNestedMap_apply] at hgf
-                    change getField m.sem.ops (m.evalRecAddVal s envOut r) daf =
-                      getField m.sem.ops (s.maps pm.mapId k) pm.activeField at hgf
-                    rwa [hgf] at hact
-            rcases hpmInv.2 k hpmAct with ⟨w, hw, hwt, hwk, hwv⟩
-            refine ⟨w, hmono src.msid w hw, hwt, ?_, ?_⟩
-            · cases hkb : pm.keyBindings.mapM (evalMapKeyBindingExpr (m.ops.mapVar pm.mapId) kes) with
-              | none => rw [hkb] at hkeysMatch; cases hkeysMatch
-              | some expected =>
-                rw [hkb] at hkeysMatch
-                have hkeq := listExprEqSimple_sound hkeysMatch
-                rw [hwk, m.recAdd_getFields hnd hck, hkeq, m.evalMapKeyBindingExpr_eval hk hkb]
-            · have hveEq' := exprEqSimple_sound hveEq
-              have hgf := m.recAdd_getField (s := s) (env := envOut) hnd hluV
-              rw [hveEq'] at hgf
-              simp only [evalExpr, evalExpr_applyChainExpr, m.toEquivState_mapVar, ← hk, buildNestedMap_apply] at hgf
-              rw [hwv]; exact hgf.symm
-    | fromSourceMsg bd =>
-      rw [hjj] at hjOk; try dsimp only at hjOk
-      rw [hsrc_at] at hjOk; try dsimp only at hjOk
-      cases hck : collectFieldExprs r.fields dr.keyFields with
-      | none => rw [hck] at hjOk; try dsimp only at hjOk; cases hjOk
-      | some rkes =>
-        cases hluV : lookupFieldExpr r.fields dr.valField with
-        | none => rw [hck, hluV] at hjOk; try dsimp only at hjOk; cases hjOk
-        | some rve =>
-          rw [hck, hluV] at hjOk; try dsimp only at hjOk
-          simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, beq_iff_eq, and_assoc] at hjOk
-          rcases hjOk with ⟨_, ⟨⟨b1, mid1⟩, hml1, hb1, hmid1⟩, ⟨⟨b2, tf2, ta2⟩, hmt2, hb2, htf2, hta2⟩, hkEq, hvEq⟩
-          have hml1' : (bd, src.msid) ∈ facts.msgLocals := by rw [← hb1, ← hmid1]; exact hml1
-          have hmt2' : (bd, src.tagField, src.tagAtom) ∈ facts.msgTags := by rw [← hb2, ← htf2, ← hta2]; exact hmt2
-          have hmlH := hfacts.1 bd src.msid hml1'
-          have hmtH := hfacts.2.1 bd src.tagField src.tagAtom hmt2'
-          let w := envOut (facts.depth - 1 - bd)
-          refine ⟨w, hmono src.msid w hmlH.2, hmtH.2, ?_, ?_⟩
-          · have hkEq' := listExprEqSimple_sound hkEq
-            rw [m.recAdd_getFields hnd hck, hkEq', List.map_map]
-            rfl
-          · have hvEq' := exprEqSimple_sound hvEq
-            rw [m.recAdd_getField hnd hluV, hvEq']
-            rfl
+private theorem checkDerivedRecAdd_sound {s t : m.RState} {envOut : Env sizes A}
+    {facts : StepFacts d FullVar MapId MsgSetId} {dr : DerivedSpec MsgSetId} {src : SourceSpec MsgSetId}
+    {r : RecAdd d FullVar} {j : DerivedAddJust d FullVar}
+    (hv : m.valid s) (hfacts : m.factsHold s envOut facts)
+    (hsrc_at : m.ops.inv.sources[dr.sourceIdx]? = some src)
+    (hnd : listNodupNat (r.fields.map Prod.fst) = true)
+    (hjOk : checkDerivedRecAdd m.ops.mapVar m.ops.inv facts dr.msid dr r j = true)
+    (hmono : ∀ msid msg, Val.mem msg (s.msgs msid) → Val.mem msg (t.msgs msid))
+    (htag : getField m.sem.ops (m.evalRecAddVal s envOut r) dr.tagField = Val.atom (m.sem.ops.atomVal dr.tagAtom))
+    (hact : m.isActiveEntry (m.evalRecAddVal s envOut r) dr.activeField dr.sentinelAtom) :
+    ∃ w, Val.mem w (t.msgs src.msid) ∧
+      getField m.sem.ops w src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) ∧
+      getFields m.sem.ops w src.keyFields = getFields m.sem.ops (m.evalRecAddVal s envOut r) dr.keyFields ∧
+      getField m.sem.ops w src.valField = getField m.sem.ops (m.evalRecAddVal s envOut r) dr.valField := by
+  unfold checkDerivedRecAdd at hjOk
+  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hjOk
+  cases j with
+  | diffTag =>
+    rcases lookupFieldExpr_atom_bne_true hjOk with ⟨_, hlu, hne⟩
+    exact False.elim (m.recAdd_tag_ne_false hnd hlu hne htag)
+  | inactiveSentinel =>
+    cases haf : dr.activeField <;> cases hsa : dr.sentinelAtom <;> rw [haf, hsa] at hjOk <;> try cases hjOk
+    have hgf := m.recAdd_getField (s := s) (env := envOut) hnd (lookupFieldExpr_atom_eq_true hjOk)
+    unfold isActiveEntry at hact; rw [haf, hsa] at hact; exact absurd hgf hact
+  | fromProvMap pmIdx kes =>
+    dsimp only at hjOk
+    cases hpmAt : m.ops.inv.provMaps[pmIdx]? <;> rw [hpmAt] at hjOk <;> try cases hjOk
+    cases hck : collectFieldExprs r.fields dr.keyFields <;> rw [hck] at hjOk <;> try cases hjOk
+    cases hluV : lookupFieldExpr r.fields dr.valField <;> rw [hluV] at hjOk <;> try cases hjOk
+    rename_i pm _ _; dsimp only at hjOk
+    simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true, decide_eq_true_eq, and_assoc] at hjOk
+    rcases hjOk with ⟨hsi, ⟨⟨atD, _, dkes⟩, hdomMem, rfl, hsimp, hdomEq⟩, hactMatch, hkeysMatch, hveEq⟩
+    rcases (hfacts.2.2.2.2.2 atD pm.mapId dkes hdomMem).2 hsimp with ⟨k, hk⟩
+    rw [listExprEqSimple_sound hdomEq] at hk
+    have hpmAct : getField m.sem.ops (s.maps pm.mapId k) pm.activeField ≠ Val.atom (m.sem.ops.atomVal pm.sentinelAtom) := by
+      cases haf : dr.activeField <;> cases hsa : dr.sentinelAtom <;> rw [haf, hsa] at hactMatch <;> try cases hactMatch
+      simp only [Bool.and_eq_true, beq_iff_eq] at hactMatch; rcases hactMatch with ⟨rfl, hluA⟩
+      unfold isActiveEntry at hact; rw [haf, hsa] at hact; dsimp only at hact
+      have hgf := m.recAdd_getField (s := s) (env := envOut) hnd (lookupFieldExpr_exprEqSimple_true hluA)
+      rw [m.eval_mapVar_field hk pm.activeField] at hgf; rwa [hgf] at hact
+    rcases (hv.2.2.2.1 pm (List.mem_of_getElem? hpmAt) src (hsi ▸ hsrc_at)).2 k hpmAct with ⟨w, hw, hwt, hwk, hwv⟩
+    refine ⟨w, hmono src.msid w hw, hwt, ?_, ?_⟩
+    · cases hkb : pm.keyBindings.mapM (evalMapKeyBindingExpr (m.ops.mapVar pm.mapId) kes) <;> rw [hkb] at hkeysMatch
+      · cases hkeysMatch
+      · rw [hwk, m.recAdd_getFields hnd hck, listExprEqSimple_sound hkeysMatch, m.evalMapKeyBindingExpr_eval hk hkb]
+    · have hgf := m.recAdd_getField (s := s) (env := envOut) hnd hluV
+      rw [exprEqSimple_sound hveEq, m.eval_mapVar_field hk pm.valField] at hgf; rw [hwv]; exact hgf.symm
+  | fromSourceMsg bd =>
+    dsimp only at hjOk; rw [hsrc_at] at hjOk
+    cases hck : collectFieldExprs r.fields dr.keyFields <;> rw [hck] at hjOk <;> try cases hjOk
+    cases hluV : lookupFieldExpr r.fields dr.valField <;> rw [hluV] at hjOk <;> try cases hjOk
+    dsimp only at hjOk; simp only [Bool.and_eq_true, and_assoc] at hjOk
+    rcases hjOk with ⟨_, hml, hmt, hkEq, hvEq⟩
+    rcases m.factsHold_msg_witness hfacts hml hmt with ⟨hwMem, hwTag⟩
+    exact ⟨envOut (facts.depth - 1 - bd), hmono src.msid _ hwMem, hwTag,
+      by rw [m.recAdd_getFields hnd hck, listExprEqSimple_sound hkEq, List.map_map]; rfl,
+      by rw [m.recAdd_getField hnd hluV, exprEqSimple_sound hvEq]; rfl⟩
 
-theorem next_valid (s t : m.RState) (hv : m.valid s) (hn : m.rawConcrete.next s t) : m.valid t := by
-  rcases hn with ⟨b, envOut, hitems, _, hmapSteps, hmsgSteps⟩
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, checkInvWellFormed, Bool.and_eq_true] at hvOps
+private theorem stepBranch_checkItems_some (b : StepB) :
+    ∃ facts, checkStepItems m.ops.inv {} (m.ops.stepBranch b).items = some facts ∧
+      m.ops.inv.oneShots.all (fun os => checkOneShotMapStepPreserved os ((m.ops.stepBranch b).mapSteps os.mapId)) = true ∧
+      m.ops.inv.provMaps.all (fun pm => checkProvMapStep m.ops.inv facts pm ((m.ops.stepBranch b).mapSteps pm.mapId)) = true ∧
+      m.allMsgs.all (fun msid => match (m.ops.stepBranch b).msgAdds msid with
+        | none => true | some r => checkRecAdd m.ops.mapVar m.ops.inv facts (m.ops.stepBranch b).mapSteps msid r) = true := by
+  have hvOps := m.opsValid; simp only [checkOpsValid, Bool.and_eq_true] at hvOps
   have hbOk := List.all_eq_true.mp hvOps.1.1.1.2 b (m.completeB b)
   unfold checkStepBranchValid at hbOk
   cases hci : checkStepItems m.ops.inv {} (m.ops.stepBranch b).items with
   | none => rw [hci] at hbOk; cases hbOk
   | some facts =>
-    rw [hci] at hbOk
-    simp only [Bool.and_eq_true] at hbOk
-    rcases hbOk with ⟨⟨hosStepOk, hpmStepOk⟩, hmsgsOk⟩
-    have hfacts : m.factsHold s envOut facts := m.evalStepItems_factsHold (m.factsHold_empty s emptyEnv) hci hitems
-    have hsets_t : ∀ msid, Val.isSet (t.msgs msid) := fun msid => by
-      rw [hmsgSteps msid]; exact m.isSet_evalMsgAdds (hv.1 msid)
-    have hmono : ∀ msid msg, Val.mem msg (s.msgs msid) → Val.mem msg (t.msgs msid) := fun msid msg hm => by
-      rw [hmsgSteps msid, m.mem_evalMsgAdds_iff (hv.1 msid)]; exact Or.inl hm
-    exact ⟨hsets_t,
-      m.next_valid_source hv hfacts hmsgsOk hmsgSteps,
-      m.next_valid_oneShot hv hvOps.1.1.1.1.1.2.1.1 hfacts hosStepOk hmsgsOk hmapSteps hmsgSteps,
-      m.next_valid_provMap hv hfacts hpmStepOk hmapSteps hmono,
-      m.next_valid_derived hv hfacts hmsgsOk hmsgSteps hmono⟩
+    rw [hci] at hbOk; simp only [Bool.and_eq_true] at hbOk
+    exact ⟨facts, rfl, hbOk.1.1, hbOk.1.2, hbOk.2⟩
+
+theorem next_valid (s t : m.RState) (hv : m.valid s) (hn : m.rawConcrete.next s t) : m.valid t := by
+  rcases hn with ⟨b, envOut, hitems, _, hmapSteps, hmsgSteps⟩
+  have hvOps := m.opsValid
+  simp only [checkOpsValid, checkInvWellFormed, Bool.and_eq_true] at hvOps
+  rcases m.stepBranch_checkItems_some b with ⟨facts, hci, hosStepOk, hpmStepOk, hmsgsOk⟩
+  have hfacts := m.evalStepItems_factsHold (m.factsHold_empty s emptyEnv) hci hitems
+  have hmono : ∀ msid msg, Val.mem msg (s.msgs msid) → Val.mem msg (t.msgs msid) := fun msid msg hm => by
+    rw [hmsgSteps msid, m.mem_evalMsgAdds_iff (hv.1 msid)]; exact Or.inl hm
+  have hrecOf : ∀ msid r, (m.ops.stepBranch b).msgAdds msid = some r →
+      checkRecAdd m.ops.mapVar m.ops.inv facts (m.ops.stepBranch b).mapSteps msid r = true := fun msid r hr => by
+    have hmsOk := List.all_eq_true.mp hmsgsOk msid (m.completeMsgs msid); rwa [hr] at hmsOk
+  refine ⟨fun msid => by rw [hmsgSteps msid]; cases (m.ops.stepBranch b).msgAdds msid; exact hv.1 msid; exact Val.isSet_cup (hv.1 msid) (Val.isSet_set _),
+    ?_, ?_,
+    fun pm hpm src hsrc_at => m.checkProvMapStep_sound (hv.2.2.2.1 pm hpm src hsrc_at) hfacts hsrc_at
+      (List.all_eq_true.mp hpmStepOk pm hpm) (hmapSteps pm.mapId) hmono,
+    ?_⟩
+  · intro src hsrc_mem m1 m2 hm1 hm2 ht1 ht2 hk12
+    rw [hmsgSteps src.msid, m.mem_evalMsgAdds_iff (hv.1 src.msid)] at hm1 hm2
+    rcases List.getElem_of_mem hsrc_mem with ⟨srcIdx, hsrcLt, hsrcEq⟩
+    have hsrcAt : m.ops.inv.sources[srcIdx]? = some src := by rw [List.getElem?_eq_getElem hsrcLt, hsrcEq]
+    have habs : ∀ r, (m.ops.stepBranch b).msgAdds src.msid = some r →
+        getField m.sem.ops (m.evalRecAddVal s envOut r) src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) →
+        ∀ old, Val.mem old (s.msgs src.msid) →
+          getField m.sem.ops old src.tagField = Val.atom (m.sem.ops.atomVal src.tagAtom) →
+          getFields m.sem.ops old src.keyFields ≠ getFields m.sem.ops (m.evalRecAddVal s envOut r) src.keyFields := by
+      intro r hr hrtag
+      have hrc := hrecOf src.msid r hr; unfold checkRecAdd at hrc; simp only [Bool.and_eq_true, beq_iff_eq] at hrc
+      rcases hrc with ⟨⟨⟨⟨⟨hnd, hlen⟩, _⟩, hsrcAll⟩, _⟩, _⟩
+      have hmem : (srcIdx, (src, r.srcJusts[srcIdx]'(hlen ▸ hsrcLt))) ∈
+          (List.range m.ops.inv.sources.length).zip (m.ops.inv.sources.zip r.srcJusts) :=
+        List.mem_iff_getElem.mpr ⟨srcIdx, by simp only [List.length_zip, List.length_range]; omega, by simp [hsrcEq]⟩
+      exact m.checkSourceRecAdd_sound hv hfacts hsrcAt hnd (List.all_eq_true.mp hsrcAll _ hmem) hrtag
+    rcases hm1 with h1 | ⟨r1, hr1, rfl⟩ <;> rcases hm2 with h2 | ⟨r2, hr2, rfl⟩
+    · exact hv.2.1 src hsrc_mem m1 m2 h1 h2 ht1 ht2 hk12
+    · exact absurd hk12 (habs r2 hr2 ht2 m1 h1 ht1)
+    · exact absurd hk12.symm (habs r1 hr1 ht1 m2 h2 ht2)
+    · rw [hr1] at hr2; injection hr2 with hrr; subst hrr; rfl
+  · intro os hos_mem src hsrc_at k hfresh msg hmsg htag
+    have hfresh_s := m.checkOneShotMapStepPreserved_sound (List.all_eq_true.mp hosStepOk os hos_mem) (hmapSteps os.mapId) k hfresh
+    rw [hmsgSteps src.msid, m.mem_evalMsgAdds_iff (hv.1 src.msid)] at hmsg
+    rcases hmsg with hold | ⟨r, hr, rfl⟩
+    · exact hv.2.2.1 os hos_mem src hsrc_at k hfresh_s msg hold htag
+    · have hrc := hrecOf src.msid r hr; unfold checkRecAdd at hrc; simp only [Bool.and_eq_true] at hrc
+      rcases hrc with ⟨⟨⟨⟨⟨hnd, _⟩, _⟩, _⟩, hosAll⟩, _⟩
+      have hosRec := List.all_eq_true.mp hosAll os hos_mem
+      rw [hsrc_at] at hosRec; dsimp only at hosRec
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hosRec
+      have hosWf := List.all_eq_true.mp hvOps.1.1.1.1.1.2.1.1 os hos_mem; simp only [Bool.and_eq_true] at hosWf
+      exact m.checkOneShotRecAdd_sound hosWf.2 hfacts (hmapSteps os.mapId) hnd hosRec hfresh htag
+  · intro dr hdr_mem src hsrc_at msg hmsg htag hact
+    rw [hmsgSteps dr.msid, m.mem_evalMsgAdds_iff (hv.1 dr.msid)] at hmsg
+    rcases hmsg with hold | ⟨r, hr, rfl⟩
+    · rcases hv.2.2.2.2 dr hdr_mem src hsrc_at msg hold htag hact with ⟨w, hw, hwt, hwk, hwv⟩
+      exact ⟨w, hmono src.msid w hw, hwt, hwk, hwv⟩
+    · have hrc := hrecOf dr.msid r hr; unfold checkRecAdd at hrc; simp only [Bool.and_eq_true, beq_iff_eq] at hrc
+      rcases hrc with ⟨⟨⟨⟨⟨hnd, _⟩, hlenDr⟩, _⟩, _⟩, hdrAll⟩
+      rcases List.getElem_of_mem hdr_mem with ⟨drIdx, hdrLt, hdrEq⟩
+      have hmem : (dr, r.drJusts[drIdx]'(hlenDr ▸ hdrLt)) ∈ m.ops.inv.derived.zip r.drJusts :=
+        List.mem_iff_getElem.mpr ⟨drIdx, by simp only [List.length_zip]; omega, by simp [hdrEq]⟩
+      exact m.checkDerivedRecAdd_sound hv hfacts hsrc_at hnd (List.all_eq_true.mp hdrAll _ hmem) hmono htag hact
 
 /-! ### Section 12: Orbit Quotient, ValidRestriction Bridge & Constrained Certificates -/
 
 private theorem evalMapInit_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
     (mid : MapId) (mi : MapInit d FullVar) :
-    m.evalMapInit (m.renameFD p s) (renameEnv p env) mid mi ↔ m.evalMapInit s env mid mi := by
-  unfold evalMapInit
-  cases mi with
-  | expr e =>
-    dsimp only
-    constructor
-    · intro h k
-      have hk := h (renameMapKey p k)
-      change renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k))) = _ at hk
-      rw [renameMapKey_left, mapKeyToVals_rename, ← renameEnv_pushList, m.toEquivState_rename, evalExpr_equivariant] at hk
-      exact (renameVal_injective p).mp hk
-    · intro h k
-      change renameVal p (s.maps mid (renameMapKey p.inverse k)) = _
-      rw [h (renameMapKey p.inverse k), m.toEquivState_rename, ← evalExpr_equivariant, renameEnv_pushList,
-        ← mapKeyToVals_rename, renameMapKey_right]
-  | constRec fields =>
-    dsimp only
-    constructor
-    · intro h k
-      have hk := h (renameMapKey p k)
-      change renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k))) = _ at hk
-      rw [renameMapKey_left, mapKeyToVals_rename, ← renameEnv_pushList, m.toEquivState_rename] at hk
-      have hren : Val.fn (fields.map (fun (f, e) => (Val.atom (m.sem.ops.atomVal f),
-            evalExpr m.sem.ops (renameState p (m.toEquivState s)) (renameState p (m.toEquivState s))
-              (renameEnv p (pushList env (mapKeyToVals k))) e))) =
-          renameVal p (Val.fn (fields.map (fun (f, e) => (Val.atom (m.sem.ops.atomVal f),
-            evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) (pushList env (mapKeyToVals k)) e)))) := by
-        rw [Val.rename_fn, List.map_map]
-        congr 1; apply List.map_congr_left
-        intro fe _; rcases fe with ⟨f, e⟩
-        simp only [Function.comp_def, Val.rename_atom, evalExpr_equivariant]
-      rw [hren] at hk
-      exact (renameVal_injective p).mp hk
-    · intro h k
-      change renameVal p (s.maps mid (renameMapKey p.inverse k)) = _
-      rw [h (renameMapKey p.inverse k), Val.rename_fn, List.map_map, m.toEquivState_rename]
-      congr 1; apply List.map_congr_left
-      intro fe _; rcases fe with ⟨f, e⟩
-      simp only [Function.comp_def, Val.rename_atom]
-      rw [← evalExpr_equivariant, renameEnv_pushList, ← mapKeyToVals_rename, renameMapKey_right]
+    m.evalMapInit (m.renameFD p s) (renameEnv p env) mid mi ↔ m.evalMapInit s env mid mi :=
+  iff_of_rename_imp
+    (fun q (x : m.RState × Env sizes A) => (m.renameFD q x.1, renameEnv q x.2))
+    (fun q ⟨x, e⟩ => Prod.ext (m.renameFD_inverse q x) (renameEnv_inverse q e))
+    (fun x => m.evalMapInit x.1 x.2 mid mi)
+    (fun q ⟨x, e⟩ h => by
+      unfold evalMapInit at h ⊢
+      cases mi with
+      | expr _ =>
+        dsimp only at h ⊢; intro k
+        change renameVal q (x.maps mid (renameMapKey q.inverse k)) = _
+        rw [h (renameMapKey q.inverse k), m.toEquivState_rename, ← evalExpr_equivariant, renameEnv_pushList,
+          ← mapKeyToVals_rename, renameMapKey_right]
+      | constRec _ =>
+        dsimp only at h ⊢; intro k
+        change renameVal q (x.maps mid (renameMapKey q.inverse k)) = _
+        rw [h (renameMapKey q.inverse k), Val.rename_fn, List.map_map, m.toEquivState_rename]
+        congr 1; exact List.map_congr_left fun ⟨_, _⟩ _ => by
+          simp only [Function.comp_def, Val.rename_atom]
+          rw [← evalExpr_equivariant, renameEnv_pushList, ← mapKeyToVals_rename, renameMapKey_right])
+    p (s, env)
+
+private theorem evalMapStep_pointwise_rename (q : GroupPerm sizes) {x y : m.RState} {e : Env sizes A}
+    {mid : MapId} {kes : List (Expr d FullVar)} {k : MapKey sizes (m.ops.mapSchema mid).keyGroups}
+    {v : Val sizes A} (v' : MapKey sizes (m.ops.mapSchema mid).keyGroups → Val sizes A)
+    (hv : renameVal q v = v' (renameMapKey q k))
+    (hk : mapKeyToVals k = kes.map (evalExpr m.sem.ops (m.toEquivState x) (m.toEquivState x) e))
+    (hup : ∀ k', y.maps mid k' = @ite _ (k' = k) (Classical.propDecidable _) v (x.maps mid k')) :
+    ∃ k1 : MapKey sizes (m.ops.mapSchema mid).keyGroups,
+      mapKeyToVals k1 = kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD q x)) (m.toEquivState (m.renameFD q x)) (renameEnv q e)) ∧
+      ∀ k', (m.renameFD q y).maps mid k' = @ite _ (k' = k1) (Classical.propDecidable _) (v' k1) ((m.renameFD q x).maps mid k') := by
+  refine ⟨renameMapKey q k, by rw [m.evalExpr_map_rename, mapKeyToVals_rename, hk], fun k' => ?_⟩
+  change renameVal q (y.maps mid (renameMapKey q.inverse k')) = _
+  rw [hup (renameMapKey q.inverse k')]
+  by_cases he : k' = renameMapKey q k
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ((renameMapKey_eq_iff q k' k).mp he)), ite_eq_left_of_eq_true _ _ (eq_true he), hv]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false (mt (renameMapKey_eq_iff q k' k).mpr he)), ite_eq_right_of_eq_false _ _ (eq_false he)]; rfl
 
 private theorem evalMapStep_rename (p : GroupPerm sizes) (s t : m.RState) (env : Env sizes A)
     (mid : MapId) (ms : MapStep d FullVar) :
     m.evalMapStep (m.renameFD p s) (m.renameFD p t) (renameEnv p env) mid ms ↔
-      m.evalMapStep s t env mid ms := by
-  unfold evalMapStep
-  cases ms with
-  | keep =>
-    constructor
-    · intro h; funext k
-      have hk := congrFun h (renameMapKey p k)
-      change renameVal p (t.maps mid (renameMapKey p.inverse (renameMapKey p k))) =
-        renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k))) at hk
-      rw [renameMapKey_left] at hk
-      exact (renameVal_injective p).mp hk
-    · intro h; funext k
-      change renameVal p (t.maps mid (renameMapKey p.inverse k)) =
-        renameVal p (s.maps mid (renameMapKey p.inverse k))
-      rw [h]
-  | setEntry kes valE =>
-    dsimp only
-    have hmap : kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
-        (kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-      rw [m.toEquivState_rename, List.map_map]
-      exact List.map_congr_left (fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e)
-    rw [hmap, m.toEquivState_rename, evalExpr_equivariant]
-    constructor
-    · rintro ⟨k, hk, hup⟩
-      refine ⟨renameMapKey p.inverse k, ?_, fun k' => ?_⟩
-      · apply list_map_renameVal_inj p; rw [← mapKeyToVals_rename, renameMapKey_right, hk]
-      · have hu := hup (renameMapKey p k')
-        change renameVal p (t.maps mid (renameMapKey p.inverse (renameMapKey p k'))) = _ at hu
-        rw [renameMapKey_left] at hu
-        by_cases he : k' = renameMapKey p.inverse k
-        · have he' : renameMapKey p k' = k := by rw [he, renameMapKey_right]
-          rw [ite_eq_left_of_eq_true _ _ (eq_true he')] at hu; rw [ite_eq_left_of_eq_true _ _ (eq_true he)]
-          exact (renameVal_injective p).mp hu
-        · have he' : renameMapKey p k' ≠ k := fun h => he (by rw [← h, renameMapKey_left])
-          rw [ite_eq_right_of_eq_false _ _ (eq_false he')] at hu; rw [ite_eq_right_of_eq_false _ _ (eq_false he)]
-          change renameVal p (t.maps mid k') = renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k'))) at hu
-          rw [renameMapKey_left] at hu
-          exact (renameVal_injective p).mp hu
-    · rintro ⟨k, hk, hup⟩
-      refine ⟨renameMapKey p k, (mapKeyToVals_rename p k).trans (congrArg (List.map (renameVal p)) hk), fun k' => ?_⟩
-      change renameVal p (t.maps mid (renameMapKey p.inverse k')) = _
-      rw [hup (renameMapKey p.inverse k')]
-      by_cases he : k' = renameMapKey p k
-      · have he' : renameMapKey p.inverse k' = k := by rw [he, renameMapKey_left]
-        rw [ite_eq_left_of_eq_true _ _ (eq_true he'), ite_eq_left_of_eq_true _ _ (eq_true he)]
-      · have he' : renameMapKey p.inverse k' ≠ k := fun h => he (by rw [← h, renameMapKey_right])
-        rw [ite_eq_right_of_eq_false _ _ (eq_false he'), ite_eq_right_of_eq_false _ _ (eq_false he)]; rfl
-  | updateFields kes us pj =>
-    dsimp only
-    have hmap : kes.map (evalExpr m.sem.ops (m.toEquivState (m.renameFD p s)) (m.toEquivState (m.renameFD p s)) (renameEnv p env)) =
-        (kes.map (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env)).map (renameVal p) := by
-      rw [m.toEquivState_rename, List.map_map]
-      exact List.map_congr_left (fun e _ => evalExpr_equivariant p m.sem.ops _ _ env e)
-    have hus : us.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState (m.renameFD p s))
-          (m.toEquivState (m.renameFD p s)) (renameEnv p env) e)) =
-        (us.map (fun (f, e) => (f, evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e))).map
-          (fun fv => (fv.1, renameVal p fv.2)) := by
-      rw [m.toEquivState_rename, List.map_map]
-      apply List.map_congr_left
-      intro fe _; rcases fe with ⟨f, e⟩
-      simp only [Function.comp_def, evalExpr_equivariant]
-    rw [hmap, hus]
-    constructor
-    · rintro ⟨k, hk, hup⟩
-      refine ⟨renameMapKey p.inverse k, ?_, fun k' => ?_⟩
-      · apply list_map_renameVal_inj p; rw [← mapKeyToVals_rename, renameMapKey_right, hk]
-      · have hu := hup (renameMapKey p k')
-        change renameVal p (t.maps mid (renameMapKey p.inverse (renameMapKey p k'))) = _ at hu
-        rw [renameMapKey_left] at hu
-        by_cases he : k' = renameMapKey p.inverse k
-        · have he' : renameMapKey p k' = k := by rw [he, renameMapKey_right]
-          rw [ite_eq_left_of_eq_true _ _ (eq_true he')] at hu; rw [ite_eq_left_of_eq_true _ _ (eq_true he)]
-          change renameVal p (t.maps mid k') = applyFieldUpdates m.sem.ops (renameVal p (s.maps mid (renameMapKey p.inverse k))) _ at hu
-          rw [applyFieldUpdates_rename] at hu
-          exact (renameVal_injective p).mp hu
-        · have he' : renameMapKey p k' ≠ k := fun h => he (by rw [← h, renameMapKey_left])
-          rw [ite_eq_right_of_eq_false _ _ (eq_false he')] at hu; rw [ite_eq_right_of_eq_false _ _ (eq_false he)]
-          change renameVal p (t.maps mid k') = renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k'))) at hu
-          rw [renameMapKey_left] at hu
-          exact (renameVal_injective p).mp hu
-    · rintro ⟨k, hk, hup⟩
-      refine ⟨renameMapKey p k, (mapKeyToVals_rename p k).trans (congrArg (List.map (renameVal p)) hk), fun k' => ?_⟩
-      change renameVal p (t.maps mid (renameMapKey p.inverse k')) = _
-      rw [hup (renameMapKey p.inverse k')]
-      by_cases he : k' = renameMapKey p k
-      · have he' : renameMapKey p.inverse k' = k := by rw [he, renameMapKey_left]
-        rw [ite_eq_left_of_eq_true _ _ (eq_true he'), ite_eq_left_of_eq_true _ _ (eq_true he)]
-        change renameVal p (applyFieldUpdates m.sem.ops (s.maps mid k) _) =
-          applyFieldUpdates m.sem.ops (renameVal p (s.maps mid (renameMapKey p.inverse (renameMapKey p k)))) _
-        rw [renameMapKey_left, applyFieldUpdates_rename]
-      · have he' : renameMapKey p.inverse k' ≠ k := fun h => he (by rw [← h, renameMapKey_right])
-        rw [ite_eq_right_of_eq_false _ _ (eq_false he'), ite_eq_right_of_eq_false _ _ (eq_false he)]; rfl
+      m.evalMapStep s t env mid ms :=
+  iff_of_rename_imp
+    (fun q (x : m.RState × m.RState × Env sizes A) => (m.renameFD q x.1, m.renameFD q x.2.1, renameEnv q x.2.2))
+    (fun q ⟨x, y, e⟩ => Prod.ext (m.renameFD_inverse q x) (Prod.ext (m.renameFD_inverse q y) (renameEnv_inverse q e)))
+    (fun x => m.evalMapStep x.1 x.2.1 x.2.2 mid ms)
+    (fun q ⟨x, y, e⟩ h => by
+      unfold evalMapStep at h ⊢
+      cases ms with
+      | keep => funext k; change renameVal q (y.maps mid _) = renameVal q (x.maps mid _); rw [h]
+      | setEntry _ valE =>
+        dsimp only at h ⊢; rcases h with ⟨k, hk, hup⟩
+        exact m.evalMapStep_pointwise_rename q
+          (fun _ => evalExpr m.sem.ops (m.toEquivState (m.renameFD q x)) (m.toEquivState (m.renameFD q x)) (renameEnv q e) valE)
+          (by rw [m.toEquivState_rename, ← evalExpr_equivariant]) hk hup
+      | updateFields _ us _ =>
+        dsimp only at h ⊢; rcases h with ⟨k, hk, hup⟩
+        have hus : m.evalFieldPairs (m.renameFD q x) (renameEnv q e) us =
+            (m.evalFieldPairs x e us).map (fun fv => (fv.1, renameVal q fv.2)) := by
+          dsimp only [evalFieldPairs]; rw [m.toEquivState_rename, List.map_map]
+          exact List.map_congr_left fun ⟨_, _⟩ _ => by simp only [Function.comp_def, evalExpr_equivariant]
+        exact m.evalMapStep_pointwise_rename q
+          (fun k1 => applyFieldUpdates m.sem.ops ((m.renameFD q x).maps mid k1) (m.evalFieldPairs (m.renameFD q x) (renameEnv q e) us))
+          (by change renameVal q (applyFieldUpdates m.sem.ops (x.maps mid k) (m.evalFieldPairs x e us)) =
+                applyFieldUpdates m.sem.ops (renameVal q (x.maps mid (renameMapKey q.inverse (renameMapKey q k))))
+                  (m.evalFieldPairs (m.renameFD q x) (renameEnv q e) us)
+              rw [renameMapKey_left, hus, applyFieldUpdates_rename]) hk hup)
+    p (s, t, env)
 
 private theorem evalMsgAdds_rename (p : GroupPerm sizes) (s : m.RState) (env : Env sizes A)
     (msid : MsgSetId) (recOpt : Option (RecAdd d FullVar)) :
@@ -3573,73 +2721,39 @@ private theorem evalMsgAdds_rename (p : GroupPerm sizes) (s : m.RState) (env : E
     unfold evalMsgAdds evalRecAddVal
     change Val.cup (renameVal p (s.msgs msid)) (Val.set [Val.fn (r.fields.map (fun (f, e) =>
         (Val.atom (m.sem.ops.atomVal f), evalExpr m.sem.ops (m.toEquivState (m.renameFD p s))
-          (m.toEquivState (m.renameFD p s)) (renameEnv p env) e)))]) =
-      renameVal p (Val.cup (s.msgs msid) (Val.set [Val.fn (r.fields.map (fun (f, e) =>
-        (Val.atom (m.sem.ops.atomVal f), evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env e)))]))
+          (m.toEquivState (m.renameFD p s)) (renameEnv p env) e)))]) = _
     rw [m.toEquivState_rename, ← Val.cup_rename]
-    congr 1
-    rw [Val.rename_set, List.map_singleton, Val.rename_fn, List.map_map]
+    congr 1; rw [Val.rename_set, List.map_singleton, Val.rename_fn, List.map_map]
     congr 1; congr 1; congr 1
-    apply List.map_congr_left
-    intro fe _; rcases fe with ⟨f, e⟩
-    simp only [Function.comp_def, Val.rename_atom, evalExpr_equivariant]
+    exact List.map_congr_left fun ⟨_, _⟩ _ => by simp only [Function.comp_def, Val.rename_atom, evalExpr_equivariant]
 
 theorem init_rename (p : GroupPerm sizes) (s : m.RState) :
-    m.rawConcrete.initial (m.renameFD p s) ↔ m.rawConcrete.initial s := by
-  have hdir : ∀ (q : GroupPerm sizes) (x : m.RState),
-      m.rawConcrete.initial x → m.rawConcrete.initial (m.renameFD q x) := by
-    intro q x ⟨ib, ws, hb, hg, hmi, hmsgs⟩
-    refine ⟨ib, ws.map (renameVal q), ?_, ?_, ?_, ?_⟩
-    · rw [m.toEquivState_rename, ← renameEnv_empty q]
-      exact (evalBounds_equivariant q m.sem.ops (m.toEquivState x) (m.toEquivState x) emptyEnv _ ws).mpr hb
-    · rw [m.toEquivState_rename, ← renameEnv_empty q, ← renameEnv_pushList]
-      exact (evalForm_equivariant q m.sem.ops (m.toEquivState x) (m.toEquivState x) (pushList emptyEnv ws) _).mpr hg
-    · intro mid
-      rw [← renameEnv_empty q, ← renameEnv_pushList]
-      exact (m.evalMapInit_rename q x (pushList emptyEnv ws) mid _).mpr (hmi mid)
-    · intro msid
-      change renameVal q (x.msgs msid) = Val.set []
-      rw [hmsgs msid, Val.rename_set]; rfl
-  constructor
-  · intro h
-    have h' := hdir p.inverse (m.renameFD p s) h
-    rwa [m.renameFD_inverse] at h'
-  · exact hdir p s
+    m.rawConcrete.initial (m.renameFD p s) ↔ m.rawConcrete.initial s :=
+  iff_of_rename_imp m.renameFD m.renameFD_inverse m.rawConcrete.initial (fun q x ⟨ib, ws, hb, hg, hmi, hmsgs⟩ =>
+    ⟨ib, ws.map (renameVal q),
+      by rw [m.toEquivState_rename, ← renameEnv_empty q]
+         exact (evalBounds_equivariant q m.sem.ops _ _ emptyEnv _ ws).mpr hb,
+      by rw [m.toEquivState_rename, ← renameEnv_empty q, ← renameEnv_pushList]
+         exact (evalForm_equivariant q m.sem.ops _ _ (pushList emptyEnv ws) _).mpr hg,
+      fun mid => by rw [← renameEnv_empty q, ← renameEnv_pushList]; exact (m.evalMapInit_rename q x _ mid _).mpr (hmi mid),
+      fun msid => by change renameVal q (x.msgs msid) = Val.set []; rw [hmsgs msid, Val.rename_set]; rfl⟩) p s
 
 theorem next_rename_imp (p : GroupPerm sizes) (s t : m.RState) (hv : m.valid s)
     (hn : m.rawConcrete.next s t) : m.rawConcrete.next (m.renameFD p s) (m.renameFD p t) := by
   rcases hn with ⟨b, envOut, hitems, hcore, hmaps, hmsgs⟩
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, Bool.and_eq_true] at hvOps
-  have hbOk := List.all_eq_true.mp hvOps.1.1.1.2 b (m.completeB b)
-  unfold checkStepBranchValid at hbOk
-  cases hci : checkStepItems m.ops.inv {} (m.ops.stepBranch b).items with
-  | none => rw [hci] at hbOk; cases hbOk
-  | some _ =>
-    refine ⟨b, renameEnv p envOut, ?_, ?_, ?_, ?_⟩
-    · rw [← renameEnv_empty p]
-      exact m.evalStepItems_rename_imp p s hv (m.factsHold_empty s emptyEnv) hci hitems
-    · rw [m.toEquivState_rename, m.toEquivState_rename]
-      exact (evalForm_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState t) envOut _).mpr hcore
-    · intro mid
-      exact (m.evalMapStep_rename p s t envOut mid _).mpr (hmaps mid)
-    · intro msid
-      change renameVal p (t.msgs msid) = _
-      rw [hmsgs msid, m.evalMsgAdds_rename]
+  rcases m.stepBranch_checkItems_some b with ⟨_, hci, _, _, _⟩
+  refine ⟨b, renameEnv p envOut,
+    by rw [← renameEnv_empty p]; exact m.evalStepItems_rename_imp p s hv (m.factsHold_empty s emptyEnv) hci hitems,
+    by rw [m.toEquivState_rename, m.toEquivState_rename]; exact (evalForm_equivariant p m.sem.ops _ _ envOut _).mpr hcore,
+    fun mid => (m.evalMapStep_rename p s t envOut mid _).mpr (hmaps mid),
+    fun msid => by change renameVal p (t.msgs msid) = _; rw [hmsgs msid, m.evalMsgAdds_rename]⟩
 
 theorem branchHasError_rename_imp (p : GroupPerm sizes) (b : StepB) (s : m.RState)
     (hv : m.valid s) (herr : m.branchHasError b s) :
     m.branchHasError b (m.renameFD p s) := by
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, Bool.and_eq_true] at hvOps
-  have hbOk := List.all_eq_true.mp hvOps.1.1.1.2 b (m.completeB b)
-  unfold checkStepBranchValid at hbOk
-  cases hci : checkStepItems m.ops.inv {} (m.ops.stepBranch b).items with
-  | none => rw [hci] at hbOk; cases hbOk
-  | some _ =>
-    unfold branchHasError
-    rw [← renameEnv_empty p]
-    exact m.stepItemsError_rename_imp p s hv (m.factsHold_empty s emptyEnv) hci herr
+  rcases m.stepBranch_checkItems_some b with ⟨_, hci, _, _, _⟩
+  unfold branchHasError; rw [← renameEnv_empty p]
+  exact m.stepItemsError_rename_imp p s hv (m.factsHold_empty s emptyEnv) hci herr
 
 private theorem evalObsChoices_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
     ∀ {choices : List (KeyedChooseSite d FullVar MsgSetId)} {env : Env sizes A}
@@ -3648,89 +2762,108 @@ private theorem evalObsChoices_rename (p : GroupPerm sizes) (s : m.RState) (hv :
       checkObsSpecValid m.ops.inv facts choices = true →
       (m.evalObsChoices (m.renameFD p s) (renameEnv p env) choices form ↔ m.evalObsChoices s env choices form)
   | [], env, _, form, _, _ => by
-    unfold evalObsChoices
-    rw [m.toEquivState_rename]
-    exact evalForm_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState s) env form
-  | site :: rest, env, facts, form, hf, hc => by
+    unfold evalObsChoices; rw [m.toEquivState_rename]
+    exact evalForm_equivariant p m.sem.ops _ _ env form
+  | site :: _, env, facts, _, hf, hc => by
     simp only [checkObsSpecValid, Bool.and_eq_true] at hc
     unfold evalObsChoices
     rw [m.evalChooseSite_equivariant p s env facts site hv hf hc.1]
     cases hcs : m.evalChooseSite s env site with
     | none => exact Iff.rfl
     | some v =>
-      simp only [Option.map_some]
-      rw [← renameEnv_push]
+      simp only [Option.map_some]; rw [← renameEnv_push]
       exact evalObsChoices_rename p s hv (m.factsHold_push hf v) hc.2
+
+private theorem evalObs_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s)
+    (obs : ObsSpec d FullVar MsgSetId) (hok : checkObsSpecValid m.ops.inv {} obs.choices = true) :
+    m.evalObs (m.renameFD p s) obs ↔ m.evalObs s obs := by
+  unfold evalObs; rw [← renameEnv_empty p]
+  exact m.evalObsChoices_rename p s hv (m.factsHold_empty s emptyEnv) hok
 
 theorem safe_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
     m.rawConcrete.safe (m.renameFD p s) ↔ m.rawConcrete.safe s := by
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, Bool.and_eq_true] at hvOps
-  have hobsOk := hvOps.1.1.2
-  have hobsIff : m.evalObs (m.renameFD p s) m.ops.observation ↔ m.evalObs s m.ops.observation := by
-    unfold evalObs
-    rw [← renameEnv_empty p]
-    exact m.evalObsChoices_rename p s hv (m.factsHold_empty s emptyEnv) hobsOk
-  apply and_congr hobsIff
-  constructor
-  · intro h b herr; exact h b (m.branchHasError_rename_imp p b s hv herr)
-  · intro h b herr
-    have hv' := m.valid_rename p s hv
-    have herr' := m.branchHasError_rename_imp p.inverse b (m.renameFD p s) hv' herr
-    rw [m.renameFD_inverse] at herr'
-    exact h b herr'
+  have hvOps := m.opsValid; simp only [checkOpsValid, Bool.and_eq_true] at hvOps
+  exact and_congr (m.evalObs_rename p s hv _ hvOps.1.1.2)
+    ⟨fun h b herr => h b (m.branchHasError_rename_imp p b s hv herr),
+     fun h b herr => h b (by
+       have h' := m.branchHasError_rename_imp p.inverse b (m.renameFD p s) (m.valid_rename p s hv) herr
+       rwa [m.renameFD_inverse] at h')⟩
 
--- Validated concrete system, orbit quotient, and connection back to unrestricted `rawConcrete`.
+def rawConstrained : ConstrainedSystem m.RState where
+  toSystem := m.rawConcrete
+  initSafe s := m.evalObs s m.ops.initObservation
+  constraint s := m.evalObs s m.ops.constraintTest
+  actionConstraint s t := evalForm m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionConstraintForm
+  actionSafe s t := evalForm m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionObsForm
+
+theorem initSafe_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
+    m.rawConstrained.initSafe (m.renameFD p s) ↔ m.rawConstrained.initSafe s := by
+  have hvOps := m.opsValid; simp only [checkOpsValid, Bool.and_eq_true] at hvOps
+  exact m.evalObs_rename p s hv _ hvOps.1.2
+
+theorem constraint_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
+    m.rawConstrained.constraint (m.renameFD p s) ↔ m.rawConstrained.constraint s := by
+  have hvOps := m.opsValid; simp only [checkOpsValid, Bool.and_eq_true] at hvOps
+  exact m.evalObs_rename p s hv _ hvOps.2
+
+theorem actionConstraint_rename (p : GroupPerm sizes) (s t : m.RState) :
+    m.rawConstrained.actionConstraint (m.renameFD p s) (m.renameFD p t) ↔
+      m.rawConstrained.actionConstraint s t := by
+  unfold rawConstrained; dsimp only
+  rw [m.toEquivState_rename, m.toEquivState_rename, ← renameEnv_empty p]
+  exact evalForm_equivariant p m.sem.ops _ _ emptyEnv m.ops.actionConstraintForm
+
+theorem actionSafe_rename (p : GroupPerm sizes) (s t : m.RState) :
+    m.rawConstrained.actionSafe (m.renameFD p s) (m.renameFD p t) ↔
+      m.rawConstrained.actionSafe s t := by
+  unfold rawConstrained; dsimp only
+  rw [m.toEquivState_rename, m.toEquivState_rename, ← renameEnv_empty p]
+  exact evalForm_equivariant p m.sem.ops _ _ emptyEnv m.ops.actionObsForm
+
+-- Validated concrete system, shared `OrbitQuotient`, and bridge back to unrestricted `rawConcrete`.
 abbrev ValidState := { st : m.RState // m.valid st }
 
 def renameValid (p : GroupPerm sizes) (s : m.ValidState) : m.ValidState :=
   ⟨m.renameFD p s.val, m.valid_rename p s.val s.property⟩
 
-def Orbit (s t : m.ValidState) : Prop :=
-  ∃ p : GroupPerm sizes, m.renameFD p s.val = t.val
-
-def orbits : Setoid m.ValidState where
-  r := m.Orbit
-  iseqv := {
-    refl := fun s => ⟨GroupPerm.identity, m.renameFD_identity s.val⟩
-    symm := by
-      rintro s t ⟨p, hp⟩
-      exact ⟨p.inverse, by rw [← hp, m.renameFD_inverse]⟩
-    trans := by
-      rintro s t u ⟨p, hp⟩ ⟨q, hq⟩
-      exact ⟨p.then q, by rw [m.renameFD_then, hp, hq]⟩ }
-
-def project (s : m.ValidState) : Quotient m.orbits := Quotient.mk m.orbits s
-
-theorem project_rename (p : GroupPerm sizes) (s : m.ValidState) :
-    m.project (m.renameValid p s) = m.project s :=
-  (Quotient.sound (show m.orbits.r s (m.renameValid p s) from ⟨p, rfl⟩)).symm
-
 def validConcrete : System m.ValidState :=
   ChooseSymPrelude.restrictSystem m.rawConcrete m.valid
 
-def reduced : System (Quotient m.orbits) where
-  initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a
-  next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b
-  safe a := Quotient.liftOn a m.validConcrete.safe (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.safe_rename p s.val s.property).symm)
+def validConstrained : ConstrainedSystem m.ValidState :=
+  ChooseSymPrelude.restrictConstrained m.rawConstrained m.valid
 
-theorem certificate : Certificate m.validConcrete m.reduced m.project := by
-  constructor
-  · intro a; rfl
-  · intro s a
-    constructor
-    · rintro ⟨x, t, hx, hn, ht⟩
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      refine ⟨m.renameValid p t, m.next_rename_imp p x.val t.val x.property hn, (m.project_rename p t).trans ht⟩
-    · rintro ⟨t, hn, ht⟩
-      exact ⟨s, t, rfl, hn, ht⟩
-  · intro s; rfl
+def orbitQuotient : OrbitQuotient sizes m.ValidState where
+  subgroup := PermSubgroup.full sizes
+  system := m.validConstrained
+  rename := m.renameValid
+  rename_identity := fun s => Subtype.ext (m.renameFD_identity s.val)
+  rename_then := fun p q s => Subtype.ext (m.renameFD_then p q s.val)
+  rename_inverse := fun p s => Subtype.ext (m.renameFD_inverse p s.val)
+  next_rename := fun p _ s t h => m.next_rename_imp p s.val t.val s.property h
+  safe_rename := fun p _ s => m.safe_rename p s.val s.property
+  initSafe_rename := fun p _ s => m.initSafe_rename p s.val s.property
+  constraint_rename := fun p _ s => m.constraint_rename p s.val s.property
+  actionConstraint_rename := fun p _ s t => m.actionConstraint_rename p s.val t.val
+  actionSafe_rename := fun p _ s t => m.actionSafe_rename p s.val t.val
+
+def Orbit (s t : m.ValidState) : Prop :=
+  ∃ p : GroupPerm sizes, m.renameFD p s.val = t.val
+
+def project (s : m.ValidState) : Quotient m.orbitQuotient.setoid :=
+  m.orbitQuotient.symProject s
+
+def reduced : System (Quotient m.orbitQuotient.setoid) :=
+  m.orbitQuotient.reduced
+
+theorem certificate : Certificate m.validConcrete m.reduced m.project :=
+  m.orbitQuotient.symmetry_certificate
+
+def constrainedReduced : ConstrainedSystem (Quotient m.orbitQuotient.setoid) :=
+  m.orbitQuotient.constrainedReduced
+
+theorem constrained_certificate :
+    ConstrainedCertificate m.validConstrained m.constrainedReduced m.project :=
+  m.orbitQuotient.symmetry_constrained_certificate
 
 theorem inductive_invariant (st : m.RState) (hr : Reachable m.rawConcrete st) : m.valid st :=
   ChooseSymPrelude.inductive_invariant_of m.initial_valid m.next_valid st hr
@@ -3747,7 +2880,7 @@ theorem raw_safety_iff :
 theorem optimization_correct :
     (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
     (∀ a, Reachable m.reduced a → m.reduced.safe a) :=
-  m.raw_safety_iff.trans (safety_iff m.certificate)
+  m.raw_safety_iff.trans m.orbitQuotient.optimization_correct
 
 theorem specification_correct :
     (∀ st : m.RState, Reachable (withStuttering m.rawConcrete) st → m.rawConcrete.safe st) ↔
@@ -3756,122 +2889,19 @@ theorem specification_correct :
 
 theorem counterexample_lifts {a} (ha : Reachable m.reduced a) (bad : ¬ m.reduced.safe a) :
     ∃ s : m.ValidState, Reachable m.rawConcrete s.val ∧ m.project s = a ∧ ¬ m.rawConcrete.safe s.val := by
-  obtain ⟨s, hs, he⟩ := reachable_backward m.certificate ha
-  refine ⟨s, (m.reachable_validConcrete_iff s).mp hs, he, ?_⟩
-  intro good
-  apply bad
-  rw [← he]
-  exact (m.certificate.observe s).mp good
+  obtain ⟨s, hs, hp, hbad⟩ := m.orbitQuotient.counterexample_lifts ha bad
+  exact ⟨s, (m.reachable_validConcrete_iff s).mp hs, hp, hbad⟩
 
 theorem deadlock_preserved (s : m.ValidState) :
-    (¬ ∃ t : m.RState, m.rawConcrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s) a) := by
-  constructor
-  · intro noStep ⟨a, ha⟩
-    obtain ⟨t, ht, _⟩ := (m.certificate.next s a).mp ha
-    exact noStep ⟨t.val, ht⟩
-  · intro noStep ⟨t, ht⟩
-    have hvt := m.next_valid s.val t s.property ht
-    exact noStep ⟨m.project ⟨t, hvt⟩, (m.certificate.next s (m.project ⟨t, hvt⟩)).mpr ⟨⟨t, hvt⟩, ht, rfl⟩⟩
+    (¬ ∃ t : m.RState, m.rawConcrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s) a) :=
+  ⟨fun hno => (m.orbitQuotient.deadlock_preserved s).mp (fun ⟨t, ht⟩ => hno ⟨t.val, ht⟩),
+   fun hno ⟨t, ht⟩ => (m.orbitQuotient.deadlock_preserved s).mpr hno ⟨⟨t, m.next_valid s.val t s.property ht⟩, ht⟩⟩
 
 theorem orbit_key_equivalent (s t : m.ValidState) :
-    m.project s = m.project t ↔ m.Orbit s t := by
-  constructor
-  · exact Quotient.exact
-  · intro h
-    exact Quotient.sound (show m.orbits.r s t from h)
-
-def rawConstrained : ConstrainedSystem m.RState where
-  toSystem := m.rawConcrete
-  initSafe s := m.evalObs s m.ops.initObservation
-  constraint s := m.evalObs s m.ops.constraintTest
-  actionConstraint s t := evalForm m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionConstraintForm
-  actionSafe s t := evalForm m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionObsForm
-
-theorem initSafe_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
-    m.rawConstrained.initSafe (m.renameFD p s) ↔ m.rawConstrained.initSafe s := by
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, Bool.and_eq_true] at hvOps
-  unfold rawConstrained evalObs
-  dsimp only
-  rw [← renameEnv_empty p]
-  exact m.evalObsChoices_rename p s hv (m.factsHold_empty s emptyEnv) hvOps.1.2
-
-theorem constraint_rename (p : GroupPerm sizes) (s : m.RState) (hv : m.valid s) :
-    m.rawConstrained.constraint (m.renameFD p s) ↔ m.rawConstrained.constraint s := by
-  have hvOps := m.opsValid
-  simp only [checkOpsValid, Bool.and_eq_true] at hvOps
-  unfold rawConstrained evalObs
-  dsimp only
-  rw [← renameEnv_empty p]
-  exact m.evalObsChoices_rename p s hv (m.factsHold_empty s emptyEnv) hvOps.2
-
-theorem actionConstraint_rename (p : GroupPerm sizes) (s t : m.RState) :
-    m.rawConstrained.actionConstraint (m.renameFD p s) (m.renameFD p t) ↔
-      m.rawConstrained.actionConstraint s t := by
-  unfold rawConstrained; dsimp only
-  rw [m.toEquivState_rename, m.toEquivState_rename, ← renameEnv_empty p]
-  exact evalForm_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionConstraintForm
-
-theorem actionSafe_rename (p : GroupPerm sizes) (s t : m.RState) :
-    m.rawConstrained.actionSafe (m.renameFD p s) (m.renameFD p t) ↔
-      m.rawConstrained.actionSafe s t := by
-  unfold rawConstrained; dsimp only
-  rw [m.toEquivState_rename, m.toEquivState_rename, ← renameEnv_empty p]
-  exact evalForm_equivariant p m.sem.ops (m.toEquivState s) (m.toEquivState t) emptyEnv m.ops.actionObsForm
-
-def validConstrained : ConstrainedSystem m.ValidState :=
-  ChooseSymPrelude.restrictConstrained m.rawConstrained m.valid
-
-def constrainedReduced : ConstrainedSystem (Quotient m.orbits) where
-  toSystem := m.reduced
-  initSafe a := Quotient.liftOn a m.validConstrained.initSafe (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.initSafe_rename p s.val s.property).symm)
-  constraint a := Quotient.liftOn a m.validConstrained.constraint (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.constraint_rename p s.val s.property).symm)
-  actionConstraint a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧
-    m.validConstrained.actionConstraint s t ∧ m.project t = b
-  actionSafe a b := ∀ s t, m.project s = a → m.project t = b → m.validConcrete.next s t →
-    m.validConstrained.actionSafe s t
-
-theorem constrained_certificate :
-    ConstrainedCertificate m.validConstrained m.constrainedReduced m.project := by
-  refine ⟨m.certificate.initial, m.certificate.next, m.certificate.observe, fun _ => Iff.rfl, fun _ => Iff.rfl, ?_, ?_⟩
-  · intro s a
-    constructor
-    · rintro ⟨_, hc, x, y, hx, hxy, hac, hy⟩
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      let t := m.renameValid p y
-      have hnext : m.validConcrete.next (m.renameValid p x) t := m.next_rename_imp p x.val y.val x.property hxy
-      have hact : m.validConstrained.actionConstraint (m.renameValid p x) t :=
-        (m.actionConstraint_rename p x.val y.val).mpr hac
-      have hpt : m.project t = a := (m.project_rename p y).trans hy
-      have hct : m.validConstrained.constraint t := by
-        change m.constrainedReduced.constraint (m.project t)
-        rw [hpt]; exact hc
-      exact ⟨t, hnext, hct, hact, hpt⟩
-    · rintro ⟨t, hn, hc, hac, rfl⟩
-      exact ⟨⟨s, t, rfl, hn, rfl⟩, hc, ⟨s, t, rfl, hn, hac, rfl⟩⟩
-  · intro s a
-    constructor
-    · intro h _ x y hx hy hxy
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      let t := m.renameValid p y
-      have hnext : m.validConcrete.next (m.renameValid p x) t := m.next_rename_imp p x.val y.val x.property hxy
-      have hpt : m.project t = a := (m.project_rename p y).trans hy
-      have has := h t hnext hpt
-      exact (m.actionSafe_rename p x.val y.val).mp has
-    · intro h t hst hpt
-      exact h ⟨s, t, rfl, hst, hpt⟩ s t rfl hpt hst
+    m.project s = m.project t ↔ m.Orbit s t :=
+  (m.orbitQuotient.orbit_key_equivalent s t).trans
+    ⟨fun ⟨p, _, hp⟩ => ⟨p, congrArg Subtype.val hp⟩,
+     fun ⟨p, hp⟩ => ⟨p, trivial, Subtype.ext hp⟩⟩
 
 theorem admitted_validConstrained_iff (s : m.ValidState) :
     AdmittedReachable m.validConstrained s ↔ AdmittedReachable m.rawConstrained s.val :=

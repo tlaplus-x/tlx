@@ -9,11 +9,12 @@ use tlx_front::cfg::CfgValue;
 
 use super::hoist::{hoist_choose_in_map_step, hoist_choose_in_msg_step, hoist_choose_sites_in_expr};
 use super::schema::{
-    exact_sym_mask_of_shape, expr_contains_unchanged_var, extract_init_rhs, extract_map_init, extract_map_step, extract_msg_step,
-    is_unchanged_of, is_var_or_var_tuple, MapInitRaw, MapStepRaw, ModelSchema, MsgStepRaw, VarRole,
+    exact_sym_mask_of_shape, extract_init_rhs, extract_map_init, extract_map_step, extract_msg_step, MapInitRaw, MapStepRaw, ModelSchema,
+    MsgStepRaw, VarRole,
 };
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
+use crate::optimize::phase::hir_util::{collect_unchanged_excluding, is_ordinary_unchanged_of, mentions_prime_or_unchanged};
 use crate::optimize::phase::{mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 
@@ -426,7 +427,7 @@ fn lower_step_branch_inner(
     let mut consumed_terms: BTreeSet<usize> = BTreeSet::new();
     for ms in &schema.maps {
         let (step, ti) = extract_map_step(branch, ms.var, ms.key_groups.len(), ms.record_fields.as_deref())?;
-        if !is_unchanged_of(&branch.terms[ti], ms.var) {
+        if !is_ordinary_unchanged_of(&branch.terms[ti], ms.var) {
             consumed_terms.insert(ti);
         }
         map_raws.push((step, ti));
@@ -434,7 +435,7 @@ fn lower_step_branch_inner(
     let mut msg_raws: Vec<(MsgStepRaw, usize)> = Vec::with_capacity(schema.msg_sets.len());
     for mset in &schema.msg_sets {
         let (step, ti) = extract_msg_step(branch, mset.var)?;
-        if !is_unchanged_of(&branch.terms[ti], mset.var) {
+        if !is_ordinary_unchanged_of(&branch.terms[ti], mset.var) {
             consumed_terms.insert(ti);
         }
         msg_raws.push((step, ti));
@@ -448,12 +449,10 @@ fn lower_step_branch_inner(
             continue;
         }
         if let Some(core_unch) = filter_unchanged_core_vars(term, schema) {
-            if let Some(eqs) = core_unch {
-                core_terms.extend(eqs);
-            }
+            core_terms.extend(core_unch);
             continue;
         }
-        if mentions_any_prime(term) {
+        if mentions_prime_or_unchanged(term) {
             core_terms.push(term.clone());
             continue;
         }
@@ -577,30 +576,25 @@ fn lower_branch_bounds(
     Some(())
 }
 
-fn filter_unchanged_core_vars(term: &Expr, schema: &ModelSchema) -> Option<Option<Vec<Expr>>> {
+fn filter_unchanged_core_vars(term: &Expr, schema: &ModelSchema) -> Option<Vec<Expr>> {
     let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind else { return None };
-    if args.len() != 1 || !is_var_or_var_tuple(&args[0]) {
+    if args.len() != 1 {
         return None;
     }
+    let mut kept = Vec::new();
+    collect_unchanged_excluding(&args[0], &mut |v| !matches!(schema.roles.get(v.idx()), Some(VarRole::Core(_))), &mut kept)?;
+    let mut seen = BTreeSet::new();
     let mut core_eqs = Vec::new();
-    for (vi, role) in schema.roles.iter().enumerate() {
-        let var = VarId(vi as u32);
-        if expr_contains_unchanged_var(&args[0], var) && matches!(role, VarRole::Core(_)) {
-            let lhs = Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![Expr::new(ExprKind::Var(var), term.span)] }, term.span);
-            let rhs = Expr::new(ExprKind::Var(var), term.span);
-            core_eqs.push(Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![lhs, rhs] }, term.span));
+    for var_expr in kept {
+        if let ExprKind::Var(var) = *var_expr.kind {
+            if seen.insert(var) {
+                let lhs = Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![Expr::new(ExprKind::Var(var), term.span)] }, term.span);
+                let rhs = Expr::new(ExprKind::Var(var), term.span);
+                core_eqs.push(Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![lhs, rhs] }, term.span));
+            }
         }
     }
-    Some(if core_eqs.is_empty() { None } else { Some(core_eqs) })
-}
-
-fn mentions_any_prime(e: &Expr) -> bool {
-    if matches!(&*e.kind, ExprKind::Builtin { op: B::Prime | B::Unchanged, .. }) {
-        return true;
-    }
-    let mut found = false;
-    visit::children(e, &mut |c| found |= mentions_any_prime(c));
-    found
+    Some(core_eqs)
 }
 
 fn extract_setminus_atoms(

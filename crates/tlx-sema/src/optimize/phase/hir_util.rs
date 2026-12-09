@@ -41,6 +41,13 @@ pub(in crate::optimize::phase) fn ordinary_unchanged(e: &Expr) -> bool {
     visit_unchanged_vars(e, &mut |_, _| {})
 }
 
+/// True when `term` is an ordinary `UNCHANGED` frame (`Var` or nested `Tuple`
+/// of `Var`s) that includes `var`.
+pub(in crate::optimize::phase) fn is_ordinary_unchanged_of(term: &Expr, var: VarId) -> bool {
+    matches!(&*term.kind, ExprKind::Builtin { op: B::Unchanged, args }
+        if args.len() == 1 && ordinary_unchanged(&args[0]) && mentions_var(&args[0], var))
+}
+
 /// Collect every state variable inside an `UNCHANGED` frame expression,
 /// recursing into nested tuples and ignoring non-variable leaves.
 pub(in crate::optimize::phase) fn collect_unchanged_vars(e: &Expr, out: &mut Vec<VarId>) {
@@ -173,6 +180,20 @@ pub(in crate::optimize::phase) fn mentions_prime_or_unchanged(e: &Expr) -> bool 
     let mut found = false;
     visit::children(e, &mut |child| found |= mentions_prime_or_unchanged(child));
     found
+}
+
+/// Whether `e` references `target` inside a `Prime` or `UNCHANGED` context
+/// (starting from `in_prime`).
+pub(in crate::optimize::phase) fn mentions_primed_var(e: &Expr, in_prime: bool, target: VarId) -> bool {
+    match &*e.kind {
+        ExprKind::Var(v) => in_prime && *v == target,
+        ExprKind::Builtin { op: B::Prime | B::Unchanged, args } => args.iter().any(|a| mentions_primed_var(a, true, target)),
+        _ => {
+            let mut found = false;
+            visit::children(e, &mut |c| found |= mentions_primed_var(c, in_prime, target));
+            found
+        }
+    }
 }
 
 /// Whether `e` references bound variable or operator parameter `local`.
@@ -647,6 +668,23 @@ mod tests {
         assert!(!mentions_prime_or_unchanged(&expr));
         assert!(mentions_prime_or_unchanged(&e(ExprKind::Builtin { op: B::Prime, args: vec![var(0)] })));
         assert!(mentions_prime_or_unchanged(&e(ExprKind::Builtin { op: B::Unchanged, args: vec![var(0)] })));
+
+        let unch_pair = e(ExprKind::Builtin { op: B::Unchanged, args: vec![e(ExprKind::Tuple(vec![var(0), var(2)]))] });
+        assert!(is_ordinary_unchanged_of(&unch_pair, VarId(0)));
+        assert!(is_ordinary_unchanged_of(&unch_pair, VarId(2)));
+        assert!(!is_ordinary_unchanged_of(&unch_pair, VarId(1)));
+        let unch_computed = e(ExprKind::Builtin { op: B::Unchanged, args: vec![e(ExprKind::Tuple(vec![var(0), num(1)]))] });
+        assert!(!is_ordinary_unchanged_of(&unch_computed, VarId(0)));
+        assert!(!is_ordinary_unchanged_of(&var(0), VarId(0)));
+
+        let primed_fn = e(ExprKind::Builtin { op: B::Prime, args: vec![e(ExprKind::FnApp { func: var(0), args: vec![var(1)] })] });
+        assert!(!mentions_primed_var(&expr, false, VarId(0)));
+        assert!(mentions_primed_var(&expr, true, VarId(0)));
+        assert!(mentions_primed_var(&primed_fn, false, VarId(0)));
+        assert!(mentions_primed_var(&primed_fn, false, VarId(1)));
+        assert!(!mentions_primed_var(&primed_fn, false, VarId(2)));
+        assert!(mentions_primed_var(&unch_pair, false, VarId(2)));
+        assert!(!mentions_primed_var(&unch_pair, false, VarId(1)));
     }
 
     #[test]
