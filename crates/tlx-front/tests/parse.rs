@@ -528,6 +528,86 @@ fn actions_and_temporal() {
     assert_eq!(ex("P ~> Q"), "(~> P Q)");
 }
 
+#[test]
+fn bool_action_subscripts() {
+    fn subscript_of(src: &str) -> Expr {
+        let m = module(&format!("X == {src}"));
+        match &*body(&m, 0).kind {
+            ExprKind::Fairness { sub, .. } | ExprKind::BoxAction { sub, .. } | ExprKind::AngleAction { sub, .. } => sub.clone(),
+            k => panic!("expected subscripted action/fairness for `{src}`, got {k:?}"),
+        }
+    }
+
+    // Unparenthesized TRUE / FALSE subscripts lower to ExprKind::Bool, matching
+    // their parenthesized forms in both AST shape and s-expression.
+    let pairs = [
+        ("WF_FALSE(A)", "WF_(FALSE)(A)", false, "FALSE"),
+        ("WF_TRUE(A)", "WF_(TRUE)(A)", true, "TRUE"),
+        ("SF_FALSE(A)", "SF_(FALSE)(A)", false, "FALSE"),
+        ("SF_TRUE(A)", "SF_(TRUE)(A)", true, "TRUE"),
+        ("[A]_FALSE", "[A]_(FALSE)", false, "FALSE"),
+        ("[A]_TRUE", "[A]_(TRUE)", true, "TRUE"),
+        ("<<A>>_FALSE", "<<A>>_(FALSE)", false, "FALSE"),
+        ("<<A>>_TRUE", "<<A>>_(TRUE)", true, "TRUE"),
+    ];
+    for (bare, paren, want, token) in pairs {
+        assert_eq!(ex(bare), ex(paren), "sexp mismatch for {bare} vs {paren}");
+        let bare_sub = subscript_of(bare);
+        let paren_sub = subscript_of(paren);
+        assert!(matches!(&*bare_sub.kind, ExprKind::Bool(b) if *b == want), "{bare}: got {:?}", bare_sub.kind);
+        assert!(matches!(&*paren_sub.kind, ExprKind::Bool(b) if *b == want), "{paren}: got {:?}", paren_sub.kind);
+        // Span covers the exact TRUE/FALSE token in the source.
+        let full = format!("---- MODULE T ----\nX == {bare}\n====\n");
+        let slice = &full[bare_sub.span.start as usize..bare_sub.span.end as usize];
+        assert_eq!(slice, token, "{bare}: wrong subscript span");
+    }
+
+    // Composite subscripts keep their tuple structure with Boolean elements.
+    assert_eq!(ex("WF_<<x, FALSE>>(A)"), ex("WF_<<x, (FALSE)>>(A)"));
+    assert_eq!(ex("[A]_<<TRUE, y>>"), ex("[A]_<<(TRUE), y>>"));
+    match &*subscript_of("WF_<<x, FALSE>>(A)").kind {
+        ExprKind::Tuple(es) => {
+            assert_eq!(es.len(), 2);
+            assert!(matches!(&*es[1].kind, ExprKind::Bool(false)));
+        }
+        k => panic!("expected Tuple subscript, got {k:?}"),
+    }
+
+    // Built-in set names and ordinary identifiers (including TRUE/FALSE
+    // prefixes) stay OpAppl identifiers, never Bool literals.
+    for (src, want_name) in [
+        ("WF_FALSE_VAR(A)", "FALSE_VAR"),
+        ("WF_FALSE_ID(A)", "FALSE_ID"),
+        ("[A]_TRUE_FLAG", "TRUE_FLAG"),
+        ("<<A>>_FALSE1", "FALSE1"),
+        ("WF_BOOLEAN(A)", "BOOLEAN"),
+        ("WF_STRING(A)", "STRING"),
+        ("[A]_Nat", "Nat"),
+    ] {
+        match &*subscript_of(src).kind {
+            ExprKind::OpAppl { prefix, name, args } => {
+                assert!(prefix.is_empty(), "{src}: unexpected prefix {prefix:?}");
+                assert_eq!(&*name.name, want_name, "{src}");
+                assert!(args.is_empty(), "{src}: unexpected args {args:?}");
+            }
+            k => panic!("{src}: expected OpAppl, got {k:?}"),
+        }
+    }
+
+    // Instance-qualified subscripts (`prefixed_op`) remain prefixed OpAppls.
+    for (src, want_name) in [("WF_M!FALSE(A)", "FALSE"), ("[A]_M!TRUE", "TRUE")] {
+        match &*subscript_of(src).kind {
+            ExprKind::OpAppl { prefix, name, args } => {
+                assert_eq!(prefix.len(), 1, "{src}");
+                assert_eq!(&*prefix[0].name.name, "M", "{src}");
+                assert_eq!(&*name.name, want_name, "{src}");
+                assert!(args.is_empty(), "{src}");
+            }
+            k => panic!("{src}: expected prefixed OpAppl, got {k:?}"),
+        }
+    }
+}
+
 // -------------------------------------------------------------- errors
 
 #[test]
