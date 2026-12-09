@@ -1,11 +1,12 @@
 {
   "ages": {
-    "3e76703ee352d4e2a8547176cf6628308a499a7e": 0,
-    "43db1060d0b4": 48,
+    "3e76703ee352d4e2a8547176cf6628308a499a7e": 50,
+    "43db1060d0b4": 98,
     "517f59c67a0a": null,
     "6b6303768c73": null,
-    "77481b0812d04c5c6730168dbfb91d2cfa0f2d54": 35,
-    "e5dffafd5419e069ccd854d7aa674d18631eea15": 85
+    "77481b0812d04c5c6730168dbfb91d2cfa0f2d54": 85,
+    "8319e5b91781": 0,
+    "e5dffafd5419e069ccd854d7aa674d18631eea15": 135
   },
   "baseline_inputs": {
     "Bakery-Boulangerie/MCBakery": {
@@ -1037,8 +1038,8 @@
       "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a"
     }
   },
-  "reference_revision": "3e76703ee352d4e2a8547176cf6628308a499a7e",
-  "report_note": "**Canonical SA5.4XLARGE32 measurement store.** Built on the initial 2026-10-11 frozen baseline (279 complete three-sample configurations out of 299) plus isolated-cache `SA5.4XLARGE32` measurements through revision `3e76703ee352` (covering all passing `small`, `medium`, `large`, and `huge` `1w`/`16w` `default`, `-tlc`, and `-interp` runs, all 22 `bench/Repr*` configurations, multi-core `2,4,8w` scaling curves, same-instance `-tlc` twins, and equal-memory cgroup v2 `disk` runs). The paired `TLA+ Examples` (`corpus`) chart cohort (192 matched configurations) is a mixed population of 167 upstream `tlaplus/Examples` configurations plus 25 repository-local `bench/*` configurations (22 reduced `bench/Repr*` fixtures, `bench/ClockSettles`, `bench/FlexibleRaftReduced5`, and `bench/MCLamportMutex_clock14`). Within the paired `corpus` and `external` chart cohorts, every `1w` and `16w` row is measured post-Lean-certificate symmetry gating at `3e76703ee352` except two unreduced `medium` `1w` models (`MultiCarElevator/ElevatorSafetyLarge`, `NanoBlockchain/MCNanoLarge`) whose `1w` runs exceed the `600 s` manifest limit under Lean gating while `16w` completes at `3e76703ee352` (accounting for the `21` vs. `20` state-reduced count). Unfinished runs and expectation mismatches remain excluded from headlines. See [baseline provenance](../bench/README.md#frozen-snapshot-provenance) for the initial freeze record and [open issues](issues.md) for remaining work.",
+  "reference_revision": "8319e5b91781b095da94e6f82a1fef5f0c68c7d4",
+  "report_note": "**Canonical SA5.4XLARGE32 measurement store.** Built on the initial 2026-10-11 frozen baseline (279 complete three-sample configurations out of 299) plus isolated-cache `SA5.4XLARGE32` measurements through revision `3e76703ee352` (covering all passing `small`, `medium`, `large`, and `huge` `1w`/`16w` `default`, `-tlc`, and `-interp` runs, all 22 `bench/Repr*` configurations, multi-core `2,4,8w` scaling curves, same-instance `-tlc` twins, and equal-memory cgroup v2 `disk` runs) and updated `>50M`-state / large CPU cohort measurements at revision `8319e5b91781`. The paired `TLA+ Examples` (`corpus`) chart cohort (192 matched configurations) is a mixed population of 167 upstream `tlaplus/Examples` configurations plus 25 repository-local `bench/*` configurations (22 reduced `bench/Repr*` fixtures, `bench/ClockSettles`, `bench/FlexibleRaftReduced5`, and `bench/MCLamportMutex_clock14`). Within the paired `corpus` and `external` chart cohorts, every `1w` and `16w` row is measured post-Lean-certificate symmetry gating at `3e76703ee352` or `8319e5b91781` except `NanoBlockchain/MCNanoLarge` `1w`, whose `1w` run exceeds the `600 s` manifest limit while `16w` completes at `8319e5b91781` (`120.43 s`). Unfinished runs and expectation mismatches remain excluded from headlines. See [baseline provenance](../bench/README.md#frozen-snapshot-provenance) for the initial freeze record and [open issues](issues.md) for remaining work.",
   "schema_version": 1,
   "stale_after_revisions": 20
 }
