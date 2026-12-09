@@ -135,6 +135,8 @@ pub(super) struct Analyzer<'a> {
     at: Vec<Sh>,
     pub breakers: Vec<Breaker>,
     pub effects: Vec<Effect>,
+    /// Whether any analyzed expression read `TLCGet("level")`.
+    pub uses_level: bool,
     pub atoms: Vec<Atom>,
     atom_keys: HashSet<AtomKey>,
     const_defs: HashMap<DefId, (Option<Sh>, Mask)>,
@@ -169,6 +171,7 @@ impl<'a> Analyzer<'a> {
             at: Vec::new(),
             breakers: Vec::new(),
             effects: Vec::new(),
+            uses_level: false,
             atoms: Vec::new(),
             atom_keys: HashSet::new(),
             const_defs: HashMap::new(),

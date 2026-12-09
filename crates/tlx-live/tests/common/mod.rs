@@ -156,12 +156,9 @@ pub fn lasso_error(g: &Graph, prop: &Ltl, fair: &[Fairness], l: &Lasso) -> Optio
 }
 
 fn fair_on(fair: &[Fairness], pos: &[Pos], p: usize) -> bool {
-    fair.iter().all(|f| {
-        let cyc = &pos[p..];
-        let taken = cyc.iter().any(|x| x.step.get(f.taken));
-        let en = if f.strong { cyc.iter().any(|x| x.state.get(f.enabled)) } else { cyc.iter().all(|x| x.state.get(f.enabled)) };
-        taken || !en
-    })
+    let states: Vec<&Bits> = pos.iter().map(|x| x.state).collect();
+    let steps: Vec<&Bits> = pos.iter().map(|x| x.step).collect();
+    tlx_live::eval_fairness(fair, &states, &steps, p)
 }
 
 /// Searches all lassos with at most `max_len` positions for a fair violation.

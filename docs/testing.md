@@ -731,7 +731,12 @@ python3 scripts/cloud_verify.py HEAD --provider tencent --suites build,fuzz-camp
 
 ## 8. Cross-checking modes: `TLX_PARANOID` and the JIT
 
-With `TLX_PARANOID=1`, the compiled tier (`-compile`) recomputes every Init, the successor set of
+With `TLX_PARANOID=1`, every complete reported safety counterexample and liveness lasso (in both
+`-interp` and `-compile`, across BFS, periodic liveness, `-continue`, `-recover`, `-simulate`, and
+`-generate`) is verified from first principles against the unreduced concrete model via plain
+reference evaluation (`tlx_eval::model::witness`), failing with exit code `101`
+(`tlx: internal error: TLX_PARANOID: invalid counterexample witness: ...`) on any invalid trace or
+lasso. In addition, the compiled tier (`-compile`) recomputes every Init, the successor set of
 every state and every native invariant verdict with the interpreter and compares. On a mismatch it
 prints both state lists ("missing in compiled / extra in compiled") and panics (exit code 101),
 also with several workers. It implies `TLX_NATIVE_SYNC` (generated C is built before the search)
@@ -739,15 +744,17 @@ and is much slower than a normal run.
 
 ```sh
 TLX_PARANOID=1 tlx check Spec.tla -compile
+TLX_PARANOID=1 scripts/spectest.py
 TLX_PARANOID=1 scripts/spectest.py --extra=-compile
 TLX_JIT=1 TLX_PARANOID=1 scripts/spectest.py --extra=-compile   # the Cranelift JIT as the only native tier
 TLX_JIT=0 scripts/spectest.py --extra=-compile                  # generated C only
 ```
 
 `TLX_INJECT_MISMATCH=drop|dup|stale|init|inv[:n]` makes the n-th injectable compiled result wrong
-on purpose, to prove that PARANOID reports it (`tlx-cli/tests/paranoid.rs` does this);
-`miss[:n]` forces a layout miss in the n-th compiled action or liveness atom evaluation after the
-search, to prove the interpreter redoes that stage (`tlx-cli/tests/live_miss.rs`):
+on purpose, and `witness[:n]` corrupts the n-th reported safety trace or liveness lasso right
+before witness verification, to prove that PARANOID reports it (`tlx-cli/tests/paranoid.rs` does
+this); `miss[:n]` forces a layout miss in the n-th compiled action or liveness atom evaluation
+after the search, to prove the interpreter redoes that stage (`tlx-cli/tests/live_miss.rs`):
 
 ```sh
 TLX_PARANOID=1 TLX_INJECT_MISMATCH=drop tlx check tests/specs/C7.tla -compile   # expected: panic, exit 101

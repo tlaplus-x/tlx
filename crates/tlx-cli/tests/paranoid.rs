@@ -184,3 +184,186 @@ fn paranoid_reports_wrong_successors_after_resume() {
         assert!(out.contains(&format!("{MISMATCH}: action Inc")), "{out}");
     }
 }
+
+const INVALID_WITNESS: &str = "tlx: internal error: TLX_PARANOID: invalid counterexample witness:";
+
+fn run_spec(dir: &Path, spec: &str, cfg: &str, args: &[&str], env: &[(&str, &str)], default_mode: bool) -> (i32, String) {
+    let mut cmd = if default_mode { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+    cmd.args(["check", spec, "-config", cfg]).args(args).dir(dir);
+    cmd.command().env_remove("RUST_BACKTRACE");
+    let run = cmd.envs(env.iter().copied()).timeout(Duration::from_secs(60)).run();
+    (run.code, run.text())
+}
+
+#[test]
+fn paranoid_witness_validates_safety_and_catches_injected_corruption() {
+    const SAFE_TLA: &str = r#"---- MODULE SafeWitnessCli ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == x < 2
+ActionProp == [][x' = x]_x
+====
+"#;
+    const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const DEADLOCK_CFG: &str = "INIT Init\nNEXT Next\n";
+    const APROP_CFG: &str = "INIT Init\nNEXT Next\nPROPERTY ActionProp\n";
+
+    let dir = tlx_testkit::TempDir::with_spec("paranoid-witness-safe", SAFE_TLA, INV_CFG);
+    dir.write("Deadlock.cfg", DEADLOCK_CFG);
+    dir.write("ActionProp.cfg", APROP_CFG);
+
+    let cases: &[(&str, i32, &[&str])] = &[
+        ("SafeWitnessCli.cfg", 12, &[]),
+        ("SafeWitnessCli.cfg", 12, &["-simulate", "num=5", "-depth", "10", "-seed", "1"]),
+        ("Deadlock.cfg", 11, &[]),
+        ("Deadlock.cfg", 11, &["-simulate", "num=5", "-depth", "10", "-seed", "1"]),
+        ("ActionProp.cfg", 13, &[]),
+    ];
+
+    for &(cfg, expected_code, extra_args) in cases {
+        for tier in ["-interp", "-compile"] {
+            let mut args = vec![tier];
+            args.extend_from_slice(extra_args);
+            let (code, out) = run_spec(&dir, "SafeWitnessCli.tla", cfg, &args, &[("TLX_PARANOID", "1")], false);
+            assert_eq!(code, expected_code, "{cfg} {tier} {extra_args:?}:\n{out}");
+            assert!(!out.contains(INVALID_WITNESS), "{out}");
+
+            let (code, out) =
+                run_spec(&dir, "SafeWitnessCli.tla", cfg, &args, &[("TLX_PARANOID", "1"), ("TLX_INJECT_MISMATCH", "witness")], false);
+            assert_eq!(code, 101, "injected {cfg} {tier} {extra_args:?}:\n{out}");
+            assert!(out.contains(INVALID_WITNESS), "{out}");
+        }
+    }
+}
+
+#[test]
+fn paranoid_witness_validates_liveness_and_catches_injected_corruption() {
+    const LIVE_TLA: &str = r#"---- MODULE LiveWitnessCli ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Flip == (x = 0 /\ x' = 1) \/ (x = 1 /\ x' = 0)
+Next == Flip
+Spec == Init /\ [][Next]_x /\ WF_x(Flip)
+ReachTwo == <>(x = 2)
+====
+"#;
+    const LIVE_CFG: &str = "SPECIFICATION Spec\nPROPERTY ReachTwo\n";
+    let dir = tlx_testkit::TempDir::with_spec("paranoid-witness-live", LIVE_TLA, LIVE_CFG);
+
+    for extra_args in [&[][..], &["-simulate", "num=5", "-depth", "10", "-seed", "1"][..]] {
+        for tier in ["-interp", "-compile"] {
+            let mut args = vec![tier];
+            args.extend_from_slice(extra_args);
+            let (code, out) = run_spec(&dir, "LiveWitnessCli.tla", "LiveWitnessCli.cfg", &args, &[("TLX_PARANOID", "1")], false);
+            assert_eq!(code, 13, "{tier} {extra_args:?}:\n{out}");
+            assert!(!out.contains(INVALID_WITNESS), "{out}");
+
+            let (code, out) = run_spec(
+                &dir,
+                "LiveWitnessCli.tla",
+                "LiveWitnessCli.cfg",
+                &args,
+                &[("TLX_PARANOID", "1"), ("TLX_INJECT_MISMATCH", "witness")],
+                false,
+            );
+            assert_eq!(code, 101, "injected {tier} {extra_args:?}:\n{out}");
+            assert!(out.contains(INVALID_WITNESS), "{out}");
+        }
+    }
+}
+
+#[test]
+fn paranoid_witness_handles_view_symmetry_default_reductions_and_continue() {
+    // VIEW + SYMMETRY safety and liveness, plus default-mode automatic symmetry.
+    const SYM_TLA: &str = r#"---- MODULE SymWitnessCli ----
+EXTENDS Naturals, TLC
+CONSTANTS S
+VARIABLES x, y
+Sym == Permutations(S)
+V == y
+Init == x \in S /\ y = 0
+Next == (y < 2 /\ y' = y + 1 /\ UNCHANGED x) \/ (y = 2 /\ y' = 0 /\ UNCHANGED x)
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(Next)
+Inv == y < 2
+NeverThree == <>(y = 3)
+====
+"#;
+    let dir = tlx_testkit::TempDir::with_spec(
+        "paranoid-witness-sym",
+        SYM_TLA,
+        "CONSTANTS S = {a, b}\nINIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
+    );
+    dir.write("SymInv.cfg", "CONSTANTS S = {a, b}\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\n");
+    dir.write("ViewLive.cfg", "CONSTANTS S = {a, b}\nSPECIFICATION Spec\nPROPERTY NeverThree\nVIEW V\n");
+    dir.write("SymLive.cfg", "CONSTANTS S = {a, b}\nSPECIFICATION Spec\nPROPERTY NeverThree\nSYMMETRY Sym\n");
+    dir.write("DefaultSafe.cfg", "CONSTANTS S = {a, b, c}\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    dir.write("DefaultLive.cfg", "CONSTANTS S = {a, b, c}\nSPECIFICATION Spec\nPROPERTY NeverThree\n");
+
+    let cases: &[(&str, i32, bool)] = &[
+        ("SymWitnessCli.cfg", 12, false),
+        ("SymInv.cfg", 12, false),
+        ("ViewLive.cfg", 13, false),
+        ("SymLive.cfg", 13, false),
+        ("DefaultSafe.cfg", 12, true),
+        ("DefaultLive.cfg", 13, true),
+    ];
+    for &(cfg, want, default_mode) in cases {
+        for tier in ["-interp", "-compile"] {
+            let (code, out) = run_spec(&dir, "SymWitnessCli.tla", cfg, &[tier], &[("TLX_PARANOID", "1")], default_mode);
+            assert_eq!(code, want, "{cfg} {tier} default={default_mode}:\n{out}");
+            assert!(!out.contains(INVALID_WITNESS), "{out}");
+        }
+    }
+
+    // `-continue` with multiple violations: clean pass without injection, exit 101 when injecting on the 2nd violation (`witness:1`).
+    const CONT_TLA: &str = r#"---- MODULE ContWitnessCli ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == x < 2
+Post == TLCGet("stats").generated = 4
+====
+"#;
+    const CONT_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    let cont_dir = tlx_testkit::TempDir::with_spec("paranoid-witness-cont", CONT_TLA, CONT_CFG);
+    for tier in ["-interp", "-compile"] {
+        let (code, out) =
+            run_spec(&cont_dir, "ContWitnessCli.tla", "ContWitnessCli.cfg", &[tier, "-continue"], &[("TLX_PARANOID", "1")], false);
+        assert_eq!(code, 12, "continue {tier}:\n{out}");
+        assert!(!out.contains(INVALID_WITNESS), "{out}");
+
+        let (code, out) = run_spec(
+            &cont_dir,
+            "ContWitnessCli.tla",
+            "ContWitnessCli.cfg",
+            &[tier, "-continue"],
+            &[("TLX_PARANOID", "1"), ("TLX_INJECT_MISMATCH", "witness:1")],
+            false,
+        );
+        assert_eq!(code, 101, "continue injected {tier}:\n{out}");
+        assert!(out.contains(INVALID_WITNESS), "{out}");
+    }
+
+    // Verify POSTCONDITION observes identical `generated` counts with and without TLX_PARANOID=1 (CODE-12).
+    const DEAD_POST_TLA: &str = r#"---- MODULE DeadPostCli ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Post == TLCGet("stats").generated = 3
+====
+"#;
+    const DEAD_POST_CFG: &str = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    let dead_dir = tlx_testkit::TempDir::with_spec("paranoid-witness-post", DEAD_POST_TLA, DEAD_POST_CFG);
+    for tier in ["-interp", "-compile"] {
+        let (code_off, out_off) = run_spec(&dead_dir, "DeadPostCli.tla", "DeadPostCli.cfg", &[tier], &[], false);
+        let (code_on, out_on) = run_spec(&dead_dir, "DeadPostCli.tla", "DeadPostCli.cfg", &[tier], &[("TLX_PARANOID", "1")], false);
+        assert_eq!(code_off, 11, "off {tier}:\n{out_off}");
+        assert_eq!(code_on, 11, "on {tier}:\n{out_on}");
+        assert!(!out_on.contains("Postcondition"), "POSTCONDITION must pass under TLX_PARANOID=1:\n{out_on}");
+    }
+}

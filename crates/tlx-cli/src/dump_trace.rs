@@ -54,9 +54,10 @@ pub struct Lasso {
 /// them (a liveness violation is reported by its text).
 static LASSOS: Mutex<Vec<(String, Lasso)>> = Mutex::new(Vec::new());
 
-/// Keep `lasso`, shown as `text`, for `-dumpTrace` (if requested).
+/// Keep `lasso`, shown as `text`, for `-dumpTrace` or `TLX_PARANOID=1`
+/// witness verification.
 pub fn keep_lasso(text: &str, lasso: Lasso) {
-    if requested() {
+    if capture_lasso() {
         LASSOS.lock().unwrap_or_else(|e| e.into_inner()).push((text.to_string(), lasso));
     }
 }
@@ -73,6 +74,12 @@ pub fn set(requests: Vec<(Format, String)>) {
 
 pub fn requested() -> bool {
     REQUESTS.get().is_some_and(|r| !r.is_empty())
+}
+
+/// Whether liveness counterexamples must retain their concrete state values
+/// (`-dumpTrace`, or `TLX_PARANOID=1` witness verification).
+pub fn capture_lasso() -> bool {
+    requested() || tlx_compile::settings::Settings::global().paranoid
 }
 
 /// A JSON value (`ToJson`).

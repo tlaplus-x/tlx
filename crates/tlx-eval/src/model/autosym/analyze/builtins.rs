@@ -47,7 +47,9 @@ impl<'a> Analyzer<'a> {
             }
             (B::TLCGet, [x]) if matches!(&*x.kind, ExprKind::Str(s) if &**s == "level" || &**s == "config") => {
                 self.expr(x);
-                if matches!(&*x.kind, ExprKind::Str(s) if &**s == "config") {
+                if matches!(&*x.kind, ExprKind::Str(s) if &**s == "level") {
+                    self.uses_level = true;
+                } else {
                     self.breaker(self.string_mask, "TLCGet(\"config\")", span);
                 }
                 return Sh::plain();

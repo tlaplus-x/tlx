@@ -42,6 +42,7 @@ pub(crate) fn print_continued_violations<T: Tier>(m: &T, r: &Report<T::State>, r
     if r.continued.is_empty() {
         return;
     }
+    verify_paranoid_witnesses(m, r, None, None, false);
     let view = live::TraceView::new(m, "Initial predicate".to_string(), render);
     print_continued::<T>(r, None, &view);
 }
@@ -200,6 +201,7 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
         }
         c.finish();
     }
+    verify_paranoid_witnesses(m, &r, saved.as_ref(), lv.as_ref(), run.sim.is_some());
     let post = postcondition(base, &r, run.sim.is_some());
     // -dumpTrace: TLC writes the counterexample of a violation (not after
     // an evaluation error, and not when trace reconstruction yielded 0 states).
@@ -213,11 +215,15 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
         None => r.trace.iter().map(|t| (m.values(&t.state), t.action)).collect(),
     });
     // (And of a liveness violation, the lasso shown.)
-    let lasso = match (&r.outcome, &lv) {
-        (Outcome::TemporalViolated { counterexample, .. }, _) | (_, Some((live::Liveness::Violated(_, counterexample), _))) => {
-            dump_trace::kept_lasso(counterexample)
+    let lasso = if dump_trace::requested() {
+        match (&r.outcome, &lv) {
+            (Outcome::TemporalViolated { counterexample, .. }, _) | (_, Some((live::Liveness::Violated(_, counterexample), _))) => {
+                dump_trace::kept_lasso(counterexample)
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
     let dump = || {
         if let Some(steps) = &steps {
@@ -227,6 +233,160 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
         }
     };
     report::<T>(r, saved.as_ref(), lv, post, &view, run, &dump)
+}
+
+/// Under `TLX_PARANOID=1`, validate every complete safety counterexample and
+/// liveness lasso (both `-continue` entries and the primary outcome) against
+/// the unreduced concrete model before reporting them.
+fn verify_paranoid_witnesses<T: Tier>(
+    m: &T,
+    r: &Report<T::State>,
+    saved: Option<&SavedTraces>,
+    lv: Option<&(live::Liveness, Duration)>,
+    simulation: bool,
+) {
+    let settings = tlx_compile::settings::Settings::global();
+    if !settings.paranoid {
+        return;
+    }
+    let inject_at = match settings.inject {
+        Some(tlx_compile::settings::Inject { kind: tlx_compile::settings::InjectKind::Witness, after }) => Some(after),
+        _ => None,
+    };
+    let mut witness_index = 0u64;
+    let base = m.base();
+
+    let saved_continued = saved.and_then(SavedTraces::continued);
+    for (idx, cv) in r.continued.iter().enumerate() {
+        let partial = cv.trace_note.is_some() || r.trace_store_full;
+        let trace_vals = |m: &T| -> Vec<Arc<[tlx_value::Value]>> {
+            match saved_continued.and_then(|all| all.get(idx)) {
+                Some(s) => s.iter().map(|(v, _)| v.clone()).collect(),
+                None => cv.trace.iter().map(|t| m.values(&t.state)).collect(),
+            }
+        };
+        verify_outcome_witness(base, &cv.outcome, cv.in_init, partial, simulation, || trace_vals(m), inject_at, &mut witness_index);
+    }
+
+    let primary_partial = r.trace_note.is_some() || r.trace_store_full;
+    let saved_trace = saved.and_then(SavedTraces::trace);
+    verify_outcome_witness(
+        base,
+        &r.outcome,
+        r.in_init,
+        primary_partial,
+        simulation,
+        || match saved_trace {
+            Some(s) => s.iter().map(|(v, _)| v.clone()).collect(),
+            None => r.trace.iter().map(|t| m.values(&t.state)).collect(),
+        },
+        inject_at,
+        &mut witness_index,
+    );
+
+    if let Some((live::Liveness::Violated(properties, counterexample), _)) = lv {
+        verify_liveness_counterexample(base, properties, counterexample, inject_at, &mut witness_index);
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "validates one safety or temporal outcome with optional witness fault injection")]
+fn verify_outcome_witness(
+    base: &InterpModel,
+    outcome: &Outcome,
+    in_init: bool,
+    partial: bool,
+    simulation: bool,
+    decode_states: impl FnOnce() -> Vec<Arc<[tlx_value::Value]>>,
+    inject_at: Option<u64>,
+    witness_index: &mut u64,
+) {
+    use tlx_eval::model::SafetyWitnessKind;
+    match outcome {
+        Outcome::InvariantViolated(name) => {
+            if partial {
+                return;
+            }
+            let mut states = decode_states();
+            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::Invariant { name, in_init }, &states) {
+                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
+            }
+        }
+        Outcome::InitPropertyViolated(name) => {
+            if partial {
+                return;
+            }
+            let mut states = decode_states();
+            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::InitProperty { name }, &states) {
+                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
+            }
+        }
+        Outcome::ActionPropertyViolated(name) => {
+            if partial {
+                return;
+            }
+            let mut states = decode_states();
+            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::ActionProperty { name }, &states) {
+                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
+            }
+        }
+        Outcome::Deadlock => {
+            if partial {
+                return;
+            }
+            let mut states = decode_states();
+            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::Deadlock { simulation }, &states) {
+                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
+            }
+        }
+        Outcome::TemporalViolated { properties, counterexample } => {
+            verify_liveness_counterexample(base, properties, counterexample, inject_at, witness_index);
+        }
+        _ => {}
+    }
+}
+
+fn verify_liveness_counterexample(
+    base: &InterpModel,
+    properties: &[String],
+    counterexample: &str,
+    inject_at: Option<u64>,
+    witness_index: &mut u64,
+) {
+    let Some(lasso) = dump_trace::kept_lasso(counterexample) else {
+        panic!("TLX_PARANOID: invalid counterexample witness: missing captured liveness lasso");
+    };
+    let Some(cycle) = lasso.back_to.checked_sub(1) else {
+        panic!("TLX_PARANOID: invalid counterexample witness: liveness lasso has invalid cycle index 0");
+    };
+    let mut states: Vec<Arc<[tlx_value::Value]>> = lasso.states.into_iter().map(|(v, _)| v).collect();
+    corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+    if let Err(err) = base.verify_liveness_witness(properties, &states, cycle) {
+        panic!("TLX_PARANOID: invalid counterexample witness: {err}");
+    }
+}
+
+/// Fault-injection hook (`TLX_INJECT_MISMATCH=witness[:N]`): corrupt the N-th
+/// witness right before verification so CLI tests prove `TLX_PARANOID=1`
+/// rejects invalid safety traces and liveness lassos.
+fn corrupt_witness_if_injected(states: &mut Vec<Arc<[tlx_value::Value]>>, inject_at: Option<u64>, witness_index: &mut u64) {
+    let current = *witness_index;
+    *witness_index += 1;
+    if inject_at != Some(current) {
+        return;
+    }
+    if let Some(first) = states.first_mut() {
+        if !first.is_empty() {
+            let mut vals = first.to_vec();
+            vals[0] = tlx_value::Value::ModelValue(tlx_value::Sym::new("__tlx_injected_invalid_witness"));
+            *first = Arc::from(vals);
+            return;
+        }
+    }
+    states.clear();
 }
 
 /// An incomplete state reported by a compiled tier (by its message only):

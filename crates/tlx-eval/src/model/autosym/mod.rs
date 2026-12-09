@@ -243,6 +243,24 @@ fn checked_parts(model: &InterpModel) -> (Vec<Expr>, bool) {
     (out, reify_failed)
 }
 
+/// Whether `entries` may evaluate a runtime-history/volatile operator
+/// (`TLCExt!Trace`, non-`"level"`/`"config"` `TLCGet`, `TLCSet`,
+/// randomness, or external I/O) or overflowed static effect analysis.
+/// When `treat_level_as_volatile` is `true` (liveness lassos, where lasso
+/// position `k + 1` need not equal BFS discovery depth), `TLCGet("level")` is
+/// also treated as volatile. Pure output operators (`Print`, `PrintT`) are
+/// excluded because `Interp::without_effects` suppresses their side effects
+/// deterministically.
+pub(super) fn has_volatile_effects(model: &InterpModel, entries: &[Expr], treat_level_as_volatile: bool) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let mask_of = |_: SymAtom| 0;
+    let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[]);
+    an.run(entries);
+    an.overflow || (treat_level_as_volatile && an.uses_level) || an.effects.iter().any(|e| !matches!(e.what.as_str(), "Print" | "PrintT"))
+}
+
 /// Reuse the interprocedural effect analysis only after a coarse trace fails.
 /// Trace itself has a reconstructed path; other effects can change generation,
 /// admission or the terminal predicate when the stopped search is replayed.

@@ -25,6 +25,7 @@ pub mod spec_info;
 mod startup;
 pub mod symcheck;
 mod symmetry;
+pub mod witness;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,6 +49,7 @@ use spec::PropPart;
 pub use spec::TAUTOLOGY;
 pub use symmetry::StateVals;
 use symmetry::{ChosenPerm, Group, Perm};
+pub use witness::SafetyWitnessKind;
 
 /// States whose definition memos a thread keeps (the state being expanded
 /// and its latest successors).
