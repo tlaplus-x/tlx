@@ -6,6 +6,7 @@
 pub mod build;
 pub mod mixed;
 pub mod native;
+pub mod probe;
 
 use tlx_base::hash::mix64;
 

@@ -493,55 +493,81 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn record_filtered<const STATS: bool>(&mut self, n: u64, action: u32, count: &mut u64) {
+        *count += n;
+        if STATS {
+            stats::successors_n(action, n);
+        }
+        self.generated += n;
+        self.slot.generated.store(self.generated, Ordering::Relaxed);
+    }
+
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_pipe<const STATS: bool, const COV: bool>(
         &mut self,
-        ring: &mut PipeRing<(M::State, u32, u64), PIPE_CAP>,
+        ring: &mut PipeRing<(M::State, u32, u64, u64), PIPE_CAP>,
         task: &Task<M::State>,
         t: M::State,
         a: u32,
+        filtered_before: u64,
         count: &mut u64,
         failure: &mut Option<Failure>,
     ) -> bool {
         let fp = self.shared.model.fingerprint(&t);
         self.shared.seen.prefetch(fp);
         if ring.is_full() {
-            if let Some((old_t, old_a, old_fp)) = ring.pop_front() {
+            if let Some((old_t, old_a, old_fp, old_filt)) = ring.pop_front() {
+                if old_filt > 0 {
+                    self.record_filtered::<STATS>(old_filt, old_a, count);
+                }
                 if !self.successor_with_fp::<STATS, false, COV, false>(task, old_t, old_a, old_fp, count, failure, 0) {
                     ring.clear();
                     return false;
                 }
             }
         }
-        ring.push((t, a, fp));
+        ring.push((t, a, fp, filtered_before));
         true
     }
 
     fn drain_pipe<const STATS: bool, const COV: bool>(
         &mut self,
-        ring: &mut PipeRing<(M::State, u32, u64), PIPE_CAP>,
+        ring: &mut PipeRing<(M::State, u32, u64, u64), PIPE_CAP>,
         task: &Task<M::State>,
+        pending_filtered: &mut (u64, u32),
         count: &mut u64,
         failure: &mut Option<Failure>,
     ) -> bool {
-        while let Some((old_t, old_a, old_fp)) = ring.pop_front() {
+        while let Some((old_t, old_a, old_fp, old_filt)) = ring.pop_front() {
+            if old_filt > 0 {
+                self.record_filtered::<STATS>(old_filt, old_a, count);
+            }
             if !self.successor_with_fp::<STATS, false, COV, false>(task, old_t, old_a, old_fp, count, failure, 0) {
                 ring.clear();
+                pending_filtered.0 = 0;
                 return false;
             }
+        }
+        if pending_filtered.0 > 0 {
+            let (n, act) = (std::mem::take(&mut pending_filtered.0), pending_filtered.1);
+            self.record_filtered::<STATS>(n, act, count);
         }
         true
     }
 
-    /// Expand `task` with a 16-slot software-pipelined `FpSet::prefetch` ring.
+    /// Expand `task` with a 16-slot software-pipelined `FpSet::prefetch` ring
+    /// and optional in-kernel read-only `FpSet` duplicate pre-filtering.
     ///
     /// Both single-worker and multi-worker runs stream through
-    /// `model.successors_pipelined` so fused native `tlx_next_all` dispatch
-    /// runs on default single-worker checks too. `PipeRing` delivers successors
-    /// in strict FIFO order, drains on `SuccessorEvent::Flush` before a fused
-    /// batch replays remaining actions, and rolls back any preempted
-    /// `counted_generated` error via `discarded_extra`, preserving exact
-    /// `-workers 1` `-tlc` counts.
+    /// `model.successors_pipelined_dedup` so fused native `tlx_next_all`
+    /// dispatch runs on default single-worker checks too. `PipeRing` delivers
+    /// successors (and interleaved `Filtered` duplicate counts) in strict FIFO
+    /// order, drains on `SuccessorEvent::Flush` before a fused batch replays
+    /// remaining actions, and rolls back any preempted `counted_generated`
+    /// error via `discarded_extra`, preserving exact `-workers 1` `-tlc`
+    /// counts.
     #[inline(never)]
     fn expand_pipelined<const STATS: bool, const COV: bool>(
         &mut self,
@@ -550,14 +576,40 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         failure: &mut Option<Failure>,
     ) -> Result<(), ModelError> {
         let model = self.shared.model;
-        let mut ring: PipeRing<(M::State, u32, u64), PIPE_CAP> = PipeRing::new();
-        let drain_actions = self.shared.slots.len() == 1;
-        let res = model.successors_pipelined(&task.state, drain_actions, &mut |ev| match ev {
-            crate::model::SuccessorEvent::Emit(t, a) => self.push_pipe::<STATS, COV>(&mut ring, task, t, a, count, failure),
-            crate::model::SuccessorEvent::Flush => self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure),
+        let mut ring: PipeRing<(M::State, u32, u64, u64), PIPE_CAP> = PipeRing::new();
+        let mut pending_filtered = (0u64, 0u32);
+        let drain_actions = self.shared.slots.len() == 1 || STATS;
+        let probe = (!COV && model.action_property_names().is_empty()).then(|| self.shared.seen.probe());
+        let res = model.successors_pipelined_dedup(&task.state, drain_actions, probe, &mut |ev| match ev {
+            crate::model::SuccessorEvent::Emit(t, a) => {
+                if STATS
+                    && pending_filtered.0 > 0
+                    && pending_filtered.1 != a
+                    && !self.drain_pipe::<STATS, COV>(&mut ring, task, &mut pending_filtered, count, failure)
+                {
+                    return false;
+                }
+                let filt = std::mem::take(&mut pending_filtered.0);
+                self.push_pipe::<STATS, COV>(&mut ring, task, t, a, filt, count, failure)
+            }
+            crate::model::SuccessorEvent::Filtered { count: n, action } => {
+                if n > 0 {
+                    if STATS
+                        && pending_filtered.0 > 0
+                        && pending_filtered.1 != action
+                        && !self.drain_pipe::<STATS, COV>(&mut ring, task, &mut pending_filtered, count, failure)
+                    {
+                        return false;
+                    }
+                    pending_filtered.0 += n;
+                    pending_filtered.1 = action;
+                }
+                true
+            }
+            crate::model::SuccessorEvent::Flush => self.drain_pipe::<STATS, COV>(&mut ring, task, &mut pending_filtered, count, failure),
         });
         if failure.is_none() {
-            self.drain_pipe::<STATS, COV>(&mut ring, task, count, failure);
+            self.drain_pipe::<STATS, COV>(&mut ring, task, &mut pending_filtered, count, failure);
         }
         if failure.is_some() {
             if let Err(ref e) = res {

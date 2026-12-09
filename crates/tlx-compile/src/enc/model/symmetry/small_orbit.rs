@@ -23,7 +23,7 @@ pub(super) const SMALL_ORBIT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const INLINE_WORDS: usize = 8;
 
 /// Precompiled orbit canonicalizer for small plain-word symmetry groups.
-pub(super) struct SmallOrbitTable {
+pub(in crate::enc::model) struct SmallOrbitTable {
     num_perms: usize,
     pool: WordPermPool,
     word_groups: Box<[(usize, Box<[WordPerm]>)]>,
@@ -195,7 +195,7 @@ impl SmallOrbitTable {
 
     /// Word-ordered canonical orbit fingerprint of plain-word state `words`.
     #[inline]
-    pub(super) fn orbit_fp(&self, words: &[u64]) -> u64 {
+    pub(in crate::enc::model) fn orbit_fp(&self, words: &[u64]) -> u64 {
         let w = words.len();
         if w <= INLINE_WORDS {
             let (mut best, mut cand) = ([0u64; INLINE_WORDS], [0u64; INLINE_WORDS]);

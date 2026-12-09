@@ -10,16 +10,42 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tlx_eval::model::State as VState;
-use tlx_native::native::{OK, STOP};
-use tlx_runtime::stats::{self, Path};
+use tlx_native::native::{DedupNextAllResult, NativeLib, RawProbe, OK, STOP};
+use tlx_runtime::fpset::{FpProbe, FpProbeView};
+use tlx_runtime::stats::{self, Path, C};
 use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 
-use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, TransientFallbackScope, MISS_MSG};
+use super::fingerprint::Fingerprint;
+use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable, SymmetryEngine};
+use super::tier::raw_probe_of;
+use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, StateWords, TransientFallbackScope, MISS_MSG};
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::native::Native;
 use crate::exec::fast;
 use crate::paranoid::mismatch;
 use crate::settings::InjectKind;
+
+/// Active in-kernel duplicate pre-filtering strategy for an `EncModel`.
+#[derive(Clone, Copy)]
+pub(super) enum DedupMode<'a> {
+    None,
+    /// Pure `Fingerprint::Words`: inline C `tlxc_fp_words` + `tlx_probe_contains`,
+    /// with Rust `fp_words` + `FpProbeView::contains_fast` fallback for JIT/IR.
+    Words,
+    /// Precompiled `SmallOrbitTable` symmetry: Rust `orbit_fp` + `contains_fast`
+    /// inside `emit_cb` before materializing into `StateBatch`.
+    SmallOrbit(&'a SmallOrbitTable),
+    /// General factorized symmetry (`|G| > 256`, plain words): Rust
+    /// `orbit_fp_factorized` + `contains_fast` inside `emit_cb`.
+    FactorSym(&'a FactorSymmetry),
+}
+
+impl DedupMode<'_> {
+    #[inline(always)]
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self, DedupMode::None)
+    }
+}
 
 impl EncModel {
     // ------------------------------------------------------------------
@@ -120,17 +146,106 @@ impl EncModel {
         }
     }
 
+    /// Select the sound in-kernel `FpSet` duplicate pre-filtering mode for this
+    /// model, returning `DedupMode::None` whenever any transition predicate,
+    /// value store, `TLX_PARANOID`, mismatch injection, escape layout, or
+    /// incompatible fingerprint mode is active (precomputed once in `can_dedup`).
+    #[inline(always)]
+    pub(super) fn dedup_mode(&self) -> DedupMode<'_> {
+        if !self.can_dedup {
+            return DedupMode::None;
+        }
+        match &self.fp {
+            Fingerprint::Words => DedupMode::Words,
+            Fingerprint::Symmetry { engine, .. } => {
+                if let Some(tbl) = engine.small_table() {
+                    DedupMode::SmallOrbit(tbl)
+                } else if let SymmetryEngine::Factorized(fsym) = engine {
+                    DedupMode::FactorSym(fsym)
+                } else {
+                    DedupMode::None
+                }
+            }
+            _ => DedupMode::None,
+        }
+    }
+
+    #[inline(always)]
+    fn dedup_fp(&self, mode: DedupMode<'_>, w: &[u64]) -> u64 {
+        match mode {
+            DedupMode::Words => tlx_native::fp_words(w),
+            DedupMode::SmallOrbit(tbl) => tbl.orbit_fp(w),
+            DedupMode::FactorSym(fsym) => orbit_fp_factorized(fsym, &self.layout, w, None),
+            DedupMode::None => unreachable!("dedup_fp requires active DedupMode"),
+        }
+    }
+
+    #[inline(always)]
+    fn call_next_dedup(
+        &self,
+        lib: &NativeLib,
+        s: &EState,
+        i: usize,
+        buf: &mut StateBatch,
+        view: &FpProbeView<'_>,
+        mode: DedupMode<'_>,
+    ) -> std::ffi::c_int {
+        let raw = if matches!(mode, DedupMode::Words) { raw_probe_of(view) } else { RawProbe::disabled() };
+        let filter = |w: &[u64]| {
+            let fp = self.dedup_fp(mode, w);
+            (!view.contains_fast(fp)).then_some(fp)
+        };
+        self.lib_next_dedup(lib, s, i, buf, &raw, &filter)
+    }
+
+    #[inline(always)]
+    fn call_next_all_dedup(
+        &self,
+        lib: &NativeLib,
+        s: &EState,
+        prio: u32,
+        buf: &mut StateBatch,
+        view: &FpProbeView<'_>,
+        mode: DedupMode<'_>,
+    ) -> DedupNextAllResult {
+        let raw = if matches!(mode, DedupMode::Words) { raw_probe_of(view) } else { RawProbe::disabled() };
+        let filter = |w: &[u64]| {
+            let fp = self.dedup_fp(mode, w);
+            (!view.contains_fast(fp)).then_some(fp)
+        };
+        self.lib_next_all_dedup(lib, s, prio, buf, &raw, &filter)
+    }
+
     /// Run action `i` on `s` natively (if `native`) or as IR into `buf`.
     /// The actual path on success, None if it is not compiled or failed.
     /// (Inlined into `run_action`: called once per action and state, a call
     /// costs about 3% of a search with cheap actions.)
     #[inline(always)]
     pub(super) fn compiled_successors(&self, s: &EState, i: usize, native: bool, buf: &mut StateBatch) -> Option<Path> {
+        self.compiled_successors_with_probe(s, i, native, buf, None)
+    }
+
+    /// Like [`Self::compiled_successors`], optionally applying read-only
+    /// in-kernel `FpSet` duplicate pre-filtering while `view` is live.
+    #[inline(always)]
+    fn compiled_successors_with_probe(
+        &self,
+        s: &EState,
+        i: usize,
+        native: bool,
+        buf: &mut StateBatch,
+        view: Option<&FpProbeView<'_>>,
+    ) -> Option<Path> {
         if self.escaped(s) {
             return None;
         }
+        let dedup = view.map(|v| (v, self.dedup_mode())).filter(|(_, m)| m.is_active());
         if let Some(lib) = self.native_lib(|n| native && n.has.actions[i]) {
-            return (self.lib_next(lib, s, i, buf) == OK).then(|| self.native_path(ACTION, i));
+            let rc = match dedup {
+                Some((v, mode)) => self.call_next_dedup(lib, s, i, buf, v, mode),
+                None => self.lib_next(lib, s, i, buf),
+            };
+            return (rc == OK).then(|| self.native_path(ACTION, i));
         }
         let Some(f) = &self.actions[i] else { return None };
         if !self.exec_ok[i] {
@@ -138,14 +253,35 @@ impl EncModel {
         }
         let decode = |w: &[u64]| self.cached_values(w, true);
         if let Some((prog, a)) = self.fast.actions[i].as_ref().map(|a| (&self.fast.prog, a)) {
-            let mut emit = |w: &[u64]| {
-                buf.push_slice(w);
-                Ok(true)
-            };
             let run = fast::Run::words(&self.base.ip, &self.typing, prog, s.level).with_decoder(&decode).with_memo(self.memo.exec_id());
-            // SAFETY: the matching encoder/program produced these words.
-            // Active Dyn handles were published before this call.
-            let r = unsafe { fast::run_action_words(&run, a, &s.words, &mut emit) };
+            let r = if let Some((v, mode)) = dedup {
+                let mut pending = 0u64;
+                let mut emit = |w: &[u64]| {
+                    let fp = self.dedup_fp(mode, w);
+                    if v.contains_fast(fp) {
+                        pending += 1;
+                    } else {
+                        buf.push_dedup(w, fp, pending);
+                        pending = 0;
+                    }
+                    Ok(true)
+                };
+                // SAFETY: the matching encoder/program produced these words.
+                // Active Dyn handles were published before this call.
+                let r = unsafe { fast::run_action_words(&run, a, &s.words, &mut emit) };
+                if r.is_ok() {
+                    buf.add_trailing_filtered(pending);
+                }
+                r
+            } else {
+                let mut emit = |w: &[u64]| {
+                    buf.push_slice(w);
+                    Ok(true)
+                };
+                // SAFETY: the matching encoder/program produced these words.
+                // Active Dyn handles were published before this call.
+                unsafe { fast::run_action_words(&run, a, &s.words, &mut emit) }
+            };
             if let Err(e) = &r {
                 bailout_debug(&format!("action {}", f.name), e);
             }
@@ -363,16 +499,17 @@ impl EncModel {
         }
     }
 
-    /// Successors of `s` by action `i` to `out`: compiled (natively if
-    /// `native`) into a buffer, or on any error, by the interpreter for
-    /// this pair. False if exploration is to stop; also the path taken
-    /// (for the statistics).
-    pub(super) fn run_action(
+    /// Like [`Self::run_action_gc`], without value-store GC, delivering
+    /// [`SuccessorEvent`]s and optionally applying read-only in-kernel `FpSet`
+    /// duplicate pre-filtering. Any [`FpProbeView`] borrowed from `probe` is
+    /// dropped strictly before invoking `sink`.
+    pub(super) fn run_action_events(
         &self,
         s: &EState,
         i: usize,
         native: bool,
-        out: &mut dyn FnMut(EState, u32) -> bool,
+        probe: Option<FpProbe<'_>>,
+        sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
     ) -> (Result<bool, ModelError>, Path) {
         tlx_eval::Interp::begin_random_scope();
         if let Some(e) = &self.escape {
@@ -380,15 +517,15 @@ impl EncModel {
             // Other effects only have a whole-search journal, not an action
             // transaction, so they must run in the interpreter exactly once.
             if e.irreversible_actions[i] {
-                return (self.interpreted_successors(s, i, out), Path::Interp);
+                return (self.interpreted_successors(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a))), Path::Interp);
             }
             if self.escaped(s) {
                 e.guards.add(1);
-                if let Some(r) = self.escape_action(s, i, out) {
+                if let Some(r) = self.escape_action(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a))) {
                     return (r, Path::Fallback);
                 }
                 e.deopts.add(1);
-                return (self.interpreted_successors(s, i, out), Path::Fallback);
+                return (self.interpreted_successors(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a))), Path::Fallback);
             }
         }
         let mut buf = BatchLease::acquire(self.layout.words);
@@ -399,7 +536,9 @@ impl EncModel {
         let (ok, pending_lines) = if self.prints[i] {
             self.compiled_successors_printing_hold(s, i, native, &mut buf)
         } else {
-            (self.compiled_successors(s, i, native, &mut buf), Vec::new())
+            let view = probe.and_then(|p| p.view());
+            let r = self.compiled_successors_with_probe(s, i, native, &mut buf, view.as_ref());
+            (r, Vec::new())
         };
         if let Some(path) = ok {
             if self.inject.is_some() {
@@ -417,7 +556,7 @@ impl EncModel {
             if !pending_lines.is_empty() {
                 self.base.ip.release_output(pending_lines);
             }
-            let r = self.emit_compiled(buf, s.level + 1, i as u32, out);
+            let r = self.emit_compiled_batch_events(buf, s.level + 1, Some(i as u32), sink);
             (r, path)
         } else {
             drop(buf);
@@ -429,7 +568,7 @@ impl EncModel {
             if let Some(e) = self.escape.as_ref().filter(|_| compiled) {
                 e.guards.add(1);
                 e.deopts.add(1);
-                if let Some(r) = self.escape_action(s, i, out) {
+                if let Some(r) = self.escape_action(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a))) {
                     return (r, Path::Fallback);
                 }
             }
@@ -438,7 +577,7 @@ impl EncModel {
                 self.bailouts.add(1);
             }
             let path = if compiled { Path::Fallback } else { Path::Interp };
-            (self.interpreted_successors(s, i, out), path)
+            (self.interpreted_successors(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a))), path)
         }
     }
 
@@ -663,6 +802,52 @@ impl EncModel {
         Ok(true)
     }
 
+    /// Hand compiled states in `batch` to `sink` strictly in order, consuming
+    /// precomputed fingerprints and emitting interleaved `Filtered` counts
+    /// without re-hashing when in-kernel dedup pre-filtering populated `batch`.
+    fn emit_compiled_batch_events(
+        &self,
+        batch: BatchLease,
+        level: u32,
+        fixed_action: Option<u32>,
+        sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
+    ) -> Result<bool, ModelError> {
+        if batch.has_dedup() {
+            if stats::on() {
+                stats::count(C::Fingerprints, batch.len() as u64 + batch.total_filtered());
+            }
+            let mut run_idx = 0usize;
+            let default_action = fixed_action.unwrap_or(0);
+            for (pos, w) in batch.iter().enumerate() {
+                let action = match fixed_action {
+                    Some(a) => a,
+                    None => {
+                        let runs = batch.runs();
+                        while run_idx < runs.len() && pos >= runs[run_idx].1 {
+                            run_idx += 1;
+                        }
+                        runs.get(run_idx).map_or(0, |&(a, _)| a)
+                    }
+                };
+                let filt = batch.filtered_before(pos);
+                if filt > 0 && !sink(SuccessorEvent::Filtered { count: filt, action }) {
+                    return Ok(false);
+                }
+                let fp = batch.fp(pos).expect("dedup batch carries precomputed fp");
+                let t = self.finish_with_fp(StateWords::from_slice(w), level, fp);
+                if !sink(SuccessorEvent::Emit(t, action)) {
+                    return Ok(false);
+                }
+            }
+            let trailing = batch.trailing_filtered();
+            if trailing > 0 && !sink(SuccessorEvent::Filtered { count: trailing, action: default_action }) {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        self.emit_compiled_batch(batch, level, fixed_action, &mut |t, a| sink(SuccessorEvent::Emit(t, a)))
+    }
+
     /// Hand compiled states in `batch` to `out` strictly in order; false if
     /// exploration is to stop.
     pub(super) fn emit_compiled(
@@ -675,18 +860,6 @@ impl EncModel {
         self.emit_compiled_batch(batch, level, Some(action), out)
     }
 
-    /// Hand compiled states in a fused tagged `batch` (`tlx_next_all`) to `out`
-    /// strictly in order with each state's recorded `action_id`; false if
-    /// exploration is to stop.
-    pub(super) fn emit_compiled_tagged(
-        &self,
-        batch: BatchLease,
-        level: u32,
-        out: &mut dyn FnMut(EState, u32) -> bool,
-    ) -> Result<bool, ModelError> {
-        self.emit_compiled_batch(batch, level, None, out)
-    }
-
     /// Fused whole-state native action expansion (`tlx_next_all`) when all
     /// actions are pure-native. Returns `None` if the fused path is ineligible
     /// so `EncModel::successors*` falls through to the per-action loop.
@@ -694,6 +867,7 @@ impl EncModel {
         &self,
         s: &EState,
         prio: usize,
+        probe: Option<FpProbe<'_>>,
         sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
     ) -> Option<Result<(), ModelError>> {
         if !self.can_fuse_actions || tlx_runtime::live::generating() || stats::on() || self.inject.is_some() || self.escaped(s) {
@@ -709,36 +883,49 @@ impl EncModel {
             tlx_layout::store::clear_full_hit();
         }
         let mut buf = BatchLease::acquire(self.layout.words);
-        let res = self.lib_next_all(lib, s, prio as u32, &mut buf);
-        if res.rc == OK || (res.rc == STOP && res.paused_action.is_none()) {
+        let dedup_mode = self.dedup_mode();
+        let (rc, states, raw_emitted, failed_action, paused_action) = if dedup_mode.is_active() {
+            if let Some(view) = probe.and_then(|p| p.view()) {
+                let r = self.call_next_all_dedup(lib, s, prio as u32, &mut buf, &view, dedup_mode);
+                // `view` drops here strictly before `emit_compiled_batch_events` calls `sink`.
+                (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
+            } else {
+                let r = self.lib_next_all(lib, s, prio as u32, &mut buf);
+                (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
+            }
+        } else {
+            let r = self.lib_next_all(lib, s, prio as u32, &mut buf);
+            (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
+        };
+        if rc == OK || (rc == STOP && paused_action.is_none()) {
             if self.paranoid {
                 if let Err(e) = self.cross_check_fused(s, prio, self.actions.len(), true, &buf) {
                     return Some(Err(e));
                 }
             }
-            return Some(self.emit_compiled_tagged(buf, s.level + 1, &mut |t, a| sink(SuccessorEvent::Emit(t, a))).map(|_| ()));
+            return Some(self.emit_compiled_batch_events(buf, s.level + 1, None, sink).map(|_| ()));
         }
         // Either the live word budget paused at action `k` (truncating any
         // speculative partial batch of `k`), or action `k` bailed out (`rc < 0`,
         // likewise truncating `k`): in both cases `buf` holds the exact prefix `0..k`.
-        let (k, store_full) = if let Some(k) = res.paused_action {
+        let (k, store_full) = if let Some(k) = paused_action {
             if !self.fused_budget_paused.load(Ordering::Relaxed) {
                 self.fused_budget_paused.store(true, Ordering::Relaxed);
             }
-            let discarded = res.raw_emitted.saturating_sub(res.states) as u64;
+            let discarded = raw_emitted.saturating_sub(states) as u64;
             if discarded > 0 {
                 self.fused_discarded_emits.fetch_add(discarded, Ordering::Relaxed);
             }
             (k as usize, false)
         } else {
-            (res.failed_action.unwrap_or(0) as usize, has_store && tlx_layout::store::take_full_hit())
+            (failed_action.unwrap_or(0) as usize, has_store && tlx_layout::store::take_full_hit())
         };
         if self.paranoid {
             if let Err(e) = self.cross_check_fused(s, prio, k, false, &buf) {
                 return Some(Err(e));
             }
         }
-        let go = match self.emit_compiled_tagged(buf, s.level + 1, &mut |t, a| sink(SuccessorEvent::Emit(t, a))) {
+        let go = match self.emit_compiled_batch_events(buf, s.level + 1, None, sink) {
             Ok(go) => go,
             Err(e) => return Some(Err(e)),
         };
@@ -750,7 +937,42 @@ impl EncModel {
         if store_full {
             return Some(Err(self.store_full_error()));
         }
-        Some(tlx_runtime::model::sweep_actions_pipelined(self, s, k..self.actions.len(), true, sink))
+        Some(self.sweep_actions_dedup(s, k..self.actions.len(), true, probe, sink))
+    }
+
+    /// Per-action successor sweep supporting optional read-only `FpSet`
+    /// duplicate pre-filtering (`probe` is re-acquired per action and dropped
+    /// strictly before `sink`), tau-confluence action prioritization, and
+    /// inter-action `Flush` when `drain_actions` is set.
+    pub(super) fn sweep_actions_dedup(
+        &self,
+        s: &EState,
+        actions: std::ops::Range<usize>,
+        drain_actions: bool,
+        probe: Option<FpProbe<'_>>,
+        sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
+    ) -> Result<(), ModelError> {
+        if probe.is_none() || !self.dedup_mode().is_active() {
+            return tlx_runtime::model::sweep_actions_pipelined(self, s, actions, drain_actions, sink);
+        }
+        let prio = self.prioritized_action_count();
+        let end = actions.end;
+        for i in actions {
+            let mut emitted = false;
+            let go = self.action_successors_events(s, i as u32, probe, &mut |ev| {
+                if matches!(ev, SuccessorEvent::Emit(_, _) | SuccessorEvent::Filtered { count: 1.., .. }) {
+                    emitted = true;
+                }
+                sink(ev)
+            })?;
+            if !go || (i < prio && emitted) {
+                break;
+            }
+            if drain_actions && i + 1 < end && !sink(SuccessorEvent::Flush) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// GC-aware ordered emission of compiled successors: finishes and delivers

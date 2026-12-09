@@ -17,6 +17,67 @@
 
 typedef struct tlx_ctx tlx_ctx; /* host-owned, per call */
 
+/* Read-only FpSet pre-filter header pointed to at offset 0 of host `CallCtx`
+ * via `tlx_ctx_hdr` (checked by `_Static_assert` here and against Rust
+ * `ProbeCtx` in `tests/native.rs`). When `probe == NULL` or
+ * `mode == TLXC_PROBE_NONE`, generated C skips inline probing and calls
+ * `h->emit` directly. */
+#define TLXC_PROBE_NONE 0u
+#define TLXC_PROBE_RAW64 1u
+#define TLXC_PROBE_COMPACT48 2u
+#define TLXC_PROBE_CAP 8u
+#define TLXC_COMPACT_SLOTS_PER_LINE 10u
+#define TLXC_COMPACT_PUBLISHED_BASE 4096u
+
+typedef struct {
+  const uint8_t *table_ptr;
+  uint64_t n;
+  uint64_t len;
+  uint64_t low_mask;
+  uint64_t saved_pending_filtered;
+  uint64_t saved_emitted_len;
+  uint64_t emitted_count;
+  uint64_t pending_filtered;
+  uint64_t candidate_fp;
+  uint32_t q_hi_bits;
+  uint32_t last_action;
+  uint16_t q_hi_mask;
+  uint8_t mode;
+  uint8_t has_candidate_fp;
+  uint32_t _pad;
+} tlx_probe_ctx;
+
+typedef struct {
+  tlx_probe_ctx *probe; /* offset 0 of host CallCtx; NULL when disabled */
+} tlx_ctx_hdr;
+
+typedef struct {
+  uint16_t hi[TLXC_COMPACT_SLOTS_PER_LINE];
+  uint8_t _pad[4];
+  uint32_t lo[TLXC_COMPACT_SLOTS_PER_LINE];
+} tlx_compact_line;
+
+_Static_assert(sizeof(tlx_probe_ctx) == 88, "tlx_probe_ctx size");
+_Static_assert(_Alignof(tlx_probe_ctx) == 8, "tlx_probe_ctx alignment");
+_Static_assert(offsetof(tlx_ctx_hdr, probe) == 0, "tlx_ctx_hdr.probe offset");
+_Static_assert(offsetof(tlx_probe_ctx, table_ptr) == 0, "table_ptr offset");
+_Static_assert(offsetof(tlx_probe_ctx, n) == 8, "n offset");
+_Static_assert(offsetof(tlx_probe_ctx, len) == 16, "len offset");
+_Static_assert(offsetof(tlx_probe_ctx, low_mask) == 24, "low_mask offset");
+_Static_assert(offsetof(tlx_probe_ctx, saved_pending_filtered) == 32, "saved_pending_filtered offset");
+_Static_assert(offsetof(tlx_probe_ctx, saved_emitted_len) == 40, "saved_emitted_len offset");
+_Static_assert(offsetof(tlx_probe_ctx, emitted_count) == 48, "emitted_count offset");
+_Static_assert(offsetof(tlx_probe_ctx, pending_filtered) == 56, "pending_filtered offset");
+_Static_assert(offsetof(tlx_probe_ctx, candidate_fp) == 64, "candidate_fp offset");
+_Static_assert(offsetof(tlx_probe_ctx, q_hi_bits) == 72, "q_hi_bits offset");
+_Static_assert(offsetof(tlx_probe_ctx, last_action) == 76, "last_action offset");
+_Static_assert(offsetof(tlx_probe_ctx, q_hi_mask) == 80, "q_hi_mask offset");
+_Static_assert(offsetof(tlx_probe_ctx, mode) == 82, "mode offset");
+_Static_assert(offsetof(tlx_probe_ctx, has_candidate_fp) == 83, "has_candidate_fp offset");
+_Static_assert(sizeof(tlx_compact_line) == 64, "tlx_compact_line is one 64B cache line");
+_Static_assert(offsetof(tlx_compact_line, hi) == 0, "tlx_compact_line.hi offset");
+_Static_assert(offsetof(tlx_compact_line, lo) == 24, "tlx_compact_line.lo offset");
+
 /* A value passed to a host region: a scalar (Bool/Int), an encoding (pointer
    to the words of the input's shape) or a value handle. The meaning of each
    slot is fixed per region by the host's region table. */

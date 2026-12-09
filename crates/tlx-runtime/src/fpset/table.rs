@@ -48,7 +48,7 @@ const MAP_BYTES: usize = 1 << 20;
 pub(super) const COMPACT48_MIN_SLOTS: usize = 1 << 21;
 
 /// Slots per 64-byte cache line in the compact tier.
-const SLOTS_48: usize = 10;
+pub(super) const SLOTS_48: usize = 10;
 
 /// Slots per `AtomicU64` probe group in the `< 2^21` tier.
 const RAW_GROUP: usize = 4;
@@ -67,7 +67,7 @@ pub(super) const REHASH_CHUNK_BYTES: usize = 2 << 20;
 /// - `>= PUBLISHED_BASE` (`4096`): published slot (`(tag << q_hi_bits) | q_hi`).
 const EMPTY_HI: u16 = 0;
 const MAX_CLAIMS: usize = 4095;
-const PUBLISHED_BASE: u16 = 4096;
+pub(super) const PUBLISHED_BASE: u16 = 4096;
 /// Claim sentinel used only by exclusive `place` during `grow_to` (no readers).
 const PLACE_CLAIM_HI: u16 = 1;
 
@@ -153,8 +153,8 @@ type PauseHook = Box<dyn Fn() + Send + Sync>;
 /// makes every such range cover whole transparent huge pages; a range that
 /// partially covers one relies on the kernel splitting it, and kernels (or
 /// memory pressure) that decline the split leave those pages resident.
-struct MappedBuf {
-    ptr: NonNull<u8>,
+pub(super) struct MappedBuf {
+    pub(super) ptr: NonNull<u8>,
     layout: Layout,
     mapped: bool,
 }
@@ -285,7 +285,7 @@ pub(super) struct Quotient {
     /// `bit_width(u64::MAX / n)`: low bits of `fp` that uniquely distinguish
     /// every member of a home bucket.
     pub(super) low_bits: u32,
-    low_mask: u64,
+    pub(super) low_mask: u64,
     /// When `n` is a power of two (`2^s`), `base(home) = home << (64 - s)`;
     /// otherwise `0` (use `base_q` / `base_r` recurrence or `div_ceil`).
     pow2_shift: u32,
@@ -412,23 +412,23 @@ impl BaseCursor {
 /// One 64-byte cache line holding `SLOTS_48` (10) quotiented slots: both `hi`
 /// and `lo` of every slot in the line reside in the same hardware cache line.
 #[repr(C, align(64))]
-struct Line {
-    hi: [AtomicU16; SLOTS_48],
+pub(super) struct Line {
+    pub(super) hi: [AtomicU16; SLOTS_48],
     _pad: [u8; 4],
-    lo: [AtomicU32; SLOTS_48],
+    pub(super) lo: [AtomicU32; SLOTS_48],
 }
 
 const _: () = assert!(std::mem::size_of::<Line>() == 64);
 
 /// Quotiented compact slot array of `len = n + OVERFLOW` slots packed in
 /// 64-byte cache-line `Line` blocks (`6.4 B/slot`).
-struct Compact {
-    buf: MappedBuf,
+pub(super) struct Compact {
+    pub(super) buf: MappedBuf,
     lines: usize,
-    len: usize,
-    quot: Quotient,
-    q_hi_bits: u32,
-    q_hi_mask: u16,
+    pub(super) len: usize,
+    pub(super) quot: Quotient,
+    pub(super) q_hi_bits: u32,
+    pub(super) q_hi_mask: u16,
     tag_base: u16,
     d_max_tag: u16,
     d_inline_max: usize,
@@ -992,10 +992,10 @@ impl Compact {
 }
 
 /// Raw 64-bit `AtomicU64` slot array for tables with `< 2^21` home slots.
-struct Raw64 {
-    buf: MappedBuf,
-    len: usize,
-    n: usize,
+pub(super) struct Raw64 {
+    pub(super) buf: MappedBuf,
+    pub(super) len: usize,
+    pub(super) n: usize,
 }
 
 impl Raw64 {
@@ -1125,14 +1125,14 @@ impl Raw64 {
     }
 }
 
-enum Storage {
+pub(super) enum Storage {
     Raw64(Raw64),
     Compact48(Compact),
 }
 
 /// A fingerprint table: `n` home slots plus `OVERFLOW` probe slots.
 pub(super) struct Table {
-    storage: Storage,
+    pub(super) storage: Storage,
     pub(super) n: usize,
     len: usize,
     pub(super) high: usize,

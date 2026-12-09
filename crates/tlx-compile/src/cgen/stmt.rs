@@ -27,7 +27,10 @@ impl CGen<'_> {
                     writeln!(out, "{pad}{{ {flag} = {}; goto {label}; }}", idx + 1).unwrap();
                 }
                 None => match self.action_id {
-                    Some(id) => writeln!(out, "{pad}{{ emitted_ = 1; if (h->emit(cx, s1, {id}u)) return TLX_STOP; }}").unwrap(),
+                    Some(id) => {
+                        let w = self.ty.layout.words;
+                        writeln!(out, "{pad}{{ emitted_ = 1; if (tlx_emit_state(h, cx, s1, {id}u, {w}u)) return TLX_STOP; }}").unwrap()
+                    }
                     None => writeln!(out, "{pad}if (h->emit(cx, s1, 0u)) return TLX_STOP;").unwrap(),
                 },
             },

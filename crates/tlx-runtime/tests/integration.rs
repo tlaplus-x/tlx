@@ -6,6 +6,7 @@ mod coarse_order;
 mod dump;
 mod explore;
 mod fpset_disk;
+mod fpset_probe;
 mod liveness;
 mod observer;
 mod ordered_edges;
@@ -25,6 +26,7 @@ fn all_test_files_registered() {
         "dump",
         "explore",
         "fpset_disk",
+        "fpset_probe",
         "integration",
         "liveness",
         "observer",
