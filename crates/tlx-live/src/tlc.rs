@@ -532,4 +532,60 @@ mod tests {
         assert_eq!(ex.0, 2, "both property slots should trigger on-demand expansion");
         assert_eq!(checker.finish(), Err(ErrKind::First));
     }
+
+    #[test]
+    fn check_trace_evaluates_state_predicates_on_own_state() {
+        let ev_al = |f: Ltl| Ltl::Eventually(Box::new(Ltl::Always(Box::new(f))));
+        let state = |node: u32, conc: u32, sbits: u64, step: u64| TraceState {
+            node,
+            conc,
+            bits: Bits::from_u64(sbits),
+            stutter: Bits::new(),
+            step: Bits::from_u64(step),
+            label: node,
+        };
+        // Atom layout: state 0 = P, state 1 = Q, state 2 = ENABLED Step; action 0 = Step.
+        let wf = [Fairness { strong: false, enabled: 2, taken: 0 }];
+        let sf = [Fairness { strong: true, enabled: 2, taken: 0 }];
+
+        // 0 -> 1 -> 2, settling in state 2 where P holds and Step is disabled.
+        let settles_ok = [state(0, 0, 0b100, 0), state(1, 1, 0b100, 1), state(2, 2, 0b001, 1)];
+        assert!(check_trace(&settles_ok, &ev_al(st(0)), &wf).is_none(), "<>[]P holds when stuttering in P");
+        assert!(check_trace(&settles_ok, &ev_al(st(0)), &sf).is_none(), "<>[]P holds under SF too");
+
+        // Without fairness, stuttering at state 1 (where ~P holds) violates
+        // <>[]P — must NOT blame state 2 where P holds.
+        let no_fair = check_trace(&settles_ok, &ev_al(st(0)), &[]).expect("stuttering at ~P violates <>[]P");
+        assert_eq!(no_fair.cycle.len(), 1);
+        assert_eq!(no_fair.cycle[0].node, 1);
+        assert_eq!(no_fair.cycle[0].conc, Conc::State(1));
+
+        // Two-state trace 0 -> 1 where P holds in 1 (LZS2 shape): without
+        // fairness, violates <>[]P by stuttering at state 0, not state 1.
+        let two_step = [state(0, 0, 0b100, 0), state(1, 1, 0b001, 1)];
+        let no_fair2 = check_trace(&two_step, &ev_al(st(0)), &[]).expect("stuttering at 0 violates <>[]P");
+        assert!(no_fair2.prefix.is_empty());
+        assert_eq!(no_fair2.cycle.len(), 1);
+        assert_eq!(no_fair2.cycle[0].node, 0);
+        assert_eq!(no_fair2.cycle[0].conc, Conc::State(0));
+
+        // 0 -> 1 -> 2, leaving P at state 2 where Step is disabled: violates <>[]P.
+        let settles_bad = [state(0, 0, 0b101, 0), state(1, 1, 0b101, 1), state(2, 2, 0b000, 1)];
+        let bad = check_trace(&settles_bad, &ev_al(st(0)), &wf).expect("stuttering at ~P violates <>[]P");
+        assert_eq!(bad.cycle.len(), 1);
+        assert_eq!(bad.cycle[0].node, 2);
+        assert_eq!(bad.cycle[0].conc, Conc::State(2));
+
+        // Multiple ae_state conjuncts: <>[]P \/ <>[]Q (negation: []<>~P /\ []<>~Q).
+        let prop_or = Ltl::Or(vec![ev_al(st(0)), ev_al(st(1))]);
+        let settles_q = [state(0, 0, 0b100, 0), state(1, 1, 0b100, 1), state(2, 2, 0b010, 1)];
+        assert!(check_trace(&settles_q, &prop_or, &wf).is_none(), "terminal Q satisfies <>[]P \\/ <>[]Q");
+        assert!(check_trace(&settles_bad, &prop_or, &wf).is_some(), "terminal ~(P \\/ Q) violates <>[]P \\/ <>[]Q");
+
+        // Cyclic trace 0 -> 1 -> 0 where P holds only in 0: violates <>[]P under WF.
+        let cyclic = [state(0, 0, 0b101, 0), state(1, 1, 0b100, 1), state(0, 2, 0b101, 1)];
+        let cyc = check_trace(&cyclic, &ev_al(st(0)), &wf).expect("alternating 0 <-> 1 violates <>[]P");
+        let cyc_nodes: Vec<u32> = cyc.cycle.iter().map(|s| s.node).collect();
+        assert!(cyc_nodes.contains(&0) && cyc_nodes.contains(&1), "unexpected cycle {cyc:?}");
+    }
 }
