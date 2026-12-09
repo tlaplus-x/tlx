@@ -140,6 +140,7 @@ impl Interp {
         self.def_pure = is_const;
         self.def_effectful = eff_ho.clone();
         self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps);
+        self.program_has_effects = self.compute_program_has_effects();
         self.const_cache = (0..n).map(|_| OnceLock::new()).collect();
         self.def_state_cacheable = (0..n)
             .map(|i| {
@@ -249,6 +250,67 @@ impl Interp {
     /// is a builtin that can write a file or run a command.
     fn def_mutates_inputs(&self, d: DefId) -> bool {
         self.prog.defs[self.redirect_def(d).idx()].builtin.is_some_and(|b| b.mutates_inputs())
+    }
+
+    /// Whether any resolved definition, `ASSUME`, constant binding, or cfg
+    /// override in the program references an effectful/volatile builtin
+    /// (`Interp::is_effectful_builtin`) or an unresolved non-builtin
+    /// `DefKind::Pending`. Merely loading a module (`EXTENDS TLC`) does not
+    /// count: unreferenced `DefKind::Pending` declarations cannot execute or
+    /// be captured inside a runtime `LazyFcn` / `LazySet::Custom`.
+    fn compute_program_has_effects(&self) -> bool {
+        let bound = |c: &ConstVal| match c {
+            ConstVal::Op(OpRef::Builtin(b)) => self.builtin_is_effectful_or_pending(*b),
+            ConstVal::Op(OpRef::Def(d)) | ConstVal::Def(d) => self.def_ref_is_effectful_builtin_or_pending(*d),
+            ConstVal::Op(OpRef::Const(_)) => false,
+            ConstVal::Op(OpRef::Param(_)) => true,
+            ConstVal::Value(v) => v.has_lazy_callable(),
+            ConstVal::Table(rows) => rows.iter().any(|(ks, v)| v.has_lazy_callable() || ks.iter().any(Value::has_lazy_callable)),
+        };
+        self.consts.iter().flatten().any(bound)
+            || self.def_value.values().any(Value::has_lazy_callable)
+            || self.def_redirect.values().any(|&t| self.def_ref_is_effectful_builtin_or_pending(t))
+            || self.prog.assumes.iter().any(|e| scan_effectful_builtin(self, e))
+            || self.prog.defs.iter().any(|def| match &def.kind {
+                DefKind::Op(e) => scan_effectful_builtin(self, e),
+                DefKind::Fn { body, bounds } => {
+                    scan_effectful_builtin(self, body) || bounds.iter().any(|b| scan_effectful_builtin(self, &b.set))
+                }
+                DefKind::Pending => false,
+            })
+    }
+
+    fn builtin_is_effectful_or_pending(&self, b: B) -> bool {
+        match self.builtin_override(b) {
+            Some(ov) => self.def_ref_is_effectful_builtin_or_pending(ov),
+            None => self.is_effectful_builtin(b),
+        }
+    }
+
+    fn def_ref_is_effectful_builtin_or_pending(&self, d: DefId) -> bool {
+        if self.def_value.contains_key(&d) {
+            return false;
+        }
+        let t = self.redirect_def(d);
+        if self.def_value.contains_key(&t) {
+            return false;
+        }
+        let def = &self.prog.defs[t.idx()];
+        match def.builtin {
+            Some(b) => match self.builtin_override(b) {
+                Some(ov) if ov != t => {
+                    let ov_t = self.redirect_def(ov);
+                    if self.def_value.contains_key(&ov) || self.def_value.contains_key(&ov_t) {
+                        false
+                    } else {
+                        let ov_def = &self.prog.defs[ov_t.idx()];
+                        ov_def.builtin.map_or(matches!(ov_def.kind, DefKind::Pending), |b2| self.is_effectful_builtin(b2))
+                    }
+                }
+                _ => self.is_effectful_builtin(b),
+            },
+            None => matches!(def.kind, DefKind::Pending),
+        }
     }
 
     /// The domains of bound variables of quantifiers (also `\E` in actions)
@@ -962,6 +1024,27 @@ fn scan_mutating_builtin(ip: &Interp, e: &Expr) -> bool {
     };
     let mut found = here;
     tlx_sema::visit::children(e, &mut |c| found |= scan_mutating_builtin(ip, c));
+    found
+}
+
+/// Whether `e` references an effectful builtin (directly, through a bundled
+/// module builtin definition, or through a constant) or an unresolved
+/// non-builtin `DefKind::Pending`.
+fn scan_effectful_builtin(ip: &Interp, e: &Expr) -> bool {
+    let here = match &*e.kind {
+        ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
+            ip.builtin_is_effectful_or_pending(*op)
+        }
+        ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => ip.def_ref_is_effectful_builtin_or_pending(*d),
+        ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => match &ip.consts[c.idx()] {
+            Some(ConstVal::Op(OpRef::Builtin(b))) => ip.builtin_is_effectful_or_pending(*b),
+            Some(ConstVal::Op(OpRef::Def(d)) | ConstVal::Def(d)) => ip.def_ref_is_effectful_builtin_or_pending(*d),
+            _ => false,
+        },
+        _ => false,
+    };
+    let mut found = here;
+    tlx_sema::visit::children(e, &mut |c| found |= scan_effectful_builtin(ip, c));
     found
 }
 

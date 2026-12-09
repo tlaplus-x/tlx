@@ -1,4 +1,5 @@
 use super::*;
+use crate::env::ThunkMemo;
 
 #[test]
 fn same_rep_preserves_function_domain_witness() {
@@ -77,34 +78,174 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     let cx = Ctx::state(&state, 0);
     let bound = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), true, true).unwrap();
     let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("cached expression") };
-    assert!(thunk.memo.as_ref().unwrap().get().is_none());
+    assert!(thunk.memo.as_ref().unwrap().get(false).is_none());
     let local = Expr::new(ExprKind::Local(param), Span::default());
     assert_eq!(ip.eval(&local, &bound, &cx).unwrap(), Value::Int(42));
-    assert_eq!(thunk.memo.as_ref().and_then(|m| m.get()).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
+    assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(false)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
+    assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(true)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
     let primed = Ctx { s1: Some(&next), primed: true, ..cx };
     assert_eq!(ip.eval(&local, &bound, &primed).unwrap(), Value::Int(43));
 }
 
 #[test]
-fn deferred_argument_errors_are_owned_and_memoized_strictly() {
+fn deferred_argument_errors_are_owned_and_mode_isolated() {
     let (ip, param, _) = interpreter();
     let args = vec![Expr::new(ExprKind::Local(LocalId(0)), Span::default())];
-    let bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), false, true).unwrap();
-    let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("owned thunk") };
-    assert!(thunk.is_poisoned(), "deterministic strict deferred error must be poisoned");
-    assert!(thunk.has_strict_err(), "deterministic strict deferred error must populate ThunkMemo");
-    assert!(bound.has_poisoned_thunk(), "frame must record poisoned thunk flag");
 
-    // Primed, shifted, and keep_lazy contexts must NOT attach a strict error memo.
-    for cx in [Ctx::NONE.primed(), Ctx::NONE.with_shifted(true), Ctx::NONE.lazy(true)] {
-        let non_strict = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true).unwrap();
-        let Some(Binding::Thunk(t)) = non_strict.lookup(param) else { panic!("owned thunk") };
-        assert!(t.memo.is_none(), "non-strict/primed/shifted deferred error must stay unmemoized");
+    // Strict (!keep_lazy) deferred error populates mode 0 without poisoning or
+    // populating mode 1 (keep_lazy).
+    let strict_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), false, true).unwrap();
+    let Some(Binding::Thunk(strict_thunk)) = strict_bound.lookup(param) else { panic!("owned thunk") };
+    assert!(strict_thunk.is_poisoned_in(false), "strict deferred error must poison mode 0");
+    assert!(strict_thunk.has_err_in(false), "strict deferred error must populate mode 0");
+    assert!(strict_bound.has_poisoned_thunk_in(false), "frame must set mode 0 poison bit");
+    assert!(!strict_thunk.is_poisoned_in(true), "strict deferred error must not poison keep_lazy mode");
+    assert!(!strict_thunk.has_err_in(true), "strict deferred error must not leak into keep_lazy mode");
+    assert!(!strict_bound.has_poisoned_thunk_in(true), "frame must not set mode 1 poison bit");
+    assert!(strict_thunk.memo.as_ref().unwrap().get(true).is_none());
+
+    // KeepLazy deferred error populates mode 1 without poisoning or populating
+    // mode 0 (strict).
+    let lazy_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE.lazy(true), Env::default(), false, true).unwrap();
+    let Some(Binding::Thunk(lazy_thunk)) = lazy_bound.lookup(param) else { panic!("owned thunk") };
+    assert!(lazy_thunk.is_poisoned_in(true), "keep_lazy deferred error must poison mode 1");
+    assert!(lazy_thunk.has_err_in(true), "keep_lazy deferred error must populate mode 1");
+    assert!(lazy_bound.has_poisoned_thunk_in(true), "frame must set mode 1 poison bit");
+    assert!(!lazy_thunk.is_poisoned_in(false), "keep_lazy deferred error must not poison strict mode");
+    assert!(!lazy_thunk.has_err_in(false), "keep_lazy deferred error must not leak into strict mode");
+    assert!(!lazy_bound.has_poisoned_thunk_in(false), "frame must not set mode 0 poison bit");
+    assert!(lazy_thunk.memo.as_ref().unwrap().get(false).is_none());
+
+    // Primed and shifted contexts must NOT attach a memo cell.
+    for cx in [Ctx::NONE.primed(), Ctx::NONE.with_shifted(true)] {
+        let non_memo = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true).unwrap();
+        let Some(Binding::Thunk(t)) = non_memo.lookup(param) else { panic!("owned thunk") };
+        assert!(t.memo.is_none(), "primed/shifted deferred error must stay unmemoized");
     }
+
+    // Cross-mode ThunkMemo isolation: mode 1 Ok never leaks to mode 0, while
+    // mode 0 Ok satisfies mode 1 and clears a pending mode 1 poison bit.
+    let lazy_ok = ThunkMemo::new();
+    let _ = lazy_ok.get_or_init(true, || Ok(Value::Int(7)));
+    assert_eq!(lazy_ok.get(true).and_then(|r| r.as_ref().ok()), Some(&Value::Int(7)));
+    assert!(lazy_ok.get(false).is_none(), "keep_lazy Ok must never leak into strict mode");
+
+    let pending_lazy = ThunkMemo::poisoned_pending(true);
+    assert!(pending_lazy.is_poisoned_in(true));
+    assert!(!pending_lazy.is_poisoned_in(false));
+    let _ = pending_lazy.get_or_init(false, || Ok(Value::Int(9)));
+    assert_eq!(pending_lazy.get(true).and_then(|r| r.as_ref().ok()), Some(&Value::Int(9)));
+    assert!(!pending_lazy.is_poisoned_in(true), "strict Ok must clear pending keep_lazy poison");
 
     drop(args);
     let local = Expr::new(ExprKind::Local(param), Span::default());
-    assert!(ip.eval(&local, &bound, &Ctx::NONE).is_err());
+    assert!(ip.eval(&local, &strict_bound, &Ctx::NONE).is_err());
+    assert!(ip.eval(&local, &lazy_bound, &Ctx::NONE.lazy(true)).is_err());
+}
+
+#[test]
+fn program_has_effects_distinguishes_pure_extended_modules_from_volatile_uses() {
+    let dir = tlx_testkit::TempDir::new("prog_effects");
+    let pure_path = dir.write(
+        "PureExt.tla",
+        "---- MODULE PureExt ----\n\
+         EXTENDS Naturals, Sequences, FiniteSets, TLC\n\
+         F == (1 :> 2) @@ (2 :> 3)\n\
+         VariantGetOrElse(tag, v, d) == IF v.tag = tag THEN v.value ELSE d\n\
+         V == VariantGetOrElse(\"Tag\", [tag |-> \"Tag\", value |-> 1], 0)\n\
+         ====\n",
+    );
+    let pure_prog = tlx_sema::Program::load(&pure_path, &[]).unwrap();
+    let pure_ip = Interp::new(pure_prog, Default::default()).unwrap();
+    assert!(!pure_ip.program_has_effects, "extending TLC without calling volatile builtins must stay effect-free");
+
+    let eff_path = dir.write(
+        "EffLazy.tla",
+        "---- MODULE EffLazy ----\n\
+         EXTENDS Naturals, TLC\n\
+         Hidden == [k \\in {1} |-> TLCSet(1, k)]\n\
+         ====\n",
+    );
+    let eff_prog = tlx_sema::Program::load(&eff_path, &[]).unwrap();
+    let eff_ip = Interp::new(eff_prog, Default::default()).unwrap();
+    assert!(eff_ip.program_has_effects, "referencing TLCSet inside a LazyFcn must mark program_has_effects");
+}
+
+#[test]
+fn env_scope_preserves_poisoned_detection_across_shadowed_lets_and_env_switches() {
+    let dir = tlx_testkit::TempDir::new("env_scope_poison");
+    let path = dir.write(
+        "EnvScopePoison.tla",
+        "---- MODULE EnvScopePoison ----\n\
+         EXTENDS Naturals\n\
+         Use(z) == z\n\
+         ShadowCase ==\n\
+             LET RECURSIVE Outer(_)\n\
+                 Outer(x) ==\n\
+                     LET a == x\n\
+                     IN Use(<< IF FALSE THEN Outer(0) ELSE 0, a >>)\n\
+             IN Outer(1)\n\
+         CrossEnvCase ==\n\
+             LET RECURSIVE Outer(_, _, _)\n\
+                 Outer(flag, x, y) ==\n\
+                     LET a == IF flag = 0 THEN << x, y >> ELSE x\n\
+                     IN IF flag = 0 THEN Use(a)\n\
+                        ELSE Outer(0, 0, a)\n\
+             IN Outer(1, 1, 0)\n\
+         ====\n",
+    );
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let lookup = |prog: &mut tlx_sema::Program, name: &str| match prog.lookup_root(name) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {name}"),
+    };
+    let shadow_root = lookup(&mut prog, "ShadowCase");
+    let cross_root = lookup(&mut prog, "CrossEnvCase");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    // 1. CleanLetsShadow: `Outer(x)` defines `LET a == x` and passes
+    //    `<< IF FALSE THEN Outer(0) ELSE 0, a >>` to `Use`. With `x` bound to
+    //    a poisoned thunk, walking `Outer(0)` must NOT leak `a` into
+    //    `clean_lets` and hide `x` in the sibling `a`.
+    let DefKind::Op(shadow_body) = &ip.prog.defs[shadow_root.idx()].kind else { panic!("Op") };
+    let ExprKind::Let { defs: outer_defs, .. } = &*shadow_body.kind else { panic!("Let") };
+    let outer_def = &ip.prog.defs[outer_defs[0].idx()];
+    let x_local = outer_def.params[0];
+    let DefKind::Op(outer_body) = &outer_def.kind else { panic!("Outer Op") };
+    let ExprKind::Let { body: use_call, .. } = &*outer_body.kind else { panic!("inner Let") };
+    let ExprKind::Apply { args: use_args, .. } = &*use_call.kind else { panic!("Use Apply") };
+    let poisoned = Binding::Thunk(Arc::new(Thunk {
+        expr: Expr::new(ExprKind::Local(LocalId(0)), Span::default()),
+        env: Env::default(),
+        memo: Some(ThunkMemo::from_err(false, EvalError::new("boom"))),
+    }));
+    let env_shadow = Env::default().bind(x_local, poisoned.clone());
+    let deferred = ip.pre_defer_poisoned_arg(&use_args[0], &env_shadow, &Ctx::NONE);
+    assert!(
+        matches!(deferred, Some(Binding::Thunk(ref t)) if t.is_poisoned_in(false)),
+        "CleanLetsShadow must still detect poisoned `x` in sibling `a` after walking shadowed `Outer(0)`"
+    );
+
+    // 2. SeenDefsCrossEnv: `Outer(flag, x, y)` defines `LET a == IF flag = 0 THEN << x, y >> ELSE x`.
+    //    In `env2` (`flag = 0, x = 0, y = Name(a, env1)` where `env1` binds
+    //    `x` to a poisoned thunk), active `seen_lets` for `a` in `env2` must
+    //    NOT skip inspecting `a` in `env1`.
+    let DefKind::Op(cross_body) = &ip.prog.defs[cross_root.idx()].kind else { panic!("Op") };
+    let ExprKind::Let { defs: cross_defs, .. } = &*cross_body.kind else { panic!("Let") };
+    let cross_outer = &ip.prog.defs[cross_defs[0].idx()];
+    let (flag_l, x_l, y_l) = (cross_outer.params[0], cross_outer.params[1], cross_outer.params[2]);
+    let DefKind::Op(cross_outer_body) = &cross_outer.kind else { panic!("Outer Op") };
+    let ExprKind::Let { body: if_expr, .. } = &*cross_outer_body.kind else { panic!("inner Let") };
+    let ExprKind::If { then, .. } = &*if_expr.kind else { panic!("If") };
+    let ExprKind::Apply { args: then_args, .. } = &*then.kind else { panic!("Use(a)") };
+    let a_expr = &then_args[0];
+    let env1 = Env::default().bind_val(flag_l, Value::Int(1)).bind(x_l, poisoned).bind_val(y_l, Value::Int(0));
+    let env2 = Env::default().bind_val(flag_l, Value::Int(0)).bind_val(x_l, Value::Int(0)).bind(y_l, ip.bind_by_name(a_expr, &env1));
+    let deferred_cross = ip.pre_defer_poisoned_arg(a_expr, &env2, &Ctx::NONE);
+    assert!(
+        matches!(deferred_cross, Some(Binding::Thunk(ref t)) if t.is_poisoned_in(false)),
+        "SeenDefsCrossEnv must detect poisoned `x` inside `a` in captured `env1` even while `a` is active in `env2`"
+    );
 }
 
 #[test]

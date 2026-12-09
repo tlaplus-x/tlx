@@ -33,10 +33,11 @@ impl Env {
 /// last; a single binding is a frame of one.
 struct Frame<S: ?Sized> {
     next: Env,
-    /// True if any binding in this frame or an enclosing frame holds a
-    /// poisoned deferred-error thunk (or a closure/name reaching one). Allows
-    /// normal error-free calls to skip poisoned-arg scanning in O(1).
-    has_poisoned_thunk: bool,
+    /// Bitmask of evaluation modes (`0b01` strict `!keep_lazy`, `0b10`
+    /// `keep_lazy`) in which any binding in this frame or an enclosing frame
+    /// holds a poisoned deferred-error thunk (or a closure/name reaching one).
+    /// Allows normal error-free calls to skip poisoned-arg scanning in O(1).
+    poisoned_mask: u8,
     slots: S,
 }
 
@@ -204,100 +205,188 @@ impl Binding {
         }
     }
 
-    /// Whether this binding directly holds a poisoned deferred-error thunk or
-    /// captures an environment that does.
+    /// Bitmask of modes (`!keep_lazy`, `keep_lazy`) in which this binding
+    /// directly holds a poisoned deferred-error thunk or captures an
+    /// environment that does.
     #[inline]
-    pub(crate) fn has_poisoned_thunk(&self) -> bool {
+    pub(crate) fn poisoned_mask(&self) -> u8 {
         match self {
-            Binding::Thunk(t) => t.is_poisoned(),
-            Binding::Name(_, env) | Binding::Op(OpVal::Lambda { env, .. }) => env.has_poisoned_thunk(),
-            _ => false,
+            Binding::Thunk(t) => t.poisoned_mask(),
+            Binding::Name(_, env) | Binding::Op(OpVal::Lambda { env, .. }) => env.poisoned_mask(),
+            _ => 0,
         }
     }
 }
 
-/// Strict (`!keep_lazy`) memo cell attached to a [`Thunk`].
+/// Bitmask bit for strict (`!keep_lazy`) memoization / poison tracking.
+const STRICT_MODE_BIT: u8 = 0b01;
+/// Bitmask bit for `keep_lazy` memoization / poison tracking.
+const LAZY_MODE_BIT: u8 = 0b10;
+
+const _: () = {
+    assert!(STRICT_MODE_BIT == (1u8 << (false as u8)));
+    assert!(LAZY_MODE_BIT == (1u8 << (true as u8)));
+    assert!((STRICT_MODE_BIT & LAZY_MODE_BIT) == 0);
+};
+
+#[inline]
+const fn mode_bit(keep_lazy: bool) -> u8 {
+    1u8 << (keep_lazy as u8)
+}
+
+/// Two-mode (`!keep_lazy` and `keep_lazy`) memo cell attached to a [`Thunk`].
 ///
-/// Caches the first unprimed, unshifted strict evaluation (`Ok(v)` or
-/// non-depth `Err(e)`). A cached `Ok(v)` serves both strict and `keep_lazy`
-/// reads; a cached `Err(e)` is strictly for `!keep_lazy` reads so a partial
-/// `LazyFcn` (e.g. `[x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]]`) still
-/// succeeds when read under `keep_lazy = true`.
+/// Slot `0` caches strict (`!keep_lazy`) unprimed, unshifted evaluations
+/// (`Ok(v)` or non-depth `Err(e)`); slot `1` caches `keep_lazy` evaluations.
 ///
-/// `poisoned` marks a pre-deferred thunk whose expression references a
-/// poisoned local before it is evaluated; it stays poisoned while unevaluated
-/// so nested folds defer in O(1) without re-forcing, and clears automatically
-/// if evaluation later resolves to `Ok(_)`.
+/// Cross-mode soundness rules:
+/// - `get(false)` reads only slot `0`, so a `LazyFcn` cached under
+///   `keep_lazy = true` never leaks into a strict reader.
+/// - `get(true)` returns slot `1` if populated, or slot `0`'s `Ok(v)` (a
+///   strictly materialized value is also valid lazily), and never returns
+///   slot `0`'s `Err(e)` so partial `LazyFcn` values (e.g.
+///   `[x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]]`) still evaluate lazily
+///   when read under `keep_lazy = true`.
+///
+/// `pending_poison_mask` marks pre-deferred thunks whose expression references
+/// a poisoned local in strict (`0b01`) and/or `keep_lazy` (`0b10`) mode before
+/// evaluation; each bit clears automatically if evaluation later resolves to
+/// `Ok(_)`.
 #[derive(Default)]
 pub struct ThunkMemo {
-    cell: std::sync::OnceLock<crate::error::EResult<Value>>,
-    poisoned: bool,
+    cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2],
+    pending_poison_mask: u8,
 }
 
 impl ThunkMemo {
-    /// An empty, non-poisoned strict memo cell.
+    /// An empty, non-poisoned memo cell.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A strict memo cell pre-populated with a non-depth evaluation error.
-    pub fn from_err(err: crate::error::EvalError) -> Self {
-        Self { cell: std::sync::OnceLock::from(Err(err)), poisoned: true }
+    /// A memo cell pre-populated with a non-depth evaluation error in mode
+    /// `keep_lazy`.
+    pub fn from_err(keep_lazy: bool, err: crate::error::EvalError) -> Self {
+        let cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = Default::default();
+        let _ = cells[keep_lazy as usize].set(Err(err));
+        Self { cells, pending_poison_mask: mode_bit(keep_lazy) }
     }
 
-    /// An empty strict memo cell marked poisoned because its expression
-    /// mentions an already-poisoned local.
-    pub fn poisoned_pending() -> Self {
-        Self { cell: std::sync::OnceLock::new(), poisoned: true }
+    /// An empty memo cell marked poisoned in mode `keep_lazy` because its
+    /// expression mentions an already-poisoned local in that mode.
+    pub fn poisoned_pending(keep_lazy: bool) -> Self {
+        Self { cells: Default::default(), pending_poison_mask: mode_bit(keep_lazy) }
     }
 
-    /// The cached strict evaluation outcome, if already populated.
+    /// The cached evaluation outcome usable in mode `keep_lazy`, if already
+    /// populated.
     #[inline]
-    pub fn get(&self) -> Option<&crate::error::EResult<Value>> {
-        self.cell.get()
+    pub fn get(&self, keep_lazy: bool) -> Option<&crate::error::EResult<Value>> {
+        if !keep_lazy {
+            return self.cells[0].get();
+        }
+        if let Some(res) = self.cells[1].get() {
+            return Some(res);
+        }
+        match self.cells[0].get() {
+            Some(res @ Ok(_)) => Some(res),
+            _ => None,
+        }
     }
 
-    /// Populate the cell if empty and return a reference to the stored result.
+    /// Populate mode `keep_lazy`'s slot if empty and return a reference to the
+    /// stored result.
     #[inline]
-    pub fn get_or_init(&self, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
-        self.cell.get_or_init(f)
+    pub fn get_or_init(&self, keep_lazy: bool, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
+        self.cells[keep_lazy as usize].get_or_init(f)
     }
 
-    /// Whether this cell already holds `Err(_)` or was pre-deferred on a
-    /// poisoned local and has not yet resolved to `Ok(_)`.
+    /// Whether any populated mode slot currently holds an `Ok(v)` matching
+    /// `pred`.
     #[inline]
-    pub fn is_poisoned(&self) -> bool {
-        match self.cell.get() {
+    pub(crate) fn any_ok(&self, pred: impl Fn(&Value) -> bool) -> bool {
+        self.cells.iter().any(|c| c.get().is_some_and(|r| r.as_ref().is_ok_and(&pred)))
+    }
+
+    /// Bitmask of modes (`0b01` strict, `0b10` `keep_lazy`) in which this cell
+    /// currently holds `Err(_)` or was pre-deferred on a poisoned local and
+    /// has not yet resolved to `Ok(_)`.
+    #[inline]
+    pub fn poisoned_mask(&self) -> u8 {
+        let strict = match self.cells[0].get() {
             Some(Ok(_)) => false,
             Some(Err(_)) => true,
-            None => self.poisoned,
-        }
+            None => (self.pending_poison_mask & STRICT_MODE_BIT) != 0,
+        };
+        let lazy = match self.cells[1].get() {
+            Some(Ok(_)) => false,
+            Some(Err(_)) => true,
+            None => !matches!(self.cells[0].get(), Some(Ok(_))) && (self.pending_poison_mask & LAZY_MODE_BIT) != 0,
+        };
+        ((strict as u8) * STRICT_MODE_BIT) | ((lazy as u8) * LAZY_MODE_BIT)
+    }
+
+    /// Whether this cell is poisoned in mode `keep_lazy`.
+    #[inline]
+    pub fn is_poisoned_in(&self, keep_lazy: bool) -> bool {
+        (self.poisoned_mask() & mode_bit(keep_lazy)) != 0
+    }
+
+    /// Whether this cell already holds a cached `Err(_)` usable in mode
+    /// `keep_lazy`.
+    #[inline]
+    pub fn has_err_in(&self, keep_lazy: bool) -> bool {
+        self.get(keep_lazy).is_some_and(Result::is_err)
+    }
+
+    /// Whether this cell was created by deferred-error / poisoned-arg binding
+    /// in mode `keep_lazy` (already proven effect-free when created).
+    #[inline]
+    pub(crate) fn has_pending_poison_in(&self, keep_lazy: bool) -> bool {
+        (self.pending_poison_mask & mode_bit(keep_lazy)) != 0
     }
 }
 
 pub struct Thunk {
     pub expr: Expr,
     pub env: Env,
-    /// Some: the argument has one strict (`!keep_lazy`) outcome per unprimed,
+    /// Some: the argument has one outcome per `keep_lazy` mode in an unprimed,
     /// unshifted context (deterministic, effect-free, not action-level), so
-    /// its first unprimed strict evaluation (`Ok(v)` or non-depth `Err(e)`)
-    /// is kept here (the compiled tier's interpreter fallbacks, deferred-error
-    /// call-by-name bindings, and TLC's LazyValue caching).
+    /// its first strict (`!keep_lazy`) and/or `keep_lazy` evaluation (`Ok(v)`
+    /// or non-depth `Err(e)`) is kept here (the compiled tier's interpreter
+    /// fallbacks, deferred-error call-by-name bindings, and TLC's LazyValue
+    /// caching).
     pub memo: Option<ThunkMemo>,
 }
 
 impl Thunk {
-    /// Whether this thunk holds a cached strict error or was pre-deferred
-    /// because it references a poisoned local (and has not resolved to `Ok`).
+    /// Bitmask of modes (`0b01` strict, `0b10` `keep_lazy`) in which this
+    /// thunk is currently poisoned.
     #[inline]
-    pub fn is_poisoned(&self) -> bool {
-        self.memo.as_ref().is_some_and(ThunkMemo::is_poisoned)
+    pub fn poisoned_mask(&self) -> u8 {
+        self.memo.as_ref().map_or(0, ThunkMemo::poisoned_mask)
     }
 
-    /// Whether this thunk already holds a cached strict evaluation error.
+    /// Whether this thunk holds a cached error or was pre-deferred because it
+    /// references a poisoned local in mode `keep_lazy` (and has not resolved
+    /// to `Ok`).
     #[inline]
-    pub fn has_strict_err(&self) -> bool {
-        self.memo.as_ref().and_then(ThunkMemo::get).is_some_and(Result::is_err)
+    pub fn is_poisoned_in(&self, keep_lazy: bool) -> bool {
+        self.memo.as_ref().is_some_and(|m| m.is_poisoned_in(keep_lazy))
+    }
+
+    /// Whether this thunk already holds a cached evaluation error usable in
+    /// mode `keep_lazy`.
+    #[inline]
+    pub fn has_err_in(&self, keep_lazy: bool) -> bool {
+        self.memo.as_ref().is_some_and(|m| m.has_err_in(keep_lazy))
+    }
+
+    /// Whether this thunk was created by deferred-error / poisoned-arg binding
+    /// in mode `keep_lazy`.
+    #[inline]
+    pub(crate) fn has_pending_poison_in(&self, keep_lazy: bool) -> bool {
+        self.memo.as_ref().is_some_and(|m| m.has_pending_poison_in(keep_lazy))
     }
 }
 
@@ -315,19 +404,29 @@ impl std::fmt::Debug for Env {
 
 impl Frame<[Slot]> {
     #[inline]
-    fn refresh_has_poisoned_thunk(&mut self) {
-        if self.has_poisoned_thunk && !self.next.has_poisoned_thunk() {
-            self.has_poisoned_thunk = self.slots.iter().any(|s| s.binding.has_poisoned_thunk());
+    fn refresh_poisoned_mask(&mut self) {
+        let next_mask = self.next.poisoned_mask();
+        if (self.poisoned_mask & !next_mask) != 0 {
+            self.poisoned_mask = next_mask | self.slots.iter().fold(0, |m, s| m | s.binding.poisoned_mask());
         }
     }
 }
 
 impl Env {
-    /// Whether any binding reachable in this environment holds a poisoned
-    /// deferred-error thunk (or a closure/name reaching one).
+    /// Bitmask of modes (`0b01` strict, `0b10` `keep_lazy`) in which any
+    /// binding reachable in this environment holds a poisoned deferred-error
+    /// thunk (or a closure/name reaching one).
     #[inline]
-    pub(crate) fn has_poisoned_thunk(&self) -> bool {
-        self.0.as_ref().is_some_and(|f| f.has_poisoned_thunk)
+    pub(crate) fn poisoned_mask(&self) -> u8 {
+        self.0.as_ref().map_or(0, |f| f.poisoned_mask)
+    }
+
+    /// Whether any binding reachable in this environment holds a poisoned
+    /// deferred-error thunk (or a closure/name reaching one) in mode
+    /// `keep_lazy`.
+    #[inline]
+    pub(crate) fn has_poisoned_thunk_in(&self, keep_lazy: bool) -> bool {
+        (self.poisoned_mask() & mode_bit(keep_lazy)) != 0
     }
 
     pub fn bind(&self, id: LocalId, binding: Binding) -> Env {
@@ -336,8 +435,8 @@ impl Env {
 
     fn frame<const N: usize>(self, slots: [Slot; N]) -> Env {
         debug_assert!((1..N).all(|i| slots[..i].iter().all(|s| s.id != slots[i].id)), "a frame binds a local twice");
-        let has_poisoned_thunk = self.has_poisoned_thunk() || slots.iter().any(|s| s.binding.has_poisoned_thunk());
-        Env(Some(Arc::new(Frame { next: self, has_poisoned_thunk, slots })))
+        let poisoned_mask = self.poisoned_mask() | slots.iter().fold(0, |m, s| m | s.binding.poisoned_mask());
+        Env(Some(Arc::new(Frame { next: self, poisoned_mask, slots })))
     }
 
     /// `self` extended with `entries`, whose ids are distinct (parameters,
@@ -392,7 +491,7 @@ impl Env {
         match self.0.as_mut().and_then(Arc::get_mut) {
             Some(f) if i < f.slots.len() => {
                 f.slots[i].binding = Binding::Val(v);
-                f.refresh_has_poisoned_thunk();
+                f.refresh_poisoned_mask();
                 Ok(())
             }
             _ => Err(v),
@@ -406,7 +505,7 @@ impl Env {
             Some(f) if !f.slots.is_empty() => {
                 let last = f.slots.len() - 1;
                 f.slots[last].binding = Binding::Val(v);
-                f.refresh_has_poisoned_thunk();
+                f.refresh_poisoned_mask();
                 Ok(())
             }
             _ => Err(v),
