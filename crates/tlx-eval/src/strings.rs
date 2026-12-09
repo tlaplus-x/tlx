@@ -128,7 +128,7 @@ impl<'a> StringMakers<'a> {
             let mut found = false;
             env.for_each_binding(&mut |b| {
                 let (x, xenv) = match b {
-                    Binding::Op(OpVal::Lambda { body, env, .. }) => (body, env),
+                    Binding::Op(OpVal::Lambda(lam)) => (&lam.body, &lam.env),
                     b => match b.by_name(&self.ip.prog) {
                         Some(n) => n,
                         None => return,

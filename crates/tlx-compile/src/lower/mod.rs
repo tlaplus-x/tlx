@@ -159,8 +159,8 @@ impl LEnv {
         match self.base.lookup(l)? {
             Binding::Val(v) => Some(LBind::Ir(val_lit(v.clone()))),
             Binding::Op(OpVal::Ref(r)) => Some(LBind::Op(LOp::Ref(*r))),
-            Binding::Op(OpVal::Lambda { params, body, env }) => {
-                Some(LBind::Op(LOp::Lambda(params.clone(), body.clone(), LEnv::new(env.clone()))))
+            Binding::Op(OpVal::Lambda(lam)) => {
+                Some(LBind::Op(LOp::Lambda(lam.params.clone(), lam.body.clone(), LEnv::new(lam.env.clone()))))
             }
             Binding::Thunk(t) => Some(LBind::Thunk(t.expr.clone(), LEnv::new(t.env.clone()))),
             Binding::Name(id, env) => Some(LBind::Thunk(prog.arena_expr(*id).clone(), LEnv::new(env.clone()))),

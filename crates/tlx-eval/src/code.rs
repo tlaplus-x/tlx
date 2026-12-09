@@ -140,6 +140,7 @@ struct Call {
     exprs: Vec<Expr>,
     args: Box<[Code]>,
     recursive: bool,
+    ho_recursive: bool,
     memo: bool,
     by_name: bool,
     defer_errors: bool,
@@ -374,6 +375,7 @@ impl Interp {
             exprs: args.to_vec(),
             args: args.iter().map(|a| self.compile_in(a, hoist, inline)).collect(),
             recursive: self.is_recursive(t),
+            ho_recursive: self.def_ho_recursive[t.idx()],
             memo: self.def_memo[t.idx()],
             by_name: self.def_by_name[t.idx()],
             defer_errors: self.def_defer_errors[t.idx()],
@@ -432,14 +434,14 @@ impl Interp {
         }
         // (`by_name(cx)`.)
         if c.by_name && !cx.init {
-            let env2 = self.bind_params(&c.params, &c.exprs, env, cx, self.def_env(c.d, env), true, c.defer_errors)?;
+            let env2 = self.bind_params(&c.params, &c.exprs, env, cx, self.def_env(c.d, env), true, c.defer_errors, c.ho_recursive)?;
             return self.def_body(c.d, &env2, cx, span);
         }
         let base = if c.let_def { env.clone() } else { Env::default() };
         let mut error = None;
         let env2 =
             base.bind_all(c.params.iter().zip(c.args.iter()).zip(c.exprs.iter()).map_while(|((p, a), e)| {
-                match self.bind_eager_arg(e, env, cx, c.defer_errors, || self.exec(a, env, cx)) {
+                match self.bind_eager_arg(e, env, cx, c.defer_errors, c.ho_recursive, || self.exec(a, env, cx)) {
                     Ok(b) => Some((*p, b)),
                     Err(err) => {
                         error = Some(err);

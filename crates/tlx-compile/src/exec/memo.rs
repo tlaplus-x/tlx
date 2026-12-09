@@ -1130,7 +1130,7 @@ Printing == PrintT(x)
         let rec = body("Rec");
         let rd = ip.prog.defs.iter().position(|d| &*d.name == "Rec").unwrap() as u32;
         let bound = |b: Binding| Env::default().bind(p, b);
-        let lambda = OpVal::Lambda { params: Arc::from(Vec::new()), body: rec.clone(), env: Env::default() };
+        let lambda = OpVal::lambda(Arc::from(Vec::new()), rec.clone(), Env::default());
         for env in [
             bound(Binding::Op(lambda)),
             bound(Binding::Op(OpVal::Ref(OpRef::Def(DefId(rd))))),

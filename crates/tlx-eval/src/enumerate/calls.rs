@@ -30,9 +30,9 @@ impl<'a> Enumerator<'a> {
             Some(Binding::Op(OpVal::Ref(OpRef::Def(d)))) => self.go_call(*d, args, e, env, k),
             Some(Binding::Op(OpVal::Ref(OpRef::Builtin(b)))) => self.go_builtin(*b, args, e, env, k),
             Some(Binding::Op(OpVal::Ref(OpRef::Const(c)))) => self.apply_const(c, args, e, env, k),
-            Some(Binding::Op(OpVal::Lambda { params, body, env: lenv })) => {
-                let env2 = ip.bind_params(params, args, env, &self.cx(), lenv.clone(), true, false)?;
-                self.go(body, &env2, k)
+            Some(Binding::Op(OpVal::Lambda(lam))) => {
+                let env2 = ip.bind_params(&lam.params, args, env, &self.cx(), lam.env.clone(), true, false, false)?;
+                self.go(&lam.body, &env2, k)
             }
             _ => self.test(e, env, k),
         }
@@ -76,7 +76,7 @@ impl<'a> Enumerator<'a> {
                 // (A definition on a cycle, e.g. `Next <- ReDefNext` with
                 // `ReDefNext == Next /\ ...`, could expand forever.)
                 let _depth = if ip.is_recursive(d) { Some(crate::depth::Guard::enter(e.span)?) } else { None };
-                let env2 = ip.bind_params(&def.params, args, env, &self.cx(), ip.def_env(d, env), true, false)?;
+                let env2 = ip.bind_params(&def.params, args, env, &self.cx(), ip.def_env(d, env), true, false, false)?;
                 self.go(body, &env2, k)
             }
             _ => self.test(e, env, k),

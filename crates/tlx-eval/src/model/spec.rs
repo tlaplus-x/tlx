@@ -586,10 +586,10 @@ fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], mut matches
                     }
                     _ => {}
                 },
-                Binding::Op(OpVal::Lambda { body, env, .. }) => {
-                    stack.push(body.clone());
-                    if !env.is_empty() && seen_envs.insert(env.ptr_id()) {
-                        env_stack.push(env.clone());
+                Binding::Op(OpVal::Lambda(lam)) => {
+                    stack.push(lam.body.clone());
+                    if !lam.env.is_empty() && seen_envs.insert(lam.env.ptr_id()) {
+                        env_stack.push(lam.env.clone());
                     }
                 }
                 Binding::Thunk(t) => {

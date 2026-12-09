@@ -198,16 +198,14 @@ impl<'a> Analyzer<'a> {
                     _ => None,
                 },
                 OpRef::Def(d) if self.base.ip.prog.def_is_let(*d) => match &self.base.ip.prog.defs[d.idx()].kind {
-                    DefKind::Op(body) => Some(OpVal::Lambda {
-                        params: self.base.ip.prog.defs[d.idx()].params.clone().into(),
-                        body: body.clone(),
-                        env: env.clone(),
-                    }),
+                    DefKind::Op(body) => {
+                        Some(OpVal::lambda(self.base.ip.prog.defs[d.idx()].params.clone().into(), body.clone(), env.clone()))
+                    }
                     _ => Some(OpVal::Ref(*r)),
                 },
                 r => Some(OpVal::Ref(*r)),
             },
-            H::Lambda { params, body } => Some(OpVal::Lambda { params: params.clone().into(), body: body.clone(), env: env.clone() }),
+            H::Lambda { params, body } => Some(OpVal::lambda(params.clone().into(), body.clone(), env.clone())),
             _ => None,
         }
     }
