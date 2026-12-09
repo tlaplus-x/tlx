@@ -9,7 +9,7 @@
 //! continuation is run that many times.
 
 use tlx_sema::builtins::Builtin as B;
-use tlx_sema::hir::{self, BoundVars, DefKind, ExprKind as H, OpRef, QuantKind};
+use tlx_sema::hir::{self, BoundVars, ExprKind as H, OpRef, QuantKind};
 
 use super::*;
 
@@ -157,8 +157,10 @@ impl Lowerer<'_> {
         Expr::new(Ty::Int, ExprKind::If(c, int_lit(1), int_lit(0)))
     }
 
-    /// `go_apply` for path counting: definitions are expanded with their
-    /// arguments by name.
+    /// `go_apply` for path counting: non-branching pure calls lower directly as
+    /// `test_count`; branching definitions are expanded by name, bounding
+    /// `RECURSIVE` definitions at `RECURSION_UNROLL` (or `CONST_RECURSION_UNROLL`
+    /// when constant-driven) with a runtime fallback `Fail` beyond the bound.
     fn count_apply(&mut self, e: &hir::Expr, op: OpRef, args: &[hir::Expr], env: &LEnv, st: &St) -> LResult<Expr> {
         let target = match op {
             OpRef::Def(d) => Some(d),
@@ -178,6 +180,9 @@ impl Lowerer<'_> {
                 }
                 Some(LBind::Op(LOp::Ref(OpRef::Const(c)))) => return self.count_apply(e, OpRef::Const(c), args, env, st),
                 Some(LBind::Op(LOp::Lambda(params, body, lenv))) => {
+                    if !self.may_branch(e, env, 0) && !self.volatile_expr(e, env) && !self.expr_makes_strings(e, env) {
+                        return Ok(self.test_count(e, env, st));
+                    }
                     let env2 = self.bind_params(&params, args, env, lenv)?;
                     return self.path_count(&body, &env2, &st.deeper());
                 }
@@ -189,15 +194,28 @@ impl Lowerer<'_> {
             }
         };
         let Some(d) = target else { return Ok(self.test_count(e, env, st)) };
-        let ip = self.ip;
-        let d = ip.redirect_def(d);
-        let def = &ip.prog.defs[d.idx()];
-        let expandable =
-            def.builtin.is_none() && !ip.has_def_value(d) && !ip.is_const_def(d) && (ip.defers_arg_errors(d) || ip.is_action_level(d));
-        let (true, DefKind::Op(body)) = (expandable, &def.kind) else { return Ok(self.test_count(e, env, st)) };
+        let Some((d, def, body)) = self.action_op_body(d) else {
+            return Ok(self.test_count(e, env, st));
+        };
+        if !self.may_branch(e, env, 0) && !self.volatile_expr(e, env) && !self.expr_makes_strings(e, env) {
+            return Ok(self.test_count(e, env, st));
+        }
+        let params = def.params.clone();
+        let body = body.clone();
+        let recursive = self.ip.is_recursive(d);
+        if recursive {
+            let depth = self.count_stack.iter().filter(|f| **f == CountFrame::Def(d)).count();
+            if self.recursion_limit_hit(depth, &params, args, env) {
+                return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));
+            }
+        }
         let base = self.def_env(d, env);
-        let env2 = self.bind_params(&def.params, args, env, base)?;
-        self.path_count(body, &env2, &st.deeper())
+        let env2 = self.bind_params(&params, args, env, base)?;
+        if recursive {
+            self.with_count_frame(CountFrame::Def(d), |this| this.path_count(&body, &env2, &st.deeper()))
+        } else {
+            self.path_count(&body, &env2, &st.deeper())
+        }
     }
 
     /// `go_fn_app` for path counting: the body of a lazily applied function
@@ -212,8 +230,8 @@ impl Lowerer<'_> {
         env: &LEnv,
         st: &St,
     ) -> LResult<Expr> {
-        let key = std::sync::Arc::as_ptr(&body.kind) as usize;
-        let depth = self.count_stack.iter().filter(|k| **k == key).count();
+        let key = CountFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize);
+        let depth = self.count_stack.iter().filter(|f| **f == key).count();
         if depth >= RECURSION_UNROLL {
             return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));
         }
@@ -235,10 +253,8 @@ impl Lowerer<'_> {
             lets.extend(bind);
             env2 = env2.bind(*l, LBind::Ir(x));
         }
-        self.count_stack.push(key);
-        let n = self.path_count(&body, &env2, &st.deeper());
-        self.count_stack.pop();
-        Ok(let_in(lets.into_iter().rev(), n?))
+        let n = self.with_count_frame(key, |this| this.path_count(&body, &env2, &st.deeper()))?;
+        Ok(let_in(lets.into_iter().rev(), n))
     }
 
     /// Whether `e` (a conjunct) should be counted rather than enumerated:

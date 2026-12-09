@@ -163,6 +163,7 @@ impl Lowerer<'_> {
         st: &St,
         into: Option<ShapeId>,
         mode: expr::SetMode,
+        defer_strict: Option<&[usize]>,
     ) -> Option<Expr> {
         if !self.is_recursive_def(d) || self.ip.prog.def_is_let(d) || self.ip.is_action_level(d) {
             return None;
@@ -188,8 +189,15 @@ impl Lowerer<'_> {
                 && p.key.assigned == assigned
                 && (p.key.ret_mode == expr::SetMode::Exact || ret_mode == expr::SetMode::SetExt)
         });
-        if in_progress.is_none() && self.const_driven_call(args, env) {
-            return None;
+        if in_progress.is_none() {
+            if self.const_driven_call(args, env) {
+                return None;
+            }
+            if let Some(strict_order) = defer_strict {
+                if !self.outline_args_defer_safe(params, args, strict_order, env, st) {
+                    return None;
+                }
+            }
         }
         let param_ext = match in_progress {
             Some(i) => self.calls.progress[i].param_ext.clone(),
@@ -243,6 +251,7 @@ impl Lowerer<'_> {
         st: &St,
         into: Option<ShapeId>,
         mode: expr::SetMode,
+        defer_strict: Option<&[usize]>,
     ) -> Option<Expr> {
         if self.ip.prog.def_is_let(d)
             || self.is_recursive_def(d)
@@ -281,6 +290,11 @@ impl Lowerer<'_> {
                 if !st.init && self.const_value(a, env).is_none() && self.constructs(a, env) && uses <= 1 {
                     return None;
                 }
+            }
+        }
+        if let Some(strict_order) = defer_strict {
+            if !self.outline_args_defer_safe(params, args, strict_order, env, st) {
+                return None;
             }
         }
         let ret_mode = if mode == expr::SetMode::SetExt { expr::SetMode::SetExt } else { expr::SetMode::Exact };
