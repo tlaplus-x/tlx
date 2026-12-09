@@ -152,7 +152,7 @@ impl Lower<'_> {
                 let [s, a] = parts.as_slice() else {
                     return self.err_expr(n, "malformed fairness expression");
                 };
-                let sub = self.expr(*s);
+                let sub = self.subscript(*s);
                 let action = self.expr(*a);
                 self.mk(n, ExprKind::Fairness { kind, sub, action })
             }
@@ -346,6 +346,21 @@ impl Lower<'_> {
         self.mk(n, ExprKind::Case { arms, other })
     }
 
+    /// Subscript `v` of `WF_v(A)`, `SF_v(A)`, `[A]_v` or `<<A>>_v`.
+    /// `tree-sitter-tlaplus` lexes a bare word after `_` as `identifier_ref`,
+    /// including the reserved Boolean literals `TRUE` and `FALSE` that SANY
+    /// accepts as unparenthesized subscripts.
+    fn subscript(&mut self, s: Node) -> Expr {
+        if s.kind() == "identifier_ref" && self.map.op_at(s.start_byte()).is_none() {
+            match self.text(s) {
+                "TRUE" => return self.mk(s, ExprKind::Bool(true)),
+                "FALSE" => return self.mk(s, ExprKind::Bool(false)),
+                _ => {}
+            }
+        }
+        self.expr(s)
+    }
+
     /// `[A]_v` / `<<A>>_v`
     fn step_expr(&mut self, n: Node) -> Expr {
         let parts: Vec<Node> = kids(n).into_iter().filter(|k| k.kind() != "langle_bracket" && k.kind() != "rangle_bracket_sub").collect();
@@ -353,7 +368,7 @@ impl Lower<'_> {
             return self.err_expr(n, "malformed action expression");
         };
         let action = self.expr(*a);
-        let sub = self.expr(*s);
+        let sub = self.subscript(*s);
         if n.kind() == "step_expr_or_stutter" {
             self.mk(n, ExprKind::BoxAction { action, sub })
         } else {

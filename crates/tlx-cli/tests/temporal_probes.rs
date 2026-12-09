@@ -162,3 +162,146 @@ probe_test!(misra_termination, "TP4");
 probe_test!(refines_initial_conjunct, "TP5");
 probe_test!(refines_action_conjunct, "TP6");
 probe_test!(refines_fairness_conjunct, "TP7");
+
+/// Run a temporary spec in `dir` across default, `-tlc -interp`, and
+/// `TLX_PARANOID=1 -tlc -compile` modes and verify all three agree on exit
+/// code and result lines.
+fn run_temp_modes(dir: &tlx_testkit::TempDir, name: &str, cfg: &str) -> (i32, Vec<String>, String) {
+    let mut baseline: Option<(i32, Vec<String>, String)> = None;
+    for (mode_name, args, paranoid) in [
+        ("default", &[][..], false),
+        ("-tlc -interp", &["-tlc", "-interp"][..], false),
+        ("TLX_PARANOID=1 -tlc -compile", &["-tlc", "-compile"][..], true),
+    ] {
+        let mut cmd = tlx_testkit::tlx_default!();
+        cmd.check(format!("{name}.tla")).cfg(cfg).args(["-workers", "1", "-deadlock"]).args(args).dir(dir);
+        if paranoid {
+            cmd.env("TLX_PARANOID", "1");
+        }
+        let out = cmd.run();
+        let text = out.text();
+        let lines = result_lines(&text).into_iter().map(String::from).collect::<Vec<_>>();
+        match &baseline {
+            None => baseline = Some((out.code, lines, text)),
+            Some((want_code, want_lines, _)) => {
+                assert_eq!(out.code, *want_code, "{name} [{mode_name}]: exit code differs\n{text}");
+                assert_eq!(&lines, want_lines, "{name} [{mode_name}]: result lines differ\n{text}");
+            }
+        }
+    }
+    baseline.unwrap()
+}
+
+#[test]
+fn bool_action_subscripts_match_parenthesized_across_modes() {
+    let bare_dir = tlx_testkit::TempDir::new("bool-action-subscripts-bare");
+    let paren_dir = tlx_testkit::TempDir::new("bool-action-subscripts-paren");
+
+    // 1. Passing spec: WF_FALSE, SF_TRUE, WF_<<x, FALSE>>, [][...]_TRUE, [][...]_FALSE.
+    let pass_bare = "\
+---- MODULE PassSub ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Spec == Init /\\ [][Next]_x /\\ WF_FALSE(x' = x) /\\ SF_TRUE(x' = x) /\\ WF_<<x, FALSE>>(Next)
+Prop == [][x' = x + 1]_TRUE /\\ [][x' = x]_FALSE /\\ <>(x = 2)
+====
+";
+    let pass_paren = "\
+---- MODULE PassSub ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Spec == Init /\\ [][Next]_x /\\ WF_(FALSE)(x' = x) /\\ SF_(TRUE)(x' = x) /\\ WF_<<x, (FALSE)>>(Next)
+Prop == [][x' = x + 1]_(TRUE) /\\ [][x' = x]_(FALSE) /\\ <>(x = 2)
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    std::fs::write(bare_dir.join("PassSub.tla"), pass_bare).unwrap();
+    std::fs::write(bare_dir.join("Pass.cfg"), cfg).unwrap();
+    std::fs::write(paren_dir.join("PassSub.tla"), pass_paren).unwrap();
+    std::fs::write(paren_dir.join("Pass.cfg"), cfg).unwrap();
+
+    let (bare_code, bare_lines, bare_text) = run_temp_modes(&bare_dir, "PassSub", "Pass.cfg");
+    let (paren_code, paren_lines, _) = run_temp_modes(&paren_dir, "PassSub", "Pass.cfg");
+    assert_eq!(bare_code, 0, "PassSub (bare) should succeed:\n{bare_text}");
+    assert!(bare_text.contains("3 states generated, 3 distinct states found"), "{bare_text}");
+    assert_eq!(bare_code, paren_code);
+    assert_eq!(bare_lines, paren_lines);
+
+    // 2. Violated temporal property: <><<x' = x + 1>>_TRUE is always FALSE
+    //    because TRUE' = TRUE, matching <><<x' = x + 1>>_(TRUE) (exit 13).
+    let fail_bare = "\
+---- MODULE FailSub ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == <><<x' = x + 1>>_TRUE
+====
+";
+    let fail_paren = "\
+---- MODULE FailSub ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == <><<x' = x + 1>>_(TRUE)
+====
+";
+    std::fs::write(bare_dir.join("FailSub.tla"), fail_bare).unwrap();
+    std::fs::write(paren_dir.join("FailSub.tla"), fail_paren).unwrap();
+
+    let (bare_code, bare_lines, bare_text) = run_temp_modes(&bare_dir, "FailSub", "Pass.cfg");
+    let (paren_code, paren_lines, _) = run_temp_modes(&paren_dir, "FailSub", "Pass.cfg");
+    assert_eq!(bare_code, 13, "FailSub (bare) should violate temporal property:\n{bare_text}");
+    assert_eq!(violated(&bare_text), Some("Prop"), "{bare_text}");
+    assert_eq!(bare_code, paren_code);
+    assert_eq!(bare_lines, paren_lines);
+}
+
+#[test]
+fn bool_action_subscripts_preserve_identifiers_and_reject_qualified_bool() {
+    let dir = tlx_testkit::TempDir::new("bool-action-subscripts-neg");
+
+    // Identifier with FALSE prefix resolves as a normal identifier, not FALSE.
+    let id_spec = "\
+---- MODULE IdSub ----
+EXTENDS Naturals
+VARIABLE x
+FALSE_ID == x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+Spec == Init /\\ [][Next]_x /\\ WF_FALSE_ID(Next)
+Prop == <>(x = 2)
+====
+";
+    std::fs::write(dir.join("IdSub.tla"), id_spec).unwrap();
+    std::fs::write(dir.join("IdSub.cfg"), "SPECIFICATION Spec\nPROPERTY Prop\n").unwrap();
+    let (code, _, text) = run_temp_modes(&dir, "IdSub", "IdSub.cfg");
+    assert_eq!(code, 0, "WF_FALSE_ID should resolve FALSE_ID as x:\n{text}");
+
+    // Instance-qualified WF_M!FALSE(...) must still fail semantic analysis with exit 150.
+    let sub_mod = "---- MODULE Sub ----\nV == 1\n====\n";
+    let qual_spec = "\
+---- MODULE QualBool ----
+VARIABLE x
+M == INSTANCE Sub
+Init == x = 0
+Next == x' = x
+Spec == Init /\\ [][Next]_x /\\ WF_M!FALSE(Next)
+====
+";
+    std::fs::write(dir.join("Sub.tla"), sub_mod).unwrap();
+    std::fs::write(dir.join("QualBool.tla"), qual_spec).unwrap();
+    std::fs::write(dir.join("QualBool.cfg"), "SPECIFICATION Spec\n").unwrap();
+
+    let out = tlx_testkit::tlx!().check("QualBool.tla").cfg("QualBool.cfg").args(["-workers", "1"]).dir(&dir).run();
+    let text = out.text();
+    assert_eq!(out.code, 150, "WF_M!FALSE should fail semantic analysis with exit 150:\n{text}");
+    assert!(text.contains("unknown identifier `FALSE` in instance"), "{text}");
+}
