@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
-use tlx_value::Value;
 
 use crate::env::Env;
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::Interp;
 
@@ -45,9 +44,9 @@ pub const TAUTOLOGY: &str = "Temporal formula is a tautology (its negation is un
 /// `SemanticNode.toString`) when that came later; the operator `X` of an
 /// invariant `[]X`. A part under quantifiers is the part quantified over
 /// their sets: TLC checks it once per element, under the same name, so
-/// checking the conjunction finds the same first violation. A 0-ary
-/// constant-level definition is a value for TLC: TRUE adds nothing, FALSE
-/// is an error (TLC_CONFIG_SPEC_IS_TRIVIAL).
+/// checking the conjunction finds the same first violation. A `TRUE`/`FALSE`
+/// literal, boolean constant, or 0-ary constant-level definition is a value
+/// for TLC: TRUE adds nothing, FALSE is an error (TLC_CONFIG_SPEC_IS_TRIVIAL).
 pub(super) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mut Vec<PropPart>) -> EResult<()> {
     let mut quants = Vec::new();
     match &*e.kind {
@@ -87,6 +86,12 @@ fn classify(
     };
     let loc = |x: &Expr| super::span_location(ip, x.span);
     let enter = |d: DefId| subs || ip.prog.def_instance(ip.redirect_def(d)).is_some();
+    if let Some((b, cname)) = super::startup::trivial_bool_conjunct(ip, e, Some(names)) {
+        if !b {
+            return Err(EvalError::config(ConfigErrorKind::SpecTrivial, format!("The spec is trivially false because {cname} is false.")));
+        }
+        return Ok(());
+    }
     match &*e.kind {
         ExprKind::And(es) => {
             for c in es {
@@ -96,14 +101,6 @@ fn classify(
         ExprKind::Let { body, .. } => classify(ip, body, name, subs, quants, names, out)?,
         ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
             let def_name = applied_name(ip, e, *d, names);
-            if tlc_has_value(ip, *d) {
-                if let Ok(Value::Bool(b)) = ip.eval(e, &Env::default(), &Ctx::NONE) {
-                    if !b {
-                        return Err(EvalError::new(format!("The spec is trivially false because {def_name} is false.")));
-                    }
-                    return Ok(());
-                }
-            }
             match ip.plain_op_body(*d) {
                 // A state predicate that is not split further is checked as
                 // a whole (TLC names it by the operator).
@@ -137,7 +134,7 @@ fn classify(
             _ => out.push(PropPart::Liveness(wrap(e, quants))),
         },
         ExprKind::Quant { bounds, body, .. } => match constant_forall(ip, e) {
-            Some(true) => return Err(EvalError::new(TAUTOLOGY)),
+            Some(true) => return Err(EvalError::config(ConfigErrorKind::Tautology, TAUTOLOGY)),
             Some(false) => {
                 quants.push((bounds.clone(), e.span));
                 let r = classify(ip, body, loc(body), subs, quants, names, out);

@@ -38,7 +38,7 @@ use tlx_value::{Sym, SymAtom, Value};
 
 use crate::enumerate::Action;
 use crate::env::Env;
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
 pub use checkpoint::{restore_strings, strings_snapshot, STRINGS_FILE};
@@ -47,6 +47,7 @@ pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
+pub use startup::SpecInit;
 pub use symmetry::StateVals;
 use symmetry::{ChosenPerm, Group, Perm};
 pub use witness::SafetyWitnessKind;
@@ -334,18 +335,16 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             let mut next = None;
             let mut temporal = Vec::new();
             spec::split_spec(ip, &body, None, &mut inits, &mut next, &mut temporal);
-            // A conjunct naming a constant-level definition: TLC has its value
-            // already and rejects the spec if it is FALSE
+            // A conjunct that is a trivial boolean atom (`FALSE`, a boolean
+            // constant, or a 0-ary constant-level definition): TLC has its
+            // value already and rejects the spec if it is FALSE
             // (SpecProcessor.processConfigSpec, TLC_CONFIG_SPEC_IS_TRIVIAL).
             for (e, _) in &inits {
-                if let ExprKind::Apply { op: OpRef::Def(d), args } = &*e.kind {
-                    let d = ip.redirect_def(*d);
-                    if args.is_empty() && spec::tlc_has_value(ip, d) && matches!(ip.eval_bool(e, &Env::default(), &Ctx::NONE), Ok(false)) {
-                        return Err(EvalError::new(format!(
-                            "The spec is trivially false because {} is false.",
-                            ip.prog.defs[d.idx()].name
-                        )));
-                    }
+                if let Some((false, cname)) = startup::trivial_bool_conjunct(ip, e, None) {
+                    return Err(EvalError::config(
+                        ConfigErrorKind::SpecTrivial,
+                        format!("The spec is trivially false because {cname} is false."),
+                    ));
                 }
             }
             let (next, sub, within) =
@@ -357,17 +356,6 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
         (None, None, None) => Ok(Behavior::None),
         _ => Err(EvalError::new("The configuration must specify INIT and NEXT, or SPECIFICATION")),
     }
-}
-
-/// The initial predicate of a SPECIFICATION as TLC takes it
-/// (`InterpModel::spec_init`).
-pub enum SpecInit {
-    /// Something to evaluate is left (or the cfg has an INIT).
-    Some,
-    /// Every conjunct is a definition valued TRUE (or there is none).
-    Empty,
-    /// The conjunct with this name is a definition valued FALSE.
-    TriviallyFalse(String),
 }
 
 /// The parts of the behavior spec and of the PROPERTYs (`InterpModel::spec_parts`).
@@ -856,65 +844,6 @@ impl InterpModel {
     /// The initial predicate.
     pub fn init_expr(&self) -> &Expr {
         &self.init
-    }
-
-    /// What is left of the initial predicate of a SPECIFICATION (without
-    /// INIT) once TLC drops the conjuncts that are 0-ary constant-level
-    /// definitions valued TRUE: SpecProcessor.processConfigSpec looks such
-    /// a name up as its value (evaluated at startup); one valued FALSE makes
-    /// the spec trivially false (EC.TLC_CONFIG_SPEC_IS_TRIVIAL).
-    pub fn spec_init(&self) -> SpecInit {
-        let cfg = &self.ip.cfg;
-        if cfg.specification.is_none() || cfg.init.is_some() || !self.has_behavior {
-            return SpecInit::Some;
-        }
-        let conjuncts = match &*self.init.kind {
-            ExprKind::And(es) => es.as_slice(),
-            _ => std::slice::from_ref(&self.init),
-        };
-        let mut left = false;
-        for c in conjuncts {
-            match self.const_def_value(c) {
-                Some(Value::Bool(true)) => {}
-                Some(Value::Bool(false)) => {
-                    let ExprKind::Apply { op: OpRef::Def(d), .. } = &*c.kind else { unreachable!() };
-                    return SpecInit::TriviallyFalse(self.ip.prog.defs[d.idx()].name.to_string());
-                }
-                _ => left = true,
-            }
-        }
-        if left {
-            SpecInit::Some
-        } else {
-            SpecInit::Empty
-        }
-    }
-
-    /// Whether the model checks anything but the assumptions: TLC's
-    /// condition for requiring an initial predicate
-    /// (SpecProcessor.processSpec: variables, invariants, or implied
-    /// initial, action or temporal properties).
-    /// (TLC drops an invariant or a property part that is a definition
-    /// valued TRUE, see `spec_init`.)
-    pub fn checks_states(&self) -> bool {
-        let checked = |e: &Expr| !matches!(self.const_def_value(e), Some(Value::Bool(true)));
-        !self.ip.prog.vars.is_empty()
-            || self.invariants.iter().any(checked)
-            || self.init_props.iter().any(|(_, e)| checked(e))
-            || !self.action_props.is_empty()
-            || !self.live.is_empty()
-    }
-
-    /// The value of `e` if it names a 0-ary constant-level definition that
-    /// evaluates (TLC evaluates these at startup and looks the name up as
-    /// the value).
-    fn const_def_value(&self, e: &Expr) -> Option<Value> {
-        match &*e.kind {
-            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() && self.ip.is_const_def(self.ip.redirect_def(*d)) => {
-                self.ip.eval(e, &Env::default(), &Ctx::NONE).ok()
-            }
-            _ => None,
-        }
     }
 
     /// The action instances (Next split like TLC's getActions).

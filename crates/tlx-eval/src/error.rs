@@ -4,6 +4,21 @@ use tlx_runtime::ErrorKind;
 use tlx_sema::hir::Span;
 use tlx_value::{ValueError, ValueErrorKind};
 
+/// Startup / configuration error categories that TLC reports with specific
+/// message codes and exit statuses (`tlc2.output.EC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigErrorKind {
+    /// A `PROPERTY` is a constant-level definition valued `FALSE`
+    /// (`EC.TLC_CONFIG_ID_HAS_VALUE`, exit 151).
+    PropertyFalse,
+    /// A conjunct of a `SPECIFICATION` or `PROPERTY` is trivially `FALSE`
+    /// (`EC.TLC_CONFIG_SPEC_IS_TRIVIAL`, exit 151).
+    SpecTrivial,
+    /// A temporal `PROPERTY` is trivially true (e.g. quantified over `{}`)
+    /// (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 255).
+    Tautology,
+}
+
 /// An evaluation error. Boxed: results of evaluation are moved through
 /// every level of the evaluator, and the error is rare (`EResult<Value>`
 /// is a third of the size with the box).
@@ -17,6 +32,8 @@ pub struct EvalErrorData {
     pub span: Option<Span>,
     /// The class of the error (how TLC reports it).
     pub kind: ErrorKind,
+    /// Startup / configuration error category, when known.
+    pub config: Option<ConfigErrorKind>,
 }
 
 impl std::ops::Deref for EvalError {
@@ -36,7 +53,7 @@ impl std::ops::DerefMut for EvalError {
 impl EvalError {
     #[cold]
     fn make(message: String, span: Option<Span>, kind: ErrorKind) -> EvalError {
-        EvalError(Box::new(EvalErrorData { message, span, kind }))
+        EvalError(Box::new(EvalErrorData { message, span, kind, config: None }))
     }
 
     pub fn new(message: impl Into<String>) -> EvalError {
@@ -49,6 +66,11 @@ impl EvalError {
 
     pub fn of_kind(kind: ErrorKind, message: impl Into<String>) -> EvalError {
         EvalError::make(message.into(), None, kind)
+    }
+
+    #[cold]
+    pub fn config(config: ConfigErrorKind, message: impl Into<String>) -> EvalError {
+        EvalError(Box::new(EvalErrorData { message: message.into(), span: None, kind: ErrorKind::General, config: Some(config) }))
     }
 
     /// The message, consuming the error.
