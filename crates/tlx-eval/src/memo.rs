@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use tlx_base::hash::FxMap;
 use tlx_runtime::cache_mem;
-use tlx_sema::hir::{DefId, Span, VarId};
+use tlx_sema::hir::{DefId, Expr, Span, VarId};
 use tlx_value::Value;
 
 use crate::apply::Cow;
@@ -373,16 +373,18 @@ impl Interp {
     /// Shared constant-context memoized call protocol across the AST and
     /// compiled-`Code` interpreter tiers. Evaluates arguments left to right as
     /// borrowed `Cow`s (stack-allocated for arity `<= 4`, avoiding heap
-    /// allocation and `Value` clones on cache hits), defers non-depth argument
-    /// errors when `self.def_defer_errors[d]` is set, and probes/populates the
+    /// allocation and `Value` clones on cache hits), pre-defers poisoned
+    /// arguments and defers non-depth argument errors via `bind_deferred_err`
+    /// when `self.def_defer_errors[d]` is set, and probes/populates the
     /// thread-local memo table.
     pub(crate) fn call_def_memo_with<'a>(
         self: &'a Arc<Self>,
         d: DefId,
+        args: &[Expr],
+        env: &Env,
         cx: &Ctx<'a>,
         span: Span,
         mut eval_arg: impl FnMut(usize) -> EResult<Cow<'a>>,
-        bind_arg: impl Fn(usize) -> Binding,
     ) -> EResult<Value> {
         const MEMO_INLINE: usize = 4;
         let params = &self.prog.defs[d.idx()].params;
@@ -391,7 +393,24 @@ impl Interp {
         let mut inline: [Option<Cow<'a>>; MEMO_INLINE] = [const { None }; MEMO_INLINE];
         let mut heap: Vec<Cow<'a>> = if n > MEMO_INLINE { Vec::with_capacity(n) } else { Vec::new() };
         let mut deferred: Option<Vec<Binding>> = None;
+        let push_deferred =
+            |deferred: &mut Option<Vec<Binding>>, inline: &mut [Option<Cow<'a>>], heap: &mut Vec<Cow<'a>>, i: usize, b: Binding| {
+                let bs = deferred.get_or_insert_with(|| {
+                    if n <= MEMO_INLINE {
+                        inline[..i].iter_mut().map(|x| Binding::Val(x.take().unwrap().into_owned())).collect()
+                    } else {
+                        heap.drain(..).map(|x| Binding::Val(x.into_owned())).collect()
+                    }
+                });
+                bs.push(b);
+            };
         for i in 0..n {
+            if defer_errors {
+                if let Some(b) = self.pre_defer_poisoned_arg(&args[i], env, cx) {
+                    push_deferred(&mut deferred, &mut inline, &mut heap, i, b);
+                    continue;
+                }
+            }
             match eval_arg(i) {
                 Ok(v) => match &mut deferred {
                     Some(bs) => bs.push(Binding::Val(v.into_owned())),
@@ -399,14 +418,8 @@ impl Interp {
                     None => heap.push(v),
                 },
                 Err(err) if defer_errors && !crate::depth::is_depth_error(&err) => {
-                    let bs = deferred.get_or_insert_with(|| {
-                        if n <= MEMO_INLINE {
-                            inline[..i].iter_mut().map(|x| Binding::Val(x.take().unwrap().into_owned())).collect()
-                        } else {
-                            heap.drain(..).map(|x| Binding::Val(x.into_owned())).collect()
-                        }
-                    });
-                    bs.push(bind_arg(i));
+                    let b = self.bind_deferred_err(&args[i], env, cx, err);
+                    push_deferred(&mut deferred, &mut inline, &mut heap, i, b);
                 }
                 Err(err) => return Err(err),
             }

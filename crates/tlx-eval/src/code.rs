@@ -428,7 +428,7 @@ impl Interp {
         if c.memo && cx.s0.is_none() && cx.s1.is_none() && !crate::memo::is_disabled(self.uid, c.d) {
             debug_assert_eq!(c.params.len(), c.args.len());
             debug_assert_eq!(c.params.len(), c.exprs.len());
-            return self.call_def_memo_with(c.d, cx, span, |i| self.exec_cow(&c.args[i], env, cx), |i| self.bind_by_name(&c.exprs[i], env));
+            return self.call_def_memo_with(c.d, &c.exprs, env, cx, span, |i| self.exec_cow(&c.args[i], env, cx));
         }
         // (`by_name(cx)`.)
         if c.by_name && !cx.init {
@@ -437,17 +437,16 @@ impl Interp {
         }
         let base = if c.let_def { env.clone() } else { Env::default() };
         let mut error = None;
-        let env2 = base.bind_all(c.params.iter().zip(c.args.iter()).zip(c.exprs.iter()).map_while(|((p, a), e)| {
-            let b = match self.exec(a, env, cx) {
-                Ok(v) => Binding::Val(v),
-                Err(err) if c.defer_errors && !crate::depth::is_depth_error(&err) => self.bind_by_name(e, env),
-                Err(err) => {
-                    error = Some(err);
-                    return None;
+        let env2 =
+            base.bind_all(c.params.iter().zip(c.args.iter()).zip(c.exprs.iter()).map_while(|((p, a), e)| {
+                match self.bind_eager_arg(e, env, cx, c.defer_errors, || self.exec(a, env, cx)) {
+                    Ok(b) => Some((*p, b)),
+                    Err(err) => {
+                        error = Some(err);
+                        None
+                    }
                 }
-            };
-            Some((*p, b))
-        }));
+            }));
         if let Some(err) = error {
             return Err(err);
         }

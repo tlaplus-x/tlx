@@ -1,6 +1,7 @@
 //! Expression evaluation (value semantics).
 
 mod context;
+mod defer;
 
 #[cfg(test)]
 mod tests;
@@ -554,20 +555,37 @@ impl Interp {
         )
     }
 
+    /// Read local `l` from `env` under `cx`.
+    ///
+    /// For a memoized `Binding::Thunk` in an unprimed, unshifted context:
+    /// - A cached `Ok(v)` serves both strict (`!keep_lazy`) and `keep_lazy`
+    ///   reads.
+    /// - A cached `Err(e)` is strictly for `!keep_lazy` reads; under
+    ///   `keep_lazy = true`, `&t.expr` is evaluated lazily without populating
+    ///   `memo` so partial `LazyFcn` values keep TLC's lazy semantics.
+    /// - An empty memo under `!keep_lazy` records `Ok(v)` or any non-depth
+    ///   `Err(e)` so repeated strict reads fail in O(1); `depth::Guard` errors
+    ///   are never cached.
     pub(crate) fn read_local(self: &Arc<Self>, l: LocalId, env: &Env, cx: &Ctx) -> EResult<Value> {
         match env.lookup(l) {
             Some(Binding::Val(v)) => Ok(v.clone()),
-            // A by-name argument with one value per context: its first
-            // unprimed evaluation serves the later ones. Under KeepLazy only
-            // a part of it may be needed (e.g. the applied points of a
-            // function constructor): evaluated lazily, not kept.
-            Some(Binding::Thunk(t)) if !cx.primed && !cx.shifted && t.memo.as_ref().is_some_and(|m| m.get().is_some() || !cx.keep_lazy) => {
-                let memo = t.memo.as_ref().unwrap();
-                if let Some(v) = memo.get() {
-                    return Ok(v.clone());
+            Some(Binding::Thunk(t)) if !cx.primed && !cx.shifted => {
+                if let Some(memo) = &t.memo {
+                    if let Some(cached) = memo.get() {
+                        match cached {
+                            Ok(v) => return Ok(v.clone()),
+                            Err(e) if !cx.keep_lazy => return Err(e.clone()),
+                            Err(_) => {}
+                        }
+                    } else if !cx.keep_lazy {
+                        let res = self.eval(&t.expr, &t.env, cx);
+                        if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                            return res;
+                        }
+                        return memo.get_or_init(|| res).clone();
+                    }
                 }
-                let v = self.eval(&t.expr, &t.env, cx)?;
-                Ok(memo.get_or_init(|| v).clone())
+                self.eval(&t.expr, &t.env, cx)
             }
             Some(b @ (Binding::Thunk(_) | Binding::Name(..))) => {
                 let (e, env) = b.by_name(&self.prog).unwrap();
@@ -951,9 +969,13 @@ impl Interp {
     /// Operator parameters get operator values; others are evaluated
     /// (or bound by name when `lazy`).
     ///
-    /// With `defer_errors`, an argument whose (eager) evaluation fails is
-    /// bound by name instead: TLC passes arguments unevaluated (LazyValue),
-    /// so the error is raised only if the body uses the argument.
+    /// With `defer_errors`, arguments that reference an already-poisoned local
+    /// are pre-deferred without eager re-forcing (`pre_defer_poisoned_arg`),
+    /// and an argument whose eager evaluation fails with a non-depth error is
+    /// deferred via `bind_deferred_err` (caching strict, unprimed, unshifted,
+    /// effect-free errors in `ThunkMemo` so nested folds stay linear while
+    /// unused arguments and `KeepLazy` partial `LazyFcn`s preserve TLC
+    /// semantics).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_params(
         self: &Arc<Self>,
@@ -979,11 +1001,7 @@ impl Interp {
                     self.bind_by_name(a, env)
                 }
             } else {
-                match self.eval(a, env, cx) {
-                    Ok(v) => Binding::Val(v),
-                    Err(e) if defer_errors && !crate::depth::is_depth_error(&e) => self.bind_by_name(a, env),
-                    Err(e) => return Err(e),
-                }
+                self.bind_eager_arg(a, env, cx, defer_errors, || self.eval(a, env, cx))?
             })
         };
         if let ([p], [a]) = (params, args) {
@@ -1125,7 +1143,7 @@ impl Interp {
         span: Span,
     ) -> EResult<Value> {
         debug_assert_eq!(self.prog.defs[d.idx()].params.len(), args.len());
-        self.call_def_memo_with(d, cx, span, |i| self.eval_cow(&args[i], env, cx), |i| self.bind_by_name(&args[i], env))
+        self.call_def_memo_with(d, args, env, cx, span, |i| self.eval_cow(&args[i], env, cx))
     }
 
     /// Apply an operator value to argument expressions.

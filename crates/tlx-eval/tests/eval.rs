@@ -748,3 +748,202 @@ StreamedTwo == \A x \in SUBSET {1, 2}, y \in SUBSET {1, 2} : (y \subseteq {1, 2}
         assert!(ew.contains("\\div"), "{name} (eval_tree): unexpected error {ew}");
     }
 }
+
+/// Nested failing folds (ApaFoldSet-style, ApaFoldSeqLeft-style, user RECURSIVE
+/// folds, and LAMBDA folds around `CHOOSE`) must complete quickly without
+/// exponential re-evaluation in both `code.rs` and `eval_tree` (paranoid),
+/// across constant (`Ctx::NONE`) and `Init` (`Ctx::init`) contexts.
+#[test]
+fn nested_failing_folds_do_not_blow_up_exponentially() {
+    use std::time::{Duration, Instant};
+
+    let body = r#"EXTENDS Naturals, Sequences, FiniteSets
+
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN LET T == S \ {w}
+            IN FoldSet(Op, Op(v, w), T)
+
+RECURSIVE FoldSeq(_, _, _)
+FoldSeq(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE FoldSeq(Op, Op(v, Head(s)), Tail(s))
+
+InnerEmpty(a, b) == <<>>[1]
+InnerStrict(a, b) == a + <<>>[1]
+InnerChoose(a, b) == CHOOSE x \in {1, 2} : FALSE
+
+MiddleEmpty(a, b) == FoldSet(InnerEmpty, a, {1})
+OuterEmpty(a, b) == FoldSet(MiddleEmpty, a, 1..3)
+NestedSet4x3x1Empty == FoldSet(OuterEmpty, 0, 1..4)
+
+MiddleStrict(a, b) == FoldSet(InnerStrict, a, {1})
+OuterStrict(a, b) == FoldSet(MiddleStrict, a, 1..3)
+NestedSet4x3x1Strict == FoldSet(OuterStrict, 0, 1..4)
+
+SeqMiddle(a, b) == FoldSeq(InnerEmpty, a, <<1>>)
+SeqOuter(a, b) == FoldSeq(SeqMiddle, a, <<1, 2, 3>>)
+NestedSeq4x3x1 == FoldSeq(SeqOuter, 0, <<1, 2, 3, 4>>)
+
+\* 12-level nested RECURSIVE fold over {1, 2, 3} with <<>>[1].
+RECURSIVE DeepFold(_, _, _)
+DeepFold(d, acc, S) ==
+    IF d = 0 THEN <<>>[1]
+    ELSE IF S = {} THEN acc
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN DeepFold(d, DeepFold(d - 1, acc, 1..3), S \ {w})
+Deep12Empty == DeepFold(12, 0, 1..3)
+
+\* 12-level chained fold over {1, 2, 3} with `a + <<>>[1]`.
+RECURSIVE ChainStrict(_, _)
+ChainStrict(d, acc) ==
+    IF d = 0 THEN acc
+    ELSE FoldSet(LAMBDA a, x : a + <<>>[1], ChainStrict(d - 1, acc), 1..3)
+Deep12Strict == ChainStrict(12, 0)
+
+\* Poisoned local captured inside LET definitions (inline & enclosing) and
+\* LAMBDA fold around `CHOOSE x \in S : FALSE`.
+WrapLet(a) ==
+    LET t == a + 1
+        f[k \in {a}] == k
+    IN FoldSet(LAMBDA acc, x : LET u == t + acc IN u + f[a], a, 1..3)
+NestedLetPoison == FoldSet(LAMBDA acc, x : WrapLet(acc), <<>>[1], 1..4)
+NestedChoose == FoldSet(LAMBDA acc, x : FoldSet(InnerChoose, acc, 1..3), 0, 1..4)
+"#;
+    let (_dir, path) = write_spec("NestedFold", body);
+    let cases = [
+        ("NestedSet4x3x1Empty", "out of bounds"),
+        ("NestedSet4x3x1Strict", "out of bounds"),
+        ("NestedSeq4x3x1", "out of bounds"),
+        ("Deep12Empty", "out of bounds"),
+        ("Deep12Strict", "out of bounds"),
+        ("NestedLetPoison", "out of bounds"),
+        ("NestedChoose", "CHOOSE"),
+    ];
+
+    for (name, expected_substr) in cases {
+        let empty_s1: [Option<tlx_value::Value>; 0] = [];
+        for (ctx_name, cx) in [("const", Ctx::NONE), ("init", Ctx::init(&empty_s1))] {
+            let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+            let Some(RootSymbol::Def(d)) = prog.lookup_root(name) else { panic!("missing {name}") };
+            let ip = Interp::new(prog, Default::default()).unwrap();
+            let call = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Default::default());
+            let start = Instant::now();
+            let err = ip.eval(&call, &Env::default(), &cx).expect_err(&format!("{name} ({ctx_name}) must fail")).to_string();
+            let elapsed = start.elapsed();
+            assert!(err.contains(expected_substr), "{name} ({ctx_name}): expected `{expected_substr}` in `{err}`");
+            assert!(elapsed < Duration::from_secs(2), "{name} ({ctx_name}) took {elapsed:?} (expected fast non-exponential failure)");
+        }
+    }
+}
+
+/// Deferred-error memoization and poisoned-arg pre-deferral must preserve
+/// TLC's lazy semantics for unused arguments, `KeepLazy` partial `LazyFcn`
+/// applications, `depth::Guard` stack-overflow propagation, and `TLCSet`
+/// side effects.
+#[test]
+fn deferred_error_memo_preserves_lazy_semantics_keep_lazy_depth_and_effects() {
+    let body = r#"EXTENDS Naturals, Sequences, TLC
+
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN LET T == S \ {w}
+            IN FoldSet(Op, Op(v, w), T)
+
+\* 1. Unused failing accumulator and conditional recovery from poisoned thunk.
+UnusedAcc == FoldSet(LAMBDA acc, x : 42, <<>>[1], {1, 2})
+UnusedAccElem == FoldSet(LAMBDA acc, x : x, <<>>[1], {1, 2})
+RecoverAtEnd == FoldSet(LAMBDA acc, x : IF x = 3 THEN 99 ELSE acc + <<>>[1], 0, {1, 2, 3})
+
+\* 2. KeepLazy partial LazyFcn: fails strictly, succeeds under f[1] directly
+\*    and through nested helper / poisoned-thunk wrappers.
+F(f) == f[1]
+G(g) == F(g)
+H(g) == F([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE g[2]])
+PartialDirect == F([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]])
+PartialNested == G([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]])
+PartialThroughPoison == H(<<>>[1])
+StrictFails == (LET Strict(f) == f IN Strict([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]]))
+
+\* 3. depth::Guard stack overflow must NOT be deferred even when arg is unused.
+RECURSIVE Inf(_)
+Inf(n) == Inf(n + 1)
+Ignore(a) == 42
+DepthNotDeferred == Ignore(Inf(0))
+
+\* 4. Effectful failing arguments (`TLCSet`) must NOT be cached or skipped.
+BumpAndFail(k) == IF TLCSet(1, TLCGet(1) + 1) THEN <<>>[1] ELSE k
+UseOnce(a) == a
+UseEffectOnPoison(p) == UseOnce(IF TLCSet(1, TLCGet(1) + 1) THEN p ELSE 0)
+EffectArgDirect ==
+    /\ TLCSet(1, 0)
+    /\ UseOnce(BumpAndFail(0)) = 0
+EffectArgOnPoison ==
+    /\ TLCSet(1, 0)
+    /\ (LET Trigger(p) == UseEffectOnPoison(p) IN Trigger(<<>>[1])) = 0
+"#;
+    let (_dir, path) = write_spec("LazyInvariants", body);
+    let empty_s1: [Option<tlx_value::Value>; 0] = [];
+
+    for (ctx_name, cx) in [("const", Ctx::NONE), ("init", Ctx::init(&empty_s1))] {
+        let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let lookup = |prog: &mut Program, name: &str| match prog.lookup_root(name) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing {name}"),
+        };
+        let ok_defs = [
+            ("UnusedAcc", "42"),
+            ("UnusedAccElem", "2"),
+            ("RecoverAtEnd", "99"),
+            ("PartialDirect", "10"),
+            ("PartialNested", "10"),
+            ("PartialThroughPoison", "10"),
+        ]
+        .map(|(n, want)| (n, lookup(&mut prog, n), want));
+        let strict_fails = lookup(&mut prog, "StrictFails");
+        let depth_not_deferred = lookup(&mut prog, "DepthNotDeferred");
+        let eff_direct = lookup(&mut prog, "EffectArgDirect");
+        let eff_poison = lookup(&mut prog, "EffectArgOnPoison");
+
+        let ip = Interp::new(prog, Default::default()).unwrap();
+
+        for (name, d, want) in &ok_defs {
+            let call = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(*d), args: vec![] }, Default::default());
+            let got = ip.eval(&call, &Env::default(), &cx).unwrap_or_else(|e| panic!("{name} ({ctx_name}): {e}"));
+            assert_eq!(got.to_string(), *want, "{name} ({ctx_name})");
+        }
+
+        let strict_call = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(strict_fails), args: vec![] }, Default::default());
+        let err = ip.eval(&strict_call, &Env::default(), &cx).expect_err("StrictFails must error").to_string();
+        assert!(err.contains("out of bounds"), "StrictFails ({ctx_name}): {err}");
+
+        let depth_call = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(depth_not_deferred), args: vec![] }, Default::default());
+        let derr = ip.eval(&depth_call, &Env::default(), &cx).expect_err("DepthNotDeferred must error");
+        assert!(
+            derr.to_string().contains("recursion") || derr.to_string().contains("depth") || derr.to_string().contains("stack"),
+            "DepthNotDeferred ({ctx_name}): unexpected error {derr}"
+        );
+
+        // Effectful failing args: `TLCSet(1, ...)` must run both eagerly
+        // and when the deferred unmemoized thunk is forced in `UseOnce`,
+        // leaving register 1 at 2 (never cached at 1 or skipped at 0).
+        for (ename, d) in [("EffectArgDirect", eff_direct), ("EffectArgOnPoison", eff_poison)] {
+            let ecall = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Default::default());
+            let eerr = ip.eval(&ecall, &Env::default(), &cx).expect_err(&format!("{ename} must error")).to_string();
+            assert!(eerr.contains("out of bounds"), "{ename} ({ctx_name}): {eerr}");
+            let reg = tlx_sema::hir::Expr::new(
+                ExprKind::Builtin {
+                    op: tlx_sema::builtins::Builtin::TLCGet,
+                    args: vec![tlx_sema::hir::Expr::new(ExprKind::Num(1), Default::default())],
+                },
+                Default::default(),
+            );
+            let count = ip.eval(&reg, &Env::default(), &Ctx::NONE).unwrap();
+            assert_eq!(count, tlx_value::Value::Int(2), "{ename} ({ctx_name}): effectful failing arg must not be cached or skipped");
+        }
+    }
+}

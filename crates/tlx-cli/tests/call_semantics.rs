@@ -136,3 +136,109 @@ Inv == ENABLED Keep(<<x, y>>) /\ x \in {0, 1} /\ y = 0
         assert!(out.contains("No error has been found"), "{tag}:\n{out}");
     }
 }
+
+#[test]
+fn nested_failing_folds_report_exit_75_fast_across_tiers() {
+    let set_spec = r#"---- MODULE NestedFoldSet ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+Inner(a, b) == <<>>[1]
+Middle(a, b) == ApaFoldSet(Inner, a, {1})
+Outer(a, b) == ApaFoldSet(Middle, a, 1..3)
+Init == x = ApaFoldSet(Outer, 0, 1..4)
+Next == x' = x
+====
+"#;
+    let seq_spec = r#"---- MODULE NestedFoldSeq ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+Inner(a, b) == CHOOSE e \in {1, 2} : FALSE
+Middle(a, b) == ApaFoldSeqLeft(Inner, a, <<1>>)
+Outer(a, b) == ApaFoldSeqLeft(Middle, a, <<1, 2, 3>>)
+Init == x = ApaFoldSeqLeft(Outer, 0, <<1, 2, 3, 4>>)
+Next == x' = x
+====
+"#;
+    let deep_choose_spec = r#"---- MODULE NestedFoldDeep12 ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+RECURSIVE Deep(_, _, _)
+Deep(d, acc, S) ==
+    IF d = 0 THEN CHOOSE e \in {1, 2} : FALSE
+    ELSE ApaFoldSet(LAMBDA a, e : Deep(d - 1, a, 1..3), acc, S)
+Init == x = Deep(12, 0, 1..3)
+Next == x' = x
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+    for (spec_name, spec, expected) in [
+        ("NestedFoldSet", set_spec, "out of bounds"),
+        ("NestedFoldSeq", seq_spec, "CHOOSE"),
+        ("NestedFoldDeep12", deep_choose_spec, "CHOOSE"),
+    ] {
+        for &(mode, args, env) in modes {
+            let tag = format!("{spec_name}-{mode}");
+            let (code, out) = run_spec(&tag, spec_name, spec, cfg, args, env);
+            assert_eq!(code, 75, "{tag}:\n{out}");
+            assert!(out.contains(expected), "{tag}: expected `{expected}` in:\n{out}");
+        }
+    }
+}
+
+#[test]
+fn deferred_error_lazy_and_keep_lazy_invariants_hold_across_tiers() {
+    let spec = r#"---- MODULE DeferredLazyInvariants ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+F(f) == f[1]
+G(g) == F(g)
+Partial == [k \in {1, 2} |-> IF k = 1 THEN 10 ELSE <<>>[1]]
+Init ==
+    /\ x = ApaFoldSet(LAMBDA acc, e : 42, <<>>[1], {1, 2})
+    /\ F(Partial) = 10
+    /\ G(Partial) = 10
+Next == x' = x
+Inv ==
+    /\ x = 42
+    /\ F(Partial) = 10
+    /\ G(Partial) = 10
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (tag, args, env) in [
+        ("lazy-interp", &["-tlc", "-interp"][..], &[][..]),
+        ("lazy-paranoid-interp", &["-tlc", "-interp"][..], &[("TLX_PARANOID", "1")][..]),
+        ("lazy-paranoid-compile", &["-tlc", "-compile"][..], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")][..]),
+    ] {
+        let (code, out) = run_spec(tag, "DeferredLazyInvariants", spec, cfg, args, env);
+        assert_eq!(code, 0, "{tag}:\n{out}");
+        assert!(out.contains("No error has been found"), "{tag}:\n{out}");
+    }
+}
