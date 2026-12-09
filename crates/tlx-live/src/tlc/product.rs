@@ -194,9 +194,7 @@ impl TProduct {
                 let prev = &trace[i - 1].bits;
                 let (dest, fresh) = p.node(s.node, 0);
                 if fresh {
-                    // (TLC evaluates the new node's state predicates on the
-                    // previous state.)
-                    p.bits[dest as usize] = pats.id(prev);
+                    p.bits[dest as usize] = pats.id(&s.bits);
                     p.edge(dest, dest, &s.bits, &s.stutter, s.conc, STUTTER, pats);
                     p.edge(src, dest, prev, &s.step, s.conc, s.label, pats);
                 } else if !p.pending[src as usize].iter().any(|(e, _)| e.to == dest) {

@@ -215,7 +215,6 @@ class Drivers(unittest.TestCase):
             entries = json.load(source)["expected_failures"]
         suite = "spectest-compile-w8"
         for name, kind, passing in (("FzWorkersAPropFirst", "property failure", "pass"),
-                                    ("LZS2", "liveness failure", "xpass"),
                                     ("SN21", "deadlock", "pass")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 path = os.path.join(root, "report.json")
@@ -229,6 +228,11 @@ class Drivers(unittest.TestCase):
                 self.assertEqual(tlxlib.finish_cases([false_success], [name], suite=suite)["exit_code"], 1)
                 passed = tlxlib.judge_case(tlxlib.CaseResult(name, "pass", {"kind": "success"}), entries, suite)
                 self.assertEqual(passed.status, passing)
+        # Non-flaky verdict-scoped entries still reject a passing case as xpass.
+        non_flaky = [{"suite": "spectest*-w8", "id": "SynthLive", "result": "liveness failure", "reason": "test"}]
+        self.assertEqual(tlxlib.judge_case(tlxlib.CaseResult("SynthLive", "fail", {"kind": "liveness failure"}), non_flaky, suite).status, "xfail")
+        self.assertEqual(tlxlib.judge_case(tlxlib.CaseResult("SynthLive", "fail", {"kind": "success"}), non_flaky, suite).status, "fail")
+        self.assertEqual(tlxlib.judge_case(tlxlib.CaseResult("SynthLive", "pass", {"kind": "success"}), non_flaky, suite).status, "xpass")
 
     def test_tlcsuite_standalone_matches_verify(self):
         with tempfile.TemporaryDirectory() as root:

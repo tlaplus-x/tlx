@@ -65,6 +65,7 @@ mod sequence_projection;
 mod set_comparison;
 #[cfg(unix)]
 mod signals;
+mod sim_liveness;
 mod symcheck;
 mod temporal_probes;
 mod temporal_symmetry;
@@ -138,6 +139,7 @@ fn all_test_files_registered() {
         "sequence_projection",
         "set_comparison",
         "signals",
+        "sim_liveness",
         "symcheck",
         "temporal_probes",
         "temporal_symmetry",

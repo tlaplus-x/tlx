@@ -1065,7 +1065,7 @@ result kind. A non-`flaky` entry must fail: if the model passes, `verify.py` rep
 |---|---|
 | nondeterministic TLC reference | `SpanningTree/SpanTreeRandom` (random seed changes TLC's graph); `KnuthYao/SimKnuthYao` (statistical POSTCONDITION, flaky in TLC too) |
 | specs that assume one TLC worker | `DieHard/MCDieHardest`, `KnuthYao/SimKnuthYao` in `*-w8` suites; `LZT1` in `spectest*-w8` |
-| multi-worker same-level choices (D-3), unnamed simulator lassos (D-1/D-2) | `FzWorkersAPropFirst` (invariant vs action property at the same level), `SN21` (D-31 error/violation race) and `LZS2` in `spectest*-w8` |
+| multi-worker same-level choices (D-3) | `FzWorkersAPropFirst` (invariant vs action property at the same level) and `SN21` (D-31 error/violation race) in `spectest*-w8` |
 | interpreter timeouts under load | a few slow models in `corpus-interp*` and `corpus-paranoid` (flaky) |
 | open bugs found by fuzzing | `replay/Fz*/MODE` in `fuzz*` (minimized regressions in `tests/fuzz/specs`) |
 

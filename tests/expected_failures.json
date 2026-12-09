@@ -115,12 +115,6 @@
   },
   {
    "suite": "spectest*-w8",
-   "id": "LZS2",
-   "result": "liveness failure",
-   "reason": "D-1/D-2: TLC's simulator reports the liveness violation without a property name, and a multi-worker run does not validate tlx's lasso, so the comparator only accepts a named violation; the single-worker suite compares the lasso instead"
-  },
-  {
-   "suite": "spectest*-w8",
    "id": "SN21",
    "result": "deadlock",
    "flaky": true,

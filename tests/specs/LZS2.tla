@@ -1,8 +1,8 @@
 ---- MODULE LZS2 ----
-\* As LZS1 without fairness, for <>[](x = 1): TLC's simulator
-\* (LiveCheck1) sees x = 0 at the node of x = 1 and reports a violation by
-\* the behavior stuttering at x = 1, which violates no property: "Temporal
-\* properties were violated." without names.
+\* compat.md D-37: as LZS1 without fairness, for <>[](x = 1). Pinned TLC's
+\* LiveCheck1 sees x = 0 at x = 1 and reports an unnamed violation stuttering
+\* at x = 1; tlx evaluates each node on its own state and reports Prop violated
+\* by stuttering at x = 0 (matching upstream TLC ef3417b0).
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
