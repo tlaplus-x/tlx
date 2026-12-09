@@ -3,7 +3,7 @@ import os
 from contract import compare as compare_contract
 from modelcheck import fuzz_expr as fx
 from modelcheck.results import must
-from modelcheck.structure import has_view_or_symmetry
+from modelcheck.structure import cfg_names, cfg_sections, has_view_or_symmetry
 import tracecheck
 from .constants import SAFETY
 
@@ -13,8 +13,92 @@ def paranoid_text(out):
     return out[max(0, i - 200):i + 600] if i >= 0 else ""
 
 
+def _is_startup_or_init_error(d, name, want, tlc_out):
+    """Whether a TLC BFS error occurred during startup/config or Init (before
+    finishing initial-state computation), so simulation must also error."""
+    text = tlc_out if tlc_out is not None else want.get("out")
+    if text is not None and "Temporal formula is a tautology" in text:
+        return False
+    depth = want.get("depth")
+    if depth in (None, 0):
+        return True
+    if depth != 1 or text is None:
+        return False
+    if "While working on the initial state" not in text and "Finished computing initial states" in text:
+        return False
+    if "Implied-temporal checking" in text:
+        return False
+    cfg_path = os.path.join(d, name + ".cfg") if d else ""
+    if cfg_path and os.path.exists(cfg_path):
+        if cfg_names(cfg_sections(tracecheck.read(cfg_path)), "VIEW"):
+            return False
+    return True
 
-def judge(d, name, want, got, workers, validated, interp=None):
+
+def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
+    """Soundness contract for seeded incomplete random walks (`-simulate`/`-generate`)
+    against an exhaustive BFS oracle `want`."""
+    wres, gres = want.get("result"), got.get("result")
+    if gres == "success":
+        if wres == "error" and _is_startup_or_init_error(d, name, want, tlc_out):
+            return ["result"], "simulation missed startup/initial-state error"
+        return [], ""
+    if gres == "error":
+        if wres == "success":
+            if (want.get("distinct") == 0
+                    and "no state satisfying the initial state predicate" in got.get("out", "").lower()):
+                return [], "simulation reports empty initial state set (BFS distinct=0)"
+            return ["result"], "simulation reported error on BFS-success spec"
+        return [], ""
+    if gres in SAFETY or gres == "liveness failure":
+        cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
+        sections = cfg_sections(cfg)
+        if gres == "deadlock" and any(v.upper() == "FALSE" for v in cfg_names(sections, "CHECK_DEADLOCK")):
+            return ["result"], "simulation reported deadlock with CHECK_DEADLOCK FALSE"
+        if gres == "liveness failure":
+            names = tracecheck.property_names(got.get("violated"))
+            if not names and not has_view_or_symmetry(cfg):
+                return ["violated"], "simulation liveness failure names no violated property"
+            names = names or None
+        else:
+            if gres != "deadlock" and not got.get("violated"):
+                return ["violated"], "simulation safety failure names no violated property"
+            names = [got["violated"]] if got.get("violated") else None
+        states, loop = got.get("lasso") or ([], None)
+        if not states:
+            return ["trace"], "simulation violation has no counterexample trace"
+        if gres == "liveness failure":
+            valid_loop = (loop == "stutter"
+                          or (isinstance(loop, int) and not isinstance(loop, bool) and 1 <= loop <= len(states)))
+            if not valid_loop:
+                return ["trace"], f"simulation liveness violation has malformed lasso loop: {loop!r}"
+        else:
+            if loop is not None:
+                return ["trace"], f"simulation safety violation has unexpected lasso loop: {loop!r}"
+            if gres == "init property failure" and len(states) != 1:
+                return ["trace"], f"simulation init property failure has {len(states)} states"
+        if wres == "success":
+            has_constraint = bool(cfg_names(sections, "CONSTRAINT", "CONSTRAINTS",
+                                            "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS"))
+            if gres != "deadlock" or not has_constraint:
+                return ["result"], f"simulation reported {gres} on BFS-success spec"
+        elif (got.get("trace") and gres == wres
+              and got.get("violated") == want.get("violated")
+              and got.get("trace") == want.get("trace")):
+            return [], ""
+        if interp is not None and wres != "success":
+            return [], ""
+        verdict, why = tracecheck.check(d, name, cfg, gres, states, loop, names,
+                                        simulation=True, cache=validated)
+        if verdict in ("valid", "unchecked"):
+            return [], f"simulation trace {verdict}" + (f": {why}" if why else "")
+        return ["trace"], f"simulation trace {verdict}: {why}"
+    if wres == "success" or gres != wres:
+        return ["result"], f"simulation reported {gres} (BFS: {wres})"
+    return [], ""
+
+
+def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tlc_out=None):
     """The differences between `want` (TLC's result, or the interpreter's)
     and `got` by the contract's tiers: (differences, note). A counterexample
     that differs from TLC's must be valid for TLC, with any worker count."""
@@ -24,13 +108,21 @@ def judge(d, name, want, got, workers, validated, interp=None):
         return ["paranoid"], paranoid_text(got["out"])
     if got.get("result") in (None, "unknown") or (got.get("exit") or 0) < 0:
         return ["crash"], got.get("out", "")[-800:]
+    if mode == "simulate":
+        return judge_simulation(d, name, want, got, validated, interp=interp, tlc_out=tlc_out)
     cfg = None
     allow_unnamed = False
     if workers == 1 and want.get("result") == "liveness failure":
         cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
         allow_unnamed = has_view_or_symmetry(cfg)
-    c = compare_contract(want, got, workers=workers, allow_unnamed_liveness=allow_unnamed)
+    c = compare_contract(want, got, workers=workers, allow_unnamed_liveness=allow_unnamed,
+                         optimized=(mode == "default"))
     diffs = list(c.differs)
+    if mode == "default":
+        # Default mode (without -tlc) may skip redundant generated transitions
+        # (e.g. dead existential binders) even when no state reduction applies
+        # (docs/compat.md section 0).
+        diffs = [k for k in diffs if k != "generated"]
     if diffs:
         return diffs, ""
     result = want["result"]

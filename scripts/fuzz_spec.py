@@ -30,17 +30,24 @@ discarded ("too big").
 Modes (--modes, default all; each compared with TLC by the tiers of the
 contract, scripts/contract.py, docs/compat.md section 0; a counterexample
 that differs from TLC's must be valid for TLC, scripts/tracecheck.py):
-  interp    the interpreter, 1 worker
+  interp    the interpreter, 1 worker, with TLX_PARANOID=1 witness checks
   compile   -compile with TLX_PRERUN_REUSE=0 (the compiled search even for
             tiny state spaces; JIT tiering by default)
   paranoid  -compile with TLX_PARANOID=1 (every compiled successor and
             predicate cross-checked against the interpreter); per spec
-            one of C, TLX_JIT=1, or C with TLX_PRERUN=1 (layout misses)
+            one of C, TLX_JIT=1, C with TLX_PRERUN=1 (layout misses), or
+            C with TLX_LIVE_CHECK_FIRST=2 (periodic mid-search liveness)
   w4        -workers 4, -compile or interpreter (per spec); multi-worker
             early stops permit different same-level violations with valid traces (D-3)
   recover   end the run after its first checkpoint (TLX_CHECKPOINT_STATES,
             TLX_CHECKPOINT_ABORT) and continue it with -recover; interpreter
             or -compile, 1 or 4 workers (per spec)
+  default   default mode without -tlc (automatic symmetry / Class-A
+            projections / tau-confluence, isolated -proofdir), plain or
+            -compile per spec, with TLX_PARANOID=1 and TLX_SYMMETRY_PARANOID=1
+  simulate  seeded random walk (-simulate or -generate num=6 -depth 16
+            -seed 1, interpreter or -compile per spec) with TLX_PARANOID=1,
+            checked for soundness against the exhaustive BFS oracle
 
 Findings. Each mismatch (a differing field, a crash, a paranoid mismatch, a
 tlx timeout where TLC finished) fails the run. The first --shrink findings

@@ -72,7 +72,7 @@ contract. Before adding a test, identify the tlx defect its failure would reveal
 | `scripts/tlcsuite.py` | TLC's own regression suite (test-model and its JUnit tests) against a TLC re-run | yes (oracle cached) | [6.4](#64-tlcs-regression-suite-scriptstlcsuitepy) |
 | `scripts/matrix.py` | generated feature-combination specs against TLC | yes | [7](#7-feature-matrix-and-expression-fuzzing) |
 | `scripts/fuzz_expr.py` | random expressions, TLC vs interpreter vs compiled | yes | [7](#7-feature-matrix-and-expression-fuzzing) |
-| `scripts/fuzz_spec.py` | random whole specs, TLC vs tlx in five modes; minimized regressions in `tests/fuzz/specs` | yes | [7.1](#71-whole-spec-fuzzing-scriptsfuzz_specpy) |
+| `scripts/fuzz_spec.py` | random whole specs, TLC vs tlx in seven modes; minimized regressions in `tests/fuzz/specs` | yes | [7.1](#71-whole-spec-fuzzing-scriptsfuzz_specpy) |
 | `TLX_PARANOID`, `TLX_JIT_VERIFY` | compiled tier cross-checked against the interpreter at run time | no | [8](#8-cross-checking-modes-tlx_paranoid-and-the-jit) |
 | `scripts/sanydiff.py` | tlx front end against SANY | yes | [9](#9-front-end-against-sany-scriptssanydiffpy) |
 | `scripts/coverage.py` | how much of the corpus compiles to native code | no | [10](#10-compiled-tier-coverage-scriptscoveragepy) |
@@ -686,11 +686,15 @@ with the state in scope. Every update is guarded by `OkV(v')`, a membership pred
 variable's shape, so every state space is finite; specs whose interpreter run takes longer than a few
 seconds, or whose TLC run times out, are skipped.
 
-Every spec runs in five modes, each compared with TLC by the contract tiers (a differing
-counterexample must pass `tracecheck.py`): `interp`; `compile` (`-compile`, `TLX_PRERUN_REUSE=0`);
-`paranoid` (`TLX_PARANOID=1`, per spec the C tier, the JIT or `TLX_PRERUN=1`); `w4` (`-workers 4`,
-compiled or interpreted); `recover` (ended after its first checkpoint and continued with
-`-recover`). A mismatch, crash, paranoid failure or tlx timeout fails the run. A multi-worker verdict
+Every spec runs in seven modes, each compared with TLC by the contract tiers (a differing
+counterexample must pass `tracecheck.py`): `interp` (`-interp` with `TLX_PARANOID=1` witness
+checks); `compile` (`-compile`, `TLX_PRERUN_REUSE=0`); `paranoid` (`TLX_PARANOID=1`, per spec the C
+tier, the JIT, `TLX_PRERUN=1`, or `TLX_LIVE_CHECK_FIRST=2` for periodic mid-search liveness); `w4`
+(`-workers 4`, compiled or interpreted); `recover` (ended after its first checkpoint and continued
+with `-recover`); `default` (default mode without `-tlc`, isolated `-proofdir`, `TLX_PARANOID=1`
+and `TLX_SYMMETRY_PARANOID=1`, compared with `optimized=True`); and `simulate` (`-simulate` or
+`-generate` `num=6 -depth 16 -seed 1`, compiled or interpreted, with `TLX_PARANOID=1`, checked for
+soundness against the exhaustive BFS oracle). A mismatch, crash, paranoid failure or tlx timeout fails the run. A multi-worker verdict
 that differs from TLC's single-worker one is checked against TLC with as many workers: when two
 different violations are found at the same BFS level, TLC with several workers can report the other
 one too (D-3), and then tlx's verdict is accepted if it is TLC's. The first `--shrink`

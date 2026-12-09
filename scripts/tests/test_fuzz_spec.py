@@ -332,8 +332,193 @@ class Comparison(unittest.TestCase):
                 flags, env, workers = fs.mode_variant(name, mode)
                 self.assertEqual(fs.mode_variant(name, mode), (flags, env, workers))
                 self.assertEqual(workers, 4 if mode == "w4" else workers)
+            self.assertEqual(fs.mode_variant(name, "interp"), ([], {"TLX_PARANOID": "1"}, 1))
             self.assertEqual(fs.mode_variant(name, "paranoid")[1]["TLX_PARANOID"], "1")
             self.assertEqual(fs.mode_variant(name, "compile"), (["-compile"], {"TLX_PRERUN_REUSE": "0"}, 1))
+            dflags, denv, dworkers = fs.mode_variant(name, "default")
+            self.assertIn(dflags, ([], ["-compile"]))
+            self.assertEqual(denv, {"TLX_PARANOID": "1", "TLX_SYMMETRY_PARANOID": "1"})
+            self.assertEqual(dworkers, 1)
+            sflags, senv, sworkers = fs.mode_variant(name, "simulate")
+            self.assertEqual(senv, {"TLX_PARANOID": "1"})
+            self.assertEqual(sworkers, 1)
+            self.assertEqual(sflags[-5:], ["num=6", "-depth", "16", "-seed", "1"])
+            self.assertIn(sflags[-6], ("-simulate", "-generate"))
+
+        # Deterministic rotations reach every paranoid, default, and simulate variant.
+        paranoid_envs = [fs.mode_variant(f"F1_{i}", "paranoid")[1] for i in range(64)]
+        self.assertIn({"TLX_PARANOID": "1", "TLX_LIVE_CHECK_FIRST": "2"}, paranoid_envs)
+        self.assertIn({"TLX_PARANOID": "1", "TLX_JIT": "1"}, paranoid_envs)
+        self.assertIn({"TLX_PARANOID": "1", "TLX_PRERUN": "1"}, paranoid_envs)
+        self.assertIn({"TLX_PARANOID": "1"}, paranoid_envs)
+
+        default_flags = {tuple(fs.mode_variant(f"F1_{i}", "default")[0]) for i in range(64)}
+        self.assertEqual(default_flags, {(), ("-compile",)})
+
+        sim_flags = {tuple(fs.mode_variant(f"F1_{i}", "simulate")[0]) for i in range(64)}
+        self.assertEqual(sim_flags, {
+            ("-simulate", "num=6", "-depth", "16", "-seed", "1"),
+            ("-compile", "-simulate", "num=6", "-depth", "16", "-seed", "1"),
+            ("-generate", "num=6", "-depth", "16", "-seed", "1"),
+            ("-compile", "-generate", "num=6", "-depth", "16", "-seed", "1"),
+        })
+
+    def test_default_mode_judgment(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        # Reduced counts pass in default mode when optimizations are recorded.
+        got_sym = {**want_ok, "distinct": 3, "generated": 6, "out": "",
+                   "optimizations": ["symmetry Permutations(S) (proven; safety checks only)"]}
+        self.assertEqual(fs.judge("", "S", want_ok, got_sym, 1, {}, mode="default"), ([], ""))
+        # Without -tlc, default mode may skip redundant generated transitions even with no state reduction,
+        # while still checking distinct/depth when no reduction applied.
+        got_unreduced = {**want_ok, "generated": 12, "out": "", "optimizations": []}
+        self.assertEqual(fs.judge("", "S", want_ok, got_unreduced, 1, {}, mode="default"), ([], ""))
+        self.assertEqual(fs.judge("", "S", want_ok, {**got_unreduced, "distinct": 9}, 1, {}, mode="default")[0],
+                         ["distinct"])
+        # Refusal: bogus verdict in default mode fails even with optimizations.
+        got_bogus = {**got_sym, "result": "safety failure", "violated": "Inv1",
+                     "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
+        self.assertEqual(fs.judge("", "S", want_ok, got_bogus, 1, {}, mode="default")[0], ["result", "violated"])
+        # Refusal: differing trace in default mode is checked via tracecheck.
+        with TemporaryDirectory() as root:
+            with open(os.path.join(root, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv1\n")
+            other = self.got(distinct=2, generated=4,
+                             trace=[("1: <Initial predicate>", "/\\ x = 1")],
+                             optimizations=["symmetry Permutations(S) (proven; safety checks only)"])
+            with patch.object(fs.tracecheck, "check_against", return_value=("invalid", "bad step")):
+                self.assertEqual(fs.judge(root, "S", self.WANT, other, 1, {}, mode="default")[0], ["trace"])
+            with patch.object(fs.tracecheck, "check_against", return_value=("valid", "")):
+                self.assertEqual(fs.judge(root, "S", self.WANT, other, 1, {}, mode="default"), ([], "trace differs, valid"))
+
+    def test_simulate_mode_judgment(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        want_deep_viol = {**self.WANT, "depth": 8}
+        want_startup_err = {"result": "error", "depth": None, "exit": 10}
+        want_init_err = {"result": "error", "depth": 1, "exit": 10}
+        want_next_err = {"result": "error", "depth": 1, "exit": 10}
+        got_ok = {"result": "success", "exit": 0, "out": ""}
+
+        # Passing controls: incomplete walk reports success on BFS-success, deep violation, Next error,
+        # tautology error, or liveness-predicate Init error (unsampled initial state).
+        self.assertEqual(fs.judge("", "S", want_ok, got_ok, 1, {}, mode="simulate"), ([], ""))
+        self.assertEqual(fs.judge("", "S", want_deep_viol, got_ok, 1, {}, mode="simulate"), ([], ""))
+        self.assertEqual(
+            fs.judge("", "S", want_next_err, got_ok, 1, {}, mode="simulate",
+                     tlc_out="Finished computing initial states: 1 distinct state generated.\nError: div by 0"),
+            ([], ""),
+        )
+        self.assertEqual(
+            fs.judge("", "S", want_startup_err, got_ok, 1, {}, mode="simulate",
+                     tlc_out="Error: Temporal formula is a tautology."),
+            ([], ""),
+        )
+        self.assertEqual(
+            fs.judge("", "S", want_init_err, got_ok, 1, {}, mode="simulate",
+                     tlc_out="Implied-temporal checking--satisfiability problem has 1 branches.\n"
+                             "While working on the initial state:\nError: div by 0"),
+            ([], ""),
+        )
+
+        # Refusals: simulation missing a startup or Init error fails.
+        self.assertEqual(fs.judge("", "S", want_startup_err, got_ok, 1, {}, mode="simulate")[0], ["result"])
+        self.assertEqual(
+            fs.judge("", "S", want_init_err, got_ok, 1, {}, mode="simulate",
+                     tlc_out="While working on the initial state:\nError: div by 0")[0],
+            ["result"],
+        )
+        # Refusal: simulation reporting an error on a BFS-success spec fails.
+        self.assertEqual(
+            fs.judge("", "S", want_ok, {"result": "error", "exit": 10, "out": "Error: div"}, 1, {}, mode="simulate")[0],
+            ["result"],
+        )
+        # Control + refusal: empty initial state set (BFS distinct=0) allows simulation's empty-init error only.
+        empty_init_err = {"result": "error", "exit": 255,
+                          "out": "Error: There is no state satisfying the initial state predicate and the state-constraint(s)."}
+        self.assertEqual(
+            fs.judge("", "S", {**want_ok, "distinct": 0}, empty_init_err, 1, {}, mode="simulate")[0],
+            [],
+        )
+        self.assertEqual(
+            fs.judge("", "S", want_ok, empty_init_err, 1, {}, mode="simulate")[0],
+            ["result"],
+        )
+
+        with TemporaryDirectory() as root:
+            def write_cfg(name, body):
+                with open(os.path.join(root, name + ".cfg"), "w") as f:
+                    f.write(body)
+
+            write_cfg("Plain", "SPECIFICATION Spec\nINVARIANT Inv1\n")
+            write_cfg("Constrained", "SPECIFICATION Spec\nCONSTRAINT C\n")
+            write_cfg("NoDeadlockConstrained", "SPECIFICATION Spec\nCONSTRAINT C\nCHECK_DEADLOCK FALSE\n")
+            write_cfg("WithView", "SPECIFICATION Spec\nVIEW V\n")
+            write_cfg("LivePlain", "SPECIFICATION Spec\nPROPERTY Prop\n")
+
+            # Passing control: VIEW evaluation error during BFS doInit legitimately succeeds in simulation.
+            self.assertEqual(
+                fs.judge(root, "WithView", want_init_err, got_ok, 1, {}, mode="simulate",
+                         tlc_out="While working on the initial state:\nError: div by 0"),
+                ([], ""),
+            )
+
+            # Refusal: simulation reporting a safety violation on a BFS-success spec fails.
+            got_viol = self.got()
+            self.assertEqual(fs.judge(root, "Plain", want_ok, got_viol, 1, {}, mode="simulate")[0], ["result"])
+
+            # Refusal: deadlock without CONSTRAINT on BFS-success fails.
+            got_dead = {"result": "deadlock", "violated": None, "exit": 11, "out": "",
+                        "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
+            self.assertEqual(fs.judge(root, "Plain", want_ok, got_dead, 1, {}, mode="simulate")[0], ["result"])
+
+            # Refusal: deadlock when CHECK_DEADLOCK FALSE is declared fails even with CONSTRAINT.
+            self.assertEqual(
+                fs.judge(root, "NoDeadlockConstrained", want_ok, got_dead, 1, {}, mode="simulate")[0],
+                ["result"],
+            )
+
+            # Control + refusal: deadlock WITH CONSTRAINT on BFS-success requires tracecheck(..., simulation=True).
+            with patch.object(fs.tracecheck, "check", return_value=("valid", "")) as check:
+                self.assertEqual(fs.judge(root, "Constrained", want_ok, got_dead, 1, {}, mode="simulate")[0], [])
+            self.assertTrue(check.call_args.kwargs["simulation"])
+            with patch.object(fs.tracecheck, "check", return_value=("invalid", "has enabled step")):
+                self.assertEqual(fs.judge(root, "Constrained", want_ok, got_dead, 1, {}, mode="simulate")[0], ["trace"])
+
+            # Refusal: invalid differing violation on a failing BFS spec fails; valid passes.
+            got_other = self.got(violated="Inv2", trace=[("1: <Initial predicate>", "/\\ x = 1")])
+            with patch.object(fs.tracecheck, "check", return_value=("invalid", "not violated")):
+                self.assertEqual(fs.judge(root, "Plain", want_deep_viol, got_other, 1, {}, mode="simulate")[0], ["trace"])
+            with patch.object(fs.tracecheck, "check", return_value=("valid", "")):
+                self.assertEqual(fs.judge(root, "Plain", want_deep_viol, got_other, 1, {}, mode="simulate")[0], [])
+
+            # Refusal: unnamed liveness violation without VIEW/SYMMETRY fails.
+            got_unnamed_live = {"result": "liveness failure", "violated": None, "exit": 12, "out": "",
+                                "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
+            self.assertEqual(
+                fs.judge(root, "LivePlain", {"result": "liveness failure", "violated": "Prop"},
+                         got_unnamed_live, 1, {}, mode="simulate")[0],
+                ["violated"],
+            )
+
+            # Refusals: malformed counterexample shapes fail instead of passing as tracecheck "unchecked".
+            want_live = {"result": "liveness failure", "violated": "Prop",
+                         "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
+            malformed_live_no_loop = {"result": "liveness failure", "violated": "Prop", "exit": 12, "out": "",
+                                      "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
+            malformed_live_oob = {**malformed_live_no_loop, "lasso": ([[("x", "0")]], 2)}
+            malformed_safety_loop = self.got(lasso=([[("x", "0")]], 1))
+            malformed_init_prop = {"result": "init property failure", "violated": "P", "exit": 12, "out": "",
+                                   "trace": [("1: <Initial predicate>", "/\\ x = 0"), ("2: <A>", "/\\ x = 1")],
+                                   "lasso": ([[("x", "0")], [("x", "1")]], None)}
+            malformed_empty_trace = {**self.WANT, "out": "", "trace": [], "lasso": ([], None)}
+            for bad in (malformed_live_no_loop, malformed_live_oob):
+                self.assertEqual(fs.judge(root, "LivePlain", want_live, bad, 1, {}, mode="simulate")[0], ["trace"])
+            for bad in (malformed_safety_loop, malformed_init_prop, malformed_empty_trace):
+                self.assertEqual(fs.judge(root, "Plain", want_deep_viol, bad, 1, {}, mode="simulate")[0], ["trace"])
 
 
 class Regressions(unittest.TestCase):
