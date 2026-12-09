@@ -3,6 +3,7 @@ import os
 from contract import compare as compare_contract
 from modelcheck import fuzz_expr as fx
 from modelcheck.results import must
+from modelcheck.structure import has_view_or_symmetry
 import tracecheck
 from .constants import SAFETY
 
@@ -23,7 +24,12 @@ def judge(d, name, want, got, workers, validated, interp=None):
         return ["paranoid"], paranoid_text(got["out"])
     if got.get("result") in (None, "unknown") or (got.get("exit") or 0) < 0:
         return ["crash"], got.get("out", "")[-800:]
-    c = compare_contract(want, got, workers=workers, allow_unnamed_liveness=workers == 1)
+    cfg = None
+    allow_unnamed = False
+    if workers == 1 and want.get("result") == "liveness failure":
+        cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
+        allow_unnamed = has_view_or_symmetry(cfg)
+    c = compare_contract(want, got, workers=workers, allow_unnamed_liveness=allow_unnamed)
     diffs = list(c.differs)
     if diffs:
         return diffs, ""
@@ -44,7 +50,8 @@ def judge(d, name, want, got, workers, validated, interp=None):
     if interp is not None:
         # (Against the interpreter, only TLC can judge a differing trace.)
         return [], ""
-    cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
+    if cfg is None:
+        cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
     want_names = tracecheck.property_names(want["violated"]) if result == "liveness failure" else [want["violated"]]
     verdict, why = tracecheck.check_against(d, name, cfg, result, got["lasso"], names, want["lasso"], want_names,
                                             cache=validated)

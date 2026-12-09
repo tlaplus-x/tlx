@@ -67,6 +67,11 @@ def cfg_names(sections, *keywords):
     return [n for k, body in sections if k in keywords for n in body.split()]
 
 
+def has_view_or_symmetry(cfg, keywords=CFG_KEYWORDS):
+    """Whether `cfg` declares a non-commented VIEW or SYMMETRY section."""
+    return bool(cfg_names(cfg_sections(cfg, keywords), "VIEW", "SYMMETRY"))
+
+
 def printed_pairs(text):
     """A printed state as `[(variable, value)]`: its `/\\ v = e` lines, a
     value that was broken over several lines joined into one (the lines

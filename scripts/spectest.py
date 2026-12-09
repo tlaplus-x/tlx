@@ -10,10 +10,11 @@ counterexample. If tlx's differs from TLC's (states, order, action
 labels), TLC checks it (scripts/tracecheck.py): it must be a behavior of
 the spec that violates the reported property. For liveness, the reported
 properties may differ from TLC's (tlx may name more): tlx must name at
-least one (unless TLC names none either: then its lasso must violate some
-property), and its lasso must violate every one it names (checked the same
-way when the lasso or the names differ; under VIEW modulo the VIEW, see
-docs/compat.md D-10). Output format and message texts are not compared.
+least one (unless the cfg declares VIEW or SYMMETRY and TLC names none
+either: then its lasso must violate some property), and its lasso must
+violate every one it names (checked the same way when the lasso or the
+names differ; under VIEW modulo the VIEW, see docs/compat.md D-10).
+Output format and message texts are not compared.
 
 A differing counterexample that TLC confirms passes as `PASS NAME ...
 (trace differs, valid)`. When TLC cannot decide, it passes with the note
@@ -28,9 +29,10 @@ TLC's output (with -tool, normalized) is cached in tests/specs/tlc/NAME.out
 (refresh with --refresh); tests/specs/expected.json summarizes it.
 
 An optional NAME.flags holds extra flags for both checkers (e.g.
-`-simulate num=5 -depth 20`); simulations (also -generate) compare only the
-verdict, unless the file has a `# deterministic` line:
-then the generated states too. A `# xfail ID` line marks a known
+`-simulate num=5 -depth 20`); simulations (also -generate) skip count and
+BFS trace-length comparisons (unless `# deterministic` is present, which
+compares generated states), while still comparing the verdict and
+validating differing counterexamples via `tracecheck`. A `# xfail ID` line marks a known
 difference (ID: its entry in docs/compat.md): the test then fails if the
 difference is gone (XPASS), to have the mark removed. A `# env K=V ...`
 line sets environment variables of the tlx run only (e.g. TLX_PRERUN=1 to
@@ -84,6 +86,7 @@ import tempdirs
 import argparse, concurrent.futures, difflib, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 from modelcheck.results import must, layout_free  # re-export for existing driver consumers
+from modelcheck.structure import has_view_or_symmetry
 from contract import compare as compare_contract
 from tlxlib import CaseResult, add_result_args, finish_cases, case_summary, judge_case, load_expected_cases, ROOT, add_profile_args, build_tlx, profile_of, run_proc, parity_args, parity_env, tlx_env, no_foreign_home
 SPECS = os.path.join(ROOT, "tests", "specs")
@@ -315,15 +318,18 @@ def run_specs(a, names, binary):
             got = must(out, p.returncode)
             if got["result"] in (None, "unknown") or p.returncode < 0 or (got["result"] == "success" and p.returncode != 0):
                 raise RuntimeError(f"tlx did not complete: exit {p.returncode}: {out[-600:]}")
+            cfg = tracecheck.read(os.path.join(SPECS, n + ".cfg"))
+            coarse = has_view_or_symmetry(cfg)
             if workers != 1:
                 diff, note, detail = compare_workers(n, want, got, simulation, getattr(a, "default_mode", False))
             else:
                 with validated_lock:
-                    diff, note, detail = compare(n, want, got, simulation, deterministic, validated, getattr(a, "default_mode", False))
+                    diff, note, detail = compare(n, want, got, simulation, deterministic, validated,
+                                                 getattr(a, "default_mode", False), cfg=cfg)
             contract = compare_contract(want, got, workers=workers, simulation=simulation,
-                                        deterministic=deterministic, allow_unnamed_liveness=workers == 1,
+                                        deterministic=deterministic, allow_unnamed_liveness=workers == 1 and coarse,
                                         schedule_dependent=workers != 1 and schedule_dependent(n), optimized=getattr(a, "default_mode", False))
-            if workers == 1 and not simulation and not contract.differs and got.get("trace"):
+            if workers == 1 and not contract.differs and want["result"] in (*SAFETY, "liveness failure") and got.get("trace"):
                 if "unvalidated" not in note:
                     contract.skipped.pop("trace validity", None)
                     contract.checked.append("trace validity")
@@ -404,7 +410,7 @@ def compare_workers(n, want, got, simulation, optimized=False):
     return comparison.differs, note, ""
 
 
-def compare(n, want, got, simulation, deterministic, validated, optimized=False):
+def compare(n, want, got, simulation, deterministic, validated, optimized=False, *, cfg=None):
     """The differences between TLC's (`want`) and tlx's (`got`) results by
     the contract's tiers: (differing fields, note, detail). The note says
     how a differing counterexample passed ("trace differs, valid", "trace
@@ -412,13 +418,15 @@ def compare(n, want, got, simulation, deterministic, validated, optimized=False)
     `optimized`, a run of the default mode is compared by verdict
     (contract.compare); its counterexample must still be valid."""
     result = want["result"]
+    if cfg is None:
+        cfg = tracecheck.read(os.path.join(SPECS, n + ".cfg"))
     comparison = compare_contract(want, got, simulation=simulation, deterministic=deterministic,
-                                  allow_unnamed_liveness=True, optimized=optimized)
+                                  allow_unnamed_liveness=has_view_or_symmetry(cfg), optimized=optimized)
     diff = comparison.differs
-    if diff or simulation:
+    if diff:
         return diff, "", ""
     if result in SAFETY:
-        if len(got["trace"]) != len(want["trace"]):
+        if not simulation and len(got["trace"]) != len(want["trace"]):
             return ["trace length"], "", ""
         if got["trace"] == want["trace"]:
             return [], "", ""
@@ -429,17 +437,15 @@ def compare(n, want, got, simulation, deterministic, validated, optimized=False)
         names = tracecheck.property_names(got["violated"])
         if not names and want["violated"] is not None:
             return ["violated"], "", "tlx names no violated property"
-        # (Neither names one: under VIEW or SYMMETRY, or LiveCheck1's
-        # verdicts in simulation, TLC may report a lasso violating no
-        # property in its concrete states. tlx's must violate some.)
+        # Under VIEW or SYMMETRY, neither engine may name a violated property
+        # in concrete states (D-10); tlx's lasso must still violate some.
         names = names or None
     else:
         return [], "", ""
     what = "trace differs" if got["trace"] != want["trace"] else "violated properties differ"
-    cfg = tracecheck.read(os.path.join(SPECS, n + ".cfg"))
     want_names = tracecheck.property_names(want["violated"]) if result == "liveness failure" else [want["violated"]]
     verdict, why = tracecheck.check_against(SPECS, n, cfg, result, got["lasso"], names, want["lasso"], want_names,
-                                            cache=validated)
+                                            simulation=simulation, cache=validated)
     if verdict == "valid":
         return [], f"{what}, valid", ""
     if verdict == "unchecked":
