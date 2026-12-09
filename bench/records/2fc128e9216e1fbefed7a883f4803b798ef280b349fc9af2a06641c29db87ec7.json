@@ -1,0 +1,239 @@
+{
+  "key": {
+    "args": [
+      "-maxmem",
+      "16G"
+    ],
+    "cgroup_mib": null,
+    "content_digest": "781ee86ce58163e4a4141d55dc983ce01aa3e88737e3032f9692d41f08c6ffa8",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "SlushProtocol/SlushLarge",
+    "revision": "8319e5b91781",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "24ee786062e9dd5c31a03391",
+    "category": [
+      "corpus",
+      "scaling",
+      "beyond-memory"
+    ],
+    "configuration": {
+      "args": [
+        "-maxmem",
+        "16G"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "781ee86ce58163e4a4141d55dc983ce01aa3e88737e3032f9692d41f08c6ffa8",
+    "counts": {
+      "depth": 59,
+      "distinct": 9524892,
+      "generated": 55990678,
+      "result": "success"
+    },
+    "date": "2026-12-10 01:37:08",
+    "evaluations": 249954149,
+    "fully_native": 249954149,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "1230e6f1da015382f22cfbf9",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 67.797,
+      "instructions": 457117362214,
+      "rss_mib": 746.8,
+      "wall_s": 4.495
+    },
+    "mode": "default",
+    "model": "SlushProtocol/SlushLarge",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "target/bench/20261209-091431-8319e5b9-tencent-x86_64/bench/history/8319e5b9-batch1-16w.json/runs/huge:SlushProtocol/SlushLarge:default:16w:b458080a",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/2fc128e9216e1fbefed7a883f4803b798ef280b349fc9af2a06641c29db87ec7.json"
+    },
+    "raw_result": {
+      "args": [
+        "-maxmem",
+        "16G"
+      ],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "781ee86ce58163e4a4141d55dc983ce01aa3e88737e3032f9692d41f08c6ffa8",
+      "count_problems": [],
+      "cpu": [
+        65.97,
+        69.324,
+        67.797
+      ],
+      "depth": 59,
+      "distinct": 9524892,
+      "env": null,
+      "generated": 55990678,
+      "instructions": [
+        443623477893,
+        470879316164,
+        457117362214
+      ],
+      "load": [
+        8.86,
+        10.44
+      ],
+      "median": 4.495,
+      "min": 4.401,
+      "mode": "default",
+      "model": "SlushProtocol/SlushLarge",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 249954149,
+        "fully_native": 249954149,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 133.574961
+      },
+      "result": "success",
+      "rss_mib": [
+        751.8,
+        746.8,
+        746.3
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 65.97,
+          "depth": 59,
+          "distinct": 9524892,
+          "generated": 55990678,
+          "maxrss_mib": 751.8,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x4); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 24)"
+          ],
+          "result": "success",
+          "wall_s": 4.401
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 69.324,
+          "depth": 59,
+          "distinct": 9524892,
+          "generated": 55990678,
+          "maxrss_mib": 746.8,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x4); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 24)"
+          ],
+          "result": "success",
+          "wall_s": 4.591
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 67.797,
+          "depth": 59,
+          "distinct": 9524892,
+          "generated": 55990678,
+          "maxrss_mib": 746.3,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x4); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 24)"
+          ],
+          "result": "success",
+          "wall_s": 4.495
+        }
+      ],
+      "tier": "huge",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        4.401,
+        4.591,
+        4.495
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 118.246,
+          "depth": 59,
+          "distinct": 9524892,
+          "generated": 55990678,
+          "maxrss_mib": 765.7,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 249954149,
+            "fully_native": 249954149,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 133.574961
+          },
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x4); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 24)"
+          ],
+          "result": "success",
+          "wall_s": 8.45
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "8319e5b91781",
+    "samples": {
+      "cpu_s": [
+        65.97,
+        69.324,
+        67.797
+      ],
+      "wall_s": [
+        4.401,
+        4.591,
+        4.495
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 133.574961,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}
