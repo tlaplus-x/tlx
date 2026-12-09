@@ -410,6 +410,17 @@ impl Interp {
                     push_deferred(&mut deferred, &mut inline, &mut heap, i, b);
                     continue;
                 }
+                if let Some(b) = self.forward_effect_free_thunk(&args[i], env, cx) {
+                    match b {
+                        Binding::Val(v) => match &mut deferred {
+                            Some(bs) => bs.push(Binding::Val(v)),
+                            None if n <= MEMO_INLINE => inline[i] = Some(Cow::Own(v)),
+                            None => heap.push(Cow::Own(v)),
+                        },
+                        other => push_deferred(&mut deferred, &mut inline, &mut heap, i, other),
+                    }
+                    continue;
+                }
             }
             match eval_arg(i) {
                 Ok(v) => match &mut deferred {

@@ -56,7 +56,7 @@ impl Interp {
     /// `MapThenSumSet` and similar definitions pass to `MapThenFoldSet`.
     fn chooses_first(&self, op: &OpVal) -> bool {
         let (params, body): (&[LocalId], &Expr) = match op {
-            OpVal::Lambda { params, body, .. } => (params, body),
+            OpVal::Lambda(lam) => (&lam.params, &lam.body),
             OpVal::Ref(OpRef::Def(d)) => {
                 if self.has_def_value(*d) {
                     return false;

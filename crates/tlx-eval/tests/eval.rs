@@ -1255,3 +1255,158 @@ SeenDefsCrossEnvFail ==
         }
     }
 }
+
+/// Higher-order recursive fold call-by-need binding eliminates O(2^D) Step-1 +
+/// Step-K re-evaluation when fold bodies fail before reading `acc` (both when
+/// mentioning `acc` in an unreached branch and when omitting `acc`), scales
+/// linearly on 1,000-element succeeding folds, and preserves eager side-effect
+/// order for `TLCSet` fold operators.
+#[test]
+fn ho_recursive_folds_are_call_by_need_linear_and_preserve_effects() {
+    tlx_base::stack::run_on_big_stack(tlx_base::stack::EVAL_STACK_SIZE, || {
+        use std::time::{Duration, Instant};
+
+        let mut spec = String::from(
+            r#"EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+
+\* Syntactic perturbation 1: LET RECURSIVE helper inside a higher-order def
+\* (exercises `code.rs` `Node::Call` with `ho_recursive = true`) + LET-bound step.
+LetRecFold(Op(_, _), base, S) ==
+    LET RECURSIVE Loop(_, _)
+        Loop(acc, rem) ==
+            IF rem = {} THEN acc
+            ELSE LET w == CHOOSE x \in rem : TRUE
+                     next == Op(acc, w)
+                 IN Loop(next, rem \ {w})
+    IN Loop(base, S)
+
+\* Syntactic perturbation 2: passing Op through a helper wrapper.
+ApplyPair(F(_, _), x, y) == F(x, y)
+RECURSIVE HelperFold(_, _, _)
+HelperFold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN HelperFold(Op, ApplyPair(Op, v, w), S \ {w})
+
+\* 24-level failing chain mentioning `acc` in an unreached branch (Set).
+F0(a, b) == <<>>[1]
+"#,
+        );
+        for k in 1..=24 {
+            spec.push_str(&format!("F{k}(a, b) == IF ApaFoldSet(F{}, 0, 1..3) = 0 THEN a ELSE 0\n", k - 1));
+        }
+        spec.push_str("Deep24SetStrict == ApaFoldSet(F24, 0, 1..3)\n");
+        spec.push_str("Deep24SetKeepLazy == (ApaFoldSet(F24, 0, 1..3))[1]\n");
+
+        // 24-level failing chain omitting `acc` completely (SeqLeft).
+        spec.push_str("G0(a, b) == CHOOSE x \\in {1, 2} : FALSE\n");
+        for k in 1..=24 {
+            spec.push_str(&format!("G{k}(a, b) == IF ApaFoldSeqLeft(G{}, 0, <<1, 2, 3>>) = 0 THEN 1 ELSE 0\n", k - 1));
+        }
+        spec.push_str("Deep24SeqStrict == ApaFoldSeqLeft(G24, 0, <<1, 2, 3>>)\n");
+        spec.push_str("Deep24SeqKeepLazy == (ApaFoldSeqLeft(G24, 0, <<1, 2, 3>>))[1]\n");
+
+        // 24-level failing chain through LET RECURSIVE and helper-wrapper folds.
+        spec.push_str("H0(a, b) == <<>>[1]\n");
+        for k in 1..=24 {
+            let folder = if k % 2 == 0 { "LetRecFold" } else { "HelperFold" };
+            spec.push_str(&format!("H{k}(a, b) == IF {folder}(H{}, 0, 1..3) = 0 THEN a ELSE 0\n", k - 1));
+        }
+        spec.push_str("Deep24Perturbed == LetRecFold(H24, 0, 1..3)\n");
+
+        spec.push_str(
+            r#"
+\* 1,000-element succeeding fold (verifies O(K) scaling via proven-effect-free
+\* ThunkMemo + OpVal::Lambda effect_cache).
+Sum1000 == ApaFoldSet(LAMBDA acc, x : acc + x, 0, 1..1000)
+Sum1000LetRec == LetRecFold(LAMBDA acc, x : acc + x, 0, 1..1000)
+
+\* Repeated reads of `acc` inside a 25-step fold stay O(K) in both `const` and
+\* `init` thanks to call-by-need ThunkMemo.
+Diamond25 == ApaFoldSet(LAMBDA acc, x : IF acc < 0 THEN 0 ELSE acc + 1, 0, 1..25)
+
+\* RecoverAtEnd: Step 1 and 2 would fail if forced, Step 3 ignores `acc`.
+RecoverAtEnd == ApaFoldSet(LAMBDA acc, x : IF x = 3 THEN 99 ELSE acc + <<>>[1], 0, 1..3)
+
+\* Effectful fold: TLCSet must run on every step when `acc` is read, and in
+\* eager `init` mode must run left-to-right (1..5 -> 12345) even when `acc` is
+\* ignored.
+EffectSum ==
+    /\ TLCSet(1, 0)
+    /\ ApaFoldSet(LAMBDA acc, x : IF TLCSet(1, TLCGet(1) + 1) THEN acc + x ELSE 0, 0, 1..5) = 15
+    /\ TLCGet(1) = 5
+EffectOrderInit ==
+    /\ TLCSet(1, 0)
+    /\ ApaFoldSet(LAMBDA acc, x : IF TLCSet(1, TLCGet(1) * 10 + x) THEN x ELSE 0, 0, 1..5) = 5
+    /\ TLCGet(1) = 12345
+"#,
+        );
+
+        let (_dir, path) = write_spec("HoRecFoldCbn", &spec);
+        let empty_s1: [Option<tlx_value::Value>; 0] = [];
+
+        for (ctx_name, cx) in [("const", Ctx::NONE), ("init", Ctx::init(&empty_s1))] {
+            let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+            let lookup = |prog: &mut Program, name: &str| match prog.lookup_root(name) {
+                Some(RootSymbol::Def(d)) => d,
+                _ => panic!("missing {name}"),
+            };
+            let fail_cases = [
+                ("Deep24SetStrict", lookup(&mut prog, "Deep24SetStrict"), "out of bounds"),
+                ("Deep24SetKeepLazy", lookup(&mut prog, "Deep24SetKeepLazy"), "out of bounds"),
+                ("Deep24SeqStrict", lookup(&mut prog, "Deep24SeqStrict"), "choose"),
+                ("Deep24SeqKeepLazy", lookup(&mut prog, "Deep24SeqKeepLazy"), "choose"),
+                ("Deep24Perturbed", lookup(&mut prog, "Deep24Perturbed"), "out of bounds"),
+            ];
+            let sum1000 = lookup(&mut prog, "Sum1000");
+            let sum1000_let = lookup(&mut prog, "Sum1000LetRec");
+            let diamond25 = lookup(&mut prog, "Diamond25");
+            let recover = lookup(&mut prog, "RecoverAtEnd");
+            let eff_sum = lookup(&mut prog, "EffectSum");
+            let eff_order = lookup(&mut prog, "EffectOrderInit");
+            let ip = Interp::new(prog, Default::default()).unwrap();
+
+            let eval_def = |d: tlx_sema::hir::DefId| {
+                let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("expected Op") };
+                ip.eval(body, &Env::default(), &cx)
+            };
+
+            for (name, d, expected_substr) in fail_cases {
+                let start = Instant::now();
+                let err = eval_def(d).expect_err(&format!("{name} ({ctx_name}) must fail")).to_string();
+                let elapsed = start.elapsed();
+                assert!(err.to_lowercase().contains(expected_substr), "{name} ({ctx_name}): `{err}`");
+                assert!(elapsed < Duration::from_millis(200), "{name} ({ctx_name}) took {elapsed:?} (limit 200ms)");
+            }
+
+            for (name, d, expected) in [
+                ("Sum1000", sum1000, tlx_value::Value::Int(500_500)),
+                ("Sum1000LetRec", sum1000_let, tlx_value::Value::Int(500_500)),
+                ("Diamond25", diamond25, tlx_value::Value::Int(25)),
+                ("RecoverAtEnd", recover, tlx_value::Value::Int(99)),
+                ("EffectSum", eff_sum, tlx_value::Value::Bool(true)),
+            ] {
+                let start = Instant::now();
+                let val = eval_def(d).unwrap_or_else(|e| panic!("{name} ({ctx_name}): {e}"));
+                let elapsed = start.elapsed();
+                assert_eq!(val, expected, "{name} ({ctx_name})");
+                assert!(elapsed < Duration::from_millis(200), "{name} ({ctx_name}) took {elapsed:?} (limit 200ms)");
+            }
+            if ctx_name == "init" {
+                assert_eq!(eval_def(eff_order).unwrap(), tlx_value::Value::Bool(true), "EffectOrderInit (init)");
+            }
+        }
+    });
+}

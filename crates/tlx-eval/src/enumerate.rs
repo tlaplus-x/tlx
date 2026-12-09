@@ -636,7 +636,7 @@ impl Interp {
         let DefKind::Op(body) = &def.kind else {
             return None;
         };
-        let env2 = self.bind_params(&def.params, args, env, &Ctx::NONE, self.def_env(d, env), false, false).ok()?;
+        let env2 = self.bind_params(&def.params, args, env, &Ctx::NONE, self.def_env(d, env), false, false, false).ok()?;
         Some((def.name.clone(), body, env2))
     }
 

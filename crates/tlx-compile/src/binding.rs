@@ -204,10 +204,10 @@ impl<'a> State<'a> {
                 self.walk(p, e, depth + 1);
                 self.leave_local_scope();
             }
-            Binding::Op(OpVal::Lambda { body, env, .. }) => {
+            Binding::Op(OpVal::Lambda(lam)) => {
                 p.bound_operator(self, l);
-                self.enter_local_scope(env);
-                self.walk(p, &body, depth + 1);
+                self.enter_local_scope(lam.env.clone());
+                self.walk(p, &lam.body, depth + 1);
                 self.leave_local_scope();
             }
             Binding::Op(OpVal::Ref(r)) => {
@@ -354,13 +354,10 @@ pub(crate) fn bind_deferred(ip: &Interp, base: &Env, deferred: &[Deferred]) -> E
                 let t = Thunk { expr: e.clone(), env: env.clone(), memo: Some(Default::default()) };
                 env.bind(*l, Binding::Thunk(Arc::new(t)))
             }
-            Deferred::Lambda(l, params, body) => {
-                let o = OpVal::Lambda { params: params.clone(), body: body.clone(), env: env.clone() };
-                env.bind(*l, Binding::Op(o))
-            }
+            Deferred::Lambda(l, params, body) => env.bind(*l, Binding::Op(OpVal::lambda(params.clone(), body.clone(), env.clone()))),
             Deferred::OpRef(l, OpRef::Def(def)) if ip.prog.def_is_let(*def) => match &ip.prog.defs[def.idx()].kind {
                 DefKind::Op(body) => {
-                    let o = OpVal::Lambda { params: ip.prog.defs[def.idx()].params.clone().into(), body: body.clone(), env: env.clone() };
+                    let o = OpVal::lambda(ip.prog.defs[def.idx()].params.clone().into(), body.clone(), env.clone());
                     env.bind(*l, Binding::Op(o))
                 }
                 _ => env.bind(*l, Binding::Op(OpVal::Ref(OpRef::Def(*def)))),

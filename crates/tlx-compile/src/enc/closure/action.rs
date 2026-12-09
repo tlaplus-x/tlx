@@ -428,7 +428,7 @@ impl<'a> Analyzer<'a> {
                         Some(OpRef::Builtin(b)) => self.builtin_action(b, args, env),
                         _ => {}
                     },
-                    Some(Abs::Op(OpVal::Lambda { params, body, env: lenv })) => self.lambda_action(&params, &body, &lenv, args, env),
+                    Some(Abs::Op(OpVal::Lambda(lam))) => self.lambda_action(&lam.params, &lam.body, &lam.env, args, env),
                     // An unbound operator parameter is an evaluation error in
                     // the enumerator's `test`: it assigns nothing. A value
                     // parameter applied as an operator is not a valid call.

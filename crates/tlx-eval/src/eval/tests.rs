@@ -31,7 +31,7 @@ fn interpreter() -> (Arc<Interp>, LocalId, Expr) {
 fn synthesized_by_name_arguments_are_owned() {
     let (ip, param, _) = interpreter();
     let args = vec![Expr::new(ExprKind::Num(42), Span::default())];
-    let bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), true, false).unwrap();
+    let bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), true, false, false).unwrap();
     assert!(matches!(bound.lookup(param), Some(Binding::Thunk(_))));
     drop(args);
     let local = Expr::new(ExprKind::Local(param), Span::default());
@@ -43,7 +43,7 @@ fn program_arguments_do_not_clone_shared_expressions() {
     let (ip, param, argument) = interpreter();
     let before = Arc::strong_count(&argument.kind);
     let bound =
-        ip.bind_params(&[param], std::slice::from_ref(&argument), &Env::default(), &Ctx::NONE, Env::default(), true, false).unwrap();
+        ip.bind_params(&[param], std::slice::from_ref(&argument), &Env::default(), &Ctx::NONE, Env::default(), true, false, false).unwrap();
     assert!(matches!(bound.lookup(param), Some(Binding::Name(..))));
     assert_eq!(Arc::strong_count(&argument.kind), before);
     let cloned = bound.clone();
@@ -76,7 +76,7 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     let state = [Value::Int(42)];
     let next = [Some(Value::Int(43))];
     let cx = Ctx::state(&state, 0);
-    let bound = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), true, true).unwrap();
+    let bound = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), true, true, false).unwrap();
     let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("cached expression") };
     assert!(thunk.memo.as_ref().unwrap().get(false).is_none());
     let local = Expr::new(ExprKind::Local(param), Span::default());
@@ -94,7 +94,7 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
 
     // Strict (!keep_lazy) deferred error populates mode 0 without poisoning or
     // populating mode 1 (keep_lazy).
-    let strict_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), false, true).unwrap();
+    let strict_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), false, true, false).unwrap();
     let Some(Binding::Thunk(strict_thunk)) = strict_bound.lookup(param) else { panic!("owned thunk") };
     assert!(strict_thunk.is_poisoned_in(false), "strict deferred error must poison mode 0");
     assert!(strict_thunk.has_err_in(false), "strict deferred error must populate mode 0");
@@ -106,7 +106,7 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
 
     // KeepLazy deferred error populates mode 1 without poisoning or populating
     // mode 0 (strict).
-    let lazy_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE.lazy(true), Env::default(), false, true).unwrap();
+    let lazy_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE.lazy(true), Env::default(), false, true, false).unwrap();
     let Some(Binding::Thunk(lazy_thunk)) = lazy_bound.lookup(param) else { panic!("owned thunk") };
     assert!(lazy_thunk.is_poisoned_in(true), "keep_lazy deferred error must poison mode 1");
     assert!(lazy_thunk.has_err_in(true), "keep_lazy deferred error must populate mode 1");
@@ -118,7 +118,7 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
 
     // Primed and shifted contexts must NOT attach a memo cell.
     for cx in [Ctx::NONE.primed(), Ctx::NONE.with_shifted(true)] {
-        let non_memo = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true).unwrap();
+        let non_memo = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true, false).unwrap();
         let Some(Binding::Thunk(t)) = non_memo.lookup(param) else { panic!("owned thunk") };
         assert!(t.memo.is_none(), "primed/shifted deferred error must stay unmemoized");
     }
@@ -571,4 +571,101 @@ fn paranoid_mode_evaluates_arena_expressions_via_eval_tree() {
     assert!(ip_tree.eval_bool(&tree_bodies[4], &env, &Ctx::NONE).unwrap());
     assert!(ip_code.codes.iter().any(|s| s.get().is_some()), "normal mode compiles arena expressions");
     assert!(ip_tree.codes.iter().all(|s| s.get().is_none()), "paranoid mode must bypass code.rs and run eval_tree");
+}
+
+#[test]
+fn ho_recursive_classification_and_lambda_effect_cache_invariants() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tlx_testkit::TempDir::new("ho_rec_cache");
+    let path = dir.write(
+        "HoRecCache.tla",
+        "---- MODULE HoRecCache ----\n\
+         EXTENDS Naturals, TLC\n\
+         RECURSIVE Fold(_, _, _)\n\
+         Fold(Op(_, _), v, S) ==\n\
+             IF S = {} THEN v\n\
+             ELSE LET w == CHOOSE x \\in S : TRUE\n\
+                  IN Fold(Op, Op(v, w), S \\ {w})\n\
+         MyFold(Op(_, _), v, S) ==\n\
+             LET RECURSIVE Loop(_, _)\n\
+                 Loop(acc, rem) ==\n\
+                     IF rem = {} THEN acc\n\
+                     ELSE LET w == CHOOSE x \\in rem : TRUE\n\
+                          IN Loop(Op(acc, w), rem \\ {w})\n\
+             IN Loop(v, S)\n\
+         ApplyOnce(Op(_, _), x, y) == Op(x, y)\n\
+         RECURSIVE Fact(_)\n\
+         Fact(n) == IF n = 0 THEN 1 ELSE n * Fact(n - 1)\n\
+         FirstOrderLet(n) ==\n\
+             LET RECURSIVE Down(_)\n\
+                 Down(k) == IF k = 0 THEN 0 ELSE Down(k - 1)\n\
+             IN Down(n)\n\
+         PureLam(x, y) == Fold(LAMBDA a, b : a + b, x, {y})\n\
+         EffLam(x, y) == Fold(LAMBDA a, b : IF TLCSet(1, b) THEN a + b ELSE 0, x, {y})\n\
+         ====\n",
+    );
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let def_id = |prog: &mut tlx_sema::Program, name: &str| match prog.lookup_root(name) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {name}"),
+    };
+    let fold_d = def_id(&mut prog, "Fold");
+    let my_fold_d = def_id(&mut prog, "MyFold");
+    let apply_once_d = def_id(&mut prog, "ApplyOnce");
+    let fact_d = def_id(&mut prog, "Fact");
+    let fo_let_d = def_id(&mut prog, "FirstOrderLet");
+    let pure_lam_d = def_id(&mut prog, "PureLam");
+    let eff_lam_d = def_id(&mut prog, "EffLam");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    // `Fold` and `MyFold`'s inner `LET RECURSIVE Loop` are higher-order recursive.
+    assert!(ip.def_ho_recursive[fold_d.idx()], "Fold must be def_ho_recursive");
+    let DefKind::Op(my_fold_body) = &ip.prog.defs[my_fold_d.idx()].kind else { panic!("MyFold Op") };
+    let ExprKind::Let { defs: my_fold_lets, .. } = &*my_fold_body.kind else { panic!("MyFold Let") };
+    assert!(ip.def_ho_recursive[my_fold_lets[0].idx()], "LET RECURSIVE Loop inside MyFold must be def_ho_recursive");
+
+    // Non-recursive HO, first-order recursive, and first-order LET recursive stay false.
+    assert!(!ip.def_ho_recursive[apply_once_d.idx()], "non-recursive HO def must not be def_ho_recursive");
+    assert!(!ip.def_ho_recursive[fact_d.idx()], "first-order recursive Fact must not be def_ho_recursive");
+    let DefKind::Op(fo_let_body) = &ip.prog.defs[fo_let_d.idx()].kind else { panic!("FirstOrderLet Op") };
+    let ExprKind::Let { defs: fo_lets, .. } = &*fo_let_body.kind else { panic!("FirstOrderLet Let") };
+    assert!(!ip.def_ho_recursive[fo_lets[0].idx()], "first-order LET RECURSIVE Down must not be def_ho_recursive");
+
+    // `ThunkMemo::effect_free` is non-poisoned and marked proven effect-free;
+    // `ThunkMemo::new` is not marked proven effect-free.
+    let ef = ThunkMemo::effect_free();
+    assert!(ef.is_proven_effect_free());
+    assert_eq!(ef.poisoned_mask(), 0);
+    assert!(!ThunkMemo::new().is_proven_effect_free());
+    assert!(ThunkMemo::from_err(false, EvalError::new("e")).is_proven_effect_free());
+    assert!(ThunkMemo::poisoned_pending(true).is_proven_effect_free());
+
+    // `OpVal::Lambda` effect_cache populates `1` (clean) for pure lambdas and
+    // `2` (effectful) for effectful lambdas on top-level scans.
+    let extract_lambda = |d: DefId| -> OpVal {
+        let DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+        let ExprKind::Apply { args, .. } = &*body.kind else { panic!("Apply") };
+        ip.op_val(&args[0], &Env::default()).unwrap()
+    };
+    let pure_op = extract_lambda(pure_lam_d);
+    let eff_op = extract_lambda(eff_lam_d);
+    let op_param = ip.prog.defs[fold_d.idx()].params[0];
+    let op_call = Expr::new(
+        ExprKind::Apply {
+            op: OpRef::Param(op_param),
+            args: vec![Expr::new(ExprKind::Num(0), Span::default()), Expr::new(ExprKind::Num(1), Span::default())],
+        },
+        Span::default(),
+    );
+
+    let env_pure = Env::default().bind(op_param, Binding::Op(pure_op.clone()));
+    assert!(!ip.expr_effectful_in(&op_call, &env_pure, &Ctx::NONE));
+    let OpVal::Lambda(pure_lam) = &pure_op else { panic!("Lambda") };
+    assert_eq!(pure_lam.effect_cache.load(Ordering::Relaxed), 1, "pure lambda must cache 1");
+
+    let env_eff = Env::default().bind(op_param, Binding::Op(eff_op.clone()));
+    assert!(ip.expr_effectful_in(&op_call, &env_eff, &Ctx::NONE));
+    let OpVal::Lambda(eff_lam) = &eff_op else { panic!("Lambda") };
+    assert_eq!(eff_lam.effect_cache.load(Ordering::Relaxed), 2, "effectful lambda must cache 2");
 }

@@ -64,6 +64,13 @@ pub struct Interp {
     /// Definitions that can call themselves (on a cycle of the static call
     /// graph): the ones the recursion-depth guard is applied to.
     def_recursive: Vec<bool>,
+    /// Higher-order recursive definitions with lazy argument semantics
+    /// (`def_recursive && def_defer_errors`, taking an operator parameter or a
+    /// `LET` recursive helper inside one): pure value arguments that apply an
+    /// operator parameter are bound call-by-need (`ThunkMemo::effect_free`)
+    /// so nested folds match TLC's `LazyValue` without O(2^D) Step-1 + Step-K
+    /// re-evaluation.
+    pub(crate) def_ho_recursive: Vec<bool>,
     /// Definitions whose body can observe the next state (`'`, UNCHANGED,
     /// ENABLED, `[A]_v`, or calls such a definition / an operator argument):
     /// their arguments must be passed by name in action contexts.
@@ -340,6 +347,7 @@ impl Interp {
             def_const: Vec::new(),
             def_recursive_fn: Vec::new(),
             def_recursive: Vec::new(),
+            def_ho_recursive: Vec::new(),
             def_by_name: Vec::new(),
             uses_trace: false,
             def_defer_errors: Vec::new(),

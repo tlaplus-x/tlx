@@ -913,14 +913,12 @@ impl Interp {
                 },
                 // A LET definition closes over the current environment.
                 OpRef::Def(d) if self.prog.def_is_let(*d) => match &self.prog.defs[d.idx()].kind {
-                    DefKind::Op(body) => {
-                        OpVal::Lambda { params: self.prog.defs[d.idx()].params.clone().into(), body: body.clone(), env: env.clone() }
-                    }
+                    DefKind::Op(body) => OpVal::lambda(self.prog.defs[d.idx()].params.clone().into(), body.clone(), env.clone()),
                     _ => OpVal::Ref(*r),
                 },
                 r => OpVal::Ref(*r),
             }),
-            ExprKind::Lambda { params, body } => Ok(OpVal::Lambda { params: params.clone().into(), body: body.clone(), env: env.clone() }),
+            ExprKind::Lambda { params, body } => Ok(OpVal::lambda(params.clone().into(), body.clone(), env.clone())),
             _ => Err(EvalError::at("expected an operator argument", e.span)),
         }
     }
@@ -939,7 +937,7 @@ impl Interp {
     pub(crate) fn native_op_val(&self, e: &Expr, env: &Env, which: &str, name: &str, span: Span) -> EResult<OpVal> {
         let op = self.op_val(e, env)?;
         let body = match &op {
-            OpVal::Lambda { body, .. } => Some(body),
+            OpVal::Lambda(lam) => Some(&lam.body),
             OpVal::Ref(OpRef::Def(d)) if !self.def_redirect.contains_key(d) && self.prog.defs[d.idx()].builtin.is_none() => {
                 match &self.prog.defs[d.idx()].kind {
                     DefKind::Op(body) => Some(body),
@@ -966,11 +964,14 @@ impl Interp {
     ///
     /// With `defer_errors`, arguments that reference an already-poisoned local
     /// are pre-deferred without eager re-forcing (`pre_defer_poisoned_arg`),
-    /// and an argument whose eager evaluation fails with a non-depth error is
-    /// deferred via `bind_deferred_err` (caching mode-isolated strict and
-    /// `keep_lazy`, unprimed, unshifted, effect-free errors in `ThunkMemo` so
-    /// nested folds stay linear while unused arguments and `KeepLazy` partial
-    /// `LazyFcn`s preserve TLC semantics).
+    /// pure operator-parameter applications inside higher-order recursive
+    /// definitions (`ho_recursive`) are bound call-by-need via
+    /// `try_bind_ho_recursive_arg` (`ThunkMemo::effect_free`), and an argument
+    /// whose eager evaluation fails with a non-depth error is deferred via
+    /// `bind_deferred_err` (caching mode-isolated strict and `keep_lazy`,
+    /// unprimed, unshifted, effect-free errors in `ThunkMemo` so nested folds
+    /// stay linear while unused arguments and `KeepLazy` partial `LazyFcn`s
+    /// preserve TLC semantics).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_params(
         self: &Arc<Self>,
@@ -981,22 +982,28 @@ impl Interp {
         base: Env,
         lazy: bool,
         defer_errors: bool,
+        ho_recursive: bool,
     ) -> EResult<Env> {
         let mut err = None;
         let bind = |p: &LocalId, a: &Expr| -> EResult<Binding> {
             Ok(if self.prog.locals[p.idx()].arity > 0 {
                 Binding::Op(self.op_val(a, env)?)
             } else if lazy {
+                // In higher-order recursive folds, pure operator-parameter
+                // applications (`Op(v, w)`) get call-by-need `ThunkMemo` so
+                // repeated reads of the accumulator stay linear as in TLC.
                 // State arguments must still be expressions under a prime
                 // (ENABLED can supply a next state), but repeatedly unfolding
                 // their unprimed bindings builds quadratic recursive chains.
-                if cx.s0.is_some() && cx.s1.is_none() && !cx.primed && !cx.keep_lazy && self.state_argument_in(a, env) {
+                if let Some(b) = self.try_bind_ho_recursive_arg(a, env, cx, defer_errors, ho_recursive, false) {
+                    b
+                } else if cx.s0.is_some() && cx.s1.is_none() && !cx.primed && !cx.keep_lazy && self.state_argument_in(a, env) {
                     Binding::Thunk(Arc::new(Thunk { expr: a.clone(), env: env.clone(), memo: Some(Default::default()) }))
                 } else {
                     self.bind_by_name(a, env)
                 }
             } else {
-                self.bind_eager_arg(a, env, cx, defer_errors, || self.eval(a, env, cx))?
+                self.bind_eager_arg(a, env, cx, defer_errors, ho_recursive, || self.eval(a, env, cx))?
             })
         };
         if let ([p], [a]) = (params, args) {
@@ -1121,8 +1128,16 @@ impl Interp {
             return self.call_def_memo(d, args, env, cx, span);
         }
         let lazy = by_name(cx) && self.def_by_name[d.idx()];
-        let env2 =
-            self.bind_params(&self.prog.defs[d.idx()].params, args, env, cx, self.def_env(d, env), lazy, self.def_defer_errors[d.idx()])?;
+        let env2 = self.bind_params(
+            &self.prog.defs[d.idx()].params,
+            args,
+            env,
+            cx,
+            self.def_env(d, env),
+            lazy,
+            self.def_defer_errors[d.idx()],
+            self.def_ho_recursive[d.idx()],
+        )?;
         self.def_body(d, &env2, cx, span)
     }
 
@@ -1146,10 +1161,11 @@ impl Interp {
         let _depth = crate::depth::Guard::enter(span)?;
         match o {
             OpVal::Ref(r) => self.apply(*r, args, env, cx, span),
-            OpVal::Lambda { params, body, env: lenv } => {
-                let lazy = by_name(cx) && self.lambda_is_action(body);
-                let env2 = self.bind_params(params, args, env, cx, lenv.clone(), lazy, self.lambda_lazy_args(body.span.file))?;
-                self.eval(body, &env2, cx)
+            OpVal::Lambda(lam) => {
+                let lazy = by_name(cx) && self.lambda_is_action(&lam.body);
+                let env2 =
+                    self.bind_params(&lam.params, args, env, cx, lam.env.clone(), lazy, self.lambda_lazy_args(lam.body.span.file), false)?;
+                self.eval(&lam.body, &env2, cx)
             }
         }
     }
@@ -1158,7 +1174,7 @@ impl Interp {
     pub(crate) fn apply_opval_values(self: &Arc<Self>, o: &OpVal, args: Vec<Value>, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = crate::depth::Guard::enter(span)?;
         let (params, body, base): (Vec<LocalId>, Expr, Env) = match o {
-            OpVal::Lambda { params, body, env } => (params.to_vec(), body.clone(), env.clone()),
+            OpVal::Lambda(lam) => (lam.params.to_vec(), lam.body.clone(), lam.env.clone()),
             OpVal::Ref(OpRef::Def(d)) => {
                 let d = self.redirect_def(*d);
                 if let Some(b) = self.prog.defs[d.idx()].builtin {

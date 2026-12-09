@@ -85,14 +85,10 @@ impl InterpNode {
                     let t = Thunk { expr: e.clone(), env: env.clone(), memo: Some(Default::default()) };
                     env.bind(*l, Binding::Thunk(Arc::new(t)))
                 }
-                Deferred::Lambda(l, params, body) => {
-                    let o = OpVal::Lambda { params: params.clone(), body: body.clone(), env: env.clone() };
-                    env.bind(*l, Binding::Op(o))
-                }
+                Deferred::Lambda(l, params, body) => env.bind(*l, Binding::Op(OpVal::lambda(params.clone(), body.clone(), env.clone()))),
                 Deferred::OpRef(l, OpRef::Def(d)) if fx.ip.prog.def_is_let(*d) => match &fx.ip.prog.defs[d.idx()].kind {
                     DefKind::Op(body) => {
-                        let o =
-                            OpVal::Lambda { params: fx.ip.prog.defs[d.idx()].params.clone().into(), body: body.clone(), env: env.clone() };
+                        let o = OpVal::lambda(fx.ip.prog.defs[d.idx()].params.clone().into(), body.clone(), env.clone());
                         env.bind(*l, Binding::Op(o))
                     }
                     _ => env.bind(*l, Binding::Op(OpVal::Ref(OpRef::Def(*d)))),

@@ -206,6 +206,15 @@ impl Interp {
             })
             .collect();
         self.def_recursive = recursive_defs(&call_deps);
+        self.def_ho_recursive = (0..n)
+            .map(|i| {
+                let d = DefId(i as u32);
+                self.def_recursive[i]
+                    && self.def_defer_errors[i]
+                    && (self.prog.defs[i].params.iter().any(|p| self.prog.locals[p.idx()].arity > 0)
+                        || (self.prog.def_is_let(d) && self.def_uses_enclosing_op_param(d)))
+            })
+            .collect();
         self.def_read_vars = self.compute_def_read_vars();
         self.closed_bounds = self.find_closed_bounds();
     }

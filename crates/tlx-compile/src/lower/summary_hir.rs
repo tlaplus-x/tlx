@@ -264,14 +264,8 @@ UsePrimed(a) == a' = 1
             },
             Default::default(),
         );
-        let env = Env::default().bind(
-            op_param,
-            tlx_eval::env::Binding::Op(tlx_eval::env::OpVal::Lambda {
-                params: Arc::from([lam_param]),
-                body: lam_body,
-                env: Env::default(),
-            }),
-        );
+        let env = Env::default()
+            .bind(op_param, tlx_eval::env::Binding::Op(tlx_eval::env::OpVal::lambda(Arc::from([lam_param]), lam_body, Env::default())));
         let e = Expr::new(Ty::Bool, ExprKind::Interp { expr: use_let_body.clone(), binds: vec![], deferred: vec![], env });
         assert_eq!(lw.fallback_facts(&e).reads, Some(Reads { cur: vec![0], next: vec![] }));
 

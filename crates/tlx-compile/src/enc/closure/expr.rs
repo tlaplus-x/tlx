@@ -202,9 +202,9 @@ impl<'a> Analyzer<'a> {
                         let shapes: Vec<Shape> = args.iter().map(|a| self.value(a, env).as_shape()).collect();
                         self.apply_op_shape(r, &shapes, env)
                     }
-                    Some(Abs::Op(OpVal::Lambda { params, body, env: lenv })) => {
+                    Some(Abs::Op(OpVal::Lambda(lam))) => {
                         let shapes: Vec<Shape> = args.iter().map(|a| self.value(a, env).as_shape()).collect();
-                        self.lambda_value(&params, &body, &lenv, &shapes)
+                        self.lambda_value(&lam.params, &lam.body, &lam.env, &shapes)
                     }
                     _ => VShape::Shape(Shape::Dyn),
                 }

@@ -301,7 +301,7 @@ impl<'a> Typer<'a> {
                 Some((e, env)) => Bind::Name(e.clone(), env.clone()),
                 None => Bind::Opaque,
             },
-            Binding::Op(OpVal::Lambda { .. }) | Binding::LetCache(_) => Bind::Opaque,
+            Binding::Op(OpVal::Lambda(_)) | Binding::LetCache(_) => Bind::Opaque,
         })
     }
 

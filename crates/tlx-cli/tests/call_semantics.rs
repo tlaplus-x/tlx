@@ -431,3 +431,85 @@ Inv == x = 1
         assert!(out.contains("No error has been found"), "EnvScopeLetEffects-{mode}:\n{out}");
     }
 }
+
+#[test]
+fn ho_recursive_fold_cbn_24_deep_and_linear_scaling_hold_across_tiers() {
+    let mut set_spec = String::from(
+        r#"---- MODULE Deep24FoldSet ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+F0(a, b) == <<>>[1]
+"#,
+    );
+    for k in 1..=24 {
+        set_spec.push_str(&format!("F{k}(a, b) == IF ApaFoldSet(F{}, 0, 1..3) = 0 THEN a ELSE 0\n", k - 1));
+    }
+    set_spec.push_str("Init == x = (ApaFoldSet(F24, 0, 1..3))[1]\nNext == x' = x\n====\n");
+
+    let mut seq_spec = String::from(
+        r#"---- MODULE Deep24FoldSeq ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+G0(a, b) == CHOOSE e \in {1, 2} : FALSE
+"#,
+    );
+    for k in 1..=24 {
+        seq_spec.push_str(&format!("G{k}(a, b) == IF ApaFoldSeqLeft(G{}, 0, <<1, 2, 3>>) = 0 THEN 1 ELSE 0\n", k - 1));
+    }
+    seq_spec.push_str("Init == x = ApaFoldSeqLeft(G24, 0, <<1, 2, 3>>)\nNext == x' = x\n====\n");
+
+    let ok_spec = r#"---- MODULE HoFoldOkAndEffects ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+Init ==
+    /\ x = ApaFoldSet(LAMBDA acc, e : acc + e, 0, 1..1000)
+    /\ ApaFoldSet(LAMBDA acc, e : IF e = 3 THEN 99 ELSE acc + <<>>[1], 0, 1..3) = 99
+    /\ TLCSet(1, 0)
+    /\ ApaFoldSet(LAMBDA acc, e : IF TLCSet(1, TLCGet(1) + 1) THEN acc + e ELSE 0, 0, 1..5) = 15
+    /\ TLCGet(1) = 5
+Next == x' = x
+Inv == x = 500500
+====
+"#;
+
+    let cfg_fail = "INIT Init\nNEXT Next\n";
+    let cfg_ok = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("compile", &["-tlc", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+
+    for (spec_name, spec, expected) in [("Deep24FoldSet", &set_spec, "out of bounds"), ("Deep24FoldSeq", &seq_spec, "choose")] {
+        for &(mode, args, env) in modes {
+            let tag = format!("{spec_name}-{mode}");
+            let (code, out) = run_spec(&tag, spec_name, spec, cfg_fail, args, env);
+            assert_eq!(code, 75, "{tag}:\n{out}");
+            assert!(out.to_lowercase().contains(expected), "{tag}: expected `{expected}` in:\n{out}");
+        }
+    }
+
+    for &(mode, args, env) in modes {
+        let tag = format!("ho-fold-ok-{mode}");
+        let (code, out) = run_spec(&tag, "HoFoldOkAndEffects", ok_spec, cfg_ok, args, env);
+        assert_eq!(code, 0, "{tag}:\n{out}");
+        assert!(out.contains("No error has been found"), "{tag}:\n{out}");
+    }
+}
