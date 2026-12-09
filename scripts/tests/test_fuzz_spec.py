@@ -230,6 +230,36 @@ class Comparison(unittest.TestCase):
         other = self.got(trace=[("1: <Initial predicate>", "/\\ x = 1")])
         self.assertEqual(fs.judge("", "S", self.WANT, other, 1, {}, interp=True), ([], ""))
 
+    def test_unnamed_liveness_requires_view_or_symmetry(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        want = {"result": "liveness failure", "violated": None, "distinct": 3, "generated": 5, "depth": 2, "exit": 12,
+                "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
+        got = {**want, "out": ""}
+        with TemporaryDirectory() as root:
+            def write_cfg(name, body):
+                with open(os.path.join(root, name + ".cfg"), "w") as f:
+                    f.write(body)
+
+            write_cfg("Plain", "SPECIFICATION Spec\nPROPERTY Prop\n")
+            write_cfg("Commented", "SPECIFICATION Spec\n\\* VIEW View\n(* SYMMETRY Sym *)\nPROPERTY Prop\n")
+            write_cfg("WithView", "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\n")
+            write_cfg("WithSym", "SPECIFICATION Spec\nSYMMETRY Sym\nPROPERTY Prop\n")
+
+            # Refusal: plain cfg (or commented VIEW/SYMMETRY) rejects unnamed liveness verdict.
+            for name in ("Plain", "Commented"):
+                self.assertEqual(fs.judge(root, name, want, got, 1, {})[0], ["violated"], name)
+            # Repair: naming the violated property passes scalar comparison and triggers tracecheck.
+            named = {**got, "violated": "Prop"}
+            with patch.object(fs.tracecheck, "check_against", return_value=("valid", "")) as check:
+                self.assertEqual(fs.judge(root, "Plain", want, named, 1, {}), ([], "trace differs, valid"))
+            check.assert_called_once()
+            self.assertEqual(check.call_args.args[5], ["Prop"])
+            # Control: VIEW / SYMMETRY allows unnamed liveness at workers=1 (D-10), but not at workers=4.
+            for name in ("WithView", "WithSym"):
+                self.assertEqual(fs.judge(root, name, want, got, 1, {}), ([], ""), name)
+                self.assertEqual(fs.judge(root, name, want, got, 4, {})[0], ["violated"], name)
+
     def test_known(self):
         self.assertIsNone(fs.known_issue("Invariant FALSE is violated", "", "interp", "BoxProp1 == []((FALSE))", ["violated"]))
         self.assertIsNone(fs.known_issue("Attempted to check equality of integer 0 with non-integer", "", "compile", "", ["result"]))

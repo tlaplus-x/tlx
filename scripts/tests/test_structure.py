@@ -44,6 +44,16 @@ class Sections(unittest.TestCase):
         self.assertEqual(structure.cfg_names(sections, "INIT", "NEXT"), ["Init", "Next"])
         self.assertEqual(structure.cfg_names(sections, "PROPERTY"), [])
 
+    def test_has_view_or_symmetry(self):
+        self.assertFalse(structure.has_view_or_symmetry("SPECIFICATION Spec\nPROPERTY Prop\n"))
+        self.assertTrue(structure.has_view_or_symmetry("SPECIFICATION Spec\nVIEW View\n"))
+        self.assertTrue(structure.has_view_or_symmetry("SPECIFICATION Spec\nSYMMETRY Sym\n"))
+        self.assertTrue(structure.has_view_or_symmetry("VIEW View\nSYMMETRY Sym\n"))
+        # Commented-out VIEW / SYMMETRY directives do not count.
+        self.assertFalse(structure.has_view_or_symmetry("SPECIFICATION Spec\n\\* VIEW View\n(* SYMMETRY Sym *)\n"))
+        # Empty section body without a name does not count.
+        self.assertFalse(structure.has_view_or_symmetry("SPECIFICATION Spec\nVIEW\nPROPERTY Prop\n"))
+
 
 class States(unittest.TestCase):
     def test_a_value_broken_over_lines_is_joined(self):

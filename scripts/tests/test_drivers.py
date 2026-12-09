@@ -346,6 +346,114 @@ class Drivers(unittest.TestCase):
         self.assertFalse(spectest.schedule_dependent("S6"))
         self.assertEqual(spectest.compare_workers("M3", res("success"), res("postcondition failure", "Post"), False)[0], [])
 
+    def test_spectest_unnamed_liveness_requires_view_or_symmetry(self):
+        # HARNESS-11: fail-repair-pass guard for unnamed liveness verdicts.
+        base = {"result": "liveness failure", "violated": None, "distinct": 3, "generated": 5, "depth": 2,
+                "trace": [("1: <Init>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
+        with tempfile.TemporaryDirectory() as root:
+            def write_cfg(name, body):
+                with open(os.path.join(root, name + ".cfg"), "w") as f:
+                    f.write(body)
+
+            write_cfg("Plain", "SPECIFICATION Spec\nPROPERTY Prop\n")
+            write_cfg("Commented", "SPECIFICATION Spec\n\\* VIEW V\n(* SYMMETRY S *)\nPROPERTY Prop\n")
+            write_cfg("WithView", "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n")
+            write_cfg("WithSym", "SPECIFICATION Spec\nSYMMETRY S\nPROPERTY Prop\n")
+
+            with patch.object(spectest, "SPECS", root):
+                # Refusal: plain cfg (or commented VIEW/SYMMETRY) with unnamed got must fail on "violated".
+                for name in ("Plain", "Commented"):
+                    diff, _, _ = spectest.compare(name, base, dict(base), False, False, {})
+                    self.assertEqual(diff, ["violated"], name)
+                # Repair (LZS2 shape): want is unnamed, got names "Prop" -> passes scalar check and validates via tracecheck.
+                named = {**base, "violated": "Prop"}
+                with patch.object(spectest.tracecheck, "check_against", return_value=("valid", "")) as check:
+                    diff, note, _ = spectest.compare("Plain", base, named, True, False, {})
+                self.assertEqual(diff, [])
+                self.assertEqual(note, "violated properties differ, valid")
+                check.assert_called_once()
+                self.assertEqual(check.call_args.args[5], ["Prop"])
+                self.assertTrue(check.call_args.kwargs["simulation"])
+                # Control: VIEW / SYMMETRY allows unnamed liveness (D-10) and validates differing traces.
+                for name in ("WithView", "WithSym"):
+                    diff, _, _ = spectest.compare(name, base, dict(base), False, False, {})
+                    self.assertEqual(diff, [], name)
+                    diff_trace = {**base, "trace": [("1: <Init>", "/\\ x = 1")], "lasso": ([[("x", "1")]], 1)}
+                    with patch.object(spectest.tracecheck, "check_against", return_value=("valid", "")) as check:
+                        diff, note, _ = spectest.compare(name, base, diff_trace, False, False, {})
+                    self.assertEqual(diff, [], name)
+                    self.assertEqual(note, "trace differs, valid", name)
+                    check.assert_called_once()
+                    self.assertIsNone(check.call_args.args[5])
+
+    def test_spectest_simulation_counterexample_validation(self):
+        # HARNESS-11: differing simulation counterexamples invoke tracecheck(..., simulation=True)
+        # without requiring BFS trace-length equality, and reject invalid traces.
+        want = {"result": "safety failure", "violated": "Inv", "distinct": 2, "generated": 4, "depth": 2,
+                "trace": [("1: <Init>", "/\\ x = 0"), ("2: <Next>", "/\\ x = 1")],
+                "lasso": ([[("x", "0")], [("x", "1")]], None)}
+        longer_got = {**want, "distinct": 9, "generated": 20, "depth": 3,
+                      "trace": [("1: <Init>", "/\\ x = 0"), ("2: <Next>", "/\\ x = 2"), ("3: <Next>", "/\\ x = 1")],
+                      "lasso": ([[("x", "0")], [("x", "2")], [("x", "1")]], None)}
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "Sim.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv\n")
+            with patch.object(spectest, "SPECS", root):
+                # Refusal: invalid simulation counterexample fails even though simulation=True.
+                with patch.object(spectest.tracecheck, "check_against", return_value=("invalid", "bad step")) as check:
+                    diff, _, detail = spectest.compare("Sim", want, longer_got, True, False, {})
+                self.assertEqual(diff, ["trace"])
+                self.assertIn("invalid: bad step", detail)
+                check.assert_called_once()
+                self.assertTrue(check.call_args.kwargs["simulation"])
+                # Pass: valid simulation counterexample of different length succeeds.
+                with patch.object(spectest.tracecheck, "check_against", return_value=("valid", "")) as check:
+                    diff, note, _ = spectest.compare("Sim", want, longer_got, True, False, {})
+                self.assertEqual(diff, [])
+                self.assertEqual(note, "trace differs, valid")
+                check.assert_called_once()
+                self.assertTrue(check.call_args.kwargs["simulation"])
+                # Non-simulation BFS still enforces exact trace-length equality before tracecheck.
+                bfs_longer = {**want, "trace": longer_got["trace"], "lasso": longer_got["lasso"]}
+                with patch.object(spectest.tracecheck, "check_against") as check:
+                    diff, _, _ = spectest.compare("Sim", want, bfs_longer, False, False, {})
+                self.assertEqual(diff, ["trace length"])
+                check.assert_not_called()
+
+    def test_spectest_simulation_trace_validity_accounting(self):
+        # HARNESS-05 / HARNESS-21: simulation runs with traces record "trace validity" truthfully.
+        verdict = {"result": "safety failure", "violated": "Inv", "exit": 12, "distinct": 2, "generated": 4,
+                   "depth": 2, "trace": [("1: <Init>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
+        with tempfile.TemporaryDirectory() as root:
+            Path = lambda name: os.path.join(root, name)
+            with open(Path("Sim.tla"), "w") as f:
+                f.write("module")
+            with open(Path("Sim.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv\n")
+            with open(Path("Sim.flags"), "w") as f:
+                f.write("-simulate num=5\n")
+            for note, expect_checked in (("trace differs, valid", True), ("trace differs, unvalidated: no java", False)):
+                with self.subTest(note=note):
+                    report_path = Path("report.json")
+                    a = SimpleNamespace(refresh=False, extra="", names=["Sim"], suite=None, timeout=7, results_json=report_path)
+                    with patch.object(spectest, "SPECS", root), patch.object(spectest, "VALIDATED", Path("validated.json")), \
+                         patch.object(spectest, "tlc_output", return_value=("oracle", 12, False)), \
+                         patch.object(spectest, "must", return_value=verdict), \
+                         patch.object(spectest, "load_expected_cases", return_value=[]), \
+                         patch.object(spectest, "compare", return_value=([], note, "")), \
+                         patch.object(spectest, "run_proc", return_value=tlxlib.ProcResult("", "", 12, 0)), \
+                         contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exited:
+                        spectest.run_specs(a, ["Sim"], "fake")
+                    self.assertEqual(exited.exception.code, 0)
+                    with open(report_path) as f:
+                        details = json.load(f)["cases"][0]["details"]
+                    if expect_checked:
+                        self.assertIn("trace validity", details["checked"])
+                        self.assertNotIn("trace validity", details["skipped"])
+                    else:
+                        self.assertNotIn("trace validity", details["checked"])
+                        self.assertEqual(details["skipped"]["trace validity"], note)
+
     def test_fuzzer_reports(self):
         runner = fuzz_expr.Runner(None, "/unused")
         runner.note_coverage("compile", "IR: 2/3 actions lowered, 1 fully typed; IR nodes 20 (4 boxed, 5 interpreter)\nnative code: 1/3 actions, 2/4 invariants")
