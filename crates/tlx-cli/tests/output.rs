@@ -181,10 +181,9 @@ fn liveness_counterexample_under_view() {
     assert_eq!(code, 13, "{out}");
     let cycle = "\n\nState 2: <Next line 8, col 12 to line 8, col 45 of module VL2>\n/\\ x = 1\n/\\ y = 0\n\nBack to state 1: <Next line 9, col 12 to line 9, col 36 of module VL2>\n";
     assert!(out.contains(&format!("Error: Temporal property Live was violated.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 0{cycle}")), "{out}");
-    let (out, code) = run(&["VL6.tla", "-simulate", "num=3", "-depth", "10"]);
+    let (out, code) = run(&["VL2.tla", "-simulate", "num=3", "-depth", "10"]);
     assert_eq!(code, 13, "{out}");
-    let cycle = "\n\nState 2: <Next line 10, col 12 to line 10, col 45 of module VL6>\n/\\ x = 1\n/\\ y = 0\n\nBack to state 1: <Next line 11, col 12 to line 11, col 36 of module VL6>\n";
-    assert!(out.contains(&format!("State 1: <Init line 9, col 9 to line 9, col 22 of module VL6>\n/\\ x = 0\n/\\ y = 0{cycle}")), "{out}");
+    assert!(out.contains(&format!("State 1: <Init line 7, col 9 to line 7, col 22 of module VL2>\n/\\ x = 0\n/\\ y = 0{cycle}")), "{out}");
 }
 
 #[test]

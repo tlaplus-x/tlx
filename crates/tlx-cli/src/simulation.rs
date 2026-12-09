@@ -136,11 +136,11 @@ fn run_simulation<T: Tier>(a: &Args, m: &T, opts: &tlx_runtime::SimOptions, init
     let check = |trace: &[tlx_runtime::TraceStep<T::State>], succs: &[Vec<(T::State, u32)>]| {
         let steps: Vec<_> = trace.iter().map(|t| (t.state.clone(), t.action)).collect();
         let view = live::TraceView::new(m, base.init_label(), a.render_opts());
-        // TLC's algorithm (LiveCheck1), also without VIEW or SYMMETRY:
-        // stuttering steps are removed first and transitions to existing
-        // product nodes skip tableau consistency checks, while each new
-        // non-tableau node evaluates its state predicates on its own state
-        // (matching upstream TLC; docs/compat.md D-37).
+        // Check the simulated behavior: consecutive stuttering steps are
+        // collapsed first and each trace transition checks tableau action and
+        // destination-state consistency across all reachable product nodes
+        // (fixing pinned TLC LiveCheck1.constructBEGraph defects;
+        // docs/compat.md D-37).
         let lv = live::check_trace(m, &steps, succs, &view);
         match lv {
             live::Liveness::Holds => None,

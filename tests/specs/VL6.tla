@@ -1,9 +1,10 @@
 ---- MODULE VL6 ----
 \* VIEW with a temporal property in simulation: the behavior is
-\* (0,0) (1,0) (0,1) (1,1) (0,1) ... (one successor per state). TLC's
-\* simulator (LiveCheck1) links a step to an existing node of the graph
-\* without checking the tableau on its successor state: the cycle 0 -> 1 -> 0
-\* of the first two states violates <>(y = 1).
+\* (0,0) (1,0) (0,1) (1,1) (0,1) ... (one successor per state). Pinned TLC's
+\* simulator (LiveCheck1.constructBEGraph) links (1,0) -> (0,1) to the
+\* existing product node for V = 0 without checking tableau consistency on
+\* (0,1), falsely violating <>(y = 1) (docs/compat.md D-37). tlx checks
+\* tableau consistency on every transition and passes, matching BFS (VL1).
 EXTENDS Naturals
 VARIABLES x, y
 Init == x = 0 /\ y = 0
