@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tlx_front::cfg::CfgValue;
 
 use crate::optimize::phase::equiv_sym::{GroupInfo, GroupMask, MovedKeys};
-use crate::optimize::phase::hir_util::expr_alpha_eq_primed;
+use crate::optimize::phase::hir_util::{expr_alpha_eq_primed, is_ordinary_unchanged_of, mentions_primed_var, mentions_var};
 use crate::optimize::phase::sym_totality::Shape;
 use crate::optimize::phase::{variable, Branch, SymGroupKind};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
@@ -340,7 +340,7 @@ pub(super) fn extract_msg_step(branch: &Branch, var: VarId) -> Option<(MsgStepRa
                 return None;
             }
             found = Some((step, ti));
-        } else if mentions_primed_var(t, var) {
+        } else if mentions_primed_var(t, false, var) {
             return None;
         }
     }
@@ -348,7 +348,7 @@ pub(super) fn extract_msg_step(branch: &Branch, var: VarId) -> Option<(MsgStepRa
 }
 
 fn match_msg_update_term(t: &Expr, var: VarId) -> Option<MsgStepRaw> {
-    if is_unchanged_of(t, var) {
+    if is_ordinary_unchanged_of(t, var) {
         return Some(MsgStepRaw::Keep);
     }
     let rhs = match_var_eq(t, var, true)?;
@@ -394,7 +394,7 @@ pub(super) fn extract_map_step(
                 return None;
             }
             found = Some((step, ti));
-        } else if mentions_primed_var(t, var) {
+        } else if mentions_primed_var(t, false, var) {
             return None;
         }
     }
@@ -402,7 +402,7 @@ pub(super) fn extract_map_step(
 }
 
 fn match_map_update_term(t: &Expr, var: VarId, key_depth: usize, record_fields: Option<&[Arc<str>]>) -> Option<MapStepRaw> {
-    if is_unchanged_of(t, var) {
+    if is_ordinary_unchanged_of(t, var) {
         return Some(MapStepRaw::Keep);
     }
     let rhs = match_var_eq(t, var, true)?;
@@ -560,45 +560,4 @@ pub(super) fn match_var_eq(term: &Expr, var: VarId, primed: bool) -> Option<&Exp
     } else {
         None
     }
-}
-
-pub(super) fn is_var_or_var_tuple(e: &Expr) -> bool {
-    match &*e.kind {
-        ExprKind::Var(_) => true,
-        ExprKind::Tuple(es) => !es.is_empty() && es.iter().all(is_var_or_var_tuple),
-        _ => false,
-    }
-}
-
-pub(super) fn is_unchanged_of(term: &Expr, var: VarId) -> bool {
-    let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind else { return false };
-    args.len() == 1 && is_var_or_var_tuple(&args[0]) && expr_contains_unchanged_var(&args[0], var)
-}
-
-pub(super) fn expr_contains_unchanged_var(e: &Expr, var: VarId) -> bool {
-    match &*e.kind {
-        ExprKind::Var(v) => *v == var,
-        ExprKind::Tuple(es) => es.iter().any(|x| expr_contains_unchanged_var(x, var)),
-        _ => false,
-    }
-}
-
-pub(super) fn mentions_var(e: &Expr, var: VarId) -> bool {
-    if matches!(&*e.kind, ExprKind::Var(v) if *v == var) {
-        return true;
-    }
-    let mut found = false;
-    visit::children(e, &mut |c| found |= mentions_var(c, var));
-    found
-}
-
-pub(super) fn mentions_primed_var(e: &Expr, var: VarId) -> bool {
-    if let ExprKind::Builtin { op: B::Prime | B::Unchanged, args } = &*e.kind {
-        if args.len() == 1 && mentions_var(&args[0], var) {
-            return true;
-        }
-    }
-    let mut found = false;
-    visit::children(e, &mut |c| found |= mentions_primed_var(c, var));
-    found
 }

@@ -1,5 +1,6 @@
 //! Emit a standalone `GeneratedKeyedChooseSymmetry` Lean certificate instantiating
-//! `ChooseSymPrelude.lean` + `EquivSymCertificate.lean` + `KeyedChooseEquivCertificate.lean`.
+//! `ChooseSymPrelude.lean` + `EquivSymCertificate.lean` + `OrbitQuotient.lean`
+//! + `KeyedChooseEquivCertificate.lean`.
 
 use std::fmt::Write;
 
@@ -28,6 +29,8 @@ pub(super) fn emit_cert(
     let mut out = String::from(include_str!("../../../ChooseSymPrelude.lean"));
     out.push('\n');
     out.push_str(include_str!("../../../EquivSymCertificate.lean"));
+    out.push('\n');
+    out.push_str(include_str!("../../../OrbitQuotient.lean"));
     out.push('\n');
     out.push_str(include_str!("../../../KeyedChooseEquivCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedKeyedChooseSymmetry\n");
@@ -95,7 +98,7 @@ pub(super) fn emit_cert(
     )
     .unwrap();
 
-    OpenCert::new(out, include_str!("../keyed_certificate.lean"), "GeneratedKeyedChooseSymmetry", model.constrained, false, true)
+    OpenCert::new(out, include_str!("../certificate.lean"), "GeneratedKeyedChooseSymmetry", model.constrained, false, true)
 }
 
 fn write_var_roles(out: &mut String, schema: &ModelSchema) {
