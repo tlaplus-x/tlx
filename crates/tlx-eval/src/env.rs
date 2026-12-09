@@ -406,16 +406,82 @@ impl Thunk {
     }
 }
 
+/// Packed 2-bit slot encoding for [`Lambda::effect_cache`]:
+/// - bits `0..2` (`LAMBDA_EFF_OUTER_SHIFT`): outside `ENABLED` (`in_enabled = false`)
+/// - bits `2..4` (`LAMBDA_EFF_ENABLED_SHIFT`): inside `ENABLED` (`in_enabled = true`)
+///
+/// Each 2-bit slot stores `0b00` (unknown), `0b01` (clean), or `0b10` (effectful).
+const LAMBDA_EFF_SLOT_MASK: u8 = 0b11;
+const LAMBDA_EFF_CLEAN: u8 = 0b01;
+const LAMBDA_EFF_DIRTY: u8 = 0b10;
+const LAMBDA_EFF_OUTER_SHIFT: u8 = 0;
+const LAMBDA_EFF_ENABLED_SHIFT: u8 = 2;
+
+const _: () = {
+    assert!(LAMBDA_EFF_CLEAN != 0 && LAMBDA_EFF_CLEAN <= LAMBDA_EFF_SLOT_MASK);
+    assert!(LAMBDA_EFF_DIRTY != 0 && LAMBDA_EFF_DIRTY <= LAMBDA_EFF_SLOT_MASK);
+    assert!(LAMBDA_EFF_CLEAN != LAMBDA_EFF_DIRTY);
+    assert!(((LAMBDA_EFF_SLOT_MASK << LAMBDA_EFF_OUTER_SHIFT) & (LAMBDA_EFF_SLOT_MASK << LAMBDA_EFF_ENABLED_SHIFT)) == 0);
+    assert!(((LAMBDA_EFF_SLOT_MASK as u16) << LAMBDA_EFF_ENABLED_SHIFT) <= u8::MAX as u16);
+};
+
 /// A lexical operator closure (`LAMBDA` or parameterized `LET` operator passed
 /// as a higher-order argument).
 pub struct Lambda {
     pub params: Arc<[LocalId]>,
     pub body: Expr,
     pub env: Env,
-    /// Cached `Ctx`-independent effect scan result of `body` in `env`
-    /// (`0` = unknown, `1` = clean, `2` = effectful), populated by
-    /// `Interp::op_ref_effectful` so repeated fold steps stay O(1).
+    /// Two-mode `Ctx`-independent effect scan cache of `body` in `env`
+    /// (bits `0..2` for `in_enabled = false`, bits `2..4` for `in_enabled = true`;
+    /// each 2-bit slot is `0b00` unknown, `0b01` clean, `0b10` effectful),
+    /// populated by `Interp::op_ref_effectful` so repeated fold steps stay O(1).
     pub(crate) effect_cache: std::sync::atomic::AtomicU8,
+}
+
+impl Lambda {
+    #[inline]
+    const fn effect_slot_shift(in_enabled: bool) -> u8 {
+        if in_enabled {
+            LAMBDA_EFF_ENABLED_SHIFT
+        } else {
+            LAMBDA_EFF_OUTER_SHIFT
+        }
+    }
+
+    /// Cached `Ctx`-independent effect scan result of `body` in `env` for mode
+    /// `in_enabled`, or `None` if that 2-bit slot is still unpopulated.
+    #[inline]
+    pub(crate) fn cached_effect(&self, in_enabled: bool) -> Option<bool> {
+        let shift = Self::effect_slot_shift(in_enabled);
+        match (self.effect_cache.load(std::sync::atomic::Ordering::Relaxed) >> shift) & LAMBDA_EFF_SLOT_MASK {
+            LAMBDA_EFF_CLEAN => Some(false),
+            LAMBDA_EFF_DIRTY => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Populate the 2-bit slot for `in_enabled` if it is currently empty
+    /// (`0b00`), leaving the sibling mode's slot intact and preventing
+    /// concurrent writers from ORing `0b01` and `0b10` into `0b11`.
+    #[inline]
+    pub(crate) fn store_cached_effect(&self, in_enabled: bool, eff: bool) {
+        let shift = Self::effect_slot_shift(in_enabled);
+        let code = if eff { LAMBDA_EFF_DIRTY } else { LAMBDA_EFF_CLEAN };
+        let slot_mask = LAMBDA_EFF_SLOT_MASK << shift;
+        let bits = code << shift;
+        let mut cur = self.effect_cache.load(std::sync::atomic::Ordering::Relaxed);
+        while (cur & slot_mask) == 0 {
+            match self.effect_cache.compare_exchange_weak(
+                cur,
+                cur | bits,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
