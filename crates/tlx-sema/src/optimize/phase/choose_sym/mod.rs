@@ -14,6 +14,7 @@ mod bounds;
 mod domain_infer;
 mod expressions;
 mod invariant;
+mod keyed_fd;
 mod output;
 mod pure_expr;
 mod step;
@@ -100,6 +101,18 @@ pub fn choose_symmetry_certificate_with_spec(
 /// Typed-group counterpart of [`choose_symmetry_certificate_with_spec`] supporting
 /// both `Model` and opaque `Str` scalarset groups.
 pub fn choose_symmetry_certificate_with_typed_groups(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: super::CheckSpec<'_>,
+    typed_groups: &[super::SymGroup],
+) -> Option<String> {
+    certify_classic(program, cfg, init, next, spec, typed_groups)
+        .or_else(|| keyed_fd::certify(program, cfg, init, next, spec, typed_groups))
+}
+
+fn certify_classic(
     program: &Program,
     cfg: &Config,
     init: &Expr,

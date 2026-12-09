@@ -8,6 +8,19 @@ use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker, MAX_I32_U32};
 use crate::{builtins::Builtin as B, hir::*};
 
 impl<'a> TotalityChecker<'a> {
+    pub(crate) fn infer_expr_shape(&self, e: &Expr, in_prime: bool, env: &CheckEnv) -> Shape {
+        let mut steps = super::super::MAX_STEPS;
+        self.infer_expr(e, in_prime, &self.var_shapes, env, &mut steps)
+    }
+
+    pub(crate) fn var_shapes(&self) -> &[Shape] {
+        &self.var_shapes
+    }
+
+    pub(crate) fn disable_choose_folds(&mut self) {
+        self.allow_choose_folds = None;
+    }
+
     pub(in crate::optimize::phase::sym_totality) fn infer_expr(
         &self,
         e: &Expr,

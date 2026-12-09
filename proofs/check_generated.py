@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +28,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedEquivSymmetry",
     "GeneratedSubgroupSymmetry",
     "GeneratedChooseSymmetry",
+    "GeneratedKeyedChooseSymmetry",
     "GeneratedNested",
     "GeneratedLive",
     "GeneratedErasedSymmetry",
@@ -84,6 +86,7 @@ DEFAULT_CASES = (
     ("GeneratedTemporalSubgroupSymmetry", "check", "proofs/symmetry/TemporalSubgroup.tla", None, ("-interp",), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
+    ("GeneratedKeyedChooseSymmetry", "check", "proofs/symmetry/KeyedFdChoose.tla", None, ("-compile",), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedLive", "check", "proofs/ordered/LiveVersions.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize"), (0,)),
@@ -190,6 +193,196 @@ def invoke(lean, path):
         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         timeout=600, check=False,
     )
+
+
+MIN_CACHE_PREFIX_BYTES = 40_000
+GENERATED_META_RE = re.compile(
+    r"(?m)^namespace TlxOptimization\.Generated\n.*?^end TlxOptimization\.Generated\n",
+    flags=re.S,
+)
+BLOCK_OPEN_RE = re.compile(r"^(?:namespace\b|(?:noncomputable\s+)?section\b|mutual\b)")
+BLOCK_CLOSE_RE = re.compile(r"^end\b")
+MALFORMED_ERROR_MARKERS = (
+    "error(lean.unknownIdentifier)",
+    "error: unknown identifier",
+    "error: Unknown identifier",
+    "error: Invalid `end`",
+    "error: Invalid 'end'",
+    "error: unexpected token",
+    "error(lean.parserError)",
+)
+
+
+def _strip_lean_comments_line(line, comment_depth):
+    """Strip `-- ...` and nested `/- ... -/` comments from one Lean source line."""
+    cleaned = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if comment_depth == 0 and line[i:i + 2] == "--":
+            break
+        if line[i:i + 2] == "/-":
+            comment_depth += 1
+            i += 2
+        elif comment_depth > 0 and line[i:i + 2] == "-/":
+            comment_depth -= 1
+            i += 2
+        elif comment_depth == 0:
+            cleaned.append(line[i])
+            i += 1
+        else:
+            i += 1
+    return "".join(cleaned).strip(), comment_depth
+
+
+def _iter_lean_scope_lines(text):
+    """Yield `(end_offset, stripped_line, is_close, depth_after, comment_depth)` tracking Lean block depth."""
+    depth = 0
+    comment_depth = 0
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        s, comment_depth = _strip_lean_comments_line(raw_line, comment_depth)
+        is_close = False
+        if s:
+            if BLOCK_OPEN_RE.match(s):
+                depth += 1
+            elif BLOCK_CLOSE_RE.match(s):
+                depth -= 1
+                is_close = True
+        offset += len(raw_line)
+        yield offset, s, is_close, depth, comment_depth
+
+
+def preamble_directives(preamble):
+    """Extract top-level (depth-0) `set_option` and `open` directives that are file-scoped in Lean 4."""
+    seen = set()
+    lines = []
+    for _, s, is_close, depth, comment_depth in _iter_lean_scope_lines(preamble):
+        if depth < 0:
+            return ""
+        if not s or is_close or comment_depth != 0 or depth != 0:
+            continue
+        if re.match(r"^(set_option|open)\b", s) and not re.search(r"\bin$", s):
+            if s not in seen:
+                seen.add(s)
+                lines.append(s)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def split_cacheable_prefix(orig, mutated, min_bytes=MIN_CACHE_PREFIX_BYTES):
+    """Split a mutated certificate into `(cacheable_prefix, body)` at the last unchanged top-level `end`.
+
+    Moves the spec-specific `TlxOptimization.Generated` metadata block out of the cached
+    prefix into `body` (when unreferenced by later static kernel blocks) so certificates
+    sharing the same static Lean kernels reuse one `.olean` across both generated-decl
+    and later-kernel mutations. Returns `(None, mutated)` when no large balanced prefix is shared.
+    """
+    n = min(len(orig), len(mutated))
+    diff_pos = next((i for i in range(n) if orig[i] != mutated[i]), n)
+    last_end_offset = 0
+    for end_offset, _, is_close, depth, comment_depth in _iter_lean_scope_lines(orig[:diff_pos]):
+        if depth < 0:
+            return None, mutated
+        if is_close and depth == 0 and comment_depth == 0:
+            last_end_offset = end_offset
+    if last_end_offset == 0:
+        return None, mutated
+    prefix = orig[:last_end_offset]
+    suffix = mutated[last_end_offset:]
+    m = GENERATED_META_RE.search(prefix)
+    if m and "Generated." not in prefix[m.end():]:
+        cache_prefix = prefix[:m.start()] + prefix[m.end():]
+        body = m.group(0) + suffix
+    else:
+        cache_prefix = prefix
+        body = suffix
+    if len(cache_prefix) < min_bytes:
+        return None, mutated
+    return cache_prefix, body
+
+
+class PreambleCache:
+    """Compile each repeated unchanged certificate prefix once into a temporary `.olean`.
+
+    Used ONLY for negative mutations when at least `min_uses` mutations share the same
+    unchanged top-level prefix. Positive certificate checks always invoke Lean on the
+    exact standalone file with zero imports.
+    """
+
+    def __init__(self, lean, root_dir):
+        self.lean = lean
+        self.root_dir = Path(root_dir)
+        self._lock = threading.Lock()
+        self._key_locks = {}
+        self._modules = {}
+        self._directives = {}
+
+    def _key(self, preamble):
+        return hashlib.sha256(preamble.encode("utf-8")).hexdigest()[:16]
+
+    def _compile_one(self, key, preamble):
+        with self._lock:
+            if key in self._modules:
+                return
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                if key in self._modules:
+                    return
+            mod = f"Preamble_{key}"
+            src = self.root_dir / f"{mod}.lean"
+            olean = self.root_dir / f"{mod}.olean"
+            src.write_text(preamble)
+            res = subprocess.run(
+                [self.lean, "-t0", "-DwarningAsError=true", "-R", str(self.root_dir), "-o", str(olean), str(src)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=600, check=False,
+            )
+            mod_ok = mod if (res.returncode == 0 and olean.is_file()) else None
+            directives = preamble_directives(preamble) if mod_ok is not None else ""
+            with self._lock:
+                self._modules[key] = mod_ok
+                self._directives[key] = directives
+
+    def precompile(self, preambles, lean_pool=None, min_uses=2):
+        counts = {}
+        by_key = {}
+        for p in preambles:
+            if p is not None:
+                k = self._key(p)
+                counts[k] = counts.get(k, 0) + 1
+                by_key.setdefault(k, p)
+        with self._lock:
+            items = [
+                (k, by_key[k])
+                for k, cnt in counts.items()
+                if cnt >= min_uses and k not in self._modules
+            ]
+        if not items:
+            return
+        if lean_pool is not None:
+            list(lean_pool.map(lambda it: self._compile_one(it[0], it[1]), items))
+        else:
+            for key, preamble in items:
+                self._compile_one(key, preamble)
+
+    def invoke_with_preamble(self, path, preamble, body):
+        key = self._key(preamble)
+        with self._lock:
+            mod = self._modules.get(key)
+            directives = self._directives.get(key, "")
+        if mod is None:
+            path.write_text(preamble + body)
+            return invoke(self.lean, path)
+        path.write_text(f"import {mod}\n{directives}{body}")
+        env = os.environ.copy()
+        existing = env.get("LEAN_PATH", "")
+        env["LEAN_PATH"] = f"{self.root_dir}{os.pathsep}{existing}" if existing else str(self.root_dir)
+        return subprocess.run(
+            [self.lean, "-t0", "-DwarningAsError=true", "-R", str(path.parent), str(path)],
+            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=600, check=False,
+        )
 
 
 def has_decl_line(block, line):
@@ -336,7 +529,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
-    if namespace == "GeneratedChooseSymmetry":
+    if namespace in {"GeneratedChooseSymmetry", "GeneratedKeyedChooseSymmetry"}:
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
     if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
@@ -400,13 +593,17 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     mutated_sources = []
     if negative:
 
+        def add_mutation(mutated_full, label):
+            cache_prefix, body = split_cacheable_prefix(source, mutated_full)
+            mutated_sources.append((body, label, cache_prefix))
+
         def add_preamble_mutation(before, after, label):
             new_preamble = replace_once_in(preamble, before, after, path, label)
-            mutated_sources.append((new_preamble + ns_open + gen_block + ns_close + suffix, label))
+            add_mutation(new_preamble + ns_open + gen_block + ns_close + suffix, label)
 
         def add_gen_decl_mutation(pattern, repl, label):
             new_gen = replace_gen_regex(gen_block, pattern, repl, path, label)
-            mutated_sources.append((preamble + ns_open + new_gen + ns_close + suffix, label))
+            add_mutation(preamble + ns_open + new_gen + ns_close + suffix, label)
 
         if namespace == "GeneratedPipeline":
             final = re.search(r"(?m)^def rawAfter := (M\d+)\.system$", gen_block)[1]
@@ -448,7 +645,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     pipe_changes.append((prefix, changed, "changed the dead-action result"))
             for before, after, label in pipe_changes:
                 new_gen = replace_once_in(gen_block, before, after, path, label)
-                mutated_sources.append((preamble + ns_open + new_gen + ns_close + suffix, label))
+                add_mutation(preamble + ns_open + new_gen + ns_close + suffix, label)
         else:
             preamble_changes = ([
                 ("fun i => s.2 i ∧ q i e", "fun i => q i e", "lost prefix verdict"),
@@ -510,6 +707,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
                 ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
             ] if namespace == "GeneratedChooseSymmetry" else [
+                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
+                ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
+                ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
+            ] if namespace == "GeneratedKeyedChooseSymmetry" else [
                 ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
                 ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),
                 ("next a b := ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "discarded quotient successors"),
@@ -818,6 +1019,29 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "disconnected constrained intermediate model",
                     )
 
+            if namespace == "GeneratedKeyedChooseSymmetry":
+                # 1. Drop a `guardKeyAbsent` proof obligation on a source sender.
+                if "StepItem.guardKeyAbsent " in gen_block:
+                    add_gen_decl_mutation(
+                        r"StepItem\.guardKeyAbsent ⟨\d+, by decide⟩ \d+ \d+ \[[^\]]*\] \[[^\]]*\]",
+                        lambda _: "StepItem.guard (Form.truth true)",
+                        "dropped guardKeyAbsent on keyed-FD source sender",
+                    )
+                # 2. Remove a sentinel `condExpr` guard on a derived `KeyedChooseSite`.
+                if "condExpr := some (" in gen_block:
+                    add_gen_decl_mutation(
+                        r"condExpr := some \([^,]+, \d+\)",
+                        lambda _: "condExpr := none",
+                        "removed sentinel condExpr on keyed-FD CHOOSE site",
+                    )
+                # 3. Mutate `projField` on a `KeyedChooseSite` away from `valField`.
+                if "projField := " in gen_block:
+                    add_gen_decl_mutation(
+                        r"projField := (\d+)",
+                        lambda m: f"projField := {int(m.group(1)) + 999}",
+                        "mismatched projField on keyed-FD CHOOSE site",
+                    )
+
             after_pat = (
                 r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
                 if namespace == "GeneratedConfluence"
@@ -893,12 +1117,17 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     return namespace, theorems, axioms, mutated_sources
 
 
-def check_mutation(lean, path, item):
-    mutated, label = item
+def check_mutation(lean, path, item, preamble_cache=None):
+    mutated, label, unchanged_preamble = item
     with tempfile.TemporaryDirectory(prefix="tlx-generated-proof-") as tmp:
         bad = Path(tmp) / "Broken.lean"
-        bad.write_text(mutated)
-        rejected = invoke(lean, bad)
+        if unchanged_preamble is not None and preamble_cache is not None:
+            rejected = preamble_cache.invoke_with_preamble(bad, unchanged_preamble, mutated)
+        else:
+            bad.write_text((unchanged_preamble or "") + mutated)
+            rejected = invoke(lean, bad)
+    if any(marker in rejected.stdout for marker in MALFORMED_ERROR_MARKERS):
+        raise RuntimeError(f"{path}: mutation produced malformed Lean error (bad split or scope): {label}\n{rejected.stdout}")
     if rejected.returncode == 0 or not any(
         marker in rejected.stdout for marker in
         ("error: Tactic", "error: 'change' tactic failed", "error: Type mismatch", "error: type mismatch", "error: Application type mismatch", "error: unsolved goals", "error: omega could not prove the goal", "error: invalid `▸` notation")
@@ -907,14 +1136,16 @@ def check_mutation(lean, path, item):
     return {"change": label, "diagnostic": rejected.stdout}
 
 
-def verify(lean, path, negative, lean_pool=None):
+def verify(lean, path, negative, lean_pool=None, preamble_cache=None):
     namespace, theorems, axioms, mutated_sources = plan_certificate(lean, path, negative, lean_pool, run_positive=True)
     mutations = []
     if negative:
+        if preamble_cache is not None:
+            preamble_cache.precompile([item[2] for item in mutated_sources], lean_pool=lean_pool)
         if lean_pool is not None:
-            mutations = list(lean_pool.map(lambda item: check_mutation(lean, path, item), mutated_sources))
+            mutations = list(lean_pool.map(lambda item: check_mutation(lean, path, item, preamble_cache), mutated_sources))
         else:
-            mutations = [check_mutation(lean, path, item) for item in mutated_sources]
+            mutations = [check_mutation(lean, path, item, preamble_cache) for item in mutated_sources]
 
     print(f"PASS: {path} ({len(theorems)} theorem audits, {len(mutations)} rejected mutations)")
     return {
@@ -926,35 +1157,97 @@ def verify(lean, path, negative, lean_pool=None):
     }
 
 
-def verify_sharded(lean, paths, negative, workers, shard_index, shard_total):
-    """Run a deterministic round-robin shard of all positive and negative Lean checks.
+def partition_sharded_tasks(spec_sizes, tasks, shard_total):
+    """Deterministically partition positive and negative checks across `shard_total` shards.
 
-    Sharding at the individual-check level balances heavy certificate families
-    evenly across shards while ensuring that shards 1/N..N/N together run the
-    exact same checks as an unsharded run.
+    Balances positive checks largest-first so heavy standalone certificates do not
+    cluster onto one shard, co-locates mutations sharing the same cacheable prefix
+    so each `.olean` compiles once across all shards, then balances remaining
+    standalone mutations largest-first. Orders each shard heaviest-first to reduce
+    worker-pool tail latency.
+    """
+    pos = []
+    cached_groups = {}
+    standalone_neg = []
+    for task in tasks:
+        kind, cert_idx, payload = task
+        if kind == "pos":
+            pos.append((spec_sizes[cert_idx], cert_idx, task))
+        else:
+            body, label, pre = payload
+            if pre is not None:
+                key = hashlib.sha256(pre.encode("utf-8")).hexdigest()[:16]
+                cached_groups.setdefault(key, []).append(task)
+            else:
+                standalone_neg.append((len(body), cert_idx, label, task))
+
+    buckets = [[] for _ in range(shard_total)]
+    loads = [0] * shard_total
+
+    for sz, _, task in sorted(pos, key=lambda x: (-x[0], x[1])):
+        shard = min(range(shard_total), key=lambda i: (loads[i], i))
+        buckets[shard].append((sz, 0, task[1], "", task))
+        loads[shard] += sz
+
+    chunks = []
+    for key, items in sorted(cached_groups.items()):
+        pre_sz = len(items[0][2][2])
+        if len(items) == 1:
+            t = items[0]
+            standalone_neg.append((len(t[2][0]) + pre_sz, t[1], t[2][1], t))
+            continue
+        weight = pre_sz + sum(len(t[2][0]) for t in items)
+        chunks.append((weight, key, items))
+    for weight, _, items in sorted(chunks, key=lambda x: (-x[0], x[1])):
+        shard = min(range(shard_total), key=lambda i: (loads[i], i))
+        for t in items:
+            buckets[shard].append((len(t[2][0]), 1, t[1], t[2][1], t))
+        loads[shard] += weight
+
+    for sz, cert_idx, label, task in sorted(standalone_neg, key=lambda x: (-x[0], x[1], x[2])):
+        shard = min(range(shard_total), key=lambda i: (loads[i], i))
+        buckets[shard].append((sz, 1, cert_idx, label, task))
+        loads[shard] += sz
+
+    return [[item[4] for item in sorted(b, key=lambda x: (-x[0], x[1], x[2], x[3]))] for b in buckets]
+
+
+def verify_sharded(lean, paths, negative, workers, shard_index, shard_total, preamble_cache=None):
+    """Run a deterministic load-balanced, prefix-aware shard of all positive and negative Lean checks.
+
+    Sharding at the individual-check level balances heavy certificates and
+    co-locates shared cached prefixes while ensuring that shards 1/N..N/N
+    together run the exact same checks as an unsharded run.
     """
     specs = []
+    spec_sizes = []
     tasks = []
     for cert_idx, path in enumerate(paths):
         namespace, theorems, _, mutated_sources = plan_certificate(lean, path, negative, lean_pool=None, run_positive=False)
         specs.append((path, namespace, theorems))
+        spec_sizes.append(path.stat().st_size)
         tasks.append(("pos", cert_idx, None))
         for item in mutated_sources:
             tasks.append(("neg", cert_idx, item))
 
-    selected = [task for i, task in enumerate(tasks) if i % shard_total == (shard_index - 1)]
+    selected = partition_sharded_tasks(spec_sizes, tasks, shard_total)[shard_index - 1]
 
     def run_task(task):
         kind, cert_idx, payload = task
         path, namespace, theorems = specs[cert_idx]
         if kind == "pos":
             return ("pos", cert_idx, check_positive(lean, path, namespace, theorems))
-        return ("neg", cert_idx, check_mutation(lean, path, payload))
+        return ("neg", cert_idx, check_mutation(lean, path, payload, preamble_cache))
 
+    selected_preambles = [payload[2] for kind, _, payload in selected if kind == "neg" and payload[2] is not None]
     if workers == 1:
+        if preamble_cache is not None:
+            preamble_cache.precompile(selected_preambles)
         outcomes = [run_task(t) for t in selected]
     else:
         with ThreadPoolExecutor(max_workers=workers) as lean_pool:
+            if preamble_cache is not None:
+                preamble_cache.precompile(selected_preambles, lean_pool=lean_pool)
             outcomes = list(lean_pool.map(run_task, selected))
 
     by_cert = {i: {"axioms": None, "mutations": []} for i in range(len(specs))}
@@ -1078,14 +1371,19 @@ def main():
                     raise RuntimeError("tlx binary not found; build with `cargo build --profile test-release -p tlx` or pass --tlx")
                 paths = generate_default_certificates(tlx, Path(tmp))
             workers = max(1, args.jobs)
+            preamble_cache = None
+            if args.negative:
+                cache_dir = Path(tmp) / "preambles"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                preamble_cache = PreambleCache(lean, cache_dir)
             if args.shard is not None and args.shard[1] > 1:
-                results = verify_sharded(lean, paths, args.negative, workers, args.shard[0], args.shard[1])
+                results = verify_sharded(lean, paths, args.negative, workers, args.shard[0], args.shard[1], preamble_cache=preamble_cache)
             elif workers == 1:
-                results = [verify(lean, p, args.negative) for p in paths]
+                results = [verify(lean, p, args.negative, preamble_cache=preamble_cache) for p in paths]
             else:
                 with ThreadPoolExecutor(max_workers=min(workers, len(paths))) as outer_pool, \
                      ThreadPoolExecutor(max_workers=workers) as lean_pool:
-                    results = list(outer_pool.map(lambda p: verify(lean, p, args.negative, lean_pool), paths))
+                    results = list(outer_pool.map(lambda p: verify(lean, p, args.negative, lean_pool, preamble_cache=preamble_cache), paths))
         if args.report:
             args.report.write_text(json.dumps({"lean": version, "trust_level": 0, "results": results}, indent=2) + "\n")
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:

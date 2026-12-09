@@ -157,6 +157,186 @@ class LeanConcurrency(unittest.TestCase):
                 checker.parse_shard(bad)
         self.assertEqual(checker.parse_shard("2/4"), (2, 4))
 
+    def test_preamble_directives_only_emits_depth_zero_unscoped_directives(self):
+        preamble = "\n".join([
+            "/-",
+            "set_option fakeInsideBlockComment true",
+            "namespace FakeInComment",
+            "-/",
+            "-- set_option fakeLineComment true",
+            "set_option autoImplicit false",
+            "set_option maxHeartbeats 0 in",
+            "namespace TlxOptimization.ThresholdSymRule",
+            "open TlxOptimization ThresholdCounterRule EquivRule",
+            "set_option linter.unusedVariables false",
+            "section Inner",
+            "open Foo",
+            "end Inner",
+            "end TlxOptimization.ThresholdSymRule",
+            "set_option autoImplicit false",
+            "open TlxOptimization",
+        ])
+        self.assertEqual(
+            checker.preamble_directives(preamble),
+            "set_option autoImplicit false\nopen TlxOptimization\n",
+        )
+
+    def test_preamble_cache_reuses_olean_and_falls_back_when_missing(self):
+        with TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir()
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if "-o" in cmd:
+                    olean_path = Path(cmd[cmd.index("-o") + 1])
+                    olean_path.write_bytes(b"fake-olean")
+                    return subprocess.CompletedProcess(cmd, 0, "")
+                return subprocess.CompletedProcess(cmd, 1, "error: Tactic 'decide' failed")
+
+            preamble = "set_option autoImplicit false\nnamespace Foo\nopen Bar\nend Foo\n"
+            body = "namespace TlxOptimization.GeneratedKeyedChooseSymmetry\nend TlxOptimization.GeneratedKeyedChooseSymmetry\n"
+            cache = checker.PreambleCache("fake-lean", cache_dir)
+            with patch.object(checker.subprocess, "run", side_effect=fake_run):
+                cache.precompile([preamble, preamble])
+                self.assertEqual(len(calls), 1)
+                bad = Path(tmp) / "Broken.lean"
+                res = cache.invoke_with_preamble(bad, preamble, body)
+                self.assertEqual(res.returncode, 1)
+                written = bad.read_text()
+                self.assertTrue(written.startswith("import Preamble_"))
+                self.assertIn("set_option autoImplicit false\n", written)
+                self.assertNotIn("open Bar", written)
+                self.assertIn(body, written)
+                # Singleton preamble is skipped when min_uses=2 and falls back cleanly.
+                cache.precompile(["def single := 1\n"])
+                self.assertEqual(len(calls), 2)
+                # Unknown preamble falls back cleanly to standalone invoke.
+                with patch.object(checker, "invoke", return_value=subprocess.CompletedProcess([], 1, "error: unsolved goals")) as mock_inv:
+                    fallback = cache.invoke_with_preamble(bad, "def single := 1\n", body)
+                    self.assertEqual(fallback.returncode, 1)
+                    mock_inv.assert_called_once()
+                    self.assertEqual(bad.read_text(), "def single := 1\n" + body)
+
+    def test_split_cacheable_prefix_strips_generated_metadata_and_shares_kernel(self):
+        orig_a = "\n".join([
+            "set_option autoImplicit false",
+            "namespace TlxOptimization",
+            "def base := 1",
+            "end TlxOptimization",
+            "namespace TlxOptimization.Generated",
+            'def rule : String := "spec-a"',
+            "end TlxOptimization.Generated",
+            "namespace TlxOptimization.EquivRule",
+            "def eq := 1",
+            "end TlxOptimization.EquivRule",
+            "namespace TlxOptimization.TailRule",
+            "def ok := true",
+            "end TlxOptimization.TailRule",
+        ]) + "\n"
+        orig_b = orig_a.replace('"spec-a"', '"spec-b"')
+        mut_a = orig_a.replace("def ok := true", "def ok := false")
+        mut_b = orig_b.replace("def ok := true", "def ok := false")
+        pre_a, body_a = checker.split_cacheable_prefix(orig_a, mut_a, min_bytes=10)
+        pre_b, body_b = checker.split_cacheable_prefix(orig_b, mut_b, min_bytes=10)
+        self.assertIsNotNone(pre_a)
+        self.assertEqual(pre_a, pre_b)
+        self.assertNotIn("TlxOptimization.Generated", pre_a)
+        self.assertIn("TlxOptimization.Generated", body_a)
+        self.assertIn("def ok := false", body_a)
+        self.assertNotEqual(body_a, body_b)
+        # Mutations before the first top-level `end` have no cacheable prefix.
+        early_mut = orig_a.replace("def base := 1", "def base := 2")
+        self.assertEqual(checker.split_cacheable_prefix(orig_a, early_mut, min_bytes=10), (None, early_mut))
+
+    def test_noncomputable_section_and_mutual_do_not_split_mid_namespace(self):
+        orig = "\n".join([
+            "set_option autoImplicit false",
+            "namespace TlxOptimization.EquivRule",
+            "noncomputable section",
+            "mutual",
+            "  def f : Nat -> Nat | 0 => 0 | n + 1 => g n",
+            "  def g : Nat -> Nat | 0 => 1 | n + 1 => f n",
+            "end",
+            "open InnerShouldNotLeak",
+            "def mid := 1",
+            "end",
+            "open StillInsideNamespace",
+            "def tail := 2",
+            "end TlxOptimization.EquivRule",
+            "namespace TlxOptimization.After",
+            "def after := 3",
+            "end TlxOptimization.After",
+        ]) + "\n"
+        # Mutating after `mutual ... end` or `noncomputable section ... end` inside `EquivRule`
+        # must NOT split inside `EquivRule` (depth stays > 0 until `end TlxOptimization.EquivRule`).
+        mut_mid = orig.replace("def mid := 1", "def mid := 9")
+        mut_tail = orig.replace("def tail := 2", "def tail := 9")
+        self.assertEqual(checker.split_cacheable_prefix(orig, mut_mid, min_bytes=10), (None, mut_mid))
+        self.assertEqual(checker.split_cacheable_prefix(orig, mut_tail, min_bytes=10), (None, mut_tail))
+        # Mutating in `After` splits strictly after `end TlxOptimization.EquivRule`.
+        mut_after = orig.replace("def after := 3", "def after := 9")
+        pre, body = checker.split_cacheable_prefix(orig, mut_after, min_bytes=10)
+        self.assertIsNotNone(pre)
+        self.assertTrue(pre.endswith("end TlxOptimization.EquivRule\n"))
+        self.assertTrue(body.startswith("namespace TlxOptimization.After\n"))
+        # Neither inner `open` leaks out of `EquivRule`.
+        self.assertEqual(checker.preamble_directives(pre), "set_option autoImplicit false\n")
+        # Depth underflow fails closed to standalone.
+        unbalanced = "end Stray\n" + orig
+        self.assertEqual(checker.split_cacheable_prefix(unbalanced, unbalanced.replace("def after := 3", "def after := 9"), min_bytes=10), (None, unbalanced.replace("def after := 3", "def after := 9")))
+
+    def test_check_mutation_rejects_malformed_scope_errors_even_with_cascading_tactic_errors(self):
+        for bad_diag in (
+            "error(lean.unknownIdentifier): Unknown identifier 'HasNatAtom'\nerror: unsolved goals\n",
+            "error: Invalid 'end': There is no current scope to end\nerror: Tactic 'constructor' failed\n",
+            "error: Invalid `end`: There is no current scope to end\nerror: Tactic 'decide' failed\n",
+            "error: unexpected token 'end'\nerror: unsolved goals\n",
+        ):
+            with self.subTest(diag=bad_diag):
+                with patch.object(checker, "invoke", return_value=subprocess.CompletedProcess([], 1, bad_diag)):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        checker.check_mutation("fake-lean", Path("Cert.lean"), ("def x := 1\n", "test-mut", None))
+                    self.assertIn("malformed Lean error", str(ctx.exception))
+
+    def test_partition_sharded_tasks_balances_heavy_positives_and_colocates_prefixes(self):
+        # 4 heavy positive certificates + 2 shared cached prefix groups + 4 standalone mutations.
+        spec_sizes = [1_300_000, 1_200_000, 1_100_000, 1_000_000]
+        pre_a = "A" * 50_000
+        pre_b = "B" * 50_000
+        tasks = [
+            ("pos", 0, None),
+            ("pos", 1, None),
+            ("pos", 2, None),
+            ("pos", 3, None),
+            ("neg", 0, ("body_a1", "a1", pre_a)),
+            ("neg", 0, ("body_a2", "a2", pre_a)),
+            ("neg", 1, ("body_a3", "a3", pre_a)),
+            ("neg", 2, ("body_b1", "b1", pre_b)),
+            ("neg", 3, ("body_b2", "b2", pre_b)),
+            ("neg", 0, ("S" * 60_000, "s1", None)),
+            ("neg", 1, ("S" * 60_000, "s2", None)),
+            ("neg", 2, ("S" * 60_000, "s3", None)),
+            ("neg", 3, ("S" * 60_000, "s4", None)),
+        ]
+        buckets = checker.partition_sharded_tasks(spec_sizes, tasks, 4)
+        self.assertEqual(len(buckets), 4)
+        # Exact disjoint exhaustive partition.
+        flat = [t for b in buckets for t in b]
+        self.assertEqual(len(flat), len(tasks))
+        self.assertEqual(set((t[0], t[1], t[2][1] if t[2] else None) for t in flat),
+                         set((t[0], t[1], t[2][1] if t[2] else None) for t in tasks))
+        # Each of the 4 heavy positive certs lands on a distinct shard.
+        self.assertEqual([sum(1 for t in b if t[0] == "pos") for b in buckets], [1, 1, 1, 1])
+        # All mutations sharing pre_a stay co-located on one shard, and pre_b on one shard.
+        pre_a_shards = {i for i, b in enumerate(buckets) for t in b if t[0] == "neg" and t[2][2] == pre_a}
+        pre_b_shards = {i for i, b in enumerate(buckets) for t in b if t[0] == "neg" and t[2][2] == pre_b}
+        self.assertEqual(len(pre_a_shards), 1)
+        self.assertEqual(len(pre_b_shards), 1)
+        # Deterministic across repeated calls.
+        self.assertEqual(buckets, checker.partition_sharded_tasks(spec_sizes, tasks, 4))
+
 
 
 if __name__ == "__main__":

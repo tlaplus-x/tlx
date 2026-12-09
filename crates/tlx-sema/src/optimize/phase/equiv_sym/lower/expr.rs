@@ -207,6 +207,9 @@ impl LowerCtx<'_> {
             }
             ExprKind::Choose { vars, set, body } => {
                 let s = set.as_ref()?;
+                if self.recheck_choose_key_free {
+                    self.totality.check_choose_key_free_at(vars, Some(s), body, allow_prime, in_prime, &self.check_env)?;
+                }
                 let (elem_shape, dom_origin) = self.totality.bound_elem_info(s, in_prime, &self.check_env);
                 if !self.totality.is_shape_key_free(&elem_shape) {
                     return None;

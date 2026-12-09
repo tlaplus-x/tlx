@@ -54,6 +54,8 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
         } else {
             "parametric well-founded tau-confluence rule-IR certificate; lowering and runtime remain trusted"
         }
+    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedKeyedChooseSymmetry")) {
+        "parametric keyed-FD choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {
         "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some() {

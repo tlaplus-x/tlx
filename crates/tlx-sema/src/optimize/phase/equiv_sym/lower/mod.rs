@@ -61,6 +61,7 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     const_oracle: Option<&'a dyn ConstOracle>,
     pub(in crate::optimize::phase) lowered_consts: Vec<ConstVal>,
     lowered_const_ids: BTreeMap<ConstVal, usize>,
+    recheck_choose_key_free: bool,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -151,7 +152,12 @@ impl<'a> LowerCtx<'a> {
             const_oracle,
             lowered_consts: Vec::new(),
             lowered_const_ids: BTreeMap::new(),
+            recheck_choose_key_free: false,
         }
+    }
+
+    pub(in crate::optimize::phase) fn enable_choose_key_free_recheck(&mut self) {
+        self.recheck_choose_key_free = true;
     }
 
     pub(super) fn state_var_term(&self, idx: usize) -> String {
@@ -440,6 +446,53 @@ impl<'a> LowerCtx<'a> {
     pub(in crate::optimize::phase) fn lower_expr(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
         let out = self.lower_expr_rec(e, allow_prime, false)?;
         self.commit_bytes(out)
+    }
+
+    pub(in crate::optimize::phase) fn lower_set_pred(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
+        let out = self.lower_set_pred_rec(e, allow_prime, false)?;
+        self.commit_bytes(out)
+    }
+
+    pub(in crate::optimize::phase) fn str_atom_id_checked(&mut self, s: &Arc<str>) -> Option<usize> {
+        self.str_atom_id(s)
+    }
+
+    pub(in crate::optimize::phase) fn lookup_local_index(&self, id: LocalId) -> Option<usize> {
+        self.lookup_local(id)
+    }
+
+    pub(in crate::optimize::phase) fn local_depth(&self) -> usize {
+        self.locals.len()
+    }
+
+    pub(in crate::optimize::phase) fn mask_lean_str(&self, mask: GroupMask) -> String {
+        self.mask_lean(mask)
+    }
+
+    pub(in crate::optimize::phase) fn check_env_snapshot(&self) -> CheckEnv {
+        self.check_env.clone()
+    }
+
+    pub(in crate::optimize::phase) fn restore_check_env(&mut self, env: CheckEnv) {
+        self.check_env = env;
+    }
+
+    pub(in crate::optimize::phase) fn apply_positive_fact(&mut self, fact: &Expr) {
+        self.totality.apply_positive_fact(fact, false, &mut self.check_env);
+    }
+
+    pub(in crate::optimize::phase) fn infer_expr_shape(&self, e: &Expr) -> Shape {
+        self.totality.infer_expr_shape(e, false, &self.check_env)
+    }
+
+    pub(in crate::optimize::phase) fn push_local_with_shape(&mut self, id: LocalId, shape: Shape) {
+        let ak = match &shape {
+            Shape::Bool | Shape::Int(_) => AtomKind::Atom,
+            Shape::Str { groups: 0, .. } | Shape::Model { groups: 0, .. } => AtomKind::Atom,
+            _ => AtomKind::Unknown,
+        };
+        self.locals.push(Slot::Local(id, ak));
+        self.check_env.bind_local(id, shape, None);
     }
 
     pub(in crate::optimize::phase) fn lower_empty_var_expr(&mut self, e: &Expr) -> Option<String> {
