@@ -35,8 +35,9 @@ code = 0 if help_call else settings.get("exit", 0)
 if not help_call and os.environ.get("TLX_CHECKPOINT_ABORT") == "1" and settings.get("recover"):
     code = 134
 row = {"argv": sys.argv, "cwd": os.getcwd(), "exit": code,
-       "env": {k: os.environ.get(k) for k in ("TLX_PARANOID", "TLX_JIT", "TLX_PRERUN",
-               "TLX_PRERUN_REUSE", "TLX_IR_VERIFY_HARD", "TLX_CHECKPOINT_STATES", "TLX_CHECKPOINT_ABORT")}}
+       "env": {k: os.environ.get(k) for k in ("TLX_PARANOID", "TLX_SYMMETRY_PARANOID", "TLX_LIVE_CHECK_FIRST",
+               "TLX_JIT", "TLX_PRERUN", "TLX_PRERUN_REUSE", "TLX_IR_VERIFY_HARD",
+               "TLX_CHECKPOINT_STATES", "TLX_CHECKPOINT_ABORT")}}
 with (root / "calls.jsonl").open("a") as stream:
     stream.write(json.dumps(row) + "\\n")
 if help_call:
@@ -114,7 +115,8 @@ class ExecutionFixtures(unittest.TestCase):
                 got = state_runner.run_tlx(self.binary, str(self.work), "S", mode, 60, distinct=9)  # success path: catches a hang, not a slow machine
                 self.assertEqual(got["result"], "success")
                 flags, env, workers = fs.mode_variant("S", mode)
-                flags = ["-tlc", *([] if "-compile" in flags else ["-interp"]), *flags]
+                if mode != "default":
+                    flags = ["-tlc", *([] if "-compile" in flags else ["-interp"]), *flags]
                 want = [self.binary, "check", "S.tla", "-config", "S.cfg", "-tool", "-workers", str(workers), *flags]
                 row = self.calls()[-1]
                 if mode == "recover":
@@ -123,6 +125,12 @@ class ExecutionFixtures(unittest.TestCase):
                     self.assertFalse(Path(row["argv"][-1]).parent.exists())
                     self.assertEqual(row["env"]["TLX_CHECKPOINT_STATES"], "3")
                     self.assertEqual(row["env"]["TLX_CHECKPOINT_ABORT"], "1")
+                elif mode == "default":
+                    self.assertEqual(row["argv"][:-2], want)
+                    self.assertNotIn("-tlc", row["argv"])
+                    self.assertEqual(row["argv"][-2], "-proofdir")
+                    self.assertEqual(Path(row["argv"][-1]).parent, self.work)
+                    self.assertFalse(Path(row["argv"][-1]).exists())
                 else:
                     self.assertEqual(row["argv"], want)
                 self.assertEqual((row["cwd"], row["exit"]), (str(self.work), 0))

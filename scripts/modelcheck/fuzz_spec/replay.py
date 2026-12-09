@@ -55,7 +55,7 @@ def replay(runner, names, modes, scratch):
                 key = json.load(f).get("variant", name)
         for mode in modes:
             got = run_tlx(runner.binary, d, name, mode, 120, want.get("distinct"), key=key)
-            diffs, note = runner.compare(d, name, want, got, mode_variant(key, mode)[2])
+            diffs, note = runner.compare(d, name, want, got, mode_variant(key, mode)[2], mode=mode, tlc_out=out)
             cases.append(CaseResult(f"replay/{name}/{mode}", "fail" if diffs else "pass",
                                     {"kind": got.get("result"), "differs": diffs, "note": note, "tlc": brief(want), "tlx": brief(got)}))
             print(f"{'FAIL' if diffs else 'PASS'} replay/{name}/{mode} tlc={brief(want)} tlx={brief(got)}"

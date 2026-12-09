@@ -233,8 +233,9 @@ class Shrinker:
         self.sig = signature(self.mode, finding["diffs"])
         self.spec = spec
         # A compiled-tier mismatch where the interpreter agrees with TLC is
-        # shrunk against the interpreter (no TLC run).
-        self.against_interp = self.mode != "interp" and finding.get("interp_ok", False)
+        # shrunk against the interpreter (no TLC run), except trace failures
+        # which require TLC's tracecheck.
+        self.against_interp = self.mode != "interp" and finding.get("interp_ok", False) and self.sig[1] != "trace"
         self.n = 0
         self.tries = 0
 
@@ -250,13 +251,14 @@ class Shrinker:
             r = self.runner
             if self.sig[1] in ("paranoid", "crash", "timeout"):
                 got = run_tlx(r.binary, d, s.name, self.mode, 60, key=s.variant)
-                diffs, _ = judge(d, s.name, {"result": "success"}, got, 4, None)
+                diffs, _ = judge(d, s.name, {"result": "success"}, got, 4, None, mode=self.mode)
                 return self.sig[1] in diffs
             if self.against_interp:
                 want = run_tlx(r.binary, d, s.name, "interp", FILTER_TIMEOUT * 2)
                 if want["result"] in ("timeout", None, "unknown"):
                     return False
                 interp = True
+                tlc_out = want.get("out")
             else:
                 out, rc, _ = run_tlc(d, s.name, 30)
                 if out is None or "Semantic errors" in out or "*** Errors:" in out:
@@ -265,8 +267,10 @@ class Shrinker:
                 if want["result"] in (None, "unknown"):
                     return False
                 interp = None
+                tlc_out = out
             got = run_tlx(r.binary, d, s.name, self.mode, 60, want.get("distinct"), key=s.variant)
-            diffs, _ = judge(d, s.name, want, got, mode_variant(s.variant or s.name, self.mode)[2], r.validated, interp=interp)
+            diffs, _ = judge(d, s.name, want, got, mode_variant(s.variant or s.name, self.mode)[2],
+                             r.validated, interp=interp, mode=self.mode, tlc_out=tlc_out)
             return bool(diffs) and signature(self.mode, diffs) == self.sig
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -291,7 +295,7 @@ class Shrinker:
         return cur
 
 
-MODE_ORDER = {"interp": 0, "paranoid": 1, "compile": 2, "recover": 3, "w4": 4}
+MODE_ORDER = {"interp": 0, "paranoid": 1, "compile": 2, "default": 3, "simulate": 4, "recover": 5, "w4": 6}
 
 
 def shrink_findings(a, runner, findings, out_dir, report):
@@ -338,7 +342,8 @@ def shrink_one(a, runner, f, entry, out_dir):
     want = must(out, rc)
     key = f["spec"].variant or f["spec"].name
     got = run_tlx(runner.binary, d, small.name, f["mode"], 120, want.get("distinct"), key=key)
-    diffs, note = judge(d, small.name, want, got, mode_variant(key, f["mode"])[2], runner.validated)
+    diffs, note = judge(d, small.name, want, got, mode_variant(key, f["mode"])[2],
+                        runner.validated, mode=f["mode"], tlc_out=out)
     with open(os.path.join(d, f"tlx-{f['mode']}.out"), "w") as fo:
         fo.write(got.get("out", ""))
     flags, env, workers = mode_variant(key, f["mode"])

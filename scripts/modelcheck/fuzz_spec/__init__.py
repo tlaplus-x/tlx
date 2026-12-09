@@ -16,7 +16,7 @@ from .expressions import uses_tostring, StateGen, leaf, text_node, subst
 from .model import Action, Spec, fair_set_constant
 from .generation import SpecGen
 from .render import ok_name, render_updates, render_action, action_call, render, RECURSIVE_DEFS, render_lib, features, write_spec, spec_files
-from .judgment import paranoid_text, judge, SHOW, KNOWN, known_issue, heterogeneous_issue, brief
+from .judgment import paranoid_text, judge, judge_simulation, SHOW, KNOWN, known_issue, heterogeneous_issue, brief
 from .runner import mode_variant, run_tlc, run_tlx, tlx_once, symmetry_ok, Runner
 
 from .artifacts import SPECS, VALIDATED, save_regression, normalize, regression_names, write_report
@@ -86,6 +86,7 @@ __all__ = [
     "spec_files",
     "paranoid_text",
     "judge",
+    "judge_simulation",
     "SHOW",
     "KNOWN",
     "known_issue",

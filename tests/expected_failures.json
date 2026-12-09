@@ -161,6 +161,11 @@
   },
   {
    "suite": "fuzz*",
+   "id": "replay/FzLivePredErrorCounts/default",
+   "reason": "D-27: TLC diagnostic doInit(true) reuses its FPSet after an initial liveness error, changing counts or replacing the first error with an invariant violation; tlx preserves the first error"
+  },
+  {
+   "suite": "fuzz*",
    "id": "replay/FzLivePredErrorStats/interp",
    "reason": "D-27: TLC diagnostic doInit(true) reuses its FPSet after an initial liveness error, changing counts or replacing the first error with an invariant violation; tlx preserves the first error"
   },
@@ -177,6 +182,11 @@
   {
    "suite": "fuzz*",
    "id": "replay/FzLivePredErrorStats/recover",
+   "reason": "D-27: TLC diagnostic doInit(true) reuses its FPSet after an initial liveness error, changing counts or replacing the first error with an invariant violation; tlx preserves the first error"
+  },
+  {
+   "suite": "fuzz*",
+   "id": "replay/FzLivePredErrorStats/default",
    "reason": "D-27: TLC diagnostic doInit(true) reuses its FPSet after an initial liveness error, changing counts or replacing the first error with an invariant violation; tlx preserves the first error"
   },
   {
@@ -201,37 +211,22 @@
   },
   {
    "suite": "fuzz*",
+   "id": "replay/FzTlcActionTraceShort/default",
+   "reason": "D-28: TLC diagnostic reconstruction aborts on another branch; TLC's action-property counterexample lacks the violating successor; tlx prints both states, so the trace lengths differ"
+  },
+  {
+   "suite": "fuzz*",
    "id": "replay/FzLivePredErrorStats/w4",
    "reason": "D-27: TLC diagnostic replay replaces the first liveness evaluation error with an invariant violation; tlx preserves the first error"
   },
   {
    "suite": "fuzz*",
-   "id": "replay/FzLiteralConstView/interp",
+   "id": "replay/FzLiteralConstView/*",
    "reason": "D-29: TLC skips constant VIEW validation for a literal; tlx consistently rejects pure constant VIEW definitions"
   },
   {
    "suite": "fuzz*",
-   "id": "replay/FzLiteralConstView/compile",
-   "reason": "D-29: TLC skips constant VIEW validation for a literal; tlx consistently rejects pure constant VIEW definitions"
-  },
-  {
-   "suite": "fuzz*",
-   "id": "replay/FzLiteralConstView/paranoid",
-   "reason": "D-29: TLC skips constant VIEW validation for a literal; tlx consistently rejects pure constant VIEW definitions"
-  },
-  {
-   "suite": "fuzz*",
-   "id": "replay/FzLiteralConstView/w4",
-   "reason": "D-29: TLC skips constant VIEW validation for a literal; tlx consistently rejects pure constant VIEW definitions"
-  },
-  {
-   "suite": "fuzz*",
-   "id": "replay/FzLiteralConstView/recover",
-   "reason": "D-29: TLC skips constant VIEW validation for a literal; tlx consistently rejects pure constant VIEW definitions"
-  },
-  {
-   "suite": "fuzz*",
-   "id": "replay/FzHeterogeneousDifference/*",
+   "id": "replay/FzHeterogeneousDifference/[!s]*",
    "result": "success",
    "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
   },
@@ -243,19 +238,19 @@
   },
   {
    "suite": "fuzz*",
-   "id": "replay/FzHeterogeneousInitialFingerprint/*",
+   "id": "replay/FzHeterogeneousInitialFingerprint/[!s]*",
    "result": "success",
    "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
   },
   {
    "suite": "fuzz*",
-   "id": "replay/FzHeterogeneousSetConstruction/*",
+   "id": "replay/FzHeterogeneousSetConstruction/[!s]*",
    "result": "success",
    "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
   },
   {
    "suite": "fuzz*",
-   "id": "replay/FzHeterogeneousUnion/*",
+   "id": "replay/FzHeterogeneousUnion/[!s]*",
    "result": "success",
    "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
   },

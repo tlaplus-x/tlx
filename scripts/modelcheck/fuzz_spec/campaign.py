@@ -80,7 +80,7 @@ def generate(a, seed, modes, out_dir, runner, report, t0, scratch):
             dest = os.path.join(out_dir, "specs", s.name)
             shutil.rmtree(dest, ignore_errors=True)
             if os.path.isdir(d):
-                shutil.copytree(d, dest, ignore=shutil.ignore_patterns("tlc-states-*", "recover-*"))
+                shutil.copytree(d, dest, ignore=shutil.ignore_patterns("tlc-states-*", "recover-*", "proofs-*"))
         shutil.rmtree(d, ignore_errors=True)
         return s, res
 

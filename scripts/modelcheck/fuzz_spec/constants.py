@@ -1,6 +1,6 @@
 """State-fuzzer generation and execution bounds."""
 
-MODES = ("interp", "compile", "paranoid", "w4", "recover")
+MODES = ("interp", "compile", "paranoid", "w4", "recover", "default", "simulate")
 # The exit status of a run ended right after a checkpoint (TLX_CHECKPOINT_ABORT).
 ABORT_EXIT = 134
 SAFETY = ("safety failure", "deadlock", "property failure", "init property failure")

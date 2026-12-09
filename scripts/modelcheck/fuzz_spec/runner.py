@@ -20,17 +20,32 @@ def mode_variant(name, mode):
     """The concrete flags of `mode` for spec `name` (deterministic per spec)."""
     h = int(hashlib.sha1(name.encode()).hexdigest()[:8], 16)
     if mode == "interp":
-        return [], {}, 1
+        return [], {"TLX_PARANOID": "1"}, 1
     if mode == "compile":
         return ["-compile"], {"TLX_PRERUN_REUSE": "0"}, 1
     if mode == "paranoid":
-        return ["-compile"], [{"TLX_PARANOID": "1"}, {"TLX_PARANOID": "1", "TLX_JIT": "1"},
-                              {"TLX_PARANOID": "1", "TLX_PRERUN": "1"}][h % 3], 1
+        return ["-compile"], [
+            {"TLX_PARANOID": "1"},
+            {"TLX_PARANOID": "1", "TLX_JIT": "1"},
+            {"TLX_PARANOID": "1", "TLX_PRERUN": "1"},
+            {"TLX_PARANOID": "1", "TLX_LIVE_CHECK_FIRST": "2"},
+        ][h % 4], 1
     if mode == "w4":
         return (["-compile"] if h % 2 == 0 else []), {}, 4
     if mode == "recover":
         flags, workers = [(["-compile"], 1), ([], 1), (["-compile"], 4)][(h // 3) % 3]
         return flags, {}, workers
+    if mode == "default":
+        flags = ["-compile"] if (h // 5) % 2 else []
+        return flags, {"TLX_PARANOID": "1", "TLX_SYMMETRY_PARANOID": "1"}, 1
+    if mode == "simulate":
+        sim_flag, tier = [
+            ("-simulate", []),
+            ("-simulate", ["-compile"]),
+            ("-generate", []),
+            ("-generate", ["-compile"]),
+        ][(h // 7) % 4]
+        return [*tier, sim_flag, "num=6", "-depth", "16", "-seed", "1"], {"TLX_PARANOID": "1"}, 1
     raise ValueError(mode)
 
 
@@ -52,9 +67,13 @@ def run_tlx(binary, d, name, mode, timeout, distinct=None, key=None):
     "timeout" on a timeout); `key` selects the mode's variant (default:
     the spec's name)."""
     flags, env, workers = mode_variant(key or name, mode)
-    flags = parity_args(binary, flags)
+    if mode != "default":
+        flags = parity_args(binary, flags)
     env = {**parity_env(flags), **env}
     cmd = [binary, "check", name + ".tla", "-config", name + ".cfg", "-tool", "-workers", str(workers), *flags]
+    if mode == "default":
+        with tempdirs.TemporaryDirectory(prefix="proofs-", dir=d) as proofdir:
+            return tlx_once(cmd + ["-proofdir", proofdir], d, env, timeout)
     if mode != "recover":
         return tlx_once(cmd, d, env, timeout)
     md = tempfile.mkdtemp(prefix="recover-", dir=d)
@@ -103,9 +122,9 @@ class Runner:
         with self.lock:
             self.stats[key] = self.stats.get(key, 0) + n
 
-    def compare(self, d, name, want, got, workers):
+    def compare(self, d, name, want, got, workers, mode="interp", tlc_out=None):
         """The same contract for generated specs and saved regressions."""
-        diffs, note = judge(d, name, want, got, workers, self.validated)
+        diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out)
         if diffs and workers > 1 and set(diffs) <= {"result", "violated"}:
             return self.several_workers(d, name, want, got, workers, diffs, note)
         return diffs, note
@@ -171,7 +190,7 @@ class Runner:
             got = first if mode == "interp" else run_tlx(self.binary, d, s.name, mode, max(60, 20 * first["wall"]),
                                                          want.get("distinct"), key=s.variant)
             workers = mode_variant(s.variant or s.name, mode)[2]
-            diffs, note = self.compare(d, s.name, want, got, workers)
+            diffs, note = self.compare(d, s.name, want, got, workers, mode=mode, tlc_out=out)
             res["modes"][mode] = {"tlx": brief(got), "diffs": diffs, "note": note}
             if got.get("recovered"):
                 res["modes"][mode]["recovered"] = True
