@@ -847,12 +847,19 @@ impl Lowerer<'_> {
         if params.len() != args.len() || self.inline_stack.len() >= INLINE_DEPTH {
             return None;
         }
+        let by_name = !st.init && def.is_none_or(|d| self.ip.is_action_level(d));
+        // Definitions TLC overrides by Java methods (standard and community
+        // modules) evaluate every argument, used or not (the
+        // interpreter's `bind_params` without `defer_errors`).
+        let eager = !by_name && !self.defers_arg_errors(def, &body);
+        let strict_order = if !eager && !by_name { self.strict_expr_params(&body, &params, st) } else { Vec::new() };
+        let defer_strict = (!eager && !by_name).then_some(strict_order.as_slice());
         if let Some(d) = def {
-            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode) {
+            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_strict) {
                 return Some(x);
             }
             if mode != SetMode::ActionIter {
-                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode) {
+                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode, defer_strict) {
                     return Some(x);
                 }
             }
@@ -866,8 +873,8 @@ impl Lowerer<'_> {
             // an application of it was passed to it as a lazily lowered
             // argument, `Wrap(Wrap(x))`: that is no recursion.)
             let depth = self.inline_stack.iter().filter(|x| **x == d).count();
-            let deep = depth >= RECURSION_UNROLL && !(depth < CONST_RECURSION_UNROLL && self.const_driven(&params, args, env));
-            if depth > 0 && self.ip.is_recursive(d) && (deep || self_calls(&body, d) != 1) {
+            let deep = self.recursion_limit_hit(depth, &params, args, env);
+            if depth > 0 && self.ip.is_recursive(d) && (deep || tlx_sema::visit::def_calls(&self.ip.prog, &body, d) != 1) {
                 let call = hir::Expr::new(H::Apply { op, args: args.to_vec() }, body.span);
                 let x = self.interp(&call, env);
                 return Some(match into {
@@ -876,52 +883,7 @@ impl Lowerer<'_> {
                 });
             }
         }
-        let by_name = !st.init && def.is_none_or(|d| self.ip.is_action_level(d));
-        // Definitions TLC overrides by Java methods (standard and community
-        // modules) evaluate every argument, used or not (the
-        // interpreter's `bind_params` without `defer_errors`).
-        let eager = !by_name && !self.defers_arg_errors(def, &body);
-        let mut env2 = base;
-        let mut lets: Vec<(Temp, Expr)> = Vec::new();
-        for (p, a) in params.iter().zip(args) {
-            let b = if self.ip.prog.locals[p.idx()].arity > 0 {
-                LBind::Op(self.op_arg(a, env).ok()?)
-            } else if !eager
-                && (by_name
-                    || (self.constructs(a, env) && (local_uses(&self.ip.prog, &body, *p) <= 1 || self.is_product_literal(a, env)))
-                    || self.is_lazy_fn_ref(a, env))
-            {
-                // Constructor arguments stay unevaluated (TLC passes
-                // arguments lazily) so that projections like `p[1]` / `p.f`
-                // in the body select the component expression directly;
-                // so do function definitions, applied in the body like the
-                // definition itself (see `inline_fn_def`).
-                LBind::Thunk(a.clone(), env.clone())
-            } else {
-                let x = self.expr(a, env, st);
-                // Keep `lo..hi` structurally visible as `ValOp(DotDot, ..)` by
-                // sharing its integer bounds instead of boxing the interval into
-                // an opaque `Ty::Val` temp (so `\in`, quantifiers, and folds
-                // inside the callee still specialize it).
-                if !self.ip.is_builtin_overridden(B::DotDot) {
-                    if let ExprKind::ValOp { op: B::DotDot, args } = &*x.kind {
-                        if let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
-                            let (lo, blo) = self.share(lo);
-                            let (hi, bhi) = self.share(hi);
-                            lets.extend(blo);
-                            lets.extend(bhi);
-                            let iv = Expr::new(Ty::Val, ExprKind::ValOp { op: B::DotDot, args: vec![to_val(lo), to_val(hi)] });
-                            env2 = env2.bind(*p, LBind::Ir(iv));
-                            continue;
-                        }
-                    }
-                }
-                let (x, binding) = self.share(x);
-                lets.extend(binding);
-                LBind::Ir(x)
-            };
-            env2 = env2.bind(*p, b);
-        }
+        let (env2, lets) = self.bind_inline_params(&params, args, &body, &strict_order, by_name, eager, env, base, st)?;
         if let Some(d) = def {
             self.inline_stack.push(d);
         }
@@ -979,7 +941,7 @@ impl Lowerer<'_> {
         } else {
             return None;
         };
-        let calls = self.calls_through_lets(body, d);
+        let calls = tlx_sema::visit::def_calls(&self.ip.prog, body, d);
         if calls > 0 {
             if let Some(x) = self.recursive_fn_call(d, &vars, body, &args, &denv, calls, into, st) {
                 return Some(x);
@@ -1025,6 +987,14 @@ impl Lowerer<'_> {
             }
         }
         self.inline_fn_level(d, &vars, body, &args, &denv, st)
+    }
+
+    /// Whether recursive unrolling of a `RECURSIVE` definition at `depth` has
+    /// reached its limit (`RECURSION_UNROLL`, or `CONST_RECURSION_UNROLL` when
+    /// all non-operator arguments are compile-time constants or passed through
+    /// unchanged).
+    pub(super) fn recursion_limit_hit(&self, depth: usize, params: &[LocalId], args: &[hir::Expr], env: &LEnv) -> bool {
+        depth >= RECURSION_UNROLL && !(depth < CONST_RECURSION_UNROLL && self.const_driven(params, args, env))
     }
 
     /// The arguments of a recursive call are compile-time constants, passed
@@ -1175,20 +1145,6 @@ impl Lowerer<'_> {
         }
         let in_dom = self.member_of(a, set, benv, st);
         (in_dom.ty == Ty::Bool).then_some(in_dom)
-    }
-
-    /// Syntactic applications of definition `d` in `e`, including in the
-    /// bodies of the LET definitions of `e`.
-    fn calls_through_lets(&self, e: &hir::Expr, d: hir::DefId) -> usize {
-        let mut n = self_calls(e, d);
-        let mut lets = Vec::new();
-        collect_lets(e, &mut lets);
-        for l in lets {
-            if let DefKind::Op(body) = &self.ip.prog.defs[l.idx()].kind {
-                n += self.calls_through_lets(body, d);
-            }
-        }
-        n
     }
 
     /// Whether the operator (definition `def`, else a LAMBDA with `body`)
@@ -1379,22 +1335,6 @@ fn contains_interp(e: &Expr) -> bool {
 /// LET definitions of `e` (each lowered where it is applied).
 pub(super) fn local_uses(prog: &tlx_sema::Program, e: &hir::Expr, l: LocalId) -> usize {
     tlx_sema::visit::local_uses(prog, e, l)
-}
-
-/// The LET definitions in `e`.
-fn collect_lets(e: &hir::Expr, out: &mut Vec<hir::DefId>) {
-    if let H::Let { defs, .. } = &*e.kind {
-        out.extend(defs);
-    }
-    tlx_sema::visit::children(e, &mut |c| collect_lets(c, out));
-}
-
-/// Number of syntactic calls of definition `d` in `e`.
-fn self_calls(e: &hir::Expr, d: hir::DefId) -> usize {
-    let here = matches!(&*e.kind, H::Apply { op: OpRef::Def(x), .. } if *x == d) as usize;
-    let mut n = here;
-    tlx_sema::visit::children(e, &mut |c| n += self_calls(c, d));
-    n
 }
 
 /// `max(a, b)` of two integer expressions, both evaluated (in order).

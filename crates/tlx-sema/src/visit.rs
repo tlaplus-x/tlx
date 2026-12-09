@@ -404,27 +404,168 @@ pub fn let_uses_local(prog: &crate::Program, e: &Expr, pred: &mut impl FnMut(Loc
     walk(prog, e, pred, &mut Vec::new())
 }
 
+/// Count expression nodes matching `pred` inside a `LET` definition's body
+/// and bound domains, conservatively returning `1` for unresolved
+/// `DefKind::Pending`.
+fn count_in_def(prog: &crate::Program, d: DefId, pred: &mut impl FnMut(&Expr) -> bool) -> usize {
+    match &prog.defs[d.idx()].kind {
+        DefKind::Op(b) => count_in_expr(prog, b, pred),
+        // A LET function's body and its bound domains can reference enclosing
+        // locals and definitions.
+        DefKind::Fn { bounds, body } => {
+            bounds.iter().map(|b| count_in_expr(prog, &b.set, pred)).sum::<usize>() + count_in_expr(prog, body, pred)
+        }
+        // An unresolved body may use anything.
+        DefKind::Pending => 1,
+    }
+}
+
+/// Count expression nodes in `e` matching `pred`, including the bodies and
+/// bound domains of nested `LET` definitions (which `children` does not visit).
+fn count_in_expr(prog: &crate::Program, e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> usize {
+    let mut n = pred(e) as usize;
+    if let ExprKind::Let { defs, .. } = &*e.kind {
+        for d in defs {
+            n += count_in_def(prog, *d, pred);
+        }
+    }
+    children(e, &mut |c| n += count_in_expr(prog, c, pred));
+    n
+}
+
 /// Number of syntactic occurrences of local `l` in `e`, including the bodies
 /// and bound domains of `LET` definitions (which `children` does not visit)
 /// and conservatively counting a pending (unresolved) definition as one use.
 /// Every binding site has a unique `LocalId`, so a syntactic count is exact
 /// for a captured enclosing binder.
 pub fn local_uses(prog: &crate::Program, e: &Expr, l: LocalId) -> usize {
-    let mut n = matches!(&*e.kind, ExprKind::Local(x) if *x == l) as usize;
-    if let ExprKind::Let { defs, .. } = &*e.kind {
-        for d in defs {
-            match &prog.defs[d.idx()].kind {
-                DefKind::Op(b) => n += local_uses(prog, b, l),
-                // A LET function's body and its bound domains can capture an
-                // enclosing binder.
-                DefKind::Fn { bounds, body } => {
-                    n += bounds.iter().map(|b| local_uses(prog, &b.set, l)).sum::<usize>() + local_uses(prog, body, l);
-                }
-                // An unresolved body may use anything.
-                DefKind::Pending => n += 1,
-            }
-        }
+    count_in_expr(prog, e, &mut |x| matches!(&*x.kind, ExprKind::Local(id) if *id == l))
+}
+
+/// Number of syntactic references to 0-ary definition `d` in `e`, including the
+/// bodies and bound domains of nested `LET` definitions (which `children` does
+/// not visit) and conservatively counting a pending definition as one use.
+pub fn zero_ary_def_uses(prog: &crate::Program, e: &Expr, d: DefId) -> usize {
+    count_in_expr(prog, e, &mut |x| matches!(&*x.kind, ExprKind::Apply { op: OpRef::Def(id), args } if *id == d && args.is_empty()))
+}
+
+/// Like [`zero_ary_def_uses`], counting references to 0-ary definition `d`
+/// across the body and bound domains of definition `container` (including
+/// nested `LET` definitions and conservative `DefKind::Pending` handling).
+pub fn zero_ary_def_uses_in_def(prog: &crate::Program, container: DefId, d: DefId) -> usize {
+    count_in_def(prog, container, &mut |x| matches!(&*x.kind, ExprKind::Apply { op: OpRef::Def(id), args } if *id == d && args.is_empty()))
+}
+
+/// Number of syntactic references to definition `d` in `e` (`Apply` calls and
+/// `OpArg` operator arguments), including the bodies and bound domains of
+/// nested `LET` definitions (which `children` does not visit) and
+/// conservatively counting a pending definition as one use.
+pub fn def_calls(prog: &crate::Program, e: &Expr, d: DefId) -> usize {
+    count_in_expr(
+        prog,
+        e,
+        &mut |x| matches!(&*x.kind, ExprKind::Apply { op: OpRef::Def(id), .. } | ExprKind::OpArg(OpRef::Def(id)) if *id == d),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_prog(name: &str, body: &str) -> crate::Program {
+        let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("visit-{name}"), &src, "");
+        let mut prog = crate::Program::load(&dir.join(format!("{name}.tla")), &[]).expect("load module");
+        prog.resolve_all_root();
+        prog
     }
-    children(e, &mut |c| n += local_uses(prog, c, l));
-    n
+
+    fn find_def<'a>(prog: &'a crate::Program, name: &str) -> (DefId, &'a Expr) {
+        let (idx, def) = prog.defs.iter().enumerate().find(|(_, d)| &*d.name == name).expect("definition exists");
+        let DefKind::Op(body) = &def.kind else { panic!("expected Op def for {name}") };
+        (DefId(idx as u32), body)
+    }
+
+    #[test]
+    fn zero_ary_def_uses_traverses_nested_let_op_and_fn_defs() {
+        let prog = load_prog(
+            "VisitLetUses",
+            r#"EXTENDS Naturals
+Nested(S) ==
+    LET w == CHOOSE x \in S : TRUE
+    IN LET T == S \ {w}
+       IN w \in T
+WithFn(S) ==
+    LET w == CHOOSE x \in S : TRUE
+    IN LET f[y \in {w}] == y + w
+       IN f[w]
+SiblingFn(S) ==
+    LET w == CHOOSE x \in S : TRUE
+        f[y \in {w}] == y + w
+    IN f[w]
+"#,
+        );
+        // Nested 2-LET (ApaFoldSet shape): `w` appears once in `T`'s def and once in `w \in T`.
+        let (_, nested_body) = find_def(&prog, "Nested");
+        let ExprKind::Let { defs, body } = &*nested_body.kind else { panic!("expected Let") };
+        assert_eq!(zero_ary_def_uses(&prog, body, defs[0]), 2);
+
+        // Nested LET with a `DefKind::Fn`: `w` appears in `f`'s bound, `f`'s body, and `f[w]`.
+        let (_, with_fn_body) = find_def(&prog, "WithFn");
+        let ExprKind::Let { defs, body } = &*with_fn_body.kind else { panic!("expected Let") };
+        assert_eq!(zero_ary_def_uses(&prog, body, defs[0]), 3);
+
+        // Single multi-def LET with sibling `DefKind::Fn`: 1 in `body` + 2 in sibling `f`.
+        let (_, sib_body) = find_def(&prog, "SiblingFn");
+        let ExprKind::Let { defs, body } = &*sib_body.kind else { panic!("expected Let") };
+        assert_eq!(zero_ary_def_uses(&prog, body, defs[0]), 1);
+        assert_eq!(zero_ary_def_uses_in_def(&prog, defs[1], defs[0]), 2);
+    }
+
+    #[test]
+    fn def_calls_counts_apply_and_op_arg_through_nested_lets_and_pending() {
+        let mut prog = load_prog(
+            "VisitDefCalls",
+            r#"EXTENDS Naturals
+Apply1(F(_), x) == F(x)
+RECURSIVE RecTwoLet(_)
+RecTwoLet(n) ==
+    IF n <= 1 THEN 1
+    ELSE LET a == RecTwoLet(n - 1)
+             b == RecTwoLet(n - 2)
+         IN a + b
+RECURSIVE RecSplitLet(_)
+RecSplitLet(n) ==
+    IF n <= 1 THEN 1
+    ELSE LET a == RecSplitLet(n - 1)
+         IN a + RecSplitLet(n - 2)
+RECURSIVE RecInFn(_)
+RecInFn(n) ==
+    IF n = 0 THEN 0
+    ELSE LET f[k \in {RecInFn(0)}] == RecInFn(n - 1) + k
+         IN Apply1(RecInFn, f[0])
+"#,
+        );
+        let (two_id, two_body) = find_def(&prog, "RecTwoLet");
+        assert_eq!(def_calls(&prog, two_body, two_id), 2);
+        // `zero_ary_def_uses` ignores parameterized calls.
+        assert_eq!(zero_ary_def_uses(&prog, two_body, two_id), 0);
+
+        let (split_id, split_body) = find_def(&prog, "RecSplitLet");
+        assert_eq!(def_calls(&prog, split_body, split_id), 2);
+
+        let (fn_id, fn_body) = find_def(&prog, "RecInFn");
+        // 1 in `f`'s bound + 1 in `f`'s body + 1 as `OpArg` in `Apply1(RecInFn, ...)`.
+        assert_eq!(def_calls(&prog, fn_body, fn_id), 3);
+
+        // `DefKind::Pending` inside a LET is conservatively counted as 1 use.
+        let pending_id = DefId(prog.defs.len() as u32);
+        prog.defs.push(Def { name: "PendingDef".into(), params: Vec::new(), kind: DefKind::Pending, builtin: None, span: Span::default() });
+        let let_expr =
+            Expr::new(ExprKind::Let { defs: vec![pending_id], body: Expr::new(ExprKind::Bool(true), Span::default()) }, Span::default());
+        assert_eq!(zero_ary_def_uses(&prog, &let_expr, two_id), 1);
+        assert_eq!(zero_ary_def_uses_in_def(&prog, pending_id, two_id), 1);
+        assert_eq!(def_calls(&prog, &let_expr, two_id), 1);
+        assert_eq!(local_uses(&prog, &let_expr, LocalId(0)), 1);
+    }
 }

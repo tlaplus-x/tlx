@@ -10,8 +10,10 @@
 //! pending conjuncts form a persistent continuation (`Cont`) that every
 //! branch gets a copy of, bounded by `STMT_BUDGET`.
 
+mod params;
+
 use tlx_sema::builtins::Builtin as B;
-use tlx_sema::hir::{self, BoundVars, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
+use tlx_sema::hir::{self, BoundVars, ExprKind as H, LocalId, OpRef, QuantKind};
 use tlx_value::Value;
 
 use super::binder_narrow::BoundNarrow;
@@ -154,9 +156,16 @@ impl Lowerer<'_> {
                     let set = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), n));
                     return Ok(Stmt::ForEach { bind: t, set, iter: IterMode::Enumerate, body: Box::new(rest) });
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) => {
                     self.frame.restore(mark);
                     self.stmts = saved_stmts;
+                }
+                Err(err) => {
+                    self.frame.restore(mark);
+                    self.stmts = saved_stmts;
+                    if self.total_work > WORK_BUDGET {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -470,26 +479,46 @@ impl Lowerer<'_> {
         Ok(Stmt::Let { temp: t, value: arg, body: Box::new(body) })
     }
 
-    /// An operator application in an action: user definitions are expanded
-    /// (operator parameters as operators, unconditionally-evaluated pure
-    /// multi-use value arguments shared via `Stmt::Let`, others by name),
-    /// everything else is a test.
+    /// An operator application in an action: pure non-assigning, non-branching
+    /// calls lower directly as a single guard (`test`); otherwise user
+    /// definitions are expanded (operator parameters as operators,
+    /// unconditionally-evaluated pure multi-use value arguments shared via
+    /// `Stmt::Let`, others by name), bounding `RECURSIVE` definitions at
+    /// `RECURSION_UNROLL` (or `CONST_RECURSION_UNROLL` when constant-driven).
     fn go_apply(&mut self, e: &hir::Expr, op: OpRef, args: &[hir::Expr], env: &LEnv, k: &Cont, st: &St) -> LResult<Stmt> {
         match op {
             OpRef::Def(d) => {
-                let ip = self.ip;
-                let d = ip.redirect_def(d);
-                let def = &ip.prog.defs[d.idx()];
                 // Not a definition TLC overrides by a Java method (evaluated
                 // with its arguments, see `Enumerator::go_call`).
-                let expandable = def.builtin.is_none()
-                    && !ip.has_def_value(d)
-                    && !ip.is_const_def(d)
-                    && (ip.defers_arg_errors(d) || ip.is_action_level(d));
-                let (true, DefKind::Op(body)) = (expandable, &def.kind) else { return self.test(e, env, k, st) };
+                let Some((d, def, body)) = self.action_op_body(d) else {
+                    return self.test(e, env, k, st);
+                };
+                if !self.may_assign(e, env, st)
+                    && !self.may_branch(e, env, 0)
+                    && !self.volatile_expr(e, env)
+                    && !self.expr_makes_strings(e, env)
+                {
+                    return self.test(e, env, k, st);
+                }
+                let params = def.params.clone();
+                let body = body.clone();
+                let recursive = self.ip.is_recursive(d);
+                if recursive {
+                    let depth = self.stmt_stack.iter().filter(|x| **x == d).count();
+                    if self.recursion_limit_hit(depth, &params, args, env) {
+                        if !self.count_branches && !self.may_assign(e, env, st) {
+                            return unsupported(BUDGET_EXCEEDED);
+                        }
+                        return unsupported("recursive action deeper than compiled unrolling");
+                    }
+                }
                 let base = self.def_env(d, env);
-                let (env2, lets) = self.bind_params_for_body(&def.params, args, body, env, base, st)?;
-                let mut out = self.go(body, &env2, k, &st.deeper())?;
+                let (env2, lets) = self.bind_params_for_body(&params, args, &body, env, base, st)?;
+                let mut out = if recursive {
+                    self.with_stmt_def(d, |this| this.go(&body, &env2, k, &st.deeper()))?
+                } else {
+                    self.go(&body, &env2, k, &st.deeper())?
+                };
                 for (temp, value) in lets.into_iter().rev() {
                     out = Stmt::Let { temp, value, body: Box::new(out) };
                 }
@@ -505,6 +534,13 @@ impl Lowerer<'_> {
                 Some(LBind::Op(LOp::Ref(OpRef::Builtin(b)))) => self.go_builtin_ref(b, args, e, env, k, st),
                 Some(LBind::Op(LOp::Ref(OpRef::Const(c)))) => self.go_apply(e, OpRef::Const(c), args, env, k, st),
                 Some(LBind::Op(LOp::Lambda(params, body, lenv))) => {
+                    if !self.may_assign(e, env, st)
+                        && !self.may_branch(e, env, 0)
+                        && !self.volatile_expr(e, env)
+                        && !self.expr_makes_strings(e, env)
+                    {
+                        return self.test(e, env, k, st);
+                    }
                     let (env2, lets) = self.bind_params_for_body(&params, args, &body, env, lenv, st)?;
                     let mut out = self.go(&body, &env2, k, &st.deeper())?;
                     for (temp, value) in lets.into_iter().rev() {
@@ -957,426 +993,6 @@ impl Lowerer<'_> {
             guards.upfront.into_iter().rev().fold(guarded, |body, (temp, value)| Stmt::Let { temp, value, body: Box::new(body) })
         };
         Ok((env2, Box::new(wrap)))
-    }
-
-    /// Bind operator parameters: operator arguments as operators, the
-    /// others by name (TLC passes arguments lazily in actions).
-    pub(super) fn bind_params(&mut self, params: &[LocalId], args: &[hir::Expr], env: &LEnv, base: LEnv) -> LResult<LEnv> {
-        let mut out = base;
-        for (p, a) in params.iter().zip(args) {
-            let b =
-                if self.ip.prog.locals[p.idx()].arity > 0 { LBind::Op(self.op_arg(a, env)?) } else { LBind::Thunk(a.clone(), env.clone()) };
-            out = out.bind(*p, b);
-        }
-        Ok(out)
-    }
-
-    /// Bind operator parameters for an expanded action body, sharing pure
-    /// multi-use value arguments that `body` evaluates unconditionally at entry
-    /// (in exact left-to-right evaluation order before any guard, short-circuit,
-    /// assignment, or other fallible evaluation) via `Stmt::Let` temporaries.
-    fn bind_params_for_body(
-        &mut self,
-        params: &[LocalId],
-        args: &[hir::Expr],
-        body: &hir::Expr,
-        env: &LEnv,
-        base: LEnv,
-        st: &St,
-    ) -> LResult<(LEnv, Vec<(Temp, Expr)>)> {
-        let mut op_binds: Vec<(LocalId, LOp)> = Vec::new();
-        for (p, a) in params.iter().zip(args) {
-            if self.ip.prog.locals[p.idx()].arity > 0 {
-                op_binds.push((*p, self.op_arg(a, env)?));
-            }
-        }
-        let mut eligible: Vec<(LocalId, usize)> = Vec::new();
-        if !self.primed {
-            for (idx, (p, a)) in params.iter().zip(args).enumerate() {
-                if self.ip.prog.locals[p.idx()].arity == 0
-                    && super::expr::local_uses(&self.ip.prog, body, *p) >= 2
-                    && self.var_of(a, env).is_none()
-                    && !self.constructs(a, env)
-                    && !self.is_lazy_fn_ref(a, env)
-                    && !self.may_assign(a, env, st)
-                    && !self.may_branch(a, env, 0)
-                    && !self.volatile_expr(a, env)
-                    && !self.expr_makes_strings(a, env)
-                    && !self.local_used_in_shifted_state(body, *p)
-                {
-                    eligible.push((*p, idx));
-                }
-            }
-        }
-        let mut strict_order = Vec::new();
-        if !eligible.is_empty() {
-            walk_strict_stmt(body, !st.init, &eligible, &mut strict_order);
-        }
-        let mut hoisted: Vec<(LocalId, LBind)> = Vec::new();
-        let mut lets: Vec<(Temp, Expr)> = Vec::new();
-        for idx in strict_order {
-            let p = params[idx];
-            let a = &args[idx];
-            let mark = self.frame.snapshot();
-            let x = self.expr(a, env, st);
-            if x.ty == Ty::Val {
-                // Keep `p` and every later strict parameter as thunks so evaluation
-                // order relative to `p` is never reordered and boxed temps are avoided.
-                self.frame.restore(mark);
-                break;
-            }
-            let bind = if is_trivial(&x) {
-                LBind::Ir(x)
-            } else {
-                let ty = x.ty;
-                let t = self.temp(ty);
-                self.note_temp(t, &x);
-                lets.push((t, x));
-                LBind::Ir(temp_ref(ty, t))
-            };
-            hoisted.push((p, bind));
-        }
-        let mut out = base;
-        for (p, a) in params.iter().zip(args) {
-            let b = if let Some((_, op)) = op_binds.iter().find(|(op_p, _)| op_p == p) {
-                LBind::Op(op.clone())
-            } else if let Some((_, bind)) = hoisted.iter().find(|(hp, _)| hp == p) {
-                bind.clone()
-            } else {
-                LBind::Thunk(a.clone(), env.clone())
-            };
-            out = out.bind(*p, b);
-        }
-        Ok((out, lets))
-    }
-
-    /// Whether local `l` can ever be evaluated in a shifted state context
-    /// (`'`, `UNCHANGED`, `ENABLED`, `\cdot` right-hand side, action brackets,
-    /// temporal operators, or inside an operator that shifts its parameter).
-    fn local_used_in_shifted_state(&self, body: &hir::Expr, l: LocalId) -> bool {
-        let mut seen = Vec::new();
-        self.local_shifted_in(body, l, false, &[], &mut seen)
-    }
-
-    /// Whether `e` mentions local `l` (as a value or higher-order operator
-    /// parameter) or any tainted `LET` definition closing over `l`.
-    fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
-        match &*e.kind {
-            H::Local(x) | H::OpArg(OpRef::Param(x)) => return *x == l,
-            H::OpArg(OpRef::Def(d)) => return taint.contains(&self.ip.redirect_def(*d)),
-            H::Apply { op, args } => {
-                let op_hit = match op {
-                    OpRef::Param(x) => *x == l,
-                    OpRef::Def(d) => taint.contains(&self.ip.redirect_def(*d)),
-                    OpRef::Const(_) | OpRef::Builtin(_) => false,
-                };
-                return op_hit || args.iter().any(|a| self.expr_mentions_tainted(a, l, taint));
-            }
-            H::Let { defs, body } => {
-                for &d in defs {
-                    let rd = self.ip.redirect_def(d);
-                    let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => self.expr_mentions_tainted(b, l, taint),
-                        DefKind::Fn { bounds, body: b } => {
-                            bounds.iter().any(|bnd| self.expr_mentions_tainted(&bnd.set, l, taint))
-                                || self.expr_mentions_tainted(b, l, taint)
-                        }
-                        DefKind::Pending => true,
-                    };
-                    if hit {
-                        return true;
-                    }
-                }
-                return self.expr_mentions_tainted(body, l, taint);
-            }
-            _ => {}
-        }
-        let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted(c, l, taint));
-        found
-    }
-
-    fn builtin_shifted_in(
-        &self,
-        op: B,
-        args: &[hir::Expr],
-        l: LocalId,
-        shifted: bool,
-        taint: &[hir::DefId],
-        seen: &mut Vec<(hir::DefId, usize)>,
-    ) -> bool {
-        match op {
-            B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo | B::WhilePlus => {
-                args.iter().any(|a| self.local_shifted_in(a, l, true, taint, seen))
-            }
-            B::Compose => {
-                args.first().is_some_and(|a| self.local_shifted_in(a, l, shifted, taint, seen))
-                    || args[1..].iter().any(|a| self.local_shifted_in(a, l, true, taint, seen))
-            }
-            _ => args.iter().any(|a| self.local_shifted_in(a, l, shifted, taint, seen)),
-        }
-    }
-
-    fn local_shifted_in(
-        &self,
-        e: &hir::Expr,
-        l: LocalId,
-        shifted: bool,
-        taint: &[hir::DefId],
-        seen: &mut Vec<(hir::DefId, usize)>,
-    ) -> bool {
-        match &*e.kind {
-            H::Local(x) | H::OpArg(OpRef::Param(x)) if *x == l => return shifted,
-            H::OpArg(OpRef::Def(d)) if taint.contains(&self.ip.redirect_def(*d)) => return shifted,
-            H::Builtin { op, args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
-            H::BoxAction { action, sub } | H::AngleAction { action, sub } => {
-                return self.local_shifted_in(action, l, shifted, taint, seen) || self.local_shifted_in(sub, l, true, taint, seen);
-            }
-            H::Fairness { action, sub, enabled, .. } => {
-                return self.local_shifted_in(action, l, true, taint, seen)
-                    || self.local_shifted_in(sub, l, true, taint, seen)
-                    || enabled.as_ref().is_some_and(|x| self.local_shifted_in(x, l, true, taint, seen));
-            }
-            H::TemporalQuant { body, .. } => return self.local_shifted_in(body, l, true, taint, seen),
-            H::Let { defs, body } => {
-                // Compute the transitive closure of LET definitions that mention
-                // `l` or an already-tainted LET definition so chained LETs,
-                // LET functions, and LETs forwarded to helpers stay tracked.
-                let mut next_taint = taint.to_vec();
-                loop {
-                    let before = next_taint.len();
-                    for &d in defs {
-                        let rd = self.ip.redirect_def(d);
-                        if next_taint.contains(&rd) {
-                            continue;
-                        }
-                        let mentions = match &self.ip.prog.defs[rd.idx()].kind {
-                            DefKind::Op(b) => self.expr_mentions_tainted(b, l, &next_taint),
-                            DefKind::Fn { bounds, body: b } => {
-                                bounds.iter().any(|bnd| self.expr_mentions_tainted(&bnd.set, l, &next_taint))
-                                    || self.expr_mentions_tainted(b, l, &next_taint)
-                            }
-                            DefKind::Pending => true,
-                        };
-                        if mentions {
-                            next_taint.push(rd);
-                        }
-                    }
-                    if next_taint.len() == before {
-                        break;
-                    }
-                }
-                for &d in defs {
-                    let rd = self.ip.redirect_def(d);
-                    match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => {
-                            if self.local_shifted_in(b, l, shifted, &next_taint, seen) {
-                                return true;
-                            }
-                        }
-                        DefKind::Fn { bounds, body: b } => {
-                            if bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, &next_taint, seen))
-                                || self.local_shifted_in(b, l, shifted, &next_taint, seen)
-                            {
-                                return true;
-                            }
-                        }
-                        DefKind::Pending => return true,
-                    }
-                }
-                return self.local_shifted_in(body, l, shifted, &next_taint, seen);
-            }
-            H::Apply { op: OpRef::Builtin(op), args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
-            H::Apply { op: OpRef::Def(d), args } => {
-                let rd = self.ip.redirect_def(*d);
-                if shifted && taint.contains(&rd) {
-                    return true;
-                }
-                let def = &self.ip.prog.defs[rd.idx()];
-                for (i, arg) in args.iter().enumerate() {
-                    if self.local_shifted_in(arg, l, shifted, taint, seen) {
-                        return true;
-                    }
-                    if !shifted && self.expr_mentions_tainted(arg, l, taint) {
-                        if def.builtin.is_some() || self.ip.has_def_value(rd) {
-                            continue;
-                        }
-                        let (DefKind::Op(dbody), Some(&param)) = (&def.kind, def.params.get(i)) else {
-                            return true;
-                        };
-                        if seen.contains(&(rd, i)) {
-                            return true;
-                        }
-                        seen.push((rd, i));
-                        let bad = self.local_shifted_in(dbody, param, false, &[], seen);
-                        seen.pop();
-                        if bad {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            H::Apply { op: OpRef::Param(x), args } => {
-                if shifted && *x == l {
-                    return true;
-                }
-                return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
-                });
-            }
-            H::Apply { op: OpRef::Const(_), args } => {
-                return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
-                });
-            }
-            _ => {}
-        }
-        let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.local_shifted_in(c, l, shifted, taint, seen));
-        found
-    }
-
-    /// The operator passed as argument `e`.
-    pub(super) fn op_arg(&self, e: &hir::Expr, env: &LEnv) -> LResult<LOp> {
-        match &*e.kind {
-            H::OpArg(OpRef::Param(l)) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Op(o)) => Ok(o),
-                _ => unsupported("operator parameter not bound to an operator"),
-            },
-            // A LET definition closes over the current lexical environment
-            // (matching `tlx_eval::Interp::op_val`).
-            H::OpArg(OpRef::Def(d)) if self.ip.prog.def_is_let(*d) => match &self.ip.prog.defs[d.idx()].kind {
-                DefKind::Op(body) => Ok(LOp::Lambda(self.ip.prog.defs[d.idx()].params.clone().into(), body.clone(), env.clone())),
-                _ => Ok(LOp::Ref(OpRef::Def(*d))),
-            },
-            H::OpArg(r) => Ok(LOp::Ref(*r)),
-            H::Lambda { params, body } => Ok(LOp::Lambda(params.clone().into(), body.clone(), env.clone())),
-            _ => unsupported("unexpected operator argument"),
-        }
-    }
-}
-
-/// Collect eligible parameter indices guaranteed to be evaluated as values at
-/// entry of action statement `e`, in exact left-to-right evaluation order before
-/// any branch, guard, short-circuit, assignment, or other fallible evaluation.
-fn walk_strict_stmt(e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) {
-    match &*e.kind {
-        H::And(es) if !es.is_empty() => walk_strict_stmt(&es[0], vars_defined, eligible, out),
-        H::If { cond, .. } => {
-            let _ = walk_strict_expr(cond, vars_defined, eligible, out);
-        }
-        H::Case { arms, .. } if !arms.is_empty() => {
-            let _ = walk_strict_expr(&arms[0].0, vars_defined, eligible, out);
-        }
-        H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(&args[0], vars_defined, eligible, out);
-        }
-        H::Builtin { op: B::Eq | B::In | B::SubsetEq, args } if args.len() == 2 => {
-            let primed_var = vars_defined
-                && matches!(&*args[0].kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
-            if primed_var {
-                let _ = walk_strict_expr(&args[1], vars_defined, eligible, out);
-            } else {
-                let _ = walk_strict_expr(e, vars_defined, eligible, out);
-            }
-        }
-        H::Quant { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(&bounds[0].set, vars_defined, eligible, out);
-        }
-        H::Builtin { op, .. } if op.is_strict_value_op() || matches!(op, B::Not | B::Neq) => {
-            let _ = walk_strict_expr(e, vars_defined, eligible, out);
-        }
-        _ => {}
-    }
-}
-
-/// Walk the strict left-to-right evaluation prefix of value expression `e`.
-/// Returns `true` only when `e` is guaranteed to finish without failing before
-/// subsequent sibling operands (or is itself an eligible parameter hoisted here
-/// in exact evaluation order).
-fn walk_strict_expr(e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) -> bool {
-    match &*e.kind {
-        H::Bool(_) => true,
-        H::Num(n) => i32::try_from(*n).is_ok(),
-        H::Var(_) => vars_defined,
-        H::Local(l) => {
-            if let Some(&(_, idx)) = eligible.iter().find(|(p, _)| p == l) {
-                if !out.contains(&idx) {
-                    out.push(idx);
-                }
-                true
-            } else {
-                false
-            }
-        }
-        H::And(es) | H::Or(es) if !es.is_empty() => {
-            let _ = walk_strict_expr(&es[0], vars_defined, eligible, out);
-            false
-        }
-        H::If { cond, .. } => {
-            let _ = walk_strict_expr(cond, vars_defined, eligible, out);
-            false
-        }
-        H::Case { arms, .. } if !arms.is_empty() => {
-            let _ = walk_strict_expr(&arms[0].0, vars_defined, eligible, out);
-            false
-        }
-        H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(&args[0], vars_defined, eligible, out);
-            false
-        }
-        H::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
-            for a in args {
-                if !walk_strict_expr(a, vars_defined, eligible, out) {
-                    return false;
-                }
-            }
-            false
-        }
-        H::Field { record, .. } => {
-            let _ = walk_strict_expr(record, vars_defined, eligible, out);
-            false
-        }
-        H::FnApp { func, args } => {
-            if walk_strict_expr(func, vars_defined, eligible, out) {
-                for a in args {
-                    if !walk_strict_expr(a, vars_defined, eligible, out) {
-                        return false;
-                    }
-                }
-            }
-            false
-        }
-        H::Tuple(es) | H::SetEnum(es) => {
-            for x in es {
-                if !walk_strict_expr(x, vars_defined, eligible, out) {
-                    return false;
-                }
-            }
-            false
-        }
-        H::Record(fs) => {
-            for (_, v) in fs {
-                if !walk_strict_expr(v, vars_defined, eligible, out) {
-                    return false;
-                }
-            }
-            false
-        }
-        H::Quant { bounds, .. } | H::SetMap { bounds, .. } | H::FnConstruct { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(&bounds[0].set, vars_defined, eligible, out);
-            false
-        }
-        H::SetFilter { bound, .. } => {
-            let _ = walk_strict_expr(&bound.set, vars_defined, eligible, out);
-            false
-        }
-        H::Choose { set: Some(set), .. } => {
-            let _ = walk_strict_expr(set, vars_defined, eligible, out);
-            false
-        }
-        _ => false,
     }
 }
 

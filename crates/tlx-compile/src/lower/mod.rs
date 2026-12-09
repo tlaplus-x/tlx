@@ -102,6 +102,9 @@ fn unsupported<T>(msg: impl Into<String>) -> LResult<T> {
 
 /// Maximum number of statement nodes per action (CPS duplication budget).
 const STMT_BUDGET: usize = 20_000;
+/// Cumulative lowering work budget per action pass (monotone: never rewound
+/// when speculative probes discard `stmts`).
+const WORK_BUDGET: usize = STMT_BUDGET * 8;
 const BUDGET_EXCEEDED: &str = "statement budget exceeded";
 /// Maximum operator inlining depth.
 const INLINE_DEPTH: usize = 64;
@@ -215,6 +218,15 @@ impl St {
     }
 }
 
+/// Active recursive call frame tracked by path counting (`count_stack`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountFrame {
+    /// A `RECURSIVE` operator expanded by `count::count_apply`.
+    Def(hir::DefId),
+    /// A lazily applied function body expanded by `count::count_fn_app`.
+    FnBody(usize),
+}
+
 pub struct Lowerer<'a> {
     ip: &'a Arc<Interp>,
     /// Layout of encoded states.
@@ -226,10 +238,14 @@ pub struct Lowerer<'a> {
     /// below outlive a frame.
     frame: Frame,
     /// Statement nodes lowered since the current entry point was entered,
-    /// against `STMT_BUDGET` (see `count`). Not frame-scoped: the body of a
-    /// compiled function lowered within the entry point counts against the
-    /// same budget (`calls::lower_fn_body`).
+    /// against `STMT_BUDGET` (see `count`). Rewound when a speculative probe
+    /// is discarded. Not frame-scoped: the body of a compiled function
+    /// lowered within the entry point counts against the same budget
+    /// (`calls::lower_fn_body`).
     stmts: usize,
+    /// Monotone cumulative lowering work since the current entry point was
+    /// entered, against `WORK_BUDGET`. Never rewound by speculative probes.
+    total_work: usize,
     /// Next `Repeat` id. Not frame-scoped: the C backend names the loop
     /// state of a `Stmt::Repeat` after the id (`cgen/stmt.rs`), so the
     /// numbering continues across frames instead of restarting with them.
@@ -250,10 +266,13 @@ pub struct Lowerer<'a> {
     /// Count the paths of non-assigning branching conjuncts instead of
     /// enumerating them (see `count`).
     count_branches: bool,
-    /// Bodies of lazily applied functions being counted (recursion depth).
-    /// Not frame-scoped: the counting pass pushes and pops inside one frame
-    /// (`count::count_apply`), so the stack is balanced either way.
-    count_stack: Vec<usize>,
+    /// Active recursive user-defined operators being expanded by `stmt::go_apply`
+    /// (recursion depth bound; balanced on every `Ok` and `Err` via `with_stmt_def`).
+    stmt_stack: Vec<hir::DefId>,
+    /// Active recursive operators and lazily applied function bodies being
+    /// counted by `count::{count_apply, count_fn_app}` (balanced on every `Ok`
+    /// and `Err` via `with_count_frame`).
+    count_stack: Vec<CountFrame>,
     /// Shape boxed regions (R3 folding, R9 widening and hoisting; see
     /// `regions`); tests turn it off.
     pub regions: bool,
@@ -292,12 +311,14 @@ impl<'a> Lowerer<'a> {
             typing: AnalyzedTyping::new(typing),
             frame: Frame::default(),
             stmts: 0,
+            total_work: 0,
             repeats: 0,
             strings: tlx_eval::strings::StringMakers::typed(ip),
             order_plans: Default::default(),
             const_cache: Default::default(),
             calls: Default::default(),
             count_branches: false,
+            stmt_stack: Vec::new(),
             count_stack: Vec::new(),
             regions: true,
             compatibility: false,
@@ -384,6 +405,8 @@ impl<'a> Lowerer<'a> {
 
     fn lower_stmt_fn(&mut self, name: Arc<str>, e: &hir::Expr, env: LEnv, init: bool) -> LResult<ActionFn> {
         self.stmts = 0;
+        self.total_work = 0;
+        debug_assert!(self.stmt_stack.is_empty() && self.count_stack.is_empty());
         self.in_frame(|this| {
             let st = St::new(this.nvars(), init, false);
             let mut body = this.go(e, &env, &Cont::default(), &st)?;
@@ -431,6 +454,7 @@ impl<'a> Lowerer<'a> {
         // Infallible operator lowering: the plain swap is the whole scope.
         let outer = self.frame.swap();
         self.stmts = 0;
+        self.total_work = 0;
         let st = St::new(self.nvars(), false, transition);
         self.mat = Some(Materialized::default());
         let body = self.bool_expr(e, &env, &st);
@@ -579,13 +603,35 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Count a statement node against the budget.
+    /// Count a statement or path-count node against the emitted-tree budget
+    /// (`STMT_BUDGET`, rewound when a speculative probe is discarded) and the
+    /// monotone cumulative lowering-work budget (`WORK_BUDGET`, never rewound).
     fn count(&mut self) -> LResult<()> {
         self.stmts += 1;
+        self.total_work += 1;
         if self.stmts > STMT_BUDGET {
             return unsupported(BUDGET_EXCEEDED);
         }
+        if self.total_work > WORK_BUDGET {
+            return unsupported(if self.count_branches { "action lowering work budget exceeded" } else { BUDGET_EXCEEDED });
+        }
         Ok(())
+    }
+
+    /// Run `f` with `d` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
+    fn with_stmt_def<T>(&mut self, d: hir::DefId, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
+        self.stmt_stack.push(d);
+        let r = f(self);
+        self.stmt_stack.pop();
+        r
+    }
+
+    /// Run `f` with `frame` pushed onto `count_stack`, popping on both `Ok` and `Err`.
+    fn with_count_frame<T>(&mut self, frame: CountFrame, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
+        self.count_stack.push(frame);
+        let r = f(self);
+        self.count_stack.pop();
+        r
     }
 
     /// Base environment for the body of definition `d`: a LET definition

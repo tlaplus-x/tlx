@@ -662,3 +662,607 @@ fn totality_extremum_choose_symmetric_with_let_cse_is_native() {
     assert_eq!(native.unsupported, 0, "{}", rep.render());
     assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
 }
+
+// ---------------------------------------------------------------------------
+// Recursive action-conjunct lowering, coinductive may_branch/may_assign,
+// LET-aware def-use counts, RECURSION_UNROLL bounds, and monotone work budget
+
+fn paranoid_backends() -> Vec<(&'static str, tlx_compile::settings::Settings)> {
+    use tlx_compile::settings::Settings;
+    let c_settings = Settings::from_lookup(|k| match k {
+        "TLX_JIT" => Some("0".into()),
+        "TLX_NATIVE_SYNC" | "TLX_PARANOID" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let ir_settings = Settings::from_lookup(|k| match k {
+        "TLX_NO_NATIVE" | "TLX_PARANOID" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    #[cfg(feature = "jit")]
+    {
+        let jit_settings = Settings::from_lookup(|k| match k {
+            "TLX_JIT" => Some("only".into()),
+            "TLX_PARANOID" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        vec![("ir-paranoid", ir_settings), ("c-paranoid", c_settings), ("jit-paranoid", jit_settings)]
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        vec![("ir-paranoid", ir_settings), ("c-paranoid", c_settings)]
+    }
+}
+
+/// Run `src`/`cfg` through `-interp` and every compiled backend (`ir-paranoid`,
+/// `c-paranoid`, `jit-paranoid`) with `TLX_PARANOID=1` and `-tlc` compatibility
+/// enabled so exact `distinct`, `generated`, and `depth` counts are checked.
+fn assert_all_backends_match_interp(name: &str, src: &str, cfg: &str, expect_all_lowered: bool) -> (u64, u64) {
+    use std::sync::Arc;
+    use tlx_compile::enc::EncModel;
+    use tlx_runtime::{explore, Options, Outcome};
+
+    let full_src = module(name, src);
+    let h = Harness::new(&full_src, cfg);
+    if expect_all_lowered {
+        let lowered = h.actions.iter().filter(|a| a.is_some()).count();
+        assert_eq!(lowered, h.actions.len(), "{name}: expected all actions lowered, notes: {:?}", h.notes);
+    }
+
+    let base = Arc::new(tlx_testkit::spec::load(&full_src, cfg));
+    base.ip.set_compatibility(true);
+    let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let interp = explore(&*base, &opts);
+    assert_eq!(interp.outcome, Outcome::Ok, "{name}: interp outcome={:?}", interp.outcome);
+
+    for (backend, settings) in paranoid_backends() {
+        let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
+        let rep = explore(&model, &opts);
+        assert_eq!(rep.outcome, Outcome::Ok, "{name} on {backend}: outcome={:?}", rep.outcome);
+        assert_eq!(rep.stats.distinct, interp.stats.distinct, "{name} distinct on {backend}");
+        assert_eq!(rep.stats.generated, interp.stats.generated, "{name} generated on {backend}");
+        assert_eq!(rep.stats.depth, interp.stats.depth, "{name} depth on {backend}");
+    }
+    (interp.stats.distinct, interp.stats.generated)
+}
+
+#[test]
+fn apa_fold_set_nested_let_and_perturbations_lower_and_match_all_backends() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Canonical 2-nested-LET ApaFoldSet before primed assignment (`tlx-003`).
+    let nested_const = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+L(acc, elem) == acc /\ elem > 0
+Init == x = 0
+Next == ApaFoldSet(L, TRUE, {1, 2}) /\ x' = x
+"#;
+    let (d, g) = assert_all_backends_match_interp("ApaFoldConst", nested_const, cfg, true);
+    assert_eq!((d, g), (1, 2));
+
+    // 2. Record-set fold returning FALSE -> TRUE before x' = x + 1.
+    let record_set = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+LRec(acc, elem) == acc \/ elem.f
+Init == x = 0
+Next == x < 2 /\ ApaFoldSet(LRec, FALSE, {[f |-> TRUE], [f |-> FALSE]}) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("ApaFoldRecSet", record_set, cfg, true);
+    assert_eq!((d, g), (3, 3));
+
+    // 3. Single multi-def LET perturbation + fold before vs. after assignment + 0..n-1 vs. 1..n.
+    let single_let_and_order = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE FoldSingle(_, _, _)
+FoldSingle(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+             T == S \ {w}
+         IN FoldSingle(Op, Op(v, w), T)
+AllNonNeg(acc, elem) == acc /\ elem >= 0
+AllPos(acc, elem) == acc /\ elem > 0
+Init == x = 0
+Next ==
+    /\ x < 3
+    /\ FoldSingle(AllNonNeg, TRUE, 0..9)
+    /\ x' = x + 1
+    /\ FoldSingle(AllPos, TRUE, 1..10)
+"#;
+    let (d, g) = assert_all_backends_match_interp("ApaFoldSingleLetOrder", single_let_and_order, cfg, true);
+    assert_eq!((d, g), (4, 4));
+
+    // 4. Dynamic state-variable set (both small and > RECURSION_UNROLL) + LET/LAMBDA helpers.
+    let dynamic_deep = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+L(acc, elem) == acc /\ elem >= 0
+Init == x = 0
+Next ==
+    /\ x < 8
+    /\ ApaFoldSet(L, TRUE, {x, x + 1})
+    /\ (LET Keep(a, e) == a /\ e <= 10 IN ApaFoldSet(Keep, TRUE, 1..x))
+    /\ ApaFoldSet(LAMBDA a, e : a /\ e >= 0, TRUE, 0..x)
+    /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("ApaFoldDynamicDeep", dynamic_deep, cfg, true);
+    assert_eq!((d, g), (9, 9));
+
+    // 5. Lazy argument error deferral (`defers_arg_errors`) preserved when shortcutting to `test`.
+    let defer_errors = r#"EXTENDS Integers
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+Skip(flag, err) == IF flag THEN TRUE ELSE err
+LDefer(acc, elem) == IF elem = 0 THEN TRUE ELSE acc
+Init == x = 0
+Next == x < 2 /\ Skip(x = 0, 1 \div x = 1) /\ ApaFoldSet(LDefer, 1 \div x = 1, {0}) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("ActionDeferErrors", defer_errors, cfg, true);
+    assert_eq!((d, g), (3, 3));
+}
+
+#[test]
+fn branching_recursive_action_guard_preserves_multiplicity_and_deep_fallback() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Genuinely branching recursive fold within `<= RECURSION_UNROLL` (constant and dynamic).
+    // For S of size k >= 1, OrOp(acc, e) == (acc /\ e > 0) \/ (e > 0) yields k + 1 paths:
+    //   k=0: 1, k=1: 2, k=2: 3, k=3: 4, k=4: 5 -> total transitions = 1+2+3+4+5 = 15, plus 1 init = 16 generated.
+    let branching_dynamic_shallow = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE OrFold(_, _, _)
+OrFold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN OrFold(Op, Op(v, w), T)
+OrOp(a, b) == (a /\ b > 0) \/ (b > 0)
+Init == x = 0
+Next == x < 5 /\ OrFold(OrOp, TRUE, 1..x) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("BranchingDynamicShallow", branching_dynamic_shallow, cfg, true);
+    assert_eq!((d, g), (6, 16));
+
+    // 2. Dynamic branching recursive fold exceeding `RECURSION_UNROLL` (x goes up to 8):
+    // states with x <= 6 run compiled; x = 7, 8 hit `Fail` and fall back per-(state, action).
+    // Total transitions = sum_{k=0..7} (k + 1) = 36, plus 1 init = 37 generated.
+    let branching_dynamic_deep = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE OrFold(_, _, _)
+OrFold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN OrFold(Op, Op(v, w), T)
+OrOp(a, b) == (a /\ b > 0) \/ (b > 0)
+Init == x = 0
+Next == x < 8 /\ OrFold(OrOp, TRUE, 1..x) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("BranchingDynamicDeep", branching_dynamic_deep, cfg, true);
+    assert_eq!((d, g), (9, 37));
+
+    // 3. Constant-driven branching recursive fold > RECURSION_UNROLL (size 10 <= CONST_RECURSION_UNROLL):
+    // 11 paths per step for x = 0, 1 -> 22 transitions + 1 init = 23 generated.
+    let branching_const_deep = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE OrFold(_, _, _)
+OrFold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN OrFold(Op, Op(v, w), T)
+OrOp(a, b) == (a /\ b > 0) \/ (b > 0)
+Init == x = 0
+Next == x < 2 /\ OrFold(OrOp, TRUE, 1..10) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("BranchingConstDeep", branching_const_deep, cfg, true);
+    assert_eq!((d, g), (3, 23));
+
+    // 4. Operator-switching recursion: starts with PureOp, switches to OrOp on recursive step.
+    // Coinductive `may_branch` must detect the changed operator argument and preserve exact multiplicity.
+    let op_switching = r#"EXTENDS Naturals
+VARIABLE x
+PureOp(a, b) == a /\ b > 0
+OrOp(a, b) == (a /\ b > 0) \/ (b > 0)
+RECURSIVE SwitchRec(_, _, _)
+SwitchRec(Op(_, _), v, n) ==
+    IF n = 0 THEN v
+    ELSE SwitchRec(OrOp, Op(v, n), n - 1)
+Init == x = 0
+Next == x < 2 /\ SwitchRec(PureOp, TRUE, 3) /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("OpSwitchingBranch", op_switching, cfg, true);
+    // n=3: PureOp(TRUE, 3) -> 1 path; n=2: OrOp(..., 2) -> 2; n=1: OrOp(..., 1) -> 3 paths per step.
+    assert_eq!((d, g), (3, 7));
+
+    // 5. Higher-order recursive fold whose operator argument assigns `x'`:
+    // Coinductive `may_assign` must detect the assignment and NOT shortcut to `self.test`.
+    let assigning_fold = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+AssignOp(acc, elem) == acc /\ x' = elem
+Init == x = 0
+Next == ApaFoldSet(AssignOp, TRUE, {1})
+"#;
+    let (d, g) = assert_all_backends_match_interp("AssigningFold", assigning_fold, cfg, true);
+    assert_eq!((d, g), (2, 3));
+
+    // 6. Level-polymorphic non-action-level helper forwarding primed assignments (`Both(x' = 1, y' = 2)`):
+    // `may_assign` must inspect value arguments even when `!ip.is_action_level(Both)`.
+    let assigning_value_arg = r#"EXTENDS Naturals
+VARIABLES x, y
+Both(a, b) == a /\ b
+Init == x = 0 /\ y = 0
+Next == x < 2 /\ Both(x' = x + 1, y' = x)
+"#;
+    let (d, g) = assert_all_backends_match_interp("AssigningValueArg", assigning_value_arg, cfg, true);
+    assert_eq!((d, g), (3, 3));
+
+    // 7. Multi-use branching 0-ary LET in statement position (`let_temps` caches `b`,
+    // yet statement enumeration expands `b` and must preserve 2*2 = 4 paths per step).
+    let cached_branching_let = r#"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next ==
+    /\ x < 2
+    /\ LET b == (x = 0 \/ x = 0)
+       IN b /\ b
+    /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("CachedBranchingLet", cached_branching_let, cfg, true);
+    assert_eq!((d, g), (2, 5));
+}
+
+#[test]
+fn indirect_and_recursive_action_assignments_lower_natively_without_error_fallback() {
+    use tlx_compile::ir::Stmt;
+
+    fn stmt_flags(s: &Stmt) -> (bool, bool) {
+        match s {
+            Stmt::Assign { body, .. } => {
+                let (_, err) = stmt_flags(body);
+                (true, err)
+            }
+            Stmt::Error(_) => (false, true),
+            Stmt::Guard { then, .. } | Stmt::ForEach { body: then, .. } | Stmt::Let { body: then, .. } => stmt_flags(then),
+            Stmt::If { then, els, .. } => {
+                let (a1, e1) = stmt_flags(then);
+                let (a2, e2) = stmt_flags(els);
+                (a1 || a2, e1 || e2)
+            }
+            Stmt::Branches(bs) => bs.iter().fold((false, false), |(a, e), b| {
+                let (a2, e2) = stmt_flags(b);
+                (a || a2, e || e2)
+            }),
+            Stmt::Repeat { body, rest, .. } => {
+                let (a1, e1) = stmt_flags(body);
+                let (a2, e2) = stmt_flags(rest);
+                (a1 || a2, e1 || e2)
+            }
+            Stmt::Compose { first, second, paths, .. } => {
+                let (a1, e1) = stmt_flags(first);
+                let (a2, e2) = stmt_flags(second);
+                paths.iter().fold((a1 || a2, e1 || e2), |(a, e), p| {
+                    let (a3, e3) = stmt_flags(&p.rest);
+                    (a || a3, e || e3)
+                })
+            }
+            Stmt::Then { first, paths } => {
+                let (a1, e1) = stmt_flags(first);
+                paths.iter().fold((a1, e1), |(a, e), p| {
+                    let (a2, e2) = stmt_flags(&p.rest);
+                    (a || a2, e || e2)
+                })
+            }
+            Stmt::Emit | Stmt::Stop | Stmt::Count(_) => (false, false),
+        }
+    }
+
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            "AssignLhsHelper",
+            r#"EXTENDS Naturals
+VARIABLE x
+Assign(lhs, rhs) == lhs = rhs
+Init == x = 0
+Next == x < 2 /\ Assign(x', x + 1)
+"#,
+            (3, 3),
+        ),
+        (
+            "WrapLetAssign",
+            r#"EXTENDS Naturals
+VARIABLE x
+Wrap(p) == LET Inner == p IN Inner
+Init == x = 0
+Next == x < 2 /\ Wrap(x' = x + 1)
+"#,
+            (3, 3),
+        ),
+        (
+            "RecAssignTarget",
+            r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE RecAssign(_, _, _)
+RecAssign(n, lhs, rhs) ==
+    IF n = 0 THEN lhs = rhs
+    ELSE RecAssign(n - 1, x', 1)
+Init == x = 0
+Next == x = 0 /\ RecAssign(1, 1, 1)
+"#,
+            (2, 2),
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let h = Harness::new(&module(name, src), cfg);
+        let action = h.actions[0].as_ref().unwrap_or_else(|| panic!("{name}: action not lowered: {:?}", h.notes));
+        let (has_assign, has_error) = stmt_flags(&action.body);
+        assert!(has_assign && !has_error, "{name}: expected native Stmt::Assign without Stmt::Error, got:\n{}", h.dump("Next"));
+        let counts = assert_all_backends_match_interp(name, src, cfg, true);
+        assert_eq!(counts, expected, "{name}");
+    }
+}
+
+#[test]
+fn deferred_error_args_not_hoisted_before_guards_across_multi_use_loops_and_calls() {
+    use tlx_compile::ir::{Expr, ExprKind, IntOp, Stmt};
+
+    fn expr_has_div(e: &Expr) -> bool {
+        if matches!(&*e.kind, ExprKind::IntBin(IntOp::DivFloor, _, _)) {
+            return true;
+        }
+        let mut found = false;
+        e.for_each_child(&mut |c| found |= expr_has_div(c));
+        found
+    }
+
+    fn expr_has_eager_div_binding(e: &Expr) -> bool {
+        match &*e.kind {
+            ExprKind::Let { value, body, .. } => expr_has_div(value) || expr_has_eager_div_binding(body),
+            ExprKind::Call { args, .. } => args.iter().any(expr_has_div),
+            _ => {
+                let mut found = false;
+                e.for_each_child(&mut |c| found |= expr_has_eager_div_binding(c));
+                found
+            }
+        }
+    }
+
+    fn stmt_has_eager_div_binding(s: &Stmt) -> bool {
+        let mut found = false;
+        s.for_each_expr_deep(&mut |e| found |= expr_has_eager_div_binding(e));
+        found
+    }
+
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            "DeferMultiUse",
+            r#"EXTENDS Integers
+VARIABLE x
+Guard(flag, val) == IF flag THEN TRUE ELSE (val = 1 /\ val = 1)
+Init == x = 0
+Next == x < 2 /\ Guard(x = 0, 1 \div x) /\ x' = x + 1
+"#,
+            (3, 3),
+        ),
+        (
+            "DeferRepeatedQuant",
+            r#"EXTENDS Integers
+VARIABLE x
+Guard2(flag, val) == IF flag THEN TRUE ELSE (\A y \in {1, 2} : y <= val)
+Init == x = 0
+Next == x < 2 /\ Guard2(x = 0, 2 \div x) /\ x' = x + 1
+"#,
+            (3, 3),
+        ),
+        (
+            "DeferRecursiveCallee",
+            r#"EXTENDS Integers
+VARIABLE x
+RECURSIVE RecGuard(_, _)
+RecGuard(n, val) == IF n = 0 THEN TRUE ELSE (val = 1 /\ RecGuard(n - 1, val))
+Init == x = 0
+Next == x < 2 /\ RecGuard(x, 1 \div x) /\ x' = x + 1
+"#,
+            (3, 3),
+        ),
+        (
+            "DeferApaFoldMultiUse",
+            r#"EXTENDS Integers
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+LDefer2(acc, elem) == IF elem = 0 THEN TRUE ELSE (acc /\ acc)
+Init == x = 0
+Next == x < 2 /\ ApaFoldSet(LDefer2, 1 \div x = 1, {0}) /\ x' = x + 1
+"#,
+            (3, 3),
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let h = Harness::new(&module(name, src), cfg);
+        let action = h.actions[0].as_ref().unwrap_or_else(|| panic!("{name}: action not lowered: {:?}", h.notes));
+        assert!(
+            !stmt_has_eager_div_binding(&action.body),
+            "{name}: deferred `1 \\div x` was eagerly hoisted into Let/Call before guard:\n{}",
+            h.dump("Next")
+        );
+        // Direct IR/native differential check (no EncModel error fallback): zero faults on x = 0.
+        let rep = h.run_reachable(20);
+        rep.assert_ok(name);
+        let (exec, native) = rep.totals();
+        assert_eq!(exec.both_fail + native.both_fail, 0, "{name}: unexpected runtime fault\n{}", rep.render());
+        assert_eq!(exec.wrong + native.wrong, 0, "{name}: tier disagreed\n{}", rep.render());
+
+        let counts = assert_all_backends_match_interp(name, src, cfg, true);
+        assert_eq!(counts, expected, "{name}");
+    }
+}
+
+#[test]
+fn recursive_self_calls_inside_let_do_not_blow_up() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // Both self-calls inside LET definitions (`RecTwoLet`), and split 1-in-LET + 1-in-body (`RecSplitLet`),
+    // plus linear recursion with 1 self-call inside a LET (`RecLinearLet`).
+    let src = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE RecTwoLet(_)
+RecTwoLet(n) ==
+    IF n <= 1 THEN 1
+    ELSE LET a == RecTwoLet(n - 1)
+             b == RecTwoLet(n - 2)
+         IN a + b
+RECURSIVE RecSplitLet(_)
+RecSplitLet(n) ==
+    IF n <= 1 THEN 1
+    ELSE LET a == RecSplitLet(n - 1)
+         IN a + RecSplitLet(n - 2)
+RECURSIVE RecLinearLet(_)
+RecLinearLet(n) ==
+    IF n = 0 THEN 0
+    ELSE LET r == RecLinearLet(n - 1)
+         IN r + 1
+Init == x = 0
+Next ==
+    /\ x < 5
+    /\ RecTwoLet(x + 2) = RecSplitLet(x + 2)
+    /\ RecLinearLet(x) = x
+    /\ x' = x + 1
+"#;
+    let (d, g) = assert_all_backends_match_interp("RecSelfCallsInLet", src, cfg, true);
+    assert_eq!((d, g), (6, 6));
+}
+
+#[test]
+fn adversarial_branching_recursive_work_budget_terminates_cleanly() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // Exponentially branching binary recursion in statement position before an assignment:
+    // must terminate quickly under `RECURSION_UNROLL` + `WORK_BUDGET` and match `-interp`.
+    let src = r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE OrTree(_)
+OrTree(n) ==
+    IF n = 0 THEN TRUE
+    ELSE OrTree(n - 1) \/ OrTree(n - 1)
+Init == x = 0
+Next == x < 3 /\ OrTree(x + 2) /\ x' = x + 1
+"#;
+    // x=0: 2^2=4, x=1: 2^3=8, x=2: 2^4=16 -> 28 transitions + 1 init = 29 generated.
+    let (d, g) = assert_all_backends_match_interp("AdversarialOrTree", src, cfg, false);
+    assert_eq!((d, g), (4, 29));
+}
+
+#[test]
+fn recursive_short_circuit_and_out_of_order_strict_outline_natively() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Multi-arg RECURSIVE op with short-circuit base case (`S = {} \/ d = 0`):
+    // self-call passes `d - 1` (in-progress `Call`) and outer call passes bounded `r - 1`.
+    let reach_src = r#"EXTENDS Integers
+VARIABLES s, r
+RECURSIVE Reach(_, _)
+Reach(S, d) ==
+    IF S = {} \/ d = 0 THEN {}
+    ELSE LET nxt == {y \in 1..4 : \E v \in S : y = v + 1}
+         IN nxt \cup Reach(nxt, d - 1)
+Init == s = {1} /\ r = 2
+Next ==
+    /\ r < 4
+    /\ s' = s \cup Reach(s, r - 1)
+    /\ r' = r + 1
+"#;
+    let h = Harness::new(&module("ReachShortCircuit", reach_src), cfg);
+    assert!(h.not_native().is_empty(), "ReachShortCircuit not native: {:?} (notes: {:?})", h.not_native(), h.notes);
+    assert!(h.node_kinds().contains("Call"), "ReachShortCircuit should emit Call, got {:?}", h.node_kinds());
+    let rep = h.run_reachable(20);
+    rep.assert_ok("ReachShortCircuit");
+    let (d, g) = assert_all_backends_match_interp("ReachShortCircuit", reach_src, cfg, true);
+    assert_eq!((d, g), (3, 3));
+
+    // 2. Out-of-order strict prefix (`cur` checked before `seq`, `target` non-strict):
+    // outlines natively when `target` is total (`x + 1`), and defers lazily when `target` can fail (`1 \div x`).
+    let total_src = r#"EXTENDS Integers, Sequences
+VARIABLES seq, x
+RECURSIVE FirstMatch(_, _, _)
+FirstMatch(s, target, cur) ==
+    IF cur > Len(s) THEN cur
+    ELSE IF s[cur] = target THEN cur
+    ELSE FirstMatch(s, target, cur + 1)
+Init == seq \in {<<1, 2>>, <<1, 2, 3>>} /\ x = 0
+Next ==
+    /\ x < 2
+    /\ seq' = seq
+    /\ x' = IF FirstMatch(Tail(seq), x + 1, 1) > 0 THEN x + 1 ELSE x
+"#;
+    let h2 = Harness::new(&module("OutOfOrderStrictTotal", total_src), cfg);
+    assert!(
+        h2.not_native().is_empty(),
+        "OutOfOrderStrictTotal not native: {:?} (notes: {:?}, layout: {:?})\n{}",
+        h2.not_native(),
+        h2.notes,
+        h2.layout.vars,
+        h2.dump("Next")
+    );
+    assert!(h2.node_kinds().contains("Call"), "OutOfOrderStrictTotal should emit Call, got {:?}", h2.node_kinds());
+    let rep2 = h2.run_reachable(20);
+    rep2.assert_ok("OutOfOrderStrictTotal");
+
+    let defer_src = r#"EXTENDS Integers, Sequences
+VARIABLES x
+RECURSIVE FirstMatch(_, _, _)
+FirstMatch(s, target, cur) ==
+    IF cur > Len(s) THEN cur
+    ELSE IF s[cur] = target THEN cur
+    ELSE FirstMatch(s, target, cur + 1)
+Init == x = 0
+Next ==
+    /\ x < 2
+    /\ FirstMatch(IF x = 0 THEN <<>> ELSE <<1>>, 1 \div x, 1) >= 1
+    /\ x' = x + 1
+"#;
+    let h3 = Harness::new(&module("OutOfOrderStrictDefer", defer_src), cfg);
+    let rep3 = h3.run_reachable(20);
+    rep3.assert_ok("OutOfOrderStrictDefer");
+    let (e3, n3) = rep3.totals();
+    assert_eq!(e3.both_fail + n3.both_fail, 0, "unexpected fault on deferred arg:\n{}", rep3.render());
+    let (d3, g3) = assert_all_backends_match_interp("OutOfOrderStrictDefer", defer_src, cfg, true);
+    assert_eq!((d3, g3), (3, 3));
+}
