@@ -41,6 +41,63 @@ struct TEdge {
     label: u32,
 }
 
+/// One directed transition of a simulated behavior graph, keyed by interned
+/// state/action bit patterns.
+#[derive(Clone, Copy)]
+struct TraceTrans {
+    to_node: u32,
+    src_pat: u32,
+    step_pat: u32,
+    dest_pat: u32,
+    to_conc: u32,
+    label: u32,
+}
+
+/// Outgoing trace transitions per graph node in trace discovery order,
+/// deduplicated by `(to_node, src_pat, step_pat, dest_pat)`.
+fn trace_adj(trace: &[TraceState], s0_pat: u32, pats: &mut Pats) -> Vec<Vec<TraceTrans>> {
+    let max_node = trace.iter().map(|s| s.node).max().unwrap_or(0) as usize;
+    let mut adj: Vec<Vec<TraceTrans>> = vec![Vec::new(); max_node + 1];
+    let push = |adj: &mut [Vec<TraceTrans>], from: u32, tr: TraceTrans| {
+        let list = &mut adj[from as usize];
+        if !list
+            .iter()
+            .any(|e| e.to_node == tr.to_node && e.src_pat == tr.src_pat && e.step_pat == tr.step_pat && e.dest_pat == tr.dest_pat)
+        {
+            list.push(tr);
+        }
+    };
+    let s0 = &trace[0];
+    let mut prev_pat = s0_pat;
+    push(
+        &mut adj,
+        s0.node,
+        TraceTrans {
+            to_node: s0.node,
+            src_pat: s0_pat,
+            step_pat: pats.id(&s0.stutter),
+            dest_pat: s0_pat,
+            to_conc: s0.conc,
+            label: STUTTER,
+        },
+    );
+    for (i, s) in trace.iter().enumerate().skip(1) {
+        let s_pat = pats.id(&s.bits);
+        push(
+            &mut adj,
+            s.node,
+            TraceTrans { to_node: s.node, src_pat: s_pat, step_pat: pats.id(&s.stutter), dest_pat: s_pat, to_conc: s.conc, label: STUTTER },
+        );
+        push(
+            &mut adj,
+            trace[i - 1].node,
+            TraceTrans { to_node: s.node, src_pat: prev_pat, step_pat: pats.id(&s.step), dest_pat: s_pat, to_conc: s.conc, label: s.label },
+        );
+        prev_pat = s_pat;
+    }
+    adj
+}
+
 /// A frame of the (iterative) expansion of a product node.
 struct Frame<'e> {
     v: u32,
@@ -178,91 +235,52 @@ impl TProduct {
         out
     }
 
-    /// The product of one behavior (TLC's simulation mode:
-    /// `LiveCheck1.constructBEGraph`).
+    /// The complete reachable product of one simulated behavior with `self.aut`.
     pub(super) fn build_trace(&mut self, trace: &[TraceState], pats: &mut Pats) {
-        let p = self;
-        p.trace = true;
-        let (aut, tableau) = (Arc::clone(&p.aut), p.tableau);
-        let s0 = &trace[0];
-        if !tableau {
-            let mut src = p.node(s0.node, 0).0;
-            p.bits[src as usize] = pats.id(&s0.bits);
-            p.init.push((src, s0.conc));
-            p.edge(src, src, &s0.bits, &s0.stutter, s0.conc, STUTTER, pats);
-            for (i, s) in trace.iter().enumerate().skip(1) {
-                let prev = &trace[i - 1].bits;
-                let (dest, fresh) = p.node(s.node, 0);
-                if fresh {
-                    p.bits[dest as usize] = pats.id(&s.bits);
-                    p.edge(dest, dest, &s.bits, &s.stutter, s.conc, STUTTER, pats);
-                    p.edge(src, dest, prev, &s.step, s.conc, s.label, pats);
-                } else if !p.pending[src as usize].iter().any(|(e, _)| e.to == dest) {
-                    p.edge(src, dest, prev, &s.step, s.conc, s.label, pats);
-                }
-                src = dest;
-            }
+        if trace.is_empty() {
             return;
         }
-        let mut srcs = Vec::new();
+        self.trace = true;
+        let aut = Arc::clone(&self.aut);
+        let s0 = &trace[0];
+        let s0_pat = pats.id(&s0.bits);
+        let mut queue = VecDeque::new();
         for &q in &aut.init {
             if lits_hold(&aut.states[q as usize].state_lits, &s0.bits) {
-                let v = p.node(s0.node, q).0;
-                p.bits[v as usize] = pats.id(&s0.bits);
-                p.init.push((v, s0.conc));
-                srcs.push(v);
-            }
-        }
-        for &v in &srcs {
-            for &q1 in &aut.states[p.aq[v as usize] as usize].succ {
-                if let Some(w) = p.find(s0.node, q1) {
-                    p.edge(v, w, &s0.bits, &s0.stutter, s0.conc, STUTTER, pats);
+                let (v, fresh) = self.node(s0.node, q);
+                if fresh {
+                    self.bits[v as usize] = s0_pat;
+                    self.init.push((v, s0.conc));
+                    queue.push_back(v);
                 }
             }
         }
-        for (i, s) in trace.iter().enumerate().skip(1) {
-            let mut dests = Vec::new();
-            for &v in &srcs {
-                p.trace_step(v, s, &trace[i - 1].bits, &s.step, s.label, &mut dests, pats);
-            }
-            let mut j = 0;
-            while j < dests.len() {
-                p.trace_step(dests[j], s, &s.bits, &s.stutter, STUTTER, &mut dests, pats);
-                j += 1;
-            }
-            srcs = dests;
+        if queue.is_empty() {
+            return;
         }
-    }
-
-    /// Edges from `v` to the nodes of state `s` (by step `step` from a state
-    /// with bits `src`), creating consistent new ones (added to `dests`).
-    #[allow(clippy::too_many_arguments)]
-    fn trace_step(&mut self, v: u32, s: &TraceState, src: &Bits, step: &Bits, label: u32, dests: &mut Vec<u32>, pats: &mut Pats) {
-        let aut = Arc::clone(&self.aut);
-        for &q1 in &aut.states[self.aq[v as usize] as usize].succ {
-            match self.find(s.node, q1) {
-                None => {
-                    if lits_hold(&aut.states[q1 as usize].state_lits, &s.bits) {
-                        let w = self.node(s.node, q1).0;
-                        self.bits[w as usize] = pats.id(&s.bits);
-                        self.edge(v, w, src, step, s.conc, label, pats);
-                        dests.push(w);
+        let adj = trace_adj(trace, s0_pat, pats);
+        while let Some(v) = queue.pop_front() {
+            let g = self.gnode[v as usize];
+            let a = &aut.states[self.aq[v as usize] as usize];
+            for tr in &adj[g as usize] {
+                if !lits_hold(&a.action_lits, &pats.pats[tr.step_pat as usize]) {
+                    continue;
+                }
+                for &q1 in &a.succ {
+                    if !lits_hold(&aut.states[q1 as usize].state_lits, &pats.pats[tr.dest_pat as usize]) {
+                        continue;
                     }
-                }
-                Some(w) => {
+                    let (w, fresh) = self.node(tr.to_node, q1);
+                    if fresh {
+                        self.bits[w as usize] = tr.dest_pat;
+                        queue.push_back(w);
+                    }
                     if !self.pending[v as usize].iter().any(|(e, _)| e.to == w) {
-                        self.edge(v, w, src, step, s.conc, label, pats);
+                        self.pending[v as usize].push((TEdge { to: w, step: tr.step_pat, idx: tr.to_conc, label: tr.label }, tr.src_pat));
                     }
                 }
             }
         }
-    }
-
-    /// An edge of the product of a trace.
-    #[allow(clippy::too_many_arguments)]
-    fn edge(&mut self, v: u32, w: u32, src: &Bits, step: &Bits, idx: u32, label: u32, pats: &mut Pats) {
-        let (src, step) = (pats.id(src), pats.id(step));
-        self.pending[v as usize].push((TEdge { to: w, step, idx, label }, src));
     }
 
     /// The product node `(g, q)`, if any.

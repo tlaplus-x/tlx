@@ -291,3 +291,152 @@ fn parts_on_threads_agree() {
     eprintln!("{cases} cases, {violations} violations, {parted} with several parts");
     assert!(parted > cases / 10 && violations > cases / 10);
 }
+
+/// `check_trace` on a simulated behavior (without VIEW/SYMMETRY) agrees on
+/// verdict with `check_lasso` and brute-force lasso enumeration on the induced
+/// behavior graph, and every returned counterexample is a valid fair violating
+/// lasso whose concrete state indices match the trace.
+#[test]
+fn trace_product_agrees_with_lasso_and_brute_force() {
+    use tlx_live::{check_trace, Conc, Lasso, TraceState};
+    const STUTTER: u32 = u32::MAX;
+    let mut r = Rng::new(0x7c3e_81a9_5d4b_2f01);
+    let cases = if cfg!(miri) { 40 } else { 5000 };
+    let (mut violations, mut with_revisit, mut with_branch_after_revisit) = (0, 0, 0);
+    for case in 0..cases {
+        let mut g = random_graph(&mut r);
+        // Add extra non-stuttering edges on multi-state graphs so random walks
+        // frequently revisit earlier states and branch afterward (`A -> B -> A -> C`).
+        let n = g.edges.len() as u32;
+        if n > 1 {
+            for (s, es) in g.edges.iter_mut().enumerate() {
+                for _ in 0..=r.below(2) {
+                    let mut t = r.below(u64::from(n - 1)) as u32;
+                    if t >= s as u32 {
+                        t += 1;
+                    }
+                    es.push((t, Bits::from_u64(r.below(1 << ACTION_ATOMS))));
+                }
+            }
+        }
+        // Without VIEW/SYMMETRY, action predicates depend only on `(s, t)`:
+        // keep one edge per target (index 0 stays the stuttering self-loop).
+        for es in &mut g.edges {
+            let mut seen = Vec::new();
+            es.retain(|(t, _)| {
+                let new = !seen.contains(t);
+                seen.push(*t);
+                new
+            });
+        }
+        let prop = random_formula(&mut r, 3);
+        let fair = random_fairness(&mut r);
+
+        let target_len = 1 + r.below(12) as usize;
+        let mut node_map: Vec<Option<u32>> = vec![None; g.edges.len()];
+        let mut cur = g.init[0];
+        let mut cur_u = 0u32;
+        node_map[cur as usize] = Some(0);
+        let mut g_trace = Graph {
+            init: vec![0],
+            state_bits: vec![g.state_bits[cur as usize].clone()],
+            edges: vec![vec![(0, g.edges[cur as usize][0].1.clone())]],
+        };
+        let mut trace = vec![TraceState {
+            node: 0,
+            conc: 0,
+            bits: g.state_bits[cur as usize].clone(),
+            stutter: g.edges[cur as usize][0].1.clone(),
+            step: Bits::new(),
+            label: STUTTER,
+        }];
+        let mut revisited = false;
+        let mut branched_after_revisit = false;
+        for pos in 1..target_len {
+            let non_stut = &g.edges[cur as usize][1..];
+            if non_stut.is_empty() {
+                break;
+            }
+            let revisit_idxs: Vec<usize> = non_stut.iter().enumerate().filter_map(|(i, (t, _))| node_map[*t as usize].map(|_| i)).collect();
+            let choice = if !revisit_idxs.is_empty() && r.chance(1, 2) {
+                revisit_idxs[r.below(revisit_idxs.len() as u64) as usize]
+            } else {
+                r.below(non_stut.len() as u64) as usize
+            };
+            let (next_orig, step_bits) = &non_stut[choice];
+            let next_u = match node_map[*next_orig as usize] {
+                Some(u) => {
+                    revisited = true;
+                    u
+                }
+                None => {
+                    if revisited {
+                        branched_after_revisit = true;
+                    }
+                    let u = g_trace.state_bits.len() as u32;
+                    node_map[*next_orig as usize] = Some(u);
+                    g_trace.state_bits.push(g.state_bits[*next_orig as usize].clone());
+                    g_trace.edges.push(vec![(u, g.edges[*next_orig as usize][0].1.clone())]);
+                    u
+                }
+            };
+            let edge_idx = match g_trace.edges[cur_u as usize].iter().position(|(t, _)| *t == next_u) {
+                Some(i) => i as u32,
+                None => {
+                    let i = g_trace.edges[cur_u as usize].len() as u32;
+                    g_trace.edges[cur_u as usize].push((next_u, step_bits.clone()));
+                    i
+                }
+            };
+            trace.push(TraceState {
+                node: next_u,
+                conc: pos as u32,
+                bits: g.state_bits[*next_orig as usize].clone(),
+                stutter: g.edges[*next_orig as usize][0].1.clone(),
+                step: step_bits.clone(),
+                label: edge_idx,
+            });
+            cur = *next_orig;
+            cur_u = next_u;
+        }
+        with_revisit += usize::from(revisited);
+        with_branch_after_revisit += usize::from(branched_after_revisit);
+
+        let want = check_lasso(&g_trace, &prop, &fair);
+        let got = check_trace(&trace, &prop, &fair);
+        match (&want, &got) {
+            (Ok(()), None) => {
+                if !cfg!(miri) {
+                    if let Some(l) = brute_force(&g_trace, &prop, &fair, 7) {
+                        panic!("case {case}: missed violation {l:?}\ntrace={trace:?}\ng_trace={g_trace:?}\n{prop:?}\n{fair:?}");
+                    }
+                }
+            }
+            (Err(_), Some(cl)) => {
+                violations += 1;
+                let map_step = |s: &tlx_live::CStep| -> (u32, u32) {
+                    let Conc::State(idx) = s.conc else {
+                        panic!("case {case}: expected Conc::State, got {:?}", s.conc);
+                    };
+                    let ts = trace.get(idx as usize).unwrap_or_else(|| panic!("case {case}: out-of-range conc {idx}"));
+                    assert_eq!(ts.node, s.node, "case {case}: concrete state {idx} has node {}, expected {}", ts.node, s.node);
+                    let edge = if s.label == STUTTER { 0 } else { s.label };
+                    (s.node, edge)
+                };
+                let mapped = Lasso { prefix: cl.prefix.iter().map(map_step).collect(), cycle: cl.cycle.iter().map(map_step).collect() };
+                if let Some(e) = lasso_error(&g_trace, &prop, &fair, &mapped) {
+                    panic!(
+                        "case {case}: invalid trace counterexample {cl:?} -> {mapped:?}: {e}\ntrace={trace:?}\ng_trace={g_trace:?}\n{prop:?}\n{fair:?}"
+                    );
+                }
+            }
+            _ => panic!("case {case}: check_lasso {want:?}, check_trace {got:?}\ntrace={trace:?}\ng_trace={g_trace:?}\n{prop:?}\n{fair:?}"),
+        }
+    }
+    eprintln!("{cases} cases, {violations} violations, {with_revisit} revisits, {with_branch_after_revisit} branch-after-revisit");
+    assert!(violations > cases / 10 && violations < cases * 9 / 10);
+    assert!(with_revisit > cases / 4);
+    if !cfg!(miri) {
+        assert!(with_branch_after_revisit > cases / 20);
+    }
+}

@@ -1,13 +1,15 @@
-//! Simulation liveness regressions for non-tableau temporal properties
-//! (`LiveCheck1.constructBEGraph`; docs/compat.md D-37).
+//! Simulation liveness regressions (`LiveCheck1.constructBEGraph`;
+//! docs/compat.md D-37).
 //!
-//! Each new behavior-graph node in simulation without a tableau must evaluate
-//! its state predicates on its own state rather than the predecessor state, so:
-//! - a behavior that settles stuttering in a state where `<>[]P` holds passes,
-//! - a behavior that settles stuttering in a `~P` state reports `<>[]P`
-//!   violated by name, and
-//! - without fairness, `<>[]P` is violated by stuttering at the initial `~P`
-//!   state (named), not spuriously at a terminal `P` state.
+//! Covers both non-tableau and tableau product construction in simulation:
+//! - each new behavior-graph node evaluates its state predicates on its own
+//!   state rather than the predecessor state (`<>[]P` settling and fairness),
+//! - state revisits preserve subsequent trace transitions and attach earlier
+//!   outgoing edges to newly spawned cyclic product nodes,
+//! - tableau action literals are enforced in both violating and satisfying
+//!   directions, and
+//! - transitions to existing product nodes under `VIEW` still check tableau
+//!   consistency (`tests/specs/VL6`).
 
 use std::path::Path;
 
@@ -137,5 +139,144 @@ fn sim_without_fairness_violates_at_initial_stuttering_state() {
         assert!(out.contains("State 1: <Init") && out.contains("x = 0"), "LZS2 [{mode_name}] missing initial state:\n{out}");
         assert!(out.contains("State 2: Stuttering"), "LZS2 [{mode_name}] should stutter at State 1:\n{out}");
         assert!(!out.contains("x = 1"), "LZS2 [{mode_name}] must not report terminal x = 1:\n{out}");
+    }
+}
+
+#[test]
+fn sim_revisit_then_violate_reports_named_violation() {
+    // Revisit state x = 0 via 0 -> k -> 0 (k \in 1..5) before transitioning
+    // 0 -> 6. Check `~<>(x = 6)` plus syntactic perturbations `(x = 6) ~> (x = 7)`
+    // and reversed inequality `[](6 <= x => <>(x > 6))` across -simulate,
+    // -generate, and BFS.
+    let tla = "\
+---- MODULE RevisitViolate ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+FromZero == x = 0 /\\ x' \\in 1..6
+Return == x \\in 1..5 /\\ x' = 0
+Stay == x = 6 /\\ UNCHANGED x
+Next == FromZero \\/ Return \\/ Stay
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+NeverSix == ~<>(x = 6)
+LeadsBad == (x = 6) ~> (x = 7)
+RevIneq == [](6 <= x => <>(x > 6))
+====
+";
+    let variants: &[&[&str]] = &[
+        &["-workers", "1", "-simulate", "num=20", "-depth", "30", "-seed", "1"],
+        &["-workers", "1", "-generate", "num=20", "-depth", "30", "-seed", "1"],
+        &["-workers", "1"],
+    ];
+    for prop in ["NeverSix", "LeadsBad", "RevIneq"] {
+        let cfg = format!("SPECIFICATION Spec\nPROPERTY {prop}\n");
+        let dir = write_spec("RevisitViolate", tla, &cfg);
+        for (mode_name, mode_args, env) in MODES {
+            for variant in variants {
+                let mut args: Vec<&str> = mode_args.to_vec();
+                args.extend_from_slice(variant);
+                let (code, out) = run(&dir, "RevisitViolate", &args, env);
+                assert_eq!(code, 13, "RevisitViolate {prop} [{mode_name}] {variant:?} expected exit 13:\n{out}");
+                assert!(
+                    out.contains(&format!("Error: Temporal property {prop} was violated.")),
+                    "RevisitViolate {prop} [{mode_name}] {variant:?} missing property name:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sim_cyclic_revisit_with_new_particle_reports_named_violation() {
+    // At -depth 2, the trace is 0 -> 1 -> 0. The tableau spawns the stay
+    // particle at x = 1 and advances it to (x = 0, q_stay) at the final state;
+    // the product must still attach the earlier 0 -> 1 step to find the fair
+    // violating cycle 0 <-> 1.
+    let tla = "\
+---- MODULE PingPong ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](x = 1 => <>(x = 3))
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = write_spec("PingPong", tla, cfg);
+    for (mode_name, mode_args, env) in MODES {
+        let mut args: Vec<&str> = mode_args.to_vec();
+        args.extend_from_slice(&["-workers", "1", "-simulate", "num=3", "-depth", "2", "-seed", "1"]);
+        let (code, out) = run(&dir, "PingPong", &args, env);
+        assert_eq!(code, 13, "PingPong [{mode_name}] expected exit 13:\n{out}");
+        assert!(out.contains("Error: Temporal property Prop was violated."), "PingPong [{mode_name}] missing Prop:\n{out}");
+        assert!(out.contains("Back to state"), "PingPong [{mode_name}] expected cyclic trace:\n{out}");
+    }
+}
+
+#[test]
+fn sim_tableau_action_literal_checked_in_both_directions() {
+    // Violating case: reaches x = 1 and takes Bump (non-Step) under
+    // `[](x = 1 => <><<Step>>_x)`.
+    let bad_tla = "\
+---- MODULE ActionBad ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\\ y = 0
+Step == x = 0 /\\ x' = 1 /\\ UNCHANGED y
+Bump == x = 1 /\\ y < 2 /\\ y' = y + 1 /\\ UNCHANGED x
+Done == x = 1 /\\ y = 2 /\\ UNCHANGED vars
+Next == Step \\/ Bump \\/ Done
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)
+Prop == [](x = 1 => <><<Step>>_x)
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let bad_dir = write_spec("ActionBad", bad_tla, cfg);
+    // Satisfying control: `Back` always changes `x` from 1 to 0, and `Never`
+    // never fires; ignoring tableau `action_lits` would falsely violate both.
+    let ok_tla = "\
+---- MODULE ActionOk ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Go == x = 0 /\\ x' = 1
+Back == x = 1 /\\ x' = 0
+Never == x = 2 /\\ x' = 3
+Next == Go \\/ Back
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](x = 1 => <><<Back>>_x) /\\ ~<><<Never>>_x
+====
+";
+    let ok_dir = write_spec("ActionOk", ok_tla, cfg);
+    let variants: &[&[&str]] = &[&["-workers", "1", "-simulate", "num=3", "-depth", "10", "-seed", "1"], &["-workers", "1"]];
+    for (mode_name, mode_args, env) in MODES {
+        for variant in variants {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(variant);
+            let (code, out) = run(&bad_dir, "ActionBad", &args, env);
+            assert_eq!(code, 13, "ActionBad [{mode_name}] {variant:?} expected exit 13:\n{out}");
+            assert!(
+                out.contains("Error: Temporal property Prop was violated."),
+                "ActionBad [{mode_name}] {variant:?} missing Prop:\n{out}"
+            );
+            let (code, out) = run(&ok_dir, "ActionOk", &args, env);
+            assert_eq!(code, 0, "ActionOk [{mode_name}] {variant:?} expected exit 0:\n{out}");
+        }
+    }
+}
+
+#[test]
+fn sim_view_tableau_consistency_vl6_passes() {
+    // Under VIEW V == x, (1,0) -> (0,1) maps to existing node V = 0 while
+    // satisfying y = 1; checking tableau state_lits on the destination state
+    // prevents pinned TLC's false violation of <>(y = 1) (docs/compat.md D-37).
+    let specs = tlx_testkit::cli::tests_specs();
+    for (mode_name, mode_args, env) in MODES {
+        let mut args: Vec<&str> = mode_args.to_vec();
+        args.extend_from_slice(&["-workers", "1", "-simulate", "num=3", "-depth", "10", "-seed", "1"]);
+        let (code, out) = run(&specs, "VL6", &args, env);
+        assert_eq!(code, 0, "VL6 [{mode_name}] expected exit 0:\n{out}");
     }
 }
