@@ -286,7 +286,7 @@ mod formula;
 mod product;
 mod tableau;
 
-pub use formula::{check_size, tableau_initial_checks, tableau_state_atoms};
+pub use formula::{check_size, referenced_atoms, tableau_initial_checks, tableau_state_atoms};
 use formula::{has_pem_free_accepting_sink, solutions, Pem, Solution};
 use product::{Pats, TProduct};
 use tableau::particle_tableau;
