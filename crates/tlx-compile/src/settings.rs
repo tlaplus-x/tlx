@@ -126,6 +126,9 @@ pub enum InjectKind {
     /// fallback layout): report a layout miss for a compiled action run or
     /// the liveness state atoms of a state.
     Miss,
+    /// Corrupt a reported safety counterexample or liveness lasso right
+    /// before `TLX_PARANOID` witness verification.
+    Witness,
 }
 
 impl Inject {
@@ -139,6 +142,7 @@ impl Inject {
             "init" => InjectKind::Init,
             "inv" => InjectKind::Inv,
             "miss" => InjectKind::Miss,
+            "witness" => InjectKind::Witness,
             _ => return None,
         };
         Some(Inject { kind, after: n.parse().ok()? })
@@ -260,6 +264,8 @@ mod tests {
         assert_eq!(parse(&[("TLX_MAX_RESTARTS", "2")]).unwrap().max_restarts, Some(2));
         assert!(parse(&[("TLX_MAX_RESTARTS", "x")]).is_err());
         assert_eq!(s.inject, Some(Inject { kind: InjectKind::Drop, after: 7 }));
+        assert_eq!(parse(&[("TLX_INJECT_MISMATCH", "witness")]).unwrap().inject, Some(Inject { kind: InjectKind::Witness, after: 0 }));
+        assert_eq!(parse(&[("TLX_INJECT_MISMATCH", "witness:2")]).unwrap().inject, Some(Inject { kind: InjectKind::Witness, after: 2 }));
         let s = parse(&[("TLX_MEMO_SLOTS", "1000")]).unwrap();
         assert!(!s.memo_stats);
         assert_eq!(s.memo_slots, 1024);

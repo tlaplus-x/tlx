@@ -242,6 +242,34 @@ pub fn eval_lasso<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
     eval_at(prop, states, steps, cycle, 0)
 }
 
+/// Whether every fairness constraint in `fairness` holds on the lasso whose
+/// position `i` has state-atom bits `states[i]` and whose outgoing step has
+/// action-atom bits `steps[i]`, with `cycle..` forming the cycle.
+///
+/// Weak fairness (`strong = false`) holds iff the action is taken on some
+/// cycle step or is not enabled on every cycle state. Strong fairness
+/// (`strong = true`) holds iff the action is taken on some cycle step or is
+/// never enabled on the cycle.
+pub fn eval_fairness<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
+    fairness: &[Fairness],
+    states: &[B1],
+    steps: &[B2],
+    cycle: usize,
+) -> bool {
+    assert!(cycle < states.len() && states.len() == steps.len(), "a lasso with a cycle");
+    let cyc_states = &states[cycle..];
+    let cyc_steps = &steps[cycle..];
+    fairness.iter().all(|f| {
+        let taken = cyc_steps.iter().any(|b| b.borrow().get(f.taken));
+        let enabled = if f.strong {
+            cyc_states.iter().any(|b| b.borrow().get(f.enabled))
+        } else {
+            cyc_states.iter().all(|b| b.borrow().get(f.enabled))
+        };
+        taken || !enabled
+    })
+}
+
 fn eval_at<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
     f: &Ltl,
     states: &[B1],
@@ -267,7 +295,7 @@ fn eval_at<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{eval_lasso, Bits, Ltl, Offsets};
+    use super::{eval_fairness, eval_lasso, Bits, Fairness, Ltl, Offsets};
 
     #[test]
     fn lasso_evaluation() {
@@ -284,6 +312,42 @@ mod tests {
         assert!(ev(&Ltl::Always(Box::new(Ltl::Eventually(Box::new(Ltl::Not(Box::new(Ltl::Action(0)))))))));
         // A stuttering lasso: the cycle is the last state alone.
         assert!(eval_lasso(&Ltl::Eventually(Box::new(Ltl::Always(s(1)))), &states, &[Bits::new(), Bits::new(), Bits::new()], 2));
+    }
+
+    #[test]
+    fn fairness_evaluation_wf_and_sf() {
+        let wf = [Fairness { strong: false, enabled: 0, taken: 0 }];
+        let sf = [Fairness { strong: true, enabled: 0, taken: 0 }];
+
+        // Prefix enabled & taken does not affect cycle fairness.
+        // Cycle: enabled at pos 1, disabled at pos 2, never taken on cycle.
+        let states = [Bits::from_indices([0]), Bits::from_indices([0]), Bits::new()];
+        let steps = [Bits::from_indices([0]), Bits::new(), Bits::new()];
+        assert!(eval_fairness(&wf, &states, &steps, 1), "WF holds when disabled on part of cycle");
+        assert!(!eval_fairness(&sf, &states, &steps, 1), "SF fails when enabled on part of cycle and never taken");
+
+        // Cycle: enabled at every cycle state, never taken -> both WF and SF fail.
+        let always_en = [Bits::new(), Bits::from_indices([0]), Bits::from_indices([0])];
+        assert!(!eval_fairness(&wf, &always_en, &steps, 1));
+        assert!(!eval_fairness(&sf, &always_en, &steps, 1));
+
+        // Cycle: enabled at every cycle state, taken on closing edge -> both hold.
+        let taken_close = [Bits::new(), Bits::new(), Bits::from_indices([0])];
+        assert!(eval_fairness(&wf, &always_en, &taken_close, 1));
+        assert!(eval_fairness(&sf, &always_en, &taken_close, 1));
+
+        // Cycle: never enabled on cycle, never taken -> both hold.
+        let never_en = [Bits::from_indices([0]), Bits::new(), Bits::new()];
+        assert!(eval_fairness(&wf, &never_en, &steps, 1));
+        assert!(eval_fairness(&sf, &never_en, &steps, 1));
+
+        // Multiple fairness constraints: conjunction must hold.
+        let both = [Fairness { strong: false, enabled: 0, taken: 0 }, Fairness { strong: true, enabled: 1, taken: 1 }];
+        let states_multi = [Bits::new(), Bits::from_indices([0, 1]), Bits::from_indices([0])];
+        let steps_only_first = [Bits::new(), Bits::from_indices([0]), Bits::new()];
+        assert!(!eval_fairness(&both, &states_multi, &steps_only_first, 1));
+        let steps_both = [Bits::new(), Bits::from_indices([0]), Bits::from_indices([1])];
+        assert!(eval_fairness(&both, &states_multi, &steps_both, 1));
     }
 
     #[test]

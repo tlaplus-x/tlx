@@ -261,7 +261,8 @@ fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (Strin
         out::format(out::code::TLC_COUNTER_EXAMPLE, out::Class::Error, "The following behavior constitutes a counter-example:\n");
     let label = |a: u32| if a == STUTTER { "Stuttering".to_string() } else { view.label(Some(a)) };
     let action = |a: Option<u32>| a.filter(|&a| a != STUTTER);
-    let mut states = Vec::with_capacity(l.states.len());
+    let capture = crate::dump_trace::capture_lasso();
+    let mut states = if capture { Vec::with_capacity(l.states.len()) } else { Vec::new() };
     for (k, (s, into)) in l.states.iter().enumerate() {
         let lab = match into {
             None => view.label(None),
@@ -270,7 +271,7 @@ fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (Strin
         let prev = k.checked_sub(1).and_then(|p| l.states.get(p)).map(|(s, _)| s);
         let next = &l.states[l.next(k)].0;
         text += &view.step(k, &lab, s, prev, Some(next), action(*into));
-        if crate::dump_trace::requested() {
+        if capture {
             states.push(((view.values)(s), action(*into)));
         }
     }

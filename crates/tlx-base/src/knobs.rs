@@ -158,7 +158,7 @@ pub static KNOBS: &[Knob] = &[
         .what("auto, on or off")
         .blank_unset(),
     // ---- developer: the compiled tier
-    flag("TLX_PARANOID", D, COMPILE, "-compile: cross-check every compiled result against the interpreter, fail at the first difference (implies TLX_NATIVE_SYNC)"),
+    flag("TLX_PARANOID", D, COMPILE, "verify every reported safety/liveness counterexample witness from first principles (both -interp and -compile), and under -compile cross-check every compiled result against the interpreter, failing at the first difference (implies TLX_NATIVE_SYNC)"),
     flag("TLX_NO_NATIVE", D, COMPILE, "-compile: run lowered IR only, no generated C"),
     flag("TLX_NATIVE_SYNC", D, COMPILE, "-compile: build the native code before exploring"),
     Knob::new("TLX_JIT", Kind::Choice { values: &["tier", "1", "only", "0", "off"], fold: false }, D, COMPILE, "-compile: native code tiers: tier (default: the Cranelift JIT, replaced by the C -O2 library built in the background), 1 (JIT only), 0 (C only)")
@@ -196,9 +196,9 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_JIT_VERIFY", D, COMPILE, "JIT: turn the Cranelift IR verifier on (slower compiles)"),
     flag("TLX_JIT_DISASM", D, COMPILE, "JIT: print the machine code of every JIT function to stderr"),
     flag("TLX_CC_SANITIZE", D, "tlx-native", "-compile: build the C code with sanitizers (debug build)"),
-    text("TLX_INJECT_MISMATCH", T, COMPILE, "", "testing: corrupt one compiled result (drop, dup, stale, init, inv, miss) to test TLX_PARANOID")
+    text("TLX_INJECT_MISMATCH", T, COMPILE, "", "testing: corrupt one compiled result (drop, dup, stale, init, inv, miss) or counterexample witness (witness) to test TLX_PARANOID")
         .meta("KIND[:N]")
-        .what("drop|dup|stale|init|inv|miss, optionally followed by :N"),
+        .what("drop|dup|stale|init|inv|miss|witness, optionally followed by :N"),
     Knob::new("TLX_BAILOUT_DEBUG", Kind::Num { default: 0, min: 0 }, D, COMPILE, "-compile: report the first N errors of the IR executor")
         .what("a number of errors")
         .meta("N")
