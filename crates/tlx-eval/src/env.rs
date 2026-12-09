@@ -33,6 +33,10 @@ impl Env {
 /// last; a single binding is a frame of one.
 struct Frame<S: ?Sized> {
     next: Env,
+    /// True if any binding in this frame or an enclosing frame holds a
+    /// poisoned deferred-error thunk (or a closure/name reaching one). Allows
+    /// normal error-free calls to skip poisoned-arg scanning in O(1).
+    has_poisoned_thunk: bool,
     slots: S,
 }
 
@@ -199,15 +203,102 @@ impl Binding {
             _ => None,
         }
     }
+
+    /// Whether this binding directly holds a poisoned deferred-error thunk or
+    /// captures an environment that does.
+    #[inline]
+    pub(crate) fn has_poisoned_thunk(&self) -> bool {
+        match self {
+            Binding::Thunk(t) => t.is_poisoned(),
+            Binding::Name(_, env) | Binding::Op(OpVal::Lambda { env, .. }) => env.has_poisoned_thunk(),
+            _ => false,
+        }
+    }
+}
+
+/// Strict (`!keep_lazy`) memo cell attached to a [`Thunk`].
+///
+/// Caches the first unprimed, unshifted strict evaluation (`Ok(v)` or
+/// non-depth `Err(e)`). A cached `Ok(v)` serves both strict and `keep_lazy`
+/// reads; a cached `Err(e)` is strictly for `!keep_lazy` reads so a partial
+/// `LazyFcn` (e.g. `[x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]]`) still
+/// succeeds when read under `keep_lazy = true`.
+///
+/// `poisoned` marks a pre-deferred thunk whose expression references a
+/// poisoned local before it is evaluated; it stays poisoned while unevaluated
+/// so nested folds defer in O(1) without re-forcing, and clears automatically
+/// if evaluation later resolves to `Ok(_)`.
+#[derive(Default)]
+pub struct ThunkMemo {
+    cell: std::sync::OnceLock<crate::error::EResult<Value>>,
+    poisoned: bool,
+}
+
+impl ThunkMemo {
+    /// An empty, non-poisoned strict memo cell.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A strict memo cell pre-populated with a non-depth evaluation error.
+    pub fn from_err(err: crate::error::EvalError) -> Self {
+        Self { cell: std::sync::OnceLock::from(Err(err)), poisoned: true }
+    }
+
+    /// An empty strict memo cell marked poisoned because its expression
+    /// mentions an already-poisoned local.
+    pub fn poisoned_pending() -> Self {
+        Self { cell: std::sync::OnceLock::new(), poisoned: true }
+    }
+
+    /// The cached strict evaluation outcome, if already populated.
+    #[inline]
+    pub fn get(&self) -> Option<&crate::error::EResult<Value>> {
+        self.cell.get()
+    }
+
+    /// Populate the cell if empty and return a reference to the stored result.
+    #[inline]
+    pub fn get_or_init(&self, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
+        self.cell.get_or_init(f)
+    }
+
+    /// Whether this cell already holds `Err(_)` or was pre-deferred on a
+    /// poisoned local and has not yet resolved to `Ok(_)`.
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        match self.cell.get() {
+            Some(Ok(_)) => false,
+            Some(Err(_)) => true,
+            None => self.poisoned,
+        }
+    }
 }
 
 pub struct Thunk {
     pub expr: Expr,
     pub env: Env,
-    /// Some: the argument has one value per context (deterministic, not
-    /// action-level), so its first unprimed evaluation is kept here (the
-    /// compiled tier's interpreter fallbacks; TLC's LazyValue caching).
-    pub memo: Option<std::sync::OnceLock<Value>>,
+    /// Some: the argument has one strict (`!keep_lazy`) outcome per unprimed,
+    /// unshifted context (deterministic, effect-free, not action-level), so
+    /// its first unprimed strict evaluation (`Ok(v)` or non-depth `Err(e)`)
+    /// is kept here (the compiled tier's interpreter fallbacks, deferred-error
+    /// call-by-name bindings, and TLC's LazyValue caching).
+    pub memo: Option<ThunkMemo>,
+}
+
+impl Thunk {
+    /// Whether this thunk holds a cached strict error or was pre-deferred
+    /// because it references a poisoned local (and has not resolved to `Ok`).
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.memo.as_ref().is_some_and(ThunkMemo::is_poisoned)
+    }
+
+    /// Whether this thunk already holds a cached strict evaluation error.
+    #[inline]
+    pub fn has_strict_err(&self) -> bool {
+        self.memo.as_ref().and_then(ThunkMemo::get).is_some_and(Result::is_err)
+    }
 }
 
 #[derive(Clone)]
@@ -222,14 +313,31 @@ impl std::fmt::Debug for Env {
     }
 }
 
+impl Frame<[Slot]> {
+    #[inline]
+    fn refresh_has_poisoned_thunk(&mut self) {
+        if self.has_poisoned_thunk && !self.next.has_poisoned_thunk() {
+            self.has_poisoned_thunk = self.slots.iter().any(|s| s.binding.has_poisoned_thunk());
+        }
+    }
+}
+
 impl Env {
+    /// Whether any binding reachable in this environment holds a poisoned
+    /// deferred-error thunk (or a closure/name reaching one).
+    #[inline]
+    pub(crate) fn has_poisoned_thunk(&self) -> bool {
+        self.0.as_ref().is_some_and(|f| f.has_poisoned_thunk)
+    }
+
     pub fn bind(&self, id: LocalId, binding: Binding) -> Env {
         self.clone().frame([Slot { id, binding }])
     }
 
     fn frame<const N: usize>(self, slots: [Slot; N]) -> Env {
         debug_assert!((1..N).all(|i| slots[..i].iter().all(|s| s.id != slots[i].id)), "a frame binds a local twice");
-        Env(Some(Arc::new(Frame { next: self, slots })))
+        let has_poisoned_thunk = self.has_poisoned_thunk() || slots.iter().any(|s| s.binding.has_poisoned_thunk());
+        Env(Some(Arc::new(Frame { next: self, has_poisoned_thunk, slots })))
     }
 
     /// `self` extended with `entries`, whose ids are distinct (parameters,
@@ -281,24 +389,27 @@ impl Env {
     /// `bind_all` made for a multi-variable binder in place, if nothing else
     /// refers to this environment; otherwise give `v` back.
     pub(crate) fn rebind_slot(&mut self, i: usize, v: Value) -> Result<(), Value> {
-        match self.0.as_mut().and_then(Arc::get_mut).and_then(|f| f.slots.get_mut(i)) {
-            Some(slot) => {
-                slot.binding = Binding::Val(v);
+        match self.0.as_mut().and_then(Arc::get_mut) {
+            Some(f) if i < f.slots.len() => {
+                f.slots[i].binding = Binding::Val(v);
+                f.refresh_has_poisoned_thunk();
                 Ok(())
             }
-            None => Err(v),
+            _ => Err(v),
         }
     }
 
     /// Bind the innermost local to `v` instead, in place, if nothing else
     /// refers to this environment; otherwise give `v` back.
     pub(crate) fn rebind_head(&mut self, v: Value) -> Result<(), Value> {
-        match self.0.as_mut().and_then(Arc::get_mut).and_then(|f| f.slots.last_mut()) {
-            Some(slot) => {
-                slot.binding = Binding::Val(v);
+        match self.0.as_mut().and_then(Arc::get_mut) {
+            Some(f) if !f.slots.is_empty() => {
+                let last = f.slots.len() - 1;
+                f.slots[last].binding = Binding::Val(v);
+                f.refresh_has_poisoned_thunk();
                 Ok(())
             }
-            None => Err(v),
+            _ => Err(v),
         }
     }
 

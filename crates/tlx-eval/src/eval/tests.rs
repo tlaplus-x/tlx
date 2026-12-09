@@ -80,18 +80,28 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     assert!(thunk.memo.as_ref().unwrap().get().is_none());
     let local = Expr::new(ExprKind::Local(param), Span::default());
     assert_eq!(ip.eval(&local, &bound, &cx).unwrap(), Value::Int(42));
-    assert_eq!(thunk.memo.as_ref().and_then(|m| m.get()), Some(&Value::Int(42)));
+    assert_eq!(thunk.memo.as_ref().and_then(|m| m.get()).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
     let primed = Ctx { s1: Some(&next), primed: true, ..cx };
     assert_eq!(ip.eval(&local, &bound, &primed).unwrap(), Value::Int(43));
 }
 
 #[test]
-fn deferred_argument_errors_are_owned_and_not_memoized() {
+fn deferred_argument_errors_are_owned_and_memoized_strictly() {
     let (ip, param, _) = interpreter();
     let args = vec![Expr::new(ExprKind::Local(LocalId(0)), Span::default())];
     let bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE, Env::default(), false, true).unwrap();
     let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("owned thunk") };
-    assert!(thunk.memo.is_none());
+    assert!(thunk.is_poisoned(), "deterministic strict deferred error must be poisoned");
+    assert!(thunk.has_strict_err(), "deterministic strict deferred error must populate ThunkMemo");
+    assert!(bound.has_poisoned_thunk(), "frame must record poisoned thunk flag");
+
+    // Primed, shifted, and keep_lazy contexts must NOT attach a strict error memo.
+    for cx in [Ctx::NONE.primed(), Ctx::NONE.with_shifted(true), Ctx::NONE.lazy(true)] {
+        let non_strict = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true).unwrap();
+        let Some(Binding::Thunk(t)) = non_strict.lookup(param) else { panic!("owned thunk") };
+        assert!(t.memo.is_none(), "non-strict/primed/shifted deferred error must stay unmemoized");
+    }
+
     drop(args);
     let local = Expr::new(ExprKind::Local(param), Span::default());
     assert!(ip.eval(&local, &bound, &Ctx::NONE).is_err());
