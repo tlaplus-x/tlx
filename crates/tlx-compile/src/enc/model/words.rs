@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::ffi::c_int;
 use std::ops::{Deref, DerefMut, Range};
 
-use tlx_native::native::{FlatResult, NextAllResult};
+use tlx_native::native::{DedupBuffers, DedupFlatResult, DedupNextAllResult, FlatResult, NextAllResult};
 
 /// Maximum number of `u64` words stored inline inside [`StateWords`] without
 /// heap allocation (256 bits).
@@ -181,19 +181,35 @@ impl From<Vec<u64>> for StateWords {
 /// `u64` words each). Tracking `count` explicitly preserves exact multiplicity
 /// even for 0-word states (`stride == 0`). For fused multi-action batches
 /// (`tlx_next_all`), `runs` holds run-length `(action_id, end_state_idx)` spans.
+/// When in-kernel `FpSet` duplicate pre-filtering is active, `fps` stores the
+/// precomputed state fingerprint of each kept candidate, `filtered_before`
+/// stores how many duplicate successors were dropped immediately before each
+/// kept candidate, and `trailing_filtered` stores duplicates dropped after the
+/// last kept candidate.
 pub(super) struct StateBatch {
     words: Vec<u64>,
     runs: Vec<(u32, usize)>,
+    fps: Vec<u64>,
+    filtered_before: Vec<u64>,
+    trailing_filtered: u64,
     stride: usize,
     count: usize,
 }
 
 impl StateBatch {
     #[inline]
-    pub(super) fn new(stride: usize, mut words: Vec<u64>, mut runs: Vec<(u32, usize)>) -> Self {
+    pub(super) fn new(
+        stride: usize,
+        mut words: Vec<u64>,
+        mut runs: Vec<(u32, usize)>,
+        mut fps: Vec<u64>,
+        mut filtered_before: Vec<u64>,
+    ) -> Self {
         words.clear();
         runs.clear();
-        Self { words, runs, stride, count: 0 }
+        fps.clear();
+        filtered_before.clear();
+        Self { words, runs, fps, filtered_before, trailing_filtered: 0, stride, count: 0 }
     }
 
     #[inline]
@@ -217,10 +233,52 @@ impl StateBatch {
     }
 
     #[inline]
+    pub(super) fn has_dedup(&self) -> bool {
+        !self.fps.is_empty() || self.trailing_filtered > 0
+    }
+
+    #[inline]
+    pub(super) fn fp(&self, idx: usize) -> Option<u64> {
+        self.fps.get(idx).copied()
+    }
+
+    #[inline]
+    pub(super) fn filtered_before(&self, idx: usize) -> u64 {
+        self.filtered_before.get(idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn trailing_filtered(&self) -> u64 {
+        self.trailing_filtered
+    }
+
+    #[inline]
+    pub(super) fn total_filtered(&self) -> u64 {
+        self.filtered_before.iter().copied().sum::<u64>() + self.trailing_filtered
+    }
+
+    #[inline]
     pub(super) fn clear(&mut self) {
         self.words.clear();
         self.runs.clear();
+        self.fps.clear();
+        self.filtered_before.clear();
+        self.trailing_filtered = 0;
         self.count = 0;
+    }
+
+    #[inline]
+    pub(super) fn push_dedup(&mut self, w: &[u64], fp: u64, filtered_before: u64) {
+        debug_assert_eq!(w.len(), self.stride);
+        self.words.extend_from_slice(w);
+        self.fps.push(fp);
+        self.filtered_before.push(filtered_before);
+        self.count += 1;
+    }
+
+    #[inline]
+    pub(super) fn add_trailing_filtered(&mut self, n: u64) {
+        self.trailing_filtered += n;
     }
 
     #[inline]
@@ -327,6 +385,41 @@ impl StateBatch {
         res
     }
 
+    /// Run a pre-filtered single-action native emitter (`next_dedup` /
+    /// `next_mixed_dedup`), maintaining the `count`, `fps`, `filtered_before`,
+    /// and `trailing_filtered` invariants.
+    #[inline]
+    pub(super) fn extend_from_dedup(&mut self, f: impl FnOnce(DedupBuffers<'_>) -> DedupFlatResult) -> c_int {
+        let before_words = self.words.len();
+        let before_fps = self.fps.len();
+        let res = f(DedupBuffers { words: &mut self.words, fps: &mut self.fps, filtered_before: &mut self.filtered_before });
+        debug_assert_eq!(self.words.len() - before_words, res.states * self.stride);
+        debug_assert_eq!(self.fps.len() - before_fps, res.states);
+        debug_assert_eq!(self.filtered_before.len() - before_fps, res.states);
+        self.count += res.states;
+        self.trailing_filtered += res.trailing_filtered;
+        res.rc
+    }
+
+    /// Run a pre-filtered fused multi-action native emitter (`next_all_dedup_bounded`).
+    #[inline]
+    pub(super) fn extend_from_dedup_tagged(
+        &mut self,
+        f: impl FnOnce(DedupBuffers<'_>, &mut Vec<(u32, usize)>) -> DedupNextAllResult,
+    ) -> DedupNextAllResult {
+        let before_words = self.words.len();
+        let before_fps = self.fps.len();
+        let res =
+            f(DedupBuffers { words: &mut self.words, fps: &mut self.fps, filtered_before: &mut self.filtered_before }, &mut self.runs);
+        debug_assert_eq!(self.words.len() - before_words, res.states * self.stride);
+        debug_assert_eq!(self.fps.len() - before_fps, res.states);
+        debug_assert_eq!(self.filtered_before.len() - before_fps, res.states);
+        self.count += res.states;
+        self.trailing_filtered += res.trailing_filtered;
+        debug_assert_eq!(self.runs.last().map_or(0, |&(_, end)| end), self.count);
+        res
+    }
+
     #[inline]
     pub(super) fn iter(&self) -> StateBatchIter<'_> {
         self.iter_range(0..self.count)
@@ -345,8 +438,8 @@ impl StateBatch {
     }
 
     #[inline]
-    pub(super) fn into_buffers(self) -> (Vec<u64>, Vec<(u32, usize)>) {
-        (self.words, self.runs)
+    pub(super) fn into_buffers(self) -> PooledBatch {
+        (self.words, self.runs, self.fps, self.filtered_before)
     }
 }
 
@@ -378,7 +471,7 @@ impl<'a> Iterator for StateBatchIter<'a> {
 
 impl ExactSizeIterator for StateBatchIter<'_> {}
 
-type PooledBatch = (Vec<u64>, Vec<(u32, usize)>);
+type PooledBatch = (Vec<u64>, Vec<(u32, usize)>, Vec<u64>, Vec<u64>);
 
 thread_local! {
     /// Per-worker pool of reusable flat `u64` transition buffers (`BatchLease`).
@@ -389,24 +482,29 @@ thread_local! {
 /// capacities are within [`MAX_RETAINED_WORDS`] / [`MAX_RETAINED_RUNS`] and the
 /// pool is not full.
 #[inline]
-pub(super) fn recycle_batch((mut words, mut runs): PooledBatch) {
-    if words.capacity() > MAX_RETAINED_WORDS {
-        words = Vec::new();
-    } else {
-        words.clear();
-    }
+pub(super) fn recycle_batch((mut words, mut runs, mut fps, mut filtered_before): PooledBatch) {
+    let cap_vec = |v: &mut Vec<u64>| {
+        if v.capacity() > MAX_RETAINED_WORDS {
+            *v = Vec::new();
+        } else {
+            v.clear();
+        }
+    };
+    cap_vec(&mut words);
+    cap_vec(&mut fps);
+    cap_vec(&mut filtered_before);
     if runs.capacity() > MAX_RETAINED_RUNS {
         runs = Vec::new();
     } else {
         runs.clear();
     }
-    if words.capacity() == 0 && runs.capacity() == 0 {
+    if words.capacity() == 0 && runs.capacity() == 0 && fps.capacity() == 0 && filtered_before.capacity() == 0 {
         return;
     }
     let _ = BATCH_POOL.try_with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut() {
             if pool.len() < MAX_POOLED_BUFFERS {
-                pool.push((words, runs));
+                pool.push((words, runs, fps, filtered_before));
             }
         }
     });
@@ -422,9 +520,9 @@ pub(super) struct BatchLease {
 impl BatchLease {
     #[inline]
     pub(super) fn acquire(stride: usize) -> Self {
-        let (words, runs) =
+        let (words, runs, fps, filtered_before) =
             BATCH_POOL.try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop())).ok().flatten().unwrap_or_default();
-        Self { batch: StateBatch::new(stride, words, runs) }
+        Self { batch: StateBatch::new(stride, words, runs, fps, filtered_before) }
     }
 
     /// Transfer ownership of the underlying [`StateBatch`] (e.g. into
@@ -432,7 +530,7 @@ impl BatchLease {
     #[inline]
     pub(super) fn into_batch(mut self) -> StateBatch {
         let stride = self.batch.stride;
-        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new()))
+        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new(), Vec::new(), Vec::new()))
     }
 
     /// Temporarily move out the [`StateBatch`] (leaving an empty same-stride
@@ -440,7 +538,7 @@ impl BatchLease {
     #[inline]
     pub(super) fn take_batch(&mut self) -> StateBatch {
         let stride = self.batch.stride;
-        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new()))
+        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new(), Vec::new(), Vec::new()))
     }
 
     /// Restore a [`StateBatch`] previously moved out with [`Self::take_batch`].
@@ -472,7 +570,9 @@ impl Drop for BatchLease {
     fn drop(&mut self) {
         let words = std::mem::take(&mut self.batch.words);
         let runs = std::mem::take(&mut self.batch.runs);
-        recycle_batch((words, runs));
+        let fps = std::mem::take(&mut self.batch.fps);
+        let filtered_before = std::mem::take(&mut self.batch.filtered_before);
+        recycle_batch((words, runs, fps, filtered_before));
     }
 }
 

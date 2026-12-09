@@ -137,7 +137,10 @@ fn loaded_library_keeps_code_and_metadata_alive() {
 #[test]
 fn abi_header_matches_the_rust_descriptor() {
     use std::collections::BTreeMap;
-    use tlx_native::native::{HostArg, HostFn, HOST_ALIGN, HOST_SIZE};
+    use tlx_native::native::{
+        HostArg, HostFn, ProbeCtx, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, HOST_ALIGN,
+        HOST_SIZE, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
+    };
 
     /// The descriptor's `HostArg` as `tlx_abi.h` spells it.
     fn c_type(a: HostArg) -> &'static str {
@@ -204,6 +207,39 @@ fn abi_header_matches_the_rust_descriptor() {
         ("tlx_inv_all", "int (*)(const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t, uint32_t, int *)"),
     ] {
         probe.push_str(&format!("_Static_assert(_Generic(&{sym}, {proto}: 1, default: 0), \"prototype of {sym}\");\n"));
+    }
+    probe.push_str(&format!("_Static_assert(TLXC_PROBE_NONE == {PROBE_NONE}u, \"TLXC_PROBE_NONE\");\n"));
+    probe.push_str(&format!("_Static_assert(TLXC_PROBE_RAW64 == {PROBE_RAW64}u, \"TLXC_PROBE_RAW64\");\n"));
+    probe.push_str(&format!("_Static_assert(TLXC_PROBE_COMPACT48 == {PROBE_COMPACT48}u, \"TLXC_PROBE_COMPACT48\");\n"));
+    probe.push_str(&format!("_Static_assert(TLXC_PROBE_CAP == {PROBE_CAP}u, \"TLXC_PROBE_CAP\");\n"));
+    probe
+        .push_str(&format!("_Static_assert(TLXC_COMPACT_SLOTS_PER_LINE == {COMPACT_SLOTS_PER_LINE}u, \"TLXC_COMPACT_SLOTS_PER_LINE\");\n"));
+    probe
+        .push_str(&format!("_Static_assert(TLXC_COMPACT_PUBLISHED_BASE == {COMPACT_PUBLISHED_BASE}u, \"TLXC_COMPACT_PUBLISHED_BASE\");\n"));
+    probe.push_str(&format!("_Static_assert(sizeof(tlx_compact_line) == {COMPACT_LINE_SIZE}, \"sizeof(tlx_compact_line)\");\n"));
+    probe.push_str(&format!(
+        "_Static_assert(offsetof(tlx_compact_line, lo) == {COMPACT_LINE_LO_OFFSET}, \"offsetof(tlx_compact_line, lo)\");\n"
+    ));
+    probe.push_str(&format!("_Static_assert(sizeof(tlx_probe_ctx) == {PROBE_CTX_SIZE}, \"sizeof(tlx_probe_ctx)\");\n"));
+    probe.push_str(&format!("_Static_assert(_Alignof(tlx_probe_ctx) == {PROBE_CTX_ALIGN}, \"_Alignof(tlx_probe_ctx)\");\n"));
+    probe.push_str("_Static_assert(offsetof(tlx_ctx_hdr, probe) == 0, \"offsetof(tlx_ctx_hdr, probe)\");\n");
+    for (field, off) in [
+        ("table_ptr", std::mem::offset_of!(ProbeCtx, table_ptr)),
+        ("n", std::mem::offset_of!(ProbeCtx, n)),
+        ("len", std::mem::offset_of!(ProbeCtx, len)),
+        ("low_mask", std::mem::offset_of!(ProbeCtx, low_mask)),
+        ("saved_pending_filtered", std::mem::offset_of!(ProbeCtx, saved_pending_filtered)),
+        ("saved_emitted_len", std::mem::offset_of!(ProbeCtx, saved_emitted_len)),
+        ("emitted_count", std::mem::offset_of!(ProbeCtx, emitted_count)),
+        ("pending_filtered", std::mem::offset_of!(ProbeCtx, pending_filtered)),
+        ("candidate_fp", std::mem::offset_of!(ProbeCtx, candidate_fp)),
+        ("q_hi_bits", std::mem::offset_of!(ProbeCtx, q_hi_bits)),
+        ("last_action", std::mem::offset_of!(ProbeCtx, last_action)),
+        ("q_hi_mask", std::mem::offset_of!(ProbeCtx, q_hi_mask)),
+        ("mode", std::mem::offset_of!(ProbeCtx, mode)),
+        ("has_candidate_fp", std::mem::offset_of!(ProbeCtx, has_candidate_fp)),
+    ] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_probe_ctx, {field}) == {off}, \"offset of tlx_probe_ctx.{field}\");\n"));
     }
     let probe_path = dir.join("probe.c");
     std::fs::write(&probe_path, probe).expect("write the probe");

@@ -34,7 +34,7 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 use branch::choose_factorized_words;
 use order::WordOrder;
 use scratch::FactorScratch;
-use small_orbit::SmallOrbitTable;
+pub(super) use small_orbit::SmallOrbitTable;
 
 use super::SemFp;
 
@@ -74,6 +74,15 @@ impl SymmetryEngine {
         match self {
             SymmetryEngine::Factorized(_) => true,
             SymmetryEngine::Explicit(e) => e.kind_preserving,
+        }
+    }
+
+    /// Precompiled small-order orbit table (`2 <= |G| <= 256`), if available.
+    #[inline]
+    pub(super) fn small_table(&self) -> Option<&SmallOrbitTable> {
+        match self {
+            SymmetryEngine::Factorized(f) => f.small_table.as_deref(),
+            SymmetryEngine::Explicit(e) => e.small_table.as_deref(),
         }
     }
 }

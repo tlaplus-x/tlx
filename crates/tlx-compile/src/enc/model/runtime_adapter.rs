@@ -8,14 +8,58 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use tlx_runtime::fpset::FpProbe;
 use tlx_runtime::stats::{self, Path};
-use tlx_runtime::{GcEvent, Model, ModelError, StoreGcRetry};
+use tlx_runtime::{GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 use tlx_value::Value;
 
 use super::fingerprint::Fingerprint;
 use super::{BatchLease, EState, EncModel};
 use crate::enc::adapt::ACTION;
 use crate::settings::InjectKind;
+
+impl EncModel {
+    pub(super) fn action_successors_events(
+        &self,
+        s: &EState,
+        action: u32,
+        probe: Option<FpProbe<'_>>,
+        sink: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
+    ) -> Result<bool, ModelError> {
+        self.check_state_model(s);
+        if action == 0 && self.base.symmetry_check_due() {
+            self.base.check_symmetry_claim(&self.decode_current(s));
+        }
+        let i = action as usize;
+        // Generation mode (`-generate`): the random choices within actions
+        // are the interpreter's (compiled actions enumerate every successor).
+        let span = stats::span();
+        if tlx_runtime::live::generating() {
+            let r = self.interpreted_successors(s, i, &mut |t, a| sink(SuccessorEvent::Emit(t, a)));
+            span.action(i, Path::Interp);
+            return r;
+        }
+        let c = self.choose(ACTION, i);
+        if !c.timed {
+            let (r, path) = self.run_action_events(s, i, c.native, probe, sink);
+            span.action(i, path);
+            return r;
+        }
+        // A timed call (adaptive tiering): without the time spent in `sink`.
+        let t0 = Instant::now();
+        let mut excluded = 0u64;
+        let mut timed_sink = |ev: SuccessorEvent<EState>| {
+            let t1 = Instant::now();
+            let go = sink(ev);
+            excluded += t1.elapsed().as_nanos() as u64;
+            go
+        };
+        let (r, path) = self.run_action_events(s, i, c.native, probe, &mut timed_sink);
+        self.record(ACTION, i, c, t0, excluded);
+        span.action(i, path);
+        r
+    }
+}
 
 impl Model for EncModel {
     type State = EState;
@@ -116,8 +160,8 @@ impl Model for EncModel {
 
     fn successors(&self, s: &EState, out: &mut dyn FnMut(EState, u32) -> bool) -> Result<(), ModelError> {
         self.successors_pipelined(s, false, &mut |ev| match ev {
-            tlx_runtime::SuccessorEvent::Emit(t, a) => out(t, a),
-            tlx_runtime::SuccessorEvent::Flush => true,
+            SuccessorEvent::Emit(t, a) => out(t, a),
+            SuccessorEvent::Filtered { .. } | SuccessorEvent::Flush => true,
         })
     }
 
@@ -125,17 +169,27 @@ impl Model for EncModel {
         &self,
         s: &EState,
         drain_actions: bool,
-        out: &mut dyn FnMut(tlx_runtime::SuccessorEvent<EState>) -> bool,
+        out: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
+    ) -> Result<(), ModelError> {
+        self.successors_pipelined_dedup(s, drain_actions, None, out)
+    }
+
+    fn successors_pipelined_dedup(
+        &self,
+        s: &EState,
+        drain_actions: bool,
+        probe: Option<FpProbe<'_>>,
+        out: &mut dyn FnMut(SuccessorEvent<EState>) -> bool,
     ) -> Result<(), ModelError> {
         self.check_state_model(s);
         if self.base.symmetry_check_due() {
             self.base.check_symmetry_claim(&self.decode_current(s));
         }
         let prio = self.base.tau_action_count();
-        if let Some(r) = self.run_fused_successors(s, prio, out) {
+        if let Some(r) = self.run_fused_successors(s, prio, probe, out) {
             return r;
         }
-        tlx_runtime::model::sweep_actions_pipelined(self, s, 0..self.actions.len(), drain_actions, out)
+        self.sweep_actions_dedup(s, 0..self.actions.len(), drain_actions, probe, out)
     }
 
     fn prioritized_action_count(&self) -> usize {
@@ -143,38 +197,10 @@ impl Model for EncModel {
     }
 
     fn action_successors(&self, s: &EState, action: u32, out: &mut dyn FnMut(EState, u32) -> bool) -> Result<bool, ModelError> {
-        self.check_state_model(s);
-        if action == 0 && self.base.symmetry_check_due() {
-            self.base.check_symmetry_claim(&self.decode_current(s));
-        }
-        let i = action as usize;
-        // Generation mode (`-generate`): the random choices within actions
-        // are the interpreter's (compiled actions enumerate every successor).
-        let span = stats::span();
-        if tlx_runtime::live::generating() {
-            let r = self.interpreted_successors(s, i, out);
-            span.action(i, Path::Interp);
-            return r;
-        }
-        let c = self.choose(ACTION, i);
-        if !c.timed {
-            let (r, path) = self.run_action(s, i, c.native, out);
-            span.action(i, path);
-            return r;
-        }
-        // A timed call (adaptive tiering): without the time spent in `out`.
-        let t0 = Instant::now();
-        let mut excluded = 0u64;
-        let mut timed_out = |t: EState, a: u32| {
-            let t1 = Instant::now();
-            let go = out(t, a);
-            excluded += t1.elapsed().as_nanos() as u64;
-            go
-        };
-        let (r, path) = self.run_action(s, i, c.native, &mut timed_out);
-        self.record(ACTION, i, c, t0, excluded);
-        span.action(i, path);
-        r
+        self.action_successors_events(s, action, None, &mut |ev| match ev {
+            SuccessorEvent::Emit(t, a) => out(t, a),
+            SuccessorEvent::Filtered { .. } | SuccessorEvent::Flush => true,
+        })
     }
 
     fn action_successors_gc(&self, s: &EState, action: u32, sink: &mut dyn FnMut(GcEvent<EState>) -> bool) -> Result<bool, ModelError> {

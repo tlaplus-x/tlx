@@ -227,6 +227,9 @@ pub struct EncModel {
     /// All actions are pure-native (non-mixed, non-volatile), enabling the
     /// fused `tlx_next_all` fast path in `EncModel::successors`.
     can_fuse_actions: bool,
+    /// In-kernel read-only `FpSet` duplicate pre-filtering is sound for this
+    /// model (computed once at construction to avoid per-action HIR scans).
+    can_dedup: bool,
     /// Live word budget for fused `tlx_next_all` expansion (defaults to
     /// `DEFAULT_FUSED_WORD_BUDGET`).
     fused_word_budget: usize,
@@ -524,6 +527,22 @@ impl EncModel {
         } else {
             Box::new([])
         };
+        let can_dedup = !settings.paranoid
+            && settings.inject.is_none()
+            && escape.is_none()
+            && sem.is_none()
+            && base.action_constraint_exprs().is_empty()
+            && base.action_property_names().is_empty()
+            && base.can_pipeline_successors()
+            && match &fp {
+                Fingerprint::Words => true,
+                Fingerprint::Symmetry { engine, check_tlc_errors: false, .. }
+                    if base.constraint_exprs().is_empty() || !base.needs_representative_order() =>
+                {
+                    engine.small_table().is_some() || matches!(engine, symmetry::SymmetryEngine::Factorized(_))
+                }
+                _ => false,
+            };
         EncModel {
             escape,
             fp,
@@ -558,6 +577,7 @@ impl EncModel {
             def_miss: Mutex::new(None),
             pure_invariants,
             can_fuse_actions,
+            can_dedup,
             fused_word_budget: tlx_native::native::DEFAULT_FUSED_WORD_BUDGET,
             fused_next_ran: AtomicBool::new(false),
             fused_budget_paused: AtomicBool::new(false),

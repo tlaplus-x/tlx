@@ -24,6 +24,11 @@ use std::sync::Arc;
 use libloading::Library;
 
 use crate::mixed::{Arg, Args, Kind, MixedCx, Out, RefOps, RefOpsScope, RegionEnv, Regions};
+use crate::probe::truncate_dedup_action_tail;
+pub use crate::probe::{
+    DedupBuffers, DedupFlatResult, DedupNextAllResult, ProbeCtx, RawProbe, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE,
+    COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
+};
 
 /// Host callbacks (`tlx_host` in tlx_abi.h).
 #[repr(C)]
@@ -312,7 +317,7 @@ pub enum InvAllResult {
 /// Outcome of one call into generated code.
 struct Call {
     rc: c_int,
-    /// Number of states appended when the sink was `EmitSink::Flat`.
+    /// Number of states appended when the sink was `EmitSink::Flat*` / `Dedup*`.
     emitted: usize,
     /// Error id reported through `host->error`.
     error: Option<u32>,
@@ -507,9 +512,24 @@ impl NativeLib {
     /// As `call_mixed`.
     #[inline]
     unsafe fn call(&self, out: EmitSink<'_>, f: impl FnOnce(*const Host, *mut c_void) -> c_int) -> Call {
+        // SAFETY: the caller's contract.
+        unsafe { self.call_with_probe(None, out, f) }
+    }
+
+    /// Like [`Self::call`], installing optional `probe` pointer at offset 0 of `CallCtx`.
+    ///
+    /// # Safety
+    /// As `call_mixed`.
+    #[inline]
+    unsafe fn call_with_probe(
+        &self,
+        probe: Option<&mut ProbeCtx>,
+        out: EmitSink<'_>,
+        f: impl FnOnce(*const Host, *mut c_void) -> c_int,
+    ) -> Call {
         let mut mx = MixedCx::new();
         // SAFETY: the caller's contract.
-        unsafe { self.call_mixed(&mut mx, None, 0, out, f) }
+        unsafe { self.call_mixed_with_probe(&mut mx, None, 0, probe, out, f) }
     }
 
     /// Call `f` with `HOST` and a fresh `CallCtx` that sends emitted states
@@ -534,6 +554,24 @@ impl NativeLib {
         out: EmitSink<'_>,
         f: impl FnOnce(*const Host, *mut c_void) -> c_int,
     ) -> Call {
+        // SAFETY: the caller's contract.
+        unsafe { self.call_mixed_with_probe(mx, regions, level, None, out, f) }
+    }
+
+    /// Like [`Self::call_mixed`], installing optional `probe` pointer at offset 0 of `CallCtx`.
+    ///
+    /// # Safety
+    /// As `call_mixed`.
+    #[inline]
+    unsafe fn call_mixed_with_probe(
+        &self,
+        mx: &mut MixedCx,
+        regions: Option<&dyn Regions>,
+        level: u32,
+        probe: Option<&mut ProbeCtx>,
+        out: EmitSink<'_>,
+        f: impl FnOnce(*const Host, *mut c_void) -> c_int,
+    ) -> Call {
         if let Some(r) = regions {
             assert!(
                 (r.len(), r.hash()) == (self.n_regions, self.regions_hash),
@@ -542,10 +580,11 @@ impl NativeLib {
                 self.regions_hash
             );
         }
+        let probe_ptr = probe.map_or(std::ptr::null_mut(), |p| p as *mut ProbeCtx);
         if let Some(ops) = self.refops.as_deref() {
-            return self.call_mixed_pinned(ops, regions, mx, out, level, f);
+            return self.call_mixed_pinned(ops, regions, mx, probe_ptr, out, level, f);
         }
-        let mut cx = CallCtx { words: self.words, out, error: None, miss: None, mx, regions, refops: None, level };
+        let mut cx = CallCtx { probe: probe_ptr, words: self.words, out, error: None, miss: None, mx, regions, refops: None, level };
         let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
         let (error, miss) = (cx.error, cx.miss);
         let emitted = cx.out.emitted();
@@ -557,11 +596,13 @@ impl NativeLib {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn call_mixed_pinned<F>(
         &self,
         ops: &dyn RefOps,
         regions: Option<&dyn Regions>,
         mx: &mut MixedCx,
+        probe_ptr: *mut ProbeCtx,
         out: EmitSink<'_>,
         level: u32,
         f: F,
@@ -577,7 +618,8 @@ impl NativeLib {
             let f = f.take().expect("RefOps::with_scope invoked callback more than once");
             let out = out.take().unwrap();
             let mx = mx.take().unwrap();
-            let mut cx = CallCtx { words: self.words, out, error: None, miss: None, mx, regions, refops: Some(scope), level };
+            let mut cx =
+                CallCtx { probe: probe_ptr, words: self.words, out, error: None, miss: None, mx, regions, refops: Some(scope), level };
             let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
             let (error, miss) = (cx.error, cx.miss);
             let emitted = cx.out.emitted();
@@ -607,6 +649,135 @@ impl NativeLib {
         // SAFETY: as above; s has `words` elements.
         let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.next)(h, cx, s.as_ptr(), action)) };
         FlatResult { rc: c.rc, states: c.emitted }
+    }
+
+    /// Run action `action` on state `s` with in-kernel `FpSet` duplicate
+    /// pre-filtering (`probe` for inline C probing; `filter` for JIT,
+    /// hand-written C, or custom fingerprints such as `SmallOrbitTable`).
+    pub fn next_dedup(
+        &self,
+        s: &[u64],
+        action: u32,
+        probe: &RawProbe<'_>,
+        bufs: DedupBuffers<'_>,
+        filter: &dyn Fn(&[u64]) -> Option<u64>,
+    ) -> DedupFlatResult {
+        check_len(s, self.words);
+        let mut probe_ctx = probe.ctx;
+        let mut sink = DedupFlatSink { out: bufs.words, fps: bufs.fps, filtered_before: bufs.filtered_before, filter, count: 0 };
+        // SAFETY: `s` has `words` elements; `probe_ctx` lives on this stack frame for the entire call.
+        let c = unsafe {
+            self.call_with_probe(Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| (self.next)(h, cx, s.as_ptr(), action))
+        };
+        DedupFlatResult { rc: c.rc, states: c.emitted, trailing_filtered: probe_ctx.pending_filtered }
+    }
+
+    /// Like [`Self::next_all_flat_bounded`], with in-kernel `FpSet` duplicate
+    /// pre-filtering (`probe` for inline C probing; `filter` for JIT or custom
+    /// fingerprints) and exact rollback of both unseen states and filtered
+    /// counts when a trailing action fails or pauses on `word_budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_all_dedup_bounded(
+        &self,
+        s: &[u64],
+        prio_count: u32,
+        word_budget: usize,
+        probe: &RawProbe<'_>,
+        mut bufs: DedupBuffers<'_>,
+        runs: &mut Vec<(u32, usize)>,
+        filter: &dyn Fn(&[u64]) -> Option<u64>,
+    ) -> DedupNextAllResult {
+        check_len(s, self.words);
+        let Some(f) = self.next_all else {
+            return DedupNextAllResult {
+                rc: UNSUPPORTED,
+                states: 0,
+                raw_emitted: 0,
+                trailing_filtered: 0,
+                failed_action: Some(0),
+                paused_action: None,
+            };
+        };
+        let base_count = runs.last().map_or(0, |&(_, end)| end);
+        let start_runs = runs.len();
+        let start_words = bufs.words.len();
+        let start_fps = bufs.fps.len();
+        assert!(
+            self.words == 0 || start_words == base_count * self.words,
+            "tagged slab word length ({start_words}) disagrees with run count ({base_count}) * stride ({})",
+            self.words
+        );
+        assert_eq!(start_fps, bufs.filtered_before.len(), "dedup fp/filtered_before buffer length mismatch");
+        let mut failed_action = 0u32;
+        let mut paused_action = None;
+        let mut probe_ctx = probe.ctx;
+        let c = {
+            let mut sink = DedupTaggedSink {
+                out: bufs.words,
+                fps: bufs.fps,
+                filtered_before: bufs.filtered_before,
+                runs,
+                base_count,
+                start_runs,
+                filter,
+                count: 0,
+                word_budget,
+                paused_action: &mut paused_action,
+            };
+            // SAFETY: `s` has `words` elements (checked); `failed_action` and
+            // `probe_ctx` live on this stack frame for the duration of the call.
+            unsafe {
+                self.call_with_probe(Some(&mut probe_ctx), EmitSink::DedupFlatTagged(&mut sink), |h, cx| {
+                    f(h, cx, s.as_ptr(), prio_count, &mut failed_action)
+                })
+            }
+        };
+        let raw_emitted = c.emitted;
+        if c.rc < 0 {
+            let (states, trailing_filtered) = truncate_dedup_action_tail(
+                &mut bufs,
+                runs,
+                start_runs,
+                start_words,
+                start_fps,
+                base_count,
+                self.words,
+                failed_action,
+                raw_emitted,
+                &probe_ctx,
+            );
+            return DedupNextAllResult {
+                rc: c.rc,
+                states,
+                raw_emitted,
+                trailing_filtered,
+                failed_action: Some(failed_action),
+                paused_action: None,
+            };
+        }
+        if let Some(k) = paused_action {
+            let (states, trailing_filtered) = truncate_dedup_action_tail(
+                &mut bufs,
+                runs,
+                start_runs,
+                start_words,
+                start_fps,
+                base_count,
+                self.words,
+                k,
+                raw_emitted,
+                &probe_ctx,
+            );
+            return DedupNextAllResult { rc: c.rc, states, raw_emitted, trailing_filtered, failed_action: None, paused_action: Some(k) };
+        }
+        DedupNextAllResult {
+            rc: c.rc,
+            states: raw_emitted,
+            raw_emitted,
+            trailing_filtered: probe_ctx.pending_filtered,
+            failed_action: None,
+            paused_action: None,
+        }
     }
 
     /// Run all pure-native actions `0..action_names().len()` on `s` in a single
@@ -738,6 +909,28 @@ impl NativeLib {
         FlatResult { rc: c.rc, states: c.emitted }
     }
 
+    /// `next_dedup` with host regions.
+    pub fn next_mixed_dedup(
+        &self,
+        m: Mixed<'_>,
+        s: &[u64],
+        action: u32,
+        probe: &RawProbe<'_>,
+        bufs: DedupBuffers<'_>,
+        filter: &dyn Fn(&[u64]) -> Option<u64>,
+    ) -> DedupFlatResult {
+        check_len(s, self.words);
+        let mut probe_ctx = probe.ctx;
+        let mut sink = DedupFlatSink { out: bufs.words, fps: bufs.fps, filtered_before: bufs.filtered_before, filter, count: 0 };
+        // SAFETY: as above; `s` has `words` elements and `probe_ctx` lives on this stack frame.
+        let c = unsafe {
+            self.call_mixed_with_probe(m.cx, Some(m.regions), m.level, Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| {
+                (self.next)(h, cx, s.as_ptr(), action)
+            })
+        };
+        DedupFlatResult { rc: c.rc, states: c.emitted, trailing_filtered: probe_ctx.pending_filtered }
+    }
+
     /// `invariant_raw` with host regions.
     pub fn invariant_mixed(&self, m: Mixed<'_>, s: &[u64], i: u32) -> c_int {
         check_len(s, self.words);
@@ -846,6 +1039,31 @@ fn truncate_action_tail(
     }
 }
 
+/// Stack-owned state for `EmitSink::DedupFlat`, kept out-of-line so `EmitSink`
+/// and `CallCtx` do not bloat on non-dedup predicate/action calls.
+struct DedupFlatSink<'a> {
+    out: &'a mut Vec<u64>,
+    fps: &'a mut Vec<u64>,
+    filtered_before: &'a mut Vec<u64>,
+    filter: &'a dyn Fn(&[u64]) -> Option<u64>,
+    count: usize,
+}
+
+/// Stack-owned state for `EmitSink::DedupFlatTagged`, kept out-of-line so
+/// `EmitSink` and `CallCtx` do not bloat on non-dedup predicate/action calls.
+struct DedupTaggedSink<'a> {
+    out: &'a mut Vec<u64>,
+    fps: &'a mut Vec<u64>,
+    filtered_before: &'a mut Vec<u64>,
+    runs: &'a mut Vec<(u32, usize)>,
+    base_count: usize,
+    start_runs: usize,
+    filter: &'a dyn Fn(&[u64]) -> Option<u64>,
+    count: usize,
+    word_budget: usize,
+    paused_action: &'a mut Option<u32>,
+}
+
 /// Destination for states emitted by generated code through `host->emit`.
 enum EmitSink<'a> {
     /// Append `cx.words` words contiguously to `out` and count emitted states
@@ -864,6 +1082,11 @@ enum EmitSink<'a> {
         word_budget: usize,
         paused_action: &'a mut Option<u32>,
     },
+    /// Pre-filtered single-action flat slab: drops duplicates before touching
+    /// `out` and records precomputed `fps` + `filtered_before` for unseen states.
+    DedupFlat(&'a mut DedupFlatSink<'a>),
+    /// Pre-filtered fused multi-action flat slab (`tlx_next_all`).
+    DedupFlatTagged(&'a mut DedupTaggedSink<'a>),
     /// Invoke a host callback with a borrowed `&[u64]` slice under `catch_unwind`.
     Slice(&'a mut dyn FnMut(&[u64], u32) -> bool),
     /// Ignore emitted states (predicates never emit).
@@ -875,13 +1098,21 @@ impl EmitSink<'_> {
     fn emitted(&self) -> usize {
         match self {
             EmitSink::Flat { count, .. } | EmitSink::FlatTagged { count, .. } => *count,
+            EmitSink::DedupFlat(s) => s.count,
+            EmitSink::DedupFlatTagged(s) => s.count,
             EmitSink::Slice(_) | EmitSink::Discard => 0,
         }
     }
 }
 
 /// Per-call context passed through the C ABI.
+///
+/// `probe` MUST remain the first field (`offset_of!(CallCtx, probe) == 0`) so
+/// generated C can read `((const tlx_ctx_hdr *)cx)->probe` (`NULL` when
+/// inline pre-filtering is disabled).
+#[repr(C)]
 struct CallCtx<'a, 'out> {
+    probe: *mut ProbeCtx,
     words: usize,
     out: EmitSink<'out>,
     error: Option<u32>,
@@ -892,6 +1123,40 @@ struct CallCtx<'a, 'out> {
     regions: Option<&'a dyn Regions>,
     refops: Option<&'a dyn RefOpsScope>,
     level: u32,
+}
+
+const _: () = assert!(std::mem::offset_of!(CallCtx<'_, '_>, probe) == 0);
+
+/// Resolve a candidate state's fingerprint from either C's inline pre-probe
+/// (`cx.probe.has_candidate_fp != 0`) or the Rust `filter` callback (catching
+/// any panic before crossing `extern "C"`). Returns `Ok(Some(fp))` to emit,
+/// `Ok(None)` if filtered as duplicate, or `Err(())` if `filter` panicked.
+#[inline(always)]
+fn resolve_dedup_fp(
+    probe: &mut ProbeCtx,
+    mx: &mut MixedCx,
+    state: *const u64,
+    words: usize,
+    filter: &dyn Fn(&[u64]) -> Option<u64>,
+) -> Result<Option<u64>, ()> {
+    if probe.has_candidate_fp != 0 {
+        probe.has_candidate_fp = 0;
+        return Ok(Some(probe.candidate_fp));
+    }
+    let s: &[u64] = if words == 0 {
+        &[]
+    } else {
+        // SAFETY: `words > 0`, so `state` points to `words` readable `u64`s
+        // for the duration of this `emit_cb` call.
+        unsafe { std::slice::from_raw_parts(state, words) }
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(s))) {
+        Ok(res) => Ok(res),
+        Err(p) => {
+            mx.panic = Some(p);
+            Err(())
+        }
+    }
 }
 
 // SAFETY: the callbacks are only called by generated code during a
@@ -905,29 +1170,32 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
     if cx.mx.panic.is_some() {
         return STOP;
     }
+    let words = cx.words;
+    let probe_ptr = cx.probe;
+    let mx = &mut cx.mx;
     match &mut cx.out {
         EmitSink::Flat { out, count } => {
-            if cx.words > 0 {
-                // SAFETY: see above (`cx.words > 0`, so `state` points to
-                // `cx.words` readable `u64`s for the duration of this callback).
-                let s = unsafe { std::slice::from_raw_parts(state, cx.words) };
+            if words > 0 {
+                // SAFETY: see above (`words > 0`, so `state` points to
+                // `words` readable `u64`s for the duration of this callback).
+                let s = unsafe { std::slice::from_raw_parts(state, words) };
                 out.extend_from_slice(s);
             }
             *count += 1;
             OK
         }
         EmitSink::FlatTagged { out, runs, base_count, start_runs, count, word_budget, paused_action } => {
-            if (*count).saturating_mul(cx.words.max(1)) >= *word_budget
+            if (*count).saturating_mul(words.max(1)) >= *word_budget
                 && runs.len() > *start_runs
                 && (runs.len() > *start_runs + 1 || runs.last().is_some_and(|&(prev_act, _)| prev_act != action))
             {
                 **paused_action = Some(action);
                 return STOP;
             }
-            if cx.words > 0 {
-                // SAFETY: see above (`cx.words > 0`, so `state` points to
-                // `cx.words` readable `u64`s for the duration of this callback).
-                let s = unsafe { std::slice::from_raw_parts(state, cx.words) };
+            if words > 0 {
+                // SAFETY: see above (`words > 0`, so `state` points to
+                // `words` readable `u64`s for the duration of this callback).
+                let s = unsafe { std::slice::from_raw_parts(state, words) };
                 out.extend_from_slice(s);
             }
             *count += 1;
@@ -943,19 +1211,86 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
             runs.push((action, end));
             OK
         }
+        EmitSink::DedupFlat(sink) => {
+            debug_assert!(!probe_ptr.is_null());
+            // SAFETY: `DedupFlat` is installed only by `next_dedup` /
+            // `next_mixed_dedup` with a stack-owned `&mut ProbeCtx` valid for
+            // the entire call, and no other reference aliases it inside `emit_cb`.
+            let probe = unsafe { &mut *probe_ptr };
+            let fp = match resolve_dedup_fp(probe, mx, state, words, sink.filter) {
+                Ok(Some(fp)) => fp,
+                Ok(None) => {
+                    probe.pending_filtered += 1;
+                    return OK;
+                }
+                Err(()) => return STOP,
+            };
+            if words > 0 {
+                // SAFETY: see above (`words > 0`, so `state` points to `words` readable `u64`s).
+                let s = unsafe { std::slice::from_raw_parts(state, words) };
+                sink.out.extend_from_slice(s);
+            }
+            sink.fps.push(fp);
+            sink.filtered_before.push(probe.pending_filtered);
+            probe.pending_filtered = 0;
+            sink.count += 1;
+            probe.emitted_count += 1;
+            OK
+        }
+        EmitSink::DedupFlatTagged(sink) => {
+            debug_assert!(!probe_ptr.is_null());
+            // SAFETY: `DedupFlatTagged` is installed only by `next_all_dedup_bounded`
+            // with a stack-owned `&mut ProbeCtx` valid for the entire call.
+            let probe = unsafe { &mut *probe_ptr };
+            let fp = match resolve_dedup_fp(probe, mx, state, words, sink.filter) {
+                Ok(Some(fp)) => fp,
+                Ok(None) => {
+                    probe.note_action(action);
+                    probe.pending_filtered += 1;
+                    return OK;
+                }
+                Err(()) => return STOP,
+            };
+            probe.note_action(action);
+            if sink.count.saturating_mul(words.max(1)) >= sink.word_budget && probe.saved_emitted_len > 0 {
+                *sink.paused_action = Some(action);
+                return STOP;
+            }
+            if words > 0 {
+                // SAFETY: see above (`words > 0`, so `state` points to `words` readable `u64`s).
+                let s = unsafe { std::slice::from_raw_parts(state, words) };
+                sink.out.extend_from_slice(s);
+            }
+            sink.fps.push(fp);
+            sink.filtered_before.push(probe.pending_filtered);
+            probe.pending_filtered = 0;
+            sink.count += 1;
+            probe.emitted_count += 1;
+            let end = sink.base_count + sink.count;
+            if sink.runs.len() > sink.start_runs {
+                if let Some((act, prev_end)) = sink.runs.last_mut() {
+                    if *act == action {
+                        *prev_end = end;
+                        return OK;
+                    }
+                }
+            }
+            sink.runs.push((action, end));
+            OK
+        }
         EmitSink::Slice(cb) => {
-            let s: &[u64] = if cx.words == 0 {
+            let s: &[u64] = if words == 0 {
                 &[]
             } else {
-                // SAFETY: see above (`cx.words > 0`, so `state` points to
-                // `cx.words` readable `u64`s for the duration of this callback).
-                unsafe { std::slice::from_raw_parts(state, cx.words) }
+                // SAFETY: see above (`words > 0`, so `state` points to
+                // `words` readable `u64`s for the duration of this callback).
+                unsafe { std::slice::from_raw_parts(state, words) }
             };
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(s, action))) {
                 Ok(true) => OK,
                 Ok(false) => STOP,
                 Err(p) => {
-                    cx.mx.panic = Some(p);
+                    mx.panic = Some(p);
                     STOP
                 }
             }

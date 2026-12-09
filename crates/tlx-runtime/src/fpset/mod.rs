@@ -55,6 +55,7 @@ mod count;
 mod disk;
 mod overflow;
 mod prefetch;
+pub mod raw_probe;
 mod table;
 
 use std::cell::UnsafeCell;
@@ -70,6 +71,7 @@ use crate::io::{BlockStore, IoError, Spill};
 use tlx_base::padded::Padded;
 
 pub use self::disk::DiskStats;
+pub use self::raw_probe::{encode_fp, FpProbe, FpProbeParts, FpProbeView};
 
 /// The high watermark: a growable table asks to grow at this load.
 const HIGH_NUM: usize = 3;
@@ -274,13 +276,9 @@ enum OnDisk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full;
 
-#[inline]
+#[inline(always)]
 fn norm(fp: u64) -> u64 {
-    if fp == 0 {
-        1
-    } else {
-        fp
-    }
+    encode_fp(fp)
 }
 
 impl FpSet {
@@ -355,6 +353,28 @@ impl FpSet {
     #[inline(always)]
     pub fn prefetch(&self, fp: u64) {
         self.table().prefetch(norm(fp));
+    }
+
+    /// Borrow a lightweight handle for acquiring read-only [`FpProbeView`]
+    /// snapshots between `SP_GROW` safepoints.
+    #[inline(always)]
+    pub fn probe(&self) -> FpProbe<'_> {
+        FpProbe::new(self)
+    }
+
+    /// Return a read-only [`FpProbeView`] of the active table when the set is
+    /// unspilled (`!self.spilling()`), or `None` once the set has rotated to
+    /// disk.
+    ///
+    /// Subject to `FpSet`'s usual exclusive-access contract: callers must drop
+    /// the returned view before calling `grow`, `grow_to`, or `rotate` (or
+    /// parking at a worker safepoint that may invoke them).
+    #[inline(always)]
+    pub fn probe_view(&self) -> Option<FpProbeView<'_>> {
+        if self.spilling() {
+            return None;
+        }
+        Some(FpProbeView::from_table(self.table()))
     }
 
     /// Insert `fp`; returns `Ok(true)` if it was not present before.

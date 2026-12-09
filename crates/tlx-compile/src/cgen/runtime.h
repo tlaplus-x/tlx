@@ -328,3 +328,88 @@ static uint64_t tlx_order_bit_indices(const uint64_t *keys, const uint64_t *s, u
   }
   return n;
 }
+
+#ifdef TLX_ABI_H
+/* Inlined state-word hashing and read-only FpSet duplicate pre-filtering.
+ * `tlxc_fp_words*` must match `tlx_fp_words` (tlx_abi.h) and Rust's
+ * `tlx_native::fp_words` bit-for-bit across every word length. */
+static inline uint64_t tlxc_fp_words_1(uint64_t w0) {
+  const uint64_t k = 0x9e3779b97f4a7c15ULL;
+  uint64_t h = tlx_mix64((k ^ 1ULL) ^ w0) + k;
+  return tlx_mix64(h);
+}
+static inline uint64_t tlxc_fp_words_2(uint64_t w0, uint64_t w1) {
+  const uint64_t k = 0x9e3779b97f4a7c15ULL;
+  uint64_t h = tlx_mix64((k ^ 2ULL) ^ w0) + k;
+  h = tlx_mix64(h ^ w1) + k * 2ULL;
+  return tlx_mix64(h);
+}
+static inline uint64_t tlxc_fp_words(const uint64_t *s, uint32_t n) {
+  if (n == 1u) return tlxc_fp_words_1(s[0]);
+  if (n == 2u) return tlxc_fp_words_2(s[0], s[1]);
+  return tlx_fp_words(s, n);
+}
+
+static inline int tlx_probe_contains(const tlx_probe_ctx *p, uint8_t mode, uint64_t nfp) {
+  uint64_t home = (uint64_t)(((__uint128_t)nfp * (__uint128_t)p->n) >> 64);
+  uint64_t rem = p->len - home;
+  uint64_t steps = rem < TLXC_PROBE_CAP ? rem : TLXC_PROBE_CAP;
+  if (mode == TLXC_PROBE_RAW64) {
+    const uint64_t *slots = (const uint64_t *)p->table_ptr;
+    for (uint64_t d = 0; d < steps; d++) {
+      uint64_t cur = __atomic_load_n(&slots[home + d], __ATOMIC_RELAXED);
+      if (cur == nfp) return 1;
+      if (cur == 0) return 0;
+    }
+    return 0;
+  }
+  const tlx_compact_line *lines = (const tlx_compact_line *)p->table_ptr;
+  uint64_t low = nfp & p->low_mask;
+  uint32_t q_lo = (uint32_t)low;
+  uint16_t q_hi = (uint16_t)((low >> 32) & p->q_hi_mask);
+  uint16_t step = (uint16_t)(1u << p->q_hi_bits);
+  uint16_t want = (uint16_t)(TLXC_COMPACT_PUBLISHED_BASE | q_hi);
+  uint64_t g = home / TLXC_COMPACT_SLOTS_PER_LINE;
+  uint64_t k = home % TLXC_COMPACT_SLOTS_PER_LINE;
+  for (uint64_t d = 0; d < steps; d++) {
+    uint16_t cur = __atomic_load_n(&lines[g].hi[k], __ATOMIC_ACQUIRE);
+    if (cur == want) {
+      if (__atomic_load_n(&lines[g].lo[k], __ATOMIC_RELAXED) == q_lo) return 1;
+    } else if (cur < TLXC_COMPACT_PUBLISHED_BASE) {
+      return 0;
+    }
+    want = (uint16_t)(want + step);
+    k++;
+    if (k == TLXC_COMPACT_SLOTS_PER_LINE) {
+      k = 0;
+      g++;
+    }
+  }
+  return 0;
+}
+
+static inline int tlx_emit_state(const tlx_host *h, tlx_ctx *cx,
+                                 const uint64_t *s1, uint32_t action,
+                                 uint32_t words) {
+  tlx_probe_ctx *p = ((const tlx_ctx_hdr *)cx)->probe;
+  if (p != NULL) {
+    uint8_t mode = p->mode;
+    if (mode != TLXC_PROBE_NONE) {
+      uint64_t fp = tlxc_fp_words(s1, words);
+      uint64_t nfp = fp == 0 ? 1ULL : fp;
+      if (tlx_probe_contains(p, mode, nfp)) {
+        if (action != p->last_action) {
+          p->last_action = action;
+          p->saved_pending_filtered = p->pending_filtered;
+          p->saved_emitted_len = p->emitted_count;
+        }
+        p->pending_filtered += 1;
+        return TLX_OK;
+      }
+      p->candidate_fp = fp;
+      p->has_candidate_fp = 1;
+    }
+  }
+  return h->emit(cx, s1, action);
+}
+#endif

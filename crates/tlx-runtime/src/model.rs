@@ -409,6 +409,10 @@ pub enum SuccessorEvent<S> {
     /// Deliver one generated successor and its action index. Return `false` to
     /// stop generation immediately.
     Emit(S, u32),
+    /// Account for `count` duplicate successors produced by `action` that were
+    /// already present in `FpSet` and filtered in-kernel before state
+    /// materialization.
+    Filtered { count: u64, action: u32 },
     /// Drain and check all buffered successors before continuing with later
     /// actions. Return `false` if checking them halted expansion.
     Flush,
@@ -608,6 +612,26 @@ pub trait Model: Sync {
             return self.successors(s, &mut |t, a| out(SuccessorEvent::Emit(t, a)));
         }
         sweep_actions_pipelined(self, s, 0..n_actions, true, out)
+    }
+
+    /// Like [`Model::successors_pipelined`], optionally supplying read-only
+    /// [`crate::fpset::FpProbe`] access so compiled models can drop duplicate
+    /// already-visited successors in-kernel before materializing state slabs.
+    ///
+    /// Callers MUST only supply `Some(probe)` during exhaustive safety BFS
+    /// without observers, liveness edge recording, `-coverage`, representative
+    /// ordering, or action properties. Implementations MUST drop any
+    /// [`crate::fpset::FpProbeView`] acquired from `probe` before invoking
+    /// `out` (which may park at an `SP_GROW` safepoint).
+    fn successors_pipelined_dedup(
+        &self,
+        s: &Self::State,
+        drain_actions: bool,
+        probe: Option<crate::fpset::FpProbe<'_>>,
+        out: &mut dyn FnMut(SuccessorEvent<Self::State>) -> bool,
+    ) -> Result<(), ModelError> {
+        let _ = probe;
+        self.successors_pipelined(s, drain_actions, out)
     }
 
     /// The successors of `s` under action `action` only (TLC's simulator

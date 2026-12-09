@@ -12,9 +12,37 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tlx_native::mixed::MixedCx;
-use tlx_native::native::{InvAllResult, Mixed, NativeLib, NextAllResult};
+use tlx_native::native::{DedupNextAllResult, InvAllResult, Mixed, NativeLib, NextAllResult, RawProbe};
+use tlx_runtime::fpset::raw_probe as rt_probe;
+use tlx_runtime::fpset::FpProbeView;
 use tlx_runtime::stats::{self, Path};
 use tlx_runtime::{Model, ModelError};
+
+// Pin tlx-runtime FpSet probe schema constants against tlx-native / tlx_abi.h (ARCH-07).
+const _: () = {
+    use tlx_native::native as nat;
+    assert!(rt_probe::PROBE_NONE == nat::PROBE_NONE);
+    assert!(rt_probe::PROBE_RAW64 == nat::PROBE_RAW64);
+    assert!(rt_probe::PROBE_COMPACT48 == nat::PROBE_COMPACT48);
+    assert!(rt_probe::PROBE_CAP == nat::PROBE_CAP);
+    assert!(rt_probe::COMPACT_SLOTS_PER_LINE == nat::COMPACT_SLOTS_PER_LINE);
+    assert!(rt_probe::COMPACT_PUBLISHED_BASE == nat::COMPACT_PUBLISHED_BASE);
+    assert!(rt_probe::COMPACT_LINE_SIZE == nat::COMPACT_LINE_SIZE);
+    assert!(rt_probe::COMPACT_LINE_LO_OFFSET == nat::COMPACT_LINE_LO_OFFSET);
+};
+
+/// Convert a lifetime-bounded [`FpProbeView`] into a matching C-ABI [`RawProbe`]
+/// whose lifetime is strictly tied to `view`.
+#[inline(always)]
+pub(super) fn raw_probe_of<'a>(view: &'a FpProbeView<'_>) -> RawProbe<'a> {
+    let p = view.raw_parts();
+    // SAFETY: `view` borrows the active unspilled `Table` of `&FpSet` for
+    // lifetime `'a` while this active worker is not parked at any safepoint
+    // (`SP_GROW`/`rotate` cannot run until `view` is dropped before callbacks
+    // return to the explorer), and the `const` block above pins all `Raw64` /
+    // `Compact48` schema constants to `tlx-native` / `tlx_abi.h`.
+    unsafe { RawProbe::from_raw_parts(p.table_ptr, p.n, p.len, p.low_mask, p.q_hi_bits, p.q_hi_mask, p.mode) }
+}
 
 use super::{EState, EncModel, StateBatch, MIXED};
 use crate::cgen::UNSUPPORTED;
@@ -116,11 +144,51 @@ impl EncModel {
         })
     }
 
+    /// `NativeLib::next_dedup` / `next_mixed_dedup` on `s` with read-only
+    /// in-kernel `FpSet` duplicate pre-filtering.
+    #[inline(always)]
+    pub(super) fn lib_next_dedup(
+        &self,
+        lib: &NativeLib,
+        s: &EState,
+        i: usize,
+        buf: &mut StateBatch,
+        probe: &RawProbe<'_>,
+        filter: &dyn Fn(&[u64]) -> Option<u64>,
+    ) -> c_int {
+        debug_assert_eq!(buf.stride(), lib.words());
+        buf.extend_from_dedup(|bufs| {
+            if lib.n_regions() == 0 {
+                lib.next_dedup(&s.words, i as u32, probe, bufs, filter)
+            } else {
+                self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed_dedup(m, &s.words, i as u32, probe, bufs, filter))
+            }
+        })
+    }
+
     /// Fused `NativeLib::next_all_flat_bounded` on `s` for pure-native action models.
     #[inline(always)]
     pub(super) fn lib_next_all(&self, lib: &NativeLib, s: &EState, prio_count: u32, buf: &mut StateBatch) -> NextAllResult {
         debug_assert_eq!(buf.stride(), lib.words());
         buf.extend_from_flat_tagged(|words, runs| lib.next_all_flat_bounded(&s.words, prio_count, self.fused_word_budget, words, runs))
+    }
+
+    /// Fused `NativeLib::next_all_dedup_bounded` on `s` with read-only
+    /// in-kernel `FpSet` duplicate pre-filtering.
+    #[inline(always)]
+    pub(super) fn lib_next_all_dedup(
+        &self,
+        lib: &NativeLib,
+        s: &EState,
+        prio_count: u32,
+        buf: &mut StateBatch,
+        probe: &RawProbe<'_>,
+        filter: &dyn Fn(&[u64]) -> Option<u64>,
+    ) -> DedupNextAllResult {
+        debug_assert_eq!(buf.stride(), lib.words());
+        buf.extend_from_dedup_tagged(|bufs, runs| {
+            lib.next_all_dedup_bounded(&s.words, prio_count, self.fused_word_budget, probe, bufs, runs, filter)
+        })
     }
 
     /// `NativeLib::invariant_raw` (also constraints and liveness state
