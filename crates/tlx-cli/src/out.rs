@@ -103,14 +103,15 @@ pub mod code {
     pub const TLC_CONFIG_ID_REQUIRES_NO_ARG: u32 = 2228;
     /// A name the configuration refers to is not defined by the spec.
     pub const TLC_CONFIG_SPECIFIED_NOT_DEFINED: u32 = 2229;
-    /// A name the configuration refers to is a constant with a value.
+    /// A name the configuration refers to is a constant with a value (including
+    /// a `PROPERTY` equal to `FALSE`).
     pub const TLC_CONFIG_ID_HAS_VALUE: u32 = 2230;
     /// The configuration specifies no initial state predicate.
     pub const TLC_CONFIG_MISSING_INIT: u32 = 2231;
     /// The configuration substitutes a definition that is not constant (and
     /// cannot be evaluated at startup) for a constant.
     pub const TLC_CONFIG_SUBSTITUTION_NON_CONSTANT: u32 = 2281;
-    /// A conjunct of the SPECIFICATION is a definition valued FALSE.
+    /// A conjunct of a `SPECIFICATION` or `PROPERTY` is trivially `FALSE`.
     pub const TLC_CONFIG_SPEC_IS_TRIVIAL: u32 = 2237;
     /// The configuration specifies no next-state predicate.
     pub const TLC_CONFIG_MISSING_NEXT: u32 = 2232;

@@ -178,13 +178,14 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         }
     }
     let mut model = ip.and_then(if a.checksymmetry { InterpModel::new_unreduced } else { InterpModel::new }).map_err(|e| {
-        // (A PROPERTY quantified over an empty set: SpecProcessor fails.)
-        if e.message == tlx_eval::model::TAUTOLOGY {
-            out::error(code::TLC_LIVE_FORMULA_TAUTOLOGY, &e.message);
-            return ExitCode::from(EXIT_LIVENESS_EVAL);
-        }
-        out::error(code::GENERAL, &e.message);
-        ExitCode::from(EXIT_SETUP_ERROR)
+        let (c, exit) = match e.config {
+            Some(tlx_eval::ConfigErrorKind::Tautology) => (code::TLC_LIVE_FORMULA_TAUTOLOGY, EXIT_LIVENESS_EVAL),
+            Some(tlx_eval::ConfigErrorKind::PropertyFalse) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::SpecTrivial) => (code::TLC_CONFIG_SPEC_IS_TRIVIAL, EXIT_CONFIG_ERROR),
+            None => (code::GENERAL, EXIT_SETUP_ERROR),
+        };
+        out::error(c, &e.message);
+        ExitCode::from(exit)
     })?;
     model.compatibility = a.tlc;
     // The initial predicate of a SPECIFICATION (SpecProcessor): without one
