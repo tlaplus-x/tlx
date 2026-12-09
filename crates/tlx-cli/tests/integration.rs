@@ -41,6 +41,7 @@ mod exists_elision;
 mod fpset_full;
 mod history_projection;
 mod java_only;
+mod keyed_fd_choose_sym;
 mod live_coverage;
 mod live_edges;
 mod live_mem;
@@ -116,6 +117,7 @@ fn all_test_files_registered() {
         "history_projection",
         "integration",
         "java_only",
+        "keyed_fd_choose_sym",
         "live_coverage",
         "live_edges",
         "live_mem",

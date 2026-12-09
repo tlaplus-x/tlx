@@ -46,6 +46,20 @@ impl<'a> TotalityChecker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_choose_key_free_at(
+        &self,
+        vars: &BoundVars,
+        set: Option<&Expr>,
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+    ) -> Option<Shape> {
+        let mut steps = super::super::MAX_STEPS;
+        self.check_choose_key_free(vars, set, body, allow_prime, in_prime, env, &mut steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_choose_key_free(
         &self,
         vars: &BoundVars,

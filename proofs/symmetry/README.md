@@ -3,7 +3,7 @@
 The automatic symmetry pipeline supports disjoint products of full permutation
 groups (2–7 model values, opaque strings, or sort-separated position-typed `Int`
 scalarset keys per group, total group order at most 5,040) and constant-stabilizing
-subgroups of the colored constant hypergraph through four connected Lean certificate
+subgroups of the colored constant hypergraph through five connected Lean certificate
 emitters:
 
 1. **`KeyedCertificate.lean` (`phase/keyed/`):**
@@ -31,7 +31,15 @@ emitters:
    `CHOOSE` specifications (unique-witness key `CHOOSE` including `ChooseOne` and
    inductively proved at-most-one active key, projected uniform/constant-value
    `CHOOSE`, and commutative-associative recursive `CHOOSE` integer set-sum folds).
-4. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
+4. **`KeyedChooseEquivCertificate.lean` (`phase/choose_sym/keyed_fd/`):** keyed
+   functional-dependency projected `CHOOSE` symmetry layered directly over
+   `ChooseSymPrelude.lean` and `EquivSymCertificate.lean` (`EquivRule`). Covers
+   order-dependent `CHOOSE` over multi-key message sets (`(keyFields) -> valField`)
+   with 1D–ND keyed maps, one-shot guards, provenance-map witnesses, derived
+   message tags, `KSubset` quorums, and `Maximum`/`Minimum` `Expr.foldSetAC` folds
+   while preserving empty-witness errors and quantifying over an arbitrary
+   un-permuted value ranking `valRank`.
+5. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
    permutation subgroups (order at most 720, universe at most 24 moved `ModelValue`,
    opaque `String`, and position-typed `Int` atoms) deduced from the colored constant
    hypergraph `Aut(C)`, covering coupled multi-sort mappings (such as `(c1 c2)(k1 k2)`
@@ -100,6 +108,12 @@ emitters:
   (direct and `LET`-bound), and recursive `CHOOSE` integer set-sum fold
   (`TotalVotes`) certified by `ChooseSymCertificate`. 81 concrete states become
   22 classes.
+- [KeyedFdChoose.tla](KeyedFdChoose.tla) ([KeyedFdChoose.cfg](KeyedFdChoose.cfg)):
+  `PaxosCommit`-shape consensus protocol over `Permutations(RM) x Permutations(Acceptor)`
+  with `Majority` quorums, recursive `CHOOSE` `Maximum` fold (`Expr.foldSetAC`),
+  2-key functional dependency `(ins, bal) -> val` across one-shot `rmState`,
+  2D provenance map `aState`, and derived `"phase1b"` witnesses discharging
+  `(CHOOSE m \in mset : m.mbal = maxbal).mval` under `KeyedChooseEquivCertificate`.
 - [TupleView.tla](TupleView.tla) ([TupleView.cfg](TupleView.cfg)): a nested,
   reordered **declared** tuple `VIEW` built from zero-arity variable-group
   definitions (`View == <<logVars, serverVars>>`) that retains every variable, so

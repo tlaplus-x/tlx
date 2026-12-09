@@ -68,6 +68,8 @@ pub fn projection_lean(
                     "The certified full temporal key-permutation group is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
                 } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
                     "The certified constant-stabilizing permutation subgroup is closed and canonicalized at the fingerprint boundary via SubgroupSymCertificate."
+                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedKeyedChooseSymmetry")) {
+                    "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via keyed functional-dependency CHOOSE symmetry over EquivRule."
                 } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
                     "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
                 } else {
