@@ -457,23 +457,21 @@ fn prepare_tableau_rows(prop: &Ltl, fairness: &[Fairness]) -> Option<F> {
     (h != F::Bool(true)).then_some(h)
 }
 
+/// Visit every literal `(action, atom)` in `f` in pre-order.
+fn visit_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
+    match f {
+        F::Bool(_) => {}
+        &F::Lit { action, atom, .. } => visit(action, atom),
+        F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| visit_lits(x, visit)),
+        F::All(x) | F::Even(x) => visit_lits(x, visit),
+    }
+}
+
 /// The state atoms of the tableau formulas TLC builds for `prop` under
 /// `fairness`: TLC evaluates them on the successors of each state it
 /// expands (tableau node consistency, `LiveCheck.addNextState`) and on the
 /// initial states; the other atoms only on the state expanded and its steps.
 pub fn tableau_state_atoms(prop: &Ltl, fairness: &[Fairness]) -> Vec<u32> {
-    fn collect_atoms(f: &F, seen: &mut std::collections::HashSet<u32>, out: &mut Vec<u32>) {
-        match f {
-            F::Bool(_) => {}
-            F::Lit { action, atom, .. } => {
-                if !*action && seen.insert(*atom) {
-                    out.push(*atom);
-                }
-            }
-            F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect_atoms(x, seen, out)),
-            F::All(x) | F::Even(x) => collect_atoms(x, seen, out),
-        }
-    }
     let Some(h) = prepare_tableau_rows(prop, fairness) else {
         return Vec::new();
     };
@@ -484,11 +482,48 @@ pub fn tableau_state_atoms(prop: &Ltl, fairness: &[Fairness]) -> Vec<u32> {
     let mut out = Vec::new();
     visit_unique_tableau_rows(&h, |row| {
         for f in row {
-            collect_atoms(f, &mut seen, &mut out);
+            visit_lits(f, &mut |action, atom| {
+                if !action && seen.insert(atom) {
+                    out.push(atom);
+                }
+            });
         }
         true
     });
     out
+}
+
+/// State and action atom indices referenced by `props` under `fairness`
+/// after TLC's `pushNeg(false).simplify()` (`negated_simplified`), plus
+/// every `f.enabled` (state) and `f.taken` (action) in `fairness` so
+/// fairness indices remain valid even when a property simplifies away.
+///
+/// Returns deduplicated, sorted `(state_atoms, action_atoms)`. Because TLC
+/// simplifies negated temporal properties before evaluating state/action
+/// predicates on the behavior graph, pruning atoms absent from
+/// `negated_simplified` keeps atom evaluation in exact parity with TLC.
+pub fn referenced_atoms<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> (Vec<u32>, Vec<u32>) {
+    let mut states = Vec::new();
+    let mut actions = Vec::new();
+    for f in fairness {
+        states.push(f.enabled);
+        actions.push(f.taken);
+    }
+    for prop in props {
+        let simplified = negated_simplified(prop, fairness);
+        visit_lits(&simplified, &mut |action, atom| {
+            if action {
+                actions.push(atom);
+            } else {
+                states.push(atom);
+            }
+        });
+    }
+    states.sort_unstable();
+    states.dedup();
+    actions.sort_unstable();
+    actions.dedup();
+    (states, actions)
 }
 
 /// State literals checked, in order, for each initial tableau node.

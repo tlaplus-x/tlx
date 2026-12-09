@@ -562,6 +562,8 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     for (_, f) in &b.spec.props {
         tlx_live::check_size(f, &fairness).map_err(EvalError::new)?;
     }
+    let (live_states, live_actions) = tlx_live::referenced_atoms(b.spec.props.iter().map(|(_, f)| f), &fairness);
+    b.spec.prune_unreferenced_atoms(&live_states, &live_actions);
     b.spec.next_steps = b
         .spec
         .action_atoms
@@ -569,6 +571,112 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
         .map(|a| matches!(&*a.expr.kind, ExprKind::AngleAction { action, .. } if b.covers_next(action, &a.env)))
         .collect();
     Ok(b.spec)
+}
+
+impl LiveSpec {
+    /// Drop state and action atoms absent from `tlx_live::referenced_atoms`
+    /// (the atoms surviving TLC's `negated_simplified` plus `fairness`),
+    /// compacting all atom vectors and remapping every stored index.
+    ///
+    /// TLC simplifies negated temporal properties before evaluating state or
+    /// action predicates on the behavior graph, so pruning unreferenced atoms
+    /// here keeps both `-interp` and `-compile` in parity with TLC without
+    /// runtime bitset overhead.
+    fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) {
+        debug_assert!(self.tableau.is_empty());
+        debug_assert!(self.next_steps.is_empty());
+        debug_assert!(self.action_masks.is_none());
+        debug_assert!(self.initial_checks.get().is_none());
+
+        let mut live_states = vec![false; self.state_atoms.len()];
+        for &i in ref_states {
+            live_states[i as usize] = true;
+        }
+        let mut live_actions = vec![false; self.action_atoms.len()];
+        for &i in ref_actions {
+            live_actions[i as usize] = true;
+        }
+        // Live `EnabledVia(t, _)` and `enabled_steps[i] == Some(t)` atoms
+        // consult action atom `t` during evaluation, so retain `t` too.
+        for (i, atom) in self.state_atoms.iter().enumerate() {
+            if !live_states[i] {
+                continue;
+            }
+            if let StateAtom::EnabledVia(t, _) = atom {
+                live_actions[*t as usize] = true;
+            }
+            if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
+                live_actions[t as usize] = true;
+            }
+        }
+        if live_states.iter().all(|&b| b) && live_actions.iter().all(|&b| b) {
+            return;
+        }
+
+        let mut action_map = vec![None; self.action_atoms.len()];
+        {
+            // Mutate through `DerefMut` so `LiveCacheVec` rotates `generation` (CODE-11).
+            let actions = &mut *self.action_atoms;
+            let from_steps = &mut *self.from_steps;
+            let old_actions = std::mem::take(actions);
+            let old_from_steps = std::mem::take(from_steps);
+            for (old_i, atom) in old_actions.into_iter().enumerate() {
+                if !live_actions[old_i] {
+                    continue;
+                }
+                let new_i = actions.len();
+                action_map[old_i] = Some(new_i as u32);
+                actions.push(atom);
+                let how = old_from_steps.get(old_i).copied().unwrap_or_default();
+                if how != FromSteps::No {
+                    from_steps.resize(new_i + 1, FromSteps::No);
+                    from_steps[new_i] = how;
+                }
+            }
+        }
+
+        let mut state_map = vec![None; self.state_atoms.len()];
+        let old_states = std::mem::take(&mut self.state_atoms);
+        let old_enabled_steps = std::mem::take(&mut self.enabled_steps);
+        for (old_i, atom) in old_states.into_iter().enumerate() {
+            if !live_states[old_i] {
+                continue;
+            }
+            let new_i = self.state_atoms.len();
+            state_map[old_i] = Some(new_i as u32);
+            let atom = match atom {
+                StateAtom::Pred(a) => StateAtom::Pred(a),
+                StateAtom::EnabledVia(t, a) => StateAtom::EnabledVia(action_map[t as usize].expect("live EnabledVia action atom"), a),
+            };
+            self.state_atoms.push(atom);
+            if let Some(t) = old_enabled_steps.get(old_i).copied().flatten() {
+                let new_t = action_map[t as usize].expect("live enabled_steps action atom");
+                self.enabled_steps.resize(new_i + 1, None);
+                self.enabled_steps[new_i] = Some(new_t);
+            }
+        }
+
+        for f in &mut self.fairness {
+            f.enabled = state_map[f.enabled as usize].expect("live fairness enabled atom");
+            f.taken = action_map[f.taken as usize].expect("live fairness taken atom");
+        }
+        for (_, f) in &mut self.props {
+            remap_ltl(f, &state_map, &action_map);
+        }
+        for f in &mut self.alone {
+            remap_ltl(f, &state_map, &action_map);
+        }
+    }
+}
+
+fn remap_ltl(f: &mut Ltl, state_map: &[Option<u32>], action_map: &[Option<u32>]) {
+    match f {
+        Ltl::True | Ltl::False => {}
+        Ltl::State(i) => *f = state_map[*i as usize].map_or(Ltl::False, Ltl::State),
+        Ltl::Action(i) => *f = action_map[*i as usize].map_or(Ltl::False, Ltl::Action),
+        Ltl::Not(x) | Ltl::Always(x) | Ltl::Eventually(x) => remap_ltl(x, state_map, action_map),
+        Ltl::And(xs) | Ltl::Or(xs) => xs.iter_mut().for_each(|x| remap_ltl(x, state_map, action_map)),
+    }
 }
 
 struct Builder<'a> {
@@ -1168,5 +1276,54 @@ mod tests {
         assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 1, &[]).unwrap(), [0]);
         assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(2)], 2).unwrap(), [1]);
         assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 2, &[]).unwrap(), [1]);
+    }
+
+    #[test]
+    fn prune_unreferenced_atoms_compacts_and_keeps_transitive_actions() {
+        let (ip, mut live) = fixture("x' = 1");
+        let a0 = live.action_atoms[0].clone();
+        let a1 = Atom { expr: other(&ip), env: Env::default() };
+        let a2 = a0.clone();
+        // Actions: 0 (dead), 1 (kept transitively via state 1 EnabledVia), 2 (kept via enabled_steps of state 2 + fairness).
+        live.action_atoms.push(a1);
+        live.action_atoms.push(a2);
+        live.from_steps.push(FromSteps::Covered);
+        live.from_steps.push(FromSteps::Bounded);
+
+        let dummy = Atom { expr: Expr::new(ExprKind::Bool(true), Span::default()), env: Env::default() };
+        // States: 0 (dead), 1 (live EnabledVia(1)), 2 (live Pred with enabled_steps=Some(2)).
+        live.state_atoms.push(StateAtom::Pred(dummy.clone()));
+        live.state_atoms.push(StateAtom::EnabledVia(1, dummy.clone()));
+        live.state_atoms.push(StateAtom::Pred(dummy));
+        live.enabled_steps = vec![None, None, Some(2)];
+        live.fairness.push(Fair { strong: false, enabled: 2, taken: 2 });
+
+        let prop = Ltl::And(vec![Ltl::State(1), Ltl::Or(vec![Ltl::True, Ltl::State(0), Ltl::Action(0)])]);
+        live.props.push(("P".into(), prop.clone()));
+        live.alone.push(prop);
+
+        // Prime thread-local STEPS cache before pruning so we verify generation rotation.
+        assert_eq!(edge(&live, &ip, 0, 1), [0b101]);
+        let gen_actions = live.action_atoms.generation.clone();
+        let gen_from = live.from_steps.generation.clone();
+
+        // Only state 1 and state 2 are marked directly; action 1 must survive via EnabledVia(1)
+        // and action 2 via enabled_steps[2] == Some(2).
+        live.prune_unreferenced_atoms(&[1, 2], &[]);
+
+        assert!(!Arc::ptr_eq(&gen_actions, &live.action_atoms.generation));
+        assert!(!Arc::ptr_eq(&gen_from, &live.from_steps.generation));
+        assert_eq!(live.state_atoms.len(), 2);
+        assert_eq!(live.action_atoms.len(), 2);
+        assert_eq!(&*live.from_steps, &[FromSteps::Covered, FromSteps::Bounded]);
+        assert!(matches!(live.state_atoms[0], StateAtom::EnabledVia(0, _)));
+        assert_eq!(live.enabled_steps, vec![None, Some(1)]);
+        assert_eq!((live.fairness[0].enabled, live.fairness[0].taken), (1, 1));
+        let expected_ltl = Ltl::And(vec![Ltl::State(0), Ltl::Or(vec![Ltl::True, Ltl::False, Ltl::False])]);
+        assert_eq!(live.props[0].1, expected_ltl);
+        assert_eq!(live.alone[0], expected_ltl);
+        // After compaction: action 0 is `Other` (`x' = 2`), action 1 is `Atom` (`x' = 1`).
+        assert_eq!(edge(&live, &ip, 0, 1), [0b10]);
+        assert_eq!(edge(&live, &ip, 0, 2), [0b01]);
     }
 }
