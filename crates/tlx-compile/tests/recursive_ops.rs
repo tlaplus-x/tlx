@@ -1266,3 +1266,122 @@ Next ==
     let (d3, g3) = assert_all_backends_match_interp("OutOfOrderStrictDefer", defer_src, cfg, true);
     assert_eq!((d3, g3), (3, 3));
 }
+
+#[test]
+fn recursive_lazy_fn_coinductive_may_assign_and_may_branch() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Recursive LET function in statement position (VoteProof/C9 `SafeAt` shape):
+    // `may_assign` must detect the `FnBody` cycle coinductively and return `false`
+    // so path counting lowers all `Vote` actions instead of hitting `STMT_BUDGET`.
+    let let_fn_src = r#"EXTENDS Integers, FiniteSets
+VARIABLES s, votes
+Vals == 0..2
+Ok(b, v) ==
+    LET SA[bb \in 0..3] ==
+            \/ bb = 0
+            \/ \E c \in -1..(bb - 1) :
+                 /\ (c # -1) => SA[c]
+                 /\ c \in s \/ v \in s
+    IN SA[b]
+Init == s = {0} /\ votes = {}
+Vote == \E b \in 0..2, v \in Vals :
+    /\ Ok(b, v)
+    /\ Cardinality(votes) < 2
+    /\ votes' = votes \cup {<<b, v>>}
+    /\ UNCHANGED s
+Next == Vote
+"#;
+    let h1 = Harness::new(&module("RecLetFnPathCount", let_fn_src), cfg);
+    assert!(h1.notes.is_empty(), "RecLetFnPathCount failed to lower all actions: {:?}", h1.notes);
+    assert!(h1.not_native().is_empty(), "RecLetFnPathCount not native: {:?}", h1.not_native());
+    let rep1 = h1.run_reachable(100);
+    rep1.assert_ok("RecLetFnPathCount");
+    assert_all_backends_match_interp("RecLetFnPathCount", let_fn_src, cfg, false);
+
+    // 2. Module-level recursive function (empty `LEnv::binds` on each `def_env`
+    // call) plus non-branching recursive function (`may_branch` coinductive cycle).
+    let mod_fn_src = r#"EXTENDS Integers
+VARIABLES s, x
+Safe[bb \in 0..3] ==
+    \/ bb = 0
+    \/ \E c \in -1..(bb - 1) :
+         /\ (c # -1) => Safe[c]
+         /\ c \in s
+ChainOk[bb \in 0..3] ==
+    IF bb = 0 THEN TRUE ELSE (bb - 1 \in s /\ ChainOk[bb - 1])
+Init == s = {0, 1} /\ x = 0
+Next ==
+    /\ x < 2
+    /\ Safe[2]
+    /\ ChainOk[2]
+    /\ x' = x + 1
+    /\ UNCHANGED s
+"#;
+    let h2 = Harness::new(&module("RecModFnPathCount", mod_fn_src), cfg);
+    assert!(h2.notes.is_empty(), "RecModFnPathCount failed to lower: {:?}", h2.notes);
+    assert!(h2.not_native().is_empty(), "RecModFnPathCount not native: {:?}", h2.not_native());
+    let rep2 = h2.run_reachable(20);
+    rep2.assert_ok("RecModFnPathCount");
+    let (d2, g2) = assert_all_backends_match_interp("RecModFnPathCount", mod_fn_src, cfg, false);
+    assert!(d2 == 3 && g2 > 3, "expected 3 distinct states with path-counted multiplicity, got ({d2}, {g2})");
+
+    // 3. Recursive function that genuinely assigns a primed variable: `may_assign`
+    // must still return `true` so it is never mistakenly path-counted.
+    let assign_fn_src = r#"EXTENDS Integers
+VARIABLE x
+AssignRec[bb \in 0..2] ==
+    IF bb = 0 THEN x' = x + 1 ELSE AssignRec[bb - 1]
+Init == x = 0
+Next == x < 2 /\ AssignRec[x]
+"#;
+    let (d3, g3) = assert_all_backends_match_interp("RecFnAssign", assign_fn_src, cfg, false);
+    assert_eq!((d3, g3), (3, 3));
+
+    // 4. Distinct `base: Env` closures sharing one `LET` lambda body with empty
+    // `LEnv::binds` (from action splitting): `env_key` must distinguish
+    // `env.base.ptr_id()` so swapped operator arguments `(P, Q)` vs `(Q, P)`
+    // do not falsely collide on `OpKey::Lambda`.
+    let base_env_branch_src = r#"EXTENDS Integers
+VARIABLE x
+NoBranch(y) == x >= 0 /\ y = 0
+DoBranch(y) == x >= 0 /\ (y = 1 \/ y = 1)
+RECURSIVE Rec(_, _, _)
+Rec(n, P(_), Q(_)) == IF n = 0 THEN P(1) ELSE Rec(n - 1, Q, P)
+Run(n, P(_), Q(_)) == x < 2 /\ Rec(n, P, Q) /\ x' = x + 1
+RECURSIVE Mk(_, _, _)
+Mk(k, A(_), Prev(_)) ==
+    LET L(y) == A(y)
+    IN \/ \E d \in (IF k = 1 THEN {1} ELSE {}) : Run(d, Prev, L)
+       \/ \E d \in (IF k = 0 THEN {1} ELSE {}) : Mk(d, DoBranch, L)
+Init == x = 0
+Next == Mk(0, NoBranch, NoBranch)
+"#;
+    let h4 = Harness::new(&module("DistinctBaseEnvBranch", base_env_branch_src), cfg);
+    let rep4 = h4.run_reachable(10);
+    rep4.assert_ok("DistinctBaseEnvBranch");
+    let (d4, g4) = assert_all_backends_match_interp("DistinctBaseEnvBranch", base_env_branch_src, cfg, false);
+    assert_eq!((d4, g4), (3, 5));
+
+    let base_env_assign_src = r#"EXTENDS Integers
+VARIABLE x
+NoAssign(y) == x >= 0 /\ y = 0
+DoAssign(y) == x' = x + y
+RECURSIVE Rec(_, _, _)
+Rec(n, P(_), Q(_)) == IF n = 0 THEN P(1) ELSE Rec(n - 1, Q, P)
+Run(n, P(_), Q(_)) == x < 2 /\ Rec(n, P, Q)
+RECURSIVE Mk(_, _, _)
+Mk(k, A(_), Prev(_)) ==
+    LET L(y) == A(y)
+    IN \/ \E d \in (IF k = 1 THEN {1} ELSE {}) : Run(d, Prev, L)
+       \/ \E d \in (IF k = 0 THEN {1} ELSE {}) : Mk(d, DoAssign, L)
+Init == x = 0
+Next == Mk(0, NoAssign, NoAssign)
+"#;
+    let h5 = Harness::new(&module("DistinctBaseEnvAssign", base_env_assign_src), cfg);
+    assert!(h5.notes.is_empty(), "DistinctBaseEnvAssign failed to lower: {:?}", h5.notes);
+    let rep5 = h5.run_reachable(10);
+    rep5.assert_ok("DistinctBaseEnvAssign");
+    let (d5, g5) = assert_all_backends_match_interp("DistinctBaseEnvAssign", base_env_assign_src, cfg, false);
+    assert_eq!((d5, g5), (3, 3));
+}

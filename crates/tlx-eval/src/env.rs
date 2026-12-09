@@ -23,7 +23,7 @@ impl Env {
 
     /// Frame identity for deduplicating shared environments during a single
     /// synchronous traversal (not for cross-lifetime caches).
-    pub(crate) fn ptr_id(&self) -> usize {
+    pub fn ptr_id(&self) -> usize {
         self.0.as_ref().map_or(0, |f| Arc::as_ptr(f) as *const () as usize)
     }
 }

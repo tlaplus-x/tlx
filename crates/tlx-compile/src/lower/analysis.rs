@@ -14,26 +14,45 @@ use super::expr::SetMode;
 use super::{temp_ref, LBind, LEnv, LOp, Lowerer, St};
 use crate::ir::{Expr, ExprKind, Temp};
 
+/// Pointer key for an immutable `LEnv` (`(binds, base)`) within a single
+/// analysis walk (caller frames keep both `Arc`s alive while the key sits on
+/// `active`). Empty `binds` lists normalize to `0` while preserving
+/// `env.base.ptr_id()`, so fresh empty `LEnv`s from `def_env` compare equal
+/// (`(0, 0)`) without colliding distinct `base: Env` closures from action
+/// splitting.
+fn env_key(env: &LEnv) -> (usize, usize) {
+    let binds = if env.binds.is_empty() { 0 } else { std::sync::Arc::as_ptr(&env.binds) as usize };
+    (binds, env.base.ptr_id())
+}
+
 /// Structural key identifying an operator argument in coinductive
 /// statement-position analyses (`may_assign`, `may_branch`).
 #[derive(Clone, PartialEq, Eq)]
 enum OpKey {
     Ref(OpRef),
-    /// `(body Arc ptr, env binds Arc ptr)` uniquely identifies an immutable
+    /// `(body Arc ptr, env_key)` uniquely identifies an immutable
     /// `LOp::Lambda` closure within a single analysis walk (caller frames keep
     /// both `Arc`s alive for the entire duration the entry sits on `active`).
-    Lambda(usize, usize),
+    Lambda(usize, (usize, usize)),
 }
 
 impl OpKey {
     fn of(op: &LOp) -> Self {
         match op {
             LOp::Ref(r) => Self::Ref(*r),
-            LOp::Lambda(_, body, env) => {
-                Self::Lambda(std::sync::Arc::as_ptr(&body.kind) as usize, std::sync::Arc::as_ptr(&env.binds) as usize)
-            }
+            LOp::Lambda(_, body, env) => Self::Lambda(std::sync::Arc::as_ptr(&body.kind) as usize, env_key(env)),
         }
     }
+}
+
+/// Active recursion frame in coinductive statement-position analyses
+/// (`may_assign`, `may_branch`): either a user operator definition under its
+/// operator-argument keys, or a lazily applied function-constructor body under
+/// its captured environment (`(body Arc ptr, env_key)`).
+#[derive(Clone, PartialEq, Eq)]
+enum AnalysisFrame {
+    Def(hir::DefId, Vec<OpKey>),
+    FnBody(usize, (usize, usize)),
 }
 
 /// Expansion depth cap for non-cyclic chains in `may_assign` and `may_branch`.
@@ -189,7 +208,7 @@ impl Lowerer<'_> {
         self.may_assign_in(e, env, st.init, &mut Vec::new(), 0)
     }
 
-    fn may_assign_in(&self, e: &hir::Expr, env: &LEnv, init: bool, active: &mut Vec<(hir::DefId, Vec<OpKey>)>, depth: usize) -> bool {
+    fn may_assign_in(&self, e: &hir::Expr, env: &LEnv, init: bool, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
         if depth > MAX_STMT_ANALYSIS_DEPTH {
             return true;
         }
@@ -209,7 +228,7 @@ impl Lowerer<'_> {
             }
             H::Apply { op, args } => self.may_assign_apply(*op, args, env, init, active, depth),
             H::FnApp { func, .. } => match self.lambda_of(func, env) {
-                Some((_, body, fenv)) => self.may_assign_in(&body, &fenv, init, active, depth + 1),
+                Some((_, body, fenv)) => self.may_assign_fn_body(&body, &fenv, init, active, depth),
                 None => false,
             },
             H::Local(x) => match env.lookup(*x, &self.ip.prog) {
@@ -221,13 +240,24 @@ impl Lowerer<'_> {
         }
     }
 
+    fn may_assign_fn_body(&self, body: &hir::Expr, fenv: &LEnv, init: bool, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
+        let key = AnalysisFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize, env_key(fenv));
+        if active.contains(&key) {
+            return false;
+        }
+        active.push(key);
+        let res = self.may_assign_in(body, fenv, init, active, depth + 1);
+        active.pop();
+        res
+    }
+
     fn may_assign_apply(
         &self,
         op: OpRef,
         args: &[hir::Expr],
         env: &LEnv,
         init: bool,
-        active: &mut Vec<(hir::DefId, Vec<OpKey>)>,
+        active: &mut Vec<AnalysisFrame>,
         depth: usize,
     ) -> bool {
         match op {
@@ -242,13 +272,13 @@ impl Lowerer<'_> {
                 let Some((env2, op_keys)) = self.bind_analysis_params(&def.params, args, env, base) else {
                     return true;
                 };
-                let key = (d, op_keys);
+                let key = AnalysisFrame::Def(d, op_keys);
                 if active.contains(&key) {
                     return def.params.iter().zip(args).any(|(p, a)| {
                         self.ip.prog.locals[p.idx()].arity == 0
                             && (self.may_assign_in(a, env, init, active, depth + 1)
                                 || self.expr_may_be_assign_target(a, env, init, depth + 1)
-                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_assign_in(&fb, &fe, init, active, depth + 1)))
+                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_assign_fn_body(&fb, &fe, init, active, depth)))
                     });
                 }
                 active.push(key);
@@ -612,12 +642,13 @@ impl Lowerer<'_> {
     /// branches (so it is not equivalent to a single guard). Only statement
     /// positions matter (TLC evaluates everything else as a value). Binds
     /// operator and value arguments across definitions and tracks active
-    /// `(DefId, op_keys)` frames coinductively across recursive self-calls.
+    /// `Def`/`FnBody` frames (`AnalysisFrame`) coinductively across recursive
+    /// self-calls.
     pub(super) fn may_branch(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
         self.may_branch_in(e, env, &mut Vec::new(), depth)
     }
 
-    fn may_branch_in(&self, e: &hir::Expr, env: &LEnv, active: &mut Vec<(hir::DefId, Vec<OpKey>)>, depth: usize) -> bool {
+    fn may_branch_in(&self, e: &hir::Expr, env: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
         if depth > MAX_STMT_ANALYSIS_DEPTH {
             return true;
         }
@@ -635,7 +666,7 @@ impl Lowerer<'_> {
             H::Builtin { op: B::Implies, args } => args.get(1).is_some_and(|c| self.may_branch_in(c, env, active, depth)),
             H::Apply { op, args } => self.may_branch_apply(*op, args, env, active, depth),
             H::FnApp { func, .. } => match self.lambda_of(func, env) {
-                Some((_, body, fenv)) => self.may_branch_in(&body, &fenv, active, depth + 1),
+                Some((_, body, fenv)) => self.may_branch_fn_body(&body, &fenv, active, depth),
                 None => false,
             },
             H::Local(l) => match env.lookup(*l, &self.ip.prog) {
@@ -647,14 +678,18 @@ impl Lowerer<'_> {
         }
     }
 
-    fn may_branch_apply(
-        &self,
-        op: OpRef,
-        args: &[hir::Expr],
-        env: &LEnv,
-        active: &mut Vec<(hir::DefId, Vec<OpKey>)>,
-        depth: usize,
-    ) -> bool {
+    fn may_branch_fn_body(&self, body: &hir::Expr, fenv: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
+        let key = AnalysisFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize, env_key(fenv));
+        if active.contains(&key) {
+            return false;
+        }
+        active.push(key);
+        let res = self.may_branch_in(body, fenv, active, depth + 1);
+        active.pop();
+        res
+    }
+
+    fn may_branch_apply(&self, op: OpRef, args: &[hir::Expr], env: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
         match op {
             OpRef::Def(d) => {
                 let Some((d, def, body)) = self.action_op_body(d) else {
@@ -664,7 +699,7 @@ impl Lowerer<'_> {
                 let Some((env2, op_keys)) = self.bind_analysis_params(&def.params, args, env, base) else {
                     return true;
                 };
-                let key = (d, op_keys);
+                let key = AnalysisFrame::Def(d, op_keys);
                 if active.contains(&key) {
                     // Coinductive cycle: `d`'s body is already checked under
                     // the same operator bindings; only a recursive value
@@ -673,7 +708,7 @@ impl Lowerer<'_> {
                     return def.params.iter().zip(args).any(|(p, a)| {
                         self.ip.prog.locals[p.idx()].arity == 0
                             && (self.may_branch_in(a, env, active, depth + 1)
-                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_branch_in(&fb, &fe, active, depth + 1)))
+                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_branch_fn_body(&fb, &fe, active, depth)))
                     });
                 }
                 active.push(key);
