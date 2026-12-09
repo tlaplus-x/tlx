@@ -204,7 +204,7 @@ impl Lowerer<'_> {
         let body = body.clone();
         let recursive = self.ip.is_recursive(d);
         if recursive {
-            let depth = self.count_stack.iter().filter(|f| **f == CountFrame::Def(d)).count();
+            let depth = self.count_stack.iter().filter(|f| **f == RecFrame::Def(d)).count();
             if self.recursion_limit_hit(depth, &params, args, env) {
                 return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));
             }
@@ -212,7 +212,7 @@ impl Lowerer<'_> {
         let base = self.def_env(d, env);
         let env2 = self.bind_params(&params, args, env, base)?;
         if recursive {
-            self.with_count_frame(CountFrame::Def(d), |this| this.path_count(&body, &env2, &st.deeper()))
+            self.with_count_frame(RecFrame::Def(d), |this| this.path_count(&body, &env2, &st.deeper()))
         } else {
             self.path_count(&body, &env2, &st.deeper())
         }
@@ -230,7 +230,7 @@ impl Lowerer<'_> {
         env: &LEnv,
         st: &St,
     ) -> LResult<Expr> {
-        let key = CountFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize);
+        let key = RecFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize);
         let depth = self.count_stack.iter().filter(|f| **f == key).count();
         if depth >= RECURSION_UNROLL {
             return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));

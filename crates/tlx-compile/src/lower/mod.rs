@@ -218,12 +218,13 @@ impl St {
     }
 }
 
-/// Active recursive call frame tracked by path counting (`count_stack`).
+/// Active recursive call frame tracked by statement lowering (`stmt_stack`)
+/// and path counting (`count_stack`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CountFrame {
-    /// A `RECURSIVE` operator expanded by `count::count_apply`.
+enum RecFrame {
+    /// A `RECURSIVE` operator expanded by `stmt::go_apply` or `count::count_apply`.
     Def(hir::DefId),
-    /// A lazily applied function body expanded by `count::count_fn_app`.
+    /// A lazily applied function body expanded by `stmt::go_fn_app` or `count::count_fn_app`.
     FnBody(usize),
 }
 
@@ -266,13 +267,14 @@ pub struct Lowerer<'a> {
     /// Count the paths of non-assigning branching conjuncts instead of
     /// enumerating them (see `count`).
     count_branches: bool,
-    /// Active recursive user-defined operators being expanded by `stmt::go_apply`
-    /// (recursion depth bound; balanced on every `Ok` and `Err` via `with_stmt_def`).
-    stmt_stack: Vec<hir::DefId>,
+    /// Active recursive user-defined operators and lazily applied function
+    /// bodies being expanded by `stmt::{go_apply, go_fn_app}` (recursion depth
+    /// bound; balanced on every `Ok` and `Err` via `with_stmt_frame`).
+    stmt_stack: Vec<RecFrame>,
     /// Active recursive operators and lazily applied function bodies being
     /// counted by `count::{count_apply, count_fn_app}` (balanced on every `Ok`
     /// and `Err` via `with_count_frame`).
-    count_stack: Vec<CountFrame>,
+    count_stack: Vec<RecFrame>,
     /// Shape boxed regions (R3 folding, R9 widening and hoisting; see
     /// `regions`); tests turn it off.
     pub regions: bool,
@@ -618,16 +620,16 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    /// Run `f` with `d` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
-    fn with_stmt_def<T>(&mut self, d: hir::DefId, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
-        self.stmt_stack.push(d);
+    /// Run `f` with `frame` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
+    fn with_stmt_frame<T>(&mut self, frame: RecFrame, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
+        self.stmt_stack.push(frame);
         let r = f(self);
         self.stmt_stack.pop();
         r
     }
 
     /// Run `f` with `frame` pushed onto `count_stack`, popping on both `Ok` and `Err`.
-    fn with_count_frame<T>(&mut self, frame: CountFrame, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
+    fn with_count_frame<T>(&mut self, frame: RecFrame, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
         self.count_stack.push(frame);
         let r = f(self);
         self.count_stack.pop();

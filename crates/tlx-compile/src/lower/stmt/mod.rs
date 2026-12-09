@@ -252,7 +252,7 @@ impl Lowerer<'_> {
                 self.go(action, env, &k2, st)
             }
             H::FnApp { func, args } => match self.lambda_of(func, env) {
-                Some(lambda) => self.go_fn_app(args, lambda, env, k, st),
+                Some(lambda) => self.go_fn_app(e, args, lambda, env, k, st),
                 None => self.test(e, env, k, st),
             },
             _ => self.test(e, env, k, st),
@@ -429,9 +429,11 @@ impl Lowerer<'_> {
     }
 
     /// Application of a lazily expanded function constructor (TLC
-    /// enumerates its body with the argument bound).
+    /// enumerates its body with the argument bound), bounding recursive
+    /// function bodies at `RECURSION_UNROLL`.
     fn go_fn_app(
         &mut self,
+        e: &hir::Expr,
         args: &[hir::Expr],
         lambda: (Vec<hir::Bound>, hir::Expr, LEnv),
         env: &LEnv,
@@ -439,6 +441,14 @@ impl Lowerer<'_> {
         st: &St,
     ) -> LResult<Stmt> {
         let (bounds, body, fenv) = lambda;
+        let key = RecFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize);
+        let depth = self.stmt_stack.iter().filter(|f| **f == key).count();
+        if depth >= RECURSION_UNROLL {
+            if !self.count_branches && !self.may_assign(e, env, st) {
+                return unsupported(BUDGET_EXCEEDED);
+            }
+            return unsupported("recursive action deeper than compiled unrolling");
+        }
         // One argument per (non-tuple) binder: bind each to its lowered
         // argument (evaluated in order, before the body).
         let locals: Vec<Option<LocalId>> = bounds
@@ -461,7 +471,7 @@ impl Lowerer<'_> {
                 env2 = env2.bind(l.unwrap(), LBind::Ir(temp_ref(x.ty, t)));
                 lets.push((t, x));
             }
-            let mut out = self.go(&body, &env2, k, st)?;
+            let mut out = self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?;
             for (temp, value) in lets.into_iter().rev() {
                 out = Stmt::Let { temp, value, body: Box::new(out) };
             }
@@ -475,7 +485,7 @@ impl Lowerer<'_> {
         };
         let t = self.temp(Ty::Val);
         let env2 = bind_fn_arg(&bounds, temp_ref(Ty::Val, t), &fenv);
-        let body = self.go(&body, &env2, k, st)?;
+        let body = self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?;
         Ok(Stmt::Let { temp: t, value: arg, body: Box::new(body) })
     }
 
@@ -504,7 +514,7 @@ impl Lowerer<'_> {
                 let body = body.clone();
                 let recursive = self.ip.is_recursive(d);
                 if recursive {
-                    let depth = self.stmt_stack.iter().filter(|x| **x == d).count();
+                    let depth = self.stmt_stack.iter().filter(|x| **x == RecFrame::Def(d)).count();
                     if self.recursion_limit_hit(depth, &params, args, env) {
                         if !self.count_branches && !self.may_assign(e, env, st) {
                             return unsupported(BUDGET_EXCEEDED);
@@ -515,7 +525,7 @@ impl Lowerer<'_> {
                 let base = self.def_env(d, env);
                 let (env2, lets) = self.bind_params_for_body(&params, args, &body, env, base, st)?;
                 let mut out = if recursive {
-                    self.with_stmt_def(d, |this| this.go(&body, &env2, k, &st.deeper()))?
+                    self.with_stmt_frame(RecFrame::Def(d), |this| this.go(&body, &env2, k, &st.deeper()))?
                 } else {
                     self.go(&body, &env2, k, &st.deeper())?
                 };
