@@ -22,15 +22,17 @@
 //!   binding a compound expression with
 //!   `ThunkMemo::poisoned_pending(cx.keep_lazy)` so subsequent fold steps also
 //!   pre-defer without re-forcing).
-//! - [`Interp::expr_effectful_in`] short-circuits `ThunkMemo::is_proven_effect_free`
-//!   in O(1) and caches `Ctx`-independent `OpVal::Lambda` scans in
+//! - [`Interp::expr_effectful_in`] treats deterministic native `ENABLED A` as
+//!   state-level pure (action operators inside `A` bind to `ENABLED`'s own
+//!   existential target state while volatile and temporal constructs remain
+//!   rejected), short-circuits `ThunkMemo::is_proven_effect_free` in O(1), and
+//!   caches mode-separated `Ctx`-independent `OpVal::Lambda` scans in
 //!   `Lambda::effect_cache`, keeping K-step folds strictly O(K).
 //!
 //! Under `env.has_poisoned_thunk_in(cx.keep_lazy) == false` (every normal
 //! error-free call), `pre_defer_poisoned_arg` returns `None` after a single
 //! bitmask check.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin;
@@ -52,37 +54,64 @@ const MAX_SCAN_DEPTH: usize = 64;
 /// `EnvScope` whenever switching to a different `Env` ensures shadowed locals,
 /// active `LET` recursion guards (`seen_lets`), and verified-clean `LET`
 /// definitions (`clean_lets`) never leak across environment boundaries.
-/// Whenever `shadowed` grows within an `Env`, callers truncate `clean_lets`
-/// back to its pre-shadow length on exit so `LET` definitions that only appear
-/// clean under extra shadowed locals never leak to outer siblings.
+///
+/// The memo vectors are indexed by `in_enabled as usize` (`[0]` outside
+/// `ENABLED`, `[1]` inside native `ENABLED`; single-mode walkers use `[0]`) so
+/// action-level definitions proven clean inside `ENABLED` never leak to outer
+/// siblings. Whenever `shadowed` grows within an `Env`, callers truncate both
+/// `clean_lets` slots back to their pre-shadow lengths on exit so `LET`
+/// definitions that only appear clean under extra shadowed locals never leak to
+/// outer siblings.
 #[derive(Default)]
 struct EnvScope {
     shadowed: Vec<LocalId>,
-    seen_lets: Vec<DefId>,
-    clean_lets: Vec<DefId>,
+    seen_lets: [Vec<DefId>; 2],
+    clean_lets: [Vec<DefId>; 2],
     /// Unshadowed locals in this `Env` already verified clean (`false`) during
-    /// the current traversal, preventing exponential rescans when `LET`
-    /// definitions reference the same `Binding::Name` local multiple times
-    /// (e.g. `T == S \ {w}` where `w == CHOOSE x \in S : TRUE`).
-    clean_locals: Vec<LocalId>,
+    /// the current traversal (separated by `in_enabled as usize`), preventing
+    /// exponential rescans when `LET` definitions reference the same
+    /// `Binding::Name` local multiple times (e.g. `T == S \ {w}` where
+    /// `w == CHOOSE x \in S : TRUE`).
+    clean_locals: [Vec<LocalId>; 2],
 }
 
 impl EnvScope {
     fn with_shadowed(locals: &[LocalId]) -> Self {
-        Self { shadowed: locals.to_vec(), seen_lets: Vec::new(), clean_lets: Vec::new(), clean_locals: Vec::new() }
+        Self { shadowed: locals.to_vec(), ..Self::default() }
+    }
+
+    #[inline]
+    fn clean_lets_marks(&self) -> [usize; 2] {
+        Self::marks_of(&self.clean_lets)
+    }
+
+    #[inline]
+    fn truncate_clean_lets(&mut self, marks: [usize; 2]) {
+        Self::truncate_of(&mut self.clean_lets, marks);
+    }
+
+    #[inline]
+    fn marks_of(clean_lets: &[Vec<DefId>; 2]) -> [usize; 2] {
+        [clean_lets[0].len(), clean_lets[1].len()]
+    }
+
+    #[inline]
+    fn truncate_of(clean_lets: &mut [Vec<DefId>; 2], marks: [usize; 2]) {
+        clean_lets[0].truncate(marks[0]);
+        clean_lets[1].truncate(marks[1]);
     }
 
     /// Visit direct scoped children of `e`, returning `true` as soon as
-    /// `pred` returns `true` for any child. Truncates `clean_lets` whenever a
-    /// child introduces extra shadowed locals so shadow-dependent clean-LET
-    /// entries never leak to outer siblings (`clean_locals` only records
-    /// unshadowed lookups whose cross-environment walks use fresh `EnvScope`s,
-    /// so it is shadow-independent within this `Env`).
+    /// `pred` returns `true` for any child. Truncates both `clean_lets` slots
+    /// whenever a child introduces extra shadowed locals so shadow-dependent
+    /// clean-LET entries never leak to outer siblings (`clean_locals` only
+    /// records unshadowed lookups whose cross-environment walks use fresh
+    /// `EnvScope`s, so it is shadow-independent within this `Env`).
     fn any_scoped_child(&mut self, e: &Expr, mut pred: impl FnMut(&Expr, &mut EnvScope) -> bool) -> bool {
         let base_shadowed = self.shadowed.len();
         !tlx_sema::visit::for_each_scoped_child(e, &mut self.shadowed, &mut |c, sh| {
             let grew = sh.len() > base_shadowed;
-            let clean_lets_mark = self.clean_lets.len();
+            let clean_lets_marks = Self::marks_of(&self.clean_lets);
             let mut child_scope = EnvScope {
                 shadowed: std::mem::take(sh),
                 seen_lets: std::mem::take(&mut self.seen_lets),
@@ -95,7 +124,7 @@ impl EnvScope {
             self.clean_lets = child_scope.clean_lets;
             self.clean_locals = child_scope.clean_locals;
             if grew {
-                self.clean_lets.truncate(clean_lets_mark);
+                Self::truncate_of(&mut self.clean_lets, clean_lets_marks);
             }
             !hit
         })
@@ -283,7 +312,7 @@ impl Interp {
     pub(crate) fn def_uses_enclosing_op_param(&self, d: DefId) -> bool {
         let def = &self.prog.defs[d.idx()];
         let mut scope = EnvScope::with_shadowed(&def.params);
-        scope.seen_lets.push(d);
+        scope.seen_lets[0].push(d);
         self.def_body_applies_op_param(def, &mut scope)
     }
 
@@ -305,23 +334,23 @@ impl Interp {
     }
 
     fn let_def_applies_op_param(&self, d: DefId, scope: &mut EnvScope) -> bool {
-        if scope.clean_lets.contains(&d) || scope.seen_lets.contains(&d) {
+        if scope.clean_lets[0].contains(&d) || scope.seen_lets[0].contains(&d) {
             return false;
         }
-        scope.seen_lets.push(d);
+        scope.seen_lets[0].push(d);
         let def = &self.prog.defs[d.idx()];
         let mark = scope.shadowed.len();
-        let clean_mark = scope.clean_lets.len();
+        let clean_marks = scope.clean_lets_marks();
         let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
         scope.shadowed.extend_from_slice(&def.params);
         let found = self.def_body_applies_op_param(def, scope);
         scope.shadowed.truncate(mark);
         if grew {
-            scope.clean_lets.truncate(clean_mark);
+            scope.truncate_clean_lets(clean_marks);
         }
-        scope.seen_lets.pop();
+        scope.seen_lets[0].pop();
         if !found {
-            scope.clean_lets.push(d);
+            scope.clean_lets[0].push(d);
         }
         found
     }
@@ -354,7 +383,7 @@ impl Interp {
     }
 
     fn local_mentions_poisoned(&self, l: LocalId, env: &Env, keep_lazy: bool, scope: &mut EnvScope, depth: usize) -> bool {
-        if scope.shadowed.contains(&l) || scope.clean_locals.contains(&l) {
+        if scope.shadowed.contains(&l) || scope.clean_locals[0].contains(&l) {
             return false;
         }
         let hit = match env.lookup(l) {
@@ -370,7 +399,7 @@ impl Interp {
             _ => false,
         };
         if !hit {
-            scope.clean_locals.push(l);
+            scope.clean_locals[0].push(l);
         }
         hit
     }
@@ -407,9 +436,9 @@ impl Interp {
                         }
                     }
                     scope.shadowed.push(AT);
-                    let clean_mark = scope.clean_lets.len();
+                    let clean_marks = scope.clean_lets_marks();
                     let hit = self.expr_mentions_poisoned_in(val, env, keep_lazy, scope, depth);
-                    scope.clean_lets.truncate(clean_mark);
+                    scope.truncate_clean_lets(clean_marks);
                     scope.shadowed.pop();
                     if hit {
                         return true;
@@ -422,13 +451,13 @@ impl Interp {
     }
 
     fn let_def_mentions_poisoned(&self, d: DefId, env: &Env, keep_lazy: bool, scope: &mut EnvScope, depth: usize) -> bool {
-        if scope.clean_lets.contains(&d) || scope.seen_lets.contains(&d) {
+        if scope.clean_lets[0].contains(&d) || scope.seen_lets[0].contains(&d) {
             return false;
         }
-        scope.seen_lets.push(d);
+        scope.seen_lets[0].push(d);
         let def = &self.prog.defs[d.idx()];
         let mark = scope.shadowed.len();
-        let clean_mark = scope.clean_lets.len();
+        let clean_marks = scope.clean_lets_marks();
         let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
         scope.shadowed.extend_from_slice(&def.params);
         let found = match &def.kind {
@@ -448,18 +477,25 @@ impl Interp {
         };
         scope.shadowed.truncate(mark);
         if grew {
-            scope.clean_lets.truncate(clean_mark);
+            scope.truncate_clean_lets(clean_marks);
         }
-        scope.seen_lets.pop();
+        scope.seen_lets[0].pop();
         if !found {
-            scope.clean_lets.push(d);
+            scope.clean_lets[0].push(d);
         }
         found
     }
 
     /// Whether `e` in `(env, cx)` may have side effects, nondeterminism,
-    /// action/temporal dependence, or runtime lazy callables that could hide
-    /// effects. Fails closed (`true`) on depth limits or unresolved
+    /// free outer-action / temporal dependence, or runtime lazy callables that
+    /// could hide effects.
+    ///
+    /// Native (non-`.cfg`-overridden) `ENABLED A` is state-level: it reads only
+    /// the current state and quantifies existentially over its own fresh target
+    /// state, so action operators (`Prime`, `Unchanged`, `Compose`, `InstVar`,
+    /// `BoxAction`, `AngleAction`) inside `A` do not depend on the enclosing
+    /// context's next state, while volatile and temporal constructs remain
+    /// rejected. Fails closed (`true`) on depth limits or unresolved
     /// definitions so effectful arguments are never cached or skipped.
     pub(crate) fn expr_effectful_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> bool {
         if self.program_has_effects
@@ -469,46 +505,92 @@ impl Interp {
             return true;
         }
         let mut scope = EnvScope::default();
-        let mut seen_defs = Vec::new();
-        self.expr_effectful_walk(e, env, &mut scope, &mut seen_defs, 0)
+        let mut seen_defs = [Vec::new(), Vec::new()];
+        self.expr_effectful_walk(e, env, &mut scope, &mut seen_defs, 0, false)
     }
 
-    fn expr_effectful_walk(&self, e: &Expr, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    /// Whether `op` resolves to native (non-`.cfg`-overridden) `Builtin::Enabled`.
+    fn op_is_native_enabled(&self, op: OpRef, env: &Env, scope: &EnvScope, depth: usize) -> bool {
+        if depth > MAX_SCAN_DEPTH || self.builtin_override(Builtin::Enabled).is_some() {
+            return false;
+        }
+        match op {
+            OpRef::Builtin(b) => b == Builtin::Enabled,
+            OpRef::Def(d) => {
+                if self.def_value.contains_key(&d) {
+                    return false;
+                }
+                let t = self.redirect_def(d);
+                !self.def_value.contains_key(&t) && self.prog.defs[t.idx()].builtin == Some(Builtin::Enabled)
+            }
+            OpRef::Const(c) => match &self.consts[c.idx()] {
+                Some(ConstVal::Op(r)) => self.op_is_native_enabled(*r, env, scope, depth + 1),
+                _ => false,
+            },
+            OpRef::Param(l) => {
+                if scope.shadowed.contains(&l) {
+                    return false;
+                }
+                match env.lookup(l) {
+                    Some(Binding::Op(OpVal::Ref(r))) => self.op_is_native_enabled(*r, env, scope, depth + 1),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn expr_effectful_walk(
+        &self,
+        e: &Expr,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
         if depth > MAX_SCAN_DEPTH {
             return true;
         }
         match &*e.kind {
             ExprKind::Builtin { op, args } => {
-                self.builtin_effectful_or_action(*op, seen_defs, depth)
-                    || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth))
+                if *op == Builtin::Enabled && self.builtin_override(Builtin::Enabled).is_none() {
+                    args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, true))
+                } else {
+                    self.builtin_effectful_or_action(*op, seen_defs, depth, in_enabled)
+                        || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, in_enabled))
+                }
             }
             ExprKind::Apply { op, args } => {
-                self.op_ref_effectful(*op, env, scope, seen_defs, depth)
-                    || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth))
+                if self.op_is_native_enabled(*op, env, scope, depth) {
+                    args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, true))
+                } else {
+                    self.op_ref_effectful(*op, env, scope, seen_defs, depth, in_enabled)
+                        || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, in_enabled))
+                }
             }
-            ExprKind::OpArg(op) => self.op_ref_effectful(*op, env, scope, seen_defs, depth),
-            ExprKind::Const(c) => self.const_effectful(*c, env, scope, seen_defs, depth),
-            ExprKind::Local(l) => self.local_effectful(*l, env, scope, seen_defs, depth),
-            ExprKind::At => self.local_effectful(AT, env, scope, seen_defs, depth),
+            ExprKind::OpArg(op) => self.op_ref_effectful(*op, env, scope, seen_defs, depth, in_enabled),
+            ExprKind::Const(c) => self.const_effectful(*c, env, scope, seen_defs, depth, in_enabled),
+            ExprKind::Local(l) => self.local_effectful(*l, env, scope, seen_defs, depth, in_enabled),
+            ExprKind::At => self.local_effectful(AT, env, scope, seen_defs, depth, in_enabled),
             // TLA+ LET definitions are lazy: inspect a LET DefId only when
             // referenced by `Apply` or `OpArg` in `body` (or transitively).
-            ExprKind::Let { body, .. } => self.expr_effectful_walk(body, env, scope, seen_defs, depth),
+            ExprKind::Let { body, .. } => self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled),
             ExprKind::Except { base, updates } => {
-                if self.expr_effectful_walk(base, env, scope, seen_defs, depth) {
+                if self.expr_effectful_walk(base, env, scope, seen_defs, depth, in_enabled) {
                     return true;
                 }
                 for (keys, val) in updates {
                     for k in keys {
                         if let ExceptKey::Index(ix) = k {
-                            if ix.iter().any(|x| self.expr_effectful_walk(x, env, scope, seen_defs, depth)) {
+                            if ix.iter().any(|x| self.expr_effectful_walk(x, env, scope, seen_defs, depth, in_enabled)) {
                                 return true;
                             }
                         }
                     }
                     scope.shadowed.push(AT);
-                    let clean_mark = scope.clean_lets.len();
-                    let eff = self.expr_effectful_walk(val, env, scope, seen_defs, depth);
-                    scope.clean_lets.truncate(clean_mark);
+                    let clean_marks = scope.clean_lets_marks();
+                    let eff = self.expr_effectful_walk(val, env, scope, seen_defs, depth, in_enabled);
+                    scope.truncate_clean_lets(clean_marks);
                     scope.shadowed.pop();
                     if eff {
                         return true;
@@ -516,25 +598,37 @@ impl Interp {
                 }
                 false
             }
-            ExprKind::InstVar { .. }
-            | ExprKind::BoxAction { .. }
-            | ExprKind::AngleAction { .. }
-            | ExprKind::Fairness { .. }
-            | ExprKind::TemporalQuant { .. } => true,
-            _ => scope.any_scoped_child(e, |c, s| self.expr_effectful_walk(c, env, s, seen_defs, depth)),
+            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
+            ExprKind::InstVar { .. } | ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } if !in_enabled => true,
+            _ => scope.any_scoped_child(e, |c, s| self.expr_effectful_walk(c, env, s, seen_defs, depth, in_enabled)),
         }
     }
 
-    fn builtin_effectful_or_action(&self, b: Builtin, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    fn builtin_effectful_or_action(&self, b: Builtin, seen_defs: &mut [Vec<DefId>; 2], depth: usize, in_enabled: bool) -> bool {
         if let Some(ov) = self.builtin_override(b) {
+            if depth > MAX_SCAN_DEPTH {
+                return true;
+            }
             let mut empty = EnvScope::default();
-            return self.def_effectful_walk(ov, &Env::EMPTY, &mut empty, seen_defs, depth);
+            return self.def_effectful_walk(ov, &Env::EMPTY, &mut empty, seen_defs, depth + 1, in_enabled);
         }
-        !self.constant_level_builtin(b)
+        if self.is_effectful_builtin(b) || matches!(b, Builtin::Always | Builtin::Eventually | Builtin::LeadsTo | Builtin::WhilePlus) {
+            return true;
+        }
+        !in_enabled && matches!(b, Builtin::Prime | Builtin::Unchanged | Builtin::Compose)
     }
 
-    fn local_effectful(&self, l: LocalId, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
-        if scope.shadowed.contains(&l) || scope.clean_locals.contains(&l) {
+    fn local_effectful(
+        &self,
+        l: LocalId,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
+        let mode = in_enabled as usize;
+        if scope.shadowed.contains(&l) || scope.clean_locals[mode].contains(&l) {
             return false;
         }
         let eff = match env.lookup(l) {
@@ -543,74 +637,101 @@ impl Interp {
             Some(Binding::Thunk(t)) => {
                 // Any thunk created by `defer.rs` (`ThunkMemo::effect_free`,
                 // `from_err`, or `poisoned_pending`) was already proven
-                // deterministic, effect-free, and non-action-level via
-                // `!expr_effectful_in`; returning in O(1) avoids O(K^2)
-                // rescans down K-step fold chains.
+                // deterministic, effect-free, and state-level via
+                // `!expr_effectful_in` (at `in_enabled = false`, which strictly
+                // implies clean at `in_enabled = true`); returning in O(1)
+                // avoids O(K^2) rescans down K-step fold chains.
                 if t.memo.as_ref().is_some_and(ThunkMemo::is_proven_effect_free) {
                     false
                 } else {
                     let mut inner = EnvScope::default();
-                    self.expr_effectful_walk(&t.expr, &t.env, &mut inner, seen_defs, depth + 1)
+                    self.expr_effectful_walk(&t.expr, &t.env, &mut inner, seen_defs, depth + 1, in_enabled)
                 }
             }
             Some(Binding::Name(id, aenv)) => {
                 let mut inner = EnvScope::default();
-                self.expr_effectful_walk(self.prog.arena_expr(*id), aenv, &mut inner, seen_defs, depth + 1)
+                self.expr_effectful_walk(self.prog.arena_expr(*id), aenv, &mut inner, seen_defs, depth + 1, in_enabled)
             }
             Some(Binding::Op(_) | Binding::LetCache(_)) => true,
         };
         if !eff {
-            scope.clean_locals.push(l);
+            scope.clean_locals[mode].push(l);
         }
         eff
     }
 
-    fn op_ref_effectful(&self, op: OpRef, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    fn op_ref_effectful(
+        &self,
+        op: OpRef,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
+        if depth > MAX_SCAN_DEPTH {
+            return true;
+        }
         match op {
-            OpRef::Def(d) => self.def_effectful_walk(d, env, scope, seen_defs, depth),
-            OpRef::Builtin(b) => self.builtin_effectful_or_action(b, seen_defs, depth),
-            OpRef::Const(c) => self.const_effectful(c, env, scope, seen_defs, depth),
+            OpRef::Def(d) => self.def_effectful_walk(d, env, scope, seen_defs, depth, in_enabled),
+            OpRef::Builtin(b) => self.builtin_effectful_or_action(b, seen_defs, depth, in_enabled),
+            OpRef::Const(c) => self.const_effectful(c, env, scope, seen_defs, depth, in_enabled),
             OpRef::Param(l) => {
                 if scope.shadowed.contains(&l) {
                     return false;
                 }
                 match env.lookup(l) {
-                    Some(Binding::Op(OpVal::Ref(r))) => self.op_ref_effectful(*r, env, scope, seen_defs, depth + 1),
-                    Some(Binding::Op(OpVal::Lambda(lam))) => match lam.effect_cache.load(Ordering::Relaxed) {
-                        1 => false,
-                        2 => true,
-                        _ => {
-                            let mut inner = EnvScope::with_shadowed(&lam.params);
-                            let mut lam_seen = Vec::new();
-                            let eff = self.expr_effectful_walk(&lam.body, &lam.env, &mut inner, &mut lam_seen, depth + 1);
-                            // Never persist a deep-nesting depth-cutoff `true`
-                            // as permanent; `eff == false` is exact at any
-                            // depth, and `depth == 0` had the full budget.
-                            if !eff || depth == 0 {
-                                lam.effect_cache.store(1 + eff as u8, Ordering::Relaxed);
-                            }
-                            eff
+                    Some(Binding::Op(OpVal::Ref(r))) => self.op_ref_effectful(*r, env, scope, seen_defs, depth + 1, in_enabled),
+                    Some(Binding::Op(OpVal::Lambda(lam))) => {
+                        if let Some(eff) = lam.cached_effect(in_enabled) {
+                            return eff;
                         }
-                    },
+                        let mut inner = EnvScope::with_shadowed(&lam.params);
+                        let mut lam_seen = [Vec::new(), Vec::new()];
+                        let eff = self.expr_effectful_walk(&lam.body, &lam.env, &mut inner, &mut lam_seen, depth + 1, in_enabled);
+                        // Never persist a deep-nesting depth-cutoff `true`
+                        // as permanent; `eff == false` is exact at any
+                        // depth, and `depth == 0` had the full budget.
+                        if !eff || depth == 0 {
+                            lam.store_cached_effect(in_enabled, eff);
+                        }
+                        eff
+                    }
                     _ => true,
                 }
             }
         }
     }
 
-    fn const_effectful(&self, c: ConstId, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    fn const_effectful(
+        &self,
+        c: ConstId,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
         match &self.consts[c.idx()] {
             None => false,
             Some(ConstVal::Value(v)) => self.value_may_have_effects(v),
-            Some(ConstVal::Def(d)) => self.def_effectful_walk(*d, env, scope, seen_defs, depth),
-            Some(ConstVal::Op(r)) => self.op_ref_effectful(*r, env, scope, seen_defs, depth),
+            Some(ConstVal::Def(d)) => self.def_effectful_walk(*d, env, scope, seen_defs, depth, in_enabled),
+            Some(ConstVal::Op(r)) => self.op_ref_effectful(*r, env, scope, seen_defs, depth + 1, in_enabled),
             Some(ConstVal::Table(rows)) => {
                 self.program_has_effects && rows.iter().any(|(ks, v)| v.has_lazy_callable() || ks.iter().any(Value::has_lazy_callable))
             }
         }
     }
 
-    fn def_effectful_walk(&self, d: DefId, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    fn def_effectful_walk(
+        &self,
+        d: DefId,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
         if let Some(v) = self.def_value.get(&d) {
             return self.value_may_have_effects(v);
         }
@@ -619,26 +740,27 @@ impl Interp {
             return self.value_may_have_effects(v);
         }
         if let Some(b) = self.prog.defs[t.idx()].builtin {
-            return self.builtin_effectful_or_action(b, seen_defs, depth);
+            return self.builtin_effectful_or_action(b, seen_defs, depth, in_enabled);
         }
         let def = &self.prog.defs[t.idx()];
+        let mode = in_enabled as usize;
         if self.prog.def_is_let(t) {
-            if scope.clean_lets.contains(&t) || scope.seen_lets.contains(&t) {
+            if scope.clean_lets[mode].contains(&t) || scope.seen_lets[mode].contains(&t) {
                 return false;
             }
-            scope.seen_lets.push(t);
+            scope.seen_lets[mode].push(t);
             let mark = scope.shadowed.len();
-            let clean_mark = scope.clean_lets.len();
+            let clean_marks = scope.clean_lets_marks();
             let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
             scope.shadowed.extend_from_slice(&def.params);
-            let eff = self.def_body_effectful(def, env, scope, seen_defs, depth);
+            let eff = self.def_body_effectful(def, env, scope, seen_defs, depth, in_enabled);
             scope.shadowed.truncate(mark);
             if grew {
-                scope.clean_lets.truncate(clean_mark);
+                scope.truncate_clean_lets(clean_marks);
             }
-            scope.seen_lets.pop();
+            scope.seen_lets[mode].pop();
             if !eff {
-                scope.clean_lets.push(t);
+                scope.clean_lets[mode].push(t);
             }
             return eff;
         }
@@ -650,34 +772,327 @@ impl Interp {
         if self.def_effectful[t.idx()] {
             return true;
         }
-        if !self.def_effectful_strict[t.idx()] {
-            return self.def_by_name[t.idx()];
-        }
-        // Non-LET defs are closed over `&Env::EMPTY`: once proven effect-free,
-        // keep them in `seen_defs` so diamond call graphs stay linear.
-        if seen_defs.contains(&t) {
+        // Non-LET defs are closed over `&Env::EMPTY`: walk their body under
+        // `seen_defs[mode]` so `Compose`, temporal operators, `InstVar`, and
+        // `ENABLED` wrappers are classified identically to inline expressions
+        // without relying on `def_effectful_strict` / `def_by_name` omissions,
+        // while keeping diamond and recursive call graphs linear.
+        if seen_defs[mode].contains(&t) {
             return false;
         }
-        seen_defs.push(t);
+        seen_defs[mode].push(t);
         let mut inner = EnvScope::with_shadowed(&def.params);
-        self.def_body_effectful(def, &Env::EMPTY, &mut inner, seen_defs, depth)
+        self.def_body_effectful(def, &Env::EMPTY, &mut inner, seen_defs, depth, in_enabled)
     }
 
-    fn def_body_effectful(&self, def: &Def, env: &Env, scope: &mut EnvScope, seen_defs: &mut Vec<DefId>, depth: usize) -> bool {
+    fn def_body_effectful(
+        &self,
+        def: &Def,
+        env: &Env,
+        scope: &mut EnvScope,
+        seen_defs: &mut [Vec<DefId>; 2],
+        depth: usize,
+        in_enabled: bool,
+    ) -> bool {
         match &def.kind {
-            DefKind::Op(body) => self.expr_effectful_walk(body, env, scope, seen_defs, depth),
+            DefKind::Op(body) => self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled),
             DefKind::Fn { bounds, body } => {
                 let mut hit = false;
                 for b in bounds {
-                    if self.expr_effectful_walk(&b.set, env, scope, seen_defs, depth) {
+                    if self.expr_effectful_walk(&b.set, env, scope, seen_defs, depth, in_enabled) {
                         hit = true;
                         break;
                     }
                     scope.shadowed.extend_from_slice(b.vars.locals());
                 }
-                hit || self.expr_effectful_walk(body, env, scope, seen_defs, depth)
+                hit || self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled)
             }
             DefKind::Pending => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use tlx_front::ast::Span;
+    use tlx_sema::hir::{FairnessKind, QuantKind, RootSymbol};
+
+    fn lookup_def(prog: &mut tlx_sema::Program, name: &str) -> DefId {
+        match prog.lookup_root(name) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing definition {name}"),
+        }
+    }
+
+    fn op_body(ip: &Interp, d: DefId) -> &Expr {
+        match &ip.prog.defs[d.idx()].kind {
+            DefKind::Op(e) => e,
+            _ => panic!("expected Op def"),
+        }
+    }
+
+    #[test]
+    fn lambda_effect_cache_separates_outer_and_enabled_modes() {
+        let OpVal::Lambda(lam) = OpVal::lambda(Arc::from([]), Expr::new(ExprKind::Bool(true), Span::default()), Env::default()) else {
+            panic!("Lambda");
+        };
+        assert_eq!(lam.cached_effect(false), None);
+        assert_eq!(lam.cached_effect(true), None);
+
+        // Populating `in_enabled = true` leaves `in_enabled = false` unknown.
+        lam.store_cached_effect(true, false);
+        assert_eq!(lam.cached_effect(true), Some(false));
+        assert_eq!(lam.cached_effect(false), None);
+
+        // Subsequent write to the same slot does not corrupt `0b01` into `0b11`.
+        lam.store_cached_effect(true, true);
+        assert_eq!(lam.cached_effect(true), Some(false));
+        assert_eq!((lam.effect_cache.load(Ordering::Relaxed) >> 2) & 0b11, 0b01);
+
+        // Populating `in_enabled = false` independently preserves the enabled slot.
+        lam.store_cached_effect(false, true);
+        assert_eq!(lam.cached_effect(false), Some(true));
+        assert_eq!(lam.cached_effect(true), Some(false));
+        assert_eq!(lam.effect_cache.load(Ordering::Relaxed), 0b0110);
+    }
+
+    #[test]
+    fn expr_effectful_in_enabled_operators() {
+        let dir = tlx_testkit::TempDir::new("defer_enabled_ops");
+        let path = dir.write(
+            "DeferEnabledOps.tla",
+            "---- MODULE DeferEnabledOps ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLES x, y\n\
+             Act == x' = x + 1 /\\ UNCHANGED y\n\
+             CanStep == ENABLED Act\n\
+             EnBox == ENABLED [x' = x]_x\n\
+             EnAngle == ENABLED <<x' /= x>>_x\n\
+             EnCompose == ENABLED ((x' = 1) \\cdot (x' = 2))\n\
+             EnVolatile == ENABLED (TLCSet(1, TLCGet(1) + 1) /\\ x' = 1)\n\
+             EnVolatileBox == ENABLED [TLCSet(1, 1) /\\ x' = x]_x\n\
+             OuterAlways == [] (x = 1)\n\
+             OuterCompose == (x' = 1) \\cdot (x' = 2)\n\
+             UnprimedCompose == (x = 1) \\cdot (x = 1)\n\
+             BinCompose(A, B) == A \\cdot B\n\
+             OuterWhilePlus == (x = 1) -+-> (x = 2)\n\
+             CleanLet == LET A == x' = 1 IN ENABLED A\n\
+             EffOv(a) == TLCSet(1, 1)\n\
+             ====\n",
+        );
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ids: Vec<(&str, DefId)> = [
+            "Act",
+            "CanStep",
+            "EnBox",
+            "EnAngle",
+            "EnCompose",
+            "EnVolatile",
+            "EnVolatileBox",
+            "OuterAlways",
+            "OuterCompose",
+            "UnprimedCompose",
+            "BinCompose",
+            "OuterWhilePlus",
+            "CleanLet",
+            "EffOv",
+        ]
+        .into_iter()
+        .map(|n| (n, lookup_def(&mut prog, n)))
+        .collect();
+        let ip = Interp::new(prog, Default::default()).unwrap();
+        let get = |name: &str| ids.iter().find(|(n, _)| *n == name).unwrap().1;
+
+        for name in ["CanStep", "EnBox", "EnAngle", "EnCompose", "CleanLet"] {
+            assert!(!ip.expr_effectful_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be clean");
+        }
+        for name in ["Act", "EnVolatile", "EnVolatileBox", "OuterAlways", "OuterCompose", "UnprimedCompose", "OuterWhilePlus"] {
+            assert!(ip.expr_effectful_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be effectful");
+        }
+        // Calling module-level defs via `Apply { op: OpRef::Def(_) }` must not
+        // bypass `Compose` or temporal checks even when `def_by_name` is false.
+        let apply0 = |d: DefId| Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Span::default());
+        let en_of = |e: Expr| Expr::new(ExprKind::Builtin { op: Builtin::Enabled, args: vec![e] }, Span::default());
+        let unprimed_comp_call = apply0(get("UnprimedCompose"));
+        assert!(ip.expr_effectful_in(&unprimed_comp_call, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&en_of(unprimed_comp_call), &Env::default(), &Ctx::NONE));
+        let bin_comp_call = Expr::new(
+            ExprKind::Apply {
+                op: OpRef::Def(get("BinCompose")),
+                args: vec![Expr::new(ExprKind::Bool(true), Span::default()), Expr::new(ExprKind::Bool(true), Span::default())],
+            },
+            Span::default(),
+        );
+        assert!(ip.expr_effectful_in(&bin_comp_call, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&en_of(bin_comp_call), &Env::default(), &Ctx::NONE));
+        // Temporal builtins (inline and through `OpRef::Def`) stay rejected even inside ENABLED.
+        for name in ["OuterAlways", "OuterWhilePlus"] {
+            let call = apply0(get(name));
+            assert!(ip.expr_effectful_in(&call, &Env::default(), &Ctx::NONE), "Apply({name}) must be effectful");
+            assert!(ip.expr_effectful_in(&en_of(call), &Env::default(), &Ctx::NONE), "ENABLED(Apply({name})) must be effectful");
+            assert!(ip.expr_effectful_in(&en_of(op_body(&ip, get(name)).clone()), &Env::default(), &Ctx::NONE));
+        }
+
+        // InstVar, Fairness, TemporalQuant inside vs outside ENABLED.
+        let pure_inst = Expr::new(ExprKind::InstVar { slot: 0, subst: Expr::new(ExprKind::Num(1), Span::default()) }, Span::default());
+        assert!(ip.expr_effectful_in(&pure_inst, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&en_of(pure_inst), &Env::default(), &Ctx::NONE));
+
+        let vol_inst = Expr::new(ExprKind::InstVar { slot: 0, subst: op_body(&ip, get("EffOv")).clone() }, Span::default());
+        assert!(ip.expr_effectful_in(&en_of(vol_inst), &Env::default(), &Ctx::NONE));
+
+        let fair = Expr::new(
+            ExprKind::Fairness {
+                kind: FairnessKind::Weak,
+                sub: Expr::new(ExprKind::Num(1), Span::default()),
+                action: Expr::new(ExprKind::Bool(true), Span::default()),
+                enabled: None,
+            },
+            Span::default(),
+        );
+        assert!(ip.expr_effectful_in(&fair, &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_effectful_in(&en_of(fair), &Env::default(), &Ctx::NONE));
+
+        let tq = Expr::new(
+            ExprKind::TemporalQuant { kind: QuantKind::Exists, vars: vec![], body: Expr::new(ExprKind::Bool(true), Span::default()) },
+            Span::default(),
+        );
+        assert!(ip.expr_effectful_in(&tq, &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_effectful_in(&en_of(tq), &Env::default(), &Ctx::NONE));
+    }
+
+    #[test]
+    fn expr_effectful_in_enabled_apply_and_overrides() {
+        let dir = tlx_testkit::TempDir::new("defer_enabled_ov");
+        let path = dir.write(
+            "DeferEnabledOv.tla",
+            "---- MODULE DeferEnabledOv ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT OpC(_)\n\
+             VARIABLE x\n\
+             Act == x' = x + 1\n\
+             EnAlias(a) == TRUE\n\
+             PureOv(a) == TRUE\n\
+             EffOv(a) == TLCSet(1, 1)\n\
+             ====\n",
+        );
+        let load = |cfg_src: &str| {
+            let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+            let op_const = match prog.lookup_root("OpC") {
+                Some(RootSymbol::Const(c)) => c,
+                _ => panic!("missing OpC"),
+            };
+            let act = lookup_def(&mut prog, "Act");
+            let en_alias = lookup_def(&mut prog, "EnAlias");
+            let pure_ov = lookup_def(&mut prog, "PureOv");
+            prog.defs[en_alias.idx()].builtin = Some(Builtin::Enabled);
+            let mut ip = Interp::new(prog, tlx_front::cfg::parse_cfg(cfg_src).unwrap()).unwrap();
+            Arc::get_mut(&mut ip).unwrap().consts[op_const.idx()] = Some(ConstVal::Op(OpRef::Builtin(Builtin::Enabled)));
+            (ip, op_const, act, en_alias, pure_ov)
+        };
+        let (ip, op_const, act, en_alias, pure_ov) = load("");
+
+        // `ExprKind::Apply` targeting native `Builtin::Enabled` via Builtin, Def, Const, and Param.
+        let act_expr = op_body(&ip, act).clone();
+        let param_l = ip.prog.defs[pure_ov.idx()].params[0];
+        let apply_builtin_en =
+            Expr::new(ExprKind::Apply { op: OpRef::Builtin(Builtin::Enabled), args: vec![act_expr.clone()] }, Span::default());
+        let apply_def_en = Expr::new(ExprKind::Apply { op: OpRef::Def(en_alias), args: vec![act_expr.clone()] }, Span::default());
+        let apply_const_en = Expr::new(ExprKind::Apply { op: OpRef::Const(op_const), args: vec![act_expr.clone()] }, Span::default());
+        let apply_param_en = Expr::new(ExprKind::Apply { op: OpRef::Param(param_l), args: vec![act_expr.clone()] }, Span::default());
+        let env_en_param = Env::default().bind(param_l, Binding::Op(OpVal::Ref(OpRef::Builtin(Builtin::Enabled))));
+        assert!(!ip.expr_effectful_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&apply_def_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&apply_const_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_effectful_in(&apply_param_en, &env_en_param, &Ctx::NONE));
+
+        // `.cfg`-overridden `ENABLED` must NOT flip `in_enabled = true`.
+        let en_act = Expr::new(ExprKind::Builtin { op: Builtin::Enabled, args: vec![act_expr] }, Span::default());
+        let en_true = Expr::new(
+            ExprKind::Builtin { op: Builtin::Enabled, args: vec![Expr::new(ExprKind::Bool(true), Span::default())] },
+            Span::default(),
+        );
+        let (ip_pure_ov, ..) = load("CONSTANT EnAlias <- PureOv\n");
+        assert!(ip_pure_ov.expr_effectful_in(&en_act, &Env::default(), &Ctx::NONE), "overridden ENABLED must not flip in_enabled");
+        assert!(ip_pure_ov.expr_effectful_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_effectful_in(&apply_def_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_effectful_in(&apply_const_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_effectful_in(&apply_param_en, &env_en_param, &Ctx::NONE));
+        assert!(!ip_pure_ov.expr_effectful_in(&en_true, &Env::default(), &Ctx::NONE));
+
+        let (ip_eff_ov, ..) = load("CONSTANT EnAlias <- EffOv\n");
+        assert!(ip_eff_ov.expr_effectful_in(&en_true, &Env::default(), &Ctx::NONE), "effectful ENABLED override must be effectful");
+    }
+
+    #[test]
+    fn expr_effectful_in_enabled_mode_isolation() {
+        let dir = tlx_testkit::TempDir::new("defer_enabled_iso");
+        let path = dir.write(
+            "DeferEnabledIso.tla",
+            "---- MODULE DeferEnabledIso ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLES x, y\n\
+             Act == x' = x + 1 /\\ UNCHANGED y\n\
+             SiblingDef == ENABLED Act /\\ Act\n\
+             SiblingLet == LET A == x' = 1 IN ENABLED A /\\ A\n\
+             UseParam(a) == ENABLED a /\\ a\n\
+             UseOp(F(_)) == ENABLED F(1) /\\ F(2)\n\
+             UseOpOnlyEnabled(F(_)) == ENABLED F(1)\n\
+             ShadowedLetInEnabled ==\n\
+                 LET RECURSIVE Outer(_)\n\
+                     Outer(v) ==\n\
+                         LET a == v\n\
+                         IN << ENABLED (IF FALSE THEN Outer(0) ELSE a), ENABLED a >>\n\
+                 IN Outer(TLCSet(1, 1))\n\
+             Eff == TLCSet(1, 1)\n\
+             ====\n",
+        );
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let act_d = lookup_def(&mut prog, "Act");
+        let sib_def = lookup_def(&mut prog, "SiblingDef");
+        let sib_let = lookup_def(&mut prog, "SiblingLet");
+        let use_param_d = lookup_def(&mut prog, "UseParam");
+        let use_op_d = lookup_def(&mut prog, "UseOp");
+        let use_op_en_d = lookup_def(&mut prog, "UseOpOnlyEnabled");
+        let shadow_d = lookup_def(&mut prog, "ShadowedLetInEnabled");
+        let eff_d = lookup_def(&mut prog, "Eff");
+        let ip = Interp::new(prog, Default::default()).unwrap();
+
+        // Sibling Def and sibling LET must stay effectful outside ENABLED.
+        assert!(ip.expr_effectful_in(op_body(&ip, sib_def), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_effectful_in(op_body(&ip, sib_let), &Env::default(), &Ctx::NONE));
+
+        // EnvScope::clean_locals isolation: `ENABLED a /\ a` with `a` bound to `Act`.
+        let param_l = ip.prog.defs[use_param_d.idx()].params[0];
+        let act_expr = op_body(&ip, act_d).clone();
+        let env_param = Env::default().bind(param_l, ip.bind_by_name(&act_expr, &Env::default()));
+        assert!(ip.expr_effectful_in(op_body(&ip, use_param_d), &env_param, &Ctx::NONE));
+
+        // Shared `OpVal::Lambda`: scanning inside `ENABLED` caches mode 1 = clean
+        // without poisoning mode 0 = dirty on the sibling call outside `ENABLED`.
+        let f_param = ip.prog.defs[use_op_d.idx()].params[0];
+        let f_param_en = ip.prog.defs[use_op_en_d.idx()].params[0];
+        let lam_op = OpVal::lambda(Arc::from([param_l]), act_expr, Env::default());
+        let OpVal::Lambda(lam_arc) = &lam_op else { unreachable!() };
+        assert!(!ip.expr_effectful_in(
+            op_body(&ip, use_op_en_d),
+            &Env::default().bind(f_param_en, Binding::Op(lam_op.clone())),
+            &Ctx::NONE
+        ));
+        assert_eq!(lam_arc.cached_effect(true), Some(false));
+        assert_eq!(lam_arc.cached_effect(false), None);
+        assert!(ip.expr_effectful_in(op_body(&ip, use_op_d), &Env::default().bind(f_param, Binding::Op(lam_op.clone())), &Ctx::NONE));
+        assert_eq!(lam_arc.cached_effect(false), Some(true));
+        assert_eq!(lam_arc.cached_effect(true), Some(false));
+
+        // CleanLets truncation inside ENABLED when shadowed locals grow.
+        let ExprKind::Let { defs: sh_defs, .. } = &*op_body(&ip, shadow_d).kind else { panic!("Let") };
+        let outer_def = &ip.prog.defs[sh_defs[0].idx()];
+        let v_l = outer_def.params[0];
+        let DefKind::Op(outer_body) = &outer_def.kind else { panic!("Op") };
+        let eff_env = Env::default().bind(v_l, ip.bind_by_name(op_body(&ip, eff_d), &Env::default()));
+        assert!(ip.expr_effectful_in(outer_body, &eff_env, &Ctx::NONE));
     }
 }

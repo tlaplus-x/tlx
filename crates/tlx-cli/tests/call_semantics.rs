@@ -513,3 +513,177 @@ Inv == x = 500500
         assert!(out.contains("No error has been found"), "{tag}:\n{out}");
     }
 }
+
+#[test]
+fn enabled_state_level_folds_fail_fast_across_tiers() {
+    let mut deep_body_spec = String::from(
+        r#"---- MODULE Deep24EnabledFold ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES x, y
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+LetRecFold(Op(_, _), base, S) ==
+    LET RECURSIVE Loop(_, _)
+        Loop(acc, rem) ==
+            IF rem = {} THEN acc
+            ELSE LET w == CHOOSE e \in rem : TRUE
+                 IN Loop(Op(acc, w), rem \ {w})
+    IN Loop(base, S)
+Step == x' = x + 1 /\ UNCHANGED y
+CanStep == ENABLED Step
+Deep24WithOp(Op(_)) ==
+    LET F0(a, b) == IF ENABLED FALSE THEN a ELSE <<>>[1]
+"#,
+    );
+    let probes = [
+        "ENABLED FALSE",
+        "ENABLED (x' = x + 1 /\\ UNCHANGED y)",
+        "ENABLED [x' = x]_x",
+        "ENABLED <<x' = x + 1>>_x",
+        "CanStep",
+        "LET A == x' = 1 IN ENABLED A",
+        "ENABLED Op(x)",
+    ];
+    for k in 1..=24 {
+        let probe = probes[k % probes.len()];
+        let call = match k % 3 {
+            0 => format!("ApaFoldSet(F{}, 0, 1..3)", k - 1),
+            1 => format!("ApaFoldSeqLeft(F{}, 0, <<1, 2, 3>>)", k - 1),
+            _ => format!("LetRecFold(F{}, 0, 1..3)", k - 1),
+        };
+        deep_body_spec.push_str(&format!("        F{k}(a, b) == IF ({probe} \\/ TRUE) /\\ {call} = 0 THEN a ELSE 0\n"));
+    }
+    deep_body_spec
+        .push_str("    IN ApaFoldSet(F24, 0, 1..3)\nInit == x = 0 /\\ y = 0 /\\ Deep24WithOp(LAMBDA p : x' = p) = 0\nNext == Step\n====\n");
+
+    let fail_init_strict_spec = r#"---- MODULE EnabledFailInitStrict ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x, y
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+BadAcc == ENABLED (~(([k \in {"present"} |-> k]["missing"] = "a") /\ {1}' = {1}' /\ UNCHANGED {1, 2}))
+Init ==
+    /\ x = 0
+    /\ y = ApaFoldSet(LAMBDA acc, e : ApaFoldSet(LAMBDA a2, e2 : a2 \/ acc, acc, 1..10), BadAcc, 1..6)
+Next == x' = x /\ y' = y
+====
+"#;
+
+    let fail_init_lazy_spec = r#"---- MODULE EnabledFailInitLazy ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x, y
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+BadAcc == ENABLED (~(([k \in {"present"} |-> k]["missing"] = "a") /\ {1}' = {1}' /\ UNCHANGED {1, 2}))
+Init ==
+    /\ x = 0
+    /\ y = (ApaFoldSet(LAMBDA acc, e : ApaFoldSet(LAMBDA a2, e2 : a2 \/ acc, acc, 1..10), BadAcc, 1..6))[1]
+Next == x' = x /\ y' = y
+====
+"#;
+
+    let cfg_fail = "INIT Init\nNEXT Next\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("compile", &["-tlc", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+
+    for (spec_name, spec, expected) in [
+        ("Deep24EnabledFold", deep_body_spec.as_str(), "out of bounds"),
+        ("EnabledFailInitStrict", fail_init_strict_spec, "domain"),
+        ("EnabledFailInitLazy", fail_init_lazy_spec, "domain"),
+        (
+            "EnabledUnprimedComposeFold",
+            r#"---- MODULE EnabledUnprimedComposeFold ----
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+Comp == (x = 1) \cdot (x = 1)
+Init == x = 1 /\ (ApaFoldSet(LAMBDA acc, e : (ENABLED (x' = 1 /\ (acc = TRUE))) /\ acc, Comp, {1}))[1]
+Next == x' = x
+====
+"#,
+            "action composition",
+        ),
+    ] {
+        for &(mode, args, env) in modes {
+            let tag = format!("{spec_name}-{mode}");
+            let (code, out) = run_spec(&tag, spec_name, spec, cfg_fail, args, env);
+            assert_eq!(code, 75, "{tag}:\n{out}");
+            assert!(out.to_lowercase().contains(expected), "{tag}: expected `{expected}` in:\n{out}");
+        }
+    }
+}
+
+#[test]
+fn enabled_defer_mode_isolation_and_effects_hold_across_tiers() {
+    let mode_isolation_and_effects_spec = r#"---- MODULE EnabledModeIsolation ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLES x, y
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+Act2 == x' = 2
+CheckSharedLam(F(_)) ==
+    \E v \in {1, 2} : x' = v /\ (IF ENABLED F(1) THEN F(2) ELSE FALSE)
+UseWrap(p) == p /\ p
+Init ==
+    /\ x = 0
+    /\ y = 0
+    /\ TLCSet(1, 0)
+    /\ ApaFoldSet(LAMBDA acc, e : IF ENABLED (TLCSet(1, TLCGet(1) + 1) /\ x' = e) THEN acc + e ELSE 0, 0, 1..5) = 15
+    /\ TLCGet(1) = 5
+Next ==
+    \/ (x = 0 /\ CheckSharedLam(LAMBDA p : x' = p) /\ y' = 1)
+    \/ (x = 2 /\ y = 1 /\ (LET A == x' = 1 IN ENABLED A /\ UseWrap(A)) /\ y' = 2)
+    \/ (x = 1 /\ y = 2 /\ (ENABLED Act2 /\ UseWrap(Act2)) /\ y' = 3)
+    \/ (x = 2 /\ y = 3 /\ (((x' = 3 /\ y' = 3) \cdot (x' = 4 /\ y' = 4))))
+    \/ (x = 4 /\ y = 4 /\ UNCHANGED <<x, y>>)
+Inv ==
+    /\ x \in {0, 1, 2, 4}
+    /\ ENABLED (x' = x + 1 /\ UNCHANGED y)
+====
+"#;
+
+    let cfg_ok = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("compile", &["-tlc", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+
+    for &(mode, args, env) in modes {
+        let tag = format!("enabled-isolation-{mode}");
+        let (code, out) = run_spec(&tag, "EnabledModeIsolation", mode_isolation_and_effects_spec, cfg_ok, args, env);
+        assert_eq!(code, 0, "{tag}:\n{out}");
+        assert!(out.contains("No error has been found"), "{tag}:\n{out}");
+        assert!(out.contains("5 distinct states found"), "{tag}:\n{out}");
+    }
+}

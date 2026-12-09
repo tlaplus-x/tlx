@@ -1410,3 +1410,86 @@ EffectOrderInit ==
         }
     });
 }
+
+/// Deterministic `ENABLED` in nested fold bodies and failing initial
+/// accumulators fails fast (< 200ms) while sibling un-`ENABLED` primes and
+/// volatile `TLCSet` effects inside `ENABLED` remain uncached.
+#[test]
+fn enabled_state_level_defer_fast_and_sound() {
+    tlx_base::stack::run_on_big_stack(tlx_base::stack::EVAL_STACK_SIZE, || {
+        use std::time::{Duration, Instant};
+
+        let mut spec = String::from(
+            "EXTENDS Naturals, Sequences, FiniteSets, TLC\nVARIABLES x, y\n\
+             RECURSIVE ApaFoldSet(_, _, _)\n\
+             ApaFoldSet(Op(_, _), v, S) == IF S = {} THEN v ELSE LET w == CHOOSE e \\in S : TRUE IN LET T == S \\ {w} IN ApaFoldSet(Op, Op(v, w), T)\n\
+             RECURSIVE ApaFoldSeqLeft(_, _, _)\n\
+             ApaFoldSeqLeft(Op(_, _), v, s) == IF s = <<>> THEN v ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))\n\
+             LetRecFold(Op(_, _), base, S) == LET RECURSIVE Loop(_, _) Loop(acc, rem) == IF rem = {} THEN acc ELSE LET w == CHOOSE e \\in rem : TRUE IN Loop(Op(acc, w), rem \\ {w}) IN Loop(base, S)\n\
+             Step == x' = x + 1 /\\ UNCHANGED y\nCanStep == ENABLED Step\n\
+             Deep24WithOp(Op(_)) ==\n  LET F0(a, b) == IF ENABLED FALSE THEN a ELSE <<>>[1]\n",
+        );
+        let probes = [
+            "ENABLED FALSE",
+            "ENABLED (x' = x + 1 /\\ UNCHANGED y)",
+            "ENABLED [x' = x]_x",
+            "ENABLED <<x' = x + 1>>_x",
+            "CanStep",
+            "LET A == x' = 1 IN ENABLED A",
+            "ENABLED Op(x)",
+        ];
+        for k in 1..=24 {
+            let step = match k % 3 {
+                0 => format!("ApaFoldSet(F{}, 0, 1..3)", k - 1),
+                1 => format!("ApaFoldSeqLeft(F{}, 0, <<1, 2, 3>>)", k - 1),
+                _ => format!("LetRecFold(F{}, 0, 1..3)", k - 1),
+            };
+            spec.push_str(&format!("      F{k}(a, b) == IF ({} \\/ TRUE) /\\ {step} = 0 THEN a ELSE 0\n", probes[k % probes.len()]));
+        }
+        spec.push_str(
+            "  IN ApaFoldSet(F24, 0, 1..3)\n\
+             Deep24Enabled == Deep24WithOp(LAMBDA p : x' = p)\n\
+             BadInitAcc == ENABLED (~(([k \\in {\"present\"} |-> k][\"missing\"] = \"a\") /\\ {1}' = {1}' /\\ UNCHANGED {1, 2}))\n\
+             FailInitStrict == ApaFoldSet(LAMBDA acc, e : ApaFoldSet(LAMBDA a2, e2 : a2 \\/ acc, acc, 1..6), BadInitAcc, 1..6)\n\
+             FailInitKeepLazy == (ApaFoldSet(LAMBDA acc, e : ApaFoldSet(LAMBDA a2, e2 : a2 \\/ acc, acc, 1..6), BadInitAcc, 1..6))[1]\n\
+             VolFold == TLCSet(1, 0) /\\ ApaFoldSet(LAMBDA acc, e : IF ENABLED (TLCSet(1, TLCGet(1) + 1) /\\ x' = e) THEN acc + e ELSE 0, 0, 1..5) = 15 /\\ TLCGet(1) = 5\n\
+             SharedLamProbe(F(_)) == ENABLED (\\E v \\in {1, 2} : x' = v /\\ (IF ENABLED F(1) THEN F(2) ELSE FALSE))\n\
+             SharedLamModeCheck == SharedLamProbe(LAMBDA p : x' = p)\n\
+             SiblingLetModeCheck == ENABLED (\\E v \\in {1, 2} : x' = v /\\ (LET A == x' = 2 IN ENABLED A /\\ A))\n\
+             UnprimedComp == (x = 0) \\cdot (x = 0)\n\
+             CompFoldMustFail == (ApaFoldSet(LAMBDA acc, e : (ENABLED (x' = 0 /\\ y' = 0 /\\ (acc = TRUE))) /\\ acc, UnprimedComp, {1}))[1]\n",
+        );
+        let (_dir, path) = write_spec("EnabledDefer", &spec);
+        let mut prog = Program::load(&path, &[]).unwrap();
+        let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing {n}"),
+        };
+        let fails = [
+            ("Deep24Enabled", "out of bounds"),
+            ("FailInitStrict", "domain"),
+            ("FailInitKeepLazy", "domain"),
+            ("CompFoldMustFail", "action composition"),
+        ]
+        .map(|(n, sub)| (n, def(&mut prog, n), sub));
+        let oks = ["VolFold", "SharedLamModeCheck", "SiblingLetModeCheck"].map(|n| (n, def(&mut prog, n)));
+        let ip = Interp::new(prog, Default::default()).unwrap();
+        let state = [tlx_value::Value::Int(0), tlx_value::Value::Int(0)];
+        let init_s1 = [Some(tlx_value::Value::Int(0)), Some(tlx_value::Value::Int(0))];
+        for (ctx_name, cx) in [("state", Ctx::state(&state, 0)), ("init", Ctx::init(&init_s1))] {
+            let eval_def = |d: tlx_sema::hir::DefId| {
+                let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+                ip.eval(body, &Env::default(), &cx)
+            };
+            for (name, d, substr) in fails {
+                let start = Instant::now();
+                let err = eval_def(d).expect_err(&format!("{name} ({ctx_name}) must fail")).to_string();
+                assert!(err.to_lowercase().contains(substr), "{name} ({ctx_name}): {err}");
+                assert!(start.elapsed() < Duration::from_millis(200), "{name} ({ctx_name}) too slow");
+            }
+            for (name, d) in oks {
+                assert_eq!(eval_def(d).unwrap(), tlx_value::Value::Bool(true), "{name} ({ctx_name})");
+            }
+        }
+    });
+}
