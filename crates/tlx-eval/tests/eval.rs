@@ -947,3 +947,311 @@ EffectArgOnPoison ==
         }
     }
 }
+
+/// `KeepLazy` (`FnApp`-indexed) nested failing folds, pure `LazyFcn` /
+/// `FilterSet` / deep-nested accumulators (even with `EXTENDS TLC`), and
+/// 12+ nested `LET` definitions (including dead siblings and diamond refs)
+/// must complete quickly without exponential blowup across `Ctx::NONE` and
+/// `Ctx::init`, in both `code.rs` and `TLX_PARANOID=1` (`eval_tree`).
+#[test]
+fn keep_lazy_pure_lazy_accumulators_and_deep_lets_fail_fast() {
+    use std::time::{Duration, Instant};
+
+    let body = r#"EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+
+VariantGetOrElse(tag, variant, default) ==
+    IF variant.tag = tag THEN variant.value ELSE default
+
+\* 1. Reduced 17397a54 shapes: FnApp-indexed nested LET ApaFoldSet /
+\*    ApaFoldSeqLeft folds with `(VariantGetOrElse("Tag", CHOOSE b \in {1} : ..., <<1>>))[1]`.
+FnAppNestedFold ==
+    LET L0(acc, x) == (VariantGetOrElse("Tag", CHOOSE b \in {1} : acc, <<1>>))[1]
+        L1(acc, x) == ApaFoldSet(L0, acc, 1..2)
+        L2(acc, x) == ApaFoldSeqLeft(L1, acc, <<1, 2>>)
+        L3(acc, x) == ApaFoldSet(L2, acc, 1..2)
+        L4(acc, x) == ApaFoldSeqLeft(L3, acc, <<1, 2>>)
+        L5(acc, x) == ApaFoldSet(L4, acc, 1..2)
+    IN (ApaFoldSet(L5, 0, 1..2))[1]
+
+FnAppNestedFoldDeep6 ==
+    LET L0(acc, x) == (VariantGetOrElse("Tag", CHOOSE b \in {1} : FALSE, <<1>>))[1]
+        L1(acc, x) == ApaFoldSet(L0, acc, 1..4)
+        L2(acc, x) == ApaFoldSeqLeft(L1, acc, <<1, 2, 3, 4>>)
+        L3(acc, x) == ApaFoldSet(L2, acc, 1..4)
+        L4(acc, x) == ApaFoldSeqLeft(L3, acc, <<1, 2, 3, 4>>)
+        L5(acc, x) == ApaFoldSet(L4, acc, 1..4)
+    IN (ApaFoldSet(L5, 0, 1..4))[1]
+
+\* Syntactic perturbation: FnApp-indexed ApaFoldSeqLeft with swapped helper wrapper.
+WrapIdx(x) == x[1]
+FnAppSeqPerturbed ==
+    LET Inner(acc, e) == <<>>[1]
+        Mid(acc, e) == ApaFoldSeqLeft(Inner, acc, <<1, 2, 3, 4>>)
+        Out(acc, e) == ApaFoldSet(Mid, acc, 1..4)
+        Top(acc, e) == ApaFoldSeqLeft(Out, acc, <<1, 2, 3, 4>>)
+    IN WrapIdx(ApaFoldSeqLeft(Top, 0, <<1, 2, 3, 4>>))
+
+\* 2. Pure LazyFcn, FilterSet, and 10-deep nested tuple/record accumulators
+\*    (in a module that EXTENDS TLC and uses :> / @@, with zero volatile calls).
+F0(acc, x) == <<>>[1]
+F1(acc, x) == ApaFoldSet(F0, acc, 1..4)
+F2(acc, x) == ApaFoldSet(F1, acc, 1..4)
+F3(acc, x) == ApaFoldSet(F2, acc, 1..4)
+F4(acc, x) == ApaFoldSet(F3, acc, 1..4)
+
+PureLazyFcnAcc == (ApaFoldSet(F4, [k \in 1..20 |-> k], 1..4))[1]
+PureFilterSetAcc == (ApaFoldSet(F4, {k \in 1..20 : k > 0}, 1..4))[1]
+Deep10TupleAcc == ApaFoldSet(F4, <<<<<<<<<<0>>>>>>>>>>, 1..4)
+Deep10RecAcc ==
+    LET r1 == [a |-> 0]
+        r2 == [a |-> r1]
+        r3 == [a |-> r2]
+        r4 == [a |-> r3]
+        r5 == [a |-> r4]
+        r6 == [a |-> r5]
+        r7 == [a |-> r6]
+        r8 == [a |-> r7]
+        r9 == [a |-> r8]
+        r10 == [a |-> r9]
+        map == (1 :> r10) @@ (2 :> r10)
+    IN (ApaFoldSet(F4, map, 1..4))[1]
+
+\* 3. 14-deep nested LETs with dead unreferenced LET siblings and diamond refs
+\*    inside nested fold bodies (both strict and KeepLazy).
+DeepLetBody(acc) ==
+    LET dead1 == [k \in 1..50 |-> k]
+        a1 == acc
+        dead2 == {k \in 1..50 : k > 1}
+        a2 == a1
+        a3 == IF TRUE THEN a2 ELSE a2
+        a4 == IF TRUE THEN a3 ELSE a3
+        a5 == IF TRUE THEN a4 ELSE a4
+        a6 == IF TRUE THEN a5 ELSE a5
+        a7 == IF TRUE THEN a6 ELSE a6
+        a8 == IF TRUE THEN a7 ELSE a7
+        a9 == IF TRUE THEN a8 ELSE a8
+        a10 == IF TRUE THEN a9 ELSE a9
+        a11 == IF TRUE THEN a10 ELSE a10
+        a12 == IF TRUE THEN a11 ELSE a11
+        a13 == IF TRUE THEN a12 ELSE a12
+        a14 == IF TRUE THEN a13 ELSE a13
+    IN a14
+DeepLetStep(acc, x) == DeepLetBody(<<>>[1])
+DeepLetMid(acc, x) == ApaFoldSet(DeepLetStep, DeepLetBody(acc), 1..4)
+DeepLetOut(acc, x) == ApaFoldSet(DeepLetMid, DeepLetBody(acc), 1..4)
+DeepLetTop(acc, x) == ApaFoldSet(DeepLetOut, DeepLetBody(acc), 1..4)
+Deep14LetFold == (ApaFoldSet(DeepLetTop, 0, 1..4))[1]
+\* 4. Direct (non-HO) KeepLazy recursive fold with LazyFcn, FilterSet,
+\*    10-deep tuple, and 14-deep LETs (uses `bind_eager_arg` in both `const`
+\*    and `init` contexts).
+RECURSIVE DeepKeepLazy(_, _, _)
+DeepKeepLazy(d, acc, S) ==
+    IF d = 0 THEN (VariantGetOrElse("Tag", CHOOSE b \in {1} : FALSE, <<1>>))[1]
+    ELSE IF S = {} THEN acc
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN DeepKeepLazy(d, DeepKeepLazy(d - 1, DeepLetBody(acc), 1..4), S \ {w})
+DeepKeepLazyConst == (DeepKeepLazy(6, [k \in 1..20 |-> k], 1..4))[1]
+DeepKeepLazyFilterConst == (DeepKeepLazy(6, {k \in 1..20 : k > 0}, 1..4))[1]
+DeepKeepLazyTupleConst == (DeepKeepLazy(6, <<<<<<<<<<0>>>>>>>>>>, 1..4))[1]
+"#;
+    let (_dir, path) = write_spec("KeepLazyFast", body);
+    let empty_s1: [Option<tlx_value::Value>; 0] = [];
+    // Cases tested in both `const` (`Ctx::NONE`) and `init` (`Ctx::init`).
+    let both_ctx_cases = [
+        ("FnAppNestedFold", "boolean"),
+        ("DeepKeepLazyConst", "choose"),
+        ("DeepKeepLazyFilterConst", "choose"),
+        ("DeepKeepLazyTupleConst", "choose"),
+    ];
+    // Deep higher-order `ApaFoldSet`/`ApaFoldSeqLeft` cases (`4^5`..`4^6`
+    // leaves): in `Init` (`by_name == false`), `ApaFoldSet` uses
+    // `bind_eager_arg` and pre-defers poisoned accumulators in O(1).
+    let init_only_cases = [
+        ("FnAppNestedFoldDeep6", "choose"),
+        ("FnAppSeqPerturbed", "out of bounds"),
+        ("PureLazyFcnAcc", "out of bounds"),
+        ("PureFilterSetAcc", "out of bounds"),
+        ("Deep10TupleAcc", "out of bounds"),
+        ("Deep10RecAcc", "out of bounds"),
+        ("Deep14LetFold", "out of bounds"),
+    ];
+    let run_case = |name: &str, expected_substr: &str, ctx_name: &str, cx: &Ctx<'_>| {
+        let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let Some(RootSymbol::Def(d)) = prog.lookup_root(name) else { panic!("missing {name}") };
+        let ip = Interp::new(prog, Default::default()).unwrap();
+        let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("expected Op for {name}") };
+        let start = Instant::now();
+        let err = ip.eval(body, &Env::default(), cx).expect_err(&format!("{name} ({ctx_name}) must fail")).to_string();
+        let elapsed = start.elapsed();
+        assert!(err.to_lowercase().contains(expected_substr), "{name} ({ctx_name}): expected `{expected_substr}` in `{err}`");
+        assert!(elapsed < Duration::from_secs(2), "{name} ({ctx_name}) took {elapsed:?} (expected fast non-exponential failure)");
+    };
+    for (name, expected_substr) in both_ctx_cases {
+        run_case(name, expected_substr, "const", &Ctx::NONE);
+        run_case(name, expected_substr, "init", &Ctx::init(&empty_s1));
+    }
+    for (name, expected_substr) in init_only_cases {
+        run_case(name, expected_substr, "init", &Ctx::init(&empty_s1));
+    }
+}
+
+/// Cross-mode `KeepLazy` isolation and `TLCSet` effect preservation under
+/// `KeepLazy` (`FnApp` receiver) evaluation.
+#[test]
+fn keep_lazy_cross_mode_and_effects_are_preserved() {
+    let body = r#"EXTENDS Naturals, Sequences, TLC
+
+\* Cross-mode: reading a deferred partial LazyFcn under keep_lazy (f[1]) must
+\* NOT satisfy a later strict read of the same thunk (f) in mode 0.
+LazyThenStrict(f) ==
+    IF f[1] = 10 THEN (LET Strict(z) == z IN Strict(f)) ELSE 1
+PartialLazy == [x \in {1, 2} |-> IF x = 1 THEN 10 ELSE <<>>[1]]
+LazyThenStrictFails == LazyThenStrict(PartialLazy)
+
+\* Cross-mode: strict poison in mode 0 does NOT block keep_lazy evaluation of
+\* a partial LazyFcn wrapping it.
+F(f) == f[1]
+H(g) == F([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE g[2]])
+PartialThroughPoison == H(<<>>[1])
+
+\* KeepLazy effect preservation: TLCSet failing arguments inside f[1] must
+\* execute their side effects every time (never over-cached or skipped).
+BumpAndFail(k) == IF TLCSet(1, TLCGet(1) + 1) THEN <<>>[1] ELSE k
+IndexArg(a) == a[1]
+KeepLazyEffectDirect ==
+    /\ TLCSet(1, 0)
+    /\ IndexArg(BumpAndFail(0)) = 0
+KeepLazyEffectOnPoison ==
+    /\ TLCSet(1, 0)
+    /\ (LET Trigger(p) == IndexArg(IF TLCSet(1, TLCGet(1) + 1) THEN p ELSE <<0>>) IN Trigger(<<>>[1])) = 0
+KeepLazyEffectViaLazyFcn ==
+    /\ TLCSet(1, 0)
+    /\ (LET Run(fn) == IndexArg(fn[1])
+        IN Run([k \in {1} |-> IF TLCSet(1, TLCGet(1) + 1) THEN <<>>[1] ELSE <<k>>])) = 0
+
+\* EnvScope::clean_lets must NOT leak across shadowed params of a recursive LET.
+\* On the 3rd evaluation (inside `Use(z)`), `BumpTwiceThenOk` succeeds and
+\* returns 7; falsely caching `a` in `ThunkMemo::from_err` would turn this
+\* valid `Ok` into a spurious error and leave register 1 at 2 instead of 3.
+Use(z) == z
+BumpTwiceThenOk ==
+    IF TLCSet(1, TLCGet(1) + 1) THEN
+        IF TLCGet(1) < 3 THEN <<>>[1] ELSE 7
+    ELSE 0
+CleanLetsShadowOk ==
+    LET RECURSIVE Outer(_)
+        Outer(x) ==
+            LET a == x
+            IN Use(<< IF FALSE THEN Outer(0) ELSE 0, a >>)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(BumpTwiceThenOk) = << 0, 7 >>
+       /\ TLCGet(1) = 3
+
+CleanLetsShadowFail ==
+    LET RECURSIVE Outer(_)
+        Outer(x) ==
+            LET a == x
+            IN Use(<< IF FALSE THEN Outer(0) ELSE 0, a >>)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(BumpAndFail(0)) = << 0, 0 >>
+
+\* EnvScope::seen_lets must be per-Env, not shared across Binding::Name switches.
+\* Call 1 (`Outer(1, BumpThreeThenOk, 0)`) defers `BumpThreeThenOk` (1), defers
+\* `a` into `y` (2), call 2 (`flag = 0`) defers `a` into `Use(a)` (3), and
+\* forcing `Use(a)` forces `y` -> `a` in env1 -> `BumpThreeThenOk` (4), which
+\* succeeds with 9.
+BumpThreeThenOk ==
+    IF TLCSet(1, TLCGet(1) + 1) THEN
+        IF TLCGet(1) < 4 THEN <<>>[1] ELSE 9
+    ELSE 0
+SeenDefsCrossEnvOk ==
+    LET RECURSIVE Outer(_, _, _)
+        Outer(flag, x, y) ==
+            LET a == IF flag = 0 THEN << x, y >> ELSE x
+            IN IF flag = 0 THEN Use(a)
+               ELSE Outer(0, 0, a)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(1, BumpThreeThenOk, 0) = << 0, 9 >>
+       /\ TLCGet(1) = 4
+
+SeenDefsCrossEnvFail ==
+    LET RECURSIVE Outer(_, _, _)
+        Outer(flag, x, y) ==
+            LET a == IF flag = 0 THEN << x, y >> ELSE x
+            IN IF flag = 0 THEN Use(a)
+               ELSE Outer(0, 0, a)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(1, BumpAndFail(0), 0) = << 0, 0 >>
+"#;
+    let (_dir, path) = write_spec("KeepLazyEffects", body);
+    let empty_s1: [Option<tlx_value::Value>; 0] = [];
+
+    for (ctx_name, cx) in [("const", Ctx::NONE), ("init", Ctx::init(&empty_s1))] {
+        let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let lookup = |prog: &mut Program, name: &str| match prog.lookup_root(name) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing {name}"),
+        };
+        let partial_ok = lookup(&mut prog, "PartialThroughPoison");
+        let lazy_then_strict = lookup(&mut prog, "LazyThenStrictFails");
+        let eff_direct = lookup(&mut prog, "KeepLazyEffectDirect");
+        let eff_poison = lookup(&mut prog, "KeepLazyEffectOnPoison");
+        let eff_lazy_fcn = lookup(&mut prog, "KeepLazyEffectViaLazyFcn");
+        let clean_lets_ok = lookup(&mut prog, "CleanLetsShadowOk");
+        let clean_lets_fail = lookup(&mut prog, "CleanLetsShadowFail");
+        let seen_cross_ok = lookup(&mut prog, "SeenDefsCrossEnvOk");
+        let seen_cross_fail = lookup(&mut prog, "SeenDefsCrossEnvFail");
+
+        let ip = Interp::new(prog, Default::default()).unwrap();
+
+        let eval_body = |d: tlx_sema::hir::DefId| {
+            let tlx_sema::hir::DefKind::Op(def_body) = &ip.prog.defs[d.idx()].kind else { panic!("expected Op") };
+            ip.eval(def_body, &Env::default(), &cx)
+        };
+
+        assert_eq!(eval_body(partial_ok).unwrap().to_string(), "10", "PartialThroughPoison ({ctx_name})");
+        assert_eq!(eval_body(clean_lets_ok).unwrap(), tlx_value::Value::Bool(true), "CleanLetsShadowOk ({ctx_name})");
+        assert_eq!(eval_body(seen_cross_ok).unwrap(), tlx_value::Value::Bool(true), "SeenDefsCrossEnvOk ({ctx_name})");
+
+        let lts_err = eval_body(lazy_then_strict).expect_err("LazyThenStrictFails must error").to_string();
+        assert!(lts_err.contains("out of bounds"), "LazyThenStrictFails ({ctx_name}): {lts_err}");
+
+        for (ename, d, expected_count) in [
+            ("KeepLazyEffectDirect", eff_direct, 2),
+            ("KeepLazyEffectOnPoison", eff_poison, 2),
+            // `Run(fn)` eagerly forces the LazyFcn (1), `IndexArg(fn[1])` forces
+            // `fn[1]` lazily (2), and `a[1]` forces the unmemoized deferred `a` (3).
+            ("KeepLazyEffectViaLazyFcn", eff_lazy_fcn, 3),
+            ("CleanLetsShadowFail", clean_lets_fail, 3),
+            ("SeenDefsCrossEnvFail", seen_cross_fail, 4),
+        ] {
+            let eerr = eval_body(d).expect_err(&format!("{ename} must error")).to_string();
+            assert!(eerr.contains("out of bounds"), "{ename} ({ctx_name}): {eerr}");
+            let reg = tlx_sema::hir::Expr::new(
+                ExprKind::Builtin {
+                    op: tlx_sema::builtins::Builtin::TLCGet,
+                    args: vec![tlx_sema::hir::Expr::new(ExprKind::Num(1), Default::default())],
+                },
+                Default::default(),
+            );
+            let count = ip.eval(&reg, &Env::default(), &Ctx::NONE).unwrap();
+            assert_eq!(
+                count,
+                tlx_value::Value::Int(expected_count),
+                "{ename} ({ctx_name}): effectful failing arg must run {expected_count} times"
+            );
+        }
+    }
+}

@@ -242,3 +242,192 @@ Inv ==
         assert!(out.contains("No error has been found"), "{tag}:\n{out}");
     }
 }
+
+#[test]
+fn keep_lazy_nested_folds_pure_accumulators_and_deep_lets_fail_fast_across_tiers() {
+    let fn_app_spec = r#"---- MODULE KeepLazyFnAppFold ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+VariantGetOrElse(tag, variant, default) ==
+    IF variant.tag = tag THEN variant.value ELSE default
+Init ==
+    LET L0(acc, e) == (VariantGetOrElse("Tag", CHOOSE b \in {1} : acc, <<1>>))[1]
+        L1(acc, e) == ApaFoldSet(L0, acc, 1..2)
+        L2(acc, e) == ApaFoldSeqLeft(L1, acc, <<1, 2>>)
+        L3(acc, e) == ApaFoldSet(L2, acc, 1..2)
+        L4(acc, e) == ApaFoldSeqLeft(L3, acc, <<1, 2>>)
+        L5(acc, e) == ApaFoldSet(L4, acc, 1..2)
+    IN x = (ApaFoldSet(L5, 0, 1..2))[1]
+Next == x' = x
+====
+"#;
+    let pure_acc_spec = r#"---- MODULE KeepLazyPureAcc ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+F0(acc, e) == <<>>[1]
+F1(acc, e) == ApaFoldSet(F0, acc, 1..4)
+F2(acc, e) == ApaFoldSet(F1, acc, 1..4)
+F3(acc, e) == ApaFoldSet(F2, acc, 1..4)
+F4(acc, e) == ApaFoldSet(F3, acc, 1..4)
+Init ==
+    /\ x = (ApaFoldSet(F4, [k \in 1..20 |-> k], 1..4))[1]
+    /\ x = (ApaFoldSet(F4, {k \in 1..20 : k > 0}, 1..4))[1]
+    /\ x = ApaFoldSet(F4, <<<<<<<<<<0>>>>>>>>>>, 1..4)
+Next == x' = x
+====
+"#;
+    let deep_let_spec = r#"---- MODULE KeepLazyDeepLet ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE x
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+DeepLetBody(acc) ==
+    LET dead1 == [k \in 1..50 |-> k]
+        a1 == acc
+        dead2 == {k \in 1..50 : k > 1}
+        a2 == a1
+        a3 == IF TRUE THEN a2 ELSE a2
+        a4 == IF TRUE THEN a3 ELSE a3
+        a5 == IF TRUE THEN a4 ELSE a4
+        a6 == IF TRUE THEN a5 ELSE a5
+        a7 == IF TRUE THEN a6 ELSE a6
+        a8 == IF TRUE THEN a7 ELSE a7
+        a9 == IF TRUE THEN a8 ELSE a8
+        a10 == IF TRUE THEN a9 ELSE a9
+        a11 == IF TRUE THEN a10 ELSE a10
+        a12 == IF TRUE THEN a11 ELSE a11
+        a13 == IF TRUE THEN a12 ELSE a12
+    IN a13
+S0(acc, e) == DeepLetBody(<<>>[1])
+S1(acc, e) == ApaFoldSet(S0, DeepLetBody(acc), 1..4)
+S2(acc, e) == ApaFoldSet(S1, DeepLetBody(acc), 1..4)
+S3(acc, e) == ApaFoldSet(S2, DeepLetBody(acc), 1..4)
+Init == x = (ApaFoldSet(S3, 0, 1..4))[1]
+Next == x' = x
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("compile", &["-tlc", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+    for (spec_name, spec, expected) in [
+        ("KeepLazyFnAppFold", fn_app_spec, "boolean"),
+        ("KeepLazyPureAcc", pure_acc_spec, "out of bounds"),
+        ("KeepLazyDeepLet", deep_let_spec, "out of bounds"),
+    ] {
+        for &(mode, args, env) in modes {
+            let tag = format!("{spec_name}-{mode}");
+            let (code, out) = run_spec(&tag, spec_name, spec, cfg, args, env);
+            assert_eq!(code, 75, "{tag}:\n{out}");
+            assert!(out.to_lowercase().contains(expected), "{tag}: expected `{expected}` in:\n{out}");
+        }
+    }
+}
+
+#[test]
+fn keep_lazy_cross_mode_and_tlcset_effects_hold_across_tiers() {
+    let cross_mode_fail = r#"---- MODULE CrossModeFail ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+LazyThenStrict(f) == IF f[1] = 10 THEN (LET Strict(z) == z IN Strict(f)) ELSE 1
+Partial == [k \in {1, 2} |-> IF k = 1 THEN 10 ELSE <<>>[1]]
+Init == x = LazyThenStrict(Partial)
+Next == x' = x
+====
+"#;
+    let keep_lazy_effect = r#"---- MODULE KeepLazyTlcSet ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+BumpAndFail(k) == IF TLCSet(1, TLCGet(1) + 1) /\ PrintT("bump") THEN <<>>[1] ELSE k
+IndexArg(a) == a[1]
+Init ==
+    /\ TLCSet(1, 0)
+    /\ x = IndexArg(BumpAndFail(<<10>>))
+Next == x' = x
+====
+"#;
+    let cfg_fail = "INIT Init\nNEXT Next\n";
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-interp"], &[]),
+        ("paranoid-interp", &["-tlc", "-interp"], &[("TLX_PARANOID", "1")]),
+        ("compile", &["-tlc", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+    for &(mode, args, env) in modes {
+        let (code, out) = run_spec(&format!("cross-mode-{mode}"), "CrossModeFail", cross_mode_fail, cfg_fail, args, env);
+        assert_eq!(code, 75, "CrossModeFail-{mode}:\n{out}");
+        assert!(out.contains("out of bounds"), "CrossModeFail-{mode}:\n{out}");
+
+        let (code, out) = run_spec(&format!("keep-lazy-eff-{mode}"), "KeepLazyTlcSet", keep_lazy_effect, cfg_fail, args, env);
+        assert_eq!(code, 75, "KeepLazyTlcSet-{mode}:\n{out}");
+        assert!(out.contains("out of bounds"), "KeepLazyTlcSet-{mode}:\n{out}");
+        assert_eq!(out.matches("\"bump\"").count(), 2, "KeepLazyTlcSet-{mode} must run effectful failing arg twice:\n{out}");
+    }
+
+    let env_scope_spec = r#"---- MODULE EnvScopeLetEffects ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Use(z) == z
+BumpTwiceThenOk ==
+    IF TLCSet(1, TLCGet(1) + 1) THEN
+        IF TLCGet(1) < 3 THEN <<>>[1] ELSE 7
+    ELSE 0
+BumpThreeThenOk ==
+    IF TLCSet(1, TLCGet(1) + 1) THEN
+        IF TLCGet(1) < 4 THEN <<>>[1] ELSE 9
+    ELSE 0
+CleanLetsShadow ==
+    LET RECURSIVE Outer(_)
+        Outer(v) ==
+            LET a == v
+            IN Use(<< IF FALSE THEN Outer(0) ELSE 0, a >>)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(BumpTwiceThenOk) = << 0, 7 >>
+       /\ TLCGet(1) = 3
+SeenDefsCrossEnv ==
+    LET RECURSIVE Outer(_, _, _)
+        Outer(flag, v, w) ==
+            LET a == IF flag = 0 THEN << v, w >> ELSE v
+            IN IF flag = 0 THEN Use(a)
+               ELSE Outer(0, 0, a)
+    IN /\ TLCSet(1, 0)
+       /\ Outer(1, BumpThreeThenOk, 0) = << 0, 9 >>
+       /\ TLCGet(1) = 4
+Init ==
+    /\ CleanLetsShadow
+    /\ SeenDefsCrossEnv
+    /\ x = 1
+Next == x' = x
+Inv == x = 1
+====
+"#;
+    let cfg_ok = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for &(mode, args, env) in modes {
+        let (code, out) = run_spec(&format!("env-scope-{mode}"), "EnvScopeLetEffects", env_scope_spec, cfg_ok, args, env);
+        assert_eq!(code, 0, "EnvScopeLetEffects-{mode}:\n{out}");
+        assert!(out.contains("No error has been found"), "EnvScopeLetEffects-{mode}:\n{out}");
+    }
+}

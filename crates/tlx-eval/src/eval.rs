@@ -558,32 +558,27 @@ impl Interp {
     /// Read local `l` from `env` under `cx`.
     ///
     /// For a memoized `Binding::Thunk` in an unprimed, unshifted context:
-    /// - A cached `Ok(v)` serves both strict (`!keep_lazy`) and `keep_lazy`
-    ///   reads.
-    /// - A cached `Err(e)` is strictly for `!keep_lazy` reads; under
-    ///   `keep_lazy = true`, `&t.expr` is evaluated lazily without populating
-    ///   `memo` so partial `LazyFcn` values keep TLC's lazy semantics.
-    /// - An empty memo under `!keep_lazy` records `Ok(v)` or any non-depth
-    ///   `Err(e)` so repeated strict reads fail in O(1); `depth::Guard` errors
-    ///   are never cached.
+    /// - Mode `0` (`!cx.keep_lazy`) caches strict outcomes (`Ok(v)` or
+    ///   non-depth `Err(e)`); a `LazyFcn` cached under `keep_lazy = true` is
+    ///   never returned to a strict reader.
+    /// - Mode `1` (`cx.keep_lazy`) returns its own cached outcome, or reuses a
+    ///   cached strict `Ok(v)` from mode `0` (a strictly materialized value is
+    ///   also valid lazily), while never reusing a strict `Err(e)` from mode
+    ///   `0` so partial `LazyFcn` values keep TLC's lazy semantics.
+    /// - `depth::Guard` errors are never cached in either mode.
     pub(crate) fn read_local(self: &Arc<Self>, l: LocalId, env: &Env, cx: &Ctx) -> EResult<Value> {
         match env.lookup(l) {
             Some(Binding::Val(v)) => Ok(v.clone()),
             Some(Binding::Thunk(t)) if !cx.primed && !cx.shifted => {
                 if let Some(memo) = &t.memo {
-                    if let Some(cached) = memo.get() {
-                        match cached {
-                            Ok(v) => return Ok(v.clone()),
-                            Err(e) if !cx.keep_lazy => return Err(e.clone()),
-                            Err(_) => {}
-                        }
-                    } else if !cx.keep_lazy {
-                        let res = self.eval(&t.expr, &t.env, cx);
-                        if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
-                            return res;
-                        }
-                        return memo.get_or_init(|| res).clone();
+                    if let Some(cached) = memo.get(cx.keep_lazy) {
+                        return cached.clone();
                     }
+                    let res = self.eval(&t.expr, &t.env, cx);
+                    if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                        return res;
+                    }
+                    return memo.get_or_init(cx.keep_lazy, || res).clone();
                 }
                 self.eval(&t.expr, &t.env, cx)
             }
@@ -972,10 +967,10 @@ impl Interp {
     /// With `defer_errors`, arguments that reference an already-poisoned local
     /// are pre-deferred without eager re-forcing (`pre_defer_poisoned_arg`),
     /// and an argument whose eager evaluation fails with a non-depth error is
-    /// deferred via `bind_deferred_err` (caching strict, unprimed, unshifted,
-    /// effect-free errors in `ThunkMemo` so nested folds stay linear while
-    /// unused arguments and `KeepLazy` partial `LazyFcn`s preserve TLC
-    /// semantics).
+    /// deferred via `bind_deferred_err` (caching mode-isolated strict and
+    /// `keep_lazy`, unprimed, unshifted, effect-free errors in `ThunkMemo` so
+    /// nested folds stay linear while unused arguments and `KeepLazy` partial
+    /// `LazyFcn`s preserve TLC semantics).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_params(
         self: &Arc<Self>,

@@ -94,6 +94,12 @@ pub struct Interp {
     /// parameters) or are still pending. Used where memoization or streaming
     /// must rule out latent effects inside cached lazy values.
     pub(crate) def_effectful_strict: Vec<bool>,
+    /// Whether any resolved definition, `ASSUME`, constant binding, or cfg
+    /// override in the program references an effectful builtin (or an
+    /// unresolved non-builtin `DefKind::Pending`). When `false`, no runtime
+    /// `LazyFcn` or `LazySet::Custom` constructed by the program can hide
+    /// volatile effects.
+    pub(crate) program_has_effects: bool,
     /// Constant-level, non-LET operators with (value) parameters: their
     /// applications in constant contexts are memoized (`memo`).
     pub(crate) def_memo: Vec<bool>,
@@ -347,6 +353,7 @@ impl Interp {
             def_pure: Vec::new(),
             def_effectful: Vec::new(),
             def_effectful_strict: Vec::new(),
+            program_has_effects: true,
             def_memo: Vec::new(),
             const_cache: Vec::new(),
             input_cache,
