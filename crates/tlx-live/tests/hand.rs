@@ -207,3 +207,32 @@ fn large_atom_indices() {
     holds(&g, &eventually(st(200)), &[wf(77, 130)]);
     violated(&g, &eventually(st(200)), &[]);
 }
+
+#[test]
+fn referenced_atoms_tracks_negated_simplification() {
+    // FALSE ~> State(0): negated <>(FALSE /\ []~State(0)) simplifies to <>FALSE.
+    let dead_leads_to = leads_to(Ltl::False, st(0));
+    assert_eq!(tlx_live::referenced_atoms([&dead_leads_to], &[]), (vec![], vec![]));
+
+    // [](<>State(0) \/ TRUE): reversed disjunct order still eliminates State(0).
+    let dead_disj = always(or(vec![eventually(st(0)), Ltl::True]));
+    assert_eq!(tlx_live::referenced_atoms([&dead_disj], &[]), (vec![], vec![]));
+
+    // <>(FALSE /\ []Action(0)): negated [](TRUE \/ <>~Action(0)) simplifies to []TRUE.
+    let dead_action = eventually(and(vec![Ltl::False, always(act(0))]));
+    assert_eq!(tlx_live::referenced_atoms([&dead_action], &[]), (vec![], vec![]));
+
+    // State(0) ~> TRUE: negated <>(State(0) /\ []FALSE) does NOT collapse []FALSE,
+    // so TLC retains and evaluates State(0).
+    let live_leads_to = leads_to(st(0), Ltl::True);
+    assert_eq!(tlx_live::referenced_atoms([&live_leads_to], &[]), (vec![0], vec![]));
+
+    // Fairness atoms stay live even when a property simplifies completely (e.g. TRUE \/ State(0)).
+    let taut = or(vec![Ltl::True, st(0)]);
+    let fair = [wf(3, 1), sf(2, 4)];
+    assert_eq!(tlx_live::referenced_atoms([&taut], &fair), (vec![2, 3], vec![1, 4]));
+
+    // Multiple properties combine only their surviving atoms, deduplicated and sorted.
+    let mixed = [dead_leads_to, leads_to(st(5), act(2)), live_leads_to];
+    assert_eq!(tlx_live::referenced_atoms(&mixed, &[wf(3, 1)]), (vec![0, 3, 5], vec![1, 2]));
+}

@@ -355,3 +355,63 @@ Inv == n < 8 \/ ({predicate})"#
         }
     }
 }
+
+/// State and action atoms eliminated by `negated_simplified` must never be
+/// evaluated (matching TLC's `pushNeg(false).simplify()`), while non-constant
+/// antecedents and `Bad ~> TRUE` (`[]FALSE` does not simplify away) still fail.
+#[test]
+fn liveness_dead_branch_atoms_match_tlc_simplification() {
+    let cases = [
+        ("leads_to_false", "FALSE ~> Bad", 0),
+        ("always_leads_to_false", "[](FALSE ~> Bad)", 0),
+        ("always_implies_false", "[](FALSE => <>Bad)", 0),
+        ("always_or_true_left", r"[](TRUE \/ <>Bad)", 0),
+        ("always_or_true_right", r"[](<>Bad \/ TRUE)", 0),
+        ("leads_to_const_def", "F ~> Bad", 0),
+        ("leads_to_const_expr", "(1 = 2) ~> Bad", 0),
+        ("leads_to_dead_angle_action", "FALSE ~> <><<BadAct>>_x", 0),
+        ("leads_to_dead_square_action", "FALSE ~> [][BadAct]_x", 0),
+        ("leads_to_dead_fairness", "FALSE ~> WF_x(BadAct)", 0),
+        ("eventually_false_conj", r"<>(FALSE /\ []Bad)", 13),
+        ("mixed_dead_and_live_pass", r"(FALSE ~> Bad) /\ (<>(x = 1))", 0),
+        ("mixed_dead_and_live_fail", r"(FALSE ~> Bad) /\ ([]<>(x = 2))", 13),
+        ("non_const_leads_to", "(x > 5) ~> Bad", 255),
+        ("non_const_implies", "[](x > 5 => <>Bad)", 255),
+        ("leads_to_true_retains_lhs", "Bad ~> TRUE", 255),
+        ("live_angle_action_errors", "TRUE ~> <><<BadAct>>_x", 255),
+    ];
+    let modes: [(&str, &[&str], &[(&str, &str)]); 3] = [
+        ("tlc-interp", &["-tlc", "-interp", "-workers", "1"], &[]),
+        ("tlc-compile-paranoid", &["-tlc", "-compile", "-workers", "1"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+        ("default", &["-workers", "1"], &[]),
+    ];
+
+    for (name, prop, expected) in cases {
+        let src = tlx_testkit::module(
+            "DeadLivenessAtoms",
+            &format!(
+                "\
+EXTENDS Naturals, Sequences
+VARIABLE x
+F == FALSE
+Bad == <<TRUE>>[x]
+BadAct == x' = <<TRUE>>[x]
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 0
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == {prop}
+"
+            ),
+        );
+        let dir = TempDir::with_spec("dead-live-atoms", &src, "SPECIFICATION Spec\nPROPERTY Prop\n");
+        for (mode, args, envs) in modes {
+            let mut cmd = tlx_testkit::tlx!();
+            cmd.check("DeadLivenessAtoms.tla").cfg("DeadLivenessAtoms.cfg").dir(dir.path()).args(args).envs(envs.iter().copied());
+            let out = cmd.run();
+            assert_eq!(out.code, expected, "case={name} mode={mode} prop={prop}\n{}", out.text());
+            if expected == 13 {
+                assert!(out.text().contains("Temporal"), "case={name} mode={mode}\n{}", out.text());
+            }
+        }
+    }
+}
