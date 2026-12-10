@@ -97,6 +97,7 @@ impl Drop for Segment {
 pub(crate) enum Kind {
     Raw,
     Xor,
+    Bytes,
 }
 
 /// A block of states of the same depth.
@@ -168,7 +169,7 @@ impl<S> Block<S> {
         })
     }
 
-    /// Call `f(log, fp, words)` for each record of an encoded block (none
+    /// Call `f(log, fp, words)` for each record of a word-encoded block (none
     /// for a block of objects), in order; `prev` is scratch of the
     /// encoding's width. Stops at the first error of `f` (the inner
     /// result); the outer one is an error reading a spilled segment. A
@@ -181,15 +182,7 @@ impl<S> Block<S> {
         mut f: impl FnMut(u64, u64, &[u64]) -> Result<(), E>,
     ) -> Result<Result<(), E>, IoError> {
         let Block::Encoded { seg, start, n, kind, .. } = self else { return Ok(Ok(())) };
-        if !cache.seg.as_ref().is_some_and(|c| Arc::ptr_eq(c, seg)) {
-            cache.bytes = None;
-            cache.bytes = Some(seg.bytes()?);
-            cache.seg = Some(seg.clone());
-        }
-        let data = match cache.bytes.as_ref().expect("cached segment") {
-            seg::Bytes::Shared(s) => &s.data[..],
-            seg::Bytes::Owned(v) => &v[..],
-        };
+        let data = cache.load(seg)?;
         let mut pos = *start as usize;
         prev.reset();
         for _ in 0..*n {
@@ -204,8 +197,32 @@ impl<S> Block<S> {
                     let fp = codec::get_xor(data, &mut pos, prev);
                     (prev.log, fp)
                 }
+                Kind::Bytes => unreachable!("byte-encoded block read as word records"),
             };
             if let Err(e) = f(log, fp, &prev.words) {
+                return Ok(Err(e));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Call `f(log, fp, payload)` for each record of a `Kind::Bytes` encoded
+    /// block (none for a block of objects), in order. Stops at the first error
+    /// of `f` (the inner result); the outer one is an error reading a spilled
+    /// segment or decoding corrupt framing.
+    pub(crate) fn byte_records<E>(
+        &self,
+        cache: &mut SegCache,
+        mut f: impl FnMut(u64, u64, &[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, IoError> {
+        let Block::Encoded { seg, start, end, n, kind, .. } = self else { return Ok(Ok(())) };
+        debug_assert_eq!(*kind, Kind::Bytes);
+        let data = cache.load(seg)?;
+        let mut pos = *start as usize;
+        let end = *end as usize;
+        for _ in 0..*n {
+            let (log, fp, payload) = codec::get_bytes(data, &mut pos, end).map_err(IoError)?;
+            if let Err(e) = f(log, fp, payload) {
                 return Ok(Err(e));
             }
         }
@@ -251,15 +268,7 @@ impl<S> Block<S> {
             Block::Encoded { seg, start, n, kind, .. } => {
                 let total = *n as usize;
                 let skip = total.saturating_sub(left);
-                if !cache.seg.as_ref().is_some_and(|c| Arc::ptr_eq(c, seg)) {
-                    cache.bytes = None;
-                    cache.bytes = Some(seg.bytes()?);
-                    cache.seg = Some(seg.clone());
-                }
-                let data = match cache.bytes.as_ref().expect("cached segment") {
-                    seg::Bytes::Shared(s) => &s.data[..],
-                    seg::Bytes::Owned(v) => &v[..],
-                };
+                let data = cache.load(seg)?;
                 match kind {
                     Kind::Raw => {
                         let size = codec::raw_size(prev.words.len());
@@ -280,6 +289,9 @@ impl<S> Block<S> {
                             }
                         }
                     }
+                    Kind::Bytes => {
+                        return Err(IoError("byte-encoded queue blocks do not support value-store root scanning".into()));
+                    }
                 }
                 Ok(())
             }
@@ -296,7 +308,7 @@ impl<S> Block<S> {
 
     /// Whether `split_last` can split this block.
     pub(super) fn splittable(&self) -> bool {
-        !matches!(self, Block::Encoded { kind: Kind::Xor, .. })
+        matches!(self, Block::Objects { .. } | Block::Encoded { kind: Kind::Raw, .. })
     }
 
     /// Split off the last `k` states (0 < k < len, `splittable`): `(the
@@ -318,11 +330,25 @@ impl<S> Block<S> {
     }
 }
 
-/// The bytes of the segment `Block::records` read last.
+/// The bytes of the segment `Block::records` / `Block::byte_records` read last.
 #[derive(Default)]
 pub(crate) struct SegCache {
     seg: Option<Arc<Seg>>,
     bytes: Option<seg::Bytes>,
+}
+
+impl SegCache {
+    fn load(&mut self, seg: &Arc<Seg>) -> Result<&[u8], IoError> {
+        if !self.seg.as_ref().is_some_and(|c| Arc::ptr_eq(c, seg)) {
+            self.bytes = None;
+            self.bytes = Some(seg.bytes()?);
+            self.seg = Some(seg.clone());
+        }
+        Ok(match self.bytes.as_ref().expect("cached segment") {
+            seg::Bytes::Shared(s) => &s.data[..],
+            seg::Bytes::Owned(v) => &v[..],
+        })
+    }
 }
 
 #[cfg(test)]

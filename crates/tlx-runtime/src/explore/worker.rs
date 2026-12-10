@@ -963,12 +963,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.obs_admitted = admitted;
             self.obs_admitted.reverse();
             deferred.reverse();
-            while let Some((t, _, _)) = self.obs_admitted.pop() {
+            while let Some((t, _, fp)) = self.obs_admitted.pop() {
                 match deferred.pop().expect("deferred enqueue") {
                     DeferredEnqueue::None => {}
                     DeferredEnqueue::Push { log, depth, action } => {
                         self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
-                        self.local.push_new(Task { state: t, log, depth });
+                        self.local.push_new(Task { state: t, log, depth }, fp);
                     }
                     DeferredEnqueue::Offer { fp, action, idx } => {
                         if let Err(f) = self.offer::<STATS>(task, t, fp, action, idx) {
@@ -1147,7 +1147,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     self.obs_admitted.push((t.clone(), action, fp));
                     if let Some(log) = lr {
                         self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
-                        self.local.push_new(Task { state: t, log, depth });
+                        self.local.push_new(Task { state: t, log, depth }, fp);
                     }
                 }
             } else {
@@ -1167,7 +1167,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.offer::<STATS>(task, t, fp, action, idx)?;
         } else if let (true, Some(log)) = (in_model, lr) {
             self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
-            self.local.push_new(Task { state: t, log, depth });
+            self.local.push_new(Task { state: t, log, depth }, fp);
         }
         Ok(())
     }

@@ -632,7 +632,7 @@ mod tests {
             {
                 let mut local = shared.frontier.local(0, false);
                 for state in 1..=400 {
-                    local.push_new(Task { state, log: state, depth: 1 });
+                    local.push_new(Task { state, log: state, depth: 1 }, state);
                 }
                 local.advance();
                 let mut count = 0;
@@ -676,7 +676,7 @@ mod tests {
             {
                 let mut local = shared.frontier.local(0, false);
                 for state in 1..=400 {
-                    local.push_new(Task { state, log: state, depth: 1 });
+                    local.push_new(Task { state, log: state, depth: 1 }, state);
                 }
                 local.advance();
                 while local.pop().is_some() {}
@@ -774,6 +774,66 @@ mod tests {
         let r = run::prepare(&DummyModel, &opts, &Start::Init, false, None, Instant::now());
         assert!(shrinker.0.load(Ordering::Relaxed) >= 2, "Stage 1 cache shrinker should run across ticks");
         assert!(r.shared.budget.stage() >= Stage::Frontier, "expected Stage::Frontier, got {:?}", r.shared.budget.stage());
+    }
+
+    /// Under `-maxmem` pressure, `relieve` activates frontier squeezing and
+    /// disk spilling for `StateFormat::Bytes` models while leaving the archive
+    /// unspilled (object-backed).
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn relieve_activates_squeeze_and_spill_for_bytes_model() {
+        struct BytesDummy;
+        impl crate::model::Persist<u64> for BytesDummy {
+            fn write_state(&self, s: &u64, out: &mut Vec<u8>) -> Result<(), String> {
+                out.extend_from_slice(&s.to_le_bytes());
+                Ok(())
+            }
+            fn read_state(&self, b: &[u8], _depth: u32, _fp: u64) -> Result<u64, String> {
+                Ok(u64::from_le_bytes(b.try_into().map_err(|_| "8 bytes".to_string())?))
+            }
+        }
+        impl Model for BytesDummy {
+            type State = u64;
+            crate::model_without_checks!();
+            fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+                out(1);
+                Ok(())
+            }
+            fn successors(&self, _s: &u64, _out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+                Ok(())
+            }
+            fn fingerprint(&self, s: &u64) -> u64 {
+                *s
+            }
+            fn check_invariants(&self, _s: &u64) -> Result<Option<usize>, ModelError> {
+                Ok(None)
+            }
+            fn invariant_names(&self) -> &[String] {
+                &[]
+            }
+            fn action_names(&self) -> &[String] {
+                &[]
+            }
+            fn render(&self, s: &u64) -> String {
+                s.to_string()
+            }
+            fn caps(&self) -> Caps<'_, u64> {
+                Caps { format: Some(StateFormat::Bytes(self)), ..Default::default() }
+            }
+        }
+
+        let dir = tlx_testkit::TempDir::new("relieve-bytes-spill");
+        let opts = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::fixed_mib(1),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&BytesDummy, &opts, &Start::Init, true, None, Instant::now());
+        assert!(r.shared.frontier.squeezed(), "pressure must activate frontier squeeze for StateFormat::Bytes");
+        assert!(r.shared.frontier.queue_spilling(), "pressure must activate frontier spilling for StateFormat::Bytes");
+        assert!(!r.shared.frontier.archive_spilling(), "Bytes models do not spill the object archive");
     }
 
     /// Regression test: logical usage above the physical ceiling threshold must

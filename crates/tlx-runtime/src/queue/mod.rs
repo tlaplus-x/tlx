@@ -8,10 +8,12 @@
 //! own list first, then from the others' (`Queue::claim`). With one worker
 //! the order is the exact FIFO order.
 //!
-//! Blocks hold objects (`Task`s), unless the model has a `StateCodec` and
-//! memory pressure turns on compression (`Queue::squeeze`):
-//! then writers produce XOR-varint compressed blocks (`codec`): byte ranges of
-//! 1 MiB *segments* written by one worker, which decode on their own.
+//! Blocks hold objects (`Task`s), unless the model has a `StateFormat`
+//! (`StateCodec` words or `Persist` bytes) and memory pressure turns on
+//! encoding (`Queue::squeeze`) or `BlockKinds` requests it:
+//! then writers produce XOR-varint word blocks or framed byte-serialized
+//! blocks (`codec`): byte ranges of 1 MiB *segments* written by one worker,
+//! which decode on their own.
 //! Fixed-size raw encoded blocks exist too (`BlockKinds::Raw`): they are
 //! slower than objects, which need no copy, so they are not used by
 //! default.
@@ -43,7 +45,7 @@ mod reader;
 mod seg;
 mod writer;
 
-pub(crate) use self::block::{Block, Mem, SegCache, Segment, StateRef, Task, BLOCK};
+pub(crate) use self::block::{Block, Kind, Mem, SegCache, Segment, StateRef, Task, BLOCK};
 pub(crate) use self::reader::Reader;
 pub(crate) use self::writer::Writer;
 
@@ -55,6 +57,7 @@ use parking_lot::{Mutex, RwLock};
 use self::codec::XorPrev;
 use self::seg::{Seg, Spilled};
 use crate::io::{BlockStore, IoError, Spill};
+use crate::model::StateFormat;
 
 /// Optional on a `Model`: states that can be written as words (a compiled
 /// model's encoded states), so that queued states take a few bytes each
@@ -206,12 +209,12 @@ impl<S> List<S> {
 /// The queue of a search: the current level (one list of blocks per
 /// worker), and the blocks of the next one submitted by the workers.
 pub(crate) struct Queue<'c, S> {
-    codec: Option<&'c dyn StateCodec<S>>,
-    /// The words of the encodings.
+    format: Option<StateFormat<'c, S>>,
+    /// The words of the encodings (0 for `StateFormat::Bytes` or unencoded).
     words: usize,
     cfg: Config,
     mem: Arc<Mem>,
-    /// Memory pressure: `BlockKinds::Auto` compresses new blocks whatever
+    /// Memory pressure: `BlockKinds::Auto` encodes new blocks whatever
     /// the queue's size.
     squeeze: AtomicBool,
     level: RwLock<Vec<List<S>>>,
@@ -236,11 +239,14 @@ pub(crate) struct Queue<'c, S> {
 
 impl<'c, S> Queue<'c, S> {
     /// The queue of `workers` workers.
-    pub(crate) fn new(codec: Option<&'c dyn StateCodec<S>>, cfg: Config, workers: usize) -> Queue<'c, S> {
+    pub(crate) fn new(format: Option<StateFormat<'c, S>>, cfg: Config, workers: usize) -> Queue<'c, S> {
         let mem = Mem::new(cfg.seg_bytes, true);
-        let words = codec.map_or(0, |c| c.words());
+        let words = match format {
+            Some(StateFormat::Words(c)) => c.words(),
+            _ => 0,
+        };
         let lists = (0..workers.max(1)).map(|_| List::new(Vec::new())).collect();
-        Queue::with(codec, words, cfg, mem, lists, (PREFETCH / workers.max(1)).max(2))
+        Queue::with(format, words, cfg, mem, lists, (PREFETCH / workers.max(1)).max(2))
     }
 
     /// An archive (docs/scale.md §6) of states of `words` words (encoded
@@ -250,11 +256,11 @@ impl<'c, S> Queue<'c, S> {
     pub(crate) fn archive(codec: Option<&'c dyn StateCodec<S>>, words: usize, seg_bytes: usize) -> Queue<'c, S> {
         let kinds = if codec.is_some() || words > 0 { BlockKinds::Xor } else { BlockKinds::Objects };
         let cfg = Config { seg_bytes, kinds };
-        Queue::with(codec, words, cfg, Mem::new(seg_bytes, false), Vec::new(), 0)
+        Queue::with(codec.map(StateFormat::Words), words, cfg, Mem::new(seg_bytes, false), Vec::new(), 0)
     }
 
     fn with(
-        codec: Option<&'c dyn StateCodec<S>>,
+        format: Option<StateFormat<'c, S>>,
         words: usize,
         cfg: Config,
         mem: Arc<Mem>,
@@ -262,7 +268,7 @@ impl<'c, S> Queue<'c, S> {
         window: usize,
     ) -> Queue<'c, S> {
         Queue {
-            codec,
+            format,
             words,
             cfg,
             mem,
@@ -290,9 +296,15 @@ impl<'c, S> Queue<'c, S> {
         self
     }
 
-    /// Whether states are stored encoded.
-    pub(crate) fn encoded(&self) -> bool {
-        self.codec.is_some()
+    /// Whether this queue encodes states as words (`StateFormat::Words`).
+    pub(crate) fn uses_words(&self) -> bool {
+        matches!(self.format, Some(StateFormat::Words(_)))
+    }
+
+    /// Whether this queue can produce spillable encoded segments (`Words`,
+    /// `Bytes`, or word-only transcode archives).
+    pub(crate) fn can_encode(&self) -> bool {
+        self.format.is_some() || self.words > 0
     }
 
     /// A writer for this queue.
@@ -329,9 +341,10 @@ impl<'c, S> Queue<'c, S> {
     /// Write the encoded segments to disk from now on (or no more): those
     /// of the writers (`spill_writer`, `submit`) and those of the current
     /// level far from the claims (`spill_tail`). Only if the queue may
-    /// spill (`with_spill`). Whether it spills now.
+    /// spill (`with_spill`) and can produce encoded segments. Whether it
+    /// spills now.
     pub(crate) fn spill_on(&self, on: bool) -> bool {
-        let on = on && self.spill.is_some() && self.words > 0;
+        let on = on && self.spill.is_some() && self.can_encode();
         self.spilling.store(on, Ordering::Relaxed);
         on
     }
@@ -463,10 +476,11 @@ impl<'c, S> Queue<'c, S> {
         self.unclaimed.load(Ordering::Relaxed)
     }
 
-    /// Append `t` to `w`.
+    /// Append `t` to `w` (with its precomputed fingerprint `fp` for
+    /// `StateFormat::Bytes`).
     #[inline]
-    pub(crate) fn push(&self, w: &mut Writer<S>, t: Task<S>) {
-        w.push(self, t);
+    pub(crate) fn push(&self, w: &mut Writer<S>, t: Task<S>, fp: u64) {
+        w.push(self, t, fp);
     }
 
     /// Append the state of `t` to `w`, encoded (this queue has a codec).
@@ -615,8 +629,8 @@ impl<'c, S> Queue<'c, S> {
     /// The next state of reader `r` (reusing the storage of `spare`, if
     /// given and possible).
     #[inline]
-    pub(crate) fn read(&self, r: &mut Reader<S>, prev: &mut XorPrev, spare: &mut Option<S>) -> Option<Task<S>> {
-        r.next(self.codec, prev, spare)
+    pub(crate) fn read(&self, r: &mut Reader<S>, prev: &mut XorPrev, spare: &mut Option<S>) -> Result<Option<Task<S>>, IoError> {
+        r.next(self.format, prev, spare)
     }
 
     /// Remove the states left in `r`: their number; appended to `out` if
@@ -625,7 +639,7 @@ impl<'c, S> Queue<'c, S> {
         let n = r.left();
         if take {
             r.load()?;
-            while let Some(t) = r.next(self.codec, prev, &mut None) {
+            while let Some(t) = r.next(self.format, prev, &mut None)? {
                 out.push(t);
             }
         }

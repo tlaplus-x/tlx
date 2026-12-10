@@ -3,10 +3,11 @@
 //! clear message; pressure from the memory budget spills.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
-use tlx_runtime::{explore, FpConfig, Model, ModelError, Options, Outcome};
+use tlx_runtime::queue::{BlockKinds, Config};
+use tlx_runtime::{explore, Caps, FpConfig, Model, ModelError, Options, Outcome, Persist, StateFormat};
 
 use tlx_testkit::toy::Counters;
 use tlx_testkit::TempDir;
@@ -285,5 +286,203 @@ fn memory_pressure_applies_while_generating_initial_states() {
         assert_eq!((r.stats.distinct, r.stats.depth), (400_000, 2));
         assert!(m.blocks_after_init.load(Ordering::SeqCst) > 0, "nothing spilled during the initial states: {:?}", sp.counters());
         assert!(sp.error().is_none());
+    }
+}
+
+/// Grid model with `StateFormat::Bytes` (`Persist`) and configurable payload
+/// size, read-error injection, and optional on-disk queue-segment corruption.
+struct BytesGrid {
+    n: u32,
+    pad: usize,
+    fail_read_at: Option<(u32, u32)>,
+    corrupt_dir: Option<(PathBuf, Spill, AtomicBool)>,
+    acts: Vec<String>,
+}
+
+impl BytesGrid {
+    fn new(n: u32, pad: usize) -> Self {
+        Self { n, pad, fail_read_at: None, corrupt_dir: None, acts: vec!["A".into(), "B".into()] }
+    }
+}
+
+impl Model for BytesGrid {
+    type State = (u32, u32);
+    tlx_runtime::model_without_checks!();
+    fn init_states(&self, out: &mut dyn FnMut((u32, u32))) -> Result<(), ModelError> {
+        out((0, 0));
+        Ok(())
+    }
+    fn successors(&self, &(a, b): &(u32, u32), out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<(), ModelError> {
+        if let Some((dir, spill, done)) = &self.corrupt_dir {
+            // At level 30, > window (8) segments have already spilled into
+            // `queue-*.spill` (each 272-byte state fills ~half a 512 B segment).
+            if a + b == 30 && !done.load(Ordering::Relaxed) {
+                use std::os::unix::fs::FileExt;
+                spill.wait_for_writes();
+                if let Some(target) = std::fs::read_dir(dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("queue-") && n.ends_with(".spill")))
+                {
+                    let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+                    let len = f.metadata().unwrap().len() as usize;
+                    if len > 0 && !done.swap(true, Ordering::SeqCst) {
+                        f.write_all_at(&vec![0xA5; len], 0).unwrap();
+                    }
+                }
+            }
+        }
+        if a < self.n && !out((a + 1, b), 0) {
+            return Ok(());
+        }
+        if b < self.n {
+            out((a, b + 1), 1);
+        }
+        Ok(())
+    }
+    fn fingerprint(&self, &(a, b): &(u32, u32)) -> u64 {
+        ((a as u64) << 32 | b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBEEF
+    }
+    fn check_invariants(&self, _s: &(u32, u32)) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn invariant_names(&self) -> &[String] {
+        &[]
+    }
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+    fn render(&self, &(a, b): &(u32, u32)) -> String {
+        format!("({a}, {b})")
+    }
+    fn caps(&self) -> Caps<'_, (u32, u32)> {
+        Caps { format: Some(StateFormat::Bytes(self)), ..Default::default() }
+    }
+}
+
+impl Persist<(u32, u32)> for BytesGrid {
+    fn write_state(&self, &(a, b): &(u32, u32), out: &mut Vec<u8>) -> Result<(), String> {
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        out.resize(out.len() + self.pad, ((a ^ b) & 0xFF) as u8);
+        Ok(())
+    }
+
+    fn read_state(&self, b: &[u8], _depth: u32, fp: u64) -> Result<(u32, u32), String> {
+        if b.len() != 8 + self.pad {
+            return Err(format!("bad serialized length {}", b.len()));
+        }
+        let s = (u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+        if self.fail_read_at == Some(s) {
+            return Err(format!("injected decode failure at {s:?}"));
+        }
+        if self.fingerprint(&s) != fp {
+            return Err("fingerprint mismatch".into());
+        }
+        Ok(s)
+    }
+}
+
+#[test]
+fn memory_pressure_spills_bytes_frontier_queue() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-bytes", "pressure");
+    let m = BytesGrid::new(60, 256);
+    let plain = explore(&m, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+    assert_eq!(plain.outcome, Outcome::Ok);
+    assert_eq!(plain.stats.distinct, 61 * 61);
+
+    for workers in [1, 4] {
+        let sp = spill(&scratch, &format!("auto-{workers}"), SpillMode::Auto, |_| {});
+        let o = Options {
+            workers,
+            check_deadlock: false,
+            maxmem: 1 << 20,
+            fp: FpConfig::fixed_mib(32),
+            queue: Config { seg_bytes: 1024, kinds: BlockKinds::Auto },
+            spill: sp.clone(),
+            ..Default::default()
+        };
+        let r = explore(&m, &o);
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.stats.distinct, plain.stats.distinct);
+        assert_eq!(r.stats.depth, plain.stats.depth);
+        sp.wait_for_writes();
+        sp.wait_for_reads();
+        let c = sp.counters();
+        assert!(c.written > 0 && c.read > 0, "{workers}w: expected frontier queue spills {c:?}");
+        assert_eq!(c.used, 0);
+        assert!(sp.error().is_none());
+        assert!(sp.dir().is_none());
+    }
+
+    // `-spill off`: compresses without touching disk.
+    let sp_off = spill(&scratch, "off", SpillMode::Off, |_| {});
+    let o_off = Options {
+        workers: 1,
+        check_deadlock: false,
+        maxmem: 1 << 20,
+        fp: FpConfig::fixed_mib(32),
+        queue: Config { seg_bytes: 1024, kinds: BlockKinds::Auto },
+        spill: sp_off.clone(),
+        ..Default::default()
+    };
+    let r_off = explore(&m, &o_off);
+    assert_eq!(r_off.outcome, Outcome::Ok);
+    assert_eq!(r_off.stats.distinct, plain.stats.distinct);
+    assert_eq!(sp_off.counters().blocks, 0);
+}
+
+#[test]
+fn corrupt_spilled_bytes_segment_surfaces_as_io_error() {
+    let scratch = TempDir::new("spill-bytes-corrupt");
+    let dir = scratch.child_path("meta");
+    let sp = Spill::new(SpillConfig { mode: SpillMode::Always, dir: Some(dir.clone()), ..Default::default() });
+    let mut m = BytesGrid::new(40, 256);
+    m.corrupt_dir = Some((dir, sp.clone(), AtomicBool::new(false)));
+    let o = Options {
+        workers: 1,
+        check_deadlock: false,
+        queue: Config { seg_bytes: 512, kinds: BlockKinds::Auto },
+        spill: sp.clone(),
+        ..Default::default()
+    };
+    let r = explore(&m, &o);
+    sp.wait_for_writes();
+    sp.wait_for_reads();
+    assert!(m.corrupt_dir.as_ref().unwrap().2.load(Ordering::SeqCst), "expected to corrupt a spilled queue-*.spill file");
+    match &r.outcome {
+        Outcome::Io(msg) => assert!(msg.contains("corrupt"), "expected corrupt checksum error, got: {msg}"),
+        other => panic!("expected Outcome::Io on corrupt spilled segment, got {other:?}"),
+    }
+}
+
+#[test]
+fn bytes_read_state_error_surfaces_as_io_error() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-spill-bytes", "read-err");
+    for (label, mode, kinds) in [("in-memory", SpillMode::Off, BlockKinds::Xor), ("spilled", SpillMode::Always, BlockKinds::Auto)] {
+        for workers in [1, 4] {
+            let mut m = BytesGrid::new(40, 128);
+            m.fail_read_at = Some((10, 10));
+            let sp = spill(&scratch, &format!("{label}-{workers}"), mode, |_| {});
+            let o = Options {
+                workers,
+                check_deadlock: false,
+                queue: Config { seg_bytes: 512, kinds },
+                spill: sp.clone(),
+                ..Default::default()
+            };
+            let r = explore(&m, &o);
+            sp.wait_for_writes();
+            sp.wait_for_reads();
+            match &r.outcome {
+                Outcome::Io(msg) => {
+                    assert!(msg.contains("injected decode failure at (10, 10)"), "{label} {workers}w: {msg}");
+                }
+                other => panic!("{label} {workers}w: expected Outcome::Io, got {other:?}"),
+            }
+        }
     }
 }

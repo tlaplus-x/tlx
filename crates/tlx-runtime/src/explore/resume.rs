@@ -351,7 +351,12 @@ impl<M: Model> WorkerState<'_, '_, M> {
         if self.shared.retention.off() {
             self.local.stop_archiving();
         }
-        self.local.drain()
+        let left = self.local.drain();
+        if let Some(e) = self.local.take_io_error() {
+            self.local.stop_archiving();
+            self.shared.fail(Outcome::Io(e.0), NO_PARENT);
+        }
+        left
     }
 }
 
@@ -465,7 +470,7 @@ pub(super) fn resume_phase<M: Model>(
                     if ordered {
                         seq.push(log);
                     }
-                    seed.push_new(Task { state, log, depth });
+                    seed.push_new(Task { state, log, depth }, fp);
                 }
                 Ok(())
             });
@@ -484,7 +489,8 @@ pub(super) fn resume_phase<M: Model>(
             let mut full = false;
             let mut tasks = Vec::new();
             for t in b.into_tasks() {
-                if add(t.log, model.fingerprint(&t.state), depth, Some(&t.state)).is_err() {
+                let fp = model.fingerprint(&t.state);
+                if add(t.log, fp, depth, Some(&t.state)).is_err() {
                     full = true;
                     break;
                 }
@@ -492,7 +498,7 @@ pub(super) fn resume_phase<M: Model>(
                     if ordered {
                         seq.push(t.log);
                     }
-                    seed.push_new(t);
+                    seed.push_new(t, fp);
                 } else {
                     if recording {
                         tasks.push(Task { state: t.state.clone(), log: t.log, depth });

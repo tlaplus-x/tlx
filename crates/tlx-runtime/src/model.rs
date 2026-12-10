@@ -167,9 +167,9 @@ impl From<&str> for ModelError {
     }
 }
 
-/// Writing the states of a model without a codec to a checkpoint and
-/// reading them back (`StateFormat::Bytes`; the states of a model with a
-/// codec are written as their words).
+/// Writing the states of a model without a word codec as bytes and reading
+/// them back (`StateFormat::Bytes`; used for checkpoints and for compressed/
+/// spilled frontier queue segments under memory pressure or `-spill always`).
 pub trait Persist<S>: Sync {
     /// Append state `s` to `out`.
     fn write_state(&self, s: &S, out: &mut Vec<u8>) -> Result<(), String>;
@@ -180,10 +180,13 @@ pub trait Persist<S>: Sync {
 
 /// How the states of a model are written (`Caps::format`).
 pub enum StateFormat<'a, S> {
-    /// As compact words (`crate::queue`): queued states are stored so, and
-    /// checkpoints write them so.
+    /// As compact words (`crate::queue`): queued states are stored so under
+    /// pressure or when explicitly requested, and checkpoints write them so.
     Words(&'a dyn StateCodec<S>),
-    /// As bytes, in checkpoints only (queued states are kept as objects).
+    /// As serialized bytes (`crate::queue`, checkpoints): queued states stay
+    /// as objects by default and switch to spillable byte segments under
+    /// memory pressure or when explicitly requested, and checkpoints write
+    /// them as bytes.
     Bytes(&'a dyn Persist<S>),
 }
 

@@ -848,7 +848,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
                 let path = shared.paths.as_ref().and_then(|p| p.lock().get(parent));
                 shared.note_path(r, depth, &state, Some(action), path);
             }
-            self.local.push_new(Task { state, log: r, depth });
+            self.local.push_new(Task { state, log: r, depth }, fp);
             if (i + 1) % RESOLVE_TICK == 0 {
                 // (No states are expanded meanwhile, so no `tick`: the next
                 // level queued here, a whole level at once, goes to disk as

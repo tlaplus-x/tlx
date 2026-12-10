@@ -4,15 +4,15 @@
 //! sizes as a FIFO; also with their segments (and the archive's) on disk.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tlx_testkit::report::{project, ComparisonPolicy, Counts, Projection, TracePolicy};
 use tlx_testkit::TempDir;
 
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
 use tlx_runtime::queue::{BlockKinds, Config};
 use tlx_runtime::{
-    explore, explore_resumable, live, AtomBits, Caps, Effects, FpConfig, Model, ModelError, Options, Outcome, Report, StateCodec,
-    StateFormat,
+    explore, explore_from, explore_resumable, live, AfterCommit, AtomBits, Caps, CheckpointConfig, Checkpointed, Checkpointer, Effects,
+    FpConfig, Model, ModelError, Options, Outcome, Persist, Recovery, Report, Start, StateCodec, StateFormat,
 };
 
 /// Levels of varying widths (wide bulges, narrow stretches) with shortcuts;
@@ -632,5 +632,311 @@ fn spilled_archive_records_the_behavior_graph() {
         let got = canon(r.live_graph.as_ref().and_then(|g| g.as_ref().ok()).expect("recorded graph of the resumed search"));
         assert!(got == want_graph, "{workers} workers: graphs differ");
         assert!(sp.error().is_none());
+    }
+}
+
+/// `Bulges` configured with `StateFormat::Bytes` (`Persist`) for testing
+/// byte-serialized frontier queue squeezing, spilling, fallbacks, oversized
+/// states, and checkpointing/recovery.
+struct BytesBulges {
+    inner: Bulges,
+    /// Optional predicate selecting states whose `Persist::write_state` fails
+    /// (simulating unserializable lazy values).
+    fail_write: Option<fn(&(u32, u32)) -> bool>,
+    /// Extra payload bytes padded onto serialized states (for testing oversized
+    /// single records exceeding `seg_bytes`).
+    pad_bytes: fn(&(u32, u32)) -> usize,
+}
+
+impl BytesBulges {
+    fn new(layers: u32, bad: Option<(u32, u32)>) -> Self {
+        Self { inner: Bulges::new(layers, bad, false), fail_write: None, pad_bytes: |_| 0 }
+    }
+}
+
+impl Model for BytesBulges {
+    type State = (u32, u32);
+    tlx_runtime::model_without_checks!();
+    fn init_states(&self, out: &mut dyn FnMut((u32, u32))) -> Result<(), ModelError> {
+        self.inner.init_states(out)
+    }
+    fn successors(&self, s: &(u32, u32), out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<(), ModelError> {
+        self.inner.successors(s, out)
+    }
+    fn fingerprint(&self, s: &(u32, u32)) -> u64 {
+        self.inner.fingerprint(s)
+    }
+    fn check_invariants(&self, s: &(u32, u32)) -> Result<Option<usize>, ModelError> {
+        self.inner.check_invariants(s)
+    }
+    fn invariant_names(&self) -> &[String] {
+        self.inner.invariant_names()
+    }
+    fn action_names(&self) -> &[String] {
+        self.inner.action_names()
+    }
+    fn render(&self, s: &(u32, u32)) -> String {
+        self.inner.render(s)
+    }
+    fn caps(&self) -> Caps<'_, (u32, u32)> {
+        Caps { format: Some(StateFormat::Bytes(self)), checkpoint: Some(self), ..Default::default() }
+    }
+}
+
+impl Checkpointed for BytesBulges {}
+
+impl Persist<(u32, u32)> for BytesBulges {
+    fn write_state(&self, s: &(u32, u32), out: &mut Vec<u8>) -> Result<(), String> {
+        if self.fail_write.is_some_and(|f| f(s)) {
+            out.extend_from_slice(&[0xDE, 0xAD]);
+            return Err(format!("unserializable lazy value at {s:?}"));
+        }
+        out.extend_from_slice(&s.0.to_le_bytes());
+        out.extend_from_slice(&s.1.to_le_bytes());
+        let pad = (self.pad_bytes)(s);
+        let tag = ((s.0 ^ s.1) & 0xFF) as u8;
+        out.resize(out.len() + pad, tag);
+        Ok(())
+    }
+
+    fn read_state(&self, b: &[u8], depth: u32, fp: u64) -> Result<(u32, u32), String> {
+        if b.len() < 8 {
+            return Err("truncated serialized state".into());
+        }
+        let s = (u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+        let want_pad = (self.pad_bytes)(&s);
+        if b.len() != 8 + want_pad {
+            return Err(format!("unexpected payload length {} for {s:?}", b.len()));
+        }
+        let tag = ((s.0 ^ s.1) & 0xFF) as u8;
+        if b[8..].iter().any(|&byte| byte != tag) {
+            return Err(format!("corrupt payload bytes for {s:?}"));
+        }
+        if self.fingerprint(&s) != fp {
+            return Err(format!("fingerprint mismatch for {s:?}"));
+        }
+        if depth < 1 || depth > s.0 + 1 {
+            return Err(format!("invalid depth {depth} for {s:?}"));
+        }
+        Ok(s)
+    }
+}
+
+/// `StateFormat::Bytes` squeezing and disk spilling (`-spill always` and tight
+/// `-maxmem` pressure) match unsqueezed `Block::Objects` exactly: exact FIFO
+/// order and live queue sizes at 1 worker, and identical counts/depths/traces
+/// at 4 workers (exercising `Staged` block stealing at narrow level tails).
+#[test]
+fn bytes_queue_squeeze_and_spill_matches_objects() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-bytes", "spill");
+    for bad in [None, Some((61, 5))] {
+        let reference = Bulges::new(130, bad, false);
+        let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+        let order = std::mem::take(&mut *reference.inner_log());
+        for (label, mode, maxmem, cfg) in [
+            ("always-auto", SpillMode::Always, usize::MAX, Config { kinds: BlockKinds::Auto, seg_bytes: 600 }),
+            ("always-xor", SpillMode::Always, usize::MAX, Config { kinds: BlockKinds::Xor, seg_bytes: 600 }),
+            ("always-raw", SpillMode::Always, usize::MAX, Config { kinds: BlockKinds::Raw, seg_bytes: 600 }),
+            ("pressure-auto", SpillMode::Auto, 1 << 20, Config { kinds: BlockKinds::Auto, seg_bytes: 600 }),
+        ] {
+            for workers in [1, 4] {
+                let m = BytesBulges::new(130, bad);
+                let sp = spill(&scratch, &format!("{label}-{workers}"), mode, |_| {});
+                let opts = Options {
+                    workers,
+                    check_deadlock: false,
+                    queue: cfg,
+                    spill: sp.clone(),
+                    maxmem,
+                    fp: if maxmem < usize::MAX { FpConfig::fixed_mib(32) } else { FpConfig::default() },
+                    ..Default::default()
+                };
+                let r = explore(&m, &opts);
+                if workers == 1 {
+                    assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{label} bad={bad:?}");
+                    assert_eq!(*m.inner.log.lock().unwrap(), order, "{label} bad={bad:?}: FIFO order");
+                } else {
+                    assert_eq!(
+                        summary(&r, ComparisonPolicy { trace: TracePolicy::LengthAndLast, ..PARALLEL }),
+                        summary(&want, ComparisonPolicy { trace: TracePolicy::LengthAndLast, ..PARALLEL }),
+                        "{label} {workers}w bad={bad:?}"
+                    );
+                }
+                sp.wait_for_writes();
+                sp.wait_for_reads();
+                let c = sp.counters();
+                assert!(c.written > 0 && c.read > 0, "{label} {workers}w bad={bad:?}: expected queue spill {c:?}");
+                assert_eq!(c.used, 0, "{label} {workers}w: disk space reclaimed");
+                assert!(sp.error().is_none());
+                assert!(sp.dir().is_none());
+            }
+        }
+    }
+}
+
+impl Bulges {
+    fn inner_log(&self) -> std::sync::MutexGuard<'_, Vec<((u32, u32), u64)>> {
+        self.log.lock().unwrap()
+    }
+}
+
+/// Interleaved `Persist::write_state` failures fall back cleanly to
+/// `Block::Objects` and resume `Kind::Bytes` encoding without losing or
+/// duplicating states or altering FIFO order across `Encoded -> Objects ->
+/// Encoded` transitions.
+#[test]
+fn bytes_queue_fallback_interleaved_preserves_fifo() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-bytes", "fallback");
+    let reference = Bulges::new(130, None, false);
+    let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+    let order = std::mem::take(&mut *reference.inner_log());
+    // Mix isolated single unserializable states and consecutive runs.
+    let fail_pred: fn(&(u32, u32)) -> bool = |&(l, i)| i % 19 == 0 || (l % 11 == 0 && (5..=9).contains(&i));
+    for (label, mode, maxmem) in [("always", SpillMode::Always, usize::MAX), ("pressure", SpillMode::Auto, 1 << 20)] {
+        for workers in [1, 4] {
+            let mut m = BytesBulges::new(130, None);
+            m.fail_write = Some(fail_pred);
+            let sp = spill(&scratch, &format!("{label}-{workers}"), mode, |_| {});
+            let opts = Options {
+                workers,
+                check_deadlock: false,
+                queue: Config { kinds: BlockKinds::Auto, seg_bytes: 512 },
+                spill: sp.clone(),
+                maxmem,
+                fp: if maxmem < usize::MAX { FpConfig::fixed_mib(32) } else { FpConfig::default() },
+                ..Default::default()
+            };
+            let r = explore(&m, &opts);
+            if workers == 1 {
+                assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{label}");
+                assert_eq!(*m.inner.log.lock().unwrap(), order, "{label}: FIFO order");
+            } else {
+                assert_eq!(summary(&r, PARALLEL), summary(&want, PARALLEL), "{label} {workers}w");
+            }
+            sp.wait_for_writes();
+            sp.wait_for_reads();
+            let c = sp.counters();
+            assert!(c.written > 0 && c.read > 0, "{label} {workers}w: expected spills {c:?}");
+            assert_eq!(c.used, 0);
+            assert!(sp.error().is_none());
+            assert!(sp.dir().is_none());
+        }
+    }
+}
+
+/// Oversized single states (`serialized_len > seg_bytes`, e.g. `1024`-byte
+/// states under `seg_bytes = 256`) allocate standalone spillable segments,
+/// spill to disk, and read back intact in exact FIFO order without panicking.
+#[test]
+fn bytes_queue_oversized_states_spill_and_read_back() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-bytes", "oversized");
+    let reference = Bulges::new(60, None, false);
+    let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+    let order = std::mem::take(&mut *reference.inner_log());
+    let pad: fn(&(u32, u32)) -> usize = |&(_, i)| if i % 3 == 0 { 1024 } else { 32 };
+    for (label, mode, maxmem) in [("always", SpillMode::Always, usize::MAX), ("pressure", SpillMode::Auto, 1 << 20)] {
+        for workers in [1, 4] {
+            let mut m = BytesBulges::new(60, None);
+            m.pad_bytes = pad;
+            let sp = spill(&scratch, &format!("{label}-{workers}"), mode, |_| {});
+            let opts = Options {
+                workers,
+                check_deadlock: false,
+                queue: Config { kinds: BlockKinds::Auto, seg_bytes: 256 },
+                spill: sp.clone(),
+                maxmem,
+                fp: if maxmem < usize::MAX { FpConfig::fixed_mib(32) } else { FpConfig::default() },
+                ..Default::default()
+            };
+            let r = explore(&m, &opts);
+            if workers == 1 {
+                assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{label}");
+                assert_eq!(*m.inner.log.lock().unwrap(), order, "{label}: FIFO order");
+            } else {
+                assert_eq!(summary(&r, PARALLEL), summary(&want, PARALLEL), "{label} {workers}w");
+            }
+            sp.wait_for_writes();
+            sp.wait_for_reads();
+            let c = sp.counters();
+            assert!(c.written > 0 && c.read > 0, "{label} {workers}w: expected spills {c:?}");
+            assert_eq!(c.used, 0);
+            assert!(sp.error().is_none());
+            assert!(sp.dir().is_none());
+        }
+    }
+}
+
+/// Checkpoint creation and recovery while `Frontier` holds `Kind::Bytes`
+/// encoded blocks (both in-memory and spilled on disk) produce exact
+/// uninterrupted results and FIFO order.
+#[test]
+fn bytes_queue_checkpoint_and_recover_encoded_and_spilled() {
+    let scratch = tlx_testkit::toy::spill_dir("tlx-queue-bytes", "checkpoint");
+    let reference = Bulges::new(90, Some((61, 5)), false);
+    let want = explore(&reference, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+    let want_order: Vec<(u32, u32)> = reference.inner_log().iter().map(|(s, _)| *s).collect();
+    for (label, mode, maxmem, kinds) in [
+        ("in-memory", SpillMode::Off, usize::MAX, BlockKinds::Xor),
+        ("spilled-always", SpillMode::Always, usize::MAX, BlockKinds::Auto),
+        ("spilled-pressure", SpillMode::Auto, 1 << 20, BlockKinds::Auto),
+    ] {
+        for workers in [1, 4] {
+            let dir = scratch.child_path(&format!("meta-{label}-{workers}"));
+            let ck = Checkpointer::new(CheckpointConfig {
+                every_states: Some(400),
+                after: AfterCommit::Stop(1),
+                identity: vec![("run".into(), label.into())],
+                ..Default::default()
+            });
+            let s1 = Spill::new(SpillConfig { mode, dir: Some(dir.clone()), ..Default::default() });
+            let o1 = Options {
+                workers,
+                check_deadlock: false,
+                queue: Config { kinds, seg_bytes: 256 },
+                spill: s1.clone(),
+                maxmem,
+                fp: if maxmem < usize::MAX { FpConfig::fixed_mib(32) } else { FpConfig::default() },
+                checkpoint: Some(Arc::clone(&ck)),
+                ..Default::default()
+            };
+            let m1 = BytesBulges::new(90, Some((61, 5)));
+            explore(&m1, &o1);
+            s1.wait_for_writes();
+            s1.wait_for_reads();
+            assert_eq!(ck.count(), 1, "{label} {workers}w: expected checkpoint");
+            if mode != SpillMode::Off {
+                assert!(s1.counters().written > 0, "{label} {workers}w: expected spilled bytes before checkpoint");
+            }
+
+            let rec = Recovery::open(&dir).expect("open checkpoint");
+            let s2 = Spill::new(SpillConfig { mode, dir: Some(dir.clone()), reused: true, ..Default::default() });
+            let o2 = Options {
+                workers,
+                check_deadlock: false,
+                queue: Config { kinds, seg_bytes: 256 },
+                spill: s2.clone(),
+                maxmem,
+                fp: if maxmem < usize::MAX { FpConfig::fixed_mib(32) } else { FpConfig::default() },
+                checkpoint: Some(Checkpointer::new(CheckpointConfig::default())),
+                ..Default::default()
+            };
+            let m2 = BytesBulges::new(90, Some((61, 5)));
+            let r = explore_from(&m2, &o2, Start::Recover(&rec), false).0;
+            s2.wait_for_writes();
+            s2.wait_for_reads();
+            if workers == 1 {
+                assert_eq!(summary(&r, EXACT), summary(&want, EXACT), "{label}");
+                let mut combined: Vec<(u32, u32)> = m1.inner.log.lock().unwrap().iter().map(|(s, _)| *s).collect();
+                combined.extend(m2.inner.log.lock().unwrap().iter().map(|(s, _)| *s));
+                assert_eq!(combined, want_order, "{label}: combined 1w order matches uninterrupted FIFO");
+            } else {
+                assert_eq!(
+                    summary(&r, ComparisonPolicy { trace: TracePolicy::LengthAndLast, ..PARALLEL }),
+                    summary(&want, ComparisonPolicy { trace: TracePolicy::LengthAndLast, ..PARALLEL }),
+                    "{label} {workers}w"
+                );
+            }
+            assert!(s2.error().is_none());
+        }
     }
 }
