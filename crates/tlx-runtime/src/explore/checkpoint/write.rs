@@ -435,6 +435,14 @@ impl<M: Model> Shared<'_, M> {
                         q.flush_if_full(&mut out)?;
                     }
                 }
+                Block::Encoded { kind: crate::queue::Kind::Bytes, .. } => {
+                    let r = b.byte_records(&mut cache, |log, fp, payload| -> Result<(), String> {
+                        q.bytes(log, fp, payload, pos(log));
+                        n += 1;
+                        q.flush_if_full(&mut out)
+                    });
+                    r.map_err(|e| e.0)??;
+                }
                 Block::Encoded { .. } => {
                     let cd = codec.expect("codec");
                     let r = b.records(&mut cache, &mut prev, |log, fp, w| -> Result<(), String> {

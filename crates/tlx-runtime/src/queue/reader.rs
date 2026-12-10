@@ -2,15 +2,16 @@
 //!
 //! A worker claims a block and reads its states through a `Reader`: objects
 //! are taken from the end of the vector, encoded records are decoded with
-//! the queue's `StateCodec` out of the block's segment bytes (read back from
-//! disk first if it was spilled).
+//! the queue's `StateFormat` (`StateCodec` or `Persist`) out of the block's
+//! segment bytes (read back from disk first if it was spilled).
 
 use std::sync::Arc;
 
 use super::block::{Block, Kind, Segment};
 use super::codec::{self, XorPrev};
-use super::{StateCodec, Task};
+use super::Task;
 use crate::io::IoError;
+use crate::model::StateFormat;
 
 /// A block claimed by a worker, read state by state.
 pub(crate) struct Reader<S> {
@@ -85,41 +86,98 @@ impl<S> Reader<S> {
         }
     }
 
-    /// The next state, decoded with `codec` (with `prev` the scratch of
-    /// this reader, reusing `spare` if given).
-    #[inline]
-    pub(super) fn next(&mut self, codec: Option<&dyn StateCodec<S>>, prev: &mut XorPrev, spare: &mut Option<S>) -> Option<Task<S>> {
-        if self.left == 0 {
-            return None;
+    /// Approximate decoded byte size per state in this block, used to cap
+    /// staged steal batches (`STAGED_BATCH_BYTES`) for wide states.
+    pub(crate) fn approx_state_bytes(&self, words: usize) -> usize {
+        match &self.block {
+            Block::Objects { .. } => 1,
+            Block::Encoded { kind: Kind::Raw | Kind::Xor, .. } => (8 * words).max(1),
+            Block::Encoded { start, end, n, kind: Kind::Bytes, .. } => ((end - start) as usize / (*n as usize).max(1)).max(1),
         }
-        self.left -= 1;
+    }
+
+    /// The next state, decoded with `format` (with `prev` the scratch of
+    /// this reader, reusing `spare` if given). On decode error for a
+    /// `Kind::Bytes` block, `self.left` and `self.pos` remain unchanged.
+    #[inline]
+    pub(super) fn next(
+        &mut self,
+        format: Option<StateFormat<'_, S>>,
+        prev: &mut XorPrev,
+        spare: &mut Option<S>,
+    ) -> Result<Option<Task<S>>, IoError> {
+        if self.left == 0 {
+            return Ok(None);
+        }
         match &mut self.block {
-            Block::Objects { tasks, .. } => tasks.pop(),
-            Block::Encoded { kind, depth, .. } => {
-                let codec = codec.expect("encoded block without a codec");
+            Block::Objects { tasks, .. } => {
+                self.left -= 1;
+                Ok(tasks.pop())
+            }
+            Block::Encoded { kind, depth, end, .. } => {
                 let data = &self.data.as_ref().expect("reading a block not loaded").data;
-                let (log, fp) = match kind {
+                match kind {
                     Kind::Raw => {
+                        let Some(StateFormat::Words(codec)) = format else {
+                            unreachable!("word-encoded block without a codec");
+                        };
+                        self.left -= 1;
                         let size = codec::raw_size(prev.words.len());
-                        let r = codec::get_raw(&data[self.pos..self.pos + size], &mut prev.words);
+                        let (log, fp) = codec::get_raw(&data[self.pos..self.pos + size], &mut prev.words);
                         self.pos += size;
-                        r
+                        // SAFETY: records originate in encode (or validate at recovery).
+                        // Seg::get verifies spilled bytes against the original BlockRef's
+                        // in-memory checksums before they reach this reader.
+                        let state = unsafe {
+                            match spare.take() {
+                                Some(old) => codec.decode_into_trusted(&prev.words, *depth, fp, old),
+                                None => codec.decode_trusted(&prev.words, *depth, fp),
+                            }
+                        };
+                        Ok(Some(Task { state, log, depth: *depth }))
                     }
                     Kind::Xor => {
+                        let Some(StateFormat::Words(codec)) = format else {
+                            unreachable!("word-encoded block without a codec");
+                        };
+                        self.left -= 1;
                         let fp = codec::get_xor(data, &mut self.pos, prev);
-                        (prev.log, fp)
+                        let log = prev.log;
+                        // SAFETY: records originate in encode (or validate at recovery).
+                        // Seg::get verifies spilled bytes against the original BlockRef's
+                        // in-memory checksums before they reach this reader.
+                        let state = unsafe {
+                            match spare.take() {
+                                Some(old) => codec.decode_into_trusted(&prev.words, *depth, fp, old),
+                                None => codec.decode_trusted(&prev.words, *depth, fp),
+                            }
+                        };
+                        Ok(Some(Task { state, log, depth: *depth }))
                     }
-                };
-                // SAFETY: records originate in encode (or validate at recovery).
-                // Seg::get verifies spilled bytes against the original BlockRef's
-                // in-memory checksums before they reach this reader.
-                let state = unsafe {
-                    match spare.take() {
-                        Some(old) => codec.decode_into_trusted(&prev.words, *depth, fp, old),
-                        None => codec.decode_trusted(&prev.words, *depth, fp),
+                    Kind::Bytes => {
+                        let Some(StateFormat::Bytes(persist)) = format else {
+                            unreachable!("byte-encoded block without a persist codec");
+                        };
+                        let saved_pos = self.pos;
+                        let (log, fp, payload) = match codec::get_bytes(data, &mut self.pos, *end as usize) {
+                            Ok(r) => r,
+                            Err(msg) => {
+                                self.pos = saved_pos;
+                                return Err(IoError(msg));
+                            }
+                        };
+                        match persist.read_state(payload, *depth, fp) {
+                            Ok(state) => {
+                                self.left -= 1;
+                                Ok(Some(Task { state, log, depth: *depth }))
+                            }
+                            Err(msg) => {
+                                self.pos = saved_pos;
+                                Err(IoError(msg))
+                            }
+                        }
                     }
-                };
-                Some(Task { state, log, depth: *depth })
+                }
             }
         }
     }

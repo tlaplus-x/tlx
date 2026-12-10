@@ -566,7 +566,7 @@ fn read_queue<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                             places.push((log, pos));
                         }
                         let sealed = seed.sealed_blocks();
-                        seed.push_new(Task { state, log, depth: level });
+                        seed.push_new(Task { state, log, depth: level }, fp);
                         if shared.opts.spill.enabled() && seed.sealed_blocks() != sealed {
                             relieve_and_spill(shared, seed)?;
                         }
@@ -633,7 +633,7 @@ fn emit_sorted_queue<M: Model>(
             Record::Bytes { log, fp, payload, .. } => {
                 let p = persist.ok_or_else(|| bad("states as bytes"))?;
                 let state = p.read_state(payload, level, fp)?;
-                seed.push_new(Task { state, log, depth: level });
+                seed.push_new(Task { state, log, depth: level }, fp);
             }
         }
         if can_spill && (seed.sealed_blocks() != sealed || emitted.is_multiple_of(EMIT_TICK)) {
@@ -662,7 +662,7 @@ fn relieve_and_spill<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, 
         return Err(e.0);
     }
     shared.relieve();
-    if shared.budget.limited() && shared.opts.spill.enabled() && shared.frontier.words() > 0 {
+    if shared.budget.limited() && shared.opts.spill.enabled() && shared.frontier.can_spill() {
         for _ in 0..5 {
             if shared.frontier.queue_spilling() || shared.budget.used() <= shared.budget.total() {
                 break;

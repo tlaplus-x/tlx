@@ -30,8 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use crate::io::{IoError, Spill};
+use crate::model::StateFormat;
 use crate::queue::codec::XorPrev;
-use crate::queue::{Block, Config, Mem, Queue, Reader, StateCodec, Writer, BLOCK};
+use crate::queue::{Block, Config, Mem, Queue, Reader, Writer, BLOCK};
 
 pub(super) use crate::queue::Task;
 
@@ -102,13 +103,17 @@ pub(super) struct Local<'f, 'm, S> {
 }
 
 impl<'m, S> Frontier<'m, S> {
-    /// The frontier of `n` workers, with states encoded by `codec` if given.
+    /// The frontier of `n` workers, with states encoded by `format` if given.
     /// Encoded segments may go to `spill`.
-    pub(super) fn new(n: usize, codec: Option<&'m dyn StateCodec<S>>, cfg: Config, spill: &Spill) -> Frontier<'m, S> {
+    pub(super) fn new(n: usize, format: Option<StateFormat<'m, S>>, cfg: Config, spill: &Spill) -> Frontier<'m, S> {
+        let codec = match format {
+            Some(StateFormat::Words(c)) => Some(c),
+            _ => None,
+        };
         let words = codec.map_or(0, |c| c.words());
         let workers = n.max(1);
         Frontier {
-            queue: Queue::new(codec, cfg, workers).with_spill(spill, "queue"),
+            queue: Queue::new(format, cfg, workers).with_spill(spill, "queue"),
             archive: Queue::archive(codec, words, cfg.seg_bytes).with_spill(spill, "archive"),
             held: (0..workers).map(|_| Held::default()).collect(),
             staged: (0..workers).map(|_| Mutex::new(None)).collect(),
@@ -155,9 +160,15 @@ impl<'m, S> Frontier<'m, S> {
         self.queue.mem()
     }
 
-    /// The words of encoded states (0: states are objects).
+    /// The words of encoded states (0: states are objects or byte-serialized).
     pub(super) fn words(&self) -> usize {
         self.archive.words()
+    }
+
+    /// Whether the frontier queue can produce spillable encoded segments
+    /// (`StateFormat::Words` or `StateFormat::Bytes`).
+    pub(super) fn can_spill(&self) -> bool {
+        self.queue.can_encode()
     }
 
     /// Memory pressure (or its end): compress the queue's new blocks.
@@ -315,8 +326,8 @@ impl<S> Local<'_, '_, S> {
     /// Queue a task of the next level (or of the first one: an initial or
     /// resumed state, before `advance`).
     #[inline]
-    pub(super) fn push_new(&mut self, task: Task<S>) {
-        self.fr.queue.push(&mut self.writer, task);
+    pub(super) fn push_new(&mut self, task: Task<S>, fp: u64) {
+        self.fr.queue.push(&mut self.writer, task, fp);
         self.publish();
     }
 
@@ -325,15 +336,20 @@ impl<S> Local<'_, '_, S> {
     /// else from a newly claimed one.
     #[inline]
     pub(super) fn pop(&mut self) -> Option<Task<S>> {
-        let t = match self.batch.pop() {
-            Some(t) => Some(t),
-            None => match self.read_own() {
-                Some(t) => Some(t),
-                None => match self.claim() {
-                    Some(t) => Some(t),
-                    None => self.steal(),
-                },
-            },
+        let t = if let Some(t) = self.batch.pop() {
+            Some(t)
+        } else if self.io_error.is_some() {
+            None
+        } else if let Some(t) = self.read_own() {
+            Some(t)
+        } else if self.io_error.is_some() {
+            None
+        } else if let Some(t) = self.claim() {
+            Some(t)
+        } else if self.io_error.is_some() {
+            None
+        } else {
+            self.steal()
         };
         self.publish();
         t
@@ -345,19 +361,26 @@ impl<S> Local<'_, '_, S> {
         debug_assert!(self.batch.is_empty(), "a batch is read before another is taken");
         let st = slot.as_mut()?;
         let left = st.reader.left();
-        // (A decoded state takes about its words; an object state is not
-        // decoded here, and counts by state only.)
-        let state_bytes = (8 * self.fr.queue.words()).max(1);
+        // (An encoded state counts by its approximate decoded bytes; an object
+        // state is not decoded here and counts by state only.)
+        let state_bytes = st.reader.approx_state_bytes(self.fr.queue.words());
         let by_bytes = (STAGED_BATCH_BYTES / state_bytes).max(1);
         let k = left.min(STAGED_BATCH).min(left.div_ceil(2)).min(by_bytes);
         for _ in 0..k {
             match self.fr.queue.read(&mut st.reader, &mut st.prev, &mut self.spare) {
-                Some(t) => self.batch.push(t),
-                None => break,
+                Ok(Some(t)) => self.batch.push(t),
+                Ok(None) => break,
+                Err(e) => {
+                    self.io_error = Some(e);
+                    break;
+                }
             }
         }
         self.fr.staged_left[me].store(st.reader.left() as u64, Ordering::Relaxed);
         self.moving = st.moving;
+        if self.io_error.is_some() {
+            return None;
+        }
         // (The batch is read from its end.)
         self.batch.reverse();
         self.batch.pop()
@@ -369,8 +392,13 @@ impl<S> Local<'_, '_, S> {
     fn read_own(&mut self) -> Option<Task<S>> {
         let q = &self.fr.queue;
         if let Some(r) = self.reader.as_mut() {
-            if let Some(t) = q.read(r, &mut self.prev, &mut self.spare) {
-                return Some(t);
+            match q.read(r, &mut self.prev, &mut self.spare) {
+                Ok(Some(t)) => return Some(t),
+                Ok(None) => {}
+                Err(e) => {
+                    self.io_error = Some(e);
+                    return None;
+                }
             }
         }
         if let Some(r) = self.reader.take() {
@@ -467,6 +495,9 @@ impl<S> Local<'_, '_, S> {
             if let Some(t) = self.take_batch(&mut slot, i) {
                 return Some(t);
             }
+            if self.io_error.is_some() {
+                return None;
+            }
         }
         None
     }
@@ -474,7 +505,7 @@ impl<S> Local<'_, '_, S> {
     /// Done with state `s` (expanded): its storage may be reused.
     #[inline]
     pub(super) fn recycle(&mut self, s: S) {
-        if self.fr.queue.encoded() {
+        if self.fr.queue.uses_words() {
             self.spare = Some(s);
         }
     }
@@ -485,11 +516,11 @@ impl<S> Local<'_, '_, S> {
     pub(super) fn retire(&mut self, task: Task<S>) {
         match &mut self.archive {
             Some(a) if !self.moving => {
-                if self.fr.archive.encoded() {
+                if self.fr.archive.uses_words() {
                     self.fr.archive.push_ref(a, &task);
                     self.recycle(task.state);
                 } else {
-                    self.fr.archive.push(a, task);
+                    self.fr.archive.push(a, task, 0);
                 }
             }
             _ => self.recycle(task.state),
@@ -707,7 +738,7 @@ impl<S> Local<'_, '_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::BlockKinds;
+    use crate::queue::{BlockKinds, StateCodec};
 
     /// States of 3 words `(i, i / 2, 7)`.
     struct Words;
@@ -757,13 +788,13 @@ mod tests {
             (vec![true, true], 256),
             (vec![false], 0),
         ] {
-            let fr = Frontier::new(1, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+            let fr = Frontier::new(1, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
             let mut l = fr.local(0, true);
             let mut i = 0u64;
             for &compressed in &kinds {
                 fr.squeeze(compressed);
                 for _ in 0..crate::queue::BLOCK {
-                    l.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 });
+                    l.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 }, i);
                     i += 1;
                 }
             }
@@ -780,7 +811,7 @@ mod tests {
     /// One level of `n` states of depth 1, written by worker 0, current.
     fn level(a: &mut Local<'_, '_, Vec<u64>>, n: u64) {
         for i in 0..n {
-            a.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 });
+            a.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 }, i);
         }
         a.advance();
     }
@@ -794,7 +825,7 @@ mod tests {
     fn idle_workers_steal_a_stalled_workers_block() {
         for compressed in [false, true] {
             let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+            let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, false);
             let mut b = fr.local(1, false);
@@ -837,7 +868,7 @@ mod tests {
     #[test]
     fn a_kept_block_is_read_after_the_end_of_the_level() {
         let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
-        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+        let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
         let mut a = fr.local(0, false);
         let mut b = fr.local(1, false);
         // (Wide enough that the first claim keeps its block.)
@@ -893,12 +924,12 @@ mod tests {
     fn interleaved_private_claim_leaves_an_encoded_archive() {
         // (Auto: the first block is of objects, the rest are compressed.)
         let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 1 << 20 };
-        let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+        let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
         let mut a = fr.local(0, true);
         let mut b = fr.local(1, true);
         for i in 0..6 * BLOCK as u64 {
             fr.squeeze(i >= BLOCK as u64);
-            a.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 });
+            a.push_new(Task { state: vec![i, i / 2, 7], log: i, depth: 1 }, i);
         }
         a.advance();
         for _ in 0..BLOCK {
@@ -939,13 +970,13 @@ mod tests {
         let words = STAGED_BATCH_BYTES / 8;
         let codec = Wide(words);
         let cfg = Config { kinds: BlockKinds::Xor, seg_bytes: 1 << 20 };
-        let fr = Frontier::new(2, Some(&codec as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+        let fr = Frontier::new(2, Some(StateFormat::Words(&codec)), cfg, &Spill::default());
         let mut a = fr.local(0, false);
         let mut b = fr.local(1, false);
         for i in 0..BLOCK as u64 {
             let mut state = vec![i; words];
             state[1] = i / 2;
-            a.push_new(Task { state, log: i, depth: 1 });
+            a.push_new(Task { state, log: i, depth: 1 }, i);
         }
         a.advance();
         // (The wide XOR block is claimed whole and staged.)
@@ -974,7 +1005,7 @@ mod tests {
     fn a_level_expanded_alone_stages_nothing() {
         for compressed in [false, true] {
             let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+            let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, false);
             let mut b = fr.local(1, false);
@@ -1002,7 +1033,7 @@ mod tests {
     fn stealing_keeps_the_archive_exact() {
         for compressed in [false, true] {
             let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+            let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, true);
             let mut b = fr.local(1, true);
@@ -1036,7 +1067,7 @@ mod tests {
     fn staged_and_stolen_batches_are_visited_for_gc() {
         for compressed in [false, true] {
             let cfg = Config { kinds: BlockKinds::Auto, seg_bytes: 4096 };
-            let fr = Frontier::new(2, Some(&Words as &dyn StateCodec<Vec<u64>>), cfg, &Spill::default());
+            let fr = Frontier::new(2, Some(StateFormat::Words(&Words)), cfg, &Spill::default());
             fr.squeeze(compressed);
             let mut a = fr.local(0, true);
             let mut b = fr.local(1, true);
@@ -1110,5 +1141,66 @@ mod tests {
             }
             assert_eq!(rest, n, "restored batches must preserve every state: compressed={compressed}");
         }
+    }
+
+    /// `StateFormat::Bytes`: staged block stealing bounds wide batches by
+    /// serialized byte size and surfaces `Persist::read_state` errors cleanly
+    /// via `take_io_error` without expanding past the failing record.
+    #[test]
+    fn bytes_staged_stealing_and_read_error_handling() {
+        use crate::model::Persist;
+
+        struct ByteWide {
+            fail_id: Option<u64>,
+        }
+        impl Persist<Vec<u8>> for ByteWide {
+            fn write_state(&self, s: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), String> {
+                out.extend_from_slice(s);
+                Ok(())
+            }
+            fn read_state(&self, b: &[u8], _depth: u32, _fp: u64) -> Result<Vec<u8>, String> {
+                let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+                if self.fail_id == Some(id) {
+                    return Err(format!("corrupt state {id}"));
+                }
+                Ok(b.to_vec())
+            }
+        }
+
+        // 1. Wide byte-serialized states are taken one at a time when staged.
+        let ok_codec = ByteWide { fail_id: None };
+        let cfg = Config { kinds: BlockKinds::Xor, seg_bytes: 1 << 20 };
+        let fr = Frontier::new(2, Some(StateFormat::Bytes(&ok_codec)), cfg, &Spill::default());
+        let mut a = fr.local(0, false);
+        let mut b = fr.local(1, false);
+        for i in 0..32u64 {
+            let mut state = vec![0u8; STAGED_BATCH_BYTES];
+            state[..8].copy_from_slice(&i.to_le_bytes());
+            a.push_new(Task { state, log: i, depth: 1 }, i);
+        }
+        a.advance();
+        assert!(a.pop().is_some());
+        assert_eq!(fr.held[0].0.load(Ordering::Relaxed), 0, "wide byte state must be taken alone");
+        let mut total = 1usize;
+        while b.pop().is_some() {
+            total += 1;
+        }
+        while a.pop().is_some() {
+            total += 1;
+        }
+        assert_eq!(total, 32);
+        assert_eq!(fr.queued(), 0);
+
+        // 2. A read_state error during staged batch decoding surfaces via take_io_error.
+        let bad_codec = ByteWide { fail_id: Some(3) };
+        let fr = Frontier::new(2, Some(StateFormat::Bytes(&bad_codec)), cfg, &Spill::default());
+        let mut a = fr.local(0, false);
+        for i in 0..16u64 {
+            a.push_new(Task { state: i.to_le_bytes().to_vec(), log: i, depth: 1 }, i);
+        }
+        a.advance();
+        assert!(a.pop().is_none(), "read_state failure inside staged batch must halt pop");
+        let err = a.take_io_error().expect("expected IoError");
+        assert!(err.0.contains("corrupt state 3"), "{err}");
     }
 }

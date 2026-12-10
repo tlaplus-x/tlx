@@ -126,7 +126,7 @@ pub(super) fn prepare<'m, M: Model>(
         quiet,
         halted: AtomicBool::new(false),
         seen: fp_set(opts),
-        frontier: Frontier::new(nworkers, model.caps().codec(), opts.queue, &opts.spill),
+        frontier: Frontier::new(nworkers, model.caps().format, opts.queue, &opts.spill),
         safepoint: Safepoint::new(nworkers),
         slots: (0..nworkers).map(|_| Slot { cov: (0..cov_len).map(|_| AtomicU64::new(0)).collect(), ..Slot::default() }).collect(),
         init_generated: AtomicU64::new(0),

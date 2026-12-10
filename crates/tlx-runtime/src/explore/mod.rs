@@ -1021,7 +1021,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                     // shows in `TLCGet("queue")`).
                     let t = s.clone();
                     shared.note_path(lr, 1, &s, None, None);
-                    seed.push_new(Task { state: s, log: lr, depth: 1 });
+                    seed.push_new(Task { state: s, log: lr, depth: 1 }, fp);
                     if let Some(o) = observer {
                         o.on_new_state(&t, fp, 1, None);
                     }

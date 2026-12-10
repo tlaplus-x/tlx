@@ -398,30 +398,45 @@ level width approaches table size); readahead of run files on Linux.
 
 ### 5.1 Encoding
 
-Compiled models implement `StateCodec` (words per state, `encode`, `decode`/`decode_into`); interpreter
-models keep object blocks (`Objects`) that are never spilled; for them only the fingerprint set, trace log
-and edge log spill.
+Compiled models implement `StateCodec` (`StateFormat::Words`: words per state, `encode`,
+`decode`/`decode_into`). Interpreter models implement `Persist` (`StateFormat::Bytes`:
+variable-length byte serialization via `tlx_value::ser`). Models without either `StateFormat` keep
+object blocks (`Objects`) that are never spilled; for them only the fingerprint set, trace log and
+edge log spill.
 
-- **Record**: log reference delta (varint), fingerprint (8 B), bitmap of changed words, XOR of the changed
-  words against the previous record (varints). A **block** holds at most 256 records (`BLOCK`), the first
-  XORed with zero so every block decodes on its own. A **segment** is 1 MiB (`TLX_SEG_BYTES`), belongs to
-  one level and one worker, and is a sequence of blocks. Compressed cost is 6-52 B of state plus 8 B
-  fingerprint plus about 1 B of log reference.
-- **Object blocks** (`Task` values) are used by default: a raw fixed-width block was about
-  4% slower and an XOR block about 5% slower on a model whose states are cheap to expand. `auto` therefore
-  writes object blocks while memory fits in `-maxmem`, switches to XOR blocks when pressure stage 4 activates
-  (`Queue::squeeze(true)`), and returns to object blocks once usage falls back below 7/8 of `-maxmem`. Raw
-  encoded blocks exist (`BlockKinds::Raw`) but are only selectable through `Config`.
-- The encoding costs about 1-2 ns/word; for the large-state models this cuts the peak queue from hundreds
-  of MiB to tens (e.g. 900 MB to 21 MB for a 287-word state).
+- **Word-encoded records (`StateFormat::Words`)**: log reference delta (varint), fingerprint (8 B),
+  bitmap of changed words, XOR of the changed words against the previous record (varints). A
+  **block** holds at most 256 records (`BLOCK`), the first XORed with zero so every block decodes on
+  its own. A **segment** is 1 MiB (`TLX_SEG_BYTES`), belongs to one level and one worker, and is a
+  sequence of blocks. Compressed cost is 6-52 B of state plus 8 B fingerprint plus about 1 B of log
+  reference.
+- **Byte-serialized records (`StateFormat::Bytes`, `-interp`)**: self-contained framed records
+  `uvar(log) | fp (8 B) | uvar(len) | payload` packed into the same `Seg` segments and `BlockStore`
+  spilling, checksum verification, and read-ahead pipeline as word-encoded segments. If
+  `Persist::write_state` fails on a state (for example, an unforced closure-capturing lazy value) or
+  a record would exceed `u32::MAX` segment offsets, the writer flushes pending encoded blocks and
+  falls back to `Block::Objects` for that state before resuming byte encoding on subsequent states,
+  preserving exact FIFO order. A single serialized record larger than `TLX_SEG_BYTES` (up to
+  `u32::MAX` bytes) gets a standalone spillable segment that is freed on drop rather than pooled.
+- **Object blocks** (`Task` values) are used by default for both `StateFormat::Words` and
+  `StateFormat::Bytes`: a raw fixed-width block was about 4% slower and an XOR block about 5% slower
+  on a model whose states are cheap to expand, and interpreter runs pay zero serialization overhead
+  when memory fits. `auto` therefore writes object blocks while memory fits in `-maxmem`, switches
+  to XOR word blocks (or byte-serialized `Kind::Bytes` blocks for `StateFormat::Bytes`) when
+  pressure stage 4 activates (`Queue::squeeze(true)`) or `-spill always` / `BlockKinds::Raw` /
+  `BlockKinds::Xor` requests encoded blocks, and returns to object blocks once usage falls back
+  below 7/8 of `-maxmem`. Raw encoded word blocks exist (`BlockKinds::Raw`) but are only selectable
+  through `Config`.
+- Word encoding costs about 1-2 ns/word; for the large-state models this cuts the peak queue from
+  hundreds of MiB to tens (e.g. 900 MB to 21 MB for a 287-word state).
 
 ### 5.2 Levels and claiming
 
 A level is a set of per-worker block lists. A worker claims blocks (atomic cursor), first from its own
 list (cache locality), then from others in order; this replaces the work-stealing deque (equivalent under
 level synchronization, cheaper, order-preserving). At the end of a level, with several workers, a claim
-takes only the tail of a block (about remaining/(2 x workers) records, guided self-scheduling); XOR blocks
-are claimed whole. With one worker there is one list and the order is exactly FIFO.
+takes only the tail of a block (about remaining/(2 x workers) records, guided self-scheduling); XOR and
+byte-serialized blocks are claimed whole. With one worker there is one list and the order is exactly FIFO.
 
 **Stealing the states of a staged block.** A block claimed while at most `2 x workers x BLOCK` states are
 left to claim is *staged*: it moves to a per-worker slot (`Frontier::staged`, a mutex) and its worker reads

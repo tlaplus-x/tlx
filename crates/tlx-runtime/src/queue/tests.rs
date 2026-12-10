@@ -41,7 +41,7 @@ fn write_install_read_in_order() {
         for w in [1, 5, 40] {
             let codec = Words(w);
             for encoded in [false, true] {
-                let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(&codec as &dyn StateCodec<_>), cfg, 1);
+                let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(StateFormat::Words(&codec)), cfg, 1);
                 let mut wr = q.writer();
                 let mut want = Vec::new();
                 let mut i = 0;
@@ -49,7 +49,7 @@ fn write_install_read_in_order() {
                     for _ in 0..700 {
                         let s = state(w, i);
                         want.push((s.clone(), 1000 + i, depth));
-                        q.push(&mut wr, Task { state: s, log: 1000 + i, depth });
+                        q.push(&mut wr, Task { state: s, log: 1000 + i, depth }, 0);
                         i += 1;
                     }
                 }
@@ -61,7 +61,7 @@ fn write_install_read_in_order() {
                 let mut got = Vec::new();
                 while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
                     assert!(r.left() <= BLOCK);
-                    while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+                    while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
                         let mut s = t.state;
                         // (Decoded states end with their depth.)
                         if s.len() > w {
@@ -88,7 +88,7 @@ fn concurrent_claims() {
     for cfg in configs() {
         let codec = Words(3);
         for encoded in [false, true] {
-            let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(&codec as &dyn StateCodec<_>), cfg, 8);
+            let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(StateFormat::Words(&codec)), cfg, 8);
             let workers = 8;
             let per = 5000;
             std::thread::scope(|sc| {
@@ -98,7 +98,7 @@ fn concurrent_claims() {
                         let mut wr = q.writer();
                         for k in 0..per {
                             let i = (me * per + k) as u64;
-                            q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 });
+                            q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 }, 0);
                         }
                         q.submit(me, &mut wr);
                     });
@@ -114,7 +114,7 @@ fn concurrent_claims() {
                     sc.spawn(move || {
                         let mut prev = q.scratch();
                         while let Some(mut r) = q.claim(me, &mut prev).unwrap() {
-                            while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+                            while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
                                 assert_eq!(&t.state[..3], &state(3, t.log)[..]);
                                 seen[t.log as usize].fetch_add(1, Ordering::Relaxed);
                             }
@@ -143,12 +143,12 @@ fn claims_take_parts_of_blocks() {
             }
             let lists = 8;
             let per = 5000;
-            let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(&codec as &dyn StateCodec<_>), cfg, lists);
+            let q: Queue<'_, Vec<u64>> = Queue::new(encoded.then_some(StateFormat::Words(&codec)), cfg, lists);
             for me in 0..lists {
                 let mut wr = q.writer();
                 for k in 0..per {
                     let i = (me * per + k) as u64;
-                    q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 });
+                    q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 }, 0);
                 }
                 q.submit(me, &mut wr);
             }
@@ -160,7 +160,7 @@ fn claims_take_parts_of_blocks() {
             let mut prev = q.scratch();
             while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
                 smallest = smallest.min(r.left());
-                while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+                while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
                     assert_eq!(&t.state[..3], &state(3, t.log)[..]);
                     seen[t.log as usize] += 1;
                 }
@@ -181,22 +181,22 @@ fn install_keeps_unclaimed() {
     let q: Queue<'_, u32> = Queue::new(None, Config::default(), 1);
     let mut wr = q.writer();
     for i in 0..600 {
-        q.push(&mut wr, Task { state: i, log: i as u64, depth: 1 });
+        q.push(&mut wr, Task { state: i, log: i as u64, depth: 1 }, 0);
     }
     q.submit(0, &mut wr);
     q.install();
     let mut prev = q.scratch();
     let mut r = q.claim(0, &mut prev).unwrap().unwrap();
-    assert_eq!(q.read(&mut r, &mut prev, &mut None).unwrap().state, 0);
+    assert_eq!(q.read(&mut r, &mut prev, &mut None).unwrap().unwrap().state, 0);
     for i in 600..610 {
-        q.push(&mut wr, Task { state: i, log: i as u64, depth: 2 });
+        q.push(&mut wr, Task { state: i, log: i as u64, depth: 2 }, 0);
     }
     q.submit(1, &mut wr);
     q.install();
     assert_eq!(q.unclaimed(), 600 - 256 + 10);
     let mut got = Vec::new();
     while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
-        while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+        while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
             got.push(t.state);
         }
     }
@@ -208,7 +208,7 @@ fn install_keeps_unclaimed() {
 #[test]
 fn auto_switches_kinds_in_order() {
     let codec = Words(4);
-    let q: Queue<'_, Vec<u64>> = Queue::new(Some(&codec), Config::default(), 1);
+    let q: Queue<'_, Vec<u64>> = Queue::new(Some(StateFormat::Words(&codec)), Config::default(), 1);
     let kinds = |q: &Queue<'_, Vec<u64>>| -> Vec<bool> {
         let lists = q.level.read();
         lists[0].blocks.iter().map(|b| matches!(b.lock().as_ref(), Some(Block::Encoded { kind: block::Kind::Xor, .. }))).collect()
@@ -220,7 +220,7 @@ fn auto_switches_kinds_in_order() {
         for squeezed in [false, true, false] {
             q.squeeze(squeezed);
             for _ in 0..BLOCK {
-                q.push(&mut wr, Task { state: state(4, i), log: i, depth: 1 });
+                q.push(&mut wr, Task { state: state(4, i), log: i, depth: 1 }, 0);
                 i += 1;
             }
         }
@@ -229,7 +229,7 @@ fn auto_switches_kinds_in_order() {
         assert_eq!(kinds(&q), [false, true, false], "round {round}");
         let mut got = Vec::new();
         while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
-            while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+            while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
                 got.push(t.log);
             }
         }
@@ -242,10 +242,10 @@ fn auto_switches_kinds_in_order() {
 fn xor_blocks_compress() {
     let codec = Words(20);
     let size = |kinds| {
-        let q: Queue<'_, Vec<u64>> = Queue::new(Some(&codec), Config { kinds, ..Config::default() }, 1);
+        let q: Queue<'_, Vec<u64>> = Queue::new(Some(StateFormat::Words(&codec)), Config { kinds, ..Config::default() }, 1);
         let mut wr = q.writer();
         for i in 0..10_000 {
-            q.push(&mut wr, Task { state: state(20, i), log: i, depth: 1 });
+            q.push(&mut wr, Task { state: state(20, i), log: i, depth: 1 }, 0);
         }
         q.submit(0, &mut wr);
         q.install();
@@ -271,11 +271,11 @@ fn spill_at(name: &str, f: impl FnOnce(&mut crate::io::SpillConfig)) -> (tlx_tes
 fn read_level(q: &Queue<'_, Vec<u64>>, wr: &mut Writer<Vec<u64>>, prev: &mut XorPrev, next: &mut u64, more: bool) -> Vec<u64> {
     let mut got = Vec::new();
     while let Some(mut r) = q.claim(0, prev).unwrap() {
-        while let Some(t) = q.read(&mut r, prev, &mut None) {
+        while let Some(t) = q.read(&mut r, prev, &mut None).unwrap() {
             assert_eq!(&t.state[..5], &state(5, t.log)[..]);
             got.push(t.log);
             if more {
-                q.push(wr, Task { state: state(5, *next), log: *next, depth: t.depth + 1 });
+                q.push(wr, Task { state: state(5, *next), log: *next, depth: t.depth + 1 }, 0);
                 *next += 1;
                 if (*next).is_multiple_of(300) {
                     q.spill_writer(wr);
@@ -296,13 +296,13 @@ fn spilled_levels_read_back_in_order() {
             let codec = Words(5);
             let (_scratch, sp) = spill_at("order", |_| {});
             let q: Queue<'_, Vec<u64>> =
-                Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes, kinds }, 1).with_spill(&sp, "queue");
+                Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes, kinds }, 1).with_spill(&sp, "queue");
             assert!(q.spill_on(true));
             let mut wr = q.writer();
             let mut prev = q.scratch();
             let mut next = 0;
             for _ in 0..3000 {
-                q.push(&mut wr, Task { state: state(5, next), log: next, depth: 1 });
+                q.push(&mut wr, Task { state: state(5, next), log: next, depth: 1 }, 0);
                 next += 1;
             }
             let mut got = Vec::new();
@@ -339,7 +339,7 @@ fn concurrent_claims_of_spilled_segments() {
         let (_scratch, sp) = spill_at("claims", |_| {});
         let workers = 8;
         let q: Queue<'_, Vec<u64>> =
-            Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 1000, kinds }, workers).with_spill(&sp, "queue");
+            Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 1000, kinds }, workers).with_spill(&sp, "queue");
         let per = 5000;
         std::thread::scope(|sc| {
             for me in 0..workers {
@@ -348,7 +348,7 @@ fn concurrent_claims_of_spilled_segments() {
                     let mut wr = q.writer();
                     for k in 0..per {
                         let i = (me * per + k) as u64;
-                        q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 });
+                        q.push(&mut wr, Task { state: state(3, i), log: i, depth: 1 }, 0);
                     }
                     q.submit(me, &mut wr);
                 });
@@ -374,7 +374,7 @@ fn concurrent_claims_of_spilled_segments() {
                     sc.spawn(move || {
                         let mut prev = q.scratch();
                         while let Some(mut r) = q.claim(me, &mut prev).unwrap() {
-                            while let Some(t) = q.read(&mut r, &mut prev, &mut None) {
+                            while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
                                 assert_eq!(&t.state[..3], &state(3, t.log)[..]);
                                 seen[t.log as usize].fetch_add(1, Ordering::Relaxed);
                             }
@@ -402,13 +402,13 @@ fn failed_writes_keep_segments() {
     let codec = Words(5);
     let (_scratch, sp) = spill_at("fail", |c| c.fail_after = Some(2000));
     let q: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 600, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
+        Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 600, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
     let mut next = 0;
     for _ in 0..2000 {
-        q.push(&mut wr, Task { state: state(5, next), log: next, depth: 1 });
+        q.push(&mut wr, Task { state: state(5, next), log: next, depth: 1 }, 0);
         next += 1;
     }
     q.submit(0, &mut wr);
@@ -426,11 +426,11 @@ fn corrupt_segment_fails_its_claim() {
     let codec = Words(5);
     let (_scratch, sp) = spill_at("corrupt", |_| {});
     let q: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 8192, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
+        Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 8192, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     for i in 0..20_000 {
-        q.push(&mut wr, Task { state: state(5, i), log: i, depth: 1 });
+        q.push(&mut wr, Task { state: state(5, i), log: i, depth: 1 }, 0);
     }
     q.submit(0, &mut wr);
     assert!(q.spilled_segments() > 0);
@@ -449,7 +449,7 @@ fn corrupt_segment_fails_its_claim() {
     let e = loop {
         match q.claim(0, &mut prev) {
             Ok(Some(mut r)) => {
-                while q.read(&mut r, &mut prev, &mut None).is_some() {
+                while q.read(&mut r, &mut prev, &mut None).unwrap().is_some() {
                     read += 1;
                 }
             }
@@ -475,13 +475,13 @@ fn pending_and_failed_writes_track_in_flight_and_preserve_data() {
         c.write_delay = Some(std::time::Duration::from_millis(25));
     });
     let q_slow: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_slow, "queue");
+        Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_slow, "queue");
     q_slow.spill_on(true);
     let mut wr = q_slow.writer();
     let mut prev = q_slow.scratch();
     // Push enough states to fill > window (8) + several pending segments.
     for i in 0..160u64 {
-        q_slow.push(&mut wr, Task { state: state(64, i), log: i, depth: 1 });
+        q_slow.push(&mut wr, Task { state: state(64, i), log: i, depth: 1 }, 0);
     }
     q_slow.spill_writer(&mut wr);
     assert!(q_slow.spilled_segments() >= 4, "expected multiple pending spilled segments, got {}", q_slow.spilled_segments());
@@ -502,11 +502,11 @@ fn pending_and_failed_writes_track_in_flight_and_preserve_data() {
         c.fail_after = Some(0);
     });
     let q_fail: Queue<'_, Vec<u64>> =
-        Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_fail, "queue");
+        Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp_fail, "queue");
     q_fail.spill_on(true);
     let mut wr = q_fail.writer();
     for i in 0..200u64 {
-        q_fail.push(&mut wr, Task { state: state(64, i), log: i, depth: 1 });
+        q_fail.push(&mut wr, Task { state: state(64, i), log: i, depth: 1 }, 0);
     }
     q_fail.submit(0, &mut wr);
     sp_fail.wait_for_writes();
@@ -529,13 +529,13 @@ fn drained_non_aligned_queue_levels_reclaim_quota() {
     let codec = Words(5);
     let limit = 256 << 10;
     let (_scratch, sp) = spill_at("drained-levels", |c| c.maxdisk = Some(limit));
-    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
+    let q = Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
     for level in 0..32 {
         for i in 0..1000 {
-            q.push(&mut wr, Task { state: state(5, i), log: i, depth: level });
+            q.push(&mut wr, Task { state: state(5, i), log: i, depth: level }, 0);
         }
         q.submit(0, &mut wr);
         sp.wait_for_writes();
@@ -566,13 +566,13 @@ fn overlapping_levels_reuse_quota_across_rotations() {
     const WIDTH: u64 = 3000;
     let codec = Words(5);
     let (_scratch, sp) = spill_at("overlapping-levels", |c| c.maxdisk = Some(256 << 10));
-    let q = Queue::new(Some(&codec as &dyn StateCodec<_>), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
+    let q = Queue::new(Some(StateFormat::Words(&codec)), Config { seg_bytes: 4096, kinds: BlockKinds::Raw }, 1).with_spill(&sp, "queue");
     q.spill_on(true);
     let mut wr = q.writer();
     let mut prev = q.scratch();
     let mut next = WIDTH;
     for i in 0..WIDTH {
-        q.push(&mut wr, Task { state: state(5, i), log: i, depth: 1 });
+        q.push(&mut wr, Task { state: state(5, i), log: i, depth: 1 }, 0);
     }
     for level in 0..192 {
         q.submit(0, &mut wr);
@@ -599,4 +599,201 @@ fn overlapping_levels_reuse_quota_across_rotations() {
     assert_eq!(sp.counters().used, 0);
     assert!(sp.error().is_none());
     assert!(sp.dir().is_none());
+}
+
+/// Variable-length byte-serialized test state for `StateFormat::Bytes` unit tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ByteState {
+    id: u64,
+    payload: Vec<u8>,
+    unserializable: bool,
+}
+
+struct ByteCodec {
+    fail_read_id: Option<u64>,
+}
+
+impl ByteCodec {
+    fn fp(id: u64) -> u64 {
+        id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xB17E
+    }
+}
+
+impl crate::model::Persist<ByteState> for ByteCodec {
+    fn write_state(&self, s: &ByteState, out: &mut Vec<u8>) -> Result<(), String> {
+        if s.unserializable {
+            // Write partial garbage before failing to prove Writer discards partial writes.
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            return Err(format!("lazy state {} cannot be serialized", s.id));
+        }
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.extend_from_slice(&s.payload);
+        Ok(())
+    }
+
+    fn read_state(&self, b: &[u8], _depth: u32, fp: u64) -> Result<ByteState, String> {
+        if b.len() < 8 {
+            return Err("truncated byte state".into());
+        }
+        let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+        if self.fail_read_id == Some(id) {
+            return Err(format!("injected read_state failure on state {id}"));
+        }
+        if Self::fp(id) != fp {
+            return Err(format!("fingerprint mismatch for state {id}"));
+        }
+        Ok(ByteState { id, payload: b[8..].to_vec(), unserializable: false })
+    }
+}
+
+/// `BlockKinds::Auto` with `StateFormat::Bytes`: keeps `Block::Objects` by
+/// default, switches to `Kind::Bytes` under `squeeze(true)`, and returns to
+/// `Block::Objects` under `squeeze(false)` while preserving exact FIFO order.
+#[test]
+fn bytes_auto_switches_kinds_in_order() {
+    let codec = ByteCodec { fail_read_id: None };
+    let q: Queue<'_, ByteState> = Queue::new(Some(StateFormat::Bytes(&codec)), Config::default(), 1);
+    let kinds = |q: &Queue<'_, ByteState>| -> Vec<bool> {
+        let lists = q.level.read();
+        lists[0].blocks.iter().map(|b| matches!(b.lock().as_ref(), Some(Block::Encoded { kind: block::Kind::Bytes, .. }))).collect()
+    };
+    let mut wr = q.writer();
+    let mut prev = q.scratch();
+    let mut i = 0u64;
+    for round in 0..2 {
+        for squeezed in [false, true, false] {
+            q.squeeze(squeezed);
+            for _ in 0..BLOCK {
+                let s = ByteState { id: i, payload: vec![(i & 0xFF) as u8; (i % 17) as usize], unserializable: false };
+                q.push(&mut wr, Task { state: s, log: i, depth: 1 }, ByteCodec::fp(i));
+                i += 1;
+            }
+        }
+        q.submit(0, &mut wr);
+        q.install();
+        assert_eq!(kinds(&q), [false, true, false], "round {round}");
+        let mut got = Vec::new();
+        while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
+            while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
+                assert_eq!(t.state.id, t.log);
+                assert_eq!(t.state.payload.len(), (t.log % 17) as usize);
+                got.push(t.log);
+            }
+        }
+        assert_eq!(got, (i - 3 * BLOCK as u64..i).collect::<Vec<_>>());
+    }
+}
+
+/// Interleaved unserializable states fall back cleanly to `Block::Objects` and
+/// immediately resume `Kind::Bytes` encoding on subsequent serializable states,
+/// preserving exact FIFO order across `Encoded -> Objects -> Encoded`
+/// transitions and coalescing consecutive fallbacks.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn bytes_fallback_preserves_fifo_and_resumes_encoding() {
+    let codec = ByteCodec { fail_read_id: None };
+    let (_scratch, sp) = spill_at("bytes-fallback", |_| {});
+    let q: Queue<'_, ByteState> =
+        Queue::new(Some(StateFormat::Bytes(&codec)), Config { seg_bytes: 256, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
+    assert!(q.spill_on(true));
+    let mut wr = q.writer();
+    let total = 400u64;
+    let is_unserializable = |i: u64| i == 5 || (20..25).contains(&i) || i == 100 || i == 255 || i == 256 || i == 399;
+    for i in 0..total {
+        let s = ByteState { id: i, payload: vec![(i % 251) as u8; 16], unserializable: is_unserializable(i) };
+        q.push(&mut wr, Task { state: s, log: i, depth: 1 }, ByteCodec::fp(i));
+    }
+    q.submit(0, &mut wr);
+    q.install();
+    {
+        let lists = q.level.read();
+        let mut saw_encoded = 0usize;
+        let mut saw_objects = 0usize;
+        for b in &lists[0].blocks {
+            match b.lock().as_ref() {
+                Some(Block::Encoded { kind: block::Kind::Bytes, .. }) => saw_encoded += 1,
+                Some(Block::Objects { .. }) => saw_objects += 1,
+                other => panic!("unexpected block: {:?}", other.map(|x| x.len())),
+            }
+        }
+        assert!(saw_encoded >= 4, "encoding must resume after fallbacks: encoded={saw_encoded}");
+        // 5 isolated/grouped fallback runs: {5}, {20..25}, {100}, {255, 256}, {399}.
+        assert_eq!(saw_objects, 5, "consecutive fallbacks should coalesce into one Objects block");
+    }
+    let mut prev = q.scratch();
+    let mut got = Vec::new();
+    while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
+        while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
+            assert_eq!(t.state.id, t.log);
+            assert_eq!(t.state.unserializable, is_unserializable(t.log));
+            got.push(t.log);
+        }
+    }
+    assert_eq!(got, (0..total).collect::<Vec<_>>());
+    assert!(q.spilled_segments() > 0 && sp.counters().read > 0);
+    assert!(sp.error().is_none());
+}
+
+/// Oversized single states (`serialized_len > seg_bytes`) get standalone
+/// spillable segments, read back cleanly in exact FIFO order, and never
+/// pollute `Mem`'s normal-segment buffer pool.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn bytes_oversized_state_uses_standalone_segment_and_spills() {
+    let codec = ByteCodec { fail_read_id: None };
+    let (_scratch, sp) = spill_at("bytes-oversized", |_| {});
+    let seg_bytes = 256;
+    let q: Queue<'_, ByteState> =
+        Queue::new(Some(StateFormat::Bytes(&codec)), Config { seg_bytes, kinds: BlockKinds::Xor }, 1).with_spill(&sp, "queue");
+    assert!(q.spill_on(true));
+    let mut wr = q.writer();
+    let total = 40u64;
+    for i in 0..total {
+        let len = if i % 4 == 0 { 1024 } else { 32 };
+        let s = ByteState { id: i, payload: vec![(i % 251) as u8; len], unserializable: false };
+        q.push(&mut wr, Task { state: s, log: i, depth: 1 }, ByteCodec::fp(i));
+    }
+    q.submit(0, &mut wr);
+    q.install();
+    let mut prev = q.scratch();
+    let mut got = Vec::new();
+    while let Some(mut r) = q.claim(0, &mut prev).unwrap() {
+        while let Some(t) = q.read(&mut r, &mut prev, &mut None).unwrap() {
+            let want_len = if t.log % 4 == 0 { 1024 } else { 32 };
+            assert_eq!(t.state.id, t.log);
+            assert_eq!(t.state.payload, vec![(t.log % 251) as u8; want_len]);
+            got.push(t.log);
+        }
+    }
+    assert_eq!(got, (0..total).collect::<Vec<_>>());
+    assert!(q.spilled_segments() > 0 && sp.counters().read > 0);
+    assert_eq!(q.mem().clear_pool() % seg_bytes, 0, "oversized buffers must not enter Mem pool");
+    assert!(sp.error().is_none());
+}
+
+/// A `Persist::read_state` error surfaces cleanly through `Queue::read`
+/// without panicking or losing the unread state count.
+#[test]
+fn bytes_read_state_error_preserves_left_count() {
+    let codec = ByteCodec { fail_read_id: Some(7) };
+    let q: Queue<'_, ByteState> = Queue::new(Some(StateFormat::Bytes(&codec)), Config { seg_bytes: 4096, kinds: BlockKinds::Xor }, 1);
+    let mut wr = q.writer();
+    for i in 0..16u64 {
+        let s = ByteState { id: i, payload: vec![1, 2, 3], unserializable: false };
+        q.push(&mut wr, Task { state: s, log: i, depth: 2 }, ByteCodec::fp(i));
+    }
+    q.submit(0, &mut wr);
+    q.install();
+    let mut prev = q.scratch();
+    let mut r = q.claim(0, &mut prev).unwrap().unwrap();
+    for i in 0..7u64 {
+        let t = q.read(&mut r, &mut prev, &mut None).unwrap().unwrap();
+        assert_eq!(t.state.id, i);
+    }
+    assert_eq!(r.left(), 9);
+    let Err(err) = q.read(&mut r, &mut prev, &mut None) else {
+        panic!("expected read_state error");
+    };
+    assert!(err.0.contains("injected read_state failure on state 7"), "{err}");
+    assert_eq!(r.left(), 9, "failed read must not decrement unread count");
 }

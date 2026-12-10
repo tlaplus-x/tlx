@@ -1,18 +1,19 @@
 //! Record formats of encoded blocks (docs/scale.md §5.1).
 //!
 //! A record is a queued state: its trace-log reference, its fingerprint and
-//! its encoding (`StateCodec`, `W` words). Two block kinds:
+//! either its word encoding (`StateCodec`, `W` words) or its byte-serialized
+//! payload (`Persist`). Three block kinds:
 //!
 //! - raw: fixed-size records `log | fp | W words` (8-byte little-endian
 //!   words), so that a record can be found by its index;
 //! - XOR-varint: `varint(zigzag(log - previous log)) | fp (8 bytes) |
 //!   bitmap of the words that differ from the previous record's (⌈W/8⌉
 //!   bytes) | varint(word XOR previous word) for each of them`. The first
-//!   record of a block is relative to zeros, so a block decodes on its own.
+//!   record of a block is relative to zeros, so a block decodes on its own;
+//! - bytes: self-contained variable-length records
+//!   `uvar(log) | fp (8 bytes LE) | uvar(payload.len()) | payload`.
 
-#[cfg(test)]
-use tlx_base::bytes::put_uvar as put_varint;
-use tlx_base::bytes::{get_uvar_trusted as get_varint, put_uvar_at as put_varint_at, unzigzag, zigzag};
+use tlx_base::bytes::{get_uvar, get_uvar_trusted as get_varint, put_uvar as put_varint, put_uvar_at as put_varint_at, unzigzag, zigzag};
 
 /// Bytes of a raw record of `w` words.
 #[inline]
@@ -137,6 +138,55 @@ pub(crate) fn get_xor(b: &[u8], pos: &mut usize, prev: &mut XorPrev) -> u64 {
     fp
 }
 
+/// Byte length of an unsigned varint encoding `value`.
+#[inline]
+fn uvar_len(mut value: u64) -> usize {
+    let mut n = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Encoded byte length of a `Kind::Bytes` record with `log` and a payload of
+/// `payload_len` bytes, or `None` if it would exceed `u32::MAX` bytes (the
+/// segment offset width of `Block::Encoded`).
+#[inline]
+pub(crate) fn bytes_record_len(log: u64, payload_len: usize) -> Option<usize> {
+    let plen = u32::try_from(payload_len).ok()?;
+    let total = uvar_len(log).checked_add(8)?.checked_add(uvar_len(u64::from(plen)))?.checked_add(payload_len)?;
+    u32::try_from(total).ok()?;
+    Some(total)
+}
+
+/// Append a framed `Kind::Bytes` record:
+/// `uvar(log) | fp (8 B LE) | uvar(payload.len()) | payload`.
+pub(crate) fn put_bytes(out: &mut Vec<u8>, log: u64, fp: u64, payload: &[u8]) {
+    put_varint(out, log);
+    out.extend_from_slice(&fp.to_le_bytes());
+    put_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// Read a framed `Kind::Bytes` record at `*pos` within `b[..end]`.
+/// Returns `(log, fp, payload)` and advances `*pos`, or an error if the
+/// framing is truncated or malformed.
+pub(crate) fn get_bytes<'a>(b: &'a [u8], pos: &mut usize, end: usize) -> Result<(u64, u64, &'a [u8]), String> {
+    let slice = b.get(..end).ok_or_else(|| "corrupt byte queue block: segment truncated".to_string())?;
+    let log = get_uvar(slice, pos).map_err(|_| "corrupt byte queue block: truncated log varint".to_string())?;
+    let fp_end = pos.checked_add(8).filter(|&e| e <= end).ok_or_else(|| "corrupt byte queue block: truncated fingerprint".to_string())?;
+    let fp = u64_at(slice, *pos);
+    *pos = fp_end;
+    let len = get_uvar(slice, pos).map_err(|_| "corrupt byte queue block: truncated length varint".to_string())?;
+    let len = usize::try_from(len).map_err(|_| "corrupt byte queue block: payload length overflow".to_string())?;
+    let payload_end =
+        pos.checked_add(len).filter(|&e| e <= end).ok_or_else(|| "corrupt byte queue block: truncated payload".to_string())?;
+    let payload = &slice[*pos..payload_end];
+    *pos = payload_end;
+    Ok((log, fp, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +301,45 @@ mod tests {
         assert_eq!((prev.log, prev.words.clone()), (1 << 63, vec![u64::MAX; 9]));
         assert_eq!(get_xor(&b, &mut pos, &mut prev), 0);
         assert_eq!((prev.log, prev.words.clone()), (0, vec![0; 9]));
+    }
+
+    #[test]
+    fn bytes_round_trip_and_corrupt_inputs() {
+        let records: Vec<(u64, u64, Vec<u8>)> = vec![
+            (0, 0, vec![]),
+            (1, 0xDEAD_BEEF_CAFE_BABE, vec![42]),
+            (127, 1, vec![1, 2, 3, 4]),
+            (128, u64::MAX, vec![0xAA; 300]),
+            (u64::MAX, 0x1234_5678_9ABC_DEF0, (0..255u8).collect()),
+        ];
+        let mut buf = Vec::new();
+        for (log, fp, payload) in &records {
+            let before = buf.len();
+            let expected_len = bytes_record_len(*log, payload.len()).expect("fits in u32");
+            put_bytes(&mut buf, *log, *fp, payload);
+            assert_eq!(buf.len() - before, expected_len);
+        }
+        let mut pos = 0;
+        let end = buf.len();
+        for (log, fp, payload) in &records {
+            let (got_log, got_fp, got_payload) = get_bytes(&buf, &mut pos, end).expect("valid record");
+            assert_eq!((got_log, got_fp, got_payload), (*log, *fp, payload.as_slice()));
+        }
+        assert_eq!(pos, end);
+
+        // Overflowing u32 segment offset limit returns None.
+        assert!(bytes_record_len(0, u32::MAX as usize).is_none());
+        assert!(bytes_record_len(u64::MAX, (u32::MAX as usize) - 10).is_none());
+
+        // Truncated or malformed framing returns Err without panicking.
+        assert!(get_bytes(&buf, &mut 0, buf.len() + 1).is_err());
+        assert!(get_bytes(&[], &mut 0, 0).is_err());
+        let mut p = 0;
+        assert!(get_bytes(&buf, &mut p, 4).is_err());
+        let mut bad_len = Vec::new();
+        put_bytes(&mut bad_len, 7, 99, &[1, 2, 3, 4]);
+        let truncated_end = bad_len.len() - 1;
+        let mut p = 0;
+        assert!(get_bytes(&bad_len, &mut p, truncated_end).is_err());
     }
 }
