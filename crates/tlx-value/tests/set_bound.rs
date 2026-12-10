@@ -694,3 +694,77 @@ fn sets_disjoint_respects_intersection_growth_limit() {
     assert!(ops::sets_disjoint(a, b_disj).unwrap());
     assert_eq!(ops::intersect(&eleven, &disjoint).unwrap(), Value::empty_set());
 }
+
+#[test]
+fn lazy_enum_rhs_union_compacts_inert_duplicates_under_set_bound() {
+    let _b = Bound::new(10);
+    let m1 = Value::model_value("sb_m1");
+    let m2 = Value::model_value("sb_m2");
+    let lhs = Value::set_literal(vec![m1.clone()]).unwrap();
+
+    // 11 raw entries in RHS (`{2, 2, ..., 2, m2}`), 2 distinct -> 3 total <= 10.
+    let mut rhs_dups = vec![Value::Int(2); 10];
+    rhs_dups.push(m2.clone());
+    let rhs_dups = Value::set_literal(rhs_dups).unwrap();
+    assert!(matches!(rhs_dups, Value::LazySet(ref l) if matches!(**l, LazySet::Enum(_))));
+    let u = ops::union(&lhs, &rhs_dups).unwrap();
+    assert_eq!(ops::cardinality(&u).unwrap(), 3);
+    assert!(ops::member(&m1, &u).unwrap());
+    assert!(ops::member(&m2, &u).unwrap());
+    assert!(ops::member(&Value::Int(2), &u).unwrap());
+
+    // Cross-representation inert duplicates (`1..2` and `{1, 2}`): 11 raw RHS
+    // entries (10 distinct with `m1`) fit the 10-element bound; adding one more
+    // distinct element exceeds it.
+    let mut cross_rhs: Vec<Value> = vec![interval(1, 2), set([1, 2]), m2.clone()];
+    for k in 1..=7 {
+        cross_rhs.push(set([k]));
+    }
+    let cross_ok = Value::set_literal(cross_rhs.clone()).unwrap();
+    let u_cross = ops::union(&lhs, &cross_ok).unwrap();
+    assert_eq!(ops::cardinality(&u_cross).unwrap(), 10);
+
+    cross_rhs.push(set([8]));
+    let cross_over = Value::set_literal(cross_rhs).unwrap();
+    let e = ops::union(&lhs, &cross_over).unwrap_err();
+    assert_eq!(e.to_string(), too_many(10));
+
+    // Incomparable inert RHS (`{"a", 1, 1, ..., 1}`) compacts duplicate `1`s
+    // without ever comparing `"a"` with `1`.
+    let mut het_dups = vec![Value::str("a")];
+    het_dups.extend(std::iter::repeat_n(Value::Int(1), 10));
+    let het_dups = Value::set_literal(het_dups).unwrap();
+    let u_het = ops::union(&lhs, &het_dups).unwrap();
+    assert!(ops::is_finite_set(&u_het).unwrap());
+    assert!(ops::member(&m1, &u_het).unwrap());
+    assert!(ops::member(&Value::str("a"), &u_het).unwrap());
+
+    // 11 distinct RHS elements with `m1` (12 distinct total > 10) still fail.
+    let mut over: Vec<Value> = (1..=10).map(Value::Int).collect();
+    over.push(m2);
+    let over = Value::set_literal(over).unwrap();
+    let e = ops::union(&lhs, &over).unwrap_err();
+    assert_eq!(e.to_string(), too_many(10));
+
+    // Chained unions keep the bound on distinct elements (pinned TLC passes
+    // `Cardinality(((1..7) \cup {8, 8, m}) \cup {9}) = 10` at -maxSetSize 10):
+    // the inner result must not carry the duplicate 8 into the outer union.
+    let m = Value::model_value("sb_chain_m");
+    let inner = ops::union(&interval(1, 7), &Value::set_literal(vec![Value::Int(8), Value::Int(8), m.clone()]).unwrap()).unwrap();
+    assert_eq!(ops::cardinality(&inner).unwrap(), 9);
+    let outer = ops::union(&inner, &set([9])).unwrap();
+    assert_eq!(ops::cardinality(&outer).unwrap(), 10);
+    assert!(ops::member(&m, &outer).unwrap());
+    // An eleventh distinct element still exceeds the bound.
+    let e = ops::union(&outer, &set([10])).unwrap_err();
+    assert_eq!(e.to_string(), too_many(10));
+    let e = ops::union(&inner, &set([9, 10])).unwrap_err();
+    assert_eq!(e.to_string(), too_many(10));
+    // Cross-representation duplicates (`1..2`, `{1, 2}`) below the bound are
+    // merged too, so a chained union does not count them twice.
+    let cross_inner = ops::union(&lhs, &Value::set_literal(vec![interval(1, 2), set([1, 2]), m.clone()]).unwrap()).unwrap();
+    assert_eq!(ops::cardinality(&cross_inner).unwrap(), 3);
+    let more = Value::set_from((11..=17).map(|k| set([k])).collect()).unwrap();
+    let cross_outer = ops::union(&cross_inner, &more).unwrap();
+    assert_eq!(ops::cardinality(&cross_outer).unwrap(), 10);
+}

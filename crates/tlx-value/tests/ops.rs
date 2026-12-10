@@ -852,3 +852,117 @@ fn search_threshold_preserves_first_comparison_and_direction() {
         assert!(error.contains("string"), "probe must direct membership: {error}");
     }
 }
+
+#[test]
+fn lazy_set_enum_preserves_laziness_in_is_finite_union_and_emptiness() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tlx_value::{CustomSet, ValueError};
+
+    #[derive(Debug)]
+    struct CountingSet(Arc<AtomicUsize>);
+    impl CustomSet for CountingSet {
+        fn contains(&self, _v: &Value) -> tlx_value::Result<bool> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ValueError::new("unexpected normalization of LazySet::Enum"))
+        }
+    }
+
+    // Oversized intervals must not certify `same_comparison_family` (which would
+    // eagerly sort and trigger `interval_len` overflow on set construction).
+    let huge_a = ops::interval(1, 2_147_483_647);
+    let huge_b = ops::interval(0, 2_147_483_647);
+    let huge_c = ops::interval(-1, 2_147_483_647);
+    for elems in [
+        vec![huge_a.clone(), huge_b.clone()],
+        vec![huge_b.clone(), huge_a.clone()],
+        vec![huge_c, huge_b.clone()],
+        vec![tup(vec![huge_a.clone()]), tup(vec![huge_b.clone()])],
+    ] {
+        let s = Value::set_literal(elems).unwrap();
+        assert!(matches!(s, Value::LazySet(ref l) if matches!(**l, LazySet::Enum(_))));
+        assert!(ops::is_finite_set(&s).unwrap());
+        assert!(ops::cardinality(&s).is_err());
+    }
+    // Valid 32-bit intervals remain normalized.
+    let valid_intvs = Value::set_literal(vec![ops::interval(1, 2_147_483_647), ops::interval(2, 2_147_483_647)]).unwrap();
+    assert!(matches!(valid_intvs, Value::Set(_)));
+    assert_eq!(ops::cardinality(&valid_intvs).unwrap(), 2);
+
+    // Symmetric `\cup` preserves `LazySet::Enum` on both LHS and RHS without
+    // forcing element-to-element comparisons inside the lazy operand.
+    let m1 = mv("lazy_u_m1");
+    let m2 = mv("lazy_u_m2");
+    let het = Value::set_literal(vec![int(1), s("a")]).unwrap();
+    let huge_set = Value::set_literal(vec![huge_a, huge_b]).unwrap();
+    let single_m1 = set(vec![m1.clone()]);
+
+    for lazy_s in [&het, &huge_set] {
+        let lr = ops::union(lazy_s, &single_m1).unwrap();
+        let rl = ops::union(&single_m1, lazy_s).unwrap();
+        for u in [&lr, &rl] {
+            assert!(matches!(u, Value::LazySet(ref l) if matches!(**l, LazySet::Enum(_))));
+            assert!(ops::is_finite_set(u).unwrap());
+            assert!(ops::member(&m1, u).unwrap());
+            assert!(!ops::member(&m2, u).unwrap());
+        }
+    }
+
+    // Both operands `LazySet::Enum`: RHS must not be normalized.
+    let lhs_enum_m1 = lazy(LazySet::Enum(vec![m1.clone()]));
+    let both_lazy = ops::union(&lhs_enum_m1, &het).unwrap();
+    assert!(ops::is_finite_set(&both_lazy).unwrap());
+    assert!(ops::member(&m1, &both_lazy).unwrap());
+    assert!(!ops::member(&m2, &both_lazy).unwrap());
+
+    // Interval LHS with `LazySet::Enum` RHS: materializes interval when elements
+    // compare cleanly with integers (untyped model values + ints), preserves
+    // empty-interval short-circuit, and still errors on non-int elements.
+    let mix_m1_int = Value::set_literal(vec![m1.clone(), int(3)]).unwrap();
+    let intv_u = ops::union(&ops::interval(1, 2), &mix_m1_int).unwrap();
+    assert!(ops::is_finite_set(&intv_u).unwrap());
+    assert!(ops::member(&m1, &intv_u).unwrap());
+    assert!(ops::member(&int(2), &intv_u).unwrap());
+    assert_eq!(ops::cardinality(&intv_u).unwrap(), 4);
+
+    let empty_intv_u = ops::union(&ops::interval(2, 1), &het).unwrap();
+    assert!(ops::is_finite_set(&empty_intv_u).unwrap());
+    assert!(ops::union(&ops::interval(1, 2), &het).is_err());
+
+    // O(1) `is_empty_set` on `LazySet::Enum`: never triggers normalization on
+    // non-empty `LazySet::Enum` in union, Product, or FcnSet, and short-circuits
+    // on an empty `LazySet::Enum`.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c1 = lazy(LazySet::Custom(Box::new(CountingSet(calls.clone()))));
+    let c2 = lazy(LazySet::Custom(Box::new(CountingSet(calls.clone()))));
+    let counting_enum = Value::set_literal(vec![c1, c2]).unwrap();
+    assert!(matches!(counting_enum, Value::LazySet(ref l) if matches!(**l, LazySet::Enum(_))));
+
+    let u_left_inf = ops::union(&counting_enum, &nat()).unwrap();
+    let u_right_inf = ops::union(&nat(), &counting_enum).unwrap();
+    assert!(!ops::is_finite_set(&u_left_inf).unwrap());
+    assert!(!ops::is_finite_set(&u_right_inf).unwrap());
+    assert!(ops::is_finite_set(&ops::product(vec![counting_enum.clone(), Value::empty_set()]).unwrap()).unwrap());
+    assert!(ops::is_finite_set(&ops::fcn_set(&counting_enum, &Value::empty_set()).unwrap()).unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "is_empty_set must not normalize LazySet::Enum");
+
+    let empty_enum = lazy(LazySet::Enum(vec![]));
+    let empty_u = ops::union(&empty_enum, &nat()).unwrap();
+    assert!(matches!(empty_u, Value::LazySet(ref l) if matches!(**l, LazySet::Nat)));
+
+    // Oversized-interval equality and membership agree across `Value::Set` and
+    // `LazySet::Enum` (both report 32-bit interval size overflow, matching TLC).
+    let ok_huge = ops::interval(1, 2_147_483_647);
+    let bad_huge = ops::interval(0, 2_147_483_647);
+    assert!(tlx_value::order::eq_tlc(&ok_huge, &bad_huge).is_err());
+    assert!(tlx_value::order::eq_tlc(&bad_huge, &ok_huge).is_err());
+    assert!(tlx_value::order::eq_tlc(&ops::interval(2, 1), &bad_huge).is_err());
+    let lazy_bad_singleton = Value::set_literal(vec![bad_huge.clone()]).unwrap();
+    assert!(matches!(lazy_bad_singleton, Value::LazySet(ref l) if matches!(**l, LazySet::Enum(_))));
+    assert!(ops::member(&ok_huge, &lazy_bad_singleton).is_err());
+    let ok_singleton = Value::set_literal(vec![ok_huge]).unwrap();
+    assert!(ops::difference(&ok_singleton, &lazy_bad_singleton).is_err());
+}

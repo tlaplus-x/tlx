@@ -488,10 +488,10 @@ impl Value {
 /// particular, a lazy value is not certified by its outer representation.
 pub(crate) fn same_comparison_family(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Int(_), Value::Int(_))
-        | (Value::Str(_), Value::Str(_))
-        | (Value::Bool(_), Value::Bool(_))
-        | (Value::Interval(..), Value::Interval(..)) => true,
+        (Value::Int(_), Value::Int(_)) | (Value::Str(_), Value::Str(_)) | (Value::Bool(_), Value::Bool(_)) => true,
+        (Value::Interval(a, b), Value::Interval(c, d)) => {
+            crate::repr::interval_len(*a, *b).is_ok() && crate::repr::interval_len(*c, *d).is_ok()
+        }
         (Value::ModelValue(a), Value::ModelValue(b)) => a.model_value_type() == b.model_value_type(),
         (Value::Tuple(a), Value::Tuple(b)) | (Value::Set(a), Value::Set(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_comparison_family(a, b))

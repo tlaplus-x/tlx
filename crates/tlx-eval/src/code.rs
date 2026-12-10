@@ -812,61 +812,63 @@ impl Interp {
         // operand keeps the singleton fast path.
         if let Value::Set(es) = &*s {
             if es.len() as i64 > tlx_value::limits::growth_limit() {
-                let t = Value::set_from(vec![x])?;
+                let t = Value::set_literal(vec![x])?;
                 return Ok(if op == B::SetMinus { ops::difference(&s, &t)? } else { ops::union(&s, &t)? });
             }
         }
-        if let Value::Set(es) = &*s {
-            if op == B::SetMinus {
-                // (`member(e, {x})`: `cmp_tlc(e, x)`.)
-                let mut out: Option<Vec<Value>> = None;
-                for (i, e) in es.iter().enumerate() {
-                    // Compare once: lazy values can evaluate effects here.
-                    if cmp_tlc(e, &x)? == Ordering::Equal {
-                        if out.is_none() {
-                            let mut prefix = Vec::with_capacity(es.len() - 1);
-                            prefix.extend_from_slice(&es[..i]);
-                            out = Some(prefix);
+        if tlx_value::order::self_comparison_is_inert(&x) {
+            if let Value::Set(es) = &*s {
+                if op == B::SetMinus {
+                    // (`member(e, {x})`: `cmp_tlc(e, x)`.)
+                    let mut out: Option<Vec<Value>> = None;
+                    for (i, e) in es.iter().enumerate() {
+                        // Compare once: lazy values can evaluate effects here.
+                        if cmp_tlc(e, &x)? == Ordering::Equal {
+                            if out.is_none() {
+                                let mut prefix = Vec::with_capacity(es.len() - 1);
+                                prefix.extend_from_slice(&es[..i]);
+                                out = Some(prefix);
+                            }
+                        } else if let Some(out) = &mut out {
+                            out.push(e.clone());
                         }
-                    } else if let Some(out) = &mut out {
-                        out.push(e.clone());
                     }
+                    return Ok(match out {
+                        Some(out) => Value::Set(out.into()),
+                        None => s.into_owned(),
+                    });
                 }
-                return Ok(match out {
-                    Some(out) => Value::Set(out.into()),
-                    None => s.into_owned(),
-                });
-            }
-            if !es.is_empty() {
-                // (`merge_sorted(s, {x})`: `cmp_tlc(x, e)` along `s`.)
-                let mut at = es.len();
-                for (i, e) in es.iter().enumerate() {
-                    match cmp_tlc(&x, e)? {
-                        Ordering::Less => {
-                            at = i;
-                            break;
+                if !es.is_empty() {
+                    // (`merge_sorted(s, {x})`: `cmp_tlc(x, e)` along `s`.)
+                    let mut at = es.len();
+                    for (i, e) in es.iter().enumerate() {
+                        match cmp_tlc(&x, e)? {
+                            Ordering::Less => {
+                                at = i;
+                                break;
+                            }
+                            Ordering::Equal => {
+                                // The same witnesses are retained, but outer identity
+                                // must not skip later errors or effects in the tail.
+                                return Ok(if tlx_value::order::self_comparison_is_inert(&s) {
+                                    s.into_owned()
+                                } else {
+                                    Value::Set(es.to_vec().into())
+                                });
+                            }
+                            Ordering::Greater => {}
                         }
-                        Ordering::Equal => {
-                            // The same witnesses are retained, but outer identity
-                            // must not skip later errors or effects in the tail.
-                            return Ok(if tlx_value::order::self_comparison_is_inert(&s) {
-                                s.into_owned()
-                            } else {
-                                Value::Set(es.to_vec().into())
-                            });
-                        }
-                        Ordering::Greater => {}
                     }
+                    tlx_value::limits::check_set_size(es.len() + 1)?;
+                    let mut out = Vec::with_capacity(es.len() + 1);
+                    out.extend_from_slice(&es[..at]);
+                    out.push(x);
+                    out.extend_from_slice(&es[at..]);
+                    return Ok(Value::Set(out.into()));
                 }
-                tlx_value::limits::check_set_size(es.len() + 1)?;
-                let mut out = Vec::with_capacity(es.len() + 1);
-                out.extend_from_slice(&es[..at]);
-                out.push(x);
-                out.extend_from_slice(&es[at..]);
-                return Ok(Value::Set(out.into()));
             }
         }
-        let t = Value::set_from(vec![x])?;
+        let t = Value::set_literal(vec![x])?;
         Ok(if op == B::SetMinus { ops::difference(&s, &t)? } else { ops::union(&s, &t)? })
     }
 

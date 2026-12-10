@@ -556,10 +556,8 @@ fn set_eq(a: &Value, b: &Value) -> Result<bool> {
     }
     match (a, b) {
         (Value::Interval(l1, h1), Value::Interval(l2, h2)) => {
-            if h1 < l1 {
-                return Ok(h2 < l2);
-            }
-            return Ok(l1 == l2 && h1 == h2);
+            let (n1, n2) = (crate::repr::interval_len(*l1, *h1)?, crate::repr::interval_len(*l2, *h2)?);
+            return Ok(n1 == n2 && (n1 == 0 || l1 == l2));
         }
         (Value::Set(x), Value::Set(y)) if Arc::ptr_eq(x, y) => return Ok(true),
         (Value::LazySet(x), Value::LazySet(y)) => {

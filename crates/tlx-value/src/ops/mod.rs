@@ -137,6 +137,7 @@ pub(super) fn is_empty_set(s: &Value) -> bool {
         Value::Set(e) => e.is_empty(),
         Value::Interval(lo, hi) => hi < lo,
         Value::LazySet(l) => match &**l {
+            LazySet::Enum(es) => es.is_empty(),
             LazySet::Subset(_) | LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => false,
             LazySet::FcnSet(d, r) => !is_empty_set(d) && is_empty_set(r),
             LazySet::Product(sets) => sets.iter().any(is_empty_set),
