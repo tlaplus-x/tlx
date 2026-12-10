@@ -289,12 +289,11 @@ impl Interp {
             // used, here inside the Java method (whose wrapper an error of
             // the normalization then gets, e.g. comparing `Nat` with
             // `Nat \cup {0}`).
-            B::Cardinality | B::IsFiniteSet | B::ToString if matches!(&*args[0].kind, ExprKind::SetEnum(_)) => {
+            B::Cardinality | B::ToString if matches!(&*args[0].kind, ExprKind::SetEnum(_)) => {
                 let ExprKind::SetEnum(es) = &*args[0].kind else { unreachable!() };
                 let vs = es.iter().map(|x| self.eval(x, env, cx)).collect::<EResult<Vec<_>>>()?;
                 let sig = match op {
                     B::Cardinality => CARDINALITY,
-                    B::IsFiniteSet => IS_FINITE_SET,
                     _ => TO_STRING,
                 };
                 let set = java_override(sig, Value::set_from(vs))?;

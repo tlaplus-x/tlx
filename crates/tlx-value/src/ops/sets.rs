@@ -257,34 +257,137 @@ fn merge_sorted(a: &Elems, b: &Elems) -> Result<Option<Vec<Value>>> {
     Ok(out)
 }
 
+/// Wrapper using representation-exact structural equality and hashing
+/// (`Value::exact_eq` / `Value::exact_hash`) so inert values — including large
+/// valid intervals — deduplicate in O(1) without enumerating or comparing
+/// incomparable kinds.
+struct ExactValue(Value);
+
+impl PartialEq for ExactValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.exact_eq(&other.0)
+    }
+}
+
+impl Eq for ExactValue {}
+
+impl std::hash::Hash for ExactValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.exact_hash(state);
+    }
+}
+
+/// Try to replace the appended entries `out[s_len..]` by their normalized
+/// (sorted, distinct) form. Only inert entries qualify: comparing them cannot
+/// fail with effects or force a lazy value, so a failed attempt (incomparable
+/// kinds) is discarded without being observable.
+fn normalize_inert_tail(out: &mut Vec<Value>, s_len: usize) -> bool {
+    if out.len() - s_len < 2 || !out[s_len..].iter().all(self_comparison_is_inert) {
+        return false;
+    }
+    match normalize_vec(out[s_len..].to_vec()) {
+        Ok(norm) => {
+            out.truncate(s_len);
+            out.extend(norm);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Append the elements of a `LazySet::Enum` RHS (`ts`) that are not members of
+/// `s` into `out` (which already holds `s`'s `s_len` elements) without eagerly
+/// normalizing `ts` (D-38). Inert RHS duplicates are dropped as they are
+/// appended (representation-exact, so lazy or incomparable elements are never
+/// forced or compared), and the inert tail is normalized when possible, so
+/// the result carries no duplicate a later union would count against
+/// `-maxSetSize` (`((1..7) \cup {8, 8, m}) \cup {9}` holds ten elements).
+fn append_lazy_enum_rhs(s: &Value, ts: &[Value], out: &mut Vec<Value>) -> Result<()> {
+    use std::collections::HashSet;
+
+    let s_len = out.len();
+    let limit = crate::limits::growth_limit();
+    let mut seen: HashSet<ExactValue> = HashSet::new();
+    for e in ts {
+        if member(e, s)? {
+            continue;
+        }
+        let e_inert = self_comparison_is_inert(e);
+        if e_inert && !seen.insert(ExactValue(e.clone())) {
+            continue;
+        }
+        // At the bound, an inert entry equal to an appended one in another
+        // representation (e.g. `1..2` and `{1, 2}`) is merged before failing.
+        if out.len() as i64 >= limit && e_inert {
+            let mut tail = out[s_len..].to_vec();
+            tail.push(e.clone());
+            if normalize_inert_tail(&mut tail, 0) && (s_len + tail.len()) as i64 <= limit {
+                out.truncate(s_len);
+                out.extend(tail);
+                seen = out[s_len..].iter().cloned().map(ExactValue).collect();
+                continue;
+            }
+        }
+        crate::limits::push(out, e.clone())?;
+    }
+    normalize_inert_tail(out, s_len);
+    Ok(())
+}
+
 /// `s \cup t` (eager when both sides are enumerated sets / intervals).
 ///
 /// Like TLC (Tool.java OPCODE_cup, `Reducible.cup`), the operands are not
 /// checked to be sets: `{} \cup t` is `t` whatever `t` is, and a lazy union
 /// fails only when it is used.
 pub fn union(s: &Value, t: &Value) -> Result<Value> {
-    if let Value::LazySet(l) = s {
-        if let LazySet::Enum(es) = &**l {
-            if is_reducible(t) {
-                // TLC's `SetEnumValue.cup` appends the left side first: the
-                // bound applies before the right operand is converted.
-                crate::limits::check_set_size(es.len())?;
-                let mut out = es.clone();
-                for_each_element(t, &mut |e| {
-                    if !member(&e, s)? {
-                        crate::limits::push(&mut out, e)?;
-                    }
-                    Ok(true)
-                })?;
-                return Value::set_enum(out);
-            }
-        }
-    }
     if is_reducible(s) {
         if is_empty_set(s) {
             return Ok(t.clone());
         }
         if is_reducible(t) {
+            let s_enum = match s {
+                Value::LazySet(l) => match &**l {
+                    LazySet::Enum(es) => Some(es.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let t_enum = match t {
+                Value::LazySet(l) => match &**l {
+                    LazySet::Enum(es) => Some(es.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if s_enum.is_some() || t_enum.is_some() {
+                // TLC's `IntervalValue.cup`/`SetEnumValue.cup` append the left
+                // side first, so the size bound applies before touching the
+                // right operand. Unlike TLC (whose `SetEnumValue$Enumerator`
+                // normalizes the RHS asymmetrically, D-38), keep unnormalized
+                // `LazySet::Enum` operands unnormalized on both sides.
+                let mut out = match s_enum {
+                    Some(es) => {
+                        crate::limits::check_set_size(es.len())?;
+                        es.to_vec()
+                    }
+                    None => {
+                        let a = set_elems(s)?.unwrap();
+                        crate::limits::check_set_size(a.len())?;
+                        a.into_vec()
+                    }
+                };
+                if let Some(ts) = t_enum {
+                    append_lazy_enum_rhs(s, ts, &mut out)?;
+                } else {
+                    for_each_element(t, &mut |e| {
+                        if !member(&e, s)? {
+                            crate::limits::push(&mut out, e)?;
+                        }
+                        Ok(true)
+                    })?;
+                }
+                return Value::set_enum(out);
+            }
             // TLC's `IntervalValue.cup`/`SetEnumValue.cup` append the left
             // side into a fresh vector before touching the right, so the bound
             // applies to it before any conversion or comparison.

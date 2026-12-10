@@ -427,3 +427,138 @@ fn set_family_quantifier_domains_agree_across_tiers() {
     // are reached and reported by the interpreter and both compiled tiers.
     assert!(both_fail > 0, "no error path compared");
 }
+
+fn lazy_set_paranoid_backends() -> Vec<(&'static str, tlx_compile::settings::Settings)> {
+    use tlx_compile::settings::Settings;
+    let ir = Settings::from_lookup(|k| match k {
+        "TLX_NO_NATIVE" | "TLX_PARANOID" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let c = Settings::from_lookup(|k| match k {
+        "TLX_JIT" => Some("0".into()),
+        "TLX_NATIVE_SYNC" | "TLX_PARANOID" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    #[cfg(feature = "jit")]
+    {
+        let jit = Settings::from_lookup(|k| match k {
+            "TLX_JIT" => Some("only".into()),
+            "TLX_PARANOID" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        vec![("ir-paranoid", ir), ("c-paranoid", c), ("jit-paranoid", jit)]
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        vec![("ir-paranoid", ir), ("c-paranoid", c)]
+    }
+}
+
+#[test]
+fn lazy_set_enum_is_finite_set_agrees_across_all_backends() {
+    use tlx_compile::enc::EncModel;
+    use tlx_layout::Layout;
+    use tlx_runtime::{explore, Options, Outcome};
+    use tlx_testkit::spec::load;
+
+    let src = module(
+        "LazySetEnumCompiled",
+        r#"EXTENDS Integers, Sequences, FiniteSets
+CONSTANTS m1, m2
+VARIABLES x, b
+
+ASSUME IsFiniteSet({[i \in Int |-> 1], [i \in Int |-> 2]})
+
+InfPair(k) == {[i \in Int |-> k], [i \in Int |-> k + 1]}
+
+Init ==
+    /\ x = 0
+    /\ b = IsFiniteSet({[i \in Int |-> 1], [i \in Int |-> 2]})
+
+Next ==
+    /\ x' = (x + 1) % 3
+    /\ b' = (
+        /\ IsFiniteSet(InfPair(x))
+        /\ IsFiniteSet({x, "a"})
+        /\ IsFiniteSet({<<x>>, "a", TRUE})
+        /\ IsFiniteSet(InfPair(x) \cup {m1})
+        /\ IsFiniteSet({m1} \cup InfPair(x))
+        /\ m1 \in (InfPair(x) \cup {m1})
+        /\ m1 \in ({m1} \cup InfPair(x))
+        /\ m2 \notin ({m1} \cup InfPair(x))
+        /\ IsFiniteSet((1..2) \cup {m1, x + 3})
+        /\ m1 \in ((1..2) \cup {m1, x + 3})
+        /\ IsFiniteSet((2..1) \cup InfPair(x))
+        /\ IsFiniteSet({(x + 1)..2147483647, x..2147483647})
+        /\ IsFiniteSet(InfPair(x) \X {})
+        /\ IsFiniteSet([InfPair(x) -> {}])
+    )
+
+Inv ==
+    /\ b
+    /\ IsFiniteSet({[i \in Int |-> x], [i \in Int |-> x + 1]})
+    /\ IsFiniteSet({x, "a"})
+    /\ IsFiniteSet({<<x>>, "a", TRUE})
+    /\ IsFiniteSet({[i \in Int |-> x], [i \in Int |-> x + 1]} \cup {m1})
+    /\ IsFiniteSet({m1} \cup {[i \in Int |-> x], [i \in Int |-> x + 1]})
+    /\ m1 \in ({[i \in Int |-> x], [i \in Int |-> x + 1]} \cup {m1})
+    /\ m1 \in ({m1} \cup {[i \in Int |-> x], [i \in Int |-> x + 1]})
+    /\ IsFiniteSet((1..2) \cup {m1, x + 3})
+    /\ IsFiniteSet({(x + 1)..2147483647, x..2147483647})
+    /\ IsFiniteSet(({[i \in Int |-> x], [i \in Int |-> x + 1]}) \X {})
+"#,
+    );
+    let cfg = "CONSTANTS m1 = m1 m2 = m2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let base = Arc::new(load(&src, cfg));
+    base.check_assumes().unwrap_or_else(|e| panic!("ASSUME failed: {e}"));
+
+    let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let interp = explore(&*base, &opts);
+    assert_eq!(interp.outcome, Outcome::Ok, "interpreter failed: {:?}", interp.outcome);
+    assert_eq!((interp.stats.distinct, interp.stats.generated), (3, 4));
+
+    let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Bool]));
+    for (name, settings) in lazy_set_paranoid_backends() {
+        let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+        let got = explore(&model, &opts);
+        assert_eq!(got.outcome, Outcome::Ok, "{name} failed: {:?}", got.outcome);
+        assert_eq!(
+            (got.stats.distinct, got.stats.generated, got.stats.depth),
+            (interp.stats.distinct, interp.stats.generated, interp.stats.depth),
+            "{name} stats mismatch"
+        );
+    }
+
+    // Negative soundness controls across all backends: element evaluation errors
+    // in `IsFiniteSet({x, 1 \div 0})`, normalization errors in `Cardinality`,
+    // and singleton-lazy `Node::SetOne` / oversized-interval equality errors
+    // must still fail on both interpreter and every compiled backend.
+    for (case_name, inv) in [
+        ("DivZeroElem", "IsFiniteSet({x, 1 \\div 0})"),
+        ("CardInfFn", "Cardinality({[i \\in Int |-> x], [i \\in Int |-> x + 1]}) = 2"),
+        ("SetOneSelfEqModel", "LET S == {m1} \\cup {[i \\in Int |-> x]} IN S = S"),
+        ("SetOneSelfEqEmpty", "LET S == (2..1) \\cup {[i \\in Int |-> x]} IN S = S"),
+        ("HugeNotInEmpty", "(1..2147483647) \\notin ((2..1) \\cup {0..2147483647})"),
+        ("HugeNotInModel", "(1..2147483647) \\notin ({m1} \\cup {0..2147483647})"),
+        ("HugeDiff", "IsFiniteSet({1..2147483647} \\ {0..2147483647})"),
+    ] {
+        let err_src = module(
+            &format!("LazySetEnumErr{case_name}"),
+            &format!("EXTENDS Integers, FiniteSets\nCONSTANT m1\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {inv}\n"),
+        );
+        let err_cfg = "CONSTANT m1 = m1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let err_base = Arc::new(load(&err_src, err_cfg));
+        let err_interp = explore(&*err_base, &opts);
+        assert!(matches!(err_interp.outcome, Outcome::Error(_)), "{case_name}: interpreter should fail, got {:?}", err_interp.outcome);
+
+        let err_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 0 }]));
+        for (name, settings) in lazy_set_paranoid_backends() {
+            let model = EncModel::new(err_base.clone(), err_layout.clone(), vec![], &settings);
+            let got = explore(&model, &opts);
+            assert!(matches!(got.outcome, Outcome::Error(_)), "{case_name} ({name}): should fail, got {:?}", got.outcome);
+        }
+    }
+}
