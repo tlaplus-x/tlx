@@ -491,6 +491,73 @@ fn eval_literal_fallback<'c>(
             }
             Some(RawConst::Record(map))
         }
+        ExprKind::Builtin { op, args } => match (op, args.as_slice()) {
+            (B::TLCEval, [a]) => {
+                if depth >= MAX_CONST_DEPTH {
+                    return None;
+                }
+                charge_node(nodes)?;
+                eval_literal_fallback(resolve_const, a, depth + 1, nodes)
+            }
+            (B::Neg, [a]) => {
+                if depth >= MAX_CONST_DEPTH {
+                    return None;
+                }
+                charge_node(nodes)?;
+                let RawConst::Int(n) = eval_literal_fallback(resolve_const, a, depth + 1, nodes)? else {
+                    return None;
+                };
+                let v = i32::try_from(n).ok()?.checked_neg()?;
+                Some(RawConst::Int(i128::from(v)))
+            }
+            (B::Plus | B::Minus | B::Mul, [a, b]) => {
+                if depth >= MAX_CONST_DEPTH {
+                    return None;
+                }
+                charge_node(nodes)?;
+                let RawConst::Int(na) = eval_literal_fallback(resolve_const, a, depth + 1, nodes)? else {
+                    return None;
+                };
+                let RawConst::Int(nb) = eval_literal_fallback(resolve_const, b, depth + 1, nodes)? else {
+                    return None;
+                };
+                let (ia, ib) = (i32::try_from(na).ok()?, i32::try_from(nb).ok()?);
+                let res = match op {
+                    B::Plus => ia.checked_add(ib)?,
+                    B::Minus => ia.checked_sub(ib)?,
+                    B::Mul => ia.checked_mul(ib)?,
+                    _ => unreachable!(),
+                };
+                Some(RawConst::Int(i128::from(res)))
+            }
+            (B::DotDot, [a, b]) => {
+                if depth >= MAX_CONST_DEPTH {
+                    return None;
+                }
+                let RawConst::Int(na) = eval_literal_fallback(resolve_const, a, depth + 1, nodes)? else {
+                    return None;
+                };
+                let RawConst::Int(nb) = eval_literal_fallback(resolve_const, b, depth + 1, nodes)? else {
+                    return None;
+                };
+                let (lo, hi) = (i32::try_from(na).ok()?, i32::try_from(nb).ok()?);
+                charge_node(nodes)?;
+                if hi < lo {
+                    return Some(RawConst::Set(Vec::new()));
+                }
+                let len = i128::from(hi) - i128::from(lo) + 1;
+                if len > MAX_SET_CARD as i128 {
+                    return None;
+                }
+                let mut xs = Vec::with_capacity(len as usize);
+                for k in lo..=hi {
+                    charge_node(nodes)?;
+                    xs.push(RawConst::Int(i128::from(k)));
+                }
+                Some(RawConst::Set(xs))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

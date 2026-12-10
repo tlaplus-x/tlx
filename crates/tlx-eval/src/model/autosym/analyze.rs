@@ -120,8 +120,15 @@ pub(super) struct Analyzer<'a> {
     string_mask: Mask,
     /// Bitmask of all analyzed `Value::Int` scalarset candidates.
     int_mask: Mask,
-    /// Exact `i32` element sets of each analyzed `Value::Int` candidate.
+    /// Exact `i32` element sets of all analyzed `Value::Int` candidates.
     int_cands: &'a [(Mask, BTreeSet<i32>)],
+    /// Exact `i32` element sets of `.cfg`-bound `Value::Int` candidates only
+    /// (used for non-candidate interval definitions so unrelated `a..b` stay `PlainInt`).
+    cfg_int_cands: &'a [(Mask, BTreeSet<i32>)],
+    /// `DefId`-backed `Value::Int` candidates (`Proc == 1..N`) lifted directly by `DefId`.
+    int_def_cands: &'a HashMap<DefId, (Mask, Vec<Value>)>,
+    /// `.cfg`-bound `Value::Int` candidate `ConstId`s.
+    int_const_cands: &'a HashSet<ConstId>,
     /// The shapes of the variables (fixed during a pass).
     pub vars: Vec<Sh>,
     /// The shapes assigned to the variables in this pass.
@@ -148,12 +155,16 @@ pub(super) struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         ip: &'a Arc<Interp>,
         mask_of: &'a dyn Fn(SymAtom) -> Mask,
         string_mask: Mask,
         int_mask: Mask,
         int_cands: &'a [(Mask, BTreeSet<i32>)],
+        cfg_int_cands: &'a [(Mask, BTreeSet<i32>)],
+        int_def_cands: &'a HashMap<DefId, (Mask, Vec<Value>)>,
+        int_const_cands: &'a HashSet<ConstId>,
     ) -> Analyzer<'a> {
         let n = ip.prog.vars.len();
         Analyzer {
@@ -162,6 +173,9 @@ impl<'a> Analyzer<'a> {
             string_mask,
             int_mask,
             int_cands,
+            cfg_int_cands,
+            int_def_cands,
+            int_const_cands,
             vars: vec![Sh::default(); n],
             next_vars: vec![Sh::default(); n],
             memo: HashMap::new(),

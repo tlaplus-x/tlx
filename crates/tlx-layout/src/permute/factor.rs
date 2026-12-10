@@ -354,13 +354,31 @@ impl RankPlan {
                 compact_rank_product(cards, plans)
             }
             Shape::Tuple(es) => {
-                let plans: Vec<RankPlan> = es
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| RankPlan::compile_with_layout(e, fg, layout.tuple_elem(i, es.len())))
-                    .collect::<Option<_>>()?;
-                let cards: Vec<u64> = es.iter().map(|e| e.cardinality().unwrap()).collect();
-                compact_rank_product(cards, plans)
+                if let Some(rng_l) = layout.tuple_int_key_range() {
+                    if es.is_empty() {
+                        RankPlan::Identity
+                    } else {
+                        if !es.windows(2).all(|w| w[0] == w[1]) {
+                            return None;
+                        }
+                        let dom: Vec<Value> = (1..=es.len()).map(|i| Value::Int(i as i64)).collect();
+                        let dm = DomMap::compile_with_layout(&dom, fg, &ScalarsetLayout::IntKey)?;
+                        let rp = RankPlan::compile_with_layout(&es[0], fg, rng_l)?;
+                        if dm.is_identity() && rp.is_identity() {
+                            RankPlan::Identity
+                        } else {
+                            RankPlan::Fcn { dom: dm, range_card: es[0].cardinality()?, range: Box::new(rp) }
+                        }
+                    }
+                } else {
+                    let plans: Vec<RankPlan> = es
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| RankPlan::compile_with_layout(e, fg, layout.tuple_elem(i, es.len())))
+                        .collect::<Option<_>>()?;
+                    let cards: Vec<u64> = es.iter().map(|e| e.cardinality().unwrap()).collect();
+                    compact_rank_product(cards, plans)
+                }
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
                 if *witness == FcnWitness::Dynamic || !key_variants.is_empty() {
@@ -393,6 +411,9 @@ impl RankPlan {
                 }
             }
             Shape::Seq { elem, max_len } => {
+                if layout.tuple_int_key_range().is_some() {
+                    return None;
+                }
                 let ep = RankPlan::compile_with_layout(elem, fg, layout.seq_elem())?;
                 if ep.is_identity() || *max_len == 0 {
                     RankPlan::Identity
@@ -763,13 +784,18 @@ impl FactorPlan {
                 FactorPlan::Copy(_) => FactorPlan::Copy(n),
                 p => FactorPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
             },
-            Shape::Seq { elem, .. } => match FactorPlan::compile_with_layout(elem, fg, layout.seq_elem())? {
-                FactorPlan::Copy(_) => FactorPlan::Copy(n),
-                p => match SlotLayout::of(elem) {
-                    SlotLayout::Words(ew) => FactorPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
-                    SlotLayout::Bits { bits, .. } => FactorPlan::SeqBits { bits, elem: Box::new(p), words: n },
-                },
-            },
+            Shape::Seq { elem, .. } => {
+                if layout.tuple_int_key_range().is_some() {
+                    return None;
+                }
+                match FactorPlan::compile_with_layout(elem, fg, layout.seq_elem())? {
+                    FactorPlan::Copy(_) => FactorPlan::Copy(n),
+                    p => match SlotLayout::of(elem) {
+                        SlotLayout::Words(ew) => FactorPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
+                        SlotLayout::Bits { bits, .. } => FactorPlan::SeqBits { bits, elem: Box::new(p), words: n },
+                    },
+                }
+            }
             Shape::Record(fs) => {
                 let field_syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
                 let parts: Vec<(&Shape, &ScalarsetLayout)> =
@@ -777,9 +803,28 @@ impl FactorPlan {
                 compile_factor_product(&parts, fg, n)?
             }
             Shape::Tuple(es) => {
-                let parts: Vec<(&Shape, &ScalarsetLayout)> =
-                    es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
-                compile_factor_product(&parts, fg, n)?
+                if let Some(rng_l) = layout.tuple_int_key_range() {
+                    if es.is_empty() {
+                        FactorPlan::Copy(n)
+                    } else {
+                        if !es.windows(2).all(|w| w[0] == w[1]) {
+                            return None;
+                        }
+                        let dom: Vec<Value> = (1..=es.len()).map(|i| Value::Int(i as i64)).collect();
+                        let dm = DomMap::compile_with_layout(&dom, fg, &ScalarsetLayout::IntKey)?;
+                        let rp = FactorPlan::compile_with_layout(&es[0], fg, rng_l)?;
+                        let slot = SlotLayout::of_fixed(&es[0], es.len());
+                        if (dm.is_identity() && rp.is_identity()) || matches!(slot, SlotLayout::Words(0)) {
+                            FactorPlan::Copy(n)
+                        } else {
+                            FactorPlan::Fcn { dom: dm, slot, range: Box::new(rp), extra: 0, dynamic_witness: false, words: n }
+                        }
+                    }
+                } else {
+                    let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                        es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
+                    compile_factor_product(&parts, fg, n)?
+                }
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
                 let (dom_l, rng_l) = layout.fcn_parts();

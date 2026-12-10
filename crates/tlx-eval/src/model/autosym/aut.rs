@@ -38,9 +38,12 @@ const MAX_SIG_ELEMS: usize = 128;
 pub struct SubgroupResult {
     /// Candidate names participating in this component, in cfg order.
     pub candidates: Vec<String>,
-    /// Disjoint moved sorts (each homogeneous `ModelValue` or `Str`, sorted in
-    /// TLC order, length `>= 2`).
+    /// Disjoint moved sorts (each homogeneous `ModelValue`, `Str`, or `Int`,
+    /// sorted in TLC order, length `>= 2`).
     pub sorts: Vec<Vec<SymAtom>>,
+    /// Backing 0-ary `DefId` for each sort when it came verbatim from a
+    /// module-defined `Int` candidate (`None` otherwise), aligned with `sorts`.
+    pub sort_def_ids: Vec<Option<tlx_sema::hir::DefId>>,
     /// Generating permutations of this component (each a non-identity bijection
     /// preserving every sort and fixing every read constant atom).
     pub gens: Vec<HashMap<SymAtom, Value>>,
@@ -57,6 +60,24 @@ impl SubgroupResult {
     /// Typed `SymGroup` list matching `self.sorts`.
     pub fn sym_groups(&self) -> Option<Vec<tlx_sema::optimize::SymGroup>> {
         self.sorts.iter().map(|keys| super::sym_group_from_atoms(keys)).collect()
+    }
+
+    /// Typed `SymGroup` list matching `self.sorts`, attaching `source_def` for
+    /// module-defined `Int` sorts.
+    pub(super) fn sym_groups_with_interp(&self, ip: &crate::interp::Interp) -> Option<Vec<tlx_sema::optimize::SymGroup>> {
+        self.sorts
+            .iter()
+            .zip(&self.sort_def_ids)
+            .map(|(keys, def_id)| {
+                let mut g = super::sym_group_from_atoms(keys)?;
+                if g.kind == tlx_sema::optimize::SymGroupKind::Int {
+                    if let Some(d) = def_id {
+                        g.source_def = Some(ip.prog.defs[d.idx()].name.to_string());
+                    }
+                }
+                Some(g)
+            })
+            .collect()
     }
 
     /// Convert `self.gens` into per-sort index permutations `perm[g][k] = img`
@@ -265,7 +286,7 @@ pub(super) fn deduce_subgroups(
     let mut components: Vec<Vec<usize>> = comp_cells.into_values().collect();
     components.sort_by_key(|cs| cs[0]);
 
-    let cand_name_by_idx: HashMap<usize, &str> = non_full_cands.iter().map(|&(idx, c)| (idx, c.name.as_str())).collect();
+    let cand_by_idx: HashMap<usize, &Candidate> = non_full_cands.iter().copied().collect();
     let mut results = Vec::new();
 
     for comp in components {
@@ -306,6 +327,7 @@ pub(super) fn deduce_subgroups(
                 }
             }
             let mut moved_sorts: Vec<Vec<SymAtom>> = Vec::new();
+            let mut sort_def_ids: Vec<Option<tlx_sema::hir::DefId>> = Vec::new();
             let mut cand_indices: BTreeSet<usize> = BTreeSet::new();
             for (g, mut ms) in moved_by_sort.into_iter().enumerate() {
                 if ms.is_empty() {
@@ -318,7 +340,13 @@ pub(super) fn deduce_subgroups(
                 }
                 let ci = comp[g];
                 cand_indices.extend(&cells[ci].0);
+                let def_id = if let [cidx] = cells[ci].0.as_slice() {
+                    cand_by_idx.get(cidx).filter(|c| c.elems.len() == ms.len()).and_then(|c| c.def_id)
+                } else {
+                    None
+                };
                 moved_sorts.push(ms);
+                sort_def_ids.push(def_id);
             }
             if moved_sorts.is_empty() {
                 continue;
@@ -327,9 +355,8 @@ pub(super) fn deduce_subgroups(
             if moved_sorts.len() == 1 && factor_order == factorial(moved_sorts[0].len()) {
                 continue;
             }
-            let candidates: Vec<String> =
-                cand_indices.iter().filter_map(|idx| cand_name_by_idx.get(idx).map(|s| (*s).to_owned())).collect();
-            results.push(SubgroupResult { candidates, sorts: moved_sorts, gens: factor_gens, order: factor_order });
+            let candidates: Vec<String> = cand_indices.iter().filter_map(|idx| cand_by_idx.get(idx).map(|c| c.name.clone())).collect();
+            results.push(SubgroupResult { candidates, sorts: moved_sorts, sort_def_ids, gens: factor_gens, order: factor_order });
         }
     }
 
@@ -391,10 +418,21 @@ fn collect_touched_cells(v: &Value, layout: &ScalarsetLayout, atom_to_cell: &Has
             let elem = layout.set_elem();
             es.iter().fold(false, |acc, e| acc | collect_touched_cells(e, elem, atom_to_cell, out))
         }
-        Value::Tuple(es) => es
-            .iter()
-            .enumerate()
-            .fold(false, |acc, (i, e)| acc | collect_touched_cells(e, layout.tuple_elem(i, es.len()), atom_to_cell, out)),
+        Value::Tuple(es) => {
+            if let Some(rng_l) = layout.tuple_int_key_range() {
+                es.iter().enumerate().fold(false, |acc, (i, e)| {
+                    let key_hit = i32::try_from(i + 1).ok().and_then(|k| atom_to_cell.get(&SymAtom::Int(k)).copied());
+                    if let Some(ci) = key_hit {
+                        out.insert(ci);
+                    }
+                    acc | key_hit.is_some() | collect_touched_cells(e, rng_l, atom_to_cell, out)
+                })
+            } else {
+                es.iter()
+                    .enumerate()
+                    .fold(false, |acc, (i, e)| acc | collect_touched_cells(e, layout.tuple_elem(i, es.len()), atom_to_cell, out))
+            }
+        }
         Value::Record(fs) => fs.iter().fold(false, |acc, (k, x)| {
             let field_hit = atom_to_cell.get(&SymAtom::Str(*k)).copied();
             if let Some(ci) = field_hit {
@@ -495,6 +533,21 @@ fn color_signature(v: &Value, v_layout: &ScalarsetLayout, focus: SymAtom, layout
         Value::Tuple(es) => {
             if es.len() > MAX_SIG_ELEMS {
                 return Sig::Opaque;
+            }
+            if let Some(rng_l) = v_layout.tuple_int_key_range() {
+                let mut pairs: Vec<(Sig, Sig)> = es
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let kv = Value::Int((i as i64) + 1);
+                        (
+                            color_signature(&kv, &ScalarsetLayout::IntKey, focus, layout, colors, depth - 1),
+                            color_signature(e, rng_l, focus, layout, colors, depth - 1),
+                        )
+                    })
+                    .collect();
+                pairs.sort();
+                return Sig::Fcn(pairs);
             }
             Sig::Tuple(
                 es.iter()
@@ -921,8 +974,8 @@ mod tests {
     #[test]
     fn deduces_coupled_two_sort_automorphism_model_and_str() {
         // ModelValue coupled ClientPrimary == c1 :> k1 @@ c2 :> k2
-        let c = Candidate { name: "Client".into(), elems: vec![mv("aut_c1"), mv("aut_c2")] };
-        let k = Candidate { name: "Key".into(), elems: vec![mv("aut_k1"), mv("aut_k2")] };
+        let c = Candidate { name: "Client".into(), elems: vec![mv("aut_c1"), mv("aut_c2")], def_id: None };
+        let k = Candidate { name: "Key".into(), elems: vec![mv("aut_k1"), mv("aut_k2")], def_id: None };
         let cp = fcn(vec![(mv("aut_c1"), mv("aut_k1")), (mv("aut_c2"), mv("aut_k2"))]);
         let atoms = vec![atom("Client", set(c.elems.clone())), atom("Key", set(k.elems.clone())), atom("ClientPrimary", cp)];
         let subs = deduce_subgroups(&[(0, &c), (1, &k)], &HashSet::new(), &atoms);
@@ -936,8 +989,8 @@ mod tests {
         assert_eq!(g.get(&SymAtom::Model(Sym::new("aut_k1"))), Some(&mv("aut_k2")));
 
         // Opaque Str coupled ClientPrimary == "c1" :> "k1" @@ "c2" :> "k2" @@ "c3" :> "k3" (diagonal S_3, order 6)
-        let sc = Candidate { name: "Client".into(), elems: vec![sv("sc1"), sv("sc2"), sv("sc3")] };
-        let sk = Candidate { name: "Key".into(), elems: vec![sv("sk1"), sv("sk2"), sv("sk3")] };
+        let sc = Candidate { name: "Client".into(), elems: vec![sv("sc1"), sv("sc2"), sv("sc3")], def_id: None };
+        let sk = Candidate { name: "Key".into(), elems: vec![sv("sk1"), sv("sk2"), sv("sk3")], def_id: None };
         let scp = fcn(vec![(sv("sc1"), sv("sk1")), (sv("sc2"), sv("sk2")), (sv("sc3"), sv("sk3"))]);
         let satoms = vec![atom("Client", set(sc.elems.clone())), atom("Key", set(sk.elems.clone())), atom("ClientPrimary", scp)];
         let ssubs = deduce_subgroups(&[(0, &sc), (1, &sk)], &HashSet::new(), &satoms);
@@ -949,7 +1002,7 @@ mod tests {
     #[test]
     fn deduces_directed_cyclic_and_undirected_dihedral_rings() {
         let nodes = vec![mv("rn1"), mv("rn2"), mv("rn3"), mv("rn4"), mv("rn5")];
-        let cand = Candidate { name: "Node".into(), elems: nodes.clone() };
+        let cand = Candidate { name: "Node".into(), elems: nodes.clone(), def_id: None };
 
         // Directed 5-cycle: Z_5 (order 5, 1 generator).
         let next_node = fcn((0..5).map(|i| (nodes[i].clone(), nodes[(i + 1) % 5].clone())).collect());
@@ -970,7 +1023,7 @@ mod tests {
 
         // Undirected 4-cycle: D_4 (order 8).
         let nodes4 = nodes[..4].to_vec();
-        let cand4 = Candidate { name: "Node".into(), elems: nodes4.clone() };
+        let cand4 = Candidate { name: "Node".into(), elems: nodes4.clone(), def_id: None };
         let nbr4 = fcn((0..4).map(|i| (nodes4[i].clone(), set(vec![nodes4[(i + 3) % 4].clone(), nodes4[(i + 1) % 4].clone()]))).collect());
         let undir4 = deduce_subgroups(&[(0, &cand4)], &HashSet::new(), &[atom("Node", set(nodes4)), atom("Neighbors", nbr4)]);
         assert_eq!(undir4.len(), 1);
@@ -980,7 +1033,7 @@ mod tests {
     #[test]
     fn rejects_asymmetric_constants_and_isolates_independent_components() {
         let nodes = vec![mv("an1"), mv("an2"), mv("an3"), mv("an4")];
-        let cand = Candidate { name: "Node".into(), elems: nodes.clone() };
+        let cand = Candidate { name: "Node".into(), elems: nodes.clone(), def_id: None };
         // Asymmetric path n1 -> n2 -> n3 -> n4 -> n4 has trivial automorphism group.
         let path = fcn(vec![
             (nodes[0].clone(), nodes[1].clone()),
@@ -992,7 +1045,7 @@ mod tests {
         assert!(res.is_empty());
 
         // Single-sort pinned full symmetric subset (e.g. Big \ {Pin}) is NOT emitted as a subgroup.
-        let big = Candidate { name: "Big".into(), elems: vec![mv("b1"), mv("b2"), mv("b3"), mv("b4")] };
+        let big = Candidate { name: "Big".into(), elems: vec![mv("b1"), mv("b2"), mv("b3"), mv("b4")], def_id: None };
         let pinned = deduce_subgroups(&[(0, &big)], &HashSet::new(), &[atom("Big", set(big.elems.clone())), atom("Pin", mv("b4"))]);
         assert!(pinned.is_empty());
     }
@@ -1004,8 +1057,8 @@ mod tests {
         // Only the exact order-2 coupled factor may be emitted; the >720 bucket must never leak a sentinel order.
         let nodes: Vec<Value> = (1..=9).map(|i| mv(&format!("ov_n{i}"))).collect();
         let keys = vec![mv("ov_k1"), mv("ov_k2")];
-        let c_node = Candidate { name: "Node".into(), elems: nodes.clone() };
-        let c_key = Candidate { name: "Key".into(), elems: keys.clone() };
+        let c_node = Candidate { name: "Node".into(), elems: nodes.clone(), def_id: None };
+        let c_key = Candidate { name: "Key".into(), elems: keys.clone(), def_id: None };
         let map = fcn(vec![(nodes[7].clone(), keys[0].clone()), (nodes[8].clone(), keys[1].clone())]);
         let atoms = vec![atom("Node", set(nodes.clone())), atom("Key", set(keys.clone())), atom("Map", map)];
         let subs = deduce_subgroups(&[(0, &c_node), (1, &c_key)], &HashSet::new(), &atoms);
@@ -1019,8 +1072,8 @@ mod tests {
         // Single-bucket coupled diagonal S_7 (order 5040 > MAX_SUBGROUP_ORDER) must also be dropped.
         let c7: Vec<Value> = (1..=7).map(|i| mv(&format!("big_c{i}"))).collect();
         let k7: Vec<Value> = (1..=7).map(|i| mv(&format!("big_k{i}"))).collect();
-        let cand_c7 = Candidate { name: "Client7".into(), elems: c7.clone() };
-        let cand_k7 = Candidate { name: "Key7".into(), elems: k7.clone() };
+        let cand_c7 = Candidate { name: "Client7".into(), elems: c7.clone(), def_id: None };
+        let cand_k7 = Candidate { name: "Key7".into(), elems: k7.clone(), def_id: None };
         let map7 = fcn(c7.iter().cloned().zip(k7.iter().cloned()).collect());
         let subs7 = deduce_subgroups(
             &[(0, &cand_c7), (1, &cand_k7)],
@@ -1057,9 +1110,9 @@ mod tests {
             }
         }
 
-        let client = Candidate { name: "Client".into(), elems: vec![mv("op_c1"), mv("op_c2")] };
+        let client = Candidate { name: "Client".into(), elems: vec![mv("op_c1"), mv("op_c2")], def_id: None };
         let nodes = vec![mv("op_n1"), mv("op_n2"), mv("op_n3"), mv("op_n4")];
-        let ring = Candidate { name: "Node".into(), elems: nodes.clone() };
+        let ring = Candidate { name: "Node".into(), elems: nodes.clone(), def_id: None };
         let next_node = fcn((0..4).map(|i| (nodes[i].clone(), nodes[(i + 1) % 4].clone())).collect());
 
         // Compound LazySet::Diff(Client, LazySet::Custom(...)) touches Client non-emptily

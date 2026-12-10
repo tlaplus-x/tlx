@@ -81,6 +81,30 @@ pub(super) struct SeqAffineBound {
 }
 
 const MAX_DOM_RESIDUALS: usize = 8;
+const MAX_POSITIVE_FACTS: usize = 64;
+
+fn singleton_lit_val(s: &Shape) -> Option<super::progress::dag::LitVal> {
+    use super::progress::dag::LitVal;
+    match s {
+        Shape::Int(Some((lo, hi))) if lo == hi => Some(LitVal::Int(*lo)),
+        Shape::Str { groups: 0, unmoved: Some(ss) } if ss.len() == 1 => Some(LitVal::Str(ss.iter().next().unwrap().clone())),
+        _ => None,
+    }
+}
+
+fn is_cardinality_expr(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_cardinality_expr(&args[0]),
+        ExprKind::Builtin { op: B::Cardinality, args } => args.len() == 1,
+        _ => false,
+    }
+}
+
+fn push_positive_fact(env: &mut CheckEnv, fact: Expr, in_prime: bool) {
+    if env.positive_facts.len() < MAX_POSITIVE_FACTS {
+        env.positive_facts.push((fact, in_prime));
+    }
+}
 
 pub(super) fn is_empty_set_lit(e: &Expr) -> bool {
     match &*e.kind {
@@ -593,6 +617,42 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(super) fn apply_fact_with_vars(&self, cond: &Expr, positive: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        self.apply_fact_with_vars_inner(cond, positive, in_prime, vars, env);
+        if !in_prime && !env.cond_prime_shapes.is_empty() {
+            self.apply_cond_prime_shapes(vars, env);
+        }
+    }
+
+    fn apply_cond_prime_shapes(&self, vars: &[Shape], env: &mut CheckEnv) {
+        let entries = env.cond_prime_shapes.clone();
+        for (c, v, s_true, s_false) in entries {
+            let ExprKind::Builtin { op: op @ (B::Eq | B::Neq), args } = &*c.kind else { continue };
+            if args.len() != 2 {
+                continue;
+            }
+            let mut steps = 1000;
+            let s0 = self.infer_expr(&args[0], false, vars, env, &mut steps);
+            let s1 = self.infer_expr(&args[1], false, vars, env, &mut steps);
+            let eq_truth = if disjoint_shapes(&s0, &s1) {
+                Some(false)
+            } else {
+                match (singleton_lit_val(&s0), singleton_lit_val(&s1)) {
+                    (Some(a), Some(b)) => Some(a == b),
+                    _ => None,
+                }
+            };
+            let Some(eq_holds) = eq_truth else { continue };
+            let cond_holds = if *op == B::Eq { eq_holds } else { !eq_holds };
+            let chosen = if cond_holds { s_true } else { s_false };
+            let narrowed = match env.var_overrides.get(&(v, true)) {
+                Some(prev) => narrow_shape(prev, &chosen),
+                None => chosen,
+            };
+            env.bind_var_override(v, true, narrowed);
+        }
+    }
+
+    fn apply_fact_with_vars_inner(&self, cond: &Expr, positive: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
         match &*cond.kind {
             ExprKind::Bool(b) => {
                 if *b != positive {
@@ -619,6 +679,7 @@ impl<'a> TotalityChecker<'a> {
                 self.apply_fact_with_vars(&args[0], !positive, in_prime, vars, env);
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, .. } if positive => {
+                push_positive_fact(env, cond.clone(), in_prime);
                 let mut shadowed = Vec::new();
                 for b in bounds {
                     if !shadowed.iter().any(|&l| mentions_local(&b.set, l)) {
@@ -628,6 +689,9 @@ impl<'a> TotalityChecker<'a> {
                 }
             }
             ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
+                if positive && (is_cardinality_expr(&args[0]) || is_cardinality_expr(&args[1])) {
+                    push_positive_fact(env, cond.clone(), in_prime);
+                }
                 if !positive {
                     if is_empty_set_lit(&args[1]) {
                         env.nonempty_sets.push((args[0].clone(), in_prime));
@@ -679,10 +743,33 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::Builtin { op: op @ (B::Lt | B::Le | B::Gt | B::Ge), args } if args.len() == 2 => {
                 let eff = if positive { *op } else { negate_cmp(*op) };
+                if is_cardinality_expr(&args[0]) || is_cardinality_expr(&args[1]) {
+                    push_positive_fact(env, Expr::new(ExprKind::Builtin { op: eff, args: args.clone() }, cond.span), in_prime);
+                }
                 if let Some(k) = self.const_exact_i32(&args[1]) {
                     self.narrow_int_cmp(&args[0], eff, k, in_prime, vars, env);
                 } else if let Some(k) = self.const_exact_i32(&args[0]) {
                     self.narrow_int_cmp(&args[1], flip_cmp(eff), k, in_prime, vars, env);
+                } else {
+                    let mut steps = 1000;
+                    if let Shape::Int(Some((lo1, hi1))) = self.infer_expr(&args[1], in_prime, vars, env, &mut steps) {
+                        let bound = match eff {
+                            B::Lt | B::Le => hi1,
+                            B::Gt | B::Ge => lo1,
+                            _ => hi1,
+                        };
+                        self.narrow_int_cmp(&args[0], eff, bound, in_prime, vars, env);
+                    }
+                    let mut steps = 1000;
+                    if let Shape::Int(Some((lo0, hi0))) = self.infer_expr(&args[0], in_prime, vars, env, &mut steps) {
+                        let flipped = flip_cmp(eff);
+                        let bound = match flipped {
+                            B::Lt | B::Le => hi0,
+                            B::Gt | B::Ge => lo0,
+                            _ => hi0,
+                        };
+                        self.narrow_int_cmp(&args[1], flipped, bound, in_prime, vars, env);
+                    }
                 }
                 self.narrow_affine_seq_cmp(&args[0], eff, &args[1], in_prime, vars, env);
             }
@@ -1131,7 +1218,34 @@ impl<'a> TotalityChecker<'a> {
 
     fn write_place(&self, e: &Expr, in_prime: bool, vars: &[Shape], shape: Shape, origin: Option<(Expr, bool)>, env: &mut CheckEnv) {
         match &*e.kind {
-            ExprKind::Var(v) => env.bind_var_override(*v, in_prime, shape),
+            ExprKind::Var(v) => {
+                let phase_lit = (!in_prime && !self.phase_int_bounds.is_empty()).then(|| singleton_lit_val(&shape)).flatten();
+                env.bind_var_override(*v, in_prime, shape);
+                if let Some(lit) = phase_lit {
+                    if let Some(bounds) = self.phase_int_bounds.get(&(*v, lit)) {
+                        for &(cv, lo, hi) in bounds {
+                            let cur = env.var_overrides.get(&(cv, false)).cloned().unwrap_or_else(|| vars[cv.idx()].clone());
+                            let refined = match cur {
+                                Shape::Int(Some((clo, chi))) => {
+                                    let nlo = clo.max(lo);
+                                    let nhi = chi.min(hi);
+                                    if nlo <= nhi {
+                                        Some(Shape::Int(Some((nlo, nhi))))
+                                    } else {
+                                        env.unreachable = true;
+                                        None
+                                    }
+                                }
+                                Shape::Int(None) => Some(Shape::Int(Some((lo, hi)))),
+                                _ => None,
+                            };
+                            if let Some(sh) = refined {
+                                env.bind_var_override(cv, false, sh);
+                            }
+                        }
+                    }
+                }
+            }
             ExprKind::Local(l) => env.refine_local_shape(*l, shape, origin),
             ExprKind::Field { record, field } => match self.read_place(record, in_prime, vars, env) {
                 Some(Shape::Record(mut map)) => {

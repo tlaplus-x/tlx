@@ -65,7 +65,7 @@ pub(super) fn validate_typed_groups(raw: &[SymGroup]) -> Option<(Vec<GroupInfo>,
     let mut all_keys = BTreeSet::new();
     let mut order: u128 = 1;
     for g in raw {
-        if !(2..=super::AUTOSYM_MAX_KEYS).contains(&g.keys.len()) {
+        if !(2..=super::AUTOSYM_MAX_KEYS).contains(&g.keys.len()) || g.source_def.is_some() {
             return None;
         }
         let keys: BTreeSet<Atom> = g

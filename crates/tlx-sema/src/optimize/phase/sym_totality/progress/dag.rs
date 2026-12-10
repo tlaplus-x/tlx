@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::super::narrow::{flip_cmp, negate_cmp};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
 use super::branches::{eval_branch_bool, key_in_exact_dom, unwrap_branch_if, ActionBranch, VarUpdate};
@@ -12,7 +13,7 @@ use crate::{builtins::Builtin as B, hir::*};
 const MAX_DAG_VALUES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum LitVal {
+pub(in crate::optimize::phase::sym_totality) enum LitVal {
     Str(Arc<str>),
     Int(i32),
     Bool(bool),
@@ -119,6 +120,28 @@ fn narrow_lit_set_from_expr(checker: &TotalityChecker<'_>, place: &Expr, g: &Exp
                     cur.retain(|x| x == &lv);
                 }
             }
+        }
+        ExprKind::Builtin { op: op @ (B::Lt | B::Le | B::Gt | B::Ge), args } if args.len() == 2 => {
+            let eff_op = if positive { *op } else { negate_cmp(*op) };
+            let (rel, k) = if expr_alpha_eq(&args[0], false, place, false) {
+                let Some(k) = checker.const_exact_i32(&args[1]) else { return };
+                (eff_op, k)
+            } else if expr_alpha_eq(&args[1], false, place, false) {
+                let Some(k) = checker.const_exact_i32(&args[0]) else { return };
+                (flip_cmp(eff_op), k)
+            } else {
+                return;
+            };
+            cur.retain(|x| match x {
+                LitVal::Int(n) => match rel {
+                    B::Lt => *n < k,
+                    B::Le => *n <= k,
+                    B::Gt => *n > k,
+                    B::Ge => *n >= k,
+                    _ => true,
+                },
+                _ => true,
+            });
         }
         ExprKind::Builtin { op: B::In, args } if positive && args.len() == 2 => {
             if expr_alpha_eq(&args[0], false, place, false) {

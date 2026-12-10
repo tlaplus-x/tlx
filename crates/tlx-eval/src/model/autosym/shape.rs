@@ -582,10 +582,31 @@ pub(super) fn of_value(v: &Value, mask_of: &dyn Fn(SymAtom) -> Mask, string_mask
     })
 }
 
+fn small_int_interval(lo: i64, hi: i64) -> Option<(i32, i32)> {
+    let lo32 = i32::try_from(lo).ok()?;
+    let hi32 = i32::try_from(hi).ok()?;
+    if lo32 > hi32 {
+        return None;
+    }
+    let len = i128::from(hi32) - i128::from(lo32) + 1;
+    (2..=super::product::MAX_KEYS as i128).contains(&len).then_some((lo32, hi32))
+}
+
 fn collect_val_int_leaves(v: &Value, out: &mut IntLeafCollector<Sym>) {
     match v {
         Value::Int(n) => out.record_int(i32::try_from(*n).ok()),
-        Value::Bool(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) | Value::LazySet(_) | Value::LazyFcn(_) => {
+        Value::Interval(lo, hi) => {
+            if let Some((lo32, hi32)) = small_int_interval(*lo, *hi) {
+                out.with_step(PosStep::SetElem, |c| {
+                    for n in lo32..=hi32 {
+                        c.record_int(Some(n));
+                    }
+                });
+            } else {
+                out.record_non_int();
+            }
+        }
+        Value::Bool(_) | Value::Str(_) | Value::ModelValue(_) | Value::LazySet(_) | Value::LazyFcn(_) => {
             out.record_non_int();
         }
         Value::Set(es) => out.visit_set(es.iter(), collect_val_int_leaves),
@@ -615,7 +636,17 @@ fn of_value_lifted(
         Value::Bool(_) => Some((Sh::plain(), ScalarsetLayout::Plain)),
         Value::Str(s) => Some((Sh::scalar(mask_of(SymAtom::Str(*s))), ScalarsetLayout::Plain)),
         Value::ModelValue(m) => Some((Sh::scalar(mask_of(SymAtom::Model(*m))), ScalarsetLayout::Plain)),
-        Value::Interval(..) => Some((Sh::set(Sh::plain_int()), ScalarsetLayout::Plain)),
+        Value::Interval(lo, hi) => {
+            if small_int_interval(*lo, *hi).is_some() {
+                path.push(PosStep::SetElem);
+                let lifted = lifts.get(path).copied();
+                path.pop();
+                if let Some(bit) = lifted {
+                    return Some((Sh::set(Sh::scalar(bit)), ScalarsetLayout::Set(Box::new(ScalarsetLayout::IntKey))));
+                }
+            }
+            Some((Sh::set(Sh::plain_int()), ScalarsetLayout::Plain))
+        }
         Value::Set(es) => {
             path.push(PosStep::SetElem);
             let mut sh = Sh::default();
@@ -879,7 +910,14 @@ fn mentions_with_layout(v: &Value, layout: &ScalarsetLayout, atom: SymAtom) -> b
             let elem = layout.set_elem();
             es.iter().any(|e| mentions_with_layout(e, elem, atom))
         }
-        Value::Tuple(es) => es.iter().enumerate().any(|(i, e)| mentions_with_layout(e, layout.tuple_elem(i, es.len()), atom)),
+        Value::Tuple(es) => {
+            if let Some(rng_l) = layout.tuple_int_key_range() {
+                (1..=es.len()).any(|i| i32::try_from(i).ok().is_some_and(|k| atom == SymAtom::Int(k)))
+                    || es.iter().any(|e| mentions_with_layout(e, rng_l, atom))
+            } else {
+                es.iter().enumerate().any(|(i, e)| mentions_with_layout(e, layout.tuple_elem(i, es.len()), atom))
+            }
+        }
         Value::Record(fs) => fs.iter().any(|(k, x)| SymAtom::Str(*k) == atom || mentions_with_layout(x, layout.record_field(*k, fs), atom)),
         Value::Fcn(ps, _) => {
             let (dl, rl) = layout.fcn_parts();

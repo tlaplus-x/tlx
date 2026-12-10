@@ -396,7 +396,8 @@ impl<'a> Analyzer<'a> {
         };
         if sh.mask() != 0 && self.atom_keys.insert(key.clone()) {
             let at = matches!(key, AtomKey::StrLit(_) | AtomKey::CfgLit(_)).then_some(span);
-            self.atoms.push(Atom { value: v.clone(), layout, name: name.to_string(), at });
+            let value = materialize_int_interval(v, &layout);
+            self.atoms.push(Atom { value, layout, name: name.to_string(), at });
         }
         sh
     }
@@ -412,16 +413,39 @@ impl<'a> Analyzer<'a> {
             self.breaker(field_mask, format!("record field name in {}", def.name), def.span);
             return r;
         }
+        if let Some((bit, elems)) = self.int_def_cands.get(&d) {
+            let sh = Sh::set(Sh::scalar(*bit));
+            let layout = tlx_value::ScalarsetLayout::Set(Box::new(tlx_value::ScalarsetLayout::IntKey));
+            if self.atom_keys.insert(AtomKey::Def(d)) {
+                if let Ok(val) = Value::set_from(elems.clone()) {
+                    self.atoms.push(Atom { value: val, layout, name: def.name.to_string(), at: Some(def.span) });
+                }
+            }
+            self.const_defs.insert(d, (Some(sh.clone()), 0));
+            return Some(sh);
+        }
+        // If a derived 0-ary constant definition (e.g. `PMsg == [sndr: Proc, ...]`)
+        // transitively references an `Int` scalarset candidate, analyze its HIR body
+        // structurally rather than evaluating to a flat `Value` so `IntKey` vs
+        // `PlainInt` positions stay separated.
+        if (!self.int_def_cands.is_empty() || !self.int_const_cands.is_empty())
+            && super::super::def_uses_int_cand(self.ip, d, self.int_def_cands, self.int_const_cands)
+        {
+            self.const_defs.insert(d, (None, 0));
+            return None;
+        }
         let ip = self.ip;
         let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, def.span);
         let (r, field_mask) = match ip.eval(&e, &Env::default(), &Ctx::NONE) {
             Ok(v) => {
                 let field_mask = if self.string_mask != 0 { shape::record_field_mask(&v, self.mask_of) } else { 0 };
                 self.breaker(field_mask, format!("record field name in {}", def.name), def.span);
-                let sh = match shape::of_value_with_ints(&v, self.mask_of, self.string_mask, self.int_cands) {
+                let cands = if matches!(v, Value::Interval(..)) { self.cfg_int_cands } else { self.int_cands };
+                let sh = match shape::of_value_with_ints(&v, self.mask_of, self.string_mask, cands) {
                     Some((sh, layout)) => {
                         if sh.mask() != 0 && self.atom_keys.insert(AtomKey::Def(d)) {
-                            self.atoms.push(Atom { value: v, layout, name: def.name.to_string(), at: Some(def.span) });
+                            let value = materialize_int_interval(&v, &layout);
+                            self.atoms.push(Atom { value, layout, name: def.name.to_string(), at: Some(def.span) });
                         }
                         Some(sh)
                     }
@@ -454,5 +478,28 @@ impl<'a> Analyzer<'a> {
                 }
             },
         }
+    }
+}
+
+/// Materialize `Value::Interval(lo, hi)` into an explicit `Value::Set` when its
+/// `ScalarsetLayout` marks elements as `IntKey`, so `fixed_by_with_layout` and
+/// `permute_shared_with_layout` inspect its elements uniformly.
+fn materialize_int_interval(v: &Value, layout: &tlx_value::ScalarsetLayout) -> Value {
+    if !layout.has_int_key() {
+        return v.clone();
+    }
+    match v {
+        Value::Interval(lo, hi) if *lo <= *hi => {
+            if let (Ok(lo32), Ok(hi32)) = (i32::try_from(*lo), i32::try_from(*hi)) {
+                let len = i128::from(hi32) - i128::from(lo32) + 1;
+                if (2..=super::super::product::MAX_KEYS as i128).contains(&len) {
+                    if let Ok(set) = Value::set_from((lo32..=hi32).map(|n| Value::Int(i64::from(n))).collect()) {
+                        return set;
+                    }
+                }
+            }
+            v.clone()
+        }
+        _ => v.clone(),
     }
 }

@@ -15,7 +15,7 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 use super::augment::apply_augmented;
 use super::product::{candidate_keys, certify_choose_groups, certify_groups, eligible_proven, CertifiedProduct, MAX_ORDER};
 use super::subgroup::certify_subgroups;
-use super::{analyze, sym_group_from_atoms, Analysis, SetResult, Verdict};
+use super::{analyze, sym_group_from_candidate, Analysis, SetResult, Verdict};
 use crate::model::symcheck::{self, Bounds};
 use crate::model::{InterpModel, ProjectionMode, ReducedProbe};
 
@@ -358,7 +358,7 @@ fn probe_candidate_movement(model: &InterpModel, eligible: &[&SetResult], phases
                 return None;
             }
             let atoms = candidate_keys(s);
-            let group = sym_group_from_atoms(&atoms)?;
+            let group = sym_group_from_candidate(&model.ip, &s.candidate, &atoms)?;
             model.symmetry_certificate_with_layout(std::slice::from_ref(&group)).and_then(|(_, layouts)| layouts)
         })
         .collect();

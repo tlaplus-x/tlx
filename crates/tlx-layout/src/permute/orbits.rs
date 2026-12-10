@@ -127,7 +127,18 @@ impl AtomOrbits {
                 )
             }
             Shape::Tuple(parts) => {
-                Shape::Tuple(parts.iter().enumerate().map(|(i, p)| self.close_with_layout(p, layout.tuple_elem(i, parts.len()))).collect())
+                if let Some(rng_l) = layout.tuple_int_key_range() {
+                    if parts.is_empty() {
+                        Shape::Tuple(parts.clone())
+                    } else {
+                        let joined = join_all(parts.iter().map(|p| self.close_with_layout(p, rng_l)));
+                        Shape::Tuple(vec![joined; parts.len()].into())
+                    }
+                } else {
+                    Shape::Tuple(
+                        parts.iter().enumerate().map(|(i, p)| self.close_with_layout(p, layout.tuple_elem(i, parts.len()))).collect(),
+                    )
+                }
             }
             Shape::Union(arms) => join_all(arms.iter().map(|a| self.close_with_layout(a, layout))),
             Shape::Set { elem, max_card } => set_shape(self.close_with_layout(elem, layout.set_elem()), *max_card),

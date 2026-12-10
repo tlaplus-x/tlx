@@ -253,9 +253,12 @@ Inv == \A n \in Nodes : state[n] <= Limit + 1
     dir.write("OverrideCertify.cfg", cfg);
 
     let mut counts = Vec::new();
-    for (tier, args) in
-        [("baseline", &["-tlc", "-interp"][..]), ("interp", &["-interp", "-optimize"][..]), ("compiled", &["-compile", "-optimize"][..])]
-    {
+    for (tier, args) in [
+        ("baseline", &["-tlc", "-interp"][..]),
+        ("interp-noautosym", &["-interp", "-optimize", "-noautosymmetry"][..]),
+        ("interp", &["-interp", "-optimize"][..]),
+        ("compiled", &["-compile", "-optimize"][..]),
+    ] {
         let mut cmd = tlx_testkit::tlx_default!();
         cmd.check(&tla_path)
             .args(args)
@@ -277,12 +280,17 @@ Inv == \A n \in Nodes : state[n] <= Limit + 1
         if tier != "baseline" {
             assert!(cert.contains("theorem certificate_with_overrides"), "{tier}: override obligation missing");
         }
+        if matches!(tier, "interp" | "compiled") {
+            assert!(out.stdout.contains("Permutations(Nodes)"), "{tier}: expected certified Permutations(Nodes) symmetry: {}", out.stdout);
+        }
     }
     let distinct = |tier: &str| {
         let line = &counts.iter().find(|(t, _)| *t == tier).unwrap().1;
         line.split(" distinct states found").next().unwrap().rsplit(' ').next().unwrap().parse::<u64>().unwrap()
     };
     let base = distinct("baseline");
-    assert_eq!(distinct("interp"), base, "interp -optimize changed the distinct count: {counts:?}");
-    assert_eq!(distinct("compiled"), base, "compiled -optimize changed the distinct count: {counts:?}");
+    assert_eq!(base, 16, "expected 4x4 overridden states (un-overridden Limit=2 would be 9): {counts:?}");
+    assert_eq!(distinct("interp-noautosym"), base, "projection-only -optimize changed the distinct count: {counts:?}");
+    assert_eq!(distinct("interp"), 10, "expected 10 S_2 orbits of 0..3 x 0..3 under Ok <- Bound: {counts:?}");
+    assert_eq!(distinct("compiled"), 10, "compiled -optimize must match interp symmetry-reduced count: {counts:?}");
 }

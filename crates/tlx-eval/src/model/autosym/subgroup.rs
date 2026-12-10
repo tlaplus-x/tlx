@@ -7,7 +7,8 @@ use tlx_sema::optimize::{SymGroup, SymSubgroup, AUTOSYM_MAX_GROUPS, SUBGROUP_MAX
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::product::{candidate_keys, cmp_natural, MAX_KEYS};
-use super::{sym_group_from_atoms, SetResult, SubgroupResult};
+use super::{sym_group_from_candidate, SetResult, SubgroupResult};
+use crate::interp::Interp;
 use crate::model::{InterpModel, SymmetryCertificate};
 
 /// A certified constant-stabilizing subgroup (possibly combined with disjoint
@@ -78,14 +79,14 @@ fn assemble_subgroup(comps: &[&SubgroupComp]) -> Option<(SymSubgroup, Vec<HashMa
     Some((SymSubgroup { groups, generators }, runtime_gens, labels.join(" x "), order))
 }
 
-fn collect_subgroup_comps(subgroups: &[SubgroupResult]) -> Vec<SubgroupComp> {
+fn collect_subgroup_comps(ip: &Interp, subgroups: &[SubgroupResult]) -> Vec<SubgroupComp> {
     let mut comps: Vec<SubgroupComp> = subgroups
         .iter()
         .filter_map(|sg| {
             if sg.order < 2 || sg.order > SUBGROUP_MAX_ORDER {
                 return None;
             }
-            let groups = sg.sym_groups()?;
+            let groups = sg.sym_groups_with_interp(ip)?;
             let index_gens = sg.index_generators()?;
             let atoms: HashSet<SymAtom> = sg.sorts.iter().flatten().copied().collect();
             Some(SubgroupComp {
@@ -103,7 +104,7 @@ fn collect_subgroup_comps(subgroups: &[SubgroupResult]) -> Vec<SubgroupComp> {
     comps
 }
 
-fn collect_full_comps(eligible_full: &[&SetResult]) -> Vec<SubgroupComp> {
+fn collect_full_comps(ip: &Interp, eligible_full: &[&SetResult]) -> Vec<SubgroupComp> {
     let mut comps: Vec<SubgroupComp> = eligible_full
         .iter()
         .filter_map(|s| {
@@ -118,7 +119,7 @@ fn collect_full_comps(eligible_full: &[&SetResult]) -> Vec<SubgroupComp> {
             if keys.len() > MAX_KEYS {
                 return None;
             }
-            let group = sym_group_from_atoms(&keys)?;
+            let group = sym_group_from_candidate(ip, &s.candidate, &keys)?;
             let text = s.group_text()?;
             Some(SubgroupComp {
                 groups: vec![group],
@@ -172,11 +173,11 @@ pub(super) fn certify_subgroups(
     if min_order >= SUBGROUP_MAX_ORDER {
         return None;
     }
-    let sub_comps = collect_subgroup_comps(subgroups);
+    let sub_comps = collect_subgroup_comps(&model.ip, subgroups);
     if sub_comps.is_empty() {
         return None;
     }
-    let full_comps = collect_full_comps(eligible_full);
+    let full_comps = collect_full_comps(&model.ip, eligible_full);
     let all_comps: Vec<&SubgroupComp> = sub_comps.iter().chain(full_comps.iter()).collect();
 
     let try_certify = |chosen: &[&SubgroupComp]| -> Option<CertifiedSubgroup> {

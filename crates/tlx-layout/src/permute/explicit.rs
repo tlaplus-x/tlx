@@ -187,13 +187,18 @@ impl PermPlan {
                 PermPlan::Copy(_) => PermPlan::Copy(n),
                 p => PermPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
             },
-            Shape::Seq { elem, .. } => match PermPlan::compile_with_layout(elem, perm, layout.seq_elem())? {
-                PermPlan::Copy(_) => PermPlan::Copy(n),
-                p => match SlotLayout::of(elem) {
-                    SlotLayout::Words(ew) => PermPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
-                    SlotLayout::Bits { bits, .. } => PermPlan::SeqBits { bits, elem: Box::new(p), words: n },
-                },
-            },
+            Shape::Seq { elem, .. } => {
+                if layout.tuple_int_key_range().is_some() {
+                    return None;
+                }
+                match PermPlan::compile_with_layout(elem, perm, layout.seq_elem())? {
+                    PermPlan::Copy(_) => PermPlan::Copy(n),
+                    p => match SlotLayout::of(elem) {
+                        SlotLayout::Words(ew) => PermPlan::Seq { elem: Box::new(p), elem_words: ew, words: n },
+                        SlotLayout::Bits { bits, .. } => PermPlan::SeqBits { bits, elem: Box::new(p), words: n },
+                    },
+                }
+            }
             Shape::Record(fs) => {
                 let field_syms: Vec<tlx_value::Sym> = fs.iter().map(|(k, _)| *k).collect();
                 let parts: Vec<(&Shape, &ScalarsetLayout)> =
@@ -201,9 +206,32 @@ impl PermPlan {
                 product_slots(&parts, perm, n)?
             }
             Shape::Tuple(es) => {
-                let parts: Vec<(&Shape, &ScalarsetLayout)> =
-                    es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
-                product_slots(&parts, perm, n)?
+                if let Some(rng_l) = layout.tuple_int_key_range() {
+                    if es.is_empty() {
+                        PermPlan::Copy(n)
+                    } else {
+                        if !es.windows(2).all(|w| w[0] == w[1]) {
+                            return None;
+                        }
+                        let mut moved = Vec::with_capacity(es.len());
+                        for i in 0..es.len() {
+                            let pk = permute_with(&Value::Int((i as i64) + 1), &ScalarsetLayout::IntKey)?;
+                            let Value::Int(j) = pk else { return None };
+                            if j < 1 || (j as usize) > es.len() {
+                                return None;
+                            }
+                            moved.push((j as usize) - 1);
+                        }
+                        if !all_distinct_indices(moved.iter().copied(), es.len()) {
+                            return None;
+                        }
+                        fcn_slots(&es[0], rng_l, es.len(), &moved, 0, perm, n)?
+                    }
+                } else {
+                    let parts: Vec<(&Shape, &ScalarsetLayout)> =
+                        es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))).collect();
+                    product_slots(&parts, perm, n)?
+                }
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
                 // Slot of key k moves to the slot of perm(k).
@@ -902,7 +930,18 @@ fn estimate_plan_bytes(s: &Shape, layout: &ScalarsetLayout) -> Option<(usize, us
             let syms: Vec<_> = fs.iter().map(|(k, _)| *k).collect();
             sum_children(&mut fs.iter().map(|(k, f)| (f, layout.record_field_by_syms(*k, &syms))))
         }
-        Shape::Tuple(es) => sum_children(&mut es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len())))),
+        Shape::Tuple(es) => {
+            if let Some(rng_l) = layout.tuple_int_key_range() {
+                if es.is_empty() {
+                    Some((0, fo))
+                } else {
+                    let (sh, fl) = estimate_plan_bytes(&es[0], rng_l)?;
+                    Some((sh, es.len().checked_mul(fl.max(fo))?.max(fo)))
+                }
+            } else {
+                sum_children(&mut es.iter().enumerate().map(|(i, e)| (e, layout.tuple_elem(i, es.len()))))
+            }
+        }
         Shape::Fcn { dom, range, .. } => {
             let (sh, fl) = estimate_plan_bytes(range, layout.fcn_parts().1)?;
             Some((sh, dom.len().checked_mul(fl.max(fo))?.max(fo)))

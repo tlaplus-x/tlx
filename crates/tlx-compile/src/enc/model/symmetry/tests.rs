@@ -800,3 +800,162 @@ Next == UNCHANGED s
         );
     }
 }
+
+#[test]
+fn factorized_int_key_tuple_large_group_matches_explicit() {
+    use tlx_value::ScalarsetLayout;
+
+    // N = 6 => |S_6| = 720 > 256, bypassing SmallOrbitTable and exercising
+    // FactorSymmetry refinement, branching, and complete-candidate minimization
+    // on IntKey-domain Shape::Tuple encodings (both SlotLayout::Bits and Words).
+    let keys: Vec<SymAtom> = (1..=6).map(SymAtom::Int).collect();
+    let fg = FactorGroupSpec::new(&[&keys]);
+
+    let int_phase = Shape::Int { lo: 0, hi: 2 };
+    let int_proc = Shape::Int { lo: 1, hi: 6 };
+    let k_owner = Sym::new("owner");
+    let k_seq = Sym::new("seq");
+    let mut rec_fields = vec![(k_owner, int_proc.clone()), (k_seq, Shape::Seq { elem: Box::new(int_proc.clone()), max_len: 2 })];
+    rec_fields.sort_by_key(|f| f.0);
+    let word_rec = Shape::Record(rec_fields.into());
+
+    // Var 0: packed SlotLayout::Bits tuple with identity range (plain ints)
+    let tup_bits_plain = Shape::Tuple(vec![int_phase; 6].into());
+    // Var 1: packed SlotLayout::Bits tuple with non-identity IntKey range
+    let tup_bits_intkey = Shape::Tuple(vec![int_proc; 6].into());
+    // Var 2: SlotLayout::Words tuple with non-identity Record range
+    let tup_words_rec = Shape::Tuple(vec![word_rec; 6].into());
+
+    let l0 = ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) };
+    let l1 = ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::IntKey) };
+    let l2 = ScalarsetLayout::Func {
+        dom: Box::new(ScalarsetLayout::IntKey),
+        range: Box::new(
+            ScalarsetLayout::Record(Box::new([
+                (k_owner, ScalarsetLayout::IntKey),
+                (k_seq, ScalarsetLayout::Seq(Box::new(ScalarsetLayout::IntKey))),
+            ]))
+            .normalize(),
+        ),
+    };
+    let var_layouts = [l0, l1, l2];
+
+    let layout = Layout::new(vec![tup_bits_plain, tup_bits_intkey, tup_words_rec]);
+    assert!(layout.node(0).range_node().is_some(), "homogeneous Tuple must expose range_node");
+    assert!(layout.node(1).range_node().is_some());
+    assert!(layout.node(2).range_node().is_some());
+    assert!(
+        tlx_layout::LayoutNode::new(&Shape::Tuple(vec![Shape::Bool, Shape::Int { lo: 0, hi: 1 }].into())).range_node().is_none(),
+        "heterogeneous Tuple must not expose range_node"
+    );
+    assert!(tlx_layout::LayoutNode::new(&Shape::Tuple(vec![].into())).range_node().is_none(), "empty Tuple must not expose range_node");
+
+    let plans: Vec<FactorPlan> =
+        layout.vars.iter().zip(var_layouts.iter()).map(|(s, l)| FactorPlan::compile_with_layout(s, &fg, l).unwrap()).collect();
+    let fsym = FactorSymmetry::new(fg.clone(), plans, &layout);
+    assert!(fsym.small_table.is_none(), "S_6 (720 > 256) must bypass SmallOrbitTable");
+
+    let sem = SemFp::of(&layout, None);
+    let imgs = all_factor_imgs(&fg);
+    assert_eq!(imgs.len(), 720);
+    let id = fg.identity_img();
+    let explicit: Vec<Vec<PermPlan>> = imgs
+        .iter()
+        .filter(|img| *img != &id)
+        .map(|img| {
+            let fg_c = fg.clone();
+            let img_c = img.clone();
+            let perm: AtomPerm = Arc::new(move |v: &Value| {
+                SymAtom::from_any_value(v).and_then(|a| fg_c.map_atom(a, &img_c)).cloned().unwrap_or_else(|| v.clone())
+            });
+            layout.vars.iter().zip(var_layouts.iter()).map(|(s, l)| PermPlan::compile_with_layout(s, &perm, l).unwrap()).collect()
+        })
+        .collect();
+
+    let mk_rec = |owner: i64, seq: &[i64]| {
+        Value::record(vec![(k_owner, Value::Int(owner)), (k_seq, Value::tuple(seq.iter().map(|&x| Value::Int(x)).collect()))])
+    };
+    let mk_ints = |xs: &[i64]| Value::tuple(xs.iter().map(|&x| Value::Int(x)).collect());
+
+    let states: Vec<Vec<Value>> = vec![
+        // Ties on var 0 (three 0s, three 1s) and var 1 (two 3-cycles), broken in var 2
+        // (exercises refine_keyed_slots, branch_single_word, and minimize_complete_candidates).
+        vec![
+            mk_ints(&[1, 0, 1, 0, 1, 0]),
+            mk_ints(&[3, 4, 5, 6, 1, 2]),
+            Value::tuple(vec![
+                mk_rec(5, &[1, 2]),
+                mk_rec(2, &[6]),
+                mk_rec(1, &[]),
+                mk_rec(6, &[4, 2]),
+                mk_rec(3, &[5]),
+                mk_rec(4, &[2, 6]),
+            ]),
+        ],
+        // Uniform var 0 + involutions on var 1 + symmetric ties on var 2.
+        vec![
+            mk_ints(&[2, 2, 2, 2, 2, 2]),
+            mk_ints(&[2, 1, 4, 3, 6, 5]),
+            Value::tuple(vec![mk_rec(1, &[2]), mk_rec(2, &[1]), mk_rec(3, &[4]), mk_rec(4, &[3]), mk_rec(5, &[6]), mk_rec(6, &[5])]),
+        ],
+        // Identity-like var 1 with all-distinct var 2 payloads.
+        vec![
+            mk_ints(&[0, 1, 2, 0, 1, 2]),
+            mk_ints(&[1, 2, 3, 4, 5, 6]),
+            Value::tuple(vec![
+                mk_rec(4, &[1]),
+                mk_rec(5, &[2, 3]),
+                mk_rec(6, &[]),
+                mk_rec(1, &[4, 5]),
+                mk_rec(2, &[6]),
+                mk_rec(3, &[1, 6]),
+            ]),
+        ],
+    ];
+
+    let sample_perms = [vec![1, 0, 2, 3, 4, 5], vec![5, 4, 3, 2, 1, 0], vec![2, 5, 0, 4, 1, 3], vec![3, 1, 4, 5, 0, 2]];
+
+    for (idx, st) in states.iter().enumerate() {
+        let mut words = vec![0u64; layout.words];
+        layout.encode_state(st, &mut words).unwrap();
+        let got_fp = orbit_fp_factorized(&fsym, &layout, &words, sem.as_ref());
+        let want_fp = orbit_fp_explicit(&explicit, &fsym.orbit_order, &layout, &words, sem.as_ref(), None).unwrap();
+        assert_eq!(got_fp, want_fp, "state {idx}: factorized orbit_fp must match explicit S_6 enumeration");
+
+        let mut best_buf = Vec::new();
+        let moved = least_perm_words_factorized(&fsym, &[0, 1, 2], &layout, &words, &mut best_buf).expect("word-level least perm");
+        let got_min_state = layout.decode_state(if moved { &best_buf } else { &words });
+        let mut want_min_state = st.clone();
+        let mut cand = vec![0u64; layout.words];
+        for img in &imgs {
+            apply_factor_img(&fsym, &layout, img, &words, &mut cand);
+            let cand_state = layout.decode_state(&cand);
+            let ord = cand_state
+                .iter()
+                .zip(want_min_state.iter())
+                .find_map(|(a, b)| match tlx_value::order::cmp_tlc(a, b).unwrap() {
+                    std::cmp::Ordering::Equal => None,
+                    o => Some(o),
+                })
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if ord == std::cmp::Ordering::Less {
+                want_min_state = cand_state;
+            }
+        }
+        assert_eq!(got_min_state, want_min_state, "state {idx}: least_perm_words_factorized must match exhaustive S_6 TLC minimum");
+
+        for img in &sample_perms {
+            let mut permuted = vec![0u64; layout.words];
+            apply_factor_img(&fsym, &layout, img, &words, &mut permuted);
+            assert_eq!(
+                orbit_fp_factorized(&fsym, &layout, &permuted, sem.as_ref()),
+                got_fp,
+                "state {idx}: orbit_fp must be invariant under S_6 permutation {img:?}"
+            );
+            let mut p_buf = Vec::new();
+            let p_moved = least_perm_words_factorized(&fsym, &[0, 1, 2], &layout, &permuted, &mut p_buf).expect("word-level least perm");
+            let p_min_state = layout.decode_state(if p_moved { &p_buf } else { &permuted });
+            assert_eq!(p_min_state, got_min_state, "state {idx}: canonical image must be invariant under S_6 permutation {img:?}");
+        }
+    }
+}

@@ -45,19 +45,26 @@ pub enum SymGroupKind {
 pub struct SymGroup {
     pub kind: SymGroupKind,
     pub keys: Vec<String>,
+    /// Optional 0-ary root-module definition name (e.g., `Proc == 1..N`) whose
+    /// closed constant integer set equals `keys`. Only valid when `kind == SymGroupKind::Int`.
+    pub source_def: Option<String>,
 }
 
 impl SymGroup {
     pub fn model(keys: Vec<String>) -> Self {
-        Self { kind: SymGroupKind::Model, keys }
+        Self { kind: SymGroupKind::Model, keys, source_def: None }
     }
 
     pub fn str(keys: Vec<String>) -> Self {
-        Self { kind: SymGroupKind::Str, keys }
+        Self { kind: SymGroupKind::Str, keys, source_def: None }
     }
 
     pub fn int(keys: Vec<i32>) -> Self {
-        Self { kind: SymGroupKind::Int, keys: keys.into_iter().map(|k| k.to_string()).collect() }
+        Self { kind: SymGroupKind::Int, keys: keys.into_iter().map(|k| k.to_string()).collect(), source_def: None }
+    }
+
+    pub fn int_def(def_name: impl Into<String>, keys: Vec<i32>) -> Self {
+        Self { kind: SymGroupKind::Int, keys: keys.into_iter().map(|k| k.to_string()).collect(), source_def: Some(def_name.into()) }
     }
 }
 

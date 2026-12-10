@@ -319,10 +319,10 @@ pub(in crate::optimize::phase::sym_totality) fn collect_action_branches(
     let seed = ActionBranch { locals: Vec::new(), guards: Vec::new(), updates: vec![None; n] };
     let mut out = Vec::new();
     split_action(checker, next, seed, cur_shapes, &mut out)?;
-    // Every surviving branch must assign every state variable.
-    if out.iter().any(|b| b.updates.iter().any(Option::is_none)) {
-        return None;
-    }
+    // Note: branches leaving some variable `v` unassigned (`None`) are kept so
+    // unaffected variables still converge; every consumer treats `None` on `v`
+    // conservatively as unrecognized, and `check_all_with_spec` still requires
+    // every live branch to bind all variables.
     Some(out)
 }
 
@@ -458,6 +458,33 @@ fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch:
                         return Some(());
                     }
                     _ => {}
+                }
+            } else if !expr_mentions_prime(&args[1]) {
+                // Additional predicate on an already-assigned primed variable `v'`
+                // only restricts the branch's transitions, so retaining the first
+                // assignment over-approximates every feasible transition soundly.
+                if *op == B::Eq {
+                    if let Some(VarUpdate::Expr(first)) = branch.updates[v.idx()].clone() {
+                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, args[1].clone()] }, e.span);
+                        if !push_guard_pol(checker, &mut branch, eq_guard, true) {
+                            return Some(());
+                        }
+                    }
+                }
+                out.push(branch);
+                return Some(());
+            }
+        } else if *op == B::Eq {
+            if let Some(v) = target_var(&args[1], true) {
+                if branch.updates[v.idx()].is_some() && !expr_mentions_prime(&args[0]) {
+                    if let Some(VarUpdate::Expr(first)) = branch.updates[v.idx()].clone() {
+                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, args[0].clone()] }, e.span);
+                        if !push_guard_pol(checker, &mut branch, eq_guard, true) {
+                            return Some(());
+                        }
+                    }
+                    out.push(branch);
+                    return Some(());
                 }
             }
         }

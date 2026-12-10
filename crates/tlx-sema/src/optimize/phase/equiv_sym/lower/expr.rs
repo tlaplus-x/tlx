@@ -1170,14 +1170,16 @@ impl LowerCtx<'_> {
         match &*e.kind {
             ExprKind::Local(id) => self.local_atom_kind(*id) == AtomKind::AtomSet,
             ExprKind::CfgLiteral(v) => match &**v {
-                CfgValue::Set(es) => es.iter().all(|v| self.cfg_value_is_atom(v)),
+                CfgValue::Set(es) => self.try_group_set(v).is_none_or(|(m, _)| m == 0) && es.iter().all(|v| self.cfg_value_is_atom(v)),
                 _ => false,
             },
             ExprKind::SetEnum(es) => es.iter().all(|x| self.is_definitely_atom(x)),
             ExprKind::SetFilter { bound, .. } => self.is_definitely_atom_set(&bound.set),
             ExprKind::SetMap { expr, .. } => self.is_definitely_atom(expr),
             ExprKind::Const(cid) => match self.consts.get(cid) {
-                Some(CfgValue::Set(es)) => es.iter().all(|v| self.cfg_value_is_atom(v)),
+                Some(v @ CfgValue::Set(es)) => {
+                    self.try_group_set(v).is_none_or(|(m, _)| m == 0) && es.iter().all(|v| self.cfg_value_is_atom(v))
+                }
                 _ => false,
             },
             ExprKind::Builtin { op, args } => match (op, args.as_slice()) {

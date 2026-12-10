@@ -12,9 +12,11 @@
 //! unguarded growth, or potential exceeding `MAX_PROGRESS_BOUND`.
 
 pub(super) mod branches;
-mod dag;
+pub(super) mod dag;
 mod phase_counter;
 mod sets;
+
+pub(in crate::optimize::phase::sym_totality) use phase_counter::{infer_scalar_phase_bounds, PhaseIntMap};
 
 use super::shape::*;
 use super::{Shape, TotalityChecker, MAX_I32_U32};

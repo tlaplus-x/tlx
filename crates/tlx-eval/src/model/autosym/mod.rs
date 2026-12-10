@@ -43,13 +43,16 @@ use crate::eval::Ctx;
 use crate::interp::{ConstVal, Interp};
 use shape::Mask;
 
-/// A constant bound to a set of model values.
+/// A constant or 0-ary constant-level definition bound to a scalarset.
 #[derive(Clone, Debug)]
 pub struct Candidate {
-    /// The constant's name.
+    /// The constant or definition's name.
     pub name: String,
     /// Its elements, in TLC's value order.
     pub elems: Vec<Value>,
+    /// Root definition id when discovered from a module-defined 0-ary
+    /// constant integer interval/set (`None` for `.cfg` value bindings).
+    pub def_id: Option<DefId>,
 }
 
 /// What the analysis concluded about a candidate.
@@ -112,20 +115,36 @@ fn location(ip: &Interp, sp: Span) -> String {
 }
 
 /// The elements of `v` if it is a homogeneous set of at least two model values
-/// of the same model-value type, at least two strings, or at least two `i32`
-/// integers (explicit set, never `Value::Interval`).
+/// of the same model-value type, at least two strings, at least two `i32`
+/// integers, or a small `i32` integer interval `lo..hi` (`2..=MAX_KEYS`).
 fn scalarset_elems(v: &Value) -> Option<Vec<Value>> {
-    let Value::Set(es) = v else { return None };
-    if es.len() < 2 {
-        return None;
-    }
-    match &es[0] {
-        Value::ModelValue(first) => {
-            let ty = first.model_value_type();
-            es.iter().all(|e| matches!(e, Value::ModelValue(m) if m.model_value_type() == ty)).then(|| es.to_vec())
+    match v {
+        Value::Interval(lo, hi) => {
+            let lo32 = i32::try_from(*lo).ok()?;
+            let hi32 = i32::try_from(*hi).ok()?;
+            if lo32 > hi32 {
+                return None;
+            }
+            let len = i128::from(hi32) - i128::from(lo32) + 1;
+            if !(2..=product::MAX_KEYS as i128).contains(&len) {
+                return None;
+            }
+            Some((lo32..=hi32).map(|n| Value::Int(i64::from(n))).collect())
         }
-        Value::Str(_) => es.iter().all(|e| matches!(e, Value::Str(_))).then(|| es.to_vec()),
-        Value::Int(_) => es.iter().all(|e| matches!(e, Value::Int(n) if i32::try_from(*n).is_ok())).then(|| es.to_vec()),
+        Value::Set(es) => {
+            if es.len() < 2 {
+                return None;
+            }
+            match &es[0] {
+                Value::ModelValue(first) => {
+                    let ty = first.model_value_type();
+                    es.iter().all(|e| matches!(e, Value::ModelValue(m) if m.model_value_type() == ty)).then(|| es.to_vec())
+                }
+                Value::Str(_) => es.iter().all(|e| matches!(e, Value::Str(_))).then(|| es.to_vec()),
+                Value::Int(_) => es.iter().all(|e| matches!(e, Value::Int(n) if i32::try_from(*n).is_ok())).then(|| es.to_vec()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -146,31 +165,46 @@ pub fn sym_group_from_atoms(keys: &[SymAtom]) -> Option<SymGroup> {
     }) {
         return None;
     }
-    Some(SymGroup { kind, keys: keys.iter().map(|m| m.label()).collect() })
+    Some(SymGroup { kind, keys: keys.iter().map(|m| m.label()).collect(), source_def: None })
 }
 
-/// The value the cfg gives the root constant or definition `name`.
-fn cfg_bound_value(ip: &Arc<Interp>, name: &str) -> Option<Value> {
+/// Like [`sym_group_from_atoms`], attaching `source_def` when `cand` is backed
+/// by a module-defined 0-ary `Int` constant definition.
+pub(super) fn sym_group_from_candidate(ip: &Interp, cand: &Candidate, keys: &[SymAtom]) -> Option<SymGroup> {
+    let mut g = sym_group_from_atoms(keys)?;
+    if g.kind == SymGroupKind::Int {
+        if let Some(d) = cand.def_id {
+            g.source_def = Some(ip.prog.defs[d.idx()].name.to_string());
+        }
+    }
+    Some(g)
+}
+
+/// The value the cfg gives the root constant or definition `name`, together
+/// with the backing root `DefId` when substituted to an integer interval def.
+fn cfg_bound_value(ip: &Arc<Interp>, name: &str) -> Option<(Value, Option<DefId>)> {
     if let Some(c) = ip.prog.consts.iter().position(|c| &*c.name == name && c.arity == 0) {
         return match &ip.consts[c] {
-            Some(ConstVal::Value(v)) => Some(v.clone()),
+            Some(ConstVal::Value(v)) => Some((v.clone(), None)),
             Some(ConstVal::Def(d)) => {
                 let d = ip.redirect_def(*d);
                 if let Some(v) = ip.def_value.get(&d) {
-                    return Some(v.clone());
+                    return Some((v.clone(), None));
                 }
                 if !ip.is_const_def(d) {
                     return None;
                 }
                 let span = ip.prog.defs[d.idx()].span;
                 let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span);
-                ip.eval(&e, &Env::default(), &Ctx::NONE).ok()
+                let v = ip.without_effects(|| ip.eval(&e, &Env::default(), &Ctx::NONE).ok())?;
+                let src_def = matches!(v, Value::Interval(..)).then_some(d);
+                Some((v, src_def))
             }
             _ => None,
         };
     }
     let d = ip.root_def(name)?;
-    ip.def_value.get(&d).cloned()
+    ip.def_value.get(&d).cloned().map(|v| (v, None))
 }
 
 /// The candidates, in the order the cfg binds them.
@@ -184,9 +218,160 @@ pub fn candidates(ip: &Arc<Interp>) -> Vec<Candidate> {
         if out.iter().any(|c| &c.name == name) {
             continue;
         }
-        if let Some(elems) = cfg_bound_value(ip, name).as_ref().and_then(scalarset_elems) {
-            out.push(Candidate { name: name.clone(), elems });
+        if let Some((val, def_id)) = cfg_bound_value(ip, name) {
+            if let Some(elems) = scalarset_elems(&val) {
+                out.push(Candidate { name: name.clone(), elems, def_id });
+            }
         }
+    }
+    out
+}
+
+/// Collect all `DefId`s and `ConstId`s syntactically referenced (transitively)
+/// from `parts`.
+fn collect_referenced_symbols(ip: &Interp, parts: &[Expr]) -> (Vec<DefId>, HashSet<ConstId>) {
+    let mut seen_defs: HashSet<DefId> = HashSet::new();
+    let mut seen_consts: HashSet<ConstId> = HashSet::new();
+    let mut expr_stack: Vec<Expr> = parts.to_vec();
+    let push_def = |d: DefId, seen: &mut HashSet<DefId>, stack: &mut Vec<Expr>| {
+        let d = ip.redirect_def(d);
+        if !seen.insert(d) || ip.def_value.contains_key(&d) {
+            return;
+        }
+        match &ip.prog.defs[d.idx()].kind {
+            DefKind::Op(body) => stack.push(body.clone()),
+            DefKind::Fn { bounds, body } => {
+                for b in bounds {
+                    stack.push(b.set.clone());
+                }
+                stack.push(body.clone());
+            }
+            DefKind::Pending => {}
+        }
+    };
+    while let Some(e) = expr_stack.pop() {
+        match &*e.kind {
+            ExprKind::Apply { op, .. } | ExprKind::OpArg(op) => match op {
+                OpRef::Def(d) => push_def(*d, &mut seen_defs, &mut expr_stack),
+                OpRef::Builtin(b) => {
+                    if let Some(d) = ip.builtin_override(*b) {
+                        push_def(d, &mut seen_defs, &mut expr_stack);
+                    }
+                }
+                OpRef::Const(c) => {
+                    seen_consts.insert(*c);
+                    match &ip.consts[c.idx()] {
+                        Some(ConstVal::Def(d)) | Some(ConstVal::Op(OpRef::Def(d))) => push_def(*d, &mut seen_defs, &mut expr_stack),
+                        _ => {}
+                    }
+                }
+                OpRef::Param(_) => {}
+            },
+            ExprKind::Builtin { op, .. } => {
+                if let Some(d) = ip.builtin_override(*op) {
+                    push_def(d, &mut seen_defs, &mut expr_stack);
+                }
+            }
+            ExprKind::Const(c) => {
+                seen_consts.insert(*c);
+                match &ip.consts[c.idx()] {
+                    Some(ConstVal::Def(d)) | Some(ConstVal::Op(OpRef::Def(d))) => push_def(*d, &mut seen_defs, &mut expr_stack),
+                    _ => {}
+                }
+            }
+            ExprKind::Let { defs, .. } => {
+                for &d in defs {
+                    push_def(d, &mut seen_defs, &mut expr_stack);
+                }
+            }
+            _ => {}
+        }
+        tlx_sema::visit::children(&e, &mut |child| expr_stack.push(child.clone()));
+    }
+    let mut out: Vec<DefId> = seen_defs.into_iter().collect();
+    out.sort_unstable();
+    (out, seen_consts)
+}
+
+/// Whether the body of `d` transitively references any `Int` scalarset candidate
+/// (`DefId`-backed or `.cfg`-bound `ConstId`).
+pub(super) fn def_uses_int_cand(
+    ip: &Interp,
+    d: DefId,
+    int_def_cands: &HashMap<DefId, (shape::Mask, Vec<Value>)>,
+    int_const_cands: &HashSet<ConstId>,
+) -> bool {
+    let roots: Vec<Expr> = match &ip.prog.defs[d.idx()].kind {
+        DefKind::Op(body) => vec![body.clone()],
+        DefKind::Fn { bounds, body } => bounds.iter().map(|b| b.set.clone()).chain(std::iter::once(body.clone())).collect(),
+        DefKind::Pending => return false,
+    };
+    let (defs, consts) = collect_referenced_symbols(ip, &roots);
+    defs.iter().any(|id| int_def_cands.contains_key(id)) || consts.iter().any(|c| int_const_cands.contains(c))
+}
+
+/// All `.cfg` candidates plus module-defined 0-ary `Int` interval/set
+/// definitions referenced by `parts`, skipping exact duplicates and overlapping
+/// integer sets to preserve disjointness across `Int` candidates.
+fn model_candidates(ip: &Arc<Interp>, parts: &[Expr]) -> Vec<Candidate> {
+    let mut out = candidates(ip);
+    let mut seen_names: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
+    let mut used_ints: HashSet<i32> = HashSet::new();
+    for c in &out {
+        for e in &c.elems {
+            if let Value::Int(n) = e {
+                if let Ok(k) = i32::try_from(*n) {
+                    used_ints.insert(k);
+                }
+            }
+        }
+    }
+    let (referenced_defs, _) = collect_referenced_symbols(ip, parts);
+    for d in referenced_defs {
+        if d != ip.redirect_def(d) || ip.def_value.contains_key(&d) || ip.prog.def_is_let(d) {
+            continue;
+        }
+        let def = &ip.prog.defs[d.idx()];
+        if !def.params.is_empty()
+            || def.builtin.is_some()
+            || !matches!(def.kind, DefKind::Op(_))
+            || ip.prog.file(def.span.file).origin != tlx_sema::ModuleOrigin::User
+            || seen_names.contains(def.name.as_ref())
+            || ip.prog.lookup_resolved_root(&def.name) != Some(RootSymbol::Def(d))
+            || !ip.is_const_def(d)
+        {
+            continue;
+        }
+        let call = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, def.span);
+        let Some(val) = ip.without_effects(|| ip.eval(&call, &Env::default(), &Ctx::NONE).ok()) else {
+            continue;
+        };
+        let is_bounded_int_set = match &val {
+            Value::Interval(..) => true,
+            Value::Set(es) => (2..=product::MAX_KEYS).contains(&es.len()) && es.iter().all(|e| matches!(e, Value::Int(_))),
+            _ => false,
+        };
+        if !is_bounded_int_set {
+            continue;
+        }
+        let Some(elems) = scalarset_elems(&val) else { continue };
+        let ints: Vec<i32> = match elems
+            .iter()
+            .map(|e| match e {
+                Value::Int(n) => i32::try_from(*n).ok(),
+                _ => None,
+            })
+            .collect()
+        {
+            Some(ks) => ks,
+            None => continue,
+        };
+        if ints.iter().any(|k| used_ints.contains(k)) {
+            continue;
+        }
+        used_ints.extend(ints);
+        seen_names.insert(def.name.to_string());
+        out.push(Candidate { name: def.name.to_string(), elems, def_id: Some(d) });
     }
     out
 }
@@ -256,7 +441,9 @@ pub(super) fn has_volatile_effects(model: &InterpModel, entries: &[Expr], treat_
         return false;
     }
     let mask_of = |_: SymAtom| 0;
-    let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[]);
+    let empty_defs = HashMap::new();
+    let empty_consts = HashSet::new();
+    let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[], &[], &empty_defs, &empty_consts);
     an.run(entries);
     an.overflow || (treat_level_as_volatile && an.uses_level) || an.effects.iter().any(|e| !matches!(e.what.as_str(), "Print" | "PrintT"))
 }
@@ -267,7 +454,9 @@ pub(super) fn has_volatile_effects(model: &InterpModel, entries: &[Expr], treat_
 pub(super) fn trace_replay_limit(model: &InterpModel) -> Option<&'static str> {
     let impure = |entries: &[Expr]| {
         let mask_of = |_: SymAtom| 0;
-        let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[]);
+        let empty_defs = HashMap::new();
+        let empty_consts = HashSet::new();
+        let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[], &[], &empty_defs, &empty_consts);
         an.run(entries);
         (an.effects.iter().any(|e| e.what != "Trace"), an.overflow)
     };
@@ -306,7 +495,16 @@ pub(super) fn trace_replay_limit(model: &InterpModel) -> Option<&'static str> {
 pub fn analyze(model: &InterpModel) -> Analysis {
     let started = Instant::now();
     let ip = &model.ip;
-    let cands = candidates(ip);
+    let (parts, reify_failed) = if model.has_behavior {
+        let (mut ps, rf) = checked_parts(model);
+        if !rf {
+            ps.extend(model.view.iter().cloned());
+        }
+        (ps, rf)
+    } else {
+        (Vec::new(), false)
+    };
+    let cands = if model.has_behavior && !reify_failed { model_candidates(ip, &parts) } else { candidates(ip) };
     let declared = declared_support(model);
     let declared_factors: Vec<Vec<SymAtom>> =
         model.symmetry_factors().map_or_else(Vec::new, |fs| fs.into_iter().map(<[SymAtom]>::to_vec).collect());
@@ -317,6 +515,9 @@ pub fn analyze(model: &InterpModel) -> Analysis {
     let mut string_mask: Mask = 0;
     let mut int_mask: Mask = 0;
     let mut int_cands: Vec<(Mask, BTreeSet<i32>)> = Vec::new();
+    let mut cfg_int_cands: Vec<(Mask, BTreeSet<i32>)> = Vec::new();
+    let mut int_def_cands: HashMap<DefId, (Mask, Vec<Value>)> = HashMap::new();
+    let mut int_const_cands: HashSet<ConstId> = HashSet::new();
     for (bit, &i) in analyzed.iter().enumerate() {
         let bit_mask: Mask = 1 << bit;
         let mut int_set = BTreeSet::new();
@@ -334,7 +535,29 @@ pub fn analyze(model: &InterpModel) -> Analysis {
             }
         }
         if !int_set.is_empty() {
-            int_cands.push((bit_mask, int_set));
+            int_cands.push((bit_mask, int_set.clone()));
+            if let Some(d) = cands[i].def_id {
+                int_def_cands.insert(d, (bit_mask, cands[i].elems.clone()));
+                if let Some(copies) = ip.prog.resolved_def_copies(d) {
+                    for copy in copies {
+                        if copy != d && copy == ip.redirect_def(copy) && !ip.def_value.contains_key(&copy) {
+                            let call = Expr::new(ExprKind::Apply { op: OpRef::Def(copy), args: Vec::new() }, ip.prog.defs[copy.idx()].span);
+                            if let Some(val) = ip.without_effects(|| ip.eval(&call, &Env::default(), &Ctx::NONE).ok()) {
+                                if scalarset_elems(&val).as_deref() == Some(cands[i].elems.as_slice()) {
+                                    int_def_cands.insert(copy, (bit_mask, cands[i].elems.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                cfg_int_cands.push((bit_mask, int_set));
+                for (cid, c) in ip.prog.consts.iter().enumerate() {
+                    if c.name.as_ref() == cands[i].name {
+                        int_const_cands.insert(ConstId(cid as u32));
+                    }
+                }
+            }
         }
     }
     if check_declared {
@@ -346,17 +569,15 @@ pub fn analyze(model: &InterpModel) -> Analysis {
         }
     }
     let mask_of = |a: SymAtom| masks.get(&a).copied().unwrap_or(0);
-    let mut an = analyze::Analyzer::new(ip, &mask_of, string_mask, int_mask, &int_cands);
+    let mut an = analyze::Analyzer::new(ip, &mask_of, string_mask, int_mask, &int_cands, &cfg_int_cands, &int_def_cands, &int_const_cands);
     if (!analyzed.is_empty() || model.ip.cfg.symmetry.is_some()) && model.has_behavior {
         // The declared `VIEW` shapes the reduced fingerprint, so its own
         // effects and (non-)equivariance are part of the reduction: a view that
         // reads run-time counters or breaks the group makes the orbit quotient
         // unsound and must refuse automatic symmetry.
-        let (mut parts, reify_failed) = checked_parts(model);
         if reify_failed {
             an.overflow = true;
         } else {
-            parts.extend(model.view.iter().cloned());
             an.run(&parts);
         }
     }

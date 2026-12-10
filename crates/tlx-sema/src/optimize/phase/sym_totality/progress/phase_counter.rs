@@ -20,6 +20,10 @@ use crate::{builtins::Builtin as B, hir::*};
 const MAX_PHASE_ROUNDS: usize = 48;
 const WIDEN_PHASE_ROUND: usize = 8;
 
+/// Sound `Init`+`Next`-only inductive mapping `(phase_var, lit) -> [(counter_var, lo, hi)]`
+/// recording per-phase scalar integer bounds.
+pub(in crate::optimize::phase::sym_totality) type PhaseIntMap = BTreeMap<(VarId, LitVal), Vec<(VarId, i32, i32)>>;
+
 /// Infer sound phase-indexed integer bounds for widened scalar or function
 /// counters (`Shape::Int(None)` or `Shape::Func { range: Shape::Int(None) }`).
 pub(super) fn infer_phase_counter_bounds(
@@ -51,7 +55,7 @@ pub(super) fn infer_phase_counter_bounds(
             let Some((p_values, init_lits)) = match_phase_var(&c_dom, &init_shapes[p_var], &cur_shapes[p_var]) else {
                 continue;
             };
-            if let Some((lo, hi)) =
+            if let Some((lo, hi, _)) =
                 solve_phase_counter(checker, c_var, p_var, c_dom.as_ref(), (init_lo, init_hi), &p_values, &init_lits, cur_shapes, branches)
             {
                 out[c_var] =
@@ -60,6 +64,59 @@ pub(super) fn infer_phase_counter_bounds(
             }
         }
     }
+}
+
+/// Infer sound per-phase scalar integer correlations `(p_var = lit => c_var \in [lo, hi])`
+/// from verified `Init` and `Next` shapes alone.
+pub(in crate::optimize::phase::sym_totality) fn infer_scalar_phase_bounds(
+    checker: &TotalityChecker<'_>,
+    init: &Expr,
+    next: &Expr,
+    cur_shapes: &[Shape],
+) -> PhaseIntMap {
+    let mut out = PhaseIntMap::new();
+    let n = checker.program.vars.len();
+    if n < 2 {
+        return out;
+    }
+    let Some(init_shapes) = checker.run_init_fixpoint(init, n) else {
+        return out;
+    };
+    let Some(branches) = super::branches::collect_action_branches(checker, next, cur_shapes) else {
+        return out;
+    };
+    if branches.is_empty() {
+        return out;
+    }
+    for c_var in 0..n {
+        let (Shape::Int(Some((init_lo, init_hi))), Shape::Int(Some((cur_lo, cur_hi)))) = (&init_shapes[c_var], &cur_shapes[c_var]) else {
+            continue;
+        };
+        if cur_lo == cur_hi {
+            continue;
+        }
+        for p_var in 0..n {
+            if p_var == c_var {
+                continue;
+            }
+            let Some((p_values, init_lits)) = match_phase_var(&None, &init_shapes[p_var], &cur_shapes[p_var]) else {
+                continue;
+            };
+            let Some((_, _, per_phase)) =
+                solve_phase_counter(checker, c_var, p_var, None, (*init_lo, *init_hi), &p_values, &init_lits, cur_shapes, &branches)
+            else {
+                continue;
+            };
+            for (lit, rng_opt) in per_phase {
+                if let Some((lo, hi)) = rng_opt {
+                    if lo > *cur_lo || hi < *cur_hi {
+                        out.entry((VarId(p_var as u32), lit)).or_default().push((VarId(c_var as u32), lo, hi));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_init_lits(s: &Shape) -> Option<BTreeSet<LitVal>> {
@@ -104,7 +161,7 @@ fn solve_phase_counter(
     init_lits: &BTreeSet<LitVal>,
     cur_shapes: &[Shape],
     branches: &[ActionBranch],
-) -> Option<(i32, i32)> {
+) -> Option<(i32, i32, BTreeMap<LitVal, Option<(i32, i32)>>)> {
     let thresholds = collect_guard_thresholds(checker, c_var, branches);
     let mut bounds: BTreeMap<LitVal, Option<(i32, i32)>> =
         p_values.iter().map(|lv| (lv.clone(), if init_lits.contains(lv) { Some(init_range) } else { None })).collect();
@@ -133,7 +190,7 @@ fn solve_phase_counter(
                     Some((lo, hi)) => (lo.min(r.0), hi.max(r.1)),
                 });
             }
-            return overall;
+            return overall.map(|(lo, hi)| (lo, hi, bounds));
         }
         bounds = next;
     }
@@ -357,13 +414,16 @@ fn apply_slot_transition(
         Some(rhs) => {
             let mut post = BTreeSet::new();
             let mut may_unch = false;
-            if !collect_dag_rhs_lits(checker, guards, rhs, p_place, allow_at, &mut post, &mut may_unch) {
+            if collect_dag_rhs_lits(checker, guards, rhs, p_place, allow_at, &mut post, &mut may_unch) {
+                if may_unch {
+                    post.extend(pre_phases);
+                }
+                post
+            } else if let Some(affine) = eval_int_phase_rhs(checker, p_place, rhs, &pre_phases, allow_at) {
+                affine
+            } else {
                 return None;
             }
-            if may_unch {
-                post.extend(pre_phases);
-            }
-            post
         }
     };
     for ph in post_phases {
@@ -377,6 +437,40 @@ fn apply_slot_transition(
         });
     }
     Some(())
+}
+
+fn eval_int_phase_rhs(
+    checker: &TotalityChecker<'_>,
+    p_place: &Expr,
+    rhs: &Expr,
+    pre_phases: &BTreeSet<LitVal>,
+    allow_at: bool,
+) -> Option<BTreeSet<LitVal>> {
+    let is_self = |e: &Expr| (allow_at && matches!(&*e.kind, ExprKind::At)) || expr_alpha_eq(e, false, p_place, false);
+    let delta = match &*rhs.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
+            return eval_int_phase_rhs(checker, p_place, &args[0], pre_phases, allow_at);
+        }
+        ExprKind::Builtin { op: B::Plus, args } if args.len() == 2 => {
+            if is_self(&args[0]) {
+                checker.const_exact_i32(&args[1])?
+            } else if is_self(&args[1]) {
+                checker.const_exact_i32(&args[0])?
+            } else {
+                return None;
+            }
+        }
+        ExprKind::Builtin { op: B::Minus, args } if args.len() == 2 && is_self(&args[0]) => {
+            checker.const_exact_i32(&args[1])?.checked_neg()?
+        }
+        _ => return None,
+    };
+    let mut out = BTreeSet::new();
+    for ph in pre_phases {
+        let LitVal::Int(k) = ph else { return None };
+        out.insert(LitVal::Int(k.checked_add(delta)?));
+    }
+    Some(out)
 }
 
 fn narrow_int_from_guards(checker: &TotalityChecker<'_>, place: &Expr, range: (i32, i32), guards: &[Expr]) -> Option<(i32, i32)> {

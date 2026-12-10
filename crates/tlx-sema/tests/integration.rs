@@ -5,6 +5,7 @@ mod call_semantics;
 mod cfg_overrides;
 mod choose_symmetry;
 mod constrained_certificates;
+mod def_scoped_int_symmetry;
 mod equiv_symmetry;
 mod erased_symmetry;
 mod keyed_fd_choose_symmetry;
@@ -29,6 +30,7 @@ fn all_test_files_registered() {
         "cfg_overrides",
         "choose_symmetry",
         "constrained_certificates",
+        "def_scoped_int_symmetry",
         "equiv_symmetry",
         "erased_symmetry",
         "integration",

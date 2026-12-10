@@ -166,6 +166,7 @@ trait PermLayout: Copy {
     fn is_int_key(self) -> bool;
     fn set_elem(self) -> Self;
     fn tuple_elem(self, i: usize, len: usize) -> Self;
+    fn tuple_int_key_range(self) -> Option<Self>;
     fn record_field(self, field: Sym, fields: &[(Sym, Value)]) -> Self;
     fn fcn_ctx(self) -> Self::FcnCtx;
     fn fcn_entry(ctx: Self::FcnCtx, key: &Value) -> (Self, Self);
@@ -201,6 +202,11 @@ impl PermLayout for PlainLayout {
     #[inline]
     fn tuple_elem(self, _i: usize, _len: usize) -> Self {
         self
+    }
+
+    #[inline]
+    fn tuple_int_key_range(self) -> Option<Self> {
+        None
     }
 
     #[inline]
@@ -247,6 +253,11 @@ impl<'a> PermLayout for &'a crate::ScalarsetLayout {
     }
 
     #[inline]
+    fn tuple_int_key_range(self) -> Option<Self> {
+        crate::ScalarsetLayout::tuple_int_key_range(self)
+    }
+
+    #[inline]
     fn record_field(self, field: Sym, fields: &[(Sym, Value)]) -> Self {
         crate::ScalarsetLayout::record_field(self, field, fields)
     }
@@ -275,6 +286,70 @@ impl<'a> PermLayout for &'a crate::ScalarsetLayout {
             }
         }
     }
+}
+
+fn permute_int_key_tuple<L: PermLayout>(es: &[Value], rng_l: L, image: &impl Fn(SymAtom) -> Option<Value>) -> Result<Option<Value>> {
+    if es.is_empty() {
+        return Ok(None);
+    }
+    let n = es.len();
+    let mut keys_changed = false;
+    let mut vals_changed = false;
+    let mut in_range_bij = true;
+    let mut mapped_slots: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut key_vals: Vec<Value> = Vec::with_capacity(n);
+    let mut val_imgs: Vec<Option<Value>> = Vec::with_capacity(n);
+    for (i, e) in es.iter().enumerate() {
+        let orig_k = (i as i64) + 1;
+        let k2 = i32::try_from(orig_k).ok().and_then(|k| image(SymAtom::Int(k)));
+        let k_val = match k2 {
+            Some(kv) => {
+                if kv != Value::Int(orig_k) {
+                    keys_changed = true;
+                }
+                kv
+            }
+            None => Value::Int(orig_k),
+        };
+        let slot = match &k_val {
+            Value::Int(j) if *j >= 1 && (*j as usize) <= n => {
+                let idx = (*j as usize) - 1;
+                if seen[idx] {
+                    in_range_bij = false;
+                    None
+                } else {
+                    seen[idx] = true;
+                    Some(idx)
+                }
+            }
+            _ => {
+                in_range_bij = false;
+                None
+            }
+        };
+        mapped_slots.push(slot);
+        key_vals.push(k_val);
+        let v2 = permute_shared_inner(e, rng_l, image)?;
+        if v2.is_some() {
+            vals_changed = true;
+        }
+        val_imgs.push(v2);
+    }
+    if !keys_changed && !vals_changed {
+        return Ok(None);
+    }
+    if in_range_bij {
+        let mut out: Vec<Option<Value>> = vec![None; n];
+        for ((slot, v2), orig) in mapped_slots.into_iter().zip(val_imgs).zip(es.iter()) {
+            out[slot.expect("in_range_bij")] = Some(v2.unwrap_or_else(|| orig.clone()));
+        }
+        let tuple: Vec<Value> = out.into_iter().map(|v| v.expect("bijection covers 0..n")).collect();
+        return Ok(Some(Value::tuple(tuple)));
+    }
+    let pairs: Vec<(Value, Value)> =
+        key_vals.into_iter().zip(val_imgs).zip(es.iter()).map(|((k, v2), orig)| (k, v2.unwrap_or_else(|| orig.clone()))).collect();
+    Ok(Some(Value::fcn_from_pairs(pairs)?))
 }
 
 fn map_slice_shared<L: PermLayout>(
@@ -324,8 +399,12 @@ fn permute_shared_inner<L: PermLayout>(v: &Value, layout: L, image: &impl Fn(Sym
             map_slice_shared(es, |_| elem_l, image)?.map(Value::set_from).transpose()?
         }
         Value::Tuple(es) => {
-            let len = es.len();
-            map_slice_shared(es, |i| layout.tuple_elem(i, len), image)?.map(Value::tuple)
+            if let Some(rng_l) = layout.tuple_int_key_range() {
+                permute_int_key_tuple(es, rng_l, image)?
+            } else {
+                let len = es.len();
+                map_slice_shared(es, |i| layout.tuple_elem(i, len), image)?.map(Value::tuple)
+            }
         }
         Value::Record(fs) => {
             for (i, (k, x)) in fs.iter().enumerate() {
