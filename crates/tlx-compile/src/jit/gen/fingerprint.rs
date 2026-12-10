@@ -1,4 +1,5 @@
-//! Test-only IR twin of `tlx_fp_words` (tlx_abi.h).
+//! Cranelift IR twin of `tlx_fp_words` (`tlx_abi.h`), used by `emit_slab`
+//! for inline state hashing (`words <= 8`) and cross-checked against C in tests.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlags, Value};
 use cranelift_frontend::FunctionBuilder;

@@ -388,24 +388,53 @@ static inline int tlx_probe_contains(const tlx_probe_ctx *p, uint8_t mode, uint6
   return 0;
 }
 
+static inline void tlx_probe_note_action(tlx_probe_ctx *p, uint32_t action) {
+  if (action != p->last_action) {
+    p->last_action = action;
+    p->saved_pending_filtered = p->pending_filtered;
+    p->saved_emitted_len = p->emitted_count;
+  }
+}
+
 static inline int tlx_emit_state(const tlx_host *h, tlx_ctx *cx,
                                  const uint64_t *s1, uint32_t action,
                                  uint32_t words) {
   tlx_probe_ctx *p = ((const tlx_ctx_hdr *)cx)->probe;
-  if (p != NULL) {
+  if (__builtin_expect(p != NULL && p->slab_cap > 0, 1)) {
     uint8_t mode = p->mode;
+    uint64_t fp = 0;
     if (mode != TLXC_PROBE_NONE) {
-      uint64_t fp = tlxc_fp_words(s1, words);
+      fp = tlxc_fp_words(s1, words);
       uint64_t nfp = fp == 0 ? 1ULL : fp;
       if (tlx_probe_contains(p, mode, nfp)) {
-        if (action != p->last_action) {
-          p->last_action = action;
-          p->saved_pending_filtered = p->pending_filtered;
-          p->saved_emitted_len = p->emitted_count;
-        }
+        tlx_probe_note_action(p, action);
         p->pending_filtered += 1;
         return TLX_OK;
       }
+    }
+    tlx_probe_note_action(p, action);
+    if (__builtin_expect(p->emitted_count >= p->budget_cap && p->saved_emitted_len > 0, 0)) {
+      p->paused_action = action;
+      p->has_paused = 1;
+      return TLX_STOP;
+    }
+    uint64_t slot = p->emitted_count - p->slab_base;
+    if (__builtin_expect(slot < p->slab_cap, 1)) {
+      if (words > 0u) {
+        memcpy(p->out_words + slot * (uint64_t)words, s1, (size_t)words * sizeof(uint64_t));
+      }
+      if (p->out_fps != NULL) {
+        p->out_fps[slot] = fp;
+        p->out_filtered_before[slot] = p->pending_filtered;
+        p->pending_filtered = 0;
+      }
+      if (p->out_actions != NULL) {
+        p->out_actions[slot] = action;
+      }
+      p->emitted_count += 1;
+      return TLX_OK;
+    }
+    if (mode != TLXC_PROBE_NONE) {
       p->candidate_fp = fp;
       p->has_candidate_fp = 1;
     }

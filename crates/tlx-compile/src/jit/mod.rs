@@ -195,6 +195,8 @@ pub(crate) struct Cx<'t> {
     module: JITModule,
     /// Read-only module data containing `(nvars + 1)` byte offsets (`[off_0*8, ..., words*8]`).
     var_offsets: DataId,
+    /// Module-local `tlx_emit_state(h, cx, s1, action) -> i32` helper (`FuncId(0)`).
+    pub(super) emit_state_id: FuncId,
     statics: SharedStatics,
     /// Compiled functions (`Typing::funcs`): declared ids and nativeness.
     fn_ids: Vec<FuncId>,
@@ -282,6 +284,7 @@ pub(crate) fn library_with_cache(
     dd.define(off_bytes.into_boxed_slice());
     dd.set_align(8);
     module.define_data(var_offsets, &dd).map_err(|e| e.to_string())?;
+    let emit_state_id = gen::declare_emit_state(&mut module)?;
     let statics = cache.as_ref().map_or_else(SharedStatics::default, |c| c.statics.clone());
     let regions = regions.filter(|r| !r.table.is_empty()).map(RegionCursor::new);
     let (n_regions, regions_hash) = regions.as_ref().map_or((0, 0), |r| (r.table.len() as u32, r.table.hash()));
@@ -289,6 +292,7 @@ pub(crate) fn library_with_cache(
         ty,
         module,
         var_offsets,
+        emit_state_id,
         statics,
         fn_ids: Vec::new(),
         fn_native: Vec::new(),
@@ -300,6 +304,7 @@ pub(crate) fn library_with_cache(
     let mut ctx = cx.module.make_context();
     let mut code_bytes = 0;
 
+    gen::define_emit_state(&mut cx, &mut ctx, &mut fbc, ty.layout.words, &mut code_bytes)?;
     cx.functions(&mut ctx, &mut fbc, &mut code_bytes)?;
 
     let mut native = NativeSet::default();

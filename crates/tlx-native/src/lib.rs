@@ -4,6 +4,7 @@
 //! crate (`tlx_compile::cgen`).
 
 pub mod build;
+mod callbacks;
 pub mod mixed;
 pub mod native;
 pub mod probe;
