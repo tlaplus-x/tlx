@@ -25,39 +25,55 @@ pub(in crate::optimize::phase) enum ConstSubstTarget {
 }
 
 /// One `.cfg` definition, value, builtin, or parameterized-constant override
-/// actually lowered: the replaced root name, its configured replacement name,
-/// the concrete argument tuple, and the alpha-canonical HIR of the expansion
-/// (cross-checked against an independent re-derivation from `cfg`).
+/// actually lowered: the optional `[Mod]` qualifier, replaced name, configured
+/// replacement name, concrete argument tuple, and alpha-canonical HIR of the
+/// expansion (cross-checked against an independent re-derivation from `cfg`).
 pub(in crate::optimize::phase) struct AppliedOverride {
+    pub(super) module: Option<String>,
     pub(super) name: String,
     pub(super) target: String,
     pub(super) args: Vec<Expr>,
     pub(super) applied: String,
 }
 
+impl AppliedOverride {
+    pub(super) fn display_name(&self) -> String {
+        match &self.module {
+            Some(m) => format!("[{m}]{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+type OverrideOrigin = (Option<String>, String);
+
 /// The `.cfg` definition overrides a certified normalization must apply,
 /// mirroring `bind_cfg` (`tlx-eval/src/interp/cfg.rs`): `F <- G` replaces every
 /// definition SANY represents by `F`'s node (the copies of an `INSTANCE`d
-/// module, but not an `I!F` entry node of its own, docs/compat.md D-23).
+/// module, but not an `I!F` entry node of its own, docs/compat.md D-23), while
+/// module-scoped `F <- [M] G` and `F = [M] val` replace `F` in every context of
+/// module `M` together with its entry definitions (`I!F`).
 ///
 /// Every value is a *terminal* replacement: chains are followed the way
 /// `Interp::redirect_def` follows them, cycles are rejected, and the terminal
 /// definition's arity must equal the replaced definition's, so a call of the
 /// replaced operator can be spliced without changing arity. Returns `None` for
-/// any binding the certified path refuses: module-scoped overrides, unresolved
-/// symbols, arity mismatches, redirect cycles, or impure replacement bodies.
+/// any binding the certified path refuses: unresolved modules/symbols,
+/// parameterized-instance overrides, arity mismatches, conflicting/ambiguous
+/// bindings, redirect cycles, or impure/recursive replacement bodies.
 pub(crate) struct CfgRedirects {
-    /// Root definitions replaced by `F <- G` (all copies SANY shares).
+    /// Definitions replaced by `F <- G` or `F <- [M] G`.
     pub defs: HashMap<DefId, DefId>,
-    /// Builtin operators replaced through the root definition that carries
-    /// them. HIR references to such an operator are `ExprKind::Builtin` /
+    /// Builtin operators replaced through the definition that carries them.
+    /// HIR references to such an operator are `ExprKind::Builtin` /
     /// `OpRef::Builtin` nodes without a definition id, so the replacement has
     /// to be applied by operator as well as by node.
     pub builtins: HashMap<B, (DefId, DefId)>,
-    /// Zero-arity root definitions replaced by a configured literal
-    /// (`Def = value`), keyed by every copy the runtime binds. A zero-arity use
-    /// of such a definition evaluates to the literal, never to its source body.
+    /// Zero-arity definitions replaced by a configured literal (`Def = value`
+    /// or `Def = [M] value`), keyed by every copy/entry the runtime binds.
     pub values: HashMap<DefId, Arc<CfgValue>>,
+    /// Source `(module, name)` `.cfg` binding that owns each overridden `DefId`.
+    origins: HashMap<DefId, OverrideOrigin>,
 }
 
 impl CfgRedirects {
@@ -81,61 +97,101 @@ impl CfgRedirects {
     }
 }
 
-pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRedirects> {
-    use crate::builtins::Effect;
-    let mut raw: HashMap<DefId, DefId> = HashMap::new();
-    let mut builtin_raw: HashMap<B, (DefId, DefId)> = HashMap::new();
-    let mut values: HashMap<DefId, Arc<CfgValue>> = HashMap::new();
+fn record_origin(origins: &mut HashMap<DefId, OverrideOrigin>, d: DefId, origin: &OverrideOrigin) -> Option<()> {
+    match origins.insert(d, origin.clone()) {
+        Some(prev) if prev != *origin => None,
+        _ => Some(()),
+    }
+}
+
+fn collect_subst_redirects(
+    program: &Program,
+    cfg: &Config,
+    raw: &mut HashMap<DefId, DefId>,
+    builtin_raw: &mut HashMap<B, (DefId, DefId)>,
+    origins: &mut HashMap<DefId, OverrideOrigin>,
+) -> Option<()> {
     for b in &cfg.constants {
         let ConstBinding::Subst { name, op, module } = b else { continue };
-        if module.is_some() {
-            return None;
-        }
-        let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
+        let (targets, origin) = match module {
+            Some(m) => (program.lookup_resolved_in_module(m, name)?, (Some(m.clone()), name.clone())),
+            None => {
+                let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
+                (program.resolved_def_copies(lhs)?, (None, name.clone()))
+            }
+        };
         let Some(RootSymbol::Def(target)) = program.lookup_resolved_root(op) else { return None };
-        if let Some(op) = program.defs[lhs.idx()].builtin {
-            if builtin_raw.insert(op, (lhs, target)).is_some() {
+        for d in targets {
+            if program.def_inst_arity(d) != 0 {
                 return None;
             }
-        }
-        for d in program.resolved_def_copies(lhs)? {
+            if let Some(bop) = program.defs[d.idx()].builtin {
+                match builtin_raw.insert(bop, (d, target)) {
+                    Some((_, prev_target)) if prev_target != target => return None,
+                    Some(_) if module.is_none() => return None,
+                    _ => {}
+                }
+            }
             match raw.insert(d, target) {
                 // Two bindings of the same node must agree (`last wins` would
                 // hide the earlier body from this analysis).
                 Some(prev) if prev != target => return None,
                 _ => {}
             }
+            record_origin(origins, d, &origin)?;
         }
     }
-    // `Def = value`: the runtime binds the literal to the OpDefNode every copy
-    // shares (`bind_cfg` -> `bind_value`), so a zero-arity use evaluates to the
-    // literal instead of the source body. A definition bound both ways is
-    // ambiguous (`def_value` and `def_redirect` are separate maps in
-    // `bind_cfg`); the certified path refuses it rather than guess.
+    Some(())
+}
+
+fn collect_value_redirects(
+    program: &Program,
+    cfg: &Config,
+    raw: &HashMap<DefId, DefId>,
+    values: &mut HashMap<DefId, Arc<CfgValue>>,
+    origins: &mut HashMap<DefId, OverrideOrigin>,
+) -> Option<()> {
+    // `Def = value` / `Def = [M] value`: the runtime binds the literal to the
+    // OpDefNode every copy shares (`bind_cfg` -> `bind_value`), so a zero-arity
+    // use evaluates to the literal instead of the source body. A definition
+    // bound both ways is ambiguous (`def_value` and `def_redirect` are separate
+    // maps in `bind_cfg`); the certified path refuses it rather than guess.
     for b in &cfg.constants {
         let ConstBinding::Value { name, value, module } = b else { continue };
-        if module.is_some() {
-            return None;
-        }
-        let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
-        // A standard-module builtin definition (`Nat`, `Int`, `EmptyBag`, ...)
-        // is referenced as `ExprKind::Builtin`, not `Apply{Def}`, so this
-        // lowering could not splice the literal in and would silently certify
-        // the un-overridden builtin. Refuse rather than certify the wrong model.
-        if program.defs[lhs.idx()].builtin.is_some() || !program.defs[lhs.idx()].params.is_empty() {
-            return None;
-        }
+        let (targets, origin) = match module {
+            Some(m) => (program.lookup_resolved_in_module(m, name)?, (Some(m.clone()), name.clone())),
+            None => {
+                let Some(RootSymbol::Def(lhs)) = program.lookup_resolved_root(name) else { continue };
+                (program.resolved_def_copies(lhs)?, (None, name.clone()))
+            }
+        };
         let value = Arc::new(value.clone());
-        for d in program.resolved_def_copies(lhs)? {
-            if raw.contains_key(&d) {
+        for d in targets {
+            // A standard-module builtin definition (`Nat`, `Int`, `EmptyBag`, ...)
+            // is referenced as `ExprKind::Builtin`, not `Apply{Def}`, so this
+            // lowering could not splice the literal in and would silently certify
+            // the un-overridden builtin. Refuse rather than certify the wrong model.
+            if program.defs[d.idx()].builtin.is_some() || program.def_total_arity(d) != 0 || raw.contains_key(&d) {
                 return None;
             }
             match values.insert(d, value.clone()) {
                 Some(prev) if *prev != *value => return None,
                 _ => {}
             }
+            record_origin(origins, d, &origin)?;
         }
     }
+    Some(())
+}
+
+pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRedirects> {
+    use crate::builtins::Effect;
+    let mut raw: HashMap<DefId, DefId> = HashMap::new();
+    let mut builtin_raw: HashMap<B, (DefId, DefId)> = HashMap::new();
+    let mut values: HashMap<DefId, Arc<CfgValue>> = HashMap::new();
+    let mut origins: HashMap<DefId, OverrideOrigin> = HashMap::new();
+    collect_subst_redirects(program, cfg, &mut raw, &mut builtin_raw, &mut origins)?;
+    collect_value_redirects(program, cfg, &raw, &mut values, &mut origins)?;
     let mut out: HashMap<DefId, DefId> = HashMap::with_capacity(raw.len());
     for &lhs in raw.keys() {
         let mut cur = lhs;
@@ -148,7 +204,7 @@ pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRe
             cur = next;
         }
         let terminal = &program.defs[cur.idx()];
-        if terminal.params.len() != program.defs[lhs.idx()].params.len() {
+        if program.def_inst_arity(cur) != 0 || program.def_total_arity(cur) != program.def_total_arity(lhs) {
             return None;
         }
         if let Some(op) = terminal.builtin {
@@ -158,7 +214,7 @@ pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRe
         }
         out.insert(lhs, cur);
     }
-    let resolved = CfgRedirects { defs: out, builtins: builtin_raw, values };
+    let resolved = CfgRedirects { defs: out, builtins: builtin_raw, values, origins };
     let mut budget = MAX_REDIRECT_WORK;
     if !resolved.defs.values().all(|&target| super::sym_totality::def_is_pure(program, cfg, &resolved, target, &mut budget)) {
         return None;
@@ -263,7 +319,7 @@ pub(in crate::optimize::phase) struct CfgOverrideResolver<'a> {
     /// in which case lowering an operator definition fails closed when `cfg` is present.
     redirect: Option<CfgRedirects>,
     expanded_overrides: Vec<AppliedOverride>,
-    override_keys: HashSet<(String, Vec<String>)>,
+    override_keys: HashSet<(Option<String>, String, Vec<String>)>,
 }
 
 impl<'a> CfgOverrideResolver<'a> {
@@ -310,7 +366,8 @@ impl<'a> CfgOverrideResolver<'a> {
     }
 
     /// Lower a zero-arity use of a definition the configuration binds to a
-    /// literal (`Def = value`) to that literal and record the applied override.
+    /// literal (`Def = value` or `Def = [M] value`) to that literal and record
+    /// the applied override.
     pub(in crate::optimize::phase) fn apply_value_def(
         &mut self,
         id: DefId,
@@ -324,9 +381,9 @@ impl<'a> CfgOverrideResolver<'a> {
             return None;
         }
         let leaf = Expr::new(ExprKind::CfgLiteral(value.clone()), self.program.defs[owner.idx()].span);
-        let name = self.program.defs[id.idx()].name.to_string();
+        let (module, name) = self.redirect.as_ref()?.origins.get(&id)?.clone();
         let target = if owner == id { cfg_value_repr(&value) } else { self.program.defs[owner.idx()].name.to_string() };
-        self.record_override(name, target, args, &leaf)?;
+        self.record_override(module, name, target, args, &leaf)?;
         Some(leaf)
     }
 
@@ -370,13 +427,20 @@ impl<'a> CfgOverrideResolver<'a> {
         self.const_stack.extend_from_slice(seen);
     }
 
-    /// Record one applied override use site, deduplicated by the replaced name
-    /// and canonical argument tuple.
-    pub(in crate::optimize::phase) fn record_override(&mut self, name: String, target: String, args: &[Expr], result: &Expr) -> Option<()> {
-        let key = (name.clone(), args.iter().map(|a| canonical_expr_repr(self.program, a)).collect::<Option<Vec<_>>>()?);
+    /// Record one applied override use site, deduplicated by the optional
+    /// `[Mod]` qualifier, replaced name, and canonical argument tuple.
+    pub(in crate::optimize::phase) fn record_override(
+        &mut self,
+        module: Option<String>,
+        name: String,
+        target: String,
+        args: &[Expr],
+        result: &Expr,
+    ) -> Option<()> {
+        let key = (module.clone(), name.clone(), args.iter().map(|a| canonical_expr_repr(self.program, a)).collect::<Option<Vec<_>>>()?);
         if self.override_keys.insert(key) {
             let applied = canonical_expr_repr(self.program, result)?;
-            self.expanded_overrides.push(AppliedOverride { name, target, args: args.to_vec(), applied });
+            self.expanded_overrides.push(AppliedOverride { module, name, target, args: args.to_vec(), applied });
         }
         Some(())
     }
@@ -389,9 +453,9 @@ impl<'a> CfgOverrideResolver<'a> {
         args: &[Expr],
         result: &Expr,
     ) -> Option<()> {
-        let name = self.program.defs[lhs.idx()].name.to_string();
+        let (module, name) = self.redirect.as_ref()?.origins.get(&lhs)?.clone();
         let target_name = self.program.defs[target.idx()].name.to_string();
-        self.record_override(name, target_name, args, result)
+        self.record_override(module, name, target_name, args, result)
     }
 
     /// Record one applied zero-arity `CONSTANT C <- target` canonical expansion.
@@ -408,22 +472,34 @@ impl<'a> CfgOverrideResolver<'a> {
         }
     }
 
-    /// Re-derive a zero-arity `Def = value` binding from the configuration
-    /// alone: the canonical HIR of the configured literal, or `None` when the
-    /// binding is not a value assignment on a zero-arity root definition.
+    /// Re-derive a zero-arity `Def = value` or `Def = [M] value` binding from
+    /// the configuration alone: the canonical HIR of the configured literal, or
+    /// `None` when the binding is not a value assignment on a zero-arity
+    /// non-builtin definition.
     pub(in crate::optimize::phase) fn expand_declared_value_override(
         program: &Program,
         cfg: &Config,
+        module: Option<&str>,
         name: &str,
         args: &[Expr],
     ) -> Option<String> {
         if !args.is_empty() {
             return None;
         }
-        let value = cfg.last_def_value(name)?;
-        let Some(RootSymbol::Def(d)) = program.lookup_resolved_root(name) else { return None };
-        if !program.defs[d.idx()].params.is_empty() {
-            return None;
+        let value = cfg.last_def_value_in(module, name)?;
+        match module {
+            Some(m) => {
+                let ds = program.lookup_resolved_in_module(m, name)?;
+                if ds.iter().any(|&d| program.defs[d.idx()].builtin.is_some() || program.def_total_arity(d) != 0) {
+                    return None;
+                }
+            }
+            None => {
+                let Some(RootSymbol::Def(d)) = program.lookup_resolved_root(name) else { return None };
+                if program.defs[d.idx()].builtin.is_some() || !program.defs[d.idx()].params.is_empty() {
+                    return None;
+                }
+            }
         }
         Some(cfg_value_repr(value))
     }
@@ -433,15 +509,23 @@ impl<'a> CfgOverrideResolver<'a> {
     pub(in crate::optimize::phase) fn expand_declared_override(
         program: &Program,
         cfg: &Config,
+        module: Option<&str>,
         name: &str,
         args: &[Expr],
         apply_fresh_def: impl FnOnce(DefId, &[Expr]) -> Option<Expr>,
     ) -> Option<String> {
-        if let Some(repr) = Self::expand_declared_value_override(program, cfg, name, args) {
+        if let Some(repr) = Self::expand_declared_value_override(program, cfg, module, name, args) {
             return Some(repr);
         }
-        let target = cfg.last_constant_subst(name)?;
+        let target = cfg.last_subst_in(module, name)?;
         let ConstSubstTarget::Def(target) = resolve_override_name(program, target)? else { return None };
+        if let Some(m) = module {
+            let ds = program.lookup_resolved_in_module(m, name)?;
+            let target_arity = program.def_total_arity(target);
+            if ds.iter().any(|&d| program.def_inst_arity(d) != 0 || program.def_total_arity(d) != target_arity) {
+                return None;
+            }
+        }
         let expanded = apply_fresh_def(target, args)?;
         canonical_expr_repr(program, &expanded)
     }
@@ -471,7 +555,7 @@ impl<'a> CfgOverrideResolver<'a> {
         &self,
         cert: OpenCert,
         declare: impl Fn(ConstId) -> Option<String>,
-        declare_override: impl Fn(&str, &[Expr]) -> Option<String>,
+        declare_override: impl Fn(Option<&str>, &str, &[Expr]) -> Option<String>,
     ) -> Option<String> {
         attach_const_subst_obligation(
             self.program,

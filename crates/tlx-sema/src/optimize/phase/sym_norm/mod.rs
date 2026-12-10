@@ -40,6 +40,7 @@ pub(in crate::optimize::phase) use helpers::{
     block_non_target, block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root,
 };
 pub use helpers::{infer_var_domains, proves_var_membership};
+use rec::ActiveRec;
 pub(in crate::optimize::phase) use rec::RecOpKind;
 
 use super::{CfgOverrideResolver, ConstSubstTarget};
@@ -80,6 +81,8 @@ pub struct SymNormalizer<'a> {
     pub(crate) fold_vars: HashMap<LocalId, Option<Expr>>,
     /// Recognized bounded finite `RECURSIVE` operators normalized in `NormMode::Equiv`.
     pub(in crate::optimize::phase) rec_ops: HashMap<DefId, RecOpKind>,
+    /// Active first-order `RECURSIVE` anchors currently being normalized in `NormMode::Equiv`.
+    active_rec: Vec<ActiveRec>,
     /// Validated 0-ary `Int`-scalarset source definitions rewritten to `CfgLiteral` sets.
     int_def_lits: HashMap<DefId, Arc<CfgValue>>,
     /// Cached recursion check for `NormMode::Erasure`.
@@ -155,6 +158,7 @@ impl<'a> SymNormalizer<'a> {
             in_enabled: false,
             fold_vars: HashMap::new(),
             rec_ops: HashMap::new(),
+            active_rec: Vec::new(),
             int_def_lits: HashMap::new(),
             recursive_cache: HashMap::new(),
             opaque_vars_cache: HashMap::new(),
@@ -246,15 +250,15 @@ impl<'a> SymNormalizer<'a> {
         self.overrides.attach_const_subst(
             cert,
             |cid| self.expand_declared_const_subst(cid),
-            |name, args| self.expand_declared_override(name, args),
+            |module, name, args| self.expand_declared_override(module, name, args),
         )
     }
 
     /// Re-derive an applied `.cfg` override from the configuration alone, for
     /// the certificate's binding obligation.
-    fn expand_declared_override(&self, name: &str, args: &[Expr]) -> Option<String> {
+    fn expand_declared_override(&self, module: Option<&str>, name: &str, args: &[Expr]) -> Option<String> {
         let cfg = self.overrides.cfg()?;
-        CfgOverrideResolver::expand_declared_override(self.program, cfg, name, args, |target, args| {
+        CfgOverrideResolver::expand_declared_override(self.program, cfg, module, name, args, |target, args| {
             let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
             fresh.int_def_lits = self.int_def_lits.clone();
             fresh.local = super::next_fresh_local(self.program, args);
@@ -776,7 +780,7 @@ impl<'a> SymNormalizer<'a> {
                     args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>()?;
                 let result = self.apply_def(def_id, args, env, op_env, cur_except, lex_at, span, depth).map(block_non_target)?;
                 let target_name = self.program.defs[def_id.idx()].name.to_string();
-                self.overrides.record_override(name, target_name, &expanded_args, &result)?;
+                self.overrides.record_override(None, name, target_name, &expanded_args, &result)?;
                 Some(result)
             }
             OpRef::Param(p) => match op_env.get(&p)?.clone() {
@@ -952,6 +956,14 @@ impl<'a> SymNormalizer<'a> {
             self.overrides.record_def_override(id, target, &expanded_args, &result)?;
             return Some(result);
         }
+        if self.mode == NormMode::Equiv && !self.active_rec.is_empty() {
+            if self.active_rec.last().is_some_and(|r| r.def_id == id) {
+                return self.expand_active_rec_call(id, args, env, op_env, cur_except, lex_at, span, depth);
+            }
+            if self.active_rec.iter().any(|r| r.def_id == id) {
+                return None;
+            }
+        }
         if matches!(self.mode, NormMode::Choose | NormMode::Equiv | NormMode::Erasure) && args.is_empty() {
             if let Some(val) = self.let_vals.get(&id) {
                 return Some(val.clone());
@@ -995,6 +1007,13 @@ impl<'a> SymNormalizer<'a> {
                     for k in 0..d.params.len() {
                         if let Some(matched) = rec::match_iter_rec_body(id, &d.params, k, body) {
                             return self.expand_iter_rec(id, k, &matched, args, env, op_env, cur_except, lex_at, span, depth);
+                        }
+                    }
+                    if self.is_recursive_def(id) {
+                        match self.try_expand_first_order_rec(id, args, env, op_env, cur_except, lex_at, span, depth) {
+                            Ok(Some(res)) => return Some(res),
+                            Ok(None) => {}
+                            Err(()) => return None,
                         }
                     }
                 }

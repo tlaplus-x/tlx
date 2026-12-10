@@ -787,6 +787,9 @@ impl<'a> TotalityChecker<'a> {
         if let ExprKind::Field { record, field } = &*elem_expr.kind {
             if let Some(cur) = self.read_place(record, in_prime, vars, env) {
                 if let Some(narrowed) = narrow_record_field_eq(&cur, field, &elem, true) {
+                    if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
+                        env.unreachable = true;
+                    }
                     self.write_place(record, in_prime, vars, narrowed, None, env);
                 }
             }
@@ -855,6 +858,9 @@ impl<'a> TotalityChecker<'a> {
                 let mut steps = 2000;
                 let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
                 if let Some(narrowed) = narrow_record_field_eq(&cur, field, &other_s, eq) {
+                    if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
+                        env.unreachable = true;
+                    }
                     self.write_place(record, in_prime, vars, narrowed, None, env);
                 }
             }

@@ -2,7 +2,11 @@
 //! for `TotalityChecker`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use super::super::env::RecArgGuard;
+use super::super::infer::collect_rec_call_args;
+use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
 use crate::{builtins::Builtin as B, hir::*};
@@ -395,9 +399,72 @@ impl<'a> TotalityChecker<'a> {
         in_prime: bool,
         env: &CheckEnv,
         steps: &mut usize,
-    ) -> Option<(u32, Shape, Shape)> {
+    ) -> Option<(u32, Shape, CheckEnv)> {
         let init_shape = self.check_expr(init, allow_prime, in_prime, env, steps)?;
-        let seeds: Vec<Shape> = match &init_shape {
+        if let Some((fuel, ret, x_union)) =
+            self.compute_iter_rec_simulated(&init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
+        {
+            let mut body_env = env.clone();
+            body_env.bind_local(x_var, x_union, None);
+            return Some((fuel, ret, body_env));
+        }
+        self.compute_iter_rec_acyclic_map(init, &init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_acyclic_rec_env(
+        &self,
+        fact: &AcyclicMapFact,
+        map_expr: &Expr,
+        map_range: &Shape,
+        init: &Expr,
+        x_var: LocalId,
+        x_union: &Shape,
+        in_prime: bool,
+        env: &CheckEnv,
+    ) -> (CheckEnv, bool) {
+        let mut body_env = env.clone();
+        let entry_allocated = self.is_acyclic_slot_allocated(map_expr, init, in_prime, env, fact, 0);
+        if !entry_allocated {
+            body_env.bind_local(x_var, x_union.clone(), None);
+            return (body_env, false);
+        }
+        match &fact.mode {
+            AllocMode::Sentinel(sent) => {
+                body_env.bind_local(x_var, x_union.clone(), None);
+                if let Some(alloc_range) = exclude_single_value(map_range, sent) {
+                    let x_local = Expr::new(ExprKind::Local(x_var), init.span);
+                    if let Some(key) = fn_app_place(map_expr, std::slice::from_ref(&x_local), in_prime) {
+                        body_env.fn_app_overrides.insert(key, alloc_range);
+                    } else {
+                        let slot = Expr::new(ExprKind::FnApp { func: map_expr.clone(), args: vec![x_local] }, init.span);
+                        body_env.expr_overrides.push((slot, in_prime, alloc_range));
+                    }
+                    return (body_env, true);
+                }
+                (body_env, false)
+            }
+            AllocMode::PartialDomain => {
+                body_env.bind_local(x_var, x_union.clone(), Some((map_expr.clone(), in_prime)));
+                (body_env, true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_iter_rec_simulated(
+        &self,
+        init_shape: &Shape,
+        x_var: LocalId,
+        cond: &Expr,
+        step: &Expr,
+        base: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, Shape)> {
+        let seeds: Vec<Shape> = match init_shape {
             Shape::Int(Some((lo, hi))) if *lo <= *hi && (*hi as i128 - *lo as i128) <= MAX_ITER_REC_STEPS as i128 => {
                 (*lo..=*hi).map(|v| Shape::Int(Some((v, v)))).collect()
             }
@@ -408,7 +475,7 @@ impl<'a> TotalityChecker<'a> {
         };
         let mut max_fuel = 1u32;
         let mut res_shape = Shape::Bottom;
-        let mut x_union = init_shape;
+        let mut x_union = init_shape.clone();
         for seed in seeds {
             let (fuel, out, seen_x) = self.simulate_iter_rec(seed, x_var, cond, step, base, allow_prime, in_prime, env, steps)?;
             max_fuel = max_fuel.max(fuel);
@@ -416,6 +483,249 @@ impl<'a> TotalityChecker<'a> {
             x_union = join_shape(&x_union, &seen_x);
         }
         Some((max_fuel, res_shape, x_union))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_iter_rec_acyclic_map(
+        &self,
+        init: &Expr,
+        init_shape: &Shape,
+        x_var: LocalId,
+        cond: &Expr,
+        step: &Expr,
+        base: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let (map, fields) = extract_map_pointer_step(step, x_var)?;
+        let fact = self.lookup_acyclic_map(&map, &fields)?.clone();
+        let map_sh = self.check_expr(&map, allow_prime, in_prime, env, steps)?;
+        let (_, map_range, _) = fn_dom_range(&map_sh)?;
+        let mut x_union = init_shape.clone();
+        for _ in 0..4 {
+            let (iter_env, assumes_allocated) = self.prepare_acyclic_rec_env(&fact, &map, &map_range, init, x_var, &x_union, in_prime, env);
+            if !self.check_form(cond, allow_prime, in_prime, &iter_env, steps) {
+                return None;
+            }
+            let mut t_env = iter_env.clone();
+            self.apply_positive_fact(cond, in_prime, &mut t_env);
+            let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
+            if assumes_allocated && !matches!(step_sh, Shape::Bottom) && !shape_leq(&step_sh, &fact.dom_shape) {
+                return None;
+            }
+            if shape_leq(&step_sh, &x_union) {
+                let mut f_env = iter_env.clone();
+                self.apply_negative_fact(cond, in_prime, &mut f_env);
+                if f_env.unreachable {
+                    return None;
+                }
+                let base_sh = self.check_expr(base, allow_prime, in_prime, &f_env, steps)?;
+                if matches!(base_sh, Shape::Bottom)
+                    || (self.has_int_groups() && (shape_contains_top(&x_union) || shape_contains_top(&base_sh)))
+                {
+                    return None;
+                }
+                return Some((fact.max_nodes + 1, base_sh, iter_env));
+            }
+            x_union = join_shape(&x_union, &step_sh);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::optimize::phase::sym_totality) fn compute_let_rec_info(
+        &self,
+        id: DefId,
+        init: &Expr,
+        x_var: LocalId,
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let init_shape = self.check_expr(init, allow_prime, in_prime, env, steps)?;
+        let mut rec_args = Vec::new();
+        collect_rec_call_args(id, body, &mut rec_args);
+        if rec_args.is_empty() {
+            return None;
+        }
+        if let Some((fuel, ret, x_union)) = self.compute_let_rec_simulated(id, &init_shape, x_var, body, allow_prime, in_prime, env, steps)
+        {
+            let mut body_env = env.clone();
+            body_env.bind_local(x_var, x_union, None);
+            return Some((fuel, ret, body_env));
+        }
+        self.compute_let_rec_acyclic_map(id, init, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_let_rec_simulated(
+        &self,
+        id: DefId,
+        init_shape: &Shape,
+        x_var: LocalId,
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, Shape)> {
+        enum SimSeed {
+            Int(i32),
+            Str(Arc<str>),
+        }
+        impl SimSeed {
+            fn shape(&self) -> Shape {
+                match self {
+                    SimSeed::Int(v) => Shape::Int(Some((*v, *v))),
+                    SimSeed::Str(s) => Shape::str_unmoved(BTreeSet::from([s.clone()])),
+                }
+            }
+        }
+        let (mut pending, mut solved_guard) = match init_shape {
+            Shape::Int(Some((lo, hi))) if *lo <= *hi && (*hi as i128 - *lo as i128) <= MAX_ITER_REC_STEPS as i128 => {
+                ((*lo..=*hi).map(SimSeed::Int).collect::<Vec<_>>(), RecArgGuard::ExactInts(BTreeSet::new()))
+            }
+            Shape::Str { groups: 0, unmoved: Some(ss) } if !ss.is_empty() && ss.len() <= MAX_ITER_REC_STEPS as usize => {
+                (ss.iter().cloned().map(SimSeed::Str).collect::<Vec<_>>(), RecArgGuard::ExactStrs(BTreeSet::new()))
+            }
+            _ => return None,
+        };
+        let mut solved_x = Shape::Bottom;
+        let mut solved_ret = Shape::Bottom;
+        for depth in 1..=MAX_ITER_REC_STEPS + 1 {
+            let mut next_pending = Vec::new();
+            let mut round_guard = solved_guard.clone();
+            let mut round_x = solved_x.clone();
+            let mut round_ret = solved_ret.clone();
+            let mut progressed = false;
+            for seed in pending {
+                let seed_sh = seed.shape();
+                let mut local_env = env.clone();
+                local_env.bind_local(x_var, seed_sh.clone(), None);
+                local_env.active_rec = Some((id, solved_guard.clone(), solved_ret.clone()));
+                if let Some(out) = self.check_expr(body, allow_prime, in_prime, &local_env, steps) {
+                    if !matches!(out, Shape::Bottom) {
+                        match (&mut round_guard, &seed) {
+                            (RecArgGuard::ExactInts(set), SimSeed::Int(v)) => {
+                                progressed |= set.insert(*v);
+                            }
+                            (RecArgGuard::ExactStrs(set), SimSeed::Str(s)) => {
+                                progressed |= set.insert(s.clone());
+                            }
+                            _ => unreachable!("seed kind matches solved_guard kind"),
+                        }
+                        round_x = join_shape(&round_x, &seed_sh);
+                        round_ret = join_shape(&round_ret, &out);
+                        continue;
+                    }
+                }
+                next_pending.push(seed);
+            }
+            if !progressed && !next_pending.is_empty() {
+                return None;
+            }
+            solved_guard = round_guard;
+            solved_x = round_x;
+            solved_ret = round_ret;
+            if next_pending.is_empty() {
+                if self.has_int_groups() && (shape_contains_top(&solved_x) || shape_contains_top(&solved_ret)) {
+                    return None;
+                }
+                return Some((depth, solved_ret, solved_x));
+            }
+            pending = next_pending;
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_let_rec_acyclic_map(
+        &self,
+        id: DefId,
+        init: &Expr,
+        init_shape: &Shape,
+        x_var: LocalId,
+        body: &Expr,
+        rec_args: &[Expr],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let mut map_expr: Option<Expr> = None;
+        let mut all_fields: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut saw_direct = false;
+        let mut saw_field = false;
+        for arg in rec_args {
+            let (m, fs) = extract_map_pointer_step(arg, x_var)?;
+            match &map_expr {
+                None => map_expr = Some(m),
+                Some(prev) if expr_alpha_eq(prev, in_prime, &m, in_prime) => {}
+                Some(_) => return None,
+            }
+            if fs.is_empty() {
+                saw_direct = true;
+            } else {
+                saw_field = true;
+                all_fields.extend(fs);
+            }
+        }
+        if saw_direct && saw_field {
+            return None;
+        }
+        let map_expr = map_expr?;
+        let fields_vec: Vec<Arc<str>> = all_fields.into_iter().collect();
+        let fact = self.lookup_acyclic_map(&map_expr, &fields_vec)?.clone();
+        let map_sh = self.check_expr(&map_expr, allow_prime, in_prime, env, steps)?;
+        let (dom_sh, map_range, _) = fn_dom_range(&map_sh)?;
+        let mut candidates = vec![init_shape.clone()];
+        let widened = join_shape(init_shape, &dom_sh);
+        if widened != *init_shape {
+            candidates.push(widened);
+        }
+        for x_union in candidates {
+            if self.has_int_groups() && shape_contains_top(&x_union) {
+                continue;
+            }
+            let (base_env, assumes_allocated) =
+                self.prepare_acyclic_rec_env(&fact, &map_expr, &map_range, init, x_var, &x_union, in_prime, env);
+            // If we assume `x` is allocated, every recursive call argument checked
+            // against `x_union` must stay within `fact.dom_shape` so the inductive
+            // allocation invariant holds at every recursive call.
+            if assumes_allocated && !shape_leq(&x_union, &fact.dom_shape) {
+                continue;
+            }
+            let mut ret = Shape::Bottom;
+            let mut ok = true;
+            // Verify all `fuel = fact.max_nodes + 1` call levels (0..=fact.max_nodes)
+            // so max-depth arithmetic (e.g., traversing `max_nodes` allocated slots
+            // plus one terminal non-domain/sentinel call) cannot overflow or error.
+            for level in 0..=fact.max_nodes {
+                let mut local_env = base_env.clone();
+                local_env.active_rec = Some((id, RecArgGuard::Shape(x_union.clone()), ret.clone()));
+                let Some(out) = self.check_expr(body, allow_prime, in_prime, &local_env, steps) else {
+                    ok = false;
+                    break;
+                };
+                if level == 0 && matches!(out, Shape::Bottom) {
+                    ok = false;
+                    break;
+                }
+                ret = join_shape(&ret, &out);
+                if self.has_int_groups() && shape_contains_top(&ret) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !matches!(ret, Shape::Bottom) {
+                return Some((fact.max_nodes + 1, ret, base_env));
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]

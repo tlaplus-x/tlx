@@ -132,23 +132,48 @@ impl Config {
         }
     }
 
-    /// The last unqualified `name = value` entry, ignoring `<-` substitutions.
+    /// The last `name = value` entry matching `module` (`None` for unqualified,
+    /// `Some(m)` for `name = [m] value`), ignoring `<-` substitutions.
     ///
     /// `bind_cfg` (`tlx-eval/src/interp/cfg.rs`) keeps definition values and
     /// definition substitutions in separate maps, so a definition the
     /// configuration binds both ways is ambiguous; analyses that certify a
     /// `Def = value` binding read the value entry through this method and
     /// refuse configurations that also substitute the same name.
-    pub fn last_def_value(&self, name: &str) -> Option<&CfgValue> {
+    pub fn last_def_value_in(&self, module: Option<&str>, name: &str) -> Option<&CfgValue> {
         let mut found = None;
         for b in &self.constants {
-            if let ConstBinding::Value { name: n, value, module: None } = b {
-                if n == name {
+            if let ConstBinding::Value { name: n, value, module: m } = b {
+                if n == name && m.as_deref() == module {
                     found = Some(value);
                 }
             }
         }
         found
+    }
+
+    /// The last unqualified `name = value` entry, ignoring `<-` substitutions.
+    pub fn last_def_value(&self, name: &str) -> Option<&CfgValue> {
+        self.last_def_value_in(None, name)
+    }
+
+    /// The last `name <- op` substitution matching `module` (`None` for
+    /// unqualified, `Some(m)` for `name <- [m] op`).
+    pub fn last_subst_in(&self, module: Option<&str>, name: &str) -> Option<&str> {
+        match module {
+            None => self.last_constant_subst(name),
+            Some(target_mod) => {
+                let mut found = None;
+                for b in &self.constants {
+                    if let ConstBinding::Subst { name: n, op, module: Some(m) } = b {
+                        if n == name && m == target_mod {
+                            found = Some(op.as_str());
+                        }
+                    }
+                }
+                found
+            }
+        }
     }
 
     /// The effective unqualified `name <- op` substitution (last wins).

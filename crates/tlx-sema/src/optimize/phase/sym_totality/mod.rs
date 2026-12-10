@@ -23,6 +23,7 @@ mod check;
 mod env;
 mod folds;
 mod infer;
+mod map_dag;
 mod narrow;
 mod progress;
 mod shape;
@@ -416,6 +417,8 @@ pub(crate) struct TotalityChecker<'a> {
     bool_tags: infer::BoolTagMap,
     /// Inductive `(phase_var, lit) -> [(counter_var, lo, hi)]` correlations from `Init`+`Next`.
     phase_int_bounds: progress::PhaseIntMap,
+    /// Inductive write-once DAG acyclicity facts for finite-domain map variables.
+    acyclic_maps: Vec<map_dag::AcyclicMapFact>,
 }
 
 /// True if `cfg` contains any definition override (`Def = v`, `Def <- Other`, or module-scoped
@@ -561,20 +564,20 @@ pub(in crate::optimize::phase) fn def_is_pure(
 /// True iff every constant binding in `cfg` is either an unqualified value binding on a
 /// non-override constant, an unqualified zero-arity `CONSTANT C <- target` substitution
 /// targeting a pure, non-`LET` zero-arity root definition or zero-arity constant, or a
-/// pure, non-recursive, arity-preserving definition override (`F <- G`,
+/// pure, non-recursive, arity-preserving definition override (`F <- G`, `F <- [Mod] G`,
 /// `CONSTANT C(...) <- G`) that [`cfg_def_redirects`] resolved.
 ///
-/// A zero-arity definition the configuration assigns a literal (`Def = value`) is
-/// refused here; [`cfg_constants_supported_with_value_defs`] admits it for the
+/// Zero-arity definition literal assignments (`Def = value` and `Def = [Mod] value`) are
+/// refused here; [`cfg_constants_supported_with_value_defs`] admits them for the
 /// certified symmetry families, whose lowering splices the literal in.
 pub fn cfg_constants_supported(program: &Program, cfg: &Config) -> bool {
     cfg_constants_supported_inner(program, cfg, false)
 }
 
-/// [`cfg_constants_supported`] plus zero-arity `Def = value` literal assignments:
-/// the runtime replaces every copy of the definition by the configured value, and
-/// the certified equivariant symmetry lowering splices that value in as a
-/// `CfgLiteral` leaf with one override obligation per applied use site.
+/// [`cfg_constants_supported`] plus zero-arity `Def = value` and `Def = [Mod] value`
+/// literal assignments: the runtime replaces every copy/entry of the definition by the
+/// configured value, and the certified equivariant symmetry lowering splices that value
+/// in as a `CfgLiteral` leaf with one override obligation per applied use site.
 pub fn cfg_constants_supported_with_value_defs(program: &Program, cfg: &Config) -> bool {
     cfg_constants_supported_inner(program, cfg, true)
 }
@@ -586,16 +589,27 @@ fn cfg_constants_supported_inner(program: &Program, cfg: &Config, value_defs: bo
     let mut purity_budget = MAX_SUBST_WORK;
     cfg.constants.iter().all(|b| match b {
         ConstBinding::Value { name, module, .. } => {
-            module.is_none()
-                && match program.lookup_resolved_root(name) {
-                    Some(RootSymbol::Const(cid)) => program.consts[cid.idx()].arity == 0,
-                    Some(RootSymbol::Def(d)) => value_defs && program.defs[d.idx()].params.is_empty() && redirect.values.contains_key(&d),
-                    _ => !any_non_let_def(name),
+            if let Some(m) = module {
+                if !value_defs {
+                    return false;
                 }
+                let Some(ds) = program.lookup_resolved_in_module(m, name) else { return false };
+                return ds.iter().all(|&d| program.def_total_arity(d) == 0 && redirect.values.contains_key(&d));
+            }
+            match program.lookup_resolved_root(name) {
+                Some(RootSymbol::Const(cid)) => program.consts[cid.idx()].arity == 0,
+                Some(RootSymbol::Def(d)) => value_defs && program.defs[d.idx()].params.is_empty() && redirect.values.contains_key(&d),
+                _ => !any_non_let_def(name),
+            }
         }
         ConstBinding::Subst { name, op, module } => {
-            if module.is_some() {
-                return false;
+            if let Some(m) = module {
+                let Some(ds) = program.lookup_resolved_in_module(m, name) else { return false };
+                return ds.iter().all(|&lhs| {
+                    redirect.defs.get(&lhs).is_some_and(|&target| {
+                        program.def_inst_arity(lhs) == 0 && program.def_total_arity(target) == program.def_total_arity(lhs)
+                    })
+                });
             }
             match program.lookup_resolved_root(name) {
                 Some(RootSymbol::Const(cid)) if program.consts[cid.idx()].arity == 0 => {
@@ -826,8 +840,10 @@ impl<'a> TotalityChecker<'a> {
             const_oracle,
             bool_tags: BTreeMap::new(),
             phase_int_bounds: BTreeMap::new(),
+            acyclic_maps: Vec::new(),
         };
         checker.infer_and_store_shapes(init_norm, next_norm);
+        checker.acyclic_maps = map_dag::analyze_acyclic_maps(&checker, init_norm, next_norm);
         checker
     }
 
@@ -899,9 +915,119 @@ impl<'a> TotalityChecker<'a> {
         allow_prime: bool,
         in_prime: bool,
         env: &CheckEnv,
-    ) -> Option<(u32, Shape, Shape)> {
+    ) -> Option<(u32, Shape, CheckEnv)> {
         let mut steps = MAX_STEPS;
         self.compute_iter_rec_info(init, x_var, cond, step, base, allow_prime, in_prime, env, &mut steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn let_rec_info(
+        &self,
+        id: DefId,
+        init: &Expr,
+        x_var: LocalId,
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let mut steps = MAX_STEPS;
+        self.compute_let_rec_info(id, init, x_var, body, allow_prime, in_prime, env, &mut steps)
+    }
+
+    pub(in crate::optimize::phase::sym_totality) fn find_acyclic_map(&self, map: &Expr) -> Option<&map_dag::AcyclicMapFact> {
+        let (var, depth) = map_dag::map_root_of(map)?;
+        self.acyclic_maps.iter().find(|f| f.var == var && f.depth == depth)
+    }
+
+    pub(in crate::optimize::phase::sym_totality) fn lookup_acyclic_map(
+        &self,
+        map: &Expr,
+        fields: &[Arc<str>],
+    ) -> Option<&map_dag::AcyclicMapFact> {
+        let fact = self.find_acyclic_map(map)?;
+        if fields.is_empty() {
+            fact.direct_ptr.then_some(fact)
+        } else {
+            fields.iter().all(|f| fact.fields.contains(f)).then_some(fact)
+        }
+    }
+
+    /// True when `key` is provably allocated in acyclic write-once map `map`:
+    /// - In `Sentinel(sent)` mode: `map[key]` has an inferred shape disjoint from `sent`.
+    /// - In `PartialDomain` mode: `key \in DOMAIN map` via `local_dom`, `proven_in_dom`,
+    ///   or a pointer step from an already-allocated slot of `map`.
+    pub(in crate::optimize::phase::sym_totality) fn is_acyclic_slot_allocated(
+        &self,
+        map: &Expr,
+        key: &Expr,
+        in_prime: bool,
+        env: &CheckEnv,
+        fact: &map_dag::AcyclicMapFact,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match &fact.mode {
+            map_dag::AllocMode::Sentinel(sent) => {
+                let slot = Expr::new(ExprKind::FnApp { func: map.clone(), args: vec![key.clone()] }, key.span);
+                let mut steps = 2000;
+                let sh = self.infer_expr(&slot, in_prime, &self.var_shapes, env, &mut steps);
+                !matches!(sh, Shape::Top) && disjoint_shapes(&sh, sent)
+            }
+            map_dag::AllocMode::PartialDomain => {
+                let direct = match &*key.kind {
+                    ExprKind::Local(l) => env.local_is_in_dom(*l, map, in_prime),
+                    _ => false,
+                } || env
+                    .proven_in_dom
+                    .iter()
+                    .any(|(k, f, fp)| expr_alpha_eq(key, in_prime, k, *fp) && expr_alpha_eq(map, in_prime, f, *fp));
+                direct || self.acyclic_pointer_target_inner(map, key, in_prime, env, depth + 1).is_some()
+            }
+        }
+    }
+
+    /// When `arg` is a pointer read from an already-allocated slot of an acyclic
+    /// write-once map `map` (`map[r].f` with `f \in fact.fields`, or `map[r]`
+    /// for a direct-pointer map) whose value stays within `fact.dom_shape`,
+    /// return the permanent upper-bound shape of `map[arg]` (and prove
+    /// `arg \in DOMAIN map` even in `PartialDomain` mode).
+    pub(super) fn acyclic_pointer_target(&self, map: &Expr, arg: &Expr, in_prime: bool, env: &CheckEnv) -> Option<Shape> {
+        self.acyclic_pointer_target_inner(map, arg, in_prime, env, 0)
+    }
+
+    fn acyclic_pointer_target_inner(&self, map: &Expr, arg: &Expr, in_prime: bool, env: &CheckEnv, depth: usize) -> Option<Shape> {
+        if depth > 8 || self.acyclic_maps.is_empty() {
+            return None;
+        }
+        let fact = self.find_acyclic_map(map)?;
+        let (src_key, target_sh) = match &*arg.kind {
+            ExprKind::Field { record, field } => {
+                let ExprKind::FnApp { func, args } = &*record.kind else { return None };
+                if args.len() != 1 || !expr_alpha_eq(func, in_prime, map, in_prime) || !fact.fields.contains(field) {
+                    return None;
+                }
+                (&args[0], fact.field_target_shapes.get(field)?)
+            }
+            ExprKind::FnApp { func, args } if args.len() == 1 && fact.direct_ptr => {
+                if !expr_alpha_eq(func, in_prime, map, in_prime) {
+                    return None;
+                }
+                (&args[0], fact.direct_target_shape.as_ref()?)
+            }
+            _ => return None,
+        };
+        if !self.is_acyclic_slot_allocated(map, src_key, in_prime, env, fact, depth + 1) {
+            return None;
+        }
+        let mut steps = 2000;
+        let arg_sh = self.infer_expr(arg, in_prime, &self.var_shapes, env, &mut steps);
+        if matches!(arg_sh, Shape::Top) || !shape_leq(&arg_sh, &fact.dom_shape) {
+            return None;
+        }
+        Some(target_sh.clone())
     }
 
     pub(crate) fn set_threshold_counters(&mut self, counters: BTreeSet<VarId>) {

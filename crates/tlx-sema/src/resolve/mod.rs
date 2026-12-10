@@ -1015,9 +1015,9 @@ impl Program {
         self.mod_by_name.contains_key(name)
     }
 
-    /// Definitions that `name` denotes in the scope of module `module`, in every
-    /// context (root or instance) in which that module has been used.
-    pub fn lookup_in_module(&mut self, module: &str, name: &str) -> Vec<DefId> {
+    /// Pure read-only lookup of definitions named `name` across every scope in
+    /// which `module` has been instantiated or loaded.
+    fn lookup_in_module_raw(&self, module: &str, name: &str) -> Vec<DefId> {
         let Some(&m) = self.mod_by_name.get(module) else { return Vec::new() };
         let mut out: Vec<DefId> = self
             .scope_of
@@ -1030,10 +1030,61 @@ impl Program {
             .collect();
         out.sort();
         out.dedup();
+        out
+    }
+
+    /// Pure read-only transitive closure of `ds` with every entry definition
+    /// (`I!Op`, anonymous-`INSTANCE` import) standing for a member of `ds`.
+    fn collect_with_entries(&self, mut ds: Vec<DefId>) -> Vec<DefId> {
+        let mut i = 0;
+        while i < ds.len() {
+            let d = ds[i];
+            let mut es: Vec<DefId> = self.entry_of.iter().filter(|&(_, &t)| t == d).map(|(&e, _)| e).collect();
+            es.sort();
+            for e in es {
+                if !ds.contains(&e) {
+                    ds.push(e);
+                }
+            }
+            i += 1;
+        }
+        ds
+    }
+
+    /// Definitions that `name` denotes in the scope of module `module`, in every
+    /// context (root or instance) in which that module has been used.
+    pub fn lookup_in_module(&mut self, module: &str, name: &str) -> Vec<DefId> {
+        let out = self.lookup_in_module_raw(module, name);
         for &d in &out {
             self.require(d);
         }
         out
+    }
+
+    /// Read-only counterpart of [`Program::lookup_in_module`] composed with
+    /// [`Program::with_entries`]: every definition `name` denotes in `module`
+    /// across all contexts, plus transitively every entry definition standing
+    /// for them (`I!Op` and anonymous-`INSTANCE` imports), matching `bind_cfg`.
+    ///
+    /// Returns `None` if `module` was not loaded or `name` does not denote any
+    /// definition in `module`.
+    pub fn lookup_resolved_in_module(&self, module: &str, name: &str) -> Option<Vec<DefId>> {
+        let ds = self.lookup_in_module_raw(module, name);
+        if ds.is_empty() {
+            return None;
+        }
+        Some(self.collect_with_entries(ds))
+    }
+
+    /// Declared arity of `d` including hidden parameterized-`INSTANCE` parameters
+    /// (`def_inst + def_arity`), exact even for `DefKind::Pending` definitions.
+    pub fn def_total_arity(&self, d: DefId) -> usize {
+        self.def_inst[d.idx()] + self.def_arity(d)
+    }
+
+    /// Number of hidden parameterized-`INSTANCE` parameters prepended to `d`.
+    pub fn def_inst_arity(&self, d: DefId) -> usize {
+        self.def_inst[d.idx()]
     }
 
     /// All definitions with the given (unqualified) name, resolving them.
@@ -1103,21 +1154,13 @@ impl Program {
     }
 
     /// `ds` and, transitively, the entry definitions that stand for them.
-    pub fn with_entries(&mut self, mut ds: Vec<DefId>) -> Vec<DefId> {
-        let mut i = 0;
-        while i < ds.len() {
-            let d = ds[i];
-            let mut es: Vec<DefId> = self.entry_of.iter().filter(|&(_, &t)| t == d).map(|(&e, _)| e).collect();
-            es.sort();
-            for e in es {
-                if !ds.contains(&e) {
-                    self.require(e);
-                    ds.push(e);
-                }
-            }
-            i += 1;
+    pub fn with_entries(&mut self, ds: Vec<DefId>) -> Vec<DefId> {
+        let initial = ds.len();
+        let all = self.collect_with_entries(ds);
+        for &e in &all[initial..] {
+            self.require(e);
         }
-        ds
+        all
     }
 
     /// A definition of its own for `d` as it is entered from outside its

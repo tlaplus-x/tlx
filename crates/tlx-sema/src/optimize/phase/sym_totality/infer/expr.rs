@@ -5,7 +5,20 @@ use std::collections::BTreeMap;
 use super::super::super::sym_norm::{classify_ac_op, is_chooses_first_lambda, AcOpKind, RecOpKind};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker, MAX_I32_U32};
-use crate::{builtins::Builtin as B, hir::*};
+use crate::{builtins::Builtin as B, hir::*, visit};
+
+pub(in crate::optimize::phase::sym_totality) fn collect_rec_call_args(id: DefId, e: &Expr, out: &mut Vec<Expr>) {
+    if let ExprKind::Apply { op: OpRef::Def(d), args } = &*e.kind {
+        if *d == id {
+            if args.len() == 1 {
+                out.push(args[0].clone());
+                collect_rec_call_args(id, &args[0], out);
+            }
+            return;
+        }
+    }
+    visit::children(e, &mut |c| collect_rec_call_args(id, c, out));
+}
 
 impl<'a> TotalityChecker<'a> {
     pub(crate) fn infer_expr_shape(&self, e: &Expr, in_prime: bool, env: &CheckEnv) -> Shape {
@@ -117,13 +130,28 @@ impl<'a> TotalityChecker<'a> {
                 join_shape(&a, &b)
             }
             ExprKind::Case { arms, other } => {
-                let Some(o) = other else { return Shape::Top };
-                let mut acc = self.infer_expr(o, in_prime, vars, env, steps);
-                for (_, body) in arms {
-                    let s = self.infer_expr(body, in_prime, vars, env, steps);
-                    acc = join_shape(&acc, &s);
+                let mut rem_env = env.clone();
+                let mut acc = Shape::Bottom;
+                for (cond, body) in arms {
+                    let mut arm_env = rem_env.clone();
+                    self.apply_fact_with_vars(cond, true, in_prime, vars, &mut arm_env);
+                    if !arm_env.unreachable {
+                        let s = self.infer_expr(body, in_prime, vars, &arm_env, steps);
+                        acc = join_shape(&acc, &s);
+                    }
+                    self.apply_fact_with_vars(cond, false, in_prime, vars, &mut rem_env);
                 }
-                acc
+                match other {
+                    Some(o) => {
+                        if !rem_env.unreachable {
+                            let s = self.infer_expr(o, in_prime, vars, &rem_env, steps);
+                            acc = join_shape(&acc, &s);
+                        }
+                        acc
+                    }
+                    None if !arms.is_empty() && rem_env.unreachable => acc,
+                    None => Shape::Top,
+                }
             }
             ExprKind::FnSet { domain, range } => {
                 let (d, df, dc) = self.infer_set_info(domain, in_prime, vars, env, steps);
@@ -252,9 +280,16 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
-        let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
-        let range = self.infer_expr(body, in_prime, vars, &local_env, steps);
-        if matches!(range, Shape::Bottom | Shape::Top) {
+        let empty_dom = max_dom == Some(0) || doms.iter().any(|d| matches!(d, Shape::Bottom));
+        let dom = if empty_dom {
+            Shape::Bottom
+        } else if doms.len() == 1 {
+            doms.pop().unwrap()
+        } else {
+            Shape::Tuple(doms)
+        };
+        let range = if empty_dom { Shape::Bottom } else { self.infer_expr(body, in_prime, vars, &local_env, steps) };
+        if !empty_dom && matches!(range, Shape::Bottom | Shape::Top) {
             if let Some(sh) = self.try_closed_const_shape(e) {
                 return sh;
             }
@@ -288,7 +323,13 @@ impl<'a> TotalityChecker<'a> {
                 }
             }
         }
-        fn_app_range(&fs)
+        let mut base = fn_app_range(&fs);
+        if args.len() == 1 {
+            if let Some(tsh) = self.acyclic_pointer_target(func, &args[0], in_prime, env) {
+                base = narrow_shape(&base, &tsh);
+            }
+        }
+        base
     }
 
     fn infer_except(
@@ -386,7 +427,8 @@ impl<'a> TotalityChecker<'a> {
                 let ExprKind::Lambda { params, body } = &*args[1].kind else { return Shape::Top };
                 let [x_var] = params.as_slice() else { return Shape::Top };
                 let ExprKind::If { cond, then: step, els: base } = &*body.kind else { return Shape::Top };
-                let mut cur = self.infer_expr(&args[0], in_prime, vars, env, steps);
+                let init_sh = self.infer_expr(&args[0], in_prime, vars, env, steps);
+                let mut cur = init_sh.clone();
                 let mut acc = Shape::Bottom;
                 for _ in 0..16 {
                     if *steps == 0 {
@@ -411,8 +453,75 @@ impl<'a> TotalityChecker<'a> {
                     }
                     cur = next;
                 }
+                // Widening fallback for dynamic acyclic map walks (soundness is still
+                // strictly enforced by `TotalityChecker::compute_iter_rec_info`).
+                let mut widened = init_sh;
+                for _ in 0..4 {
+                    if *steps == 0 {
+                        return Shape::Top;
+                    }
+                    let mut local_env = env.clone();
+                    local_env.bind_local(*x_var, widened.clone(), None);
+                    let mut t_env = local_env.clone();
+                    self.apply_fact_with_vars(cond, true, in_prime, vars, &mut t_env);
+                    let next = if t_env.unreachable { Shape::Bottom } else { self.infer_expr(step, in_prime, vars, &t_env, steps) };
+                    let joined = cap_shape(join_shape(&widened, &next));
+                    if joined == widened {
+                        let mut e_env = local_env;
+                        self.apply_fact_with_vars(cond, false, in_prime, vars, &mut e_env);
+                        if e_env.unreachable {
+                            return acc;
+                        }
+                        let b = self.infer_expr(base, in_prime, vars, &e_env, steps);
+                        return cap_shape(join_shape(&acc, &b));
+                    }
+                    widened = joined;
+                }
                 Shape::Top
             }
+            Some(RecOpKind::LetRec) if args.len() == 2 => {
+                let ExprKind::Lambda { params, body } = &*args[1].kind else { return Shape::Top };
+                let [x_var] = params.as_slice() else { return Shape::Top };
+                let mut x_sh = self.infer_expr(&args[0], in_prime, vars, env, steps);
+                let mut rec_args = Vec::new();
+                collect_rec_call_args(id, body, &mut rec_args);
+                for _ in 0..4 {
+                    if *steps == 0 {
+                        return Shape::Top;
+                    }
+                    let mut local_env = env.clone();
+                    local_env.bind_local(*x_var, x_sh.clone(), None);
+                    let mut next_x = x_sh.clone();
+                    for ra in &rec_args {
+                        let a = self.infer_expr(ra, in_prime, vars, &local_env, steps);
+                        next_x = cap_shape(join_shape(&next_x, &a));
+                    }
+                    if next_x == x_sh {
+                        break;
+                    }
+                    x_sh = next_x;
+                }
+                let mut ret = Shape::Bottom;
+                for _ in 0..4 {
+                    if *steps == 0 {
+                        return Shape::Top;
+                    }
+                    let mut local_env = env.clone();
+                    local_env.bind_local(*x_var, x_sh.clone(), None);
+                    local_env.active_rec = Some((id, super::super::env::RecArgGuard::Shape(x_sh.clone()), ret.clone()));
+                    let out = self.infer_expr(body, in_prime, vars, &local_env, steps);
+                    let next_ret = cap_shape(join_shape(&ret, &out));
+                    if next_ret == ret {
+                        return ret;
+                    }
+                    ret = next_ret;
+                }
+                ret
+            }
+            Some(RecOpKind::LetRec) if args.len() == 1 => match &env.active_rec {
+                Some((rid, _, ret)) if *rid == id => ret.clone(),
+                _ => Shape::Top,
+            },
             _ => Shape::Top,
         }
     }

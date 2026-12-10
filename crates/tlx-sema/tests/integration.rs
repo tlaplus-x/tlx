@@ -17,6 +17,7 @@ mod nested_allocation;
 mod optimization;
 mod phase_projection;
 mod projection;
+mod rec_symmetry;
 mod resolve;
 mod sany;
 mod sequence_projection;
@@ -44,6 +45,7 @@ fn all_test_files_registered() {
         "optimization",
         "phase_projection",
         "projection",
+        "rec_symmetry",
         "resolve",
         "sany",
         "sequence_projection",

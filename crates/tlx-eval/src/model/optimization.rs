@@ -7,7 +7,6 @@ mod erasure_sym;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
-use tlx_front::cfg::ConstBinding;
 use tlx_runtime::ModelError;
 use tlx_sema::hir::*;
 use tlx_value::Value;
@@ -174,24 +173,11 @@ impl InterpModel {
 
     fn cfg_constants_allow(&self, value_defs: bool) -> bool {
         let cfg = &self.ip.cfg;
-        let supported = if value_defs {
+        if value_defs {
             tlx_sema::optimize::cfg_constants_supported_with_value_defs(&self.ip.prog, cfg)
         } else {
             tlx_sema::optimize::cfg_constants_supported(&self.ip.prog, cfg)
-        };
-        supported
-            && cfg.constants.iter().all(|b| match b {
-                ConstBinding::Value { name, module: None, .. } => match self.ip.root_def(name) {
-                    None => true,
-                    // A zero-arity definition replaced by a literal is certified
-                    // by the symmetry families only.
-                    Some(d) => value_defs && self.ip.prog.defs[d.idx()].params.is_empty(),
-                },
-                // Pure definition and parameterized-constant substitutions are
-                // resolved and certified by `cfg_constants_supported`.
-                ConstBinding::Subst { module: None, .. } => true,
-                _ => false,
-            })
+        }
     }
 
     fn init_prop_exprs(&self) -> Vec<Expr> {

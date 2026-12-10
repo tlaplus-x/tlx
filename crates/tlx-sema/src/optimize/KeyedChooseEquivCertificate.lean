@@ -601,7 +601,8 @@ theorem evalExpr_shiftSimple {d : Nat} {sizes : Fin d → Nat} {V A : Type} [Has
   | .localVar i, _ => henv i
   | .fnApp f a, h => by
     simp only [isSimple, Bool.and_eq_true] at h
-    simp only [shiftSimple, evalExpr]
+    change Val.apply (evalExpr ops sE tE env2 (shiftSimple delta f)) (evalExpr ops sE tE env2 (shiftSimple delta a)) =
+      Val.apply (evalExpr ops sE tE env1 f) (evalExpr ops sE tE env1 a)
     rw [evalExpr_shiftSimple ops sE tE env1 env2 delta henv f h.1,
         evalExpr_shiftSimple ops sE tE env1 env2 delta henv a h.2]
 
@@ -2169,7 +2170,10 @@ private theorem eval_mapVar_field {s : m.RState} {env : Env sizes A} {mid : MapI
     evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env
       (.fnApp (applyChainExpr (.var (m.ops.mapVar mid)) kes) (.atom fid)) =
       getField m.sem.ops (s.maps mid k) fid := by
-  simp only [evalExpr, evalExpr_applyChainExpr, m.toEquivState_mapVar, ← hk, buildNestedMap_apply]; rfl
+  change Val.apply (evalExpr m.sem.ops (m.toEquivState s) (m.toEquivState s) env
+    (applyChainExpr (.var (m.ops.mapVar mid)) kes)) (Val.atom (m.sem.ops.atomVal fid)) = _
+  rw [evalExpr_applyChainExpr]
+  simp only [evalExpr, evalExprRec, m.toEquivState_mapVar, ← hk, buildNestedMap_apply]; rfl
 
 private theorem evalMapKeyBindingExpr_eval {s : m.RState} {env : Env sizes A}
     {mid : MapId} {kes : List (Expr d FullVar)} {k : MapKey sizes (m.ops.mapSchema mid).keyGroups}

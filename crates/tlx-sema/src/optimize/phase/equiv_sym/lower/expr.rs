@@ -196,12 +196,40 @@ impl LowerCtx<'_> {
                 self.charge(format!("(Expr.ite {c} {y} {n})"))
             }
             ExprKind::Case { arms, other } => {
-                let o = other.as_ref()?;
-                let mut acc = self.lower_expr_rec(o, allow_prime, in_prime)?;
-                for (cond, body) in arms.iter().rev() {
-                    let c = self.lower_form_rec(cond, allow_prime, in_prime, false)?;
-                    let y = self.lower_expr_rec(body, allow_prime, in_prime)?;
-                    acc = format!("(Expr.ite {c} {y} {acc})");
+                let saved = self.check_env.clone();
+                let mut lowered_arms = Vec::with_capacity(arms.len());
+                for (cond, body) in arms {
+                    let c = self.lower_form_rec(cond, allow_prime, in_prime, false);
+                    let arm_saved = self.check_env.clone();
+                    self.totality.apply_positive_fact(cond, in_prime, &mut self.check_env);
+                    let y = self.lower_expr_rec(body, allow_prime, in_prime);
+                    self.check_env = arm_saved;
+                    self.totality.apply_negative_fact(cond, in_prime, &mut self.check_env);
+                    let (Some(c), Some(y)) = (c, y) else {
+                        self.check_env = saved;
+                        return None;
+                    };
+                    lowered_arms.push((c, y));
+                }
+                let base = match other {
+                    Some(o) => {
+                        let res = self.lower_expr_rec(o, allow_prime, in_prime);
+                        self.check_env = saved;
+                        res?
+                    }
+                    None => {
+                        let exhausted = !arms.is_empty() && self.check_env.is_unreachable();
+                        self.check_env = saved;
+                        if !exhausted {
+                            return None;
+                        }
+                        let (last_c, last_y) = lowered_arms.pop()?;
+                        self.charge(format!("(Expr.ite {last_c} {last_y} {last_y})"))?
+                    }
+                };
+                let mut acc = base;
+                for (c, y) in lowered_arms.into_iter().rev() {
+                    acc = self.charge(format!("(Expr.ite {c} {y} {acc})"))?;
                 }
                 Some(acc)
             }
@@ -256,23 +284,42 @@ impl LowerCtx<'_> {
                     let ExprKind::Lambda { params, body } = &*step_lam.kind else { return None };
                     let [x_var] = params.as_slice() else { return None };
                     let ExprKind::If { cond, then, els } = &*body.kind else { return None };
-                    let (fuel, _, x_union) =
+                    let (fuel, _, body_env) =
                         self.totality.iter_rec_info(init, *x_var, cond, then, els, allow_prime, in_prime, &self.check_env)?;
                     let e_init = self.lower_expr_rec(init, allow_prime, in_prime)?;
+                    let outer_env = std::mem::replace(&mut self.check_env, body_env);
                     self.locals.push(Slot::Local(*x_var, AtomKind::Unknown));
-                    self.check_env.bind_local(*x_var, x_union, None);
                     let e_cond = self.lower_form_rec(cond, allow_prime, in_prime, false);
                     let saved = self.check_env.clone();
                     self.totality.apply_positive_fact(cond, in_prime, &mut self.check_env);
                     let e_step = self.lower_expr_rec(then, allow_prime, in_prime);
-                    self.check_env = saved.clone();
+                    self.check_env = saved;
                     self.totality.apply_negative_fact(cond, in_prime, &mut self.check_env);
                     let e_base = self.lower_expr_rec(els, allow_prime, in_prime);
-                    self.check_env = saved;
+                    self.check_env = outer_env;
                     self.locals.pop();
-                    self.check_env.unbind_local(*x_var);
                     let (e_cond, e_step, e_base) = (e_cond?, e_step?, e_base?);
                     self.charge(format!("(Expr.iterRec {fuel} {e_init} {e_cond} {e_step} {e_base})"))
+                }
+                (Some(RecOpKind::LetRec), [init, step_lam]) => {
+                    let ExprKind::Lambda { params, body } = &*step_lam.kind else { return None };
+                    let [x_var] = params.as_slice() else { return None };
+                    let (fuel, _, body_env) =
+                        self.totality.let_rec_info(*id, init, *x_var, body, allow_prime, in_prime, &self.check_env)?;
+                    let e_init = self.lower_expr_rec(init, allow_prime, in_prime)?;
+                    let prev_rec = self.active_rec.replace(*id);
+                    let outer_env = std::mem::replace(&mut self.check_env, body_env);
+                    self.locals.push(Slot::Local(*x_var, AtomKind::Unknown));
+                    let e_body = self.lower_expr_rec(body, allow_prime, in_prime);
+                    self.locals.pop();
+                    self.check_env = outer_env;
+                    self.active_rec = prev_rec;
+                    let e_body = e_body?;
+                    self.charge(format!("(Expr.letRec {fuel} {e_init} {e_body})"))
+                }
+                (Some(RecOpKind::LetRec), [arg]) if self.active_rec == Some(*id) => {
+                    let e_arg = self.lower_expr_rec(arg, allow_prime, in_prime)?;
+                    self.charge(format!("(Expr.recCall {e_arg})"))
                 }
                 _ => None,
             },

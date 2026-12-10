@@ -1001,7 +1001,10 @@ Inv == \A n \in Nodes : state[n] \in Nat
     assert!(!cfg_constants_supported(&p, &cfg), "arity-changing override must be refused");
     let (p, cfg) =
         load("ArityOverride", arity_tla, "INIT Init\nNEXT Next\nCONSTANTS\n  Nodes = {n1, n2}\n  One <- [Naturals]Two\nINVARIANT Inv\n");
-    assert!(!cfg_constants_supported(&p, &cfg), "module-scoped override must be refused");
+    assert!(
+        !cfg_constants_supported(&p, &cfg),
+        "module-scoped override targeting missing symbol / mismatched arity in [Naturals] must be refused"
+    );
 
     let effect_tla = r#"---- MODULE UnusedEffectSubst ----
 EXTENDS Naturals, TLC

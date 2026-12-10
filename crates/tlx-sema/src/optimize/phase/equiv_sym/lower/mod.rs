@@ -62,6 +62,7 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     pub(in crate::optimize::phase) lowered_consts: Vec<ConstVal>,
     lowered_const_ids: BTreeMap<ConstVal, usize>,
     recheck_choose_key_free: bool,
+    active_rec: Option<DefId>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -153,6 +154,7 @@ impl<'a> LowerCtx<'a> {
             lowered_consts: Vec::new(),
             lowered_const_ids: BTreeMap::new(),
             recheck_choose_key_free: false,
+            active_rec: None,
         }
     }
 
@@ -663,12 +665,40 @@ impl<'a> LowerCtx<'a> {
                 self.charge(format!("(Form.ite {c} {y} {n})"))
             }
             ExprKind::Case { arms, other } => {
-                let o = other.as_ref()?;
-                let mut acc = self.lower_form_rec(o, allow_prime, in_prime, in_action_pos)?;
-                for (cond, body) in arms.iter().rev() {
-                    let c = self.lower_form_rec(cond, allow_prime, in_prime, false)?;
-                    let y = self.lower_form_rec(body, allow_prime, in_prime, in_action_pos)?;
-                    acc = format!("(Form.ite {c} {y} {acc})");
+                let saved = self.check_env.clone();
+                let mut lowered_arms = Vec::with_capacity(arms.len());
+                for (cond, body) in arms {
+                    let c = self.lower_form_rec(cond, allow_prime, in_prime, false);
+                    let arm_saved = self.check_env.clone();
+                    self.totality.apply_positive_fact(cond, in_prime, &mut self.check_env);
+                    let y = self.lower_form_rec(body, allow_prime, in_prime, in_action_pos);
+                    self.check_env = arm_saved;
+                    self.totality.apply_negative_fact(cond, in_prime, &mut self.check_env);
+                    let (Some(c), Some(y)) = (c, y) else {
+                        self.check_env = saved;
+                        return None;
+                    };
+                    lowered_arms.push((c, y));
+                }
+                let base = match other {
+                    Some(o) => {
+                        let res = self.lower_form_rec(o, allow_prime, in_prime, in_action_pos);
+                        self.check_env = saved;
+                        res?
+                    }
+                    None => {
+                        let exhausted = !arms.is_empty() && self.check_env.is_unreachable();
+                        self.check_env = saved;
+                        if !exhausted {
+                            return None;
+                        }
+                        let (last_c, last_y) = lowered_arms.pop()?;
+                        self.charge(format!("(Form.ite {last_c} {last_y} {last_y})"))?
+                    }
+                };
+                let mut acc = base;
+                for (c, y) in lowered_arms.into_iter().rev() {
+                    acc = self.charge(format!("(Form.ite {c} {y} {acc})"))?;
                 }
                 Some(acc)
             }
