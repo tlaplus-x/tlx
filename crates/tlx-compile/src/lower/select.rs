@@ -1226,7 +1226,7 @@ impl Lowerer<'_> {
         let (la, lb) = if self.constructs(a, env) {
             let lb = self.expr(b, env, st);
             match lb.ty {
-                Ty::Enc(sid) if self.preserves_lazy_into(a, env, self.typing.shape(sid), st) => (self.expr_into(a, env, st, sid), lb),
+                Ty::Enc(sid) if self.preserves_lazy_into(a, env, self.typing.shape(sid), st) => (self.operand_into(a, env, st, sid), lb),
                 _ => {
                     // `b` untyped on its own (e.g. a recursive operator whose
                     // result representation is not inferred): into `a`'s.
@@ -1246,7 +1246,7 @@ impl Lowerer<'_> {
             let la = self.expr(a, env, st);
             match la.ty {
                 Ty::Enc(sid) if self.preserves_lazy_into(b, env, self.typing.shape(sid), st) => {
-                    let lb = self.expr_into(b, env, st, sid);
+                    let lb = self.operand_into(b, env, st, sid);
                     (la, lb)
                 }
                 _ => {
@@ -1303,6 +1303,21 @@ impl Lowerer<'_> {
             }
         }
         self.val_op(B::Concat, vec![la, lb])
+    }
+
+    /// An operand of `\o` in the encoding of the other operand's shape
+    /// `sid`, unless it is a constant that shape cannot hold (`<< <<1, 2>> >>`
+    /// before a sequence of 1-tuples): that encoding would fail on every
+    /// evaluation, so the operand keeps its own representation and the
+    /// two are joined below (or concatenated as values).
+    fn operand_into(&mut self, x: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Expr {
+        let mark = self.frame.snapshot();
+        let into = self.expr_into(x, env, st, sid);
+        if !matches!(&*into.kind, ExprKind::Fail(_)) {
+            return into;
+        }
+        self.frame.restore(mark);
+        self.expr(x, env, st)
     }
 
     /// `Append(s, x)`.
