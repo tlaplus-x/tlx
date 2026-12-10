@@ -653,6 +653,9 @@ pub(in crate::optimize::phase::sym_totality) fn lookup_except_path(base: &Shape,
 /// Sound record/function/tuple `EXCEPT` shape update (handles `!["n"]` identically to `!.n`
 /// and widens all record fields on dynamic string indices!).
 pub(in crate::optimize::phase::sym_totality) fn apply_except_shape(base: &Shape, path: &[ExceptKey], val: &Shape) -> Shape {
+    if matches!(base, Shape::Bottom) {
+        return Shape::Bottom;
+    }
     if path.is_empty() {
         return val.clone();
     }

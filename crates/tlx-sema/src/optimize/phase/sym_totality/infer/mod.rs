@@ -5,6 +5,7 @@ mod bool_tag;
 mod expr;
 
 pub(super) use bool_tag::BoolTagMap;
+pub(super) use expr::collect_rec_call_args;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -168,7 +169,7 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn collect_assignments(&self, e: &Expr, primed: bool, vars: &[Shape], env: &CheckEnv, out: &mut [Shape], steps: &mut usize) {
-        if *steps == 0 {
+        if *steps == 0 || env.unreachable {
             return;
         }
         *steps -= 1;

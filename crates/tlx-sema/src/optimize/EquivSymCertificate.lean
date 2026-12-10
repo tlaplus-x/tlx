@@ -3547,6 +3547,25 @@ private theorem evalIterRec_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} 
       exact evalIterRec_rename p c c' hc st st' hst b b' hb n (st cur)
     · exact hb cur
 
+def evalRecLoop {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (step : (Val sizes A → Val sizes A) → Val sizes A → Val sizes A) :
+    Nat → Val sizes A → Val sizes A
+  | 0, _ => Val.err
+  | n + 1, cur => step (evalRecLoop step n) cur
+
+private theorem evalRecLoop_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (p : GroupPerm sizes)
+    (step step' : (Val sizes A → Val sizes A) → Val sizes A → Val sizes A)
+    (hstep : ∀ (f f' : Val sizes A → Val sizes A),
+      (∀ v, f' (renameVal p v) = renameVal p (f v)) →
+      ∀ v, step' f' (renameVal p v) = renameVal p (step f v)) :
+    ∀ (n : Nat) (cur : Val sizes A),
+      evalRecLoop step' n (renameVal p cur) = renameVal p (evalRecLoop step n cur)
+  | 0, _ => rfl
+  | n + 1, cur =>
+      hstep (evalRecLoop step n) (evalRecLoop step' n)
+        (evalRecLoop_rename p step step' hstep n) cur
+
 -- Mutual AST for equivariant expressions, formulas, and set predicates
 mutual
 inductive Expr (d : Nat) (V : Type) where
@@ -3602,6 +3621,8 @@ inductive Expr (d : Nat) (V : Type) where
   | chooseKeyFree (dom : Expr d V) (pred : Form d V)
   | fixSet (bound : Nat) (init step : Expr d V)
   | iterRec (fuel : Nat) (init : Expr d V) (cond : Form d V) (step base : Expr d V)
+  | letRec (fuel : Nat) (init body : Expr d V)
+  | recCall (arg : Expr d V)
 
 inductive Form (d : Nat) (V : Type) where
   | truth (b : Bool)
@@ -4344,217 +4365,237 @@ theorem Val.foldBag_counts_multiplicity {d : Nat} {sizes : Fin d → Nat} {A : T
   rfl
 
 mutual
-def evalExpr {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : Expr d V → Val sizes A
+def evalExprRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : Expr d V → Val sizes A
   | .err => Val.err
   | .atom id => Val.atom (ops.atomVal id)
   | .var v => s v
   | .primeVar v => t v
   | .localVar idx => env idx
   | .groupSet mask => Val.groupSet mask
-  | .seqLit elems => Val.seq (evalExprList ops s t env elems)
-  | .setEnum elems => Val.set (evalExprList ops s t env elems)
-  | .recLit fields => Val.fn (evalRecPairs ops s t env fields)
-  | .colonGt k v => Val.fn [(evalExpr ops s t env k, evalExpr ops s t env v)]
-  | .atAt f g => Val.merge (evalExpr ops s t env f) (evalExpr ops s t env g)
-  | .fnApp f arg => Val.apply (evalExpr ops s t env f) (evalExpr ops s t env arg)
-  | .domain f => Val.domain (evalExpr ops s t env f)
+  | .seqLit elems => Val.seq (evalExprListRec ops s t recFn env elems)
+  | .setEnum elems => Val.set (evalExprListRec ops s t recFn env elems)
+  | .recLit fields => Val.fn (evalRecPairsRec ops s t recFn env fields)
+  | .colonGt k v => Val.fn [(evalExprRec ops s t recFn env k, evalExprRec ops s t recFn env v)]
+  | .atAt f g => Val.merge (evalExprRec ops s t recFn env f) (evalExprRec ops s t recFn env g)
+  | .fnApp f arg => Val.apply (evalExprRec ops s t recFn env f) (evalExprRec ops s t recFn env arg)
+  | .domain f => Val.domain (evalExprRec ops s t recFn env f)
   | .except base key rhs =>
-      let bv := evalExpr ops s t env base
-      let kv := evalExpr ops s t env key
+      let bv := evalExprRec ops s t recFn env base
+      let kv := evalExprRec ops s t recFn env key
       @ite _ (Val.isFn bv) (Classical.propDecidable _)
         (match Val.fnLookup bv kv with
-         | some old => Val.update bv kv (evalExpr ops s t (push env old) rhs)
+         | some old => Val.update bv kv (evalExprRec ops s t recFn (push env old) rhs)
          | none => bv)
         Val.err
   | .fnConstruct dom body =>
-      Val.fnConstruct (evalExpr ops s t env dom) (fun v => evalExpr ops s t (push env v) body)
+      Val.fnConstruct (evalExprRec ops s t recFn env dom) (fun v => evalExprRec ops s t recFn (push env v) body)
   | .setFilter dom pred =>
-      Val.setFilter (evalExpr ops s t env dom) (fun v => evalForm ops s t (push env v) pred)
+      Val.setFilter (evalExprRec ops s t recFn env dom) (fun v => evalFormRec ops s t recFn (push env v) pred)
   | .setMap dom body =>
-      Val.setMap (evalExpr ops s t env dom) (fun v => evalExpr ops s t (push env v) body)
-  | .cup a b => Val.cup (evalExpr ops s t env a) (evalExpr ops s t env b)
-  | .cap a b => Val.cap (evalExpr ops s t env a) (evalExpr ops s t env b)
-  | .setMinus a b => Val.setMinus (evalExpr ops s t env a) (evalExpr ops s t env b)
-  | .union x => Val.union (evalExpr ops s t env x)
-  | .powerset x => Val.powerset (evalExpr ops s t env x)
-  | .cartesian sets => cartSet (evalExprList ops s t env sets)
-  | .fnSet dom ran => Val.fnSet (evalExpr ops s t env dom) (evalExpr ops s t env ran)
-  | .recSet fields => Val.recSet (evalRecSetPairs ops s t env fields)
+      Val.setMap (evalExprRec ops s t recFn env dom) (fun v => evalExprRec ops s t recFn (push env v) body)
+  | .cup a b => Val.cup (evalExprRec ops s t recFn env a) (evalExprRec ops s t recFn env b)
+  | .cap a b => Val.cap (evalExprRec ops s t recFn env a) (evalExprRec ops s t recFn env b)
+  | .setMinus a b => Val.setMinus (evalExprRec ops s t recFn env a) (evalExprRec ops s t recFn env b)
+  | .union x => Val.union (evalExprRec ops s t recFn env x)
+  | .powerset x => Val.powerset (evalExprRec ops s t recFn env x)
+  | .cartesian sets => cartSet (evalExprListRec ops s t recFn env sets)
+  | .fnSet dom ran => Val.fnSet (evalExprRec ops s t recFn env dom) (evalExprRec ops s t recFn env ran)
+  | .recSet fields => Val.recSet (evalRecSetPairsRec ops s t recFn env fields)
   | .card x =>
-      match Val.card (evalExpr ops s t env x) with
+      match Val.card (evalExprRec ops s t recFn env x) with
       | some n => Val.atom (HasNatAtom.natAtom n)
       | none => Val.err
-  | .len x => Val.len (evalExpr ops s t env x)
-  | .head x => Val.head (evalExpr ops s t env x)
-  | .tail x => Val.tail (evalExpr ops s t env x)
-  | .append x elem => Val.append (evalExpr ops s t env x) (evalExpr ops s t env elem)
-  | .concat a b => Val.concat (evalExpr ops s t env a) (evalExpr ops s t env b)
+  | .len x => Val.len (evalExprRec ops s t recFn env x)
+  | .head x => Val.head (evalExprRec ops s t recFn env x)
+  | .tail x => Val.tail (evalExprRec ops s t recFn env x)
+  | .append x elem => Val.append (evalExprRec ops s t recFn env x) (evalExprRec ops s t recFn env elem)
+  | .concat a b => Val.concat (evalExprRec ops s t recFn env a) (evalExprRec ops s t recFn env b)
   | .subseq x lo hi =>
-      Val.subseq ops.intOf (evalExpr ops s t env x) (evalExpr ops s t env lo) (evalExpr ops s t env hi)
+      Val.subseq ops.intOf (evalExprRec ops s t recFn env x) (evalExprRec ops s t recFn env lo) (evalExprRec ops s t recFn env hi)
   | .selectSeq x pred =>
-      Val.selectSeq (evalExpr ops s t env x) (fun v => evalForm ops s t (push env v) pred)
+      Val.selectSeq (evalExprRec ops s t recFn env x) (fun v => evalFormRec ops s t recFn (push env v) pred)
   | .foldSeq right onDomain seq base step =>
-      Val.foldSeq right onDomain (evalExpr ops s t env seq) (evalExpr ops s t env base)
-        (fun x acc => evalExpr ops s t (push (push env acc) x) step)
+      Val.foldSeq right onDomain (evalExprRec ops s t recFn env seq) (evalExprRec ops s t recFn env base)
+        (fun x acc => evalExprRec ops s t recFn (push (push env acc) x) step)
   | .foldSetAC op dom base elem =>
-      Val.foldSetAC ops op (evalExpr ops s t env dom) (evalExpr ops s t env base)
-        (fun v => evalExpr ops s t (push env v) elem)
+      Val.foldSetAC ops op (evalExprRec ops s t recFn env dom) (evalExprRec ops s t recFn env base)
+        (fun v => evalExprRec ops s t recFn (push env v) elem)
   | .copiesIn elem bag =>
-      Val.copiesIn ops (evalExpr ops s t env elem) (evalExpr ops s t env bag)
+      Val.copiesIn ops (evalExprRec ops s t recFn env elem) (evalExprRec ops s t recFn env bag)
   | .bagCup b1 b2 =>
-      Val.bagCup ops (evalExpr ops s t env b1) (evalExpr ops s t env b2)
+      Val.bagCup ops (evalExprRec ops s t recFn env b1) (evalExprRec ops s t recFn env b2)
   | .bagDiff b1 b2 =>
-      Val.bagDiff ops (evalExpr ops s t env b1) (evalExpr ops s t env b2)
+      Val.bagDiff ops (evalExprRec ops s t recFn env b1) (evalExprRec ops s t recFn env b2)
   | .bagUnion x =>
-      Val.bagUnion ops (evalExpr ops s t env x)
+      Val.bagUnion ops (evalExprRec ops s t recFn env x)
   | .bagCard b =>
-      Val.bagCard ops (evalExpr ops s t env b)
+      Val.bagCard ops (evalExprRec ops s t recFn env b)
   | .bagOfAll bag f =>
-      Val.bagOfAll ops (fun v => evalExpr ops s t (push env v) f) (evalExpr ops s t env bag)
+      Val.bagOfAll ops (fun v => evalExprRec ops s t recFn (push env v) f) (evalExprRec ops s t recFn env bag)
   | .foldBag op bag base =>
-      Val.foldBag ops op (evalExpr ops s t env bag) (evalExpr ops s t env base)
+      Val.foldBag ops op (evalExprRec ops s t recFn env bag) (evalExprRec ops s t recFn env base)
   | .ite cond yes no =>
-      @ite _ (evalForm ops s t env cond) (Classical.propDecidable _)
-        (evalExpr ops s t env yes) (evalExpr ops s t env no)
-  | .letBind val body => evalExpr ops s t (push env (evalExpr ops s t env val)) body
+      @ite _ (evalFormRec ops s t recFn env cond) (Classical.propDecidable _)
+        (evalExprRec ops s t recFn env yes) (evalExprRec ops s t recFn env no)
+  | .letBind val body => evalExprRec ops s t recFn (push env (evalExprRec ops s t recFn env val)) body
   | .ofForm f =>
-      Val.atom (ops.boolAtom (@decide (evalForm ops s t env f) (Classical.propDecidable _)))
+      Val.atom (ops.boolAtom (@decide (evalFormRec ops s t recFn env f) (Classical.propDecidable _)))
   | .atomOp id args =>
-      match collectAtoms (evalExprList ops s t env args) with
+      match collectAtoms (evalExprListRec ops s t recFn env args) with
       | some as => Val.atom (ops.atomOp id as)
       | none => Val.err
   | .atomSetOp id args =>
-      match collectAtoms (evalExprList ops s t env args) with
+      match collectAtoms (evalExprListRec ops s t recFn env args) with
       | some as => Val.set ((ops.atomSetOp id as).map Val.atom)
       | none => Val.err
   | .atomSetAgg id x =>
-      let sv := evalExpr ops s t env x
+      let sv := evalExprRec ops s t recFn env x
       @ite _ (Val.allAtoms sv) (Classical.propDecidable _)
         (Val.atom (ops.atomSetAgg id (fun a => Val.mem (Val.atom a) sv))) Val.err
   | .atomChoose dom pred =>
-      let sv := evalExpr ops s t env dom
+      let sv := evalExprRec ops s t recFn env dom
       @ite _ (Val.allAtoms sv) (Classical.propDecidable _)
-        (Val.atom (ops.chooseAtom (fun a => Val.mem (Val.atom a) sv ∧ evalForm ops s t (push env (Val.atom a)) pred)))
+        (Val.atom (ops.chooseAtom (fun a => Val.mem (Val.atom a) sv ∧ evalFormRec ops s t recFn (push env (Val.atom a)) pred)))
         Val.err
   | .chooseKeyFree dom pred =>
-      let sv := evalExpr ops s t env dom
+      let sv := evalExprRec ops s t recFn env dom
       @ite _ (Val.allKeyFree sv) (Classical.propDecidable _)
         (liftKeyFree (ops.chooseKeyFree (fun r =>
-          Val.mem (liftKeyFree r) sv ∧ evalForm ops s t (push env (liftKeyFree r)) pred)))
+          Val.mem (liftKeyFree r) sv ∧ evalFormRec ops s t recFn (push env (liftKeyFree r)) pred)))
         Val.err
   | .fixSet bound init step =>
-      evalFixSet (fun v => evalExpr ops s t (push env v) step) bound (evalExpr ops s t env init)
+      evalFixSet (fun v => evalExprRec ops s t recFn (push env v) step) bound (evalExprRec ops s t recFn env init)
   | .iterRec fuel init cond step base =>
       evalIterRec
-        (fun v => evalForm ops s t (push env v) cond)
-        (fun v => evalExpr ops s t (push env v) step)
-        (fun v => evalExpr ops s t (push env v) base)
-        fuel (evalExpr ops s t env init)
+        (fun v => evalFormRec ops s t recFn (push env v) cond)
+        (fun v => evalExprRec ops s t recFn (push env v) step)
+        (fun v => evalExprRec ops s t recFn (push env v) base)
+        fuel (evalExprRec ops s t recFn env init)
+  | .letRec fuel init body =>
+      evalRecLoop
+        (fun f v => evalExprRec ops s t f (push env v) body)
+        fuel (evalExprRec ops s t recFn env init)
+  | .recCall arg =>
+      recFn (evalExprRec ops s t recFn env arg)
 
-def evalExprList {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : List (Expr d V) → List (Val sizes A)
+def evalExprListRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : List (Expr d V) → List (Val sizes A)
   | [] => []
-  | e :: es => evalExpr ops s t env e :: evalExprList ops s t env es
+  | e :: es => evalExprRec ops s t recFn env e :: evalExprListRec ops s t recFn env es
 
-def evalRecPairs {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : List (Nat × Expr d V) → List (Val sizes A × Val sizes A)
+def evalRecPairsRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : List (Nat × Expr d V) → List (Val sizes A × Val sizes A)
   | [] => []
-  | (f, e) :: rest => (Val.atom (ops.atomVal f), evalExpr ops s t env e) :: evalRecPairs ops s t env rest
+  | (f, e) :: rest => (Val.atom (ops.atomVal f), evalExprRec ops s t recFn env e) :: evalRecPairsRec ops s t recFn env rest
 
-def evalRecSetPairs {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : List (Nat × Expr d V) → List (A × Val sizes A)
+def evalRecSetPairsRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : List (Nat × Expr d V) → List (A × Val sizes A)
   | [] => []
-  | (f, e) :: rest => (ops.atomVal f, evalExpr ops s t env e) :: evalRecSetPairs ops s t env rest
+  | (f, e) :: rest => (ops.atomVal f, evalExprRec ops s t recFn env e) :: evalRecSetPairsRec ops s t recFn env rest
 
-def evalForm {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : Form d V → Prop
+def evalFormRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : Form d V → Prop
   | .truth b => b = true
   | .ofExpr e =>
-      match Val.asAtom (evalExpr ops s t env e) with
+      match Val.asAtom (evalExprRec ops s t recFn env e) with
       | some a => ops.isTrue a
       | none => False
-  | .eq a b => evalExpr ops s t env a = evalExpr ops s t env b
-  | .mem elem set => evalSetPred ops s t env set (evalExpr ops s t env elem)
+  | .eq a b => evalExprRec ops s t recFn env a = evalExprRec ops s t recFn env b
+  | .mem elem set => evalSetPredRec ops s t recFn env set (evalExprRec ops s t recFn env elem)
   | .subsetEq sub sup =>
-      let sv := evalExpr ops s t env sub
-      Val.isSet sv ∧ ∀ v, Val.mem v sv → evalSetPred ops s t env sup v
-  | .isFiniteSet e => Val.isFinite (evalExpr ops s t env e)
-  | .isABag b => Val.isABag ops (evalExpr ops s t env b)
-  | .bagIn elem bag => Val.bagIn ops (evalExpr ops s t env elem) (evalExpr ops s t env bag)
-  | .sqSubseteq b1 b2 => Val.sqSubseteq ops (evalExpr ops s t env b1) (evalExpr ops s t env b2)
-  | .conj a b => evalForm ops s t env a ∧ evalForm ops s t env b
-  | .disj a b => evalForm ops s t env a ∨ evalForm ops s t env b
-  | .neg a => ¬ evalForm ops s t env a
-  | .impl a b => evalForm ops s t env a → evalForm ops s t env b
-  | .iff a b => evalForm ops s t env a ↔ evalForm ops s t env b
+      let sv := evalExprRec ops s t recFn env sub
+      Val.isSet sv ∧ ∀ v, Val.mem v sv → evalSetPredRec ops s t recFn env sup v
+  | .isFiniteSet e => Val.isFinite (evalExprRec ops s t recFn env e)
+  | .isABag b => Val.isABag ops (evalExprRec ops s t recFn env b)
+  | .bagIn elem bag => Val.bagIn ops (evalExprRec ops s t recFn env elem) (evalExprRec ops s t recFn env bag)
+  | .sqSubseteq b1 b2 => Val.sqSubseteq ops (evalExprRec ops s t recFn env b1) (evalExprRec ops s t recFn env b2)
+  | .conj a b => evalFormRec ops s t recFn env a ∧ evalFormRec ops s t recFn env b
+  | .disj a b => evalFormRec ops s t recFn env a ∨ evalFormRec ops s t recFn env b
+  | .neg a => ¬ evalFormRec ops s t recFn env a
+  | .impl a b => evalFormRec ops s t recFn env a → evalFormRec ops s t recFn env b
+  | .iff a b => evalFormRec ops s t recFn env a ↔ evalFormRec ops s t recFn env b
   | .ite cond yes no =>
-      (evalForm ops s t env cond ∧ evalForm ops s t env yes) ∨
-      (¬ evalForm ops s t env cond ∧ evalForm ops s t env no)
-  | .letBind val body => evalForm ops s t (push env (evalExpr ops s t env val)) body
-  | .all dom body => ∀ v : Val sizes A, evalSetPred ops s t env dom v → evalForm ops s t (push env v) body
-  | .some dom body => ∃ v : Val sizes A, evalSetPred ops s t env dom v ∧ evalForm ops s t (push env v) body
+      (evalFormRec ops s t recFn env cond ∧ evalFormRec ops s t recFn env yes) ∨
+      (¬ evalFormRec ops s t recFn env cond ∧ evalFormRec ops s t recFn env no)
+  | .letBind val body => evalFormRec ops s t recFn (push env (evalExprRec ops s t recFn env val)) body
+  | .all dom body => ∀ v : Val sizes A, evalSetPredRec ops s t recFn env dom v → evalFormRec ops s t recFn (push env v) body
+  | .some dom body => ∃ v : Val sizes A, evalSetPredRec ops s t recFn env dom v ∧ evalFormRec ops s t recFn (push env v) body
   | .atomRel id args =>
-      match collectAtoms (evalExprList ops s t env args) with
+      match collectAtoms (evalExprListRec ops s t recFn env args) with
       | some as => ops.atomRel id as
       | none => False
 
-def evalSetPred {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : SetPred d V → Val sizes A → Prop
-  | .expr e, v => Val.mem v (evalExpr ops s t env e)
+def evalSetPredRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : SetPred d V → Val sizes A → Prop
+  | .expr e, v => Val.mem v (evalExprRec ops s t recFn env e)
   | .atomPred id, v =>
       match Val.asAtom v with
       | some a => ops.atomPred id a
       | none => False
   | .group mask, v => Val.mem v (Val.groupSet mask)
-  | .enum elems, v => v ∈ evalExprList ops s t env elems
-  | .cup a b, v => evalSetPred ops s t env a v ∨ evalSetPred ops s t env b v
-  | .cap a b, v => evalSetPred ops s t env a v ∧ evalSetPred ops s t env b v
-  | .diff a b, v => evalSetPred ops s t env a v ∧ ¬ evalSetPred ops s t env b v
-  | .subset p, v => Val.isSet v ∧ ∀ x, Val.mem x v → evalSetPred ops s t env p x
+  | .enum elems, v => v ∈ evalExprListRec ops s t recFn env elems
+  | .cup a b, v => evalSetPredRec ops s t recFn env a v ∨ evalSetPredRec ops s t recFn env b v
+  | .cap a b, v => evalSetPredRec ops s t recFn env a v ∧ evalSetPredRec ops s t recFn env b v
+  | .diff a b, v => evalSetPredRec ops s t recFn env a v ∧ ¬ evalSetPredRec ops s t recFn env b v
+  | .subset p, v => Val.isSet v ∧ ∀ x, Val.mem x v → evalSetPredRec ops s t recFn env p x
   | .seq p, v =>
       match Val.seqElems v with
-      | some xs => ∀ x ∈ xs, evalSetPred ops s t env p x
+      | some xs => ∀ x ∈ xs, evalSetPredRec ops s t recFn env p x
       | none => False
   | .times ps, v =>
       match Val.seqElems v with
-      | some xs => evalSetPredList ops s t env ps xs
+      | some xs => evalSetPredListRec ops s t recFn env ps xs
       | none => False
   | .fnSet dom ran, v =>
       Val.isSingleValuedFn v ∧
-      (∀ k, (∃ w, Val.mapsTo v k w) ↔ evalSetPred ops s t env dom k) ∧
-      (∀ k w, Val.mapsTo v k w → evalSetPred ops s t env ran w)
+      (∀ k, (∃ w, Val.mapsTo v k w) ↔ evalSetPredRec ops s t recFn env dom k) ∧
+      (∀ k w, Val.mapsTo v k w → evalSetPredRec ops s t recFn env ran w)
   | .recSet fields, v =>
       Val.isSingleValuedFn v ∧
       (∀ k w, Val.mapsTo v k w → ∃ f ∈ fields, k = Val.atom (ops.atomVal f.1)) ∧
-      evalRecSetPreds ops s t env fields v
-  | .filter dom pred, v => evalSetPred ops s t env dom v ∧ evalForm ops s t (push env v) pred
+      evalRecSetPredsRec ops s t recFn env fields v
+  | .filter dom pred, v => evalSetPredRec ops s t recFn env dom v ∧ evalFormRec ops s t recFn (push env v) pred
 
-def evalSetPredList {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : List (SetPred d V) → List (Val sizes A) → Prop
+def evalSetPredListRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : List (SetPred d V) → List (Val sizes A) → Prop
   | [], [] => True
-  | p :: ps, x :: xs => evalSetPred ops s t env p x ∧ evalSetPredList ops s t env ps xs
+  | p :: ps, x :: xs => evalSetPredRec ops s t recFn env p x ∧ evalSetPredListRec ops s t recFn env ps xs
   | _, _ => False
 
-def evalRecSetPreds {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
-    (s t : State V sizes A) (env : Env sizes A) : List (Nat × SetPred d V) → Val sizes A → Prop
+def evalRecSetPredsRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (env : Env sizes A) : List (Nat × SetPred d V) → Val sizes A → Prop
   | [], _ => True
   | (f, sp) :: rest, v =>
       (∃ w, Val.mapsTo v (Val.atom (ops.atomVal f)) w) ∧
-      (∀ w, Val.mapsTo v (Val.atom (ops.atomVal f)) w → evalSetPred ops s t env sp w) ∧
-      evalRecSetPreds ops s t env rest v
+      (∀ w, Val.mapsTo v (Val.atom (ops.atomVal f)) w → evalSetPredRec ops s t recFn env sp w) ∧
+      evalRecSetPredsRec ops s t recFn env rest v
 end
+
+def evalExpr {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (env : Env sizes A) (e : Expr d V) : Val sizes A :=
+  evalExprRec ops s t (fun _ => Val.err) env e
+
+def evalForm {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (env : Env sizes A) (f : Form d V) : Prop :=
+  evalFormRec ops s t (fun _ => Val.err) env f
+
+def evalSetPred {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)
+    (s t : State V sizes A) (env : Env sizes A) (sp : SetPred d V) (v : Val sizes A) : Prop :=
+  evalSetPredRec ops s t (fun _ => Val.err) env sp v
 
 private theorem congrArg₂ {α β γ : Sort _} (f : α → β → γ) {a₁ a₂ : α} {b₁ b₂ : β}
     (ha : a₁ = a₂) (hb : b₁ = b₂) : f a₁ b₁ = f a₂ b₂ :=
   ha ▸ hb ▸ rfl
 
 mutual
-theorem evalExpr_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalExprRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ e : Expr d V,
-      evalExpr ops (renameState p s) (renameState p t) (renameEnv p env) e =
-        renameVal p (evalExpr ops s t env e)
+      evalExprRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) e =
+        renameVal p (evalExprRec ops s t recFn env e)
   | .err => rfl
   | .atom _ => rfl
   | .var _ => rfl
@@ -4562,373 +4603,393 @@ theorem evalExpr_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [Has
   | .localVar _ => rfl
   | .groupSet mask => (Val.groupSet_rename p mask).symm
   | .seqLit elems =>
-    (congrArg Val.seq (evalExprList_equivariant p ops s t env elems)).trans (Val.rename_seq p _).symm
+    (congrArg Val.seq (evalExprListRec_equivariant p ops s t recFn recFn' hrec env elems)).trans (Val.rename_seq p _).symm
   | .setEnum elems =>
-    (congrArg Val.set (evalExprList_equivariant p ops s t env elems)).trans (Val.rename_set p _).symm
+    (congrArg Val.set (evalExprListRec_equivariant p ops s t recFn recFn' hrec env elems)).trans (Val.rename_set p _).symm
   | .recLit fields =>
-    (congrArg Val.fn (evalRecPairs_equivariant p ops s t env fields)).trans (Val.rename_fn p _).symm
+    (congrArg Val.fn (evalRecPairsRec_equivariant p ops s t recFn recFn' hrec env fields)).trans (Val.rename_fn p _).symm
   | .colonGt k v =>
     (congrArg₂ (fun a b => Val.fn [(a, b)])
-      (evalExpr_equivariant p ops s t env k) (evalExpr_equivariant p ops s t env v)).trans
-      (Val.rename_fn p [(evalExpr ops s t env k, evalExpr ops s t env v)]).symm
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env k) (evalExprRec_equivariant p ops s t recFn recFn' hrec env v)).trans
+      (Val.rename_fn p [(evalExprRec ops s t recFn env k, evalExprRec ops s t recFn env v)]).symm
   | .atAt f g =>
-    (congrArg₂ Val.merge (evalExpr_equivariant p ops s t env f) (evalExpr_equivariant p ops s t env g)).trans
+    (congrArg₂ Val.merge (evalExprRec_equivariant p ops s t recFn recFn' hrec env f) (evalExprRec_equivariant p ops s t recFn recFn' hrec env g)).trans
       (Val.merge_rename p _ _)
   | .fnApp f arg =>
-    (congrArg₂ Val.apply (evalExpr_equivariant p ops s t env f) (evalExpr_equivariant p ops s t env arg)).trans
+    (congrArg₂ Val.apply (evalExprRec_equivariant p ops s t recFn recFn' hrec env f) (evalExprRec_equivariant p ops s t recFn recFn' hrec env arg)).trans
       (Val.apply_rename p _ _)
   | .domain f =>
-    (congrArg Val.domain (evalExpr_equivariant p ops s t env f)).trans (Val.domain_rename p _)
+    (congrArg Val.domain (evalExprRec_equivariant p ops s t recFn recFn' hrec env f)).trans (Val.domain_rename p _)
   | .except base key rhs => by
-    change @ite _ (Val.isFn (evalExpr _ _ _ _ base)) (Classical.propDecidable _)
-        (match Val.fnLookup (evalExpr _ _ _ _ base) (evalExpr _ _ _ _ key) with
-         | some old => Val.update (evalExpr _ _ _ _ base) (evalExpr _ _ _ _ key)
-             (evalExpr _ _ _ (push _ old) rhs)
-         | none => evalExpr _ _ _ _ base) Val.err =
-      renameVal p (@ite _ (Val.isFn (evalExpr ops s t env base)) (Classical.propDecidable _)
-        (match Val.fnLookup (evalExpr ops s t env base) (evalExpr ops s t env key) with
-         | some old => Val.update (evalExpr ops s t env base) (evalExpr ops s t env key)
-             (evalExpr ops s t (push env old) rhs)
-         | none => evalExpr ops s t env base) Val.err)
-    rw [evalExpr_equivariant p ops s t env base, evalExpr_equivariant p ops s t env key]
+    change @ite _ (Val.isFn (evalExprRec _ _ _ _ _ base)) (Classical.propDecidable _)
+        (match Val.fnLookup (evalExprRec _ _ _ _ _ base) (evalExprRec _ _ _ _ _ key) with
+         | some old => Val.update (evalExprRec _ _ _ _ _ base) (evalExprRec _ _ _ _ _ key)
+             (evalExprRec _ _ _ _ (push _ old) rhs)
+         | none => evalExprRec _ _ _ _ _ base) Val.err =
+      renameVal p (@ite _ (Val.isFn (evalExprRec ops s t recFn env base)) (Classical.propDecidable _)
+        (match Val.fnLookup (evalExprRec ops s t recFn env base) (evalExprRec ops s t recFn env key) with
+         | some old => Val.update (evalExprRec ops s t recFn env base) (evalExprRec ops s t recFn env key)
+             (evalExprRec ops s t recFn (push env old) rhs)
+         | none => evalExprRec ops s t recFn env base) Val.err)
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env base, evalExprRec_equivariant p ops s t recFn recFn' hrec env key]
     rw [propext (Val.isFn_rename p _), Val.fnLookup_rename]
     split
-    · cases Val.fnLookup (evalExpr ops s t env base) (evalExpr ops s t env key) with
+    · cases Val.fnLookup (evalExprRec ops s t recFn env base) (evalExprRec ops s t recFn env key) with
       | none => rfl
       | some old =>
         simp only [Option.map_some]
-        rw [← renameEnv_push, evalExpr_equivariant p ops s t (push env old) rhs, Val.update_rename]
+        rw [← renameEnv_push, evalExprRec_equivariant p ops s t recFn recFn' hrec (push env old) rhs, Val.update_rename]
     · rfl
   | .fnConstruct dom body =>
-    (congrArg (Val.fnConstruct · _) (evalExpr_equivariant p ops s t env dom)).trans
+    (congrArg (Val.fnConstruct · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env dom)).trans
       (Val.fnConstruct_rename p _ _ _ (fun v => by
-        rw [← renameEnv_push]; exact evalExpr_equivariant p ops s t (push env v) body))
+        rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) body))
   | .setFilter dom pred =>
-    (congrArg (Val.setFilter · _) (evalExpr_equivariant p ops s t env dom)).trans
+    (congrArg (Val.setFilter · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env dom)).trans
       (Val.setFilter_rename p _ _ _ (fun v => by
-        rw [← renameEnv_push]; exact evalForm_equivariant p ops s t (push env v) pred))
+        rw [← renameEnv_push]; exact evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) pred))
   | .setMap dom body =>
-    (congrArg (Val.setMap · _) (evalExpr_equivariant p ops s t env dom)).trans
+    (congrArg (Val.setMap · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env dom)).trans
       (Val.setMap_rename p _ _ _ (fun v => by
-        rw [← renameEnv_push]; exact evalExpr_equivariant p ops s t (push env v) body))
+        rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) body))
   | .cup a b =>
-    (congrArg₂ Val.cup (evalExpr_equivariant p ops s t env a) (evalExpr_equivariant p ops s t env b)).trans
+    (congrArg₂ Val.cup (evalExprRec_equivariant p ops s t recFn recFn' hrec env a) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).trans
       (Val.cup_rename p _ _)
   | .cap a b =>
-    (congrArg₂ Val.cap (evalExpr_equivariant p ops s t env a) (evalExpr_equivariant p ops s t env b)).trans
+    (congrArg₂ Val.cap (evalExprRec_equivariant p ops s t recFn recFn' hrec env a) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).trans
       (Val.cap_rename p _ _)
   | .setMinus a b =>
-    (congrArg₂ Val.setMinus (evalExpr_equivariant p ops s t env a) (evalExpr_equivariant p ops s t env b)).trans
+    (congrArg₂ Val.setMinus (evalExprRec_equivariant p ops s t recFn recFn' hrec env a) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).trans
       (Val.setMinus_rename p _ _)
   | .union x =>
-    (congrArg Val.union (evalExpr_equivariant p ops s t env x)).trans (Val.union_rename p _)
+    (congrArg Val.union (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.union_rename p _)
   | .powerset x =>
-    (congrArg Val.powerset (evalExpr_equivariant p ops s t env x)).trans (Val.powerset_rename p _)
+    (congrArg Val.powerset (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.powerset_rename p _)
   | .cartesian sets =>
-    (congrArg cartSet (evalExprList_equivariant p ops s t env sets)).trans (cartSet_rename p _)
+    (congrArg cartSet (evalExprListRec_equivariant p ops s t recFn recFn' hrec env sets)).trans (cartSet_rename p _)
   | .fnSet dom ran =>
-    (congrArg₂ Val.fnSet (evalExpr_equivariant p ops s t env dom) (evalExpr_equivariant p ops s t env ran)).trans
+    (congrArg₂ Val.fnSet (evalExprRec_equivariant p ops s t recFn recFn' hrec env dom) (evalExprRec_equivariant p ops s t recFn recFn' hrec env ran)).trans
       (Val.fnSet_rename p _ _)
   | .recSet fields =>
-    (congrArg Val.recSet (evalRecSetPairs_equivariant p ops s t env fields)).trans (Val.recSet_rename p _)
+    (congrArg Val.recSet (evalRecSetPairsRec_equivariant p ops s t recFn recFn' hrec env fields)).trans (Val.recSet_rename p _)
   | .card x => by
-    change (match Val.card (evalExpr _ _ _ _ x) with
+    change (match Val.card (evalExprRec _ _ _ _ _ x) with
         | some n => Val.atom (HasNatAtom.natAtom n) | none => Val.err) =
-      renameVal p (match Val.card (evalExpr ops s t env x) with
+      renameVal p (match Val.card (evalExprRec ops s t recFn env x) with
         | some n => Val.atom (HasNatAtom.natAtom n) | none => Val.err)
-    rw [evalExpr_equivariant p ops s t env x, Val.card_rename]
-    cases Val.card (evalExpr ops s t env x) <;> rfl
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env x, Val.card_rename]
+    cases Val.card (evalExprRec ops s t recFn env x) <;> rfl
   | .len x =>
-    (congrArg Val.len (evalExpr_equivariant p ops s t env x)).trans (Val.len_rename p _)
+    (congrArg Val.len (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.len_rename p _)
   | .head x =>
-    (congrArg Val.head (evalExpr_equivariant p ops s t env x)).trans (Val.head_rename p _)
+    (congrArg Val.head (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.head_rename p _)
   | .tail x =>
-    (congrArg Val.tail (evalExpr_equivariant p ops s t env x)).trans (Val.tail_rename p _)
+    (congrArg Val.tail (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.tail_rename p _)
   | .append x elem =>
-    (congrArg₂ Val.append (evalExpr_equivariant p ops s t env x) (evalExpr_equivariant p ops s t env elem)).trans
+    (congrArg₂ Val.append (evalExprRec_equivariant p ops s t recFn recFn' hrec env x) (evalExprRec_equivariant p ops s t recFn recFn' hrec env elem)).trans
       (Val.append_rename p _ _)
   | .concat a b =>
-    (congrArg₂ Val.concat (evalExpr_equivariant p ops s t env a) (evalExpr_equivariant p ops s t env b)).trans
+    (congrArg₂ Val.concat (evalExprRec_equivariant p ops s t recFn recFn' hrec env a) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).trans
       (Val.concat_rename p _ _)
   | .subseq x lo hi => by
-    change Val.subseq ops.intOf (evalExpr _ _ _ _ x) (evalExpr _ _ _ _ lo) (evalExpr _ _ _ _ hi) =
-      renameVal p (Val.subseq ops.intOf (evalExpr ops s t env x) (evalExpr ops s t env lo) (evalExpr ops s t env hi))
-    rw [evalExpr_equivariant p ops s t env x, evalExpr_equivariant p ops s t env lo,
-      evalExpr_equivariant p ops s t env hi, Val.subseq_rename]
+    change Val.subseq ops.intOf (evalExprRec _ _ _ _ _ x) (evalExprRec _ _ _ _ _ lo) (evalExprRec _ _ _ _ _ hi) =
+      renameVal p (Val.subseq ops.intOf (evalExprRec ops s t recFn env x) (evalExprRec ops s t recFn env lo) (evalExprRec ops s t recFn env hi))
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env x, evalExprRec_equivariant p ops s t recFn recFn' hrec env lo,
+      evalExprRec_equivariant p ops s t recFn recFn' hrec env hi, Val.subseq_rename]
   | .selectSeq x pred =>
-    (congrArg (Val.selectSeq · _) (evalExpr_equivariant p ops s t env x)).trans
+    (congrArg (Val.selectSeq · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans
       (Val.selectSeq_rename p _ _ _ (fun v => by
-        rw [← renameEnv_push]; exact evalForm_equivariant p ops s t (push env v) pred))
+        rw [← renameEnv_push]; exact evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) pred))
   | .foldSeq right onDomain seq base step =>
-    (congrArg₂ (Val.foldSeq right onDomain · · _) (evalExpr_equivariant p ops s t env seq)
-      (evalExpr_equivariant p ops s t env base)).trans
+    (congrArg₂ (Val.foldSeq right onDomain · · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env seq)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env base)).trans
       (Val.foldSeq_rename p right onDomain _ _ _ _ (fun x acc => by
         rw [← renameEnv_push, ← renameEnv_push]
-        exact evalExpr_equivariant p ops s t (push (push env acc) x) step))
+        exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push (push env acc) x) step))
   | .foldSetAC op dom base elem =>
-    (congrArg₂ (Val.foldSetAC ops op · · _) (evalExpr_equivariant p ops s t env dom)
-      (evalExpr_equivariant p ops s t env base)).trans
+    (congrArg₂ (Val.foldSetAC ops op · · _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env dom)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env base)).trans
       (Val.foldSetAC_rename p ops op _ _ _ _ (fun v => by
         rw [← renameEnv_push]
-        exact evalExpr_equivariant p ops s t (push env v) elem))
+        exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) elem))
   | .copiesIn elem bag =>
-    (congrArg₂ (Val.copiesIn ops) (evalExpr_equivariant p ops s t env elem)
-      (evalExpr_equivariant p ops s t env bag)).trans (Val.copiesIn_rename p ops _ _)
+    (congrArg₂ (Val.copiesIn ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env elem)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env bag)).trans (Val.copiesIn_rename p ops _ _)
   | .bagCup b1 b2 =>
-    (congrArg₂ (Val.bagCup ops) (evalExpr_equivariant p ops s t env b1)
-      (evalExpr_equivariant p ops s t env b2)).trans (Val.bagCup_rename p ops _ _)
+    (congrArg₂ (Val.bagCup ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b1)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env b2)).trans (Val.bagCup_rename p ops _ _)
   | .bagDiff b1 b2 =>
-    (congrArg₂ (Val.bagDiff ops) (evalExpr_equivariant p ops s t env b1)
-      (evalExpr_equivariant p ops s t env b2)).trans (Val.bagDiff_rename p ops _ _)
+    (congrArg₂ (Val.bagDiff ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b1)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env b2)).trans (Val.bagDiff_rename p ops _ _)
   | .bagUnion x =>
-    (congrArg (Val.bagUnion ops) (evalExpr_equivariant p ops s t env x)).trans (Val.bagUnion_rename p ops _)
+    (congrArg (Val.bagUnion ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env x)).trans (Val.bagUnion_rename p ops _)
   | .bagCard b =>
-    (congrArg (Val.bagCard ops) (evalExpr_equivariant p ops s t env b)).trans (Val.bagCard_rename p ops _)
+    (congrArg (Val.bagCard ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).trans (Val.bagCard_rename p ops _)
   | .bagOfAll bag f =>
-    (congrArg (Val.bagOfAll ops _) (evalExpr_equivariant p ops s t env bag)).trans
+    (congrArg (Val.bagOfAll ops _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env bag)).trans
       (Val.bagOfAll_rename p ops _ _ (fun v => by
         rw [← renameEnv_push]
-        exact evalExpr_equivariant p ops s t (push env v) f) _)
+        exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) f) _)
   | .foldBag op bag base =>
-    (congrArg₂ (Val.foldBag ops op) (evalExpr_equivariant p ops s t env bag)
-      (evalExpr_equivariant p ops s t env base)).trans (Val.foldBag_rename p ops op _ _)
+    (congrArg₂ (Val.foldBag ops op) (evalExprRec_equivariant p ops s t recFn recFn' hrec env bag)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env base)).trans (Val.foldBag_rename p ops op _ _)
   | .ite cond yes no => by
-    change @ite _ (evalForm _ _ _ _ cond) (Classical.propDecidable _) _ _ =
-      renameVal p (@ite _ (evalForm ops s t env cond) (Classical.propDecidable _)
-        (evalExpr ops s t env yes) (evalExpr ops s t env no))
-    rw [propext (evalForm_equivariant p ops s t env cond)]
+    change @ite _ (evalFormRec _ _ _ _ _ cond) (Classical.propDecidable _) _ _ =
+      renameVal p (@ite _ (evalFormRec ops s t recFn env cond) (Classical.propDecidable _)
+        (evalExprRec ops s t recFn env yes) (evalExprRec ops s t recFn env no))
+    rw [propext (evalFormRec_equivariant p ops s t recFn recFn' hrec env cond)]
     split
-    · exact evalExpr_equivariant p ops s t env yes
-    · exact evalExpr_equivariant p ops s t env no
+    · exact evalExprRec_equivariant p ops s t recFn recFn' hrec env yes
+    · exact evalExprRec_equivariant p ops s t recFn recFn' hrec env no
   | .letBind val body =>
-    (congrArg (fun e => evalExpr ops (renameState p s) (renameState p t) e body)
-      ((congrArg (push _) (evalExpr_equivariant p ops s t env val)).trans (renameEnv_push p env _).symm)).trans
-      (evalExpr_equivariant p ops s t (push env (evalExpr ops s t env val)) body)
+    (congrArg (fun e => evalExprRec ops (renameState p s) (renameState p t) recFn' e body)
+      ((congrArg (push _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env val)).trans (renameEnv_push p env _).symm)).trans
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec (push env (evalExprRec ops s t recFn env val)) body)
   | .ofForm f =>
     congrArg (fun q => Val.atom (ops.boolAtom (@decide q (Classical.propDecidable _))))
-      (propext (evalForm_equivariant p ops s t env f))
+      (propext (evalFormRec_equivariant p ops s t recFn recFn' hrec env f))
   | .atomOp id args => by
-    change (match collectAtoms (evalExprList _ _ _ _ args) with
+    change (match collectAtoms (evalExprListRec _ _ _ _ _ args) with
         | some as => Val.atom (ops.atomOp id as) | none => Val.err) =
-      renameVal p (match collectAtoms (evalExprList ops s t env args) with
+      renameVal p (match collectAtoms (evalExprListRec ops s t recFn env args) with
         | some as => Val.atom (ops.atomOp id as) | none => Val.err)
-    rw [evalExprList_equivariant p ops s t env args, collectAtoms_rename]
-    cases collectAtoms (evalExprList ops s t env args) <;> rfl
+    rw [evalExprListRec_equivariant p ops s t recFn recFn' hrec env args, collectAtoms_rename]
+    cases collectAtoms (evalExprListRec ops s t recFn env args) <;> rfl
   | .atomSetOp id args => by
-    change (match collectAtoms (evalExprList _ _ _ _ args) with
+    change (match collectAtoms (evalExprListRec _ _ _ _ _ args) with
         | some as => Val.set ((ops.atomSetOp id as).map Val.atom) | none => Val.err) =
-      renameVal p (match collectAtoms (evalExprList ops s t env args) with
+      renameVal p (match collectAtoms (evalExprListRec ops s t recFn env args) with
         | some as => Val.set ((ops.atomSetOp id as).map Val.atom) | none => Val.err)
-    rw [evalExprList_equivariant p ops s t env args, collectAtoms_rename]
-    cases collectAtoms (evalExprList ops s t env args) with
+    rw [evalExprListRec_equivariant p ops s t recFn recFn' hrec env args, collectAtoms_rename]
+    cases collectAtoms (evalExprListRec ops s t recFn env args) with
     | none => rfl
     | some as =>
       rw [Val.rename_set, List.map_map]
       rfl
   | .atomSetAgg id x => by
-    change @ite _ (Val.allAtoms (evalExpr _ _ _ _ x)) (Classical.propDecidable _)
-        (Val.atom (ops.atomSetAgg id (fun a => Val.mem (Val.atom a) (evalExpr _ _ _ _ x)))) Val.err =
-      renameVal p (@ite _ (Val.allAtoms (evalExpr ops s t env x)) (Classical.propDecidable _)
-        (Val.atom (ops.atomSetAgg id (fun a => Val.mem (Val.atom a) (evalExpr ops s t env x)))) Val.err)
-    rw [evalExpr_equivariant p ops s t env x]
+    change @ite _ (Val.allAtoms (evalExprRec _ _ _ _ _ x)) (Classical.propDecidable _)
+        (Val.atom (ops.atomSetAgg id (fun a => Val.mem (Val.atom a) (evalExprRec _ _ _ _ _ x)))) Val.err =
+      renameVal p (@ite _ (Val.allAtoms (evalExprRec ops s t recFn env x)) (Classical.propDecidable _)
+        (Val.atom (ops.atomSetAgg id (fun a => Val.mem (Val.atom a) (evalExprRec ops s t recFn env x)))) Val.err)
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env x]
     rw [propext (Val.allAtoms_rename p _)]
     split
-    · have hpred : (fun a => Val.mem (Val.atom a) (renameVal p (evalExpr ops s t env x))) =
-          (fun a => Val.mem (Val.atom a) (evalExpr ops s t env x)) := by
+    · have hpred : (fun a => Val.mem (Val.atom a) (renameVal p (evalExprRec ops s t recFn env x))) =
+          (fun a => Val.mem (Val.atom a) (evalExprRec ops s t recFn env x)) := by
         funext a
-        exact propext (Val.mem_rename p (Val.atom a) (evalExpr ops s t env x))
+        exact propext (Val.mem_rename p (Val.atom a) (evalExprRec ops s t recFn env x))
       rw [hpred]
       rfl
     · rfl
   | .atomChoose dom pred => by
-    change @ite _ (Val.allAtoms (evalExpr _ _ _ _ dom)) (Classical.propDecidable _)
+    change @ite _ (Val.allAtoms (evalExprRec _ _ _ _ _ dom)) (Classical.propDecidable _)
         (Val.atom (ops.chooseAtom (fun a =>
-          Val.mem (Val.atom a) (evalExpr _ _ _ _ dom) ∧
-          evalForm _ _ _ (push _ (Val.atom a)) pred))) Val.err =
-      renameVal p (@ite _ (Val.allAtoms (evalExpr ops s t env dom)) (Classical.propDecidable _)
+          Val.mem (Val.atom a) (evalExprRec _ _ _ _ _ dom) ∧
+          evalFormRec _ _ _ _ (push _ (Val.atom a)) pred))) Val.err =
+      renameVal p (@ite _ (Val.allAtoms (evalExprRec ops s t recFn env dom)) (Classical.propDecidable _)
         (Val.atom (ops.chooseAtom (fun a =>
-          Val.mem (Val.atom a) (evalExpr ops s t env dom) ∧ evalForm ops s t (push env (Val.atom a)) pred))) Val.err)
-    rw [evalExpr_equivariant p ops s t env dom]
+          Val.mem (Val.atom a) (evalExprRec ops s t recFn env dom) ∧ evalFormRec ops s t recFn (push env (Val.atom a)) pred))) Val.err)
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env dom]
     rw [propext (Val.allAtoms_rename p _)]
     split
-    · have hpred : (fun a => Val.mem (Val.atom a) (renameVal p (evalExpr ops s t env dom)) ∧
-            evalForm ops (renameState p s) (renameState p t) (push (renameEnv p env) (Val.atom a)) pred) =
-          (fun a => Val.mem (Val.atom a) (evalExpr ops s t env dom) ∧
-            evalForm ops s t (push env (Val.atom a)) pred) := by
+    · have hpred : (fun a => Val.mem (Val.atom a) (renameVal p (evalExprRec ops s t recFn env dom)) ∧
+            evalFormRec ops (renameState p s) (renameState p t) recFn' (push (renameEnv p env) (Val.atom a)) pred) =
+          (fun a => Val.mem (Val.atom a) (evalExprRec ops s t recFn env dom) ∧
+            evalFormRec ops s t recFn (push env (Val.atom a)) pred) := by
         funext a
-        have hm := Val.mem_rename p (Val.atom a) (evalExpr ops s t env dom)
-        have hf := evalForm_equivariant p ops s t (push env (Val.atom a)) pred
+        have hm := Val.mem_rename p (Val.atom a) (evalExprRec ops s t recFn env dom)
+        have hf := evalFormRec_equivariant p ops s t recFn recFn' hrec (push env (Val.atom a)) pred
         rw [renameEnv_push] at hf
         exact propext (and_congr hm hf)
       rw [hpred]
       rfl
     · rfl
   | .chooseKeyFree dom pred => by
-    change @ite _ (Val.allKeyFree (evalExpr _ _ _ _ dom)) (Classical.propDecidable _)
+    change @ite _ (Val.allKeyFree (evalExprRec _ _ _ _ _ dom)) (Classical.propDecidable _)
         (liftKeyFree (ops.chooseKeyFree (fun r =>
-          Val.mem (liftKeyFree r) (evalExpr _ _ _ _ dom) ∧
-          evalForm _ _ _ (push _ (liftKeyFree r)) pred))) Val.err =
-      renameVal p (@ite _ (Val.allKeyFree (evalExpr ops s t env dom)) (Classical.propDecidable _)
+          Val.mem (liftKeyFree r) (evalExprRec _ _ _ _ _ dom) ∧
+          evalFormRec _ _ _ _ (push _ (liftKeyFree r)) pred))) Val.err =
+      renameVal p (@ite _ (Val.allKeyFree (evalExprRec ops s t recFn env dom)) (Classical.propDecidable _)
         (liftKeyFree (ops.chooseKeyFree (fun r =>
-          Val.mem (liftKeyFree r) (evalExpr ops s t env dom) ∧
-          evalForm ops s t (push env (liftKeyFree r)) pred))) Val.err)
-    rw [evalExpr_equivariant p ops s t env dom]
+          Val.mem (liftKeyFree r) (evalExprRec ops s t recFn env dom) ∧
+          evalFormRec ops s t recFn (push env (liftKeyFree r)) pred))) Val.err)
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env dom]
     rw [propext (Val.allKeyFree_rename p _)]
     split
-    · have hpred : (fun r => Val.mem (liftKeyFree r) (renameVal p (evalExpr ops s t env dom)) ∧
-            evalForm ops (renameState p s) (renameState p t) (push (renameEnv p env) (liftKeyFree r)) pred) =
-          (fun r => Val.mem (liftKeyFree r) (evalExpr ops s t env dom) ∧
-            evalForm ops s t (push env (liftKeyFree r)) pred) := by
+    · have hpred : (fun r => Val.mem (liftKeyFree r) (renameVal p (evalExprRec ops s t recFn env dom)) ∧
+            evalFormRec ops (renameState p s) (renameState p t) recFn' (push (renameEnv p env) (liftKeyFree r)) pred) =
+          (fun r => Val.mem (liftKeyFree r) (evalExprRec ops s t recFn env dom) ∧
+            evalFormRec ops s t recFn (push env (liftKeyFree r)) pred) := by
         funext r
-        have hm : Val.mem (liftKeyFree r) (renameVal p (evalExpr ops s t env dom)) ↔
-            Val.mem (liftKeyFree r) (evalExpr ops s t env dom) := by
-          have := Val.mem_rename p (liftKeyFree r) (evalExpr ops s t env dom)
+        have hm : Val.mem (liftKeyFree r) (renameVal p (evalExprRec ops s t recFn env dom)) ↔
+            Val.mem (liftKeyFree r) (evalExprRec ops s t recFn env dom) := by
+          have := Val.mem_rename p (liftKeyFree r) (evalExprRec ops s t recFn env dom)
           rwa [liftKeyFree_rename] at this
-        have hf := evalForm_equivariant p ops s t (push env (liftKeyFree r)) pred
+        have hf := evalFormRec_equivariant p ops s t recFn recFn' hrec (push env (liftKeyFree r)) pred
         rw [renameEnv_push, liftKeyFree_rename] at hf
         exact propext (and_congr hm hf)
       rw [hpred, liftKeyFree_rename]
     · rfl
   | .fixSet bound init step =>
-    (congrArg (evalFixSet _ bound) (evalExpr_equivariant p ops s t env init)).trans
+    (congrArg (evalFixSet _ bound) (evalExprRec_equivariant p ops s t recFn recFn' hrec env init)).trans
       (evalFixSet_rename p _ _ (fun v => by
-        rw [← renameEnv_push]; exact evalExpr_equivariant p ops s t (push env v) step) bound _)
+        rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) step) bound _)
   | .iterRec fuel init cond step base =>
-    (congrArg (evalIterRec _ _ _ fuel) (evalExpr_equivariant p ops s t env init)).trans
+    (congrArg (evalIterRec _ _ _ fuel) (evalExprRec_equivariant p ops s t recFn recFn' hrec env init)).trans
       (evalIterRec_rename p
-        (fun v => evalForm ops s t (push env v) cond)
-        (fun v => evalForm ops (renameState p s) (renameState p t) (push (renameEnv p env) v) cond)
-        (fun v => by rw [← renameEnv_push]; exact evalForm_equivariant p ops s t (push env v) cond)
-        (fun v => evalExpr ops s t (push env v) step)
-        (fun v => evalExpr ops (renameState p s) (renameState p t) (push (renameEnv p env) v) step)
-        (fun v => by rw [← renameEnv_push]; exact evalExpr_equivariant p ops s t (push env v) step)
-        (fun v => evalExpr ops s t (push env v) base)
-        (fun v => evalExpr ops (renameState p s) (renameState p t) (push (renameEnv p env) v) base)
-        (fun v => by rw [← renameEnv_push]; exact evalExpr_equivariant p ops s t (push env v) base)
+        (fun v => evalFormRec ops s t recFn (push env v) cond)
+        (fun v => evalFormRec ops (renameState p s) (renameState p t) recFn' (push (renameEnv p env) v) cond)
+        (fun v => by rw [← renameEnv_push]; exact evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) cond)
+        (fun v => evalExprRec ops s t recFn (push env v) step)
+        (fun v => evalExprRec ops (renameState p s) (renameState p t) recFn' (push (renameEnv p env) v) step)
+        (fun v => by rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) step)
+        (fun v => evalExprRec ops s t recFn (push env v) base)
+        (fun v => evalExprRec ops (renameState p s) (renameState p t) recFn' (push (renameEnv p env) v) base)
+        (fun v => by rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t recFn recFn' hrec (push env v) base)
         fuel _)
+  | .letRec fuel init body =>
+    (congrArg (evalRecLoop _ fuel) (evalExprRec_equivariant p ops s t recFn recFn' hrec env init)).trans
+      (evalRecLoop_rename p
+        (fun f v => evalExprRec ops s t f (push env v) body)
+        (fun f' v => evalExprRec ops (renameState p s) (renameState p t) f' (push (renameEnv p env) v) body)
+        (fun f f' hf v => by
+          rw [← renameEnv_push]; exact evalExprRec_equivariant p ops s t f f' hf (push env v) body)
+        fuel _)
+  | .recCall arg =>
+    (congrArg recFn' (evalExprRec_equivariant p ops s t recFn recFn' hrec env arg)).trans (hrec _)
 
-theorem evalExprList_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalExprListRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ es : List (Expr d V),
-      evalExprList ops (renameState p s) (renameState p t) (renameEnv p env) es =
-        (evalExprList ops s t env es).map (renameVal p)
+      evalExprListRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) es =
+        (evalExprListRec ops s t recFn env es).map (renameVal p)
   | [] => rfl
   | e :: es =>
-    congrArg₂ List.cons (evalExpr_equivariant p ops s t env e) (evalExprList_equivariant p ops s t env es)
+    congrArg₂ List.cons (evalExprRec_equivariant p ops s t recFn recFn' hrec env e) (evalExprListRec_equivariant p ops s t recFn recFn' hrec env es)
 
-theorem evalRecPairs_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalRecPairsRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ fs : List (Nat × Expr d V),
-      evalRecPairs ops (renameState p s) (renameState p t) (renameEnv p env) fs =
-        (evalRecPairs ops s t env fs).map (fun kv => (renameVal p kv.1, renameVal p kv.2))
+      evalRecPairsRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) fs =
+        (evalRecPairsRec ops s t recFn env fs).map (fun kv => (renameVal p kv.1, renameVal p kv.2))
   | [] => rfl
   | (_, e) :: rest =>
-    congrArg₂ List.cons (Prod.ext rfl (evalExpr_equivariant p ops s t env e))
-      (evalRecPairs_equivariant p ops s t env rest)
+    congrArg₂ List.cons (Prod.ext rfl (evalExprRec_equivariant p ops s t recFn recFn' hrec env e))
+      (evalRecPairsRec_equivariant p ops s t recFn recFn' hrec env rest)
 
-theorem evalRecSetPairs_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalRecSetPairsRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ fs : List (Nat × Expr d V),
-      evalRecSetPairs ops (renameState p s) (renameState p t) (renameEnv p env) fs =
-        (evalRecSetPairs ops s t env fs).map (fun kv => (kv.1, renameVal p kv.2))
+      evalRecSetPairsRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) fs =
+        (evalRecSetPairsRec ops s t recFn env fs).map (fun kv => (kv.1, renameVal p kv.2))
   | [] => rfl
   | (_, e) :: rest =>
-    congrArg₂ List.cons (Prod.ext rfl (evalExpr_equivariant p ops s t env e))
-      (evalRecSetPairs_equivariant p ops s t env rest)
+    congrArg₂ List.cons (Prod.ext rfl (evalExprRec_equivariant p ops s t recFn recFn' hrec env e))
+      (evalRecSetPairsRec_equivariant p ops s t recFn recFn' hrec env rest)
 
-theorem evalForm_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalFormRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ f : Form d V,
-      evalForm ops (renameState p s) (renameState p t) (renameEnv p env) f ↔
-        evalForm ops s t env f
+      evalFormRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) f ↔
+        evalFormRec ops s t recFn env f
   | .truth _ => Iff.rfl
   | .ofExpr e =>
     (congrArg (fun o => match o with | some a => ops.isTrue a | none => False)
-      ((congrArg Val.asAtom (evalExpr_equivariant p ops s t env e)).trans (Val.asAtom_rename p _))).to_iff
+      ((congrArg Val.asAtom (evalExprRec_equivariant p ops s t recFn recFn' hrec env e)).trans (Val.asAtom_rename p _))).to_iff
   | .eq a b =>
-    (congrArg₂ Eq (evalExpr_equivariant p ops s t env a) (evalExpr_equivariant p ops s t env b)).to_iff.trans
+    (congrArg₂ Eq (evalExprRec_equivariant p ops s t recFn recFn' hrec env a) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).to_iff.trans
       (renameVal_injective p)
   | .mem elem set =>
-    (congrArg (evalSetPred ops (renameState p s) (renameState p t) (renameEnv p env) set)
-      (evalExpr_equivariant p ops s t env elem)).to_iff.trans
-      (evalSetPred_equivariant p ops s t env set (evalExpr ops s t env elem))
+    (congrArg (evalSetPredRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) set)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env elem)).to_iff.trans
+      (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env set (evalExprRec ops s t recFn env elem))
   | .subsetEq sub sup => by
-    change (Val.isSet (evalExpr _ _ _ _ sub) ∧
-        ∀ v, Val.mem v (evalExpr _ _ _ _ sub) → evalSetPred _ _ _ _ sup v) ↔ _
-    rw [evalExpr_equivariant p ops s t env sub, Val.isSet_rename]
+    change (Val.isSet (evalExprRec _ _ _ _ _ sub) ∧
+        ∀ v, Val.mem v (evalExprRec _ _ _ _ _ sub) → evalSetPredRec _ _ _ _ _ sup v) ↔ _
+    rw [evalExprRec_equivariant p ops s t recFn recFn' hrec env sub, Val.isSet_rename]
     constructor
     · rintro ⟨hs, hsub⟩
       refine ⟨hs, fun v hv => ?_⟩
-      exact (evalSetPred_equivariant p ops s t env sup v).mp (hsub (renameVal p v) ((Val.mem_rename p v _).mpr hv))
+      exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sup v).mp (hsub (renameVal p v) ((Val.mem_rename p v _).mpr hv))
     · rintro ⟨hs, hsub⟩
       refine ⟨hs, fun v hv => ?_⟩
-      have hv' : Val.mem (renameVal p.inverse v) (evalExpr ops s t env sub) := by
-        have := (Val.mem_rename p (renameVal p.inverse v) (evalExpr ops s t env sub)).mp
+      have hv' : Val.mem (renameVal p.inverse v) (evalExprRec ops s t recFn env sub) := by
+        have := (Val.mem_rename p (renameVal p.inverse v) (evalExprRec ops s t recFn env sub)).mp
         rw [renameVal_right] at this
         exact this hv
-      have hsp := (evalSetPred_equivariant p ops s t env sup (renameVal p.inverse v)).mpr (hsub _ hv')
+      have hsp := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sup (renameVal p.inverse v)).mpr (hsub _ hv')
       rwa [renameVal_right] at hsp
   | .isFiniteSet e =>
-    (congrArg Val.isFinite (evalExpr_equivariant p ops s t env e)).to_iff.trans (Val.isFinite_rename p _)
+    (congrArg Val.isFinite (evalExprRec_equivariant p ops s t recFn recFn' hrec env e)).to_iff.trans (Val.isFinite_rename p _)
   | .isABag b =>
-    (congrArg (Val.isABag ops) (evalExpr_equivariant p ops s t env b)).to_iff.trans (Val.isABag_rename p ops _)
+    (congrArg (Val.isABag ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b)).to_iff.trans (Val.isABag_rename p ops _)
   | .bagIn elem bag =>
-    (congrArg₂ (Val.bagIn ops) (evalExpr_equivariant p ops s t env elem)
-      (evalExpr_equivariant p ops s t env bag)).to_iff.trans (Val.bagIn_rename p ops _ _)
+    (congrArg₂ (Val.bagIn ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env elem)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env bag)).to_iff.trans (Val.bagIn_rename p ops _ _)
   | .sqSubseteq b1 b2 =>
-    (congrArg₂ (Val.sqSubseteq ops) (evalExpr_equivariant p ops s t env b1)
-      (evalExpr_equivariant p ops s t env b2)).to_iff.trans (Val.sqSubseteq_rename p ops _ _)
-  | .conj a b => and_congr (evalForm_equivariant p ops s t env a) (evalForm_equivariant p ops s t env b)
-  | .disj a b => or_congr (evalForm_equivariant p ops s t env a) (evalForm_equivariant p ops s t env b)
-  | .neg a => not_congr (evalForm_equivariant p ops s t env a)
-  | .impl a b => imp_congr (evalForm_equivariant p ops s t env a) (evalForm_equivariant p ops s t env b)
-  | .iff a b => iff_congr (evalForm_equivariant p ops s t env a) (evalForm_equivariant p ops s t env b)
+    (congrArg₂ (Val.sqSubseteq ops) (evalExprRec_equivariant p ops s t recFn recFn' hrec env b1)
+      (evalExprRec_equivariant p ops s t recFn recFn' hrec env b2)).to_iff.trans (Val.sqSubseteq_rename p ops _ _)
+  | .conj a b => and_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env a) (evalFormRec_equivariant p ops s t recFn recFn' hrec env b)
+  | .disj a b => or_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env a) (evalFormRec_equivariant p ops s t recFn recFn' hrec env b)
+  | .neg a => not_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env a)
+  | .impl a b => imp_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env a) (evalFormRec_equivariant p ops s t recFn recFn' hrec env b)
+  | .iff a b => iff_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env a) (evalFormRec_equivariant p ops s t recFn recFn' hrec env b)
   | .ite cond yes no =>
-    or_congr (and_congr (evalForm_equivariant p ops s t env cond) (evalForm_equivariant p ops s t env yes))
-      (and_congr (not_congr (evalForm_equivariant p ops s t env cond)) (evalForm_equivariant p ops s t env no))
+    or_congr (and_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env cond) (evalFormRec_equivariant p ops s t recFn recFn' hrec env yes))
+      (and_congr (not_congr (evalFormRec_equivariant p ops s t recFn recFn' hrec env cond)) (evalFormRec_equivariant p ops s t recFn recFn' hrec env no))
   | .letBind val body =>
-    (congrArg (fun e => evalForm ops (renameState p s) (renameState p t) e body)
-      ((congrArg (push _) (evalExpr_equivariant p ops s t env val)).trans (renameEnv_push p env _).symm)).to_iff.trans
-      (evalForm_equivariant p ops s t (push env (evalExpr ops s t env val)) body)
+    (congrArg (fun e => evalFormRec ops (renameState p s) (renameState p t) recFn' e body)
+      ((congrArg (push _) (evalExprRec_equivariant p ops s t recFn recFn' hrec env val)).trans (renameEnv_push p env _).symm)).to_iff.trans
+      (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env (evalExprRec ops s t recFn env val)) body)
   | .all dom body => by
     constructor
     · intro h v hv
-      have hv' := (evalSetPred_equivariant p ops s t env dom v).mpr hv
+      have hv' := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom v).mpr hv
       have hb := h (renameVal p v) hv'
       rw [← renameEnv_push] at hb
-      exact (evalForm_equivariant p ops s t (push env v) body).mp hb
+      exact (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) body).mp hb
     · intro h v hv
-      have hv' : evalSetPred ops s t env dom (renameVal p.inverse v) := by
-        have := (evalSetPred_equivariant p ops s t env dom (renameVal p.inverse v)).mp
+      have hv' : evalSetPredRec ops s t recFn env dom (renameVal p.inverse v) := by
+        have := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom (renameVal p.inverse v)).mp
         rw [renameVal_right] at this
         exact this hv
-      have hb := (evalForm_equivariant p ops s t (push env (renameVal p.inverse v)) body).mpr (h _ hv')
+      have hb := (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env (renameVal p.inverse v)) body).mpr (h _ hv')
       rw [renameEnv_push, renameVal_right] at hb
       exact hb
   | .some dom body => by
     constructor
     · rintro ⟨v, hv, hb⟩
-      have hv' : evalSetPred ops s t env dom (renameVal p.inverse v) := by
-        have := (evalSetPred_equivariant p ops s t env dom (renameVal p.inverse v)).mp
+      have hv' : evalSetPredRec ops s t recFn env dom (renameVal p.inverse v) := by
+        have := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom (renameVal p.inverse v)).mp
         rw [renameVal_right] at this
         exact this hv
-      refine ⟨renameVal p.inverse v, hv', (evalForm_equivariant p ops s t (push env (renameVal p.inverse v)) body).mp ?_⟩
+      refine ⟨renameVal p.inverse v, hv', (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env (renameVal p.inverse v)) body).mp ?_⟩
       rwa [renameEnv_push, renameVal_right]
     · rintro ⟨v, hv, hb⟩
-      refine ⟨renameVal p v, (evalSetPred_equivariant p ops s t env dom v).mpr hv, ?_⟩
-      have hb' := (evalForm_equivariant p ops s t (push env v) body).mpr hb
+      refine ⟨renameVal p v, (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom v).mpr hv, ?_⟩
+      have hb' := (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) body).mpr hb
       rwa [renameEnv_push] at hb'
   | .atomRel id args =>
     (congrArg (fun o => match o with | some as => ops.atomRel id as | none => False)
-      ((congrArg collectAtoms (evalExprList_equivariant p ops s t env args)).trans (collectAtoms_rename p _))).to_iff
+      ((congrArg collectAtoms (evalExprListRec_equivariant p ops s t recFn recFn' hrec env args)).trans (collectAtoms_rename p _))).to_iff
 
-theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalSetPredRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ (sp : SetPred d V) (v : Val sizes A),
-      evalSetPred ops (renameState p s) (renameState p t) (renameEnv p env) sp (renameVal p v) ↔
-        evalSetPred ops s t env sp v
+      evalSetPredRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) sp (renameVal p v) ↔
+        evalSetPredRec ops s t recFn env sp v
   | .expr e, v =>
-    (congrArg (Val.mem (renameVal p v)) (evalExpr_equivariant p ops s t env e)).to_iff.trans (Val.mem_rename p v _)
+    (congrArg (Val.mem (renameVal p v)) (evalExprRec_equivariant p ops s t recFn recFn' hrec env e)).to_iff.trans (Val.mem_rename p v _)
   | .atomPred id, v =>
     (congrArg (fun o => match o with | some a => ops.atomPred id a | none => False)
       (Val.asAtom_rename p v)).to_iff
@@ -4936,38 +4997,38 @@ theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [
     have h := Val.mem_rename p v (Val.groupSet (A := A) mask)
     rwa [Val.groupSet_rename] at h
   | .enum elems, v => by
-    change renameVal p v ∈ evalExprList _ _ _ _ elems ↔ _
-    rw [evalExprList_equivariant p ops s t env elems, List.mem_map]
+    change renameVal p v ∈ evalExprListRec _ _ _ _ _ elems ↔ _
+    rw [evalExprListRec_equivariant p ops s t recFn recFn' hrec env elems, List.mem_map]
     constructor
     · rintro ⟨w, hw, heq⟩
       exact ((renameVal_injective p).mp heq) ▸ hw
     · intro hv
       exact ⟨v, hv, rfl⟩
   | .cup a b, v =>
-    or_congr (evalSetPred_equivariant p ops s t env a v) (evalSetPred_equivariant p ops s t env b v)
+    or_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env a v) (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env b v)
   | .cap a b, v =>
-    and_congr (evalSetPred_equivariant p ops s t env a v) (evalSetPred_equivariant p ops s t env b v)
+    and_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env a v) (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env b v)
   | .diff a b, v =>
-    and_congr (evalSetPred_equivariant p ops s t env a v) (not_congr (evalSetPred_equivariant p ops s t env b v))
+    and_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env a v) (not_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env b v))
   | .subset sp, v => by
-    change (Val.isSet (renameVal p v) ∧ ∀ x, Val.mem x (renameVal p v) → evalSetPred _ _ _ _ sp x) ↔ _
+    change (Val.isSet (renameVal p v) ∧ ∀ x, Val.mem x (renameVal p v) → evalSetPredRec _ _ _ _ _ sp x) ↔ _
     rw [Val.isSet_rename]
     constructor
     · rintro ⟨hs, hsub⟩
       refine ⟨hs, fun x hx => ?_⟩
-      exact (evalSetPred_equivariant p ops s t env sp x).mp (hsub (renameVal p x) ((Val.mem_rename p x v).mpr hx))
+      exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp x).mp (hsub (renameVal p x) ((Val.mem_rename p x v).mpr hx))
     · rintro ⟨hs, hsub⟩
       refine ⟨hs, fun x hx => ?_⟩
       have hx' : Val.mem (renameVal p.inverse x) v := by
         have := (Val.mem_rename p (renameVal p.inverse x) v).mp
         rw [renameVal_right] at this
         exact this hx
-      have hsp := (evalSetPred_equivariant p ops s t env sp (renameVal p.inverse x)).mpr (hsub _ hx')
+      have hsp := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp (renameVal p.inverse x)).mpr (hsub _ hx')
       rwa [renameVal_right] at hsp
   | .seq sp, v => by
     change (match Val.seqElems (renameVal p v) with
-        | some xs => ∀ x ∈ xs, evalSetPred _ _ _ _ sp x | none => False) ↔
-      (match Val.seqElems v with | some xs => ∀ x ∈ xs, evalSetPred ops s t env sp x | none => False)
+        | some xs => ∀ x ∈ xs, evalSetPredRec _ _ _ _ _ sp x | none => False) ↔
+      (match Val.seqElems v with | some xs => ∀ x ∈ xs, evalSetPredRec ops s t recFn env sp x | none => False)
     rw [Val.seqElems_rename]
     cases Val.seqElems v with
     | none => exact Iff.rfl
@@ -4975,27 +5036,27 @@ theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [
       simp only [Option.map_some]
       constructor
       · intro h x hx
-        exact (evalSetPred_equivariant p ops s t env sp x).mp (h (renameVal p x) (List.mem_map_of_mem hx))
+        exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp x).mp (h (renameVal p x) (List.mem_map_of_mem hx))
       · intro h x hx
         rcases List.mem_map.mp hx with ⟨x0, hx0, rfl⟩
-        exact (evalSetPred_equivariant p ops s t env sp x0).mpr (h x0 hx0)
+        exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp x0).mpr (h x0 hx0)
   | .times ps, v => by
     change (match Val.seqElems (renameVal p v) with
-        | some xs => evalSetPredList _ _ _ _ ps xs | none => False) ↔
-      (match Val.seqElems v with | some xs => evalSetPredList ops s t env ps xs | none => False)
+        | some xs => evalSetPredListRec _ _ _ _ _ ps xs | none => False) ↔
+      (match Val.seqElems v with | some xs => evalSetPredListRec ops s t recFn env ps xs | none => False)
     rw [Val.seqElems_rename]
     cases Val.seqElems v with
     | none => exact Iff.rfl
     | some xs =>
       simp only [Option.map_some]
-      exact evalSetPredList_equivariant p ops s t env ps xs
+      exact evalSetPredListRec_equivariant p ops s t recFn recFn' hrec env ps xs
   | .fnSet dom ran, v => by
     apply and_congr (Val.isSingleValuedFn_rename p v)
     apply and_congr
     · constructor
       · intro h k
         have hk := h (renameVal p k)
-        rw [evalSetPred_equivariant p ops s t env dom k] at hk
+        rw [evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom k] at hk
         rw [← hk]
         constructor
         · rintro ⟨w, hw⟩; exact ⟨renameVal p w, (Val.mapsTo_rename p v k w).mpr hw⟩
@@ -5006,7 +5067,7 @@ theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [
           exact this hw
       · intro h k
         have hk := h (renameVal p.inverse k)
-        have hdom := evalSetPred_equivariant p ops s t env dom (renameVal p.inverse k)
+        have hdom := evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom (renameVal p.inverse k)
         rw [renameVal_right] at hdom
         rw [hdom, ← hk]
         constructor
@@ -5022,13 +5083,13 @@ theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [
     · constructor
       · intro h k w hkw
         have hw := h (renameVal p k) (renameVal p w) ((Val.mapsTo_rename p v k w).mpr hkw)
-        exact (evalSetPred_equivariant p ops s t env ran w).mp hw
+        exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env ran w).mp hw
       · intro h k w hkw
         have hkw' : Val.mapsTo v (renameVal p.inverse k) (renameVal p.inverse w) := by
           have := (Val.mapsTo_rename p v (renameVal p.inverse k) (renameVal p.inverse w)).mp
           rw [renameVal_right, renameVal_right] at this
           exact this hkw
-        have hr := (evalSetPred_equivariant p ops s t env ran (renameVal p.inverse w)).mpr (h _ _ hkw')
+        have hr := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env ran (renameVal p.inverse w)).mpr (h _ _ hkw')
         rwa [renameVal_right] at hr
   | .recSet fields, v => by
     apply and_congr (Val.isSingleValuedFn_rename p v)
@@ -5046,30 +5107,34 @@ theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [
         refine ⟨f, hf, ?_⟩
         have := congrArg (renameVal p) heq
         rwa [renameVal_right] at this
-    · exact evalRecSetPreds_equivariant p ops s t env fields v
+    · exact evalRecSetPredsRec_equivariant p ops s t recFn recFn' hrec env fields v
   | .filter dom pred, v =>
-    and_congr (evalSetPred_equivariant p ops s t env dom v)
-      ((congrArg (fun e => evalForm ops (renameState p s) (renameState p t) e pred)
+    and_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env dom v)
+      ((congrArg (fun e => evalFormRec ops (renameState p s) (renameState p t) recFn' e pred)
         (renameEnv_push p env v).symm).to_iff.trans
-        (evalForm_equivariant p ops s t (push env v) pred))
+        (evalFormRec_equivariant p ops s t recFn recFn' hrec (push env v) pred))
 
-theorem evalSetPredList_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalSetPredListRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ (ps : List (SetPred d V)) (xs : List (Val sizes A)),
-      evalSetPredList ops (renameState p s) (renameState p t) (renameEnv p env) ps (xs.map (renameVal p)) ↔
-        evalSetPredList ops s t env ps xs
+      evalSetPredListRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) ps (xs.map (renameVal p)) ↔
+        evalSetPredListRec ops s t recFn env ps xs
   | [], [] => Iff.rfl
   | [], _ :: _ => Iff.rfl
   | _ :: _, [] => Iff.rfl
   | sp :: ps, x :: xs =>
-    and_congr (evalSetPred_equivariant p ops s t env sp x)
-      (evalSetPredList_equivariant p ops s t env ps xs)
+    and_congr (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp x)
+      (evalSetPredListRec_equivariant p ops s t recFn recFn' hrec env ps xs)
 
-theorem evalRecSetPreds_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) :
+theorem evalRecSetPredsRec_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A)
+    (recFn recFn' : Val sizes A → Val sizes A) (hrec : ∀ v, recFn' (renameVal p v) = renameVal p (recFn v))
+    (env : Env sizes A) :
     ∀ (fs : List (Nat × SetPred d V)) (v : Val sizes A),
-      evalRecSetPreds ops (renameState p s) (renameState p t) (renameEnv p env) fs (renameVal p v) ↔
-        evalRecSetPreds ops s t env fs v
+      evalRecSetPredsRec ops (renameState p s) (renameState p t) recFn' (renameEnv p env) fs (renameVal p v) ↔
+        evalRecSetPredsRec ops s t recFn env fs v
   | [], _ => Iff.rfl
   | (f, sp) :: rest, v => by
     apply and_congr
@@ -5085,16 +5150,34 @@ theorem evalRecSetPreds_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Typ
       · constructor
         · intro h w hw
           have h' := h (renameVal p w) ((Val.mapsTo_rename p v (Val.atom (ops.atomVal f)) w).mpr hw)
-          exact (evalSetPred_equivariant p ops s t env sp w).mp h'
+          exact (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp w).mp h'
         · intro h w hw
           have hw' : Val.mapsTo v (Val.atom (ops.atomVal f)) (renameVal p.inverse w) := by
             have := (Val.mapsTo_rename p v (Val.atom (ops.atomVal f)) (renameVal p.inverse w)).mp
             rw [Val.rename_atom, renameVal_right] at this
             exact this hw
-          have hsp := (evalSetPred_equivariant p ops s t env sp (renameVal p.inverse w)).mpr (h _ hw')
+          have hsp := (evalSetPredRec_equivariant p ops s t recFn recFn' hrec env sp (renameVal p.inverse w)).mpr (h _ hw')
           rwa [renameVal_right] at hsp
-      · exact evalRecSetPreds_equivariant p ops s t env rest v
+      · exact evalRecSetPredsRec_equivariant p ops s t recFn recFn' hrec env rest v
 end
+
+theorem evalExpr_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (e : Expr d V) :
+    evalExpr ops (renameState p s) (renameState p t) (renameEnv p env) e =
+      renameVal p (evalExpr ops s t env e) :=
+  evalExprRec_equivariant p ops s t (fun _ => Val.err) (fun _ => Val.err) (fun _ => rfl) env e
+
+theorem evalForm_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (f : Form d V) :
+    evalForm ops (renameState p s) (renameState p t) (renameEnv p env) f ↔
+      evalForm ops s t env f :=
+  evalFormRec_equivariant p ops s t (fun _ => Val.err) (fun _ => Val.err) (fun _ => rfl) env f
+
+theorem evalSetPred_equivariant {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (p : GroupPerm sizes)
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (sp : SetPred d V) (v : Val sizes A) :
+    evalSetPred ops (renameState p s) (renameState p t) (renameEnv p env) sp (renameVal p v) ↔
+      evalSetPred ops s t env sp v :=
+  evalSetPredRec_equivariant p ops s t (fun _ => Val.err) (fun _ => Val.err) (fun _ => rfl) env sp v
 
 def Orbit {V : Type} {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (s t : State V sizes A) : Prop :=
@@ -5649,8 +5732,8 @@ def sortExcept {d : Nat} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option
   | _ => .top
 
 mutual
-def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : Expr d V → Option (SortTy d)
+def checkExprSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : Expr d V → Option (SortTy d)
   | .err => none
   | .atom id => some (.atomLit id)
   | .var v => some (varSort v)
@@ -5660,25 +5743,25 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
       let k := groupMaskSort groupIsInt mask
       if k.isTop then none else some (.set k)
   | .seqLit elems =>
-      match checkExprListSort groupIsInt atomPos varSort env elems with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env elems with
       | some ts => some (.tup ts)
       | none => none
   | .setEnum elems =>
-      match checkExprListSort groupIsInt atomPos varSort env elems with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env elems with
       | some ts =>
           let elem := ts.foldl (sortJoin groupIsInt) .bot
           if elem.isTop then none else some (.set elem)
       | none => none
   | .recLit fields =>
-      match checkRecFieldsSort groupIsInt atomPos varSort env fields with
+      match checkRecFieldsSortRec groupIsInt atomPos varSort recSort env fields with
       | some fs => some (.record fs)
       | none => none
   | .colonGt k v =>
-      match checkExprSort groupIsInt atomPos varSort env k, checkExprSort groupIsInt atomPos varSort env v with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env k, checkExprSortRec groupIsInt atomPos varSort recSort env v with
       | some kt, some vt => if kt.isTop || vt.isTop then none else some (.fn kt vt)
       | _, _ => none
   | .atAt f g =>
-      match checkExprSort groupIsInt atomPos varSort env f, checkExprSort groupIsInt atomPos varSort env g with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env f, checkExprSortRec groupIsInt atomPos varSort recSort env g with
       | some ft, some gt =>
           match sortFnDomRan groupIsInt ft, sortFnDomRan groupIsInt gt with
           | some (d1, r1), some (d2, r2) =>
@@ -5690,59 +5773,59 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .fnApp f arg =>
-      match checkExprSort groupIsInt atomPos varSort env f, checkExprSort groupIsInt atomPos varSort env arg with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env f, checkExprSortRec groupIsInt atomPos varSort recSort env arg with
       | some ft, some argt =>
           let r := sortFnApp groupIsInt atomPos ft argt
           if r.isTop then none else some r
       | _, _ => none
   | .domain f =>
-      match checkExprSort groupIsInt atomPos varSort env f with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env f with
       | some ft =>
           match sortFnDomRan groupIsInt ft with
           | some (dm, _) => if dm.isTop then none else some (.set dm)
           | none => none
       | none => none
   | .except base key rhs =>
-      match checkExprSort groupIsInt atomPos varSort env base, checkExprSort groupIsInt atomPos varSort env key with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env base, checkExprSortRec groupIsInt atomPos varSort recSort env key with
       | some bt, some kt =>
           let atTy := sortFnApp groupIsInt atomPos bt kt
           if atTy.isTop then none
-          else match checkExprSort groupIsInt atomPos varSort (atTy :: env) rhs with
+          else match checkExprSortRec groupIsInt atomPos varSort recSort (atTy :: env) rhs with
           | some vt =>
               let res := sortExcept groupIsInt atomPos bt kt vt
               if res.isTop then none else some res
           | none => none
       | _, _ => none
   | .fnConstruct dom body =>
-      match checkExprSort groupIsInt atomPos varSort env dom with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom with
       | some dt =>
           match sortSetElem dt with
           | some elem =>
-              match checkExprSort groupIsInt atomPos varSort (elem :: env) body with
+              match checkExprSortRec groupIsInt atomPos varSort recSort (elem :: env) body with
               | some bt => if bt.isTop then none else some (.fn elem bt)
               | none => none
           | none => none
       | none => none
   | .setFilter dom pred =>
-      match checkExprSort groupIsInt atomPos varSort env dom with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom with
       | some dt =>
           match sortSetElem dt with
           | some elem =>
-              if checkFormSort groupIsInt atomPos varSort (elem :: env) pred then some (.set elem) else none
+              if checkFormSortRec groupIsInt atomPos varSort recSort (elem :: env) pred then some (.set elem) else none
           | none => none
       | none => none
   | .setMap dom body =>
-      match checkExprSort groupIsInt atomPos varSort env dom with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom with
       | some dt =>
           match sortSetElem dt with
           | some elem =>
-              match checkExprSort groupIsInt atomPos varSort (elem :: env) body with
+              match checkExprSortRec groupIsInt atomPos varSort recSort (elem :: env) body with
               | some bt => if bt.isTop then none else some (.set bt)
               | none => none
           | none => none
       | none => none
   | .cup a b =>
-      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env a, checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some sa, some sb =>
           match sortSetElem sa, sortSetElem sb with
           | some ea, some eb =>
@@ -5753,7 +5836,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .cap a b =>
-      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env a, checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some sa, some sb =>
           match sortSetElem sa, sortSetElem sb with
           | some ea, some eb =>
@@ -5764,7 +5847,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .setMinus a b =>
-      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env a, checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some sa, some sb =>
           match sortSetElem sa, sortSetElem sb with
           | some ea, some eb =>
@@ -5772,7 +5855,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .union s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st =>
           match sortSetElem st with
           | some inner =>
@@ -5782,54 +5865,54 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | none => none
   | .powerset s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st =>
           match sortSetElem st with
           | some e => some (.set (.set e))
           | none => none
       | none => none
   | .cartesian sets =>
-      match checkExprListSort groupIsInt atomPos varSort env sets with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env sets with
       | some ts =>
           match ts.mapM sortSetElem with
           | some elems => some (.set (.tup elems))
           | none => none
       | none => none
   | .fnSet dom ran =>
-      match checkExprSort groupIsInt atomPos varSort env dom, checkExprSort groupIsInt atomPos varSort env ran with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom, checkExprSortRec groupIsInt atomPos varSort recSort env ran with
       | some dt, some rt =>
           match sortSetElem dt, sortSetElem rt with
           | some de, some re => some (.set (.fn de re))
           | _, _ => none
       | _, _ => none
   | .recSet fields =>
-      match checkRecFieldsSort groupIsInt atomPos varSort env fields with
+      match checkRecFieldsSortRec groupIsInt atomPos varSort recSort env fields with
       | some fs =>
           match fs.mapM (fun (k, s) => (sortSetElem s).map (fun e => (k, e))) with
           | some efs => some (.set (.record efs))
           | none => none
       | none => none
   | .card s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st => if (sortSetElem st).isSome then some .atom else none
       | none => none
   | .len s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some (.tup _) => some .atom
       | some st => if (sortSeqElem groupIsInt st).isSome then some .atom else none
       | none => none
   | .head s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some (.tup (x :: _)) => some x
       | some st => sortSeqElem groupIsInt st
       | none => none
   | .tail s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some (.tup (_ :: xs)) => some (.tup xs)
       | some st => (sortSeqElem groupIsInt st).map SortTy.seq
       | none => none
   | .append s elem =>
-      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env elem with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s, checkExprSortRec groupIsInt atomPos varSort recSort env elem with
       | some (.tup ts), some et =>
           if et.isTop then none else some (.tup (ts ++ [et]))
       | some st, some et =>
@@ -5840,7 +5923,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | _, _ => none
   | .concat a b =>
-      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env a, checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some (.tup ta), some (.tup tb) => some (.tup (ta ++ tb))
       | some sa, some sb =>
           match sortSeqElem groupIsInt sa, sortSeqElem groupIsInt sb with
@@ -5850,30 +5933,30 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .subseq s lo hi =>
-      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env lo, checkExprSort groupIsInt atomPos varSort env hi with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s, checkExprSortRec groupIsInt atomPos varSort recSort env lo, checkExprSortRec groupIsInt atomPos varSort recSort env hi with
       | some st, some lt, some ht =>
           if sortNonIntKey groupIsInt lt && sortNonIntKey groupIsInt ht then
             (sortSeqElem groupIsInt st).map SortTy.seq
           else none
       | _, _, _ => none
   | .selectSeq s pred =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st =>
           match sortSeqElem groupIsInt st with
-          | some e => if checkFormSort groupIsInt atomPos varSort (e :: env) pred then some (.seq e) else none
+          | some e => if checkFormSortRec groupIsInt atomPos varSort recSort (e :: env) pred then some (.seq e) else none
           | none => none
       | none => none
   | .foldSeq _ onDomain s base step =>
-      match checkExprSort groupIsInt atomPos varSort env s, checkExprSort groupIsInt atomPos varSort env base with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s, checkExprSortRec groupIsInt atomPos varSort recSort env base with
       | some st, some bt =>
           match sortSeqElem groupIsInt st with
           | some se =>
               let itemTy := if onDomain then .atom else se
-              match checkExprSort groupIsInt atomPos varSort (itemTy :: bt :: env) step with
+              match checkExprSortRec groupIsInt atomPos varSort recSort (itemTy :: bt :: env) step with
               | some r1 =>
                   let acc := sortJoin groupIsInt bt r1
                   if acc.isTop then none
-                  else match checkExprSort groupIsInt atomPos varSort (itemTy :: acc :: env) step with
+                  else match checkExprSortRec groupIsInt atomPos varSort recSort (itemTy :: acc :: env) step with
                   | some r2 =>
                       let acc2 := sortJoin groupIsInt acc r2
                       if acc2.isTop then none else some acc2
@@ -5882,11 +5965,11 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | _, _ => none
   | .foldSetAC op dom base elem =>
-      match checkExprSort groupIsInt atomPos varSort env dom, checkExprSort groupIsInt atomPos varSort env base with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom, checkExprSortRec groupIsInt atomPos varSort recSort env base with
       | some dt, some bt =>
           match sortSetElem dt with
           | some de =>
-              match checkExprSort groupIsInt atomPos varSort (de :: env) elem with
+              match checkExprSortRec groupIsInt atomPos varSort recSort (de :: env) elem with
               | some et =>
                   match op with
                   | .intAdd | .intMul | .intMax | .intMin | .boolAnd | .boolOr =>
@@ -5903,14 +5986,14 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | _, _ => none
   | .copiesIn elem bag =>
-      match checkExprSort groupIsInt atomPos varSort env elem, checkExprSort groupIsInt atomPos varSort env bag with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env elem, checkExprSortRec groupIsInt atomPos varSort recSort env bag with
       | some et, some bt =>
           match sortFnDomRan groupIsInt bt with
           | some (dm, rn) => if sortCompatible groupIsInt dm et && sortNonIntKey groupIsInt rn then some .atom else none
           | none => none
       | _, _ => none
   | .bagCup b1 b2 =>
-      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env b1, checkExprSortRec groupIsInt atomPos varSort recSort env b2 with
       | some t1, some t2 =>
           match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
           | some (d1, r1), some (d2, r2) =>
@@ -5921,7 +6004,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .bagDiff b1 b2 =>
-      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env b1, checkExprSortRec groupIsInt atomPos varSort recSort env b2 with
       | some t1, some t2 =>
           match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
           | some (d1, r1), some (d2, r2) =>
@@ -5929,7 +6012,7 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | _, _ => none
       | _, _ => none
   | .bagUnion s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st =>
           match sortSetElem st with
           | some bt =>
@@ -5939,26 +6022,26 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | none => none
   | .bagCard b =>
-      match checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some bt =>
           match sortFnDomRan groupIsInt bt with
           | some (_, rn) => if sortNonIntKey groupIsInt rn then some .atom else none
           | none => none
       | none => none
   | .bagOfAll bag f =>
-      match checkExprSort groupIsInt atomPos varSort env bag with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env bag with
       | some bt =>
           match sortFnDomRan groupIsInt bt with
           | some (dm, rn) =>
               if sortNonIntKey groupIsInt rn then
-                match checkExprSort groupIsInt atomPos varSort (dm :: env) f with
+                match checkExprSortRec groupIsInt atomPos varSort recSort (dm :: env) f with
                 | some ft => if ft.isTop then none else some (.fn ft .atom)
                 | none => none
               else none
           | none => none
       | none => none
   | .foldBag op bag base =>
-      match checkExprSort groupIsInt atomPos varSort env bag, checkExprSort groupIsInt atomPos varSort env base with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env bag, checkExprSortRec groupIsInt atomPos varSort recSort env base with
       | some bt, some baset =>
           match sortFnDomRan groupIsInt bt with
           | some (dm, rn) =>
@@ -5978,58 +6061,58 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | _, _ => none
   | .ite cond yes no =>
-      if checkFormSort groupIsInt atomPos varSort env cond then
-        match checkExprSort groupIsInt atomPos varSort env yes, checkExprSort groupIsInt atomPos varSort env no with
+      if checkFormSortRec groupIsInt atomPos varSort recSort env cond then
+        match checkExprSortRec groupIsInt atomPos varSort recSort env yes, checkExprSortRec groupIsInt atomPos varSort recSort env no with
         | some yt, some nt =>
             let j := sortJoin groupIsInt yt nt
             if j.isTop then none else some j
         | _, _ => none
       else none
   | .letBind val body =>
-      match checkExprSort groupIsInt atomPos varSort env val with
-      | some vt => checkExprSort groupIsInt atomPos varSort (vt :: env) body
+      match checkExprSortRec groupIsInt atomPos varSort recSort env val with
+      | some vt => checkExprSortRec groupIsInt atomPos varSort recSort (vt :: env) body
       | none => none
   | .ofForm f =>
-      if checkFormSort groupIsInt atomPos varSort env f then some .atom else none
+      if checkFormSortRec groupIsInt atomPos varSort recSort env f then some .atom else none
   | .atomOp _ args =>
-      match checkExprListSort groupIsInt atomPos varSort env args with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env args with
       | some ts => if sortNonIntKeyList groupIsInt ts then some .atom else none
       | none => none
   | .atomSetOp _ args =>
-      match checkExprListSort groupIsInt atomPos varSort env args with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env args with
       | some ts => if sortNonIntKeyList groupIsInt ts then some (.set .atom) else none
       | none => none
   | .atomSetAgg _ s =>
-      match checkExprSort groupIsInt atomPos varSort env s with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env s with
       | some st =>
           match sortSetElem st with
           | some e => if sortNonIntKey groupIsInt e then some .atom else none
           | none => none
       | none => none
   | .atomChoose dom pred =>
-      match checkExprSort groupIsInt atomPos varSort env dom with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom with
       | some dt =>
           match sortSetElem dt with
           | some e =>
-              if sortNonIntKey groupIsInt e && checkFormSort groupIsInt atomPos varSort (e :: env) pred then some e else none
+              if sortNonIntKey groupIsInt e && checkFormSortRec groupIsInt atomPos varSort recSort (e :: env) pred then some e else none
           | none => none
       | none => none
   | .chooseKeyFree dom pred =>
-      match checkExprSort groupIsInt atomPos varSort env dom with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env dom with
       | some dt =>
           match sortSetElem dt with
           | some e =>
-              if sortNonIntKey groupIsInt e && checkFormSort groupIsInt atomPos varSort (e :: env) pred then some e else none
+              if sortNonIntKey groupIsInt e && checkFormSortRec groupIsInt atomPos varSort recSort (e :: env) pred then some e else none
           | none => none
       | none => none
   | .fixSet _ init step =>
-      match checkExprSort groupIsInt atomPos varSort env init with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env init with
       | some it =>
-          match checkExprSort groupIsInt atomPos varSort (it :: env) step with
+          match checkExprSortRec groupIsInt atomPos varSort recSort (it :: env) step with
           | some s1 =>
               let acc := sortJoin groupIsInt it s1
               if acc.isTop then none
-              else match checkExprSort groupIsInt atomPos varSort (acc :: env) step with
+              else match checkExprSortRec groupIsInt atomPos varSort recSort (acc :: env) step with
               | some s2 =>
                   let acc2 := sortJoin groupIsInt acc s2
                   if acc2.isTop then none else some acc2
@@ -6037,15 +6120,15 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => none
       | none => none
   | .iterRec _ init cond step base =>
-      match checkExprSort groupIsInt atomPos varSort env init with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env init with
       | some it =>
-          if checkFormSort groupIsInt atomPos varSort (it :: env) cond then
-            match checkExprSort groupIsInt atomPos varSort (it :: env) step, checkExprSort groupIsInt atomPos varSort (it :: env) base with
+          if checkFormSortRec groupIsInt atomPos varSort recSort (it :: env) cond then
+            match checkExprSortRec groupIsInt atomPos varSort recSort (it :: env) step, checkExprSortRec groupIsInt atomPos varSort recSort (it :: env) base with
             | some st, some bt =>
                 let x := sortJoin groupIsInt it st
                 if x.isTop || bt.isTop then none
-                else if checkFormSort groupIsInt atomPos varSort (x :: env) cond then
-                  match checkExprSort groupIsInt atomPos varSort (x :: env) step, checkExprSort groupIsInt atomPos varSort (x :: env) base with
+                else if checkFormSortRec groupIsInt atomPos varSort recSort (x :: env) cond then
+                  match checkExprSortRec groupIsInt atomPos varSort recSort (x :: env) step, checkExprSortRec groupIsInt atomPos varSort recSort (x :: env) base with
                   | some st2, some bt2 =>
                       let x2 := sortJoin groupIsInt x st2
                       let res := sortJoin groupIsInt bt bt2
@@ -6055,48 +6138,67 @@ def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
             | _, _ => none
           else none
       | none => none
+  | .letRec _ init body =>
+      match checkExprSortRec groupIsInt atomPos varSort recSort env init with
+      | some it =>
+          match checkExprSortRec groupIsInt atomPos varSort (some (it, .bot)) (it :: env) body with
+          | some rt1 =>
+              if rt1.isTop then none
+              else match checkExprSortRec groupIsInt atomPos varSort (some (it, rt1)) (it :: env) body with
+              | some rt2 =>
+                  let res := sortJoin groupIsInt rt1 rt2
+                  if res.isTop then none else some res
+              | none => none
+          | none => none
+      | none => none
+  | .recCall arg =>
+      match recSort, checkExprSortRec groupIsInt atomPos varSort recSort env arg with
+      | some (argTy, retTy), some actualTy =>
+          let j := sortJoin groupIsInt argTy actualTy
+          if sortCompatible groupIsInt argTy actualTy && !j.isTop then some retTy else none
+      | _, _ => none
 
-def checkExprListSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : List (Expr d V) → Option (List (SortTy d))
+def checkExprListSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : List (Expr d V) → Option (List (SortTy d))
   | [] => some []
   | e :: es =>
-      match checkExprSort groupIsInt atomPos varSort env e, checkExprListSort groupIsInt atomPos varSort env es with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env e, checkExprListSortRec groupIsInt atomPos varSort recSort env es with
       | some t, some ts => some (t :: ts)
       | _, _ => none
 
-def checkRecFieldsSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : List (Nat × Expr d V) → Option (List (Nat × SortTy d))
+def checkRecFieldsSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : List (Nat × Expr d V) → Option (List (Nat × SortTy d))
   | [] => some []
   | (k, e) :: fs =>
-      match checkExprSort groupIsInt atomPos varSort env e, checkRecFieldsSort groupIsInt atomPos varSort env fs with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env e, checkRecFieldsSortRec groupIsInt atomPos varSort recSort env fs with
       | some t, some rest => some ((k, t) :: rest)
       | _, _ => none
 
-def checkFormSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : Form d V → Bool
+def checkFormSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : Form d V → Bool
   | .truth _ => true
   | .ofExpr e =>
-      match checkExprSort groupIsInt atomPos varSort env e with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env e with
       | some t => sortNonIntKey groupIsInt t
       | none => false
   | .eq a b =>
-      match checkExprSort groupIsInt atomPos varSort env a, checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env a, checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some ta, some tb => sortCompatible groupIsInt ta tb
       | _, _ => false
   | .mem elem set =>
-      match checkExprSort groupIsInt atomPos varSort env elem, checkSetPredSort groupIsInt atomPos varSort env set with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env elem, checkSetPredSortRec groupIsInt atomPos varSort recSort env set with
       | some te, some ts => sortCompatible groupIsInt te ts
       | _, _ => false
   | .subsetEq sub sup =>
-      match checkExprSort groupIsInt atomPos varSort env sub, checkSetPredSort groupIsInt atomPos varSort env sup with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env sub, checkSetPredSortRec groupIsInt atomPos varSort recSort env sup with
       | some ts, some tsup =>
           match sortSetElem ts with
           | some te => sortCompatible groupIsInt te tsup
           | none => false
       | _, _ => false
-  | .isFiniteSet e => (checkExprSort groupIsInt atomPos varSort env e).isSome
+  | .isFiniteSet e => (checkExprSortRec groupIsInt atomPos varSort recSort env e).isSome
   | .isABag b =>
-      match checkExprSort groupIsInt atomPos varSort env b with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env b with
       | some bt =>
           if sortNonIntKey groupIsInt bt then true
           else match sortFnDomRan groupIsInt bt with
@@ -6104,50 +6206,50 @@ def checkFormSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : 
           | none => false
       | none => false
   | .bagIn elem bag =>
-      match checkExprSort groupIsInt atomPos varSort env elem, checkExprSort groupIsInt atomPos varSort env bag with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env elem, checkExprSortRec groupIsInt atomPos varSort recSort env bag with
       | some te, some tb =>
           match sortFnDomRan groupIsInt tb with
           | some (dm, rn) => sortCompatible groupIsInt dm te && sortNonIntKey groupIsInt rn
           | none => false
       | _, _ => false
   | .sqSubseteq b1 b2 =>
-      match checkExprSort groupIsInt atomPos varSort env b1, checkExprSort groupIsInt atomPos varSort env b2 with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env b1, checkExprSortRec groupIsInt atomPos varSort recSort env b2 with
       | some t1, some t2 =>
           match sortFnDomRan groupIsInt t1, sortFnDomRan groupIsInt t2 with
           | some (d1, r1), some (d2, r2) =>
               sortCompatible groupIsInt d1 d2 && sortNonIntKey groupIsInt r1 && sortNonIntKey groupIsInt r2
           | _, _ => false
       | _, _ => false
-  | .conj a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
-  | .disj a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
-  | .neg a => checkFormSort groupIsInt atomPos varSort env a
-  | .impl a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
-  | .iff a b => checkFormSort groupIsInt atomPos varSort env a && checkFormSort groupIsInt atomPos varSort env b
+  | .conj a b => checkFormSortRec groupIsInt atomPos varSort recSort env a && checkFormSortRec groupIsInt atomPos varSort recSort env b
+  | .disj a b => checkFormSortRec groupIsInt atomPos varSort recSort env a && checkFormSortRec groupIsInt atomPos varSort recSort env b
+  | .neg a => checkFormSortRec groupIsInt atomPos varSort recSort env a
+  | .impl a b => checkFormSortRec groupIsInt atomPos varSort recSort env a && checkFormSortRec groupIsInt atomPos varSort recSort env b
+  | .iff a b => checkFormSortRec groupIsInt atomPos varSort recSort env a && checkFormSortRec groupIsInt atomPos varSort recSort env b
   | .ite cond yes no =>
-      checkFormSort groupIsInt atomPos varSort env cond &&
-      checkFormSort groupIsInt atomPos varSort env yes &&
-      checkFormSort groupIsInt atomPos varSort env no
+      checkFormSortRec groupIsInt atomPos varSort recSort env cond &&
+      checkFormSortRec groupIsInt atomPos varSort recSort env yes &&
+      checkFormSortRec groupIsInt atomPos varSort recSort env no
   | .letBind val body =>
-      match checkExprSort groupIsInt atomPos varSort env val with
-      | some vt => checkFormSort groupIsInt atomPos varSort (vt :: env) body
+      match checkExprSortRec groupIsInt atomPos varSort recSort env val with
+      | some vt => checkFormSortRec groupIsInt atomPos varSort recSort (vt :: env) body
       | none => false
   | .all dom body =>
-      match checkSetPredSort groupIsInt atomPos varSort env dom with
-      | some elem => checkFormSort groupIsInt atomPos varSort (elem :: env) body
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env dom with
+      | some elem => checkFormSortRec groupIsInt atomPos varSort recSort (elem :: env) body
       | none => false
   | .some dom body =>
-      match checkSetPredSort groupIsInt atomPos varSort env dom with
-      | some elem => checkFormSort groupIsInt atomPos varSort (elem :: env) body
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env dom with
+      | some elem => checkFormSortRec groupIsInt atomPos varSort recSort (elem :: env) body
       | none => false
   | .atomRel _ args =>
-      match checkExprListSort groupIsInt atomPos varSort env args with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env args with
       | some ts => sortNonIntKeyList groupIsInt ts
       | none => false
 
-def checkSetPredSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : SetPred d V → Option (SortTy d)
+def checkSetPredSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : SetPred d V → Option (SortTy d)
   | .expr e =>
-      match checkExprSort groupIsInt atomPos varSort env e with
+      match checkExprSortRec groupIsInt atomPos varSort recSort env e with
       | some st => sortSetElem st
       | none => none
   | .atomPred _ => some .atom
@@ -6155,13 +6257,13 @@ def checkSetPredSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos
       let k := groupMaskSort groupIsInt mask
       if k.isTop then none else some k
   | .enum elems =>
-      match checkExprListSort groupIsInt atomPos varSort env elems with
+      match checkExprListSortRec groupIsInt atomPos varSort recSort env elems with
       | some ts =>
           let e := ts.foldl (sortJoin groupIsInt) .bot
           if e.isTop then none else some e
       | none => none
   | .cup a b =>
-      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env a, checkSetPredSortRec groupIsInt atomPos varSort recSort env b with
       | some ea, some eb =>
           if sortCompatible groupIsInt ea eb then
             let j := sortJoin groupIsInt ea eb
@@ -6169,7 +6271,7 @@ def checkSetPredSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos
           else none
       | _, _ => none
   | .cap a b =>
-      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env a, checkSetPredSortRec groupIsInt atomPos varSort recSort env b with
       | some ea, some eb =>
           if sortCompatible groupIsInt ea eb then
             let j := sortJoin groupIsInt ea eb
@@ -6177,38 +6279,46 @@ def checkSetPredSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos
           else none
       | _, _ => none
   | .diff a b =>
-      match checkSetPredSort groupIsInt atomPos varSort env a, checkSetPredSort groupIsInt atomPos varSort env b with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env a, checkSetPredSortRec groupIsInt atomPos varSort recSort env b with
       | some ea, some eb => if sortCompatible groupIsInt ea eb then some ea else none
       | _, _ => none
-  | .subset p => (checkSetPredSort groupIsInt atomPos varSort env p).map SortTy.set
-  | .seq p => (checkSetPredSort groupIsInt atomPos varSort env p).map SortTy.seq
-  | .times ps => (checkSetPredListSort groupIsInt atomPos varSort env ps).map SortTy.tup
+  | .subset p => (checkSetPredSortRec groupIsInt atomPos varSort recSort env p).map SortTy.set
+  | .seq p => (checkSetPredSortRec groupIsInt atomPos varSort recSort env p).map SortTy.seq
+  | .times ps => (checkSetPredListSortRec groupIsInt atomPos varSort recSort env ps).map SortTy.tup
   | .fnSet dom ran =>
-      match checkSetPredSort groupIsInt atomPos varSort env dom, checkSetPredSort groupIsInt atomPos varSort env ran with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env dom, checkSetPredSortRec groupIsInt atomPos varSort recSort env ran with
       | some de, some re => some (.fn de re)
       | _, _ => none
-  | .recSet fields => (checkRecSetFieldsSort groupIsInt atomPos varSort env fields).map SortTy.record
+  | .recSet fields => (checkRecSetFieldsSortRec groupIsInt atomPos varSort recSort env fields).map SortTy.record
   | .filter dom pred =>
-      match checkSetPredSort groupIsInt atomPos varSort env dom with
-      | some elem => if checkFormSort groupIsInt atomPos varSort (elem :: env) pred then some elem else none
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env dom with
+      | some elem => if checkFormSortRec groupIsInt atomPos varSort recSort (elem :: env) pred then some elem else none
       | none => none
 
-def checkSetPredListSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : List (SetPred d V) → Option (List (SortTy d))
+def checkSetPredListSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : List (SetPred d V) → Option (List (SortTy d))
   | [] => some []
   | p :: ps =>
-      match checkSetPredSort groupIsInt atomPos varSort env p, checkSetPredListSort groupIsInt atomPos varSort env ps with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env p, checkSetPredListSortRec groupIsInt atomPos varSort recSort env ps with
       | some t, some ts => some (t :: ts)
       | _, _ => none
 
-def checkRecSetFieldsSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) : List (Nat × SetPred d V) → Option (List (Nat × SortTy d))
+def checkRecSetFieldsSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (recSort : Option (SortTy d × SortTy d)) (env : List (SortTy d)) : List (Nat × SetPred d V) → Option (List (Nat × SortTy d))
   | [] => some []
   | (k, p) :: fs =>
-      match checkSetPredSort groupIsInt atomPos varSort env p, checkRecSetFieldsSort groupIsInt atomPos varSort env fs with
+      match checkSetPredSortRec groupIsInt atomPos varSort recSort env p, checkRecSetFieldsSortRec groupIsInt atomPos varSort recSort env fs with
       | some t, some rest => some ((k, t) :: rest)
       | _, _ => none
 end
+
+def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) (e : Expr d V) : Option (SortTy d) :=
+  checkExprSortRec groupIsInt atomPos varSort none env e
+
+def checkFormSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) (f : Form d V) : Bool :=
+  checkFormSortRec groupIsInt atomPos varSort none env f
 
 def checkModelSorts {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
     (initForm nextForm obsForm initObsForm constraintForm actionConstraintForm actionObsForm : Form d V) : Bool :=

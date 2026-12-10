@@ -1,11 +1,43 @@
 //! Path-sensitive local/variable shape environment for `TotalityChecker`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::narrow::{discharge_origin_by_elem, discharge_origin_by_set, expr_mentions_free_at, DomOrigin, SeqAffineBound};
 use super::shape::*;
 use super::{PlaceKey, Shape};
 use crate::hir::*;
+
+/// Admissibility guard for recursive call arguments inside a `LetRec` body.
+#[derive(Clone, Debug)]
+pub(in crate::optimize::phase::sym_totality) enum RecArgGuard {
+    /// Any argument within `Shape` is admissible (when termination is proved
+    /// separately via an acyclic write-once map).
+    Shape(Shape),
+    /// Only concrete integer values already proved terminating are admissible
+    /// (prevents interval convex-hull unsoundness across unsolved gaps).
+    ExactInts(BTreeSet<i32>),
+    /// Only concrete unmoved string values already proved terminating are admissible.
+    ExactStrs(BTreeSet<Arc<str>>),
+}
+
+impl RecArgGuard {
+    pub(in crate::optimize::phase::sym_totality) fn admits(&self, arg_sh: &Shape) -> bool {
+        match self {
+            RecArgGuard::Shape(x_shape) => shape_leq(arg_sh, x_shape),
+            RecArgGuard::ExactInts(solved) => match arg_sh {
+                Shape::Int(Some((lo, hi))) if lo <= hi && (i64::from(*hi) - i64::from(*lo)) <= solved.len() as i64 => {
+                    (*lo..=*hi).all(|v| solved.contains(&v))
+                }
+                _ => false,
+            },
+            RecArgGuard::ExactStrs(solved) => match arg_sh {
+                Shape::Str { groups: 0, unmoved: Some(ss) } if !ss.is_empty() => ss.iter().all(|s| solved.contains(s)),
+                _ => false,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct CheckEnv {
@@ -39,6 +71,9 @@ pub(crate) struct CheckEnv {
     /// Definitely-bound variables along the current action/init path:
     /// `Some((false, set))` during `Init`, `Some((true, set))` during `Next`, `None` otherwise.
     pub(super) bound_vars: Option<(bool, BTreeSet<VarId>)>,
+    /// Active bounded `LetRec` operator `(def_id, arg_guard, ret_shape)` while
+    /// inferring or checking its body.
+    pub(super) active_rec: Option<(DefId, RecArgGuard, Shape)>,
 }
 
 impl CheckEnv {
@@ -58,6 +93,10 @@ impl CheckEnv {
                 a.retain(|v| b.contains(v));
             }
         }
+    }
+
+    pub(in crate::optimize::phase) fn is_unreachable(&self) -> bool {
+        self.unreachable
     }
 
     pub(super) fn has_bound_all_vars(&self, num_vars: usize) -> bool {

@@ -411,23 +411,29 @@ struct OverrideRow {
 fn validate_override_rows(
     program: &Program,
     applied_overrides: &[AppliedOverride],
-    declare_override: impl Fn(&str, &[Expr]) -> Option<String>,
+    declare_override: impl Fn(Option<&str>, &str, &[Expr]) -> Option<String>,
 ) -> Option<Vec<OverrideRow>> {
     if applied_overrides.len() > MAX_CERT_CONST_SUBSTS {
         return None;
     }
     let mut rows = Vec::with_capacity(applied_overrides.len());
-    let mut seen: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    let mut seen: BTreeSet<(Option<String>, String, Vec<String>)> = BTreeSet::new();
     for o in applied_overrides {
-        let declared = declare_override(&o.name, &o.args)?;
+        let declared = declare_override(o.module.as_deref(), &o.name, &o.args)?;
         if declared != o.applied || o.applied.is_empty() {
             return None;
         }
         let args_key = o.args.iter().map(|a| canonical_expr_repr(program, a)).collect::<Option<Vec<_>>>()?;
-        if !seen.insert((o.name.clone(), args_key.clone())) {
+        if !seen.insert((o.module.clone(), o.name.clone(), args_key.clone())) {
             continue;
         }
-        rows.push(OverrideRow { name: o.name.clone(), target: o.target.clone(), args_key, declared, applied_canonical: o.applied.clone() });
+        rows.push(OverrideRow {
+            name: o.display_name(),
+            target: o.target.clone(),
+            args_key,
+            declared,
+            applied_canonical: o.applied.clone(),
+        });
     }
     rows.sort_by(|a, b| {
         a.name
@@ -544,7 +550,7 @@ pub(super) fn attach_const_subst_obligation(
     expanded_substs: &BTreeMap<ConstId, String>,
     applied_overrides: &[AppliedOverride],
     declare: impl Fn(ConstId) -> Option<String>,
-    declare_override: impl Fn(&str, &[Expr]) -> Option<String>,
+    declare_override: impl Fn(Option<&str>, &str, &[Expr]) -> Option<String>,
     cert: OpenCert,
 ) -> Option<String> {
     let override_rows = validate_override_rows(program, applied_overrides, declare_override)?;
@@ -585,7 +591,7 @@ mod const_subst_tests {
             &good,
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
-            |_, _| None,
+            |_, _, _| None,
             dummy_cert.clone(),
         )
         .expect("matching expansion should emit obligation");
@@ -604,7 +610,7 @@ mod const_subst_tests {
             &good,
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
-            |_, _| None,
+            |_, _, _| None,
             constrained_cert,
         )
         .expect("constrained expansion should emit constrained obligation");
@@ -619,7 +625,7 @@ mod const_subst_tests {
             &bad,
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
-            |_, _| None,
+            |_, _, _| None,
             dummy_cert,
         )
         .is_none());
@@ -641,14 +647,15 @@ mod const_subst_tests {
             "fieldProject",
         );
 
-        let good_override = AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() };
+        let good_override =
+            AppliedOverride { module: None, name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() };
         let emitted = attach_const_subst_obligation(
             &program,
             &cfg,
             &BTreeMap::new(),
             std::slice::from_ref(&good_override),
             |_| None,
-            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
             composed_constrained.clone(),
         )
         .expect("composed constrained certificate with matching override must succeed");
@@ -662,21 +669,22 @@ mod const_subst_tests {
         assert!(emitted.ends_with("end\nend TlxOptimization.GeneratedFieldSymmetry\n"));
 
         // Mismatched applied override (`Num(1)` vs declared `Num(2)`) MUST fail closed.
-        let bad_override = AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(1)".into() };
+        let bad_override =
+            AppliedOverride { module: None, name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(1)".into() };
         assert!(attach_const_subst_obligation(
             &program,
             &cfg,
             &BTreeMap::new(),
             &[bad_override],
             |_| None,
-            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
             composed_constrained.clone(),
         )
         .is_none());
 
         // Over-cap override site list (`MAX_CERT_CONST_SUBSTS + 1`) MUST fail closed.
         let over_cap: Vec<AppliedOverride> = (0..=MAX_CERT_CONST_SUBSTS)
-            .map(|_| AppliedOverride { name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() })
+            .map(|_| AppliedOverride { module: None, name: "Orig".into(), target: "Repl".into(), args: vec![], applied: "Num(2)".into() })
             .collect();
         assert!(attach_const_subst_obligation(
             &program,
@@ -684,7 +692,7 @@ mod const_subst_tests {
             &BTreeMap::new(),
             &over_cap,
             |_| None,
-            |name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, name, args),
+            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
             composed_constrained,
         )
         .is_none());
@@ -741,7 +749,7 @@ Next == x' = x
             &BTreeMap::from([(cid, repr_tuple.clone())]),
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
-            |_, _| None,
+            |_, _, _| None,
             dummy_cert.clone(),
         )
         .is_none());
@@ -751,7 +759,7 @@ Next == x' = x
             &BTreeMap::from([(cid, repr_many.clone())]),
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &ct, c),
-            |_, _| None,
+            |_, _, _| None,
             dummy_cert.clone(),
         )
         .is_none());
@@ -765,7 +773,7 @@ Next == x' = x
             &BTreeMap::from([(did, "SetEnum()".to_owned())]),
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
-            |_, _| None,
+            |_, _, _| None,
             dummy_cert,
         )
         .is_none());
@@ -872,7 +880,7 @@ Next == x' = x
             &at_cap,
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
-            |_, _| None,
+            |_, _, _| None,
             cert.clone(),
         )
         .expect("MAX_CERT_CONST_SUBSTS bindings should emit balanced tree obligation");
@@ -885,7 +893,7 @@ Next == x' = x
             &over_cap,
             &[],
             |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
-            |_, _| None,
+            |_, _, _| None,
             cert,
         )
         .is_none());

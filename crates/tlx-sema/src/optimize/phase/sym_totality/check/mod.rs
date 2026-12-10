@@ -317,10 +317,22 @@ impl<'a> TotalityChecker<'a> {
                 self.check_form(els, allow_prime, in_prime, &e_env, steps)
             }
             ExprKind::Case { arms, other } => {
-                let Some(o) = other else { return false };
-                arms.iter().all(|(c, b)| {
-                    self.check_form(c, allow_prime, in_prime, env, steps) && self.check_form(b, allow_prime, in_prime, env, steps)
-                }) && self.check_form(o, allow_prime, in_prime, env, steps)
+                let mut rem_env = env.clone();
+                for (c, b) in arms {
+                    if !self.check_form(c, allow_prime, in_prime, &rem_env, steps) {
+                        return false;
+                    }
+                    let mut arm_env = rem_env.clone();
+                    self.apply_positive_fact(c, in_prime, &mut arm_env);
+                    if !arm_env.unreachable && !self.check_form(b, allow_prime, in_prime, &arm_env, steps) {
+                        return false;
+                    }
+                    self.apply_negative_fact(c, in_prime, &mut rem_env);
+                }
+                match other {
+                    Some(o) => rem_env.unreachable || self.check_form(o, allow_prime, in_prime, &rem_env, steps),
+                    None => !arms.is_empty() && rem_env.unreachable,
+                }
             }
             ExprKind::Quant { bounds, body, .. } => {
                 let mut local_env = env.clone();
@@ -532,6 +544,25 @@ impl<'a> TotalityChecker<'a> {
                     let ExprKind::If { cond, then, els } = &*body.kind else { return None };
                     self.compute_iter_rec_info(init, *x_var, cond, then, els, allow_prime, in_prime, env, steps).map(|(_, sh, _)| sh)
                 }
+                (Some(RecOpKind::LetRec), [init, step_lam]) => {
+                    let ExprKind::Lambda { params, body } = &*step_lam.kind else { return None };
+                    let [x_var] = params.as_slice() else { return None };
+                    self.compute_let_rec_info(*id, init, *x_var, body, allow_prime, in_prime, env, steps).map(|(_, sh, _)| sh)
+                }
+                (Some(RecOpKind::LetRec), [arg]) => {
+                    let Some((rid, arg_guard, ret_shape)) = &env.active_rec else { return None };
+                    if rid != id {
+                        return None;
+                    }
+                    let arg_sh = self.check_expr(arg, allow_prime, in_prime, env, steps)?;
+                    if matches!(arg_sh, Shape::Bottom) {
+                        return Some(Shape::Bottom);
+                    }
+                    if !arg_guard.admits(&arg_sh) {
+                        return None;
+                    }
+                    Some(ret_shape.clone())
+                }
                 _ => None,
             },
             _ => None,
@@ -546,10 +577,10 @@ impl<'a> TotalityChecker<'a> {
                 }
                 let mut t_env = env.clone();
                 self.apply_positive_fact(cond, in_prime, &mut t_env);
-                let a = self.check_expr(then, allow_prime, in_prime, &t_env, steps)?;
+                let a = if t_env.unreachable { Shape::Bottom } else { self.check_expr(then, allow_prime, in_prime, &t_env, steps)? };
                 let mut e_env = env.clone();
                 self.apply_negative_fact(cond, in_prime, &mut e_env);
-                let b = self.check_expr(els, allow_prime, in_prime, &e_env, steps)?;
+                let b = if e_env.unreachable { Shape::Bottom } else { self.check_expr(els, allow_prime, in_prime, &e_env, steps)? };
                 let joined = join_shape(&a, &b);
                 if self.has_int_groups() && shape_contains_top(&joined) {
                     return None;
@@ -557,14 +588,29 @@ impl<'a> TotalityChecker<'a> {
                 Some(joined)
             }
             ExprKind::Case { arms, other } => {
-                let o = other.as_ref()?;
-                let mut acc = self.check_expr(o, allow_prime, in_prime, env, steps)?;
+                let mut rem_env = env.clone();
+                let mut acc = Shape::Bottom;
                 for (c, b) in arms {
-                    if !self.check_form(c, allow_prime, in_prime, env, steps) {
+                    if !self.check_form(c, allow_prime, in_prime, &rem_env, steps) {
                         return None;
                     }
-                    let s = self.check_expr(b, allow_prime, in_prime, env, steps)?;
-                    acc = join_shape(&acc, &s);
+                    let mut arm_env = rem_env.clone();
+                    self.apply_positive_fact(c, in_prime, &mut arm_env);
+                    if !arm_env.unreachable {
+                        let s = self.check_expr(b, allow_prime, in_prime, &arm_env, steps)?;
+                        acc = join_shape(&acc, &s);
+                    }
+                    self.apply_negative_fact(c, in_prime, &mut rem_env);
+                }
+                match other {
+                    Some(o) => {
+                        if !rem_env.unreachable {
+                            let s = self.check_expr(o, allow_prime, in_prime, &rem_env, steps)?;
+                            acc = join_shape(&acc, &s);
+                        }
+                    }
+                    None if !arms.is_empty() && rem_env.unreachable => {}
+                    None => return None,
                 }
                 if self.has_int_groups() && shape_contains_top(&acc) {
                     return None;
@@ -803,6 +849,20 @@ impl<'a> TotalityChecker<'a> {
             if let ExprKind::Str(field) = &*args[0].kind {
                 if matches!(&fs, Shape::Record(_)) {
                     return field_of_shape_total(&fs, field);
+                }
+            }
+            // Write-once DAG pointer target (`M[M[r].f]`): provably allocated in `DOMAIN M`
+            // with permanent upper-bound shape `tsh` proved from `Init` + `Next`.
+            if let Some(tsh) = self.acyclic_pointer_target(func, &args[0], in_prime, env) {
+                if fnapp_index_valid_for(&fs, &key_shape, self.groups) {
+                    if let Some(key) = fn_app_place(func, args, in_prime) {
+                        if let Some(ov) = env.fn_app_overrides.get(&key) {
+                            return Some(narrow_shape(ov, &tsh));
+                        }
+                    }
+                    if let Some((_, range, _)) = fn_dom_range(&fs) {
+                        return Some(narrow_shape(&range, &tsh));
+                    }
                 }
             }
             // Proven `x \in DOMAIN f` via unified `local_dom` or `proven_in_dom`:

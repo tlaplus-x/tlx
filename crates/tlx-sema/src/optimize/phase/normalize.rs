@@ -62,13 +62,19 @@ impl<'a> Normalizer<'a> {
         self.overrides.attach_const_subst(
             cert,
             |cid| Self::expand_declared_const_subst(self.program, self.cfg, cid),
-            |name, args| Self::expand_declared_override(self.program, self.cfg, name, args),
+            |module, name, args| Self::expand_declared_override(self.program, self.cfg, module, name, args),
         )
     }
 
     /// Re-derive a `.cfg` definition override from the configuration alone.
-    pub(super) fn expand_declared_override(program: &'a Program, cfg: &'a Config, name: &str, args: &[Expr]) -> Option<String> {
-        CfgOverrideResolver::expand_declared_override(program, cfg, name, args, |target, args| {
+    pub(super) fn expand_declared_override(
+        program: &'a Program,
+        cfg: &'a Config,
+        module: Option<&str>,
+        name: &str,
+        args: &[Expr],
+    ) -> Option<String> {
+        CfgOverrideResolver::expand_declared_override(program, cfg, module, name, args, |target, args| {
             let mut fresh = Self::with_config(program, cfg);
             fresh.local = super::next_fresh_local(program, args);
             fresh.apply_def(target, args, &HashMap::new(), 1)
@@ -248,7 +254,7 @@ impl<'a> Normalizer<'a> {
                         let (name, target) = self.overrides.resolve_param_const_override(*c)?;
                         let result = self.apply_def(target, &expanded, env, depth + 1)?;
                         let target_name = self.program.defs[target.idx()].name.to_string();
-                        self.overrides.record_override(name, target_name, &expanded, &result)?;
+                        self.overrides.record_override(None, name, target_name, &expanded, &result)?;
                         return Some(result);
                     }
                     OpRef::Param(_) => return None,

@@ -71,10 +71,11 @@ impl<'a> TotalityChecker<'a> {
                 let Shape::Int(Some((bl, _))) = self.check_expr(b, allow_prime, in_prime, env, steps)? else { return None };
                 (al > i32::MIN && bl > i32::MIN).then_some(Shape::Int(Some((0, i32::MAX))))
             }
-            (B::Neg, [a]) => {
-                let Shape::Int(Some((lo, hi))) = self.check_expr(a, allow_prime, in_prime, env, steps)? else { return None };
-                Some(Shape::Int(Some(arith_neg(lo, hi)?)))
-            }
+            (B::Neg, [a]) => match self.check_expr(a, allow_prime, in_prime, env, steps)? {
+                Shape::Bottom => Some(Shape::Bottom),
+                Shape::Int(Some((lo, hi))) => Some(Shape::Int(Some(arith_neg(lo, hi)?))),
+                _ => None,
+            },
             (B::FoldSet, [op_lam, base, set]) => self.check_fold_set(op_lam, base, set, allow_prime, in_prime, env, steps),
             (B::FoldFunction, [op_lam, base, fun]) => self.check_fold_function(op_lam, base, fun, allow_prime, in_prime, env, steps),
             (B::FoldFunctionOnSet, [op_lam, base, fun, indices]) => {

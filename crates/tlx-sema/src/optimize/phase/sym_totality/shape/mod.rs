@@ -434,6 +434,9 @@ pub(super) fn narrow_record_field_eq(cur: &Shape, field: &str, other: &Shape, eq
         } else {
             exclude_single_value(fval, other)?
         };
+        if matches!(updated, Shape::Bottom) {
+            return Some(Shape::Bottom);
+        }
         if &updated == fval {
             return None;
         }

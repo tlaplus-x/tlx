@@ -3,10 +3,12 @@
 
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol},
+    hir::{Expr, ExprKind, OpRef, RootSymbol, VarId},
     optimize::{
-        ordered_projection, phase_projection_with_spec, symmetry_certificate, symmetry_certificate_with_spec,
-        symmetry_projection_certificate_with_spec, threshold_counter_projection_with_spec, CheckSpec,
+        cfg_constants_supported, cfg_constants_supported_with_value_defs, ordered_projection, phase_projection_with_spec,
+        subgroup_symmetry_certificate_with_spec, symmetry_certificate, symmetry_certificate_with_spec,
+        symmetry_projection_certificate_with_spec, symmetry_view_certificate_with_spec, threshold_counter_projection_with_spec, CheckSpec,
+        SymGroup, SymSubgroup,
     },
     CfgNameError, CfgSubstError, Program,
 };
@@ -482,10 +484,15 @@ Inv == owner \in Proc \cup {NoVal}
             .is_none(),
         "a definition bound by both `=` and `<-` must be refused"
     );
-    // Module-scoped value bindings stay outside the certified subset.
+    // Module-scoped value bindings targeting an existing zero-arity definition certify.
     assert!(
-        certify("Ambiguous", tla, &format!("{base}  NoVal = [Ambiguous] NoVal\nINIT Init\nNEXT Next\nINVARIANT Inv\n"), &groups).is_none(),
-        "module-scoped Def = value must be refused"
+        certify("Ambiguous", tla, &format!("{base}  NoVal = [Ambiguous] NoVal\nINIT Init\nNEXT Next\nINVARIANT Inv\n"), &groups).is_some(),
+        "module-scoped Def = value on existing module must certify"
+    );
+    // Module-scoped value bindings targeting an unknown module must be refused.
+    assert!(
+        certify("Ambiguous", tla, &format!("{base}  NoVal = [UnknownMod] NoVal\nINIT Init\nNEXT Next\nINVARIANT Inv\n"), &groups).is_none(),
+        "module-scoped Def = value on unknown module must be refused"
     );
 }
 
@@ -790,5 +797,278 @@ Inv == owner \in Proc
         "syntactic-perturbation",
         &cert_ab_fg,
         &["def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"],
+    );
+}
+
+#[test]
+fn module_scoped_instance_overrides_certify_equiv_subgroup_and_verify_lean() {
+    let nano = r#"---- MODULE Nano ----
+EXTENDS Naturals
+CONSTANTS Node, PrivateKey, PublicKey, Hash
+VARIABLES ledger, hashFn
+NoHash == CHOOSE h : h \notin Hash
+NoBlock == CHOOSE b : b \notin Node
+CalculateHash(b) == CHOOSE h \in Hash : TRUE
+Init ==
+  /\ ledger = [n \in Node |-> [h \in Hash |-> NoBlock]]
+  /\ hashFn = [h \in Hash |-> NoHash]
+Publish(n, h, sk, pk) ==
+  /\ ledger[n][h] = NoBlock
+  /\ CalculateHash(h) = h
+  /\ ledger' = [ledger EXCEPT ![n][h] = [sig |-> sk, owner |-> pk]]
+  /\ hashFn' = [hashFn EXCEPT ![h] = h]
+Next == \E n \in Node, h \in Hash, sk \in PrivateKey, pk \in PublicKey : Publish(n, h, sk, pk)
+Inv == \A n \in Node, h \in Hash : ledger[n][h] = NoBlock \/ (ledger[n][h].sig \in PrivateKey /\ ledger[n][h].owner \in PublicKey)
+====
+"#;
+    let mc_nano = r#"---- MODULE MCNano ----
+EXTENDS Naturals
+CONSTANTS Node, PrivateKey, PublicKey, Hash
+VARIABLES ledger, hashFn
+N == INSTANCE Nano
+CalculateHashImpl(b) == b
+Init == N!Init
+Next == N!Next
+Inv == N!Inv
+====
+"#;
+    let cfg_src = "\
+CONSTANTS
+  Node = {n1, n2}
+  PrivateKey = {sk1, sk2}
+  PublicKey = {pk1, pk2}
+  Hash = {h1, h2}
+  NoHash = [Nano] NoHashVal
+  NoBlock = [Nano] NoBlockVal
+  CalculateHash <- [Nano] CalculateHashImpl
+INIT Init
+NEXT Next
+INVARIANT Inv
+";
+    let mut prog = load_spec(&[("Nano.tla", nano), ("MCNano.tla", mc_nano)], "MCNano.tla");
+    let cfg = parse_cfg(cfg_src).unwrap();
+    assert!(
+        cfg_constants_supported_with_value_defs(&prog, &cfg),
+        "module-scoped [Nano] value + subst overrides must pass cfg_constants_supported_with_value_defs"
+    );
+
+    let init = root_call(&mut prog, "Init");
+    let next = root_call(&mut prog, "Next");
+    let inv = root_call(&mut prog, "Inv");
+    let groups = [vec!["n1".into(), "n2".into()], vec!["sk1".into(), "sk2".into()], vec!["pk1".into(), "pk2".into()]];
+
+    // 1. EquivSym without View certifies Aut(Node, PrivateKey, PublicKey) and emits `[Nano]` obligations.
+    let cert = symmetry_certificate_with_spec(&prog, &cfg, &init, &next, CheckSpec::invariants_only(std::slice::from_ref(&inv)), &groups)
+        .expect("MCNano with [Nano] value & subst overrides must certify EquivSym");
+    assert!(cert.contains("[Nano]NoHash"), "expected [Nano]NoHash in override table");
+    assert!(cert.contains("[Nano]NoBlock"), "expected [Nano]NoBlock in override table");
+    assert!(cert.contains("[Nano]CalculateHash"), "expected [Nano]CalculateHash in override table");
+    verify_lean_if_available(
+        "module-scoped-mc-nano-equiv",
+        &cert,
+        &["def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"],
+    );
+
+    // Tampering with declared or applied override tables must fail Lean verification.
+    let tamper_fn = |src: &str, header: &str| -> String {
+        let start = src.find(header).unwrap_or_else(|| panic!("expected {header}"));
+        let q = src[start + header.len()..].find('"').expect("expected string literal in table");
+        let pos = start + header.len() + q + 1;
+        format!("{}tampered_{}", &src[..pos], &src[pos..])
+    };
+    let bad_declared = tamper_fn(&cert, "def defSubstDeclared (i : Fin DefSubstCount) : String :=");
+    verify_lean_mutation_rejected_if_available("module-scoped-declared-tamper", &bad_declared);
+    let bad_applied = tamper_fn(&cert, "def defSubstAppliedCanonical (i : Fin DefSubstCount) : String :=");
+    verify_lean_mutation_rejected_if_available("module-scoped-applied-tamper", &bad_applied);
+
+    // 2. Full-tuple View certifies identically on the same MCNano fixture.
+    let retained: Vec<VarId> = (0..prog.vars.len()).map(|i| VarId(i as u32)).collect();
+    let view_cert = symmetry_view_certificate_with_spec(
+        &prog,
+        &cfg,
+        &init,
+        &next,
+        CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+        &groups,
+        &retained,
+        init.span,
+    )
+    .expect("MCNano with full-tuple View must certify");
+    assert_eq!(view_cert, cert, "full-tuple View should reuse the exact EquivSym certificate");
+
+    // 3. SubgroupSym certifies coupled Aut(Node, PrivateKey, PublicKey) on the same module-scoped overrides.
+    let coupled = SymSubgroup {
+        groups: vec![
+            SymGroup::model(vec!["n1".into(), "n2".into()]),
+            SymGroup::model(vec!["sk1".into(), "sk2".into()]),
+            SymGroup::model(vec!["pk1".into(), "pk2".into()]),
+        ],
+        generators: vec![vec![vec![1, 0], vec![1, 0], vec![1, 0]]],
+    };
+    let sub_cert = subgroup_symmetry_certificate_with_spec(&prog, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &coupled)
+        .expect("MCNano with [Nano] overrides must certify SubgroupSym");
+    assert!(sub_cert.contains("[Nano]NoHash") && sub_cert.contains("[Nano]CalculateHash"));
+    verify_lean_if_available(
+        "module-scoped-mc-nano-subgroup",
+        &sub_cert,
+        &["generators_valid", "def_subst_bindings_match", "def_subst_sound", "certificate_with_overrides"],
+    );
+
+    // 4. Subst-only module-scoped override also passes `cfg_constants_supported`.
+    let nano_subst_only = r#"---- MODULE NanoSubst ----
+CONSTANTS Node
+VARIABLE x
+Compute(n) == CHOOSE m \in Node : TRUE
+Init == x \in Node
+Next == \E n \in Node : x' = Compute(n)
+Inv == x \in Node
+====
+"#;
+    let mc_subst_only = r#"---- MODULE MCSubst ----
+CONSTANTS Node
+VARIABLE x
+N == INSTANCE NanoSubst
+ComputeImpl(n) == n
+Init == N!Init
+Next == N!Next
+Inv == N!Inv
+====
+"#;
+    let prog_so = load_spec(&[("NanoSubst.tla", nano_subst_only), ("MCSubst.tla", mc_subst_only)], "MCSubst.tla");
+    let cfg_so =
+        parse_cfg("CONSTANTS\n  Node = {n1, n2}\n  Compute <- [NanoSubst] ComputeImpl\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    assert!(cfg_constants_supported(&prog_so, &cfg_so), "module-scoped operator subst must pass cfg_constants_supported");
+}
+
+#[test]
+fn module_scoped_overrides_negative_controls_fail_closed() {
+    let nano = r#"---- MODULE NanoNeg ----
+CONSTANTS Node, Hash
+VARIABLE ledger
+NoHash == CHOOSE h : h \notin Hash
+Op(x) == x
+Init == ledger = [h \in Hash |-> NoHash]
+Next == \E h \in Hash : ledger' = [ledger EXCEPT ![h] = Op(h)]
+Inv == \A h \in Hash : ledger[h] \in Hash \cup {NoHash}
+====
+"#;
+    let mc = r#"---- MODULE MCNanoNeg ----
+CONSTANTS Node, Hash
+VARIABLE ledger
+N == INSTANCE NanoNeg
+AltOp(x) == x
+AltZero == 0
+Init == N!Init
+Next == N!Next
+Inv == N!Inv
+====
+"#;
+    let mut prog = load_spec(&[("NanoNeg.tla", nano), ("MCNanoNeg.tla", mc)], "MCNanoNeg.tla");
+    let init = root_call(&mut prog, "Init");
+    let next = root_call(&mut prog, "Next");
+    let inv = root_call(&mut prog, "Inv");
+    let hash_group = [vec!["h1".into(), "h2".into()]];
+
+    // (a) [NanoNeg] NoHash bound to a moved symmetric element `h1` breaks equivariance -> refused.
+    let moved_cfg =
+        parse_cfg("CONSTANTS\n  Node = {n1, n2}\n  Hash = {h1, h2}\n  NoHash = [NanoNeg] h1\nINIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .unwrap();
+    assert!(
+        symmetry_certificate_with_spec(
+            &prog,
+            &moved_cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+            &hash_group
+        )
+        .is_none(),
+        "[NanoNeg] NoHash bound to moved symmetric atom h1 must fail closed"
+    );
+
+    // (b) [UnknownMod] targeting a nonexistent module -> refused.
+    let unknown_mod_cfg = parse_cfg(
+        "CONSTANTS\n  Node = {n1, n2}\n  Hash = {h1, h2}\n  NoHash = [NanoNeg] NoHashVal\n  X = [UnknownMod] 1\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    assert!(!cfg_constants_supported_with_value_defs(&prog, &unknown_mod_cfg), "unknown module must fail cfg_constants_supported");
+    assert!(
+        symmetry_certificate_with_spec(
+            &prog,
+            &unknown_mod_cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+            &hash_group,
+        )
+        .is_none(),
+        "[UnknownMod] value override must fail closed"
+    );
+
+    // (c) Nonexistent symbol inside an existing module -> refused.
+    let unknown_sym_cfg = parse_cfg(
+        "CONSTANTS\n  Node = {n1, n2}\n  Hash = {h1, h2}\n  NoHash = [NanoNeg] NoHashVal\n  Missing = [NanoNeg] 1\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    assert!(!cfg_constants_supported_with_value_defs(&prog, &unknown_sym_cfg), "unknown symbol in existing module must fail");
+    assert!(
+        symmetry_certificate_with_spec(
+            &prog,
+            &unknown_sym_cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+            &hash_group,
+        )
+        .is_none(),
+        "unknown symbol in existing module must fail closed"
+    );
+
+    // (d) Conflicting value + subst override on the same `[NanoNeg]` symbol -> refused.
+    let conflict_cfg = parse_cfg(
+        "CONSTANTS\n  Node = {n1, n2}\n  Hash = {h1, h2}\n  NoHash = [NanoNeg] NoHashVal\n  NoHash <- [NanoNeg] AltZero\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    assert!(!cfg_constants_supported_with_value_defs(&prog, &conflict_cfg), "conflicting value + subst on [NanoNeg] must fail");
+    assert!(
+        symmetry_certificate_with_spec(&prog, &conflict_cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &hash_group).is_none(),
+        "conflicting value + subst on [NanoNeg] must fail closed"
+    );
+
+    // (e) Parameterized instance `P(n) == INSTANCE ParamSub` with `[ParamSub]` override -> refused.
+    let param_sub = r#"---- MODULE ParamSub ----
+CONSTANT A
+Val == A
+====
+"#;
+    let param_root = r#"---- MODULE ParamRoot ----
+CONSTANT Node
+VARIABLE x
+P(a) == INSTANCE ParamSub WITH A <- a
+Init == x \in Node
+Next == \E n \in Node : x' = P(n)!Val
+Inv == x \in Node
+====
+"#;
+    let mut p_prog = load_spec(&[("ParamSub.tla", param_sub), ("ParamRoot.tla", param_root)], "ParamRoot.tla");
+    let p_cfg = parse_cfg("CONSTANTS\n  Node = {n1, n2}\n  Val = [ParamSub] FixedVal\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    assert!(
+        !cfg_constants_supported_with_value_defs(&p_prog, &p_cfg),
+        "module-scoped override on parameterized-instance symbol must be refused"
+    );
+    let p_init = root_call(&mut p_prog, "Init");
+    let p_next = root_call(&mut p_prog, "Next");
+    let p_inv = root_call(&mut p_prog, "Inv");
+    assert!(
+        symmetry_certificate_with_spec(
+            &p_prog,
+            &p_cfg,
+            &p_init,
+            &p_next,
+            CheckSpec::invariants_only(&[p_inv]),
+            &[vec!["n1".into(), "n2".into()]]
+        )
+        .is_none(),
+        "parameterized-instance module-scoped override must fail closed"
     );
 }

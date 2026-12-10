@@ -402,7 +402,12 @@ Inv == \E y \in {1, <<x>>} : IsFiniteSet(y)
     let nested_proof = certify_equiv_direct("NestedFinite", &nested_spec, cfg, group).expect("25-deep IsFiniteSet should certify linearly");
     assert!(nested_proof.contains("Form.isFiniteSet"));
     // Without single-operand lowering, 25 levels would be > 2^25 bytes (~1 GiB).
-    assert!(nested_proof.len() < 300_000, "unexpectedly large certificate: {} bytes", nested_proof.len());
+    assert!(
+        nested_proof.len().saturating_sub(proof.len()) < 20_000,
+        "unexpectedly large certificate delta: {} bytes (total {} bytes)",
+        nested_proof.len().saturating_sub(proof.len()),
+        nested_proof.len(),
+    );
 
     // Verify emitted-size budget refuses pathological expansion cleanly without OOM.
     // A short 18-level LET doubling chain parses in < 1 ms but expands past MAX_EMITTED_BYTES.

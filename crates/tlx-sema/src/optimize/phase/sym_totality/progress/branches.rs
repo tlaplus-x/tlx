@@ -21,7 +21,11 @@ pub(in crate::optimize::phase::sym_totality) enum VarUpdate {
 
 #[derive(Clone)]
 pub(in crate::optimize::phase::sym_totality) struct ActionBranch {
-    pub(in crate::optimize::phase::sym_totality) locals: Vec<(LocalId, Expr, Shape)>,
+    /// Bound existential locals `(id, elem_set, shape)`. `elem_set` is `Some(set)`
+    /// only for direct `BoundVars::Many` binders (`id \in set`), and `None` for
+    /// destructured `BoundVars::Tuple` components (whose domain is the tuple set,
+    /// not a scalar set containing `id`).
+    pub(in crate::optimize::phase::sym_totality) locals: Vec<(LocalId, Option<Expr>, Shape)>,
     pub(in crate::optimize::phase::sym_totality) guards: Vec<Expr>,
     pub(in crate::optimize::phase::sym_totality) updates: Vec<Option<VarUpdate>>,
 }
@@ -549,17 +553,17 @@ fn split_bound_set_ifs(
     match vars {
         BoundVars::Many(ids) => {
             for &id in ids {
-                branch.locals.push((id, set.clone(), elem.clone()));
+                branch.locals.push((id, Some(set.clone()), elem.clone()));
             }
         }
         BoundVars::Tuple(ids) => {
             if let Some(parts) = extract_exact_tuple_arity(&elem, ids.len()) {
                 for (&id, p) in ids.iter().zip(parts) {
-                    branch.locals.push((id, set.clone(), p));
+                    branch.locals.push((id, None, p));
                 }
             } else {
                 for &id in ids {
-                    branch.locals.push((id, set.clone(), Shape::Top));
+                    branch.locals.push((id, None, Shape::Top));
                 }
             }
         }
@@ -846,7 +850,7 @@ pub(super) fn branch_proves_in(branch: &ActionBranch, elem: &Expr, set: &Expr) -
         return true;
     }
     if let ExprKind::Local(l) = &*elem.kind {
-        if let Some((_, bound_set, _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
+        if let Some((_, Some(bound_set), _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
             if is_syntactic_subset_of(bound_set, set) {
                 return true;
             }

@@ -486,7 +486,7 @@ fn is_nonempty_subset_of(checker: &TotalityChecker<'_>, sub: &Expr, target: &Exp
     // Case 2: local `batch` bound in any subset domain over `S \subseteq target` whose domain
     // or branch guards prove `batch` is non-empty.
     if let ExprKind::Local(l) = &*sub.kind {
-        if let Some((_, bound_set, _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
+        if let Some((_, Some(bound_set), _)) = branch.locals.iter().rev().find(|(id, _, _)| id == l) {
             if let Some((base, domain_nonempty)) = subset_domain_info(checker, bound_set) {
                 if is_syntactic_subset_of(base, target) && (domain_nonempty || guards_prove_nonempty_set(checker, &branch.guards, sub)) {
                     return true;
