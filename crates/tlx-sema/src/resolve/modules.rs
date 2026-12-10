@@ -16,8 +16,11 @@ impl Program {
     pub(super) fn add_module_source(&mut self, path: PathBuf, src: Arc<str>, origin: ModuleOrigin) -> Result<ModIdx, Vec<SemaError>> {
         let file = FileId(self.files.len() as u32);
         self.files.push(SourceFile::with_origin(path.clone(), src.clone(), origin));
-        let ms =
-            tlx_front::parse::parse_modules(&src, file).map_err(|ds| ds.into_iter().map(|d| err(d.span, d.message)).collect::<Vec<_>>())?;
+        let (parsed, tokens) = tlx_front::parse::parse_modules_with_tokens(&src, file);
+        if let Some(t) = tokens {
+            self.files[file.0 as usize].set_token_texts(t);
+        }
+        let ms = parsed.map_err(|ds| ds.into_iter().map(|d| err(d.span, d.message)).collect::<Vec<_>>())?;
         // SANY: the first module of a file must be named after the file.
         if let (Some(m), Some(stem)) = (ms.first(), path.file_stem().and_then(|s| s.to_str())) {
             if origin == ModuleOrigin::User && *m.name.name != *stem {

@@ -91,6 +91,7 @@ pub struct SourceFile {
     pub src: Arc<str>,
     pub origin: ModuleOrigin,
     lines: std::sync::OnceLock<crate::source::LineIndex>,
+    tokens: std::sync::OnceLock<tlx_front::parse::TokenTexts>,
 }
 
 impl SourceFile {
@@ -99,7 +100,19 @@ impl SourceFile {
     }
 
     pub fn with_origin(path: PathBuf, src: Arc<str>, origin: ModuleOrigin) -> SourceFile {
-        SourceFile { path, src, origin, lines: std::sync::OnceLock::new() }
+        SourceFile { path, src, origin, lines: std::sync::OnceLock::new(), tokens: std::sync::OnceLock::new() }
+    }
+
+    /// The token texts of the source (`tlx_front::parse::token_texts`),
+    /// kept from parsing when it built them, otherwise computed on first use.
+    pub fn token_texts(&self) -> &tlx_front::parse::TokenTexts {
+        self.tokens.get_or_init(|| tlx_front::parse::token_texts(&self.src))
+    }
+
+    /// Keep `tokens`, the token texts of the source, for `token_texts`.
+    pub(crate) fn set_token_texts(&self, tokens: tlx_front::parse::TokenTexts) {
+        // (Already set only if they were asked for: the same texts.)
+        let _ = self.tokens.set(tokens);
     }
 
     /// The line index of the source (built on first use).

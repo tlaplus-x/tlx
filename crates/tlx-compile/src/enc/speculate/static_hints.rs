@@ -21,9 +21,9 @@ pub fn hints(base: &InterpModel) -> Hints {
     let mut atoms: Vec<Value> = cfg.iter().flat_map(atoms_of).collect();
     let mut strs = HashSet::new();
     for f in base.ip.prog.files.iter().filter(|f| !f.path.starts_with("<stdlib>")) {
-        for t in tlx_front::parse::token_texts(&f.src).1 {
+        for t in &f.token_texts().1 {
             if strs.insert(t.clone()) {
-                atoms.push(Value::str(&t));
+                atoms.push(Value::str(t));
             }
         }
     }

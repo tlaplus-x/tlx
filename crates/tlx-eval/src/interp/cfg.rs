@@ -67,7 +67,7 @@ pub(super) fn intern_cfg(cfg: &Config) {
 /// the intern order of the user's `.cfg` and `.tla` tokens.
 pub(super) fn intern_sources(prog: &mut Program) {
     let (parse, semantic) = prog.sany_file_orders();
-    let texts: Vec<_> = prog.files.iter().map(|f| tlx_front::parse::token_texts(&f.src)).collect();
+    let texts: Vec<_> = prog.files.iter().map(|f| f.token_texts()).collect();
     // Files loaded otherwise (not reached from the root) come last; CLI
     // overlay files come strictly after all user tokens and string literals.
     let user_rest = |order: &[FileId]| {
