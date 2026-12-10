@@ -1071,8 +1071,12 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(crate) fn check_expr_total_shape(&self, e: &Expr, env: &CheckEnv) -> Option<Shape> {
+        self.check_expr_total_shape_with_prime(e, false, env)
+    }
+
+    pub(crate) fn check_expr_total_shape_with_prime(&self, e: &Expr, allow_prime: bool, env: &CheckEnv) -> Option<Shape> {
         let mut steps = MAX_STEPS;
-        self.check_expr(e, false, false, env, &mut steps)
+        self.check_expr(e, allow_prime, false, env, &mut steps)
     }
 
     pub(crate) fn set_elem_of(&self, s: &Shape) -> Option<Shape> {

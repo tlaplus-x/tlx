@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use super::{lower::LowerCtx, AtomKey, GroupInfo};
 use crate::{
-    hir::{Expr, VarId},
+    hir::Expr,
     optimize::lean::literal,
     optimize::phase::{ScalarsetLayout, SymGroupKind},
     Program,
@@ -56,7 +56,8 @@ pub(super) struct ErasedBranch {
 
 pub(super) struct ErasedSpec<'a> {
     pub(super) retained_count: usize,
-    pub(super) omitted: &'a [VarId],
+    pub(super) hidden_count: usize,
+    pub(super) erased_desc: &'a str,
     pub(super) init_branches: &'a [ErasedBranch],
     pub(super) step_branches: &'a [ErasedBranch],
     pub(super) hidden_atoms: &'a [String],
@@ -397,16 +398,11 @@ pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, spec.retained_count, ctx, initial);
-    writeln!(
-        out,
-        "def erasedVariables : String := {}",
-        literal(&format!("omitted variable indices {:?}; retained variables stay in source order", spec.omitted))
-    )
-    .unwrap();
+    writeln!(out, "def erasedVariables : String := {}", literal(spec.erased_desc)).unwrap();
     for (i, atom) in spec.hidden_atoms.iter().enumerate() {
         writeln!(out, "def hiddenAtom{i}HIR : String := {}", literal(atom)).unwrap();
     }
-    writeln!(out, "abbrev Hidden (H : Type) := Fin {} → H", spec.omitted.len()).unwrap();
+    writeln!(out, "abbrev Hidden (H : Type) := Fin {} → H", spec.hidden_count).unwrap();
     out.push_str(
         "-- A contains key-free atoms only; H is the erased hidden-variable value type.\n\
          -- Lowering, leaf atom interpretation, totality, group closure and runtime\n\

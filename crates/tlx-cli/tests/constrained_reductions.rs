@@ -988,11 +988,12 @@ EXTENDS Naturals
 VARIABLE r, tag
 Init == r = [mode |-> "idle", buf |-> 0] /\ tag = <<0,0,0,0,0>>
 Start == /\ r.mode = "idle"
+         /\ r.buf >= 0
          /\ \E a,b,c,d,e \in 0..7:
                /\ tag' = <<a,b,c,d,e>>
                /\ \E n \in {0,1}: r' = [r EXCEPT !.mode = "busy", !.buf = n]
 Finish == /\ r.mode = "busy"
-          /\ r' = [r EXCEPT !.mode = "idle"]
+          /\ r' = [r EXCEPT !.mode = "idle", !.buf = 0]
           /\ UNCHANGED tag
 Next == Start \/ Finish
 Edge == r'.mode \in {"busy","idle"} /\ tag = tag
@@ -1009,6 +1010,7 @@ Start == /\ r.mode = "idle"
          /\ r' = [r EXCEPT !.mode = "busy", !.buf = 0]
          /\ UNCHANGED tag
 Finish == /\ r.mode = "busy"
+          /\ r.buf >= 0
           /\ r' = [r EXCEPT !.mode = "idle"]
           /\ UNCHANGED tag
 Next == Start \/ Finish
@@ -1026,6 +1028,7 @@ Start == /\ r.mode = "idle"
          /\ r' = [r EXCEPT !.mode = "busy", !.buf = 1]
          /\ tag' = 1 \div tag
 Finish == /\ r.mode = "busy"
+          /\ r.buf >= 0
           /\ r' = [r EXCEPT !.mode = "idle"]
           /\ UNCHANGED tag
 Next == Start \/ Finish

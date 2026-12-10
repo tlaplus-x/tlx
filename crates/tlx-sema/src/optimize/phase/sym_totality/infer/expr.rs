@@ -650,6 +650,11 @@ impl<'a> TotalityChecker<'a> {
             (B::ColonGt, [k, v]) => {
                 let ks = self.infer_expr(k, in_prime, vars, env, steps);
                 let vs = self.infer_expr(v, in_prime, vars, env, steps);
+                if let ExprKind::Str(s) = &*k.kind {
+                    if !self.all_keys.contains_str(s) {
+                        return Shape::Record(BTreeMap::from([(s.clone(), vs)]));
+                    }
+                }
                 let exact_dom = match &*k.kind {
                     ExprKind::Num(_) => true,
                     ExprKind::Str(s) => !self.all_keys.contains_str(s),
@@ -660,6 +665,15 @@ impl<'a> TotalityChecker<'a> {
             (B::AtAt, [a, b]) => {
                 let sa = self.infer_expr(a, in_prime, vars, env, steps);
                 let sb = self.infer_expr(b, in_prime, vars, env, steps);
+                if let (Shape::Record(ma), Shape::Record(mb)) = (&sa, &sb) {
+                    if ma.len() + mb.len() <= 64 {
+                        let mut merged = mb.clone();
+                        for (k, v) in ma {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                        return Shape::Record(merged);
+                    }
+                }
                 match (fn_dom_range(&sa), fn_dom_range(&sb)) {
                     (Some((da, ra, ca)), Some((db, rb, cb))) => Shape::Func {
                         dom: Box::new(join_shape(&da, &db)),

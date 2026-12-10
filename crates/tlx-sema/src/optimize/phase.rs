@@ -53,7 +53,7 @@ pub use equiv_sym::{
     symmetry_certificate_with_typed_groups_and_layout_with_oracle as equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
 };
-pub use erasure::{unobserved_projection, unobserved_projection_with_spec};
+pub use erasure::{unobserved_projection, unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding};
 pub use hir_util::{classify_extrema_ite, unwrap_tlc_eval, ExtremaKind};
 pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};

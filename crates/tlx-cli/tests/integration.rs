@@ -36,6 +36,7 @@ mod enabled_eval;
 mod equiv_bags;
 mod equiv_folds;
 mod equiv_soundness;
+mod erasure_record_fields;
 mod escape;
 mod exists_elision;
 mod fpset_full;
@@ -111,6 +112,7 @@ fn all_test_files_registered() {
         "equiv_bags",
         "equiv_folds",
         "equiv_soundness",
+        "erasure_record_fields",
         "escape",
         "exists_elision",
         "fpset_full",
