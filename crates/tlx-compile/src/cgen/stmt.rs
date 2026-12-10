@@ -31,7 +31,10 @@ impl CGen<'_> {
                         let w = self.ty.layout.words;
                         writeln!(out, "{pad}{{ emitted_ = 1; if (tlx_emit_state(h, cx, s1, {id}u, {w}u)) return TLX_STOP; }}").unwrap()
                     }
-                    None => writeln!(out, "{pad}if (h->emit(cx, s1, 0u)) return TLX_STOP;").unwrap(),
+                    None => {
+                        let w = self.ty.layout.words;
+                        writeln!(out, "{pad}if (tlx_emit_state(h, cx, s1, 0u, {w}u)) return TLX_STOP;").unwrap()
+                    }
                 },
             },
             Stmt::Branches(bs) => {

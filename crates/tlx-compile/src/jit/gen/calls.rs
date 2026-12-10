@@ -30,18 +30,25 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.inst_results(call)[0]
     }
 
-    /// `h->emit(cx, s1, act_id)`; return TLX_STOP if it asks to stop. The
-    /// callback and its signature come from the ABI owner like the other host calls.
+    /// Call module-local `tlx_emit_state(h, cx, s1, act_id)` (inline FpSet
+    /// pre-filtering + direct `ProbeCtx` slab write, falling back to
+    /// `h->emit` only on cold slab overflow or disabled slabs); return
+    /// `TLX_STOP` if it asks to stop.
     pub(in crate::jit) fn emit(&mut self) {
         if let Some(v) = self.emitted {
             let one = self.b.ins().iconst(I32, 1);
             self.b.def_var(v, one);
         }
-        let sig = self.host_sig(HostFn::Emit);
-        let h = self.h;
-        let f = self.b.ins().load(I64, Self::flags(), h, HostFn::Emit.offset());
-        let (hcx, s1, a) = (self.hcx, self.s1, self.act_id);
-        let call = self.b.ins().call_indirect(sig, f, &[hcx, s1, a]);
+        let callee = match self.emit_state_ref {
+            Some(f) => f,
+            None => {
+                let f = self.cx.module.declare_func_in_func(self.cx.emit_state_id, self.b.func);
+                self.emit_state_ref = Some(f);
+                f
+            }
+        };
+        let (h, hcx, s1, a) = (self.h, self.hcx, self.s1, self.act_id);
+        let call = self.b.ins().call(callee, &[h, hcx, s1, a]);
         let r = self.b.inst_results(call)[0];
         self.stop_if(r);
     }

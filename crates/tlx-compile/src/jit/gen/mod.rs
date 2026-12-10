@@ -2,10 +2,11 @@
 //! shared by statements and expressions (memory, checks, loops, calls).
 
 mod calls;
-#[cfg(test)]
+mod emit_slab;
 mod fingerprint;
 mod loops;
 mod memory;
+pub(super) use emit_slab::{declare_emit_state, define_emit_state};
 #[cfg(test)]
 pub(super) use fingerprint::fp_words_ir;
 
@@ -243,6 +244,8 @@ pub(crate) struct Gen<'c, 't, 'f> {
     pub(super) effects: usize,
     /// Module-local global value pointing to the `var_offsets` byte-offset table.
     pub(super) var_offsets_gv: Option<cranelift_codegen::ir::GlobalValue>,
+    /// Module-local function ref for `tlx_emit_state` (direct-slab + inline probe).
+    pub(super) emit_state_ref: Option<FuncRef>,
 }
 
 impl<'c, 't, 'f> Gen<'c, 't, 'f> {
@@ -321,6 +324,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             bounds: HashMap::new(),
             effects: 0,
             var_offsets_gv: None,
+            emit_state_ref: None,
         };
         if matches!(kind, Kind::Init) {
             let s1 = g.s1;

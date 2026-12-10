@@ -18,13 +18,18 @@
 //!   point to `words` words.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::mem::MaybeUninit;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::mixed::{Arg, Args, Kind, MixedCx, Out, RefOps, RefOpsScope, RegionEnv, Regions};
-use crate::probe::truncate_dedup_action_tail;
+use crate::callbacks::{
+    truncate_action_tail, ActionScratch, CallCtx, DedupFlatSink, DedupTaggedSink, EmitSink, FlatSink, FlatTaggedSink, HOST,
+};
+use crate::mixed::{Arg, MixedCx, RefOps, Regions};
+use crate::probe::{initial_slab_states, truncate_dedup_action_tail, INITIAL_SLAB_STATES};
 pub use crate::probe::{
     DedupBuffers, DedupFlatResult, DedupNextAllResult, ProbeCtx, RawProbe, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE,
     COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
@@ -249,6 +254,9 @@ pub struct NativeLib {
     aprop: Option<APropFn>,
     next_all: Option<NextAllFn>,
     inv_all: Option<InvAllFn>,
+    /// Total `host->emit` fallback callback invocations observed across calls
+    /// to this library (updated only when a call actually entered `emit_cb`).
+    emit_cb_calls: AtomicU64,
 }
 
 // `NativeLib` is `Send + Sync` (its fields are): calling its functions from
@@ -373,6 +381,13 @@ impl NativeLib {
         self.inv_all.is_some()
     }
 
+    /// Cumulative number of `host->emit` callback invocations observed by this
+    /// library (`0` when generated code emits exclusively through pre-allocated
+    /// `ProbeCtx` slabs).
+    pub fn emit_cb_calls(&self) -> u64 {
+        self.emit_cb_calls.load(Ordering::Relaxed)
+    }
+
     /// Load a library without host regions.
     ///
     /// # Safety
@@ -469,6 +484,7 @@ impl NativeLib {
                 aprop,
                 next_all,
                 inv_all,
+                emit_cb_calls: AtomicU64::new(0),
                 _lib: Box::new(lib),
             })
         }
@@ -502,6 +518,7 @@ impl NativeLib {
             aprop: e.aprop,
             next_all: e.next_all,
             inv_all: e.inv_all,
+            emit_cb_calls: AtomicU64::new(0),
         }
     }
 
@@ -511,7 +528,7 @@ impl NativeLib {
     /// # Safety
     /// As `call_mixed`.
     #[inline]
-    unsafe fn call(&self, out: EmitSink<'_>, f: impl FnOnce(*const Host, *mut c_void) -> c_int) -> Call {
+    unsafe fn call(&self, out: EmitSink<'_, '_>, f: impl FnOnce(*const Host, *mut c_void) -> c_int) -> Call {
         // SAFETY: the caller's contract.
         unsafe { self.call_with_probe(None, out, f) }
     }
@@ -524,7 +541,7 @@ impl NativeLib {
     unsafe fn call_with_probe(
         &self,
         probe: Option<&mut ProbeCtx>,
-        out: EmitSink<'_>,
+        out: EmitSink<'_, '_>,
         f: impl FnOnce(*const Host, *mut c_void) -> c_int,
     ) -> Call {
         let mut mx = MixedCx::new();
@@ -551,7 +568,7 @@ impl NativeLib {
         mx: &mut MixedCx,
         regions: Option<&dyn Regions>,
         level: u32,
-        out: EmitSink<'_>,
+        out: EmitSink<'_, '_>,
         f: impl FnOnce(*const Host, *mut c_void) -> c_int,
     ) -> Call {
         // SAFETY: the caller's contract.
@@ -569,7 +586,7 @@ impl NativeLib {
         regions: Option<&dyn Regions>,
         level: u32,
         probe: Option<&mut ProbeCtx>,
-        out: EmitSink<'_>,
+        out: EmitSink<'_, '_>,
         f: impl FnOnce(*const Host, *mut c_void) -> c_int,
     ) -> Call {
         if let Some(r) = regions {
@@ -584,8 +601,24 @@ impl NativeLib {
         if let Some(ops) = self.refops.as_deref() {
             return self.call_mixed_pinned(ops, regions, mx, probe_ptr, out, level, f);
         }
-        let mut cx = CallCtx { probe: probe_ptr, words: self.words, out, error: None, miss: None, mx, regions, refops: None, level };
+        let mut cx = CallCtx {
+            probe: probe_ptr,
+            words: self.words,
+            out,
+            error: None,
+            miss: None,
+            emit_cb_calls: 0,
+            mx,
+            regions,
+            refops: None,
+            level,
+        };
+        cx.arm_slab();
         let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
+        cx.commit_slab();
+        if cx.emit_cb_calls > 0 {
+            self.emit_cb_calls.fetch_add(cx.emit_cb_calls, Ordering::Relaxed);
+        }
         let (error, miss) = (cx.error, cx.miss);
         let emitted = cx.out.emitted();
         cx.mx.end_call();
@@ -603,7 +636,7 @@ impl NativeLib {
         regions: Option<&dyn Regions>,
         mx: &mut MixedCx,
         probe_ptr: *mut ProbeCtx,
-        out: EmitSink<'_>,
+        out: EmitSink<'_, '_>,
         level: u32,
         f: F,
     ) -> Call
@@ -618,9 +651,24 @@ impl NativeLib {
             let f = f.take().expect("RefOps::with_scope invoked callback more than once");
             let out = out.take().unwrap();
             let mx = mx.take().unwrap();
-            let mut cx =
-                CallCtx { probe: probe_ptr, words: self.words, out, error: None, miss: None, mx, regions, refops: Some(scope), level };
+            let mut cx = CallCtx {
+                probe: probe_ptr,
+                words: self.words,
+                out,
+                error: None,
+                miss: None,
+                emit_cb_calls: 0,
+                mx,
+                regions,
+                refops: Some(scope),
+                level,
+            };
+            cx.arm_slab();
             let rc = f(&HOST, &mut cx as *mut CallCtx as *mut c_void);
+            cx.commit_slab();
+            if cx.emit_cb_calls > 0 {
+                self.emit_cb_calls.fetch_add(cx.emit_cb_calls, Ordering::Relaxed);
+            }
             let (error, miss) = (cx.error, cx.miss);
             let emitted = cx.out.emitted();
             cx.mx.end_call();
@@ -633,27 +681,33 @@ impl NativeLib {
     }
 
     /// Run Init, appending each emitted state's `words()` words contiguously to
-    /// `out` without per-state heap allocation.
+    /// `out` without per-state heap allocation or hot-path `emit_cb` callbacks.
     pub fn init_flat(&self, out: &mut Vec<u64>) -> FlatResult {
-        // SAFETY: calls a generated function with the given host and context.
-        let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.init)(h, cx)) };
+        let mut probe_ctx = ProbeCtx::disabled();
+        let sink = EmitSink::Flat(FlatSink { out, count: 0, next_chunk: initial_slab_states(self.words, None) });
+        // SAFETY: calls a generated function with the given host and context;
+        // `probe_ctx` lives on this stack frame for the duration of the call.
+        let c = unsafe { self.call_with_probe(Some(&mut probe_ctx), sink, |h, cx| (self.init)(h, cx)) };
         FlatResult { rc: c.rc, states: c.emitted }
     }
 
     /// Run action `action` on state `s`, appending each emitted state's
-    /// `words()` words contiguously to `out` without per-state heap allocation.
+    /// `words()` words contiguously to `out` without per-state heap allocation
+    /// or hot-path `emit_cb` callbacks.
     /// Returns the ABI return code (`OK`, `STOP`, `ERR`, `MISS`, or a negative
     /// "unsupported" code) and the number of emitted states.
     pub fn next_flat(&self, s: &[u64], action: u32, out: &mut Vec<u64>) -> FlatResult {
         check_len(s, self.words);
-        // SAFETY: as above; s has `words` elements.
-        let c = unsafe { self.call(EmitSink::Flat { out, count: 0 }, |h, cx| (self.next)(h, cx, s.as_ptr(), action)) };
+        let mut probe_ctx = ProbeCtx::disabled();
+        let sink = EmitSink::Flat(FlatSink { out, count: 0, next_chunk: initial_slab_states(self.words, None) });
+        // SAFETY: as above; `s` has `words` elements and `probe_ctx` lives on this stack frame.
+        let c = unsafe { self.call_with_probe(Some(&mut probe_ctx), sink, |h, cx| (self.next)(h, cx, s.as_ptr(), action)) };
         FlatResult { rc: c.rc, states: c.emitted }
     }
 
     /// Run action `action` on state `s` with in-kernel `FpSet` duplicate
-    /// pre-filtering (`probe` for inline C probing; `filter` for JIT,
-    /// hand-written C, or custom fingerprints such as `SmallOrbitTable`).
+    /// pre-filtering (`probe` for inline C/JIT probing + direct slab writes;
+    /// `filter` for hand-written C or custom fingerprints such as `SmallOrbitTable`).
     pub fn next_dedup(
         &self,
         s: &[u64],
@@ -664,7 +718,14 @@ impl NativeLib {
     ) -> DedupFlatResult {
         check_len(s, self.words);
         let mut probe_ctx = probe.ctx;
-        let mut sink = DedupFlatSink { out: bufs.words, fps: bufs.fps, filtered_before: bufs.filtered_before, filter, count: 0 };
+        let mut sink = DedupFlatSink {
+            out: bufs.words,
+            fps: bufs.fps,
+            filtered_before: bufs.filtered_before,
+            filter,
+            count: 0,
+            next_chunk: initial_slab_states(self.words, None),
+        };
         // SAFETY: `s` has `words` elements; `probe_ctx` lives on this stack frame for the entire call.
         let c = unsafe {
             self.call_with_probe(Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| (self.next)(h, cx, s.as_ptr(), action))
@@ -673,9 +734,10 @@ impl NativeLib {
     }
 
     /// Like [`Self::next_all_flat_bounded`], with in-kernel `FpSet` duplicate
-    /// pre-filtering (`probe` for inline C probing; `filter` for JIT or custom
-    /// fingerprints) and exact rollback of both unseen states and filtered
-    /// counts when a trailing action fails or pauses on `word_budget`.
+    /// pre-filtering (`probe` for inline C/JIT probing + direct slab writes;
+    /// `filter` for custom fingerprints) and exact rollback of both unseen
+    /// states and filtered counts when a trailing action fails or pauses on
+    /// `word_budget`.
     #[allow(clippy::too_many_arguments)]
     pub fn next_all_dedup_bounded(
         &self,
@@ -708,9 +770,10 @@ impl NativeLib {
             self.words
         );
         assert_eq!(start_fps, bufs.filtered_before.len(), "dedup fp/filtered_before buffer length mismatch");
+        let budget_states = word_budget.div_ceil(self.words.max(1));
         let mut failed_action = 0u32;
-        let mut paused_action = None;
-        let mut probe_ctx = probe.ctx;
+        let mut probe_ctx = ProbeCtx { budget_cap: budget_states as u64, ..probe.ctx };
+        let mut action_stack = [MaybeUninit::<u32>::uninit(); INITIAL_SLAB_STATES];
         let c = {
             let mut sink = DedupTaggedSink {
                 out: bufs.words,
@@ -721,8 +784,8 @@ impl NativeLib {
                 start_runs,
                 filter,
                 count: 0,
-                word_budget,
-                paused_action: &mut paused_action,
+                next_chunk: initial_slab_states(self.words, Some(budget_states)),
+                actions: ActionScratch::new(&mut action_stack),
             };
             // SAFETY: `s` has `words` elements (checked); `failed_action` and
             // `probe_ctx` live on this stack frame for the duration of the call.
@@ -755,7 +818,7 @@ impl NativeLib {
                 paused_action: None,
             };
         }
-        if let Some(k) = paused_action {
+        if let Some(k) = probe_ctx.paused_action() {
             let (states, trailing_filtered) = truncate_dedup_action_tail(
                 &mut bufs,
                 runs,
@@ -818,22 +881,34 @@ impl NativeLib {
             "tagged slab word length ({start_words}) disagrees with run count ({base_count}) * stride ({})",
             self.words
         );
+        let budget_states = word_budget.div_ceil(self.words.max(1));
         let mut failed_action = 0u32;
-        let mut paused_action = None;
-        // SAFETY: `s` has `words` elements (checked); `failed_action` is a valid
-        // writable `u32` for the duration of the call.
-        let c = unsafe {
-            self.call(
-                EmitSink::FlatTagged { out, runs, base_count, start_runs, count: 0, word_budget, paused_action: &mut paused_action },
-                |h, cx| f(h, cx, s.as_ptr(), prio_count, &mut failed_action),
-            )
+        let mut probe_ctx = ProbeCtx { budget_cap: budget_states as u64, ..ProbeCtx::disabled() };
+        let mut action_stack = [MaybeUninit::<u32>::uninit(); INITIAL_SLAB_STATES];
+        let c = {
+            let mut sink = FlatTaggedSink {
+                out,
+                runs,
+                base_count,
+                start_runs,
+                count: 0,
+                next_chunk: initial_slab_states(self.words, Some(budget_states)),
+                actions: ActionScratch::new(&mut action_stack),
+            };
+            // SAFETY: `s` has `words` elements (checked); `failed_action` and
+            // `probe_ctx` live on this stack frame for the duration of the call.
+            unsafe {
+                self.call_with_probe(Some(&mut probe_ctx), EmitSink::FlatTagged(&mut sink), |h, cx| {
+                    f(h, cx, s.as_ptr(), prio_count, &mut failed_action)
+                })
+            }
         };
         let raw_emitted = c.emitted;
         if c.rc < 0 {
             let states = truncate_action_tail(out, runs, start_runs, start_words, base_count, self.words, failed_action, raw_emitted);
             return NextAllResult { rc: c.rc, states, raw_emitted, failed_action: Some(failed_action), paused_action: None };
         }
-        if let Some(k) = paused_action {
+        if let Some(k) = probe_ctx.paused_action() {
             let states = truncate_action_tail(out, runs, start_runs, start_words, base_count, self.words, k, raw_emitted);
             return NextAllResult { rc: c.rc, states, raw_emitted, failed_action: None, paused_action: Some(k) };
         }
@@ -892,17 +967,23 @@ impl NativeLib {
 
     /// `init_flat` with host regions.
     pub fn init_mixed_flat(&self, m: Mixed<'_>, out: &mut Vec<u64>) -> FlatResult {
-        // SAFETY: calls a generated function with the given host and context.
-        let c = unsafe { self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Flat { out, count: 0 }, |h, cx| (self.init)(h, cx)) };
+        let mut probe_ctx = ProbeCtx::disabled();
+        let sink = EmitSink::Flat(FlatSink { out, count: 0, next_chunk: initial_slab_states(self.words, None) });
+        // SAFETY: calls a generated function with the given host and context;
+        // `probe_ctx` lives on this stack frame for the duration of the call.
+        let c =
+            unsafe { self.call_mixed_with_probe(m.cx, Some(m.regions), m.level, Some(&mut probe_ctx), sink, |h, cx| (self.init)(h, cx)) };
         FlatResult { rc: c.rc, states: c.emitted }
     }
 
     /// `next_flat` with host regions.
     pub fn next_mixed_flat(&self, m: Mixed<'_>, s: &[u64], action: u32, out: &mut Vec<u64>) -> FlatResult {
         check_len(s, self.words);
-        // SAFETY: as above; s has `words` elements.
+        let mut probe_ctx = ProbeCtx::disabled();
+        let sink = EmitSink::Flat(FlatSink { out, count: 0, next_chunk: initial_slab_states(self.words, None) });
+        // SAFETY: as above; `s` has `words` elements and `probe_ctx` lives on this stack frame.
         let c = unsafe {
-            self.call_mixed(m.cx, Some(m.regions), m.level, EmitSink::Flat { out, count: 0 }, |h, cx| {
+            self.call_mixed_with_probe(m.cx, Some(m.regions), m.level, Some(&mut probe_ctx), sink, |h, cx| {
                 (self.next)(h, cx, s.as_ptr(), action)
             })
         };
@@ -921,7 +1002,14 @@ impl NativeLib {
     ) -> DedupFlatResult {
         check_len(s, self.words);
         let mut probe_ctx = probe.ctx;
-        let mut sink = DedupFlatSink { out: bufs.words, fps: bufs.fps, filtered_before: bufs.filtered_before, filter, count: 0 };
+        let mut sink = DedupFlatSink {
+            out: bufs.words,
+            fps: bufs.fps,
+            filtered_before: bufs.filtered_before,
+            filter,
+            count: 0,
+            next_chunk: initial_slab_states(self.words, None),
+        };
         // SAFETY: as above; `s` has `words` elements and `probe_ctx` lives on this stack frame.
         let c = unsafe {
             self.call_mixed_with_probe(m.cx, Some(m.regions), m.level, Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| {
@@ -1010,456 +1098,3 @@ impl NativeLib {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Host callbacks
-
-/// Discard any partial trailing run belonging to `action` from `(out, runs)`
-/// while keeping the committed prefix `0..action` intact, returning the number
-/// of committed states appended by the current call.
-#[allow(clippy::too_many_arguments)]
-fn truncate_action_tail(
-    out: &mut Vec<u64>,
-    runs: &mut Vec<(u32, usize)>,
-    start_runs: usize,
-    start_words: usize,
-    base_count: usize,
-    words: usize,
-    action: u32,
-    raw_emitted: usize,
-) -> usize {
-    if runs.len() > start_runs && runs.last().is_some_and(|&(act, _)| act == action) {
-        runs.pop();
-        let committed_end = if runs.len() > start_runs { runs.last().unwrap().1 } else { base_count };
-        let states = committed_end - base_count;
-        out.truncate(start_words + states * words);
-        states
-    } else {
-        raw_emitted
-    }
-}
-
-/// Stack-owned state for `EmitSink::DedupFlat`, kept out-of-line so `EmitSink`
-/// and `CallCtx` do not bloat on non-dedup predicate/action calls.
-struct DedupFlatSink<'a> {
-    out: &'a mut Vec<u64>,
-    fps: &'a mut Vec<u64>,
-    filtered_before: &'a mut Vec<u64>,
-    filter: &'a dyn Fn(&[u64]) -> Option<u64>,
-    count: usize,
-}
-
-/// Stack-owned state for `EmitSink::DedupFlatTagged`, kept out-of-line so
-/// `EmitSink` and `CallCtx` do not bloat on non-dedup predicate/action calls.
-struct DedupTaggedSink<'a> {
-    out: &'a mut Vec<u64>,
-    fps: &'a mut Vec<u64>,
-    filtered_before: &'a mut Vec<u64>,
-    runs: &'a mut Vec<(u32, usize)>,
-    base_count: usize,
-    start_runs: usize,
-    filter: &'a dyn Fn(&[u64]) -> Option<u64>,
-    count: usize,
-    word_budget: usize,
-    paused_action: &'a mut Option<u32>,
-}
-
-/// Destination for states emitted by generated code through `host->emit`.
-enum EmitSink<'a> {
-    /// Append `cx.words` words contiguously to `out` and count emitted states
-    /// directly without `Box<[u64]>` allocation or per-transition `catch_unwind`.
-    Flat { out: &'a mut Vec<u64>, count: usize },
-    /// Append `cx.words` words contiguously to `out` and record run-length
-    /// `(action_id, end_state_idx)` spans in `runs` for fused multi-action calls,
-    /// pausing cleanly at the next distinct action once `word_budget` effective
-    /// words have been committed.
-    FlatTagged {
-        out: &'a mut Vec<u64>,
-        runs: &'a mut Vec<(u32, usize)>,
-        base_count: usize,
-        start_runs: usize,
-        count: usize,
-        word_budget: usize,
-        paused_action: &'a mut Option<u32>,
-    },
-    /// Pre-filtered single-action flat slab: drops duplicates before touching
-    /// `out` and records precomputed `fps` + `filtered_before` for unseen states.
-    DedupFlat(&'a mut DedupFlatSink<'a>),
-    /// Pre-filtered fused multi-action flat slab (`tlx_next_all`).
-    DedupFlatTagged(&'a mut DedupTaggedSink<'a>),
-    /// Invoke a host callback with a borrowed `&[u64]` slice under `catch_unwind`.
-    Slice(&'a mut dyn FnMut(&[u64], u32) -> bool),
-    /// Ignore emitted states (predicates never emit).
-    Discard,
-}
-
-impl EmitSink<'_> {
-    #[inline]
-    fn emitted(&self) -> usize {
-        match self {
-            EmitSink::Flat { count, .. } | EmitSink::FlatTagged { count, .. } => *count,
-            EmitSink::DedupFlat(s) => s.count,
-            EmitSink::DedupFlatTagged(s) => s.count,
-            EmitSink::Slice(_) | EmitSink::Discard => 0,
-        }
-    }
-}
-
-/// Per-call context passed through the C ABI.
-///
-/// `probe` MUST remain the first field (`offset_of!(CallCtx, probe) == 0`) so
-/// generated C can read `((const tlx_ctx_hdr *)cx)->probe` (`NULL` when
-/// inline pre-filtering is disabled).
-#[repr(C)]
-struct CallCtx<'a, 'out> {
-    probe: *mut ProbeCtx,
-    words: usize,
-    out: EmitSink<'out>,
-    error: Option<u32>,
-    miss: Option<u32>,
-    /// Value arena, state cache and the panic of a callback (resumed after
-    /// the call returns).
-    mx: &'a mut MixedCx,
-    regions: Option<&'a dyn Regions>,
-    refops: Option<&'a dyn RefOpsScope>,
-    level: u32,
-}
-
-const _: () = assert!(std::mem::offset_of!(CallCtx<'_, '_>, probe) == 0);
-
-/// Resolve a candidate state's fingerprint from either C's inline pre-probe
-/// (`cx.probe.has_candidate_fp != 0`) or the Rust `filter` callback (catching
-/// any panic before crossing `extern "C"`). Returns `Ok(Some(fp))` to emit,
-/// `Ok(None)` if filtered as duplicate, or `Err(())` if `filter` panicked.
-#[inline(always)]
-fn resolve_dedup_fp(
-    probe: &mut ProbeCtx,
-    mx: &mut MixedCx,
-    state: *const u64,
-    words: usize,
-    filter: &dyn Fn(&[u64]) -> Option<u64>,
-) -> Result<Option<u64>, ()> {
-    if probe.has_candidate_fp != 0 {
-        probe.has_candidate_fp = 0;
-        return Ok(Some(probe.candidate_fp));
-    }
-    let s: &[u64] = if words == 0 {
-        &[]
-    } else {
-        // SAFETY: `words > 0`, so `state` points to `words` readable `u64`s
-        // for the duration of this `emit_cb` call.
-        unsafe { std::slice::from_raw_parts(state, words) }
-    };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(s))) {
-        Ok(res) => Ok(res),
-        Err(p) => {
-            mx.panic = Some(p);
-            Err(())
-        }
-    }
-}
-
-// SAFETY: the callbacks are only called by generated code during a
-// `NativeLib::call_mixed`, with the `CallCtx` of that call (exclusively
-// borrowed by it for the whole call) and, for `emit`, a pointer to a state
-// of `words` words (when `words > 0`); for `eval`, see the module documentation.
-
-unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) -> c_int {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    if cx.mx.panic.is_some() {
-        return STOP;
-    }
-    let words = cx.words;
-    let probe_ptr = cx.probe;
-    let mx = &mut cx.mx;
-    match &mut cx.out {
-        EmitSink::Flat { out, count } => {
-            if words > 0 {
-                // SAFETY: see above (`words > 0`, so `state` points to
-                // `words` readable `u64`s for the duration of this callback).
-                let s = unsafe { std::slice::from_raw_parts(state, words) };
-                out.extend_from_slice(s);
-            }
-            *count += 1;
-            OK
-        }
-        EmitSink::FlatTagged { out, runs, base_count, start_runs, count, word_budget, paused_action } => {
-            if (*count).saturating_mul(words.max(1)) >= *word_budget
-                && runs.len() > *start_runs
-                && (runs.len() > *start_runs + 1 || runs.last().is_some_and(|&(prev_act, _)| prev_act != action))
-            {
-                **paused_action = Some(action);
-                return STOP;
-            }
-            if words > 0 {
-                // SAFETY: see above (`words > 0`, so `state` points to
-                // `words` readable `u64`s for the duration of this callback).
-                let s = unsafe { std::slice::from_raw_parts(state, words) };
-                out.extend_from_slice(s);
-            }
-            *count += 1;
-            let end = *base_count + *count;
-            if runs.len() > *start_runs {
-                if let Some((act, prev_end)) = runs.last_mut() {
-                    if *act == action {
-                        *prev_end = end;
-                        return OK;
-                    }
-                }
-            }
-            runs.push((action, end));
-            OK
-        }
-        EmitSink::DedupFlat(sink) => {
-            debug_assert!(!probe_ptr.is_null());
-            // SAFETY: `DedupFlat` is installed only by `next_dedup` /
-            // `next_mixed_dedup` with a stack-owned `&mut ProbeCtx` valid for
-            // the entire call, and no other reference aliases it inside `emit_cb`.
-            let probe = unsafe { &mut *probe_ptr };
-            let fp = match resolve_dedup_fp(probe, mx, state, words, sink.filter) {
-                Ok(Some(fp)) => fp,
-                Ok(None) => {
-                    probe.pending_filtered += 1;
-                    return OK;
-                }
-                Err(()) => return STOP,
-            };
-            if words > 0 {
-                // SAFETY: see above (`words > 0`, so `state` points to `words` readable `u64`s).
-                let s = unsafe { std::slice::from_raw_parts(state, words) };
-                sink.out.extend_from_slice(s);
-            }
-            sink.fps.push(fp);
-            sink.filtered_before.push(probe.pending_filtered);
-            probe.pending_filtered = 0;
-            sink.count += 1;
-            probe.emitted_count += 1;
-            OK
-        }
-        EmitSink::DedupFlatTagged(sink) => {
-            debug_assert!(!probe_ptr.is_null());
-            // SAFETY: `DedupFlatTagged` is installed only by `next_all_dedup_bounded`
-            // with a stack-owned `&mut ProbeCtx` valid for the entire call.
-            let probe = unsafe { &mut *probe_ptr };
-            let fp = match resolve_dedup_fp(probe, mx, state, words, sink.filter) {
-                Ok(Some(fp)) => fp,
-                Ok(None) => {
-                    probe.note_action(action);
-                    probe.pending_filtered += 1;
-                    return OK;
-                }
-                Err(()) => return STOP,
-            };
-            probe.note_action(action);
-            if sink.count.saturating_mul(words.max(1)) >= sink.word_budget && probe.saved_emitted_len > 0 {
-                *sink.paused_action = Some(action);
-                return STOP;
-            }
-            if words > 0 {
-                // SAFETY: see above (`words > 0`, so `state` points to `words` readable `u64`s).
-                let s = unsafe { std::slice::from_raw_parts(state, words) };
-                sink.out.extend_from_slice(s);
-            }
-            sink.fps.push(fp);
-            sink.filtered_before.push(probe.pending_filtered);
-            probe.pending_filtered = 0;
-            sink.count += 1;
-            probe.emitted_count += 1;
-            let end = sink.base_count + sink.count;
-            if sink.runs.len() > sink.start_runs {
-                if let Some((act, prev_end)) = sink.runs.last_mut() {
-                    if *act == action {
-                        *prev_end = end;
-                        return OK;
-                    }
-                }
-            }
-            sink.runs.push((action, end));
-            OK
-        }
-        EmitSink::Slice(cb) => {
-            let s: &[u64] = if words == 0 {
-                &[]
-            } else {
-                // SAFETY: see above (`words > 0`, so `state` points to
-                // `words` readable `u64`s for the duration of this callback).
-                unsafe { std::slice::from_raw_parts(state, words) }
-            };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(s, action))) {
-                Ok(true) => OK,
-                Ok(false) => STOP,
-                Err(p) => {
-                    mx.panic = Some(p);
-                    STOP
-                }
-            }
-        }
-        EmitSink::Discard => OK,
-    }
-}
-
-/// Run a mixed-mode callback body, catching a panic (kept in the
-/// `MixedCx`, resumed after the call; the callback then returns `failed`).
-/// After a panic, callbacks do nothing and return `failed`.
-fn guarded<R>(cx: &mut CallCtx, failed: R, f: impl FnOnce(&mut CallCtx) -> R) -> R {
-    if cx.mx.panic.is_some() {
-        return failed;
-    }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *cx))) {
-        Ok(r) => r,
-        Err(p) => {
-            cx.mx.panic = Some(p);
-            failed
-        }
-    }
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn eval_cb(cx: *mut c_void, rid: u32, s0: *const u64, s1: *const u64, args: *const Arg, out: *mut u64) -> c_int {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    guarded(cx, ERR, |cx| {
-        let regions = cx.regions.expect("generated code called host->eval without a region table");
-        assert!(rid < regions.len(), "region {rid} out of range ({} regions)", regions.len());
-        let sig = regions.sig(rid);
-        let words = cx.words;
-        // SAFETY: see above: state pointers are NULL or point to `words`
-        // words.
-        let state = |p: *const u64| (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, words) });
-        let mx = &mut *cx.mx;
-        mx.evals += 1;
-        let r = {
-            // SAFETY: see above: `args` holds the region's inputs.
-            let args = unsafe { Args::new(&sig.inputs, args, &mx.arena) };
-            let mut env = RegionEnv { s0: state(s0), s1: state(s1), level: cx.level, cache: &mut mx.cache };
-            regions.eval(rid, &args, &mut env)
-        };
-        let v = match r {
-            Ok(v) => v,
-            Err(e) => {
-                mx.failed(e);
-                return ERR;
-            }
-        };
-        // SAFETY: see above: `out` has room for the region's result.
-        unsafe {
-            match (sig.result, v) {
-                (Kind::Scalar, Out::Int(i)) => *out = i as u64,
-                (Kind::Scalar, Out::Bool(b)) => *out = b as u64,
-                (Kind::Words(n), Out::Words(w)) => {
-                    assert_eq!(w.len(), n as usize, "region {rid}: result of {} words, expected {n}", w.len());
-                    std::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len());
-                }
-                (Kind::Handle, Out::Val(v)) => *out = mx.push(v),
-                (k, v) => panic!("region {rid}: result {v:?} does not match its kind {k:?}"),
-            }
-        }
-        OK
-    })
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn elems_cb(cx: *mut c_void, set: u64, sorted: u32, first: *mut u64, n: *mut u64) -> c_int {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    guarded(cx, ERR, |cx| match cx.mx.elems(set, sorted != 0) {
-        Ok((f, k)) => {
-            // SAFETY: the generated code passes pointers to two variables.
-            unsafe {
-                *first = f;
-                *n = k;
-            }
-            OK
-        }
-        Err(e) => {
-            cx.mx.failed(e);
-            ERR
-        }
-    })
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn mark_cb(cx: *mut c_void) -> u64 {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    cx.mx.mark()
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn release_cb(cx: *mut c_void, mark: u64) {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    guarded(cx, (), |cx| cx.mx.release(mark))
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn error_cb(cx: *mut c_void, err_id: u32) {
-    // SAFETY: see above.
-    unsafe { (*(cx as *mut CallCtx)).error = Some(err_id) };
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn miss_cb(cx: *mut c_void, var: u32) {
-    // SAFETY: see above.
-    unsafe { (*(cx as *mut CallCtx)).miss = Some(var) };
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`); `args` and `out`
-// as `RefOps::run` requires (the library was generated for this table).
-unsafe extern "C" fn ref_op_cb(cx: *mut c_void, op: u32, args: *const u64, out: *mut u64) -> c_int {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    guarded(cx, ERR, |cx| {
-        let ops = cx.refops.expect("generated code called host->ref_op without an operation table");
-        assert!(op < ops.len(), "value store operation {op} out of range ({} operations)", ops.len());
-        // SAFETY: see above.
-        if unsafe { ops.run(op, args, out) } {
-            OK
-        } else {
-            ERR
-        }
-    })
-}
-
-// SAFETY: called only by generated code with the `CallCtx` of the current
-// `NativeLib::call_mixed` (see the contract on `emit_cb`).
-unsafe extern "C" fn ref_elems_cb(cx: *mut c_void, set: u64, first: *mut *const u64, n: *mut u64) -> c_int {
-    // SAFETY: see above.
-    let cx = unsafe { &mut *(cx as *mut CallCtx) };
-    guarded(cx, ERR, |cx| {
-        let ops = cx.refops.expect("generated code called host->ref_elems without an operation table");
-        match ops.elems(set) {
-            Some(es) => {
-                // SAFETY: the generated code passes pointers to two variables;
-                // `RefOpsScope` pins the value store for the entire native call.
-                unsafe {
-                    *first = es.as_ptr();
-                    *n = es.len() as u64;
-                }
-                OK
-            }
-            None => ERR,
-        }
-    })
-}
-
-/// Host callbacks; they expect a `CallCtx` as context.
-static HOST: Host = Host {
-    emit: emit_cb,
-    error: error_cb,
-    miss: miss_cb,
-    eval: eval_cb,
-    elems: elems_cb,
-    mark: mark_cb,
-    release: release_cb,
-    ref_op: ref_op_cb,
-    ref_elems: ref_elems_cb,
-};

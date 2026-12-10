@@ -233,11 +233,20 @@ fn abi_header_matches_the_rust_descriptor() {
         ("emitted_count", std::mem::offset_of!(ProbeCtx, emitted_count)),
         ("pending_filtered", std::mem::offset_of!(ProbeCtx, pending_filtered)),
         ("candidate_fp", std::mem::offset_of!(ProbeCtx, candidate_fp)),
+        ("out_words", std::mem::offset_of!(ProbeCtx, out_words)),
+        ("out_fps", std::mem::offset_of!(ProbeCtx, out_fps)),
+        ("out_filtered_before", std::mem::offset_of!(ProbeCtx, out_filtered_before)),
+        ("out_actions", std::mem::offset_of!(ProbeCtx, out_actions)),
+        ("slab_base", std::mem::offset_of!(ProbeCtx, slab_base)),
+        ("slab_cap", std::mem::offset_of!(ProbeCtx, slab_cap)),
+        ("budget_cap", std::mem::offset_of!(ProbeCtx, budget_cap)),
         ("q_hi_bits", std::mem::offset_of!(ProbeCtx, q_hi_bits)),
         ("last_action", std::mem::offset_of!(ProbeCtx, last_action)),
+        ("paused_action", std::mem::offset_of!(ProbeCtx, paused_action)),
         ("q_hi_mask", std::mem::offset_of!(ProbeCtx, q_hi_mask)),
         ("mode", std::mem::offset_of!(ProbeCtx, mode)),
         ("has_candidate_fp", std::mem::offset_of!(ProbeCtx, has_candidate_fp)),
+        ("has_paused", std::mem::offset_of!(ProbeCtx, has_paused)),
     ] {
         probe.push_str(&format!("_Static_assert(offsetof(tlx_probe_ctx, {field}) == {off}, \"offset of tlx_probe_ctx.{field}\");\n"));
     }
@@ -535,4 +544,334 @@ int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)
     assert_eq!(lib.invariants_all_raw(&[1], 0, 3), InvAllResult::Stopped { idx: 1, status: 0 });
     assert_eq!(lib.invariants_all_raw(&[2], 0, 3), InvAllResult::Stopped { idx: 1, status: UNSUPPORTED });
     assert_eq!(lib.invariants_all_raw(&[2], 2, 1), InvAllResult::Stopped { idx: 2, status: 0 });
+}
+
+const DIRECT_SLAB_C: &str = r#"
+#include "tlx_abi.h"
+#include <string.h>
+
+static const char *acts[] = {"A0", "A1", "A2"};
+static const char *invs[] = {"Ok"};
+static const char *errs[] = {"boom"};
+static const tlx_spec_info info = {TLX_ABI_VERSION, 1, 3, 1, acts, invs, 1, errs};
+const tlx_spec_info *tlx_info(void) { return &info; }
+
+static inline void note_act(tlx_probe_ctx *p, uint32_t act) {
+  if (act != p->last_action) {
+    p->last_action = act;
+    p->saved_pending_filtered = p->pending_filtered;
+    p->saved_emitted_len = p->emitted_count;
+  }
+}
+
+static inline int probe_hit(const tlx_probe_ctx *p, uint8_t mode, uint64_t nfp) {
+  uint64_t home = (uint64_t)(((__uint128_t)nfp * (__uint128_t)p->n) >> 64);
+  uint64_t rem = p->len - home;
+  uint64_t steps = rem < TLXC_PROBE_CAP ? rem : TLXC_PROBE_CAP;
+  if (mode == TLXC_PROBE_RAW64) {
+    const uint64_t *slots = (const uint64_t *)p->table_ptr;
+    for (uint64_t d = 0; d < steps; d++) {
+      uint64_t cur = __atomic_load_n(&slots[home + d], __ATOMIC_RELAXED);
+      if (cur == nfp) return 1;
+      if (cur == 0) return 0;
+    }
+    return 0;
+  }
+  const tlx_compact_line *lines = (const tlx_compact_line *)p->table_ptr;
+  uint64_t low = nfp & p->low_mask;
+  uint32_t q_lo = (uint32_t)low;
+  uint16_t q_hi = (uint16_t)((low >> 32) & p->q_hi_mask);
+  uint16_t step = (uint16_t)(1u << p->q_hi_bits);
+  uint16_t want = (uint16_t)(TLXC_COMPACT_PUBLISHED_BASE | q_hi);
+  uint64_t g = home / TLXC_COMPACT_SLOTS_PER_LINE;
+  uint64_t k = home % TLXC_COMPACT_SLOTS_PER_LINE;
+  for (uint64_t d = 0; d < steps; d++) {
+    uint16_t cur = __atomic_load_n(&lines[g].hi[k], __ATOMIC_ACQUIRE);
+    if (cur == want) {
+      if (__atomic_load_n(&lines[g].lo[k], __ATOMIC_RELAXED) == q_lo) return 1;
+    } else if (cur < TLXC_COMPACT_PUBLISHED_BASE) {
+      return 0;
+    }
+    want = (uint16_t)(want + step);
+    if (++k == TLXC_COMPACT_SLOTS_PER_LINE) { k = 0; g++; }
+  }
+  return 0;
+}
+
+static inline int emit_direct(const tlx_host *h, tlx_ctx *cx, const uint64_t *s1, uint32_t act) {
+  tlx_probe_ctx *p = ((const tlx_ctx_hdr *)cx)->probe;
+  if (p != NULL && p->slab_cap > 0) {
+    uint8_t mode = p->mode;
+    uint64_t fp = 0;
+    if (mode != TLXC_PROBE_NONE) {
+      fp = tlx_fp_words(s1, 1u);
+      uint64_t nfp = fp == 0 ? 1ULL : fp;
+      if (probe_hit(p, mode, nfp)) {
+        note_act(p, act);
+        p->pending_filtered += 1;
+        return TLX_OK;
+      }
+    }
+    note_act(p, act);
+    if (p->emitted_count >= p->budget_cap && p->saved_emitted_len > 0) {
+      p->paused_action = act;
+      p->has_paused = 1;
+      return TLX_STOP;
+    }
+    uint64_t slot = p->emitted_count - p->slab_base;
+    if (slot < p->slab_cap) {
+      p->out_words[slot] = s1[0];
+      if (p->out_fps != NULL) {
+        p->out_fps[slot] = fp;
+        p->out_filtered_before[slot] = p->pending_filtered;
+        p->pending_filtered = 0;
+      }
+      if (p->out_actions != NULL) {
+        p->out_actions[slot] = act;
+      }
+      p->emitted_count += 1;
+      return TLX_OK;
+    }
+    if (mode != TLXC_PROBE_NONE) {
+      p->candidate_fp = fp;
+      p->has_candidate_fp = 1;
+    }
+  }
+  return h->emit(cx, s1, act);
+}
+
+int tlx_init(const tlx_host *h, tlx_ctx *cx) {
+  for (uint64_t i = 0; i < 64; i++) {
+    if (emit_direct(h, cx, &i, 0u)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+
+int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {
+  uint64_t n = s[0];
+  for (uint64_t i = 0; i < n; i++) {
+    uint64_t v = i + (uint64_t)a * 100000ULL;
+    if (emit_direct(h, cx, &v, a)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+
+int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio, uint32_t *failed_out) {
+  (void)prio;
+  uint64_t mode = s[0];
+  uint64_t a0_vals[3] = {10, 0, 11};
+  for (int i = 0; i < 3; i++) {
+    if (emit_direct(h, cx, &a0_vals[i], 0u)) return TLX_STOP;
+  }
+  if (mode == 1 || mode == 2) {
+    uint64_t seen_v = 0, partial_v = 777;
+    if (emit_direct(h, cx, &seen_v, 1u)) return TLX_STOP;
+    if (emit_direct(h, cx, &partial_v, 1u)) return TLX_STOP;
+    if (emit_direct(h, cx, &seen_v, 1u)) return TLX_STOP;
+    if (failed_out) *failed_out = 1u;
+    if (mode == 1) { h->error(cx, 0u); return TLX_ERR; }
+    h->miss(cx, 0u);
+    return TLX_MISS;
+  }
+  if (mode == 3) {
+    for (uint64_t i = 0; i < 5000; i++) {
+      uint64_t v = 1000 + i;
+      if (emit_direct(h, cx, &v, 1u)) return TLX_STOP;
+    }
+    return TLX_OK;
+  }
+  uint64_t a1_vals[4] = {0, 20, 0, 21};
+  for (int i = 0; i < 4; i++) {
+    if (emit_direct(h, cx, &a1_vals[i], 1u)) return TLX_STOP;
+  }
+  uint64_t a2_vals[2] = {30, 31};
+  for (int i = 0; i < 2; i++) {
+    if (emit_direct(h, cx, &a2_vals[i], 2u)) return TLX_STOP;
+  }
+  return TLX_OK;
+}
+
+int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i) {
+  (void)h; (void)cx; (void)s; (void)i;
+  return 1;
+}
+"#;
+
+const ZERO_WORD_DIRECT_C: &str = r#"
+#include "tlx_abi.h"
+static const char *acts[] = {"Burst"};
+static const char *invs[] = {"Ok"};
+static const char *errs[] = {"boom"};
+static const tlx_spec_info info = {TLX_ABI_VERSION, 0, 1, 1, acts, invs, 1, errs};
+const tlx_spec_info *tlx_info(void) { return &info; }
+static inline int emit0(const tlx_host *h, tlx_ctx *cx, uint32_t act) {
+  tlx_probe_ctx *p = ((const tlx_ctx_hdr *)cx)->probe;
+  if (p != NULL && p->slab_cap > 0) {
+    uint64_t slot = p->emitted_count - p->slab_base;
+    if (slot < p->slab_cap) {
+      p->emitted_count += 1;
+      return TLX_OK;
+    }
+  }
+  return h->emit(cx, NULL, act);
+}
+int tlx_init(const tlx_host *h, tlx_ctx *cx) {
+  for (int i = 0; i < 5000; i++) if (emit0(h, cx, 0u)) return TLX_STOP;
+  return TLX_OK;
+}
+int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {
+  (void)s;
+  for (int i = 0; i < 5000; i++) if (emit0(h, cx, a)) return TLX_STOP;
+  return TLX_OK;
+}
+int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i) {
+  (void)h; (void)cx; (void)s; (void)i;
+  return 1;
+}
+"#;
+
+/// Zero-callback proof and fused budget/error/miss rollback at the `tlx-native`
+/// ABI boundary across `Raw64` and `Compact48`.
+#[test]
+fn direct_slab_zero_callbacks_and_fused_rollback() {
+    use tlx_native::native::{DedupBuffers, FlatResult, RawProbe, ERR, MISS, OK, STOP};
+    use tlx_runtime::fpset::{FpConfig, FpSet, MIN_SLOTS};
+
+    let path = build(DIRECT_SLAB_C, &BuildOptions::default()).expect("build direct slab fixture");
+    // SAFETY: DIRECT_SLAB_C has static metadata, 1-word states, and valid ABI entry points.
+    let lib = unsafe { NativeLib::load(&path) }.expect("load direct slab fixture");
+
+    let mut out = Vec::new();
+    assert_eq!(lib.init_flat(&mut out), FlatResult { rc: OK, states: 64 });
+    assert_eq!(out, (0..64u64).collect::<Vec<_>>());
+    assert_eq!(lib.emit_cb_calls(), 0, "init_flat within slab_cap must make 0 emit_cb calls");
+
+    out.clear();
+    assert_eq!(lib.next_flat(&[100], 0, &mut out), FlatResult { rc: OK, states: 100 });
+    assert_eq!(out, (0..100u64).collect::<Vec<_>>());
+    assert_eq!(lib.emit_cb_calls(), 0, "next_flat within slab_cap must make 0 emit_cb calls");
+
+    for (tier, cfg) in [("Raw64", FpConfig::fixed(MIN_SLOTS)), ("Compact48", FpConfig::fixed(1 << 21))] {
+        let set = FpSet::with_config(cfg);
+        assert!(set.try_insert(tlx_native::fp_words(&[0])).unwrap());
+        let view = set.probe_view().expect("unspilled FpSet");
+        let p = view.raw_parts();
+        // SAFETY: `view` borrows the live unspilled `FpSet` for this block.
+        let raw = unsafe { RawProbe::from_raw_parts(p.table_ptr, p.n, p.len, p.low_mask, p.q_hi_bits, p.q_hi_mask, p.mode) };
+        let filter = |_w: &[u64]| -> Option<u64> { panic!("direct-slab dedup must not call Rust filter within slab_cap") };
+
+        let before = lib.emit_cb_calls();
+        let (mut words, mut fps, mut fb) = (Vec::new(), Vec::new(), Vec::new());
+        let dr = lib.next_dedup(&[50], 0, &raw, DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb }, &filter);
+        assert_eq!(dr.rc, OK, "{tier}");
+        assert_eq!(dr.states, 49, "{tier}: state 0 filtered, 1..50 kept");
+        assert_eq!(dr.trailing_filtered, 0, "{tier}");
+        assert_eq!(words, (1..50u64).collect::<Vec<_>>(), "{tier}");
+        assert_eq!(fb[0], 1, "{tier}: 1 filtered duplicate before state 1");
+        assert_eq!(lib.emit_cb_calls() - before, 0, "{tier}: next_dedup must make 0 emit_cb calls");
+
+        let (mut words, mut fps, mut fb, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let nr = lib.next_all_dedup_bounded(
+            &[0],
+            0,
+            64,
+            &raw,
+            DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
+            &mut runs,
+            &filter,
+        );
+        assert_eq!(nr.rc, OK, "{tier}");
+        assert_eq!(nr.states, 6, "{tier}");
+        assert_eq!(words, vec![10, 11, 20, 21, 30, 31], "{tier}");
+        assert_eq!(fb, vec![0, 1, 1, 1, 0, 0], "{tier}");
+        assert_eq!(runs, vec![(0, 2), (1, 4), (2, 6)], "{tier}");
+        assert_eq!(lib.emit_cb_calls() - before, 0, "{tier}: next_all_dedup normal must make 0 emit_cb calls");
+
+        let (mut words, mut fps, mut fb, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let pr = lib.next_all_dedup_bounded(
+            &[0],
+            0,
+            3,
+            &raw,
+            DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
+            &mut runs,
+            &filter,
+        );
+        assert_eq!(pr.rc, STOP, "{tier}");
+        assert_eq!(pr.paused_action, Some(1), "{tier}");
+        assert_eq!(pr.states, 2, "{tier}: A0 committed, A1 rolled back");
+        assert_eq!(pr.raw_emitted, 3, "{tier}");
+        assert_eq!(pr.trailing_filtered, 0, "{tier}: A1 filtered duplicates rolled back");
+        assert_eq!(words, vec![10, 11], "{tier}");
+        assert_eq!(fb, vec![0, 1], "{tier}");
+        assert_eq!(runs, vec![(0, 2)], "{tier}");
+        assert_eq!(lib.emit_cb_calls() - before, 0, "{tier}: fused budget pause must make 0 emit_cb calls");
+
+        for (mode_val, want_rc) in [(1u64, ERR), (2u64, MISS)] {
+            let (mut words, mut fps, mut fb, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let fr = lib.next_all_dedup_bounded(
+                &[mode_val],
+                0,
+                64,
+                &raw,
+                DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
+                &mut runs,
+                &filter,
+            );
+            assert_eq!(fr.rc, want_rc, "{tier} mode={mode_val}");
+            assert_eq!(fr.failed_action, Some(1), "{tier} mode={mode_val}");
+            assert_eq!(fr.states, 2, "{tier} mode={mode_val}");
+            assert_eq!(fr.raw_emitted, 3, "{tier} mode={mode_val}");
+            assert_eq!(fr.trailing_filtered, 0, "{tier} mode={mode_val}: A1 pending_filtered rolled back");
+            assert_eq!(words, vec![10, 11], "{tier} mode={mode_val}");
+            assert_eq!(fps.len(), 2, "{tier} mode={mode_val}");
+            assert_eq!(fb, vec![0, 1], "{tier} mode={mode_val}");
+            assert_eq!(runs, vec![(0, 2)], "{tier} mode={mode_val}");
+            assert_eq!(lib.emit_cb_calls() - before, 0, "{tier}: rollback within slab_cap must make 0 emit_cb calls");
+        }
+    }
+}
+
+/// Cold slab-grow stress at the `tlx-native` ABI boundary: `5,000` unseen states
+/// in single-action `next_flat`, fused `next_all_flat_bounded`, and `0`-word
+/// `Init`/`Next` make `O(log N)` callbacks while preserving exact order and values.
+#[test]
+fn direct_slab_cold_grow_5000_states_and_zero_word() {
+    use tlx_native::native::{FlatResult, OK};
+
+    let path = build(DIRECT_SLAB_C, &BuildOptions::default()).expect("build direct slab fixture");
+    // SAFETY: DIRECT_SLAB_C has static metadata, 1-word states, and valid ABI entry points.
+    let lib = unsafe { NativeLib::load(&path) }.expect("load direct slab fixture");
+
+    let mut out = Vec::new();
+    let before_grow = lib.emit_cb_calls();
+    assert_eq!(lib.next_flat(&[5000], 0, &mut out), FlatResult { rc: OK, states: 5000 });
+    let grow_cbs = lib.emit_cb_calls() - before_grow;
+    assert!((1..=8).contains(&grow_cbs), "expected O(log N) cold grow callbacks for 5,000 states, got {grow_cbs}");
+    assert_eq!(out, (0..5000u64).collect::<Vec<_>>());
+
+    let (mut words, mut runs) = (Vec::new(), Vec::new());
+    let before_fused_grow = lib.emit_cb_calls();
+    let fg = lib.next_all_flat_bounded(&[3], 0, 10_000, &mut words, &mut runs);
+    let fused_cbs = lib.emit_cb_calls() - before_fused_grow;
+    assert_eq!(fg.rc, OK);
+    assert_eq!(fg.states, 5003);
+    assert!((1..=8).contains(&fused_cbs), "expected O(log N) cold grow callbacks for fused 5,003 states, got {fused_cbs}");
+    assert_eq!(runs, vec![(0, 3), (1, 5003)]);
+    assert_eq!(&words[..3], &[10, 0, 11]);
+    assert_eq!(&words[3..], &(1000..6000u64).collect::<Vec<_>>()[..]);
+
+    let zpath = build(ZERO_WORD_DIRECT_C, &BuildOptions::default()).expect("build 0w direct");
+    // SAFETY: ZERO_WORD_DIRECT_C has static metadata, 0-word states, and valid ABI entry points.
+    let zlib = unsafe { NativeLib::load(&zpath) }.expect("load 0w direct");
+    let mut zout = Vec::new();
+    assert_eq!(zlib.init_flat(&mut zout), FlatResult { rc: OK, states: 5000 });
+    assert!(zout.is_empty());
+    let zcbs = zlib.emit_cb_calls();
+    assert!((1..=8).contains(&zcbs), "expected O(log N) cold grow callbacks for 0-word 5,000-state Init, got {zcbs}");
+    let zbefore = zlib.emit_cb_calls();
+    assert_eq!(zlib.next_flat(&[], 0, &mut zout), FlatResult { rc: OK, states: 5000 });
+    assert!(zout.is_empty());
+    let znext_cbs = zlib.emit_cb_calls() - zbefore;
+    assert!((1..=8).contains(&znext_cbs), "expected O(log N) cold grow callbacks for 0-word 5,000-state Next, got {znext_cbs}");
 }

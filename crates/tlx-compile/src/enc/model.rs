@@ -680,6 +680,12 @@ impl EncModel {
         self.fused_discarded_emits.load(Ordering::Relaxed)
     }
 
+    /// Cumulative `host->emit` callback invocations observed by the active
+    /// native library (`0` when all emissions complete through direct slabs).
+    pub fn emit_cb_calls(&self) -> u64 {
+        self.native_lib(|_| true).map_or(0, |l| l.emit_cb_calls())
+    }
+
     /// Record the first layout miss (later ones are ignored).
     fn record_miss(slot: &Mutex<Option<(usize, Value)>>, i: usize, v: Value) -> ModelError {
         let mut slot = slot.lock().unwrap();

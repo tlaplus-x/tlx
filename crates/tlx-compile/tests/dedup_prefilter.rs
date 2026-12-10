@@ -501,3 +501,339 @@ Inv == a < 50 /\ b < 50
         }
     }
 }
+
+fn native_backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
+    #[cfg(feature = "jit")]
+    {
+        let jit = Settings::from_lookup(|k| match k {
+            "TLX_JIT" => Some("only".into()),
+            "TLX_PARANOID" if paranoid => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        vec![("c", settings_c(paranoid)), ("jit", jit)]
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        vec![("c", settings_c(paranoid))]
+    }
+}
+
+/// Zero-callback proof across generated C (`TLX_JIT=0`) and Cranelift JIT
+/// (`TLX_JIT=only`), across both `Raw64` and `Compact48` `FpSet` storages:
+/// expanding multi-state `Init` and branching actions with both duplicate and
+/// unseen states within `slab_cap` makes exactly `0` `emit_cb` invocations.
+#[test]
+fn zero_callback_proof_c_and_jit_raw64_and_compact48() {
+    let src = r#"---- MODULE ZeroCbProof ----
+EXTENDS Naturals
+VARIABLES a, b
+Init == a \in 0..5 /\ b \in 0..5
+A0 == a' = (a + 1) % 10 /\ b' = b
+A1 == a' = a /\ b' = (b + 1) % 10
+A2 == (a' = a /\ b' = b) \/ (a' = 0 /\ b' = 0)
+Next == A0 \/ A1 \/ A2
+Inv == a < 10 /\ b < 10
+====
+"#;
+    let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\nINVARIANT Inv\n"));
+    let interp = explore(&*base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+    assert_eq!(interp.outcome, Outcome::Ok);
+    assert_eq!(interp.stats.distinct, 100);
+
+    let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 9 }; 2]));
+    for (backend, settings) in native_backends(false) {
+        for (tier, fp_cfg) in [("Raw64", FpConfig::fixed(MIN_SLOTS)), ("Compact48", FpConfig::fixed(1 << 21))] {
+            for workers in [1usize, 4] {
+                let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+                let rep = explore(&model, &Options { workers, check_deadlock: true, fp: fp_cfg, ..Default::default() });
+                assert_eq!(rep.outcome, Outcome::Ok, "{backend} {tier} {workers}w");
+                assert_eq!(rep.stats.distinct, interp.stats.distinct, "{backend} {tier} {workers}w distinct");
+                assert_eq!(rep.stats.generated, interp.stats.generated, "{backend} {tier} {workers}w generated");
+                assert!(model.fused_next_ran(), "{backend} {tier} {workers}w must exercise fused tlx_next_all");
+                assert_eq!(model.emit_cb_calls(), 0, "{backend} {tier} {workers}w: Init + Next within slab_cap must make 0 emit_cb calls");
+            }
+            // Also prove 0 emit_cb calls on Init (`init_flat`), per-action non-dedup
+            // (`next_flat`), and per-action dedup (`next_dedup` via `word_budget=1` pause).
+            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings).with_fused_word_budget(1);
+            let mut inits = Vec::new();
+            model.init_states(&mut |st| inits.push(st)).unwrap();
+            assert_eq!(inits.len(), 36);
+            assert_eq!(model.emit_cb_calls(), 0, "{backend} {tier}: Init must make 0 emit_cb calls");
+            let mut plain_count = 0usize;
+            for a in 0..base.action_names().len() as u32 {
+                model
+                    .action_successors(&inits[0], a, &mut |_, _| {
+                        plain_count += 1;
+                        true
+                    })
+                    .unwrap();
+            }
+            assert_eq!(plain_count, 4, "{backend} {tier}: 4 total successors from (0, 0)");
+            assert_eq!(model.emit_cb_calls(), 0, "{backend} {tier}: per-action next_flat must make 0 emit_cb calls");
+            let seen = FpSet::with_config(fp_cfg);
+            assert!(seen.try_insert(model.fingerprint(&inits[0])).unwrap());
+            let (mut emitted, mut filtered) = (0u64, 0u64);
+            model
+                .successors_pipelined_dedup(&inits[0], true, Some(seen.probe()), &mut |ev| {
+                    match ev {
+                        SuccessorEvent::Emit(_, _) => emitted += 1,
+                        SuccessorEvent::Filtered { count, .. } => filtered += count,
+                        SuccessorEvent::Flush => {}
+                    }
+                    true
+                })
+                .unwrap();
+            assert_eq!(emitted, 2, "{backend} {tier}: 2 unseen states");
+            assert_eq!(filtered, 2, "{backend} {tier}: 2 duplicate states filtered inline");
+            assert!(model.fused_budget_paused(), "{backend} {tier}: budget=1 must route A1..A2 through per-action next_dedup");
+            assert_eq!(model.emit_cb_calls(), 0, "{backend} {tier}: fused + per-action dedup must make 0 emit_cb calls");
+        }
+    }
+}
+
+/// Cold slab-grow stress (`5,000` unseen states in `Init` and single action,
+/// plus `0`-word states) across both C (`TLX_JIT=0`) and Cranelift JIT (`TLX_JIT=only`).
+#[test]
+fn cold_slab_grow_5000_states_and_zero_word() {
+    // 1. 5,000-state Init (non-dedup direct slab growth) + 5,000-state single action (dedup slab growth).
+    //    Use 2-word states (5,000 * 2 = 10,000 words > MAX_RETAINED_WORDS = 8,192) so `BatchLease`
+    //    drops the oversized buffer on release (`CODE-15`) and every backend exercises cold slab doublings.
+    let wide = Shape::Int { lo: 0, hi: i64::MAX };
+    let burst_init_src = r#"---- MODULE BurstInit5000 ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 0..4999 /\ y = x
+Next == x = 0 /\ x' = 0 /\ y' = 0
+====
+"#;
+    let bi_base = Arc::new(tlx_testkit::spec::load(burst_init_src, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"));
+    let bi_layout = Arc::new(Layout::new(vec![wide.clone(), wide.clone()]));
+    assert_eq!(bi_layout.words, 2);
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(bi_base.clone(), bi_layout.clone(), vec![], &settings);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+        assert_eq!(r.outcome, Outcome::Ok, "BurstInit {backend}");
+        assert_eq!(r.stats.distinct, 5_000, "BurstInit {backend}");
+        assert_eq!(r.stats.generated, 5_001, "BurstInit {backend}");
+        let cbs = m.emit_cb_calls();
+        assert!((1..=8).contains(&cbs), "BurstInit {backend}: expected O(log N) cold grow callbacks, got {cbs}");
+    }
+
+    let burst_act_src = r#"---- MODULE BurstAction5000 ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Burst == x = 0 /\ x' \in 1..5000 /\ y' = x'
+Done == x > 0 /\ x' = x /\ y' = y
+Next == Burst \/ Done
+====
+"#;
+    let ba_base = Arc::new(tlx_testkit::spec::load(burst_act_src, "INIT Init\nNEXT Next\n"));
+    let ba_layout = Arc::new(Layout::new(vec![wide.clone(), wide]));
+    assert_eq!(ba_layout.words, 2);
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(ba_base.clone(), ba_layout.clone(), vec![], &settings);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert_eq!(r.outcome, Outcome::Ok, "BurstAction {backend}");
+        assert_eq!(r.stats.distinct, 5_001, "BurstAction {backend}");
+        assert_eq!(r.stats.generated, 10_001, "BurstAction {backend}");
+        let cbs = m.emit_cb_calls();
+        assert!((1..=8).contains(&cbs), "BurstAction {backend}: expected O(log N) cold grow callbacks, got {cbs}");
+    }
+
+    // 2. 0-word layout (`Shape::Tuple([])` => 0 words) emitting 5,000
+    //    transitions in a single native action (`next_flat` cold slab doublings)
+    //    and inline dedup filtering during `explore` (`0` callbacks).
+    let burst_0w_src = r#"---- MODULE Burst0W ----
+EXTENDS Naturals
+VARIABLE u
+Init == u = <<>>
+Next == u = <<>> /\ (\E a \in 1..100 : \E b \in 1..50 : a + b > 0 /\ u' = <<>>)
+====
+"#;
+    let b0_base = Arc::new(tlx_testkit::spec::load(burst_0w_src, "INIT Init\nNEXT Next\n"));
+    let b0_interp = explore(&*b0_base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+    assert_eq!(b0_interp.outcome, Outcome::Ok);
+    assert_eq!(b0_interp.stats.distinct, 1);
+    assert_eq!(b0_interp.stats.generated, 5_001);
+    let b0_layout = Arc::new(Layout::new(vec![Shape::Tuple(Arc::from(vec![]))]));
+    assert_eq!(b0_layout.words, 0);
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(b0_base.clone(), b0_layout.clone(), vec![], &settings);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert_eq!(r.outcome, Outcome::Ok, "Burst0W {backend}");
+        assert_eq!(r.stats.distinct, b0_interp.stats.distinct, "Burst0W {backend}");
+        assert_eq!(r.stats.generated, b0_interp.stats.generated, "Burst0W {backend}");
+        assert_eq!(m.emit_cb_calls(), 0, "Burst0W {backend}: explore must filter all 5,000 0-word duplicates with 0 emit_cb calls");
+        // Non-dedup single-action `next_flat` emits all 5,000 0-word states through O(log N) cold slab doublings.
+        let mut init_s = None;
+        m.init_states(&mut |st| init_s = Some(st)).unwrap();
+        let mut count = 0usize;
+        m.action_successors(init_s.as_ref().unwrap(), 0, &mut |_, _| {
+            count += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(count, 5_000, "Burst0W {backend} action_successors count");
+        let cbs = m.emit_cb_calls();
+        assert!((1..=8).contains(&cbs), "Burst0W {backend}: expected O(log N) cold grow callbacks on 5,000 0-word states, got {cbs}");
+    }
+}
+
+/// Fused `tlx_next_all` mid-expansion `word_budget` pause (`0` `emit_cb` calls)
+/// and action `k > 0` runtime `TLX_ERR` / layout `TLX_MISS` rollback across C and JIT.
+#[test]
+fn fused_budget_pause_error_and_miss_rollback_zero_callbacks() {
+    // 1. Fused word_budget pause mid-expansion: 0 emit_cb calls!
+    let pause_src = r#"---- MODULE FusedZeroCbPause ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A0 == x' \in {0, (x + 1) % 8, x}
+A1 == x' \in 0..7
+A2 == x' = (x + 2) % 8
+Next == A0 \/ A1 \/ A2
+====
+"#;
+    let p_base = Arc::new(tlx_testkit::spec::load(pause_src, "INIT Init\nNEXT Next\n"));
+    let p_interp = explore(&*p_base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+    let p_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 7 }]));
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(p_base.clone(), p_layout.clone(), vec![], &settings).with_fused_word_budget(3);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert_eq!(r.outcome, Outcome::Ok, "FusedPause {backend}");
+        assert_eq!(r.stats.distinct, p_interp.stats.distinct, "FusedPause {backend} distinct");
+        assert_eq!(r.stats.generated, p_interp.stats.generated, "FusedPause {backend} generated");
+        assert!(m.fused_next_ran(), "FusedPause {backend}");
+        assert!(m.fused_budget_paused(), "FusedPause {backend}");
+        assert_eq!(m.emit_cb_calls(), 0, "FusedPause {backend}: budget pause must happen inline with 0 emit_cb calls");
+    }
+
+    // 4. Fused action k > 0 runtime TLX_ERR rollback: A1 emits a duplicate + unseen state,
+    //    then overflows i32 range at runtime on x = 2 (`(x + 1000000000) * 3`) so native
+    //    returns TLX_ERR, rolls back A1 cleanly, and replays in the interpreter to report
+    //    the exact same Overflow error and counts.
+    let err_src = r#"---- MODULE FusedErrRollback ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+A0 == x' = 0 \/ x' = (x + 1) % 3
+A1 == (x' = 0 \/ x' = (x + 2) % 3) \/ (x = 2 /\ x' = ((x + 1000000000) * 3) % 3)
+Next == A0 \/ A1
+====
+"#;
+    let e_base = Arc::new(tlx_testkit::spec::load(err_src, "INIT Init\nNEXT Next\n"));
+    let e_interp = explore(&*e_base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+    assert!(matches!(e_interp.outcome, Outcome::Error(_)), "expected Overflow error, got {:?}", e_interp.outcome);
+    let e_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }]));
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(e_base.clone(), e_layout.clone(), vec![], &settings);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert_eq!(r.outcome, e_interp.outcome, "FusedErrRollback {backend}");
+        assert_eq!(r.stats.distinct, e_interp.stats.distinct, "FusedErrRollback {backend} distinct");
+        assert_eq!(r.stats.generated, e_interp.stats.generated, "FusedErrRollback {backend} generated");
+        assert_eq!(m.emit_cb_calls(), 0, "FusedErrRollback {backend}: rollback within slab_cap must make 0 emit_cb calls");
+    }
+
+    // 5. Fused action k > 0 layout TLX_MISS rollback: A0 stays in 0..2, A1 emits
+    //    duplicates + an out-of-range value `3` on x = 2, rolling back A1 cleanly
+    //    before reporting LayoutMiss with 0 emit_cb calls.
+    let miss_src = r#"---- MODULE FusedMissRollback ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A0 == x' = 0 \/ x' = (x + 1) % 3
+A1 == (x' = 0 \/ x' = (x + 2) % 3) \/ (x = 2 /\ x' = x + 1)
+Next == A0 \/ A1
+====
+"#;
+    let ms_base = Arc::new(tlx_testkit::spec::load(miss_src, "INIT Init\nNEXT Next\n"));
+    let ms_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }]));
+    for (backend, settings) in native_backends(false) {
+        let m = EncModel::new(ms_base.clone(), ms_layout.clone(), vec![], &settings);
+        let r = explore(&m, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert!(matches!(r.outcome, Outcome::Error(ref e) if e.is_layout_miss()), "FusedMissRollback {backend}: {:?}", r.outcome);
+        assert_eq!(m.emit_cb_calls(), 0, "FusedMissRollback {backend}: rollback within slab_cap must make 0 emit_cb calls");
+    }
+}
+
+/// Syntactic & width perturbation invariance (`CODE-19`):
+/// - `0`, `1`, `2`, `4`, and `12` words (covering 0-word, packed inline `<= 4`,
+///   and heap `> 8` 8-lane `fp_words` / `rt::fp_words`);
+/// - all-duplicate self-loop deadlock avoidance;
+/// - `0..n-1` vs `1..n` domains;
+/// - `2` vs `3` quantifier binders;
+/// - across `TLX_JIT=0`, `TLX_JIT=only`, `-interp`, `TLX_PARANOID=1`, `Raw64`, and `Compact48`.
+#[test]
+fn syntactic_and_width_perturbation_invariance() {
+    let wide = Shape::Int { lo: 0, hi: i64::MAX };
+    let width_cases: &[(&str, &str, Vec<Shape>, usize)] = &[
+        (
+            "0w_selfloop",
+            "---- MODULE P0W ----\nVARIABLE u\nInit == u = <<>>\nNext == u' = <<>> \\/ u' = <<>>\n====\n",
+            vec![Shape::Tuple(Arc::from(vec![]))],
+            0,
+        ),
+        (
+            "1w_0based",
+            "---- MODULE P1W0 ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == \\E d \\in 0..2 : x' = (x + d) % 5\n====\n",
+            vec![wide.clone()],
+            1,
+        ),
+        (
+            "1w_1based",
+            "---- MODULE P1W1 ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 1\nNext == \\E d \\in 1..3 : x' = ((x - 1 + d - 1) % 5) + 1\n====\n",
+            vec![wide.clone()],
+            1,
+        ),
+        (
+            "2w_2binders",
+            "---- MODULE P2W ----\nEXTENDS Naturals\nVARIABLES a, b\nInit == a = 0 /\\ b = 0\nNext == \\E da \\in 0..1, db \\in 0..1 : a' = (a + da) % 4 /\\ b' = (b + db) % 4\n====\n",
+            vec![wide.clone(), wide.clone()],
+            2,
+        ),
+        (
+            "4w_3binders",
+            "---- MODULE P4W ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\nInit == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\nNext == \\E x \\in 0..1, y \\in 0..1, z \\in 0..1 : a' = (a + x) % 3 /\\ b' = (b + y) % 3 /\\ c' = (c + z) % 2 /\\ d' = (a + b) % 2\n====\n",
+            vec![wide.clone(); 4],
+            4,
+        ),
+        (
+            "12w_wide_8lane",
+            "---- MODULE P12W ----\nEXTENDS Naturals\nVARIABLES v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11\nInit == v0=0/\\v1=0/\\v2=0/\\v3=0/\\v4=0/\\v5=0/\\v6=0/\\v7=0/\\v8=0/\\v9=0/\\v10=0/\\v11=0\nNext == (\\E k \\in 0..1 : v0'=(v0+k)%3 /\\ v1'=v0 /\\ v2'=v1 /\\ v3'=v2 /\\ v4'=v3 /\\ v5'=v4 /\\ v6'=v5 /\\ v7'=v6 /\\ v8'=v7 /\\ v9'=v8 /\\ v10'=v9 /\\ v11'=v10) \\/ UNCHANGED <<v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11>>\n====\n",
+            vec![wide; 12],
+            12,
+        ),
+    ];
+
+    let mut zero_based_counts = None;
+    let mut one_based_counts = None;
+    for (label, src, shapes, want_words) in width_cases {
+        let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\n"));
+        let layout = Arc::new(Layout::new(shapes.clone()));
+        assert_eq!(layout.words, *want_words, "{label}");
+        let interp = explore(&*base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
+        assert_eq!(interp.outcome, Outcome::Ok, "{label} interp");
+        if *label == "1w_0based" {
+            zero_based_counts = Some((interp.stats.distinct, interp.stats.generated));
+        } else if *label == "1w_1based" {
+            one_based_counts = Some((interp.stats.distinct, interp.stats.generated));
+        }
+        for paranoid in [false, true] {
+            for (backend, settings) in native_backends(paranoid) {
+                for (tier, fp_cfg) in [("Raw64", FpConfig::fixed(1 << 14)), ("Compact48", FpConfig::fixed(1 << 21))] {
+                    let m = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+                    let r = explore(&m, &Options { workers: 4, check_deadlock: true, fp: fp_cfg, ..Default::default() });
+                    assert_eq!(r.outcome, interp.outcome, "{label} {backend} {tier} paranoid={paranoid}");
+                    assert_eq!(r.stats.distinct, interp.stats.distinct, "{label} {backend} {tier} paranoid={paranoid} distinct");
+                    assert_eq!(r.stats.generated, interp.stats.generated, "{label} {backend} {tier} paranoid={paranoid} generated");
+                    if !paranoid {
+                        assert_eq!(m.emit_cb_calls(), 0, "{label} {backend} {tier}: must execute with 0 emit_cb calls");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(zero_based_counts, one_based_counts, "0..n-1 and 1..n domain perturbations must agree");
+}

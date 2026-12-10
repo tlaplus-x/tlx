@@ -74,6 +74,16 @@ pub extern "C" fn eq_words(a: i64, b: i64, n: i64) -> i64 {
     unsafe { (words(a, n as usize) == words(b, n as usize)) as i64 }
 }
 
+/// Compute `tlx_native::fp_words` on the `n` state words at `s` (used by JIT
+/// `emit_slab` when `words > 8` to keep Cranelift compile times flat on wide
+/// states).
+pub extern "C" fn fp_words(s: i64, n: i64) -> i64 {
+    // SAFETY: `s` spans `n` initialized, 8-byte aligned state words in the
+    // current JIT frame (see module contract).
+    let slice = unsafe { words(s, n as usize) };
+    tlx_native::fp_words(slice) as i64
+}
+
 /// A result through `r`: 1 = ok, 0 = runtime error.
 fn out(v: tlx_value::Result<i64>, r: i64) -> i64 {
     let Ok(v) = v else { return 0 };
