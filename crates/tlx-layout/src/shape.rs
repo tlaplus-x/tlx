@@ -94,9 +94,9 @@ pub const MAX_UNION_ARMS: usize = 8;
 /// become one `Seq`.
 pub const MAX_TUPLE_ARMS: usize = 4;
 /// Largest encoding of a dense `Map` (presence bitset and slots), in words.
-pub const MAX_MAP_WORDS: usize = 4096;
+pub const MAX_MAP_WORDS: usize = 256;
 /// Largest encoding of a sorted-entries `Map`, in words.
-pub const MAX_SORTED_MAP_WORDS: usize = 1024;
+pub const MAX_SORTED_MAP_WORDS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub enum Shape {

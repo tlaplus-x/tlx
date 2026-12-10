@@ -9,7 +9,7 @@ use tlx_layout::store::StoreRef;
 
 use tlx_eval::model::State;
 use tlx_eval::InterpModel;
-use tlx_layout::infer::{grown_ints, map_value_ints, unify_records, widen_repeated, Hints};
+use tlx_layout::infer::{cap_layout_words, grown_ints, map_value_ints, unify_records, widen_repeated, Hints, MAX_VAR_WORDS};
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::stats::{self, Metric};
 use tlx_runtime::{explore_from, Options, Outcome, Recovery, Report, ResumePoint, Start};
@@ -548,7 +548,9 @@ impl Speculation {
         search: Option<&Options>,
     ) -> Result<Speculation, SpeculationError> {
         let hints = hints(base);
-        let (shapes, def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
+        let (mut shapes, mut def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
+        cap_layout_words(&mut shapes);
+        def_shapes.retain(|(_, s)| tlx_layout::layout::words(s) <= MAX_VAR_WORDS);
         let misses = vec![0; shapes.len()];
         let def_misses = vec![0; def_shapes.len()];
         Ok(Speculation {
@@ -645,6 +647,8 @@ impl Speculation {
                 }
                 widen_alike(&old, &mut self.shapes, var, &mut self.def_shapes);
                 unify(&mut self.shapes, &mut self.def_shapes);
+                cap_layout_words(&mut self.shapes);
+                self.retain_small_defs();
                 self.closed = None;
                 true
             }
@@ -671,6 +675,8 @@ impl Speculation {
                 }
                 self.def_shapes[i].1 = w;
                 unify(&mut self.shapes, &mut self.def_shapes);
+                cap_layout_words(&mut self.shapes);
+                self.retain_small_defs();
                 self.closed = None;
                 true
             }
@@ -712,6 +718,19 @@ impl Speculation {
 }
 
 impl Speculation {
+    fn retain_small_defs(&mut self) {
+        let mut keep = Vec::with_capacity(self.def_shapes.len());
+        let mut keep_misses = Vec::with_capacity(self.def_misses.len());
+        for (entry, m) in self.def_shapes.drain(..).zip(self.def_misses.drain(..)) {
+            if tlx_layout::layout::words(&entry.1) <= MAX_VAR_WORDS {
+                keep.push(entry);
+                keep_misses.push(m);
+            }
+        }
+        self.def_shapes = keep;
+        self.def_misses = keep_misses;
+    }
+
     /// The shapes of the layout and of the materialized definitions: as
     /// speculated, except that with a value store a variable whose shape
     /// has `Dyn` parts is one `Ref` slot, and so are the `Dyn` components

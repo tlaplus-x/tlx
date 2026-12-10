@@ -9,44 +9,62 @@ pub mod mixed;
 pub mod native;
 pub mod probe;
 
-use tlx_base::hash::mix64;
-
 /// The ABI header shared by generated code and the host.
 pub const ABI_HEADER: &str = include_str!("tlx_abi.h");
 pub const ABI_VERSION: u32 = 5;
 
-/// Fingerprint of a word-array state: the same mixing as the ABI header's
-/// `tlx_fp_words` reference. The mixer is the shared `tlx_base::hash::mix64`;
-/// the C header keeps its own copy only because it must not depend on Rust.
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = (a as u128).wrapping_mul(b as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// Fingerprint of a word-array state: the same 4-lane 128-bit folded-multiply
+/// hash as the ABI header's `tlx_fp_words` reference.
 #[inline]
 pub fn fp_words(s: &[u64]) -> u64 {
-    const K: u64 = 0x9e3779b97f4a7c15;
-    let step = |h: u64, w: u64, i: usize| mix64(h ^ w).wrapping_add(K.wrapping_mul(i as u64 + 1));
-    let mut h = K ^ s.len() as u64;
-    if s.len() <= 8 {
-        for (i, w) in s.iter().enumerate() {
-            h = step(h, *w, i);
-        }
-        return mix64(h);
+    const K0: u64 = 0x2d358dccaa6c78a5;
+    const K1: u64 = 0x8bb84b93962eacc9;
+    const K2: u64 = 0x4b33a62ed433d4a3;
+    const K3: u64 = 0x4d5a2da51de1aa47;
+    const K4: u64 = 0xa0761d6478bd642f;
+    const K5: u64 = 0xe7037ed1a0b428db;
+    let n = s.len() as u64;
+    let mut h0 = K4 ^ n;
+    if s.len() <= 4 {
+        let m = match s {
+            [] => K0,
+            [w0] => wymix(*w0 ^ K0, K1),
+            [w0, w1] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3),
+            [w0, w1, w2] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3) ^ wymix(*w2 ^ K4, K5),
+            [w0, w1, w2, w3] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3) ^ wymix(*w2 ^ K4, K5) ^ wymix(*w3 ^ K1, K2),
+            _ => unreachable!(),
+        };
+        return wymix(m ^ h0, K5 ^ n);
     }
-    // Longer states: 8 independent lanes (word i in lane i % 8), so the
-    // mixing chains overlap.
-    let mut l: [u64; 8] = std::array::from_fn(|j| h.wrapping_add(j as u64));
-    let mut chunks = s.chunks_exact(8);
-    let mut i = 0;
+    let mut h1 = K5 ^ n;
+    let mut h2 = K0 ^ n;
+    let mut h3 = K1 ^ n;
+    let mut chunks = s.chunks_exact(4);
     for c in &mut chunks {
-        for j in 0..8 {
-            l[j] = step(l[j], c[j], i + j);
-        }
-        i += 8;
+        h0 = wymix(c[0] ^ h0, K0);
+        h1 = wymix(c[1] ^ h1, K1);
+        h2 = wymix(c[2] ^ h2, K2);
+        h3 = wymix(c[3] ^ h3, K3);
     }
-    for (j, w) in chunks.remainder().iter().enumerate() {
-        l[j] = step(l[j], *w, i + j);
+    let rem = chunks.remainder();
+    if let Some(&w) = rem.first() {
+        h0 = wymix(w ^ h0, K0);
     }
-    for (j, x) in l.iter().enumerate() {
-        h = step(h, *x, j);
+    if let Some(&w) = rem.get(1) {
+        h1 = wymix(w ^ h1, K1);
     }
-    mix64(h)
+    if let Some(&w) = rem.get(2) {
+        h2 = wymix(w ^ h2, K2);
+    }
+    let a = wymix(h0 ^ K4, K5) ^ wymix(h1 ^ K5, K0);
+    let b = wymix(h2 ^ K0, K1) ^ wymix(h3 ^ K1, K2);
+    wymix((a ^ b) ^ n, K3)
 }
 
 #[cfg(test)]
@@ -62,5 +80,17 @@ mod tests {
             let n: usize = n.parse().unwrap();
             assert_eq!(super::fp_words(&s[..n]).to_string(), fp, "{n} words");
         }
+    }
+
+    #[test]
+    fn fp_words_has_no_salt_cancellation_collision() {
+        const K0: u64 = 0x2d358dccaa6c78a5;
+        const K2: u64 = 0x4b33a62ed433d4a3;
+        let a = super::fp_words(&[K0, 1]);
+        let b = super::fp_words(&[K0, 2]);
+        assert_ne!(a, b, "matching K0 in lane 0 must not collapse lane 1");
+        let c = super::fp_words(&[1, K2]);
+        let d = super::fp_words(&[2, K2]);
+        assert_ne!(c, d, "matching K2 in lane 1 must not collapse lane 0");
     }
 }

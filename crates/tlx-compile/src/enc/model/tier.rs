@@ -246,7 +246,7 @@ impl EncModel {
     pub(super) fn lib_next(&self, lib: &NativeLib, s: &EState, i: usize, buf: &mut StateBatch) -> c_int {
         debug_assert_eq!(buf.stride(), lib.words());
         buf.extend_from_flat(|words| {
-            if lib.n_regions() == 0 {
+            if !self.is_mixed(ACTION, i) {
                 lib.next_flat(&s.words, i as u32, words)
             } else {
                 self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed_flat(m, &s.words, i as u32, words))
@@ -295,7 +295,7 @@ impl EncModel {
     /// `NativeLib::invariant_raw` (also constraints and liveness state
     /// atoms) on `s` at level `level`, with the library's regions if any.
     pub(super) fn lib_inv(&self, lib: &NativeLib, s: &EState, i: usize, level: u32) -> c_int {
-        if lib.n_regions() == 0 {
+        if !self.is_mixed(STATE_PRED, i) {
             return lib.invariant_raw(&s.words, i as u32);
         }
         self.mixed(level, Some((STATE_PRED, i)), |m| lib.invariant_mixed(m, &s.words, i as u32))
@@ -312,7 +312,7 @@ impl EncModel {
     /// liveness action atoms) on `s -> t` at level `level`, with the
     /// library's regions if any.
     pub(super) fn lib_aprop(&self, lib: &NativeLib, s: &EState, t: &EState, i: usize, level: u32) -> c_int {
-        if lib.n_regions() == 0 {
+        if !self.is_mixed(TRANS_PRED, i) {
             return lib.action_property_raw(&s.words, &t.words, i as u32);
         }
         self.mixed(level, Some((TRANS_PRED, i)), |m| lib.action_property_mixed(m, &s.words, &t.words, i as u32))

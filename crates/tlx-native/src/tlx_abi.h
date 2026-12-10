@@ -293,24 +293,60 @@ int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
 
 /* Fingerprint reference (64-bit mixing over words): the host's `fp_words`
  * and the JIT's `fp_words_ir` are checked against this compiled by cc. */
-static inline uint64_t tlx_mix64(uint64_t x) {
-  x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
-  x ^= x >> 27; x *= 0x94d049bb133111ebULL;
-  x ^= x >> 31; return x;
+static inline uint64_t tlx_wymix(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
+  __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+  return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+  uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+  uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+  uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+  uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+  uint64_t lo = (p00 & 0xffffffffULL) | (mid << 32);
+  uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+  return lo ^ hi;
+#endif
 }
-/* Longer states are hashed in 8 independent lanes (word i in lane i % 8),
-   so the mixing chains overlap. */
+/* 4-lane 128-bit folded-multiply hash (fixed odd multipliers, zero-factor safe). */
 static inline uint64_t tlx_fp_words(const uint64_t *s, uint32_t n) {
-  const uint64_t k = 0x9e3779b97f4a7c15ULL;
-  uint64_t h = k ^ n;
-  if (n <= 8) {
-    for (uint32_t i = 0; i < n; i++) h = tlx_mix64(h ^ s[i]) + k * (i + 1);
-    return tlx_mix64(h);
+  const uint64_t k0 = 0x2d358dccaa6c78a5ULL;
+  const uint64_t k1 = 0x8bb84b93962eacc9ULL;
+  const uint64_t k2 = 0x4b33a62ed433d4a3ULL;
+  const uint64_t k3 = 0x4d5a2da51de1aa47ULL;
+  const uint64_t k4 = 0xa0761d6478bd642fULL;
+  const uint64_t k5 = 0xe7037ed1a0b428dbULL;
+  uint64_t h0 = k4 ^ (uint64_t)n;
+  if (n <= 4) {
+    uint64_t m;
+    if (n == 0) {
+      m = k0;
+    } else if (n == 1) {
+      m = tlx_wymix(s[0] ^ k0, k1);
+    } else if (n == 2) {
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3);
+    } else if (n == 3) {
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3) ^ tlx_wymix(s[2] ^ k4, k5);
+    } else {
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3)
+        ^ tlx_wymix(s[2] ^ k4, k5) ^ tlx_wymix(s[3] ^ k1, k2);
+    }
+    return tlx_wymix(m ^ h0, k5 ^ (uint64_t)n);
   }
-  uint64_t l[8];
-  for (uint32_t j = 0; j < 8; j++) l[j] = h + j;
-  for (uint32_t i = 0; i < n; i++) l[i & 7] = tlx_mix64(l[i & 7] ^ s[i]) + k * (i + 1);
-  for (uint32_t j = 0; j < 8; j++) h = tlx_mix64(h ^ l[j]) + k * (j + 1);
-  return tlx_mix64(h);
+  uint64_t h1 = k5 ^ (uint64_t)n;
+  uint64_t h2 = k0 ^ (uint64_t)n;
+  uint64_t h3 = k1 ^ (uint64_t)n;
+  uint32_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    h0 = tlx_wymix(s[i + 0] ^ h0, k0);
+    h1 = tlx_wymix(s[i + 1] ^ h1, k1);
+    h2 = tlx_wymix(s[i + 2] ^ h2, k2);
+    h3 = tlx_wymix(s[i + 3] ^ h3, k3);
+  }
+  if (i < n) { h0 = tlx_wymix(s[i++] ^ h0, k0); }
+  if (i < n) { h1 = tlx_wymix(s[i++] ^ h1, k1); }
+  if (i < n) { h2 = tlx_wymix(s[i++] ^ h2, k2); }
+  uint64_t a = tlx_wymix(h0 ^ k4, k5) ^ tlx_wymix(h1 ^ k5, k0);
+  uint64_t b = tlx_wymix(h2 ^ k0, k1) ^ tlx_wymix(h3 ^ k1, k2);
+  return tlx_wymix((a ^ b) ^ (uint64_t)n, k3);
 }
 #endif

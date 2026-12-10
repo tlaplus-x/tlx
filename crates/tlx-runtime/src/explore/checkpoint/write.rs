@@ -435,7 +435,7 @@ impl<M: Model> Shared<'_, M> {
                         q.flush_if_full(&mut out)?;
                     }
                 }
-                Block::Encoded { .. } => {
+                Block::Encoded { .. } | Block::Flat { .. } => {
                     let cd = codec.expect("codec");
                     let r = b.records(&mut cache, &mut prev, |log, fp, w| -> Result<(), String> {
                         let w = cd.checkpoint_words(w, &mut ck_buf);

@@ -31,6 +31,7 @@ impl<S> Reader<S> {
                 tasks.reverse();
                 (0, tasks.len())
             }
+            Block::Flat { logs, .. } => (0, logs.len()),
             Block::Encoded { start, n, .. } => {
                 prev.reset();
                 (*start as usize, *n as usize)
@@ -95,6 +96,23 @@ impl<S> Reader<S> {
         self.left -= 1;
         match &mut self.block {
             Block::Objects { tasks, .. } => tasks.pop(),
+            Block::Flat { words, logs, fps, width, depth } => {
+                let codec = codec.expect("flat block without a codec");
+                let i = self.pos;
+                self.pos += 1;
+                let w = if *width == 0 { &[][..] } else { &words[i * *width..(i + 1) * *width] };
+                let log = logs[i];
+                let fp = fps[i];
+                // SAFETY: words originate from `codec.encode` or native C
+                // generation matching this codec's layout.
+                let state = unsafe {
+                    match spare.take() {
+                        Some(old) => codec.decode_into_trusted(w, *depth, fp, old),
+                        None => codec.decode_trusted(w, *depth, fp),
+                    }
+                };
+                Some(Task { state, log, depth: *depth })
+            }
             Block::Encoded { kind, depth, .. } => {
                 let codec = codec.expect("encoded block without a codec");
                 let data = &self.data.as_ref().expect("reading a block not loaded").data;

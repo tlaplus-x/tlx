@@ -644,6 +644,186 @@ fn grow_at(old: &Shape, new: &Shape, obs: Option<&Shape>, hints: &Hints, in_elem
     }
 }
 
+/// Maximum flat-word budget for a single state variable before oversized
+/// sub-shapes are downgraded to `Shape::Dyn`.
+pub const MAX_VAR_WORDS: usize = 512;
+
+/// Maximum total flat-word budget across all state variables in a layout.
+pub const MAX_LAYOUT_WORDS: usize = 1536;
+
+/// Shrink `s` bottom-up so its flat encoding fits within `budget` words,
+/// replacing only the largest sub-shapes with `Shape::Dyn`. Because `Dyn`
+/// contains every value, this is strictly a widening and never causes a
+/// layout miss on values that previously fit `s`.
+pub fn cap_shape_words(s: &Shape, budget: usize) -> Shape {
+    let w = crate::layout::words(s);
+    if w <= budget || matches!(s, Shape::Dyn | Shape::Ref(_) | Shape::Never) {
+        return s.clone();
+    }
+    let budget = budget.max(1);
+    match s {
+        Shape::Set { .. } | Shape::Map { .. } => {
+            crate::decisions::note(|| format!("Dyn: flat encoding needs {w} words, exceeding budget {budget}"));
+            Shape::Dyn
+        }
+        Shape::Fcn { dom, range, witness, key_variants } => {
+            let overhead = witness.extra_words() + key_variants.len();
+            if dom.is_empty() || dom.len().saturating_add(overhead) > budget {
+                crate::decisions::note(|| format!("Dyn: function encoding needs {w} words, exceeding budget {budget}"));
+                return Shape::Dyn;
+            }
+            let per_slot = (budget - overhead) / dom.len();
+            if per_slot == 0 {
+                crate::decisions::note(|| format!("Dyn: function encoding needs {w} words, exceeding budget {budget}"));
+                return Shape::Dyn;
+            }
+            let r = cap_shape_words(range, per_slot);
+            let next = Shape::Fcn { dom: dom.clone(), range: Box::new(r), witness: *witness, key_variants: key_variants.clone() };
+            if crate::layout::words(&next) <= budget {
+                next
+            } else {
+                crate::decisions::note(|| format!("Dyn: function encoding needs {w} words, exceeding budget {budget}"));
+                Shape::Dyn
+            }
+        }
+        Shape::Seq { elem, max_len } => {
+            if *max_len == 0 || max_len.saturating_add(1) > budget {
+                crate::decisions::note(|| format!("Dyn: sequence encoding needs {w} words, exceeding budget {budget}"));
+                return Shape::Dyn;
+            }
+            let per_slot = (budget - 1) / *max_len;
+            if per_slot == 0 {
+                crate::decisions::note(|| format!("Dyn: sequence encoding needs {w} words, exceeding budget {budget}"));
+                return Shape::Dyn;
+            }
+            let e = cap_shape_words(elem, per_slot);
+            let next = Shape::Seq { elem: Box::new(e), max_len: *max_len };
+            if crate::layout::words(&next) <= budget {
+                next
+            } else {
+                crate::decisions::note(|| format!("Dyn: sequence encoding needs {w} words, exceeding budget {budget}"));
+                Shape::Dyn
+            }
+        }
+        Shape::Record(fs) => {
+            let mut fields: Vec<(Sym, Shape)> = fs.iter().cloned().collect();
+            loop {
+                let cur = crate::layout::words(&Shape::Record(Arc::from(fields.as_slice())));
+                if cur <= budget {
+                    return Shape::Record(Arc::from(fields));
+                }
+                let Some((idx, fw)) = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, f))| !matches!(f, Shape::Dyn) && crate::layout::words(f) > 1)
+                    .max_by_key(|(_, (_, f))| crate::layout::words(f))
+                    .map(|(i, (_, f))| (i, crate::layout::words(f)))
+                else {
+                    crate::decisions::note(|| format!("Dyn: record encoding needs {cur} words, exceeding budget {budget}"));
+                    return Shape::Dyn;
+                };
+                let excess = cur - budget;
+                let target = fw.saturating_sub(excess).max(1);
+                let shrunk = cap_shape_words(&fields[idx].1, target);
+                if crate::layout::words(&shrunk) < fw {
+                    fields[idx].1 = shrunk;
+                } else {
+                    crate::decisions::note(|| format!("Dyn: record field needs {fw} words, exceeding budget {budget}"));
+                    fields[idx].1 = Shape::Dyn;
+                }
+            }
+        }
+        Shape::Tuple(es) => {
+            let mut elems: Vec<Shape> = es.iter().cloned().collect();
+            loop {
+                let cur = crate::layout::words(&Shape::Tuple(Arc::from(elems.as_slice())));
+                if cur <= budget {
+                    return Shape::Tuple(Arc::from(elems));
+                }
+                let Some((idx, ew)) = elems
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !matches!(e, Shape::Dyn) && crate::layout::words(e) > 1)
+                    .max_by_key(|(_, e)| crate::layout::words(e))
+                    .map(|(i, e)| (i, crate::layout::words(e)))
+                else {
+                    crate::decisions::note(|| format!("Dyn: tuple encoding needs {cur} words, exceeding budget {budget}"));
+                    return Shape::Dyn;
+                };
+                let excess = cur - budget;
+                let target = ew.saturating_sub(excess).max(1);
+                let shrunk = cap_shape_words(&elems[idx], target);
+                if crate::layout::words(&shrunk) < ew {
+                    elems[idx] = shrunk;
+                } else {
+                    crate::decisions::note(|| format!("Dyn: tuple slot needs {ew} words, exceeding budget {budget}"));
+                    elems[idx] = Shape::Dyn;
+                }
+            }
+        }
+        Shape::Union(arms) => {
+            let arm_budget = budget.saturating_sub(1);
+            if arm_budget == 0 {
+                crate::decisions::note(|| format!("Dyn: union encoding needs {w} words, exceeding budget {budget}"));
+                return Shape::Dyn;
+            }
+            let mut next_arms = Vec::with_capacity(arms.len());
+            for a in arms.iter() {
+                if crate::layout::words(a) <= arm_budget {
+                    next_arms.push(a.clone());
+                } else {
+                    let shrunk = cap_shape_words(a, arm_budget);
+                    if shrunk == Shape::Dyn || crate::layout::words(&shrunk) > arm_budget {
+                        crate::decisions::note(|| format!("Dyn: union encoding needs {w} words, exceeding budget {budget}"));
+                        return Shape::Dyn;
+                    }
+                    next_arms.push(shrunk);
+                }
+            }
+            Shape::Union(Arc::from(next_arms))
+        }
+        Shape::Bool | Shape::Int { .. } | Shape::Atom(_) | Shape::Never | Shape::Dyn | Shape::Ref(_) => s.clone(),
+    }
+}
+
+/// Cap every state variable to `MAX_VAR_WORDS` and the total packed state
+/// layout to `MAX_LAYOUT_WORDS` by selectively downgrading only oversized
+/// sub-shapes to `Shape::Dyn`. Small/normal layouts are untouched. (A spec with
+/// more than `MAX_LAYOUT_WORDS` irreducible 1-word variables stops once every
+/// variable is <= 1 word.)
+pub fn cap_layout_words(shapes: &mut [Shape]) {
+    for (i, s) in shapes.iter_mut().enumerate() {
+        if crate::layout::words(s) > MAX_VAR_WORDS {
+            *s = in_slot(Slot::Var(i as u32), || cap_shape_words(s, MAX_VAR_WORDS));
+        }
+    }
+    loop {
+        let total = crate::Layout::new(shapes.to_vec()).words;
+        if total <= MAX_LAYOUT_WORDS {
+            break;
+        }
+        let Some((idx, w)) = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !matches!(s, Shape::Dyn) && crate::layout::words(s) > 1)
+            .max_by_key(|(_, s)| crate::layout::words(s))
+            .map(|(i, s)| (i, crate::layout::words(s)))
+        else {
+            break;
+        };
+        let target = (w / 2).max(1);
+        let shrunk = in_slot(Slot::Var(idx as u32), || cap_shape_words(&shapes[idx], target));
+        if crate::layout::words(&shrunk) < w {
+            shapes[idx] = shrunk;
+        } else {
+            in_slot(Slot::Var(idx as u32), || {
+                crate::decisions::note(|| format!("Dyn: total layout needs {total} words, exceeding {MAX_LAYOUT_WORDS}"));
+            });
+            shapes[idx] = Shape::Dyn;
+        }
+    }
+}
+
 /// Make records with the same field names alike across `shapes` (state
 /// variables and materialized definitions): each becomes the join of all of
 /// them. Records with the same fields usually hold the same kind of data
@@ -1322,5 +1502,58 @@ mod tests {
             assert!(g >= prev, "grow_len not monotone at {n}: {g} < {prev}");
             prev = g;
         }
+    }
+
+    #[test]
+    fn cap_shape_and_layout_words_shrink_oversized_containers_monotonically() {
+        use crate::layout::words;
+        use crate::shape::{FcnWitness, MAX_MAP_WORDS};
+
+        // Small shapes are left completely untouched.
+        let small = Shape::Record(Arc::from([(Sym::new("a"), Shape::Int { lo: 0, hi: 10 }), (Sym::new("b"), Shape::Bool)]));
+        assert_eq!(cap_shape_words(&small, MAX_VAR_WORDS), small);
+
+        // Build an oversized nested Fcn -> Record(small_field, big_seq) exceeding MAX_VAR_WORDS.
+        let big_int = Shape::Int { lo: -1_000_000_000_000, hi: 1_000_000_000_000 };
+        let big_seq = Shape::Seq { elem: Box::new(big_int.clone()), max_len: 200 };
+        let rec_s = Shape::Record(Arc::from([(Sym::new("big"), big_seq), (Sym::new("ok"), Shape::Int { lo: 0, hi: 5 })]));
+        let dom: Arc<[Value]> = Arc::from([Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]);
+        let nested_fcn =
+            Shape::Fcn { dom: dom.clone(), range: Box::new(rec_s), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+        assert!(words(&nested_fcn) > MAX_VAR_WORDS);
+        let capped = cap_shape_words(&nested_fcn, MAX_VAR_WORDS);
+        assert!(words(&capped) <= MAX_VAR_WORDS, "capped={capped:?} words={}", words(&capped));
+        // Outer Fcn and small record field stay flat; only the oversized field becomes Dyn.
+        match &capped {
+            Shape::Fcn { range, .. } => match &**range {
+                Shape::Record(fs) => {
+                    assert_eq!(fs.len(), 2);
+                    assert_eq!(fs[0].1, Shape::Dyn);
+                    assert!(matches!(fs[1].1, Shape::Int { lo: 0, hi: 5 }));
+                }
+                other => panic!("expected Record range, got {other:?}"),
+            },
+            other => panic!("expected Fcn, got {other:?}"),
+        }
+        // Monotonicity: any value fitting `nested_fcn` still fits `capped`.
+        let sample_rec =
+            Value::record(vec![(Sym::new("big"), Value::tuple(vec![Value::Int(1), Value::Int(2)])), (Sym::new("ok"), Value::Int(3))]);
+        let sample_fcn = Value::fcn_with_dom(dom.iter().map(|k| (k.clone(), sample_rec.clone())).collect(), tlx_value::FcnDom::Enumerated);
+        assert!(nested_fcn.contains(&sample_fcn));
+        assert!(capped.contains(&sample_fcn));
+
+        // Total layout cap shrinks across multiple moderate variables exceeding MAX_LAYOUT_WORDS.
+        let med_seq = Shape::Seq { elem: Box::new(big_int), max_len: 400 };
+        let mut vars = vec![med_seq.clone(), med_seq.clone(), med_seq.clone(), med_seq.clone(), small.clone()];
+        assert!(vars.iter().map(words).sum::<usize>() > MAX_LAYOUT_WORDS);
+        cap_layout_words(&mut vars);
+        assert!(vars.iter().map(words).sum::<usize>() <= MAX_LAYOUT_WORDS);
+        assert_eq!(vars[4], small, "small sibling variable stays untouched");
+
+        // Sparse large-universe maps stay below MAX_MAP_WORDS as sorted maps instead of huge dense maps.
+        let tuple_key = Shape::Tuple(Arc::from([Shape::Int { lo: 0, hi: 6 }, Shape::Int { lo: 0, hi: 6 }, Shape::Int { lo: 0, hi: 6 }]));
+        let sparse = crate::shape::map_shape(tuple_key.clone(), tuple_key, 2, FcnWitness::Enumerated);
+        assert!(matches!(crate::layout::MapRepr::of(&sparse), Some(crate::layout::MapRepr::Sorted(_))));
+        assert!(words(&sparse) <= MAX_MAP_WORDS);
     }
 }
