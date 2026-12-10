@@ -226,6 +226,37 @@ impl ScalarsetLayout {
         }
     }
 
+    /// If this layout represents a function whose domain is an `Int` scalarset
+    /// (`1..n` canonicalized at runtime as `Value::Tuple` / `Shape::Tuple`),
+    /// returns the range layout so callers permute/visit/compare 1-based
+    /// indices as moved `IntKey` atoms rather than fixed tuple slots.
+    pub fn tuple_int_key_range(&self) -> Option<&ScalarsetLayout> {
+        match self {
+            Self::Func { dom, range } if dom.is_int_key() => Some(range),
+            Self::Union(arms) => {
+                let mut found: Option<&ScalarsetLayout> = None;
+                for arm in arms.iter() {
+                    match arm {
+                        Self::Plain | Self::Tuple(_) | Self::Seq(_) => return None,
+                        Self::Func { dom, range } if dom.is_int_key() => {
+                            if let Some(prev) = found {
+                                if prev != range.as_ref() {
+                                    return None;
+                                }
+                            } else {
+                                found = Some(range.as_ref());
+                            }
+                        }
+                        Self::Func { .. } => return None,
+                        _ => {}
+                    }
+                }
+                found
+            }
+            _ => None,
+        }
+    }
+
     /// Select the concrete layout arm matching `v` when `self` is a `Union`.
     pub fn select_for_value(&self, v: &Value) -> &ScalarsetLayout {
         let Self::Union(arms) = self else {
@@ -290,7 +321,19 @@ impl ScalarsetLayout {
                 let elem_l = layout.set_elem();
                 es.iter().try_for_each(|e| elem_l.visit_sym_atoms(e, f))
             }
-            Value::Tuple(es) => es.iter().enumerate().try_for_each(|(i, e)| layout.tuple_elem(i, es.len()).visit_sym_atoms(e, f)),
+            Value::Tuple(es) => {
+                if let Some(rng_l) = layout.tuple_int_key_range() {
+                    for (i, e) in es.iter().enumerate() {
+                        if let Ok(k) = i32::try_from(i + 1) {
+                            f(Some(SymAtom::Int(k)))?;
+                        }
+                        rng_l.visit_sym_atoms(e, f)?;
+                    }
+                    ControlFlow::Continue(())
+                } else {
+                    es.iter().enumerate().try_for_each(|(i, e)| layout.tuple_elem(i, es.len()).visit_sym_atoms(e, f))
+                }
+            }
             Value::Record(fs) => fs.iter().try_for_each(|(field, e)| layout.record_field(*field, fs).visit_sym_atoms(e, f)),
             Value::Fcn(ps, _) => {
                 if let Self::Record(fs) = layout {
@@ -402,5 +445,37 @@ mod tests {
         let union_set =
             ScalarsetLayout::Union(Box::new([ScalarsetLayout::Set(Box::new(ScalarsetLayout::IntKey)), ScalarsetLayout::IntKey]));
         assert_eq!(permute_with_layout(&lazy_set, &union_set, &lookup).unwrap(), Value::set_from(vec![Value::Int(2)]).unwrap(),);
+
+        // `1..n` functions canonicalized as `Value::Tuple` under `Func { dom: IntKey, range }`
+        // permute 1-based slots, visit 1-based domain atoms, and check cross-slot orbit safety.
+        let tup_fn = Value::tuple(vec![Value::set_from(vec![rec.clone()]).unwrap(), Value::empty_set()]);
+        let ptup_fn = permute_with_layout(&tup_fn, &fn_layout, &lookup).unwrap();
+        assert_eq!(ptup_fn, Value::tuple(vec![Value::empty_set(), Value::set_from(vec![permuted.clone()]).unwrap()]));
+        let mut visited_atoms = Vec::new();
+        let _ = fn_layout.visit_sym_atoms(&tup_fn, &mut |a| {
+            if let Some(atom) = a {
+                visited_atoms.push(atom);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        assert!(visited_atoms.contains(&SymAtom::Int(1)));
+        assert!(visited_atoms.contains(&SymAtom::Int(2)));
+        assert!(crate::orbit_cmp::is_orbit_cmp_safe_value_with_layout(&tup_fn, &fn_layout, &|a| matches!(a, SymAtom::Int(1 | 2))));
+        let bad_tup_fn = Value::tuple(vec![Value::Int(0), Value::Bool(true)]);
+        let plain_range_fn = ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) };
+        assert!(!crate::orbit_cmp::is_orbit_cmp_safe_value_with_layout(&bad_tup_fn, &plain_range_fn, &|a| matches!(
+            a,
+            SymAtom::Int(1 | 2)
+        )));
+
+        // Conflicting union arms must reject `tuple_int_key_range`.
+        let non_int_fn = ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::Plain), range: Box::new(ScalarsetLayout::IntKey) };
+        assert!(ScalarsetLayout::Union(Box::new([plain_range_fn.clone(), non_int_fn])).tuple_int_key_range().is_none());
+        assert!(ScalarsetLayout::Union(Box::new([plain_range_fn.clone(), ScalarsetLayout::Plain])).tuple_int_key_range().is_none());
+        assert!(ScalarsetLayout::Union(Box::new([plain_range_fn.clone(), fn_layout.clone()])).tuple_int_key_range().is_none());
+        assert_eq!(
+            ScalarsetLayout::Union(Box::new([plain_range_fn.clone(), ScalarsetLayout::IntKey])).tuple_int_key_range(),
+            Some(&ScalarsetLayout::Plain)
+        );
     }
 }

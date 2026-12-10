@@ -23,9 +23,10 @@ mod folds;
 mod helpers;
 mod rec;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use tlx_front::cfg::Config;
+use tlx_front::cfg::{CfgValue, Config};
 
 use crate::{
     builtins::{Builtin as B, Effect},
@@ -78,6 +79,8 @@ pub struct SymNormalizer<'a> {
     pub(crate) fold_vars: HashMap<LocalId, Option<Expr>>,
     /// Recognized bounded finite `RECURSIVE` operators normalized in `NormMode::Equiv`.
     pub(in crate::optimize::phase) rec_ops: HashMap<DefId, RecOpKind>,
+    /// Validated 0-ary `Int`-scalarset source definitions rewritten to `CfgLiteral` sets.
+    int_def_lits: HashMap<DefId, Arc<CfgValue>>,
 }
 
 impl<'a> SymNormalizer<'a> {
@@ -118,7 +121,69 @@ impl<'a> SymNormalizer<'a> {
             in_enabled: false,
             fold_vars: HashMap::new(),
             rec_ops: HashMap::new(),
+            int_def_lits: HashMap::new(),
         }
+    }
+
+    /// Validate any `SymGroupKind::Int` groups backed by a 0-ary root-module
+    /// constant definition (`source_def`) and install their exact `CfgLiteral`
+    /// set rewrites. Fails closed (`None`) unless every `source_def` resolves
+    /// to a non-overridden 0-ary `DefKind::Op` whose normalized body evaluates
+    /// as a closed integer set to the exact `g.int_key_set`.
+    pub(in crate::optimize::phase) fn install_int_source_defs(
+        &mut self,
+        groups: &[super::equiv_sym::GroupInfo],
+        const_bindings: &BTreeMap<ConstId, &CfgValue>,
+        oracle: Option<&dyn super::equiv_sym::ConstOracle>,
+    ) -> Option<()> {
+        let mut pending: HashMap<DefId, Arc<CfgValue>> = HashMap::new();
+        let resolve_const = |cid: ConstId| const_bindings.get(&cid).copied();
+        let empty_moved = super::equiv_sym::MovedKeys::default();
+        for g in groups {
+            let Some(def_name) = &g.source_def else { continue };
+            if g.kind != super::SymGroupKind::Int {
+                return None;
+            }
+            let Some(RootSymbol::Def(root_id)) = self.program.lookup_resolved_root(def_name) else {
+                return None;
+            };
+            let lit = Arc::new(CfgValue::Set(g.int_keys.iter().map(|&k| CfgValue::Int(i64::from(k))).collect()));
+            let check_copy = |norm: &mut Self, id: DefId| -> Option<bool> {
+                if norm.program.def_is_let(id) || norm.overrides.replaces_body(id) {
+                    return Some(false);
+                }
+                let d = &norm.program.defs[id.idx()];
+                if !d.params.is_empty() || d.builtin.is_some() || !matches!(d.kind, DefKind::Op(_)) {
+                    return Some(false);
+                }
+                let call = Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: Vec::new() }, d.span);
+                let expanded = norm.normalize(&call)?;
+                let val = super::equiv_sym::const_eval::eval_closed_const(&[], &empty_moved, &resolve_const, oracle, &expanded)?;
+                let super::equiv_sym::const_eval::ConstVal::Set(es) = val else {
+                    return Some(false);
+                };
+                let mut ints = BTreeSet::new();
+                for item in es {
+                    let super::equiv_sym::const_eval::ConstVal::Atom(super::equiv_sym::AtomKey::Int(n)) = item else {
+                        return Some(false);
+                    };
+                    let Ok(k) = i32::try_from(n) else { return Some(false) };
+                    ints.insert(k);
+                }
+                Some(ints == g.int_key_set)
+            };
+            if check_copy(self, root_id) != Some(true) {
+                return None;
+            }
+            pending.insert(root_id, lit.clone());
+            for copy_id in self.program.resolved_def_copies(root_id)? {
+                if copy_id != root_id && check_copy(self, copy_id) == Some(true) {
+                    pending.insert(copy_id, lit.clone());
+                }
+            }
+        }
+        self.int_def_lits.extend(pending);
+        Some(())
     }
 
     /// Normalize a root expression without eliminating `ENABLED` (safe for `Init`
@@ -155,6 +220,7 @@ impl<'a> SymNormalizer<'a> {
         let cfg = self.overrides.cfg()?;
         CfgOverrideResolver::expand_declared_override(self.program, cfg, name, args, |target, args| {
             let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
+            fresh.int_def_lits = self.int_def_lits.clone();
             fresh.local = super::next_fresh_local(self.program, args);
             let span = self.program.defs[target.idx()].span;
             fresh.apply_def(target, args, &HashMap::new(), &HashMap::new(), None, None, span, 1)
@@ -169,12 +235,14 @@ impl<'a> SymNormalizer<'a> {
             c,
             |seen, op, span| {
                 let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
+                fresh.int_def_lits = self.int_def_lits.clone();
                 fresh.overrides.extend_const_stack(seen);
                 fresh.expand_apply(OpRef::Builtin(op), &[], &HashMap::new(), &HashMap::new(), None, None, span, 1)
             },
             |seen, id| {
                 let d = &self.program.defs[id.idx()];
                 let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
+                fresh.int_def_lits = self.int_def_lits.clone();
                 fresh.overrides.extend_const_stack(seen);
                 fresh.apply_def(id, &[], &HashMap::new(), &HashMap::new(), None, None, d.span, 1).map(block_non_target)
             },
@@ -835,6 +903,9 @@ impl<'a> SymNormalizer<'a> {
         if matches!(self.mode, NormMode::Choose | NormMode::Equiv) && args.is_empty() {
             if let Some(val) = self.let_vals.get(&id) {
                 return Some(val.clone());
+            }
+            if let Some(lit) = self.int_def_lits.get(&id) {
+                return Some(Expr::new(ExprKind::CfgLiteral(lit.clone()), span));
             }
         }
         let d = &self.program.defs[id.idx()];

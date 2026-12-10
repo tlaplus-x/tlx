@@ -6,7 +6,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use tlx_sema::optimize::{SymGroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER};
 use tlx_value::{ScalarsetLayout, SymAtom};
 
-use super::{sym_group_from_atoms, Analysis, SetResult};
+use super::{sym_group_from_atoms, sym_group_from_candidate, Analysis, SetResult};
+use crate::interp::Interp;
 use crate::model::{InterpModel, SymmetryCertificate};
 
 /// The largest certified group applied, and the largest factor it may have:
@@ -384,7 +385,7 @@ fn fallback_certify_groups<'a, R, F: FnMut(&[SymGroup]) -> Option<R>>(
 }
 
 pub(super) fn certify_groups<'a>(model: &InterpModel, chosen: &[&'a SetResult]) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
-    certify_groups_by(chosen, 16_384, 1_024, |groups| {
+    certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| {
         model.symmetry_certificate_with_layout(groups).map(|(certificate, var_layouts)| CertifiedProduct { certificate, var_layouts })
     })
 }
@@ -393,10 +394,21 @@ pub(super) fn certify_choose_groups<'a>(
     model: &InterpModel,
     chosen: &[&'a SetResult],
 ) -> Option<(Vec<&'a SetResult>, SymmetryCertificate)> {
-    certify_groups_by(chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate(groups))
+    certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate(groups))
 }
 
+#[cfg(test)]
 pub(super) fn certify_groups_by<'a, R, F: FnMut(&[SymGroup]) -> Option<R>>(
+    chosen: &[&'a SetResult],
+    max_pops: usize,
+    max_attempts: usize,
+    certify: F,
+) -> Option<(Vec<&'a SetResult>, R)> {
+    certify_groups_with_interp(None, chosen, max_pops, max_attempts, certify)
+}
+
+fn certify_groups_with_interp<'a, R, F: FnMut(&[SymGroup]) -> Option<R>>(
+    ip: Option<&Interp>,
     chosen: &[&'a SetResult],
     max_pops: usize,
     max_attempts: usize,
@@ -412,7 +424,10 @@ pub(super) fn certify_groups_by<'a, R, F: FnMut(&[SymGroup]) -> Option<R>>(
             let ord = u16::try_from(cand.group_order()).ok().filter(|&o| (2..=MAX_ORDER as u16).contains(&o))?;
             let atoms =
                 cand.candidate.elems.iter().map(SymAtom::from_any_value).collect::<Option<Vec<_>>>().filter(|ks| ks.len() <= MAX_KEYS)?;
-            let group = sym_group_from_atoms(&atoms)?;
+            let group = match ip {
+                Some(ip) => sym_group_from_candidate(ip, &cand.candidate, &atoms)?,
+                None => sym_group_from_atoms(&atoms)?,
+            };
             Some((orig_idx, cand, ord, atoms, group))
         })
         .collect();
@@ -467,7 +482,7 @@ mod tests {
     fn mk_proven(name: &str, elems: &[&str]) -> SetResult {
         let vals: Vec<tlx_value::Value> = elems.iter().map(|s| tlx_value::Value::ModelValue(tlx_value::Sym::new(s))).collect();
         SetResult {
-            candidate: Candidate { name: name.into(), elems: vals.clone() },
+            candidate: Candidate { name: name.into(), elems: vals.clone(), def_id: None },
             verdict: Verdict::Proven { classes: vec![vals], pinned_by: Vec::new() },
             choose_verdict: None,
         }
@@ -476,7 +491,7 @@ mod tests {
     fn mk_proven_str(name: &str, elems: &[&str]) -> SetResult {
         let vals: Vec<tlx_value::Value> = elems.iter().map(|s| tlx_value::Value::Str(tlx_value::Sym::new(s))).collect();
         SetResult {
-            candidate: Candidate { name: name.into(), elems: vals.clone() },
+            candidate: Candidate { name: name.into(), elems: vals.clone(), def_id: None },
             verdict: Verdict::Proven { classes: vec![vals], pinned_by: Vec::new() },
             choose_verdict: None,
         }

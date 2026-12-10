@@ -37,6 +37,7 @@ impl<'a> TotalityChecker<'a> {
                 self.bool_tags.clear();
             }
         }
+        self.phase_int_bounds = super::progress::infer_scalar_phase_bounds(self, init, next, &cur);
         self.var_shapes = cur;
     }
 
@@ -83,7 +84,7 @@ impl<'a> TotalityChecker<'a> {
         cur
     }
 
-    fn run_init_fixpoint(&self, init: &Expr, n: usize) -> Option<Vec<Shape>> {
+    pub(super) fn run_init_fixpoint(&self, init: &Expr, n: usize) -> Option<Vec<Shape>> {
         let mut cur = vec![Shape::Bottom; n];
         for _ in 0..MAX_INIT_ROUNDS {
             let mut next_img = vec![Shape::Bottom; n];

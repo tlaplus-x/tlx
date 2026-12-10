@@ -246,6 +246,9 @@ fn cmp_images_mode(mode: CmpMode, p: PermMap, a: &Value, q: PermMap, b: &Value, 
             if t.len() != u.len() {
                 return Ok(t.len().cmp(&u.len()));
             }
+            if layout.select_for_value(a).tuple_int_key_range().is_some() || layout.select_for_value(b).tuple_int_key_range().is_some() {
+                return cmp_built(mode, p, a, q, b, layout);
+            }
             for (idx, (x, y)) in t.iter().zip(u.iter()).enumerate() {
                 let c = cmp_images_mode(mode, p, x, q, y, layout.tuple_elem(idx, t.len()))?;
                 if c != Ordering::Equal {

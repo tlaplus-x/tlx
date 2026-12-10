@@ -127,6 +127,7 @@ impl<'a> TotalityChecker<'a> {
                 }
             }
             ExprKind::SetMap { bounds, .. } => bounds.iter().all(|b| self.is_set_provably_nonempty(&b.set, in_prime, env, steps)),
+            ExprKind::CfgLiteral(v) => matches!(&**v, tlx_front::cfg::CfgValue::Set(es) if !es.is_empty()),
             ExprKind::Const(c) => match self.consts.get(c) {
                 Some(ConstInfo::Value(tlx_front::cfg::CfgValue::Set(es))) => !es.is_empty(),
                 Some(ConstInfo::Subst(did)) => match &self.program.defs[did.idx()].kind {
@@ -155,6 +156,9 @@ impl<'a> TotalityChecker<'a> {
             return true;
         }
         let body = peel_singleton_connectives(body);
+        if self.choose_witness_from_exists_fact(vars, set, body, in_prime, env) {
+            return true;
+        }
         match &*body.kind {
             ExprKind::Bool(true) => true,
             ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
@@ -185,8 +189,112 @@ impl<'a> TotalityChecker<'a> {
                 };
                 bounds.len() == 1 && self.check_extremum_quant(vars, set, &bounds[0], qbody, true, allow_prime, in_prime, local_env, steps)
             }
-            _ => false,
+            _ => self.choose_witness_from_uniform_card(vars, set, body, in_prime, env, steps),
         }
+    }
+
+    fn choose_witness_from_exists_fact(&self, vars: &BoundVars, set: &Expr, body: &Expr, in_prime: bool, env: &CheckEnv) -> bool {
+        env.positive_facts.iter().any(|(fact, fp)| {
+            let ExprKind::Quant { kind: QuantKind::Exists, bounds, body: qbody } = &*peel_singleton_connectives(fact).kind else {
+                return false;
+            };
+            let [b] = bounds.as_slice() else { return false };
+            if !expr_alpha_eq(&b.set, *fp, set, in_prime) {
+                return false;
+            }
+            let pairs: Vec<(LocalId, LocalId)> = match (vars, &b.vars) {
+                (BoundVars::Many(xs), BoundVars::Many(us)) if xs.len() == 1 && us.len() == 1 => vec![(xs[0], us[0])],
+                (BoundVars::Tuple(xs), BoundVars::Tuple(us)) if xs.len() == us.len() => {
+                    xs.iter().copied().zip(us.iter().copied()).collect()
+                }
+                _ => return false,
+            };
+            expr_alpha_eq_with_map(body, in_prime, peel_singleton_connectives(qbody), *fp, &pairs)
+        })
+    }
+
+    /// Discharge `CHOOSE v \in V : Cardinality({m \in S : P(m) /\ f(m) = v}) >= K`
+    /// when `K >= 1` (or `> K` with `K >= 0`) and in-scope positive branch facts prove:
+    /// (a) `Cardinality({m \in S : P(m)}) >= K` (matching `S`, `P`, `K`), and
+    /// (b) `\E u \in V : \A m \in S : P(m) => f(m) = u` (or `\A m \in {m \in S : P(m)} : f(m) = u`).
+    fn choose_witness_from_uniform_card(
+        &self,
+        vars: &BoundVars,
+        set: &Expr,
+        body: &Expr,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> bool {
+        let BoundVars::Many(ids) = vars else { return false };
+        let [v] = ids.as_slice() else { return false };
+        let Some((card_set, rel, k_expr)) = parse_card_lower_bound(body) else { return false };
+        if mentions_local(k_expr, *v) {
+            return false;
+        }
+        let k_shape = self.infer_expr(k_expr, in_prime, &self.var_shapes, env, steps);
+        let positive_threshold = match (rel, k_shape) {
+            (B::Ge | B::Eq, Shape::Int(Some((lo, _)))) => lo >= 1,
+            (B::Gt, Shape::Int(Some((lo, _)))) => lo >= 0,
+            _ => false,
+        };
+        if !positive_threshold {
+            return false;
+        }
+        let ExprKind::SetFilter { bound, pred } = &*peel_singleton_connectives(card_set).kind else { return false };
+        let BoundVars::Many(m_ids) = &bound.vars else { return false };
+        let [m] = m_ids.as_slice() else { return false };
+        if *m == *v || mentions_local(&bound.set, *v) {
+            return false;
+        }
+        let Some((opt_p, f_expr)) = split_filter_eq_local(pred, *v) else { return false };
+        let has_card_fact = env.positive_facts.iter().any(|(fa, fpa)| {
+            let Some((fset, frel, fk)) = parse_card_lower_bound(fa) else { return false };
+            (frel == rel || (frel == B::Eq && rel == B::Ge))
+                && expr_alpha_eq(fk, *fpa, k_expr, in_prime)
+                && matches_filtered_set(fset, *fpa, &bound.set, *m, opt_p.as_ref(), in_prime)
+        });
+        if !has_card_fact {
+            return false;
+        }
+        env.positive_facts.iter().any(|(fb, fpb)| {
+            let ExprKind::Quant { kind: QuantKind::Exists, bounds: eb, body: ebody } = &*peel_singleton_connectives(fb).kind else {
+                return false;
+            };
+            let [eb0] = eb.as_slice() else { return false };
+            let BoundVars::Many(u_ids) = &eb0.vars else { return false };
+            let [u] = u_ids.as_slice() else { return false };
+            if !expr_alpha_eq(&eb0.set, *fpb, set, in_prime) {
+                return false;
+            }
+            let ExprKind::Quant { kind: QuantKind::Forall, bounds: ab, body: abody } = &*peel_singleton_connectives(ebody).kind else {
+                return false;
+            };
+            let [ab0] = ab.as_slice() else { return false };
+            let BoundVars::Many(m2_ids) = &ab0.vars else { return false };
+            let [m2] = m2_ids.as_slice() else { return false };
+            if *m2 == *u {
+                return false;
+            }
+            let map = [(*m, *m2)];
+            if expr_alpha_eq(&ab0.set, *fpb, &bound.set, in_prime) {
+                match &opt_p {
+                    None => extract_eq_local(abody, *u).is_some_and(|f2| expr_alpha_eq_with_map(&f_expr, in_prime, f2, *fpb, &map)),
+                    Some(p_expr) => {
+                        let ExprKind::Builtin { op: B::Implies, args } = &*peel_singleton_connectives(abody).kind else {
+                            return false;
+                        };
+                        let [ant, con] = args.as_slice() else { return false };
+                        conj_alpha_eq(p_expr, in_prime, ant, *fpb, &map)
+                            && extract_eq_local(con, *u).is_some_and(|f2| expr_alpha_eq_with_map(&f_expr, in_prime, f2, *fpb, &map))
+                    }
+                }
+            } else {
+                opt_p.is_some()
+                    && matches_filtered_set(&ab0.set, *fpb, &bound.set, *m, opt_p.as_ref(), in_prime)
+                    && extract_eq_local(abody, *u).is_some_and(|f2| expr_alpha_eq_with_map(&f_expr, in_prime, f2, *fpb, &map))
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -365,6 +473,114 @@ fn peel_singleton_connectives(mut e: &Expr) -> &Expr {
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
             ExprKind::And(es) | ExprKind::Or(es) if es.len() == 1 => e = &es[0],
             _ => return e,
+        }
+    }
+}
+
+fn unwrap_cardinality(e: &Expr) -> Option<&Expr> {
+    let ExprKind::Builtin { op: B::Cardinality, args } = &*peel_singleton_connectives(e).kind else {
+        return None;
+    };
+    let [s] = args.as_slice() else { return None };
+    Some(s)
+}
+
+fn parse_card_lower_bound(e: &Expr) -> Option<(&Expr, B, &Expr)> {
+    let ExprKind::Builtin { op, args } = &*peel_singleton_connectives(e).kind else { return None };
+    let [a, b] = args.as_slice() else { return None };
+    if let Some(s) = unwrap_cardinality(a) {
+        if matches!(op, B::Ge | B::Gt | B::Eq) {
+            return Some((s, *op, b));
+        }
+    }
+    if let Some(s) = unwrap_cardinality(b) {
+        let flipped = match op {
+            B::Le => B::Ge,
+            B::Lt => B::Gt,
+            B::Eq => B::Eq,
+            _ => return None,
+        };
+        return Some((s, flipped, a));
+    }
+    None
+}
+
+fn extract_eq_local(e: &Expr, target: LocalId) -> Option<&Expr> {
+    let ExprKind::Builtin { op: B::Eq, args } = &*peel_singleton_connectives(e).kind else { return None };
+    let [a, b] = args.as_slice() else { return None };
+    if matches!(&*a.kind, ExprKind::Local(l) if *l == target) && !mentions_local(b, target) {
+        Some(b)
+    } else if matches!(&*b.kind, ExprKind::Local(l) if *l == target) && !mentions_local(a, target) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn flatten_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let e = peel_singleton_connectives(e);
+    if let ExprKind::And(es) = &*e.kind {
+        for item in es {
+            flatten_conjuncts(item, out);
+        }
+    } else {
+        out.push(e);
+    }
+}
+
+fn split_filter_eq_local(pred: &Expr, v: LocalId) -> Option<(Option<Expr>, Expr)> {
+    let mut conjs = Vec::new();
+    flatten_conjuncts(pred, &mut conjs);
+    let mut f_expr: Option<&Expr> = None;
+    let mut rest: Vec<Expr> = Vec::new();
+    for c in conjs {
+        if let Some(f) = extract_eq_local(c, v) {
+            if f_expr.is_some() {
+                return None;
+            }
+            f_expr = Some(f);
+        } else {
+            if mentions_local(c, v) {
+                return None;
+            }
+            rest.push(c.clone());
+        }
+    }
+    let f = f_expr?.clone();
+    let opt_p = match rest.len() {
+        0 => None,
+        1 => Some(rest.pop().unwrap()),
+        _ => Some(Expr::new(ExprKind::And(rest), pred.span)),
+    };
+    Some((opt_p, f))
+}
+
+fn conj_alpha_eq(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &[(LocalId, LocalId)]) -> bool {
+    let (mut ca, mut cb) = (Vec::new(), Vec::new());
+    flatten_conjuncts(a, &mut ca);
+    flatten_conjuncts(b, &mut cb);
+    ca.len() == cb.len() && ca.iter().zip(&cb).all(|(x, y)| expr_alpha_eq_with_map(x, ap, y, bp, map))
+}
+
+fn matches_filtered_set(fact_set: &Expr, fp: bool, base_set: &Expr, m: LocalId, opt_p: Option<&Expr>, in_prime: bool) -> bool {
+    let fact_set = peel_singleton_connectives(fact_set);
+    match opt_p {
+        None => {
+            if expr_alpha_eq(fact_set, fp, base_set, in_prime) {
+                return true;
+            }
+            matches!(
+                &*fact_set.kind,
+                ExprKind::SetFilter { bound, pred }
+                    if expr_alpha_eq(&bound.set, fp, base_set, in_prime)
+                        && matches!(&*peel_singleton_connectives(pred).kind, ExprKind::Bool(true))
+            )
+        }
+        Some(p_expr) => {
+            let ExprKind::SetFilter { bound, pred } = &*fact_set.kind else { return false };
+            let BoundVars::Many(m2_ids) = &bound.vars else { return false };
+            let [m2] = m2_ids.as_slice() else { return false };
+            expr_alpha_eq(&bound.set, fp, base_set, in_prime) && conj_alpha_eq(p_expr, in_prime, pred, fp, &[(m, *m2)])
         }
     }
 }

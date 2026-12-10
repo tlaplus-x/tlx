@@ -175,24 +175,73 @@ fn set_is_rule2_eligible(es: &[Value], fg: &FactorizedGroup, mode: CmpMode) -> b
     true
 }
 
-/// Check if `ps` is a non-empty function whose keys are distinct symmetry atoms
+/// Uniform view over a key-indexed function: either an explicit `Value::Fcn`
+/// slice or a `1..n` `Value::Tuple` whose `ScalarsetLayout` marks domain keys
+/// as `IntKey`.
+#[derive(Clone, Copy)]
+enum FcnEntries<'v> {
+    Pairs(&'v [(Value, Value)]),
+    Tuple(&'v [Value]),
+}
+
+impl<'v> FcnEntries<'v> {
+    fn len(self) -> usize {
+        match self {
+            Self::Pairs(ps) => ps.len(),
+            Self::Tuple(es) => es.len(),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn key_atom(self, i: usize, dom_layout: &ScalarsetLayout) -> Option<SymAtom> {
+        match self {
+            Self::Pairs(ps) => atom_at_layout(&ps[i].0, dom_layout),
+            Self::Tuple(_) => i32::try_from(i + 1).ok().map(SymAtom::Int),
+        }
+    }
+
+    fn payload(self, i: usize) -> &'v Value {
+        match self {
+            Self::Pairs(ps) => &ps[i].1,
+            Self::Tuple(es) => &es[i],
+        }
+    }
+
+    fn is_identity_map(self, dom_layout: &ScalarsetLayout, range_layout: &ScalarsetLayout) -> bool {
+        if dom_layout.is_int_key() != range_layout.is_int_key() {
+            return false;
+        }
+        match self {
+            Self::Pairs(ps) => ps.iter().all(|(k, val)| k == val),
+            Self::Tuple(es) => es.iter().enumerate().all(|(i, val)| matches!(val, Value::Int(n) if *n == i as i64 + 1)),
+        }
+    }
+}
+
+/// Check if `entries` is a non-empty function whose keys are distinct symmetry atoms
 /// all belonging to a single factor `g`. If so, returns `Some(g)` and populates
 /// `in_dom` and `payload_idx` (both length `|K_g|`).
 fn single_factor_fcn_domain(
-    ps: &[(Value, Value)],
+    entries: FcnEntries<'_>,
     dom_layout: &ScalarsetLayout,
     fg: &FactorizedGroup,
     in_dom: &mut Vec<bool>,
     payload_idx: &mut Vec<Option<usize>>,
 ) -> Option<usize> {
-    let (g, _) = fg.lookup(atom_at_layout(&ps.first()?.0, dom_layout)?)?;
+    if entries.is_empty() {
+        return None;
+    }
+    let (g, _) = fg.lookup(entries.key_atom(0, dom_layout)?)?;
     let n = fg.factors[g].keys.len();
     in_dom.clear();
     in_dom.resize(n, false);
     payload_idx.clear();
     payload_idx.resize(n, None);
-    for (i, (k, _)) in ps.iter().enumerate() {
-        let (kg, ki) = fg.lookup(atom_at_layout(k, dom_layout)?)?;
+    for i in 0..entries.len() {
+        let (kg, ki) = fg.lookup(entries.key_atom(i, dom_layout)?)?;
         if kg != g || in_dom[ki] {
             return None;
         }
@@ -244,7 +293,9 @@ fn same_self_template(
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Interval(l1, h1), Value::Interval(l2, h2)) => l1 == l2 && h1 == h2,
         (Value::Tuple(a), Value::Tuple(b)) => {
-            a.len() == b.len()
+            layout.select_for_value(v1).tuple_int_key_range().is_none()
+                && layout.select_for_value(v2).tuple_int_key_range().is_none()
+                && a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
                     .enumerate()
@@ -273,14 +324,14 @@ fn is_block_self_equivariant(
     fg: &FactorizedGroup,
     part: &Partition,
     g: usize,
-    ps: &[(Value, Value)],
+    entries: FcnEntries<'_>,
     dom_layout: &ScalarsetLayout,
     range_layout: &ScalarsetLayout,
     in_dom: &[bool],
     payload_idx: &[Option<usize>],
 ) -> bool {
     // Fast O(|D|) path for the common identity map `[k \in D |-> k]`.
-    if dom_layout.is_int_key() == range_layout.is_int_key() && ps.iter().all(|(k, val)| k == val) {
+    if entries.is_identity_map(dom_layout, range_layout) {
         return true;
     }
     let f = &fg.factors[g];
@@ -293,7 +344,7 @@ fn is_block_self_equivariant(
         let hi = block_hi[off + lo] as usize;
         let k0 = dom[off + lo] as usize;
         if in_dom[k0] {
-            let v0 = &ps[payload_idx[k0].unwrap()].1;
+            let v0 = entries.payload(payload_idx[k0].unwrap());
             if hi - lo == 1 {
                 if has_unpinned_atom(v0, range_layout, fg, part) {
                     return false;
@@ -306,7 +357,7 @@ fn is_block_self_equivariant(
                 for pos in (lo + 1)..hi {
                     let ki = dom[off + pos] as usize;
                     let si = f.keys[ki];
-                    let vi = &ps[payload_idx[ki].unwrap()].1;
+                    let vi = entries.payload(payload_idx[ki].unwrap());
                     if !same_self_template(fg, part, s0, v0, si, vi, range_layout) {
                         return false;
                     }
@@ -341,6 +392,9 @@ pub(super) fn refine_deterministic<'a>(
             Ok(DetOutcome::Done)
         }
         Value::Tuple(es) => {
+            if let Some(rng_l) = layout.select_for_value(v).tuple_int_key_range() {
+                return refine_fcn(fg, part, v, FcnEntries::Tuple(es), &ScalarsetLayout::IntKey, rng_l, layout, mode, scratch);
+            }
             for (idx, e) in es.iter().enumerate() {
                 if part.is_complete() {
                     return Ok(DetOutcome::Done);
@@ -373,7 +427,10 @@ pub(super) fn refine_deterministic<'a>(
             Ok(DetOutcome::Done)
         }
         Value::Set(es) => Ok(refine_set(fg, part, v, es, layout, mode, scratch)),
-        Value::Fcn(ps, _) => refine_fcn(fg, part, v, ps, layout, mode, scratch),
+        Value::Fcn(ps, _) => {
+            let (dom_l, rng_l) = layout.fcn_parts();
+            refine_fcn(fg, part, v, FcnEntries::Pairs(ps), dom_l, rng_l, layout, mode, scratch)
+        }
         Value::LazySet(_) | Value::LazyFcn(_) => Ok(DetOutcome::NeedBranch(vec![(v, layout)])),
     }
 }
@@ -421,35 +478,37 @@ fn refine_set<'a>(
 /// in `O(|B| log |B|)` when payloads have no unpinned atoms, keep a single
 /// compact stabilizer for identity/self-equivariant payloads, or refine
 /// payloads sequentially when `D` is already pinned to singletons.
+#[allow(clippy::too_many_arguments)]
 fn refine_fcn<'a>(
     fg: &FactorizedGroup,
     part: &mut Partition,
     v: &'a Value,
-    ps: &'a [(Value, Value)],
+    entries: FcnEntries<'a>,
+    dom_l: &'a ScalarsetLayout,
+    rng_l: &'a ScalarsetLayout,
     layout: &'a ScalarsetLayout,
     mode: CmpMode,
     scratch: &mut RefineScratch,
 ) -> EResult<DetOutcome<'a>> {
-    if ps.is_empty() || !has_unpinned_atom(v, layout, fg, part) {
+    if entries.is_empty() || !has_unpinned_atom(v, layout, fg, part) {
         return Ok(DetOutcome::Done);
     }
-    let (dom_l, rng_l) = layout.fcn_parts();
-    let Some(g) = single_factor_fcn_domain(ps, dom_l, fg, &mut scratch.in_set, &mut scratch.payload_idx) else {
+    let Some(g) = single_factor_fcn_domain(entries, dom_l, fg, &mut scratch.in_set, &mut scratch.payload_idx) else {
         return Ok(DetOutcome::NeedBranch(vec![(v, layout)]));
     };
-    if ps.len() < fg.factors[g].keys.len() {
+    if entries.len() < fg.factors[g].keys.len() {
         part.split_by_pred(fg, g, |k| scratch.in_set[k], &mut scratch.sort_scratch);
     }
-    let payloads_have_unpinned = ps.iter().any(|(_, val)| has_unpinned_atom(val, rng_l, fg, part));
+    let payloads_have_unpinned = (0..entries.len()).any(|i| has_unpinned_atom(entries.payload(i), rng_l, fg, part));
     if !payloads_have_unpinned {
-        let payloads_have_moved = ps.iter().any(|(_, val)| has_any_moved_atom(val, rng_l, fg));
+        let payloads_have_moved = (0..entries.len()).any(|i| has_any_moved_atom(entries.payload(i), rng_l, fg));
         let RefineScratch { in_set, payload_idx, sort_scratch, img_buf } = scratch;
         if !payloads_have_moved {
             part.try_refine_by_cmp(
                 fg,
                 g,
                 |k| in_set[k],
-                |k1, k2| mode.cmp(&ps[payload_idx[k1 as usize].unwrap()].1, &ps[payload_idx[k2 as usize].unwrap()].1),
+                |k1, k2| mode.cmp(entries.payload(payload_idx[k1 as usize].unwrap()), entries.payload(payload_idx[k2 as usize].unwrap())),
                 sort_scratch,
             )?;
         } else {
@@ -463,9 +522,9 @@ fn refine_fcn<'a>(
                     cmp_images_mode(
                         mode,
                         pmap,
-                        &ps[payload_idx[k1 as usize].unwrap()].1,
+                        entries.payload(payload_idx[k1 as usize].unwrap()),
                         pmap,
-                        &ps[payload_idx[k2 as usize].unwrap()].1,
+                        entries.payload(payload_idx[k2 as usize].unwrap()),
                         rng_l,
                     )
                 },
@@ -482,11 +541,11 @@ fn refine_fcn<'a>(
     let all_dom_pinned = (0..n).all(|pos| !scratch.in_set[dom[off + pos] as usize] || block_hi[off + pos] - block_lo[off + pos] == 1);
     if all_dom_pinned {
         let tgt = part.tgt();
-        let mut ordered_vals: Vec<(u16, &'a Value)> = Vec::with_capacity(ps.len());
+        let mut ordered_vals: Vec<(u16, &'a Value)> = Vec::with_capacity(entries.len());
         for pos in 0..n {
             let k = dom[off + pos] as usize;
             if let Some(pi) = scratch.payload_idx[k] {
-                ordered_vals.push((tgt[off + pos], &ps[pi].1));
+                ordered_vals.push((tgt[off + pos], entries.payload(pi)));
             }
         }
         ordered_vals.sort_unstable_by_key(|&(t, _)| t);
@@ -507,7 +566,7 @@ fn refine_fcn<'a>(
     // Identity-on-domain (`[k \in D |-> k]`) and self-equivariant payloads
     // (`[k \in D |-> [id |-> k, ...]]`): every permutation preserving the
     // domain-refined partition gives the exact same image; retain 1 partition!
-    if is_block_self_equivariant(fg, part, g, ps, dom_l, rng_l, &scratch.in_set, &scratch.payload_idx) {
+    if is_block_self_equivariant(fg, part, g, entries, dom_l, rng_l, &scratch.in_set, &scratch.payload_idx) {
         return Ok(DetOutcome::Done);
     }
     Ok(DetOutcome::NeedBranch(vec![(v, layout)]))
@@ -561,29 +620,36 @@ fn minimize_bounded(
         return Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true });
     };
     match (payload, best_val) {
-        (Value::Tuple(es), Value::Tuple(bs)) => match es.len().cmp(&bs.len()) {
-            Ordering::Greater => Ok(BoundedMin::Pruned),
-            Ordering::Less => Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true }),
-            Ordering::Equal => {
-                let mut cands = vec![part];
-                let mut less = false;
-                for (i, (e, b)) in es.iter().zip(bs.iter()).enumerate() {
-                    let el = layout.tuple_elem(i, es.len());
-                    if !less {
-                        match minimize_bounded_candidates(fg, cands, e, el, best_img, b, mode)? {
-                            BoundedMin::Pruned => return Ok(BoundedMin::Pruned),
-                            BoundedMin::Kept { parts, strictly_less } => {
-                                cands = parts;
-                                less = strictly_less;
-                            }
-                        }
-                    } else {
-                        cands = minimize_across_candidates(fg, cands, e, el, mode)?;
-                    }
+        (Value::Tuple(es), Value::Tuple(bs))
+            if layout.select_for_value(payload).tuple_int_key_range().is_none()
+                && layout.select_for_value(best_val).tuple_int_key_range().is_none() =>
+        {
+            match es.len().cmp(&bs.len()) {
+                Ordering::Greater => Ok(BoundedMin::Pruned),
+                Ordering::Less => {
+                    Ok(BoundedMin::Kept { parts: minimize_single_value(fg, part, payload, layout, mode)?, strictly_less: true })
                 }
-                Ok(BoundedMin::Kept { parts: cands, strictly_less: less })
+                Ordering::Equal => {
+                    let mut cands = vec![part];
+                    let mut less = false;
+                    for (i, (e, b)) in es.iter().zip(bs.iter()).enumerate() {
+                        let el = layout.tuple_elem(i, es.len());
+                        if !less {
+                            match minimize_bounded_candidates(fg, cands, e, el, best_img, b, mode)? {
+                                BoundedMin::Pruned => return Ok(BoundedMin::Pruned),
+                                BoundedMin::Kept { parts, strictly_less } => {
+                                    cands = parts;
+                                    less = strictly_less;
+                                }
+                            }
+                        } else {
+                            cands = minimize_across_candidates(fg, cands, e, el, mode)?;
+                        }
+                    }
+                    Ok(BoundedMin::Kept { parts: cands, strictly_less: less })
+                }
             }
-        },
+        }
         (Value::Record(rs), Value::Record(bs)) => {
             let mut hdr = rs.len().cmp(&bs.len());
             if hdr == Ordering::Equal {
@@ -707,7 +773,7 @@ pub(super) fn minimize_across_candidates(
     mode: CmpMode,
 ) -> EResult<Vec<Partition>> {
     match v {
-        Value::Tuple(es) => {
+        Value::Tuple(es) if layout.select_for_value(v).tuple_int_key_range().is_none() => {
             let mut cands = candidates;
             for (i, e) in es.iter().enumerate() {
                 if cands.len() == 1 && cands[0].is_complete() {
@@ -786,13 +852,27 @@ fn branch_single_value(
     layout: &ScalarsetLayout,
     mode: CmpMode,
 ) -> EResult<Vec<Partition>> {
-    if let Value::Fcn(ps, _) = v {
-        let (dom_l, rng_l) = layout.fcn_parts();
-        let mut in_dom = Vec::new();
-        let mut payload_idx = Vec::new();
-        if let Some(g) = single_factor_fcn_domain(ps, dom_l, fg, &mut in_dom, &mut payload_idx) {
-            return branch_keyed_fcn(fg, part, g, ps, rng_l, &in_dom, &payload_idx, mode);
+    match v {
+        Value::Fcn(ps, _) => {
+            let (dom_l, rng_l) = layout.fcn_parts();
+            let entries = FcnEntries::Pairs(ps);
+            let mut in_dom = Vec::new();
+            let mut payload_idx = Vec::new();
+            if let Some(g) = single_factor_fcn_domain(entries, dom_l, fg, &mut in_dom, &mut payload_idx) {
+                return branch_keyed_fcn(fg, part, g, entries, rng_l, &in_dom, &payload_idx, mode);
+            }
         }
+        Value::Tuple(es) => {
+            if let Some(rng_l) = layout.select_for_value(v).tuple_int_key_range() {
+                let entries = FcnEntries::Tuple(es);
+                let mut in_dom = Vec::new();
+                let mut payload_idx = Vec::new();
+                if let Some(g) = single_factor_fcn_domain(entries, &ScalarsetLayout::IntKey, fg, &mut in_dom, &mut payload_idx) {
+                    return branch_keyed_fcn(fg, part, g, entries, rng_l, &in_dom, &payload_idx, mode);
+                }
+            }
+        }
+        _ => {}
     }
     branch_general_value(fg, part, v, layout, mode)
 }
@@ -801,7 +881,7 @@ fn branch_single_value(
 struct FcnCtx<'c, 'v> {
     fg: &'c FactorizedGroup,
     g: usize,
-    ps: &'v [(Value, Value)],
+    entries: FcnEntries<'v>,
     range_layout: &'c ScalarsetLayout,
     payload_idx: &'c [Option<usize>],
     dom_slots: Vec<u16>,
@@ -816,14 +896,15 @@ struct FcnBest<'v> {
     parts: Vec<Partition>,
 }
 
-/// Case A: slot-by-slot lex-leader branch-and-bound for `Value::Fcn` with
-/// domain `D \subseteq K_g` and payloads containing unpinned atoms.
+/// Case A: slot-by-slot lex-leader branch-and-bound for `Value::Fcn` (or an
+/// `IntKey`-domain `Value::Tuple`) with domain `D \subseteq K_g` and payloads
+/// containing unpinned atoms.
 #[allow(clippy::too_many_arguments)]
 fn branch_keyed_fcn<'v>(
     fg: &FactorizedGroup,
     part: Partition,
     g: usize,
-    ps: &'v [(Value, Value)],
+    entries: FcnEntries<'v>,
     range_layout: &ScalarsetLayout,
     in_dom: &[bool],
     payload_idx: &[Option<usize>],
@@ -833,7 +914,7 @@ fn branch_keyed_fcn<'v>(
     let n = fg.factors[g].keys.len();
     let dom = part.dom();
     let tgt = part.tgt();
-    let mut dom_slots: Vec<u16> = Vec::with_capacity(ps.len());
+    let mut dom_slots: Vec<u16> = Vec::with_capacity(entries.len());
     for pos in 0..n {
         if in_dom[dom[off + pos] as usize] {
             dom_slots.push(tgt[off + pos]);
@@ -841,7 +922,7 @@ fn branch_keyed_fcn<'v>(
     }
     dom_slots.sort_unstable();
 
-    let ctx = FcnCtx { fg, g, ps, range_layout, payload_idx, dom_slots, mode };
+    let ctx = FcnCtx { fg, g, entries, range_layout, payload_idx, dom_slots, mode };
     let mut cur_payloads: Vec<&'v Value> = Vec::with_capacity(ctx.dom_slots.len());
     let mut best: Option<FcnBest<'v>> = None;
     fcn_dfs(&ctx, part, 0, None, &mut cur_payloads, &mut best)?;
@@ -872,6 +953,9 @@ fn cmp_fixed_prefix(
             let c = es.len().cmp(&bs.len());
             if c != Ordering::Equal {
                 return Ok(Some(c));
+            }
+            if layout.select_for_value(a).tuple_int_key_range().is_some() || layout.select_for_value(b).tuple_int_key_range().is_some() {
+                return Ok(None);
             }
             for (i, (x, y)) in es.iter().zip(bs.iter()).enumerate() {
                 match cmp_fixed_prefix(mode, fg, part, pmap, x, y, layout.tuple_elem(i, es.len()))? {
@@ -985,7 +1069,7 @@ fn fcn_dfs<'v>(
 
     if hi - lo == 1 {
         let k = part.dom()[off + lo] as usize;
-        let payload = &ctx.ps[ctx.payload_idx[k].unwrap()].1;
+        let payload = ctx.entries.payload(ctx.payload_idx[k].unwrap());
         return fcn_step_run(ctx, part, slot_idx, 1, payload, beat_epoch, cur_payloads, best);
     }
 
@@ -995,14 +1079,14 @@ fn fcn_dfs<'v>(
         && ctx.dom_slots[slot_idx..slot_idx + block_len] == part.tgt()[off + lo..off + hi];
     let can_bulk = contiguous
         && (lo..hi).all(|p| {
-            let val = &ctx.ps[ctx.payload_idx[part.dom()[off + p] as usize].unwrap()].1;
+            let val = ctx.entries.payload(ctx.payload_idx[part.dom()[off + p] as usize].unwrap());
             !matches!(val, Value::LazySet(_) | Value::LazyFcn(_)) && !has_unpinned_in_factor(val, ctx.range_layout, ctx.fg, &part, ctx.g)
         });
     if can_bulk {
         let mut classes: Vec<(Vec<u16>, &'v Value)> = Vec::new();
         for p in lo..hi {
             let k = part.dom()[off + p];
-            let val = &ctx.ps[ctx.payload_idx[k as usize].unwrap()].1;
+            let val = ctx.entries.payload(ctx.payload_idx[k as usize].unwrap());
             if let Some((keys, _)) = classes.iter_mut().find(|(_, rep)| {
                 self_comparison_is_inert(val) && self_comparison_is_inert(rep) && try_total_cmp(val, rep).ok() == Some(Ordering::Equal)
             }) {
@@ -1021,11 +1105,11 @@ fn fcn_dfs<'v>(
     }
 
     let keys: Vec<u16> = part.dom()[off + lo..off + hi].to_vec();
-    let keys = filter_min_fixed_prefix(ctx, &part, keys, |&k| &ctx.ps[ctx.payload_idx[k as usize].unwrap()].1)?;
+    let keys = filter_min_fixed_prefix(ctx, &part, keys, |&k| ctx.entries.payload(ctx.payload_idx[k as usize].unwrap()))?;
     for k in keys {
         let mut next_part = part.clone();
         next_part.pin_to_slot(ctx.fg, ctx.g, k as usize, pos);
-        let payload = &ctx.ps[ctx.payload_idx[k as usize].unwrap()].1;
+        let payload = ctx.entries.payload(ctx.payload_idx[k as usize].unwrap());
         fcn_step_run(ctx, next_part, slot_idx, 1, payload, beat_epoch, cur_payloads, best)?;
     }
     Ok(())

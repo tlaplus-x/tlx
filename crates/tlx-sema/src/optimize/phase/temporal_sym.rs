@@ -159,6 +159,7 @@ fn certify_temporal_core(
 ) -> Option<CertifiedSymmetry> {
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    norm.install_int_source_defs(groups, &const_bindings, oracle)?;
     let init_norm = norm.normalize(init)?;
     let next_norm = norm.normalize(next)?;
     let owned_spec = spec.try_map(|e| norm.normalize(e))?;

@@ -454,6 +454,36 @@ fn int_scalarset_plans_permute_only_marked_positions() {
     let orbits = AtomOrbits::from_factors(&[&[SymAtom::Int(1), SymAtom::Int(2), SymAtom::Int(3)]]);
     let closed = orbits.close_with_layout(&partial_rec, &rec_scalar2);
     assert_eq!(closed, Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 3 }), (ts, Shape::Int { lo: 1, hi: 1 })].into()));
+
+    // `1..n` functions encoded as `Shape::Tuple` under `Func { dom: IntKey, range }` permute
+    // slots in `PermPlan`, `FactorPlan`, and `RankPlan`, and homogenize slots in `AtomOrbits`.
+    let tup_set_shape =
+        crate::shape::set_shape(Shape::Record(vec![(primary, Shape::Int { lo: 1, hi: 2 }), (ts, Shape::Int { lo: 1, hi: 2 })].into()), 4);
+    let tup_shape = Shape::Tuple(vec![tup_set_shape.clone(), tup_set_shape].into());
+    let tup_val = Value::tuple(vec![
+        Value::set_from(vec![Value::record(vec![(primary, Value::Int(1)), (ts, Value::Int(1))])]).unwrap(),
+        Value::empty_set(),
+    ]);
+    let expected_tup = Value::tuple(vec![
+        Value::empty_set(),
+        Value::set_from(vec![Value::record(vec![(primary, Value::Int(2)), (ts, Value::Int(1))])]).unwrap(),
+    ]);
+    let tup_layout = crate::Layout::new(vec![tup_shape.clone()]);
+    let tup_explicit = PermPlan::compile_with_layout(&tup_shape, &swap, &fcn_scalar).expect("tuple-fn explicit");
+    let tup_factor = FactorPlan::compile_with_layout(&tup_shape, &group, &fcn_scalar).expect("tuple-fn factor");
+    let mut tup_words = vec![0; tup_layout.words];
+    tup_layout.encode_state(&[tup_val], &mut tup_words).unwrap();
+    let mut tup_out = tup_words.clone();
+    tup_explicit.apply(&tup_words, &mut tup_out);
+    assert_eq!(tup_layout.decode_state(&tup_out), vec![expected_tup.clone()]);
+    tup_factor.apply(&group, &[1, 0], &tup_words, &mut tup_out);
+    assert_eq!(tup_layout.decode_state(&tup_out), vec![expected_tup]);
+
+    // `AtomOrbits::close_with_layout` homogenizes heterogeneous slots of an `IntKey`-domain `Tuple`.
+    let hetero_tup = Shape::Tuple(vec![Shape::Int { lo: 0, hi: 0 }, Shape::Int { lo: 1, hi: 1 }].into());
+    let plain_fn_scalar = ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) };
+    let closed_tup = orbits.close_with_layout(&hetero_tup, &plain_fn_scalar);
+    assert_eq!(closed_tup, Shape::Tuple(vec![Shape::Int { lo: 0, hi: 1 }, Shape::Int { lo: 0, hi: 1 }].into()));
 }
 
 #[test]

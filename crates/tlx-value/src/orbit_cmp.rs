@@ -517,13 +517,32 @@ pub fn has_any_moved_atom_with_layout(v: &Value, layout: &ScalarsetLayout, is_mo
         .is_break()
 }
 
+static INT_TUPLE_KEYS: [Value; 16] = [
+    Value::Int(1),
+    Value::Int(2),
+    Value::Int(3),
+    Value::Int(4),
+    Value::Int(5),
+    Value::Int(6),
+    Value::Int(7),
+    Value::Int(8),
+    Value::Int(9),
+    Value::Int(10),
+    Value::Int(11),
+    Value::Int(12),
+    Value::Int(13),
+    Value::Int(14),
+    Value::Int(15),
+    Value::Int(16),
+];
+
 struct ValueOrbitView;
 
 impl<'a> OrbitCmpView<'a> for ValueOrbitView {
     type Item = (&'a Value, &'a ScalarsetLayout);
 
     #[inline]
-    fn kind(&self, (item, _): Self::Item) -> OrbitKind {
+    fn kind(&self, (item, layout): Self::Item) -> OrbitKind {
         match item {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) => OrbitKind::Scalar,
             Value::Interval(lo, hi) => {
@@ -534,7 +553,17 @@ impl<'a> OrbitCmpView<'a> for ValueOrbitView {
                 }
             }
             Value::Set(es) => OrbitKind::Set(es.len()),
-            Value::Tuple(es) => OrbitKind::Tuple(es.len()),
+            Value::Tuple(es) => {
+                if layout.select_for_value(item).tuple_int_key_range().is_some() {
+                    if es.len() <= INT_TUPLE_KEYS.len() {
+                        OrbitKind::Fcn(es.len())
+                    } else {
+                        OrbitKind::Unsafe
+                    }
+                } else {
+                    OrbitKind::Tuple(es.len())
+                }
+            }
             Value::Record(fs) => OrbitKind::Record(fs.len()),
             Value::Fcn(ps, _) => OrbitKind::Fcn(ps.len()),
             Value::LazySet(_) | Value::LazyFcn(_) => OrbitKind::Unsafe,
@@ -588,9 +617,17 @@ impl<'a> OrbitCmpView<'a> for ValueOrbitView {
 
     #[inline]
     fn fcn_entry(&self, (fcn, layout): Self::Item, idx: usize) -> (Self::Item, Self::Item) {
-        let Value::Fcn(ps, _) = fcn else { unreachable!("expected Fcn") };
-        let (dom_l, rng_l) = layout.fcn_parts();
-        ((&ps[idx].0, dom_l), (&ps[idx].1, rng_l))
+        match fcn {
+            Value::Fcn(ps, _) => {
+                let (dom_l, rng_l) = layout.fcn_parts();
+                ((&ps[idx].0, dom_l), (&ps[idx].1, rng_l))
+            }
+            Value::Tuple(es) => {
+                let rng_l = layout.select_for_value(fcn).tuple_int_key_range().unwrap_or(&ScalarsetLayout::Plain);
+                ((&INT_TUPLE_KEYS[idx], &ScalarsetLayout::IntKey), (&es[idx], rng_l))
+            }
+            _ => unreachable!("expected Fcn or IntKey-domain Tuple"),
+        }
     }
 }
 

@@ -56,11 +56,13 @@ impl<'a> TotalityChecker<'a> {
                     self.apply_positive_fact(item, false, &mut local_env);
                 }
                 env.bound_vars = local_env.bound_vars;
+                env.unreachable |= local_env.unreachable;
                 true
             }
             ExprKind::Or(es) => {
                 let mut out_bound = bound_targets.clone();
                 let mut def_bound = None;
+                let mut all_unreachable = !es.is_empty();
                 for item in es {
                     let mut branch_bound = bound_targets.clone();
                     let mut branch_env = env.clone();
@@ -68,10 +70,15 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     out_bound.extend(branch_bound);
-                    merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
+                    if !branch_env.unreachable {
+                        all_unreachable = false;
+                        merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
+                    }
                 }
                 *bound_targets = out_bound;
-                if let Some(db) = def_bound {
+                if all_unreachable {
+                    env.unreachable = true;
+                } else if let Some(db) = def_bound {
                     env.bound_vars = db;
                 }
                 true
@@ -89,6 +96,7 @@ impl<'a> TotalityChecker<'a> {
                 }
                 let ok = self.check_action_formula(body, allow_prime, &mut local_env, bound_targets, steps);
                 env.bound_vars = local_env.bound_vars;
+                env.unreachable |= local_env.unreachable;
                 ok
             }
             ExprKind::If { cond, then, els } => {
@@ -109,8 +117,29 @@ impl<'a> TotalityChecker<'a> {
                 }
                 bound_targets.extend(t_bound);
                 bound_targets.extend(e_bound);
-                t_env.intersect_var_bound(&e_env.bound_vars);
-                env.bound_vars = t_env.bound_vars;
+                if t_env.unreachable && e_env.unreachable {
+                    env.unreachable = true;
+                } else if t_env.unreachable {
+                    env.bound_vars = e_env.bound_vars;
+                    env.var_overrides = e_env.var_overrides;
+                } else if e_env.unreachable {
+                    env.bound_vars = t_env.bound_vars;
+                    env.var_overrides = t_env.var_overrides;
+                } else {
+                    if allow_prime && env.cond_prime_shapes.len() < 16 {
+                        for (&(v, primed), ts) in &t_env.var_overrides {
+                            if primed && !env.var_overrides.contains_key(&(v, true)) {
+                                if let Some(es) = e_env.var_overrides.get(&(v, true)) {
+                                    if ts != es {
+                                        env.cond_prime_shapes.push((cond.clone(), v, ts.clone(), es.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    t_env.intersect_var_bound(&e_env.bound_vars);
+                    env.bound_vars = t_env.bound_vars;
+                }
                 true
             }
             ExprKind::Case { arms, other } => self.check_action_case(arms, other.as_ref(), allow_prime, env, bound_targets, steps),
@@ -194,15 +223,26 @@ impl<'a> TotalityChecker<'a> {
             (B::Eq, [lhs, rhs]) => {
                 if let Some(v) = target_var(lhs, allow_prime) {
                     if !bound_targets.contains(&v) {
-                        if self.check_expr(rhs, allow_prime, false, env, steps).is_none() {
+                        let Some(rhs_sh) = self.check_expr(rhs, allow_prime, false, env, steps) else {
                             return false;
-                        }
+                        };
                         bound_targets.insert(v);
                         env.mark_var_bound(v);
+                        env.bind_var_override(v, allow_prime, rhs_sh);
                         return true;
                     }
                 }
-                self.check_form(e, allow_prime, false, env, steps)
+                if !self.check_form(e, allow_prime, false, env, steps) {
+                    return false;
+                }
+                if let (Some(Shape::Int(Some((l1, h1)))), Some(Shape::Int(Some((l2, h2))))) =
+                    (self.check_expr(lhs, allow_prime, false, env, steps), self.check_expr(rhs, allow_prime, false, env, steps))
+                {
+                    if h1 < l2 || h2 < l1 {
+                        env.unreachable = true;
+                    }
+                }
+                true
             }
             (B::In, [lhs, rhs]) => {
                 if let Some(v) = target_var(lhs, allow_prime) {

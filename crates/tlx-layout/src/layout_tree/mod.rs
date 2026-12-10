@@ -495,10 +495,12 @@ impl LayoutNode {
         }
     }
 
-    /// The range node of a fixed-domain function or map shape.
+    /// The range node of a fixed-domain function, map, or non-empty homogeneous
+    /// tuple shape (the latter encodes `1..n` integer-domain functions).
     pub fn range_node(&self) -> Option<&LayoutNode> {
         match &self.kind {
             Kind::Fcn { range, .. } | Kind::Map { range, .. } => Some(range),
+            Kind::Tuple { elems, .. } if !elems.is_empty() && elems.windows(2).all(|w| w[0].0 == w[1].0) => Some(&elems[0].0),
             _ => None,
         }
     }

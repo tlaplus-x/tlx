@@ -29,6 +29,7 @@ pub(in crate::optimize::phase) struct GroupInfo {
     pub(in crate::optimize::phase) key_set: BTreeSet<Arc<str>>,
     pub(in crate::optimize::phase) int_keys: Vec<i32>,
     pub(in crate::optimize::phase) int_key_set: BTreeSet<i32>,
+    pub(in crate::optimize::phase) source_def: Option<Arc<str>>,
 }
 
 /// Kind-separated sets of all moved symmetry keys so `ModelValue("a")`,
@@ -193,6 +194,7 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    norm.install_int_source_defs(&groups, &const_bindings, oracle)?;
     let init_norm = norm.normalize(init)?;
     let next_norm = norm.normalize_with_current_state(next)?;
     let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e))?;
@@ -278,6 +280,7 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     let (groups, all_keys, generators) = validate_subgroup(subgroup)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    norm.install_int_source_defs(&groups, &const_bindings, oracle)?;
     let init_norm = norm.normalize(init)?;
     let next_norm = norm.normalize_with_current_state(next)?;
     let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e))?;
@@ -316,12 +319,57 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     Some(CertifiedSymmetry { certificate: cert, var_layouts })
 }
 
+fn validate_group_info(g: &SymGroup, all_keys: &mut MovedKeys, seen_source_defs: &mut HashSet<Arc<str>>) -> Option<GroupInfo> {
+    if g.kind != SymGroupKind::Int && g.source_def.is_some() {
+        return None;
+    }
+    let source_def = match &g.source_def {
+        Some(name) => {
+            let arc: Arc<str> = Arc::from(name.as_str());
+            if arc.is_empty() || !seen_source_defs.insert(arc.clone()) {
+                return None;
+            }
+            Some(arc)
+        }
+        None => None,
+    };
+    let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
+    let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
+    let (int_keys, int_key_set) = match g.kind {
+        SymGroupKind::Model => {
+            if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
+                return None;
+            }
+            all_keys.model.extend(key_set.iter().cloned());
+            (Vec::new(), BTreeSet::new())
+        }
+        SymGroupKind::Str => {
+            if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
+                return None;
+            }
+            all_keys.str.extend(key_set.iter().cloned());
+            (Vec::new(), BTreeSet::new())
+        }
+        SymGroupKind::Int => {
+            let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+            let iks: BTreeSet<i32> = ik.iter().copied().collect();
+            if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
+                return None;
+            }
+            all_keys.int.extend(iks.iter().copied());
+            (ik, iks)
+        }
+    };
+    Some(GroupInfo { kind: g.kind, keys, key_set, int_keys, int_key_set, source_def })
+}
+
 pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> Option<(Vec<GroupInfo>, MovedKeys, Vec<Vec<Vec<usize>>>)> {
     if subgroup.groups.is_empty() || subgroup.groups.len() > super::AUTOSYM_MAX_GROUPS || subgroup.generators.is_empty() {
         return None;
     }
     let mut groups = Vec::with_capacity(subgroup.groups.len());
     let mut all_keys = MovedKeys::default();
+    let mut seen_source_defs = HashSet::new();
     let mut universe = 0usize;
     for g in &subgroup.groups {
         if g.keys.len() < 2 {
@@ -331,34 +379,7 @@ pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> O
         if universe > super::SUBGROUP_MAX_UNIVERSE {
             return None;
         }
-        let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
-        let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
-        let (int_keys, int_key_set) = match g.kind {
-            SymGroupKind::Model => {
-                if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
-                    return None;
-                }
-                all_keys.model.extend(key_set.iter().cloned());
-                (Vec::new(), BTreeSet::new())
-            }
-            SymGroupKind::Str => {
-                if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
-                    return None;
-                }
-                all_keys.str.extend(key_set.iter().cloned());
-                (Vec::new(), BTreeSet::new())
-            }
-            SymGroupKind::Int => {
-                let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
-                let iks: BTreeSet<i32> = ik.iter().copied().collect();
-                if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
-                    return None;
-                }
-                all_keys.int.extend(iks.iter().copied());
-                (ik, iks)
-            }
-        };
-        groups.push(GroupInfo { kind: g.kind, keys, key_set, int_keys, int_key_set });
+        groups.push(validate_group_info(g, &mut all_keys, &mut seen_source_defs)?);
     }
     // Validate every generator is a sort-preserving bijection and every sort is moved.
     let mut sort_moved = vec![false; groups.len()];
@@ -555,44 +576,19 @@ pub(in crate::optimize::phase) fn validate_typed_groups(raw: &[SymGroup]) -> Opt
     }
     let mut groups = Vec::with_capacity(raw.len());
     let mut all_keys = MovedKeys::default();
+    let mut seen_source_defs = HashSet::new();
     let mut order: u128 = 1;
     for g in raw {
         if !(2..=super::AUTOSYM_MAX_KEYS).contains(&g.keys.len()) {
             return None;
         }
-        let keys: Vec<Arc<str>> = g.keys.iter().map(|s| Arc::from(s.as_str())).collect();
-        let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
-        let (int_keys, int_key_set) = match g.kind {
-            SymGroupKind::Model => {
-                if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
-                    return None;
-                }
-                all_keys.model.extend(key_set.iter().cloned());
-                (Vec::new(), BTreeSet::new())
-            }
-            SymGroupKind::Str => {
-                if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
-                    return None;
-                }
-                all_keys.str.extend(key_set.iter().cloned());
-                (Vec::new(), BTreeSet::new())
-            }
-            SymGroupKind::Int => {
-                let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
-                let iks: BTreeSet<i32> = ik.iter().copied().collect();
-                if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
-                    return None;
-                }
-                all_keys.int.extend(iks.iter().copied());
-                (ik, iks)
-            }
-        };
+        let info = validate_group_info(g, &mut all_keys, &mut seen_source_defs)?;
         let fact: u128 = (1..=g.keys.len() as u128).product();
         order = order.checked_mul(fact)?;
         if order > super::AUTOSYM_MAX_ORDER {
             return None;
         }
-        groups.push(GroupInfo { kind: g.kind, keys, key_set, int_keys, int_key_set });
+        groups.push(info);
     }
     Some((groups, all_keys))
 }
