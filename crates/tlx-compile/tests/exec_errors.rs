@@ -105,3 +105,95 @@ fn rank_of_an_unknown_union_tag_is_an_error() {
     // (Not a panic.)
     assert!(eval_in(&ip, &typing, rank, 2).is_err());
 }
+
+/// Lower the single action of `spec` with the given `shapes`, verify its IR,
+/// and return `(ip, typing, action_fn)`.
+fn lower_single_action(name: &str, spec: &str, shapes: Vec<Shape>) -> (Arc<Interp>, Typing, ActionFn) {
+    let model = tlx_testkit::spec::load(spec, "INIT Init\nNEXT Next\n");
+    let typing = Typing::new(Arc::new(Layout::new(shapes)));
+    assert_eq!(model.actions().len(), 1, "{name}: expected 1 action");
+    let mut lw = tlx_compile::lower::Lowerer::with_typing(&model.ip, typing);
+    let action = lw.lower_action(&model.actions()[0]).expect("lower_action");
+    let typing = lw.into_typing();
+    let actions = [Some(action.clone())];
+    tlx_compile::verify::Program::new(&typing, None, &actions, &[], &[]).expect("IR verification");
+    (model.ip.clone(), typing, action)
+}
+
+#[test]
+fn action_fn_app_domain_and_arity_checks_in_ir_and_cgen() {
+    // 1. Out-of-domain inline FnApp fails in IR executor.
+    let ood_spec = r#"---- MODULE ActionFnAppOod ----
+VARIABLE v
+Init == v = 0
+Next == [x \in {1, 2} |-> v' = x][3]
+====
+"#;
+    let (ip, typing, action) = lower_single_action("ActionFnAppOod", ood_spec, vec![Shape::Int { lo: 0, hi: 2 }]);
+    let words = vec![0u64; typing.layout.words];
+    let prog = fast::Program::new(&typing);
+    let compiled = prog.action(&typing, &action).expect("compile");
+    // SAFETY: valid state words matching layout.
+    let res = unsafe { fast::run_action_words(&fast::Run::words(&ip, &typing, &prog, 1), &compiled, &words, &mut |_| Ok(true)) };
+    assert!(res.is_err(), "out-of-domain action FnApp must fail in IR executor");
+
+    // 2. Typed interval in-domain FnApp compiles natively in CGen with zero fallback.
+    let ok_spec = r#"---- MODULE ActionFnAppTypedNative ----
+EXTENDS Naturals
+VARIABLE v
+Init == v = 1
+Next == [i \in 1..3 |-> v' = i][v]
+====
+"#;
+    let (ip, typing, action) = lower_single_action("ActionFnAppTypedNative", ok_spec, vec![Shape::Int { lo: 1, hi: 3 }]);
+    let actions = [Some(action.clone())];
+    let vprog = tlx_compile::verify::Program::new(&typing, None, &actions, &[], &[]).expect("IR verification");
+    let mut cgen = tlx_compile::cgen::CGen::new(&vprog);
+    let lib = cgen.library(&["Next".into()], &[]);
+    assert_eq!(lib.plan.native.actions, vec![true], "typed interval action FnApp must lower to pure native C without fallback");
+    assert!(lib.plan.sites.is_empty(), "typed interval action FnApp should not require mixed-mode host regions");
+    let mut words = vec![0u64; typing.layout.words];
+    typing.layout.encode_var_semantic(0, &tlx_value::Value::Int(2), &mut words).unwrap();
+    let prog = fast::Program::new(&typing);
+    let compiled = prog.action(&typing, &action).expect("compile");
+    let mut emitted = Vec::new();
+    // SAFETY: valid encoded state words matching layout.
+    unsafe {
+        fast::run_action_words(&fast::Run::words(&ip, &typing, &prog, 1), &compiled, &words, &mut |s1| {
+            emitted.push(typing.layout.decode_var(0, s1));
+            Ok(true)
+        })
+    }
+    .expect("in-domain action FnApp succeeds");
+    assert_eq!(emitted, vec![tlx_value::Value::Int(2)]);
+
+    // 3. Counted-branch FnApp (`count_fn_app`) rejects out-of-domain argument.
+    let counted_spec = r#"---- MODULE ActionFnAppCounted ----
+VARIABLE v
+Init == v = 0
+Next == [i \in {1} |-> (i = 1 \/ i = 2)][2] /\ v' = 0
+====
+"#;
+    let (ip, typing, action) = lower_single_action("ActionFnAppCounted", counted_spec, vec![Shape::Int { lo: 0, hi: 1 }]);
+    let words = vec![0u64; typing.layout.words];
+    let prog = fast::Program::new(&typing);
+    let compiled = prog.action(&typing, &action).expect("compile");
+    // SAFETY: valid state words matching layout.
+    let res = unsafe { fast::run_action_words(&fast::Run::words(&ip, &typing, &prog, 1), &compiled, &words, &mut |_| Ok(true)) };
+    assert!(res.is_err(), "out-of-domain counted-branch FnApp must fail in IR executor");
+
+    // 4. Tuple-destructuring arity mismatch (`<<a, b>>` bound to 3-tuple) fails in IR executor.
+    let tuple_spec = r#"---- MODULE ActionFnAppTupleArity ----
+VARIABLE v
+Init == v = 0
+Next == [<<a, b>> \in {<<1, 2, 3>>} |-> v' = a][<<1, 2, 3>>]
+====
+"#;
+    let (ip, typing, action) = lower_single_action("ActionFnAppTupleArity", tuple_spec, vec![Shape::Int { lo: 0, hi: 3 }]);
+    let words = vec![0u64; typing.layout.words];
+    let prog = fast::Program::new(&typing);
+    let compiled = prog.action(&typing, &action).expect("compile");
+    // SAFETY: valid state words matching layout.
+    let res = unsafe { fast::run_action_words(&fast::Run::words(&ip, &typing, &prog, 1), &compiled, &words, &mut |_| Ok(true)) };
+    assert!(res.is_err(), "tuple-destructuring length mismatch must fail in IR executor");
+}

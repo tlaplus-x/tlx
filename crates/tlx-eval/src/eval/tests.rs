@@ -669,3 +669,39 @@ fn ho_recursive_classification_and_lambda_effect_cache_invariants() {
     let OpVal::Lambda(eff_lam) = &eff_op else { panic!("Lambda") };
     assert_eq!(eff_lam.effect_cache.load(Ordering::Relaxed), 2, "effectful lambda must cache 2");
 }
+
+#[test]
+fn bind_fn_args_rejects_arity_and_type_mismatches() {
+    use tlx_runtime::ErrorKind;
+
+    let (ip, _, _) = interpreter();
+    let dummy_set = || Expr::new(ExprKind::SetEnum(Vec::new()), Span::default());
+    let (l0, l1, l2) = (LocalId(0), LocalId(1), LocalId(2));
+    let env = Env::default();
+
+    // Multi-var `Many` bounds expecting 2 arguments:
+    let bounds_many = vec![Bound { vars: BoundVars::Many(vec![l0, l1]), set: dummy_set() }];
+    let short = Value::tuple(vec![Value::Int(1)]);
+    let long = Value::tuple(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+    for bad in [&short, &long, &Value::Int(42)] {
+        let err = ip.bind_fn_args(&bounds_many, bad, &env).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::FunctionDomain, "expected FunctionDomain for {bad}, got: {err:?}");
+    }
+    let ok = ip.bind_fn_args(&bounds_many, &Value::tuple(vec![Value::Int(10), Value::Int(20)]), &env).unwrap();
+    assert_eq!(ip.read_local(l0, &ok, &Ctx::NONE).unwrap(), Value::Int(10));
+    assert_eq!(ip.read_local(l1, &ok, &Ctx::NONE).unwrap(), Value::Int(20));
+
+    // Mixed `Tuple` + `Many` bounds expecting 2 top-level slots (no OOB panic on short tuple):
+    let bounds_mixed =
+        vec![Bound { vars: BoundVars::Tuple(vec![l0, l1]), set: dummy_set() }, Bound { vars: BoundVars::Many(vec![l2]), set: dummy_set() }];
+    assert_eq!(ip.bind_fn_args(&bounds_mixed, &short, &env).unwrap_err().kind, ErrorKind::FunctionDomain);
+    assert_eq!(ip.bind_fn_args(&bounds_mixed, &long, &env).unwrap_err().kind, ErrorKind::FunctionDomain);
+    // Right top-level arity (2), wrong inner tuple arity (3 != 2):
+    let bad_inner = Value::tuple(vec![Value::tuple(vec![Value::Int(1), Value::Int(2), Value::Int(3)]), Value::Int(9)]);
+    assert!(ip.bind_fn_args(&bounds_mixed, &bad_inner, &env).is_err());
+    let good = Value::tuple(vec![Value::tuple(vec![Value::Int(1), Value::Int(2)]), Value::Int(9)]);
+    let ok = ip.bind_fn_args(&bounds_mixed, &good, &env).unwrap();
+    assert_eq!(ip.read_local(l0, &ok, &Ctx::NONE).unwrap(), Value::Int(1));
+    assert_eq!(ip.read_local(l1, &ok, &Ctx::NONE).unwrap(), Value::Int(2));
+    assert_eq!(ip.read_local(l2, &ok, &Ctx::NONE).unwrap(), Value::Int(9));
+}

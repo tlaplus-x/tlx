@@ -235,26 +235,29 @@ impl Lowerer<'_> {
         if depth >= RECURSION_UNROLL {
             return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));
         }
-        let locals: Vec<hir::LocalId> = bounds
-            .iter()
-            .flat_map(|b| match &b.vars {
-                BoundVars::Many(ls) => ls.clone(),
-                BoundVars::Tuple(_) => Vec::new(),
-            })
-            .collect();
-        if locals.len() != args.len() || bounds.iter().any(|b| matches!(b.vars, BoundVars::Tuple(_))) {
-            return unsupported("function application with tuple binders in a counted conjunct");
+        match self.prepare_fn_app(&bounds, args, &fenv, env, st)? {
+            stmt::FnAppPrep::Fail { lets, msg } => Ok(let_in(lets.into_iter().rev(), Expr::new(Ty::Int, ExprKind::Fail(msg.into())))),
+            stmt::FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 } => {
+                let body_expr = match tuple_check {
+                    stmt::FnAppChecks::AlwaysFalse => Expr::new(Ty::Int, ExprKind::Fail(binders::TUPLE_BINDER.into())),
+                    stmt::FnAppChecks::AlwaysTrue => self.with_count_frame(key, |this| this.path_count(&body, &env2, &st.deeper()))?,
+                    stmt::FnAppChecks::Cond(tc) => {
+                        let inner = self.with_count_frame(key, |this| this.path_count(&body, &env2, &st.deeper()))?;
+                        let fail = Expr::new(Ty::Int, ExprKind::Fail(binders::TUPLE_BINDER.into()));
+                        Expr::new(Ty::Int, ExprKind::If(tc, inner, fail))
+                    }
+                };
+                let guarded = match domain_check {
+                    stmt::FnAppChecks::AlwaysTrue => body_expr,
+                    stmt::FnAppChecks::AlwaysFalse => Expr::new(Ty::Int, ExprKind::Fail(stmt::FN_DOMAIN_ERR.into())),
+                    stmt::FnAppChecks::Cond(dc) => {
+                        let fail = Expr::new(Ty::Int, ExprKind::Fail(stmt::FN_DOMAIN_ERR.into()));
+                        Expr::new(Ty::Int, ExprKind::If(dc, body_expr, fail))
+                    }
+                };
+                Ok(let_in(lets.into_iter().rev(), guarded))
+            }
         }
-        let mut env2 = fenv;
-        let mut lets = Vec::new();
-        for (l, a) in locals.iter().zip(args) {
-            let x = self.expr(a, env, st);
-            let (x, bind) = self.share(x);
-            lets.extend(bind);
-            env2 = env2.bind(*l, LBind::Ir(x));
-        }
-        let n = self.with_count_frame(key, |this| this.path_count(&body, &env2, &st.deeper()))?;
-        Ok(let_in(lets.into_iter().rev(), n))
     }
 
     /// Whether `e` (a conjunct) should be counted rather than enumerated:

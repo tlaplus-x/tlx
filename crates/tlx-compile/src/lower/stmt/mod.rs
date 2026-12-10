@@ -19,6 +19,53 @@ use tlx_value::Value;
 use super::binder_narrow::BoundNarrow;
 use super::*;
 
+/// Error raised when a lazily expanded function is applied outside its domain.
+pub(super) const FN_DOMAIN_ERR: &str = "Attempted to apply function to an argument not in its domain.";
+
+/// Error raised when a function binder domain does not evaluate to a set.
+const FN_NON_SET_DOMAIN_ERR: &str = "Attempted to construct a function with a non-set domain.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetValidity {
+    AlwaysSet,
+    NeverSet,
+    Dynamic,
+}
+
+#[derive(Clone)]
+enum LoweredDomain {
+    /// Dynamic `lo..hi` interval whose bounds are already evaluated into `lets`.
+    DotDot(Expr, Expr),
+    /// Any other domain expression (constant, encoded set, or shared temp),
+    /// already evaluated and validated to be a set.
+    Expr(Expr),
+}
+
+enum TupleSlots {
+    Mismatch,
+    Slots(Vec<Expr>, Option<Expr>),
+}
+
+/// Simplified result of combining boolean validation checks.
+pub(super) enum FnAppChecks {
+    AlwaysTrue,
+    AlwaysFalse,
+    Cond(Expr),
+}
+
+/// Shared lowered preparation for action-level `FnApp` (`go_fn_app` and
+/// `count_fn_app`), preserving TLC's `Tool.getFcnContext` evaluation order:
+/// domains (left-to-right, set-validated) -> args (left-to-right) -> domain
+/// membership -> nested tuple-destructuring arity -> body.
+pub(super) enum FnAppPrep {
+    /// Static domain or argument-arity failure after evaluating `lets`.
+    Fail { lets: Vec<(Temp, Expr)>, msg: &'static str },
+    /// Domains validated, arguments evaluated into `lets`, with `domain_check`
+    /// (`FN_DOMAIN_ERR`), `tuple_check` (`binders::TUPLE_BINDER`), and bound
+    /// environment `env`.
+    Ready { lets: Vec<(Temp, Expr)>, domain_check: FnAppChecks, tuple_check: FnAppChecks, env: LEnv },
+}
+
 /// Shared upfront-hoisting and empty-product guard state for multi-bound
 /// quantifier lowering (`Lowerer::quant_loops` and `Lowerer::bind_bounds`).
 pub(super) struct BoundGuards {
@@ -449,44 +496,311 @@ impl Lowerer<'_> {
             }
             return unsupported("recursive action deeper than compiled unrolling");
         }
-        // One argument per (non-tuple) binder: bind each to its lowered
-        // argument (evaluated in order, before the body).
-        let locals: Vec<Option<LocalId>> = bounds
-            .iter()
-            .flat_map(|b| match &b.vars {
-                BoundVars::Many(ls) => ls.iter().map(|l| Some(*l)).collect::<Vec<_>>(),
-                BoundVars::Tuple(_) => vec![None],
-            })
-            .collect();
-        if locals.len() == args.len() && locals.iter().all(|l| l.is_some()) {
-            let mut env2 = fenv.clone();
-            let mut lets = Vec::new();
-            for (l, a) in locals.iter().zip(args) {
-                let x = self.expr(a, env, st);
-                if is_trivial(&x) {
-                    env2 = env2.bind(l.unwrap(), LBind::Ir(x));
-                    continue;
-                }
-                let t = self.temp(x.ty);
-                env2 = env2.bind(l.unwrap(), LBind::Ir(temp_ref(x.ty, t)));
-                lets.push((t, x));
+        let (lets, mut out) = match self.prepare_fn_app(&bounds, args, &fenv, env, st)? {
+            FnAppPrep::Fail { lets, msg } => (lets, Stmt::Error(msg.into())),
+            FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 } => {
+                let body_stmt = match tuple_check {
+                    FnAppChecks::AlwaysFalse => Stmt::Error(binders::TUPLE_BINDER.into()),
+                    FnAppChecks::AlwaysTrue => self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?,
+                    FnAppChecks::Cond(tc) => {
+                        let inner = self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?;
+                        if_stmt(tc, inner, Stmt::Error(binders::TUPLE_BINDER.into()))
+                    }
+                };
+                let guarded = match domain_check {
+                    FnAppChecks::AlwaysTrue => body_stmt,
+                    FnAppChecks::AlwaysFalse => Stmt::Error(FN_DOMAIN_ERR.into()),
+                    FnAppChecks::Cond(dc) => if_stmt(dc, body_stmt, Stmt::Error(FN_DOMAIN_ERR.into())),
+                };
+                (lets, guarded)
             }
-            let mut out = self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?;
-            for (temp, value) in lets.into_iter().rev() {
-                out = Stmt::Let { temp, value, body: Box::new(out) };
-            }
-            return Ok(out);
-        }
-        let arg = if args.len() == 1 {
-            self.val_expr(&args[0], env, st)
-        } else {
-            let parts = args.iter().map(|a| self.val_expr(a, env, st)).collect();
-            Expr::new(Ty::Val, ExprKind::Tuple(parts))
         };
-        let t = self.temp(Ty::Val);
-        let env2 = bind_fn_arg(&bounds, temp_ref(Ty::Val, t), &fenv);
-        let body = self.with_stmt_frame(key, |this| this.go(&body, &env2, k, &st.deeper()))?;
-        Ok(Stmt::Let { temp: t, value: arg, body: Box::new(body) })
+        for (temp, value) in lets.into_iter().rev() {
+            out = Stmt::Let { temp, value, body: Box::new(out) };
+        }
+        Ok(out)
+    }
+
+    /// Lower domain validation, argument evaluation, membership guards, and
+    /// tuple-destructuring checks for a lazily applied function. Shared by
+    /// `go_fn_app` and `count_fn_app`.
+    pub(super) fn prepare_fn_app(
+        &mut self,
+        bounds: &[hir::Bound],
+        args: &[hir::Expr],
+        fenv: &LEnv,
+        env: &LEnv,
+        st: &St,
+    ) -> LResult<FnAppPrep> {
+        let total_slots: usize = bounds
+            .iter()
+            .map(|b| match &b.vars {
+                BoundVars::Many(ls) => ls.len(),
+                BoundVars::Tuple(_) => 1,
+            })
+            .sum();
+        let mut lets: Vec<(Temp, Expr)> = Vec::new();
+        let mut slot_domains: Vec<LoweredDomain> = Vec::with_capacity(total_slots);
+        // 1. Evaluate and validate every binder domain in `fenv` left-to-right.
+        for b in bounds {
+            let Some(dom) = self.lower_fn_domain(&b.set, fenv, st, &mut lets)? else {
+                return Ok(FnAppPrep::Fail { lets, msg: FN_NON_SET_DOMAIN_ERR });
+            };
+            let n = match &b.vars {
+                BoundVars::Many(ls) => ls.len(),
+                BoundVars::Tuple(_) => 1,
+            };
+            slot_domains.extend(std::iter::repeat_n(dom, n));
+        }
+        // 2. Evaluate arguments in caller `env` left-to-right and unpack slots.
+        let mut domain_checks: Vec<Expr> = Vec::new();
+        let slot_args: Vec<Expr> = if args.len() == total_slots {
+            let mut out = Vec::with_capacity(total_slots);
+            for a in args {
+                let raw = self.expr(a, env, st);
+                let (x, bind) = self.share(raw);
+                lets.extend(bind);
+                out.push(x);
+            }
+            out
+        } else if total_slots == 1 && args.len() > 1 {
+            let tup = hir::Expr::new(H::Tuple(args.to_vec()), args[0].span);
+            let raw = self.expr(&tup, env, st);
+            let (x, bind) = self.share(raw);
+            lets.extend(bind);
+            vec![x]
+        } else if total_slots > 1 && args.len() == 1 {
+            let raw = self.expr(&args[0], env, st);
+            let (p, bind) = self.share(raw);
+            lets.extend(bind);
+            match self.unpack_tuple_slots(&p, total_slots) {
+                TupleSlots::Mismatch => return Ok(FnAppPrep::Fail { lets, msg: FN_DOMAIN_ERR }),
+                TupleSlots::Slots(parts, check) => {
+                    if let Some(c) = check {
+                        domain_checks.push(c);
+                    }
+                    parts
+                }
+            }
+        } else {
+            for a in args {
+                let raw = self.expr(a, env, st);
+                let (_, bind) = self.share(raw);
+                lets.extend(bind);
+            }
+            return Ok(FnAppPrep::Fail { lets, msg: FN_DOMAIN_ERR });
+        };
+        // 3. Check per-slot domain membership in declaration order.
+        for (arg, dom) in slot_args.iter().zip(&slot_domains) {
+            domain_checks.push(self.domain_member(arg.clone(), dom, env, st));
+        }
+        let domain_check = combine_checks(domain_checks);
+        if matches!(domain_check, FnAppChecks::AlwaysFalse) {
+            return Ok(FnAppPrep::Fail { lets, msg: FN_DOMAIN_ERR });
+        }
+        // 4. Bind variables and check nested `BoundVars::Tuple` arity.
+        let mut env2 = fenv.clone();
+        let mut tuple_checks: Vec<Expr> = Vec::new();
+        let mut tuple_mismatch = false;
+        let mut slot_idx = 0;
+        for b in bounds {
+            match &b.vars {
+                BoundVars::Many(ls) => {
+                    for l in ls {
+                        env2 = env2.bind(*l, LBind::Ir(slot_args[slot_idx].clone()));
+                        slot_idx += 1;
+                    }
+                }
+                BoundVars::Tuple(ls) => {
+                    let v = &slot_args[slot_idx];
+                    slot_idx += 1;
+                    match self.unpack_tuple_slots(v, ls.len()) {
+                        TupleSlots::Mismatch => tuple_mismatch = true,
+                        TupleSlots::Slots(parts, check) => {
+                            if let Some(c) = check {
+                                tuple_checks.push(c);
+                            }
+                            for (l, p) in ls.iter().zip(parts) {
+                                env2 = env2.bind(*l, LBind::Ir(p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tuple_check = if tuple_mismatch { FnAppChecks::AlwaysFalse } else { combine_checks(tuple_checks) };
+        Ok(FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 })
+    }
+
+    /// Lower and validate one function binder domain `set` into `lets`.
+    /// Returns `Ok(None)` when `set` is statically known not to be a set
+    /// (after hoisting `set` into `lets` so any evaluation error inside it
+    /// fires first).
+    fn lower_fn_domain(&mut self, set: &hir::Expr, fenv: &LEnv, st: &St, lets: &mut Vec<(Temp, Expr)>) -> LResult<Option<LoweredDomain>> {
+        let raw = self.extensional_set_expr(set, fenv, st);
+        if !self.ip.is_builtin_overridden(B::DotDot) {
+            if let ExprKind::ValOp { op: B::DotDot, args } = &*raw.kind {
+                if let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
+                    let (lo, b1) = self.share(lo);
+                    let (hi, b2) = self.share(hi);
+                    lets.extend(b1);
+                    lets.extend(b2);
+                    return Ok(Some(LoweredDomain::DotDot(lo, hi)));
+                }
+            }
+        }
+        match self.set_validity(&raw) {
+            SetValidity::AlwaysSet => {
+                let (s, bind) = self.share(raw);
+                lets.extend(bind);
+                Ok(Some(LoweredDomain::Expr(s)))
+            }
+            SetValidity::NeverSet => {
+                let (_, bind) = self.share(raw);
+                lets.extend(bind);
+                Ok(None)
+            }
+            SetValidity::Dynamic => {
+                if self.ip.is_builtin_overridden(B::KSubset) {
+                    return unsupported("dynamic function domain with overridden kSubset");
+                }
+                let (s, bind) = self.share(raw);
+                lets.extend(bind);
+                let k_tmp = self.temp(Ty::Val);
+                let validate =
+                    Expr::new(Ty::Val, ExprKind::ValOp { op: B::KSubset, args: vec![val_lit(Value::Int(0)), to_val(s.clone())] });
+                let chk = self.temp(Ty::Bool);
+                lets.push((chk, let_in([(k_tmp, validate)], bool_lit(true))));
+                Ok(Some(LoweredDomain::Expr(s)))
+            }
+        }
+    }
+
+    /// Whether lowered `set` is statically always a set, never a set, or dynamic.
+    fn set_validity(&self, set: &Expr) -> SetValidity {
+        match &*set.kind {
+            ExprKind::Const(v) => {
+                if v.is_set() {
+                    SetValidity::AlwaysSet
+                } else {
+                    SetValidity::NeverSet
+                }
+            }
+            ExprKind::Let { body, .. } => self.set_validity(body),
+            ExprKind::Fail(_)
+            | ExprKind::IntRange(_, _)
+            | ExprKind::ConstElems { .. }
+            | ExprKind::Subsets { .. }
+            | ExprKind::OrderedSet { .. }
+            | ExprKind::SortedMapKeys { .. }
+            | ExprKind::RefElems(_) => SetValidity::AlwaysSet,
+            ExprKind::ValOp { op, .. }
+                if !self.ip.is_builtin_overridden(*op)
+                    && matches!(
+                        op,
+                        B::DotDot
+                            | B::Cup
+                            | B::Cap
+                            | B::SetMinus
+                            | B::Union
+                            | B::Subset
+                            | B::Times
+                            | B::Boolean
+                            | B::StringSet
+                            | B::Nat
+                            | B::Int
+                            | B::Seq
+                            | B::KSubset
+                            | B::Domain
+                    ) =>
+            {
+                SetValidity::AlwaysSet
+            }
+            _ => match set.ty {
+                Ty::Int | Ty::Bool => SetValidity::NeverSet,
+                Ty::Enc(_) => match self.shape_of(set.ty) {
+                    Some(Shape::Set { .. }) => SetValidity::AlwaysSet,
+                    Some(Shape::Union(arms)) => {
+                        if arms.iter().all(|a| matches!(a, Shape::Set { .. })) {
+                            SetValidity::AlwaysSet
+                        } else if arms.iter().all(|a| !matches!(a, Shape::Set { .. } | Shape::Dyn | Shape::Ref(_) | Shape::Union(_))) {
+                            SetValidity::NeverSet
+                        } else {
+                            SetValidity::Dynamic
+                        }
+                    }
+                    Some(Shape::Dyn | Shape::Ref(_)) | None => SetValidity::Dynamic,
+                    Some(_) => SetValidity::NeverSet,
+                },
+                Ty::Val => SetValidity::Dynamic,
+            },
+        }
+    }
+
+    /// Membership of an already-evaluated argument `arg` in a lowered domain.
+    fn domain_member(&mut self, arg: Expr, dom: &LoweredDomain, env: &LEnv, st: &St) -> Expr {
+        match dom {
+            LoweredDomain::DotDot(lo, hi) => {
+                if let Some(m) = self.member_dotdot_expr(&arg, lo.clone(), hi.clone()) {
+                    return m;
+                }
+                let set = Expr::new(Ty::Val, ExprKind::ValOp { op: B::DotDot, args: vec![to_val(lo.clone()), to_val(hi.clone())] });
+                to_bool(self.member_lowered(arg, None, set, env, st))
+            }
+            LoweredDomain::Expr(set) => {
+                if self.is_ref(set.ty) && self.is_ref(arg.ty) {
+                    return self.ref_op(crate::ir::RefOp::Member, vec![arg, set.clone()]);
+                }
+                to_bool(self.member_lowered(arg, None, set.clone(), env, st))
+            }
+        }
+    }
+
+    /// Extract `n` tuple components from an already-evaluated expression `p`,
+    /// returning a static mismatch or the component expressions with an
+    /// optional runtime tuple/arity check.
+    fn unpack_tuple_slots(&mut self, p: &Expr, n: usize) -> TupleSlots {
+        if let Some((parts, check)) = self.tuple_parts(n, p) {
+            return TupleSlots::Slots(parts, check);
+        }
+        if let ExprKind::Const(v) = &*p.kind {
+            if !matches!(v, Value::LazyFcn(_)) {
+                return match v {
+                    Value::Tuple(vs) if vs.len() == n => TupleSlots::Slots(vs.iter().map(|c| const_expr(c.clone())).collect(), None),
+                    _ => TupleSlots::Mismatch,
+                };
+            }
+        }
+        match p.ty {
+            Ty::Int | Ty::Bool => return TupleSlots::Mismatch,
+            Ty::Enc(_) => match self.shape_of(p.ty) {
+                Some(
+                    Shape::Int { .. }
+                    | Shape::Bool
+                    | Shape::Atom(_)
+                    | Shape::Set { .. }
+                    | Shape::Record(_)
+                    | Shape::Fcn { .. }
+                    | Shape::Map { .. },
+                ) => {
+                    return TupleSlots::Mismatch;
+                }
+                Some(Shape::Tuple(ps)) if ps.len() != n => return TupleSlots::Mismatch,
+                Some(Shape::Seq { max_len, .. }) if *max_len < n => return TupleSlots::Mismatch,
+                _ => {}
+            },
+            Ty::Val => {}
+        }
+        let pv = to_val(p.clone());
+        let any_tuple = Value::LazySet(std::sync::Arc::new(tlx_value::LazySet::Product(vec![
+            Value::LazySet(std::sync::Arc::new(
+                tlx_value::LazySet::Any
+            ));
+            n
+        ])));
+        let check = to_bool(self.val_op(B::In, vec![pv.clone(), val_lit(any_tuple)]));
+        let parts = (0..n).map(|i| tuple_component(pv.clone(), i)).collect();
+        TupleSlots::Slots(parts, Some(check))
     }
 
     /// An operator application in an action: pure non-assigning, non-branching
@@ -1006,37 +1320,28 @@ impl Lowerer<'_> {
     }
 }
 
-/// Bind the bound variables of a function constructor to argument `arg`
-/// (a tuple of the components when there are several).
-fn bind_fn_arg(bounds: &[hir::Bound], arg: Expr, env: &LEnv) -> LEnv {
-    let n: usize = bounds
-        .iter()
-        .map(|b| match &b.vars {
-            BoundVars::Many(ls) => ls.len(),
-            BoundVars::Tuple(_) => 1,
-        })
-        .sum();
-    let component = |i: usize| if n == 1 { arg.clone() } else { tuple_component(arg.clone(), i) };
-    let mut out = env.clone();
-    let mut i = 0;
-    for b in bounds {
-        match &b.vars {
-            BoundVars::Many(ls) => {
-                for l in ls {
-                    out = out.bind(*l, LBind::Ir(component(i)));
-                    i += 1;
+/// Simplify a conjunction of boolean validation checks while preserving
+/// left-to-right runtime errors before any literal `false`.
+fn combine_checks(checks: Vec<Expr>) -> FnAppChecks {
+    let mut kept = Vec::with_capacity(checks.len());
+    for c in checks {
+        match &*c.kind {
+            ExprKind::Const(Value::Bool(true)) => {}
+            ExprKind::Const(Value::Bool(false)) => {
+                if kept.is_empty() {
+                    return FnAppChecks::AlwaysFalse;
                 }
+                kept.push(c);
+                return FnAppChecks::Cond(and(kept));
             }
-            BoundVars::Tuple(ls) => {
-                let x = component(i);
-                i += 1;
-                for (j, l) in ls.iter().enumerate() {
-                    out = out.bind(*l, LBind::Ir(tuple_component(x.clone(), j)));
-                }
-            }
+            _ => kept.push(c),
         }
     }
-    out
+    match kept.len() {
+        0 => FnAppChecks::AlwaysTrue,
+        1 => FnAppChecks::Cond(kept.pop().unwrap()),
+        _ => FnAppChecks::Cond(and(kept)),
+    }
 }
 
 /// Bind the components of tuple `x` to the locals of a tuple binder.
