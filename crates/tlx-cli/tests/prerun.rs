@@ -319,3 +319,69 @@ fn clock_stopped_prerun_retains_late_union_arm_end_to_end() {
     assert!(!text.contains("layout miss"), "late Union arm was discarded and caused a layout miss:\n{text}");
     assert!(text.contains("553 distinct states found"), "{text}");
 }
+
+/// A search that creates no strings and ends within the interpreter probe's
+/// budget (`TLX_PROBE_MS`): a pass, an invariant violation, a deadlock, a
+/// temporal property violated. The probe is the search: nothing is analyzed
+/// or compiled, and the output is the interpreter's and the compiled
+/// search's (`TLX_PROBE_MS=0 TLX_PRERUN_REUSE=0`); not under the conditions
+/// the search's result could differ from the probe's, nor when the probe
+/// runs out of its budget.
+const PROBE_SPEC: &str = r#"---- MODULE Probe ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ x < 6 /\ x' = x + 1 /\ UNCHANGED y
+        \/ y < 6 /\ y' = y + 1 /\ UNCHANGED x
+Inv == x + y < 9
+Prop == <>(x = 7)
+Big == \E i \in 1..400 : x' = (x + i) % 400 /\ y' = (y + x) % 400
+====
+"#;
+
+#[test]
+fn a_search_within_the_probe_budget_is_the_run() {
+    let dir = tlx_testkit::TempDir::with_spec("prerun", PROBE_SPEC, "INIT Init\nNEXT Next\n");
+    let pass = "INIT Init\nNEXT Next\n";
+    let inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let big = "INIT Init\nNEXT Big\n";
+    let cases: [(&str, &[&str], &[(&str, &str)], bool); 10] = [
+        (pass, &["-deadlock"], &[], true),
+        (inv, &["-deadlock"], &[], true),
+        (pass, &[], &[], true),
+        ("INIT Init\nNEXT Next\nPROPERTY Prop\n", &["-deadlock"], &[], true),
+        // (One worker probes for several: its result is valid for them, D-3.
+        // A complete search, whose counts several workers give exactly.)
+        (pass, &["-deadlock", "-workers", "2"], &[], true),
+        (inv, &["-deadlock", "-coverage", "1"], &[], false),
+        (inv, &["-deadlock"], &[("TLX_PROBE_MS", "0")], false),
+        (inv, &["-deadlock"], &[("TLX_PRERUN_REUSE", "0")], false),
+        (inv, &["-deadlock"], &[("TLX_PARANOID", "1")], false),
+        // 160,000 states: more than 1 ms of the interpreter.
+        (big, &["-deadlock"], &[("TLX_PROBE_MS", "1")], false),
+    ];
+    for (cfg, args, env, probed) in cases {
+        std::fs::write(dir.join("Probe.cfg"), cfg).unwrap();
+        let run = |extra: &[&str], env: &[(&str, &str)]| {
+            let out = tlx_testkit::tlx!()
+                .args(["check", "Probe.tla", "-config", "Probe.cfg"])
+                .args(args)
+                .args(extra)
+                .envs(env.iter().copied())
+                .dir(&dir)
+                .run();
+            (out.code, out.text())
+        };
+        let probe: Vec<(&str, &str)> = [("TLX_PROBE_MS", "10")].into_iter().chain(env.iter().copied()).collect();
+        let (code, out) = run(&["-compile"], &probe);
+        let (want_code, want) = run(&["-interp"], &[]);
+        let (compiled_code, compiled) = run(&["-compile"], &[("TLX_PROBE_MS", "0"), ("TLX_PRERUN_REUSE", "0")]);
+        let what = format!("{cfg:?} {args:?} {env:?}:\n{out}");
+        assert_eq!(out.contains("compile: interpreter probe:"), probed, "{what}");
+        assert_eq!(!out.contains("compile: lowering"), probed, "{what}");
+        assert!(compiled.contains("compile: lowering"), "the compiled search did not run:\n{compiled}");
+        let results = |code: i32, out: &str| (code, tlx_testkit::cli::result_lines(out).into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(results(code, &out), results(want_code, &want), "{what}\n--- interpreter:\n{want}");
+        assert_eq!(results(code, &out), results(compiled_code, &compiled), "{what}\n--- compiled search:\n{compiled}");
+    }
+}

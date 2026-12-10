@@ -547,6 +547,19 @@ impl Speculation {
         workers: usize,
         search: Option<&Options>,
     ) -> Result<Speculation, SpeculationError> {
+        if let Some(o) = search.filter(|_| walk_depth == 0) {
+            let t0 = Instant::now();
+            let probe = super::speculate::probe_search(base, o, settings.probe_time).map_err(SpeculationError::Effects)?;
+            stats::add_secs("interpreter probe", t0.elapsed());
+            if let Some(r) = probe {
+                log(format_args!(
+                    "interpreter probe: {:.3}s, {} states (the search: its result is the run's)",
+                    t0.elapsed().as_secs_f64(),
+                    r.stats.distinct
+                ));
+                return Err(SpeculationError::Search(Box::new(r)));
+            }
+        }
         let hints = hints(base);
         let (shapes, def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
         let misses = vec![0; shapes.len()];

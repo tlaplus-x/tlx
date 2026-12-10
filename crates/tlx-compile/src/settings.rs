@@ -30,6 +30,9 @@ pub struct Settings {
     /// `TLX_PARANOID`): a faithful pre-run that explores the whole state
     /// space is the search (`enc::Checked::Interpreted`).
     pub prerun_reuse: bool,
+    /// `TLX_PROBE_MS=n`: CPU budget of the interpreter probe (see
+    /// `enc::speculate::probe_search`; 0: no probe).
+    pub probe_time: Duration,
     /// `TLX_NATIVE_SYNC` (implied by `TLX_PARANOID`): build the native
     /// code before exploring instead of in the background.
     pub native_sync: bool,
@@ -201,6 +204,7 @@ impl Settings {
             prerun_time: Duration::from_millis(env.num("TLX_PRERUN_MS")?),
             prerun_settle: env.num("TLX_PRERUN_SETTLE")? as usize,
             prerun_reuse: flag("TLX_PRERUN_REUSE"),
+            probe_time: Duration::from_millis(env.num("TLX_PROBE_MS")?),
             native_sync: flag("TLX_NATIVE_SYNC") || paranoid,
             no_materialize: flag("TLX_NO_MATERIALIZE"),
             value_store: matches!(value_store, Some("1" | "on" | "all")),

@@ -191,6 +191,89 @@ fn prerun_shapes_inner(
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
 }
 
+/// The interpreter probe: the search itself in the interpreter (`explore`,
+/// quiet, on one worker whatever the search's, as the faithful pre-run that is the search, see
+/// `faithful_prerun`), before anything is analyzed or compiled for the
+/// compiled tier, stopped once it has used `budget` of CPU time. If it ends
+/// before (the state space is explored, or a failure stops it), its report
+/// is the search's: the interpreter's, the semantics oracle of the compiled
+/// tier, of the same search (the conditions of `reuse_ok`). On the many
+/// models whose whole search takes less time than lowering and compiling
+/// them, this replaces the analyses, the pre-run, the lowering, the code
+/// generation and the compiled search; on the others it costs at most
+/// `budget`. `None`: the probe was stopped, or cannot be the search.
+pub fn probe_search(base: &InterpModel, search: &Options, budget: Duration) -> Result<Option<Report<State>>, String> {
+    // (One worker, whatever the search's: the single-worker result is the
+    // model checking oracle, and a valid result with several workers,
+    // docs/compat.md D-3.)
+    if budget.is_zero() || !reuse_ok(base, &Options { workers: 1, ..search.clone() }) {
+        return Ok(None);
+    }
+    // As in `prerun_shapes`: nothing is printed, the effects are undone.
+    let printing = base.ip.print_suppressed();
+    base.ip.set_suppress_print(true);
+    base.ip.effects_active(true);
+    let probe =
+        Probe { live: base.records_live_edges(), start: process_cpu(), budget, polls: AtomicU64::new(0), stopped: AtomicBool::new(false) };
+    let opts = Options {
+        workers: 1,
+        check_deadlock: search.check_deadlock,
+        fp: search.fp,
+        continue_on_violation: search.continue_on_violation,
+        ..Options::default()
+    };
+    let r = explore_observed(base, &opts, &probe);
+    let restored = base.ip.effects_finish_prerun();
+    base.ip.set_suppress_print(printing);
+    restored?;
+    // (Not if the search would have taken a checkpoint by then.)
+    let due = search.checkpoint.as_ref().is_some_and(|c| c.would_be_due(r.stats.distinct));
+    Ok((!probe.stopped.load(Ordering::Relaxed) && !due).then_some(r))
+}
+
+/// Watches the interpreter probe (`probe_search`).
+struct Probe {
+    /// Whether the search records the behavior graph (see
+    /// `records_live_graph`): the probe's report is then complete.
+    live: bool,
+    /// Process CPU time when the probe started.
+    start: Duration,
+    budget: Duration,
+    /// Polls of `stop`.
+    polls: AtomicU64,
+    /// The budget stopped the search.
+    stopped: AtomicBool,
+}
+
+/// The probe reads the CPU time once per this many polls of `stop`.
+const PROBE_CHECK_EVERY: u64 = 32;
+
+impl SearchObserver<State> for Probe {
+    fn quiet(&self) -> bool {
+        true
+    }
+
+    fn records_live_graph(&self) -> bool {
+        self.live
+    }
+
+    /// The trace of a failure and the behavior graph: the report may be the
+    /// search's.
+    fn complete_results(&self) -> bool {
+        !self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self, _init: bool, _distinct: u64) -> bool {
+        if !self.polls.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_CHECK_EVERY)
+            || process_cpu().saturating_sub(self.start) < self.budget
+        {
+            return false;
+        }
+        self.stopped.store(true, Ordering::Relaxed);
+        true
+    }
+}
+
 /// The faithful pre-run (see `search_makes_strings`): the search itself
 /// (`explore`, quiet, on one worker), watched by `Faithful`, which observes
 /// the states it checks and stops it where the budget ends (`within` of the
