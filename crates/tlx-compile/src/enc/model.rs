@@ -686,6 +686,22 @@ impl EncModel {
         self.native_lib(|_| true).map_or(0, |l| l.emit_cb_calls())
     }
 
+    /// Active in-kernel dedup pre-filtering strategy for diagnostics/tests.
+    pub fn dedup_strategy(&self) -> &'static str {
+        match self.dedup_mode() {
+            exec::DedupMode::None => "none",
+            exec::DedupMode::Words => "words",
+            exec::DedupMode::SmallOrbit(tbl) => {
+                if tbl.raw_word_orbit(tlx_native::probe::ORBIT_MAX_WORDS).is_some() {
+                    "small_orbit_c"
+                } else {
+                    "small_orbit_fp_fn"
+                }
+            }
+            exec::DedupMode::FactorSym(_) => "factor_sym_fp_fn",
+        }
+    }
+
     /// Record the first layout miss (later ones are ignored).
     fn record_miss(slot: &Mutex<Option<(usize, Value)>>, i: usize, v: Value) -> ModelError {
         let mut slot = slot.lock().unwrap();

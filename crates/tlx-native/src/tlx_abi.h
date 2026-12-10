@@ -17,19 +17,69 @@
 
 typedef struct tlx_ctx tlx_ctx; /* host-owned, per call */
 
-/* Read-only FpSet pre-filter and direct output slab header pointed to at
- * offset 0 of host `CallCtx` via `tlx_ctx_hdr` (checked by `_Static_assert`
- * here and against Rust `ProbeCtx` in `tests/native.rs`). When `probe != NULL`
- * and `slab_cap > 0`, generated C/JIT writes emitted states directly into
- * `out_*` (optionally hashing and probing `FpSet` first when
- * `mode != TLXC_PROBE_NONE`) and calls `h->emit` only on cold slab overflow
- * (`slot == slab_cap`) or when `probe == NULL` / `slab_cap == 0`. */
+/* Read-only FpSet pre-filter, optional small-orbit C canonicalizer / direct
+ * fingerprint callback, and direct output slab header pointed to at offset 0
+ * of host `CallCtx` via `tlx_ctx_hdr` (checked by `_Static_assert` here and
+ * against Rust `ProbeCtx` / `OrbitCtx` in `tests/native.rs`). When
+ * `probe != NULL` and `slab_cap > 0`, generated C/JIT writes emitted states
+ * directly into `out_*` (optionally canonicalizing/hashing and probing `FpSet`
+ * first when `mode != TLXC_PROBE_NONE`) and calls `h->emit` only on cold slab
+ * overflow (`slot == slab_cap`) or when `probe == NULL` / `slab_cap == 0`. */
 #define TLXC_PROBE_NONE 0u
 #define TLXC_PROBE_RAW64 1u
 #define TLXC_PROBE_COMPACT48 2u
 #define TLXC_PROBE_CAP 8u
 #define TLXC_COMPACT_SLOTS_PER_LINE 10u
 #define TLXC_COMPACT_PUBLISHED_BASE 4096u
+#define TLXC_ORBIT_MAX_WORDS 8u
+
+typedef struct {
+  uint64_t src_mask;
+  int8_t shift;
+  uint8_t _pad[7];
+} tlx_shift_op;
+
+typedef struct {
+  uint32_t lut_idx;
+  uint8_t src_shift;
+  uint8_t mask;
+  uint8_t dst_shift;
+  uint8_t _pad;
+} tlx_byte_lut_op;
+
+typedef struct {
+  uint64_t mask;
+  uint32_t data_offset;
+  uint32_t data_len;
+  uint8_t src_shift;
+  uint8_t dst_shift;
+  uint8_t _pad[6];
+} tlx_wide_atom_op;
+
+typedef struct {
+  uint64_t fixed_mask;
+  uint32_t shifts_off;
+  uint32_t lut8s_off;
+  uint32_t wide_off;
+  uint8_t shifts_len;
+  uint8_t lut8s_len;
+  uint8_t wide_len;
+  uint8_t _pad;
+} tlx_word_perm;
+
+typedef struct {
+  const uint32_t *word_offsets;
+  const tlx_word_perm *word_perms;
+  const tlx_shift_op *shifts;
+  const tlx_byte_lut_op *lut8s;
+  const uint8_t (*lut8_data)[256];
+  const tlx_wide_atom_op *wide_ops;
+  const uint64_t *wide_data;
+  uint32_t num_perms;
+  uint32_t num_word_groups;
+} tlx_orbit_ctx;
+
+typedef uint64_t (*tlx_fp_fn)(const void *fp_ctx, const uint64_t *state, uint32_t words);
 
 typedef struct {
   const uint8_t *table_ptr;
@@ -48,6 +98,9 @@ typedef struct {
   uint64_t slab_base;
   uint64_t slab_cap;
   uint64_t budget_cap;
+  const tlx_orbit_ctx *orbit;
+  tlx_fp_fn fp_fn;
+  const void *fp_ctx;
   uint32_t q_hi_bits;
   uint32_t last_action;
   uint32_t paused_action;
@@ -68,7 +121,40 @@ typedef struct {
   uint32_t lo[TLXC_COMPACT_SLOTS_PER_LINE];
 } tlx_compact_line;
 
-_Static_assert(sizeof(tlx_probe_ctx) == 152, "tlx_probe_ctx size");
+_Static_assert(sizeof(tlx_shift_op) == 16 && _Alignof(tlx_shift_op) == 8, "tlx_shift_op layout");
+_Static_assert(offsetof(tlx_shift_op, src_mask) == 0, "tlx_shift_op.src_mask offset");
+_Static_assert(offsetof(tlx_shift_op, shift) == 8, "tlx_shift_op.shift offset");
+_Static_assert(sizeof(tlx_byte_lut_op) == 8 && _Alignof(tlx_byte_lut_op) == 4, "tlx_byte_lut_op layout");
+_Static_assert(offsetof(tlx_byte_lut_op, lut_idx) == 0, "tlx_byte_lut_op.lut_idx offset");
+_Static_assert(offsetof(tlx_byte_lut_op, src_shift) == 4, "tlx_byte_lut_op.src_shift offset");
+_Static_assert(offsetof(tlx_byte_lut_op, mask) == 5, "tlx_byte_lut_op.mask offset");
+_Static_assert(offsetof(tlx_byte_lut_op, dst_shift) == 6, "tlx_byte_lut_op.dst_shift offset");
+_Static_assert(sizeof(tlx_wide_atom_op) == 24 && _Alignof(tlx_wide_atom_op) == 8, "tlx_wide_atom_op layout");
+_Static_assert(offsetof(tlx_wide_atom_op, mask) == 0, "tlx_wide_atom_op.mask offset");
+_Static_assert(offsetof(tlx_wide_atom_op, data_offset) == 8, "tlx_wide_atom_op.data_offset offset");
+_Static_assert(offsetof(tlx_wide_atom_op, data_len) == 12, "tlx_wide_atom_op.data_len offset");
+_Static_assert(offsetof(tlx_wide_atom_op, src_shift) == 16, "tlx_wide_atom_op.src_shift offset");
+_Static_assert(offsetof(tlx_wide_atom_op, dst_shift) == 17, "tlx_wide_atom_op.dst_shift offset");
+_Static_assert(sizeof(tlx_word_perm) == 24 && _Alignof(tlx_word_perm) == 8, "tlx_word_perm layout");
+_Static_assert(offsetof(tlx_word_perm, fixed_mask) == 0, "tlx_word_perm.fixed_mask offset");
+_Static_assert(offsetof(tlx_word_perm, shifts_off) == 8, "tlx_word_perm.shifts_off offset");
+_Static_assert(offsetof(tlx_word_perm, lut8s_off) == 12, "tlx_word_perm.lut8s_off offset");
+_Static_assert(offsetof(tlx_word_perm, wide_off) == 16, "tlx_word_perm.wide_off offset");
+_Static_assert(offsetof(tlx_word_perm, shifts_len) == 20, "tlx_word_perm.shifts_len offset");
+_Static_assert(offsetof(tlx_word_perm, lut8s_len) == 21, "tlx_word_perm.lut8s_len offset");
+_Static_assert(offsetof(tlx_word_perm, wide_len) == 22, "tlx_word_perm.wide_len offset");
+_Static_assert(sizeof(tlx_orbit_ctx) == 64 && _Alignof(tlx_orbit_ctx) == 8, "tlx_orbit_ctx layout");
+_Static_assert(offsetof(tlx_orbit_ctx, word_offsets) == 0, "tlx_orbit_ctx.word_offsets offset");
+_Static_assert(offsetof(tlx_orbit_ctx, word_perms) == 8, "tlx_orbit_ctx.word_perms offset");
+_Static_assert(offsetof(tlx_orbit_ctx, shifts) == 16, "tlx_orbit_ctx.shifts offset");
+_Static_assert(offsetof(tlx_orbit_ctx, lut8s) == 24, "tlx_orbit_ctx.lut8s offset");
+_Static_assert(offsetof(tlx_orbit_ctx, lut8_data) == 32, "tlx_orbit_ctx.lut8_data offset");
+_Static_assert(offsetof(tlx_orbit_ctx, wide_ops) == 40, "tlx_orbit_ctx.wide_ops offset");
+_Static_assert(offsetof(tlx_orbit_ctx, wide_data) == 48, "tlx_orbit_ctx.wide_data offset");
+_Static_assert(offsetof(tlx_orbit_ctx, num_perms) == 56, "tlx_orbit_ctx.num_perms offset");
+_Static_assert(offsetof(tlx_orbit_ctx, num_word_groups) == 60, "tlx_orbit_ctx.num_word_groups offset");
+
+_Static_assert(sizeof(tlx_probe_ctx) == 176, "tlx_probe_ctx size");
 _Static_assert(_Alignof(tlx_probe_ctx) == 8, "tlx_probe_ctx alignment");
 _Static_assert(offsetof(tlx_ctx_hdr, probe) == 0, "tlx_ctx_hdr.probe offset");
 _Static_assert(offsetof(tlx_probe_ctx, table_ptr) == 0, "table_ptr offset");
@@ -87,13 +173,16 @@ _Static_assert(offsetof(tlx_probe_ctx, out_actions) == 96, "out_actions offset")
 _Static_assert(offsetof(tlx_probe_ctx, slab_base) == 104, "slab_base offset");
 _Static_assert(offsetof(tlx_probe_ctx, slab_cap) == 112, "slab_cap offset");
 _Static_assert(offsetof(tlx_probe_ctx, budget_cap) == 120, "budget_cap offset");
-_Static_assert(offsetof(tlx_probe_ctx, q_hi_bits) == 128, "q_hi_bits offset");
-_Static_assert(offsetof(tlx_probe_ctx, last_action) == 132, "last_action offset");
-_Static_assert(offsetof(tlx_probe_ctx, paused_action) == 136, "paused_action offset");
-_Static_assert(offsetof(tlx_probe_ctx, q_hi_mask) == 140, "q_hi_mask offset");
-_Static_assert(offsetof(tlx_probe_ctx, mode) == 142, "mode offset");
-_Static_assert(offsetof(tlx_probe_ctx, has_candidate_fp) == 143, "has_candidate_fp offset");
-_Static_assert(offsetof(tlx_probe_ctx, has_paused) == 144, "has_paused offset");
+_Static_assert(offsetof(tlx_probe_ctx, orbit) == 128, "orbit offset");
+_Static_assert(offsetof(tlx_probe_ctx, fp_fn) == 136, "fp_fn offset");
+_Static_assert(offsetof(tlx_probe_ctx, fp_ctx) == 144, "fp_ctx offset");
+_Static_assert(offsetof(tlx_probe_ctx, q_hi_bits) == 152, "q_hi_bits offset");
+_Static_assert(offsetof(tlx_probe_ctx, last_action) == 156, "last_action offset");
+_Static_assert(offsetof(tlx_probe_ctx, paused_action) == 160, "paused_action offset");
+_Static_assert(offsetof(tlx_probe_ctx, q_hi_mask) == 164, "q_hi_mask offset");
+_Static_assert(offsetof(tlx_probe_ctx, mode) == 166, "mode offset");
+_Static_assert(offsetof(tlx_probe_ctx, has_candidate_fp) == 167, "has_candidate_fp offset");
+_Static_assert(offsetof(tlx_probe_ctx, has_paused) == 168, "has_paused offset");
 _Static_assert(sizeof(tlx_compact_line) == 64, "tlx_compact_line is one 64B cache line");
 _Static_assert(offsetof(tlx_compact_line, hi) == 0, "tlx_compact_line.hi offset");
 _Static_assert(offsetof(tlx_compact_line, lo) == 24, "tlx_compact_line.lo offset");

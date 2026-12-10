@@ -46,6 +46,8 @@ const OFF_OUT_ACTIONS: i32 = offset_of!(ProbeCtx, out_actions) as i32;
 const OFF_SLAB_BASE: i32 = offset_of!(ProbeCtx, slab_base) as i32;
 const OFF_SLAB_CAP: i32 = offset_of!(ProbeCtx, slab_cap) as i32;
 const OFF_BUDGET_CAP: i32 = offset_of!(ProbeCtx, budget_cap) as i32;
+const OFF_FP_FN: i32 = offset_of!(ProbeCtx, fp_fn) as i32;
+const OFF_FP_CTX: i32 = offset_of!(ProbeCtx, fp_ctx) as i32;
 const OFF_Q_HI_BITS: i32 = offset_of!(ProbeCtx, q_hi_bits) as i32;
 const OFF_LAST_ACTION: i32 = offset_of!(ProbeCtx, last_action) as i32;
 const OFF_PAUSED_ACTION: i32 = offset_of!(ProbeCtx, paused_action) as i32;
@@ -85,6 +87,9 @@ pub(in crate::jit) fn define_emit_state(
     let mut rt_fp_sig = cx.module.make_signature();
     rt_fp_sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
     rt_fp_sig.returns.push(AbiParam::new(I64));
+    let mut fp_fn_sig = cx.module.make_signature();
+    fp_fn_sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+    fp_fn_sig.returns.push(AbiParam::new(I64));
     let mut rt_memmove_sig = cx.module.make_signature();
     rt_memmove_sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I64)]);
     rt_memmove_sig.returns.push(AbiParam::new(I64));
@@ -126,8 +131,8 @@ pub(in crate::jit) fn define_emit_state(
         let zero_fp = b.ins().iconst(I64, 0);
         b.ins().brif(is_dedup, dedup_hash, &[], after_probe, &[zero_fp.into()]);
 
-        // Inline hash + Raw64 / Compact48 read-only FpSet probe.
-        emit_probe_loops(&mut b, flags, probe, s1, mode, words, &rt_fp_sig, dedup_hash, dup_hit, after_probe);
+        // Inline hash (or direct `fp_fn` symmetry hook) + Raw64 / Compact48 read-only FpSet probe.
+        emit_probe_loops(&mut b, flags, probe, s1, mode, words, &rt_fp_sig, &fp_fn_sig, dedup_hash, dup_hit, after_probe);
 
         // Duplicate hit: record action boundary + pending_filtered += 1; return OK.
         b.switch_to_block(dup_hit);
@@ -174,8 +179,9 @@ fn emit_note_action(b: &mut FunctionBuilder, flags: MemFlags, probe: Value, acti
     b.ins().jump(cont, &[]);
 }
 
-/// Emit state hashing (`fp_words_ir` for `words <= 8` or `rt::fp_words` for
-/// wider states) and read-only linear probing for both `Raw64` and `Compact48`.
+/// Emit state hashing (`probe->fp_fn` when set, else `fp_words_ir` for
+/// `words <= 8` or `rt::fp_words` for wider states) and read-only linear
+/// probing for both `Raw64` and `Compact48`.
 #[allow(clippy::too_many_arguments)]
 fn emit_probe_loops(
     b: &mut FunctionBuilder,
@@ -185,12 +191,30 @@ fn emit_probe_loops(
     mode: Value,
     words: usize,
     rt_fp_sig: &cranelift_codegen::ir::Signature,
+    fp_fn_sig: &cranelift_codegen::ir::Signature,
     dedup_hash: Block,
     dup_hit: Block,
     after_probe: Block,
 ) {
     b.switch_to_block(dedup_hash);
-    let fp = if words <= INLINE_FP_MAX_WORDS {
+    let fp_fn = b.ins().load(I64, flags, probe, OFF_FP_FN);
+    let has_fp_fn = b.ins().icmp_imm(IntCC::NotEqual, fp_fn, 0);
+    let fp_cb_blk = b.create_block();
+    let fp_default_blk = b.create_block();
+    let probe_start = b.create_block();
+    b.append_block_param(probe_start, I64);
+    b.ins().brif(has_fp_fn, fp_cb_blk, &[], fp_default_blk, &[]);
+
+    b.switch_to_block(fp_cb_blk);
+    let fp_ctx = b.ins().load(I64, flags, probe, OFF_FP_CTX);
+    let w32 = b.ins().iconst(I32, u32::try_from(words).expect("layout words fit in u32") as i64);
+    let cb_sig = b.import_signature(fp_fn_sig.clone());
+    let cb_call = b.ins().call_indirect(cb_sig, fp_fn, &[fp_ctx, s1, w32]);
+    let cb_fp = b.inst_results(cb_call)[0];
+    b.ins().jump(probe_start, &[cb_fp.into()]);
+
+    b.switch_to_block(fp_default_blk);
+    let def_fp = if words <= INLINE_FP_MAX_WORDS {
         fp_words_ir(b, s1, words)
     } else {
         let sig = b.import_signature(rt_fp_sig.clone());
@@ -199,6 +223,10 @@ fn emit_probe_loops(
         let call = b.ins().call_indirect(sig, fn_addr, &[s1, n_val]);
         b.inst_results(call)[0]
     };
+    b.ins().jump(probe_start, &[def_fp.into()]);
+
+    b.switch_to_block(probe_start);
+    let fp = b.block_params(probe_start)[0];
     let is_zero = b.ins().icmp_imm(IntCC::Equal, fp, 0);
     let one64 = b.ins().iconst(I64, 1);
     let nfp = b.ins().select(is_zero, one64, fp);

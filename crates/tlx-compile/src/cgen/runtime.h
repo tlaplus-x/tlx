@@ -350,6 +350,94 @@ static inline uint64_t tlxc_fp_words(const uint64_t *s, uint32_t n) {
   return tlx_fp_words(s, n);
 }
 
+/* Inline `SmallOrbitTable` `WordPerm` canonicalizer (`1 <= words <= 8`,
+ * `plan_groups.is_empty()`), bit-exact with `SmallOrbitTable::orbit_fp`. */
+static inline int tlxc_word_perm_eval_le(const tlx_orbit_ctx *o,
+                                         const tlx_word_perm *wp,
+                                         uint64_t src, uint64_t best,
+                                         int prune, uint64_t *out) {
+  uint64_t acc = src & wp->fixed_mask;
+  if (prune && acc > best) return 0;
+  uint32_t sn = wp->shifts_len;
+  if (sn != 0u) {
+    const tlx_shift_op *sp = o->shifts + wp->shifts_off;
+    for (uint32_t i = 0; i < sn; i++) {
+      uint64_t b = src & sp[i].src_mask;
+      int8_t sh = sp[i].shift;
+      acc |= (sh > 0) ? (b << (uint32_t)sh) : (b >> (uint32_t)(-sh));
+    }
+    if (prune && acc > best) return 0;
+  }
+  uint32_t ln = wp->lut8s_len;
+  if (ln != 0u) {
+    const tlx_byte_lut_op *lp = o->lut8s + wp->lut8s_off;
+    for (uint32_t i = 0; i < ln; i++) {
+      uint8_t idx = (uint8_t)((src >> lp[i].src_shift) & lp[i].mask);
+      acc |= ((uint64_t)o->lut8_data[lp[i].lut_idx][idx]) << lp[i].dst_shift;
+      if (prune && acc > best) return 0;
+    }
+  }
+  uint32_t wn = wp->wide_len;
+  if (wn != 0u) {
+    const tlx_wide_atom_op *wp_ops = o->wide_ops + wp->wide_off;
+    for (uint32_t i = 0; i < wn; i++) {
+      uint64_t idx = (src >> wp_ops[i].src_shift) & wp_ops[i].mask;
+      if (__builtin_expect(idx < (uint64_t)wp_ops[i].data_len, 1)) {
+        acc |= o->wide_data[(uint64_t)wp_ops[i].data_offset + idx] << wp_ops[i].dst_shift;
+      }
+      if (prune && acc > best) return 0;
+    }
+  }
+  *out = acc;
+  return 1;
+}
+
+static inline uint64_t tlxc_small_orbit_fp(const tlx_orbit_ctx *o,
+                                           const uint64_t *s, uint32_t words) {
+  uint64_t best[TLXC_ORBIT_MAX_WORDS];
+  uint64_t cand[TLXC_ORBIT_MAX_WORDS];
+  if (words == 0u || words > TLXC_ORBIT_MAX_WORDS) return tlxc_fp_words(s, words);
+  for (uint32_t i = 0; i < words; i++) best[i] = s[i];
+  uint32_t num_perms = o->num_perms;
+  uint32_t num_groups = o->num_word_groups;
+  uint32_t off0 = o->word_offsets[0];
+  uint64_t src0 = s[off0];
+  uint64_t best0 = best[off0];
+  const tlx_word_perm *perms0 = o->word_perms;
+  for (uint32_t p = 0; p < num_perms; p++) {
+    uint64_t c0;
+    if (!tlxc_word_perm_eval_le(o, &perms0[p], src0, best0, 1, &c0)) continue;
+    int less = (c0 < best0);
+    cand[off0] = c0;
+    int pruned = 0;
+    const tlx_word_perm *gp = perms0 + p;
+    for (uint32_t g = 1; g < num_groups; g++) {
+      gp += num_perms;
+      uint32_t off = o->word_offsets[g];
+      uint64_t c;
+      if (!less) {
+        uint64_t b = best[off];
+        if (!tlxc_word_perm_eval_le(o, gp, s[off], b, 1, &c)) {
+          pruned = 1;
+          break;
+        }
+        less = (c < b);
+      } else {
+        tlxc_word_perm_eval_le(o, gp, s[off], 0ULL, 0, &c);
+      }
+      cand[off] = c;
+    }
+    if (!pruned && less) {
+      best0 = cand[off0];
+      for (uint32_t g = 0; g < num_groups; g++) {
+        uint32_t off = o->word_offsets[g];
+        best[off] = cand[off];
+      }
+    }
+  }
+  return tlxc_fp_words(best, words);
+}
+
 static inline int tlx_probe_contains(const tlx_probe_ctx *p, uint8_t mode, uint64_t nfp) {
   uint64_t home = (uint64_t)(((__uint128_t)nfp * (__uint128_t)p->n) >> 64);
   uint64_t rem = p->len - home;
@@ -404,7 +492,13 @@ static inline int tlx_emit_state(const tlx_host *h, tlx_ctx *cx,
     uint8_t mode = p->mode;
     uint64_t fp = 0;
     if (mode != TLXC_PROBE_NONE) {
-      fp = tlxc_fp_words(s1, words);
+      if (words > 0u && words <= TLXC_ORBIT_MAX_WORDS && p->orbit != NULL) {
+        fp = tlxc_small_orbit_fp(p->orbit, s1, words);
+      } else if (p->fp_fn != NULL) {
+        fp = p->fp_fn(p->fp_ctx, s1, words);
+      } else {
+        fp = tlxc_fp_words(s1, words);
+      }
       uint64_t nfp = fp == 0 ? 1ULL : fp;
       if (tlx_probe_contains(p, mode, nfp)) {
         tlx_probe_note_action(p, action);

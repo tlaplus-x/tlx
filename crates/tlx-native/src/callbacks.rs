@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 
 use crate::mixed::{Arg, Args, Kind, MixedCx, Out, RefOpsScope, RegionEnv, Regions};
 use crate::native::{Host, ERR, OK, STOP};
-use crate::probe::{ProbeCtx, INITIAL_SLAB_STATES, MAX_ACTION_SCRATCH_CAP, MAX_SLAB_CHUNK, PROBE_NONE};
+use crate::probe::{ProbeCtx, INITIAL_SLAB_STATES, MAX_ACTION_SCRATCH_CAP, MAX_SLAB_CHUNK};
 
 /// Discard any partial trailing run belonging to `action` from `(out, runs)`
 /// while keeping the committed prefix `0..action` intact, returning the number
@@ -148,7 +148,6 @@ pub(crate) struct DedupFlatSink<'buf> {
     pub(crate) out: &'buf mut Vec<u64>,
     pub(crate) fps: &'buf mut Vec<u64>,
     pub(crate) filtered_before: &'buf mut Vec<u64>,
-    pub(crate) filter: &'buf dyn Fn(&[u64]) -> Option<u64>,
     pub(crate) count: usize,
     pub(crate) next_chunk: usize,
 }
@@ -162,7 +161,6 @@ pub(crate) struct DedupTaggedSink<'buf> {
     pub(crate) runs: &'buf mut Vec<(u32, usize)>,
     pub(crate) base_count: usize,
     pub(crate) start_runs: usize,
-    pub(crate) filter: &'buf dyn Fn(&[u64]) -> Option<u64>,
     pub(crate) count: usize,
     pub(crate) next_chunk: usize,
     pub(crate) actions: ActionScratch<'buf>,
@@ -313,10 +311,6 @@ impl CallCtx<'_, '_, '_> {
                 probe.slab_cap = cap as u64;
             }
             EmitSink::DedupFlat(s) => {
-                if probe.mode == PROBE_NONE {
-                    probe.disarm_slab();
-                    return;
-                }
                 let words_cap = reserve_words_slab(s.out, words, s.next_chunk);
                 let fps_cap = reserve_u64_slab(s.fps, s.next_chunk);
                 let fb_cap = reserve_u64_slab(s.filtered_before, s.next_chunk);
@@ -329,10 +323,6 @@ impl CallCtx<'_, '_, '_> {
                 probe.slab_cap = cap as u64;
             }
             EmitSink::DedupFlatTagged(s) => {
-                if probe.mode == PROBE_NONE {
-                    probe.disarm_slab();
-                    return;
-                }
                 let want = s.next_chunk.min(MAX_ACTION_SCRATCH_CAP);
                 let words_cap = reserve_words_slab(s.out, words, want);
                 let fps_cap = reserve_u64_slab(s.fps, want);
@@ -437,38 +427,6 @@ fn commit_dedup_meta(fps: &mut Vec<u64>, filtered_before: &mut Vec<u64>, n: usiz
     }
 }
 
-/// Resolve a candidate state's fingerprint from either C/JIT's inline pre-probe
-/// (`cx.probe.has_candidate_fp != 0`) or the Rust `filter` callback (catching
-/// any panic before crossing `extern "C"`). Returns `Ok(Some(fp))` to emit,
-/// `Ok(None)` if filtered as duplicate, or `Err(())` if `filter` panicked.
-#[inline(always)]
-fn resolve_dedup_fp(
-    probe: &mut ProbeCtx,
-    mx: &mut MixedCx,
-    state: *const u64,
-    words: usize,
-    filter: &dyn Fn(&[u64]) -> Option<u64>,
-) -> Result<Option<u64>, ()> {
-    if probe.has_candidate_fp != 0 {
-        probe.has_candidate_fp = 0;
-        return Ok(Some(probe.candidate_fp));
-    }
-    let s: &[u64] = if words == 0 {
-        &[]
-    } else {
-        // SAFETY: `words > 0`, so `state` points to `words` readable `u64`s
-        // for the duration of this `emit_cb` call.
-        unsafe { std::slice::from_raw_parts(state, words) }
-    };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(s))) {
-        Ok(res) => Ok(res),
-        Err(p) => {
-            mx.panic = Some(p);
-            Err(())
-        }
-    }
-}
-
 #[inline(always)]
 unsafe fn push_state_words(out: &mut Vec<u64>, state: *const u64, words: usize) {
     if words > 0 {
@@ -477,6 +435,16 @@ unsafe fn push_state_words(out: &mut Vec<u64>, state: *const u64, words: usize) 
         let s = unsafe { std::slice::from_raw_parts(state, words) };
         out.extend_from_slice(s);
     }
+}
+
+/// Consume the precomputed fingerprint handed off by C/JIT on cold dedup slab
+/// overflow (`tlx_emit_state` always hashes/probes inline before calling
+/// `host->emit`).
+#[inline(always)]
+fn take_candidate_fp(probe: &mut ProbeCtx) -> u64 {
+    assert!(probe.has_candidate_fp != 0, "Dedup* emit_cb requires precomputed candidate_fp from ProbeCtx");
+    probe.has_candidate_fp = 0;
+    probe.candidate_fp
 }
 
 // SAFETY: the callbacks are only called by generated code during a
@@ -537,14 +505,7 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
             // `next_mixed_dedup` with a stack-owned `&mut ProbeCtx` valid for
             // the entire call, and no other reference aliases it inside `emit_cb`.
             let probe = unsafe { &mut *probe_ptr };
-            let fp = match resolve_dedup_fp(probe, cx.mx, state, words, s.filter) {
-                Ok(Some(fp)) => fp,
-                Ok(None) => {
-                    probe.pending_filtered += 1;
-                    return OK;
-                }
-                Err(()) => return STOP,
-            };
+            let fp = take_candidate_fp(probe);
             // SAFETY: see above.
             unsafe { push_state_words(s.out, state, words) };
             s.fps.push(fp);
@@ -552,29 +513,17 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
             probe.pending_filtered = 0;
             s.count += 1;
             probe.record_host_emit();
-            if probe.mode != PROBE_NONE {
-                if overflowed {
-                    s.next_chunk = grow_chunk(s.next_chunk);
-                }
-                true
-            } else {
-                false
+            if overflowed {
+                s.next_chunk = grow_chunk(s.next_chunk);
             }
+            true
         }
         EmitSink::DedupFlatTagged(s) => {
             debug_assert!(!probe_ptr.is_null());
             // SAFETY: `DedupFlatTagged` is installed only by `next_all_dedup_bounded`
             // with a stack-owned `&mut ProbeCtx` valid for the entire call.
             let probe = unsafe { &mut *probe_ptr };
-            let fp = match resolve_dedup_fp(probe, cx.mx, state, words, s.filter) {
-                Ok(Some(fp)) => fp,
-                Ok(None) => {
-                    probe.note_action(action);
-                    probe.pending_filtered += 1;
-                    return OK;
-                }
-                Err(()) => return STOP,
-            };
+            let fp = take_candidate_fp(probe);
             probe.note_action(action);
             if probe.emitted_count >= probe.budget_cap && probe.saved_emitted_len > 0 {
                 probe.paused_action = action;
@@ -589,14 +538,10 @@ unsafe extern "C" fn emit_cb(cx: *mut c_void, state: *const u64, action: u32) ->
             s.count += 1;
             probe.record_host_emit();
             push_action_run(s.runs, s.start_runs, action, s.base_count + s.count);
-            if probe.mode != PROBE_NONE {
-                if overflowed {
-                    s.next_chunk = grow_chunk(s.next_chunk);
-                }
-                true
-            } else {
-                false
+            if overflowed {
+                s.next_chunk = grow_chunk(s.next_chunk);
             }
+            true
         }
         EmitSink::Slice(cb) => {
             let s: &[u64] = if words == 0 {

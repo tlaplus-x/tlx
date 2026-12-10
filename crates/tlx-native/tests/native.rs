@@ -129,6 +129,89 @@ fn loaded_library_keeps_code_and_metadata_alive() {
     .expect("loaded code remains callable");
 }
 
+/// Append C `_Static_assert` checks for `tlx_orbit_ctx` and its `WordPerm`/*Op
+/// structs against Rust `tlx_native::native::Orbit*` (`ARCH-07`).
+fn append_orbit_abi_asserts(probe: &mut String) {
+    use std::mem::{align_of, offset_of, size_of};
+    use tlx_native::native::{
+        OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp, OrbitWordPerm, ORBIT_CTX_ALIGN, ORBIT_CTX_SIZE, ORBIT_MAX_WORDS,
+    };
+    probe.push_str(&format!("_Static_assert(TLXC_ORBIT_MAX_WORDS == {ORBIT_MAX_WORDS}u, \"TLXC_ORBIT_MAX_WORDS\");\n"));
+    probe.push_str(&format!(
+        "_Static_assert(sizeof(tlx_shift_op) == {} && _Alignof(tlx_shift_op) == {}, \"tlx_shift_op\");\n",
+        size_of::<OrbitShiftOp>(),
+        align_of::<OrbitShiftOp>()
+    ));
+    for (field, off) in [("src_mask", offset_of!(OrbitShiftOp, src_mask)), ("shift", offset_of!(OrbitShiftOp, shift))] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_shift_op, {field}) == {off}, \"offset of tlx_shift_op.{field}\");\n"));
+    }
+    probe.push_str(&format!(
+        "_Static_assert(sizeof(tlx_byte_lut_op) == {} && _Alignof(tlx_byte_lut_op) == {}, \"tlx_byte_lut_op\");\n",
+        size_of::<OrbitByteLutOp>(),
+        align_of::<OrbitByteLutOp>()
+    ));
+    for (field, off) in [
+        ("lut_idx", offset_of!(OrbitByteLutOp, lut_idx)),
+        ("src_shift", offset_of!(OrbitByteLutOp, src_shift)),
+        ("mask", offset_of!(OrbitByteLutOp, mask)),
+        ("dst_shift", offset_of!(OrbitByteLutOp, dst_shift)),
+    ] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_byte_lut_op, {field}) == {off}, \"offset of tlx_byte_lut_op.{field}\");\n"));
+    }
+    probe.push_str(&format!(
+        "_Static_assert(sizeof(tlx_wide_atom_op) == {} && _Alignof(tlx_wide_atom_op) == {}, \"tlx_wide_atom_op\");\n",
+        size_of::<OrbitWideAtomOp>(),
+        align_of::<OrbitWideAtomOp>()
+    ));
+    for (field, off) in [
+        ("mask", offset_of!(OrbitWideAtomOp, mask)),
+        ("data_offset", offset_of!(OrbitWideAtomOp, data_offset)),
+        ("data_len", offset_of!(OrbitWideAtomOp, data_len)),
+        ("src_shift", offset_of!(OrbitWideAtomOp, src_shift)),
+        ("dst_shift", offset_of!(OrbitWideAtomOp, dst_shift)),
+    ] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_wide_atom_op, {field}) == {off}, \"offset of tlx_wide_atom_op.{field}\");\n"));
+    }
+    probe.push_str(&format!(
+        "_Static_assert(sizeof(tlx_word_perm) == {} && _Alignof(tlx_word_perm) == {}, \"tlx_word_perm\");\n",
+        size_of::<OrbitWordPerm>(),
+        align_of::<OrbitWordPerm>()
+    ));
+    for (field, off) in [
+        ("fixed_mask", offset_of!(OrbitWordPerm, fixed_mask)),
+        ("shifts_off", offset_of!(OrbitWordPerm, shifts_off)),
+        ("lut8s_off", offset_of!(OrbitWordPerm, lut8s_off)),
+        ("wide_off", offset_of!(OrbitWordPerm, wide_off)),
+        ("shifts_len", offset_of!(OrbitWordPerm, shifts_len)),
+        ("lut8s_len", offset_of!(OrbitWordPerm, lut8s_len)),
+        ("wide_len", offset_of!(OrbitWordPerm, wide_len)),
+    ] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_word_perm, {field}) == {off}, \"offset of tlx_word_perm.{field}\");\n"));
+    }
+    probe.push_str(&format!(
+        "_Static_assert(sizeof(tlx_orbit_ctx) == {ORBIT_CTX_SIZE} && _Alignof(tlx_orbit_ctx) == {ORBIT_CTX_ALIGN}, \"tlx_orbit_ctx\");\n"
+    ));
+    for (field, off) in [
+        ("word_offsets", offset_of!(OrbitCtx, word_offsets)),
+        ("word_perms", offset_of!(OrbitCtx, word_perms)),
+        ("shifts", offset_of!(OrbitCtx, shifts)),
+        ("lut8s", offset_of!(OrbitCtx, lut8s)),
+        ("lut8_data", offset_of!(OrbitCtx, lut8_data)),
+        ("wide_ops", offset_of!(OrbitCtx, wide_ops)),
+        ("wide_data", offset_of!(OrbitCtx, wide_data)),
+        ("num_perms", offset_of!(OrbitCtx, num_perms)),
+        ("num_word_groups", offset_of!(OrbitCtx, num_word_groups)),
+    ] {
+        probe.push_str(&format!("_Static_assert(offsetof(tlx_orbit_ctx, {field}) == {off}, \"offset of tlx_orbit_ctx.{field}\");\n"));
+    }
+    probe.push_str(
+        "_Static_assert(_Generic(((tlx_probe_ctx *)0)->fp_fn, uint64_t (*)(const void *, const uint64_t *, uint32_t): 1, default: 0), \"prototype of tlx_probe_ctx.fp_fn\");\n",
+    );
+    probe.push_str(
+        "_Static_assert(_Generic(((tlx_probe_ctx *)0)->orbit, const tlx_orbit_ctx *: 1, default: 0), \"type of tlx_probe_ctx.orbit\");\n",
+    );
+}
+
 /// `tlx_abi.h` declares the same host table the Rust descriptor
 /// (`native::HostFn`) reports. The probe below is generated from the
 /// descriptor and compiled with the same C compiler the generated code is
@@ -220,6 +303,7 @@ fn abi_header_matches_the_rust_descriptor() {
     probe.push_str(&format!(
         "_Static_assert(offsetof(tlx_compact_line, lo) == {COMPACT_LINE_LO_OFFSET}, \"offsetof(tlx_compact_line, lo)\");\n"
     ));
+    append_orbit_abi_asserts(&mut probe);
     probe.push_str(&format!("_Static_assert(sizeof(tlx_probe_ctx) == {PROBE_CTX_SIZE}, \"sizeof(tlx_probe_ctx)\");\n"));
     probe.push_str(&format!("_Static_assert(_Alignof(tlx_probe_ctx) == {PROBE_CTX_ALIGN}, \"_Alignof(tlx_probe_ctx)\");\n"));
     probe.push_str("_Static_assert(offsetof(tlx_ctx_hdr, probe) == 0, \"offsetof(tlx_ctx_hdr, probe)\");\n");
@@ -240,6 +324,9 @@ fn abi_header_matches_the_rust_descriptor() {
         ("slab_base", std::mem::offset_of!(ProbeCtx, slab_base)),
         ("slab_cap", std::mem::offset_of!(ProbeCtx, slab_cap)),
         ("budget_cap", std::mem::offset_of!(ProbeCtx, budget_cap)),
+        ("orbit", std::mem::offset_of!(ProbeCtx, orbit)),
+        ("fp_fn", std::mem::offset_of!(ProbeCtx, fp_fn)),
+        ("fp_ctx", std::mem::offset_of!(ProbeCtx, fp_ctx)),
         ("q_hi_bits", std::mem::offset_of!(ProbeCtx, q_hi_bits)),
         ("last_action", std::mem::offset_of!(ProbeCtx, last_action)),
         ("paused_action", std::mem::offset_of!(ProbeCtx, paused_action)),
@@ -604,7 +691,7 @@ static inline int emit_direct(const tlx_host *h, tlx_ctx *cx, const uint64_t *s1
     uint8_t mode = p->mode;
     uint64_t fp = 0;
     if (mode != TLXC_PROBE_NONE) {
-      fp = tlx_fp_words(s1, 1u);
+      fp = p->fp_fn != NULL ? p->fp_fn(p->fp_ctx, s1, 1u) : tlx_fp_words(s1, 1u);
       uint64_t nfp = fp == 0 ? 1ULL : fp;
       if (probe_hit(p, mode, nfp)) {
         note_act(p, act);
@@ -758,17 +845,36 @@ fn direct_slab_zero_callbacks_and_fused_rollback() {
         let p = view.raw_parts();
         // SAFETY: `view` borrows the live unspilled `FpSet` for this block.
         let raw = unsafe { RawProbe::from_raw_parts(p.table_ptr, p.n, p.len, p.low_mask, p.q_hi_bits, p.q_hi_mask, p.mode) };
-        let filter = |_w: &[u64]| -> Option<u64> { panic!("direct-slab dedup must not call Rust filter within slab_cap") };
 
         let before = lib.emit_cb_calls();
         let (mut words, mut fps, mut fb) = (Vec::new(), Vec::new(), Vec::new());
-        let dr = lib.next_dedup(&[50], 0, &raw, DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb }, &filter);
+        let dr = lib.next_dedup(&[50], 0, &raw, DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb });
         assert_eq!(dr.rc, OK, "{tier}");
         assert_eq!(dr.states, 49, "{tier}: state 0 filtered, 1..50 kept");
         assert_eq!(dr.trailing_filtered, 0, "{tier}");
         assert_eq!(words, (1..50u64).collect::<Vec<_>>(), "{tier}");
         assert_eq!(fb[0], 1, "{tier}: 1 filtered duplicate before state 1");
         assert_eq!(lib.emit_cb_calls() - before, 0, "{tier}: next_dedup must make 0 emit_cb calls");
+
+        // Direct `fp_fn` hook (`fp(x) = fp_words(&[x ^ salt])`) filters matching
+        // orbit equivalents inline with 0 `emit_cb` calls.
+        unsafe extern "C" fn xor_fp(fp_ctx: *const std::ffi::c_void, state: *const u64, words: u32) -> u64 {
+            // SAFETY: `fp_ctx` points to `&u64` salt and `state` has `words == 1` readable `u64`.
+            let salt = unsafe { *(fp_ctx as *const u64) };
+            let w = unsafe { std::slice::from_raw_parts(state, words as usize) };
+            tlx_native::fp_words(&[w[0] ^ salt])
+        }
+        let salt: u64 = 7;
+        // `7 ^ 7 == 0`, whose fingerprint was inserted above, so state `7` is filtered out.
+        // SAFETY: `salt` outlives `raw_cb` for this call, and `xor_fp` is non-unwinding.
+        let raw_cb = unsafe { raw.with_fp_fn(xor_fp, (&salt as *const u64).cast()) };
+        let (mut cb_words, mut cb_fps, mut cb_fb) = (Vec::new(), Vec::new(), Vec::new());
+        let cdr = lib.next_dedup(&[10], 0, &raw_cb, DedupBuffers { words: &mut cb_words, fps: &mut cb_fps, filtered_before: &mut cb_fb });
+        assert_eq!(cdr.rc, OK, "{tier} fp_fn");
+        assert_eq!(cdr.states, 9, "{tier} fp_fn: state 7 filtered via xor_fp");
+        assert_eq!(cb_words, vec![0, 1, 2, 3, 4, 5, 6, 8, 9], "{tier} fp_fn");
+        assert_eq!(cb_fb[7], 1, "{tier} fp_fn: state 7 filtered before state 8");
+        assert_eq!(lib.emit_cb_calls() - before, 0, "{tier} fp_fn: 0 emit_cb calls");
 
         let (mut words, mut fps, mut fb, mut runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let nr = lib.next_all_dedup_bounded(
@@ -778,7 +884,6 @@ fn direct_slab_zero_callbacks_and_fused_rollback() {
             &raw,
             DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
             &mut runs,
-            &filter,
         );
         assert_eq!(nr.rc, OK, "{tier}");
         assert_eq!(nr.states, 6, "{tier}");
@@ -795,7 +900,6 @@ fn direct_slab_zero_callbacks_and_fused_rollback() {
             &raw,
             DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
             &mut runs,
-            &filter,
         );
         assert_eq!(pr.rc, STOP, "{tier}");
         assert_eq!(pr.paused_action, Some(1), "{tier}");
@@ -816,7 +920,6 @@ fn direct_slab_zero_callbacks_and_fused_rollback() {
                 &raw,
                 DedupBuffers { words: &mut words, fps: &mut fps, filtered_before: &mut fb },
                 &mut runs,
-                &filter,
             );
             assert_eq!(fr.rc, want_rc, "{tier} mode={mode_val}");
             assert_eq!(fr.failed_action, Some(1), "{tier} mode={mode_val}");
