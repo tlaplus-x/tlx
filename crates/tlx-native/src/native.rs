@@ -31,8 +31,9 @@ use crate::callbacks::{
 use crate::mixed::{Arg, MixedCx, RefOps, Regions};
 use crate::probe::{initial_slab_states, truncate_dedup_action_tail, INITIAL_SLAB_STATES};
 pub use crate::probe::{
-    DedupBuffers, DedupFlatResult, DedupNextAllResult, ProbeCtx, RawProbe, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE,
-    COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
+    DedupBuffers, DedupFlatResult, DedupNextAllResult, FpFn, OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp, OrbitWordPerm,
+    ProbeCtx, RawProbe, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, ORBIT_CTX_ALIGN,
+    ORBIT_CTX_SIZE, ORBIT_MAX_WORDS, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
 };
 
 /// Host callbacks (`tlx_host` in tlx_abi.h).
@@ -338,6 +339,17 @@ struct Call {
 #[track_caller]
 fn check_len(s: &[u64], words: usize) {
     assert_eq!(s.len(), words, "state of {} words passed to a native library of {words}-word states", s.len());
+}
+
+/// Panic unless `probe` is active and its optional `OrbitCtx` fits `words`.
+#[inline]
+#[track_caller]
+fn check_probe(probe: &RawProbe<'_>, words: usize) {
+    assert!(probe.ctx.mode != PROBE_NONE, "dedup native call requires an active RawProbe");
+    if let Some(ref orbit) = probe.orbit {
+        assert!(words > 0 && words <= ORBIT_MAX_WORDS, "OrbitCtx requires 1..={ORBIT_MAX_WORDS} state words, got {words}");
+        assert!(orbit.num_perms > 0 && orbit.num_word_groups > 0, "OrbitCtx requires non-empty perms and word groups");
+    }
 }
 
 impl NativeLib {
@@ -706,27 +718,22 @@ impl NativeLib {
     }
 
     /// Run action `action` on state `s` with in-kernel `FpSet` duplicate
-    /// pre-filtering (`probe` for inline C/JIT probing + direct slab writes;
-    /// `filter` for hand-written C or custom fingerprints such as `SmallOrbitTable`).
-    pub fn next_dedup(
-        &self,
-        s: &[u64],
-        action: u32,
-        probe: &RawProbe<'_>,
-        bufs: DedupBuffers<'_>,
-        filter: &dyn Fn(&[u64]) -> Option<u64>,
-    ) -> DedupFlatResult {
+    /// pre-filtering (`probe` for inline C/JIT probing, optional inline C
+    /// `OrbitCtx` canonicalization / direct `fp_fn` hook, and direct slab
+    /// writes).
+    pub fn next_dedup(&self, s: &[u64], action: u32, probe: &RawProbe<'_>, bufs: DedupBuffers<'_>) -> DedupFlatResult {
         check_len(s, self.words);
-        let mut probe_ctx = probe.ctx;
+        check_probe(probe, self.words);
+        let mut probe_ctx = probe.bind_ctx(u64::MAX);
         let mut sink = DedupFlatSink {
             out: bufs.words,
             fps: bufs.fps,
             filtered_before: bufs.filtered_before,
-            filter,
             count: 0,
             next_chunk: initial_slab_states(self.words, None),
         };
-        // SAFETY: `s` has `words` elements; `probe_ctx` lives on this stack frame for the entire call.
+        // SAFETY: `s` has `words` elements; `probe_ctx` lives on this stack
+        // frame and borrows `probe.orbit` (if any) for the entire call.
         let c = unsafe {
             self.call_with_probe(Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| (self.next)(h, cx, s.as_ptr(), action))
         };
@@ -734,10 +741,10 @@ impl NativeLib {
     }
 
     /// Like [`Self::next_all_flat_bounded`], with in-kernel `FpSet` duplicate
-    /// pre-filtering (`probe` for inline C/JIT probing + direct slab writes;
-    /// `filter` for custom fingerprints) and exact rollback of both unseen
-    /// states and filtered counts when a trailing action fails or pauses on
-    /// `word_budget`.
+    /// pre-filtering (`probe` for inline C/JIT probing, optional inline C
+    /// `OrbitCtx` canonicalization / direct `fp_fn` hook, and direct slab
+    /// writes) and exact rollback of both unseen states and filtered counts
+    /// when a trailing action fails or pauses on `word_budget`.
     #[allow(clippy::too_many_arguments)]
     pub fn next_all_dedup_bounded(
         &self,
@@ -747,9 +754,9 @@ impl NativeLib {
         probe: &RawProbe<'_>,
         mut bufs: DedupBuffers<'_>,
         runs: &mut Vec<(u32, usize)>,
-        filter: &dyn Fn(&[u64]) -> Option<u64>,
     ) -> DedupNextAllResult {
         check_len(s, self.words);
+        check_probe(probe, self.words);
         let Some(f) = self.next_all else {
             return DedupNextAllResult {
                 rc: UNSUPPORTED,
@@ -772,7 +779,7 @@ impl NativeLib {
         assert_eq!(start_fps, bufs.filtered_before.len(), "dedup fp/filtered_before buffer length mismatch");
         let budget_states = word_budget.div_ceil(self.words.max(1));
         let mut failed_action = 0u32;
-        let mut probe_ctx = ProbeCtx { budget_cap: budget_states as u64, ..probe.ctx };
+        let mut probe_ctx = probe.bind_ctx(budget_states as u64);
         let mut action_stack = [MaybeUninit::<u32>::uninit(); INITIAL_SLAB_STATES];
         let c = {
             let mut sink = DedupTaggedSink {
@@ -782,13 +789,13 @@ impl NativeLib {
                 runs,
                 base_count,
                 start_runs,
-                filter,
                 count: 0,
                 next_chunk: initial_slab_states(self.words, Some(budget_states)),
                 actions: ActionScratch::new(&mut action_stack),
             };
             // SAFETY: `s` has `words` elements (checked); `failed_action` and
-            // `probe_ctx` live on this stack frame for the duration of the call.
+            // `probe_ctx` (borrowing `probe.orbit`, if any) live on this stack
+            // frame for the duration of the call.
             unsafe {
                 self.call_with_probe(Some(&mut probe_ctx), EmitSink::DedupFlatTagged(&mut sink), |h, cx| {
                     f(h, cx, s.as_ptr(), prio_count, &mut failed_action)
@@ -991,26 +998,19 @@ impl NativeLib {
     }
 
     /// `next_dedup` with host regions.
-    pub fn next_mixed_dedup(
-        &self,
-        m: Mixed<'_>,
-        s: &[u64],
-        action: u32,
-        probe: &RawProbe<'_>,
-        bufs: DedupBuffers<'_>,
-        filter: &dyn Fn(&[u64]) -> Option<u64>,
-    ) -> DedupFlatResult {
+    pub fn next_mixed_dedup(&self, m: Mixed<'_>, s: &[u64], action: u32, probe: &RawProbe<'_>, bufs: DedupBuffers<'_>) -> DedupFlatResult {
         check_len(s, self.words);
-        let mut probe_ctx = probe.ctx;
+        check_probe(probe, self.words);
+        let mut probe_ctx = probe.bind_ctx(u64::MAX);
         let mut sink = DedupFlatSink {
             out: bufs.words,
             fps: bufs.fps,
             filtered_before: bufs.filtered_before,
-            filter,
             count: 0,
             next_chunk: initial_slab_states(self.words, None),
         };
-        // SAFETY: as above; `s` has `words` elements and `probe_ctx` lives on this stack frame.
+        // SAFETY: as above; `s` has `words` elements and `probe_ctx` (borrowing
+        // `probe.orbit`, if any) lives on this stack frame.
         let c = unsafe {
             self.call_mixed_with_probe(m.cx, Some(m.regions), m.level, Some(&mut probe_ctx), EmitSink::DedupFlat(&mut sink), |h, cx| {
                 (self.next)(h, cx, s.as_ptr(), action)

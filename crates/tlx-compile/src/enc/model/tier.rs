@@ -7,18 +7,25 @@
 //! timings. The layout-miss and definition-shape checks live here because
 //! they decide whether a native error widens the layout.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
+use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use tlx_layout::permute::{ByteLutOp, ShiftOp, WideAtomOp, WordPerm};
+use tlx_layout::Layout;
 use tlx_native::mixed::MixedCx;
-use tlx_native::native::{DedupNextAllResult, InvAllResult, Mixed, NativeLib, NextAllResult, RawProbe};
+use tlx_native::native::{
+    DedupNextAllResult, InvAllResult, Mixed, NativeLib, NextAllResult, OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp,
+    OrbitWordPerm, RawProbe, ORBIT_MAX_WORDS,
+};
 use tlx_runtime::fpset::raw_probe as rt_probe;
 use tlx_runtime::fpset::FpProbeView;
 use tlx_runtime::stats::{self, Path};
 use tlx_runtime::{Model, ModelError};
 
-// Pin tlx-runtime FpSet probe schema constants against tlx-native / tlx_abi.h (ARCH-07).
+// Pin tlx-runtime FpSet probe and tlx-layout WordPerm ABI constants/layouts
+// against tlx-native / tlx_abi.h (ARCH-01, ARCH-07).
 const _: () = {
     use tlx_native::native as nat;
     assert!(rt_probe::PROBE_NONE == nat::PROBE_NONE);
@@ -29,7 +36,69 @@ const _: () = {
     assert!(rt_probe::COMPACT_PUBLISHED_BASE == nat::COMPACT_PUBLISHED_BASE);
     assert!(rt_probe::COMPACT_LINE_SIZE == nat::COMPACT_LINE_SIZE);
     assert!(rt_probe::COMPACT_LINE_LO_OFFSET == nat::COMPACT_LINE_LO_OFFSET);
+
+    assert!(ORBIT_MAX_WORDS == 8);
+
+    assert!(size_of::<ShiftOp>() == size_of::<OrbitShiftOp>() && align_of::<ShiftOp>() == align_of::<OrbitShiftOp>());
+    assert!(offset_of!(ShiftOp, src_mask) == offset_of!(OrbitShiftOp, src_mask));
+    assert!(offset_of!(ShiftOp, shift) == offset_of!(OrbitShiftOp, shift));
+
+    assert!(size_of::<ByteLutOp>() == size_of::<OrbitByteLutOp>() && align_of::<ByteLutOp>() == align_of::<OrbitByteLutOp>());
+    assert!(offset_of!(ByteLutOp, lut_idx) == offset_of!(OrbitByteLutOp, lut_idx));
+    assert!(offset_of!(ByteLutOp, src_shift) == offset_of!(OrbitByteLutOp, src_shift));
+    assert!(offset_of!(ByteLutOp, mask) == offset_of!(OrbitByteLutOp, mask));
+    assert!(offset_of!(ByteLutOp, dst_shift) == offset_of!(OrbitByteLutOp, dst_shift));
+
+    assert!(size_of::<WideAtomOp>() == size_of::<OrbitWideAtomOp>() && align_of::<WideAtomOp>() == align_of::<OrbitWideAtomOp>());
+    assert!(offset_of!(WideAtomOp, mask) == offset_of!(OrbitWideAtomOp, mask));
+    assert!(offset_of!(WideAtomOp, data_offset) == offset_of!(OrbitWideAtomOp, data_offset));
+    assert!(offset_of!(WideAtomOp, data_len) == offset_of!(OrbitWideAtomOp, data_len));
+    assert!(offset_of!(WideAtomOp, src_shift) == offset_of!(OrbitWideAtomOp, src_shift));
+    assert!(offset_of!(WideAtomOp, dst_shift) == offset_of!(OrbitWideAtomOp, dst_shift));
+
+    assert!(size_of::<WordPerm>() == size_of::<OrbitWordPerm>() && align_of::<WordPerm>() == align_of::<OrbitWordPerm>());
+    assert!(offset_of!(WordPerm, fixed_mask) == offset_of!(OrbitWordPerm, fixed_mask));
+    assert!(offset_of!(WordPerm, shifts_off) == offset_of!(OrbitWordPerm, shifts_off));
+    assert!(offset_of!(WordPerm, lut8s_off) == offset_of!(OrbitWordPerm, lut8s_off));
+    assert!(offset_of!(WordPerm, wide_off) == offset_of!(OrbitWordPerm, wide_off));
+    assert!(offset_of!(WordPerm, shifts_len) == offset_of!(OrbitWordPerm, shifts_len));
+    assert!(offset_of!(WordPerm, lut8s_len) == offset_of!(OrbitWordPerm, lut8s_len));
+    assert!(offset_of!(WordPerm, wide_len) == offset_of!(OrbitWordPerm, wide_len));
 };
+
+/// Borrowed context for `factor_sym_fp_cb` on the caller's stack for the
+/// duration of a synchronous native dedup call.
+pub(super) struct FactorFpCtx<'a> {
+    pub(super) fsym: &'a FactorSymmetry,
+    pub(super) layout: &'a Layout,
+}
+
+/// Direct non-unwinding `extern "C"` fingerprint hook for `SmallOrbitTable`
+/// (used by Cranelift JIT and by C when `plan_groups` is non-empty or
+/// `words > ORBIT_MAX_WORDS`).
+unsafe extern "C" fn small_orbit_fp_cb(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64 {
+    // SAFETY: `fp_ctx` is the `&SmallOrbitTable` installed by
+    // `raw_probe_small_orbit` for the duration of this synchronous native call;
+    // when `words > 0`, `state` points to `words` initialized `u64`s matching
+    // the model's layout. `SmallOrbitTable::orbit_fp` is pure word arithmetic
+    // and `extern "C"` aborts rather than unwinding across FFI.
+    let tbl = unsafe { &*(fp_ctx as *const SmallOrbitTable) };
+    let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
+    tbl.orbit_fp(s)
+}
+
+/// Direct non-unwinding `extern "C"` fingerprint hook for `FactorSymmetry`
+/// (`|G| > 256` partition-refinement canonicalizer over plain-word states).
+unsafe extern "C" fn factor_sym_fp_cb(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64 {
+    // SAFETY: `fp_ctx` is the `&FactorFpCtx` installed by
+    // `raw_probe_factor_sym` for the duration of this synchronous native call;
+    // when `words > 0`, `state` points to `words` initialized `u64`s matching
+    // `ctx.layout` (`sem == None`). `orbit_fp_factorized` is infallible and
+    // `extern "C"` aborts rather than unwinding across FFI.
+    let ctx = unsafe { &*(fp_ctx as *const FactorFpCtx<'_>) };
+    let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
+    orbit_fp_factorized(ctx.fsym, ctx.layout, s, None)
+}
 
 /// Convert a lifetime-bounded [`FpProbeView`] into a matching C-ABI [`RawProbe`]
 /// whose lifetime is strictly tied to `view`.
@@ -44,6 +113,47 @@ pub(super) fn raw_probe_of<'a>(view: &'a FpProbeView<'_>) -> RawProbe<'a> {
     unsafe { RawProbe::from_raw_parts(p.table_ptr, p.n, p.len, p.low_mask, p.q_hi_bits, p.q_hi_mask, p.mode) }
 }
 
+/// Build a `RawProbe` for `DedupMode::SmallOrbit`, enabling inline C
+/// `tlxc_small_orbit_fp` when `tbl` is pure word-group (`<= ORBIT_MAX_WORDS`)
+/// and attaching `small_orbit_fp_cb` for Cranelift JIT and wide/plan tables.
+#[inline(always)]
+pub(super) fn raw_probe_small_orbit<'a>(view: &'a FpProbeView<'_>, tbl: &'a SmallOrbitTable) -> RawProbe<'a> {
+    let raw = raw_probe_of(view);
+    // SAFETY: `tbl` is borrowed for `'a` (the entire synchronous native call),
+    // and `small_orbit_fp_cb` is thread-safe, non-unwinding `extern "C"`.
+    let raw = unsafe { raw.with_fp_fn(small_orbit_fp_cb, (tbl as *const SmallOrbitTable).cast()) };
+    if let Some(o) = tbl.raw_word_orbit(ORBIT_MAX_WORDS) {
+        let orbit = OrbitCtx {
+            word_offsets: o.word_offsets.as_ptr(),
+            word_perms: o.word_perms.as_ptr().cast(),
+            shifts: o.pool.shifts().as_ptr().cast(),
+            lut8s: o.pool.lut8s().as_ptr().cast(),
+            lut8_data: o.pool.lut8_data().as_ptr(),
+            wide_ops: o.pool.wide_ops().as_ptr().cast(),
+            wide_data: o.pool.wide_data().as_ptr(),
+            num_perms: o.num_perms,
+            num_word_groups: o.word_offsets.len() as u32,
+        };
+        // SAFETY: all slices in `o` borrow `tbl` for `'a`, `const` assertions
+        // above pin `tlx-layout` `WordPerm`/*Op layouts bit-for-bit to
+        // `tlx-native` `Orbit*` ABI types, and `SmallOrbitTable::build` /
+        // `WordPermBuilder` guarantee all offsets, lengths, and shift ranges.
+        unsafe { raw.with_orbit(orbit) }
+    } else {
+        raw
+    }
+}
+
+/// Build a `RawProbe` for `DedupMode::FactorSym` attaching `factor_sym_fp_cb`.
+#[inline(always)]
+pub(super) fn raw_probe_factor_sym<'a>(view: &'a FpProbeView<'_>, ctx: &'a FactorFpCtx<'a>) -> RawProbe<'a> {
+    let raw = raw_probe_of(view);
+    // SAFETY: `ctx` is borrowed for `'a` (the entire synchronous native call),
+    // and `factor_sym_fp_cb` is thread-safe, non-unwinding `extern "C"`.
+    unsafe { raw.with_fp_fn(factor_sym_fp_cb, (ctx as *const FactorFpCtx<'a>).cast()) }
+}
+
+use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable};
 use super::{EState, EncModel, StateBatch, MIXED};
 use crate::cgen::UNSUPPORTED;
 use crate::enc::adapt::{self, Choice, ACTION, STATE_PRED, TRANS_PRED};
@@ -147,21 +257,13 @@ impl EncModel {
     /// `NativeLib::next_dedup` / `next_mixed_dedup` on `s` with read-only
     /// in-kernel `FpSet` duplicate pre-filtering.
     #[inline(always)]
-    pub(super) fn lib_next_dedup(
-        &self,
-        lib: &NativeLib,
-        s: &EState,
-        i: usize,
-        buf: &mut StateBatch,
-        probe: &RawProbe<'_>,
-        filter: &dyn Fn(&[u64]) -> Option<u64>,
-    ) -> c_int {
+    pub(super) fn lib_next_dedup(&self, lib: &NativeLib, s: &EState, i: usize, buf: &mut StateBatch, probe: &RawProbe<'_>) -> c_int {
         debug_assert_eq!(buf.stride(), lib.words());
         buf.extend_from_dedup(|bufs| {
             if lib.n_regions() == 0 {
-                lib.next_dedup(&s.words, i as u32, probe, bufs, filter)
+                lib.next_dedup(&s.words, i as u32, probe, bufs)
             } else {
-                self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed_dedup(m, &s.words, i as u32, probe, bufs, filter))
+                self.mixed(s.level, Some((ACTION, i)), |m| lib.next_mixed_dedup(m, &s.words, i as u32, probe, bufs))
             }
         })
     }
@@ -183,11 +285,10 @@ impl EncModel {
         prio_count: u32,
         buf: &mut StateBatch,
         probe: &RawProbe<'_>,
-        filter: &dyn Fn(&[u64]) -> Option<u64>,
     ) -> DedupNextAllResult {
         debug_assert_eq!(buf.stride(), lib.words());
         buf.extend_from_dedup_tagged(|bufs, runs| {
-            lib.next_all_dedup_bounded(&s.words, prio_count, self.fused_word_budget, probe, bufs, runs, filter)
+            lib.next_all_dedup_bounded(&s.words, prio_count, self.fused_word_budget, probe, bufs, runs)
         })
     }
 

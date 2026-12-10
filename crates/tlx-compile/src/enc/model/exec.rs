@@ -10,14 +10,14 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tlx_eval::model::State as VState;
-use tlx_native::native::{DedupNextAllResult, NativeLib, RawProbe, OK, STOP};
+use tlx_native::native::{DedupNextAllResult, NativeLib, OK, STOP};
 use tlx_runtime::fpset::{FpProbe, FpProbeView};
 use tlx_runtime::stats::{self, Path, C};
 use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 
 use super::fingerprint::Fingerprint;
 use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable, SymmetryEngine};
-use super::tier::raw_probe_of;
+use super::tier::{raw_probe_factor_sym, raw_probe_of, raw_probe_small_orbit, FactorFpCtx};
 use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, StateWords, TransientFallbackScope, MISS_MSG};
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::native::Native;
@@ -29,14 +29,17 @@ use crate::settings::InjectKind;
 #[derive(Clone, Copy)]
 pub(super) enum DedupMode<'a> {
     None,
-    /// Pure `Fingerprint::Words`: inline C `tlxc_fp_words` + `tlx_probe_contains`,
-    /// with Rust `fp_words` + `FpProbeView::contains_fast` fallback for JIT/IR.
+    /// Pure `Fingerprint::Words`: inline C `tlxc_fp_words` / JIT `fp_words_ir`
+    /// + `tlx_probe_contains` + direct `ProbeCtx` slab writes.
     Words,
-    /// Precompiled `SmallOrbitTable` symmetry: Rust `orbit_fp` + `contains_fast`
-    /// inside `emit_cb` before materializing into `StateBatch`.
+    /// Precompiled `SmallOrbitTable` symmetry: inline C `tlxc_small_orbit_fp`
+    /// (for pure word-group tables `<= 8` words) or direct `small_orbit_fp_cb`
+    /// `fp_fn` (for JIT and multi-word `plan_groups` / `> 8`-word tables) +
+    /// inline `tlx_probe_contains` + direct `ProbeCtx` slab writes.
     SmallOrbit(&'a SmallOrbitTable),
-    /// General factorized symmetry (`|G| > 256`, plain words): Rust
-    /// `orbit_fp_factorized` + `contains_fast` inside `emit_cb`.
+    /// General factorized symmetry (`|G| > 256`, plain words): direct
+    /// `factor_sym_fp_cb` `fp_fn` + inline `tlx_probe_contains` + direct
+    /// `ProbeCtx` slab writes.
     FactorSym(&'a FactorSymmetry),
 }
 
@@ -190,12 +193,15 @@ impl EncModel {
         view: &FpProbeView<'_>,
         mode: DedupMode<'_>,
     ) -> std::ffi::c_int {
-        let raw = if matches!(mode, DedupMode::Words) { raw_probe_of(view) } else { RawProbe::disabled() };
-        let filter = |w: &[u64]| {
-            let fp = self.dedup_fp(mode, w);
-            (!view.contains_fast(fp)).then_some(fp)
-        };
-        self.lib_next_dedup(lib, s, i, buf, &raw, &filter)
+        match mode {
+            DedupMode::Words => self.lib_next_dedup(lib, s, i, buf, &raw_probe_of(view)),
+            DedupMode::SmallOrbit(tbl) => self.lib_next_dedup(lib, s, i, buf, &raw_probe_small_orbit(view, tbl)),
+            DedupMode::FactorSym(fsym) => {
+                let ctx = FactorFpCtx { fsym, layout: &self.layout };
+                self.lib_next_dedup(lib, s, i, buf, &raw_probe_factor_sym(view, &ctx))
+            }
+            DedupMode::None => unreachable!("call_next_dedup requires active DedupMode"),
+        }
     }
 
     #[inline(always)]
@@ -208,12 +214,15 @@ impl EncModel {
         view: &FpProbeView<'_>,
         mode: DedupMode<'_>,
     ) -> DedupNextAllResult {
-        let raw = if matches!(mode, DedupMode::Words) { raw_probe_of(view) } else { RawProbe::disabled() };
-        let filter = |w: &[u64]| {
-            let fp = self.dedup_fp(mode, w);
-            (!view.contains_fast(fp)).then_some(fp)
-        };
-        self.lib_next_all_dedup(lib, s, prio, buf, &raw, &filter)
+        match mode {
+            DedupMode::Words => self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_of(view)),
+            DedupMode::SmallOrbit(tbl) => self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_small_orbit(view, tbl)),
+            DedupMode::FactorSym(fsym) => {
+                let ctx = FactorFpCtx { fsym, layout: &self.layout };
+                self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_factor_sym(view, &ctx))
+            }
+            DedupMode::None => unreachable!("call_next_all_dedup requires active DedupMode"),
+        }
     }
 
     /// Run action `i` on `s` natively (if `native`) or as IR into `buf`.

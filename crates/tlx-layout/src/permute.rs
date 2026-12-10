@@ -27,4 +27,4 @@ mod word_perm;
 pub use explicit::*;
 pub use factor::*;
 pub use orbits::AtomOrbits;
-pub use word_perm::{WordPerm, WordPermBuilder, WordPermPool};
+pub use word_perm::{ByteLutOp, ShiftOp, WideAtomOp, WordPerm, WordPermBuilder, WordPermPool};

@@ -31,6 +31,7 @@ mod map_family;
 mod mixed_cgen;
 mod mixed_regions;
 mod operation_matrix;
+mod orbit_prefilter;
 mod ordered_function_sets;
 mod packed_top_level;
 mod raw_state;
@@ -82,6 +83,7 @@ fn all_test_files_registered() {
         "mixed_cgen",
         "mixed_regions",
         "operation_matrix",
+        "orbit_prefilter",
         "ordered_function_sets",
         "packed_top_level",
         "raw_state",

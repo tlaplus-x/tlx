@@ -22,11 +22,24 @@ pub(super) const SMALL_ORBIT_MAX_GROUP_ORDER: usize = 256;
 pub(super) const SMALL_ORBIT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const INLINE_WORDS: usize = 8;
 
+/// Borrowed flat view of a pure word-group [`SmallOrbitTable`] for C-ABI
+/// `tlx_orbit_ctx` construction (`plan_groups.is_empty()` and
+/// `1 <= layout_words <= ORBIT_MAX_WORDS`).
+pub(in crate::enc::model) struct RawWordOrbit<'a> {
+    pub(in crate::enc::model) num_perms: u32,
+    pub(in crate::enc::model) word_offsets: &'a [u32],
+    pub(in crate::enc::model) word_perms: &'a [WordPerm],
+    pub(in crate::enc::model) pool: &'a WordPermPool,
+}
+
 /// Precompiled orbit canonicalizer for small plain-word symmetry groups.
 pub(in crate::enc::model) struct SmallOrbitTable {
     num_perms: usize,
+    layout_words: usize,
     pool: WordPermPool,
-    word_groups: Box<[(usize, Box<[WordPerm]>)]>,
+    word_offsets: Box<[u32]>,
+    /// Flat group-major `[group * num_perms + perm]` word permutation table.
+    word_perms: Box<[WordPerm]>,
     plan_groups: Box<[(usize, usize, Box<[PermPlan]>)]>,
 }
 
@@ -127,13 +140,10 @@ impl SmallOrbitTable {
         if w_meta.is_empty() && p_meta.is_empty() {
             return None;
         }
-        let base_bytes = (size_of::<Self>() - size_of::<WordPermPool>())
-            .saturating_add(
-                w_meta
-                    .len()
-                    .saturating_mul(size_of::<(usize, Box<[WordPerm]>)>().saturating_add(num_perms.saturating_mul(size_of::<WordPerm>()))),
-            )
-            .saturating_add(p_meta.len().saturating_mul(
+        let word_group_bytes =
+            w_meta.len().saturating_mul(size_of::<u32>().saturating_add(num_perms.saturating_mul(size_of::<WordPerm>())));
+        let base_bytes =
+            (size_of::<Self>() - size_of::<WordPermPool>()).saturating_add(word_group_bytes).saturating_add(p_meta.len().saturating_mul(
                 size_of::<(usize, usize, Box<[PermPlan]>)>().saturating_add(num_perms.saturating_mul(size_of::<PermPlan>())),
             ));
         if base_bytes.saturating_add(size_of::<WordPermPool>()) > SMALL_ORBIT_MAX_BYTES {
@@ -141,14 +151,18 @@ impl SmallOrbitTable {
         }
         w_meta.sort_by_key(|&(off, _)| off);
         p_meta.sort_by_key(|&(off, w, _)| (w, off));
-        let mut w_specs: Vec<_> = w_meta.into_iter().map(|(o, g)| (o, g, Vec::with_capacity(num_perms))).collect();
+        let word_offsets: Box<[u32]> = w_meta.iter().map(|&(o, _)| u32::try_from(o).ok()).collect::<Option<Vec<_>>>()?.into();
+        let mut word_perms = vec![WordPerm::IDENTITY; w_meta.len().checked_mul(num_perms)?];
         let mut p_specs: Vec<_> = p_meta.into_iter().map(|(o, w, i)| (o, w, i, Vec::with_capacity(num_perms))).collect();
 
         const ID: PermPlan = PermPlan::Copy(1);
-        let (mut builder, mut plan_bytes) = (WordPermBuilder::default(), base_bytes);
+        let (mut builder, mut plan_bytes, mut perm_idx) = (WordPermBuilder::default(), base_bytes, 0usize);
         let ok = drive(&mut |plan_of| {
-            for (_, g, perms) in &mut w_specs {
-                let wp = match *g {
+            if perm_idx >= num_perms {
+                return false;
+            }
+            for (g, &(_, grp)) in w_meta.iter().enumerate() {
+                let wp = match grp {
                     FieldGroup::Packed { fields, .. } => builder.compile_packed_word(fields, |i| plan_of(i).unwrap_or(&ID)),
                     FieldGroup::Word { index, .. } => plan_of(*index).and_then(|p| builder.compile_plan(p)),
                 };
@@ -156,7 +170,7 @@ impl SmallOrbitTable {
                 if builder.pool_bytes().saturating_add(plan_bytes) > SMALL_ORBIT_MAX_BYTES {
                     return false;
                 }
-                perms.push(wp);
+                word_perms[g * num_perms + perm_idx] = wp;
             }
             for (_, _, index, perms) in &mut p_specs {
                 let Some(p) = plan_of(*index) else { return false };
@@ -166,21 +180,39 @@ impl SmallOrbitTable {
                 }
                 perms.push(p.clone());
             }
+            perm_idx += 1;
             true
         });
-        let table = ok.then(|| Self {
+        let table = (ok && perm_idx == num_perms).then(|| Self {
             num_perms,
+            layout_words: layout.words,
             pool: builder.finish(),
-            word_groups: w_specs.into_iter().map(|(o, _, v)| (o, v.into())).collect(),
+            word_offsets,
+            word_perms: word_perms.into(),
             plan_groups: p_specs.into_iter().map(|(o, w, _, v)| (o, w, v.into())).collect(),
         })?;
         (table.retained_bytes() <= SMALL_ORBIT_MAX_BYTES).then_some(table)
     }
 
+    /// Borrow a flat read-only view for C-ABI `tlx_orbit_ctx` construction
+    /// whenever every active variable lowered to `WordPerm` (`plan_groups` is
+    /// empty) and total state width fits within `max_words` (`<= 8`).
+    #[inline(always)]
+    pub(in crate::enc::model) fn raw_word_orbit(&self, max_words: usize) -> Option<RawWordOrbit<'_>> {
+        if !self.plan_groups.is_empty() || self.word_offsets.is_empty() || self.layout_words == 0 || self.layout_words > max_words {
+            return None;
+        }
+        Some(RawWordOrbit {
+            num_perms: u32::try_from(self.num_perms).ok()?,
+            word_offsets: &self.word_offsets,
+            word_perms: &self.word_perms,
+            pool: &self.pool,
+        })
+    }
+
     /// Exact conservative retained footprint of this table in bytes.
     pub(super) fn retained_bytes(&self) -> usize {
-        let w: usize =
-            self.word_groups.iter().map(|(_, ps)| size_of::<(usize, Box<[WordPerm]>)>() + ps.len() * size_of::<WordPerm>()).sum();
+        let w = self.word_offsets.len() * size_of::<u32>() + self.word_perms.len() * size_of::<WordPerm>();
         let p: usize = self
             .plan_groups
             .iter()
@@ -216,28 +248,33 @@ impl SmallOrbitTable {
     #[inline(always)]
     fn canonicalize(&self, words: &[u64], best: &mut [u64], cand: &mut [u64]) {
         best.copy_from_slice(words);
-        let first_word = self.word_groups.split_first();
-        let (src0, mut best0) = first_word.map_or((0, 0), |(&(off0, _), _)| (words[off0], best[off0]));
-        'perm: for p in 0..self.num_perms {
+        let num_groups = self.word_offsets.len();
+        let num_perms = self.num_perms;
+        let (off0, src0, mut best0) = if num_groups > 0 {
+            let o = self.word_offsets[0] as usize;
+            (o, words[o], best[o])
+        } else {
+            (0, 0, 0)
+        };
+        'perm: for p in 0..num_perms {
             let mut less = false;
-            let rest_words = if let Some((&(off0, ref perms0), rest)) = first_word {
-                let Some(c0) = perms0[p].eval_le(&self.pool, src0, best0) else { continue 'perm };
+            if num_groups > 0 {
+                let Some(c0) = self.word_perms[p].eval_le(&self.pool, src0, best0) else { continue 'perm };
                 less = c0 < best0;
                 cand[off0] = c0;
-                rest
-            } else {
-                &[]
-            };
-            for &(off, ref perms) in rest_words {
-                let c = if !less {
-                    let b = best[off];
-                    let Some(c) = perms[p].eval_le(&self.pool, words[off], b) else { continue 'perm };
-                    less = c < b;
-                    c
-                } else {
-                    perms[p].eval(&self.pool, words[off])
-                };
-                cand[off] = c;
+                for g in 1..num_groups {
+                    let off = self.word_offsets[g] as usize;
+                    let wp = &self.word_perms[g * num_perms + p];
+                    let c = if !less {
+                        let b = best[off];
+                        let Some(c) = wp.eval_le(&self.pool, words[off], b) else { continue 'perm };
+                        less = c < b;
+                        c
+                    } else {
+                        wp.eval(&self.pool, words[off])
+                    };
+                    cand[off] = c;
+                }
             }
             for &(off, w, ref perms) in &self.plan_groups {
                 let end = off + w;
@@ -251,10 +288,13 @@ impl SmallOrbitTable {
                 }
             }
             if less {
-                if let Some((&(off0, _), _)) = first_word {
+                if num_groups > 0 {
                     best0 = cand[off0];
+                    for &off in &self.word_offsets {
+                        let off = off as usize;
+                        best[off] = cand[off];
+                    }
                 }
-                self.word_groups.iter().for_each(|&(off, _)| best[off] = cand[off]);
                 self.plan_groups.iter().for_each(|&(off, w, _)| best[off..off + w].copy_from_slice(&cand[off..off + w]));
             }
         }
@@ -262,6 +302,6 @@ impl SmallOrbitTable {
 
     #[cfg(test)]
     pub(super) fn active_word_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        self.word_groups.iter().map(|&(o, _)| o..o + 1).chain(self.plan_groups.iter().map(|&(o, w, _)| o..o + w)).collect()
+        self.word_offsets.iter().map(|&o| o as usize..o as usize + 1).chain(self.plan_groups.iter().map(|&(o, w, _)| o..o + w)).collect()
     }
 }

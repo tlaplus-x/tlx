@@ -1,16 +1,18 @@
-//! C-ABI descriptor (`ProbeCtx`, `RawProbe`) and pre-filtered / direct-slab
-//! outcomes for in-kernel `FpSet` duplicate pre-filtering and zero-callback
-//! state emission.
+//! C-ABI descriptor (`ProbeCtx`, `OrbitCtx`, `RawProbe`) and pre-filtered /
+//! direct-slab outcomes for in-kernel `FpSet` duplicate pre-filtering,
+//! inline C `SmallOrbitTable` canonicalization, direct `fp_fn` symmetry
+//! hooks, and zero-callback state emission.
 //!
 //! `CallCtx` stores an optional `*mut ProbeCtx` at byte offset `0`
 //! (`tlx_ctx_hdr` in `tlx_abi.h`, `NULL` for `EmitSink::Slice` / `Discard`),
-//! allowing generated C and Cranelift JIT code (`tlx_emit_state`) to hash
-//! states, probe the active `FpSet` table inline, and append emitted states
-//! directly into pre-reserved `Vec` spare capacity without crossing
-//! `host->emit` except on cold slab overflow or custom Rust filters.
+//! allowing generated C and Cranelift JIT code (`tlx_emit_state`) to
+//! canonicalize/hash states, probe the active `FpSet` table inline, and append
+//! emitted states directly into pre-reserved `Vec` spare capacity without
+//! crossing `host->emit` except on cold slab overflow.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
+use std::mem::{align_of, offset_of, size_of};
 
 /// Probe mode constants mirrored in `tlx_abi.h` (`TLXC_PROBE_*`).
 pub const PROBE_NONE: u8 = 0;
@@ -23,6 +25,74 @@ pub const COMPACT_SLOTS_PER_LINE: usize = 10;
 pub const COMPACT_PUBLISHED_BASE: u16 = 4096;
 pub const COMPACT_LINE_SIZE: usize = 64;
 pub const COMPACT_LINE_LO_OFFSET: usize = 24;
+/// Maximum state width (`u64` words) supported by inline C `tlxc_small_orbit_fp`
+/// (`TLXC_ORBIT_MAX_WORDS` in `tlx_abi.h`).
+pub const ORBIT_MAX_WORDS: usize = 8;
+
+/// Direct non-unwinding fingerprint callback (`tlx_fp_fn` in `tlx_abi.h`).
+pub type FpFn = unsafe extern "C" fn(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64;
+
+/// C-ABI mirror of `tlx_layout::permute::ShiftOp` (`tlx_shift_op` in `tlx_abi.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbitShiftOp {
+    pub src_mask: u64,
+    pub shift: i8,
+    pub _pad: [u8; 7],
+}
+
+/// C-ABI mirror of `tlx_layout::permute::ByteLutOp` (`tlx_byte_lut_op` in `tlx_abi.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbitByteLutOp {
+    pub lut_idx: u32,
+    pub src_shift: u8,
+    pub mask: u8,
+    pub dst_shift: u8,
+    pub _pad: u8,
+}
+
+/// C-ABI mirror of `tlx_layout::permute::WideAtomOp` (`tlx_wide_atom_op` in `tlx_abi.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbitWideAtomOp {
+    pub mask: u64,
+    pub data_offset: u32,
+    pub data_len: u32,
+    pub src_shift: u8,
+    pub dst_shift: u8,
+    pub _pad: [u8; 6],
+}
+
+/// C-ABI mirror of `tlx_layout::permute::WordPerm` (`tlx_word_perm` in `tlx_abi.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbitWordPerm {
+    pub fixed_mask: u64,
+    pub shifts_off: u32,
+    pub lut8s_off: u32,
+    pub wide_off: u32,
+    pub shifts_len: u8,
+    pub lut8s_len: u8,
+    pub wide_len: u8,
+    pub _pad: u8,
+}
+
+/// C-ABI descriptor for inline C `SmallOrbitTable` canonicalization
+/// (`tlx_orbit_ctx` in `tlx_abi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OrbitCtx {
+    pub word_offsets: *const u32,
+    pub word_perms: *const OrbitWordPerm,
+    pub shifts: *const OrbitShiftOp,
+    pub lut8s: *const OrbitByteLutOp,
+    pub lut8_data: *const [u8; 256],
+    pub wide_ops: *const OrbitWideAtomOp,
+    pub wide_data: *const u64,
+    pub num_perms: u32,
+    pub num_word_groups: u32,
+}
 
 /// Default initial direct-slab state capacity before the first cold grow
 /// callback (`256` states = `2 KiB` for 1-word states, well under `StateBatch`'s
@@ -71,6 +141,9 @@ pub struct ProbeCtx {
     pub slab_base: u64,
     pub slab_cap: u64,
     pub budget_cap: u64,
+    pub orbit: *const OrbitCtx,
+    pub fp_fn: Option<FpFn>,
+    pub fp_ctx: *const c_void,
     pub q_hi_bits: u32,
     pub last_action: u32,
     pub paused_action: u32,
@@ -101,6 +174,9 @@ impl ProbeCtx {
             slab_base: 0,
             slab_cap: 0,
             budget_cap: u64::MAX,
+            orbit: std::ptr::null(),
+            fp_fn: None,
+            fp_ctx: std::ptr::null(),
             q_hi_bits: 0,
             last_action: u32::MAX,
             paused_action: 0,
@@ -149,24 +225,20 @@ impl ProbeCtx {
     }
 }
 
-/// Lifetime-bounded C-ABI descriptor for read-only in-kernel `FpSet` probing.
+/// Lifetime-bounded C-ABI descriptor for read-only in-kernel `FpSet` probing
+/// (optionally carrying a flat [`OrbitCtx`] for inline C `SmallOrbitTable`
+/// canonicalization and/or a direct non-unwinding [`FpFn`] hook).
 ///
-/// Safe callers can construct only [`RawProbe::disabled`]; enabling an active
-/// table pointer requires [`RawProbe::from_raw_parts`] (`unsafe fn`).
+/// Every `RawProbe` represents an active `Raw64` or `Compact48` table view;
+/// constructing one requires [`RawProbe::from_raw_parts`] (`unsafe fn`).
 #[derive(Clone, Copy)]
 pub struct RawProbe<'a> {
     pub(crate) ctx: ProbeCtx,
+    pub(crate) orbit: Option<OrbitCtx>,
     _life: PhantomData<&'a ()>,
 }
 
 impl<'a> RawProbe<'a> {
-    /// Disabled inline FpSet probe (dedup calls fall back to the Rust `filter`
-    /// callback through `h->emit`).
-    #[inline(always)]
-    pub const fn disabled() -> RawProbe<'static> {
-        RawProbe { ctx: ProbeCtx::disabled(), _life: PhantomData }
-    }
-
     /// Construct an active `RawProbe` for inline C/JIT probing.
     ///
     /// # Safety
@@ -194,7 +266,61 @@ impl<'a> RawProbe<'a> {
         debug_assert!(!table_ptr.is_null());
         debug_assert!(mode == PROBE_RAW64 || mode == PROBE_COMPACT48);
         debug_assert!(n >= 2 && len > n);
-        RawProbe { ctx: ProbeCtx { table_ptr, n, len, low_mask, q_hi_bits, q_hi_mask, mode, ..ProbeCtx::disabled() }, _life: PhantomData }
+        RawProbe {
+            ctx: ProbeCtx { table_ptr, n, len, low_mask, q_hi_bits, q_hi_mask, mode, ..ProbeCtx::disabled() },
+            orbit: None,
+            _life: PhantomData,
+        }
+    }
+
+    /// Attach a direct non-unwinding `extern "C"` fingerprint function for
+    /// in-kernel pre-filtering (used by C when `orbit` is absent and by
+    /// Cranelift JIT whenever installed).
+    ///
+    /// # Safety
+    /// - `fp_ctx` must remain valid and immutable for the entire lifetime `'a`
+    ///   and satisfy `fp_fn`'s expected pointer contract.
+    /// - `fp_fn` must be thread-safe, must never unwind across the `extern "C"`
+    ///   boundary, and must read at most `words` `u64`s from `state` (ignoring
+    ///   `state` when `words == 0`).
+    #[inline(always)]
+    pub unsafe fn with_fp_fn(mut self, fp_fn: FpFn, fp_ctx: *const c_void) -> RawProbe<'a> {
+        self.ctx.fp_fn = Some(fp_fn);
+        self.ctx.fp_ctx = fp_ctx;
+        self
+    }
+
+    /// Attach a flat C-ABI [`OrbitCtx`] for inline C `tlxc_small_orbit_fp`
+    /// canonicalization (`1 <= words <= ORBIT_MAX_WORDS`).
+    ///
+    /// # Safety
+    /// - `orbit.num_perms >= 1` and `1 <= orbit.num_word_groups <= ORBIT_MAX_WORDS`.
+    /// - `orbit.word_offsets` must point to `num_word_groups` readable `u32`s
+    ///   all `< words`, valid for `'a`.
+    /// - `orbit.word_perms` must point to `num_word_groups * num_perms` readable
+    ///   [`OrbitWordPerm`] entries in group-major order valid for `'a`, whose
+    ///   `shifts_*`, `lut8s_*`, and `wide_*` ranges are all in-bounds of
+    ///   `orbit.shifts`, `orbit.lut8s`/`orbit.lut8_data`, and
+    ///   `orbit.wide_ops`/`orbit.wide_data` for `'a`, with every shift in
+    ///   `-63..=63` (`!= 0`), every `src_shift`/`dst_shift < 64`, and every
+    ///   `lut_idx` and `data_offset + data_len` in-bounds.
+    #[inline(always)]
+    pub unsafe fn with_orbit(mut self, orbit: OrbitCtx) -> RawProbe<'a> {
+        debug_assert!(orbit.num_perms >= 1);
+        debug_assert!(orbit.num_word_groups >= 1 && (orbit.num_word_groups as usize) <= ORBIT_MAX_WORDS);
+        self.orbit = Some(orbit);
+        self
+    }
+
+    /// Bind a per-call stack `ProbeCtx` borrowing `self.orbit` (if present) for
+    /// the duration of the synchronous native call.
+    #[inline(always)]
+    pub(crate) fn bind_ctx(&self, budget_cap: u64) -> ProbeCtx {
+        let mut ctx = ProbeCtx { budget_cap, ..self.ctx };
+        if let Some(ref orbit) = self.orbit {
+            ctx.orbit = orbit as *const OrbitCtx;
+        }
+        ctx
     }
 }
 
@@ -226,36 +352,80 @@ pub struct DedupNextAllResult {
 }
 
 /// `sizeof(tlx_probe_ctx)`.
-pub const PROBE_CTX_SIZE: usize = std::mem::size_of::<ProbeCtx>();
+pub const PROBE_CTX_SIZE: usize = size_of::<ProbeCtx>();
 /// `_Alignof(tlx_probe_ctx)`.
-pub const PROBE_CTX_ALIGN: usize = std::mem::align_of::<ProbeCtx>();
+pub const PROBE_CTX_ALIGN: usize = align_of::<ProbeCtx>();
+/// `sizeof(tlx_orbit_ctx)`.
+pub const ORBIT_CTX_SIZE: usize = size_of::<OrbitCtx>();
+/// `_Alignof(tlx_orbit_ctx)`.
+pub const ORBIT_CTX_ALIGN: usize = align_of::<OrbitCtx>();
 
 const _: () = {
-    assert!(PROBE_CTX_SIZE == 152);
+    assert!(size_of::<OrbitShiftOp>() == 16 && align_of::<OrbitShiftOp>() == 8);
+    assert!(offset_of!(OrbitShiftOp, src_mask) == 0);
+    assert!(offset_of!(OrbitShiftOp, shift) == 8);
+
+    assert!(size_of::<OrbitByteLutOp>() == 8 && align_of::<OrbitByteLutOp>() == 4);
+    assert!(offset_of!(OrbitByteLutOp, lut_idx) == 0);
+    assert!(offset_of!(OrbitByteLutOp, src_shift) == 4);
+    assert!(offset_of!(OrbitByteLutOp, mask) == 5);
+    assert!(offset_of!(OrbitByteLutOp, dst_shift) == 6);
+
+    assert!(size_of::<OrbitWideAtomOp>() == 24 && align_of::<OrbitWideAtomOp>() == 8);
+    assert!(offset_of!(OrbitWideAtomOp, mask) == 0);
+    assert!(offset_of!(OrbitWideAtomOp, data_offset) == 8);
+    assert!(offset_of!(OrbitWideAtomOp, data_len) == 12);
+    assert!(offset_of!(OrbitWideAtomOp, src_shift) == 16);
+    assert!(offset_of!(OrbitWideAtomOp, dst_shift) == 17);
+
+    assert!(size_of::<OrbitWordPerm>() == 24 && align_of::<OrbitWordPerm>() == 8);
+    assert!(offset_of!(OrbitWordPerm, fixed_mask) == 0);
+    assert!(offset_of!(OrbitWordPerm, shifts_off) == 8);
+    assert!(offset_of!(OrbitWordPerm, lut8s_off) == 12);
+    assert!(offset_of!(OrbitWordPerm, wide_off) == 16);
+    assert!(offset_of!(OrbitWordPerm, shifts_len) == 20);
+    assert!(offset_of!(OrbitWordPerm, lut8s_len) == 21);
+    assert!(offset_of!(OrbitWordPerm, wide_len) == 22);
+
+    assert!(ORBIT_CTX_SIZE == 64 && ORBIT_CTX_ALIGN == 8);
+    assert!(offset_of!(OrbitCtx, word_offsets) == 0);
+    assert!(offset_of!(OrbitCtx, word_perms) == 8);
+    assert!(offset_of!(OrbitCtx, shifts) == 16);
+    assert!(offset_of!(OrbitCtx, lut8s) == 24);
+    assert!(offset_of!(OrbitCtx, lut8_data) == 32);
+    assert!(offset_of!(OrbitCtx, wide_ops) == 40);
+    assert!(offset_of!(OrbitCtx, wide_data) == 48);
+    assert!(offset_of!(OrbitCtx, num_perms) == 56);
+    assert!(offset_of!(OrbitCtx, num_word_groups) == 60);
+
+    assert!(PROBE_CTX_SIZE == 176);
     assert!(PROBE_CTX_ALIGN == 8);
-    assert!(std::mem::offset_of!(ProbeCtx, table_ptr) == 0);
-    assert!(std::mem::offset_of!(ProbeCtx, n) == 8);
-    assert!(std::mem::offset_of!(ProbeCtx, len) == 16);
-    assert!(std::mem::offset_of!(ProbeCtx, low_mask) == 24);
-    assert!(std::mem::offset_of!(ProbeCtx, saved_pending_filtered) == 32);
-    assert!(std::mem::offset_of!(ProbeCtx, saved_emitted_len) == 40);
-    assert!(std::mem::offset_of!(ProbeCtx, emitted_count) == 48);
-    assert!(std::mem::offset_of!(ProbeCtx, pending_filtered) == 56);
-    assert!(std::mem::offset_of!(ProbeCtx, candidate_fp) == 64);
-    assert!(std::mem::offset_of!(ProbeCtx, out_words) == 72);
-    assert!(std::mem::offset_of!(ProbeCtx, out_fps) == 80);
-    assert!(std::mem::offset_of!(ProbeCtx, out_filtered_before) == 88);
-    assert!(std::mem::offset_of!(ProbeCtx, out_actions) == 96);
-    assert!(std::mem::offset_of!(ProbeCtx, slab_base) == 104);
-    assert!(std::mem::offset_of!(ProbeCtx, slab_cap) == 112);
-    assert!(std::mem::offset_of!(ProbeCtx, budget_cap) == 120);
-    assert!(std::mem::offset_of!(ProbeCtx, q_hi_bits) == 128);
-    assert!(std::mem::offset_of!(ProbeCtx, last_action) == 132);
-    assert!(std::mem::offset_of!(ProbeCtx, paused_action) == 136);
-    assert!(std::mem::offset_of!(ProbeCtx, q_hi_mask) == 140);
-    assert!(std::mem::offset_of!(ProbeCtx, mode) == 142);
-    assert!(std::mem::offset_of!(ProbeCtx, has_candidate_fp) == 143);
-    assert!(std::mem::offset_of!(ProbeCtx, has_paused) == 144);
+    assert!(offset_of!(ProbeCtx, table_ptr) == 0);
+    assert!(offset_of!(ProbeCtx, n) == 8);
+    assert!(offset_of!(ProbeCtx, len) == 16);
+    assert!(offset_of!(ProbeCtx, low_mask) == 24);
+    assert!(offset_of!(ProbeCtx, saved_pending_filtered) == 32);
+    assert!(offset_of!(ProbeCtx, saved_emitted_len) == 40);
+    assert!(offset_of!(ProbeCtx, emitted_count) == 48);
+    assert!(offset_of!(ProbeCtx, pending_filtered) == 56);
+    assert!(offset_of!(ProbeCtx, candidate_fp) == 64);
+    assert!(offset_of!(ProbeCtx, out_words) == 72);
+    assert!(offset_of!(ProbeCtx, out_fps) == 80);
+    assert!(offset_of!(ProbeCtx, out_filtered_before) == 88);
+    assert!(offset_of!(ProbeCtx, out_actions) == 96);
+    assert!(offset_of!(ProbeCtx, slab_base) == 104);
+    assert!(offset_of!(ProbeCtx, slab_cap) == 112);
+    assert!(offset_of!(ProbeCtx, budget_cap) == 120);
+    assert!(offset_of!(ProbeCtx, orbit) == 128);
+    assert!(offset_of!(ProbeCtx, fp_fn) == 136);
+    assert!(offset_of!(ProbeCtx, fp_ctx) == 144);
+    assert!(offset_of!(ProbeCtx, q_hi_bits) == 152);
+    assert!(offset_of!(ProbeCtx, last_action) == 156);
+    assert!(offset_of!(ProbeCtx, paused_action) == 160);
+    assert!(offset_of!(ProbeCtx, q_hi_mask) == 164);
+    assert!(offset_of!(ProbeCtx, mode) == 166);
+    assert!(offset_of!(ProbeCtx, has_candidate_fp) == 167);
+    assert!(offset_of!(ProbeCtx, has_paused) == 168);
 };
 
 /// Discard any partial trailing run and filtered duplicate count belonging to
