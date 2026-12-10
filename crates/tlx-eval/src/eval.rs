@@ -25,6 +25,39 @@ pub use context::{Ctx, DefCache, MemoSource, StateMemo, StateRef};
 
 pub(crate) use crate::env::AT;
 
+thread_local! {
+    /// Active `(interp.uid, DefId)` pairs currently initializing `const_cache`
+    /// on this thread, preventing `OnceLock::get_or_init` re-entrant self-deadlock
+    /// on cyclic 0-ary `RECURSIVE` or indirectly re-entrant constant definitions.
+    static ACTIVE_CONST_DEFS: std::cell::RefCell<Vec<(u64, DefId)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ActiveConstGuard(u64, DefId);
+
+impl ActiveConstGuard {
+    fn try_enter(uid: u64, d: DefId) -> Option<Self> {
+        ACTIVE_CONST_DEFS.with(|active| {
+            let mut active = active.borrow_mut();
+            let key = (uid, d);
+            if active.contains(&key) {
+                return None;
+            }
+            active.push(key);
+            Some(Self(uid, d))
+        })
+    }
+}
+
+impl Drop for ActiveConstGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONST_DEFS.with(|active| {
+            let mut active = active.borrow_mut();
+            let popped = active.pop();
+            debug_assert_eq!(popped, Some((self.0, self.1)));
+        });
+    }
+}
+
 /// TLC passes operator arguments unevaluated (LazyValue). This matters only
 /// when the body can observe the next state (`v'`, `UNCHANGED v`, ENABLED):
 /// arguments of such (action-level) definitions are passed by name, in
@@ -856,6 +889,67 @@ impl Interp {
         self.fn_construct_in(bounds, body, env, cx, |env2| self.eval(body, env2, cx))
     }
 
+    /// Validate binder domains, evaluate arguments, check domain membership,
+    /// and bind the variables of a lazily applied function `(bounds, fenv)` in
+    /// TLC's `Tool.getFcnContext` order:
+    /// 1. Evaluate every `b.set` in `fenv` left-to-right, verifying each is a set.
+    /// 2. Evaluate `args` in caller `env` left-to-right.
+    /// 3. Check domain membership (`ErrorKind::FunctionDomain` on mismatch).
+    /// 4. Bind variables (including tuple-destructuring arity checks).
+    pub(crate) fn check_and_bind_fn_args(
+        self: &Arc<Self>,
+        bounds: &[Bound],
+        args: &[Expr],
+        fenv: &Env,
+        env: &Env,
+        cx: &Ctx,
+    ) -> EResult<Env> {
+        let mut sets = Vec::new();
+        for b in bounds {
+            let s = self.eval(&b.set, fenv, cx)?;
+            if !s.is_set() {
+                return Err(EvalError::at(format!("Attempted to construct a function with non-set domain:\n{s}"), b.set.span));
+            }
+            let n = match &b.vars {
+                BoundVars::Many(ls) => ls.len(),
+                BoundVars::Tuple(_) => 1,
+            };
+            sets.extend(std::iter::repeat_n(s, n));
+        }
+        let arg = self.eval_args(args, env, cx)?;
+        let domain_err = || {
+            EvalError::of_kind(
+                tlx_runtime::ErrorKind::FunctionDomain,
+                format!("Attempted to apply function to argument {arg}, which is not in its domain."),
+            )
+        };
+        if sets.len() == 1 {
+            if !ops::member(&arg, &sets[0])? {
+                return Err(domain_err());
+            }
+            return self.bind_fn_args(bounds, &arg, fenv);
+        }
+        let forced;
+        let tuple_arg = if matches!(arg, Value::LazyFcn(_)) {
+            forced = force_lazy_fcn(arg.clone())?;
+            &forced
+        } else {
+            &arg
+        };
+        let Value::Tuple(parts) = tuple_arg else {
+            return Err(domain_err());
+        };
+        if parts.len() != sets.len() {
+            return Err(domain_err());
+        }
+        for (part, dom) in parts.iter().zip(&sets) {
+            if !ops::member(part, dom)? {
+                return Err(domain_err());
+            }
+        }
+        self.bind_fn_args(bounds, tuple_arg, fenv)
+    }
+
     /// Bind the variables of a function constructor/definition to argument `x`.
     pub(crate) fn bind_fn_args(&self, bounds: &[Bound], x: &Value, env: &Env) -> EResult<Env> {
         // One variable (or one tuple binder): bound to the argument itself.
@@ -864,6 +958,13 @@ impl Interp {
                 return self.bind_bound_vars(&b.vars, x.clone(), env);
             }
         }
+        let expected: usize = bounds
+            .iter()
+            .map(|b| match &b.vars {
+                BoundVars::Many(ls) => ls.len(),
+                BoundVars::Tuple(_) => 1,
+            })
+            .sum();
         let forced;
         let x = if matches!(x, Value::LazyFcn(_)) {
             forced = force_lazy_fcn(x.clone())?;
@@ -872,8 +973,17 @@ impl Interp {
             x
         };
         let Value::Tuple(parts) = x else {
-            return Err(EvalError::new(format!("function argument {x} is not a tuple")));
+            return Err(EvalError::of_kind(
+                tlx_runtime::ErrorKind::FunctionDomain,
+                format!("Attempted to apply function to argument {x}, which is not in its domain."),
+            ));
         };
+        if parts.len() != expected {
+            return Err(EvalError::of_kind(
+                tlx_runtime::ErrorKind::FunctionDomain,
+                format!("Attempted to apply function expecting {expected} arguments to tuple {x} of length {}.", parts.len()),
+            ));
+        }
         if bounds.iter().all(|b| matches!(b.vars, BoundVars::Many(_))) {
             let ls = bounds.iter().flat_map(|b| match &b.vars {
                 BoundVars::Many(ls) => &ls[..],
@@ -1226,11 +1336,23 @@ impl Interp {
     /// result and are used when they can be computed; when that fails, the
     /// body is evaluated lazily (not cached), as TLC would.
     fn call_def_keep_lazy(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
+        // Recursive 0-ary operators (`RECURSIVE F; F == ...`, `DefKind::Op`)
+        // cannot be speculatively forced under `KeepLazy` without risking
+        // exponential re-entry on depth errors. Recursive function definitions
+        // (`DefKind::Fn`, `is_recursive_fn`) construct a `LazyFcn` immediately
+        // without evaluating their body and MUST stay cached so recursive
+        // calls share the single `RecursiveFcn` memo table.
+        let recursive_op = self.is_recursive(d) && !self.is_recursive_fn(d);
         if self.def_const[d.idx()] {
-            return match self.call_def_cached(d, env, &cx.lazy(false), span) {
-                Ok(v) => Ok(v),
-                Err(_) => self.def_body(d, &Env::default(), &Ctx::NONE.lazy(true), span),
-            };
+            if let Some(Ok(v)) = self.const_cache[d.idx()].get() {
+                return Ok(v.clone());
+            }
+            if !recursive_op {
+                if let Ok(v) = self.call_def_cached(d, env, &cx.lazy(false), span) {
+                    return Ok(v);
+                }
+            }
+            return self.def_body(d, &Env::default(), &Ctx::NONE.lazy(true), span);
         }
         let memo = cx.cache.and_then(|c| c.memo(cx)).is_some() && self.def_state_cacheable[d.idx()];
         let let_cache = self.let_cacheable[d.idx()]
@@ -1247,12 +1369,32 @@ impl Interp {
         self.def_body(d, &self.def_env(d, env), cx, span)
     }
 
+    /// Evaluate and cache a 0-ary constant-level definition without risking a
+    /// same-thread re-entrant `OnceLock::get_or_init` deadlock on cyclic
+    /// `RECURSIVE` or indirectly re-entrant constant definitions.
+    fn eval_const_def(self: &Arc<Self>, d: DefId, span: Span) -> EResult<Value> {
+        if let Some(res) = self.const_cache[d.idx()].get() {
+            return res.clone();
+        }
+        if self.is_recursive(d) && !self.is_recursive_fn(d) {
+            let _depth = crate::depth::Guard::enter(span)?;
+            let res = self.def_body(d, &Env::default(), &Ctx::NONE, span);
+            if !matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                let _ = self.const_cache[d.idx()].set(res.clone());
+            }
+            return res;
+        }
+        let Some(_active) = ActiveConstGuard::try_enter(self.uid, d) else {
+            let _depth = crate::depth::Guard::enter(span)?;
+            return self.def_body(d, &Env::default(), &Ctx::NONE, span);
+        };
+        self.const_cache[d.idx()].get_or_init(|| self.def_body(d, &Env::default(), &Ctx::NONE, span)).clone()
+    }
+
     /// `call_def` of a non-builtin definition without overrides.
     pub(crate) fn call_def_cached(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         if self.def_const[d.idx()] {
-            return local::get(self.uid, Slot::Def(d.idx()), || {
-                self.const_cache[d.idx()].get_or_init(|| self.def_body(d, &Env::default(), &Ctx::NONE, span)).clone()
-            });
+            return local::get(self.uid, Slot::Def(d.idx()), || self.eval_const_def(d, span));
         }
         let state_level = self.def_state_cacheable[d.idx()];
         if state_level {

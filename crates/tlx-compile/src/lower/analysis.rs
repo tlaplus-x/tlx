@@ -134,10 +134,17 @@ impl Lowerer<'_> {
     /// application lazily (a constructor, or a definition whose value is
     /// not precomputed as a finite function).
     pub(super) fn lambda_of(&self, f: &hir::Expr, env: &LEnv) -> Option<(Vec<hir::Bound>, hir::Expr, LEnv)> {
+        self.lambda_of_at(f, env, 0)
+    }
+
+    fn lambda_of_at(&self, f: &hir::Expr, env: &LEnv, depth: usize) -> Option<(Vec<hir::Bound>, hir::Expr, LEnv)> {
+        if depth >= MAX_STMT_ANALYSIS_DEPTH {
+            return None;
+        }
         match &*f.kind {
             H::FnConstruct { bounds, body } => Some((bounds.clone(), body.clone(), env.clone())),
             H::Local(l) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Thunk(te, tenv)) => self.lambda_of(&te, &tenv),
+                Some(LBind::Thunk(te, tenv)) => self.lambda_of_at(&te, &tenv, depth + 1),
                 _ => None,
             },
             H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
@@ -155,7 +162,7 @@ impl Lowerer<'_> {
                 let base = self.def_env(d, env);
                 match &def.kind {
                     DefKind::Fn { bounds, body } => Some((bounds.clone(), body.clone(), base)),
-                    DefKind::Op(body) => self.lambda_of(body, &base),
+                    DefKind::Op(body) => self.lambda_of_at(body, &base, depth + 1),
                     DefKind::Pending => None,
                 }
             }

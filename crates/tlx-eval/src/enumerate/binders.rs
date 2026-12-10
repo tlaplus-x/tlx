@@ -353,8 +353,8 @@ impl<'a> Enumerator<'a> {
         self.go(body, &env2, k)
     }
 
-    /// `f[a]` for a lazily represented `f`: expand its body with its
-    /// arguments bound.
+    /// `f[a]` for a lazily represented `f`: validate domains, evaluate args,
+    /// check domain membership and tuple-destructuring arity, and expand `body`.
     pub(super) fn fn_app(&mut self, func: &Expr, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
         let ip: &'a Arc<Interp> = self.ip;
         // TLC expands the body of a lazily represented function
@@ -363,8 +363,8 @@ impl<'a> Enumerator<'a> {
         let Some((bounds, body, fenv)) = self.lambda_of(func, env) else {
             return self.test(e, env, k);
         };
-        let arg = ip.eval_args(args, env, &self.cx())?;
-        let env2 = ip.bind_fn_args(&bounds, &arg, &fenv)?;
+        let _depth = crate::depth::Guard::enter(e.span)?;
+        let env2 = ip.check_and_bind_fn_args(&bounds, args, &fenv, env, &self.cx())?;
         self.go(&body, &env2, k)
     }
 }

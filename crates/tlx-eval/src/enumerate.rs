@@ -350,12 +350,19 @@ impl<'a> Enumerator<'a> {
     /// The (bounds, body, environment) of a lazily represented function denoted
     /// syntactically by `f` (through 0-ary definitions and call-by-name params).
     fn lambda_of(&self, f: &Expr, env: &Env) -> Option<(Vec<Bound>, Expr, Env)> {
+        self.lambda_of_at(f, env, 0)
+    }
+
+    fn lambda_of_at(&self, f: &Expr, env: &Env, depth: usize) -> Option<(Vec<Bound>, Expr, Env)> {
+        if depth >= 16 {
+            return None;
+        }
         match &*f.kind {
             ExprKind::FnConstruct { bounds, body } => Some((bounds.clone(), body.clone(), env.clone())),
             ExprKind::Local(l) => match env.lookup(*l) {
                 Some(b) if b.by_name(&self.ip.prog).is_some() => {
                     let (e, env) = b.by_name(&self.ip.prog).unwrap();
-                    self.lambda_of(e, env)
+                    self.lambda_of_at(e, env, depth + 1)
                 }
                 _ => None,
             },
@@ -380,7 +387,7 @@ impl<'a> Enumerator<'a> {
                 let base = ip.def_env(d, env);
                 match &def.kind {
                     DefKind::Fn { bounds, body } => Some((bounds.clone(), body.clone(), base)),
-                    DefKind::Op(body) => self.lambda_of(body, &base),
+                    DefKind::Op(body) => self.lambda_of_at(body, &base, depth + 1),
                     DefKind::Pending => None,
                 }
             }
