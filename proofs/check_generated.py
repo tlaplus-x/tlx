@@ -45,6 +45,7 @@ SUPPORTED_NAMESPACES = (
 # certificate namespace when check_generated.py is invoked without explicit files.
 DEFAULT_CASES = (
     ("GeneratedErasure", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedErasure", "check", "proofs/symmetry/ErasedRecordFields.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedHistory", "check", "proofs/history/Feedback.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     (
         "GeneratedOrdered",
@@ -101,6 +102,7 @@ DEFAULT_CASES = (
         (0,),
     ),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedMultiKey.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedRecordFieldsSym.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
@@ -523,6 +525,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         raise RuntimeError(f"{path}: mismatched defSubstDeclared/defSubstAppliedCanonical declarations")
 
     theorems = THEOREMS | ({"runtime_key_equivalent"} if namespace in {"GeneratedOrdered", "GeneratedNested", "GeneratedLive"} else set())
+    if namespace == "GeneratedErasure":
+        theorems |= {"project_equivariant", "reduced_automorphism_of_concrete"}
     if namespace in {
         "GeneratedSymmetry", "GeneratedErasedSymmetry", "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",

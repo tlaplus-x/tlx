@@ -50,6 +50,7 @@ enum NormMode {
     Standard,
     Equiv,
     Choose,
+    Erasure,
 }
 
 #[derive(Clone)]
@@ -81,6 +82,11 @@ pub struct SymNormalizer<'a> {
     pub(in crate::optimize::phase) rec_ops: HashMap<DefId, RecOpKind>,
     /// Validated 0-ary `Int`-scalarset source definitions rewritten to `CfgLiteral` sets.
     int_def_lits: HashMap<DefId, Arc<CfgValue>>,
+    /// Cached recursion check for `NormMode::Erasure`.
+    recursive_cache: HashMap<DefId, bool>,
+    /// Transitive state-variable reads of opaque recursive definitions kept unexpanded
+    /// in `NormMode::Erasure` (shared with `normalize::opaque_recursive_def_vars`).
+    opaque_vars_cache: HashMap<DefId, Option<BTreeSet<VarId>>>,
 }
 
 impl<'a> SymNormalizer<'a> {
@@ -105,8 +111,36 @@ impl<'a> SymNormalizer<'a> {
         Self::with_mode(program, Some(cfg), NormMode::Choose)
     }
 
+    /// Create a normalizer for `ErasureRule`: supports higher-order lambdas,
+    /// keeps pure lexically closed `RECURSIVE` helpers opaque while recording
+    /// their transitive state reads in [`Self::opaque_vars_cache`], substitutes
+    /// `@` sequentially in `EXCEPT`, and allows `Effect::Output` (`Print`/`PrintT`)
+    /// in retained action/observation formulas.
+    pub(in crate::optimize::phase) fn for_erasure_with_config(program: &'a Program, cfg: &'a Config) -> Self {
+        Self::with_mode(program, Some(cfg), NormMode::Erasure)
+    }
+
+    pub(in crate::optimize::phase) fn opaque_vars_cache(&self) -> &HashMap<DefId, Option<BTreeSet<VarId>>> {
+        &self.opaque_vars_cache
+    }
+
+    fn is_recursive_def(&mut self, id: DefId) -> bool {
+        *self.recursive_cache.entry(id).or_insert_with(|| super::def_is_recursive(self.program, id))
+    }
+
+    fn effect_allowed(&self, effect: Effect) -> bool {
+        match self.mode {
+            NormMode::Erasure => matches!(effect, Effect::Pure | Effect::Output),
+            _ => effect == Effect::Pure,
+        }
+    }
+
     fn with_mode(program: &'a Program, cfg: Option<&'a Config>, mode: NormMode) -> Self {
-        let remaining = if mode == NormMode::Equiv { 150_000 } else { 100_000 };
+        let remaining = match mode {
+            NormMode::Erasure => 400_000,
+            NormMode::Equiv => 150_000,
+            NormMode::Standard | NormMode::Choose => 100_000,
+        };
         Self {
             program,
             mode,
@@ -122,6 +156,8 @@ impl<'a> SymNormalizer<'a> {
             fold_vars: HashMap::new(),
             rec_ops: HashMap::new(),
             int_def_lits: HashMap::new(),
+            recursive_cache: HashMap::new(),
+            opaque_vars_cache: HashMap::new(),
         }
     }
 
@@ -428,7 +464,7 @@ impl<'a> SymNormalizer<'a> {
                 ExprKind::Const(*c)
             }
             ExprKind::InstVar { subst, .. } => {
-                if self.mode != NormMode::Standard || self.in_enabled {
+                if !matches!(self.mode, NormMode::Standard | NormMode::Erasure) || self.in_enabled {
                     return None;
                 }
                 return self.expand(subst, env, op_env, cur_except, lex_at, depth + 1).map(block_non_target);
@@ -472,7 +508,7 @@ impl<'a> SymNormalizer<'a> {
                 self.overrides.record_def_override(lhs, target, &expanded, &result)?;
                 return Some(result);
             }
-            ExprKind::Builtin { op, args } if self.mode == NormMode::Equiv => {
+            ExprKind::Builtin { op, args } if matches!(self.mode, NormMode::Equiv | NormMode::Erasure) => {
                 return self.apply_builtin(*op, args, env, op_env, cur_except, lex_at, e.span, depth);
             }
             ExprKind::Builtin { op: B::Enabled, args } => {
@@ -553,7 +589,7 @@ impl<'a> SymNormalizer<'a> {
                 ExprKind::Case { arms: expanded_arms, other: None }
             }
             ExprKind::FnApp { func, args } => {
-                if matches!(self.mode, NormMode::Choose | NormMode::Equiv) {
+                if matches!(self.mode, NormMode::Choose | NormMode::Equiv | NormMode::Erasure) {
                     if let [target_raw] = args.as_slice() {
                         if let ExprKind::Apply { op: OpRef::Def(sum_id), args: fargs } = &*func.kind {
                             if fargs.is_empty() {
@@ -597,7 +633,7 @@ impl<'a> SymNormalizer<'a> {
                 (*out.kind).clone()
             }
         };
-        if matches!(&kind, ExprKind::Builtin { op, .. } if op.metadata().effect != Effect::Pure) {
+        if matches!(&kind, ExprKind::Builtin { op, .. } if !self.effect_allowed(op.metadata().effect)) {
             return None;
         }
         Some(Expr::new(kind, e.span))
@@ -615,7 +651,7 @@ impl<'a> SymNormalizer<'a> {
         span: Span,
         depth: usize,
     ) -> Option<Expr> {
-        let base = self.expand(base, env, op_env, cur_except, lex_at, depth + 1)?;
+        let mut cur_base = self.expand(base, env, op_env, cur_except, lex_at, depth + 1)?;
         if self.mode == NormMode::Equiv {
             let mut out_updates = Vec::with_capacity(updates.len());
             for (path, rhs) in updates {
@@ -637,12 +673,24 @@ impl<'a> SymNormalizer<'a> {
                 let rhs = self.expand(rhs, env, op_env, eid, eid, depth + 1)?;
                 out_updates.push((out_path, rhs));
             }
-            return Some(Expr::new(ExprKind::Except { base, updates: out_updates }, span));
+            return Some(Expr::new(ExprKind::Except { base: cur_base, updates: out_updates }, span));
         }
 
+        let build_old = |from: &Expr, ks: &[ExceptKey]| -> Expr {
+            let mut old = from.clone();
+            for key in ks {
+                old = Expr::new(
+                    match key {
+                        ExceptKey::Field(field) => ExprKind::Field { record: old, field: field.clone() },
+                        ExceptKey::Index(args) => ExprKind::FnApp { func: old, args: args.clone() },
+                    },
+                    span,
+                );
+            }
+            old
+        };
         let mut expanded: Vec<(Vec<ExceptKey>, Expr)> = Vec::new();
         for (path, rhs) in updates {
-            let mut old = base.clone();
             let mut keys = Vec::with_capacity(path.len());
             for key in path {
                 let key = match key {
@@ -656,23 +704,27 @@ impl<'a> SymNormalizer<'a> {
                         ExceptKey::Index(ex)
                     }
                 };
-                old = Expr::new(
-                    match &key {
-                        ExceptKey::Field(field) => ExprKind::Field { record: old, field: field.clone() },
-                        ExceptKey::Index(args) => ExprKind::FnApp { func: old, args: args.clone() },
-                    },
-                    span,
-                );
                 keys.push(key);
             }
+            let old = build_old(&cur_base, &keys);
             let at_idx = self.at_stack.len();
             self.at_stack.push((old.clone(), false));
             let rhs_res = self.expand(rhs, env, op_env, cur_except, Some(at_idx), depth + 1);
             let (_, at_used) = self.at_stack.pop().unwrap();
-            let rhs = rhs_res?;
-            if at_used && expanded.iter().any(|(prior, _)| !paths_disjoint(prior, &keys)) {
-                return None;
-            }
+            let rhs = if at_used && expanded.iter().any(|(prior, _)| !paths_disjoint(prior, &keys)) {
+                if self.mode != NormMode::Erasure {
+                    return None;
+                }
+                cur_base = Expr::new(ExprKind::Except { base: cur_base, updates: std::mem::take(&mut expanded) }, span);
+                let seq_old = build_old(&cur_base, &keys);
+                let seq_idx = self.at_stack.len();
+                self.at_stack.push((seq_old, false));
+                let seq_rhs = self.expand(rhs, env, op_env, cur_except, Some(seq_idx), depth + 1);
+                self.at_stack.pop().unwrap();
+                seq_rhs?
+            } else {
+                rhs_res?
+            };
             if self.mode == NormMode::Standard {
                 if let ExprKind::Except { base: inner_base, updates: inner_updates } = &*rhs.kind {
                     if !inner_updates.is_empty()
@@ -691,7 +743,7 @@ impl<'a> SymNormalizer<'a> {
             }
             expanded.push((keys, rhs));
         }
-        Some(Expr::new(ExprKind::Except { base, updates: expanded }, span))
+        Some(Expr::new(ExprKind::Except { base: cur_base, updates: expanded }, span))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -749,10 +801,10 @@ impl<'a> SymNormalizer<'a> {
         span: Span,
         depth: usize,
     ) -> Option<Expr> {
-        if op.metadata().effect != Effect::Pure {
+        if !self.effect_allowed(op.metadata().effect) {
             return None;
         }
-        if self.mode == NormMode::Equiv {
+        if matches!(self.mode, NormMode::Equiv | NormMode::Erasure) {
             match (op, args) {
                 (B::SelectSeq, [seq, pred]) => {
                     let seq = self.expand(seq, env, op_env, cur_except, lex_at, depth + 1)?;
@@ -900,7 +952,7 @@ impl<'a> SymNormalizer<'a> {
             self.overrides.record_def_override(id, target, &expanded_args, &result)?;
             return Some(result);
         }
-        if matches!(self.mode, NormMode::Choose | NormMode::Equiv) && args.is_empty() {
+        if matches!(self.mode, NormMode::Choose | NormMode::Equiv | NormMode::Erasure) && args.is_empty() {
             if let Some(val) = self.let_vals.get(&id) {
                 return Some(val.clone());
             }
@@ -917,13 +969,12 @@ impl<'a> SymNormalizer<'a> {
             }
             return self.apply_builtin(op, args, env, op_env, cur_except, lex_at, span, depth);
         }
-        if self.stack.contains(&id) || d.params.len() != args.len() {
-            return None;
-        }
-        if self.program.is_strict_call_def(id) && !super::normalize::strict_call_preserves_args(self.program, d) {
-            return None;
-        }
-        if matches!(self.mode, NormMode::Choose | NormMode::Equiv) && !args.is_empty() {
+        if matches!(self.mode, NormMode::Choose | NormMode::Equiv | NormMode::Erasure)
+            && !args.is_empty()
+            && !self.stack.contains(&id)
+            && d.params.len() == args.len()
+            && (!self.program.is_strict_call_def(id) || super::normalize::strict_call_preserves_args(self.program, d))
+        {
             let sum_only = self.mode == NormMode::Choose;
             if let DefKind::Op(body) = &d.kind {
                 for (k, &s_local) in d.params.iter().enumerate() {
@@ -948,6 +999,22 @@ impl<'a> SymNormalizer<'a> {
                     }
                 }
             }
+        }
+        if self.mode == NormMode::Erasure && self.is_recursive_def(id) {
+            if d.params.len() != args.len() || d.params.iter().any(|p| self.program.locals[p.idx()].arity != 0) {
+                return None;
+            }
+            let cfg = self.overrides.cfg()?;
+            super::normalize::opaque_recursive_def_vars(self.program, cfg, id, &mut self.opaque_vars_cache)?;
+            let expanded_args =
+                args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>()?;
+            return Some(Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: expanded_args }, span));
+        }
+        if self.stack.contains(&id) || d.params.len() != args.len() {
+            return None;
+        }
+        if self.program.is_strict_call_def(id) && !super::normalize::strict_call_preserves_args(self.program, d) {
+            return None;
         }
         let mut scope = env.clone();
         let mut op_scope = op_env.clone();

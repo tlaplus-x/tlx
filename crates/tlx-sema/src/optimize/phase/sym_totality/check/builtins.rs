@@ -337,6 +337,11 @@ impl<'a> TotalityChecker<'a> {
             (B::ColonGt, [k, v]) => {
                 let ks = self.check_expr(k, allow_prime, in_prime, env, steps)?;
                 let vs = self.check_expr(v, allow_prime, in_prime, env, steps)?;
+                if let ExprKind::Str(s) = &*k.kind {
+                    if !self.all_keys.contains_str(s) {
+                        return Some(Shape::Record(std::collections::BTreeMap::from([(s.clone(), vs)])));
+                    }
+                }
                 let exact_dom = match &*k.kind {
                     ExprKind::Num(_) => true,
                     ExprKind::Str(s) => !self.all_keys.contains_str(s),
@@ -350,6 +355,15 @@ impl<'a> TotalityChecker<'a> {
                 }
                 let sa = self.check_expr(a, allow_prime, in_prime, env, steps)?;
                 let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
+                if let (Shape::Record(ma), Shape::Record(mb)) = (&sa, &sb) {
+                    if ma.len() + mb.len() <= 64 {
+                        let mut merged = mb.clone();
+                        for (k, v) in ma {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                        return Some(Shape::Record(merged));
+                    }
+                }
                 let (da, ra, ca) = fn_dom_range(&sa)?;
                 let (db, rb, cb) = fn_dom_range(&sb)?;
                 if !shapes_comparable(&da, &db)

@@ -189,6 +189,7 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
 
     let unprojected =
         (proj_mode.is_some() && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
+    let declared_unprojected = (proj_mode.is_some() && model.ip.cfg.symmetry.is_some()).then(|| model.clone());
     let mut projection = proj_mode
         .and_then(|mode| model.project_state_with_sym_keys(&sym_keys, mode))
         .map(|(rule, omitted)| ProjectionApplied { rule, omitted });
@@ -204,6 +205,31 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
                 return Err(Box::new(CrossCheckFailure::from_witness(w, report)));
             }
         };
+
+    // When `unobserved-state-projection` composed with an uncertified declared
+    // `.cfg` `SYMMETRY` (`applied.is_none()`), run a bounded `symcheck` sanity
+    // probe if no `declared_broken` choice blocked static checking: revert to
+    // the verbatim declared search if the user's `SYMMETRY` is violated.
+    if applied.is_none() && projection.is_some() && model.ip.cfg.symmetry.is_some() {
+        let should_probe = an.declared_broken.as_deref().is_none_or(|why| !why.contains("CHOOSE"));
+        if should_probe {
+            let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
+            let t0 = Instant::now();
+            let check = symcheck::check(model, &bounds);
+            report.phases.push(("declared symmetry projection probe", t0.elapsed()));
+            let broken = match check {
+                Ok(r) => r.witness.map(|w| format!("{} ({})", w.part, w.permutation)),
+                Err(e) => Some(e.message),
+            };
+            if let Some(why) = broken {
+                if let Some(orig) = declared_unprojected {
+                    *model = orig;
+                }
+                projection = None;
+                apply_notes.push(format!("unobserved-state-projection: not composed with declared SYMMETRY ({why})"));
+            }
+        }
+    }
 
     if applied.is_none() && projection.is_some() {
         if let Some(sym_model) = unprojected {

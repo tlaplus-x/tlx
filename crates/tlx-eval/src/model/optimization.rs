@@ -2,6 +2,7 @@
 
 mod confluence;
 mod const_oracle;
+mod erasure_sym;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
@@ -412,13 +413,14 @@ impl InterpModel {
         mode: ProjectionMode,
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
+        if !self.group.is_empty() || cfg.symmetry.is_some() {
+            return self.project_unobserved_with_declared_symmetry(sym_keys);
+        }
         if !self.live.is_empty()
             || self.has_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
-            || !self.group.is_empty()
-            || cfg.symmetry.is_some()
             || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
         {
             return None;
@@ -430,7 +432,10 @@ impl InterpModel {
                 let spec = self.check_spec(&init_props);
                 use tlx_sema::optimize as opt;
                 let candidates = std::iter::once_with(|| {
-                    ("unobserved-state-projection", opt::unobserved_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    (
+                        "unobserved-state-projection",
+                        opt::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys),
+                    )
                 })
                 .chain(std::iter::once_with(|| {
                     (
@@ -846,7 +851,10 @@ impl InterpModel {
     /// one of those factors appears verbatim in `combined`, so the certificate
     /// covers the group actually installed. This does not install it.
     pub fn augmented_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        if self.state_projection || (self.has_view() && !self.view_retains_all()) || self.ip.cfg.symmetry.is_none() {
+        if self.state_projection {
+            return self.augmented_erasure_symmetry_certificate(combined);
+        }
+        if (self.has_view() && !self.view_retains_all()) || self.ip.cfg.symmetry.is_none() {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =

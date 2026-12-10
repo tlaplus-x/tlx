@@ -710,8 +710,8 @@ impl InterpModel {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
-        if self.state_projection || (self.has_view() && !self.view_retains_all()) {
-            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or state projection"));
+        if (self.state_projection && !self.live.is_empty()) || (self.has_view() && !self.state_projection && !self.view_retains_all()) {
+            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or liveness projection"));
         }
         self.live.action_masks = None;
         self.live.next_steps.clear();
@@ -721,6 +721,9 @@ impl InterpModel {
             Arc::new(Claim { plain, tau_count: 0, gens, var_layouts: None, every, seen: Default::default() })
         });
         self.group = symmetry::Group::from_factor_sets(factors)?;
+        if self.state_projection {
+            self.install_view_projection();
+        }
         self.symmetry_cert_kind = None;
         self.record_symmetry_certificate(certificate);
         self.claim = claim;
@@ -790,6 +793,9 @@ impl InterpModel {
             return true;
         }
         if !self.live.is_empty() && !self.has_certified_temporal_symmetry() {
+            return true;
+        }
+        if !self.group.is_empty() && self.symmetry_cert_kind.is_none() {
             return true;
         }
         if self.has_view() {

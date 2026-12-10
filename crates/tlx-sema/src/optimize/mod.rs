@@ -29,10 +29,11 @@ pub use phase::{
     temporal_symmetry_certificate_with_spec, temporal_symmetry_certificate_with_typed_groups,
     temporal_symmetry_certificate_with_typed_groups_and_layout, temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     threshold_counter_projection, threshold_counter_projection_with_spec, unobserved_projection, unobserved_projection_with_spec,
-    unwrap_tlc_eval, AcOpKind, CertifiedSymmetry, CheckSpec, ConfluenceActionInput, ConfluencePlan, ConstOracle, ExtremaKind,
-    FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PosStep, RawConst, RecFoldStep, ScalarsetLayout,
-    SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS,
-    AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    unobserved_projection_with_spec_avoiding, unwrap_tlc_eval, AcOpKind, CertifiedSymmetry, CheckSpec, ConfluenceActionInput,
+    ConfluencePlan, ConstOracle, ExtremaKind, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PosStep,
+    RawConst, RecFoldStep, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec,
+    AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD, SUBGROUP_MAX_ORDER,
+    SUBGROUP_MAX_UNIVERSE,
 };
 pub use projection::unobserved_variables;
 mod certify;

@@ -33,6 +33,8 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
             "parametric threshold-counter/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
             "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasure")) {
+            "parametric unobserved-state rule-IR certificate composed with declared cfg SYMMETRY; declared SYMMETRY, lowering and runtime remain trusted"
         } else {
             "parametric erasure/keyed-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         }

@@ -8,6 +8,7 @@ mod constrained_certificates;
 mod def_scoped_int_symmetry;
 mod equiv_symmetry;
 mod erased_symmetry;
+mod erasure_record_fields;
 mod keyed_fd_choose_symmetry;
 mod keyed_symmetry;
 mod live_versions;
@@ -33,6 +34,7 @@ fn all_test_files_registered() {
         "def_scoped_int_symmetry",
         "equiv_symmetry",
         "erased_symmetry",
+        "erasure_record_fields",
         "integration",
         "keyed_fd_choose_symmetry",
         "keyed_symmetry",

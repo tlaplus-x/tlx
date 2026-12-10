@@ -259,7 +259,7 @@ impl SymNormalizer<'_> {
         span: Span,
         depth: usize,
     ) -> Option<Expr> {
-        let base = if self.mode == NormMode::Equiv {
+        let base = if matches!(self.mode, NormMode::Equiv | NormMode::Erasure) {
             self.stack.push(sum_id);
             let b = self.expand(&matched.base_raw, scope, op_scope, cur_except, def_at, depth + 1);
             self.stack.pop();
@@ -279,7 +279,7 @@ impl SymNormalizer<'_> {
         if mentions_local(&term, s_local) {
             return None;
         }
-        if self.mode == NormMode::Equiv {
+        if matches!(self.mode, NormMode::Equiv | NormMode::Erasure) {
             Some(self.build_equiv_map_then_fold(matched.step.ac, base.unwrap(), elem_var, term, target_set, dom_superset, span))
         } else {
             self.fold_vars.insert(elem_var, dom_superset);
