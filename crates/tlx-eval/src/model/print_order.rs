@@ -122,8 +122,8 @@ impl Loader {
         let read = |dirs: &[PathBuf]| dirs.iter().find_map(|d| std::fs::read_to_string(d.join(&file)).ok());
         let (root_dir, libs) = self.dirs.split_at(self.dirs.len().min(1));
         let src = read(root_dir)
-            .or_else(|| STD_MODULES.iter().find(|(n, _)| **n == **name).map(|(_, s)| s.to_string()))
-            .or_else(|| COMMUNITY_MODULES.iter().find(|(n, _)| **n == **name).map(|(_, s)| s.to_string()))
+            .or_else(|| STD_MODULES.iter().find(|(n, _)| **n == **name).map(|(_, s)| tlx_front::parse::blank_comments(s)))
+            .or_else(|| COMMUNITY_MODULES.iter().find(|(n, _)| **n == **name).map(|(_, s)| tlx_front::parse::blank_comments(s)))
             .or_else(|| read(libs))?;
         self.add_source(&src)?;
         self.modules.get(name).cloned()

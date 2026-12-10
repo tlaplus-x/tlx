@@ -34,6 +34,64 @@ pub unsafe fn set_allocator(a: Allocator) {
     unsafe { tree_sitter::set_allocator(Some(a)) }
 }
 
+/// `src` with the text of its comments (`\* ...` to the end of the line and
+/// nested `(* ... *)`) replaced by spaces; newlines stay, so every byte
+/// offset, line and column is unchanged. The parser lexes a comment much more
+/// slowly than whitespace, and the bundled modules are mostly comments: each
+/// run parses them, so they are parsed blanked (their comments carry nothing
+/// a run reads: the lowering, the token texts and the syntax checks skip
+/// them). Strings (`"..."`, with `\` escapes) are kept. A lexer, not the
+/// grammar: use it only on texts whose result is checked, as the bundled
+/// modules are (`tlx-sema`'s `bundled_modules_parse_the_same_blanked`).
+pub fn blank_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let (mut i, mut depth) = (0, 0usize);
+    let blank = |out: &mut Vec<u8>, i: usize| {
+        if out[i] != b'\n' {
+            out[i] = b' ';
+        }
+    };
+    while i < b.len() {
+        let two = |c0: u8, c1: u8| b[i] == c0 && b.get(i + 1) == Some(&c1);
+        if depth > 0 {
+            if two(b'(', b'*') {
+                depth += 1;
+            } else if two(b'*', b')') {
+                depth -= 1;
+            } else {
+                blank(&mut out, i);
+                i += 1;
+                continue;
+            }
+            blank(&mut out, i);
+            blank(&mut out, i + 1);
+            i += 2;
+        } else if two(b'(', b'*') {
+            depth = 1;
+            blank(&mut out, i);
+            blank(&mut out, i + 1);
+            i += 2;
+        } else if two(b'\\', b'*') {
+            while i < b.len() && b[i] != b'\n' {
+                blank(&mut out, i);
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    // (Only ASCII bytes were replaced by spaces, outside multi-byte
+    // sequences: a comment's non-ASCII bytes all become spaces.)
+    String::from_utf8(out).expect("blanking keeps UTF-8 valid")
+}
+
 /// Run tree-sitter-tlaplus on `src` and return the raw CST.
 pub fn parse_cst(src: &str) -> Option<Tree> {
     let mut parser = Parser::new();

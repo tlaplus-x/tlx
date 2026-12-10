@@ -87,11 +87,15 @@ impl Program {
         if let Some(m) = self.load_from_dirs(&dirs, &file_name) {
             return m;
         }
+        // (Bundled modules are parsed with their comments blanked, see
+        // `tlx_front::parse::blank_comments`.)
         if let Some(&(_, src)) = STD_MODULES.iter().find(|(n, _)| **n == *name.name) {
-            return self.load_module_file(PathBuf::from(format!("<stdlib>/{file_name}")), Arc::from(src), ModuleOrigin::Stdlib);
+            let src = Arc::from(tlx_front::parse::blank_comments(src));
+            return self.load_module_file(PathBuf::from(format!("<stdlib>/{file_name}")), src, ModuleOrigin::Stdlib);
         }
         if let Some(&(_, src)) = COMMUNITY_MODULES.iter().find(|(n, _)| **n == *name.name) {
-            return self.load_module_file(PathBuf::from(format!("<community>/{file_name}")), Arc::from(src), ModuleOrigin::Community);
+            let src = Arc::from(tlx_front::parse::blank_comments(src));
+            return self.load_module_file(PathBuf::from(format!("<community>/{file_name}")), src, ModuleOrigin::Community);
         }
         let late = self.late_paths.clone();
         if let Some(m) = self.load_from_dirs(&late, &file_name) {
@@ -362,5 +366,34 @@ impl Program {
             }
         }
         self.drain_worklist();
+    }
+}
+
+#[cfg(test)]
+mod blanked_bundled_modules {
+    use crate::builtins::{COMMUNITY_MODULES, STD_MODULES};
+    use tlx_front::ast::FileId;
+    use tlx_front::parse::{blank_comments, parse_cst, parse_modules, token_texts};
+
+    /// Every bundled module parses to the same modules (spans included), with
+    /// the same token texts, when its comments are blanked; and the blanked
+    /// text has no comment left. The set of bundled modules is fixed, so this
+    /// checks `blank_comments` on every text it is used on.
+    #[test]
+    fn bundled_modules_parse_the_same_blanked() {
+        for &(name, src) in STD_MODULES.iter().chain(COMMUNITY_MODULES) {
+            let blanked = blank_comments(src);
+            assert_eq!(blanked.len(), src.len(), "{name}");
+            let (a, b) = (parse_modules(src, FileId(0)), parse_modules(&blanked, FileId(0)));
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{name}: the modules differ");
+            assert_eq!(token_texts(src), token_texts(&blanked), "{name}: the token texts differ");
+            let tree = parse_cst(&blanked).unwrap();
+            let mut stack = vec![tree.root_node()];
+            while let Some(n) = stack.pop() {
+                assert!(!matches!(n.kind(), "comment" | "block_comment"), "{name}: a comment is left at byte {}", n.start_byte());
+                let mut c = n.walk();
+                stack.extend(n.children(&mut c));
+            }
+        }
     }
 }
