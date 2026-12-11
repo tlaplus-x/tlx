@@ -1,7 +1,7 @@
 //! Statements and loops over iteration sources (port of `cgen::stmt`).
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{InstBuilder, Value};
 use tlx_layout::layout::bitset_universe;
 use tlx_layout::Shape;
 
@@ -522,7 +522,7 @@ impl Gen<'_, '_, '_> {
             let Ty::Enc(sid) = x.ty else { return no("subsets of a boxed set") };
             let n = self.cx.ty.words(sid) as usize;
             let s = self.expr(x)?;
-            let it = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, super::rt::SUBSETS_ITER_BYTES, 3));
+            let it = self.alloc_stack_bytes(Some(super::rt::SUBSETS_ITER_BYTES as usize));
             let itp = self.b.ins().stack_addr(I64, it, 0);
             let nw = self.iconst(n as i64);
             let min = self.iconst(i64::from(*min_card));
@@ -596,7 +596,8 @@ impl Gen<'_, '_, '_> {
             let ti = self.b.ins().iadd_imm(t, 0);
             let mut ws = vec![Known::Const(i as u64)];
             for k in 1..en {
-                ws.push(Known::Val(self.b.ins().load(I64, Self::flags(), t, (k * 8) as i32)));
+                let off = self.checked_word_offset(k);
+                ws.push(Known::Val(self.b.ins().load(I64, Self::flags(), t, off)));
             }
             self.know(ti, ws);
             r = body(self, ti);

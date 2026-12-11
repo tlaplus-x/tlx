@@ -218,7 +218,7 @@ impl CGen<'_> {
                 .collect::<R<_>>()?;
             let tbl = self.static_array("uo", "int64_t", &items, "-1");
             let b = self.expr(base)?;
-            let buf = self.buf(1);
+            let buf = self.buf(1)?;
             let extract = c_union_scalar_extract("u_", "d_");
             Ok(format!(
                 "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {tbl}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; {buf}[0] = {extract}; (const uint64_t *){buf}; }})",

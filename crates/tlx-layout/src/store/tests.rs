@@ -271,10 +271,13 @@ fn operations_match_the_interpreter() {
         check(&s, &format!("DOMAIN {f}"), s.domain(*hf), ops::domain(f), &mut fallbacks);
         check(&s, &format!("Len({f})"), s.len(*hf).map(|n| s.freeze(&Value::Int(n)).unwrap()), ops::len(f).map(Value::Int), &mut fallbacks);
         check(&s, &format!("Head({f})"), s.head(*hf), ops::head(f), &mut fallbacks);
-        // (Tail of a string makes a string: left to the interpreter, which
-        // keeps the strings' creation order.)
+        // (Tail / SubSeq / Concat of a string makes a string: left to the
+        // interpreter, which keeps the strings' creation order.)
         if !matches!(f, Value::Str(_)) {
             check(&s, &format!("Tail({f})"), s.tail(*hf), ops::tail(f), &mut fallbacks);
+            for (m, n) in [(1, 0), (1, -1), (0, 1), (-1, 1), (1, 1), (1, 2), (2, 3), (3, 2), (1, 10)] {
+                check(&s, &format!("SubSeq({f}, {m}, {n})"), s.subseq(*hf, m, n), ops::subseq(f, m, n), &mut fallbacks);
+            }
         }
         if f.is_set() {
             check(
@@ -306,6 +309,9 @@ fn operations_match_the_interpreter() {
             check(&s, &format!("{k} :> {f}"), s.single(*hk, *hf), ops::single_fcn(k.clone(), f.clone()), &mut fallbacks);
             check(&s, &format!("{f} @@ {k}"), s.merge(*hf, *hk), ops::fcn_merge(f, k), &mut fallbacks);
             check(&s, &format!("Append({f}, {k})"), s.append(*hf, *hk), ops::append(f, k.clone()), &mut fallbacks);
+            if !(matches!(f, Value::Str(_)) && matches!(k, Value::Str(_))) {
+                check(&s, &format!("{f} \\o {k}"), s.concat(*hf, *hk), ops::concat(f, k), &mut fallbacks);
+            }
             let as_bool = |r: Result<bool, RefOpError>| r.map(int);
             check(&s, &format!("{k} \\in {f}"), as_bool(s.member(*hk, *hf)), ops::member(k, f).map(Value::Bool), &mut fallbacks);
             let dom = ops::domain(f).and_then(|d| ops::member(k, &d));

@@ -430,6 +430,30 @@ impl StorePin<'_> {
         }
     }
 
+    /// `s \o t` of two sequences (strings are left to the interpreter to
+    /// preserve string creation order). Always yields a tuple, matching
+    /// `tlx_value::ops::seqs::concat`.
+    pub fn concat(&self, s: u64, t: u64) -> R<u64> {
+        let (Some(mut a), Some(b)) = (self.seq_elems(s), self.seq_elems(t)) else { return eval() };
+        a.extend_from_slice(&b);
+        Ok(self.intern(Body::Tuple(a.into()))?)
+    }
+
+    /// `SubSeq(s, m, n)` of a sequence (strings are left to the interpreter).
+    /// Matches `tlx_value::ops::seqs::subseq`: `m > n` returns `<<>>`, while
+    /// `m <= n` requires `1 <= m <= n <= Len(s)`.
+    pub fn subseq(&self, s: u64, m: i64, n: i64) -> R<u64> {
+        let Some(es) = self.seq_elems(s) else { return eval() };
+        if m > n {
+            return Ok(self.intern(Body::Tuple(Box::new([])))?);
+        }
+        let len = es.len() as i64;
+        if m < 1 || m > len || n < 1 || n > len {
+            return eval();
+        }
+        Ok(self.intern(Body::Tuple(es[m as usize - 1..n as usize].into()))?)
+    }
+
     /// The tuple `<<es...>>`.
     pub fn tuple(&self, es: &[u64]) -> R<u64> {
         Ok(self.intern(Body::Tuple(es.into()))?)
@@ -516,6 +540,14 @@ impl Store {
 
     pub fn tail(&self, s: u64) -> R<u64> {
         self.pin().tail(s)
+    }
+
+    pub fn concat(&self, s: u64, t: u64) -> R<u64> {
+        self.pin().concat(s, t)
+    }
+
+    pub fn subseq(&self, s: u64, m: i64, n: i64) -> R<u64> {
+        self.pin().subseq(s, m, n)
     }
 
     pub fn tuple(&self, es: &[u64]) -> R<u64> {

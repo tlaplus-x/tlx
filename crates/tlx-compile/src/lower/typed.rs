@@ -873,7 +873,7 @@ impl Lowerer<'_> {
         // Sequences (or homogeneous tuples) of one element encoding: as
         // sequences of the larger capacity.
         if let (Some((ex, mx)), Some((ey, my))) = (seq_like(&sx), seq_like(&sy)) {
-            if ex == ey {
+            if ex == ey && !select::has_dyn_or_ref(&ex) {
                 let sid = self.sid(&Shape::Seq { elem: Box::new(ex), max_len: mx.max(my) });
                 let (a2, b2) = (self.coerce_enc(a.clone(), sid), self.coerce_enc(b.clone(), sid));
                 if matches!(&*a2.kind, ExprKind::Convert(_)) || matches!(&*b2.kind, ExprKind::Convert(_)) {
@@ -1210,7 +1210,7 @@ pub(super) fn const_of(x: &Expr) -> Option<Value> {
 /// tuples) replaced by sequences of their length.
 fn seqify(s: &Shape) -> Shape {
     match s {
-        Shape::Tuple(es) if !es.is_empty() && es.iter().all(|e| *e == es[0]) => {
+        Shape::Tuple(es) if !es.is_empty() && es.iter().all(|e| *e == es[0]) && !select::has_dyn_or_ref(&es[0]) => {
             Shape::Seq { elem: Box::new(seqify(&es[0])), max_len: es.len() }
         }
         Shape::Tuple(es) => Shape::Tuple(es.iter().map(seqify).collect()),

@@ -212,7 +212,7 @@ impl LayoutNode {
                 let slot = SlotLayout::of_fixed(range_shape, dom.len());
                 let range = Box::new(LayoutNode::new_impl::<WITH_ORDER>(range_shape));
                 (
-                    slot.array_words(dom.len()) + witness.extra_words() + key_variants.len(),
+                    slot.array_words(dom.len()).saturating_add(witness.extra_words()).saturating_add(key_variants.len()),
                     Kind::Fcn { dom: dom.clone(), range, slot, witness: *witness, key_variants: key_variants.clone() },
                 )
             }
@@ -223,14 +223,14 @@ impl LayoutNode {
                     Some(dims) => {
                         let universe = dims.universe as u64;
                         (
-                            dims.words() + witness.extra_words(),
+                            dims.words().saturating_add(witness.extra_words()),
                             Kind::Map { key, range, max_card: *max_card, layout: MapLayout::Dense { universe, dims }, witness: *witness },
                         )
                     }
                     None => {
                         let dims = SortedMapDims::new(*max_card, key.words, range.words);
                         (
-                            dims.words() + witness.extra_words(),
+                            dims.words().saturating_add(witness.extra_words()),
                             Kind::Map { key, range, max_card: *max_card, layout: MapLayout::Sorted { dims }, witness: *witness },
                         )
                     }
@@ -267,7 +267,7 @@ impl LayoutNode {
             }
             Shape::Union(arms) => {
                 let arms: Box<[LayoutNode]> = arms.iter().map(LayoutNode::new_impl::<WITH_ORDER>).collect();
-                let words = 1 + arms.iter().map(|a| a.words).max().unwrap_or(0);
+                let words = 1usize.saturating_add(arms.iter().map(|a| a.words).max().unwrap_or(0));
                 let base = card.map(|_| {
                     let mut acc = 0u64;
                     arms.iter()

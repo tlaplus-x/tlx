@@ -199,7 +199,8 @@ impl<'a> Check<'a> {
         let h = self.handle_ty()?;
         let (params, ret): (Vec<Ty>, Ty) = match op {
             O::Domain | O::Head | O::Tail | O::Field(_) => (vec![h], h),
-            O::Apply | O::Single | O::Merge | O::Append => (vec![h, h], h),
+            O::Apply | O::Single | O::Merge | O::Append | O::Concat => (vec![h, h], h),
+            O::SubSeq => (vec![h, Ty::Int, Ty::Int], h),
             O::Select => (vec![h, h], Ty::Int),
             O::ValueAt => (vec![h, Ty::Int], h),
             O::SetAt => (vec![h, Ty::Int, h], h),

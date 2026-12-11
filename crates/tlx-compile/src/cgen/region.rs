@@ -25,6 +25,7 @@ use crate::native_plan::site;
 pub(super) struct Snapshot {
     bufs: usize,
     nbuf: usize,
+    stack_bytes: usize,
     statics: usize,
     nstatic: usize,
     nstatic_u64: usize,
@@ -57,6 +58,7 @@ impl CGen<'_> {
         Snapshot {
             bufs: self.bufs.len(),
             nbuf: self.nbuf,
+            stack_bytes: self.stack_bytes,
             statics: self.statics.len(),
             nstatic: self.nstatic,
             nstatic_u64: self.static_u64_keys.len(),
@@ -70,6 +72,7 @@ impl CGen<'_> {
     pub(super) fn rollback(&mut self, s: Snapshot) {
         self.bufs.truncate(s.bufs);
         self.nbuf = s.nbuf;
+        self.stack_bytes = s.stack_bytes;
         self.statics.truncate(s.statics);
         self.nstatic = s.nstatic;
         for key in self.static_u64_keys.drain(s.nstatic_u64..) {
@@ -169,13 +172,14 @@ impl CGen<'_> {
         if args.is_empty() {
             a.push_str("const tlx_arg *a_ = 0;");
         } else {
+            self.charge_stack_words(args.len())?;
             write!(a, "tlx_arg a_[{}] = {{{}}};", args.len(), args.join(", ")).unwrap();
         }
         let call = |out: &str| format!("if (h->eval(cx, {rid}, s0, s1, a_, {out})) return TLX_ERR;");
         Ok(match e.ty {
             Ty::Bool | Ty::Int => format!("({{ {a} int64_t r_; {} r_; }})", call("(uint64_t *)&r_")),
             Ty::Enc(sid) => {
-                let b = self.buf(self.words(sid));
+                let b = self.buf(self.words(sid))?;
                 format!("({{ {a} {} (const uint64_t *){b}; }})", call(&b))
             }
             Ty::Val => {

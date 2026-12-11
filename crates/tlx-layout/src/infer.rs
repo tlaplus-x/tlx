@@ -16,6 +16,8 @@
 use crate::decisions::{in_slot, Slot};
 use std::sync::Arc;
 
+pub use crate::cap::{cap_layout_words, cap_layout_words_with, cap_shape_words, MAX_COLLECTION_WORDS, MAX_SLOT_WORDS, MAX_STATE_WORDS};
+
 use tlx_value::{Sym, Value};
 
 use crate::shape::{fcn_dom_matches_record, fcn_dom_matches_tuple, set_shape, Shape};

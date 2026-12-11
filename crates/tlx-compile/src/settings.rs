@@ -35,13 +35,16 @@ pub struct Settings {
     pub native_sync: bool,
     /// `TLX_NO_MATERIALIZE`: do not materialize state-level definitions.
     pub no_materialize: bool,
-    /// `TLX_VALUE_STORE` (experimental): slots whose shape would be `Dyn`
-    /// hold handles into a run-owned value store (`Shape::Ref`,
-    /// `tlx_layout::store`). Checkpoints persist the store in `model-store`
-    /// (`tlx_layout::store::ser`) and validate store mode on recovery. The
-    /// store is off with `TLX_ESCAPE` (the escape slots replace its layout):
-    /// the driver decides that per run (`enc::driver`).
+    /// `TLX_VALUE_STORE` (default on; `0` / `off` disables): slots whose shape
+    /// has `Dyn` parts hold handles into a run-owned, safepoint-GC'd value
+    /// store (`Shape::Ref`, `tlx_layout::store`). Checkpoints persist the store
+    /// in `model-store` (`tlx_layout::store::ser`) and validate store mode on
+    /// recovery. The store is off with `TLX_ESCAPE` (the escape slots replace
+    /// its layout): the driver decides that per run (`enc::driver`).
     pub value_store: bool,
+    /// Whether `TLX_VALUE_STORE` was explicitly set in the environment (when
+    /// unset, checkpoint recovery adopts the checkpoint's recorded store mode).
+    pub value_store_explicit: bool,
     /// Experimental stable inline slots with action-local deoptimization.
     pub escape: bool,
     /// `TLX_VALUE_STORE=all` (testing): every slot does.
@@ -194,6 +197,7 @@ impl Settings {
         // layout replacement, so the store is off with it; the driver
         // decides that per run and reports it.)
         let value_store = env.choice("TLX_VALUE_STORE")?;
+        let value_store_explicit = value_store.is_some();
         Ok(Settings {
             no_native: flag("TLX_NO_NATIVE"),
             paranoid,
@@ -203,7 +207,8 @@ impl Settings {
             prerun_reuse: flag("TLX_PRERUN_REUSE"),
             native_sync: flag("TLX_NATIVE_SYNC") || paranoid,
             no_materialize: flag("TLX_NO_MATERIALIZE"),
-            value_store: matches!(value_store, Some("1" | "on" | "all")),
+            value_store: !matches!(value_store, Some("0" | "off")),
+            value_store_explicit,
             escape: flag("TLX_ESCAPE"),
             value_store_all: value_store == Some("all"),
             mixed: flag("TLX_MIXED") || mixed_force > 0,
@@ -292,25 +297,24 @@ mod tests {
 
     #[test]
     fn the_value_store_switch_takes_off_on_and_all() {
-        // Unset is the default: off (docs/configuration.md). The store stays
-        // an experiment until reclamation and a checkpoint format exist.
+        // Unset is the default: on (StoreMode::Dyn, docs/configuration.md).
         let s = parse(&[]).unwrap();
-        assert!(!s.value_store && !s.value_store_all);
+        assert!(s.value_store && !s.value_store_all && !s.value_store_explicit);
         for off in ["0", "off", "OFF"] {
             let s = parse(&[("TLX_VALUE_STORE", off)]).unwrap();
-            assert!(!s.value_store && !s.value_store_all, "{off}");
+            assert!(!s.value_store && !s.value_store_all && s.value_store_explicit, "{off}");
         }
         for on in ["1", "on", "ON"] {
             let s = parse(&[("TLX_VALUE_STORE", on)]).unwrap();
-            assert!(s.value_store && !s.value_store_all, "{on}");
+            assert!(s.value_store && !s.value_store_all && s.value_store_explicit, "{on}");
         }
         let all = parse(&[("TLX_VALUE_STORE", "all")]).unwrap();
-        assert!(all.value_store && all.value_store_all);
+        assert!(all.value_store && all.value_store_all && all.value_store_explicit);
         assert!(parse(&[("TLX_VALUE_STORE", "yes")]).unwrap_err().contains("TLX_VALUE_STORE"));
         // The switch is independent of the escape experiment (the driver
         // turns the store off with it, rather than refusing the pair).
         let s = parse(&[("TLX_ESCAPE", "1"), ("TLX_VALUE_STORE", "1")]).unwrap();
-        assert!(s.escape && s.value_store);
+        assert!(s.escape && s.value_store && s.value_store_explicit);
     }
 
     #[test]

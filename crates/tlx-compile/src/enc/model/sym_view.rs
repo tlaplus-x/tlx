@@ -287,6 +287,14 @@ impl EncModel {
                     if node.has_dynamic_witness() {
                         node.canonicalize_words(&mut out[off..off + w]);
                     }
+                } else if node.has_ref() && !node.has_dyn() {
+                    // Digest nested `Shape::Ref` leaves directly without interning
+                    // permuted images into the value store.
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { plan.apply_ref_digested_unchecked(src, &mut out[off..off + w]) };
+                    if node.has_dynamic_witness() {
+                        node.canonicalize_words(&mut out[off..off + w]);
+                    }
                 } else {
                     // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
                     unsafe { plan.apply_unchecked(src, &mut out[off..off + w]) };

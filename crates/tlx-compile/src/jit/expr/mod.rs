@@ -156,7 +156,11 @@ impl Gen<'_, '_, '_> {
                 (Ty::Bool, tlx_value::Value::Bool(b)) => self.iconst(*b as i64),
                 (Ty::Int, tlx_value::Value::Int(i)) => self.iconst(*i),
                 (Ty::Enc(sid), v) => {
-                    let mut w = vec![0u64; self.words_of(sid)];
+                    let nw = self.words_of(sid);
+                    if nw.checked_mul(8).is_none_or(|b| b > crate::MAX_NATIVE_STACK_BYTES) {
+                        return no("native constant exceeds stack budget");
+                    }
+                    let mut w = vec![0u64; nw];
                     tlx_layout::layout::encode(self.cx.ty.shape(sid), v, &mut w)
                         .map_err(|_| Unsupported("constant outside its shape".into()))?;
                     self.const_words(&w)

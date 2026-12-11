@@ -75,6 +75,7 @@ impl CGen<'_> {
         }
         let list: Vec<String> = (0..args.len()).map(|i| format!("a{k}_{i}")).collect();
         let list = if list.is_empty() { "0".to_string() } else { list.join(", ") };
+        self.charge_stack_words(args.len().max(1))?;
         write!(decl, "uint64_t a{k}[{}] = {{{list}}};", args.len().max(1)).unwrap();
         if *op == RefOp::Eq {
             // Equal handles are equal values; two immediates of one kind

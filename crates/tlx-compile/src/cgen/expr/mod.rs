@@ -52,14 +52,14 @@ impl CGen<'_> {
         match (e.ty, self.ty.shape(sid).clone()) {
             (Ty::Int, Shape::Int { lo, hi }) => {
                 let v = self.expr(e)?;
-                let b = self.buf(1);
+                let b = self.buf(1)?;
                 Ok(format!(
                     "({{ int64_t v_ = {v}; if (v_ < {lo}LL || v_ > {hi}LL) return TLX_ERR; {b}[0] = (uint64_t)(v_ - ({lo}LL)); {b}; }})"
                 ))
             }
             (Ty::Bool, Shape::Bool) => {
                 let v = self.expr(e)?;
-                let b = self.buf(1);
+                let b = self.buf(1)?;
                 Ok(format!("({{ {b}[0] = ({v}) ? 1 : 0; {b}; }})"))
             }
             // The integer / boolean arm of a union.
@@ -67,7 +67,7 @@ impl CGen<'_> {
                 let (k, lo, hi) = scalar_arm(&arms, e.ty).expect("arm");
                 let v = self.expr(e)?;
                 let n = self.words(sid);
-                let b = self.buf(n);
+                let b = self.buf(n)?;
                 Ok(format!("({{ int64_t v_ = {v}; if (v_ < {lo}LL || v_ > {hi}LL) return TLX_ERR; memset({b}, 0, {n} * 8); {b}[0] = {k}; {b}[1] = (uint64_t)(v_ - ({lo}LL)); {b}; }})"))
             }
             // The host encodes it.
@@ -87,12 +87,15 @@ impl CGen<'_> {
             let p = crate::inplace::plan(e, self.ty);
             if !p.is_copy() {
                 let snap = self.snapshot();
-                let buf = self.buf(self.words(sid));
-                let d = format!("d{}", self.fresh());
-                let mut code = String::new();
-                match self.plan_into(&p, &d, 3, &mut code) {
-                    Ok(()) => return Ok(format!("({{ uint64_t *{d} = {buf};\n{code}      (const uint64_t *){d}; }})")),
-                    Err(_) => self.rollback(snap),
+                if let Ok(buf) = self.buf(self.words(sid)) {
+                    let d = format!("d{}", self.fresh());
+                    let mut code = String::new();
+                    match self.plan_into(&p, &d, 3, &mut code) {
+                        Ok(()) => return Ok(format!("({{ uint64_t *{d} = {buf};\n{code}      (const uint64_t *){d}; }})")),
+                        Err(_) => self.rollback(snap),
+                    }
+                } else {
+                    self.rollback(snap);
                 }
             }
         }
@@ -101,7 +104,11 @@ impl CGen<'_> {
                 (Ty::Bool, tlx_value::Value::Bool(b)) => (if *b { "1" } else { "0" }).to_string(),
                 (Ty::Int, tlx_value::Value::Int(i)) => format!("({i}LL)"),
                 (Ty::Enc(sid), v) => {
-                    let mut w = vec![0u64; self.words(sid)];
+                    let nw = self.words(sid);
+                    if nw.checked_mul(8).is_none_or(|b| b > crate::MAX_NATIVE_STACK_BYTES) {
+                        return no("native constant exceeds stack budget");
+                    }
+                    let mut w = vec![0u64; nw];
                     layout::encode(self.ty.shape(sid), v, &mut w).map_err(|_| Unsupported("constant outside its shape".into()))?;
                     self.static_words(&w)
                 }
@@ -129,7 +136,7 @@ impl CGen<'_> {
                         format!("({{ {start}int64_t r_; if (fn_{func}({}, &r_)) return TLX_ERR; r_; }})", parts.join(", "))
                     }
                     Ty::Enc(sid) => {
-                        let b = self.buf(self.words(sid));
+                        let b = self.buf(self.words(sid))?;
                         format!("({{ {start}if (fn_{func}({}, {b})) return TLX_ERR; (const uint64_t *){b}; }})", parts.join(", "))
                     }
                     Ty::Val => return no("boxed call"),
@@ -149,7 +156,7 @@ impl CGen<'_> {
                 match self.ty.var_loc(*i as usize) {
                     FieldLoc::Words(off) => format!("(s0 + {off})"),
                     FieldLoc::Bits(pos) => {
-                        let b = self.buf(1);
+                        let b = self.buf(1)?;
                         format!("({{ {b}[0] = tlx_bget(s0, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
                     }
                 }
@@ -159,7 +166,7 @@ impl CGen<'_> {
                 match self.ty.var_loc(*i as usize) {
                     FieldLoc::Words(off) => format!("(s1 + {off})"),
                     FieldLoc::Bits(pos) => {
-                        let b = self.buf(1);
+                        let b = self.buf(1)?;
                         format!("({{ {b}[0] = tlx_bget(s1, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
                     }
                 }
@@ -294,6 +301,7 @@ impl CGen<'_> {
                 self.assigned = assigned;
                 r?;
                 let words = self.ty.layout.words.max(1);
+                self.charge_stack_words(words)?;
                 format!("({{ int64_t {flag} = 0; {{ uint64_t s1[{words}]; memset(s1, 0, sizeof s1);\n{body} }} {label}: ; {flag}; }})")
             }
             ExprKind::Exists { bind, set, body } | ExprKind::Forall { bind, set, body } => {
@@ -389,7 +397,7 @@ impl CGen<'_> {
     fn result_buf(&mut self, ty: Ty, what: &str) -> R<(usize, String)> {
         let Ty::Enc(sid) = ty else { return no(what) };
         let n = self.words(sid);
-        Ok((n, self.buf(n)))
+        Ok((n, self.buf(n)?))
     }
 
     /// Size of the element universe of the bitset shape of `ty` (ranks

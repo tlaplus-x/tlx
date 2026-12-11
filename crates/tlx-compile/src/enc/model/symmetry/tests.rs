@@ -959,3 +959,115 @@ fn factorized_int_key_tuple_large_group_matches_explicit() {
         }
     }
 }
+
+/// Regression for explicit cyclic symmetry on a composite `Record` containing
+/// an inline owner atom alongside a nested `Shape::Ref` history field under
+/// value-store pressure: when interning a permuted `hist` image fails due to a
+/// tight store budget, the pressure fallback must digest the permuted nested
+/// `Ref` handle directly (rather than leaving `hist` unpermuted while permuting
+/// `owner`), matching the pressure-free fingerprint exactly and keeping
+/// distinct orbits separate.
+#[test]
+fn explicit_cyclic_nested_ref_record_matches_pressure_free_fp_under_store_full() {
+    use super::super::fingerprint::Fingerprint;
+    use super::super::EncModel;
+    use crate::settings::Settings;
+    use std::sync::Arc;
+    use tlx_layout::store::StoreRef;
+    use tlx_layout::Layout;
+    use tlx_testkit::spec::load;
+
+    let src = r#"---- MODULE CyclicNestedRef ----
+EXTENDS TLC, Sequences
+CONSTANTS p1, p2, p3
+VARIABLE r
+Procs == {p1, p2, p3}
+SymCyclic == {
+    [p \in Procs |-> p],
+    (p1 :> p2 @@ p2 :> p3 @@ p3 :> p1),
+    (p1 :> p3 @@ p2 :> p1 @@ p3 :> p2)
+}
+Init == r = [owner |-> p1, hist |-> <<p1, p2>>]
+Next == UNCHANGED r
+===="#;
+    let cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY SymCyclic\nCHECK_DEADLOCK FALSE\n";
+    let base = Arc::new(load(src, cfg));
+    let settings = Settings { no_native: true, paranoid: false, ..Settings::global().clone() };
+
+    let mut procs = vec![Value::model_value("p1"), Value::model_value("p2"), Value::model_value("p3")];
+    procs.sort();
+    let k_hist = Sym::new("hist");
+    let k_owner = Sym::new("owner");
+    let make_record_shape = |store: StoreRef| {
+        let mut fs = vec![(k_owner, Shape::Atom(procs.clone().into())), (k_hist, Shape::Ref(store))];
+        fs.sort_by_key(|f| f.0);
+        Shape::Record(fs.into())
+    };
+    let make_state = |owner: &str, h0: &str, h1: &str| {
+        vec![Value::record(vec![
+            (k_owner, Value::model_value(owner)),
+            (k_hist, Value::tuple(vec![Value::model_value(h0), Value::model_value(h1)])),
+        ])]
+    };
+
+    // 1. Pressure-free oracle with unlimited store budget.
+    let roomy_store = StoreRef::new(usize::MAX);
+    let roomy_layout = Arc::new(Layout::new(vec![make_record_shape(roomy_store.clone())]));
+    let roomy_model = EncModel::new(base.clone(), roomy_layout.clone(), vec![], &settings);
+    assert!(matches!(roomy_model.fp, Fingerprint::Symmetry { engine: SymmetryEngine::Explicit(_), .. }));
+
+    let s0 = make_state("p1", "p1", "p2");
+    let s1 = make_state("p2", "p2", "p3");
+    let s2 = make_state("p3", "p3", "p1");
+    let mixed = make_state("p2", "p1", "p2"); // distinct orbit (what partial permutation would fabricate)
+
+    let fp_of = |model: &EncModel, vals: &[Value]| -> u64 {
+        let mut w = vec![0u64; model.layout.words];
+        model.layout.encode_state(vals, &mut w).expect("encode state");
+        model.words_fp(&w, 0).expect("fingerprint")
+    };
+    let want_orbit_fp = fp_of(&roomy_model, &s0);
+    assert_eq!(fp_of(&roomy_model, &s1), want_orbit_fp);
+    assert_eq!(fp_of(&roomy_model, &s2), want_orbit_fp);
+    let want_mixed_fp = fp_of(&roomy_model, &mixed);
+    assert_ne!(want_orbit_fp, want_mixed_fp, "distinct orbits must not collide");
+
+    // 2. Measure the exact bytes of `EncModel::new`'s pinned Init constants
+    //    plus one extra tuple node, then choose a tight budget that fits the
+    //    encoded state with `< 1` node of headroom (below the 75% soft-GC
+    //    watermark on entry when `base_bytes` is small, so the first call hits
+    //    `StoreError::Full` mid-orbit and triggers `take_full_hit()`, and the
+    //    second call enters `store_pressure() == true` directly!).
+    let probe_store = StoreRef::new(usize::MAX);
+    let probe_layout = Arc::new(Layout::new(vec![make_record_shape(probe_store.clone())]));
+    let _probe_model = EncModel::new(base.clone(), probe_layout, vec![], &settings);
+    let base_bytes = probe_store.stats().node_bytes as usize;
+    probe_store.freeze(&Value::tuple(vec![Value::model_value("p2"), Value::model_value("p3")])).unwrap();
+    let one_extra_node_bytes = probe_store.stats().node_bytes as usize - base_bytes;
+    assert!(one_extra_node_bytes > 1);
+
+    for (label, state, expected_fp) in
+        [("s0", &s0, want_orbit_fp), ("s1", &s1, want_orbit_fp), ("s2", &s2, want_orbit_fp), ("mixed", &mixed, want_mixed_fp)]
+    {
+        // Room for the encoded state plus `one_extra_node_bytes - 1` bytes:
+        // encoding `state` succeeds, but interning ANY new permuted tuple node
+        // fails with `StoreError::Full`.
+        let encoded_bytes = if matches!(label, "s0" | "mixed") { base_bytes } else { base_bytes + one_extra_node_bytes };
+        let budget = encoded_bytes + one_extra_node_bytes - 1;
+        let tight_store = StoreRef::new(budget);
+        let _gc_guard = tight_store.0.enter_gc_scope();
+        let tight_layout = Arc::new(Layout::new(vec![make_record_shape(tight_store.clone())]));
+        let tight_model = EncModel::new(base.clone(), tight_layout.clone(), vec![], &settings);
+        let mut w = vec![0u64; tight_layout.words];
+        tight_layout.encode_state(state, &mut w).expect("initial state fits tight budget");
+        let nodes_before = tight_store.stats().nodes;
+        // First call: hits `StoreError::Full` on permuted `hist` and retries via `symmetry_fp_values`.
+        let got_fp_1 = tight_model.words_fp(&w, 0).expect("first pressure fallback must succeed");
+        assert_eq!(got_fp_1, expected_fp, "{label}: mid-orbit store-full fallback must match pressure-free fingerprint");
+        assert_eq!(tight_store.stats().nodes, nodes_before, "{label}: tight store must not intern permuted images");
+        // Second call: enters `store_pressure() == true` directly.
+        let got_fp_2 = tight_model.words_fp(&w, 0).expect("direct store-pressure path must succeed");
+        assert_eq!(got_fp_2, expected_fp, "{label}: direct store-pressure path must match pressure-free fingerprint");
+        assert_eq!(tight_store.stats().nodes, nodes_before, "{label}: direct pressure path must not intern permuted images");
+    }
+}

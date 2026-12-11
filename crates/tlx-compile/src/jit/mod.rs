@@ -277,8 +277,10 @@ pub(crate) fn library_with_cache(
             tlx_layout::pack::FieldLoc::Words(w) => (w, ty.words(ty.var_sid[i]) as usize),
             tlx_layout::pack::FieldLoc::Bits(pos) => (pos.word, 0),
         };
-        off_bytes.extend_from_slice(&((word_off * 8) as u64).to_le_bytes());
-        off_bytes.extend_from_slice(&((word_len * 8) as u64).to_le_bytes());
+        let byte_off = word_off.checked_mul(8).ok_or_else(|| "state byte offset overflow".to_string())? as u64;
+        let byte_len = word_len.checked_mul(8).ok_or_else(|| "state byte length overflow".to_string())? as u64;
+        off_bytes.extend_from_slice(&byte_off.to_le_bytes());
+        off_bytes.extend_from_slice(&byte_len.to_le_bytes());
     }
     let mut dd = DataDescription::new();
     dd.define(off_bytes.into_boxed_slice());
@@ -608,7 +610,7 @@ impl<'t> Cx<'t> {
             let r = {
                 let mut g = Gen::new(self, &mut ctx.func, fbc, kind);
                 g.mixing = mixing;
-                match body(&mut g) {
+                match g.check_stack().and_then(|()| body(&mut g)).and_then(|()| g.check_stack()) {
                     Ok(()) => {
                         g.finish();
                         Ok(())
@@ -704,8 +706,10 @@ impl<'t> Cx<'t> {
         let mut func = cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(1, 0), kind.signature(self));
         let mut fbc = FunctionBuilderContext::new();
         let mut g = Gen::new(self, &mut func, &mut fbc, kind);
+        g.check_stack()?;
         g.set_temps(temps);
-        f(&mut g)
+        f(&mut g)?;
+        g.check_stack()
     }
 
     /// The compiled functions (`Typing::funcs`) that can be native: as
@@ -757,7 +761,7 @@ impl<'t> Cx<'t> {
             {
                 let mut g = Gen::new(self, &mut ctx.func, fbc, kind);
                 g.set_temps(&f.temps);
-                g.function_body(&f).map_err(|e| format!("function {}: {}", f.name, e.0))?;
+                g.function_body(&f).and_then(|()| g.check_stack()).map_err(|e| format!("function {}: {}", f.name, e.0))?;
                 g.finish();
             }
             self.compile(ctx, id, code_bytes)?;
@@ -811,6 +815,9 @@ impl<'t> Cx<'t> {
         words: usize,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
+        let state_bytes = words.max(1).checked_mul(8).filter(|&b| b <= crate::MAX_NATIVE_STACK_BYTES).and_then(|b| u32::try_from(b).ok());
+        let bit_word_offs: Option<Vec<i32>> =
+            self.ty.layout.bit_words().iter().map(|&(w, _)| w.checked_mul(8).and_then(|b| i32::try_from(b).ok())).collect();
         let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
         ctx.func.signature = sig;
         ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -819,41 +826,50 @@ impl<'t> Cx<'t> {
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
-            let params = b.block_params(entry).to_vec();
-            let sel = params[3];
-            let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
-            let s1 = b.ins().stack_addr(I64, ss, 0);
-            if !self.ty.layout.bit_words().is_empty() {
-                let z = b.ins().iconst(I64, 0);
-                for &(w, _) in self.ty.layout.bit_words() {
-                    b.ins().store(cranelift_codegen::ir::MemFlags::trusted(), z, s1, (w * 8) as i32);
+            let any_native = native.iter().any(|&ok| ok);
+            match (any_native, state_bytes, bit_word_offs) {
+                (true, Some(bytes), Some(bw_offs)) => {
+                    let params = b.block_params(entry).to_vec();
+                    let sel = params[3];
+                    let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+                    let s1 = b.ins().stack_addr(I64, ss, 0);
+                    if !bw_offs.is_empty() {
+                        let z = b.ins().iconst(I64, 0);
+                        for off in bw_offs {
+                            b.ins().store(cranelift_codegen::ir::MemFlags::trusted(), z, s1, off);
+                        }
+                    }
+                    let args = [params[0], params[1], params[2], s1, sel];
+                    let default = b.create_block();
+                    let mut sw = Switch::new();
+                    let mut cases = Vec::new();
+                    for (i, t) in targets.iter().enumerate() {
+                        if native[i] {
+                            let blk = b.create_block();
+                            sw.set_entry(i as u128, blk);
+                            cases.push((blk, *t));
+                        }
+                    }
+                    sw.emit(&mut b, sel, default);
+                    for (blk, t) in cases {
+                        b.switch_to_block(blk);
+                        let callee = self.module.declare_func_in_func(t, b.func);
+                        let call = b.ins().call(callee, &args);
+                        let r = b.inst_results(call)[0];
+                        let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+                        let zero = b.ins().iconst(I32, gen::OK);
+                        let out = b.ins().select(is_emitted, zero, r);
+                        b.ins().return_(&[out]);
+                    }
+                    b.switch_to_block(default);
+                    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+                    b.ins().return_(&[u]);
+                }
+                _ => {
+                    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+                    b.ins().return_(&[u]);
                 }
             }
-            let args = [params[0], params[1], params[2], s1, sel];
-            let default = b.create_block();
-            let mut sw = Switch::new();
-            let mut cases = Vec::new();
-            for (i, t) in targets.iter().enumerate() {
-                if native[i] {
-                    let blk = b.create_block();
-                    sw.set_entry(i as u128, blk);
-                    cases.push((blk, *t));
-                }
-            }
-            sw.emit(&mut b, sel, default);
-            for (blk, t) in cases {
-                b.switch_to_block(blk);
-                let callee = self.module.declare_func_in_func(t, b.func);
-                let call = b.ins().call(callee, &args);
-                let r = b.inst_results(call)[0];
-                let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
-                let zero = b.ins().iconst(I32, gen::OK);
-                let out = b.ins().select(is_emitted, zero, r);
-                b.ins().return_(&[out]);
-            }
-            b.switch_to_block(default);
-            let u = b.ins().iconst(I32, UNSUPPORTED as i64);
-            b.ins().return_(&[u]);
             b.seal_all_blocks();
             b.finalize();
         }
@@ -877,6 +893,9 @@ impl<'t> Cx<'t> {
         words: usize,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
+        let state_bytes = words.max(1).checked_mul(8).filter(|&b| b <= crate::MAX_NATIVE_STACK_BYTES).and_then(|b| u32::try_from(b).ok());
+        let bit_word_offs: Option<Vec<i32>> =
+            self.ty.layout.bit_words().iter().map(|&(w, _)| w.checked_mul(8).and_then(|b| i32::try_from(b).ok())).collect();
         let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
         ctx.func.signature = sig;
         ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -888,10 +907,10 @@ impl<'t> Cx<'t> {
             if targets.is_empty() {
                 let ok = b.ins().iconst(I32, gen::OK);
                 b.ins().return_(&[ok]);
-            } else {
+            } else if let (true, Some(bytes), Some(bw_offs)) = (native.iter().any(|&ok| ok), state_bytes, bit_word_offs) {
                 let params = b.block_params(entry).to_vec();
                 let (h, hcx, s0, prio, failed_out) = (params[0], params[1], params[2], params[3], params[4]);
-                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
+                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
                 let s1 = b.ins().stack_addr(I64, ss, 0);
                 let ok_blk = b.create_block();
                 let stop_blk = b.create_block();
@@ -908,10 +927,10 @@ impl<'t> Cx<'t> {
                         terminated = true;
                         break;
                     }
-                    if !self.ty.layout.bit_words().is_empty() {
+                    if !bw_offs.is_empty() {
                         let z = b.ins().iconst(I64, 0);
-                        for &(w, _) in self.ty.layout.bit_words() {
-                            b.ins().store(MemFlags::trusted(), z, s1, (w * 8) as i32);
+                        for &off in &bw_offs {
+                            b.ins().store(MemFlags::trusted(), z, s1, off);
                         }
                     }
                     let callee = self.module.declare_func_in_func(t, b.func);
@@ -956,6 +975,19 @@ impl<'t> Cx<'t> {
                 b.ins().jump(ret_blk, &[]);
                 b.switch_to_block(ret_blk);
                 b.ins().return_(&[rc_p]);
+            } else {
+                let failed_out = b.block_params(entry)[4];
+                let has_out = b.ins().icmp_imm(IntCC::NotEqual, failed_out, 0);
+                let store_blk = b.create_block();
+                let ret_blk = b.create_block();
+                b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
+                b.switch_to_block(store_blk);
+                let zero = b.ins().iconst(I32, 0);
+                b.ins().store(MemFlags::trusted(), zero, failed_out, 0);
+                b.ins().jump(ret_blk, &[]);
+                b.switch_to_block(ret_blk);
+                let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+                b.ins().return_(&[unsup]);
             }
             b.seal_all_blocks();
             b.finalize();

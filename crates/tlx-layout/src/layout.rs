@@ -579,6 +579,13 @@ pub fn words(s: &Shape) -> usize {
     crate::pack::shape_metrics(s).words
 }
 
+/// Total packed state word count matching [`Layout::new`] without building
+/// full [`LayoutNode`]s.
+pub fn state_words(vars: &[Shape]) -> usize {
+    let entries: Vec<(Option<u8>, usize)> = vars.iter().map(|s| (top_level_bits(s), words(s))).collect();
+    FieldLayout::pack_entries(&entries, PackMode::Grouped).words
+}
+
 /// The word offsets (from `base`) of the value store handles in encodings
 /// of `s`: a `Ref` at the top or in fixed positions (record fields, tuple
 /// components, fixed-domain function slots). None if `s` holds one at a

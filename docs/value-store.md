@@ -5,8 +5,9 @@ holds, the identity of its handles, the operation set the executors share, what 
 the limits of the experiment. [configuration.md](configuration.md) owns the
 `TLX_VALUE_STORE` switch and its default, [compat.md](compat.md) owns what a run promises a user, and
 [design.md](design.md) puts the store next to the four other value representations (sections 2.3
-and 6.7). The store is **experimental**: with `TLX_VALUE_STORE=1` the slots whose shape has a `Dyn`
-part hold handles into it, and with the switch off nothing on this page applies to a run.
+and 6.7). The store is **on by default** (`TLX_VALUE_STORE=1`, `StoreMode::Dyn`): `Dyn`-bearing
+slots — including `Dyn` components of fixed `Record`/`Tuple`/`Fcn` shapes and shapes capped by
+inline layout word budgets — hold handles into it, and `TLX_VALUE_STORE=0` (or `off`) opts back out.
 
 The design record of where the store is going — stable state root slots, complete collection
 lowering, reclamation, spill and a checkpoint format, with the measurements that ranked those steps —
@@ -76,12 +77,14 @@ comparing. A digest collision is not evidence of equality.
 
 ## 3. Slots
 
-With `TLX_VALUE_STORE=1`, a variable whose speculated shape would have a `Dyn` part holds a `Ref`
-slot, and so does such a component of a tuple VIEW. `TLX_VALUE_STORE=all` makes every slot a `Ref`
-slot; it exists for tests, not as a configuration to run a model with. A run whose slots all have
-fixed shapes has no `Ref` slot and stores nothing. Both are
-`Shape::Ref(store id)`: the shape compares and hashes by the store's identity and prints without it,
-so generated code never depends on a store's contents.
+With `TLX_VALUE_STORE=1` (the default), `Shape::Dyn` slots hold a `Ref` handle into the run's
+store. Fixed-position product and function layouts (`Record`, `Tuple`, `Fcn`) promote `Dyn`
+components component-wise so inline sibling fields (integers, Booleans, bitsets) keep their compact
+encodings, while variable-position containers (`Set`, `Seq`, `Map`, `Union`) containing `Dyn`
+promote as a whole `Ref` slot. `TLX_VALUE_STORE=all` makes every slot a `Ref` slot; it exists for
+tests, not as a configuration to run a model with. A run whose slots all have fixed shapes has no
+`Ref` slot and stores nothing. Both are `Shape::Ref(store id)`: the shape compares and hashes by the
+store's identity and prints without it, so generated code never depends on a store's contents.
 
 One run has exactly one store: all `Ref` shapes of a run compare equal, and `tlx_layout::layout::store_of`
 reports the one store of a layout. A `Ref` also has to sit at a fixed position — a handle inside a
@@ -120,7 +123,7 @@ result are all refused by the code generator, and such a subtree keeps the boxed
 | `Member`, `InDomain` | `\in` and `\in DOMAIN` |
 | `Eq` | TLA+ equality between two stored values |
 | `Field`, `Tuple`, `Record` | field access, and tuple and record construction |
-| `Cardinality`, `Len`, `Append`, `Head`, `Tail` | the collection operations of FiniteSets and Sequences |
+| `Cardinality`, `Len`, `Append`, `Head`, `Tail`, `Concat`, `SubSeq` | the collection and sequence operations of FiniteSets and Sequences (`\o` and `SubSeq` on sequences; strings stay on the interpreter path to preserve string creation order) |
 | `FromInt`, `FromBool`, `ToInt`, `ToBool` | immediate scalar conversion |
 | `FromEnc`, `ToEnc` | conversion between a fixed encoding and a handle — the boundary between the two representations |
 
@@ -235,9 +238,11 @@ Stored runs support both TLC's default 30-minute checkpoint interval and explici
   overhead to in-run `StateCodec::encode`. Keeping on-disk state words store-id-neutral preserves
   incremental `archive-*` segment hard-linking across repeated recoveries.
 - **Process-safe recovery:** `model-shapes` (`SPECULATION_VERSION = 4`) records the run's store mode
-  (`TLX_VALUE_STORE=0` / `1` / `all`), and recovery refuses mode mismatches (including recovering a
-  stored checkpoint under `TLX_VALUE_STORE=0` or `TLX_ESCAPE=1`, or vice versa) before loading
-  tables. `Store::read_snapshot` always allocates a fresh process-unique `uid` from `NEXT_UID`,
+  (`TLX_VALUE_STORE=0` / `1` / `all`). When `TLX_VALUE_STORE` is unset in the environment (and
+  `TLX_ESCAPE` is off), recovery adopts the checkpoint's recorded mode automatically so legacy
+  `TLX_VALUE_STORE=0` checkpoints and stored checkpoints both recover seamlessly; explicit
+  `TLX_VALUE_STORE` mismatches and recovering a stored checkpoint under `TLX_ESCAPE=1` are refused
+  before loading tables. `Store::read_snapshot` always allocates a fresh process-unique `uid` from `NEXT_UID`,
   recomputes semantic digests, rebuilds the shard intern index at the exact original sparse indices
   (compacting finished sealed pages and overflow directories as restore progresses), restores
   `next`, enforces `-maxmem` against retained backing storage, and rejects corrupt/truncated
@@ -250,8 +255,8 @@ Stored runs support both TLC's default 30-minute checkpoint interval and explici
 
 ## 8. Limits and known deviations
 
-- **One experiment at a time.** `TLX_VALUE_STORE` is experimental and off by default. It cannot be
-  combined with `TLX_ESCAPE`: when both are set, the driver logs
+- **Not combined with `TLX_ESCAPE`.** `TLX_VALUE_STORE` is on by default (`1`) and cannot be
+  combined with `TLX_ESCAPE`: when `TLX_ESCAPE=1` is set, the driver logs
   `value store (TLX_VALUE_STORE) disabled: the escape slots replace its layout` and runs the escape
   layout rather than refusing the environment (`crates/tlx-compile/src/enc/driver.rs`). Recovering a
   `TLX_VALUE_STORE` checkpoint under `TLX_ESCAPE=1` is refused cleanly.
@@ -311,19 +316,19 @@ Stored runs support both TLC's default 30-minute checkpoint interval and explici
   store off, on and `all`, under `TLX_PARANOID`; `crates/tlx-cli/tests/set_comparison.rs` — fallible
   set comparisons across the same three settings.
 
-## 10. Gaps of the experiment
+## 10. Status and remaining gaps
 
-`TLX_VALUE_STORE=1` is what a run sets to use the store (both gaps 1 and 2 below are now resolved;
-the switch remains opt-in while gaps 4 and 5 are evaluated). This section is the record of what
-turning it on costs a user today, what the way out is, and what closing each gap takes; a gap here
-is not a defect of the store's operation set (section 4) but a property of the experiment it still is.
+`TLX_VALUE_STORE=1` (`StoreMode::Dyn`) is now on by default (`TLX_VALUE_STORE=0` opts out); gaps 1,
+2, and 4 below are resolved, and sequence `\o` / `SubSeq` run natively as `RefOp::Concat` /
+`RefOp::SubSeq`. This section records the remaining trade-offs and resolved milestones; none of
+these affect verdicts, counts, or traces.
 
 | # | Gap | What a run with the store on sees | Way out today | Fix | Cost |
 |---|---|---|---|---|---|
 | 1 | **No reclamation** *(resolved, section 6)* | Safepoint live-root mark-and-sweep reclamation (`SP_STORE_GC`) frees unreachable nodes, empty pages, and stale generation-keyed caches at level boundaries and mid-level budget pressure, with two-phase archive drop when live bytes exceed 3/4 of budget. Only workloads whose live reachable frontier genuinely exceeds `-maxmem` stop with the budget error (preserving the last checkpoint) | raise `-maxmem`, or `TLX_VALUE_STORE=0` if live roots exceed `-maxmem` | implemented (`crates/tlx-layout/src/store/mod.rs`, `crates/tlx-runtime/src/explore/`, `crates/tlx-compile/src/enc/model.rs`) | done |
-| 2 | **Checkpoint format** *(resolved, section 7)* | Default 30-minute checkpoints and explicit `-checkpoint` / `-recover` work with `TLX_VALUE_STORE=1` and `all` via framed `model-store` snapshots, fresh `NEXT_UID` allocation on restore, store-id-neutral checkpoint handles, and mode-mismatch validation | none needed | implemented (`crates/tlx-layout/src/store/ser.rs`, `crates/tlx-compile/src/enc/driver.rs`) | done |
-| 3 | **Not combined with `TLX_ESCAPE`** | With both `TLX_ESCAPE=1` and `TLX_VALUE_STORE=1`, the driver runs with the store off (logged) rather than refusing the pair | none needed | escape wins when both switches are set | none |
-| 4 | **Crude slot selection** | A slot that merely *contains* a `Dyn` part becomes one handle, so its other, already-encoded components (a bitset field of a tuple, say) stop using their encodings; and a materialized definition with a `Dyn` part stays unmaterialized (`enc/driver.rs`). Only models with a `Dyn` slot are affected. | `TLX_VALUE_STORE=0` | promote per component, or choose per slot by measured benefit | half a batch: it needs a per-slot read/write and representation analysis, and the recorded regressions of the earlier broader promotion policy are the evidence that guessing is worse than not promoting |
+| 2 | **Checkpoint format** *(resolved, section 7)* | Default 30-minute checkpoints and explicit `-checkpoint` / `-recover` work with `TLX_VALUE_STORE=1` and `all` via framed `model-store` snapshots, fresh `NEXT_UID` allocation on restore, store-id-neutral checkpoint handles, auto-mode adoption when `TLX_VALUE_STORE` is unset, and explicit mode-mismatch validation | none needed | implemented (`crates/tlx-layout/src/store/ser.rs`, `crates/tlx-compile/src/enc/driver.rs`) | done |
+| 3 | **Not combined with `TLX_ESCAPE`** | With `TLX_ESCAPE=1`, the driver runs with the store off (logged) rather than refusing the pair | none needed | escape wins when both switches are set | none |
+| 4 | **Crude slot selection** *(resolved, section 3)* | Fixed-position containers (`Record`, `Tuple`, `Fcn`) promote `Dyn` sub-components component-wise (`enc/driver.rs`), keeping sibling scalar/bitset fields inline while variable-position containers (`Set`, `Seq`, `Map`, `Union`) promote as a whole `Ref` slot | none needed | implemented (`crates/tlx-compile/src/enc/driver.rs`) | done |
 | 5 | **Still boxed** (section 8) | Operations whose operands arrive as boxed values (a fixed-domain function applied to a key from a handle, `@@`/`:>` on a handle in the boxed expression path, a higher-order operator call over a handle) keep an interpreter boundary; native share stays below 100% on the analysis configurations. Results are unaffected | none | separate lowering batches (the operations themselves, not the representation) | a batch per operation family |
 
 Results do not change with the switch (section 5, section 9): every gap above is about lifetime,

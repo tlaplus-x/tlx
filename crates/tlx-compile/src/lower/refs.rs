@@ -108,6 +108,11 @@ impl Lowerer<'_> {
                         let g = self.ref_expr(&args[1], &penv, st);
                         return self.ref_op(RefOp::Merge, vec![f, g]);
                     }
+                    H::Builtin { op: B::Concat, args } if !self.ip.is_builtin_overridden(B::Concat) && args.len() == 2 => {
+                        let a = self.ref_expr(&args[0], &penv, st);
+                        let b = self.ref_expr(&args[1], &penv, st);
+                        return self.ref_op(RefOp::Concat, vec![a, b]);
+                    }
                     _ => {}
                 }
             }
