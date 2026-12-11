@@ -242,10 +242,18 @@ pub(crate) struct Gen<'c, 't, 'f> {
     /// Possible effects generated so far (checks, failures, calls,
     /// emits): see `Gen::for_bitset`.
     pub(super) effects: usize,
-    /// Module-local global value pointing to the `var_offsets` byte-offset table.
+    /// Module-local global value pointing to the `var_offsets` table.
     pub(super) var_offsets_gv: Option<cranelift_codegen::ir::GlobalValue>,
     /// Module-local function ref for `tlx_emit_state` (direct-slab + inline probe).
     pub(super) emit_state_ref: Option<FuncRef>,
+    /// Cumulative stack-frame bytes allocated in this function (including the
+    /// caller-allocated `s1` buffer for `Kind::Action`).
+    stack_bytes: usize,
+    /// Hard stack-frame byte ceiling for this function.
+    stack_limit: usize,
+    /// Sticky flag set if any stack allocation or byte offset exceeds the
+    /// budget or `u32`/`i32` bounds; checked before finalizing the function.
+    pub(super) stack_overflow: bool,
 }
 
 impl<'c, 't, 'f> Gen<'c, 't, 'f> {
@@ -258,9 +266,26 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         let zero = b.ins().iconst(I64, 0);
         let words = cx.ty.layout.words;
         let nvars = cx.ty.layout.vars.len();
-        let local_state = |b: &mut FunctionBuilder| {
-            let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (words.max(1) * 8) as u32, 3));
-            b.ins().stack_addr(I64, ss, 0)
+        let stack_limit = if matches!(kind, Kind::Func(_)) { crate::MAX_NATIVE_FN_STACK_BYTES } else { crate::MAX_NATIVE_STACK_BYTES };
+        let mut stack_bytes = 0usize;
+        let mut stack_overflow = false;
+        let mut alloc_state_slot = |b: &mut FunctionBuilder| {
+            let checked = words
+                .max(1)
+                .checked_mul(8)
+                .filter(|&bytes| bytes <= stack_limit && u32::try_from(bytes).is_ok() && i32::try_from(bytes).is_ok());
+            match checked {
+                Some(bytes) => {
+                    stack_bytes = bytes;
+                    let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes as u32, 3));
+                    b.ins().stack_addr(I64, ss, 0)
+                }
+                None => {
+                    stack_overflow = true;
+                    let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                    b.ins().stack_addr(I64, ss, 0)
+                }
+            }
         };
         let (mut h, mut hcx, mut s0, mut s1, mut depth, mut calls, mut out) = (zero, zero, zero, zero, zero, zero, zero);
         let mut act_id = b.ins().iconst(I32, 0);
@@ -268,9 +293,21 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         match kind {
             Kind::Init => {
                 (h, hcx) = (p[0], p[1]);
-                s1 = local_state(&mut b);
+                s1 = alloc_state_slot(&mut b);
             }
-            Kind::Action => (h, hcx, s0, s1, act_id) = (p[0], p[1], p[2], p[3], p[4]),
+            Kind::Action => {
+                (h, hcx, s0, s1, act_id) = (p[0], p[1], p[2], p[3], p[4]);
+                // Charge the `s1` frame allocated by `tlx_next` / `tlx_next_all`
+                // so the combined dispatcher + action frame obeys `stack_limit`.
+                match words
+                    .max(1)
+                    .checked_mul(8)
+                    .filter(|&bytes| bytes <= stack_limit && u32::try_from(bytes).is_ok() && i32::try_from(bytes).is_ok())
+                {
+                    Some(bytes) => stack_bytes = bytes,
+                    None => stack_overflow = true,
+                }
+            }
             Kind::Invariant => (h, hcx, s0) = (p[0], p[1], p[2]),
             Kind::ActionProperty => (h, hcx, s0, s1) = (p[0], p[1], p[2], p[3]),
             Kind::Func(_) => {
@@ -325,12 +362,64 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             effects: 0,
             var_offsets_gv: None,
             emit_state_ref: None,
+            stack_bytes,
+            stack_limit,
+            stack_overflow,
         };
-        if matches!(kind, Kind::Init) {
+        if matches!(kind, Kind::Init) && !g.stack_overflow {
             let s1 = g.s1;
             g.zero(s1, words);
         }
         g
+    }
+
+    /// Allocate a checked 8-byte-aligned stack slot of `bytes` bytes against
+    /// `self.stack_limit`. On overflow or budget exhaustion, records the sticky
+    /// error (`stack_overflow = true`) and returns a tiny dummy slot so the
+    /// builder stays well-formed until `check_stack()` rejects the function.
+    pub(in crate::jit) fn alloc_stack_bytes(&mut self, bytes: Option<usize>) -> StackSlot {
+        let checked = bytes.filter(|&b| b > 0 && u32::try_from(b).is_ok() && i32::try_from(b).is_ok()).and_then(|b| {
+            let next = self.stack_bytes.checked_add(b)?;
+            (next <= self.stack_limit).then_some((b, next))
+        });
+        match checked {
+            Some((b, next)) => {
+                self.stack_bytes = next;
+                self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, b as u32, 3))
+            }
+            None => {
+                self.stack_overflow = true;
+                self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3))
+            }
+        }
+    }
+
+    /// Convert a word index into a checked `i32` byte offset, latching
+    /// `stack_overflow` on overflow.
+    pub(in crate::jit) fn checked_word_offset(&mut self, word: usize) -> i32 {
+        self.checked_byte_offset(word.checked_mul(8))
+    }
+
+    /// Convert a byte offset into a checked `i32`, latching `stack_overflow`
+    /// on overflow.
+    pub(in crate::jit) fn checked_byte_offset(&mut self, bytes: Option<usize>) -> i32 {
+        match bytes.and_then(|b| i32::try_from(b).ok()) {
+            Some(off) => off,
+            None => {
+                self.stack_overflow = true;
+                0
+            }
+        }
+    }
+
+    /// Reject this function cleanly if any stack allocation or offset exceeded
+    /// the hard budget or integer bounds.
+    pub(super) fn check_stack(&self) -> R<()> {
+        if self.stack_overflow {
+            no("native stack frame exceeds budget")
+        } else {
+            Ok(())
+        }
     }
 
     pub(super) fn set_temps(&mut self, temps: &[Ty]) {

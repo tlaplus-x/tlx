@@ -9,7 +9,7 @@ use tlx_layout::store::StoreRef;
 
 use tlx_eval::model::State;
 use tlx_eval::InterpModel;
-use tlx_layout::infer::{grown_ints, map_value_ints, unify_records, widen_repeated, Hints};
+use tlx_layout::infer::{cap_layout_words, grown_ints, map_value_ints, unify_records, widen_repeated, Hints};
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::stats::{self, Metric};
 use tlx_runtime::{explore_from, Options, Outcome, Recovery, Report, ResumePoint, Start};
@@ -107,8 +107,9 @@ fn run_check(
     let registers = base.ip.save_registers();
     let (mut spec, first) = match recover {
         Some(r) => {
+            let expected_store = raw_settings.value_store_explicit.then_some(store_mode);
             let (spec, attempt) =
-                recovered_speculation(&base, store_mode, escape_set, settings.value_store_bytes(opts.maxmem), |name| r.file(name))?;
+                recovered_speculation(&base, expected_store, escape_set, settings.value_store_bytes(opts.maxmem), |name| r.file(name))?;
             log(format_args!("recovering with the shapes of attempt {attempt} (no pre-run)"));
             (spec, attempt)
         }
@@ -290,10 +291,13 @@ fn run_check(
 /// checkpoint's compiled-tier files), with the checkpointed run's `Dyn`
 /// interner and (when `TLX_VALUE_STORE` was active) its `Store` restored.
 /// The shapes are decoded first: a checkpoint of another speculation version
-/// or value-store mode is refused before its tables are loaded.
+/// or explicit value-store mode mismatch is refused before its tables are
+/// loaded. When `expected_store` is `None` (`TLX_VALUE_STORE` unset in the
+/// environment) and `TLX_ESCAPE` is off, recovery adopts the checkpoint's
+/// recorded store mode automatically.
 fn recovered_speculation<'a>(
     base: &InterpModel,
-    expected_store: StoreMode,
+    expected_store: Option<StoreMode>,
     escape_set: bool,
     store_budget: usize,
     file: impl Fn(&str) -> Option<&'a [u8]>,
@@ -301,11 +305,13 @@ fn recovered_speculation<'a>(
     let dynv = file(DYN_FILE).ok_or("the checkpoint has no compiled-tier state (it was not taken with -compile)")?;
     let shapes = file(SPECULATION_FILE).ok_or("the checkpoint has no compiled-tier shapes")?;
     let (mut spec, attempt, ck_mode) = Speculation::decode(base, shapes)?;
-    if ck_mode != expected_store {
-        if escape_set && ck_mode != StoreMode::Off {
-            return Err(format!("the checkpoint was taken with {}, cannot recover with TLX_ESCAPE=1", ck_mode.label()));
+    if escape_set && ck_mode != StoreMode::Off {
+        return Err(format!("the checkpoint was taken with {}, cannot recover with TLX_ESCAPE=1", ck_mode.label()));
+    }
+    if let Some(expected) = expected_store {
+        if ck_mode != expected {
+            return Err(format!("the checkpoint was taken with {}, this run uses {}", ck_mode.label(), expected.label()));
         }
-        return Err(format!("the checkpoint was taken with {}, this run uses {}", ck_mode.label(), expected_store.label()));
     }
     let mut rd = tlx_value::ser::Reader::new(dynv);
     let snap = tlx_layout::ser::read_dyn_table(&mut rd).map_err(|e| format!("corrupt Dyn interner: {e}"))?;
@@ -644,7 +650,7 @@ impl Speculation {
                     note_for(slot, what);
                 }
                 widen_alike(&old, &mut self.shapes, var, &mut self.def_shapes);
-                unify(&mut self.shapes, &mut self.def_shapes);
+                unify_and_cap(base, &mut self.shapes, &mut self.def_shapes, Some(&mut self.def_misses));
                 self.closed = None;
                 true
             }
@@ -670,7 +676,7 @@ impl Speculation {
                     return true;
                 }
                 self.def_shapes[i].1 = w;
-                unify(&mut self.shapes, &mut self.def_shapes);
+                unify_and_cap(base, &mut self.shapes, &mut self.def_shapes, Some(&mut self.def_misses));
                 self.closed = None;
                 true
             }
@@ -713,9 +719,12 @@ impl Speculation {
 
 impl Speculation {
     /// The shapes of the layout and of the materialized definitions: as
-    /// speculated, except that with a value store a variable whose shape
-    /// has `Dyn` parts is one `Ref` slot, and so are the `Dyn` components
-    /// of a tuple VIEW (state variables, see `speculate::DefProbe`).
+    /// speculated, except that with a value store `Shape::Dyn` components
+    /// become `Shape::Ref` handles. Fixed-position product/function containers
+    /// (`Record`, `Tuple`, `Fcn`) promote component-wise so inline sibling
+    /// fields keep their compact encodings, while variable-position containers
+    /// (`Set`, `Seq`, `Map`, `Union`) containing `Dyn` promote as a whole slot
+    /// (`tlx_layout::layout::ref_offsets`).
     fn layout_shapes(&self) -> (Vec<Shape>, Vec<(DefId, Shape)>) {
         let Some(store) = &self.store else { return (self.shapes.clone(), self.def_shapes.clone()) };
         fn contains_dyn(s: &Shape) -> bool {
@@ -723,16 +732,38 @@ impl Speculation {
             s.for_each_child(|c| found |= contains_dyn(c));
             found
         }
+        fn promote_dyn(s: &Shape, store: &StoreRef) -> Shape {
+            if !contains_dyn(s) {
+                return s.clone();
+            }
+            match s {
+                Shape::Dyn => Shape::Ref(store.clone()),
+                Shape::Record(fs) => Shape::Record(fs.iter().map(|(k, f)| (*k, promote_dyn(f, store))).collect()),
+                Shape::Tuple(es) => Shape::Tuple(es.iter().map(|e| promote_dyn(e, store)).collect()),
+                Shape::Fcn { dom, range, witness, key_variants } => Shape::Fcn {
+                    dom: dom.clone(),
+                    range: Box::new(promote_dyn(range, store)),
+                    witness: *witness,
+                    key_variants: key_variants.clone(),
+                },
+                // `Shape::Ref` must sit at fixed word positions (never inside
+                // `Set`, `Seq`, `Map`, or `Union`; see `layout::ref_offsets`).
+                _ => Shape::Ref(store.clone()),
+            }
+        }
         let all = self.store_all;
-        let to_ref = |s: &Shape| if all || contains_dyn(s) { Shape::Ref(store.clone()) } else { s.clone() };
-        let shapes = self.shapes.iter().map(to_ref).collect();
+        let shapes = self.shapes.iter().map(|s| if all { Shape::Ref(store.clone()) } else { promote_dyn(s, store) }).collect();
         let defs = self
             .def_shapes
             .iter()
             .map(|(d, s)| {
-                let s = match s {
-                    Shape::Tuple(es) if contains_dyn(s) => Shape::Tuple(es.iter().map(to_ref).collect()),
-                    s => to_ref(s),
+                let s = if all {
+                    match s {
+                        Shape::Tuple(es) if contains_dyn(s) => Shape::Tuple(es.iter().map(|_| Shape::Ref(store.clone())).collect()),
+                        _ => Shape::Ref(store.clone()),
+                    }
+                } else {
+                    promote_dyn(s, store)
                 };
                 (*d, s)
             })
@@ -814,18 +845,55 @@ fn widen_alike(old: &Shape, shapes: &mut [Shape], var: usize, defs: &mut [(DefId
     }
 }
 
-/// Make records with the same fields alike in the variables and the
-/// materialized definitions (see `unify_records`); a definition whose shape
-/// would get dynamic parts keeps its shape.
-fn unify(shapes: &mut [Shape], defs: &mut [(DefId, Shape)]) {
-    let mut all: Vec<Shape> = shapes.iter().chain(defs.iter().map(|d| &d.1)).cloned().collect();
-    unify_records(&mut all);
-    let (vs, ds) = all.split_at(shapes.len());
-    shapes.clone_from_slice(vs);
-    for (d, s) in defs.iter_mut().zip(ds) {
-        if !has_dyn(s) {
-            d.1 = s.clone();
+/// Make records with the same fields alike across variables and materialized
+/// definitions (`unify_records`) and enforce monotonic inline word caps
+/// (`cap_layout_words`) in a convergence loop so shared record shapes stay
+/// consistent and no variable or definition exceeds its word ceiling.
+/// Non-VIEW definitions whose capped shape contains `Dyn` are dropped from
+/// materialization (keeping `def_misses` aligned when present).
+fn unify_and_cap(base: &InterpModel, shapes: &mut [Shape], defs: &mut Vec<(DefId, Shape)>, mut def_misses: Option<&mut Vec<u32>>) {
+    let view = super::speculate::view_def(base);
+    for _ in 0..4 {
+        let prev_shapes = shapes.to_vec();
+        let prev_defs: Vec<Shape> = defs.iter().map(|(_, s)| s.clone()).collect();
+
+        let mut all: Vec<Shape> = shapes.iter().chain(defs.iter().map(|d| &d.1)).cloned().collect();
+        unify_records(&mut all);
+        let (vs, ds) = all.split_at(shapes.len());
+        shapes.clone_from_slice(vs);
+        for (d, s) in defs.iter_mut().zip(ds) {
+            if !has_dyn(s) {
+                d.1 = s.clone();
+            }
         }
+
+        let mut def_only: Vec<Shape> = defs.iter().map(|(_, s)| s.clone()).collect();
+        cap_layout_words(shapes, &mut def_only);
+        for (d, s) in defs.iter_mut().zip(def_only) {
+            d.1 = s;
+        }
+
+        if shapes == prev_shapes.as_slice() && defs.iter().map(|(_, s)| s).eq(prev_defs.iter()) {
+            break;
+        }
+    }
+    let mut i = 0;
+    while i < defs.len() {
+        let (d, ref s) = defs[i];
+        let keep = !has_dyn(s) || (view == Some(d) && super::speculate::view_allows_dyn(base, d, s));
+        if !keep {
+            defs.remove(i);
+            if let Some(misses) = def_misses.as_deref_mut() {
+                misses.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut def_only: Vec<Shape> = defs.iter().map(|(_, s)| s.clone()).collect();
+    cap_layout_words(shapes, &mut def_only);
+    for (d, s) in defs.iter_mut().zip(def_only) {
+        d.1 = s;
     }
 }
 
@@ -994,7 +1062,7 @@ fn with_bounds(
 ) -> (Vec<Shape>, Vec<(DefId, Shape)>, Vec<String>) {
     let unified = |shapes: &[Shape]| {
         let (mut s, mut d) = (shapes.to_vec(), defs.clone());
-        unify(&mut s, &mut d);
+        unify_and_cap(base, &mut s, &mut d, None);
         let words: usize = s.iter().map(tlx_layout::layout::words).sum();
         (s, d, words)
     };
@@ -1174,7 +1242,7 @@ Next ==
             closure_refuted: false,
         };
         let shapes = spec.encode(4);
-        let recover = |shapes: &[u8], dynv: &[u8], store: Option<&[u8]>, mode: StoreMode, escape: bool| {
+        let recover = |shapes: &[u8], dynv: &[u8], store: Option<&[u8]>, mode: Option<StoreMode>, escape: bool| {
             recovered_speculation(&m, mode, escape, usize::MAX, |name| match name {
                 SPECULATION_FILE => Some(shapes),
                 DYN_FILE => Some(dynv),
@@ -1190,21 +1258,27 @@ Next ==
         let good_dyn = table(&tlx_layout::dynval::snapshot());
         // A table of no shards does not fit this build: refused when loaded.
         let bad = table(&[]);
-        let Err(e) = recover(&shapes, &bad, None, StoreMode::Off, false) else { panic!("an interner table of no shards was restored") };
+        let Err(e) = recover(&shapes, &bad, None, Some(StoreMode::Off), false) else {
+            panic!("an interner table of no shards was restored")
+        };
         assert!(e.contains("shards"), "{e}");
-        // The current table (restoring it changes nothing): recovered.
-        let (got, attempt) = recover(&shapes, &good_dyn, None, StoreMode::Off, false).unwrap();
-        assert_eq!((got.shapes, got.misses, attempt), (spec.shapes.clone(), spec.misses.clone(), 4));
-        assert!(got.store.is_none());
+        // The current table (restoring it changes nothing): recovered (both explicit Off and auto-detect).
+        for mode in [Some(StoreMode::Off), None] {
+            let (got, attempt) = recover(&shapes, &good_dyn, None, mode, false).unwrap();
+            assert_eq!((got.shapes, got.misses, attempt), (spec.shapes.clone(), spec.misses.clone(), 4));
+            assert!(got.store.is_none());
+        }
         // Stray model-store with StoreMode::Off is refused.
-        let Err(e) = recover(&shapes, &good_dyn, Some(&[]), StoreMode::Off, false) else { panic!("stray model-store must be refused") };
+        let Err(e) = recover(&shapes, &good_dyn, Some(&[]), Some(StoreMode::Off), false) else {
+            panic!("stray model-store must be refused")
+        };
         assert!(e.contains("unexpected value store"), "{e}");
-        // Mode mismatches are refused before loading tables.
-        let Err(e) = recover(&shapes, &bad, None, StoreMode::Dyn, false) else {
-            panic!("StoreMode::Off checkpoint must be refused under StoreMode::Dyn")
+        // Explicit mode mismatches are refused before loading tables.
+        let Err(e) = recover(&shapes, &bad, None, Some(StoreMode::Dyn), false) else {
+            panic!("StoreMode::Off checkpoint must be refused under explicit StoreMode::Dyn")
         };
         assert!(e.contains("TLX_VALUE_STORE=0") && e.contains("TLX_VALUE_STORE=1"), "{e}");
-        // StoreMode::Dyn checkpoint: requires matching mode and valid model-store.
+        // StoreMode::Dyn checkpoint: auto-adopts when unset, refuses explicit mismatches.
         let mut store_spec = spec;
         let orig_store = StoreRef::new(usize::MAX);
         orig_store.freeze(&tlx_value::Value::tuple(vec![tlx_value::Value::Int(7)])).unwrap();
@@ -1213,26 +1287,30 @@ Next ==
         let mut sw = tlx_value::ser::Writer::new();
         tlx_layout::ser::write_store(&mut sw, &orig_store).unwrap();
         let store_bytes = sw.into_bytes();
-        let Err(e) = recover(&store_shapes, &good_dyn, Some(&store_bytes), StoreMode::Off, false) else {
-            panic!("StoreMode::Dyn checkpoint must be refused under StoreMode::Off")
+        let Err(e) = recover(&store_shapes, &good_dyn, Some(&store_bytes), Some(StoreMode::Off), false) else {
+            panic!("StoreMode::Dyn checkpoint must be refused under explicit StoreMode::Off")
         };
         assert!(e.contains("TLX_VALUE_STORE=1") && e.contains("TLX_VALUE_STORE=0"), "{e}");
-        let Err(e) = recover(&store_shapes, &good_dyn, Some(&store_bytes), StoreMode::Off, true) else {
+        let Err(e) = recover(&store_shapes, &good_dyn, Some(&store_bytes), None, true) else {
             panic!("StoreMode::Dyn checkpoint must be refused under TLX_ESCAPE=1")
         };
         assert!(e.contains("TLX_ESCAPE=1"), "{e}");
-        let Err(e) = recover(&store_shapes, &good_dyn, None, StoreMode::Dyn, false) else { panic!("missing model-store must be refused") };
+        let Err(e) = recover(&store_shapes, &good_dyn, None, Some(StoreMode::Dyn), false) else {
+            panic!("missing model-store must be refused")
+        };
         assert!(e.contains("missing model-store"), "{e}");
-        let (got, attempt) = recover(&store_shapes, &good_dyn, Some(&store_bytes), StoreMode::Dyn, false).unwrap();
-        assert_eq!(attempt, 2);
-        let restored = got.store.expect("restored store");
-        assert_ne!(restored.uid(), orig_store.uid(), "restored store must allocate a fresh uid");
-        assert_eq!(restored.stats().nodes, orig_store.stats().nodes);
+        for mode in [Some(StoreMode::Dyn), None] {
+            let (got, attempt) = recover(&store_shapes, &good_dyn, Some(&store_bytes), mode, false).unwrap();
+            assert_eq!(attempt, 2);
+            let restored = got.store.expect("restored store");
+            assert_ne!(restored.uid(), orig_store.uid(), "restored store must allocate a fresh uid");
+            assert_eq!(restored.stats().nodes, orig_store.stats().nodes);
+        }
         // Version 1: refused before the table is read.
         let mut old = shapes.clone();
         assert_eq!(old[0], SPECULATION_VERSION as u8);
         old[0] = 1;
-        let Err(e) = recover(&old, &bad, None, StoreMode::Off, false) else { panic!("a checkpoint of version 1 was recovered") };
+        let Err(e) = recover(&old, &bad, None, Some(StoreMode::Off), false) else { panic!("a checkpoint of version 1 was recovered") };
         assert_eq!(e, "the checkpoint's compiled-tier shapes are of version 1, this tlx reads version 4");
     }
 }

@@ -89,6 +89,11 @@ pub struct CGen<'a> {
     /// Declarations of the function-scope buffers.
     bufs: String,
     nbuf: usize,
+    /// Cumulative stack-frame bytes allocated in the current generated function
+    /// (`s1`, `bufs`, loop-local arrays, call/region arg arrays).
+    stack_bytes: usize,
+    /// Hard stack-frame byte ceiling for the current generated function.
+    stack_limit: usize,
     /// Counter for fresh local names.
     ntmp: usize,
     temps: Vec<Ty>,
@@ -151,6 +156,8 @@ impl<'a> CGen<'a> {
             static_arr_keys: Vec::new(),
             bufs: String::new(),
             nbuf: 0,
+            stack_bytes: 0,
+            stack_limit: crate::MAX_NATIVE_STACK_BYTES,
             ntmp: 0,
             temps: Vec::new(),
             in_enabled: false,
@@ -216,37 +223,52 @@ impl<'a> CGen<'a> {
             });
         native.mixed_init = native.init && self.regions.len() > r0;
 
-        let mut act_bodies: Vec<R<String>> = Vec::with_capacity(actions.len());
+        let mut act_bodies: Vec<(R<String>, usize)> = Vec::with_capacity(actions.len());
         let mut act_total_bytes = 0usize;
         for (i, a) in actions.iter().enumerate() {
             let r0 = self.regions.len();
             self.action_id = Some(i as u32);
             let body = a.as_ref().ok_or(Unsupported("not lowered".into())).and_then(|f| self.action(f, RegionCtx::Action));
             let ok = body.is_ok();
+            let stack_bytes = if ok { self.stack_bytes } else { 0 };
             if let Ok(b) = &body {
                 act_total_bytes += b.len();
             }
             native.actions.push(ok);
             native.mixed_actions.push(ok && self.regions.len() > r0);
-            act_bodies.push(body);
+            act_bodies.push((body, stack_bytes));
         }
         self.action_id = None;
         let inline_acts = actions.len() <= INLINE_MAX_FNS && act_total_bytes <= INLINE_MAX_TOTAL_BYTES;
+        let mut inlined_act_stack = 0usize;
         let act_prologue = format!("{s1_act}  int emitted_ = 0;\n");
-        for (i, body) in act_bodies.into_iter().enumerate() {
-            let qual = if inline_acts && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES) { "static inline" } else { "static" };
+        for (i, (body, stack_bytes)) in act_bodies.into_iter().enumerate() {
+            let ok = body.is_ok();
+            let qual = if ok
+                && inline_acts
+                && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES)
+                && inlined_act_stack.saturating_add(stack_bytes) <= crate::MAX_INLINE_STACK_BYTES
+            {
+                inlined_act_stack += stack_bytes;
+                "static inline"
+            } else if ok && stack_bytes > 256 {
+                "static __attribute__((noinline))"
+            } else {
+                "static"
+            };
             let sig = format!("{qual} int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
             let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
             let _ = self.define(&mut funcs, &sig, body, &act_prologue, "  return emitted_ ? ACT_OK_EMITTED : TLX_OK;\n", what);
         }
 
         let n_user_invs = inv_names.len().min(invariants.len());
-        let mut inv_bodies: Vec<R<String>> = Vec::with_capacity(invariants.len());
+        let mut inv_bodies: Vec<(R<String>, usize)> = Vec::with_capacity(invariants.len());
         let mut user_inv_total_bytes = 0usize;
         for (i, p) in invariants.iter().enumerate() {
             let r0 = self.regions.len();
             let body = self.pred(p, RegionCtx::StatePred);
             let ok = body.is_ok();
+            let stack_bytes = if ok { self.stack_bytes } else { 0 };
             if i < n_user_invs {
                 if let Ok(b) = &body {
                     user_inv_total_bytes += b.len();
@@ -254,12 +276,22 @@ impl<'a> CGen<'a> {
             }
             native.invariants.push(ok);
             native.mixed_invariants.push(ok && self.regions.len() > r0);
-            inv_bodies.push(body);
+            inv_bodies.push((body, stack_bytes));
         }
         let inline_invs = n_user_invs <= INLINE_MAX_FNS && user_inv_total_bytes <= INLINE_MAX_TOTAL_BYTES;
-        for (i, body) in inv_bodies.into_iter().enumerate() {
-            let qual = if i < n_user_invs && inline_invs && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES) {
+        let mut inlined_inv_stack = 0usize;
+        for (i, (body, stack_bytes)) in inv_bodies.into_iter().enumerate() {
+            let ok = body.is_ok();
+            let qual = if ok
+                && i < n_user_invs
+                && inline_invs
+                && body.as_ref().is_ok_and(|b| b.len() <= INLINE_MAX_ONE_BYTES)
+                && inlined_inv_stack.saturating_add(stack_bytes) <= crate::MAX_INLINE_STACK_BYTES
+            {
+                inlined_inv_stack += stack_bytes;
                 "static inline"
+            } else if ok && stack_bytes > 256 {
+                "static __attribute__((noinline))"
             } else {
                 "static"
             };
@@ -431,7 +463,7 @@ impl<'a> CGen<'a> {
     fn function(&mut self, i: usize) -> R<String> {
         let f = self.ty.funcs[i].clone();
         let sig = self.fn_signature(i)?;
-        self.reset(&f.temps);
+        self.reset_with_limit(&f.temps, crate::MAX_NATIVE_FN_STACK_BYTES);
         self.in_fn = true;
         let body = self.expr(&f.body);
         self.in_fn = false;
@@ -459,11 +491,39 @@ impl<'a> CGen<'a> {
     }
 
     fn reset(&mut self, temps: &[Ty]) {
+        self.reset_with_limit(temps, crate::MAX_NATIVE_STACK_BYTES);
+    }
+
+    fn reset_with_limit(&mut self, temps: &[Ty], stack_limit: usize) {
         self.bufs.clear();
         self.nbuf = 0;
+        self.stack_bytes = 0;
+        self.stack_limit = stack_limit;
         self.ntmp = 0;
         self.temps = temps.to_vec();
         self.assigned = vec![false; self.ty.layout.vars.len()];
+    }
+
+    /// Charge `bytes` to the current function's stack-frame budget, failing
+    /// cleanly with `Unsupported` if arithmetic overflows or the hard ceiling
+    /// is exceeded.
+    pub(super) fn charge_stack_bytes(&mut self, bytes: usize) -> R<()> {
+        let Some(next) = self.stack_bytes.checked_add(bytes) else {
+            return no("native stack frame exceeds budget");
+        };
+        if next > self.stack_limit {
+            return no("native stack frame exceeds budget");
+        }
+        self.stack_bytes = next;
+        Ok(())
+    }
+
+    /// Charge `words * 8` bytes to the current function's stack-frame budget.
+    pub(super) fn charge_stack_words(&mut self, words: usize) -> R<()> {
+        let Some(bytes) = words.checked_mul(8) else {
+            return no("native stack frame exceeds budget");
+        };
+        self.charge_stack_bytes(bytes)
     }
 
     /// Start generating an action or predicate `name` with `temps` whose
@@ -495,7 +555,10 @@ impl<'a> CGen<'a> {
         let mixing = self.mixed.as_ref().is_some_and(|m| if init { m.oracle.mixes_action(f) } else { m.oracle.mixes_next(f) });
         let start = self.begin_fn(&f.name, &f.temps, ctx, mixing);
         let mut body = String::new();
-        let r = self.stmt(&f.body, 1, &mut body).and_then(|()| self.check_loop_regions());
+        let r = self
+            .charge_stack_words(self.ty.layout.words.max(1))
+            .and_then(|()| self.stmt(&f.body, 1, &mut body))
+            .and_then(|()| self.check_loop_regions());
         self.end_fn(start, r.is_ok());
         r?;
         Ok(format!("{}{}", self.bufs, body))
@@ -536,6 +599,7 @@ impl<'a> CGen<'a> {
         }
         // Decide what the native prefix of the predicate can decide; the
         // rest is left to the interpreter (TLX_UNSUPPORTED).
+        self.reset(&p.temps);
         let code = self.pred_prefix(&p.body)?;
         Ok(format!("{}{code}", self.bufs))
     }
@@ -544,19 +608,25 @@ impl<'a> CGen<'a> {
     /// conjuncts / disjuncts (in TLC's evaluation order), returning 1 / 0,
     /// or TLX_UNSUPPORTED where the interpreter must take over.
     fn pred_prefix(&mut self, e: &Expr) -> R<String> {
+        let snap = self.snapshot();
         if let Ok(c) = self.bool_expr(e) {
             return Ok(format!("  return ({c}) ? 1 : 0;\n"));
         }
+        self.rollback(snap);
         let mut out = String::new();
         match &*e.kind {
             ExprKind::And(xs) | ExprKind::Or(xs) => {
                 let and = matches!(&*e.kind, ExprKind::And(_));
                 let mut decided = 0;
                 for x in xs {
+                    let snap = self.snapshot();
                     match self.bool_expr(x) {
                         Ok(c) if and => out.push_str(&format!("  if (!({c})) return 0;\n")),
                         Ok(c) => out.push_str(&format!("  if ({c}) return 1;\n")),
-                        Err(_) => break,
+                        Err(_) => {
+                            self.rollback(snap);
+                            break;
+                        }
                     }
                     decided += 1;
                 }
@@ -591,12 +661,15 @@ impl<'a> CGen<'a> {
         self.ntmp - 1
     }
 
-    /// A fresh function-scope buffer of `n` words.
-    fn buf(&mut self, n: usize) -> String {
+    /// A fresh function-scope buffer of `n` words, checked against the
+    /// function's stack-frame byte ceiling.
+    fn buf(&mut self, n: usize) -> R<String> {
+        let len = n.max(1);
+        self.charge_stack_words(len)?;
         let name = format!("b{}", self.nbuf);
         self.nbuf += 1;
-        writeln!(self.bufs, "  uint64_t {name}[{}];", n.max(1)).unwrap();
-        name
+        writeln!(self.bufs, "  uint64_t {name}[{len}];").unwrap();
+        Ok(name)
     }
 
     /// A fresh number for static array names.

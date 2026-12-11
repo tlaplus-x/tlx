@@ -70,6 +70,8 @@ pub(crate) fn run_pinned(s: &StorePin<'_>, typing: &Typing, op: &RefOp, args: &[
         O::Append => s.append(w(0), w(1))?,
         O::Head => s.head(w(0))?,
         O::Tail => s.tail(w(0))?,
+        O::Concat => s.concat(w(0), w(1))?,
+        O::SubSeq => s.subseq(w(0), w(1) as i64, w(2) as i64)?,
         O::Tuple => {
             let es: Vec<u64> = args.iter().map(|a| a.w()).collect();
             s.tuple(&es)?

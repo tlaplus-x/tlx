@@ -19,7 +19,7 @@ impl CGen<'_> {
                         "({{ const uint64_t *m{k} = {b}; int64_t r{k} = {r}; if (!tlx_bit(m{k}, {bw}, r{k}) || r{k} >= {u}) return TLX_ERR; m{k} + {bw} + r{k} * {w}; }})"
                     ),
                     SlotLayout::Bits { bits, top } => {
-                        let buf = self.buf(1);
+                        let buf = self.buf(1)?;
                         format!(
                             "({{ const uint64_t *m{k} = {b}; int64_t r{k} = {r}; if (!tlx_bit(m{k}, {bw}, r{k}) || r{k} >= {u}) return TLX_ERR; {buf}[0] = tlx_sget(m{k} + {bw}, {bits}, {top}, (uint64_t)r{k}); (const uint64_t *){buf}; }})"
                         )

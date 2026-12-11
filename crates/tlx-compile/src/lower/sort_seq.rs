@@ -99,6 +99,9 @@ impl Lowerer<'_> {
             return None;
         }
         let elem = self.shape_of(ety)?.clone();
+        if select::has_dyn_or_ref(&elem) {
+            return None;
+        }
         let sid = self.sid(&Shape::Seq { elem: Box::new(elem), max_len: cap });
         let t = self.temp(Ty::Enc(esid));
         Some(Expr::new(Ty::Enc(sid), ExprKind::Collect { bind: t, set: src, elem: temp_ref(Ty::Enc(esid), t) }))

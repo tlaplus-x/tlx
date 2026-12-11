@@ -165,7 +165,7 @@ pub(crate) fn shape_metrics(s: &Shape) -> ShapeMetrics {
         Shape::Fcn { dom, range, witness, key_variants } => {
             let rm = shape_metrics(range);
             let slot = slot_layout_of_fixed_metrics(rm, dom.len());
-            let words = slot.array_words(dom.len()) + witness.extra_words() + key_variants.len();
+            let words = slot.array_words(dom.len()).saturating_add(witness.extra_words()).saturating_add(key_variants.len());
             let pb = if *witness != FcnWitness::Dynamic && key_variants.is_empty() && !dom.is_empty() {
                 rm.pack_bits
                     .and_then(|b| dom.len().checked_mul(b as usize))
@@ -186,13 +186,25 @@ pub(crate) fn shape_metrics(s: &Shape) -> ShapeMetrics {
                 Some(d) => d.words(),
                 None => SortedMapDims::new(*max_card, shape_metrics(key).words, rm.words).words(),
             };
-            ShapeMetrics { pack_bits: None, entry_bits: None, words: payload_words + witness.extra_words() }
+            ShapeMetrics { pack_bits: None, entry_bits: None, words: payload_words.saturating_add(witness.extra_words()) }
         }
         Shape::Union(arms) => {
             let max_w = arms.iter().map(|a| shape_metrics(a).words).max().unwrap_or(0);
-            ShapeMetrics { pack_bits: None, entry_bits: None, words: 1 + max_w }
+            ShapeMetrics { pack_bits: None, entry_bits: None, words: 1usize.saturating_add(max_w) }
         }
     }
+}
+
+/// Packed word count for a product (`Record` / `Tuple`) given each child's
+/// `(entry_bits, words)` from [`shape_metrics`], using the same `InOrderPlacer`
+/// state machine as `product_metrics`.
+pub(crate) fn product_words(entries: &[(Option<u8>, usize)]) -> usize {
+    let mut placer = InOrderPlacer::new();
+    let mut sink = CountSink;
+    for (index, &(bits, w)) in entries.iter().enumerate() {
+        placer.push_entry(index, bits, w, &mut sink);
+    }
+    placer.finish(&mut sink)
 }
 
 fn product_metrics<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> ShapeMetrics {

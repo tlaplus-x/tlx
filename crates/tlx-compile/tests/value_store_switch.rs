@@ -386,3 +386,67 @@ fn recovery_rejects_budget_overflow_and_corrupt_model_store() {
     let open_err = Recovery::open(md.path()).unwrap_err();
     assert!(open_err.contains("corrupt checkpoint") || open_err.contains("truncated"), "{open_err}");
 }
+
+/// Wide nested sequences/functions/records (the `#474` / `tlx-010` class):
+/// grows a nested sequence past 300 elements with `\o` and `SubSeq`, builds a
+/// 5000-element function `[i \in 1..5000 |-> ...]`, and keeps a composite
+/// record with an inline scalar sibling field alongside a wide sequence field.
+/// Verifies bounded state word count, component-wise `Shape::Ref` promotion on
+/// `Record`, exact interpreter agreement, zero `SIGSEGV`, and `SP_STORE_GC`
+/// reclamation under `-maxmem`.
+#[test]
+fn wide_nested_seq_fcn_and_record_stay_bounded_and_gc_reclaimed() {
+    const WIDE_SPEC: &str = r#"---- MODULE WideShapes ----
+EXTENDS Naturals, Sequences
+VARIABLES step, seq, bigf, rec
+Init ==
+  /\ step = 0
+  /\ seq = << <<0>> >>
+  /\ bigf = [i \in 1..5000 |-> i % 7]
+  /\ rec = [cnt |-> 0, log |-> << <<0, 1, 2, 3, 4, 5, 6, 7>> >>]
+Next ==
+  /\ step < 320
+  /\ step' = step + 1
+  /\ seq' = IF step < 310 THEN seq \o << <<step, step + 1>> >> ELSE SubSeq(seq, 2, Len(seq))
+  /\ bigf' = [bigf EXCEPT ![((step % 5000) + 1)] = step % 11]
+  /\ rec' = [cnt |-> rec.cnt + 1, log |-> rec.log \o << <<step, step + 1, step + 2, step + 3, step + 4, step + 5, step + 6, step + 7>> >>]
+Inv == Len(seq) <= 320 /\ rec.cnt = step /\ bigf[1] \in 0..10
+====
+"#;
+    const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let want = interpreted_cfg(WIDE_SPEC, WIDE_CFG);
+    let (m_full, got_full) = compiled_cfg(WIDE_SPEC, WIDE_CFG, &options()).unwrap();
+    assert_eq!(got_full, want);
+    assert!(
+        m_full.layout.words <= tlx_layout::infer::MAX_STATE_WORDS,
+        "state words {} exceeded MAX_STATE_WORDS ({})",
+        m_full.layout.words,
+        tlx_layout::infer::MAX_STATE_WORDS
+    );
+    // Component-wise promotion on `rec`: `cnt` stays inline (`Int`), only `log` becomes `Ref`.
+    let rec_shape = &m_full.layout.vars[3];
+    match rec_shape {
+        tlx_layout::Shape::Record(fs) => {
+            assert!(
+                fs.iter().any(|(k, s)| k.as_str() == "cnt" && matches!(s, tlx_layout::Shape::Int { .. })),
+                "expected inline Int field `cnt`, got {fs:?}"
+            );
+            assert!(
+                fs.iter().any(|(k, s)| k.as_str() == "log" && matches!(s, tlx_layout::Shape::Ref(_))),
+                "expected Shape::Ref field `log`, got {fs:?}"
+            );
+        }
+        other => panic!("expected component-wise Record layout for `rec`, got {other:?}"),
+    }
+    let full_bytes = m_full.value_store().expect("wide spec uses value store").stats().node_bytes as usize;
+    assert!(full_bytes > 512 * 1024, "expected substantial store allocation, got {full_bytes} B");
+
+    // Re-run under a tight `-maxmem` forcing SP_STORE_GC reclamation.
+    let tight_budget = (full_bytes / 4).max(256 * 1024);
+    let (m_gc, got_gc) = compiled_cfg(WIDE_SPEC, WIDE_CFG, &Options { maxmem: tight_budget, ..options() }).unwrap();
+    assert_eq!(got_gc, want);
+    let st = m_gc.value_store().expect("wide gc store").stats();
+    assert!(st.gc_cycles >= 1, "expected SP_STORE_GC reclamation cycles under tight budget");
+    assert!(st.node_bytes <= tight_budget as u64, "live bytes {} exceeded budget {}", st.node_bytes, tight_budget);
+}

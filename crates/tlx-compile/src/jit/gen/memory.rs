@@ -1,7 +1,7 @@
 //! Memory access of the Cranelift translation: loads, stores, copies, bit tests and word comparisons.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{InstBuilder, MemFlags, Value};
 
 use cranelift_codegen::ir::types;
 
@@ -17,7 +17,10 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         match self.known.get(&p).and_then(|ws| ws.get(word)).copied() {
             Some(Known::Const(c)) => self.b.ins().iconst(I64, c as i64),
             Some(Known::Val(v)) => v,
-            None => self.b.ins().load(I64, Self::flags(), p, (word * 8) as i32),
+            None => {
+                let off = self.checked_word_offset(word);
+                self.b.ins().load(I64, Self::flags(), p, off)
+            }
         }
     }
 
@@ -42,7 +45,8 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
     }
 
     pub(in crate::jit) fn store(&mut self, v: Value, p: Value, word: usize) {
-        self.b.ins().store(Self::flags(), v, p, (word * 8) as i32);
+        let off = self.checked_word_offset(word);
+        self.b.ins().store(Self::flags(), v, p, off);
     }
 
     /// A fresh buffer holding the words `ws`, which are known to its
@@ -60,7 +64,8 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         let p = self.addr(buf);
         let mut stores = Vec::with_capacity(ws.len());
         for (i, v) in vals.into_iter().enumerate() {
-            stores.push(self.b.ins().store(Self::flags(), v, p, (i * 8) as i32));
+            let off = self.checked_word_offset(i);
+            stores.push(self.b.ins().store(Self::flags(), v, p, off));
         }
         self.elide.push((p, stores));
         self.know(p, ws.to_vec());
@@ -72,7 +77,10 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         (0..n)
             .map(|i| match self.known.get(&p).and_then(|ws| ws.get(i)).copied() {
                 Some(k) => k,
-                None => Known::Val(self.b.ins().load(I64, Self::flags(), p, (i * 8) as i32)),
+                None => {
+                    let off = self.checked_word_offset(i);
+                    Known::Val(self.b.ins().load(I64, Self::flags(), p, off))
+                }
             })
             .collect()
     }
@@ -105,13 +113,15 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
     /// layout-miss restarts even when earlier variables widen and shift offsets.
     pub(in crate::jit) fn var_byte_off(&mut self, var: usize) -> Value {
         let table = self.var_offsets_table();
-        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, (var * 16) as i32)
+        let off = self.checked_byte_offset(var.checked_mul(16));
+        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, off)
     }
 
     /// Byte length of word-aligned state variable `var` loaded from `var_offsets`.
     pub(in crate::jit) fn var_byte_len(&mut self, var: usize) -> Value {
         let table = self.var_offsets_table();
-        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, (var * 16 + 8) as i32)
+        let off = self.checked_byte_offset(var.checked_mul(16).and_then(|b| b.checked_add(8)));
+        self.b.ins().load(I64, MemFlags::trusted().with_readonly(), table, off)
     }
 
     /// Pointer to state variable `var` (or its containing packed word) inside `state`.
@@ -205,7 +215,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
 
     /// Store `val` into the sub-word bitfield `pos` at `p` (preserving surrounding bits).
     pub(in crate::jit) fn store_bitpos(&mut self, p: Value, pos: BitPos, val: Value) {
-        let off = (pos.word * 8) as i32;
+        let off = self.checked_word_offset(pos.word);
         let w = self.b.ins().load(I64, Self::flags(), p, off);
         let cleared = self.b.ins().band_imm(w, pos.clear_mask() as i64);
         let nw = match self.mask_bits(val, pos.bits) {
@@ -285,9 +295,10 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         self.b.ins().store(Self::flags(), nw, wp, 0);
     }
 
-    /// A function-scope buffer of `n` words.
+    /// A function-scope buffer of `n` words, checked against the function's
+    /// stack-frame byte ceiling.
     pub(in crate::jit) fn buf(&mut self, n: usize) -> Buf {
-        Buf(self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (n.max(1) * 8) as u32, 3)))
+        Buf(self.alloc_stack_bytes(n.max(1).checked_mul(8)))
     }
 
     pub(in crate::jit) fn addr(&mut self, buf: Buf) -> Value {
@@ -313,7 +324,11 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
                 self.store(w, dst, n - 1);
             }
         } else {
-            let bytes = self.iconst((n * 8) as i64);
+            let Some(bytes) = n.checked_mul(8).and_then(|b| i64::try_from(b).ok()) else {
+                self.stack_overflow = true;
+                return;
+            };
+            let bytes = self.iconst(bytes);
             self.call_rt(super::super::rt::memmove as *const u8, &[dst, src, bytes]);
         }
     }
@@ -340,7 +355,11 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
                 self.store(z, dst, n - 1);
             }
         } else {
-            let bytes = self.iconst((n * 8) as i64);
+            let Some(bytes) = n.checked_mul(8).and_then(|b| i64::try_from(b).ok()) else {
+                self.stack_overflow = true;
+                return;
+            };
+            let bytes = self.iconst(bytes);
             self.call_rt(super::super::rt::memzero as *const u8, &[dst, bytes]);
         }
     }

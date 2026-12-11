@@ -617,10 +617,19 @@ impl Lowerer<'_> {
             (H::Tuple(es) | H::SetEnum(es), Shape::Ref(_)) => {
                 es.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
             }
-            (H::Builtin { op: op @ (B::ColonGt | B::AtAt | B::SetToBag | B::BagCup | B::BagDiff), args }, Shape::Ref(_))
-                if !self.ip.is_builtin_overridden(*op) =>
-            {
+            (
+                H::Builtin { op: op @ (B::ColonGt | B::AtAt | B::SetToBag | B::BagCup | B::BagDiff | B::Concat | B::Append), args },
+                Shape::Ref(_),
+            ) if !self.ip.is_builtin_overridden(*op) => {
                 args.iter().all(|x| self.preserves_lazy_into_in(x, &penv, shape, depth - 1, exact, primed, st, at, seen))
+            }
+            (H::Builtin { op: op @ (B::Head | B::Tail), args }, Shape::Ref(_))
+                if !self.ip.is_builtin_overridden(*op) && args.len() == 1 =>
+            {
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
+            }
+            (H::Builtin { op: B::SubSeq, args }, Shape::Ref(_)) if !self.ip.is_builtin_overridden(B::SubSeq) && args.len() == 3 => {
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
             (
                 H::At

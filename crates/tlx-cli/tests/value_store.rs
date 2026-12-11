@@ -491,6 +491,51 @@ fn recovery_refuses_mode_mismatches_and_corrupt_model_store() {
     assert_ne!(out.code, 0, "{text}");
     assert!(text.contains("TLX_VALUE_STORE=0") && text.contains("TLX_VALUE_STORE=1"), "{text}");
 
+    // When TLX_VALUE_STORE is unset (blank), recovery auto-adopts the
+    // checkpoint's recorded mode (both StoreMode::Off and StoreMode::Dyn).
+    let rec_off_auto =
+        run_spec(dir.path(), "Store", &["-workers", "1", "-compile", "-recover", md_off.to_str().unwrap()], &[("TLX_VALUE_STORE", "")]);
+    assert_eq!(rec_off_auto.code, 0, "auto-recover StoreMode::Off checkpoint:\n{}", rec_off_auto.text());
+    assert!(COUNTS.iter().all(|c| rec_off_auto.text().contains(c)), "{}", rec_off_auto.text());
+
+    // Wide nested sequence/function/record spec (#474 class) runs under default
+    // StoreMode::Dyn (TLX_VALUE_STORE unset) across closure IR, Cranelift JIT,
+    // C, and TLX_PARANOID=1 with zero SIGSEGV and exact interpreter parity.
+    const WIDE_SPEC: &str = r#"---- MODULE WideDefault ----
+EXTENDS Naturals, Sequences
+VARIABLES step, seq, bigf, rec
+Init ==
+  /\ step = 0
+  /\ seq = << <<0>> >>
+  /\ bigf = [i \in 1..5000 |-> i % 7]
+  /\ rec = [cnt |-> 0, log |-> << <<0>> >>]
+Next ==
+  /\ step < 320
+  /\ step' = step + 1
+  /\ seq' = IF step < 310 THEN seq \o << <<step, step + 1>> >> ELSE SubSeq(seq, 2, Len(seq))
+  /\ bigf' = [bigf EXCEPT ![((step % 5000) + 1)] = step % 11]
+  /\ rec' = [cnt |-> rec.cnt + 1, log |-> rec.log \o << <<step>> >>]
+Inv == Len(seq) <= 320 /\ rec.cnt = step /\ bigf[1] \in 0..10
+====
+"#;
+    const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let wide_dir = TempDir::with_spec("wide-default-store", WIDE_SPEC, WIDE_CFG);
+    let interp = run_spec(wide_dir.path(), "WideDefault", &["-workers", "1", "-interp"], &[]);
+    assert_eq!(interp.code, 0, "interp:\n{}", interp.text());
+    let interp_text = interp.text();
+    let want_counts = counts(&interp_text);
+    for (label, env) in [
+        ("ir", &[("TLX_VALUE_STORE", ""), ("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1")][..]),
+        ("jit", &[("TLX_VALUE_STORE", ""), ("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "1")][..]),
+        ("c", &[("TLX_VALUE_STORE", ""), ("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")][..]),
+        ("paranoid", &[("TLX_VALUE_STORE", ""), ("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")][..]),
+    ] {
+        let out = run_spec(wide_dir.path(), "WideDefault", &["-workers", "1", "-compile", "-stats"], env);
+        assert_eq!(out.code, 0, "wide {label}:\n{}", out.text());
+        assert_eq!(counts(&out.text()), want_counts, "wide {label}:\n{}", out.text());
+        assert!(out.text().contains("value store nodes"), "wide {label} did not use default StoreMode::Dyn:\n{}", out.text());
+    }
+
     // Flipping a byte inside model-store is rejected cleanly (no panic).
     let store_path = md_on.join("checkpoint/model-store");
     let mut data = std::fs::read(&store_path).unwrap();

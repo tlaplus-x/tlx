@@ -17,6 +17,7 @@
 //! - `store`: the run-owned value store of `Ref` slots (`TLX_VALUE_STORE`);
 //! - `ser`: binary serialization of shapes, layouts and the `Dyn` interner.
 
+pub mod cap;
 pub mod closure;
 pub mod decisions;
 pub mod dynval;

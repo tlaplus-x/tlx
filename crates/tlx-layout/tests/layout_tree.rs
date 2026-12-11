@@ -1155,3 +1155,143 @@ fn top_level_packed_layout_transcoder_widening_round_trips() {
     assert_eq!(new_ab.words, 1);
     check_transcode(&old_ab, &new_ab, &[Value::set_from(vec![Value::str("a"), Value::str("e")]).unwrap(), Value::TRUE]);
 }
+
+#[test]
+fn cap_shape_words_is_monotone_idempotent_and_bounded() {
+    use tlx_layout::infer::{cap_layout_words_with, cap_shape_words, MAX_SLOT_WORDS, MAX_STATE_WORDS};
+    use tlx_layout::layout::{state_words, words};
+    use tlx_layout::shape::FcnWitness;
+
+    fn assert_all_nodes_bounded(s: &Shape, cap: usize) {
+        let limit = cap.max(1);
+        assert!(words(s) <= limit, "shape node exceeded cap {limit}: {} words ({s:?})", words(s));
+        s.for_each_child(|c| assert_all_nodes_bounded(c, cap));
+    }
+
+    let int_wide = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+
+    // 1. Nested Seq(Seq(Int)) exceeding cap degrades monotonically.
+    let inner_seq = Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 100 };
+    let nested_seq = Shape::Seq { elem: Box::new(inner_seq), max_len: 300 };
+    assert!(words(&nested_seq) > MAX_SLOT_WORDS);
+    let capped_nested = cap_shape_words(&nested_seq, MAX_SLOT_WORDS);
+    assert_all_nodes_bounded(&capped_nested, MAX_SLOT_WORDS);
+    assert_eq!(cap_shape_words(&capped_nested, MAX_SLOT_WORDS), capped_nested, "idempotent");
+    let sample_nested = Value::tuple(vec![Value::tuple(vec![Value::Int(1), Value::Int(2)]), Value::tuple(vec![Value::Int(3)])]);
+    assert!(nested_seq.contains(&sample_nested));
+    assert!(capped_nested.contains(&sample_nested), "monotonicity on nested Seq(Seq(Int))");
+
+    // 2. Wide Fcn(1..10000, Int) degrades to Dyn; Fcn(1..100, Seq(Int, 200)) shrinks range while preserving outer Fcn.
+    let dom_10k: Arc<[Value]> = (1..=10_000i64).map(Value::Int).collect();
+    let fcn_10k =
+        Shape::Fcn { dom: dom_10k, range: Box::new(int_wide.clone()), witness: FcnWitness::Interval, key_variants: Arc::from([]) };
+    assert!(words(&fcn_10k) > MAX_SLOT_WORDS);
+    let capped_10k = cap_shape_words(&fcn_10k, MAX_SLOT_WORDS);
+    assert_eq!(capped_10k, Shape::Dyn);
+    assert_eq!(cap_shape_words(&capped_10k, MAX_SLOT_WORDS), capped_10k);
+
+    let dom_100: Arc<[Value]> = (1..=100i64).map(Value::Int).collect();
+    let fcn_nested = Shape::Fcn {
+        dom: dom_100.clone(),
+        range: Box::new(Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 200 }),
+        witness: FcnWitness::Interval,
+        key_variants: Arc::from([]),
+    };
+    assert!(words(&fcn_nested) > MAX_SLOT_WORDS);
+    let capped_fcn_nested = cap_shape_words(&fcn_nested, MAX_SLOT_WORDS);
+    assert_all_nodes_bounded(&capped_fcn_nested, MAX_SLOT_WORDS);
+    assert_eq!(cap_shape_words(&capped_fcn_nested, MAX_SLOT_WORDS), capped_fcn_nested);
+    assert!(
+        matches!(&capped_fcn_nested, Shape::Fcn { dom, range, .. } if dom.len() == 100 && **range == Shape::Dyn),
+        "expected outer Fcn preserved with Dyn range, got {capped_fcn_nested:?}"
+    );
+    let sample_fcn =
+        Value::fcn_with_dom(dom_100.iter().map(|k| (k.clone(), Value::tuple(vec![Value::Int(7)]))).collect(), tlx_value::FcnDom::Interval);
+    assert!(fcn_nested.contains(&sample_fcn));
+    assert!(capped_fcn_nested.contains(&sample_fcn), "monotonicity on Fcn(1..100, Seq)");
+
+    // 3. Non-bitset Set of tuples with large max_card degrades monotonically while compact bitset stays untouched.
+    let pair = Shape::Tuple(Arc::from([int_wide.clone(), int_wide.clone()]));
+    let big_set = Shape::Set { elem: Box::new(pair), max_card: 1500 };
+    assert!(words(&big_set) > MAX_SLOT_WORDS);
+    let capped_set = cap_shape_words(&big_set, MAX_SLOT_WORDS);
+    assert_all_nodes_bounded(&capped_set, MAX_SLOT_WORDS);
+    assert_eq!(cap_shape_words(&capped_set, MAX_SLOT_WORDS), capped_set);
+    let sample_set = Value::set_from(vec![Value::tuple(vec![Value::Int(1), Value::Int(2)])]).unwrap();
+    assert!(big_set.contains(&sample_set));
+    assert!(capped_set.contains(&sample_set));
+
+    let compact_bitset = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
+    assert_eq!(cap_shape_words(&compact_bitset, MAX_SLOT_WORDS), compact_bitset, "compact bitsets stay flat");
+
+    // 4. 20-field Record: mixed scalar + wide fields keeps scalar fields inline and downgrades widest fields to Dyn.
+    let mut rec_fields: Vec<(Sym, Shape)> = Vec::new();
+    for i in 0..20 {
+        let name = Sym::new(&format!("f{i:02}"));
+        let field_shape = if i == 5 || i == 15 { Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 700 } } else { int_wide.clone() };
+        rec_fields.push((name, field_shape));
+    }
+    let big_rec = Shape::Record(rec_fields.clone().into());
+    assert!(words(&big_rec) > MAX_SLOT_WORDS);
+    let capped_rec = cap_shape_words(&big_rec, MAX_SLOT_WORDS);
+    assert_all_nodes_bounded(&capped_rec, MAX_SLOT_WORDS);
+    assert_eq!(cap_shape_words(&capped_rec, MAX_SLOT_WORDS), capped_rec);
+    match &capped_rec {
+        Shape::Record(fs) => {
+            assert_eq!(fs.len(), 20);
+            // At least one of the two 701-word fields downgraded to Dyn while all 18 scalar fields stayed Int.
+            assert!(fs.iter().filter(|(_, s)| *s == Shape::Dyn).count() == 1, "{fs:?}");
+            assert_eq!(fs[0].1, int_wide, "scalar sibling field must stay inline");
+        }
+        other => panic!("expected Record with downgraded wide field, got {other:?}"),
+    }
+    let sample_rec = Value::record(
+        rec_fields
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (*k, if i == 5 || i == 15 { Value::tuple(vec![Value::Int(i as i64)]) } else { Value::Int(i as i64) }))
+            .collect(),
+    );
+    assert!(big_rec.contains(&sample_rec));
+    assert!(capped_rec.contains(&sample_rec), "monotonicity on 20-field Record");
+
+    // 5. Total state cap across 8 wide variables (8 * 701 = 5608 > MAX_STATE_WORDS = 4096).
+    let mut vars: Vec<Shape> = (0..8).map(|_| Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 700 }).collect();
+    let mut defs: Vec<Shape> = vec![Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 2000 }];
+    cap_layout_words_with(&mut vars, &mut defs, MAX_SLOT_WORDS, MAX_STATE_WORDS);
+    assert!(state_words(&vars) <= MAX_STATE_WORDS, "state_words {} > {MAX_STATE_WORDS}", state_words(&vars));
+    assert!(words(&defs[0]) <= MAX_SLOT_WORDS, "def words {} > {MAX_SLOT_WORDS}", words(&defs[0]));
+    let snap_vars = vars.clone();
+    let snap_defs = defs.clone();
+    cap_layout_words_with(&mut vars, &mut defs, MAX_SLOT_WORDS, MAX_STATE_WORDS);
+    assert_eq!((vars, defs), (snap_vars, snap_defs), "cap_layout_words must be idempotent");
+
+    // 6. Wide 10,000-child Tuple and Record of multi-word records: must
+    //    short-circuit infeasible caps in O(n) without quadratic cloning.
+    let multi_rec =
+        Shape::Record(vec![(Sym::new("a"), int_wide.clone()), (Sym::new("b"), int_wide.clone()), (Sym::new("c"), int_wide.clone())].into());
+    let huge_tuple = Shape::Tuple(vec![multi_rec.clone(); 10_000].into());
+    assert_eq!(cap_shape_words(&huge_tuple, MAX_SLOT_WORDS), Shape::Dyn);
+
+    let huge_rec = Shape::Record((0..10_000).map(|i| (Sym::new(&format!("k{i:05}")), multi_rec.clone())).collect());
+    assert_eq!(cap_shape_words(&huge_rec, MAX_SLOT_WORDS), Shape::Dyn);
+
+    // Feasible wide tuple (500 children: 400 packed Bools + 100 multi-word Seq(Int, 20)):
+    // batched downgrade keeps all 400 packed Bools and degrades only the excess widest Seqs.
+    let small_seq = Shape::Seq { elem: Box::new(int_wide.clone()), max_len: 20 }; // 21 words each
+    let mut mixed_elems = vec![Shape::Bool; 400]; // 400 bits -> 7 packed words
+    mixed_elems.extend(std::iter::repeat_n(small_seq, 100)); // 100 * 21 = 2100 words
+    let mixed_tuple = Shape::Tuple(mixed_elems.into());
+    let capped_mixed = cap_shape_words(&mixed_tuple, MAX_SLOT_WORDS);
+    assert_all_nodes_bounded(&capped_mixed, MAX_SLOT_WORDS);
+    assert_eq!(cap_shape_words(&capped_mixed, MAX_SLOT_WORDS), capped_mixed);
+    match &capped_mixed {
+        Shape::Tuple(es) => {
+            assert_eq!(es.len(), 500);
+            assert!(es[..400].iter().all(|s| *s == Shape::Bool), "packed Bool prefix must stay inline");
+            assert!(es[400..].iter().any(|s| matches!(s, Shape::Seq { .. })), "fitting Seq children stay inline");
+            assert!(es[400..].contains(&Shape::Dyn), "excess Seq children downgrade to Dyn");
+        }
+        other => panic!("expected capped Tuple, got {other:?}"),
+    }
+}

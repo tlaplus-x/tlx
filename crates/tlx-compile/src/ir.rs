@@ -165,6 +165,10 @@ pub enum RefOp {
     /// `Head(s)`, `Tail(s)`: handle -> handle.
     Head,
     Tail,
+    /// `s \o t`: handles -> handle.
+    Concat,
+    /// `SubSeq(s, m, n)`: handle, Int, Int -> handle.
+    SubSeq,
     /// `<<x1, ..., xn>>`: handles -> handle.
     Tuple,
     /// `[f1 |-> x1, ...]` (the names in the order of the arguments):

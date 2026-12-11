@@ -413,6 +413,7 @@ impl CGen<'_> {
             let k = self.fresh();
             if let Some(plan) = plan {
                 let cap = d.max_card.max(1);
+                self.charge_stack_words(cap)?;
                 let p = self.static_words(plan);
                 return Ok(format!(
                     "{pad}{{ const uint64_t *M{k} = {m}; uint64_t I{k}[{cap}]; tlx_order_strided_indices({p}, M{k}, {ew}, I{k});\n{pad}for (uint64_t i{k} = 0; i{k} < M{k}[0]; i{k}++) {{ const uint64_t *{t} = M{k} + 1 + I{k}[i{k}] * {ew};\n{body}{pad}}} }}\n"
@@ -431,9 +432,13 @@ impl CGen<'_> {
                 let s = self.expr(set)?;
                 let k = self.fresh();
                 let (en, digits) = self.unrank_code(&elem, k)?;
+                let u_usize = usize::try_from(u).map_err(|_| super::Unsupported("native stack frame exceeds budget".into()))?;
+                self.charge_stack_words(u_usize.max(1))?;
+                self.charge_stack_words(en)?;
                 return Ok(format!("{pad}{{ uint64_t I{k}[{u}]; uint64_t N{k} = tlx_order_bit_indices({keys}, {s}, {nw}, I{k});\n{pad}for (uint64_t i{k} = 0; i{k} < N{k}; i{k}++) {{ uint64_t q{k} = I{k}[i{k}]; uint64_t R{k}[{en}]; {digits} const uint64_t *{t} = R{k};\n{body}{pad}}} }}\n"));
             }
             let cap = max_card.max(1);
+            self.charge_stack_words(cap)?;
             let en = plan[crate::encoded_order::schema::WIDTH];
             let p = self.static_words(plan);
             let s = self.expr(set)?;
@@ -457,6 +462,9 @@ impl CGen<'_> {
             // lexicographic order, for the sizes in min_card..=max_card.
             let Ty::Enc(sid) = x.ty else { return no("subsets of a boxed set") };
             let n = self.words(sid);
+            // `uint32_t ssRK[64]` + `uint32_t ssI[64]` = 512 bytes, plus `uint64_t ssT[n]`.
+            self.charge_stack_bytes(64 * 4 * 2)?;
+            self.charge_stack_words(n.max(1))?;
             let s = self.expr(x)?;
             let k = self.fresh();
             let mut out = String::new();
@@ -478,6 +486,7 @@ impl CGen<'_> {
         let mut out = String::new();
         if bitset_universe(&elem).is_some() {
             let (kk, digits) = self.unrank_code(&elem, k)?;
+            self.charge_stack_words(kk)?;
             let n = self.words(sid);
             let mask = self.mask_of(&elem, n, bind, pred, k);
             writeln!(out, "{pad}{{ const uint64_t *S{k} = {s};").unwrap();
@@ -627,6 +636,7 @@ impl CGen<'_> {
                             if p.is_scalar() || crate::lower::word_ranked_set(p) {
                                 write!(d, "tlx_bset({dst}, {}, {}, {}, {v}); ", off + pos.word, pos.shift, pos.bits).unwrap();
                             } else {
+                                self.charge_stack_words(1)?;
                                 let sub = var(fresh);
                                 write!(d, "uint64_t {sub}[1] = {{0}}; ").unwrap();
                                 self.unrank_nested_into(p, &v, (&sub, 0), k, fresh, d)?;

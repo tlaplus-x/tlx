@@ -608,12 +608,32 @@ pub(super) fn orbit_fp_explicit(
                     FieldLoc::Words(lo) => {
                         let hi = lo + layout.node(i).words();
                         let ref_digest = ref_digests.filter(|_| sem.is_some_and(|s| s.ref_vars[i]));
-                        match ref_digest {
-                            Some(rd) => {
+                        let nested_ref_digest = ref_digests.is_some() && sem.is_some_and(|s| !s.var_refs[i].is_empty());
+                        match (ref_digest, nested_ref_digest) {
+                            (Some(rd), _) => {
                                 debug_assert_eq!(hi, lo + 1, "a value store slot is one handle");
                                 buf[lo] = rd.digest(i, pi)?;
                             }
-                            None => {
+                            (None, true) => {
+                                // Pressure path for composite variables containing nested
+                                // `Shape::Ref` fields (`Record`/`Tuple`/`Fcn`): write each
+                                // permuted handle's semantic digest directly without calling
+                                // `Store::freeze` so store pressure never mixes a permuted
+                                // inline sibling with an unpermuted `Ref` handle.
+                                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                unsafe { plans[i].apply_ref_digested_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
+                                if plans[i].is_identity() {
+                                    if let Some(s) = sem {
+                                        if let Some(store) = &s.store {
+                                            let pin = store.pin();
+                                            for &off in &s.state[s.var_refs[i].clone()] {
+                                                buf[off] = pin.digest(buf[off]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (None, false) => {
                                 // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
                                 unsafe { plans[i].apply_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
                                 if let Some(s) = sem {

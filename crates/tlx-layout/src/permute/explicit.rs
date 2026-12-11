@@ -382,7 +382,7 @@ impl PermPlan {
     /// into `dst` (same length).
     pub fn apply(&self, src: &[u64], dst: &mut [u64]) {
         // SAFETY: the false instantiation validates any handle it decodes.
-        unsafe { self.apply_impl::<false>(src, dst) }
+        unsafe { self.apply_impl::<false, false>(src, dst) }
     }
 
     /// Apply a permutation to trusted encoded words.
@@ -392,10 +392,21 @@ impl PermPlan {
     /// `dynval::lookup_unchecked`'s publication contract.
     pub unsafe fn apply_unchecked(&self, src: &[u64], dst: &mut [u64]) {
         // SAFETY: the caller guarantees valid and published source handles.
-        unsafe { self.apply_impl::<true>(src, dst) }
+        unsafe { self.apply_impl::<true, false>(src, dst) }
     }
 
-    unsafe fn apply_impl<const TRUSTED: bool>(&self, src: &[u64], dst: &mut [u64]) {
+    /// Apply a permutation to trusted encoded words, writing each permuted
+    /// `Shape::Ref` slot's semantic digest directly without interning permuted
+    /// images into the value store.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::apply_unchecked`].
+    pub unsafe fn apply_ref_digested_unchecked(&self, src: &[u64], dst: &mut [u64]) {
+        // SAFETY: the caller guarantees valid and published source handles.
+        unsafe { self.apply_impl::<true, true>(src, dst) }
+    }
+
+    unsafe fn apply_impl<const TRUSTED: bool, const DIGEST_REF: bool>(&self, src: &[u64], dst: &mut [u64]) {
         // SAFETY: trusted recursive slots inherit the valid-encoding contract;
         // the safe instantiation checks every handle before constructing a value.
         unsafe {
@@ -421,7 +432,7 @@ impl PermPlan {
                     dst[0] = src[0];
                     for i in 0..n {
                         let o = 1 + i * ew;
-                        elem.apply_impl::<TRUSTED>(&src[o..o + ew], &mut dst[o..o + ew]);
+                        elem.apply_impl::<TRUSTED, DIGEST_REF>(&src[o..o + ew], &mut dst[o..o + ew]);
                     }
                     dst[1 + n * ew..*words].fill(0);
                     sort_elems(&mut dst[1..1 + n * ew], ew);
@@ -431,7 +442,7 @@ impl PermPlan {
                     dst[0] = src[0];
                     for i in 0..n {
                         let o = 1 + i * ew;
-                        elem.apply_impl::<TRUSTED>(&src[o..o + ew], &mut dst[o..o + ew]);
+                        elem.apply_impl::<TRUSTED, DIGEST_REF>(&src[o..o + ew], &mut dst[o..o + ew]);
                     }
                     dst[1 + n * ew..*words].fill(0);
                 }
@@ -447,13 +458,13 @@ impl PermPlan {
                 }
                 PermPlan::Slots { src: so, dst: d, plans } => {
                     for ((s, t), p) in so.iter().zip(d.iter()).zip(plans.iter()) {
-                        p.apply_impl::<TRUSTED>(&src[*s..], &mut dst[*t..]);
+                        p.apply_impl::<TRUSTED, DIGEST_REF>(&src[*s..], &mut dst[*t..]);
                     }
                 }
                 PermPlan::Union { arms, words } => {
                     dst[..*words].fill(0);
                     dst[0] = src[0];
-                    arms[src[0] as usize].apply_impl::<TRUSTED>(&src[1..*words], &mut dst[1..*words]);
+                    arms[src[0] as usize].apply_impl::<TRUSTED, DIGEST_REF>(&src[1..*words], &mut dst[1..*words]);
                 }
                 PermPlan::Map { keys, bitset_words, range, range_words, words, dynamic_witness } => {
                     let (bw, rw) = (*bitset_words, *range_words);
@@ -465,7 +476,10 @@ impl PermPlan {
                             b &= b - 1;
                             let t = keys[r] as usize;
                             dst[t / 64] |= 1 << (t % 64);
-                            range.apply_impl::<TRUSTED>(&src[bw + r * rw..bw + (r + 1) * rw], &mut dst[bw + t * rw..bw + (t + 1) * rw]);
+                            range.apply_impl::<TRUSTED, DIGEST_REF>(
+                                &src[bw + r * rw..bw + (r + 1) * rw],
+                                &mut dst[bw + t * rw..bw + (t + 1) * rw],
+                            );
                         }
                     }
                     if *dynamic_witness {
@@ -498,9 +512,9 @@ impl PermPlan {
                     for i in 0..len {
                         let ko = 1 + i * ew;
                         let vo = ko + kw;
-                        key.apply_impl::<TRUSTED>(&src[ko..ko + kw], &mut dst[ko..ko + kw]);
+                        key.apply_impl::<TRUSTED, DIGEST_REF>(&src[ko..ko + kw], &mut dst[ko..ko + kw]);
                         if rw > 0 {
-                            range.apply_impl::<TRUSTED>(&src[vo..vo + rw], &mut dst[vo..vo + rw]);
+                            range.apply_impl::<TRUSTED, DIGEST_REF>(&src[vo..vo + rw], &mut dst[vo..vo + rw]);
                         }
                     }
                     dst[1 + len * ew..dims.words()].fill(0);
@@ -520,6 +534,26 @@ impl PermPlan {
                         PermPlan::Ref(_, store, _, _) => Some(store),
                         _ => None,
                     };
+                    if DIGEST_REF {
+                        if let Some(s) = store {
+                            let v = if TRUSTED { s.thaw(src[0]) } else { s.try_thaw(src[0]).expect("valid value store handle") };
+                            let image = |m: tlx_value::SymAtom| {
+                                let x = m.to_value();
+                                let y = perm(&x);
+                                (y != x).then_some(y)
+                            };
+                            let permuted = if layout.has_int_key() {
+                                tlx_value::ops::permute_shared_with_layout(&v, layout, &image)
+                            } else {
+                                tlx_value::ops::permute_shared(&v, &image)
+                            };
+                            dst[0] = match permuted {
+                                Ok(Some(p)) => crate::store::digest_of_value(&p).unwrap_or_else(|_| s.digest(src[0])),
+                                _ => s.digest(src[0]),
+                            };
+                            return;
+                        }
+                    }
                     let gen = store.map_or(0, |s| s.gc_gen());
                     let slot =
                         (src[0] ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> (64 - DYN_MEMO_BITS);
@@ -588,7 +622,7 @@ unsafe fn apply_packed_plan<const TRUSTED: bool>(plan: &PermPlan, raw: u64) -> u
         _ => {
             let mut tmp = [0u64];
             // SAFETY: packed sub-word plans are witness-free, Dyn/Ref-free 1-word plans.
-            unsafe { plan.apply_impl::<TRUSTED>(&[raw], &mut tmp) };
+            unsafe { plan.apply_impl::<TRUSTED, false>(&[raw], &mut tmp) };
             tmp[0]
         }
     }

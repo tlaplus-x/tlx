@@ -20,13 +20,13 @@ Where each topic is documented (every topic has one home):
 | TLC semantics, with TLC source references | [tlc-semantics.md](tlc-semantics.md) |
 | Compiled-tier coverage census (what runs natively, what stays boxed) | [native-coverage.md](native-coverage.md) |
 | Undeclared symmetry in the default mode: what tlx proves, applies and names | [usage.md](usage.md) sections 6.2–6.3 (user-facing contract); [reductions.md](reductions.md) section 2 (proof, guards and bounds); §2.6 places the phase in a run |
-| The value store: `Ref` slots behind `TLX_VALUE_STORE` (experimental, default off) | [value-store.md](value-store.md) |
+| The value store: `Ref` slots (`TLX_VALUE_STORE`, default on) | [value-store.md](value-store.md) |
 | Reductions and the guarantee contract of the default mode | [reductions.md](reductions.md) |
 | Rule-based optimization, verification IR and pass contracts | [optimization.md](optimization.md) |
 
 The [rule-based optimizer](optimization.md) is documented separately from execution-tier lowering.
-Two other documents cover experimental or bounded subjects: the value store
-([value-store.md](value-store.md)) is off by default (`TLX_VALUE_STORE`) and uses safepoint
+Two other documents cover bounded or archived subjects: the value store
+([value-store.md](value-store.md)) is on by default (`TLX_VALUE_STORE=1`) and uses safepoint
 mark-and-sweep reclamation ([value-store.md §6.1](value-store.md#61-safepoint-live-root-reclamation);
 [scale.md §3](scale.md)), and unimplemented default-mode search reductions (sleep sets, partial-order
 reduction, bounded and swarm search, bitstate storage, incremental re-checking;
@@ -235,10 +235,10 @@ identity, lifetime and failure mode, and all five are bound by the same three co
 | Encoded state words | `tlx-layout` (`shape.rs`, `layout.rs`, `layout_tree/`) | a `[u64; W]` per state, canonical within one shape (`encode(a) == encode(b)` iff `a == b`, unused words 0); fingerprint `tlx_fp_words` | a value outside the shape is a **layout miss**: the search stops, widens and resumes — never a wrong answer | all three compiled executors; the queue and checkpoint codecs |
 | `Dyn` handle | `tlx-layout::dynval` | one word: a kind tag plus the payload for a scalar, otherwise an entry of the run's global interner; canonical within one run (interner order), restored exactly by a checkpoint | none at run time (it is the representation of an open universe); it costs an indirection and a sharded lock | the compiled tier's escape path, and the enclosing union or Map it turns into `Dyn` |
 | Host value handle | `tlx-native::mixed` (ABI v3) | a `u64` handle to a `Value` owned by the calling thread's arena, valid for one native call (`mark`/`release`) | a stale handle is a host panic; generated code never dereferences one | C and JIT code with boxed subtrees, through `host->eval` and `host->elems` |
-| `Ref` value-store handle | `tlx-layout::store` (ABI v5, `TLX_VALUE_STORE`, experimental, default off) | a handle to an immutable node of the run's store; interning is by exact representation (kind, function witness, child handles), so equal values with different witnesses get different handles, while a handle-independent semantic digest serves as the state fingerprint | the store's byte budget is exhausted, which is a run error | `ir::ExprKind::RefOp` and the `ref_op`/`ref_elems` callbacks, in all three compiled executors |
+| `Ref` value-store handle | `tlx-layout::store` (ABI v5, `TLX_VALUE_STORE`, default on) | a handle to an immutable node of the run's store; interning is by exact representation (kind, function witness, child handles), so equal values with different witnesses get different handles, while a handle-independent semantic digest serves as the state fingerprint | the store's byte budget is exhausted, which is a run error | `ir::ExprKind::RefOp` and the `ref_op`/`ref_elems` callbacks, in all three compiled executors |
 
-Only the first four are current behavior; the fifth is the experimental slice of
-[value-store.md](value-store.md). Every crossing between two
+All five representations are active in current runs (`Ref` is governed by
+[value-store.md](value-store.md)). Every crossing between two
 representations is a checked boundary: `tlx_layout::scalar` owns the handle tag schema that the `Dyn`
 interner, the value store and the C and JIT backends all derive from (ARCH-07), `shape::fit_repr`
 owns the conversions between a tuple, a record and a constant-domain function, and `verify.rs`

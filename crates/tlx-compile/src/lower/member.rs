@@ -936,7 +936,7 @@ impl Lowerer<'_> {
             let parts = consts.into_iter().map(|c| self.typed_eq(x.clone(), c)).collect();
             return Some(or_any(parts));
         }
-        if shape.has_dynamic_witness() {
+        if shape.has_dynamic_witness() || tlx_layout::layout::has_ref(shape) {
             return None;
         }
         // Many composite elements: binary search in a constant sorted array

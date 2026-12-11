@@ -1098,9 +1098,14 @@ impl Lowerer<'_> {
         self.val_op(B::Len, vec![s])
     }
 
-    /// `SubSeq(s, m, n)` on an encoded sequence.
+    /// `SubSeq(s, m, n)` on an encoded or value-store sequence.
     pub(super) fn typed_subseq(&mut self, s: &hir::Expr, m: &hir::Expr, n: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         let s = self.expr(s, env, st);
+        if self.is_ref(s.ty) {
+            let (lo, hi) = (self.expr(m, env, st), self.expr(n, env, st));
+            let (lo, hi) = (self.as_int(lo).ok()?, self.as_int(hi).ok()?);
+            return Some(self.ref_op(crate::ir::RefOp::SubSeq, vec![s, lo, hi]));
+        }
         let s = self.as_seq(s)?;
         let Some(Shape::Seq { elem, .. }) = self.shape_of(s.ty).cloned() else { return None };
         let (lo, hi) = (self.expr(m, env, st), self.expr(n, env, st));
@@ -1118,7 +1123,7 @@ impl Lowerer<'_> {
         }
         match self.shape_of(x.ty)?.clone() {
             Shape::Seq { .. } => Some(x),
-            Shape::Tuple(es) if !es.is_empty() && es.iter().all(|e| *e == es[0]) => {
+            Shape::Tuple(es) if !es.is_empty() && es.iter().all(|e| *e == es[0]) && !has_dyn_or_ref(&es[0]) => {
                 let sid = self.sid(&Shape::Seq { elem: Box::new(es[0].clone()), max_len: es.len() });
                 Some(self.coerce_enc(x, sid))
             }
@@ -1273,6 +1278,17 @@ impl Lowerer<'_> {
             }
             _ => (la, lb),
         };
+        if self.is_ref(la.ty) || self.is_ref(lb.ty) {
+            let can_ref = |x: &Expr| {
+                self.is_ref(x.ty)
+                    || matches!(x.ty, Ty::Enc(_) | Ty::Int | Ty::Bool)
+                    || typed::const_of(x).is_some_and(|v| !typed::has_non_reducible_lazy_set(&v))
+            };
+            if can_ref(&la) && can_ref(&lb) {
+                let (ra, rb) = (self.as_handle(la), self.as_handle(lb));
+                return self.ref_op(crate::ir::RefOp::Concat, vec![ra, rb]);
+            }
+        }
         if la.ty != Ty::Val || lb.ty != Ty::Val {
             if let (Some(sa), Some(sb)) = (self.as_seq(la.clone()), self.as_seq(lb.clone())) {
                 if let (Some(Shape::Seq { elem: ea, max_len: ma }), Some(Shape::Seq { elem: eb, max_len: mb })) =

@@ -63,6 +63,9 @@ Init == /\ seq = <<0, 1>>
 SeqOps == Len(seq) > 0
           /\ seq' = Append(Tail(seq), 0)
           /\ UNCHANGED <<map, set, rec, tup, flag, n, b, str, has1, has3>>
+ConcatSubOps == Len(seq) = 2
+                /\ seq' = SubSeq(seq, 1, 1) \o SubSeq(seq, 2, 2)
+                /\ UNCHANGED <<map, set, rec, tup, flag, n, b, str, has1, has3>>
 HeadOps == Len(seq) > 0
            /\ n' = Head(seq)
            /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
@@ -101,7 +104,7 @@ Probe == has1' = (1 \in DOMAIN map)
 Advance == n < 3
            /\ n' = n + 1
            /\ UNCHANGED <<seq, map, set, rec, tup, flag, b, str, has1, has3>>
-Next == SeqOps \/ HeadOps \/ MapOps \/ ApplyOps \/ DomainOps \/ SetOps \/ RecordOps \/ TupleOps \/ BuildOps \/ MergeOps \/ EqOps \/ FlagOps \/ BoolOps \/ Probe \/ Advance
+Next == SeqOps \/ ConcatSubOps \/ HeadOps \/ MapOps \/ ApplyOps \/ DomainOps \/ SetOps \/ RecordOps \/ TupleOps \/ BuildOps \/ MergeOps \/ EqOps \/ FlagOps \/ BoolOps \/ Probe \/ Advance
 Inv == TRUE
 "#;
 
@@ -470,6 +473,8 @@ ref_op_inventory! {
     RefOp::Append => "Append",
     RefOp::Head => "Head",
     RefOp::Tail => "Tail",
+    RefOp::Concat => "Concat",
+    RefOp::SubSeq => "SubSeq",
     RefOp::Tuple => "Tuple",
     RefOp::Record(_) => "Record",
     RefOp::Eq => "Eq",

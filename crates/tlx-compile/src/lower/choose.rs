@@ -36,6 +36,9 @@ impl Lowerer<'_> {
             return None;
         }
         let elem = self.shape_of(ety)?.clone();
+        if select::has_dyn_or_ref(&elem) {
+            return None;
+        }
         let slot = SlotLayout::of(&elem);
         let sid = self.sid(&Shape::Seq { elem: Box::new(elem), max_len: cap });
         let t = self.temp(Ty::Enc(esid));

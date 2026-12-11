@@ -170,7 +170,7 @@ pub static KNOBS: &[Knob] = &[
         .meta("N")
         .what("a number of milliseconds"),
     flag("TLX_NO_MATERIALIZE", D, COMPILE, "-compile: do not materialize state-level definitions"),
-    Knob::new("TLX_VALUE_STORE", Kind::Choice { values: &["0", "off", "1", "on", "all"], fold: true }, D, COMPILE, "-compile, experimental: keep the values of slots that would be Dyn in a run-owned value store (Ref slots), with native DOMAIN, lookup, EXCEPT, :> and @@ on them; all (testing): every slot")
+    Knob::new("TLX_VALUE_STORE", Kind::Choice { values: &["0", "off", "1", "on", "all"], fold: true }, D, COMPILE, "-compile: keep Dyn-bearing slots in a run-owned, GC'd value store (Ref slots) with native DOMAIN, lookup, EXCEPT, :>, @@ and sequence ops (default 1; 0: off; all: every slot, testing)")
         .meta("MODE")
         .what("0, 1 or all")
         .blank_unset(),

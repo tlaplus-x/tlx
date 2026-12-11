@@ -215,3 +215,221 @@ fn fn_body(c: &str, i: usize) -> String {
     let end = rest[1..].find("\nstatic int fn_").map_or(rest.len(), |p| p + 1);
     rest[..end].to_string()
 }
+
+/// `RefOp::Concat` and `RefOp::SubSeq` lower without boxing on `Shape::Ref`
+/// sequences and match the interpreter across closure IR, C, and JIT,
+/// including empty-range `SubSeq(s, 1, -1)` / `SubSeq(s, 1, 0)`, out-of-bounds
+/// `SubSeq` errors, non-sequence `\o` errors, and `1..n` function aliases.
+#[test]
+fn ref_seq_concat_and_subseq_agree_across_tiers() {
+    use std::collections::BTreeSet;
+    use tlx_compile::ir::{Expr, ExprKind, RefOp, Stmt};
+    use tlx_layout::store::StoreRef;
+    use tlx_layout::Shape;
+
+    const REF_SEQ: &str = r#"EXTENDS Naturals, Integers, Sequences
+VARIABLES s, tag
+Init == s = <<1, 2>> /\ tag = 0
+Cat == Len(s) <= 3 /\ s' = s \o <<tag>> /\ tag' = (tag + 1) % 3
+CatAlias == Len(s) <= 2 /\ s' = [i \in {1, 2} |-> i] \o s /\ tag' = tag
+SubOk == Len(s) >= 2 /\ s' = SubSeq(s, 1, 2) /\ tag' = tag
+SubEmptyNeg == s' = SubSeq(s, 1, -1) /\ tag' = tag
+SubEmptyZero == s' = SubSeq(s, 2, 1) /\ tag' = tag
+SubErrHi == s' = SubSeq(s, 1, Len(s) + 1) /\ tag' = tag
+SubErrLo == s' = SubSeq(s, -1, 1) /\ tag' = tag
+CatErr == s' = s \o 42 /\ tag' = tag
+CatStrErr == s' = s \o "abc" /\ tag' = tag
+Next == Cat \/ CatAlias \/ SubOk \/ SubEmptyNeg \/ SubEmptyZero \/ SubErrHi \/ SubErrLo \/ CatErr \/ CatStrErr
+Inv == Len(s) <= 5
+"#;
+    const REF_SEQ_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    let store = StoreRef::new(16 * 1024 * 1024);
+    let h = Harness::with_shapes(&module("RefSeqFamily", REF_SEQ), REF_SEQ_CFG, vec![Shape::Ref(store), Shape::Int { lo: 0, hi: 4 }]);
+
+    fn collect_ref_ops(e: &Expr, out: &mut BTreeSet<&'static str>) {
+        if let ExprKind::RefOp { op, .. } = &*e.kind {
+            match op {
+                RefOp::Concat => {
+                    out.insert("Concat");
+                }
+                RefOp::SubSeq => {
+                    out.insert("SubSeq");
+                }
+                _ => {}
+            }
+        }
+        e.for_each_child(&mut |c| collect_ref_ops(c, out));
+    }
+    fn collect_stmt(s: &Stmt, out: &mut BTreeSet<&'static str>) {
+        if let Some(e) = s.expr() {
+            collect_ref_ops(e, out);
+        }
+        s.for_each_sub_stmt(&mut |b| collect_stmt(b, out));
+    }
+    let mut ops = BTreeSet::new();
+    for a in h.actions.iter().flatten() {
+        collect_stmt(&a.body, &mut ops);
+    }
+    assert!(ops.contains("Concat"), "expected RefOp::Concat in lowered IR: {ops:?}");
+    assert!(ops.contains("SubSeq"), "expected RefOp::SubSeq in lowered IR: {ops:?}");
+
+    let rep = h.run_reachable(200);
+    rep.assert_ok("RefOp::Concat and RefOp::SubSeq");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
+    assert!(exec.both_fail > 0 && native.both_fail > 0, "expected error paths compared\n{}", rep.render());
+    assert_eq!((exec.wrong, native.wrong), (0, 0), "{}", rep.render());
+}
+
+/// Both CGen and Cranelift JIT enforce the hard `MAX_NATIVE_STACK_BYTES`
+/// ceiling (rejecting oversized state layouts or temporary buffers cleanly so
+/// execution falls back to the closure IR executor without `u32`/`i32`
+/// truncation or stack overflow), and CGen caps cumulative `static inline`
+/// stack bytes across many actions so `cc -O2` cannot sum their frames inside
+/// `tlx_next_all`.
+#[test]
+fn native_stack_frame_budgets_guard_cgen_and_jit() {
+    use std::sync::Arc;
+    use tlx_compile::ir::*;
+    use tlx_compile::types::Typing;
+    use tlx_layout::{Layout, Shape};
+    use tlx_value::Value;
+
+    // 1. Synthetic huge-state Program (`words = 10_000` -> 80 KiB > 64 KiB budget):
+    //    both CGen and JIT must reject `Init` and `act_0` cleanly (no panic, no
+    //    truncation) while keeping `inv_0` (which allocates no `s1`) native.
+    let full_word_int = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+    let huge_seq = Shape::Seq { elem: Box::new(full_word_int.clone()), max_len: 10_000 };
+    let layout = Arc::new(Layout::new(vec![huge_seq.clone()]));
+    assert!(layout.words * 8 > tlx_compile::MAX_NATIVE_STACK_BYTES);
+    let typing = Typing::new(layout);
+    let init = ActionFn {
+        name: Arc::from("Init"),
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Const(Value::tuple(vec![]))), body: Box::new(Stmt::Emit) },
+    };
+    let act = ActionFn {
+        name: Arc::from("Next"),
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
+    };
+    let inv = PredFn { name: Arc::from("Inv"), temps: vec![], body: Expr::new(Ty::Bool, ExprKind::Const(Value::TRUE)) };
+    let acts = vec![Some(act)];
+    let invs = vec![inv];
+    let verified = tlx_compile::verify::Program::new(&typing, Some(&init), &acts, &invs, &[]).expect("valid synthetic IR");
+
+    let mut cgen = CGen::new(&verified);
+    let clib = cgen.library(&["Next".into()], &["Inv".into()]);
+    assert!(!clib.plan.native.init, "CGen must reject Init exceeding MAX_NATIVE_STACK_BYTES");
+    assert!(!clib.plan.native.actions[0], "CGen must reject action exceeding MAX_NATIVE_STACK_BYTES");
+    assert!(clib.plan.native.invariants[0], "CGen invariant without stack buffers stays native");
+
+    #[cfg(feature = "jit")]
+    {
+        let jlib = tlx_compile::jit::library(&verified, None, None, &["Next".into()], &["Inv".into()])
+            .expect("JIT library compilation must succeed with stubs for oversized frames");
+        assert!(!jlib.native.init, "JIT must reject Init exceeding MAX_NATIVE_STACK_BYTES");
+        assert!(!jlib.native.actions[0], "JIT must reject action exceeding MAX_NATIVE_STACK_BYTES");
+        assert!(jlib.native.invariants[0], "JIT invariant without stack buffers stays native");
+    }
+
+    // 1b. Extreme `u32` wraparound boundary (`(u32::MAX / 8) + 100` words):
+    //     unchecked `(words * 8) as u32` would wrap to ~800 bytes! Both CGen
+    //     and JIT must reject cleanly without wrapping or panicking.
+    let wrap_seq = Shape::Seq { elem: Box::new(full_word_int.clone()), max_len: (u32::MAX as usize / 8) + 100 };
+    let wrap_layout = Arc::new(Layout::new(vec![wrap_seq]));
+    assert!(wrap_layout.words.checked_mul(8).is_some_and(|b| u32::try_from(b).is_err()));
+    let wrap_typing = Typing::new(wrap_layout);
+    let wrap_init = ActionFn {
+        name: Arc::from("Init"),
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Const(Value::tuple(vec![]))), body: Box::new(Stmt::Emit) },
+    };
+    let wrap_act = ActionFn {
+        name: Arc::from("Next"),
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
+    };
+    let wrap_acts = vec![Some(wrap_act)];
+    let wrap_verified =
+        tlx_compile::verify::Program::new(&wrap_typing, Some(&wrap_init), &wrap_acts, &[], &[]).expect("valid wraparound IR");
+    let mut wrap_cgen = CGen::new(&wrap_verified);
+    let wrap_clib = wrap_cgen.library(&["Next".into()], &[]);
+    assert!(!wrap_clib.plan.native.init, "CGen must reject u32-wraparound Init");
+    assert!(!wrap_clib.plan.native.actions[0], "CGen must reject u32-wraparound action");
+    #[cfg(feature = "jit")]
+    {
+        let wrap_jlib =
+            tlx_compile::jit::library(&wrap_verified, None, None, &["Next".into()], &[]).expect("JIT must reject wraparound cleanly");
+        assert!(!wrap_jlib.native.init, "JIT must reject u32-wraparound Init");
+        assert!(!wrap_jlib.native.actions[0], "JIT must reject u32-wraparound action");
+    }
+
+    // 2. Intermediate non-state huge temporary buffer (state is tiny: 1 word Int,
+    //    but action allocates a 10,000-word temporary `SeqConcat` > 64 KiB):
+    //    both CGen and JIT reject the action cleanly without stack overflow.
+    let tiny_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 10 }]));
+    let mut typing2 = Typing::new(tiny_layout);
+    let big_sid = typing2.id(&huge_seq);
+    let big_const = Expr::new(Ty::Enc(big_sid), ExprKind::Const(Value::tuple(vec![Value::Int(1)])));
+    let big_cat = Expr::new(
+        Ty::Enc(big_sid),
+        ExprKind::SeqConcat { a: big_const.clone(), b: big_const, slot: SlotLayout::of(&full_word_int), max_len: 10_000 },
+    );
+    let big_len = Expr::new(Ty::Int, ExprKind::SeqLen(big_cat));
+    let guard_ok = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, big_len, Expr::new(Ty::Int, ExprKind::Const(Value::Int(0)))));
+    let act2 = ActionFn {
+        name: Arc::from("BigTemp"),
+        temps: vec![],
+        body: Stmt::Guard {
+            cond: guard_ok,
+            then: Box::new(Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) }),
+        },
+    };
+    let acts2 = vec![Some(act2)];
+    let verified2 = tlx_compile::verify::Program::new(&typing2, None, &acts2, &[], &[]).expect("valid temp-buffer IR");
+
+    let mut cgen2 = CGen::new(&verified2);
+    let clib2 = cgen2.library(&["BigTemp".into()], &[]);
+    assert!(!clib2.plan.native.actions[0], "CGen must reject intermediate buffer exceeding MAX_NATIVE_STACK_BYTES");
+
+    #[cfg(feature = "jit")]
+    {
+        let jlib2 =
+            tlx_compile::jit::library(&verified2, None, None, &["BigTemp".into()], &[]).expect("JIT handles oversized temp cleanly");
+        assert!(!jlib2.native.actions[0], "JIT must reject intermediate buffer exceeding MAX_NATIVE_STACK_BYTES");
+    }
+
+    // 3. 20 actions with moderate ~4 KiB stack frames (total ~80 KiB > 16 KiB
+    //    MAX_INLINE_STACK_BYTES): CGen must NOT inline all 20 into `tlx_next_all`
+    //    and must mark non-inlined large-frame actions `__attribute__((noinline))`.
+    let mod_seq = Shape::Seq { elem: Box::new(full_word_int), max_len: 500 }; // 501 words = 4008 bytes
+    let mod_layout = Arc::new(Layout::new(vec![mod_seq]));
+    let mod_typing = Typing::new(mod_layout);
+    let mut mod_acts = Vec::new();
+    let mut mod_names = Vec::new();
+    for i in 0..20 {
+        let name = format!("Act{i}");
+        mod_acts.push(Some(ActionFn {
+            name: Arc::from(name.as_str()),
+            temps: vec![],
+            body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
+        }));
+        mod_names.push(name);
+    }
+    let verified3 = tlx_compile::verify::Program::new(&mod_typing, None, &mod_acts, &[], &[]).expect("valid 20-action IR");
+    let mut cgen3 = CGen::new(&verified3);
+    let clib3 = cgen3.library(&mod_names, &[]);
+    assert!(clib3.plan.native.actions.iter().all(|&ok| ok), "all 20 moderate actions remain native");
+    let inlined_count = (0..20).filter(|i| clib3.src.contains(&format!("static inline int act_{i}("))).count();
+    let noinline_count = (0..20).filter(|i| clib3.src.contains(&format!("static __attribute__((noinline)) int act_{i}("))).count();
+    assert!(
+        inlined_count * 4008 <= tlx_compile::MAX_INLINE_STACK_BYTES,
+        "inlined {inlined_count} actions (~{} B) exceeded MAX_INLINE_STACK_BYTES ({})",
+        inlined_count * 4008,
+        tlx_compile::MAX_INLINE_STACK_BYTES
+    );
+    assert_eq!(inlined_count + noinline_count, 20, "every non-inlined large-stack action must be noinline:\n{}", clib3.src);
+    assert!(noinline_count >= 16, "expected >= 16 actions prevented from inline-summing, got {noinline_count}");
+}

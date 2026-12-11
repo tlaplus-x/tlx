@@ -79,6 +79,7 @@ pub(in crate::jit) fn define_emit_state(
     words: usize,
     code_bytes: &mut usize,
 ) -> Result<(), String> {
+    let _ = words.checked_mul(8).and_then(|b| i64::try_from(b).ok()).ok_or_else(|| "state byte width overflow".to_string())?;
     let id = cx.emit_state_id;
     let mut sig = cx.module.make_signature();
     sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);

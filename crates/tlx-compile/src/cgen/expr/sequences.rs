@@ -15,7 +15,7 @@ impl CGen<'_> {
                 FieldLoc::Words(offset) => format!("({} + {offset})", self.expr(base)?),
                 FieldLoc::Bits(pos) => {
                     let b = self.expr(base)?;
-                    let buf = self.buf(1);
+                    let buf = self.buf(1)?;
                     format!("({{ {buf}[0] = tlx_bget({b}, {}, {}, {}); (const uint64_t *){buf}; }})", pos.word, pos.shift, pos.bits)
                 }
             },
@@ -25,7 +25,7 @@ impl CGen<'_> {
                 match *slot {
                     SlotLayout::Words(elem_words) => format!("({b} + ({sl}) * {elem_words})"),
                     SlotLayout::Bits { bits, top } => {
-                        let buf = self.buf(1);
+                        let buf = self.buf(1)?;
                         format!("({{ const uint64_t *b_ = {b}; uint64_t sl_ = (uint64_t)({sl}); {buf}[0] = tlx_sget(b_, {bits}, {top}, sl_); (const uint64_t *){buf}; }})")
                     }
                 }
@@ -34,7 +34,7 @@ impl CGen<'_> {
                 let Ty::Enc(bsid) = e.ty else { return no("boxed EXCEPT") };
                 let Ty::Enc(vsid) = value.ty else { return no("boxed EXCEPT value") };
                 let (n, vn) = (self.words(bsid), self.words(vsid));
-                let buf = self.buf(n);
+                let buf = self.buf(n)?;
                 let b = self.expr(base)?;
                 let v = self.expr(value)?;
                 match *loc {
@@ -70,7 +70,7 @@ impl CGen<'_> {
                 let Ty::Enc(sid) = e.ty else { return no("boxed filter") };
                 let Shape::Set { elem, .. } = self.ty.shape(sid).clone() else { return no("filter over a non-set") };
                 let n = self.words(sid);
-                let buf = self.buf(n);
+                let buf = self.buf(n)?;
                 let h0 = self.handles;
                 let p = self.bool_expr(pred)?;
                 let p = self.scoped_scalar(&p, h0);
@@ -79,6 +79,7 @@ impl CGen<'_> {
                 let k = self.fresh();
                 if bitset_universe(&elem).is_some() {
                     let (kk, digits) = self.unrank_code(&elem, k)?;
+                    self.charge_stack_words(kk)?;
                     let mask = self.mask_of(&elem, n, *bind, Some(pred), k);
                     format!(
                         "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); for (uint32_t w{k} = 0; w{k} < {n}; w{k}++) {{ uint64_t B{k} = S{k}[w{k}]{mask}; \
@@ -98,7 +99,7 @@ impl CGen<'_> {
                 let Ty::Enc(sid) = e.ty else { return no("boxed set") };
                 let Shape::Set { elem: es, max_card } = self.ty.shape(sid).clone() else { return no("map into a non-set") };
                 let n = self.words(sid);
-                let buf = self.buf(n);
+                let buf = self.buf(n)?;
                 let h0 = self.loop_start(set)?;
                 let body = if let Some(u) = bitset_universe(&es) {
                     let r = self.int_expr(elem)?;
@@ -140,7 +141,7 @@ impl CGen<'_> {
                     }
                     Ty::Enc(sid) => {
                         let n = self.words(sid);
-                        let buf = self.buf(n);
+                        let buf = self.buf(n)?;
                         let v0 = self.expr(init)?;
                         let h0 = self.loop_start(set)?;
                         let b = self.expr(body)?;
@@ -160,7 +161,7 @@ impl CGen<'_> {
             ExprKind::UnionFold { bind, set, body } => {
                 let Ty::Enc(sid) = e.ty else { return no("boxed union") };
                 let n = self.words(sid);
-                let buf = self.buf(n);
+                let buf = self.buf(n)?;
                 let h0 = self.loop_start(set)?;
                 let b = self.expr(body)?;
                 let k = self.fresh();
@@ -175,7 +176,7 @@ impl CGen<'_> {
                 let Shape::Seq { elem: es, max_len } = self.ty.shape(sid).clone() else { return no("collect into a non-sequence") };
                 let slot = SlotLayout::of(&es);
                 let n = self.words(sid);
-                let buf = self.buf(n);
+                let buf = self.buf(n)?;
                 let h0 = self.loop_start(set)?;
                 let x = self.expr(elem)?;
                 let body = match slot {
@@ -197,7 +198,7 @@ impl CGen<'_> {
                         "({{ const uint64_t *s_ = {b}; int64_t i_ = {i}; if (i_ < 1 || (uint64_t)i_ > s_[0]) return TLX_ERR; s_ + 1 + (i_ - 1) * {elem_words}; }})"
                     ),
                     SlotLayout::Bits { bits, top } => {
-                        let buf = self.buf(1);
+                        let buf = self.buf(1)?;
                         format!(
                             "({{ const uint64_t *s_ = {b}; int64_t i_ = {i}; if (i_ < 1 || (uint64_t)i_ > s_[0]) return TLX_ERR; {buf}[0] = tlx_sget(s_ + 1, {bits}, {top}, (uint64_t)(i_ - 1)); (const uint64_t *){buf}; }})"
                         )
@@ -244,10 +245,13 @@ impl CGen<'_> {
                         "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); uint64_t L{k} = 0; for (uint64_t i{k} = 0; i{k} < S{k}[0]; i{k}++) {{ \
                          const uint64_t *{t} = S{k} + 1 + i{k} * {elem_words}; if ({p}) {{ memcpy({buf} + 1 + L{k} * {elem_words}, {t}, {elem_words} * 8); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
                     ),
-                    SlotLayout::Bits { bits, top } => format!(
-                        "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); uint64_t L{k} = 0; for (uint64_t i{k} = 0; i{k} < S{k}[0]; i{k}++) {{ \
-                         uint64_t E{k}[1] = {{tlx_sget(S{k} + 1, {bits}, {top}, i{k})}}; const uint64_t *{t} = E{k}; if ({p}) {{ tlx_sset({buf} + 1, {bits}, {top}, L{k}, E{k}[0]); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
-                    ),
+                    SlotLayout::Bits { bits, top } => {
+                        self.charge_stack_words(1)?;
+                        format!(
+                            "({{ const uint64_t *S{k} = {s_}; memset({buf}, 0, {n} * 8); uint64_t L{k} = 0; for (uint64_t i{k} = 0; i{k} < S{k}[0]; i{k}++) {{ \
+                             uint64_t E{k}[1] = {{tlx_sget(S{k} + 1, {bits}, {top}, i{k})}}; const uint64_t *{t} = E{k}; if ({p}) {{ tlx_sset({buf} + 1, {bits}, {top}, L{k}, E{k}[0]); L{k}++; }} }} {buf}[0] = L{k}; (const uint64_t *){buf}; }})"
+                        )
+                    }
                 }
             }
             ExprKind::SeqConcat { a, b, slot, max_len } => {
