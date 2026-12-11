@@ -11,7 +11,7 @@ from modelcheck.results import must
 from tlc import tlc_cmd
 from tlxlib import IR_REPORT, NATIVE_REPORT, parity_args, parity_env, run_proc, tlx_env
 from .constants import ABORT_EXIT, FILTER_TIMEOUT, TLC_TIMEOUT, SAFETY
-from .judgment import brief, heterogeneous_issue, judge, known_issue
+from .judgment import brief, expected_outcome, heterogeneous_issue, infinite_issue, judge, known_issue
 from .render import features, render, write_spec
 import tracecheck
 
@@ -51,8 +51,21 @@ def mode_variant(name, mode):
 
 
 def run_tlc(d, name, timeout=TLC_TIMEOUT, workers=1):
-    """TLC's -tool output, exit code and wall time (None output: timeout)."""
-    cmd = tlc_cmd(name + ".tla", ["-config", name + ".cfg", "-workers", str(workers), "-tool", "-fp", "0"], jvm_extra=["-Xmx1g"],
+    """TLC's -tool output, exit code and wall time (None output: timeout).
+
+    Action composition (`\\cdot`) needs its JVM feature, as in `spectest.py` and
+    `tracecheck.py`: the module text decides, so execution, shrinking and replay
+    all reach the oracle through this one owner.
+    """
+    try:
+        with open(os.path.join(d, name + ".tla")) as f:
+            features = ("action composition",) if "\\cdot" in f.read() else ()
+    except OSError:
+        # A caller without the module (a command-line/cleanup fixture) gets no
+        # feature hint; TLC reports the missing module itself.
+        features = ()
+    cmd = tlc_cmd(name + ".tla", ["-config", name + ".cfg", "-workers", str(workers), "-tool", "-fp", "0"],
+                  features=features, jvm_extra=["-Xmx1g"],
                   state_dir=tempdirs.mkdtemp(prefix="tlc-states-", dir=d))
     p = run_proc(cmd, timeout, cwd=d, raise_timeout=False)
     shutil.rmtree(cmd[cmd.index("-metadir") + 1], ignore_errors=True)
@@ -191,6 +204,7 @@ class Runner:
                                                          want.get("distinct"), key=s.variant)
             workers = mode_variant(s.variant or s.name, mode)[2]
             diffs, note = self.compare(d, s.name, want, got, workers, mode=mode, tlc_out=out)
+            diffs = expected_outcome(diffs, got, s.features.get("infinite_fn_isfiniteset"))
             res["modes"][mode] = {"tlx": brief(got), "diffs": diffs, "note": note}
             if got.get("recovered"):
                 res["modes"][mode]["recovered"] = True
@@ -202,6 +216,10 @@ class Runner:
             if (diffs and not res["modes"][mode].get("known") and (op := s.features.get("heterogeneous"))
                     and (issue := heterogeneous_issue(want, got, mode, op, diffs, out, got.get("out", ""),
                                                      s.features.get("heterogeneous_kinds", ())))):
+                res["modes"][mode]["known"] = (issue, fx.HETERO_OPEN[issue])
+                self.bump(f"known {issue}")
+            if (diffs and not res["modes"][mode].get("known") and (variant := s.features.get("infinite_fn_isfiniteset"))
+                    and (issue := infinite_issue(want, got, mode, variant, diffs, out))):
                 res["modes"][mode]["known"] = (issue, fx.HETERO_OPEN[issue])
                 self.bump(f"known {issue}")
             if diffs:

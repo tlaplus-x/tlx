@@ -1,6 +1,6 @@
 """Tests of scripts/fuzz_spec.py's generator, shrinker and comparator, and of
 the fuzz suites' wiring (no java or tlx needed)."""
-import math, os, re, unittest
+import math, os, re, tempfile, unittest
 
 import cloud_verify
 import fuzz_spec as fs
@@ -9,6 +9,7 @@ import fuzz_expr as fe
 import verify
 from tlxlib import CaseResult
 from fuzz_expr import INT, BOOL, MV, expected_expr, classify
+from unittest.mock import patch
 
 def fs_patch(name, value):
     from unittest.mock import patch
@@ -16,6 +17,16 @@ def fs_patch(name, value):
 
 
 DEFS = re.compile(r"(?m)^(\w+)(?:\([^)]*\))? ==")
+
+# The dedicated probe families are fixed templates rather than random shapes:
+# their universe is intentionally wide (#474), and their hand-written
+# expressions do not carry free-variable sets, so the random-spec shrinking
+# checks do not apply.
+DEDICATED = ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain")
+
+
+def dedicated(s):
+    return any(s.features.get(k) for k in DEDICATED)
 
 
 def generated(n=150, seed=17):
@@ -97,7 +108,8 @@ class Generator(unittest.TestCase):
         for s, tla, cfg in generated():
             defs = set(DEFS.findall(tla))
             names = [v for v, _ in s.vars]
-            self.assertLessEqual(math.prod(fs.size(t) for _, t in s.vars), fs.UNIVERSE_CAP)
+            if not s.features.get("wide_collection_chain"):
+                self.assertLessEqual(math.prod(fs.size(t) for _, t in s.vars), fs.UNIVERSE_CAP)
             kinds |= {t[0] for _, t in s.vars}
             # Every name of the cfg is defined in the module.
             for line in cfg.splitlines():
@@ -110,6 +122,9 @@ class Generator(unittest.TestCase):
             self.assertTrue(all(f"/\\ {v} " in tla.split("Init ==")[1].split("\nA1")[0] for v in names), s.name)
             for a in s.actions:
                 text = fs.render_action(s, a)
+                if a.fn_app and a.fn_app[0] == "named":
+                    # A module-level action function holds the assignments.
+                    text += fs.fn_def(s, a)
                 for v in names:
                     through_instance = s.instance and s.instance[0] == v and ("I!Same" in text or "I!Put(" in text)
                     self.assertTrue(f"{v}'" in text or re.search(rf"UNCHANGED <<[^>]*\b{v}\b", text) or through_instance,
@@ -119,8 +134,11 @@ class Generator(unittest.TestCase):
             flat = {n for pair in bound for n in (pair if isinstance(pair, tuple) else (pair,)) if n}
             self.assertFalse(flat & (set(names) | {"Init", "Next", "Spec", "vars", "TypeOK", "Pool", "Fields", "View", "Sym"}),
                              s.name)
-            # The printed form of values is tier 3.
-            self.assertNotIn("ToString", tla)
+            # The printed form of values is tier 3; the one exception is the
+            # dedicated `ToString` refusal probe of #473, which must fail the
+            # same way in both engines rather than compare printed values.
+            if not s.features.get("infinite_fn_isfiniteset"):
+                self.assertNotIn("ToString", tla)
             self.assertEqual("Fair ==" in tla, bool(s.live and s.fairness))
             if s.symmetry:
                 self.assertTrue(s.features["symmetric"])
@@ -130,7 +148,7 @@ class Generator(unittest.TestCase):
     def test_features_occur(self):
         text = " ".join(fs.features(s) for s, _, _ in generated(300, seed=3))
         for f in ("param", "runtime-param", "inner-exists", "ite", "inv", "aprop", "constraint", "aconstraint", "view",
-                  "symmetry", "live+fair", "nodeadlock", "consts", "override", "instance"):
+                  "symmetry", "live+fair", "nodeadlock", "consts", "override", "instance", "action_fn_app", *DEDICATED):
             self.assertIn(f, text)
 
     def test_ok_pred(self):
@@ -147,6 +165,191 @@ class Generator(unittest.TestCase):
         self.assertEqual(fs.size(("tup", (BOOL, MV))), 6)
 
 
+class FuzztlaFamilies(unittest.TestCase):
+    """The four FuzzTLA dark regions are generated deterministically (#208).
+
+    Every family owns a slot of the spec index stream, so a bounded seeded
+    sweep reaches all of them without changing the ordinary random stream.
+    Removing a family from the schedule makes the corresponding slot assertion
+    fail (HARNESS-11).
+    """
+
+    SEED = 23
+    INFINITE = {
+        "is_finite_set_int_fn", "is_finite_set_nat_fn", "is_finite_set_atoms",
+        "is_finite_set_union_rhs", "is_finite_set_union_lhs", "is_finite_set_wide_intervals",
+        "is_finite_set_cross_empty", "member_union_lhs", "cardinality_int_fn", "tostring_int_fn",
+    }
+
+    def sweep(self, n=120):
+        return [fs.SpecGen(self.SEED, i).spec() for i in range(n)]
+
+    def test_family_slots_are_exact_and_deterministic(self):
+        specs = self.sweep()
+        for i, s in enumerate(specs):
+            self.assertEqual("infinite_fn_isfiniteset" in s.features, i % fs.INFINITE_EVERY == fs.INFINITE_OFFSET, i)
+            self.assertEqual("nested_poisoned_fold" in s.features, i % fs.POISON_EVERY == fs.POISON_OFFSET, i)
+            self.assertEqual("wide_collection_chain" in s.features, i % fs.WIDE_EVERY == fs.WIDE_OFFSET, i)
+            self.assertEqual("action_fn_app" in fs.features(s),
+                             any(a.fn_app or a.fn_app_guard for a in s.actions), i)
+        again = [fs.SpecGen(self.SEED, i).spec() for i in range(len(specs))]
+        self.assertEqual([(fs.render(s), fs.features(s)) for s in specs],
+                         [(fs.render(t), fs.features(t)) for t in again])
+
+    def test_all_four_families_are_emitted(self):
+        specs = self.sweep()
+        tags = {k for s in specs for k in (*DEDICATED, "action_fn_app") if s.features.get(k) or k in fs.features(s)}
+        self.assertEqual(tags, set((*DEDICATED, "action_fn_app")))
+        infinite = [s for s in specs if "infinite_fn_isfiniteset" in s.features]
+        self.assertEqual({s.features["infinite_fn_isfiniteset"] for s in infinite}, self.INFINITE)
+
+    def test_family_modules_render_as_balanced_tla(self):
+        for s in self.sweep():
+            if not dedicated(s):
+                continue
+            tla, cfg = fs.render(s)
+            self.assertTrue(tla.startswith(f"---- MODULE {s.name} ----"), s.name)
+            self.assertTrue(tla.rstrip().endswith("===="), s.name)
+            for left, right in (("(", ")"), ("[", "]"), ("{", "}"), ("<<", ">>")):
+                self.assertEqual(tla.count(left), tla.count(right), (s.name, left))
+            self.assertIn("SPECIFICATION Spec", cfg)
+
+    def test_infinite_probes_keep_the_infinite_domain_literal_inline(self):
+        probes = [s for s in self.sweep() if s.features.get("infinite_fn_isfiniteset")]
+        self.assertEqual(len(probes), 10)
+        for s in probes:
+            tla, _ = fs.render(s)
+            variant = s.features["infinite_fn_isfiniteset"]
+            # The reported #473 shape: the set literal holds functions over an
+            # infinite domain and is not stored (an infinite value cannot be
+            # fingerprinted), so `r' = ...` observes it directly.
+            self.assertIn("r' = ", tla, s.name)
+            self.assertTrue(any(w in tla for w in ("IsFiniteSet(", "Cardinality(", "ToString(", "m1 \\in ")), (variant, s.name))
+            if variant.startswith("is_finite_set_"):
+                self.assertIn("IsFiniteSet(", tla, s.name)
+            self.assertNotIn("vS", tla, s.name)
+
+    def test_poisoned_folds_nest_under_every_action_context(self):
+        folds = [s for s in self.sweep() if s.features.get("nested_poisoned_fold")]
+        self.assertEqual(len(folds), 10)
+        surfaces = set()
+        for s in folds:
+            tla, _ = fs.render(s)
+            surface, depth = s.features["nested_poisoned_fold"].split(":depth=")
+            surfaces.add(surface)
+            self.assertGreaterEqual(int(depth), 6)
+            levels = "Q" if surface == "action_prime" else "P"
+            self.assertEqual(len(re.findall(rf"(?m)^{levels}\d+\(", tla)), int(depth) + 1, (s.name, depth))
+            self.assertIn("ActionPrimeFail ==" if levels == "Q" else "NestedFail ==", tla, s.name)
+            self.assertIn("<<>>[1]" if levels == "Q" else "\\div 0", tla, s.name)
+            action = tla[tla.index("A1 =="):tla.index("Next ==")]
+            if surface == "primed":
+                # The primed read comes after the assignments it needs.
+                self.assertLess(action.index("v1' = 0"), action.index("(NestedFail)'"), s.name)
+            elif surface == "init_enabled":
+                init = tla[tla.index("Init =="):tla.index("A1 ==")]
+                self.assertIn("ENABLED (v1' = 1", init, s.name)
+                self.assertNotIn("ENABLED", action, s.name)
+            elif surface == "compose":
+                self.assertLess(action.index("v1' = 0"), action.index("\\cdot"), s.name)
+            else:
+                self.assertIn("v1' = 1", action, s.name)
+                self.assertLess(action.index("v1' = 1"), action.index("ActionPrimeFail = 0"), s.name)
+        self.assertEqual(surfaces, {"primed", "init_enabled", "compose", "action_prime"})
+
+    def test_wide_chains_grow_and_shrink_wide_values(self):
+        wide = [s for s in self.sweep() if s.features.get("wide_collection_chain")]
+        self.assertEqual(len(wide), 10)
+        for s in wide:
+            tla, cfg = fs.render(s)
+            parts = dict(part.split("=") for part in s.features["wide_collection_chain"].split())
+            steps, width, peak, chunk = (int(parts[k]) for k in ("steps", "width", "peak", "chunk"))
+            self.assertTrue(10 <= steps <= 40, s.name)
+            self.assertTrue(100 <= width <= 300, s.name)
+            # The chunked growth really reaches the requested width.
+            self.assertGreaterEqual(peak, width, s.name)
+            self.assertGreaterEqual(peak, 1 + (steps - 4) * chunk, s.name)
+            self.assertIn(f"1..{chunk} |-> <<step, j>>", tla, s.name)
+            self.assertIn("SubSeq(", tla, s.name)
+            self.assertIn(f"1..{width}", tla, s.name)
+            self.assertIn(f"Len(seq) >= {width}", tla, s.name)
+            self.assertIn("INVARIANT Inv1", cfg, s.name)
+            # The linear chain keeps the distinct state count bounded.
+            self.assertLessEqual(steps + 1, 50)
+
+    def test_inline_action_functions_cover_safe_and_unsafe_shapes(self):
+        wraps = [a.fn_app for s in self.sweep(240) for a in s.actions if a.fn_app]
+        self.assertTrue(wraps)
+        self.assertEqual({w[0] for w in wraps}, {"inline", "named"})
+        self.assertEqual({len(w[-1]) for w in wraps}, {1, 2})
+        self.assertTrue(any(w[1].startswith("<<") for w in wraps if w[0] == "inline"))
+        self.assertTrue(any(w[2].startswith("<<") for w in wraps if w[0] == "named"))
+        rendered = {arg.render() for w in wraps for arg in w[-1]}
+        self.assertTrue(rendered & {"3", "m3", "<<1, 2, 3>>"}, rendered)
+        self.assertTrue(rendered - {"3", "m3", "<<1, 2, 3>>"}, rendered)
+        # A named `DefKind::Fn` action function is defined once per module and
+        # applied by the action; the definition body never applies itself.
+        named = [s for s in self.sweep(240) if any(a.fn_app and a.fn_app[0] == "named" for a in s.actions)]
+        self.assertTrue(named)
+        for s in named:
+            tla, _ = fs.render(s)
+            defs = re.findall(r"(?m)^(ActFn\d+)\[([^]]*)\] == (.+)$", tla)
+            self.assertTrue(defs, s.name)
+            for name, binders, body in defs:
+                self.assertIn("\\in", binders, s.name)
+                self.assertNotIn(f"{name}[", body, s.name)
+                self.assertIn(f"{name}[", tla[tla.index("A1"):], s.name)
+        counted = [g for s in self.sweep(240) for a in s.actions for g in a.guards if g.tag == "action_fn_app"]
+        self.assertTrue(counted)
+        self.assertTrue(all("= 1 \\/ " in g.render() and "])" in g.render() for g in counted))
+
+
+class UnionProbeOutcome(unittest.TestCase):
+    """A tagged D-38 probe must complete successfully in every tlx tier.
+
+    A compiled tier that regresses to eager enumeration produces TLC's error and
+    therefore has an empty diff against the oracle; the runner must still fail.
+    """
+
+    TLC_ERROR = ("Error: Attempted to compute the number of elements in the overridden value Int.\n"
+                 "0 states generated, 0 distinct states found, 0 states left on queue.\n")
+    WANT = {"result": "error", "distinct": 0, "generated": 0, "depth": 0, "exit": 75, "wall": 0.1}
+
+    def success(self):
+        return {"result": "success", "distinct": 2, "generated": 2, "depth": 2, "exit": 0, "out": "", "wall": 0.1}
+
+    def check(self, got):
+        s = fs.SpecGen(17, 41).spec()
+        self.assertEqual(s.features["infinite_fn_isfiniteset"], "is_finite_set_union_rhs")
+
+        def run(_binary, _d, _name, mode, _timeout, *_args, **_kwargs):
+            return dict(got[mode])
+
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(state_runner, "run_tlc", return_value=(self.TLC_ERROR, 75, 1.0)), \
+                patch.object(state_runner, "must", return_value=dict(self.WANT)), \
+                patch.object(state_runner, "run_tlx", side_effect=run):
+            return fs.Runner(None, "tlx", work).check(s, work, ["interp", "compile"])
+
+    def test_a_tier_matching_the_oracle_error_still_fails(self):
+        res = self.check({"interp": self.success(), "compile": {**self.WANT, "out": self.TLC_ERROR}})
+        self.assertEqual(res["status"], "fail")
+        self.assertIn("result", res["modes"]["compile"]["diffs"])
+        self.assertNotIn("known", res["modes"]["compile"])
+        self.assertEqual(res["modes"]["interp"]["known"][0], "tlc-union-size-defect")
+
+    def test_both_tiers_completing_the_expected_graph_stay_expected(self):
+        res = self.check({"interp": self.success(), "compile": self.success()})
+        self.assertEqual(res["status"], "xfail")
+        self.assertEqual({m: r["known"][0] for m, r in res["modes"].items()},
+                         {"interp": "tlc-union-size-defect", "compile": "tlc-union-size-defect"})
+
+    def test_only_the_union_variants_require_the_successful_outcome(self):
+        self.assertEqual(fs.expected_outcome([], {"result": "error"}, "is_finite_set_union_lhs"), ["result"])
+        self.assertEqual(fs.expected_outcome([], {"result": "error"}, "is_finite_set_int_fn"), [])
+        self.assertEqual(fs.expected_outcome(["result"], {"result": "success"}, "is_finite_set_union_rhs"), ["result"])
+
+
 class Shrinking(unittest.TestCase):
     def test_drop_instance(self):
         for s, tla, _ in generated(60, seed=6):
@@ -158,7 +361,7 @@ class Shrinking(unittest.TestCase):
 
     def test_drop_var(self):
         for s, _, _ in generated(60, seed=5):
-            if len(s.vars) < 2:
+            if len(s.vars) < 2 or dedicated(s):
                 continue
             v = s.vars[0][0]
             tla, cfg = fs.render(fs.drop_var(s, v))

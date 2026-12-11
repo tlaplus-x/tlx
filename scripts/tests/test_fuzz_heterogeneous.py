@@ -1,6 +1,7 @@
 """Coverage guarantees for deliberately heterogeneous fuzz cases."""
 import math
 import random
+import re
 import unittest
 
 import fuzz_expr as fe
@@ -66,6 +67,123 @@ class HeterogeneousCoverage(unittest.TestCase):
             self.assertLessEqual(math.prod(fs.size(t) for _, t in s.vars), fs.UNIVERSE_CAP)
             self.assertEqual(fs.render(fs.SpecGen(17, int(s.name.split('_')[1])).spec()), (tla, cfg))
 
+
+
+class DedicatedProbes(unittest.TestCase):
+    """The infinite-domain set and poisoned-fold families (#473, #467).
+
+    Both own a slot of the index stream next to the heterogeneous quota, so a
+    bounded seeded sweep reaches every variant without changing the ordinary
+    random stream (CODE-14).
+    """
+
+    INFINITE = {
+        'is_finite_set_int_fn', 'is_finite_set_nat_fn', 'is_finite_set_atoms',
+        'is_finite_set_union_rhs', 'is_finite_set_union_lhs', 'is_finite_set_wide_intervals',
+        'is_finite_set_cross_empty', 'member_union_lhs', 'cardinality_int_fn', 'tostring_int_fn',
+    }
+
+    def sweep(self, seed, n=240):
+        g = fe.Gen(random.Random(seed))
+        return [g.top() for _ in range(n)]
+
+    def test_expression_quotas_and_slots_are_exact(self):
+        for seed in (1, 17, 2026):
+            g = fe.Gen(random.Random(seed))
+            cases = [g.top() for _ in range(240)]
+            infinite = [n for n in cases if n.tag.startswith('infinite_fn_isfiniteset:')]
+            folds = [n for n in cases if n.tag.startswith('nested_poisoned_fold:')]
+            self.assertEqual((len(infinite), len(folds)), (20, 20), seed)
+            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith('infinite_fn_isfiniteset:')},
+                             set(range(5, 240, 12)))
+            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith('nested_poisoned_fold:')},
+                             set(range(7, 240, 12)))
+
+    def test_infinite_probes_cover_every_variant(self):
+        for seed in (1, 17):
+            infinite = [n for n in self.sweep(seed) if n.tag.startswith('infinite_fn_isfiniteset:')]
+            self.assertEqual({n.tag.split(':')[1] for n in infinite}, self.INFINITE, seed)
+            for n in infinite:
+                text = n.render()
+                self.assertTrue(any(w in text for w in ('IsFiniteSet(', 'Cardinality(', 'ToString(', 'm1 \\in ')), text)
+                if ':is_finite_set_' in n.tag or n.tag.endswith('member_union_lhs'):
+                    self.assertIn('IsFiniteSet(' if n.tag.split(':')[1].startswith('is_finite_set') else 'm1 \\in ', text)
+                # The infinite-domain literal stays inline and never enters a type
+                # the shrinker would read from a variable.
+                self.assertFalse(n.lit)
+                self.assertEqual(fe.node_from_json(n.to_json()).render(), text)
+                fe.shrink_candidates(n, random.Random(seed))
+
+    def test_infinite_specs_render_the_literal_in_next(self):
+        specs = [fs.SpecGen(17, i).spec() for i in range(48)]
+        probes = [s for s in specs if s.features.get('infinite_fn_isfiniteset')]
+        self.assertEqual(len(probes), 4)
+        for s in probes:
+            tla, cfg = fs.render(s)
+            self.assertIn("r' = ", tla, s.name)
+            self.assertIn('pc = 0', tla, s.name)
+            self.assertIn('SPECIFICATION Spec', cfg)
+            self.assertEqual(tla.count('('), tla.count(')'), s.name)
+
+    def test_poisoned_fold_chains_cover_forms_depths_and_keep_failing(self):
+        for seed in (1, 17):
+            folds = [n for n in self.sweep(seed) if n.tag.startswith('nested_poisoned_fold:')]
+            self.assertEqual({n.tag.split(':')[1] for n in folds}, set(fe.POISON_FORMS), seed)
+            for n in folds:
+                text = n.render()
+                self.assertIn('(1 \\div 0)', text)
+                self.assertTrue(any(f'{f}(' in text for f in ('FoldSet', 'FoldLeft', 'FoldRight', 'FoldSeq', 'Loop')), text)
+                # SANY rejects a nested lambda or local operator that reuses an
+                # enclosing formal (multiply-defined symbol), so every binder of
+                # a chain must be a fresh name.
+                bound = [name for pair in re.findall(r'LAMBDA (\w+), (\w+)', text) for name in pair]
+                bound += re.findall(r'LET RECURSIVE (\w+)\(_, _\) \1\((\w+), (\w+)\)', text)[0][1:] if 'LET RECURSIVE' in text else []
+                self.assertEqual(len(bound), len(set(bound)), text)
+                self.assertEqual(fe.node_from_json(n.to_json()).render(), text)
+                fe.shrink_candidates(n, random.Random(seed))
+
+    def test_poisoned_fold_specs_cover_every_action_context(self):
+        specs = [fs.SpecGen(17, i).spec() for i in range(48)]
+        folds = [s for s in specs if s.features.get('nested_poisoned_fold')]
+        self.assertEqual(len(folds), 4)
+        self.assertEqual({s.features['nested_poisoned_fold'].split(':')[0] for s in folds},
+                         set(fs.POISON_SURFACES))
+        for s in folds:
+            tla, _ = fs.render(s)
+            self.assertIn('ApaFoldSet', tla, s.name)
+            self.assertEqual(tla.count('('), tla.count(')'), s.name)
+            self.assertEqual(tla.count('['), tla.count(']'), s.name)
+
+
+class KnownUnionSizeDefect(unittest.TestCase):
+    """D-38: TLC sizes an infinite-domain function inside a union; tlx answers TRUE."""
+
+    ERROR = 'Attempted to compute the number of elements in the overridden value Int.'
+    NODE = {'t': ['bool'], 'p': [], 'k': [], 'b': [], 'l': True, 'r': [],
+            'g': 'infinite_fn_isfiniteset:is_finite_set_union_rhs'}
+
+    def finding(self, **kw):
+        return {'layer': 'interp-vs-tlc', 'kind': 'error-vs-value', 'node': self.NODE,
+                'tlc': ('err', self.ERROR), 'tlx': ('ok', 'TRUE'), **kw}
+
+    def test_the_union_probe_error_value_pair_is_known(self):
+        for tag in fe.UNION_PROBES:
+            self.assertEqual(fe.known_expression(self.finding(node={**self.NODE, 'g': tag})), 'tlc-union-size-defect')
+            self.assertIn('D-38', fe.HETERO_OPEN['tlc-union-size-defect'])
+
+    def test_any_other_verdict_or_probe_still_surfaces(self):
+        for changed in ({'tlx': ('ok', 'FALSE')}, {'tlx': ('err', self.ERROR)},
+                        {'tlc': ('err', 'Attempted to compare integer with non-integer: "a"')},
+                        {'layer': 'compile-vs-interp', 'kind': 'state'},
+                        {'node': {**self.NODE, 'g': 'infinite_fn_isfiniteset:is_finite_set_int_fn'}},
+                        {'node': {**self.NODE, 'g': 'heterogeneous:cup'}},
+                        {'node': {'t': ['bool'], 'p': [], 'k': []}}):
+            self.assertIsNone(fe.known_expression(self.finding(**changed)), changed)
+
+    def test_the_tag_survives_the_finding_json(self):
+        node = fe.node_from_json(self.finding()['node'])
+        self.assertEqual(node.tag, 'infinite_fn_isfiniteset:is_finite_set_union_rhs')
+        self.assertEqual(fe.node_from_json(node.to_json()).tag, node.tag)
 
 
 class KnownHeterogeneousFailures(unittest.TestCase):

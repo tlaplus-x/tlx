@@ -29,7 +29,8 @@ class Node:
 
     def to_json(self):
         return {"p": self.parts, "k": [k.to_json() for k in self.kids], "t": self.ty, "b": list(self.binds),
-                "l": self.lit, "r": sorted(self.free - set().union(*[k.free for k in self.kids])) if self.kids else sorted(self.free)}
+                "l": self.lit, "g": self.tag,
+                "r": sorted(self.free - set().union(*[k.free for k in self.kids])) if self.kids else sorted(self.free)}
 
 
 def node_from_json(j):
@@ -37,7 +38,9 @@ def node_from_json(j):
         return tuple(tup(y) for y in x) if isinstance(x, list) else x
     kids = [node_from_json(k) for k in j["k"]]
     ref = j["r"][0] if j["r"] else None
-    return Node(j["p"], kids, tup(j["t"]), tuple(j["b"]), j["l"], ref=ref)
+    node = Node(j["p"], kids, tup(j["t"]), tuple(j["b"]), j["l"], ref=ref)
+    node.tag = j.get("g", "")
+    return node
 
 
 def P(*parts):

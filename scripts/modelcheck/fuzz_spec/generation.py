@@ -8,11 +8,42 @@ from .expressions import StateGen, leaf, text_node
 from .model import Action, Spec, fair_set_constant
 from .shapes import state_type, size
 
+# Dedicated probe families take their own slots of the spec index stream, next
+# to the heterogeneous quota (`fx.HETERO_EVERY`). They are model-checked like
+# any other spec and never change the ordinary random stream.
+INFINITE_EVERY = fx.INFINITE_EVERY
+INFINITE_OFFSET = fx.INFINITE_OFFSET
+POISON_EVERY = fx.POISON_EVERY
+POISON_OFFSET = fx.POISON_OFFSET
+WIDE_EVERY = 12
+WIDE_OFFSET = 9
+# Every third inline action function is applied outside its domain (or with a
+# wrong-arity tuple): the ordinary `p_unsafe` is too rare to reach that shape
+# in a bounded campaign, and both tiers must still agree on the failure.
+FN_APP_EVERY = 3
+
+# The nested failing folds of #467, as module-level operators (the reported
+# shape). `P0` fails; every later level folds over the previous one while the
+# surrounding accumulator either flows through or is ignored.
+POISON_DEFS = """RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \\in S : TRUE
+         IN LET T == S \\ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))"""
+POISON_SURFACES = ("primed", "init_enabled", "compose", "action_prime")
+POISON_DEPTHS = fx.POISON_DEPTHS
+
 
 class SpecGen:
     def __init__(self, seed, index):
         self.seed, self.index = seed, index
         self.rng = random.Random(f"fuzz-spec-{seed}-{index}")
+        self.fn_apps = 0
 
     def spec(self):
         r = self.rng
@@ -21,6 +52,12 @@ class SpecGen:
         name = f"F{self.seed}_{self.index}"
         if self.index % fx.HETERO_EVERY == 0:
             return self.heterogeneous_spec(name)
+        if self.index % INFINITE_EVERY == INFINITE_OFFSET:
+            return self.infinite_spec(name)
+        if self.index % POISON_EVERY == POISON_OFFSET:
+            return self.poisoned_fold_spec(name)
+        if self.index % WIDE_EVERY == WIDE_OFFSET:
+            return self.wide_shape_spec(name)
         nv = r.choice([1, 2, 2, 3, 3, 4])
         for _ in range(30):
             types = [state_type(r) for _ in range(nv)]
@@ -78,15 +115,184 @@ class SpecGen:
         probe, inputs = fx.heterogeneous(self.g, self.index // fx.HETERO_EVERY, state=True)
         # Each input is stored as a state variable; the probe is evaluated in
         # Next, after the initial fingerprint. pc bounds the graph to two states.
+        return self.probe_spec(name, probe, inputs, {
+            "heterogeneous": probe.tag.split(":")[1],
+            "heterogeneous_kinds": sorted({n.ty[0] for e in inputs.values()
+                                           for n in [e, *fx.descendants(e)] if n.tag == "heterogeneous-element"})})
+
+    def probe_spec(self, name, probe, inputs, features, invariant=None):
+        """A two-state spec that evaluates `probe` in Next.
+
+        `inputs` maps a variable to the value it keeps: storing an operand
+        separately lets the probe observe it in a state, and an empty map
+        keeps the operand inline in Next (the shape of the reported `#473`
+        case). `pc` bounds the graph without a shape predicate that could
+        itself compare incomparable values.
+        """
         vs = [(v, fx.MIXED) for v in inputs] + [("pc", INT(1)), ("r", fx.MIXED)]
         init = {v: ("eq", n) for v, n in inputs.items()}
         init.update(pc=("eq", text_node("0", INT(1))), r=("eq", text_node("0", INT(1))))
-        action = Action("A1", guards=[text_node("pc = 0", BOOL)],
+        # A structured guard, so that the shrinker sees the reference and can
+        # drop the counter variable without leaving a dangling read behind.
+        guard = Node(P("(", 0, " = 0)"), [leaf("pc", INT(1))], BOOL)
+        action = Action("A1", guards=[guard],
                         updates={"pc": ("eq", text_node("1", INT(1))), "r": ("eq", probe)}, order=["pc", "r"])
-        return Spec(name, vs, init, [action], deadlock=False, ok_guards=False,
-                    pool=sorted(self.g.pool), variant=name, features={"heterogeneous": probe.tag.split(":")[1],
-                              "heterogeneous_kinds": sorted({n.ty[0] for e in inputs.values()
-                                  for n in [e, *fx.descendants(e)] if n.tag == "heterogeneous-element"})})
+        return Spec(name, vs, init, [action], invariants=[("Inv1", invariant)] if invariant else [],
+                    deadlock=False, ok_guards=False, pool=sorted(self.g.pool), variant=name, features=features)
+
+    def infinite_spec(self, name):
+        probe, inputs = fx.infinite_enum(self.g, self.index // INFINITE_EVERY)
+        # Every non-erroring infinite probe answers TRUE; a FALSE verdict (for
+        # example a union that normalizes) must surface as a violated invariant
+        # rather than pass unnoticed.
+        invariant = Node(P("(", 0, " = 0) \\/ ", 1, " = TRUE"), [leaf("pc", INT(1)), leaf("r", fx.MIXED)], BOOL)
+        return self.probe_spec(name, probe, inputs, {"infinite_fn_isfiniteset": probe.tag.split(":")[1]},
+                               invariant=invariant)
+
+    def poisoned_fold_spec(self, name):
+        """Nested failing folds (#467) under the action contexts that bypassed
+        call-by-need: a primed expression, an `ENABLED` shift, an `A \\cdot B`
+        right-hand side, and a guard reading a primed variable and `UNCHANGED`.
+
+        Every level folds over the previous one; the innermost step divides by
+        zero, so both engines must report the same failure after one evaluation
+        instead of re-evaluating the whole chain per fold step.
+        """
+        slot = self.index // POISON_EVERY
+        depth = POISON_DEPTHS[slot % len(POISON_DEPTHS)]
+        surface = POISON_SURFACES[slot % len(POISON_SURFACES)]
+        # One fold operator per spec: a higher-order operator applied to a
+        # state-level and to an action-level argument would mix levels.
+        # The variable names avoid `x` and `y0`/`y1`: the shape predicates take
+        # those as formal parameters, and a variable with the same name is a
+        # duplicate symbol.
+        defs = [POISON_DEFS]
+        if surface == "action_prime":
+            defs.append("Q0(a, b) == IF v1' = 1 /\\ UNCHANGED v2 THEN <<>>[1] ELSE a")
+            for k in range(1, depth + 1):
+                call = f"ApaFoldSet(Q{k - 1}, 0, 1..2)" if k % 2 == 0 else f"ApaFoldSeqLeft(Q{k - 1}, 0, <<1, 2>>)"
+                defs.append(f"Q{k}(a, b) == IF v1' = 1 /\\ UNCHANGED v2 /\\ {call} = 0 THEN a ELSE a")
+            defs.append(f"ActionPrimeFail == ApaFoldSet(Q{depth}, 0, 1..2)")
+        else:
+            defs.append("P0(a, b) == IF v1 >= 0 THEN 1 \\div 0 ELSE a")
+            for k in range(1, depth + 1):
+                call = f"ApaFoldSet(P{k - 1}, 0, 1..2)" if k % 2 == 0 else f"ApaFoldSeqLeft(P{k - 1}, 0, <<1, 2>>)"
+                defs.append(f"P{k}(a, b) == IF {call} = 0 THEN a ELSE a")
+            defs.append(f"NestedFail == ApaFoldSet(P{depth}, 0, 1..2)")
+        init_extra = []
+        if surface == "action_prime":
+            # The predicate the failing branch tests must hold in the successor.
+            updates = {"v1": ("eq", text_node("1", INT(1))), "v2": ("eq", text_node("0", INT(1)))}
+            guard = "ActionPrimeFail = 0"
+        elif surface == "init_enabled":
+            # The reported `Init` `ENABLED` shape: the probe belongs to Init.
+            updates = {"v1": ("eq", text_node("0", INT(1))), "v2": ("eq", text_node("0", INT(1)))}
+            guard = None
+            init_extra = [text_node("ENABLED (v1' = 1 /\\ NestedFail = 0)", BOOL)]
+        elif surface == "primed":
+            updates = {"v1": ("eq", text_node("0", INT(1))), "v2": ("eq", text_node("0", INT(1)))}
+            guard = "(NestedFail)' = 0"
+        else:
+            updates = {"v1": ("eq", text_node("0", INT(1))), "v2": ("eq", text_node("0", INT(1)))}
+            guard = "((v1' = 0 /\\ v2' = 0) \\cdot (NestedFail = 0 /\\ v1' = 0 /\\ v2' = 0))"
+        # The updates come first: the primed reads in the guards need the
+        # successor variables to be determined.
+        a = Action("A1", guards=[text_node(guard, BOOL)] if guard else [], updates=updates,
+                   order=["v1", "v2"], updates_first=True)
+        init = {"v1": ("eq", text_node("0", INT(1))), "v2": ("eq", text_node("0", INT(1)))}
+        return Spec(name, [("v1", INT(1)), ("v2", INT(1))], init, [a], deadlock=False, ok_guards=False,
+                    variant=name, defs=defs, init_extra=init_extra,
+                    features={"nested_poisoned_fold": f"{surface}:depth={depth}"})
+
+    def wide_shape_spec(self, name):
+        """A wide-value linear chain (#474): a bounded number of distinct
+        states whose sequence, function and record fields grow to `width`
+        elements in bounded chunks, then shrink through `SubSeq`, exercising
+        the layout word caps and the sequence reference operations."""
+        r, g = self.rng, self.g
+        steps = r.randint(10, 40)
+        grow_steps = max(2, steps - 4)
+        # Bound the appended chunk at 30 elements, so the requested width has to
+        # fit the growth phase; the sequence then really reaches it.
+        width = r.randint(100, min(300, grow_steps * 30))
+        chunk = -(-width // grow_steps)
+        peak = 1 + grow_steps * chunk
+        seq_ty = ("seq", ("seq", INT(steps), 2), peak)
+        fcn_ty = ("fcn", INT(width), INT(width), width)
+        rec_ty = ("rec", (("cnt", INT(steps)), ("log", ("seq", ("tup", (INT(steps),)), peak))))
+        grow = f"step < {grow_steps}"
+        block = f"[j \\in 1..{chunk} |-> <<step, j>>]"
+        log_block = f"[j \\in 1..{chunk} |-> <<step>>]"
+        init = {
+            "step": ("eq", text_node("0", INT(steps))),
+            "seq": ("eq", text_node("<< <<0>> >>", seq_ty)),
+            "fcn": ("eq", text_node(f"[i \\in 1..{width} |-> i % 3]", fcn_ty)),
+            "rec": ("eq", text_node("[cnt |-> 0, log |-> << <<0>> >>]", rec_ty)),
+        }
+        updates = {
+            "step": ("eq", text_node("step + 1", INT(steps))),
+            "seq": ("eq", text_node(
+                f"IF {grow} THEN seq \\o {block} ELSE SubSeq(seq, 2, Len(seq))", seq_ty)),
+            "fcn": ("eq", text_node(f"[fcn EXCEPT ![((step % {width}) + 1)] = step % 5]", fcn_ty)),
+            "rec": ("eq", text_node(
+                f"[cnt |-> rec.cnt + 1, log |-> IF {grow} THEN rec.log \\o {log_block} ELSE SubSeq(rec.log, 2, Len(rec.log))]",
+                rec_ty)),
+        }
+        a = Action("A1", guards=[text_node(f"step < {steps}", BOOL)], updates=updates,
+                   order=["step", "seq", "fcn", "rec"])
+        # `step # grow_steps \/ Len(seq) >= width` fails unless the chain really
+        # reached the requested width before the shrink phase.
+        inv = text_node(f"Len(seq) = Len(rec.log) /\\ Len(seq) <= {peak} "
+                        f"/\\ (step # {grow_steps} \\/ Len(seq) >= {width})", BOOL)
+        return Spec(name, [("step", INT(steps)), ("seq", seq_ty), ("fcn", fcn_ty), ("rec", rec_ty)], init, [a],
+                    invariants=[("Inv1", inv)], deadlock=False, ok_guards=False, pool=sorted(g.pool), variant=name,
+                    features={"wide_collection_chain": f"steps={steps} width={width} peak={peak} chunk={chunk}"})
+
+    def wrap_action(self, a):
+        """Apply the action's updates through an action-level function (#471).
+
+        Cycled shapes: a single integer binder, a model-value binder, two
+        binders applied with two arguments, and tuple destructuring, each as an
+        inline constructor or as a module-level action function (`DefKind::Fn`)
+        applied to the same arguments. Every `FN_APP_EVERY`-th spec applies an
+        argument outside the domain (or with the wrong tuple arity) so both
+        tiers must also agree on the failure.
+        """
+        g = self.g
+        self.fn_apps += 1
+        x, y = g.fresh("f"), g.fresh("f")
+        kind = self.rng.randrange(4)
+        if kind == 0:
+            binders, domain = x, text_node("1..2", ("set", INT(2), 2))
+            good, bad = [text_node("1", INT(2))], [text_node("3", INT(2))]
+        elif kind == 1:
+            binders, domain = x, text_node("{m1, m2}", ("set", MV, 2))
+            good, bad = [text_node("m1", MV)], [text_node("m3", MV)]
+        elif kind == 2:
+            binders, domain = f"{x}, {y}", text_node("1..2", ("set", INT(2), 2))
+            good = [text_node("1", INT(2)), text_node("2", INT(2))]
+            bad = [text_node("1", INT(2)), text_node("3", INT(2))]
+        else:
+            pair, longer = ("tup", (INT(2), INT(2))), ("tup", (INT(2), INT(2), INT(2)))
+            binders, domain = f"<<{x}, {y}>>", text_node("{<<1, 2>>, <<2, 1>>}", ("set", pair, 2))
+            good, bad = [text_node("<<1, 2>>", pair)], [text_node("<<1, 2, 3>>", longer)]
+        args = bad if (self.index + self.fn_apps) % FN_APP_EVERY == 0 else good
+        # A module-level action function cannot see the calling action's
+        # parameter or inner `\E` variable, so those bodies stay inline.
+        captured = a.param is not None or a.inner is not None
+        if captured or self.rng.random() < .5:
+            a.fn_app = ("inline", binders, domain, args)
+        else:
+            a.fn_app = ("named", f"ActFn{g.fresh('')}", binders, domain, args)
+
+    def counted_fn_app_guard(self, a):
+        """A disjunctive guard behind an inline function application: the
+        `-tlc` branch-counting path (`Lower::count_fn_app`) (#471)."""
+        g = self.g
+        x = g.fresh("f")
+        cond = g.scoped(self.env0(), lambda: g.expr(BOOL, 1))
+        a.guards.append(Node(P(f"([{x} \\in {{1}} |-> ({x} = 1 \\/ ", 0, f" \\/ {x} = 2)])[1]"), [cond], BOOL, tag="action_fn_app"))
+        a.fn_app_guard = True
 
     # -- pieces ------------------------------------------------------------
     def reads_state(self, f, tries=4):
@@ -195,6 +401,10 @@ class SpecGen:
             a.inner = self.param(s, "q")
             env.append(a.inner[:2])
         a.updates = self.updates(s, a.order, env)
+        if r.random() < .18:
+            self.wrap_action(a)
+        elif r.random() < .12:
+            self.counted_fn_app_guard(a)
         if a.order and r.random() < .15:
             cond = g.scoped(env, lambda: g.expr(BOOL, 2))
             a.ite = (cond, self.updates(s, a.order, env))

@@ -6,50 +6,8 @@
 //! - C-6: upfront rejection of numeric/string literal operator bodies in
 //!   `SortSeq`, `SelectSeq`, `FoldFunction`, `FoldSeq`, and `FoldFunctionOnSet`.
 
+use crate::common::{check_all_backends, check_backends, Backend, BACKENDS_WITH_PARANOID};
 use tlx_testkit::TempDir;
-
-type Backend = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)]);
-
-const BACKENDS: [Backend; 4] = [
-    ("interp", &["-interp"], &[]),
-    ("fast-ir", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1")]),
-    ("jit", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1")]),
-    ("cgen", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
-];
-
-const BACKENDS_WITH_PARANOID: [Backend; 5] = [
-    ("interp", &["-interp"], &[]),
-    ("fast-ir", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1")]),
-    ("jit", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1")]),
-    ("cgen", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
-    ("paranoid", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")]),
-];
-
-fn check_backends(backends: &[Backend], name: &str, spec: &str, cfg: &str, extra_args: &[&str], expected_code: i32, expected_substr: &str) {
-    let dir = TempDir::with_spec(name, spec, cfg);
-    let tla = format!("{name}.tla");
-    let cfg_file = format!("{name}.cfg");
-    for &(backend, args, envs) in backends {
-        let out = tlx_testkit::tlx!()
-            .check(&tla)
-            .cfg(&cfg_file)
-            .args(["-workers", "1"])
-            .args(extra_args)
-            .args(args)
-            .dir(&dir)
-            .envs(envs.iter().copied())
-            .run();
-        let text = out.text();
-        assert_eq!(out.code, expected_code, "{name} ({backend}): unexpected exit code\n{text}");
-        if !expected_substr.is_empty() {
-            assert!(text.contains(expected_substr), "{name} ({backend}): missing {expected_substr:?} in output:\n{text}");
-        }
-    }
-}
-
-fn check_all_backends(name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str) {
-    check_backends(&BACKENDS, name, spec, cfg, &[], expected_code, expected_substr);
-}
 
 #[test]
 fn repeat_overflow_saturates_across_backends() {
