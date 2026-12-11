@@ -24,6 +24,7 @@ mod choose_soundness;
 mod classpath;
 mod cli_formulas;
 mod compile_point_bugs;
+mod concat_constant;
 mod config;
 mod confluence_symmetry;
 mod constrained_reductions;
@@ -100,6 +101,7 @@ fn all_test_files_registered() {
         "classpath",
         "cli_formulas",
         "compile_point_bugs",
+        "concat_constant",
         "config",
         "confluence_symmetry",
         "constrained_reductions",
