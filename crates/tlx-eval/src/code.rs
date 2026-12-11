@@ -767,7 +767,7 @@ impl Interp {
         }
         let v = self.exec(inner, env, cx)?;
         let mut budget = crate::memo::MAX_VALUE_NODES;
-        if crate::memo::small(&v, &mut budget) {
+        if !v.has_lazy_callable() && crate::memo::small(&v, &mut budget) {
             local::put(self.uid, slot, v.clone());
         } else {
             big.store(true, Ordering::Relaxed);
@@ -1029,6 +1029,10 @@ impl Interp {
             Node::CfgDef(d) => Ok(Cow::Ref(self.def_value.get(d).expect("a cfg value"))),
             Node::ConstDef(d) => match self.const_cache[d.idx()].get() {
                 Some(Ok(v)) => Ok(Cow::Ref(v)),
+                _ if cx.keep_lazy => match self.const_lazy_cache[d.idx()].get() {
+                    Some(crate::lazy::ConstLazyEntry::Plain(v)) => Ok(Cow::Ref(v)),
+                    _ => self.exec(c, env, cx).map(Cow::Own),
+                },
                 _ => self.exec(c, env, cx).map(Cow::Own),
             },
             Node::FnApp(f, args) => self.exec_fn_app(f, args, env, cx).map_err(|err| err.with_span(c.span)),

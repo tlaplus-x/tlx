@@ -5,28 +5,36 @@
 //! eagerly on the fast path and defer non-depth failures to call-by-name
 //! bindings so unused failing arguments match TLC's lazy semantics. To avoid
 //! exponential re-evaluation across nested folds (`ApaFoldSet`,
-//! `ApaFoldSeqLeft`, `Repeat`, or recursive user folds) in both strict
-//! (`!keep_lazy`) and `keep_lazy` (`FnApp` receiver) contexts:
+//! `ApaFoldSeqLeft`, `Repeat`, or recursive user folds) across unprimed,
+//! primed (`(e)'`), shifted (`ENABLED`, `A \cdot B`), and fixed-frame action
+//! (`x'`, `UNCHANGED y`) contexts in both strict (`!keep_lazy`) and
+//! `keep_lazy` (`FnApp` receiver) modes:
 //!
-//! - [`Interp::try_bind_ho_recursive_arg`] binds pure, unprimed, unshifted
-//!   value arguments that apply an operator parameter inside a higher-order
-//!   recursive definition (`def_ho_recursive[d]`) directly as call-by-need
-//!   `Binding::Thunk`s with `ThunkMemo::effect_free()`, avoiding O(2^D)
-//!   Step-1 + Step-K re-evaluation when a fold body fails before reading its
-//!   accumulator while preserving eager execution for effectful fold operators.
-//! - [`Interp::bind_deferred_err`] records unprimed, unshifted, non-effectful
-//!   failures in `ThunkMemo::from_err(cx.keep_lazy, err)`.
+//! - Every `ThunkMemo` is stamped with a monotonic `owner_frame_id` (`0` for
+//!   constant-level expressions, or `cx.state_frame_id` for state-level /
+//!   fixed-frame `Prime`/`Unchanged` expressions) and only hits when
+//!   `memo.matches_frame(cx.state_frame_id)`, preventing stale reads across
+//!   nested `ENABLED`, `A \cdot B`, `e'`, or `Enumerator` `s1` backtracks.
+//! - [`Interp::try_bind_ho_recursive_arg`] binds pure value arguments that
+//!   apply an operator parameter inside a higher-order recursive definition
+//!   (`def_ho_recursive[d]`) directly as call-by-need `Binding::Thunk`s with
+//!   frame-stamped `ThunkMemo::effect_free`, avoiding O(2^D) Step-1 + Step-K
+//!   re-evaluation when a fold body fails before reading its accumulator while
+//!   preserving eager execution for effectful fold operators.
+//! - [`Interp::bind_deferred_err`] records deterministic, effect-free failures
+//!   in frame-stamped `ThunkMemo::from_err`.
 //! - [`Interp::pre_defer_poisoned_arg`] skips eager evaluation when an
 //!   effect-free argument mentions a local already bound to a poisoned `Thunk`
-//!   in the same `cx.keep_lazy` mode (forwarding a direct `Local` in O(1), or
-//!   binding a compound expression with
-//!   `ThunkMemo::poisoned_pending(cx.keep_lazy)` so subsequent fold steps also
-//!   pre-defer without re-forcing).
-//! - [`Interp::expr_effectful_in`] treats deterministic native `ENABLED A` as
-//!   state-level pure (action operators inside `A` bind to `ENABLED`'s own
-//!   existential target state while volatile and temporal constructs remain
-//!   rejected), short-circuits `ThunkMemo::is_proven_effect_free` in O(1), and
-//!   caches mode-separated `Ctx`-independent `OpVal::Lambda` scans in
+//!   in the same `(cx.keep_lazy, cx.state_frame_id)` frame (forwarding a
+//!   direct `Local` in O(1), or binding a compound expression with
+//!   `ThunkMemo::poisoned_pending` so subsequent fold steps also pre-defer
+//!   without re-forcing).
+//! - [`Interp::expr_purity_in`] separates pure side effects (`DeferPurity::Impure`)
+//!   from fixed-frame action reads (`DeferPurity::FrameAction`: non-overridden
+//!   `Prime`/`Unchanged`), state-level expressions (`DeferPurity::StateLevel`,
+//!   including native `ENABLED A`), and constant-level expressions
+//!   (`DeferPurity::Constant`), short-circuiting `ThunkMemo::proven_purity`
+//!   and caching mode-separated `OpVal::Lambda` scans in
 //!   `Lambda::effect_cache`, keeping K-step folds strictly O(K).
 //!
 //! Under `env.has_poisoned_thunk_in(cx.keep_lazy) == false` (every normal
@@ -39,7 +47,7 @@ use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{ConstId, Def, DefId, DefKind, ExceptKey, Expr, ExprKind, LocalId, OpRef};
 use tlx_value::Value;
 
-use crate::env::{Binding, Env, OpVal, Thunk, ThunkMemo, AT};
+use crate::env::{Binding, DeferPurity, Env, OpVal, Thunk, ThunkMemo, AT};
 use crate::error::{EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::{ConstVal, Interp};
@@ -62,20 +70,29 @@ const MAX_SCAN_DEPTH: usize = 64;
 /// `clean_lets` slots back to their pre-shadow lengths on exit so `LET`
 /// definitions that only appear clean under extra shadowed locals never leak to
 /// outer siblings.
-#[derive(Default)]
-struct EnvScope {
+struct EnvScope<T = ()> {
     shadowed: Vec<LocalId>,
     seen_lets: [Vec<DefId>; 2],
-    clean_lets: [Vec<DefId>; 2],
-    /// Unshadowed locals in this `Env` already verified clean (`false`) during
-    /// the current traversal (separated by `in_enabled as usize`), preventing
-    /// exponential rescans when `LET` definitions reference the same
-    /// `Binding::Name` local multiple times (e.g. `T == S \ {w}` where
-    /// `w == CHOOSE x \in S : TRUE`).
-    clean_locals: [Vec<LocalId>; 2],
+    clean_lets: [Vec<(DefId, T)>; 2],
+    /// Unshadowed locals in this `Env` already verified during the current
+    /// traversal (separated by `in_enabled as usize`), preventing exponential
+    /// rescans when `LET` definitions reference the same `Binding::Name` local
+    /// multiple times (e.g. `T == S \ {w}` where `w == CHOOSE x \in S : TRUE`).
+    clean_locals: [Vec<(LocalId, T)>; 2],
 }
 
-impl EnvScope {
+impl<T> Default for EnvScope<T> {
+    fn default() -> Self {
+        Self {
+            shadowed: Vec::new(),
+            seen_lets: [Vec::new(), Vec::new()],
+            clean_lets: [Vec::new(), Vec::new()],
+            clean_locals: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+impl<T: Copy> EnvScope<T> {
     fn with_shadowed(locals: &[LocalId]) -> Self {
         Self { shadowed: locals.to_vec(), ..Self::default() }
     }
@@ -91,14 +108,24 @@ impl EnvScope {
     }
 
     #[inline]
-    fn marks_of(clean_lets: &[Vec<DefId>; 2]) -> [usize; 2] {
+    fn marks_of(clean_lets: &[Vec<(DefId, T)>; 2]) -> [usize; 2] {
         [clean_lets[0].len(), clean_lets[1].len()]
     }
 
     #[inline]
-    fn truncate_of(clean_lets: &mut [Vec<DefId>; 2], marks: [usize; 2]) {
+    fn truncate_of(clean_lets: &mut [Vec<(DefId, T)>; 2], marks: [usize; 2]) {
         clean_lets[0].truncate(marks[0]);
         clean_lets[1].truncate(marks[1]);
+    }
+
+    #[inline]
+    fn lookup_clean_let(&self, mode: usize, d: DefId) -> Option<T> {
+        self.clean_lets[mode].iter().find_map(|&(id, v)| (id == d).then_some(v))
+    }
+
+    #[inline]
+    fn lookup_clean_local(&self, mode: usize, l: LocalId) -> Option<T> {
+        self.clean_locals[mode].iter().find_map(|&(id, v)| (id == l).then_some(v))
     }
 
     /// Visit direct scoped children of `e`, returning `true` as soon as
@@ -107,7 +134,7 @@ impl EnvScope {
     /// clean-LET entries never leak to outer siblings (`clean_locals` only
     /// records unshadowed lookups whose cross-environment walks use fresh
     /// `EnvScope`s, so it is shadow-independent within this `Env`).
-    fn any_scoped_child(&mut self, e: &Expr, mut pred: impl FnMut(&Expr, &mut EnvScope) -> bool) -> bool {
+    fn any_scoped_child(&mut self, e: &Expr, mut pred: impl FnMut(&Expr, &mut EnvScope<T>) -> bool) -> bool {
         let base_shadowed = self.shadowed.len();
         !tlx_sema::visit::for_each_scoped_child(e, &mut self.shadowed, &mut |c, sh| {
             let grew = sh.len() > base_shadowed;
@@ -131,6 +158,19 @@ impl EnvScope {
     }
 }
 
+/// Recursion and completion state for non-LET definitions during
+/// [`Interp::expr_purity_in`].
+#[derive(Default)]
+struct DefPurityState {
+    active: [Vec<DefId>; 2],
+    done: [Vec<(DefId, DeferPurity)>; 2],
+    /// Whether the current sub-walk encountered a recursion back-edge. Entries
+    /// computed under an open cycle are not memoized into `done`/`clean_lets`
+    /// until the cycle closes so mutual recursion cannot under-approximate
+    /// purity for sibling calls.
+    hit_cycle: bool,
+}
+
 impl Interp {
     /// Whether `v` may hide latent volatile effects inside a `LazyFcn` or
     /// `LazySet::Custom`. O(1) `false` when the program references no
@@ -140,15 +180,34 @@ impl Interp {
         self.program_has_effects && v.has_lazy_callable()
     }
 
+    /// Compute `(owner_frame_id, purity)` for a `ThunkMemo` over `e` in
+    /// `(env, cx)`, or `None` if `e` must not be memoized.
+    ///
+    /// - `Constant` -> `Some((0, Constant))` (state-independent, valid across
+    ///   every `state_frame_id`).
+    /// - `StateLevel` | `FrameAction` -> `Some((cx.state_frame_id, purity))`
+    ///   when `cx.state_frame_id != 0`; `None` when `cx.state_frame_id == 0`
+    ///   (`Ctx::NONE`) so a state/action expression evaluated without a state
+    ///   never receives wildcard frame `0`.
+    /// - `Impure` -> `None`.
+    #[inline]
+    fn thunk_memo_owner(&self, e: &Expr, env: &Env, cx: &Ctx) -> Option<(u64, DeferPurity)> {
+        match self.expr_purity_in(e, env, cx) {
+            DeferPurity::Constant => Some((0, DeferPurity::Constant)),
+            p @ (DeferPurity::StateLevel | DeferPurity::FrameAction) if cx.state_frame_id != 0 => Some((cx.state_frame_id, p)),
+            _ => None,
+        }
+    }
+
     /// If `a` is an effect-free argument that references an already-poisoned
-    /// local in `env` for mode `cx.keep_lazy`, return a deferred
-    /// `Binding::Thunk` without eagerly forcing `a`.
+    /// local in `env` for `(cx.keep_lazy, cx.state_frame_id)`, return a
+    /// deferred `Binding::Thunk` without eagerly forcing `a`.
     ///
     /// Returns `None` in O(1) when `env` contains no poisoned thunks in mode
-    /// `cx.keep_lazy`, or under `primed` / `shifted` contexts.
+    /// `cx.keep_lazy`.
     #[inline]
     pub(crate) fn pre_defer_poisoned_arg(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
-        if !env.has_poisoned_thunk_in(cx.keep_lazy) || cx.primed || cx.shifted {
+        if !env.has_poisoned_thunk_in(cx.keep_lazy) {
             return None;
         }
         self.pre_defer_poisoned_arg_slow(a, env, cx)
@@ -158,17 +217,20 @@ impl Interp {
     fn pre_defer_poisoned_arg_slow(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
         if let ExprKind::Local(l) = &*a.kind {
             match env.lookup(*l) {
-                Some(b @ Binding::Thunk(t)) if t.is_poisoned_in(cx.keep_lazy) => return Some(b.clone()),
+                Some(b @ Binding::Thunk(t)) if t.is_poisoned_in_frame(cx.keep_lazy, cx.state_frame_id) => return Some(b.clone()),
+                Some(Binding::Thunk(t)) if t.env.has_poisoned_thunk_in(cx.keep_lazy) => {}
                 Some(Binding::Name(_, aenv)) if aenv.has_poisoned_thunk_in(cx.keep_lazy) => {}
                 _ => return None,
             }
         }
-        if self.expr_mentions_poisoned_local(a, env, cx.keep_lazy) && !self.expr_effectful_in(a, env, cx) {
-            return Some(Binding::Thunk(Arc::new(Thunk {
-                expr: a.clone(),
-                env: env.clone(),
-                memo: Some(ThunkMemo::poisoned_pending(cx.keep_lazy)),
-            })));
+        if self.expr_mentions_poisoned_local(a, env, cx.keep_lazy, cx.state_frame_id) {
+            if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
+                return Some(Binding::Thunk(Arc::new(Thunk {
+                    expr: a.clone(),
+                    env: env.clone(),
+                    memo: Some(ThunkMemo::poisoned_pending(owner_frame_id, cx.keep_lazy, purity)),
+                })));
+            }
         }
         None
     }
@@ -176,17 +238,17 @@ impl Interp {
     /// Bind an argument `a` whose eager evaluation failed with a non-depth
     /// error `err`.
     ///
-    /// When `!cx.primed && !cx.shifted` and `a` is deterministic and
-    /// effect-free in `(env, cx)`, pre-populates
-    /// `ThunkMemo::from_err(cx.keep_lazy, err)` so later reads in the same
-    /// mode fail in O(1) without leaking across strict vs. `keep_lazy` mode
-    /// boundaries. Otherwise falls back to an unmemoized `bind_by_name`.
+    /// When `a` is deterministic and effect-free in `(env, cx)`, pre-populates
+    /// a frame-stamped `ThunkMemo::from_err` so later reads in the same
+    /// `(state_frame_id, keep_lazy)` fail in O(1) without leaking across
+    /// frames or strict vs. `keep_lazy` mode boundaries. Otherwise falls back
+    /// to an unmemoized `bind_by_name`.
     #[inline(never)]
     pub(crate) fn bind_deferred_err(&self, a: &Expr, env: &Env, cx: &Ctx, err: EvalError) -> Binding {
-        if !cx.primed && !cx.shifted && !self.expr_effectful_in(a, env, cx) {
+        if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
             if let ExprKind::Local(l) = &*a.kind {
                 if let Some(b @ Binding::Thunk(t)) = env.lookup(*l) {
-                    if t.has_err_in(cx.keep_lazy) {
+                    if t.has_err_in_frame(cx.keep_lazy, cx.state_frame_id) {
                         return b.clone();
                     }
                 }
@@ -194,31 +256,31 @@ impl Interp {
             return Binding::Thunk(Arc::new(Thunk {
                 expr: a.clone(),
                 env: env.clone(),
-                memo: Some(ThunkMemo::from_err(cx.keep_lazy, err)),
+                memo: Some(ThunkMemo::from_err(owner_frame_id, cx.keep_lazy, err, purity)),
             }));
         }
         self.bind_by_name(a, env)
     }
 
     /// If `a` is a direct local already bound in `env` to a proven-effect-free
-    /// call-by-need `Thunk` (and `!cx.primed && !cx.shifted`), forward it
-    /// without forcing: returns `Some(Binding::Val(v))` if already evaluated
-    /// to `Ok(v)` in mode `cx.keep_lazy`, or `Some(b.clone())` if still
-    /// unforced or failed so non-strict callers (`defer_errors`, including
-    /// `call_def_memo_with`) never force a fold accumulator before its body
-    /// actually reads it.
+    /// call-by-need `Thunk` whose `owner_frame_id` matches `cx.state_frame_id`,
+    /// forward it without forcing: returns `Some(Binding::Val(v))` if already
+    /// evaluated to `Ok(v)` in mode `cx.keep_lazy`, or `Some(b.clone())` if
+    /// still unforced or failed so non-strict callers (`defer_errors`,
+    /// including `call_def_memo_with`) never force a fold accumulator before
+    /// its body actually reads it.
     ///
     /// Returns `None` in O(1) via a single bitmask check when `env` holds no
     /// proven-effect-free thunks.
     #[inline]
     pub(crate) fn forward_effect_free_thunk(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
-        if !env.has_effect_free_thunk() || cx.primed || cx.shifted {
+        if !env.has_effect_free_thunk() {
             return None;
         }
         let ExprKind::Local(l) = &*a.kind else { return None };
         let Some(b @ Binding::Thunk(t)) = env.lookup(*l) else { return None };
         let memo = t.memo.as_ref()?;
-        if !memo.is_proven_effect_free() {
+        if !memo.is_proven_effect_free() || !memo.matches_frame(cx.state_frame_id) {
             return None;
         }
         if let Some(Ok(v)) = memo.get(cx.keep_lazy) {
@@ -227,9 +289,9 @@ impl Interp {
         Some(b.clone())
     }
 
-    /// If `ho_recursive && defer_errors`, and `a` is an unprimed, unshifted,
-    /// pure value argument of a higher-order recursive call, bind it
-    /// call-by-need with `ThunkMemo::effect_free()`.
+    /// If `ho_recursive && defer_errors`, and `a` is a pure value argument of
+    /// a higher-order recursive call, bind it call-by-need with a
+    /// frame-stamped `ThunkMemo::effect_free`.
     ///
     /// When `require_op_param` is `true` (the eager `bind_eager_arg` path),
     /// only arguments that apply (or pass) an operator parameter (e.g.
@@ -249,14 +311,14 @@ impl Interp {
         ho_recursive: bool,
         require_op_param: bool,
     ) -> Option<Binding> {
-        if ho_recursive
-            && defer_errors
-            && !cx.primed
-            && !cx.shifted
-            && (!require_op_param || self.expr_applies_op_param(a))
-            && !self.expr_effectful_in(a, env, cx)
-        {
-            return Some(Binding::Thunk(Arc::new(Thunk { expr: a.clone(), env: env.clone(), memo: Some(ThunkMemo::effect_free()) })));
+        if ho_recursive && defer_errors && (!require_op_param || self.expr_applies_op_param(a)) {
+            if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
+                return Some(Binding::Thunk(Arc::new(Thunk {
+                    expr: a.clone(),
+                    env: env.clone(),
+                    memo: Some(ThunkMemo::effect_free(owner_frame_id, purity)),
+                })));
+            }
         }
         None
     }
@@ -302,7 +364,7 @@ impl Interp {
     /// `__Op(__v, __w)`, `ApplyHelper(__Op, __v, __w)`, or
     /// `LET next == __Op(__v, __w) IN next`).
     pub(crate) fn expr_applies_op_param(&self, e: &Expr) -> bool {
-        let mut scope = EnvScope::default();
+        let mut scope = EnvScope::<()>::default();
         self.expr_applies_op_param_in(e, &mut scope)
     }
 
@@ -311,12 +373,12 @@ impl Interp {
     /// mark `LET RECURSIVE` fold helpers (`def_ho_recursive`).
     pub(crate) fn def_uses_enclosing_op_param(&self, d: DefId) -> bool {
         let def = &self.prog.defs[d.idx()];
-        let mut scope = EnvScope::with_shadowed(&def.params);
+        let mut scope = EnvScope::<()>::with_shadowed(&def.params);
         scope.seen_lets[0].push(d);
         self.def_body_applies_op_param(def, &mut scope)
     }
 
-    fn expr_applies_op_param_in(&self, e: &Expr, scope: &mut EnvScope) -> bool {
+    fn expr_applies_op_param_in(&self, e: &Expr, scope: &mut EnvScope<()>) -> bool {
         match &*e.kind {
             ExprKind::Apply { op: OpRef::Param(l), args } => {
                 !scope.shadowed.contains(l) || args.iter().any(|a| self.expr_applies_op_param_in(a, scope))
@@ -333,8 +395,8 @@ impl Interp {
         }
     }
 
-    fn let_def_applies_op_param(&self, d: DefId, scope: &mut EnvScope) -> bool {
-        if scope.clean_lets[0].contains(&d) || scope.seen_lets[0].contains(&d) {
+    fn let_def_applies_op_param(&self, d: DefId, scope: &mut EnvScope<()>) -> bool {
+        if scope.lookup_clean_let(0, d).is_some() || scope.seen_lets[0].contains(&d) {
             return false;
         }
         scope.seen_lets[0].push(d);
@@ -350,12 +412,12 @@ impl Interp {
         }
         scope.seen_lets[0].pop();
         if !found {
-            scope.clean_lets[0].push(d);
+            scope.clean_lets[0].push((d, ()));
         }
         found
     }
 
-    fn def_body_applies_op_param(&self, def: &Def, scope: &mut EnvScope) -> bool {
+    fn def_body_applies_op_param(&self, def: &Def, scope: &mut EnvScope<()>) -> bool {
         match &def.kind {
             DefKind::Op(body) => self.expr_applies_op_param_in(body, scope),
             DefKind::Fn { bounds, body } => {
@@ -375,69 +437,94 @@ impl Interp {
 
     /// Whether `e` syntactically references a free local (directly, through a
     /// referenced `LET` definition, through an `OpVal::Lambda` closure, or
-    /// through a `Binding::Name` indirection) whose binding in `env` is a
-    /// poisoned `Thunk` in mode `keep_lazy`.
-    fn expr_mentions_poisoned_local(&self, e: &Expr, env: &Env, keep_lazy: bool) -> bool {
-        let mut scope = EnvScope::default();
-        self.expr_mentions_poisoned_in(e, env, keep_lazy, &mut scope, 0)
+    /// through a `Binding::Name` / foreign-frame `Binding::Thunk` indirection)
+    /// whose binding in `env` is a poisoned `Thunk` valid for
+    /// `(keep_lazy, frame_id)`.
+    fn expr_mentions_poisoned_local(&self, e: &Expr, env: &Env, keep_lazy: bool, frame_id: u64) -> bool {
+        let mut scope = EnvScope::<()>::default();
+        self.expr_mentions_poisoned_in(e, env, keep_lazy, frame_id, &mut scope, 0)
     }
 
-    fn local_mentions_poisoned(&self, l: LocalId, env: &Env, keep_lazy: bool, scope: &mut EnvScope, depth: usize) -> bool {
-        if scope.shadowed.contains(&l) || scope.clean_locals[0].contains(&l) {
+    fn local_mentions_poisoned(
+        &self,
+        l: LocalId,
+        env: &Env,
+        keep_lazy: bool,
+        frame_id: u64,
+        scope: &mut EnvScope<()>,
+        depth: usize,
+    ) -> bool {
+        if scope.shadowed.contains(&l) || scope.lookup_clean_local(0, l).is_some() {
             return false;
         }
         let hit = match env.lookup(l) {
-            Some(Binding::Thunk(t)) => t.is_poisoned_in(keep_lazy),
+            Some(Binding::Thunk(t)) if t.is_poisoned_in_frame(keep_lazy, frame_id) => true,
+            Some(Binding::Thunk(t)) if t.env.has_poisoned_thunk_in(keep_lazy) => {
+                let mut inner = EnvScope::<()>::default();
+                self.expr_mentions_poisoned_in(&t.expr, &t.env, keep_lazy, frame_id, &mut inner, depth + 1)
+            }
             Some(Binding::Name(id, aenv)) if aenv.has_poisoned_thunk_in(keep_lazy) => {
-                let mut inner = EnvScope::default();
-                self.expr_mentions_poisoned_in(self.prog.arena_expr(*id), aenv, keep_lazy, &mut inner, depth + 1)
+                let mut inner = EnvScope::<()>::default();
+                self.expr_mentions_poisoned_in(self.prog.arena_expr(*id), aenv, keep_lazy, frame_id, &mut inner, depth + 1)
             }
             Some(Binding::Op(OpVal::Lambda(lam))) if lam.env.has_poisoned_thunk_in(keep_lazy) => {
-                let mut inner = EnvScope::with_shadowed(&lam.params);
-                self.expr_mentions_poisoned_in(&lam.body, &lam.env, keep_lazy, &mut inner, depth + 1)
+                let mut inner = EnvScope::<()>::with_shadowed(&lam.params);
+                self.expr_mentions_poisoned_in(&lam.body, &lam.env, keep_lazy, frame_id, &mut inner, depth + 1)
             }
             _ => false,
         };
         if !hit {
-            scope.clean_locals[0].push(l);
+            scope.clean_locals[0].push((l, ()));
         }
         hit
     }
 
-    fn expr_mentions_poisoned_in(&self, e: &Expr, env: &Env, keep_lazy: bool, scope: &mut EnvScope, depth: usize) -> bool {
+    fn expr_mentions_poisoned_in(
+        &self,
+        e: &Expr,
+        env: &Env,
+        keep_lazy: bool,
+        frame_id: u64,
+        scope: &mut EnvScope<()>,
+        depth: usize,
+    ) -> bool {
         if depth > MAX_SCAN_DEPTH || !env.has_poisoned_thunk_in(keep_lazy) {
             return false;
         }
         match &*e.kind {
-            ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) => self.local_mentions_poisoned(*l, env, keep_lazy, scope, depth),
-            ExprKind::At => self.local_mentions_poisoned(AT, env, keep_lazy, scope, depth),
+            ExprKind::Local(l) | ExprKind::OpArg(OpRef::Param(l)) => {
+                self.local_mentions_poisoned(*l, env, keep_lazy, frame_id, scope, depth)
+            }
+            ExprKind::At => self.local_mentions_poisoned(AT, env, keep_lazy, frame_id, scope, depth),
             ExprKind::Apply { op: OpRef::Param(l), args } => {
-                self.local_mentions_poisoned(*l, env, keep_lazy, scope, depth)
-                    || args.iter().any(|a| self.expr_mentions_poisoned_in(a, env, keep_lazy, scope, depth))
+                self.local_mentions_poisoned(*l, env, keep_lazy, frame_id, scope, depth)
+                    || args.iter().any(|a| self.expr_mentions_poisoned_in(a, env, keep_lazy, frame_id, scope, depth))
             }
             ExprKind::Apply { op: OpRef::Def(d), args } if self.prog.def_is_let(*d) => {
-                self.let_def_mentions_poisoned(*d, env, keep_lazy, scope, depth)
-                    || args.iter().any(|a| self.expr_mentions_poisoned_in(a, env, keep_lazy, scope, depth))
+                self.let_def_mentions_poisoned(*d, env, keep_lazy, frame_id, scope, depth)
+                    || args.iter().any(|a| self.expr_mentions_poisoned_in(a, env, keep_lazy, frame_id, scope, depth))
             }
-            ExprKind::OpArg(OpRef::Def(d)) if self.prog.def_is_let(*d) => self.let_def_mentions_poisoned(*d, env, keep_lazy, scope, depth),
+            ExprKind::OpArg(OpRef::Def(d)) if self.prog.def_is_let(*d) => {
+                self.let_def_mentions_poisoned(*d, env, keep_lazy, frame_id, scope, depth)
+            }
             // TLA+ LET definitions are lazy: inspect a LET DefId only when
             // referenced by `Apply` or `OpArg` in `body` (or transitively).
-            ExprKind::Let { body, .. } => self.expr_mentions_poisoned_in(body, env, keep_lazy, scope, depth),
+            ExprKind::Let { body, .. } => self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth),
             ExprKind::Except { base, updates } => {
-                if self.expr_mentions_poisoned_in(base, env, keep_lazy, scope, depth) {
+                if self.expr_mentions_poisoned_in(base, env, keep_lazy, frame_id, scope, depth) {
                     return true;
                 }
                 for (keys, val) in updates {
                     for k in keys {
                         if let ExceptKey::Index(ix) = k {
-                            if ix.iter().any(|x| self.expr_mentions_poisoned_in(x, env, keep_lazy, scope, depth)) {
+                            if ix.iter().any(|x| self.expr_mentions_poisoned_in(x, env, keep_lazy, frame_id, scope, depth)) {
                                 return true;
                             }
                         }
                     }
                     scope.shadowed.push(AT);
                     let clean_marks = scope.clean_lets_marks();
-                    let hit = self.expr_mentions_poisoned_in(val, env, keep_lazy, scope, depth);
+                    let hit = self.expr_mentions_poisoned_in(val, env, keep_lazy, frame_id, scope, depth);
                     scope.truncate_clean_lets(clean_marks);
                     scope.shadowed.pop();
                     if hit {
@@ -446,12 +533,20 @@ impl Interp {
                 }
                 false
             }
-            _ => scope.any_scoped_child(e, |c, s| self.expr_mentions_poisoned_in(c, env, keep_lazy, s, depth)),
+            _ => scope.any_scoped_child(e, |c, s| self.expr_mentions_poisoned_in(c, env, keep_lazy, frame_id, s, depth)),
         }
     }
 
-    fn let_def_mentions_poisoned(&self, d: DefId, env: &Env, keep_lazy: bool, scope: &mut EnvScope, depth: usize) -> bool {
-        if scope.clean_lets[0].contains(&d) || scope.seen_lets[0].contains(&d) {
+    fn let_def_mentions_poisoned(
+        &self,
+        d: DefId,
+        env: &Env,
+        keep_lazy: bool,
+        frame_id: u64,
+        scope: &mut EnvScope<()>,
+        depth: usize,
+    ) -> bool {
+        if scope.lookup_clean_let(0, d).is_some() || scope.seen_lets[0].contains(&d) {
             return false;
         }
         scope.seen_lets[0].push(d);
@@ -461,17 +556,17 @@ impl Interp {
         let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
         scope.shadowed.extend_from_slice(&def.params);
         let found = match &def.kind {
-            DefKind::Op(body) => self.expr_mentions_poisoned_in(body, env, keep_lazy, scope, depth),
+            DefKind::Op(body) => self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth),
             DefKind::Fn { bounds, body } => {
                 let mut hit = false;
                 for b in bounds {
-                    if self.expr_mentions_poisoned_in(&b.set, env, keep_lazy, scope, depth) {
+                    if self.expr_mentions_poisoned_in(&b.set, env, keep_lazy, frame_id, scope, depth) {
                         hit = true;
                         break;
                     }
                     scope.shadowed.extend_from_slice(b.vars.locals());
                 }
-                hit || self.expr_mentions_poisoned_in(body, env, keep_lazy, scope, depth)
+                hit || self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth)
             }
             DefKind::Pending => false,
         };
@@ -481,36 +576,56 @@ impl Interp {
         }
         scope.seen_lets[0].pop();
         if !found {
-            scope.clean_lets[0].push(d);
+            scope.clean_lets[0].push((d, ()));
         }
         found
     }
 
-    /// Whether `e` in `(env, cx)` may have side effects, nondeterminism,
-    /// free outer-action / temporal dependence, or runtime lazy callables that
-    /// could hide effects.
+    /// Classify `e` in `(env, cx)` into [`DeferPurity`] (`Constant`,
+    /// `StateLevel`, `FrameAction`, or `Impure`).
     ///
-    /// Native (non-`.cfg`-overridden) `ENABLED A` is state-level: it reads only
-    /// the current state and quantifies existentially over its own fresh target
-    /// state, so action operators (`Prime`, `Unchanged`, `Compose`, `InstVar`,
-    /// `BoxAction`, `AngleAction`) inside `A` do not depend on the enclosing
-    /// context's next state, while volatile and temporal constructs remain
-    /// rejected. Fails closed (`true`) on depth limits or unresolved
-    /// definitions so effectful arguments are never cached or skipped.
-    pub(crate) fn expr_effectful_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+    /// - Non-overridden `Builtin::Prime` and `Builtin::Unchanged` classify as
+    ///   `FrameAction` outside `ENABLED` (pure deterministic reads of a fixed
+    ///   `(s0, s1)` frame, never `Constant`), and `StateLevel` inside native
+    ///   `ENABLED`.
+    /// - Native (non-`.cfg`-overridden) `ENABLED A` is `StateLevel`: action
+    ///   operators (`Prime`, `Unchanged`, `Compose`, `InstVar`, `BoxAction`,
+    ///   `AngleAction`) inside `A` bind to `ENABLED`'s own existential target
+    ///   state while volatile and temporal constructs remain `Impure`.
+    /// - Fails closed (`DeferPurity::Impure`) on depth limits or unresolved
+    ///   definitions so effectful arguments are never cached or skipped.
+    pub(crate) fn expr_purity_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> DeferPurity {
         if self.program_has_effects
             && (cx.s0.is_some_and(|s| s.any(Value::has_lazy_callable))
                 || cx.s1.is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable)))
         {
-            return true;
+            return DeferPurity::Impure;
         }
-        let mut scope = EnvScope::default();
-        let mut seen_defs = [Vec::new(), Vec::new()];
-        self.expr_effectful_walk(e, env, &mut scope, &mut seen_defs, 0, false)
+        let mut scope = EnvScope::<DeferPurity>::default();
+        let mut defs = DefPurityState::default();
+        self.expr_purity_walk(e, env, &mut scope, &mut defs, 0, false)
+    }
+
+    /// Whether `e` in `(env, cx)` has impure side effects, nondeterminism,
+    /// temporal operators, or unsupported outer-action constructs (`Compose`,
+    /// `InstVar`, `BoxAction`, `AngleAction`) that disallow single-frame
+    /// `ThunkMemo` caching. Permits non-overridden `Prime` and `Unchanged`
+    /// inside a fixed `state_frame_id`.
+    #[cfg(test)]
+    pub(crate) fn expr_has_effects_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+        self.expr_purity_in(e, env, cx).is_impure()
+    }
+
+    /// Whether `e` in `(env, cx)` has outer action operators (`Prime`,
+    /// `Unchanged`, `Compose`, `InstVar`, `BoxAction`, `AngleAction` outside
+    /// `ENABLED`) or impure effects, so it is not state-level (`s0`-only) pure.
+    #[cfg(test)]
+    pub(crate) fn expr_has_action_ops_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+        self.expr_purity_in(e, env, cx).has_action_ops_or_effects()
     }
 
     /// Whether `op` resolves to native (non-`.cfg`-overridden) `Builtin::Enabled`.
-    fn op_is_native_enabled(&self, op: OpRef, env: &Env, scope: &EnvScope, depth: usize) -> bool {
+    fn op_is_native_enabled<T>(&self, op: OpRef, env: &Env, scope: &EnvScope<T>, depth: usize) -> bool {
         if depth > MAX_SCAN_DEPTH || self.builtin_override(Builtin::Enabled).is_some() {
             return false;
         }
@@ -539,275 +654,405 @@ impl Interp {
         }
     }
 
-    fn expr_effectful_walk(
+    fn enabled_args_purity(
+        &self,
+        args: &[Expr],
+        env: &Env,
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
+        depth: usize,
+    ) -> DeferPurity {
+        let mut acc = DeferPurity::StateLevel;
+        for a in args {
+            let p = self.expr_purity_walk(a, env, scope, defs, depth, true);
+            if p.is_impure() {
+                return DeferPurity::Impure;
+            }
+            acc = acc.max(if p == DeferPurity::FrameAction { DeferPurity::StateLevel } else { p });
+        }
+        acc
+    }
+
+    fn expr_purity_walk(
         &self,
         e: &Expr,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         if depth > MAX_SCAN_DEPTH {
-            return true;
+            return DeferPurity::Impure;
         }
         match &*e.kind {
+            ExprKind::Var(_) => DeferPurity::StateLevel,
             ExprKind::Builtin { op, args } => {
                 if *op == Builtin::Enabled && self.builtin_override(Builtin::Enabled).is_none() {
-                    args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, true))
+                    self.enabled_args_purity(args, env, scope, defs, depth)
                 } else {
-                    self.builtin_effectful_or_action(*op, seen_defs, depth, in_enabled)
-                        || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, in_enabled))
+                    let mut acc = self.builtin_purity(*op, defs, depth, in_enabled);
+                    if acc.is_impure() {
+                        return DeferPurity::Impure;
+                    }
+                    for a in args {
+                        acc = acc.max(self.expr_purity_walk(a, env, scope, defs, depth, in_enabled));
+                        if acc.is_impure() {
+                            return DeferPurity::Impure;
+                        }
+                    }
+                    acc
                 }
             }
             ExprKind::Apply { op, args } => {
                 if self.op_is_native_enabled(*op, env, scope, depth) {
-                    args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, true))
+                    self.enabled_args_purity(args, env, scope, defs, depth)
                 } else {
-                    self.op_ref_effectful(*op, env, scope, seen_defs, depth, in_enabled)
-                        || args.iter().any(|a| self.expr_effectful_walk(a, env, scope, seen_defs, depth, in_enabled))
+                    let mut acc = self.op_ref_purity(*op, env, scope, defs, depth, in_enabled);
+                    if acc.is_impure() {
+                        return DeferPurity::Impure;
+                    }
+                    for a in args {
+                        acc = acc.max(self.expr_purity_walk(a, env, scope, defs, depth, in_enabled));
+                        if acc.is_impure() {
+                            return DeferPurity::Impure;
+                        }
+                    }
+                    acc
                 }
             }
-            ExprKind::OpArg(op) => self.op_ref_effectful(*op, env, scope, seen_defs, depth, in_enabled),
-            ExprKind::Const(c) => self.const_effectful(*c, env, scope, seen_defs, depth, in_enabled),
-            ExprKind::Local(l) => self.local_effectful(*l, env, scope, seen_defs, depth, in_enabled),
-            ExprKind::At => self.local_effectful(AT, env, scope, seen_defs, depth, in_enabled),
+            ExprKind::OpArg(op) => self.op_ref_purity(*op, env, scope, defs, depth, in_enabled),
+            ExprKind::Const(c) => self.const_purity(*c, env, scope, defs, depth, in_enabled),
+            ExprKind::Local(l) => self.local_purity(*l, env, scope, defs, depth, in_enabled),
+            ExprKind::At => self.local_purity(AT, env, scope, defs, depth, in_enabled),
             // TLA+ LET definitions are lazy: inspect a LET DefId only when
             // referenced by `Apply` or `OpArg` in `body` (or transitively).
-            ExprKind::Let { body, .. } => self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled),
+            ExprKind::Let { body, .. } => self.expr_purity_walk(body, env, scope, defs, depth, in_enabled),
             ExprKind::Except { base, updates } => {
-                if self.expr_effectful_walk(base, env, scope, seen_defs, depth, in_enabled) {
-                    return true;
+                let mut acc = self.expr_purity_walk(base, env, scope, defs, depth, in_enabled);
+                if acc.is_impure() {
+                    return DeferPurity::Impure;
                 }
                 for (keys, val) in updates {
                     for k in keys {
                         if let ExceptKey::Index(ix) = k {
-                            if ix.iter().any(|x| self.expr_effectful_walk(x, env, scope, seen_defs, depth, in_enabled)) {
-                                return true;
+                            for x in ix {
+                                acc = acc.max(self.expr_purity_walk(x, env, scope, defs, depth, in_enabled));
+                                if acc.is_impure() {
+                                    return DeferPurity::Impure;
+                                }
                             }
                         }
                     }
                     scope.shadowed.push(AT);
                     let clean_marks = scope.clean_lets_marks();
-                    let eff = self.expr_effectful_walk(val, env, scope, seen_defs, depth, in_enabled);
+                    acc = acc.max(self.expr_purity_walk(val, env, scope, defs, depth, in_enabled));
                     scope.truncate_clean_lets(clean_marks);
                     scope.shadowed.pop();
-                    if eff {
-                        return true;
+                    if acc.is_impure() {
+                        return DeferPurity::Impure;
                     }
                 }
-                false
+                acc
             }
-            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
-            ExprKind::InstVar { .. } | ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } if !in_enabled => true,
-            _ => scope.any_scoped_child(e, |c, s| self.expr_effectful_walk(c, env, s, seen_defs, depth, in_enabled)),
+            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => DeferPurity::Impure,
+            ExprKind::InstVar { .. } | ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => {
+                if !in_enabled {
+                    return DeferPurity::Impure;
+                }
+                let mut acc = DeferPurity::StateLevel;
+                scope.any_scoped_child(e, |c, s| {
+                    acc = acc.max(self.expr_purity_walk(c, env, s, defs, depth, true));
+                    acc.is_impure()
+                });
+                if acc == DeferPurity::FrameAction {
+                    DeferPurity::StateLevel
+                } else {
+                    acc
+                }
+            }
+            _ => {
+                let mut acc = DeferPurity::Constant;
+                scope.any_scoped_child(e, |c, s| {
+                    acc = acc.max(self.expr_purity_walk(c, env, s, defs, depth, in_enabled));
+                    acc.is_impure()
+                });
+                acc
+            }
         }
     }
 
-    fn builtin_effectful_or_action(&self, b: Builtin, seen_defs: &mut [Vec<DefId>; 2], depth: usize, in_enabled: bool) -> bool {
+    fn builtin_purity(&self, b: Builtin, defs: &mut DefPurityState, depth: usize, in_enabled: bool) -> DeferPurity {
         if let Some(ov) = self.builtin_override(b) {
             if depth > MAX_SCAN_DEPTH {
-                return true;
+                return DeferPurity::Impure;
             }
-            let mut empty = EnvScope::default();
-            return self.def_effectful_walk(ov, &Env::EMPTY, &mut empty, seen_defs, depth + 1, in_enabled);
+            let mut empty = EnvScope::<DeferPurity>::default();
+            return self.def_purity_walk(ov, &Env::EMPTY, &mut empty, defs, depth + 1, in_enabled);
         }
         if self.is_effectful_builtin(b) || matches!(b, Builtin::Always | Builtin::Eventually | Builtin::LeadsTo | Builtin::WhilePlus) {
-            return true;
+            return DeferPurity::Impure;
         }
-        !in_enabled && matches!(b, Builtin::Prime | Builtin::Unchanged | Builtin::Compose)
+        match b {
+            Builtin::Prime | Builtin::Unchanged => {
+                if in_enabled {
+                    DeferPurity::StateLevel
+                } else {
+                    DeferPurity::FrameAction
+                }
+            }
+            Builtin::Compose => {
+                if in_enabled {
+                    DeferPurity::StateLevel
+                } else {
+                    DeferPurity::Impure
+                }
+            }
+            Builtin::Enabled => DeferPurity::StateLevel,
+            _ => DeferPurity::Constant,
+        }
     }
 
-    fn local_effectful(
+    fn local_purity(
         &self,
         l: LocalId,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         let mode = in_enabled as usize;
-        if scope.shadowed.contains(&l) || scope.clean_locals[mode].contains(&l) {
-            return false;
+        if scope.shadowed.contains(&l) {
+            return DeferPurity::Constant;
         }
-        let eff = match env.lookup(l) {
-            None => false,
-            Some(Binding::Val(v)) => self.value_may_have_effects(v),
-            Some(Binding::Thunk(t)) => {
-                // Any thunk created by `defer.rs` (`ThunkMemo::effect_free`,
-                // `from_err`, or `poisoned_pending`) was already proven
-                // deterministic, effect-free, and state-level via
-                // `!expr_effectful_in` (at `in_enabled = false`, which strictly
-                // implies clean at `in_enabled = true`); returning in O(1)
-                // avoids O(K^2) rescans down K-step fold chains.
-                if t.memo.as_ref().is_some_and(ThunkMemo::is_proven_effect_free) {
-                    false
+        if let Some(cached) = scope.lookup_clean_local(mode, l) {
+            return cached;
+        }
+        let prev_cycle = defs.hit_cycle;
+        defs.hit_cycle = false;
+        let purity = match env.lookup(l) {
+            None => DeferPurity::Constant,
+            Some(Binding::Val(v)) => {
+                if self.value_may_have_effects(v) {
+                    DeferPurity::Impure
                 } else {
-                    let mut inner = EnvScope::default();
-                    self.expr_effectful_walk(&t.expr, &t.env, &mut inner, seen_defs, depth + 1, in_enabled)
+                    DeferPurity::Constant
+                }
+            }
+            Some(Binding::Thunk(t)) => {
+                // Any thunk created by `defer.rs` already carries its exact
+                // `DeferPurity` (`Constant`, `StateLevel`, or `FrameAction`);
+                // returning in O(1) avoids O(K^2) rescans down K-step folds
+                // while preserving `StateLevel` / `FrameAction` distinctions.
+                if let Some(p) = t.memo.as_ref().and_then(ThunkMemo::proven_purity) {
+                    if in_enabled && p == DeferPurity::FrameAction {
+                        DeferPurity::StateLevel
+                    } else {
+                        p
+                    }
+                } else {
+                    let mut inner = EnvScope::<DeferPurity>::default();
+                    self.expr_purity_walk(&t.expr, &t.env, &mut inner, defs, depth + 1, in_enabled)
                 }
             }
             Some(Binding::Name(id, aenv)) => {
-                let mut inner = EnvScope::default();
-                self.expr_effectful_walk(self.prog.arena_expr(*id), aenv, &mut inner, seen_defs, depth + 1, in_enabled)
+                let mut inner = EnvScope::<DeferPurity>::default();
+                self.expr_purity_walk(self.prog.arena_expr(*id), aenv, &mut inner, defs, depth + 1, in_enabled)
             }
-            Some(Binding::Op(_) | Binding::LetCache(_)) => true,
+            Some(Binding::Op(_) | Binding::LetCache(_)) => DeferPurity::Impure,
         };
-        if !eff {
-            scope.clean_locals[mode].push(l);
+        let local_cycle = defs.hit_cycle;
+        defs.hit_cycle = prev_cycle || local_cycle;
+        if !local_cycle || purity.is_impure() {
+            scope.clean_locals[mode].push((l, purity));
         }
-        eff
+        purity
     }
 
-    fn op_ref_effectful(
+    fn op_ref_purity(
         &self,
         op: OpRef,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         if depth > MAX_SCAN_DEPTH {
-            return true;
+            return DeferPurity::Impure;
         }
         match op {
-            OpRef::Def(d) => self.def_effectful_walk(d, env, scope, seen_defs, depth, in_enabled),
-            OpRef::Builtin(b) => self.builtin_effectful_or_action(b, seen_defs, depth, in_enabled),
-            OpRef::Const(c) => self.const_effectful(c, env, scope, seen_defs, depth, in_enabled),
+            OpRef::Def(d) => self.def_purity_walk(d, env, scope, defs, depth, in_enabled),
+            OpRef::Builtin(b) => self.builtin_purity(b, defs, depth, in_enabled),
+            OpRef::Const(c) => self.const_purity(c, env, scope, defs, depth, in_enabled),
             OpRef::Param(l) => {
                 if scope.shadowed.contains(&l) {
-                    return false;
+                    return DeferPurity::Constant;
                 }
                 match env.lookup(l) {
-                    Some(Binding::Op(OpVal::Ref(r))) => self.op_ref_effectful(*r, env, scope, seen_defs, depth + 1, in_enabled),
+                    Some(Binding::Op(OpVal::Ref(r))) => self.op_ref_purity(*r, env, scope, defs, depth + 1, in_enabled),
                     Some(Binding::Op(OpVal::Lambda(lam))) => {
-                        if let Some(eff) = lam.cached_effect(in_enabled) {
-                            return eff;
+                        if let Some(p) = lam.cached_purity(in_enabled) {
+                            return p;
                         }
-                        let mut inner = EnvScope::with_shadowed(&lam.params);
-                        let mut lam_seen = [Vec::new(), Vec::new()];
-                        let eff = self.expr_effectful_walk(&lam.body, &lam.env, &mut inner, &mut lam_seen, depth + 1, in_enabled);
-                        // Never persist a deep-nesting depth-cutoff `true`
-                        // as permanent; `eff == false` is exact at any
+                        let mut inner = EnvScope::<DeferPurity>::with_shadowed(&lam.params);
+                        let mut lam_defs = DefPurityState::default();
+                        let p = self.expr_purity_walk(&lam.body, &lam.env, &mut inner, &mut lam_defs, depth + 1, in_enabled);
+                        // Never persist a deep-nesting depth-cutoff `Impure`
+                        // as permanent: non-`Impure` results are exact at any
                         // depth, and `depth == 0` had the full budget.
-                        if !eff || depth == 0 {
-                            lam.store_cached_effect(in_enabled, eff);
+                        if !p.is_impure() || depth == 0 {
+                            lam.store_cached_purity(in_enabled, p);
                         }
-                        eff
+                        p
                     }
-                    _ => true,
+                    _ => DeferPurity::Impure,
                 }
             }
         }
     }
 
-    fn const_effectful(
+    fn const_purity(
         &self,
         c: ConstId,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         match &self.consts[c.idx()] {
-            None => false,
-            Some(ConstVal::Value(v)) => self.value_may_have_effects(v),
-            Some(ConstVal::Def(d)) => self.def_effectful_walk(*d, env, scope, seen_defs, depth, in_enabled),
-            Some(ConstVal::Op(r)) => self.op_ref_effectful(*r, env, scope, seen_defs, depth + 1, in_enabled),
+            None => DeferPurity::Constant,
+            Some(ConstVal::Value(v)) => {
+                if self.value_may_have_effects(v) {
+                    DeferPurity::Impure
+                } else {
+                    DeferPurity::Constant
+                }
+            }
+            Some(ConstVal::Def(d)) => self.def_purity_walk(*d, env, scope, defs, depth, in_enabled),
+            Some(ConstVal::Op(r)) => self.op_ref_purity(*r, env, scope, defs, depth + 1, in_enabled),
             Some(ConstVal::Table(rows)) => {
-                self.program_has_effects && rows.iter().any(|(ks, v)| v.has_lazy_callable() || ks.iter().any(Value::has_lazy_callable))
+                if self.program_has_effects && rows.iter().any(|(ks, v)| v.has_lazy_callable() || ks.iter().any(Value::has_lazy_callable)) {
+                    DeferPurity::Impure
+                } else {
+                    DeferPurity::Constant
+                }
             }
         }
     }
 
-    fn def_effectful_walk(
+    fn def_purity_walk(
         &self,
         d: DefId,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         if let Some(v) = self.def_value.get(&d) {
-            return self.value_may_have_effects(v);
+            return if self.value_may_have_effects(v) { DeferPurity::Impure } else { DeferPurity::Constant };
         }
         let t = self.redirect_def(d);
         if let Some(v) = self.def_value.get(&t) {
-            return self.value_may_have_effects(v);
+            return if self.value_may_have_effects(v) { DeferPurity::Impure } else { DeferPurity::Constant };
         }
         if let Some(b) = self.prog.defs[t.idx()].builtin {
-            return self.builtin_effectful_or_action(b, seen_defs, depth, in_enabled);
+            return self.builtin_purity(b, defs, depth, in_enabled);
         }
         let def = &self.prog.defs[t.idx()];
         let mode = in_enabled as usize;
         if self.prog.def_is_let(t) {
-            if scope.clean_lets[mode].contains(&t) || scope.seen_lets[mode].contains(&t) {
-                return false;
+            if let Some(cached) = scope.lookup_clean_let(mode, t) {
+                return cached;
             }
+            if scope.seen_lets[mode].contains(&t) {
+                defs.hit_cycle = true;
+                return DeferPurity::Constant;
+            }
+            let prev_cycle = defs.hit_cycle;
+            defs.hit_cycle = false;
             scope.seen_lets[mode].push(t);
             let mark = scope.shadowed.len();
             let clean_marks = scope.clean_lets_marks();
             let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
             scope.shadowed.extend_from_slice(&def.params);
-            let eff = self.def_body_effectful(def, env, scope, seen_defs, depth, in_enabled);
+            let p = self.def_body_purity(def, env, scope, defs, depth, in_enabled);
             scope.shadowed.truncate(mark);
             if grew {
                 scope.truncate_clean_lets(clean_marks);
             }
             scope.seen_lets[mode].pop();
-            if !eff {
-                scope.clean_lets[mode].push(t);
+            let local_cycle = defs.hit_cycle;
+            let closed = scope.seen_lets[mode].is_empty() && defs.active[mode].is_empty();
+            defs.hit_cycle = prev_cycle || (local_cycle && !closed);
+            if !local_cycle || closed || p.is_impure() {
+                scope.clean_lets[mode].push((t, p));
             }
-            return eff;
+            return p;
         }
         if self.def_const[t.idx()]
-            && self.const_cache[t.idx()].get().is_some_and(|r| r.as_ref().is_ok_and(|v| self.value_may_have_effects(v)))
+            && (self.const_cache[t.idx()].get().is_some_and(|r| r.as_ref().is_ok_and(|v| self.value_may_have_effects(v)))
+                || (self.program_has_effects
+                    && matches!(self.const_lazy_cache[t.idx()].get(), Some(crate::lazy::ConstLazyEntry::LazyFcn(_)))))
         {
-            return true;
+            return DeferPurity::Impure;
         }
         if self.def_effectful[t.idx()] {
-            return true;
+            return DeferPurity::Impure;
         }
         // Non-LET defs are closed over `&Env::EMPTY`: walk their body under
-        // `seen_defs[mode]` so `Compose`, temporal operators, `InstVar`, and
-        // `ENABLED` wrappers are classified identically to inline expressions
-        // without relying on `def_effectful_strict` / `def_by_name` omissions,
-        // while keeping diamond and recursive call graphs linear.
-        if seen_defs[mode].contains(&t) {
-            return false;
+        // `defs.active[mode]` / `defs.done[mode]` so `Prime`, `Unchanged`,
+        // `Compose`, temporal operators, `InstVar`, and `ENABLED` wrappers are
+        // classified identically to inline expressions while keeping diamond
+        // and recursive call graphs linear.
+        if let Some(&(_, cached)) = defs.done[mode].iter().find(|&&(id, _)| id == t) {
+            return cached;
         }
-        seen_defs[mode].push(t);
-        let mut inner = EnvScope::with_shadowed(&def.params);
-        self.def_body_effectful(def, &Env::EMPTY, &mut inner, seen_defs, depth, in_enabled)
+        if defs.active[mode].contains(&t) {
+            defs.hit_cycle = true;
+            return DeferPurity::Constant;
+        }
+        let prev_cycle = defs.hit_cycle;
+        defs.hit_cycle = false;
+        defs.active[mode].push(t);
+        let mut inner = EnvScope::<DeferPurity>::with_shadowed(&def.params);
+        let p = self.def_body_purity(def, &Env::EMPTY, &mut inner, defs, depth, in_enabled);
+        defs.active[mode].pop();
+        let local_cycle = defs.hit_cycle;
+        let closed = defs.active[mode].is_empty();
+        defs.hit_cycle = prev_cycle || (local_cycle && !closed);
+        if !local_cycle || closed || p.is_impure() {
+            defs.done[mode].push((t, p));
+        }
+        p
     }
 
-    fn def_body_effectful(
+    fn def_body_purity(
         &self,
         def: &Def,
         env: &Env,
-        scope: &mut EnvScope,
-        seen_defs: &mut [Vec<DefId>; 2],
+        scope: &mut EnvScope<DeferPurity>,
+        defs: &mut DefPurityState,
         depth: usize,
         in_enabled: bool,
-    ) -> bool {
+    ) -> DeferPurity {
         match &def.kind {
-            DefKind::Op(body) => self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled),
+            DefKind::Op(body) => self.expr_purity_walk(body, env, scope, defs, depth, in_enabled),
             DefKind::Fn { bounds, body } => {
-                let mut hit = false;
+                let mut acc = DeferPurity::Constant;
                 for b in bounds {
-                    if self.expr_effectful_walk(&b.set, env, scope, seen_defs, depth, in_enabled) {
-                        hit = true;
-                        break;
+                    acc = acc.max(self.expr_purity_walk(&b.set, env, scope, defs, depth, in_enabled));
+                    if acc.is_impure() {
+                        return DeferPurity::Impure;
                     }
                     scope.shadowed.extend_from_slice(b.vars.locals());
                 }
-                hit || self.expr_effectful_walk(body, env, scope, seen_defs, depth, in_enabled)
+                acc.max(self.expr_purity_walk(body, env, scope, defs, depth, in_enabled))
             }
-            DefKind::Pending => true,
+            DefKind::Pending => DeferPurity::Impure,
         }
     }
 }
@@ -838,34 +1083,36 @@ mod tests {
         let OpVal::Lambda(lam) = OpVal::lambda(Arc::from([]), Expr::new(ExprKind::Bool(true), Span::default()), Env::default()) else {
             panic!("Lambda");
         };
-        assert_eq!(lam.cached_effect(false), None);
-        assert_eq!(lam.cached_effect(true), None);
+        assert_eq!(lam.cached_purity(false), None);
+        assert_eq!(lam.cached_purity(true), None);
 
         // Populating `in_enabled = true` leaves `in_enabled = false` unknown.
-        lam.store_cached_effect(true, false);
-        assert_eq!(lam.cached_effect(true), Some(false));
-        assert_eq!(lam.cached_effect(false), None);
+        lam.store_cached_purity(true, DeferPurity::StateLevel);
+        assert_eq!(lam.cached_purity(true), Some(DeferPurity::StateLevel));
+        assert_eq!(lam.cached_purity(false), None);
 
-        // Subsequent write to the same slot does not corrupt `0b01` into `0b11`.
-        lam.store_cached_effect(true, true);
-        assert_eq!(lam.cached_effect(true), Some(false));
-        assert_eq!((lam.effect_cache.load(Ordering::Relaxed) >> 2) & 0b11, 0b01);
+        // Subsequent write to the same slot does not corrupt the 3-bit slot.
+        lam.store_cached_purity(true, DeferPurity::Impure);
+        assert_eq!(lam.cached_purity(true), Some(DeferPurity::StateLevel));
+        assert_eq!((lam.effect_cache.load(Ordering::Relaxed) >> 3) & 0b111, DeferPurity::StateLevel as u8);
 
         // Populating `in_enabled = false` independently preserves the enabled slot.
-        lam.store_cached_effect(false, true);
-        assert_eq!(lam.cached_effect(false), Some(true));
-        assert_eq!(lam.cached_effect(true), Some(false));
-        assert_eq!(lam.effect_cache.load(Ordering::Relaxed), 0b0110);
+        lam.store_cached_purity(false, DeferPurity::FrameAction);
+        assert_eq!(lam.cached_purity(false), Some(DeferPurity::FrameAction));
+        assert_eq!(lam.cached_purity(true), Some(DeferPurity::StateLevel));
+        assert_eq!(lam.effect_cache.load(Ordering::Relaxed), ((DeferPurity::StateLevel as u8) << 3) | (DeferPurity::FrameAction as u8));
     }
 
     #[test]
-    fn expr_effectful_in_enabled_operators() {
+    fn expr_purity_separates_frame_actions_state_level_and_effects() {
         let dir = tlx_testkit::TempDir::new("defer_enabled_ops");
         let path = dir.write(
             "DeferEnabledOps.tla",
             "---- MODULE DeferEnabledOps ----\n\
              EXTENDS Naturals, TLC\n\
              VARIABLES x, y\n\
+             PureConst == 1 + 2\n\
+             StateOnly == x + 1\n\
              Act == x' = x + 1 /\\ UNCHANGED y\n\
              CanStep == ENABLED Act\n\
              EnBox == ENABLED [x' = x]_x\n\
@@ -884,6 +1131,8 @@ mod tests {
         );
         let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
         let ids: Vec<(&str, DefId)> = [
+            "PureConst",
+            "StateOnly",
             "Act",
             "CanStep",
             "EnBox",
@@ -905,19 +1154,28 @@ mod tests {
         let ip = Interp::new(prog, Default::default()).unwrap();
         let get = |name: &str| ids.iter().find(|(n, _)| *n == name).unwrap().1;
 
+        assert_eq!(ip.expr_purity_in(op_body(&ip, get("PureConst")), &Env::default(), &Ctx::NONE), DeferPurity::Constant);
+        assert_eq!(ip.expr_purity_in(op_body(&ip, get("StateOnly")), &Env::default(), &Ctx::NONE), DeferPurity::StateLevel);
+        // `Act` uses `Prime` and `Unchanged`: valid inside a fixed frame
+        // (`FrameAction`), never `Constant`, and still flagged by `expr_has_action_ops_in`.
+        assert_eq!(ip.expr_purity_in(op_body(&ip, get("Act")), &Env::default(), &Ctx::NONE), DeferPurity::FrameAction);
+        assert!(!ip.expr_has_effects_in(op_body(&ip, get("Act")), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_action_ops_in(op_body(&ip, get("Act")), &Env::default(), &Ctx::NONE));
+
         for name in ["CanStep", "EnBox", "EnAngle", "EnCompose", "CleanLet"] {
-            assert!(!ip.expr_effectful_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be clean");
+            assert_eq!(ip.expr_purity_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), DeferPurity::StateLevel, "{name}");
+            assert!(!ip.expr_has_action_ops_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be state-level");
         }
-        for name in ["Act", "EnVolatile", "EnVolatileBox", "OuterAlways", "OuterCompose", "UnprimedCompose", "OuterWhilePlus"] {
-            assert!(ip.expr_effectful_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be effectful");
+        for name in ["EnVolatile", "EnVolatileBox", "OuterAlways", "OuterCompose", "UnprimedCompose", "OuterWhilePlus"] {
+            assert!(ip.expr_has_effects_in(op_body(&ip, get(name)), &Env::default(), &Ctx::NONE), "{name} must be impure");
         }
         // Calling module-level defs via `Apply { op: OpRef::Def(_) }` must not
         // bypass `Compose` or temporal checks even when `def_by_name` is false.
         let apply0 = |d: DefId| Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Span::default());
         let en_of = |e: Expr| Expr::new(ExprKind::Builtin { op: Builtin::Enabled, args: vec![e] }, Span::default());
         let unprimed_comp_call = apply0(get("UnprimedCompose"));
-        assert!(ip.expr_effectful_in(&unprimed_comp_call, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&en_of(unprimed_comp_call), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&unprimed_comp_call, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&en_of(unprimed_comp_call), &Env::default(), &Ctx::NONE));
         let bin_comp_call = Expr::new(
             ExprKind::Apply {
                 op: OpRef::Def(get("BinCompose")),
@@ -925,23 +1183,23 @@ mod tests {
             },
             Span::default(),
         );
-        assert!(ip.expr_effectful_in(&bin_comp_call, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&en_of(bin_comp_call), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&bin_comp_call, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&en_of(bin_comp_call), &Env::default(), &Ctx::NONE));
         // Temporal builtins (inline and through `OpRef::Def`) stay rejected even inside ENABLED.
         for name in ["OuterAlways", "OuterWhilePlus"] {
             let call = apply0(get(name));
-            assert!(ip.expr_effectful_in(&call, &Env::default(), &Ctx::NONE), "Apply({name}) must be effectful");
-            assert!(ip.expr_effectful_in(&en_of(call), &Env::default(), &Ctx::NONE), "ENABLED(Apply({name})) must be effectful");
-            assert!(ip.expr_effectful_in(&en_of(op_body(&ip, get(name)).clone()), &Env::default(), &Ctx::NONE));
+            assert!(ip.expr_has_effects_in(&call, &Env::default(), &Ctx::NONE), "Apply({name}) must be impure");
+            assert!(ip.expr_has_effects_in(&en_of(call), &Env::default(), &Ctx::NONE), "ENABLED(Apply({name})) must be impure");
+            assert!(ip.expr_has_effects_in(&en_of(op_body(&ip, get(name)).clone()), &Env::default(), &Ctx::NONE));
         }
 
         // InstVar, Fairness, TemporalQuant inside vs outside ENABLED.
         let pure_inst = Expr::new(ExprKind::InstVar { slot: 0, subst: Expr::new(ExprKind::Num(1), Span::default()) }, Span::default());
-        assert!(ip.expr_effectful_in(&pure_inst, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&en_of(pure_inst), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&pure_inst, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&en_of(pure_inst), &Env::default(), &Ctx::NONE));
 
         let vol_inst = Expr::new(ExprKind::InstVar { slot: 0, subst: op_body(&ip, get("EffOv")).clone() }, Span::default());
-        assert!(ip.expr_effectful_in(&en_of(vol_inst), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&en_of(vol_inst), &Env::default(), &Ctx::NONE));
 
         let fair = Expr::new(
             ExprKind::Fairness {
@@ -952,19 +1210,19 @@ mod tests {
             },
             Span::default(),
         );
-        assert!(ip.expr_effectful_in(&fair, &Env::default(), &Ctx::NONE));
-        assert!(ip.expr_effectful_in(&en_of(fair), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&fair, &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&en_of(fair), &Env::default(), &Ctx::NONE));
 
         let tq = Expr::new(
             ExprKind::TemporalQuant { kind: QuantKind::Exists, vars: vec![], body: Expr::new(ExprKind::Bool(true), Span::default()) },
             Span::default(),
         );
-        assert!(ip.expr_effectful_in(&tq, &Env::default(), &Ctx::NONE));
-        assert!(ip.expr_effectful_in(&en_of(tq), &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&tq, &Env::default(), &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(&en_of(tq), &Env::default(), &Ctx::NONE));
     }
 
     #[test]
-    fn expr_effectful_in_enabled_apply_and_overrides() {
+    fn expr_purity_enabled_apply_and_overrides() {
         let dir = tlx_testkit::TempDir::new("defer_enabled_ov");
         let path = dir.write(
             "DeferEnabledOv.tla",
@@ -1003,10 +1261,10 @@ mod tests {
         let apply_const_en = Expr::new(ExprKind::Apply { op: OpRef::Const(op_const), args: vec![act_expr.clone()] }, Span::default());
         let apply_param_en = Expr::new(ExprKind::Apply { op: OpRef::Param(param_l), args: vec![act_expr.clone()] }, Span::default());
         let env_en_param = Env::default().bind(param_l, Binding::Op(OpVal::Ref(OpRef::Builtin(Builtin::Enabled))));
-        assert!(!ip.expr_effectful_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&apply_def_en, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&apply_const_en, &Env::default(), &Ctx::NONE));
-        assert!(!ip.expr_effectful_in(&apply_param_en, &env_en_param, &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&apply_def_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&apply_const_en, &Env::default(), &Ctx::NONE));
+        assert!(!ip.expr_has_action_ops_in(&apply_param_en, &env_en_param, &Ctx::NONE));
 
         // `.cfg`-overridden `ENABLED` must NOT flip `in_enabled = true`.
         let en_act = Expr::new(ExprKind::Builtin { op: Builtin::Enabled, args: vec![act_expr] }, Span::default());
@@ -1015,19 +1273,19 @@ mod tests {
             Span::default(),
         );
         let (ip_pure_ov, ..) = load("CONSTANT EnAlias <- PureOv\n");
-        assert!(ip_pure_ov.expr_effectful_in(&en_act, &Env::default(), &Ctx::NONE), "overridden ENABLED must not flip in_enabled");
-        assert!(ip_pure_ov.expr_effectful_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
-        assert!(ip_pure_ov.expr_effectful_in(&apply_def_en, &Env::default(), &Ctx::NONE));
-        assert!(ip_pure_ov.expr_effectful_in(&apply_const_en, &Env::default(), &Ctx::NONE));
-        assert!(ip_pure_ov.expr_effectful_in(&apply_param_en, &env_en_param, &Ctx::NONE));
-        assert!(!ip_pure_ov.expr_effectful_in(&en_true, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_has_action_ops_in(&en_act, &Env::default(), &Ctx::NONE), "overridden ENABLED must not flip in_enabled");
+        assert!(ip_pure_ov.expr_has_action_ops_in(&apply_builtin_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_has_action_ops_in(&apply_def_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_has_action_ops_in(&apply_const_en, &Env::default(), &Ctx::NONE));
+        assert!(ip_pure_ov.expr_has_action_ops_in(&apply_param_en, &env_en_param, &Ctx::NONE));
+        assert!(!ip_pure_ov.expr_has_action_ops_in(&en_true, &Env::default(), &Ctx::NONE));
 
         let (ip_eff_ov, ..) = load("CONSTANT EnAlias <- EffOv\n");
-        assert!(ip_eff_ov.expr_effectful_in(&en_true, &Env::default(), &Ctx::NONE), "effectful ENABLED override must be effectful");
+        assert!(ip_eff_ov.expr_has_effects_in(&en_true, &Env::default(), &Ctx::NONE), "effectful ENABLED override must be impure");
     }
 
     #[test]
-    fn expr_effectful_in_enabled_mode_isolation() {
+    fn expr_purity_enabled_mode_isolation() {
         let dir = tlx_testkit::TempDir::new("defer_enabled_iso");
         let path = dir.write(
             "DeferEnabledIso.tla",
@@ -1060,32 +1318,34 @@ mod tests {
         let eff_d = lookup_def(&mut prog, "Eff");
         let ip = Interp::new(prog, Default::default()).unwrap();
 
-        // Sibling Def and sibling LET must stay effectful outside ENABLED.
-        assert!(ip.expr_effectful_in(op_body(&ip, sib_def), &Env::default(), &Ctx::NONE));
-        assert!(ip.expr_effectful_in(op_body(&ip, sib_let), &Env::default(), &Ctx::NONE));
+        // Sibling Def and sibling LET must stay FrameAction outside ENABLED.
+        assert_eq!(ip.expr_purity_in(op_body(&ip, sib_def), &Env::default(), &Ctx::NONE), DeferPurity::FrameAction);
+        assert_eq!(ip.expr_purity_in(op_body(&ip, sib_let), &Env::default(), &Ctx::NONE), DeferPurity::FrameAction);
 
         // EnvScope::clean_locals isolation: `ENABLED a /\ a` with `a` bound to `Act`.
         let param_l = ip.prog.defs[use_param_d.idx()].params[0];
         let act_expr = op_body(&ip, act_d).clone();
         let env_param = Env::default().bind(param_l, ip.bind_by_name(&act_expr, &Env::default()));
-        assert!(ip.expr_effectful_in(op_body(&ip, use_param_d), &env_param, &Ctx::NONE));
+        assert_eq!(ip.expr_purity_in(op_body(&ip, use_param_d), &env_param, &Ctx::NONE), DeferPurity::FrameAction);
 
-        // Shared `OpVal::Lambda`: scanning inside `ENABLED` caches mode 1 = clean
-        // without poisoning mode 0 = dirty on the sibling call outside `ENABLED`.
+        // Shared `OpVal::Lambda`: scanning inside `ENABLED` caches mode 1 = StateLevel
+        // without poisoning mode 0 = FrameAction on the sibling call outside `ENABLED`.
         let f_param = ip.prog.defs[use_op_d.idx()].params[0];
         let f_param_en = ip.prog.defs[use_op_en_d.idx()].params[0];
         let lam_op = OpVal::lambda(Arc::from([param_l]), act_expr, Env::default());
         let OpVal::Lambda(lam_arc) = &lam_op else { unreachable!() };
-        assert!(!ip.expr_effectful_in(
-            op_body(&ip, use_op_en_d),
-            &Env::default().bind(f_param_en, Binding::Op(lam_op.clone())),
-            &Ctx::NONE
-        ));
-        assert_eq!(lam_arc.cached_effect(true), Some(false));
-        assert_eq!(lam_arc.cached_effect(false), None);
-        assert!(ip.expr_effectful_in(op_body(&ip, use_op_d), &Env::default().bind(f_param, Binding::Op(lam_op.clone())), &Ctx::NONE));
-        assert_eq!(lam_arc.cached_effect(false), Some(true));
-        assert_eq!(lam_arc.cached_effect(true), Some(false));
+        assert_eq!(
+            ip.expr_purity_in(op_body(&ip, use_op_en_d), &Env::default().bind(f_param_en, Binding::Op(lam_op.clone())), &Ctx::NONE),
+            DeferPurity::StateLevel
+        );
+        assert_eq!(lam_arc.cached_purity(true), Some(DeferPurity::StateLevel));
+        assert_eq!(lam_arc.cached_purity(false), None);
+        assert_eq!(
+            ip.expr_purity_in(op_body(&ip, use_op_d), &Env::default().bind(f_param, Binding::Op(lam_op.clone())), &Ctx::NONE),
+            DeferPurity::FrameAction
+        );
+        assert_eq!(lam_arc.cached_purity(false), Some(DeferPurity::FrameAction));
+        assert_eq!(lam_arc.cached_purity(true), Some(DeferPurity::StateLevel));
 
         // CleanLets truncation inside ENABLED when shadowed locals grow.
         let ExprKind::Let { defs: sh_defs, .. } = &*op_body(&ip, shadow_d).kind else { panic!("Let") };
@@ -1093,6 +1353,6 @@ mod tests {
         let v_l = outer_def.params[0];
         let DefKind::Op(outer_body) = &outer_def.kind else { panic!("Op") };
         let eff_env = Env::default().bind(v_l, ip.bind_by_name(op_body(&ip, eff_d), &Env::default()));
-        assert!(ip.expr_effectful_in(outer_body, &eff_env, &Ctx::NONE));
+        assert!(ip.expr_has_effects_in(outer_body, &eff_env, &Ctx::NONE));
     }
 }

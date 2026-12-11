@@ -27,15 +27,22 @@ use tlx_value::Value;
 
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
-use crate::eval::{BoundElems, Ctx, DefCache, StateMemo, StateRef};
+use crate::eval::{next_state_frame_id, BoundElems, Ctx, DefCache, StateMemo, StateRef};
 use crate::interp::Interp;
 
 /// The evaluation context over a partial target state `s1`: Init when there
 /// is no current state, otherwise an action context memoizing over `s0`.
-fn ctx_over<'b>(s0: Option<StateRef<'b>>, level: u32, s1: &'b [Option<Value>], cache: &'b DefCache<'b>, shifted: bool) -> Ctx<'b> {
+fn ctx_over<'b>(
+    s0: Option<StateRef<'b>>,
+    level: u32,
+    s1: &'b [Option<Value>],
+    cache: &'b DefCache<'b>,
+    shifted: bool,
+    frame_id: u64,
+) -> Ctx<'b> {
     match s0 {
-        None => Ctx::init(s1),
-        Some(s0) => Ctx::action_ref(s0, s1, level).with_cache(cache).with_shifted(shifted),
+        None => Ctx::init_in_frame(s1, frame_id),
+        Some(s0) => Ctx::action_in_frame(s0, s1, level, cache, shifted, frame_id),
     }
 }
 
@@ -123,8 +130,13 @@ pub(crate) struct Enumerator<'a> {
     ip: &'a Arc<Interp>,
     /// Current state (None when enumerating Init).
     s0: Option<StateRef<'a>>,
-    /// Target state being built.
+    /// Target state being built. Every mutation or backtrack goes through
+    /// `replace_var` / `replace_s1` / `clear_s1` / `resize_s1_for_enabled` so
+    /// `frame_id` always advances monotonically.
     s1: Vec<Option<Value>>,
+    /// Monotonic `Ctx::state_frame_id` of the current `(s0, s1, shifted)`
+    /// valuation, bumped on every `s1` mutation or backtrack.
+    frame_id: u64,
     /// The variables of `s1` without a value.
     unassigned: usize,
     /// Level of `s0` (0 when enumerating Init).
@@ -197,6 +209,7 @@ impl<'a> Enumerator<'a> {
             ip,
             s0,
             s1: target_buffer(n),
+            frame_id: next_state_frame_id(),
             unassigned: n,
             level,
             emit,
@@ -207,6 +220,39 @@ impl<'a> Enumerator<'a> {
             count_composed: false,
             rejected: 0,
         }
+    }
+
+    /// Replace `self.s1[v]` and advance `self.frame_id` monotonically.
+    #[inline]
+    fn replace_var(&mut self, v: VarId, val: Option<Value>) -> Option<Value> {
+        self.frame_id = next_state_frame_id();
+        std::mem::replace(&mut self.s1[v.idx()], val)
+    }
+
+    /// Swap the entire `self.s1` buffer and `self.unassigned` count, advancing
+    /// `self.frame_id` monotonically (`compose` merge and backtrack).
+    #[inline]
+    pub(super) fn replace_s1(&mut self, next: Vec<Option<Value>>, unassigned: usize) -> (Vec<Option<Value>>, usize) {
+        self.frame_id = next_state_frame_id();
+        (std::mem::replace(&mut self.s1, next), std::mem::replace(&mut self.unassigned, unassigned))
+    }
+
+    /// Clear `self.s1` back to all-unassigned for a fresh action run and
+    /// advance `self.frame_id` monotonically.
+    #[inline]
+    fn clear_s1(&mut self) {
+        self.s1.iter_mut().for_each(|v| *v = None);
+        self.unassigned = self.s1.len();
+        self.frame_id = next_state_frame_id();
+    }
+
+    /// Resize `self.s1` to include `InstVar` slots for `ENABLED` and advance
+    /// `self.frame_id` monotonically.
+    #[inline]
+    fn resize_s1_for_enabled(&mut self, len: usize) {
+        self.s1.resize(len, None);
+        self.unassigned = self.s1.iter().filter(|v| v.is_none()).count();
+        self.frame_id = next_state_frame_id();
     }
 
     /// Try the alternatives `alts` in a random order (generation mode) until
@@ -234,7 +280,7 @@ impl<'a> Enumerator<'a> {
 
     /// Evaluation context over the current partial target state.
     fn cx(&self) -> Ctx<'_> {
-        ctx_over(self.s0, self.level, &self.s1, &self.cache, self.shifted)
+        ctx_over(self.s0, self.level, &self.s1, &self.cache, self.shifted, self.frame_id)
     }
 
     fn eval(&self, e: &Expr, env: &Env) -> EResult<Value> {
@@ -247,11 +293,8 @@ impl<'a> Enumerator<'a> {
 
     /// `e' = e` over the current partial target state (Next only).
     fn is_unchanged(&self, e: &Expr, env: &Env) -> EResult<bool> {
-        self.ip.unchanged(
-            e,
-            env,
-            &Ctx::action_ref(self.s0.unwrap(), &self.s1, self.level).with_cache(&self.cache).with_shifted(self.shifted),
-        )
+        debug_assert!(self.s0.is_some());
+        self.ip.unchanged(e, env, &self.cx())
     }
 
     /// Continue with the pending conjuncts `k`; emit when none is left.
@@ -300,11 +343,11 @@ impl<'a> Enumerator<'a> {
     }
 
     fn assign(&mut self, v: VarId, val: Value, k: &Cont) -> EResult<bool> {
-        let old = self.s1[v.idx()].replace(val);
+        let old = self.replace_var(v, Some(val));
         let fresh = old.is_none();
         self.unassigned -= fresh as usize;
         let r = self.cont(k);
-        self.s1[v.idx()] = old;
+        self.replace_var(v, old);
         self.unassigned += fresh as usize;
         r
     }
@@ -727,8 +770,7 @@ impl Interp {
         en.shifted = shifted;
         // The variables of instantiated modules ENABLED quantifies over
         // (`ExprKind::InstVar`) follow the state variables.
-        en.s1.resize(nvars + self.prog.inst_vars.len(), None);
-        en.unassigned = en.s1.iter().filter(|v| v.is_none()).count();
+        en.resize_s1_for_enabled(nvars + self.prog.inst_vars.len());
         let r = en.run(a, env);
         drop(en);
         r?;
@@ -746,8 +788,7 @@ impl ActionRunner<'_> {
     pub(crate) fn run(&mut self, action: &Action) -> EResult<bool> {
         Interp::begin_random_scope();
         let en = &mut self.en;
-        en.s1.iter_mut().for_each(|v| *v = None);
-        en.unassigned = en.s1.len();
+        en.clear_s1();
         en.random = tlx_runtime::live::generating();
         en.run(&action.expr, &action.env)
     }
@@ -817,8 +858,7 @@ pub(super) fn partial_successors_for(
         en.shifted = origin.shifted;
         if enabled {
             en.enabled = true;
-            en.s1.resize(ip.prog.vars.len() + ip.prog.inst_vars.len(), None);
-            en.unassigned = en.s1.len();
+            en.resize_s1_for_enabled(ip.prog.vars.len() + ip.prog.inst_vars.len());
         }
         en.run(e, env)?;
     }

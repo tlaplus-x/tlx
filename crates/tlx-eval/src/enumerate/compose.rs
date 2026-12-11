@@ -37,11 +37,9 @@ impl<'a> Enumerator<'a> {
                 debug_assert_eq!(self.s1.len(), fin.len());
                 let merged: Vec<Option<Value>> = self.s1.iter().zip(fin).map(|(x, y)| y.or_else(|| x.clone())).collect();
                 let unassigned = merged.iter().filter(|v| v.is_none()).count();
-                let saved = std::mem::replace(&mut self.s1, merged);
-                let saved_unassigned = std::mem::replace(&mut self.unassigned, unassigned);
+                let (saved, saved_unassigned) = self.replace_s1(merged, unassigned);
                 let go_on = self.cont(k);
-                self.s1 = saved;
-                self.unassigned = saved_unassigned;
+                self.replace_s1(saved, saved_unassigned);
                 if !go_on? {
                     return Ok(false);
                 }

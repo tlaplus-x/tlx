@@ -1,5 +1,5 @@
 use super::*;
-use crate::env::ThunkMemo;
+use crate::env::{DeferPurity, ThunkMemo};
 
 #[test]
 fn same_rep_preserves_function_domain_witness() {
@@ -83,7 +83,8 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     assert_eq!(ip.eval(&local, &bound, &cx).unwrap(), Value::Int(42));
     assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(false)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
     assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(true)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
-    let primed = Ctx { s1: Some(&next), primed: true, ..cx };
+    let primed = Ctx::action(&state, &next, 0).primed();
+    assert_ne!(primed.state_frame_id, cx.state_frame_id);
     assert_eq!(ip.eval(&local, &bound, &primed).unwrap(), Value::Int(43));
 }
 
@@ -116,21 +117,41 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
     assert!(!lazy_bound.has_poisoned_thunk_in(false), "frame must not set mode 0 poison bit");
     assert!(lazy_thunk.memo.as_ref().unwrap().get(false).is_none());
 
-    // Primed and shifted contexts must NOT attach a memo cell.
-    for cx in [Ctx::NONE.primed(), Ctx::NONE.with_shifted(true)] {
-        let non_memo = ip.bind_params(&[param], &args, &Env::default(), &cx, Env::default(), false, true, false).unwrap();
-        let Some(Binding::Thunk(t)) = non_memo.lookup(param) else { panic!("owned thunk") };
-        assert!(t.memo.is_none(), "primed/shifted deferred error must stay unmemoized");
+    // Primed and shifted contexts attach a frame-stamped memo cell isolated to
+    // their own monotonic `state_frame_id` for state-reading expressions, and
+    // wildcard frame `0` only for constant-level expressions.
+    let state_dir = tlx_testkit::TempDir::new("binding_var");
+    let state_path = state_dir.write("BindingVar.tla", "---- MODULE BindingVar ----\nVARIABLE x\nId(arg) == arg\n====\n");
+    let mut state_prog = tlx_sema::Program::load(&state_path, &[]).unwrap();
+    let Some(RootSymbol::Def(state_def)) = state_prog.lookup_root("Id") else { panic!("Id") };
+    let state_param = state_prog.defs[state_def.idx()].params[0];
+    let state_ip = Interp::new(state_prog, Default::default()).unwrap();
+    let var_args = vec![Expr::new(ExprKind::Var(VarId(0)), Span::default())];
+    let state_a = [Value::Int(1)];
+    let next_a = [None];
+    let next_b = [Some(Value::Int(2))];
+    for cx in [Ctx::action(&state_a, &next_a, 0).primed(), Ctx::action_ref(StateRef::Partial(&next_a), &next_a, 0).with_shifted(true)] {
+        // State-dependent expression gets `owner_frame_id == cx.state_frame_id`.
+        let frame_bound =
+            state_ip.bind_params(&[state_param], &var_args, &Env::default(), &cx, Env::default(), false, true, false).unwrap();
+        let Some(Binding::Thunk(t)) = frame_bound.lookup(state_param) else { panic!("owned thunk") };
+        let memo = t.memo.as_ref().expect("primed/shifted state expr gets frame-stamped memo");
+        assert_eq!(memo.owner_frame_id(), cx.state_frame_id);
+        assert!(memo.matches_frame(cx.state_frame_id));
+        let other = Ctx::action(&state_a, &next_b, 0).primed();
+        assert!(!memo.matches_frame(other.state_frame_id), "frame-stamped memo must not match a different frame");
+        let local = Expr::new(ExprKind::Local(state_param), Span::default());
+        assert_eq!(state_ip.eval(&local, &frame_bound, &other).unwrap(), Value::Int(2));
     }
 
     // Cross-mode ThunkMemo isolation: mode 1 Ok never leaks to mode 0, while
     // mode 0 Ok satisfies mode 1 and clears a pending mode 1 poison bit.
-    let lazy_ok = ThunkMemo::new();
+    let lazy_ok = ThunkMemo::new(0);
     let _ = lazy_ok.get_or_init(true, || Ok(Value::Int(7)));
     assert_eq!(lazy_ok.get(true).and_then(|r| r.as_ref().ok()), Some(&Value::Int(7)));
     assert!(lazy_ok.get(false).is_none(), "keep_lazy Ok must never leak into strict mode");
 
-    let pending_lazy = ThunkMemo::poisoned_pending(true);
+    let pending_lazy = ThunkMemo::poisoned_pending(0, true, DeferPurity::Constant);
     assert!(pending_lazy.is_poisoned_in(true));
     assert!(!pending_lazy.is_poisoned_in(false));
     let _ = pending_lazy.get_or_init(false, || Ok(Value::Int(9)));
@@ -217,7 +238,7 @@ fn env_scope_preserves_poisoned_detection_across_shadowed_lets_and_env_switches(
     let poisoned = Binding::Thunk(Arc::new(Thunk {
         expr: Expr::new(ExprKind::Local(LocalId(0)), Span::default()),
         env: Env::default(),
-        memo: Some(ThunkMemo::from_err(false, EvalError::new("boom"))),
+        memo: Some(ThunkMemo::from_err(0, false, EvalError::new("boom"), DeferPurity::Constant)),
     }));
     let env_shadow = Env::default().bind(x_local, poisoned.clone());
     let deferred = ip.pre_defer_poisoned_arg(&use_args[0], &env_shadow, &Ctx::NONE);
@@ -575,8 +596,6 @@ fn paranoid_mode_evaluates_arena_expressions_via_eval_tree() {
 
 #[test]
 fn ho_recursive_classification_and_lambda_effect_cache_invariants() {
-    use std::sync::atomic::Ordering;
-
     let dir = tlx_testkit::TempDir::new("ho_rec_cache");
     let path = dir.write(
         "HoRecCache.tla",
@@ -634,15 +653,15 @@ fn ho_recursive_classification_and_lambda_effect_cache_invariants() {
 
     // `ThunkMemo::effect_free` is non-poisoned and marked proven effect-free;
     // `ThunkMemo::new` is not marked proven effect-free.
-    let ef = ThunkMemo::effect_free();
+    let ef = ThunkMemo::effect_free(0, DeferPurity::Constant);
     assert!(ef.is_proven_effect_free());
     assert_eq!(ef.poisoned_mask(), 0);
-    assert!(!ThunkMemo::new().is_proven_effect_free());
-    assert!(ThunkMemo::from_err(false, EvalError::new("e")).is_proven_effect_free());
-    assert!(ThunkMemo::poisoned_pending(true).is_proven_effect_free());
+    assert!(!ThunkMemo::new(0).is_proven_effect_free());
+    assert!(ThunkMemo::from_err(0, false, EvalError::new("e"), DeferPurity::Constant).is_proven_effect_free());
+    assert!(ThunkMemo::poisoned_pending(0, true, DeferPurity::Constant).is_proven_effect_free());
 
-    // `OpVal::Lambda` effect_cache populates `1` (clean) for pure lambdas and
-    // `2` (effectful) for effectful lambdas on top-level scans.
+    // `OpVal::Lambda` effect_cache populates `Constant` for pure lambdas and
+    // `Impure` for effectful lambdas on top-level scans.
     let extract_lambda = |d: DefId| -> OpVal {
         let DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
         let ExprKind::Apply { args, .. } = &*body.kind else { panic!("Apply") };
@@ -660,14 +679,14 @@ fn ho_recursive_classification_and_lambda_effect_cache_invariants() {
     );
 
     let env_pure = Env::default().bind(op_param, Binding::Op(pure_op.clone()));
-    assert!(!ip.expr_effectful_in(&op_call, &env_pure, &Ctx::NONE));
+    assert_eq!(ip.expr_purity_in(&op_call, &env_pure, &Ctx::NONE), DeferPurity::Constant);
     let OpVal::Lambda(pure_lam) = &pure_op else { panic!("Lambda") };
-    assert_eq!(pure_lam.effect_cache.load(Ordering::Relaxed), 1, "pure lambda must cache 1");
+    assert_eq!(pure_lam.cached_purity(false), Some(DeferPurity::Constant));
 
     let env_eff = Env::default().bind(op_param, Binding::Op(eff_op.clone()));
-    assert!(ip.expr_effectful_in(&op_call, &env_eff, &Ctx::NONE));
+    assert_eq!(ip.expr_purity_in(&op_call, &env_eff, &Ctx::NONE), DeferPurity::Impure);
     let OpVal::Lambda(eff_lam) = &eff_op else { panic!("Lambda") };
-    assert_eq!(eff_lam.effect_cache.load(Ordering::Relaxed), 2, "effectful lambda must cache 2");
+    assert_eq!(eff_lam.cached_purity(false), Some(DeferPurity::Impure));
 }
 
 #[test]
