@@ -15,6 +15,17 @@ class Action:
     order: list = field(default_factory=list)      # the updated variables, in conjunct order
     unchanged_style: str = "UNCHANGED"
     inst_same: bool = False     # the instance's variable unchanged as I!Same
+    # Apply the updates through an action-level function (#471). The tuple is
+    # either ("inline", binders, domain Node, arg Nodes) for `[b \in D |-> ...][a]`
+    # or ("named", name, binders, domain Node, arg Nodes) for a module-level
+    # `Name[b \in D] == ...` (`DefKind::Fn`). The binders are fresh names and the
+    # domain and arguments are closed literals, so shrinking the state variables
+    # never leaves a dangling reference in the wrapper.
+    fn_app: tuple = None
+    fn_app_guard: bool = False  # a counted disjunctive guard is an inline FnApp
+    # Emit the update conjuncts before the guards: a probe whose guard reads a
+    # primed variable must assign it first (TLA+ conjunction order).
+    updates_first: bool = False
 
 
 
@@ -41,6 +52,8 @@ class Spec:
     overrides: list = field(default_factory=list)       # [(name, type, value, alternative)]: cfg name <- nameAlt
     instance: tuple = None                              # (variable, type): I == INSTANCE <name>_lib WITH w <- variable
     variant: str = None                                 # the key of the mode variants (the generated name)
+    defs: list = field(default_factory=list)            # extra module-level definitions (dedicated probe families)
+    init_extra: list = field(default_factory=list)      # extra Init conjuncts (dedicated probe families)
 
     def clone(self):
         s = copy.copy(self)
@@ -52,6 +65,8 @@ class Spec:
             a.ite = (a.ite[0], dict(a.ite[1])) if a.ite else None
         s.invariants, s.aprops, s.fairness = list(self.invariants), list(self.aprops), list(self.fairness)
         s.consts, s.overrides = list(self.consts), list(self.overrides)
+        s.defs = list(self.defs)
+        s.init_extra = list(self.init_extra)
         s.symmetry = list(self.symmetry) if self.symmetry else None
         s.features = dict(self.features)
         return s

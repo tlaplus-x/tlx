@@ -6,7 +6,9 @@ RNG in the same order as before (CODE-14).
 """
 from .constants import FIELDS, INT_MAX, MVS, STRS
 from .exprtypes import BOOL, INT, MV, SCALAR, STR, base, fits
-from .hetero import HETERO_EVERY, HETERO_TYPES, heterogeneous, max_ty
+from .hetero import (HETERO_EVERY, HETERO_TYPES, INFINITE_EVERY, INFINITE_OFFSET,
+                     POISON_EVERY, POISON_OFFSET, heterogeneous, infinite_enum,
+                     max_ty, poisoned_fold)
 from .node import Node, P
 
 
@@ -27,6 +29,10 @@ class Gen:
         self.top_index += 1
         if i % HETERO_EVERY == 0:
             return heterogeneous(self, i // HETERO_EVERY)[0]
+        if i % INFINITE_EVERY == INFINITE_OFFSET:
+            return infinite_enum(self, i // INFINITE_EVERY)[0]
+        if i % POISON_EVERY == POISON_OFFSET:
+            return poisoned_fold(self, i // POISON_EVERY)[0]
         t = self.rand_type(2)
         return self.expr(t, self.rng.randint(2, 5))
 

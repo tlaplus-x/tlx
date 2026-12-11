@@ -54,13 +54,15 @@ def digest(parts):
 
 
 class SeededReceipts(unittest.TestCase):
-    # Captured before extraction, including heterogeneous probes, helper modules,
-    # cfg bytes and feature ordering. Changing these requires a generator change.
+    # Captured for this generator, including heterogeneous and dedicated probe
+    # families, helper modules, cfg bytes and feature ordering. Changing these
+    # requires a generator change; the anchor indices stay on random specs (the
+    # probe families own indices 5, 7 and 9 of every 12).
     def test_seed_render_bytes(self):
         expected = {
-            1: "fa704deed27ca9a14ccf3a14bc2f3fa675c0ca0333bdda9d379c456c95a7b81f",
-            17: "29323a5e45f528dfbb4546b27868f8b9eec692d1dcdc3207ed9a930ddc693b7a",
-            2026: "61f27b95020091d500e1ebf734f7479ee35996c98fed0a57931542cc37e2c559",
+            1: "c8c57799884c124d54a5cddaf462a23e3f37e80f62d315c956e097d086b7dfcc",
+            17: "eef43a16c2e5d689c50a1ace0f8161f8e36275f83c856ec5c090d25dcc38cc5b",
+            2026: "7497976a33fa987d9fa0d3d52de63846abf06a7a3b063cf6b86ab8cc078eadb5",
         }
         for seed, want in expected.items():
             with self.subTest(seed=seed):
@@ -69,9 +71,9 @@ class SeededReceipts(unittest.TestCase):
 
     def test_minimization_candidate_bytes_and_order(self):
         expected = (
-            (6, 3, 43, "93450bebbd9209a3bac03ad1c808523a9d2a901e00da947e8ab22c5301a9d8b9"),
-            (9, 5, 28, "3bb4164d0982189e80f95a3947035290333746b14cddbc502c1e08cf60646b97"),
-            (21, 7, 10, "2fba6537fd39f8fc1db2f207f0d285a29c1f32b9d2a96f7e8fb0ac3438396687"),
+            (6, 3, 37, "ae68cb31076011b0735add39654787c1d2f3096b0bd768f4b3780fc84746cf14"),
+            (9, 6, 40, "9718bbf11b6435a00d1b8be1cf2d7ef55527935288a7091be30dafaf716a8c37"),
+            (21, 10, 46, "9d1c4539029525624a6c0ccd279e87fbb81757c846c6122ce56f6e4262dced41"),
         )
         for seed, index, count, want in expected:
             with self.subTest(seed=seed, index=index):
@@ -86,11 +88,11 @@ class SeededReceipts(unittest.TestCase):
                 self.tries += 1
                 return True
 
-        shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs.SpecGen(21, 7).spec(),
+        shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs.SpecGen(21, 10).spec(),
                           "/nonexistent", fs.time.time() + 60)
         small = shrinker.run()
-        self.assertEqual((shrinker.tries, fs.spec_size(small)), (6, 656))
-        self.assertEqual(digest(fs.render(small)), "6a88073ebaa593577a39f1e9e7c3f355c03ccb8e5b564c0c531d1e268a434b2e")
+        self.assertEqual((shrinker.tries, fs.spec_size(small)), (8, 709))
+        self.assertEqual(digest(fs.render(small)), "f23adc60fd33d762a70d8661e870f8daa9cca721d3aa379cafbfcfa5e5c2170d")
 
 
 class ExecutionFixtures(unittest.TestCase):
@@ -181,14 +183,24 @@ class ExecutionFixtures(unittest.TestCase):
         self.assertFalse(Path(first["argv"][-1]).parent.exists())
 
     def test_tlc_command_deadline_and_state_directory_cleanup(self):
-        def cmd(name, args, *, jvm_extra, state_dir):
+        features_seen = []
+
+        def cmd(name, args, *, features, jvm_extra, state_dir):
             self.assertEqual(name, "S.tla")
             self.assertEqual(args, ["-config", "S.cfg", "-workers", "1", "-tool", "-fp", "0"])
             self.assertEqual(jvm_extra, ["-Xmx1g"])
+            features_seen.append(features)
             return [self.binary, name, *args, "-metadir", state_dir]
 
+        # Action composition needs its JVM feature; the module text decides, so
+        # campaign execution, shrinking and replay reach TLC through one owner.
+        (self.work / "S.tla").write_text("---- MODULE S ----\nA == (x' = 0) \\cdot (x' = 1)\n====\n")
         with patch.object(state_runner, "tlc_cmd", side_effect=cmd):
+            state_runner.run_tlc(str(self.work), "S", timeout=60)
+            self.assertEqual(features_seen[-1], ("action composition",))
+            (self.work / "S.tla").write_text("---- MODULE S ----\nA == x' = 0\n====\n")
             out, code, wall = state_runner.run_tlc(str(self.work), "S", timeout=60)  # success path: generous budget, the gate runs this under heavy load
+            self.assertEqual(features_seen[-1], ())
             self.assertEqual((out, code), (SUCCESS, 0))
             row = self.calls()[-1]
             self.assertEqual(row["argv"][:-1], [self.binary, "S.tla", "-config", "S.cfg", "-workers", "1", "-tool", "-fp", "0", "-metadir"])

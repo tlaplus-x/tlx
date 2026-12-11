@@ -655,6 +655,24 @@ separately so an initial fingerprinting error cannot mask the selected operation
 A program counter bounds these probes to two states without a shape predicate
 that could itself compare incomparable values.
 
+Two further probe families keep their own slots of the index stream, so a bounded
+sweep reaches them without thinning the ordinary flow. Every twelfth case
+(`INFINITE_EVERY`, offset 5) is a set literal holding functions over an infinite
+domain (`Int`, `Nat`, `STRING`), incomparable atoms or `i32::MAX`-scale
+intervals, wrapped in `IsFiniteSet`, membership, `\X {}` and both `\cup` orders (which must
+stay lazily normalized), or in `Cardinality` and `ToString` (which do normalize
+and must fail identically in both engines); whole specs evaluate the probe in
+Next without storing the infinite value. `IsFiniteSet` of a union holding such a
+function is the documented pinned-oracle difference D-38: TLC sizes the function
+and fails while tlx answers `TRUE`, so both campaigns accept exactly that
+error/value pair (an `xfail`) and still fail on any other verdict. Every twelfth case (offset 7) is a 6-8 deep
+`FoldSet`/`FoldLeft`/`FoldRight`/`FoldSeq`
+/`LET RECURSIVE` chain whose innermost step fails, with outer levels that either
+use or ignore the accumulator, so a deferred error is reached through every
+level. Both quotas are index-derived (`CODE-14`): the same seed and index give
+the same probe, and `scripts/tests/test_fuzz_heterogeneous.py` pins the slots and
+every variant.
+
 A small local campaign exercises both generators and all execution modes:
 
 ```sh
@@ -685,6 +703,26 @@ WF/SF fairness and `CHECK_DEADLOCK FALSE`. Expressions come from `fuzz_expr.py`'
 with the state in scope. Every update is guarded by `OkV(v')`, a membership predicate of the
 variable's shape, so every state space is finite; specs whose interpreter run takes longer than a few
 seconds, or whose TLC run times out, are skipped.
+
+Three dedicated templates share the spec index stream: every twelfth spec
+(offset 5) evaluates an infinite-domain `IsFiniteSet` probe in Next (#473) and
+asserts the probe's expected `TRUE` through an invariant; every
+twelfth spec (offset 7) nests failing `ApaFoldSet`/`ApaFoldSeqLeft` chains 6-8
+deep and evaluates them in the reported phase and context: a primed expression
+behind its successor assignments, an `ENABLED` predicate in `Init`, an `A \cdot
+B` right-hand side, or a guard reading a primed variable the action assigns
+first (#467); and every twelfth spec (offset 9) is a 10-40 step linear chain that
+appends bounded chunks so its sequence and record log really reach 100-300
+elements (an invariant fails if they do not), then shrinks through `SubSeq`, while
+the graph stays within 50 distinct states (#474).
+Besides those templates, an action with bounded probability applies its updates
+through an action-level function: an inline constructor (`[b \in D |-> ...][a]`),
+a module-level action function (`ActFn[b \in D] == ...` applied as `ActFn[a]`,
+`DefKind::Fn`), two binders, or tuple destructuring; every third spec applies an
+argument outside the domain or with the wrong tuple arity. A disjunctive guard
+can be wrapped in the same shape, which is the `-tlc` branch-counting path
+(#471). The oracle runs a module that mentions `\cdot` with TLC's action
+composition feature, as `spectest.py` and `tracecheck.py` do.
 
 Every spec runs in seven modes, each compared with TLC by the contract tiers (a differing
 counterexample must pass `tracecheck.py`): `interp` (`-interp` with `TLX_PARANOID=1` witness

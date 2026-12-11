@@ -197,6 +197,40 @@ def heterogeneous_issue(want, got, mode, op, diffs, tlc_out, tlx_out, kinds=()):
     return None
 
 
+# The documented union orders of the infinite-domain `IsFiniteSet` probes (D-38).
+UNION_VARIANTS = tuple(tag.split(":")[1] for tag in fx.UNION_PROBES)
+
+
+def expected_outcome(diffs, got, variant):
+    """The D-38 probes must complete successfully in every tlx tier.
+
+    A tier that reproduces TLC's normalization error has an empty diff against
+    the oracle, so it would otherwise pass: enforce the tagged probe's expected
+    successful graph here instead of relying on the TLC comparison.
+    """
+    if variant in UNION_VARIANTS and got.get("result") != "success":
+        return sorted(set(diffs) | {"result"})
+    return diffs
+
+
+def infinite_issue(want, got, mode, variant, diffs, tlc_out):
+    """Recognize D-38: TLC sizes an infinite-domain function inside a union.
+
+    Only the exact oracle error, a successful tlx verdict and simple result
+    differences qualify; a different tlx verdict (for example a violated probe
+    invariant) or a compiled/interpreter mismatch still surfaces.
+    """
+    if variant not in UNION_VARIANTS:
+        return None
+    if want.get("result") != "error" or fx.ORACLE_SIZE_ERROR not in (tlc_out or ""):
+        return None
+    if got.get("result") != "success":
+        return None
+    if not set(diffs) <= {"result", "distinct", "generated", "depth"}:
+        return None
+    return "tlc-union-size-defect"
+
+
 
 def brief(r):
     return {k: r.get(k) for k in SHOW if r.get(k) is not None}

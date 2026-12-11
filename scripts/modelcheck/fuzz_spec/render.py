@@ -26,17 +26,48 @@ def render_updates(s, a, updates):
 
 
 
-def render_action(s, a):
-    head = f"{a.name}({a.param[0]})" if a.param else a.name
-    conj = [f"({g.render()})" for g in a.guards]
+def action_updates(s, a, apply_fn=True):
+    """The update conjuncts of action `a`, in order (assignments, IF branches,
+    the inner exists, and the inline/named function application). With
+    `apply_fn=False` the raw update body is returned: the definition of a named
+    action function must not apply itself."""
     body = render_updates(s, a, a.updates)
     if a.ite:
         alt = render_updates(s, a, a.ite[1])
         body = [f"IF {a.ite[0].render()} THEN ({' /\\ '.join(body) or 'TRUE'}) ELSE ({' /\\ '.join(alt) or 'TRUE'})"]
+    if a.fn_app and apply_fn:
+        # The updates run inside an action-level function applied at once (#471).
+        kind, *rest = a.fn_app
+        if kind == "inline":
+            binders, domain, args = rest
+            body = [f"([{binders} \\in {domain.render()} |-> {' /\\ '.join(body) or 'TRUE'}])[{', '.join(x.render() for x in args)}]"]
+        else:
+            name, _, _, args = rest
+            body = [f"{name}[{', '.join(x.render() for x in args)}]"]
     if a.inner and body:
         q, _, qs = a.inner
         body = [f"\\E {q} \\in {qs.render()} : ({' /\\ '.join(f'({b})' for b in body)})"]
-    conj += [f"({b})" if not b.startswith("(") else b for b in body]
+    return body
+
+
+def fn_def(s, a):
+    """The module-level action function of a named application (`DefKind::Fn`)."""
+    _, name, binders, domain, _ = a.fn_app
+    body = ' /\\ '.join(action_updates(s, a, apply_fn=False))
+    return f"{name}[{binders} \\in {domain.render()}] == {body or 'TRUE'}"
+
+
+def render_action(s, a):
+    head = f"{a.name}({a.param[0]})" if a.param else a.name
+    guards = [f"({g.render()})" for g in a.guards]
+    if a.fn_app and a.fn_app[0] == "named":
+        # The definition carries the updates (and its own inner exists); the
+        # action only applies it.
+        _, name, _, _, args = a.fn_app
+        body = [f"({name}[{', '.join(x.render() for x in args)}])"]
+    else:
+        body = [b if b.startswith("(") else f"({b})" for b in action_updates(s, a)]
+    conj = body + guards if a.updates_first else guards + body
     rest = [v for v, _ in s.vars if v not in a.order]
     if a.inst_same and s.instance and s.instance[0] in rest:
         rest.remove(s.instance[0])
@@ -65,7 +96,7 @@ def render(s):
     vs = [v for v, _ in s.vars]
     lines = [f"---- MODULE {s.name} ----", f"EXTENDS {fx.EXTENDS}", "CONSTANTS " + ", ".join(fx.MVS + [c for c, _, _ in s.consts]),
              f"VARIABLES {', '.join(vs)}", f"vars == <<{', '.join(vs)}>>",
-             "Pool == <<" + ", ".join(json.dumps(x) for x in s.pool) + ">>", fx.FIELDS_LINE.rstrip("\n"), RECURSIVE_DEFS]
+             "Pool == <<" + ", ".join(json.dumps(x) for x in s.pool) + ">>", fx.FIELDS_LINE.rstrip("\n"), RECURSIVE_DEFS, *s.defs]
     for o, _, a, b in s.overrides:
         lines += [f"{o} == {a}", f"{o}Alt == {b}"]
     if s.instance:
@@ -73,8 +104,13 @@ def render(s):
     for v, t in s.vars:
         lines.append(f"{ok_name(v)}(x) == {ok_pred(t, 'x')}")
     lines.append("TypeOK == " + " /\\ ".join(f"{ok_name(v)}({v})" for v in vs))
+    # A function definition with a bound argument cannot reference an operator
+    # defined later, so named action functions come after every module-level
+    # definition they use (shape predicates, overrides, instance, probe defs).
+    lines += [fn_def(s, a) for a in s.actions if a.fn_app and a.fn_app[0] == "named"]
     lines.append("Init ==\n" + "\n".join(
-        f"    /\\ {v} {'=' if s.init[v][0] == 'eq' else '\\in'} {s.init[v][1].render()}" for v in vs))
+        [f"    /\\ {v} {'=' if s.init[v][0] == 'eq' else '\\in'} {s.init[v][1].render()}" for v in vs]
+        + [f"    /\\ {n.render()}" for n in s.init_extra]))
     for a in s.actions:
         lines.append(render_action(s, a).rstrip("\n"))
     lines.append("Next ==\n" + "\n".join(f"    \\/ {action_call(a)}" for a in s.actions))
@@ -154,6 +190,11 @@ def features(s):
     f = [f"vars={'/'.join(t[0] for _, t in s.vars)}", f"actions={len(s.actions)}"]
     if s.features.get("heterogeneous"):
         f.append("heterogeneous=" + s.features["heterogeneous"])
+    for probe in ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain"):
+        if s.features.get(probe):
+            f.append(probe + "=" + s.features[probe])
+    if any(a.fn_app or a.fn_app_guard for a in s.actions):
+        f.append("action_fn_app")
     if any(a.param for a in s.actions):
         f.append("param")
     if any(a.param and a.param[2].free for a in s.actions):
