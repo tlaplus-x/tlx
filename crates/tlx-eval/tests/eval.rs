@@ -1493,3 +1493,562 @@ fn enabled_state_level_defer_fast_and_sound() {
         }
     });
 }
+
+/// `#467` (`tlx-004`) primed, shifted (`Init` `ENABLED`, `Compose` RHS), and
+/// fixed-frame `Prime`/`Unchanged` nested failing folds must complete linearly
+/// (`O(M * N)`, `< 500 ms`) across `ApaFoldSet`, `ApaFoldSeqLeft`, and user
+/// `RECURSIVE` / 3-binder folds, in both strict and `KeepLazy` (`FoldInFunction`)
+/// shapes.
+#[test]
+fn primed_shifted_and_action_nested_failing_folds_stay_linear() {
+    tlx_base::stack::run_on_big_stack(tlx_base::stack::EVAL_STACK_SIZE, || {
+        use std::time::{Duration, Instant};
+
+        let mut spec = String::from(
+            r#"EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLES x, y
+
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN ApaFoldSet(Op, Op(v, w), T)
+
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), v, s) ==
+    IF s = <<>> THEN v
+    ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))
+
+UserRecFold3(Op(_, _, _), base, S) ==
+    LET RECURSIVE Loop(_, _)
+        Loop(acc, rem) ==
+            IF rem = {} THEN acc
+            ELSE LET w == CHOOSE e \in rem : TRUE
+                 IN Loop(Op(acc, w, 1), rem \ {w})
+    IN Loop(base, S)
+
+\* 12-deep nested failing folds across ApaFoldSet, ApaFoldSeqLeft, and
+\* 3-argument user RECURSIVE fold (both strict and KeepLazy function-valued).
+P0(a, b) == IF x >= 0 THEN 1 \div 0 ELSE a
+"#,
+        );
+        for k in 1..=12 {
+            let call = match k % 3 {
+                0 => format!("ApaFoldSet(P{}, 0, 1..3)", k - 1),
+                1 => format!("ApaFoldSeqLeft(P{}, 0, <<1, 2, 3>>)", k - 1),
+                _ => format!("UserRecFold3(LAMBDA acc, e, c : P{}(acc, e + c), 0, 1..3)", k - 1),
+            };
+            spec.push_str(&format!("P{k}(a, b) == IF {call} = 0 THEN a ELSE a\n"));
+        }
+        spec.push_str(
+            r#"NestedFail == ApaFoldSet(P12, 0, 1..3)
+NestedFailLazy == ([i \in {1, 2} |-> IF i = 1 THEN ApaFoldSet(P12, 0, 1..3) ELSE <<>>[1]])[1]
+
+\* Primed `(NestedFold)'`, Init `ENABLED`, and `A \cdot B` Compose RHS:
+PrimedFail == (NestedFail)'
+PrimedFailLazy == (NestedFailLazy)'
+InitEnabledFail == ENABLED (x' = 1 /\ NestedFail = 0)
+InitEnabledFailLazy == ENABLED (x' = 1 /\ NestedFailLazy = 0)
+ComposeRhsFail == (x' = 1 /\ y' = 0) \cdot (NestedFail = 0 /\ x' = 2)
+
+\* Unprimed Next fold body reading `x'` and `UNCHANGED y` directly:
+Q0(a, b) == IF x' = 1 /\ UNCHANGED y THEN <<>>[1] ELSE a
+"#,
+        );
+        for k in 1..=12 {
+            let call =
+                if k % 2 == 0 { format!("ApaFoldSet(Q{}, 0, 1..3)", k - 1) } else { format!("ApaFoldSeqLeft(Q{}, 0, <<1, 2, 3>>)", k - 1) };
+            spec.push_str(&format!("Q{k}(a, b) == IF x' = 1 /\\ UNCHANGED y /\\ {call} = 0 THEN a ELSE a\n"));
+        }
+        spec.push_str("ActionPrimeFoldFail == ApaFoldSet(Q12, 0, 1..3)\n");
+        // Recovering variant under Prime/Unchanged: step 3 ignores poisoned `acc`
+        // so the fold succeeds linearly while still reading `x'` and `UNCHANGED y`.
+        spec.push_str(
+            "ActionPrimeRecover == ApaFoldSet(LAMBDA acc, k : IF k = 3 THEN (IF UNCHANGED y THEN x' + 10 ELSE 0) ELSE acc + (1 \\div 0), 0, 1..3)\n",
+        );
+
+        let (_dir, path) = write_spec("PrimedShiftedFolds", &spec);
+        let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing {n}"),
+        };
+        let defs = [
+            ("PrimedFail", def(&mut prog, "PrimedFail"), "\\div"),
+            ("PrimedFailLazy", def(&mut prog, "PrimedFailLazy"), "\\div"),
+            ("InitEnabledFail", def(&mut prog, "InitEnabledFail"), "\\div"),
+            ("InitEnabledFailLazy", def(&mut prog, "InitEnabledFailLazy"), "\\div"),
+            ("ComposeRhsFail", def(&mut prog, "ComposeRhsFail"), "\\div"),
+            ("ActionPrimeFoldFail", def(&mut prog, "ActionPrimeFoldFail"), "out of bounds"),
+        ];
+        let recover_d = def(&mut prog, "ActionPrimeRecover");
+        let ip = Interp::new(prog, Default::default()).unwrap();
+
+        let s0 = [tlx_value::Value::Int(0), tlx_value::Value::Int(7)];
+        let s1 = [Some(tlx_value::Value::Int(1)), Some(tlx_value::Value::Int(7))];
+        let init_s1 = [Some(tlx_value::Value::Int(0)), Some(tlx_value::Value::Int(7))];
+
+        for (name, d, expected_substr) in defs {
+            let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+            let cx = if name.starts_with("InitEnabled") { Ctx::init(&init_s1) } else { Ctx::action(&s0, &s1, 0) };
+            let start = Instant::now();
+            let err = ip.eval(body, &Env::default(), &cx).expect_err(&format!("{name} must fail")).to_string();
+            let elapsed = start.elapsed();
+            assert!(err.to_lowercase().contains(expected_substr), "{name}: unexpected error `{err}`");
+            assert!(elapsed < Duration::from_millis(500), "{name} took {elapsed:?} (limit 500ms)");
+        }
+
+        let tlx_sema::hir::DefKind::Op(rec_body) = &ip.prog.defs[recover_d.idx()].kind else { panic!("Op") };
+        let start = Instant::now();
+        let val = ip.eval(rec_body, &Env::default(), &Ctx::action(&s0, &s1, 0)).unwrap();
+        assert_eq!(val, tlx_value::Value::Int(11));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    });
+}
+
+/// Soundness / anti-aliasing frame-isolation regressions (`[P0]`):
+/// 1. Nested `ENABLED` under `(Op(a))'` must never cache branch 1's `x' = 1`
+///    into branch 2 (`x' = 2`).
+/// 2. `A \cdot B` (`Compose`) across multiple intermediate `mid` states must
+///    never alias an outer `shifted = true` thunk across `mid_1` and `mid_2`.
+/// 3. Action operator thunk reading `x'` across `Enumerator` `s1` backtracking
+///    (`x' \in {0, 1}`) must never let `x' = 0` poison `x' = 1`.
+/// 4. Escaped `Snap` (`LambdaFcn`) evaluated on another thread must never
+///    collide with the target thread's `state_frame_id` counter.
+#[test]
+fn state_frame_id_prevents_aliasing_across_enabled_compose_backtrack_and_threads() {
+    let spec = r#"EXTENDS Naturals
+VARIABLE x
+
+\* 1. Nested ENABLED under `(Op(a))'`:
+\*    In Init, `x = 0` is already assigned so outer `ENABLED` runs with
+\*    `shifted = true`. Inside it, `(OuterPrimed(x))'` binds `a = x` under
+\*    `(primed = true, shifted = true)` and runs an inner `ENABLED` whose
+\*    primed test `(a = 2)'` ALSO has `(primed = true, shifted = true)` while
+\*    mutating/backtracking `x'` across `{1, 2}`.
+OuterPrimed(a) == ENABLED (x' \in {1, 2} /\ (a = 2)')
+NestedEnabledPrimed == ENABLED (x' = 0 /\ (OuterPrimed(x))')
+
+\* Variant where outer thunk is eagerly forced to a deferred error on `x = 0`
+\* before entering inner `ENABLED` where `x' = 2` succeeds:
+OuterPrimedDiv(a) == ENABLED (x' \in {0, 2} /\ (x' > 0 /\ (a = 1)'))
+NestedEnabledPrimedDiv == ENABLED (x' = 0 /\ (OuterPrimedDiv(2 \div x))')
+
+\* 2. `A \cdot B` (Compose) across multiple intermediate `mid` states:
+\*    An outer `shifted = true` thunk reading `x` (entered via Init `ENABLED`
+\*    or an outer `\cdot`) is evaluated inside `B` across `mid_1` (`x = 1`,
+\*    fails) and `mid_2` (`x = 2`, succeeds).
+CheckMid(a) == (x' \in {1, 2}) \cdot (a = 2 /\ x' = 3)
+ComposeShiftedNoAlias == ENABLED CheckMid(x)
+ComposeOuterShifted == (x' = 0) \cdot CheckMid(x)
+
+CheckMidDiv(a) == (x' \in {1, 2}) \cdot (x > 1 /\ a = 1 /\ x' = 3)
+ComposeShiftedDivNoPoison == ENABLED CheckMidDiv(1 \div (x - 1))
+
+\* 3. Action operator thunk reading `x'` across Enumerator `s1` backtracking:
+\*    `GuardDiv(e)` receives `e = 1 \div x'`, which errors before `x'` is
+\*    assigned (or when `x' = 0`) and succeeds when `x' = 1`.
+GuardDiv(e) == ENABLED (x' \in {0, 1} /\ x' > 0 /\ e = 1)
+BacktrackNoPoison == GuardDiv(1 \div x')
+
+\* Direct Enumerator action backtracking with `Op(e)` in `Next`:
+NextGuard(e) == x' \in {0, 1} /\ (x' > 0 /\ e = 1)
+NextBacktrack == NextGuard(1 \div x')
+
+\* 4. Populated `ThunkMemo` anti-aliasing tests (forcing `ThunkMemo` to cache
+\*    `Ok(0)` or `Err(\div 0)` in an outer frame before reading the same thunk
+\*    inside inner `ENABLED`, `Compose`, and `s1` backtracking):
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN ApaFoldSet(Op, Op(v, w), S \ {w})
+
+\* Evil Case A: `(... = TRUE)'` forces `ApaFoldSet` through `Interp::eval`
+\* under `(primed = true, shifted = true)`: Step 1 binds `acc` with a
+\* frame-stamped `ThunkMemo::effect_free`, Step 2 forces `acc = 0` (populating
+\* `Ok(0)` in `acc.memo`), then inner `ENABLED` reads `(acc = 2)'` under the
+\* same `(primed = true, shifted = true)` flags while mutating `x'` across `{1, 2}`.
+PopulatedPrimedEnabled ==
+    ENABLED (x' = 0 /\ (ApaFoldSet(
+        LAMBDA acc, k : IF k = 1 THEN x ELSE (acc = 0 /\ ENABLED (x' \in {1, 2} /\ (acc = 2)')),
+        0, 1..2) = TRUE)')
+
+\* Evil Case B: `ApaFoldSet(...) = TRUE` runs through `Interp::eval` in outer
+\* `shifted = true`: Step 1 binds `acc` with a frame-stamped `ThunkMemo`, Step 2
+\* forces `acc = 0` (populating `Ok(0)`), then `Compose` iterates `mid_1`
+\* (`x = 1`) and `mid_2` (`x = 2`) under `shifted = true`.
+PopulatedComposeShifted ==
+    ENABLED (x' = 3 /\ (ApaFoldSet(
+        LAMBDA acc, k : IF k = 1 THEN x ELSE (acc = 0 /\ ENABLED ((x' \in {1, 2}) \cdot (acc = 2 /\ x' = 3))),
+        0, 1..2) = TRUE))
+
+\* Evil Case C: `e = 1 \div x'` eagerly fails at `x' = 0` and populates
+\* `ThunkMemo::from_err` with `FrameAction`, then inner `ENABLED` backtracks
+\* `x' \in {0, 1}` and succeeds at `x' = 1` without being poisoned.
+GuardFold(e) == ApaFoldSet(LAMBDA acc, k : ENABLED (x' \in {0, 1} /\ x' > 0 /\ acc = 1), e, {1})
+PopulatedBacktrackErr == GuardFold(1 \div x')
+
+\* 5. Escaped LazyFcn snapshot capturing `x` and evaluating `x'` on another thread:
+MakeSnap(a) == [i \in Nat |-> ENABLED (x' \in {1, 2} /\ (a = 2)')]
+EscapedSnap == MakeSnap(x)
+"#;
+
+    let (_dir, path) = write_spec("FrameIsolation", spec);
+    let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {n}"),
+    };
+    let check_defs = [
+        ("NestedEnabledPrimed", def(&mut prog, "NestedEnabledPrimed")),
+        ("NestedEnabledPrimedDiv", def(&mut prog, "NestedEnabledPrimedDiv")),
+        ("ComposeShiftedNoAlias", def(&mut prog, "ComposeShiftedNoAlias")),
+        ("ComposeOuterShifted", def(&mut prog, "ComposeOuterShifted")),
+        ("ComposeShiftedDivNoPoison", def(&mut prog, "ComposeShiftedDivNoPoison")),
+        ("BacktrackNoPoison", def(&mut prog, "BacktrackNoPoison")),
+        ("PopulatedPrimedEnabled", def(&mut prog, "PopulatedPrimedEnabled")),
+        ("PopulatedComposeShifted", def(&mut prog, "PopulatedComposeShifted")),
+        ("PopulatedBacktrackErr", def(&mut prog, "PopulatedBacktrackErr")),
+    ];
+    let next_bt = def(&mut prog, "NextBacktrack");
+    let escaped_d = def(&mut prog, "EscapedSnap");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    let init_s1 = [Some(tlx_value::Value::Int(0))];
+    let s0 = [tlx_value::Value::Int(0)];
+    let s1 = [Some(tlx_value::Value::Int(3))];
+    let s1_zero = [Some(tlx_value::Value::Int(0))];
+
+    for (name, d) in check_defs {
+        let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+        let cx = match name {
+            "BacktrackNoPoison" | "ComposeOuterShifted" => Ctx::action(&s0, &s1, 0),
+            "PopulatedBacktrackErr" => Ctx::action(&s0, &s1_zero, 0),
+            _ => Ctx::init(&init_s1),
+        };
+        let val = ip.eval(body, &Env::default(), &cx).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(val, tlx_value::Value::Bool(true), "{name} must return TRUE without frame aliasing");
+    }
+
+    // Verify `NextBacktrack` through real `Interp::successors` enumeration.
+    let tlx_sema::hir::DefKind::Op(next_body) = &ip.prog.defs[next_bt.idx()].kind else { panic!("Op") };
+    let action = tlx_eval::enumerate::Action {
+        name: "NextBacktrack".into(),
+        expr: next_body.clone(),
+        env: Env::default(),
+        def: Some(next_bt),
+        at: None,
+    };
+    let mut succs = Vec::new();
+    ip.successors(&s0, 0, &action, &mut |st| {
+        succs.push(st[0].clone().unwrap());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(succs, vec![tlx_value::Value::Int(1)]);
+
+    // Cross-thread `Snap` isolation: create `EscapedSnap` on a fresh thread
+    // (whose frame counter starts from its own block) and apply it on another
+    // fresh thread.
+    let tlx_sema::hir::DefKind::Op(esc_body) = &ip.prog.defs[escaped_d.idx()].kind else { panic!("Op") };
+    let esc_body = esc_body.clone();
+    let ip_a = ip.clone();
+    let fcn = std::thread::spawn(move || {
+        let s0 = [tlx_value::Value::Int(0)];
+        ip_a.eval(&esc_body, &Env::default(), &Ctx::state(&s0, 0)).unwrap()
+    })
+    .join()
+    .unwrap();
+    let applied = std::thread::spawn(move || tlx_value::ops::apply(&fcn, &tlx_value::Value::Int(1)).unwrap()).join().unwrap();
+    assert_eq!(applied, tlx_value::Value::Bool(true));
+}
+
+/// 20-deep nested 0-ary `LET`, state-level (`StateMemo`), and constant-level
+/// (`const_cache` + `const_lazy_cache`) partial function chains evaluated under
+/// `KeepLazy` must stay `O(D)` (`< 100 ms`), never `O(2^D)`.
+#[test]
+fn keep_lazy_deep_partial_def_chains_stay_linear() {
+    use std::time::{Duration, Instant};
+
+    let mut spec = String::from("EXTENDS Naturals\nVARIABLE x\n");
+
+    // 1. 20-deep nested 0-ary LET definitions (non-constant, reading `x`):
+    spec.push_str("LetChain ==\n  LET f1 == [i \\in {1, 2} |-> IF i = 1 THEN x + 42 ELSE 1 \\div 0]\n");
+    for k in 2..=20 {
+        spec.push_str(&format!("      f{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN f{}[1] ELSE 1 \\div 0]\n", k - 1));
+    }
+    spec.push_str("  IN f20[1]\n");
+
+    // 2. 20-deep nested 0-ary state-level (`def_state_cacheable`) definitions:
+    spec.push_str("S1 == [i \\in {1, 2} |-> IF i = 1 THEN x + 42 ELSE 1 \\div 0]\n");
+    for k in 2..=20 {
+        spec.push_str(&format!("S{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN S{}[1] ELSE 1 \\div 0]\n", k - 1));
+    }
+    spec.push_str("StateChain == S20[1]\n");
+
+    // 3. 20-deep nested 0-ary constant (`def_const`) definitions (both
+    //    succeeding at `[1]` and failing at `[1]`):
+    spec.push_str("C1 == [i \\in {1, 2} |-> IF i = 1 THEN 42 ELSE 1 \\div 0]\n");
+    for k in 2..=20 {
+        spec.push_str(&format!("C{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN C{}[1] ELSE 1 \\div 0]\n", k - 1));
+    }
+    spec.push_str("ConstChainOk == C20[1]\n");
+
+    spec.push_str("E1 == [i \\in {1, 2} |-> IF i = 1 THEN 1 \\div 0 ELSE 1 \\div 0]\n");
+    for k in 2..=20 {
+        spec.push_str(&format!("E{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN E{}[1] ELSE 1 \\div 0]\n", k - 1));
+    }
+    spec.push_str("ConstChainErr == E20[1]\n");
+
+    let (_dir, path) = write_spec("KeepLazyChains", &spec);
+    let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {n}"),
+    };
+    let let_d = def(&mut prog, "LetChain");
+    let state_d = def(&mut prog, "StateChain");
+    let const_ok_d = def(&mut prog, "ConstChainOk");
+    let const_err_d = def(&mut prog, "ConstChainErr");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    let s0 = [tlx_value::Value::Int(0)];
+    let cache = tlx_eval::eval::DefCache::default();
+    let cx = Ctx::state(&s0, 0).with_cache(&cache);
+
+    for (name, d) in [("LetChain", let_d), ("StateChain", state_d), ("ConstChainOk", const_ok_d)] {
+        let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+        let start = Instant::now();
+        let val = ip.eval(body, &Env::default(), &cx).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let elapsed = start.elapsed();
+        assert_eq!(val, tlx_value::Value::Int(42), "{name}");
+        assert!(elapsed < Duration::from_millis(100), "{name} took {elapsed:?} (limit 100ms)");
+    }
+
+    let tlx_sema::hir::DefKind::Op(err_body) = &ip.prog.defs[const_err_d.idx()].kind else { panic!("Op") };
+    let start = Instant::now();
+    let err = ip.eval(err_body, &Env::default(), &cx).expect_err("ConstChainErr must fail").to_string();
+    let elapsed = start.elapsed();
+    assert!(err.contains("\\div"), "ConstChainErr: {err}");
+    assert!(elapsed < Duration::from_millis(100), "ConstChainErr took {elapsed:?} (limit 100ms)");
+}
+
+/// Shared-dependency `KeepLazy` diamonds (`Fprev[1] + Fprev[1]`) across
+/// state-level definitions, `LET` definitions, and constant definitions — for
+/// both strict-safe tuples (`<<...>>`) and partial functions — must share their
+/// cached `KeepLazy` results in O(D) (`< 100 ms`) without leaking `KeepLazy`
+/// results into strict reads.
+#[test]
+fn keep_lazy_shared_dependency_diamonds_stay_linear() {
+    use std::time::{Duration, Instant};
+
+    let mut spec = String::from("EXTENDS Naturals, FiniteSets\nVARIABLE x\n");
+
+    // 1. 20-deep state-level tuple diamond: F0 == <<x>>, Fk == <<F_{k-1}[1] + F_{k-1}[1]>>
+    spec.push_str("F0 == <<x>>\n");
+    for k in 1..=20 {
+        spec.push_str(&format!("F{k} == <<F{}[1] + F{}[1]>>\n", k - 1, k - 1));
+    }
+    spec.push_str("StateTupleDiamond == F20[1]\n");
+
+    // 2. 20-deep LET tuple diamond:
+    spec.push_str("LetTupleDiamond ==\n  LET g0 == <<x>>\n");
+    for k in 1..=20 {
+        spec.push_str(&format!("      g{k} == <<g{}[1] + g{}[1]>>\n", k - 1, k - 1));
+    }
+    spec.push_str("  IN g20[1]\n");
+
+    // 3. State-level partial-function shared read (`P0[1] + P0[1]` shares one
+    //    `LambdaFcn` memo in `StateMemo::lazy_defs` without re-evaluating `P0`):
+    spec.push_str(
+        "P0 == [i \\in {1, 2} |-> IF i = 1 THEN x + 10 ELSE 1 \\div 0]\n\
+         StatePartialShared == P0[1] + P0[1]\n",
+    );
+
+    // 4. 20-deep LET partial-function diamond:
+    spec.push_str("LetPartialDiamond ==\n  LET q0 == [i \\in {1, 2} |-> IF i = 1 THEN x ELSE 1 \\div 0]\n");
+    for k in 1..=20 {
+        spec.push_str(&format!("      q{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN q{}[1] + q{}[1] ELSE 1 \\div 0]\n", k - 1, k - 1));
+    }
+    spec.push_str("  IN q20[1]\n");
+
+    // 5. 20-deep constant partial-function diamond:
+    spec.push_str("C0 == [i \\in {1, 2} |-> IF i = 1 THEN 1 ELSE 1 \\div 0]\n");
+    for k in 1..=20 {
+        spec.push_str(&format!("C{k} == [i \\in {{1, 2}} |-> IF i = 1 THEN C{}[1] + C{}[1] ELSE 1 \\div 0]\n", k - 1, k - 1));
+    }
+    spec.push_str("ConstPartialDiamond == C20[1]\n");
+
+    // 6. Strict vs KeepLazy isolation on `StateMemo` and `LetSlot`:
+    //    evaluating under KeepLazy must NOT poison a subsequent strict read.
+    spec.push_str(
+        "KeepLazyOnly == IF IsFiniteSet({[i \\in {1, 2} |-> IF i = 1 THEN 1 ELSE 1 \\div 0]}) THEN <<x>> ELSE <<0>>\n\
+         KeepLazyOnlyApp == KeepLazyOnly[1]\n\
+         LetIsolation ==\n\
+           LET h == IF IsFiniteSet({[i \\in {1, 2} |-> IF i = 1 THEN 1 ELSE 1 \\div 0]}) THEN <<x>> ELSE <<0>>\n\
+           IN IF h[1] = 1 THEN h ELSE <<0>>\n",
+    );
+
+    let (_dir, path) = write_spec("KeepLazyDiamonds", &spec);
+    let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {n}"),
+    };
+    let diamonds = [
+        ("StateTupleDiamond", def(&mut prog, "StateTupleDiamond"), 1 << 20),
+        ("LetTupleDiamond", def(&mut prog, "LetTupleDiamond"), 1 << 20),
+        ("StatePartialShared", def(&mut prog, "StatePartialShared"), 22),
+        ("LetPartialDiamond", def(&mut prog, "LetPartialDiamond"), 1 << 20),
+        ("ConstPartialDiamond", def(&mut prog, "ConstPartialDiamond"), 1 << 20),
+    ];
+    let keep_lazy_only_app = def(&mut prog, "KeepLazyOnlyApp");
+    let keep_lazy_only = def(&mut prog, "KeepLazyOnly");
+    let let_isolation = def(&mut prog, "LetIsolation");
+    let ip = Interp::new(prog, Default::default()).unwrap();
+
+    let s0 = [tlx_value::Value::Int(1)];
+    let cache = tlx_eval::eval::DefCache::default();
+    let cx = Ctx::state(&s0, 0).with_cache(&cache);
+
+    for (name, d, expected) in diamonds {
+        let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+        let start = Instant::now();
+        let val = ip.eval(body, &Env::default(), &cx).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let elapsed = start.elapsed();
+        assert_eq!(val, tlx_value::Value::Int(expected), "{name}");
+        assert!(elapsed < Duration::from_millis(100), "{name} took {elapsed:?} (limit 100ms)");
+    }
+
+    // KeepLazy read succeeds via `StateMemo::lazy_defs`, while a subsequent
+    // strict read of `KeepLazyOnly` in the same `DefCache` still fails.
+    let tlx_sema::hir::DefKind::Op(app_body) = &ip.prog.defs[keep_lazy_only_app.idx()].kind else { panic!("Op") };
+    assert_eq!(ip.eval(app_body, &Env::default(), &cx).unwrap(), tlx_value::Value::Int(1));
+    let tlx_sema::hir::DefKind::Op(strict_body) = &ip.prog.defs[keep_lazy_only.idx()].kind else { panic!("Op") };
+    let err = ip.eval(strict_body, &Env::default(), &cx).expect_err("strict KeepLazyOnly must still fail").to_string();
+    assert!(err.contains("\\div"), "unexpected strict error: {err}");
+
+    let tlx_sema::hir::DefKind::Op(let_iso_body) = &ip.prog.defs[let_isolation.idx()].kind else { panic!("Op") };
+    let err = ip.eval(let_iso_body, &Env::default(), &cx).expect_err("strict LetIsolation read must fail").to_string();
+    assert!(err.contains("\\div"), "unexpected LetIsolation error: {err}");
+}
+
+/// Caching partial constant functions in `const_lazy_cache` (direct, aliased,
+/// curried, capturing an infinite-domain function, or state-level `StateMemo`)
+/// must never create an `Arc<Interp>` ownership cycle: dropping the last
+/// external `Arc<Interp>` must expire `Weak<Interp>` immediately.
+#[test]
+fn const_lazy_cache_does_not_retain_interpreter() {
+    use std::sync::Arc;
+
+    let spec = r#"EXTENDS Integers
+VARIABLE x
+
+C == [i \in {1, 2} |-> IF i = 1 THEN 42 ELSE 1 \div 0]
+CAlias == C
+Curried == [i \in {1, 2} |-> [j \in {1, 2} |-> IF i = 1 /\ j = 1 THEN 9 ELSE 1 \div 0]]
+StatePartial == [i \in {1, 2} |-> IF i = 1 THEN x + 1 ELSE 1 \div 0]
+
+RunC == C[1] + C[1]
+RunAlias == CAlias[1]
+RunCurried == Curried[1][1]
+RunState == StatePartial[1] + StatePartial[1]
+"#;
+    let (_dir, path) = write_spec("ConstLazyTeardown", spec);
+    let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+        Some(RootSymbol::Def(d)) => d,
+        _ => panic!("missing {n}"),
+    };
+    let cases = [
+        ("RunC", def(&mut prog, "RunC"), 84),
+        ("RunAlias", def(&mut prog, "RunAlias"), 42),
+        ("RunCurried", def(&mut prog, "RunCurried"), 9),
+        ("RunState", def(&mut prog, "RunState"), 22),
+    ];
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let weak = Arc::downgrade(&ip);
+    {
+        let s0 = [tlx_value::Value::Int(10)];
+        let cache = tlx_eval::eval::DefCache::default();
+        let cx = Ctx::state(&s0, 0).with_cache(&cache);
+        for (name, d, expected) in cases {
+            let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+            let v = ip.eval(body, &Env::default(), &cx).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(v, tlx_value::Value::Int(expected), "{name}");
+        }
+    }
+    drop(ip);
+    assert_eq!(weak.strong_count(), 0, "const_lazy_cache must not retain strong Arc<Interp> handles");
+    assert!(weak.upgrade().is_none(), "Weak<Interp> must expire immediately on drop");
+
+    // Also verify a partial constant capturing an infinite-domain function
+    // (`ConstLazyEntry::Uncacheable`) does not leak through `const_lazy_cache`
+    // or `code.rs`'s `Node::Hoist` in either normal or paranoid mode.
+    let inf_spec = r#"EXTENDS Integers
+Helper(g) == [i \in {1, 2} |-> IF i = 1 THEN g[1] ELSE 1 \div 0]
+WithInf == Helper([j \in Int |-> j + 5])
+RunWithInf == WithInf[1]
+"#;
+    let (_dir2, path2) = write_spec("ConstLazyTeardownInf", inf_spec);
+    for paranoid in [false, true] {
+        let mut prog2 = Program::load(&path2, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let run_inf = def(&mut prog2, "RunWithInf");
+        let mut ip2 = Interp::new(prog2, Default::default()).unwrap();
+        Arc::get_mut(&mut ip2).expect("unique").set_paranoid(paranoid);
+        let weak2 = Arc::downgrade(&ip2);
+        {
+            let tlx_sema::hir::DefKind::Op(body) = &ip2.prog.defs[run_inf.idx()].kind else { panic!("Op") };
+            assert_eq!(ip2.eval(body, &Env::default(), &Ctx::NONE).unwrap(), tlx_value::Value::Int(6));
+        }
+        drop(ip2);
+        assert_eq!(weak2.strong_count(), 0, "WithInf (paranoid={paranoid}) must not retain Arc<Interp>");
+        assert!(weak2.upgrade().is_none(), "Weak<Interp> (WithInf, paranoid={paranoid}) must expire immediately on drop");
+    }
+}
+
+/// Regression for ABA address reuse in `const_lazy_cache` (`CODE-11`):
+/// evaluating a cycle-free partial constant `F` (which installs its template
+/// in `const_lazy_cache`) and then an uncacheable partial constant `G`
+/// capturing an infinite-domain function `Inf` must never alias `F`'s template
+/// onto `G` even when the allocator reuses `F`'s freed `LambdaFcn` address.
+#[test]
+fn const_lazy_cache_does_not_alias_distinct_partial_constants_on_address_reuse() {
+    let spec = r#"EXTENDS Integers
+Inf == [k \in Int |-> k + 20]
+Helper(g) == [i \in {1, 2} |-> IF i = 1 THEN g[1] ELSE 1 \div 0]
+G == Helper(Inf)
+F == [i \in {1, 2} |-> IF i = 1 THEN 7 ELSE 1 \div 0]
+ReadF == F[1]
+ReadG == G[1]
+"#;
+    let (_dir, path) = write_spec("ConstLazyNoAlias", spec);
+    for paranoid in [false, true] {
+        for _ in 0..16 {
+            let mut prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+            let def = |p: &mut Program, n: &str| match p.lookup_root(n) {
+                Some(RootSymbol::Def(d)) => d,
+                _ => panic!("missing {n}"),
+            };
+            let g_d = def(&mut prog, "G");
+            let read_f_d = def(&mut prog, "ReadF");
+            let read_g_d = def(&mut prog, "ReadG");
+            let mut ip = Interp::new(prog, Default::default()).unwrap();
+            std::sync::Arc::get_mut(&mut ip).expect("unique").set_paranoid(paranoid);
+            let eval_def = |d: tlx_sema::hir::DefId| {
+                let tlx_sema::hir::DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { panic!("Op") };
+                ip.eval(body, &Env::default(), &Ctx::NONE)
+            };
+            // Strict `G` fails on point 2 (populating `const_cache[G] = Err`),
+            // then `ReadF` caches `F`'s template and frees `F`'s wrapper,
+            // then `ReadG` allocates `G`'s wrapper (often at `F`'s freed address).
+            let err = eval_def(g_d).expect_err("strict G must fail on point 2").to_string();
+            assert!(err.contains("\\div"), "unexpected G error: {err}");
+            assert_eq!(eval_def(read_f_d).unwrap(), tlx_value::Value::Int(7), "ReadF (paranoid={paranoid})");
+            assert_eq!(eval_def(read_g_d).unwrap(), tlx_value::Value::Int(21), "ReadG (paranoid={paranoid})");
+            assert_eq!(eval_def(read_g_d).unwrap(), tlx_value::Value::Int(21), "second ReadG (paranoid={paranoid})");
+        }
+    }
+}

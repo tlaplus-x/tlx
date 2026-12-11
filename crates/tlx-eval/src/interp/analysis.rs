@@ -142,6 +142,7 @@ impl Interp {
         self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps);
         self.program_has_effects = self.compute_program_has_effects();
         self.const_cache = (0..n).map(|_| OnceLock::new()).collect();
+        self.const_lazy_cache = (0..n).map(|_| OnceLock::new()).collect();
         self.def_state_cacheable = (0..n)
             .map(|i| {
                 let d = DefId(i as u32);
@@ -942,7 +943,11 @@ impl Interp {
             },
             ExprKind::Local(id) => match env.lookup(*id) {
                 Some(Binding::Val(v)) => !matches!(v, tlx_value::Value::LazyFcn(_) | tlx_value::Value::LazySet(_)),
-                Some(Binding::Thunk(t)) if t.memo.is_some() => true,
+                Some(Binding::Thunk(t))
+                    if t.memo.as_ref().is_some_and(|m| m.proven_purity() != Some(crate::env::DeferPurity::FrameAction)) =>
+                {
+                    true
+                }
                 Some(b) => b.by_name(&self.prog).is_some_and(|(a, aenv)| self.state_argument_in(a, aenv)),
                 None => false,
             },

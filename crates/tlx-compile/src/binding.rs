@@ -339,10 +339,11 @@ pub(crate) fn deferred_local(d: &Deferred) -> LocalId {
     }
 }
 
-/// Bind `deferred` arguments onto `base` in order, matching
-/// `InterpNode::eval_with`, so walks that resolve locals inside primed
-/// contexts see deferred bindings in their exact lexical environments.
-pub(crate) fn bind_deferred(ip: &Interp, base: &Env, deferred: &[Deferred]) -> Env {
+/// Bind `deferred` arguments onto `base` in order, so both static walks
+/// (`frame_id: None`) and `InterpNode::eval_with` (`frame_id: Some(cx.state_frame_id)`)
+/// bind deferred arguments in their exact lexical environments with
+/// frame-isolated `ThunkMemo`s for `Deferred::Once`.
+pub(crate) fn bind_deferred(ip: &Interp, base: &Env, deferred: &[Deferred], frame_id: Option<u64>) -> Env {
     let mut env = base.clone();
     for d in deferred {
         env = match d {
@@ -351,7 +352,7 @@ pub(crate) fn bind_deferred(ip: &Interp, base: &Env, deferred: &[Deferred]) -> E
                 env.bind(*l, Binding::Thunk(Arc::new(t)))
             }
             Deferred::Once(l, e) => {
-                let t = Thunk { expr: e.clone(), env: env.clone(), memo: Some(Default::default()) };
+                let t = Thunk { expr: e.clone(), env: env.clone(), memo: frame_id.map(tlx_eval::env::ThunkMemo::new) };
                 env.bind(*l, Binding::Thunk(Arc::new(t)))
             }
             Deferred::Lambda(l, params, body) => env.bind(*l, Binding::Op(OpVal::lambda(params.clone(), body.clone(), env.clone()))),

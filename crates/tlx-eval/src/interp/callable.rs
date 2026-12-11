@@ -127,7 +127,7 @@ impl Interp {
         env.any_binding(&mut |b| match b {
             Binding::Val(v) => v.has_lazy_callable(),
             Binding::Op(_) => true,
-            Binding::LetCache(cell) => cell.get().and_then(|c| c.get().cloned()).is_some_and(|v| v.has_lazy_callable()),
+            Binding::LetCache(cell) => cell.get().is_some_and(|c| c.has_lazy_callable()),
             Binding::Thunk(t) => {
                 t.memo.as_ref().is_some_and(|m| m.any_ok(Value::has_lazy_callable))
                     || self.env_has_lazy_callable(&t.env, cx, depth + 1)

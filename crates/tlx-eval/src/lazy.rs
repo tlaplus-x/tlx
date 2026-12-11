@@ -2,14 +2,16 @@
 //! infinite domains, recursive function definitions, and filters over
 //! infinite sets.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tlx_base::hash::FxMap;
 use tlx_sema::hir::*;
 use tlx_value::{ops, CustomSet, LazyFcn, LazySet, Value, ValueError};
 
-use crate::env::{let_cache_key, Binding, Env, LetCell};
+use crate::env::{let_cache_key, Binding, Env, LetCell, LetSlot};
 use crate::error::{EResult, EvalError};
 use crate::eval::{fn_domain, Ctx, StateRef};
 use crate::interp::Interp;
@@ -49,10 +51,17 @@ pub(crate) struct Snap {
     shifted: bool,
     level: u32,
     keep_lazy: bool,
+    state_frame_id: u64,
 }
 
 impl Snap {
     pub(crate) fn of(cx: &Ctx) -> Snap {
+        // Cloning `s0` / `s1` into immutable `OwnedState` / `Arc` freezes the
+        // exact valuation identified by `cx.state_frame_id`. Any subsequent
+        // mutation in an `Enumerator` bumps the enumerator's `frame_id`, so
+        // preserving `cx.state_frame_id` keeps captured same-frame `ThunkMemo`
+        // entries valid inside `LambdaFcn` / `FilterSet` while staying
+        // isolated from later frames and other worker threads.
         Snap {
             s0: cx.s0.map(OwnedState::of),
             s1: cx.s1.map(Arc::from),
@@ -61,6 +70,7 @@ impl Snap {
             shifted: cx.shifted,
             level: cx.level,
             keep_lazy: cx.keep_lazy,
+            state_frame_id: cx.state_frame_id,
         }
     }
 
@@ -74,8 +84,94 @@ impl Snap {
             level: self.level,
             cache: None,
             keep_lazy: self.keep_lazy,
+            state_frame_id: self.state_frame_id,
         }
     }
+
+    pub(crate) fn has_lazy_callable(&self) -> bool {
+        self.s0.as_ref().is_some_and(|s| s.as_ref().any(Value::has_lazy_callable))
+            || self.s1.as_ref().is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable))
+    }
+}
+
+/// Cycle-free template stored in `Interp::const_lazy_cache` for a constant
+/// `kept` [`LambdaFcn`]. Holds zero `Arc<Interp>` handles while sharing
+/// `memo: Arc<LazyMemo>` across every materialized `LambdaFcn` so dropping
+/// the last external `Arc<Interp>` tears down the interpreter immediately.
+pub(crate) struct ConstLazyFcn {
+    bounds: Vec<Bound>,
+    body: Expr,
+    domain: Value,
+    env: Env,
+    snap: Snap,
+    memo: Arc<LazyMemo>,
+}
+
+thread_local! {
+    /// Most recently constructed cycle-free `kept` [`LambdaFcn`] wrapper on
+    /// this thread (held weakly so it never extends any lifetime). Holding a
+    /// `Weak<LambdaFcn>` to the wrapper itself guarantees `upgrade()` succeeds
+    /// only while that exact wrapper allocation is still live, preventing
+    /// allocator-reuse ABA aliasing (`CODE-11`).
+    static LAST_CYCLE_FREE_KEPT_FCN: RefCell<Option<Weak<LambdaFcn>>> = const { RefCell::new(None) };
+}
+
+/// Cycle-free cache entry stored in `Interp::const_lazy_cache`.
+///
+/// Every variant is structurally guaranteed to retain zero strong
+/// `Arc<Interp>` handles so dropping the last external `Arc<Interp>` always
+/// tears down the interpreter and its caches immediately.
+pub(crate) enum ConstLazyEntry {
+    /// A value with `!v.has_lazy_callable()`.
+    Plain(Value),
+    /// A cycle-free constant `kept` `LambdaFcn` template whose `domain`,
+    /// `env`, `snap`, and `LazyMemo` entries hold zero lazy callables.
+    LazyFcn(Arc<ConstLazyFcn>),
+    /// A constant-level non-depth evaluation error.
+    Err(EvalError),
+    /// Result may contain a strong `Arc<Interp>` (e.g. an infinite-domain
+    /// `LambdaFcn`, `FilterSet`, or a closure capturing one); omit caching on
+    /// `Interp` to prevent ownership cycles.
+    Uncacheable,
+}
+
+impl ConstLazyEntry {
+    pub(crate) fn from_result(res: &EResult<Value>) -> Self {
+        match res {
+            Ok(v) if !v.has_lazy_callable() => Self::Plain(v.clone()),
+            Ok(Value::LazyFcn(f)) => match matching_cycle_free_kept_fcn(f) {
+                Some(tmpl) => {
+                    tmpl.memo.forbid_lazy_callables();
+                    Self::LazyFcn(tmpl)
+                }
+                None => Self::Uncacheable,
+            },
+            Ok(_) => Self::Uncacheable,
+            Err(e) => Self::Err(e.clone()),
+        }
+    }
+
+    pub(crate) fn to_result(&self, ip: &Arc<Interp>) -> Option<EResult<Value>> {
+        match self {
+            Self::Plain(v) => Some(Ok(v.clone())),
+            Self::LazyFcn(tmpl) => {
+                let fcn = LambdaFcn::from_const_template(ip.clone(), tmpl);
+                Some(Ok(Value::LazyFcn(fcn)))
+            }
+            Self::Err(e) => Some(Err(e.clone())),
+            Self::Uncacheable => None,
+        }
+    }
+}
+
+fn matching_cycle_free_kept_fcn(f: &Arc<dyn LazyFcn>) -> Option<Arc<ConstLazyFcn>> {
+    LAST_CYCLE_FREE_KEPT_FCN.with(|slot| {
+        let cand: Arc<LambdaFcn> = slot.borrow().as_ref()?.upgrade()?;
+        // Both `cand` and `f` are live strong `Arc`s here; their data pointers
+        // match iff they refer to the exact same `LambdaFcn` allocation.
+        let same = std::ptr::eq(Arc::as_ptr(&cand) as *const (), Arc::as_ptr(f) as *const ());
+        same.then(|| cand.const_template.clone()).flatten()
+    })
 }
 
 fn verr(e: EvalError) -> ValueError {
@@ -86,30 +182,48 @@ fn verr(e: EvalError) -> ValueError {
 /// are invalidated with the journal that rolls their evaluations back.
 struct LazyMemo {
     /// (Allocated on first use: most lazy functions memoize nothing.)
-    values: OnceLock<Arc<Mutex<FxMap<Value, Value>>>>,
+    values: OnceLock<Arc<Mutex<FxMap<Value, tlx_value::Result<Value>>>>>,
     /// Whether the body is not constant-level (computed when first needed:
-    /// only when undo records are kept).
+    /// only when undo records are kept or caching a constant-level error).
     rollback_sensitive: OnceLock<bool>,
+    /// When set (because this memo is shared with `Interp::const_lazy_cache`),
+    /// refuse caching any key or value with `has_lazy_callable()` so `Interp`
+    /// never acquires an indirect `Arc<Interp>` cycle through cached entries.
+    no_lazy_callables: AtomicBool,
 }
 
 impl LazyMemo {
     fn new() -> Self {
-        Self { values: OnceLock::new(), rollback_sensitive: OnceLock::new() }
+        Self { values: OnceLock::new(), rollback_sensitive: OnceLock::new(), no_lazy_callables: AtomicBool::new(false) }
+    }
+
+    fn forbid_lazy_callables(&self) {
+        self.no_lazy_callables.store(true, Ordering::Release);
+    }
+
+    fn allows_entry(&self, arg: &Value, res: &tlx_value::Result<Value>) -> bool {
+        if !self.no_lazy_callables.load(Ordering::Acquire) {
+            return true;
+        }
+        !arg.has_lazy_callable() && res.as_ref().map_or(true, |v| !v.has_lazy_callable())
     }
 
     fn sensitive(&self, ip: &Interp, body: &Expr, env: &Env) -> bool {
         *self.rollback_sensitive.get_or_init(|| !ip.is_constant_in(body, env))
     }
 
-    fn values(&self) -> &Arc<Mutex<FxMap<Value, Value>>> {
+    fn values(&self) -> &Arc<Mutex<FxMap<Value, tlx_value::Result<Value>>>> {
         self.values.get_or_init(Default::default)
     }
 
-    fn get(&self, arg: &Value) -> Option<Value> {
+    fn get(&self, arg: &Value) -> Option<tlx_value::Result<Value>> {
         self.values.get()?.lock().unwrap().get(arg).cloned()
     }
 
-    fn insert(&self, ip: &Interp, body: &Expr, env: &Env, arg: Value, value: Value) {
+    fn insert(&self, ip: &Interp, body: &Expr, env: &Env, arg: Value, value: tlx_value::Result<Value>) {
+        if !self.allows_entry(&arg, &value) {
+            return;
+        }
         self.values().lock().unwrap().insert(arg.clone(), value);
         if ip.effects_memo_undo_wanted() && self.sensitive(ip, body, env) {
             let memo = Arc::downgrade(self.values());
@@ -122,7 +236,7 @@ impl LazyMemo {
     }
 }
 
-/// `[x \in S |-> body]` with an infinite domain.
+/// `[x \in S |-> body]` with an infinite domain (or kept lazy under `KeepLazy`).
 pub(crate) struct LambdaFcn {
     ip: Arc<Interp>,
     bounds: Vec<Bound>,
@@ -135,14 +249,52 @@ pub(crate) struct LambdaFcn {
     /// Values of the points applied so far (kept-lazy functions only: one
     /// may be applied repeatedly, e.g. a row computed by a memoized
     /// recursive function; TLC re-evaluates the point each time).
-    memo: LazyMemo,
+    memo: Arc<LazyMemo>,
+    /// Cycle-free [`ConstLazyFcn`] template when this wrapper holds no lazy
+    /// callables in its domain, environment, or snapshot.
+    const_template: Option<Arc<ConstLazyFcn>>,
 }
 
 impl LambdaFcn {
     /// `[x \in domain |-> body]`; `kept`: the domain is enumerable and the
     /// function is lazy only because it is constructed under KeepLazy.
-    pub(crate) fn new(ip: Arc<Interp>, bounds: Vec<Bound>, body: Expr, domain: Value, env: Env, cx: &Ctx, kept: bool) -> LambdaFcn {
-        LambdaFcn { ip, bounds, body, domain, env, snap: Snap::of(cx), kept, memo: LazyMemo::new() }
+    pub(crate) fn new(ip: Arc<Interp>, bounds: Vec<Bound>, body: Expr, domain: Value, env: Env, cx: &Ctx, kept: bool) -> Arc<LambdaFcn> {
+        let snap = Snap::of(cx);
+        let memo = Arc::new(LazyMemo::new());
+        let tmpl = if kept && !domain.has_lazy_callable() && !env.has_lazy_callable() && !snap.has_lazy_callable() {
+            Some(Arc::new(ConstLazyFcn {
+                bounds: bounds.clone(),
+                body: body.clone(),
+                domain: domain.clone(),
+                env: env.clone(),
+                snap: snap.clone(),
+                memo: memo.clone(),
+            }))
+        } else {
+            None
+        };
+        let is_cycle_free = tmpl.is_some();
+        let fcn = Arc::new(LambdaFcn { ip, bounds, body, domain, env, snap, kept, memo, const_template: tmpl });
+        LAST_CYCLE_FREE_KEPT_FCN.with(|slot| {
+            *slot.borrow_mut() = is_cycle_free.then(|| Arc::downgrade(&fcn));
+        });
+        fcn
+    }
+
+    fn from_const_template(ip: Arc<Interp>, tmpl: &Arc<ConstLazyFcn>) -> Arc<LambdaFcn> {
+        let fcn = Arc::new(LambdaFcn {
+            ip,
+            bounds: tmpl.bounds.clone(),
+            body: tmpl.body.clone(),
+            domain: tmpl.domain.clone(),
+            env: tmpl.env.clone(),
+            snap: tmpl.snap.clone(),
+            kept: true,
+            memo: tmpl.memo.clone(),
+            const_template: Some(tmpl.clone()),
+        });
+        LAST_CYCLE_FREE_KEPT_FCN.with(|slot| *slot.borrow_mut() = Some(Arc::downgrade(&fcn)));
+        fcn
     }
 }
 
@@ -159,16 +311,22 @@ impl LazyFcn for LambdaFcn {
             return Err(ValueError::new(format!("Attempted to apply function to argument {arg}, which is not in its domain.")));
         }
         if self.kept {
-            if let Some(v) = self.memo.get(arg) {
-                return Ok(v);
+            if let Some(res) = self.memo.get(arg) {
+                return res;
             }
         }
         let env = self.ip.bind_fn_args(&self.bounds, arg, &self.env).map_err(verr)?;
-        let v = self.ip.eval(&self.body, &env, &self.snap.ctx()).map_err(verr)?;
+        let res = self.ip.eval(&self.body, &env, &self.snap.ctx());
         if self.kept {
-            self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), v.clone());
+            match &res {
+                Ok(v) => self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Ok(v.clone())),
+                Err(e) if !crate::depth::is_depth_error(e) && !self.memo.sensitive(&self.ip, &self.body, &self.env) => {
+                    self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Err(verr(e.clone())));
+                }
+                Err(_) => {}
+            }
         }
-        Ok(v)
+        res.map_err(verr)
     }
 
     fn domain(&self) -> tlx_value::Result<Value> {
@@ -224,8 +382,8 @@ impl fmt::Debug for RecursiveFcn {
 impl LazyFcn for RecursiveFcn {
     fn apply(&self, arg: &Value) -> tlx_value::Result<Value> {
         let _depth = crate::depth::Guard::enter(self.body.span).map_err(verr)?;
-        if let Some(v) = self.memo.get(arg) {
-            return Ok(v);
+        if let Some(res) = self.memo.get(arg) {
+            return res;
         }
         if !ops::member(arg, &self.domain)? {
             return Err(ValueError::new(format!("Attempted to apply function to argument {arg}, which is not in its domain.")));
@@ -234,14 +392,14 @@ impl LazyFcn for RecursiveFcn {
         // evaluated: a value that captures the environment refers to it
         // weakly, see `LetCell::Frame`.)
         let me = if self.rebind { self.me.upgrade() } else { None };
-        let frame: Option<Arc<[OnceLock<Value>]>> = me.map(|me| Arc::new([OnceLock::from(Value::LazyFcn(me))]) as _);
+        let frame: Option<Arc<[LetSlot]>> = me.map(|me| Arc::new([LetSlot::with_strict(Value::LazyFcn(me))]) as _);
         let env = match &frame {
             Some(cell) => self.env.bind(let_cache_key(self.def), Binding::LetCache(LetCell::Frame(Arc::downgrade(cell), 0))),
             None => self.env.clone(),
         };
         let env = self.ip.bind_fn_args(&self.bounds, arg, &env).map_err(verr)?;
         let v = self.ip.eval(&self.body, &env, &self.snap.ctx()).map_err(verr)?;
-        self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), v.clone());
+        self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Ok(v.clone()));
         Ok(v)
     }
 

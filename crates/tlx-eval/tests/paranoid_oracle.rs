@@ -198,3 +198,90 @@ fn paranoid_routing_reaches_the_action_powerset_pruning_decision() {
     assert!(!normal.is_empty(), "the powerset has solutions, so the pruning decision is reached");
     assert_eq!(normal, reference, "pruning must preserve the enumerated successors");
 }
+
+/// Differential normal (`code.rs`) vs. paranoid (`eval_tree`) check across
+/// nested `ENABLED` under `(Op(a))'`, `A \cdot B` (`Compose`), action
+/// backtracking, and primed/action nested folds so `ThunkMemo` frame isolation
+/// never diverges from the reference oracle.
+#[test]
+fn paranoid_and_normal_agree_on_frame_isolated_enabled_compose_and_primed_folds() {
+    let dir = tlx_testkit::TempDir::new("paranoid-frame-iso");
+    let src = tlx_testkit::module(
+        "ParanoidFrameIso",
+        r#"EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE x, y
+
+RECURSIVE ApaFoldSet(_, _, _)
+ApaFoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN ApaFoldSet(Op, Op(v, w), S \ {w})
+
+OuterPrimed(a) == ENABLED (x' \in {1, 2} /\ (a = 2)')
+NestedEnabled == ENABLED (x' = 0 /\ (OuterPrimed(x))')
+PopulatedPrimedEnabled ==
+    ENABLED (x' = 0 /\ (ApaFoldSet(
+        LAMBDA acc, k : IF k = 1 THEN x ELSE (acc = 0 /\ ENABLED (x' \in {1, 2} /\ (acc = 2)')),
+        0, 1..2) = TRUE)')
+
+CheckMid(a) == (x' \in {1, 2}) \cdot (a = 2 /\ x' = 3)
+ComposeIso == ENABLED CheckMid(x)
+PopulatedComposeShifted ==
+    ENABLED (x' = 3 /\ (ApaFoldSet(
+        LAMBDA acc, k : IF k = 1 THEN x ELSE (acc = 0 /\ ENABLED ((x' \in {1, 2}) \cdot (acc = 2 /\ x' = 3))),
+        0, 1..2) = TRUE))
+
+GuardDiv(e) == ENABLED (x' \in {0, 1} /\ x' > 0 /\ e = 1)
+BacktrackIso == GuardDiv(1 \div x')
+
+PrimedFoldOk == (ApaFoldSet(LAMBDA acc, k : IF k = 3 THEN x + 10 ELSE acc + (1 \div 0), 0, 1..3))'
+ActionFoldOk == ApaFoldSet(LAMBDA acc, k : IF k = 3 THEN (IF UNCHANGED y THEN x' + 10 ELSE 0) ELSE acc + (1 \div 0), 0, 1..3)
+
+F0(a, b) == 1 \div 0
+F1(a, b) == IF ApaFoldSet(F0, 0, 1..3) = 0 THEN a ELSE a
+F2(a, b) == IF ApaFoldSet(F1, 0, 1..3) = 0 THEN a ELSE a
+PrimedFoldErr == (ApaFoldSet(F2, 0, 1..3))'
+"#,
+    );
+    let path = dir.write("ParanoidFrameIso.tla", &src);
+    let load = |paranoid: bool| -> Arc<Interp> {
+        let prog = Program::load(&path, &[]).expect("load spec");
+        let mut ip = Interp::new(prog, Default::default()).expect("interp");
+        Arc::get_mut(&mut ip).expect("unique Interp").set_paranoid(paranoid);
+        ip
+    };
+    let fast = load(false);
+    let reference = load(true);
+
+    let s0 = [Value::Int(0), Value::Int(5)];
+    let s1 = [Some(Value::Int(1)), Some(Value::Int(5))];
+    let init_s1 = [Some(Value::Int(0)), Some(Value::Int(5))];
+
+    let eval_in = |ip: &Arc<Interp>, name: &str, cx: &Ctx| {
+        let e = Expr::new(ExprKind::Apply { op: OpRef::Def(def_id(ip, name)), args: vec![] }, Default::default());
+        ip.eval(&e, &Env::default(), cx)
+    };
+
+    for (name, use_init, expected) in [
+        ("NestedEnabled", true, Value::Bool(true)),
+        ("PopulatedPrimedEnabled", true, Value::Bool(true)),
+        ("ComposeIso", true, Value::Bool(true)),
+        ("PopulatedComposeShifted", true, Value::Bool(true)),
+        ("BacktrackIso", false, Value::Bool(true)),
+        ("PrimedFoldOk", false, Value::Int(11)),
+        ("ActionFoldOk", false, Value::Int(11)),
+    ] {
+        let cx_fast = if use_init { Ctx::init(&init_s1) } else { Ctx::action(&s0, &s1, 0) };
+        let cx_ref = if use_init { Ctx::init(&init_s1) } else { Ctx::action(&s0, &s1, 0) };
+        let vf = eval_in(&fast, name, &cx_fast).unwrap_or_else(|e| panic!("{name} fast: {e}"));
+        let vr = eval_in(&reference, name, &cx_ref).unwrap_or_else(|e| panic!("{name} ref: {e}"));
+        assert_eq!(vf, expected, "{name} fast");
+        assert_eq!(vr, expected, "{name} ref");
+    }
+
+    let ef = eval_in(&fast, "PrimedFoldErr", &Ctx::action(&s0, &s1, 0)).expect_err("fast must err");
+    let er = eval_in(&reference, "PrimedFoldErr", &Ctx::action(&s0, &s1, 0)).expect_err("ref must err");
+    assert!(ef.to_string().contains("\\div"));
+    assert!(er.to_string().contains("\\div"));
+    assert_eq!(reference.compiled_code_count(), 0, "paranoid mode must stay on eval_tree");
+}

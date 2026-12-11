@@ -1,9 +1,7 @@
 //! Interpreter fallbacks (`ExprKind::Interp`): inputs, evaluation and the memo of their results.
 
-use std::sync::Arc;
-
-use tlx_eval::env::{Binding, Env, OpVal, Thunk};
-use tlx_sema::hir::{self, DefId, DefKind, LocalId, OpRef};
+use tlx_eval::env::{Binding, Env};
+use tlx_sema::hir::{self, DefId, LocalId};
 use tlx_value::Value;
 
 use super::super::super::memo;
@@ -75,29 +73,12 @@ impl InterpNode {
             };
             env = env.bind(b.local, x);
         }
-        for d in &self.deferred {
-            env = match d {
-                Deferred::Thunk(l, e) => {
-                    let t = Thunk { expr: e.clone(), env: env.clone(), memo: None };
-                    env.bind(*l, Binding::Thunk(Arc::new(t)))
-                }
-                Deferred::Once(l, e) => {
-                    let t = Thunk { expr: e.clone(), env: env.clone(), memo: Some(Default::default()) };
-                    env.bind(*l, Binding::Thunk(Arc::new(t)))
-                }
-                Deferred::Lambda(l, params, body) => env.bind(*l, Binding::Op(OpVal::lambda(params.clone(), body.clone(), env.clone()))),
-                Deferred::OpRef(l, OpRef::Def(d)) if fx.ip.prog.def_is_let(*d) => match &fx.ip.prog.defs[d.idx()].kind {
-                    DefKind::Op(body) => {
-                        let o = OpVal::lambda(fx.ip.prog.defs[d.idx()].params.clone().into(), body.clone(), env.clone());
-                        env.bind(*l, Binding::Op(o))
-                    }
-                    _ => env.bind(*l, Binding::Op(OpVal::Ref(OpRef::Def(*d)))),
-                },
-                Deferred::OpRef(l, r) => env.bind(*l, Binding::Op(OpVal::Ref(*r))),
-            };
-        }
         let expr = &self.expr;
-        fx.with_ctx(|ip, cx| ip.eval(expr, &env, cx))
+        let deferred = &self.deferred;
+        fx.with_ctx(|ip, cx| {
+            let env = crate::binding::bind_deferred(ip, &env, deferred, Some(cx.state_frame_id));
+            ip.eval(expr, &env, cx)
+        })
     }
 
     /// `eval`, memoized if the node is pure (`exec::memo`): the key is the

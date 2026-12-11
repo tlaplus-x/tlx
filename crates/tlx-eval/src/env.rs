@@ -64,13 +64,34 @@ pub enum Binding {
     LetCache(LetCell),
 }
 
+/// Per-definition value cache inside a `LetFrame`, separating strict
+/// (`!keep_lazy`) and `KeepLazy` evaluations so a `KeepLazy` value never leaks
+/// into a strict reader while repeated `KeepLazy` reads share one computed
+/// value or `LambdaFcn` memo table within the LET evaluation.
+#[derive(Default)]
+pub struct LetSlot {
+    strict: std::sync::OnceLock<Value>,
+    lazy: std::sync::OnceLock<Value>,
+}
+
+impl LetSlot {
+    pub(crate) fn with_strict(v: Value) -> Self {
+        Self { strict: std::sync::OnceLock::from(v), lazy: std::sync::OnceLock::new() }
+    }
+
+    #[inline]
+    pub(crate) fn has_lazy_callable(&self) -> bool {
+        self.strict.get().is_some_and(Value::has_lazy_callable) || self.lazy.get().is_some_and(Value::has_lazy_callable)
+    }
+}
+
 /// The value cache of a 0-ary LET definition (`Binding::LetCache`): a cell
 /// of the caches of the definitions of its LET (allocated together).
 #[derive(Clone)]
 pub enum LetCell {
     /// A cache the environment owns (e.g. holding a value computed
     /// elsewhere): cell 0.
-    Owned(Arc<[std::sync::OnceLock<Value>]>),
+    Owned(Arc<[LetSlot]>),
     /// Cell `i` of caches owned by the evaluation of their LET
     /// (`LetFrame`), which environments only refer to: a lazy value cached
     /// there captures the environment (`{x \in S : P}`, `[x \in S |-> e]`),
@@ -78,13 +99,13 @@ pub enum LetCell {
     /// `Arc` cycle, leaked). Once the evaluation of the LET has ended, the
     /// definition is evaluated again where a lazy value uses it (it is
     /// deterministic).
-    Frame(std::sync::Weak<[std::sync::OnceLock<Value>]>, u32),
+    Frame(std::sync::Weak<[LetSlot]>, u32),
 }
 
 impl LetCell {
-    /// A cache holding `v`.
+    /// A cache holding `v` (strict value).
     pub fn with_value(v: Value) -> LetCell {
-        LetCell::Owned(Arc::new([std::sync::OnceLock::from(v)]))
+        LetCell::Owned(Arc::new([LetSlot::with_strict(v)]))
     }
 
     /// The cache, unless the evaluation of its LET has ended.
@@ -96,25 +117,49 @@ impl LetCell {
     }
 }
 
-/// A LET definition's cache (`LetCell::get`).
-pub struct LetRef(Arc<[std::sync::OnceLock<Value>]>, u32);
+/// A LET definition's cache (`LetCell::get`). Dereferences to the strict
+/// `OnceLock<Value>` cell; use [`Self::get_lazy`] / [`Self::set_lazy`] for
+/// `KeepLazy` evaluations.
+pub struct LetRef(Arc<[LetSlot]>, u32);
+
+impl LetRef {
+    /// The cached value usable under `KeepLazy` (strict if populated, else
+    /// `lazy`).
+    #[inline]
+    pub fn get_lazy(&self) -> Option<&Value> {
+        let slot = &self.0[self.1 as usize];
+        slot.strict.get().or_else(|| slot.lazy.get())
+    }
+
+    /// Record a `KeepLazy` value (if not already populated).
+    #[inline]
+    pub fn set_lazy(&self, v: Value) {
+        let _ = self.0[self.1 as usize].lazy.set(v);
+    }
+
+    /// Whether either the strict or `KeepLazy` cell holds a lazy callable.
+    #[inline]
+    pub(crate) fn has_lazy_callable(&self) -> bool {
+        self.0[self.1 as usize].has_lazy_callable()
+    }
+}
 
 impl std::ops::Deref for LetRef {
     type Target = std::sync::OnceLock<Value>;
 
     fn deref(&self) -> &std::sync::OnceLock<Value> {
-        &self.0[self.1 as usize]
+        &self.0[self.1 as usize].strict
     }
 }
 
 /// The caches of the definitions of a LET (`Interp::let_env`), alive while
 /// its body is evaluated.
 pub struct LetFrame {
-    _cells: Option<Arc<[std::sync::OnceLock<Value>]>>,
+    _cells: Option<Arc<[LetSlot]>>,
 }
 
 impl LetFrame {
-    pub(crate) fn new(cells: Option<Arc<[std::sync::OnceLock<Value>]>>) -> LetFrame {
+    pub(crate) fn new(cells: Option<Arc<[LetSlot]>>) -> LetFrame {
         LetFrame { _cells: cells }
     }
 }
@@ -221,19 +266,80 @@ impl Binding {
     }
 }
 
+/// Classification of an expression for single-frame `ThunkMemo` vs.
+/// state-level (`!has_action_ops`) checks (`CODE-03`).
+///
+/// Ordered from strictest to loosest so combining subexpressions is simply
+/// `a.max(b)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DeferPurity {
+    /// Deterministic, effect-free, and independent of state/action contexts
+    /// (constant-level: safe to reuse across any `state_frame_id`).
+    Constant = 1,
+    /// Deterministic and effect-free within a fixed state `s0`, with no free
+    /// outer action operators (`Prime`, `Unchanged`, `Compose`, `InstVar`,
+    /// `BoxAction`, `AngleAction` outside `ENABLED`).
+    StateLevel = 2,
+    /// Deterministic and effect-free within a fixed `(s0, s1)` frame
+    /// (`state_frame_id`), reading non-overridden `Prime` / `Unchanged`.
+    /// Must always carry a non-zero `owner_frame_id` (never `0`).
+    FrameAction = 3,
+    /// Effectful, nondeterministic, temporal, or unsupported outer-action
+    /// construct (`Compose`, `InstVar`, `BoxAction`, `AngleAction` outside
+    /// `ENABLED`) — must not be cached in `ThunkMemo`.
+    Impure = 4,
+}
+
+impl DeferPurity {
+    /// Whether this expression has side effects, nondeterminism, temporal
+    /// constructs, or unsupported outer-action operators that disallow
+    /// single-frame `ThunkMemo` caching.
+    #[inline]
+    pub(crate) const fn is_impure(self) -> bool {
+        matches!(self, Self::Impure)
+    }
+
+    /// Whether this expression has outer action operators (`Prime`,
+    /// `Unchanged`, `Compose`, `InstVar`, `BoxAction`, `AngleAction`) or is
+    /// impure, so it is not state-level (`s0`-only) pure.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn has_action_ops_or_effects(self) -> bool {
+        matches!(self, Self::FrameAction | Self::Impure)
+    }
+}
+
 /// Bitmask bit for strict (`!keep_lazy`) memoization / poison tracking.
 const STRICT_MODE_BIT: u8 = 0b001;
 /// Bitmask bit for `keep_lazy` memoization / poison tracking.
 const LAZY_MODE_BIT: u8 = 0b010;
-/// Flag bit marking a [`ThunkMemo`] whose expression was proven deterministic,
-/// effect-free, and non-action-level (`!expr_effectful_in`) when constructed.
+/// Flag bit in `Frame::thunk_flags` marking a proven-effect-free call-by-need
+/// `ThunkMemo`.
 const PROVEN_EFFECT_FREE_BIT: u8 = 0b100;
+
+/// Packed 2-bit proven-purity field in [`ThunkMemo::flags`] (bits `2..4`):
+/// - `0b00`: unproven (`ThunkMemo::new`)
+/// - `0b01`: [`DeferPurity::Constant`]
+/// - `0b10`: [`DeferPurity::StateLevel`]
+/// - `0b11`: [`DeferPurity::FrameAction`]
+const THUNK_PURITY_SHIFT: u8 = 2;
+const THUNK_PURITY_MASK: u8 = 0b11 << THUNK_PURITY_SHIFT;
+const THUNK_PURITY_CONST: u8 = 0b01 << THUNK_PURITY_SHIFT;
+const THUNK_PURITY_STATE: u8 = 0b10 << THUNK_PURITY_SHIFT;
+const THUNK_PURITY_FRAME_ACTION: u8 = 0b11 << THUNK_PURITY_SHIFT;
 
 const _: () = {
     assert!(STRICT_MODE_BIT == (1u8 << (false as u8)));
     assert!(LAZY_MODE_BIT == (1u8 << (true as u8)));
     assert!((STRICT_MODE_BIT & LAZY_MODE_BIT) == 0);
     assert!(((STRICT_MODE_BIT | LAZY_MODE_BIT) & PROVEN_EFFECT_FREE_BIT) == 0);
+    assert!(((STRICT_MODE_BIT | LAZY_MODE_BIT) & THUNK_PURITY_MASK) == 0);
+    assert!(THUNK_PURITY_CONST != 0 && (THUNK_PURITY_CONST & !THUNK_PURITY_MASK) == 0);
+    assert!(THUNK_PURITY_STATE != 0 && (THUNK_PURITY_STATE & !THUNK_PURITY_MASK) == 0);
+    assert!(THUNK_PURITY_FRAME_ACTION != 0 && (THUNK_PURITY_FRAME_ACTION & !THUNK_PURITY_MASK) == 0);
+    assert!(THUNK_PURITY_CONST != THUNK_PURITY_STATE);
+    assert!(THUNK_PURITY_STATE != THUNK_PURITY_FRAME_ACTION);
+    assert!(THUNK_PURITY_CONST != THUNK_PURITY_FRAME_ACTION);
 };
 
 #[inline]
@@ -241,10 +347,27 @@ const fn mode_bit(keep_lazy: bool) -> u8 {
     1u8 << (keep_lazy as u8)
 }
 
-/// Two-mode (`!keep_lazy` and `keep_lazy`) memo cell attached to a [`Thunk`].
+#[inline]
+const fn purity_bits(purity: DeferPurity) -> u8 {
+    match purity {
+        DeferPurity::Constant => THUNK_PURITY_CONST,
+        DeferPurity::StateLevel => THUNK_PURITY_STATE,
+        DeferPurity::FrameAction => THUNK_PURITY_FRAME_ACTION,
+        DeferPurity::Impure => 0,
+    }
+}
+
+/// Two-mode (`!keep_lazy` and `keep_lazy`), frame-isolated memo cell attached
+/// to a [`Thunk`].
 ///
-/// Slot `0` caches strict (`!keep_lazy`) unprimed, unshifted evaluations
-/// (`Ok(v)` or non-depth `Err(e)`); slot `1` caches `keep_lazy` evaluations.
+/// Each cell is stamped with `owner_frame_id`:
+/// - `0` when the thunk's expression was proven constant-level (state- and
+///   action-independent), valid in every `Ctx::state_frame_id`,
+/// - a non-zero monotonic `Ctx::state_frame_id` otherwise, valid only while
+///   reading in that exact state valuation (`matches_frame`).
+///
+/// Slot `0` caches strict (`!keep_lazy`) outcomes (`Ok(v)` or non-depth
+/// `Err(e)`); slot `1` caches `keep_lazy` outcomes.
 ///
 /// Cross-mode soundness rules:
 /// - `get(false)` reads only slot `0`, so a `LazyFcn` cached under
@@ -258,44 +381,65 @@ const fn mode_bit(keep_lazy: bool) -> u8 {
 /// `flags` tracks pending poison bits (`0b001` strict, `0b010` `keep_lazy`)
 /// for pre-deferred thunks whose expression references a poisoned local before
 /// evaluation (each bit clears automatically once evaluation resolves to
-/// `Ok(_)`), plus `0b100` (`PROVEN_EFFECT_FREE_BIT`) when the thunk's
-/// expression was proven effect-free via `!Interp::expr_effectful_in` at
-/// creation so subsequent fold steps skip walking the thunk chain in O(1).
-#[derive(Default)]
+/// `Ok(_)`), plus a 2-bit proven purity code in bits `2..4` so subsequent fold
+/// steps skip walking the thunk chain in O(1) without losing `StateLevel` /
+/// `FrameAction` distinctions.
 pub struct ThunkMemo {
     cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2],
     flags: u8,
+    owner_frame_id: u64,
 }
 
 impl ThunkMemo {
-    /// An empty, non-poisoned memo cell without an `expr_effectful_in` proof.
-    pub fn new() -> Self {
-        Self::default()
+    /// An empty, non-poisoned memo cell scoped to `owner_frame_id` without a
+    /// `DeferPurity` proof.
+    pub fn new(owner_frame_id: u64) -> Self {
+        Self { cells: Default::default(), flags: 0, owner_frame_id }
     }
 
     /// An empty, non-poisoned memo cell whose expression has already been
-    /// proven deterministic, effect-free, and non-action-level via
-    /// `!Interp::expr_effectful_in`.
-    pub fn effect_free() -> Self {
-        Self { cells: Default::default(), flags: PROVEN_EFFECT_FREE_BIT }
+    /// proven effect-free with classification `purity`.
+    pub(crate) fn effect_free(owner_frame_id: u64, purity: DeferPurity) -> Self {
+        debug_assert!(!purity.is_impure());
+        debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
+        Self { cells: Default::default(), flags: purity_bits(purity), owner_frame_id }
     }
 
     /// A memo cell pre-populated with a non-depth evaluation error in mode
-    /// `keep_lazy` (constructed only after `!Interp::expr_effectful_in`).
-    pub fn from_err(keep_lazy: bool, err: crate::error::EvalError) -> Self {
+    /// `keep_lazy`, scoped to `owner_frame_id`.
+    pub(crate) fn from_err(owner_frame_id: u64, keep_lazy: bool, err: crate::error::EvalError, purity: DeferPurity) -> Self {
+        debug_assert!(!purity.is_impure());
+        debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
         let cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = Default::default();
         let _ = cells[keep_lazy as usize].set(Err(err));
-        Self { cells, flags: mode_bit(keep_lazy) | PROVEN_EFFECT_FREE_BIT }
+        Self { cells, flags: mode_bit(keep_lazy) | purity_bits(purity), owner_frame_id }
     }
 
     /// An empty memo cell marked poisoned in mode `keep_lazy` because its
-    /// effect-free expression mentions an already-poisoned local in that mode.
-    pub fn poisoned_pending(keep_lazy: bool) -> Self {
-        Self { cells: Default::default(), flags: mode_bit(keep_lazy) | PROVEN_EFFECT_FREE_BIT }
+    /// effect-free expression mentions an already-poisoned local in that mode
+    /// and frame.
+    pub(crate) fn poisoned_pending(owner_frame_id: u64, keep_lazy: bool, purity: DeferPurity) -> Self {
+        debug_assert!(!purity.is_impure());
+        debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
+        Self { cells: Default::default(), flags: mode_bit(keep_lazy) | purity_bits(purity), owner_frame_id }
+    }
+
+    /// Whether this memo cell is valid for reading/populating in `frame_id`:
+    /// constant-level memos (`owner_frame_id == 0`) match every frame, while
+    /// frame-scoped memos match only their originating `state_frame_id`.
+    #[inline]
+    pub fn matches_frame(&self, frame_id: u64) -> bool {
+        self.owner_frame_id == 0 || self.owner_frame_id == frame_id
+    }
+
+    /// The originating `state_frame_id` (`0` for constant-level memos).
+    #[inline]
+    pub fn owner_frame_id(&self) -> u64 {
+        self.owner_frame_id
     }
 
     /// The cached evaluation outcome usable in mode `keep_lazy`, if already
-    /// populated.
+    /// populated. Callers must check [`Self::matches_frame`] first.
     #[inline]
     pub fn get(&self, keep_lazy: bool) -> Option<&crate::error::EResult<Value>> {
         if !keep_lazy {
@@ -311,7 +455,7 @@ impl ThunkMemo {
     }
 
     /// Populate mode `keep_lazy`'s slot if empty and return a reference to the
-    /// stored result.
+    /// stored result. Callers must check [`Self::matches_frame`] first.
     #[inline]
     pub fn get_or_init(&self, keep_lazy: bool, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
         self.cells[keep_lazy as usize].get_or_init(f)
@@ -342,44 +486,66 @@ impl ThunkMemo {
         ((strict as u8) * STRICT_MODE_BIT) | ((lazy as u8) * LAZY_MODE_BIT)
     }
 
-    /// Whether this cell is poisoned in mode `keep_lazy`.
+    /// Whether this cell is poisoned in mode `keep_lazy` (ignoring frame).
     #[inline]
     pub fn is_poisoned_in(&self, keep_lazy: bool) -> bool {
         (self.poisoned_mask() & mode_bit(keep_lazy)) != 0
     }
 
+    /// Whether this cell is poisoned in mode `keep_lazy` and valid for `frame_id`.
+    #[inline]
+    pub fn is_poisoned_in_frame(&self, keep_lazy: bool, frame_id: u64) -> bool {
+        self.matches_frame(frame_id) && self.is_poisoned_in(keep_lazy)
+    }
+
     /// Whether this cell already holds a cached `Err(_)` usable in mode
-    /// `keep_lazy`.
+    /// `keep_lazy` (ignoring frame).
     #[inline]
     pub fn has_err_in(&self, keep_lazy: bool) -> bool {
         self.get(keep_lazy).is_some_and(Result::is_err)
     }
 
+    /// Whether this cell already holds a cached `Err(_)` usable in mode
+    /// `keep_lazy` and valid for `frame_id`.
+    #[inline]
+    pub fn has_err_in_frame(&self, keep_lazy: bool, frame_id: u64) -> bool {
+        self.matches_frame(frame_id) && self.has_err_in(keep_lazy)
+    }
+
+    /// The proven [`DeferPurity`] recorded at construction, if any.
+    #[inline]
+    pub(crate) fn proven_purity(&self) -> Option<DeferPurity> {
+        match self.flags & THUNK_PURITY_MASK {
+            THUNK_PURITY_CONST => Some(DeferPurity::Constant),
+            THUNK_PURITY_STATE => Some(DeferPurity::StateLevel),
+            THUNK_PURITY_FRAME_ACTION => Some(DeferPurity::FrameAction),
+            _ => None,
+        }
+    }
+
     /// Whether this cell was constructed after proving its expression
-    /// deterministic, effect-free, and non-action-level via
-    /// `!Interp::expr_effectful_in`.
+    /// deterministic and effect-free within its owning frame.
     #[inline]
     pub(crate) fn is_proven_effect_free(&self) -> bool {
-        (self.flags & PROVEN_EFFECT_FREE_BIT) != 0
+        (self.flags & THUNK_PURITY_MASK) != 0
     }
 
     /// Combined `poisoned_mask()` and `PROVEN_EFFECT_FREE_BIT` flags for
     /// `Frame::thunk_flags`.
     #[inline]
     pub(crate) fn thunk_flags(&self) -> u8 {
-        self.poisoned_mask() | (self.flags & PROVEN_EFFECT_FREE_BIT)
+        self.poisoned_mask() | if self.is_proven_effect_free() { PROVEN_EFFECT_FREE_BIT } else { 0 }
     }
 }
 
 pub struct Thunk {
     pub expr: Expr,
     pub env: Env,
-    /// Some: the argument has one outcome per `keep_lazy` mode in an unprimed,
-    /// unshifted context (deterministic, effect-free, not action-level), so
-    /// its first strict (`!keep_lazy`) and/or `keep_lazy` evaluation (`Ok(v)`
-    /// or non-depth `Err(e)`) is kept here (the compiled tier's interpreter
-    /// fallbacks, deferred-error call-by-name bindings, higher-order recursive
-    /// fold accumulators, and TLC's LazyValue caching).
+    /// Some: the argument has one deterministic outcome per `(state_frame_id,
+    /// keep_lazy)` (constant-level when `owner_frame_id == 0`, or valid within
+    /// its originating `state_frame_id` otherwise), so its first strict
+    /// (`!keep_lazy`) and/or `keep_lazy` evaluation (`Ok(v)` or non-depth
+    /// `Err(e)`) is kept here.
     pub memo: Option<ThunkMemo>,
 }
 
@@ -391,36 +557,48 @@ impl Thunk {
     }
 
     /// Whether this thunk holds a cached error or was pre-deferred because it
-    /// references a poisoned local in mode `keep_lazy` (and has not resolved
-    /// to `Ok`).
+    /// references a poisoned local in mode `keep_lazy` (ignoring frame).
     #[inline]
     pub fn is_poisoned_in(&self, keep_lazy: bool) -> bool {
         self.memo.as_ref().is_some_and(|m| m.is_poisoned_in(keep_lazy))
     }
 
+    /// Whether this thunk is poisoned in mode `keep_lazy` and valid for `frame_id`.
+    #[inline]
+    pub fn is_poisoned_in_frame(&self, keep_lazy: bool, frame_id: u64) -> bool {
+        self.memo.as_ref().is_some_and(|m| m.is_poisoned_in_frame(keep_lazy, frame_id))
+    }
+
     /// Whether this thunk already holds a cached evaluation error usable in
-    /// mode `keep_lazy`.
+    /// mode `keep_lazy` (ignoring frame).
     #[inline]
     pub fn has_err_in(&self, keep_lazy: bool) -> bool {
         self.memo.as_ref().is_some_and(|m| m.has_err_in(keep_lazy))
     }
+
+    /// Whether this thunk already holds a cached evaluation error usable in
+    /// mode `keep_lazy` and valid for `frame_id`.
+    #[inline]
+    pub fn has_err_in_frame(&self, keep_lazy: bool, frame_id: u64) -> bool {
+        self.memo.as_ref().is_some_and(|m| m.has_err_in_frame(keep_lazy, frame_id))
+    }
 }
 
-/// Packed 2-bit slot encoding for [`Lambda::effect_cache`]:
-/// - bits `0..2` (`LAMBDA_EFF_OUTER_SHIFT`): outside `ENABLED` (`in_enabled = false`)
-/// - bits `2..4` (`LAMBDA_EFF_ENABLED_SHIFT`): inside `ENABLED` (`in_enabled = true`)
+/// Packed 3-bit slot encoding for [`Lambda::effect_cache`]:
+/// - bits `0..3` (`LAMBDA_EFF_OUTER_SHIFT`): outside `ENABLED` (`in_enabled = false`)
+/// - bits `3..6` (`LAMBDA_EFF_ENABLED_SHIFT`): inside `ENABLED` (`in_enabled = true`)
 ///
-/// Each 2-bit slot stores `0b00` (unknown), `0b01` (clean), or `0b10` (effectful).
-const LAMBDA_EFF_SLOT_MASK: u8 = 0b11;
-const LAMBDA_EFF_CLEAN: u8 = 0b01;
-const LAMBDA_EFF_DIRTY: u8 = 0b10;
+/// Each 3-bit slot stores `0` (unknown) or `DeferPurity as u8` (`1..=4`).
+const LAMBDA_EFF_SLOT_MASK: u8 = 0b111;
 const LAMBDA_EFF_OUTER_SHIFT: u8 = 0;
-const LAMBDA_EFF_ENABLED_SHIFT: u8 = 2;
+const LAMBDA_EFF_ENABLED_SHIFT: u8 = 3;
 
 const _: () = {
-    assert!(LAMBDA_EFF_CLEAN != 0 && LAMBDA_EFF_CLEAN <= LAMBDA_EFF_SLOT_MASK);
-    assert!(LAMBDA_EFF_DIRTY != 0 && LAMBDA_EFF_DIRTY <= LAMBDA_EFF_SLOT_MASK);
-    assert!(LAMBDA_EFF_CLEAN != LAMBDA_EFF_DIRTY);
+    assert!((DeferPurity::Constant as u8) == 1);
+    assert!((DeferPurity::StateLevel as u8) == 2);
+    assert!((DeferPurity::FrameAction as u8) == 3);
+    assert!((DeferPurity::Impure as u8) == 4);
+    assert!((DeferPurity::Impure as u8) <= LAMBDA_EFF_SLOT_MASK);
     assert!(((LAMBDA_EFF_SLOT_MASK << LAMBDA_EFF_OUTER_SHIFT) & (LAMBDA_EFF_SLOT_MASK << LAMBDA_EFF_ENABLED_SHIFT)) == 0);
     assert!(((LAMBDA_EFF_SLOT_MASK as u16) << LAMBDA_EFF_ENABLED_SHIFT) <= u8::MAX as u16);
 };
@@ -431,10 +609,10 @@ pub struct Lambda {
     pub params: Arc<[LocalId]>,
     pub body: Expr,
     pub env: Env,
-    /// Two-mode `Ctx`-independent effect scan cache of `body` in `env`
-    /// (bits `0..2` for `in_enabled = false`, bits `2..4` for `in_enabled = true`;
-    /// each 2-bit slot is `0b00` unknown, `0b01` clean, `0b10` effectful),
-    /// populated by `Interp::op_ref_effectful` so repeated fold steps stay O(1).
+    /// Two-mode `Ctx`-independent purity scan cache of `body` in `env`
+    /// (bits `0..3` for `in_enabled = false`, bits `3..6` for `in_enabled = true`;
+    /// each 3-bit slot is `0` unknown or `DeferPurity as u8` `1..=4`),
+    /// populated by `Interp::op_ref_purity` so repeated fold steps stay O(1).
     pub(crate) effect_cache: std::sync::atomic::AtomicU8,
 }
 
@@ -448,25 +626,27 @@ impl Lambda {
         }
     }
 
-    /// Cached `Ctx`-independent effect scan result of `body` in `env` for mode
-    /// `in_enabled`, or `None` if that 2-bit slot is still unpopulated.
+    /// Cached `Ctx`-independent purity scan result of `body` in `env` for mode
+    /// `in_enabled`, or `None` if that 3-bit slot is still unpopulated.
     #[inline]
-    pub(crate) fn cached_effect(&self, in_enabled: bool) -> Option<bool> {
+    pub(crate) fn cached_purity(&self, in_enabled: bool) -> Option<DeferPurity> {
         let shift = Self::effect_slot_shift(in_enabled);
         match (self.effect_cache.load(std::sync::atomic::Ordering::Relaxed) >> shift) & LAMBDA_EFF_SLOT_MASK {
-            LAMBDA_EFF_CLEAN => Some(false),
-            LAMBDA_EFF_DIRTY => Some(true),
+            1 => Some(DeferPurity::Constant),
+            2 => Some(DeferPurity::StateLevel),
+            3 => Some(DeferPurity::FrameAction),
+            4 => Some(DeferPurity::Impure),
             _ => None,
         }
     }
 
-    /// Populate the 2-bit slot for `in_enabled` if it is currently empty
-    /// (`0b00`), leaving the sibling mode's slot intact and preventing
-    /// concurrent writers from ORing `0b01` and `0b10` into `0b11`.
+    /// Populate the 3-bit slot for `in_enabled` if it is currently empty
+    /// (`0b000`), leaving the sibling mode's slot intact and preventing
+    /// concurrent writers from corrupting adjacent bits.
     #[inline]
-    pub(crate) fn store_cached_effect(&self, in_enabled: bool, eff: bool) {
+    pub(crate) fn store_cached_purity(&self, in_enabled: bool, purity: DeferPurity) {
         let shift = Self::effect_slot_shift(in_enabled);
-        let code = if eff { LAMBDA_EFF_DIRTY } else { LAMBDA_EFF_CLEAN };
+        let code = purity as u8;
         let slot_mask = LAMBDA_EFF_SLOT_MASK << shift;
         let bits = code << shift;
         let mut cur = self.effect_cache.load(std::sync::atomic::Ordering::Relaxed);
@@ -646,6 +826,32 @@ impl Env {
             cur = &f.next.0;
         }
         false
+    }
+
+    /// Whether any binding reachable in `self` may hold a strong `Value`
+    /// lazy callable (`LazyFcn` / `LazySet::Custom`), failing closed at depth
+    /// 8. Used to verify that cached `ConstLazyEntry::LazyFcn` closures hold
+    /// zero strong `Arc<Interp>` references.
+    pub(crate) fn has_lazy_callable(&self) -> bool {
+        self.has_lazy_callable_at(0)
+    }
+
+    fn has_lazy_callable_at(&self, depth: usize) -> bool {
+        if depth >= 8 {
+            return true;
+        }
+        self.any_binding(&mut |b| match b {
+            Binding::Val(v) => v.has_lazy_callable(),
+            Binding::Thunk(t) => {
+                t.env.has_lazy_callable_at(depth + 1) || t.memo.as_ref().is_some_and(|m| m.any_ok(Value::has_lazy_callable))
+            }
+            Binding::Name(_, env) => env.has_lazy_callable_at(depth + 1),
+            Binding::Op(OpVal::Lambda(lam)) => lam.env.has_lazy_callable_at(depth + 1),
+            Binding::Op(OpVal::Ref(_)) => false,
+            Binding::LetCache(LetCell::Owned(cells)) => cells.iter().any(LetSlot::has_lazy_callable),
+            // `LetCell::Frame` holds only a `Weak` owned by the enclosing `LetFrame`.
+            Binding::LetCache(LetCell::Frame(..)) => false,
+        })
     }
 
     /// Whether `self` and `other` certainly bind the same locals the same

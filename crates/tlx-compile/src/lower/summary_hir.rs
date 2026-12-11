@@ -140,7 +140,7 @@ impl Lowerer<'_> {
             active: HashSet::new(),
         };
         if let ExprKind::Interp { expr, deferred, env, .. } = &*e.kind {
-            let full_env = crate::binding::bind_deferred(self.ip, env, deferred);
+            let full_env = crate::binding::bind_deferred(self.ip, env, deferred, None);
             let mut s = State::new(self.ip, Scope::Single, full_env);
             s.walk(&mut p, expr, 0);
             s.walk_deferred(&mut p, deferred, 0);

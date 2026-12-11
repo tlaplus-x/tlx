@@ -11,52 +11,19 @@ mod binders;
 use std::sync::Arc;
 
 use tlx_sema::hir::*;
-use tlx_value::{ops, LazyFcn, Sym, Value};
+use tlx_value::{ops, Sym, Value};
 
 use crate::apply::{apply_tail, field_tail, Cow};
-use crate::env::{Binding, Env, LetCell, LetFrame, OpVal, Thunk};
+use crate::env::{Binding, Env, OpVal, Thunk};
 use crate::error::{EResult, EvalError};
 use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
-use crate::lazy::{LambdaFcn, RecursiveFcn};
-pub(crate) use context::count_def_eval;
+use crate::lazy::LambdaFcn;
+pub(crate) use context::{count_def_eval, next_state_frame_id};
 pub use context::{Ctx, DefCache, MemoSource, StateMemo, StateRef};
 
 pub(crate) use crate::env::AT;
-
-thread_local! {
-    /// Active `(interp.uid, DefId)` pairs currently initializing `const_cache`
-    /// on this thread, preventing `OnceLock::get_or_init` re-entrant self-deadlock
-    /// on cyclic 0-ary `RECURSIVE` or indirectly re-entrant constant definitions.
-    static ACTIVE_CONST_DEFS: std::cell::RefCell<Vec<(u64, DefId)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct ActiveConstGuard(u64, DefId);
-
-impl ActiveConstGuard {
-    fn try_enter(uid: u64, d: DefId) -> Option<Self> {
-        ACTIVE_CONST_DEFS.with(|active| {
-            let mut active = active.borrow_mut();
-            let key = (uid, d);
-            if active.contains(&key) {
-                return None;
-            }
-            active.push(key);
-            Some(Self(uid, d))
-        })
-    }
-}
-
-impl Drop for ActiveConstGuard {
-    fn drop(&mut self) {
-        ACTIVE_CONST_DEFS.with(|active| {
-            let mut active = active.borrow_mut();
-            let popped = active.pop();
-            debug_assert_eq!(popped, Some((self.0, self.1)));
-        });
-    }
-}
 
 /// TLC passes operator arguments unevaluated (LazyValue). This matters only
 /// when the body can observe the next state (`v'`, `UNCHANGED v`, ENABLED):
@@ -590,7 +557,8 @@ impl Interp {
 
     /// Read local `l` from `env` under `cx`.
     ///
-    /// For a memoized `Binding::Thunk` in an unprimed, unshifted context:
+    /// For a memoized `Binding::Thunk` whose `owner_frame_id` matches
+    /// `cx.state_frame_id` (`owner_frame_id == 0 || owner_frame_id == cx.state_frame_id`):
     /// - Mode `0` (`!cx.keep_lazy`) caches strict outcomes (`Ok(v)` or
     ///   non-depth `Err(e)`); a `LazyFcn` cached under `keep_lazy = true` is
     ///   never returned to a strict reader.
@@ -599,26 +567,28 @@ impl Interp {
     ///   also valid lazily), while never reusing a strict `Err(e)` from mode
     ///   `0` so partial `LazyFcn` values keep TLC's lazy semantics.
     /// - `depth::Guard` errors are never cached in either mode.
+    ///
+    /// When `memo.matches_frame(cx.state_frame_id)` is `false`, `memo` is
+    /// bypassed completely without reading or polluting the outer frame's cells.
     pub(crate) fn read_local(self: &Arc<Self>, l: LocalId, env: &Env, cx: &Ctx) -> EResult<Value> {
         match env.lookup(l) {
             Some(Binding::Val(v)) => Ok(v.clone()),
-            Some(Binding::Thunk(t)) if !cx.primed && !cx.shifted => {
+            Some(Binding::Thunk(t)) => {
                 if let Some(memo) = &t.memo {
-                    if let Some(cached) = memo.get(cx.keep_lazy) {
-                        return cached.clone();
+                    if memo.matches_frame(cx.state_frame_id) {
+                        if let Some(cached) = memo.get(cx.keep_lazy) {
+                            return cached.clone();
+                        }
+                        let res = self.eval(&t.expr, &t.env, cx);
+                        if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                            return res;
+                        }
+                        return memo.get_or_init(cx.keep_lazy, || res).clone();
                     }
-                    let res = self.eval(&t.expr, &t.env, cx);
-                    if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
-                        return res;
-                    }
-                    return memo.get_or_init(cx.keep_lazy, || res).clone();
                 }
                 self.eval(&t.expr, &t.env, cx)
             }
-            Some(b @ (Binding::Thunk(_) | Binding::Name(..))) => {
-                let (e, env) = b.by_name(&self.prog).unwrap();
-                self.eval(e, env, cx)
-            }
+            Some(Binding::Name(id, aenv)) => self.eval(self.prog.arena_expr(*id), aenv, cx),
             Some(Binding::Op(_)) => Err(EvalError::new("an operator argument was used as a value")),
             Some(Binding::LetCache(_)) => Err(EvalError::new("internal error: a LET cache was read as a local")),
             None => {
@@ -875,7 +845,7 @@ impl Interp {
         let domain = fn_domain(sets)?;
         if !plain || cx.keep_lazy {
             let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body_expr.clone(), domain, env.clone(), cx, plain);
-            return Ok(Value::LazyFcn(Arc::new(f)));
+            return Ok(Value::LazyFcn(f));
         }
         let mut pairs = Vec::new();
         for x in ops::enumerate_normalized(&domain)? {
@@ -885,7 +855,7 @@ impl Interp {
         Ok(Value::fcn_over(&domain, pairs)?)
     }
 
-    fn fn_construct(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
+    pub(super) fn fn_construct(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
         self.fn_construct_in(bounds, body, env, cx, |env2| self.eval(body, env2, cx))
     }
 
@@ -1108,7 +1078,11 @@ impl Interp {
                 if let Some(b) = self.try_bind_ho_recursive_arg(a, env, cx, defer_errors, ho_recursive, false) {
                     b
                 } else if cx.s0.is_some() && cx.s1.is_none() && !cx.primed && !cx.keep_lazy && self.state_argument_in(a, env) {
-                    Binding::Thunk(Arc::new(Thunk { expr: a.clone(), env: env.clone(), memo: Some(Default::default()) }))
+                    Binding::Thunk(Arc::new(Thunk {
+                        expr: a.clone(),
+                        env: env.clone(),
+                        memo: Some(crate::env::ThunkMemo::new(cx.state_frame_id)),
+                    }))
                 } else {
                     self.bind_by_name(a, env)
                 }
@@ -1150,7 +1124,7 @@ impl Interp {
     /// The recursion-depth guard, applied only when `d` can call itself
     /// (a non-recursive application must not touch the thread-local
     /// counter, which is on the interpreter's hot path).
-    fn depth_guard(&self, d: DefId, span: Span) -> EResult<Option<crate::depth::Guard>> {
+    pub(super) fn depth_guard(&self, d: DefId, span: Span) -> EResult<Option<crate::depth::Guard>> {
         if self.is_recursive(d) {
             Ok(Some(crate::depth::Guard::enter(span)?))
         } else {
@@ -1308,167 +1282,5 @@ impl Interp {
         }
         let env = base.bind_all(params.iter().zip(args).map(|(p, a)| (*p, Binding::Val(a))));
         self.eval(&body, &env, cx)
-    }
-
-    /// Value of a 0-ary use of a definition (cached when constant-level, or
-    /// memoized in the context's `DefCache` when state-cacheable).
-    pub(crate) fn call_def(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
-        let _depth = self.depth_guard(d, span)?;
-        if let Some(v) = self.def_value.get(&d) {
-            return local::get(self.uid, Slot::Def(d.idx()), || Ok(v.clone()));
-        }
-        let d = self.redirect_def(d);
-        if let Some(v) = self.def_value.get(&d) {
-            return local::get(self.uid, Slot::Def(d.idx()), || Ok(v.clone()));
-        }
-        if let Some(b) = self.prog.defs[d.idx()].builtin {
-            return self.builtin(b, &[], env, cx, span);
-        }
-        if cx.keep_lazy {
-            return self.call_def_keep_lazy(d, env, cx, span);
-        }
-        self.call_def_cached(d, env, cx, span)
-    }
-
-    /// `call_def` under KeepLazy. TLC does not cache 0-ary definitions
-    /// (except constant ones, evaluated eagerly at startup), so it evaluates
-    /// the body with KeepLazy. Cached values are equal to the KeepLazy
-    /// result and are used when they can be computed; when that fails, the
-    /// body is evaluated lazily (not cached), as TLC would.
-    fn call_def_keep_lazy(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
-        // Recursive 0-ary operators (`RECURSIVE F; F == ...`, `DefKind::Op`)
-        // cannot be speculatively forced under `KeepLazy` without risking
-        // exponential re-entry on depth errors. Recursive function definitions
-        // (`DefKind::Fn`, `is_recursive_fn`) construct a `LazyFcn` immediately
-        // without evaluating their body and MUST stay cached so recursive
-        // calls share the single `RecursiveFcn` memo table.
-        let recursive_op = self.is_recursive(d) && !self.is_recursive_fn(d);
-        if self.def_const[d.idx()] {
-            if let Some(Ok(v)) = self.const_cache[d.idx()].get() {
-                return Ok(v.clone());
-            }
-            if !recursive_op {
-                if let Ok(v) = self.call_def_cached(d, env, &cx.lazy(false), span) {
-                    return Ok(v);
-                }
-            }
-            return self.def_body(d, &Env::default(), &Ctx::NONE.lazy(true), span);
-        }
-        let memo = cx.cache.and_then(|c| c.memo(cx)).is_some() && self.def_state_cacheable[d.idx()];
-        let let_cache = self.let_cacheable[d.idx()]
-            && !cx.primed
-            && !cx.shifted
-            && matches!(env.lookup(crate::env::let_cache_key(d)), Some(Binding::LetCache(c)) if c.get().is_some());
-        if memo || let_cache {
-            if let Ok(v) = self.call_def_cached(d, env, &cx.lazy(false), span) {
-                return Ok(v);
-            }
-            let denv = if memo { Env::default() } else { self.def_env(d, env) };
-            return self.def_body(d, &denv, cx, span);
-        }
-        self.def_body(d, &self.def_env(d, env), cx, span)
-    }
-
-    /// Evaluate and cache a 0-ary constant-level definition without risking a
-    /// same-thread re-entrant `OnceLock::get_or_init` deadlock on cyclic
-    /// `RECURSIVE` or indirectly re-entrant constant definitions.
-    fn eval_const_def(self: &Arc<Self>, d: DefId, span: Span) -> EResult<Value> {
-        if let Some(res) = self.const_cache[d.idx()].get() {
-            return res.clone();
-        }
-        if self.is_recursive(d) && !self.is_recursive_fn(d) {
-            let _depth = crate::depth::Guard::enter(span)?;
-            let res = self.def_body(d, &Env::default(), &Ctx::NONE, span);
-            if !matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
-                let _ = self.const_cache[d.idx()].set(res.clone());
-            }
-            return res;
-        }
-        let Some(_active) = ActiveConstGuard::try_enter(self.uid, d) else {
-            let _depth = crate::depth::Guard::enter(span)?;
-            return self.def_body(d, &Env::default(), &Ctx::NONE, span);
-        };
-        self.const_cache[d.idx()].get_or_init(|| self.def_body(d, &Env::default(), &Ctx::NONE, span)).clone()
-    }
-
-    /// `call_def` of a non-builtin definition without overrides.
-    pub(crate) fn call_def_cached(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
-        if self.def_const[d.idx()] {
-            return local::get(self.uid, Slot::Def(d.idx()), || self.eval_const_def(d, span));
-        }
-        let state_level = self.def_state_cacheable[d.idx()];
-        if state_level {
-            let eval_primed_or_body = || {
-                if cx.primed && !cx.init {
-                    if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.s1) {
-                        if !crate::memo::is_disabled(self.uid, d) {
-                            return self.call_primed_def_memo(d, vars, s1, cx, span);
-                        }
-                    }
-                }
-                count_def_eval(cx);
-                self.def_body(d, &Env::default(), cx, span)
-            };
-            if let Some(m) = cx.cache.and_then(|c| c.memo(cx)) {
-                return m.get_or_eval(d, eval_primed_or_body);
-            }
-            if cx.primed && !cx.init {
-                if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.s1) {
-                    if !crate::memo::is_disabled(self.uid, d) {
-                        return self.call_primed_def_memo(d, vars, s1, cx, span);
-                    }
-                }
-            }
-        }
-        if self.let_cacheable[d.idx()] && !cx.primed && !cx.shifted {
-            if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
-                Binding::LetCache(c) => c.get(),
-                _ => None,
-            }) {
-                if let Some(v) = cell.get() {
-                    return Ok(v.clone());
-                }
-                if state_level {
-                    count_def_eval(cx);
-                }
-                let v = self.def_body(d, &self.def_env(d, env), cx, span)?;
-                let _ = cell.set(v.clone());
-                return Ok(v);
-            }
-        }
-        if state_level {
-            count_def_eval(cx);
-        }
-        self.def_body(d, &self.def_env(d, env), cx, span)
-    }
-
-    /// `env` with fresh value caches for the cacheable definitions of a LET,
-    /// which live as long as the returned frame (keep it while the body is
-    /// evaluated; see `LetCell::Frame`).
-    pub(crate) fn let_env(&self, defs: &[DefId], env: &Env) -> (Env, LetFrame) {
-        let k = defs.iter().filter(|d| self.let_cacheable[d.idx()]).count();
-        if k == 0 {
-            return (env.clone(), LetFrame::new(None));
-        }
-        let cells: Arc<[std::sync::OnceLock<Value>]> = (0..k).map(|_| std::sync::OnceLock::new()).collect();
-        let out = env.bind_all(
-            defs.iter()
-                .filter(|d| self.let_cacheable[d.idx()])
-                .enumerate()
-                .map(|(i, d)| (crate::env::let_cache_key(*d), Binding::LetCache(LetCell::Frame(Arc::downgrade(&cells), i as u32)))),
-        );
-        (out, LetFrame::new(Some(cells)))
-    }
-
-    pub(crate) fn def_body(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
-        match &self.prog.defs[d.idx()].kind {
-            DefKind::Op(body) => self.eval(body, env, cx),
-            DefKind::Fn { bounds, body } if self.is_recursive_fn(d) => {
-                let f = RecursiveFcn::new(self.clone(), d, bounds.clone(), body.clone(), env.clone(), cx)?;
-                Ok(Value::LazyFcn(f as Arc<dyn LazyFcn>))
-            }
-            DefKind::Fn { bounds, body } => self.fn_construct(bounds, body, env, cx),
-            DefKind::Pending => Err(EvalError::at(format!("definition {} could not be resolved", self.prog.defs[d.idx()].name), span)),
-        }
     }
 }

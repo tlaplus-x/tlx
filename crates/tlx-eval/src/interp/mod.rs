@@ -129,6 +129,10 @@ pub struct Interp {
     pub(crate) let_cacheable: Vec<bool>,
     /// Values of the `def_const` definitions, computed on first use.
     pub(crate) const_cache: Vec<OnceLock<EResult<Value>>>,
+    /// Cycle-free KeepLazy cache of `def_const` definitions, holding only
+    /// plain values, `Weak<Interp>`-backed kept `LambdaFcn`s, or errors so
+    /// partial constant functions stay linear without retaining `Arc<Interp>`.
+    pub(crate) const_lazy_cache: Vec<OnceLock<crate::lazy::ConstLazyEntry>>,
     /// Read-only external inputs already read, by `(builtin, arguments)`:
     /// when `inputs_immutable`, the program never changes a file, so the same
     /// arguments read to the same value for the whole run (`builtin_values`).
@@ -364,6 +368,7 @@ impl Interp {
             program_has_effects: true,
             def_memo: Vec::new(),
             const_cache: Vec::new(),
+            const_lazy_cache: Vec::new(),
             input_cache,
             _input_shrinker: input_shrinker,
             inputs_immutable: false,
