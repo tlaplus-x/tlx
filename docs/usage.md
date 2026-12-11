@@ -42,7 +42,7 @@ the current platform and verifies it against the published `SHA256SUMS` before i
 curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh
 
 # pin the release and the destination directory:
-curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh -s -- --version v0.2.1 --dir ~/.local/bin
+curl -fsSL https://github.com/tlaplus-x/tlx/releases/latest/download/tlx-installer.sh | sh -s -- --version v0.3.0 --dir ~/.local/bin
 ```
 
 Without options the installer installs the latest release into `~/.local/bin`. `--dir` selects
@@ -81,7 +81,7 @@ cargo install --path crates/tlx-cli   # optional: install into ~/.cargo/bin/tlx
 arm64 are tested (the generated library is a `.so` there). Windows is not supported.
 
 `tlx check -h` (also `-help`, `--help`) prints the complete option help to stdout and exits with 0.
-There is no `--version`: the version is the first line of every run (`tlx version 0.2.1`), and an
+There is no `--version`: the version is the first line of every run (`tlx version 0.3.0`), and an
 invalid command line prints a one-line usage to stderr and exits with 2.
 
 ### 1.1 Continuous integration (GitHub Actions)
@@ -102,15 +102,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: tlaplus-x/tlx@v0.2.1
+      - uses: tlaplus-x/tlx@v0.3.0
       - run: tlx check Spec.tla -workers auto
 ```
 
 The action appends its install directory (`${RUNNER_TEMP}/tlx-bin` by default, or `install-dir`)
-to `PATH`, so later steps run `tlx` directly. Release tags (`uses: tlaplus-x/tlx@v0.2.1`) install
+to `PATH`, so later steps run `tlx` directly. Release tags (`uses: tlaplus-x/tlx@v0.3.0`) install
 that exact release because the default `version: auto` follows the action ref; when pinning to
 `@main` or `@<sha>`, the default installs the latest published release, or pass `with: version:`
-(`v0.2.1`, `0.2.1` or `latest`) to override it. Pin `uses:` to a release tag or a commit SHA for
+(`v0.3.0`, `0.3.0` or `latest`) to override it. Pin `uses:` to a release tag or a commit SHA for
 reproducible runs. A step
 with `id: setup` can read the absolute path and the installed version without the leading `v` from
 `${{ steps.setup.outputs.tlx-path }}` and `${{ steps.setup.outputs.version }}`. Runner support is
@@ -192,8 +192,8 @@ names one temporal formula. A configuration file may use one or the other, never
 `compile:` progress lines ([section 5.2](#52-the-compile-log)) to the TLC-style output:
 
 ```
-tlx version 0.2.1
-Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 18 cores with 32768MB fingerprint memory [pid: 83926] (macos aarch64, tlx 0.2.1).
+tlx version 0.3.0
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 18 cores with 32768MB fingerprint memory [pid: 83926] (macos aarch64, tlx 0.3.0).
 Optimizations: none applicable.
 Starting... (2026-10-08 16:58:42)
 Computing initial states...
@@ -236,7 +236,7 @@ INVARIANT Bounded
 ```
 
 ```
-tlx version 0.2.1
+tlx version 0.3.0
 ... (the start-up and compile: lines of section 2.2) ...
 Error: Invariant Bounded is violated.
 Error: The behavior up to this point is:
@@ -1032,7 +1032,7 @@ followed by the state (or the `ALIAS` value), the final statistics (generated / 
 queue, search depth, average out-degree) and `Finished in ...`. Scripts that parse TLC's output
 line by line usually work unchanged. Differences:
 
-- The version line is `tlx version 0.2.1`; `fp 0` in the mode line is only a placeholder, `seed` is
+- The version line is `tlx version 0.3.0`; `fp 0` in the mode line is only a placeholder, `seed` is
   the seed actually used (0 for BFS without `-seed`).
 - Compiled mode adds `compile:` lines ([section 5.2](#52-the-compile-log)).
 - Parse and semantic errors carry the file name, as `file:line:col: message` (on stderr): a path

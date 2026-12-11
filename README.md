@@ -140,7 +140,7 @@ a complete module and configuration, a passing run, and then a violated invarian
 
 The same binary runs in CI and in editors without Java:
 [GitHub Actions](docs/usage.md#11-continuous-integration-github-actions) installs the
-checksum-verified release with `uses: tlaplus-x/tlx@v0.2.1` and adds `tlx` to `PATH`, and
+checksum-verified release with `uses: tlaplus-x/tlx@v0.3.0` and adds `tlx` to `PATH`, and
 [VS Code tasks](docs/usage.md#104-editor-integration-vs-code-and-tool-consumers) turn
 `tlx check` diagnostics into inline problems.
 
@@ -160,7 +160,7 @@ macOS arm64; startup, timing and other progress lines are omitted.
 ```
 $ cd third_party/Examples/specifications/DieHard
 $ tlx check DieHard.tla
-tlx version 0.2.1
+tlx version 0.3.0
 compile: native code: 6/6 actions, 2/2 invariants, Init
 Error: Invariant NotSolved is violated.
 Error: The behavior up to this point is:
@@ -399,7 +399,7 @@ Details: [docs/design.md](docs/design.md) (executor tiering in section 6.6),
 
 ## Project status
 
-Version 0.2.1 ([Cargo.toml](Cargo.toml)). Results are tested against TLC on the `tests/specs`
+Version 0.3.0 ([Cargo.toml](Cargo.toml)). Results are tested against TLC on the `tests/specs`
 suite (small specs, each targeting one semantic point) and on the tlaplus/Examples corpus (see
 [Testing](#testing)). Expect rough edges: some error messages are worded differently from TLC's
 and some TLC options are missing.
