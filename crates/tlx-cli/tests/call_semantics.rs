@@ -687,3 +687,208 @@ Inv ==
         assert!(out.contains("5 distinct states found"), "{tag}:\n{out}");
     }
 }
+
+#[test]
+fn reduced_huang_compat_temporal_reordered_and_false_property() {
+    let base_body = r#"EXTENDS Naturals, DyadicRationals, Sequences, SequencesExt, Functions
+CONSTANTS Procs, Leader
+ASSUME Leader \in Procs
+VARIABLES active, weight, msgs
+vars == <<active, weight, msgs>>
+{SUM_AND_ADD}
+TypeOK ==
+    /\ active \in [Procs -> BOOLEAN]
+    /\ \A p \in Procs : \A i \in 1..Len(msgs[p]) : IsDyadicRational(msgs[p][i])
+    /\ \A p \in Procs : IsDyadicRational(weight[p])
+    /\ LET M == Sum(msgs, Procs)
+       IN {TYPEOK_ADD} = One
+Init ==
+    /\ active = [p \in Procs |-> IF p = Leader THEN TRUE ELSE FALSE]
+    /\ weight = [p \in Procs |-> IF p = Leader THEN One ELSE Zero]
+    /\ msgs \in [Procs -> {<<>>}]
+SendMsg(p) ==
+    /\ active[p]
+    /\ \E q \in Procs :
+           /\ weight' = [weight EXCEPT ![p] = Half(weight[p])]
+           /\ msgs' = [msgs EXCEPT ![q] = Append(@, weight[p]')]
+    /\ UNCHANGED <<active>>
+RcvMsg(p) ==
+    \E i \in 1..Len(msgs[p]) :
+        /\ active' = [active EXCEPT ![p] = TRUE]
+        /\ weight' = [weight EXCEPT ![p] = Add(@, msgs[p][i])]
+        /\ msgs' = [msgs EXCEPT ![p] = RemoveAt(@, i)]
+Idle(p) ==
+    /\ active[p]
+    /\ active' = [active EXCEPT ![p] = FALSE]
+    /\ msgs' = [msgs EXCEPT ![Leader] = Append(@, weight[p])]
+    /\ weight' = [weight EXCEPT ![p] = Zero]
+IdleLdr ==
+    /\ active[Leader]
+    /\ active' = [active EXCEPT ![Leader] = FALSE]
+    /\ UNCHANGED <<weight, msgs>>
+RcvLdr ==
+    \E i \in 1..Len(msgs[Leader]) :
+        /\ weight' = [weight EXCEPT ![Leader] = Add(@, msgs[Leader][i])]
+        /\ msgs' = [msgs EXCEPT ![Leader] = RemoveAt(@, i)]
+        /\ UNCHANGED active
+Next ==
+    \/ \E p \in Procs : SendMsg(p)
+    \/ \E p \in Procs \ {Leader} : RcvMsg(p) \/ Idle(p)
+    \/ RcvLdr \/ IdleLdr
+Spec ==
+    /\ Init
+    /\ [][Next]_vars
+    /\ WF_vars(RcvLdr)
+    /\ WF_vars(IdleLdr)
+    /\ \A p \in Procs \ {Leader} : WF_vars(RcvMsg(p))
+    /\ \A p \in Procs \ {Leader} : WF_vars(Idle(p))
+TerminationDetected == ~active[Leader] /\ weight[Leader] = One
+Terminated == \A p \in Procs : ~active[p] /\ msgs[p] = <<>>
+Safe == [](TerminationDetected => []Terminated)
+Live == Terminated ~> TerminationDetected
+FalseLive == <>(\A p \in Procs : active[p])
+StateConstraint == \A p \in Procs : weight[p].den <= 4
+Alias == [
+    active |-> {p \in Procs : active[p]},
+    weights |-> [p \in {q \in Procs : weight[q] # Zero} |-> PrettyPrint(weight[p])],
+    msgs |-> [p \in {q \in Procs : msgs[q] # <<>>} |-> [i \in 1..Len(msgs[p]) |-> PrettyPrint(msgs[p][i])]]
+]
+"#;
+
+    let original_spec = format!(
+        "---- MODULE HuangReduced ----\n{}\n====\n",
+        base_body
+            .replace(
+                "{SUM_AND_ADD}",
+                "RECURSIVE Sum(_, _)\n\
+                 Sum(fun, set) ==\n\
+                     IF set = {} THEN Zero\n\
+                     ELSE LET p == CHOOSE p \\in set : TRUE\n\
+                          IN Add(FoldFunction(Add, Zero, fun[p]), Sum(fun, set \\ {p}))",
+            )
+            .replace("{TYPEOK_ADD}", "Add(FoldFunction(Add, Zero, weight), M)")
+    );
+    let reordered_spec = format!(
+        "---- MODULE HuangReducedReordered ----\n{}\n====\n",
+        base_body
+            .replace(
+                "{SUM_AND_ADD}",
+                "AddSwapped(q, p) == CASE p = Zero -> q [] OTHER -> Add(p, q)\n\
+                 RECURSIVE Sum(_, _)\n\
+                 Sum(fun, set) ==\n\
+                     IF set = {} THEN Zero\n\
+                     ELSE LET p == CHOOSE p \\in set : TRUE\n\
+                          IN AddSwapped(Sum(fun, set \\ {p}), FoldFunction(Add, Zero, fun[p]))",
+            )
+            .replace("{TYPEOK_ADD}", "AddSwapped(M, FoldFunction(Add, Zero, weight))")
+    );
+
+    let cfg_pass = "\
+SPECIFICATION Spec
+INVARIANTS TypeOK
+PROPERTY Safe Live
+CONSTANT L = L P1 = P1 P2 = P2 Leader = L Procs = {P1, P2, L}
+CONSTRAINT StateConstraint
+ALIAS Alias
+CHECK_DEADLOCK FALSE
+";
+    let cfg_false = "\
+SPECIFICATION Spec
+INVARIANTS TypeOK
+PROPERTY FalseLive
+CONSTANT L = L P1 = P1 P2 = P2 Leader = L Procs = {P1, P2, L}
+CONSTRAINT StateConstraint
+ALIAS Alias
+CHECK_DEADLOCK FALSE
+";
+
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-workers", "1", "-interp"], &[]),
+        ("compile", &["-tlc", "-workers", "1", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-workers", "1", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+
+    for (name, spec) in [("HuangReduced", &original_spec), ("HuangReducedReordered", &reordered_spec)] {
+        for &(mode, args, env) in modes {
+            let tag = format!("{name}-{mode}");
+            let (code, out) = run_spec(&tag, name, spec, cfg_pass, args, env);
+            assert_eq!(code, 0, "{tag}:\n{out}");
+            assert!(out.contains("Model checking completed. No error has been found."), "{tag}:\n{out}");
+            assert!(out.contains("917 states generated, 152 distinct states found, 0 states left on queue."), "{tag}:\n{out}");
+            assert!(out.contains("The depth of the complete state graph search is 9."), "{tag}:\n{out}");
+        }
+    }
+
+    for &(mode, args, env) in modes {
+        let tag = format!("HuangReducedFalse-{mode}");
+        let (code, out) = run_spec(&tag, "HuangReduced", &original_spec, cfg_false, args, env);
+        assert_eq!(code, 13, "{tag}:\n{out}");
+        assert!(
+            out.contains("Temporal property FalseLive was violated.") || out.contains("Temporal properties were violated."),
+            "{tag}:\n{out}"
+        );
+        assert!(out.contains("The following behavior constitutes a counter-example:"), "{tag}:\n{out}");
+    }
+}
+
+#[test]
+fn if_thunk_shifted_state_preserves_invariant_violation_and_counts() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let specs = [
+        (
+            "Shift",
+            r#"---- MODULE Shift ----
+EXTENDS Naturals
+VARIABLE x
+StepOK(p) == IF x % 2 = 0 THEN p < p' ELSE p <= p'
+Init == x = 0
+Next == x < 3 /\ x' = x + 1 /\ (StepOK(x + 1) = TRUE)
+Inv == x < 2
+====
+"#,
+        ),
+        (
+            "ShiftBranchLocal",
+            r#"---- MODULE ShiftBranchLocal ----
+EXTENDS Naturals
+VARIABLE x
+Inc(u) == u + 1
+StepOK(p) == IF x % 2 = 1 THEN TRUE ELSE (p = p /\ p < p')
+Init == x = 0
+Next == x < 3 /\ x' = x + 1 /\ (StepOK(Inc(x)) = TRUE)
+Inv == x < 2
+====
+"#,
+        ),
+        (
+            "ShiftEnclosingLet",
+            r#"---- MODULE ShiftEnclosingLet ----
+EXTENDS Naturals
+VARIABLE x
+StepOK(p) ==
+    LET P == p
+    IN IF x % 2 = 0 THEN p < P' ELSE p <= P'
+Init == x = 0
+Next == x < 3 /\ x' = x + 1 /\ (StepOK(x + 1) = TRUE)
+Inv == x < 2
+====
+"#,
+        ),
+    ];
+
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-tlc", "-workers", "1", "-interp"], &[]),
+        ("compile", &["-tlc", "-workers", "1", "-compile"], &[]),
+        ("paranoid-compile", &["-tlc", "-workers", "1", "-compile"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ];
+
+    for (name, spec) in specs {
+        for &(mode, args, env) in modes {
+            let tag = format!("{name}-{mode}");
+            let (code, out) = run_spec(&tag, name, spec, cfg, args, env);
+            assert_eq!(code, 12, "{tag}:\n{out}");
+            assert!(out.contains("Invariant Inv is violated."), "{tag}:\n{out}");
+            assert!(out.contains("3 distinct states found"), "{tag}:\n{out}");
+        }
+    }
+}

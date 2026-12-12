@@ -852,14 +852,14 @@ impl Lowerer<'_> {
         // modules) evaluate every argument, used or not (the
         // interpreter's `bind_params` without `defer_errors`).
         let eager = !by_name && !self.defers_arg_errors(def, &body);
-        let strict_order = if !eager && !by_name { self.strict_expr_params(&body, &params, st) } else { Vec::new() };
-        let defer_strict = (!eager && !by_name).then_some(strict_order.as_slice());
+        let skip_refine = def.is_some_and(|d| self.calls.compiling(d));
+        let mut defer_plan = (!eager && !by_name).then(|| self.prepare_defer_plan(&params, args, &body, env, &base, st, skip_refine));
         if let Some(d) = def {
-            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_strict) {
+            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
                 return Some(x);
             }
             if mode != SetMode::ActionIter {
-                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode, defer_strict) {
+                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
                     return Some(x);
                 }
             }
@@ -883,7 +883,7 @@ impl Lowerer<'_> {
                 });
             }
         }
-        let (env2, lets) = self.bind_inline_params(&params, args, &body, &strict_order, by_name, eager, env, base, st)?;
+        let (env2, lets) = self.bind_inline_params(&params, args, &body, defer_plan.as_mut(), by_name, eager, env, base, st)?;
         if let Some(d) = def {
             self.inline_stack.push(d);
         }

@@ -149,6 +149,51 @@ impl Lowerer<'_> {
         self.calls.progress.iter().find(|p| p.id == func).map(|p| p.key.def)
     }
 
+    /// Lower and type-coerce the arguments of an outlined `Call`, reusing any
+    /// `SetMode::Exact` expressions already lowered in `defer_plan`. When
+    /// `defer_plan.strict_order` is out of parameter order, strict arguments
+    /// are evaluated in exact strict order into `Let` temporaries first so
+    /// deferred error order is preserved.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_outline_args(
+        &mut self,
+        args: &[hir::Expr],
+        param_ext: &[bool],
+        env: &LEnv,
+        st: &St,
+        defer_plan: Option<&stmt::DeferPlan>,
+    ) -> Option<(Vec<Expr>, Vec<(Temp, Expr)>)> {
+        let reordered = defer_plan.is_some_and(|p| p.strict_order.windows(2).any(|w| w[0] > w[1]));
+        let mut lets = Vec::new();
+        let mut vals: Vec<Option<Expr>> = vec![None; args.len()];
+        let eval_one = |this: &mut Self, idx: usize| -> Option<Expr> {
+            let arg_mode = if param_ext.get(idx).copied().unwrap_or(false) { expr::SetMode::SetExt } else { expr::SetMode::Exact };
+            let x = if arg_mode == expr::SetMode::Exact {
+                defer_plan.and_then(|p| p.prelowered[idx].clone()).unwrap_or_else(|| this.expr_with_mode(&args[idx], env, st, arg_mode))
+            } else {
+                this.expr_with_mode(&args[idx], env, st, arg_mode)
+            };
+            this.typed_arg_mode(x, arg_mode)
+        };
+        if reordered {
+            if let Some(plan) = defer_plan {
+                for &idx in &plan.strict_order {
+                    let x = eval_one(self, idx)?;
+                    let (v, b) = self.share(x);
+                    lets.extend(b);
+                    vals[idx] = Some(v);
+                }
+            }
+        }
+        for (idx, slot) in vals.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            *slot = Some(eval_one(self, idx)?);
+        }
+        Some((vals.into_iter().map(Option::unwrap).collect(), lets))
+    }
+
     /// `d(args)` as a call of a compiled function, if `d` is a recursive
     /// module-level operator applied (outside actions) to typed arguments.
     #[allow(clippy::too_many_arguments)]
@@ -163,7 +208,7 @@ impl Lowerer<'_> {
         st: &St,
         into: Option<ShapeId>,
         mode: expr::SetMode,
-        defer_strict: Option<&[usize]>,
+        defer_plan: Option<&mut stmt::DeferPlan>,
     ) -> Option<Expr> {
         if !self.is_recursive_def(d) || self.ip.prog.def_is_let(d) || self.ip.is_action_level(d) {
             return None;
@@ -189,37 +234,33 @@ impl Lowerer<'_> {
                 && p.key.assigned == assigned
                 && (p.key.ret_mode == expr::SetMode::Exact || ret_mode == expr::SetMode::SetExt)
         });
-        if in_progress.is_none() {
+        let defer_plan = if in_progress.is_none() {
             if self.const_driven_call(args, env) {
                 return None;
             }
-            if let Some(strict_order) = defer_strict {
-                if !self.outline_args_defer_safe(params, args, strict_order, env, st) {
+            if let Some(plan) = defer_plan {
+                if !self.outline_args_defer_safe(params, args, body, plan, env, st) {
                     return None;
                 }
+                Some(&*plan)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let param_ext = match in_progress {
             Some(i) => self.calls.progress[i].param_ext.clone(),
             None => self.operator_param_ext(d, params, body, ret_mode, st),
         };
-        // The arguments, by value (constants encoded).
-        let mut vals = Vec::new();
-        for (idx, a) in args.iter().enumerate() {
-            let arg_mode = if param_ext.get(idx).copied().unwrap_or(false) { expr::SetMode::SetExt } else { expr::SetMode::Exact };
-            let x = self.expr_with_mode(a, env, st, arg_mode);
-            match self.typed_arg_mode(x, arg_mode) {
-                Some(x) => vals.push(x),
-                None => {
-                    if let Some(i) = in_progress {
-                        self.calls.progress[i].poisoned = true;
-                    }
-                    return None;
-                }
+        let Some((vals, lets)) = self.eval_outline_args(args, &param_ext, env, st, defer_plan) else {
+            if let Some(i) = in_progress {
+                self.calls.progress[i].poisoned = true;
             }
-        }
+            return None;
+        };
         if let Some(i) = in_progress {
-            return Some(self.call_in_progress(i, vals));
+            return Some(let_in(lets.into_iter().rev(), self.call_in_progress(i, vals)));
         }
         let key = FnKey {
             def: d,
@@ -232,7 +273,8 @@ impl Lowerer<'_> {
             caps: Vec::new(),
         };
         let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
-        self.call_fn(key, &src, vals, st)
+        let call = self.call_fn(key, &src, vals, st)?;
+        Some(let_in(lets.into_iter().rev(), call))
     }
 
     /// `d(args)` as a call of a shared compiled helper when `d` is a
@@ -251,7 +293,7 @@ impl Lowerer<'_> {
         st: &St,
         into: Option<ShapeId>,
         mode: expr::SetMode,
-        defer_strict: Option<&[usize]>,
+        defer_plan: Option<&mut stmt::DeferPlan>,
     ) -> Option<Expr> {
         if self.ip.prog.def_is_let(d)
             || self.is_recursive_def(d)
@@ -292,26 +334,21 @@ impl Lowerer<'_> {
                 }
             }
         }
-        if let Some(strict_order) = defer_strict {
-            if !self.outline_args_defer_safe(params, args, strict_order, env, st) {
+        let defer_plan = if let Some(plan) = defer_plan {
+            if !self.outline_args_defer_safe(params, args, body, plan, env, st) {
                 return None;
             }
-        }
+            Some(&*plan)
+        } else {
+            None
+        };
         let ret_mode = if mode == expr::SetMode::SetExt { expr::SetMode::SetExt } else { expr::SetMode::Exact };
         let param_ext = self.operator_param_ext(d, params, body, ret_mode, st);
         let mark = self.frame.snapshot();
-        let mut vals = Vec::with_capacity(args.len());
-        for (idx, a) in args.iter().enumerate() {
-            let arg_mode = if param_ext.get(idx).copied().unwrap_or(false) { expr::SetMode::SetExt } else { expr::SetMode::Exact };
-            let x = self.expr_with_mode(a, env, st, arg_mode);
-            match self.typed_arg_mode(x, arg_mode) {
-                Some(x) => vals.push(x),
-                None => {
-                    self.frame.restore(mark);
-                    return None;
-                }
-            }
-        }
+        let Some((vals, lets)) = self.eval_outline_args(args, &param_ext, env, st, defer_plan) else {
+            self.frame.restore(mark);
+            return None;
+        };
         let assigned = if st.init || self.primed { st.assigned.clone() } else { Vec::new() };
         let key = FnKey {
             def: d,
@@ -324,7 +361,7 @@ impl Lowerer<'_> {
             caps: Vec::new(),
         };
         if let Some(&(id, ret)) = self.calls.done.get(&key) {
-            return Some(Expr::new(ret, ExprKind::Call { func: id, args: vals }));
+            return Some(let_in(lets.into_iter().rev(), Expr::new(ret, ExprKind::Call { func: id, args: vals })));
         }
         if self.calls.failed.contains(&key) {
             self.frame.restore(mark);
@@ -353,7 +390,7 @@ impl Lowerer<'_> {
         self.typing.funcs.push(FnDef { name, params: ptemps, temps, ret, body: out, budgeted: false });
         self.typing.funcs_changed();
         self.calls.done.insert(key, (id, ret));
-        Some(Expr::new(ret, ExprKind::Call { func: id, args: vals }))
+        Some(let_in(lets.into_iter().rev(), Expr::new(ret, ExprKind::Call { func: id, args: vals })))
     }
 
     /// `f[args]` as a call of a compiled function, if `f` is a recursive

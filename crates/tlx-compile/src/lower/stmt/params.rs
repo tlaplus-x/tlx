@@ -58,7 +58,7 @@ impl Lowerer<'_> {
         }
         let mut strict_order = Vec::new();
         if !eligible.is_empty() {
-            walk_strict_stmt(&self.ip.prog, body, !st.init, &eligible, &mut strict_order);
+            walk_strict_stmt(self.ip, body, !st.init, &eligible, &mut strict_order);
         }
         let mut hoisted: Vec<(LocalId, LBind)> = Vec::new();
         let mut lets: Vec<(Temp, Expr)> = Vec::new();
@@ -107,27 +107,55 @@ impl Lowerer<'_> {
     }
 
     /// Whether `e` mentions local `l` (as a value or higher-order operator
-    /// parameter) or any tainted `LET` definition closing over `l`.
+    /// parameter) or any tainted `LET` definition (including enclosing `LET`
+    /// definitions not listed in `taint`) closing over `l`.
     fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
+        self.expr_mentions_tainted_in(e, l, taint, &mut Vec::new())
+    }
+
+    fn expr_mentions_tainted_in(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId], seen: &mut Vec<hir::DefId>) -> bool {
+        let def_mentions = |d: hir::DefId, seen: &mut Vec<hir::DefId>| -> bool {
+            let rd = self.ip.redirect_def(d);
+            if taint.contains(&rd) {
+                return true;
+            }
+            if !self.ip.prog.def_is_let(rd) {
+                return false;
+            }
+            if seen.contains(&rd) {
+                return true;
+            }
+            seen.push(rd);
+            let hit = match &self.ip.prog.defs[rd.idx()].kind {
+                DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen),
+                DefKind::Fn { bounds, body: b } => {
+                    bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen))
+                        || self.expr_mentions_tainted_in(b, l, taint, seen)
+                }
+                DefKind::Pending => true,
+            };
+            seen.pop();
+            hit
+        };
         match &*e.kind {
             H::Local(x) | H::OpArg(OpRef::Param(x)) => return *x == l,
-            H::OpArg(OpRef::Def(d)) => return taint.contains(&self.ip.redirect_def(*d)),
+            H::OpArg(OpRef::Def(d)) => return def_mentions(*d, seen),
             H::Apply { op, args } => {
                 let op_hit = match op {
                     OpRef::Param(x) => *x == l,
-                    OpRef::Def(d) => taint.contains(&self.ip.redirect_def(*d)),
+                    OpRef::Def(d) => def_mentions(*d, seen),
                     OpRef::Const(_) | OpRef::Builtin(_) => false,
                 };
-                return op_hit || args.iter().any(|a| self.expr_mentions_tainted(a, l, taint));
+                return op_hit || args.iter().any(|a| self.expr_mentions_tainted_in(a, l, taint, seen));
             }
             H::Let { defs, body } => {
                 for &d in defs {
                     let rd = self.ip.redirect_def(d);
                     let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => self.expr_mentions_tainted(b, l, taint),
+                        DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen),
                         DefKind::Fn { bounds, body: b } => {
-                            bounds.iter().any(|bnd| self.expr_mentions_tainted(&bnd.set, l, taint))
-                                || self.expr_mentions_tainted(b, l, taint)
+                            bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen))
+                                || self.expr_mentions_tainted_in(b, l, taint, seen)
                         }
                         DefKind::Pending => true,
                     };
@@ -135,13 +163,43 @@ impl Lowerer<'_> {
                         return true;
                     }
                 }
-                return self.expr_mentions_tainted(body, l, taint);
+                return self.expr_mentions_tainted_in(body, l, taint, seen);
             }
             _ => {}
         }
         let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted(c, l, taint));
+        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted_in(c, l, taint, seen));
         found
+    }
+
+    /// Check whether an enclosing `LET` definition `rd` references `l` in a
+    /// shifted state (or under `shifted == true`, references `l` at all).
+    fn let_def_shifted(
+        &self,
+        rd: hir::DefId,
+        l: LocalId,
+        shifted: bool,
+        taint: &[hir::DefId],
+        seen: &mut Vec<(hir::DefId, usize)>,
+    ) -> bool {
+        if !self.ip.prog.def_is_let(rd) {
+            return false;
+        }
+        let key = (rd, usize::MAX);
+        if seen.contains(&key) {
+            return shifted;
+        }
+        seen.push(key);
+        let hit = match &self.ip.prog.defs[rd.idx()].kind {
+            DefKind::Op(b) => self.local_shifted_in(b, l, shifted, taint, seen),
+            DefKind::Fn { bounds, body: b } => {
+                bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, taint, seen))
+                    || self.local_shifted_in(b, l, shifted, taint, seen)
+            }
+            DefKind::Pending => true,
+        };
+        seen.pop();
+        hit
     }
 
     fn builtin_shifted_in(
@@ -175,7 +233,10 @@ impl Lowerer<'_> {
     ) -> bool {
         match &*e.kind {
             H::Local(x) | H::OpArg(OpRef::Param(x)) if *x == l => return shifted,
-            H::OpArg(OpRef::Def(d)) if taint.contains(&self.ip.redirect_def(*d)) => return shifted,
+            H::OpArg(OpRef::Def(d)) => {
+                let rd = self.ip.redirect_def(*d);
+                return if taint.contains(&rd) { shifted } else { self.let_def_shifted(rd, l, shifted, taint, seen) };
+            }
             H::Builtin { op, args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
             H::BoxAction { action, sub } | H::AngleAction { action, sub } => {
                 return self.local_shifted_in(action, l, shifted, taint, seen) || self.local_shifted_in(sub, l, true, taint, seen);
@@ -237,7 +298,11 @@ impl Lowerer<'_> {
             H::Apply { op: OpRef::Builtin(op), args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
             H::Apply { op: OpRef::Def(d), args } => {
                 let rd = self.ip.redirect_def(*d);
-                if shifted && taint.contains(&rd) {
+                if taint.contains(&rd) {
+                    if shifted {
+                        return true;
+                    }
+                } else if self.let_def_shifted(rd, l, shifted, taint, seen) {
                     return true;
                 }
                 let def = &self.ip.prog.defs[rd.idx()];
@@ -253,7 +318,7 @@ impl Lowerer<'_> {
                             return true;
                         };
                         if seen.contains(&(rd, i)) {
-                            return true;
+                            return false;
                         }
                         seen.push((rd, i));
                         let bad = self.local_shifted_in(dbody, param, false, &[], seen);
@@ -290,55 +355,142 @@ impl Lowerer<'_> {
     /// left-to-right evaluation order before any branch, guard, short-circuit,
     /// or other fallible evaluation.
     pub(in super::super) fn strict_expr_params(&self, body: &hir::Expr, params: &[LocalId], st: &St) -> Vec<usize> {
-        let eligible: Vec<(LocalId, usize)> =
-            params.iter().enumerate().filter(|(_, p)| self.ip.prog.locals[p.idx()].arity == 0).map(|(idx, p)| (*p, idx)).collect();
+        let eligible: Vec<(LocalId, usize)> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| self.ip.prog.locals[p.idx()].arity == 0 && !self.local_used_in_shifted_state(body, **p))
+            .map(|(idx, p)| (*p, idx))
+            .collect();
         let mut out = Vec::new();
         if !eligible.is_empty() {
-            let _ = walk_strict_expr(&self.ip.prog, body, !st.init, &eligible, &mut out, 0);
+            let _ = walk_strict_expr(self.ip, body, !st.init, &eligible, &[], &mut out, None, 0);
         }
         out
     }
 
-    /// Whether eager parameter-order evaluation of `args` before an outlined
-    /// `Call` preserves `defers_arg_errors` laziness and error order.
+    /// Build the per-call-site deferred-argument plan (`strict_order`,
+    /// pre-lowered `SetMode::Exact` expressions, and cached totality results)
+    /// once in `inline_apply_mode`, refining conditional `IF`/`CASE` strictness
+    /// using the already-lowered types of strict parameters when safe.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn prepare_defer_plan(
+        &mut self,
+        params: &[LocalId],
+        args: &[hir::Expr],
+        body: &hir::Expr,
+        env: &LEnv,
+        base: &LEnv,
+        st: &St,
+        skip_refine: bool,
+    ) -> DeferPlan {
+        let mut strict_order = self.strict_expr_params(body, params, st);
+        let mut prelowered: Vec<Option<Expr>> = vec![None; params.len()];
+        let arg_total: Vec<Option<bool>> = vec![None; params.len()];
+        let eligible: Vec<(LocalId, usize)> = params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| self.ip.prog.locals[p.idx()].arity == 0 && !self.local_used_in_shifted_state(body, **p))
+            .map(|(idx, p)| (*p, idx))
+            .collect();
+        let value_count = eligible.len();
+        if skip_refine || self.probing_totality || strict_order.len() >= value_count || !has_conditional_on_spine(self.ip, body, 0) {
+            return DeferPlan { strict_order, prelowered, arg_total };
+        }
+        for _ in 0..value_count {
+            for &idx in &strict_order {
+                if prelowered[idx].is_some() {
+                    continue;
+                }
+                let p = params[idx];
+                let a = &args[idx];
+                let uses = super::super::expr::local_uses(&self.ip.prog, body, p);
+                if (self.constructs(a, env) && (uses <= 1 || self.is_product_literal(a, env))) || self.is_lazy_fn_ref(a, env) {
+                    continue;
+                }
+                prelowered[idx] = Some(self.expr(a, env, st));
+            }
+            let prev_len = strict_order.len();
+            let mark = self.frame.snapshot();
+            let mut probe_env = base.clone();
+            let mut probe_bound = Vec::new();
+            for (l, b) in base.binds.iter() {
+                if matches!(b, LBind::Ir(_)) && !probe_bound.contains(l) {
+                    probe_bound.push(*l);
+                }
+            }
+            for &idx in &strict_order {
+                if let Some(x) = &prelowered[idx] {
+                    let t = self.temp(x.ty);
+                    self.note_temp(t, x);
+                    probe_env = probe_env.bind(params[idx], LBind::Ir(temp_ref(x.ty, t)));
+                    if !probe_bound.contains(&params[idx]) {
+                        probe_bound.push(params[idx]);
+                    }
+                }
+            }
+            let mut next_order = strict_order.clone();
+            let mut oracle = TotalOracle { lowerer: self, probe_env: &probe_env, bound_locals: &probe_bound, st };
+            let _ = walk_strict_expr(oracle.lowerer.ip, body, !st.init, &eligible, &probe_bound, &mut next_order, Some(&mut oracle), 0);
+            self.frame.restore(mark);
+            strict_order = next_order;
+            if strict_order.len() == prev_len || strict_order.len() >= value_count {
+                break;
+            }
+        }
+        DeferPlan { strict_order, prelowered, arg_total }
+    }
+
+    /// Probe once whether pure non-strict argument `args[idx]` is statically
+    /// total, caching both the verdict and (when total) the lowered expression
+    /// in `plan` so later outlining/inlining never lowers it again.
+    fn probe_arg_total(&mut self, idx: usize, a: &hir::Expr, env: &LEnv, st: &St, plan: &mut DeferPlan) -> bool {
+        if let Some(ok) = plan.arg_total[idx] {
+            return ok;
+        }
+        if self.probing_totality {
+            return false;
+        }
+        let mark = self.frame.snapshot();
+        let x = self.with_totality_probe(|this| this.expr(a, env, st));
+        let ok = self.total_filter_predicate(&x);
+        if ok {
+            plan.prelowered[idx] = Some(x);
+        } else {
+            self.frame.restore(mark);
+        }
+        plan.arg_total[idx] = Some(ok);
+        ok
+    }
+
+    /// Whether eager evaluation of `args` before an outlined `Call` (evaluating
+    /// `plan.strict_order` in exact strict order when reordered) preserves
+    /// `defers_arg_errors` laziness and error order.
     pub(in super::super) fn outline_args_defer_safe(
         &mut self,
         params: &[LocalId],
         args: &[hir::Expr],
-        strict_order: &[usize],
+        body: &hir::Expr,
+        plan: &mut DeferPlan,
         env: &LEnv,
         st: &St,
     ) -> bool {
-        let mut next_strict_pos = 0usize;
         for (idx, (p, a)) in params.iter().zip(args).enumerate() {
             if self.ip.prog.locals[p.idx()].arity > 0 {
                 continue;
             }
-            // Fast path: argument is next in the unconditional strict prefix,
-            // so eager parameter-order evaluation matches body evaluation order
-            // without speculative lowering.
-            if strict_order.get(next_strict_pos) == Some(&idx) {
-                next_strict_pos += 1;
+            if self.local_used_in_shifted_state(body, *p) {
+                return false;
+            }
+            if plan.strict_order.contains(&idx) {
                 continue;
             }
             if self.const_value(a, env).is_some() {
                 continue;
             }
-            if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) {
-                let mark = self.frame.snapshot();
-                let x = self.expr(a, env, st);
-                let ok = self.total_filter_predicate(&x);
-                self.frame.restore(mark);
-                if ok {
-                    continue;
-                }
+            if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) && self.probe_arg_total(idx, a, env, st, plan) {
+                continue;
             }
-            // Fallible or effectful arguments must appear in `strict_order`
-            // without being reordered ahead of an earlier fallible argument.
-            let Some(rel) = strict_order[next_strict_pos..].iter().position(|&s| s == idx) else {
-                return false;
-            };
-            next_strict_pos += rel + 1;
+            return false;
         }
         true
     }
@@ -365,15 +517,15 @@ impl Lowerer<'_> {
 
     /// Bind parameters for an inlined expression call, preserving
     /// `defers_arg_errors` laziness by evaluating pure deferred arguments
-    /// eagerly only when they lie in `strict_order` (in exact left-to-right
-    /// order) or are statically infallible (`cannot_fail`).
+    /// eagerly only when they lie in `plan.strict_order` (in exact
+    /// left-to-right order) or are statically infallible (`total_filter_predicate`).
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn bind_inline_params(
         &mut self,
         params: &[LocalId],
         args: &[hir::Expr],
         body: &hir::Expr,
-        strict_order: &[usize],
+        mut plan: Option<&mut DeferPlan>,
         by_name: bool,
         eager: bool,
         env: &LEnv,
@@ -392,6 +544,7 @@ impl Lowerer<'_> {
                 let uses = super::super::expr::local_uses(&self.ip.prog, body, *p);
                 let pure = !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env);
                 if by_name
+                    || self.local_used_in_shifted_state(body, *p)
                     || (uses == 0 && pure)
                     || (self.constructs(a, env) && (uses <= 1 || self.is_product_literal(a, env)))
                     || self.is_lazy_fn_ref(a, env)
@@ -401,9 +554,10 @@ impl Lowerer<'_> {
             }
         }
         if !eager {
-            for &idx in strict_order {
+            let strict_order: Vec<usize> = plan.as_ref().map_or_else(Vec::new, |p| p.strict_order.clone());
+            for idx in strict_order {
                 if binds[idx].is_none() {
-                    let x = self.expr(&args[idx], env, st);
+                    let x = plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(&args[idx], env, st));
                     binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                 }
             }
@@ -412,12 +566,24 @@ impl Lowerer<'_> {
                     continue;
                 }
                 if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) {
-                    let mark = self.frame.snapshot();
-                    let x = self.expr(a, env, st);
-                    if self.total_filter_predicate(&x) {
+                    let is_total = match plan.as_deref_mut() {
+                        Some(p) => self.probe_arg_total(idx, a, env, st, p),
+                        None if self.probing_totality => false,
+                        None => {
+                            let mark = self.frame.snapshot();
+                            let x = self.with_totality_probe(|this| this.expr(a, env, st));
+                            if self.total_filter_predicate(&x) {
+                                binds[idx] = Some(self.share_inline_arg(x, &mut lets));
+                                continue;
+                            }
+                            self.frame.restore(mark);
+                            false
+                        }
+                    };
+                    if is_total {
+                        let x = plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st));
                         binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                     } else {
-                        self.frame.restore(mark);
                         binds[idx] = Some(LBind::Thunk(a.clone(), env.clone()));
                     }
                 } else {
@@ -431,6 +597,110 @@ impl Lowerer<'_> {
             env2 = env2.bind(*p, b.expect("every parameter bound"));
         }
         Some((env2, lets))
+    }
+
+    /// Share pure call-by-name `LBind::Thunk` locals across or within the
+    /// branches of an `IF cond THEN then ELSE els` expression after `cond_ir`
+    /// has been evaluated:
+    /// - Thunks in the common strict entry prefix of BOTH `then` and `els` are
+    ///   evaluated once immediately after `cond_ir` (preserving `cond_ir`'s
+    ///   errors first while preventing `2^N` duplication across branches).
+    /// - Compound multi-use thunks in the strict entry prefix of a single
+    ///   branch are bound once at entry of that branch (never evaluated when
+    ///   the branch is not taken, while preventing `K^N` duplication inside
+    ///   the branch).
+    pub(in super::super) fn share_if_thunks(
+        &mut self,
+        cond_ir: Expr,
+        then: &hir::Expr,
+        els: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+    ) -> IfThunkPlan {
+        let mut candidates: Vec<(LocalId, hir::Expr, LEnv)> = Vec::new();
+        let mut known_ir: Vec<LocalId> = Vec::new();
+        if !self.primed && env.binds.iter().any(|(_, b)| matches!(b, LBind::Thunk(..))) {
+            let mut seen = Vec::new();
+            for (l, b) in env.binds.iter().rev() {
+                if seen.contains(l) {
+                    continue;
+                }
+                seen.push(*l);
+                match b {
+                    LBind::Ir(_) => known_ir.push(*l),
+                    LBind::Thunk(te, tenv)
+                        if self.var_of(te, tenv).is_none()
+                            && self.const_value(te, tenv).is_none()
+                            && !self.is_product_literal(te, tenv)
+                            && !self.is_lazy_fn_ref(te, tenv)
+                            && !self.volatile_expr(te, tenv)
+                            && !self.expr_makes_strings(te, tenv) =>
+                    {
+                        candidates.push((*l, te.clone(), tenv.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return IfThunkPlan {
+                outer_lets: Vec::new(),
+                cond: cond_ir,
+                then_lets: Vec::new(),
+                then_env: env.clone(),
+                else_lets: Vec::new(),
+                else_env: env.clone(),
+            };
+        }
+        let eligible: Vec<(LocalId, usize)> = candidates.iter().enumerate().map(|(i, (l, ..))| (*l, i)).collect();
+        let mut then_strict = Vec::new();
+        let mut else_strict = Vec::new();
+        let _ = walk_strict_expr(self.ip, then, !st.init, &eligible, &known_ir, &mut then_strict, None, 0);
+        let _ = walk_strict_expr(self.ip, els, !st.init, &eligible, &known_ir, &mut else_strict, None, 0);
+        let joint_len = then_strict.iter().zip(&else_strict).take_while(|(a, b)| a == b).count();
+        let mut outer_lets = Vec::new();
+        let mut env_both = env.clone();
+        let mut cond = cond_ir;
+        let mut cond_shared = false;
+        let mut joint_bound = 0usize;
+        for &idx in &then_strict[..joint_len] {
+            let (l, ref te, ref tenv) = candidates[idx];
+            if self.local_used_in_shifted_state(then, l) || self.local_used_in_shifted_state(els, l) {
+                // Stop at the first shifted local so later locals are never
+                // evaluated ahead of an earlier fallible thunk.
+                break;
+            }
+            if !cond_shared {
+                let (c, c_bind) = self.share(cond);
+                outer_lets.extend(c_bind);
+                cond = c;
+                cond_shared = true;
+            }
+            let x = self.expr(te, tenv, st);
+            let b = self.share_inline_arg(x, &mut outer_lets);
+            env_both = env_both.bind(l, b);
+            joint_bound += 1;
+        }
+        let mut bind_branch = |branch: &hir::Expr, strict: &[usize]| -> (Vec<(Temp, Expr)>, LEnv) {
+            let mut blets = Vec::new();
+            let mut benv = env_both.clone();
+            for &idx in &strict[joint_bound..] {
+                let (l, ref te, ref tenv) = candidates[idx];
+                let uses = super::super::expr::local_uses(&self.ip.prog, branch, l);
+                if uses < 2 || self.local_used_in_shifted_state(branch, l) || !expr_is_compound(&self.ip.prog, te, tenv, 0) {
+                    // Stop at the first skipped strict local so later locals
+                    // are never evaluated ahead of an earlier fallible thunk.
+                    break;
+                }
+                let x = self.expr(te, tenv, st);
+                let b = self.share_inline_arg(x, &mut blets);
+                benv = benv.bind(l, b);
+            }
+            (blets, benv)
+        };
+        let (then_lets, then_env) = bind_branch(then, &then_strict);
+        let (else_lets, else_env) = bind_branch(els, &else_strict);
+        IfThunkPlan { outer_lets, cond, then_lets, then_env, else_lets, else_env }
     }
 
     /// The operator passed as argument `e`.
@@ -453,56 +723,355 @@ impl Lowerer<'_> {
     }
 }
 
+/// Per-call-site strictness and totality plan for a deferred-error expression
+/// call (`!eager && !by_name`), shared across outlining and inlining.
+pub(in super::super) struct DeferPlan {
+    pub(in super::super) strict_order: Vec<usize>,
+    pub(in super::super) prelowered: Vec<Option<Expr>>,
+    pub(in super::super) arg_total: Vec<Option<bool>>,
+}
+
+/// Shared result of `Lowerer::share_if_thunks` for `typed_if` and `expr_into_mode`.
+pub(in super::super) struct IfThunkPlan {
+    pub(in super::super) outer_lets: Vec<(Temp, Expr)>,
+    pub(in super::super) cond: Expr,
+    pub(in super::super) then_lets: Vec<(Temp, Expr)>,
+    pub(in super::super) then_env: LEnv,
+    pub(in super::super) else_lets: Vec<(Temp, Expr)>,
+    pub(in super::super) else_env: LEnv,
+}
+
+/// Typed-condition and subexpression totality oracle used during call-site
+/// strictness refinement in `prepare_defer_plan`.
+struct TotalOracle<'a, 'b> {
+    lowerer: &'a mut Lowerer<'b>,
+    probe_env: &'a LEnv,
+    bound_locals: &'a [LocalId],
+    st: &'a St,
+}
+
+impl TotalOracle<'_, '_> {
+    /// Whether `e` only references locals in `bound_locals`, is pure, and
+    /// lowers to a statically total expression (`as_bool` for conditions).
+    fn is_total(&mut self, e: &hir::Expr, as_bool: bool) -> bool {
+        if !expr_locals_subset(self.lowerer.ip, e, self.bound_locals, 0) {
+            return false;
+        }
+        if self.lowerer.volatile_expr(e, self.probe_env) || self.lowerer.expr_makes_strings(e, self.probe_env) {
+            return false;
+        }
+        let mark = self.lowerer.frame.snapshot();
+        let x = self.lowerer.with_totality_probe(|this| {
+            if as_bool {
+                this.bool_expr(e, self.probe_env, self.st)
+            } else {
+                this.expr(e, self.probe_env, self.st)
+            }
+        });
+        let ok = self.lowerer.total_filter_predicate(&x);
+        self.lowerer.frame.restore(mark);
+        ok
+    }
+}
+
+/// Whether every `H::Local` referenced by `e` (including inside 0-ary `LET`
+/// definitions called by `e`) is in `allowed`.
+fn expr_locals_subset(ip: &tlx_eval::Interp, e: &hir::Expr, allowed: &[LocalId], depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match &*e.kind {
+        H::Local(l) => return allowed.contains(l),
+        H::OpArg(OpRef::Param(l)) => return allowed.contains(l),
+        H::Apply { op: OpRef::Param(l), args } => {
+            return allowed.contains(l) && args.iter().all(|a| expr_locals_subset(ip, a, allowed, depth));
+        }
+        H::Apply { op: OpRef::Def(d), args } => {
+            let rd = ip.redirect_def(*d);
+            if ip.prog.def_is_let(rd) {
+                return args.is_empty()
+                    && matches!(&ip.prog.defs[rd.idx()].kind, DefKind::Op(b) if expr_locals_subset(ip, b, allowed, depth + 1));
+            }
+            return args.iter().all(|a| expr_locals_subset(ip, a, allowed, depth));
+        }
+        H::Let { body, .. } => return expr_locals_subset(ip, body, allowed, depth + 1),
+        H::Quant { .. } | H::Choose { .. } | H::SetFilter { .. } | H::SetMap { .. } | H::FnConstruct { .. } | H::Lambda { .. } => {
+            return false;
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    tlx_sema::visit::children(e, &mut |c| ok = ok && expr_locals_subset(ip, c, allowed, depth));
+    ok
+}
+
+/// Whether `e` has an `H::If` or `H::Case` reachable along its strict spine
+/// (so conditional strictness refinement may discover additional strict params).
+fn has_conditional_on_spine(ip: &tlx_eval::Interp, e: &hir::Expr, depth: usize) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    match &*e.kind {
+        H::If { .. } | H::Case { .. } => true,
+        H::Let { body, .. } => has_conditional_on_spine(ip, body, depth + 1),
+        H::Apply { op: OpRef::Def(d), args } => {
+            let rd = ip.redirect_def(*d);
+            let def = &ip.prog.defs[rd.idx()];
+            if args.is_empty() && ip.prog.def_is_let(rd) {
+                return matches!(&def.kind, DefKind::Op(b) if has_conditional_on_spine(ip, b, depth + 1));
+            }
+            if args.iter().any(|a| has_conditional_on_spine(ip, a, depth + 1)) {
+                return true;
+            }
+            def.builtin.is_none()
+                && !ip.has_def_value(rd)
+                && !ip.is_const_def(rd)
+                && !ip.is_recursive(rd)
+                && matches!(&def.kind, DefKind::Op(b) if has_conditional_on_spine(ip, b, depth + 1))
+        }
+        H::Builtin { args, .. } | H::Tuple(args) | H::SetEnum(args) => args.iter().any(|a| has_conditional_on_spine(ip, a, depth + 1)),
+        H::Field { record, .. } => has_conditional_on_spine(ip, record, depth + 1),
+        H::Record(fs) => fs.iter().any(|(_, v)| has_conditional_on_spine(ip, v, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Refine a non-recursive callee's strict parameter order using the caller's
+/// `TotalOracle` so wrapper/CASE calls like `WrapAdd(a, b) == Add(a, b)` or
+/// `CASE p = Zero -> q [] OTHER -> Add(p, q)` inherit conditional strictness
+/// compositionally from the callee.
+#[allow(clippy::too_many_arguments)]
+fn refine_callee_strict(
+    caller: &mut TotalOracle<'_, '_>,
+    callee_def: hir::DefId,
+    callee_params: &[LocalId],
+    callee_body: &hir::Expr,
+    args: &[hir::Expr],
+    vars_defined: bool,
+    callee_elig: &[(LocalId, usize)],
+    callee_strict: &mut Vec<usize>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let ip = caller.lowerer.ip;
+    let mark = caller.lowerer.frame.snapshot();
+    let mut callee_env = caller.lowerer.def_env(callee_def, caller.probe_env);
+    let mut callee_bound: Vec<LocalId> = Vec::new();
+    for (l, b) in callee_env.binds.iter() {
+        if matches!(b, LBind::Ir(_)) && !callee_bound.contains(l) {
+            callee_bound.push(*l);
+        }
+    }
+    for _ in 0..callee_params.len() {
+        let prev_len = callee_strict.len();
+        for &i in callee_strict.iter() {
+            let cp = callee_params[i];
+            if callee_bound.contains(&cp) {
+                continue;
+            }
+            let a = &args[i];
+            if !expr_locals_subset(ip, a, caller.bound_locals, 0)
+                || caller.lowerer.volatile_expr(a, caller.probe_env)
+                || caller.lowerer.expr_makes_strings(a, caller.probe_env)
+            {
+                continue;
+            }
+            let x = caller.lowerer.with_totality_probe(|this| this.expr(a, caller.probe_env, caller.st));
+            let t = caller.lowerer.temp(x.ty);
+            caller.lowerer.note_temp(t, &x);
+            callee_env = callee_env.bind(cp, LBind::Ir(temp_ref(x.ty, t)));
+            callee_bound.push(cp);
+        }
+        let mut next_strict = callee_strict.clone();
+        let mut child_oracle = TotalOracle { lowerer: caller.lowerer, probe_env: &callee_env, bound_locals: &callee_bound, st: caller.st };
+        let _ = walk_strict_expr(
+            ip,
+            callee_body,
+            vars_defined,
+            callee_elig,
+            &callee_bound,
+            &mut next_strict,
+            Some(&mut child_oracle),
+            depth + 1,
+        );
+        *callee_strict = next_strict;
+        if callee_strict.len() == prev_len || callee_strict.len() >= callee_params.len() {
+            break;
+        }
+    }
+    caller.lowerer.frame.restore(mark);
+}
+
+/// Whether `e` is compound enough that duplicating it inside a branch risks
+/// that duplicating it inside a branch risks nested call/loop/recursion blowup.
+fn expr_is_compound(prog: &tlx_sema::Program, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    match &*e.kind {
+        H::Local(l) => {
+            return matches!(env.lookup(*l, prog), Some(LBind::Thunk(te, tenv)) if expr_is_compound(prog, &te, &tenv, depth + 1));
+        }
+        H::Apply { .. }
+        | H::FnApp { .. }
+        | H::Quant { .. }
+        | H::Choose { .. }
+        | H::Let { .. }
+        | H::If { .. }
+        | H::Case { .. }
+        | H::SetFilter { .. }
+        | H::SetMap { .. }
+        | H::FnConstruct { .. } => return true,
+        _ => {}
+    }
+    let mut found = false;
+    tlx_sema::visit::children(e, &mut |c| found = found || expr_is_compound(prog, c, env, depth));
+    found
+}
+
 /// Collect eligible parameter indices guaranteed to be evaluated as values at
 /// entry of action statement `e`, in exact left-to-right evaluation order before
 /// any branch, guard, short-circuit, assignment, or other fallible evaluation.
-fn walk_strict_stmt(prog: &tlx_sema::Program, e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) {
+fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) {
     match &*e.kind {
-        H::And(es) if !es.is_empty() => walk_strict_stmt(prog, &es[0], vars_defined, eligible, out),
+        H::And(es) if !es.is_empty() => walk_strict_stmt(ip, &es[0], vars_defined, eligible, out),
         H::If { cond, .. } => {
-            let _ = walk_strict_expr(prog, cond, vars_defined, eligible, out, 0);
+            let _ = walk_strict_expr(ip, cond, vars_defined, eligible, &[], out, None, 0);
         }
         H::Case { arms, .. } if !arms.is_empty() => {
-            let _ = walk_strict_expr(prog, &arms[0].0, vars_defined, eligible, out, 0);
+            let _ = walk_strict_expr(ip, &arms[0].0, vars_defined, eligible, &[], out, None, 0);
         }
         H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(prog, &args[0], vars_defined, eligible, out, 0);
+            let _ = walk_strict_expr(ip, &args[0], vars_defined, eligible, &[], out, None, 0);
         }
         H::Builtin { op: B::Eq | B::In | B::SubsetEq, args } if args.len() == 2 => {
             let primed_var = vars_defined
                 && matches!(&*args[0].kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
             if primed_var {
-                let _ = walk_strict_expr(prog, &args[1], vars_defined, eligible, out, 0);
+                let _ = walk_strict_expr(ip, &args[1], vars_defined, eligible, &[], out, None, 0);
             } else {
-                let _ = walk_strict_expr(prog, e, vars_defined, eligible, out, 0);
+                let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
             }
         }
         H::Quant { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(prog, &bounds[0].set, vars_defined, eligible, out, 0);
+            let _ = walk_strict_expr(ip, &bounds[0].set, vars_defined, eligible, &[], out, None, 0);
         }
         H::Builtin { op, .. } if op.is_strict_value_op() || matches!(op, B::Not | B::Neq) => {
-            let _ = walk_strict_expr(prog, e, vars_defined, eligible, out, 0);
+            let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
         }
         _ => {}
     }
 }
 
+/// Walk a `Def` application in `walk_strict_expr`: follows 0-ary `LET` defs,
+/// eager overrides, and non-recursive user operators (inheriting conditional
+/// strictness through `oracle` when present).
+#[allow(clippy::too_many_arguments)]
+fn walk_strict_apply(
+    ip: &tlx_eval::Interp,
+    d: hir::DefId,
+    args: &[hir::Expr],
+    vars_defined: bool,
+    eligible: &[(LocalId, usize)],
+    known_ir: &[LocalId],
+    out: &mut Vec<usize>,
+    mut oracle: Option<&mut TotalOracle<'_, '_>>,
+    depth: usize,
+) {
+    let rd = ip.redirect_def(d);
+    let def = &ip.prog.defs[rd.idx()];
+    if args.is_empty() && ip.prog.def_is_let(rd) {
+        if let DefKind::Op(b) = &def.kind {
+            let _ = walk_strict_expr(ip, b, vars_defined, eligible, known_ir, out, oracle, depth + 1);
+        }
+    } else if !ip.defers_arg_errors(rd)
+        && !ip.has_def_value(rd)
+        && def.params.len() == args.len()
+        && def.params.iter().all(|p| ip.prog.locals[p.idx()].arity == 0)
+    {
+        for a in args {
+            if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1) {
+                break;
+            }
+        }
+    } else if def.builtin.is_none()
+        && !ip.has_def_value(rd)
+        && !ip.is_const_def(rd)
+        && !ip.is_recursive(rd)
+        && def.params.len() == args.len()
+        && def.params.iter().all(|p| ip.prog.locals[p.idx()].arity == 0)
+    {
+        if let DefKind::Op(b) = &def.kind {
+            let callee_elig: Vec<(LocalId, usize)> = def.params.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+            let mut callee_strict = Vec::new();
+            let _ = walk_strict_expr(ip, b, vars_defined, &callee_elig, &[], &mut callee_strict, None, depth + 1);
+            if let Some(o) = oracle.as_deref_mut() {
+                if callee_strict.len() < def.params.len() && has_conditional_on_spine(ip, b, 0) {
+                    refine_callee_strict(o, rd, &def.params, b, args, vars_defined, &callee_elig, &mut callee_strict, depth + 1);
+                }
+            }
+            for i in callee_strict {
+                if !walk_strict_expr(ip, &args[i], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Append the longest common strict prefix shared across every exhaustive
+/// branch of an `IF` or `CASE` whose guards were proven total by `oracle`.
+#[allow(clippy::too_many_arguments)]
+fn walk_strict_branches<'a>(
+    ip: &tlx_eval::Interp,
+    branches: impl IntoIterator<Item = &'a hir::Expr>,
+    vars_defined: bool,
+    eligible: &[(LocalId, usize)],
+    known_ir: &[LocalId],
+    out: &mut Vec<usize>,
+    oracle: &mut TotalOracle<'_, '_>,
+    depth: usize,
+) {
+    let start = out.len();
+    let mut common: Option<Vec<usize>> = None;
+    for body in branches {
+        let mut b_out = out.clone();
+        let _ = walk_strict_expr(ip, body, vars_defined, eligible, known_ir, &mut b_out, Some(oracle), depth + 1);
+        let branch = b_out[start..].to_vec();
+        common = Some(match common {
+            None => branch,
+            Some(prev) => prev.into_iter().zip(branch).take_while(|(a, b)| a == b).map(|(a, _)| a).collect(),
+        });
+        if common.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+    }
+    if let Some(xs) = common {
+        out.extend(xs);
+    }
+}
+
 /// Walk the strict left-to-right evaluation prefix of value expression `e`.
 /// Returns `true` only when `e` is guaranteed to finish without failing before
-/// subsequent sibling operands (or is itself an eligible parameter hoisted here
-/// in exact evaluation order).
+/// subsequent sibling operands (or is itself an eligible/already-bound local).
+#[allow(clippy::too_many_arguments)]
 fn walk_strict_expr(
-    prog: &tlx_sema::Program,
+    ip: &tlx_eval::Interp,
     e: &hir::Expr,
     vars_defined: bool,
     eligible: &[(LocalId, usize)],
+    known_ir: &[LocalId],
     out: &mut Vec<usize>,
+    mut oracle: Option<&mut TotalOracle<'_, '_>>,
     depth: usize,
 ) -> bool {
-    if depth > 8 {
+    if depth > 12 {
         return false;
     }
-    match &*e.kind {
+    let before = out.len();
+    let done = match &*e.kind {
         H::Bool(_) => true,
         H::Num(n) => i32::try_from(*n).is_ok(),
         H::Var(_) => vars_defined,
@@ -513,52 +1082,61 @@ fn walk_strict_expr(
                 }
                 true
             } else {
-                false
+                known_ir.contains(l)
             }
         }
         H::Let { body, .. } => {
-            let _ = walk_strict_expr(prog, body, vars_defined, eligible, out, depth + 1);
+            let _ = walk_strict_expr(ip, body, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1);
             false
         }
-        H::Apply { op: OpRef::Def(d), args } if args.is_empty() && prog.def_is_let(*d) => {
-            if let DefKind::Op(b) = &prog.defs[d.idx()].kind {
-                let _ = walk_strict_expr(prog, b, vars_defined, eligible, out, depth + 1);
-            }
+        H::Apply { op: OpRef::Def(d), args } => {
+            walk_strict_apply(ip, *d, args, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         H::And(es) | H::Or(es) if !es.is_empty() => {
-            let _ = walk_strict_expr(prog, &es[0], vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, &es[0], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
-        H::If { cond, .. } => {
-            let _ = walk_strict_expr(prog, cond, vars_defined, eligible, out, depth);
+        H::If { cond, then, els } => {
+            let _ = walk_strict_expr(ip, cond, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+            if let Some(o) = oracle.as_deref_mut() {
+                if o.is_total(cond, true) {
+                    walk_strict_branches(ip, [then, els], vars_defined, eligible, known_ir, out, o, depth);
+                }
+            }
             false
         }
-        H::Case { arms, .. } if !arms.is_empty() => {
-            let _ = walk_strict_expr(prog, &arms[0].0, vars_defined, eligible, out, depth);
+        H::Case { arms, other } if !arms.is_empty() => {
+            let _ = walk_strict_expr(ip, &arms[0].0, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+            if let (Some(other_body), Some(o)) = (other.as_ref(), oracle.as_deref_mut()) {
+                if arms.iter().all(|(g, _)| o.is_total(g, true)) {
+                    let bodies = arms.iter().map(|(_, b)| b).chain(std::iter::once(other_body));
+                    walk_strict_branches(ip, bodies, vars_defined, eligible, known_ir, out, o, depth);
+                }
+            }
             false
         }
         H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(prog, &args[0], vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, &args[0], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         H::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
             for a in args {
-                if !walk_strict_expr(prog, a, vars_defined, eligible, out, depth) {
-                    return false;
+                if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                    break;
                 }
             }
             false
         }
         H::Field { record, .. } => {
-            let _ = walk_strict_expr(prog, record, vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, record, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         H::FnApp { func, args } => {
-            if walk_strict_expr(prog, func, vars_defined, eligible, out, depth) {
+            if walk_strict_expr(ip, func, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
                 for a in args {
-                    if !walk_strict_expr(prog, a, vars_defined, eligible, out, depth) {
-                        return false;
+                    if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                        break;
                     }
                 }
             }
@@ -566,32 +1144,41 @@ fn walk_strict_expr(
         }
         H::Tuple(es) | H::SetEnum(es) => {
             for x in es {
-                if !walk_strict_expr(prog, x, vars_defined, eligible, out, depth) {
-                    return false;
+                if !walk_strict_expr(ip, x, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                    break;
                 }
             }
             false
         }
         H::Record(fs) => {
             for (_, v) in fs {
-                if !walk_strict_expr(prog, v, vars_defined, eligible, out, depth) {
-                    return false;
+                if !walk_strict_expr(ip, v, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                    break;
                 }
             }
             false
         }
         H::Quant { bounds, .. } | H::SetMap { bounds, .. } | H::FnConstruct { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(prog, &bounds[0].set, vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, &bounds[0].set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         H::SetFilter { bound, .. } => {
-            let _ = walk_strict_expr(prog, &bound.set, vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, &bound.set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         H::Choose { set: Some(set), .. } => {
-            let _ = walk_strict_expr(prog, set, vars_defined, eligible, out, depth);
+            let _ = walk_strict_expr(ip, set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
         _ => false,
+    };
+    if done {
+        return true;
     }
+    if out.len() == before {
+        if let Some(o) = oracle {
+            return o.is_total(e, false);
+        }
+    }
+    false
 }

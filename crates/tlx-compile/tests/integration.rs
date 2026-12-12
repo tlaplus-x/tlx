@@ -12,6 +12,7 @@ mod const_proj_and_quant_opt;
 mod const_set_shapes;
 mod dedup_and_reuse;
 mod dedup_prefilter;
+mod defer_strict_sharing;
 mod encoded_order;
 mod except_primed_seq_intervals;
 mod except_union;
@@ -63,6 +64,7 @@ fn all_test_files_registered() {
         "const_set_shapes",
         "dedup_and_reuse",
         "dedup_prefilter",
+        "defer_strict_sharing",
         "encoded_order",
         "except_primed_seq_intervals",
         "except_union",
