@@ -281,6 +281,9 @@ pub struct Lowerer<'a> {
     /// `-tlc`: TLC compatibility mode. Unused existential binders are only
     /// elided in the default mode (they change generated transition counts).
     compatibility: bool,
+    /// Guard preventing nested speculative totality probes in deferred-argument
+    /// lowering (prevents exponential `2^D` compile-time blowup).
+    probing_totality: bool,
     /// Next fresh synthetic `LocalId` (above all HIR locals and strictly below
     /// `tlx_eval::env`'s reserved key ranges, `<= u32::MAX / 8`).
     next_synthetic_local: u32,
@@ -324,8 +327,17 @@ impl<'a> Lowerer<'a> {
             count_stack: Vec::new(),
             regions: true,
             compatibility: false,
+            probing_totality: false,
             next_synthetic_local: u32::try_from(ip.prog.locals.len()).unwrap_or(u32::MAX / 8),
         }
+    }
+
+    /// Run `f` with `probing_totality` set, restoring the previous value on exit.
+    pub(super) fn with_totality_probe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.probing_totality, true);
+        let out = f(self);
+        self.probing_totality = prev;
+        out
     }
 
     /// Allocate a fresh synthetic `LocalId` outside the program's HIR locals

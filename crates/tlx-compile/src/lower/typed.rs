@@ -258,25 +258,26 @@ impl Lowerer<'_> {
             return self.expr_with_mode(if b { then } else { els }, env, st, mode);
         }
         let c = self.bool_expr(cond, env, st);
+        let plan = self.share_if_thunks(c, then, els, env, st);
         // A constructor in the THEN branch and an encoded value in the ELSE
         // branch (`IF n > 0 THEN MkArray(n, f) ELSE file`): build the
         // constructor in the other branch's encoding, which a constructor of
         // its own choosing would not match. (Only a shape of the layout:
         // values of a state variable's shape fit it.)
-        let (t, f) = if self.builds(then, env, 4) && !self.constructs(els, env) {
-            let f = self.expr_with_mode(els, env, st, mode);
-            let t = match f.ty {
-                Ty::Enc(sid) if self.typing.in_layout(sid) => self.expr_as_mode(then, f.ty, env, st, mode),
-                _ => self.expr_with_mode(then, env, st, mode),
+        let (t, f) = if self.builds(then, &plan.then_env, 4) && !self.constructs(els, &plan.else_env) {
+            let f = let_in(plan.else_lets.into_iter().rev(), self.expr_with_mode(els, &plan.else_env, st, mode));
+            let t_body = match f.ty {
+                Ty::Enc(sid) if self.typing.in_layout(sid) => self.expr_as_mode(then, f.ty, &plan.then_env, st, mode),
+                _ => self.expr_with_mode(then, &plan.then_env, st, mode),
             };
-            (t, f)
+            (let_in(plan.then_lets.into_iter().rev(), t_body), f)
         } else {
-            let t = self.expr_with_mode(then, env, st, mode);
-            let f = self.expr_as_mode(els, t.ty, env, st, mode);
+            let t = let_in(plan.then_lets.into_iter().rev(), self.expr_with_mode(then, &plan.then_env, st, mode));
+            let f = let_in(plan.else_lets.into_iter().rev(), self.expr_as_mode(els, t.ty, &plan.else_env, st, mode));
             (t, f)
         };
         let (t, f) = self.unify_branches(t, f, mode);
-        Expr::new(t.ty, ExprKind::If(c, t, f))
+        let_in(plan.outer_lets.into_iter().rev(), Expr::new(t.ty, ExprKind::If(plan.cond, t, f)))
     }
 
     /// `CASE g1 -> e1 [] ... [] OTHER -> e`: guards in order, the first true

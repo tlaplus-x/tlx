@@ -109,9 +109,10 @@ impl Lowerer<'_> {
                     return self.expr_into_mode(if b { then } else { els }, env, st, sid, mode);
                 }
                 let c = self.bool_expr(cond, env, st);
-                let t = self.expr_into_mode(then, env, st, sid, mode);
-                let f = self.expr_into_mode(els, env, st, sid, mode);
-                Some(Expr::new(Ty::Enc(sid), ExprKind::If(c, t, f)))
+                let plan = self.share_if_thunks(c, then, els, env, st);
+                let t = let_in(plan.then_lets.into_iter().rev(), self.expr_into_mode(then, &plan.then_env, st, sid, mode));
+                let f = let_in(plan.else_lets.into_iter().rev(), self.expr_into_mode(els, &plan.else_env, st, sid, mode));
+                Some(let_in(plan.outer_lets.into_iter().rev(), Expr::new(Ty::Enc(sid), ExprKind::If(plan.cond, t, f))))
             }
             (H::Except { base, updates }, _) => {
                 // Build the base in the target encoding, then update it.

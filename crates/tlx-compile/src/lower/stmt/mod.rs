@@ -11,6 +11,7 @@
 //! branch gets a copy of, bounded by `STMT_BUDGET`.
 
 mod params;
+pub(super) use params::DeferPlan;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, BoundVars, ExprKind as H, LocalId, OpRef, QuantKind};
