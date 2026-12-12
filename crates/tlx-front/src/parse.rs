@@ -50,9 +50,23 @@ pub fn parse_module(src: &str, file: FileId) -> Result<Module, Vec<Diagnostic>> 
 /// Parse the text of a `.tla` file and lower all of its top-level modules
 /// (a file may contain several, e.g. a spec followed by a helper module).
 pub fn parse_modules(src: &str, file: FileId) -> Result<Vec<Module>, Vec<Diagnostic>> {
+    parse_modules_with_tokens(src, file).0
+}
+
+/// `parse_modules`, and also the file's `token_texts` when one of the syntax
+/// trees parsing built is the tree `token_texts` would build: tree-sitter is
+/// deterministic, so a tree of the same text gives the same tokens, and the
+/// caller need not parse the file once more for them. `None`: no such tree
+/// (call `token_texts`).
+pub fn parse_modules_with_tokens(src: &str, file: FileId) -> (Result<Vec<Module>, Vec<Diagnostic>>, Option<TokenTexts>) {
+    let original = src;
+    // The text `token_texts` parses.
+    let token_fields = neutralize_field_names(original);
+    let token_text = neutralize_pluscal(&token_fields);
     // Parse a preprocessed copy (tabs expanded, operator symbols ending
     // subexpression paths replaced); spans are mapped back to `src`.
-    let (expanded, map) = preprocess(src);
+    let (expanded, map, raw_tree) = preprocess(src);
+    let mut tokens = raw_tree.filter(|_| *token_text == *original).map(|t| tree_token_texts(&t, original));
     let src: &str = &expanded;
     // PlusCal is irrelevant to us, but the grammar parses `--algorithm` blocks
     // inside comments, and a malformed algorithm can derail the parse of the
@@ -63,25 +77,33 @@ pub fn parse_modules(src: &str, file: FileId) -> Result<Vec<Module>, Vec<Diagnos
     let fields = neutralize_field_names(src);
     let neutral = neutralize_pluscal(&fields);
     let mut attempt = check_syntax(&neutral, file, &map);
+    if tokens.is_none() && *neutral == *token_text {
+        if let Ok(tree) = &attempt {
+            tokens = Some(tree_token_texts(tree, original));
+        }
+    }
     if attempt.is_err() && neutral != fields {
         if let ok @ Ok(_) = check_syntax(&fields, file, &map) {
             attempt = ok;
         }
     }
-    let tree = attempt?;
+    let tree = match attempt {
+        Ok(t) => t,
+        Err(e) => return (Err(e), tokens),
+    };
     let root = tree.root_node();
     let mut c = root.walk();
     let modules: Vec<_> = root.named_children(&mut c).filter(|n| n.kind() == "module").collect();
     if modules.is_empty() {
-        return Err(vec![file_start_diag(file, "no `---- MODULE Name ----` found")]);
+        return (Err(vec![file_start_diag(file, "no `---- MODULE Name ----` found")]), tokens);
     }
 
     let mut cx = lower::Lower::new(src, file, &map);
     let ms: Vec<Module> = modules.into_iter().map(|m| cx.module(m)).collect();
     if cx.diags.is_empty() {
-        Ok(ms)
+        (Ok(ms), tokens)
     } else {
-        Err(cx.diags)
+        (Err(cx.diags), tokens)
     }
 }
 
@@ -374,7 +396,7 @@ pub(crate) fn canonical_symbol(sym: &str) -> Option<&'static str> {
 /// - an operator symbol ending a subexpression path (`Def!++`, which the
 ///   grammar rejects) becomes an identifier of the same length, recorded in
 ///   the map.
-fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap) {
+fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap, Option<Tree>) {
     let b = src.as_bytes();
     let path_syms: Vec<usize> = (2..b.len())
         .filter(|&i| {
@@ -384,11 +406,12 @@ fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap) {
         })
         .collect();
     if !src.contains('\t') && path_syms.is_empty() {
-        return (std::borrow::Cow::Borrowed(src), SrcMap::default());
+        return (std::borrow::Cow::Borrowed(src), SrcMap::default(), None);
     }
     // String literals (and, for symbols, comments) stay as they are.
     let mut keep = Vec::new();
-    if let Some(tree) = parse_cst(src) {
+    let raw_tree = parse_cst(src);
+    if let Some(tree) = &raw_tree {
         let mut stack = vec![tree.root_node()];
         while let Some(n) = stack.pop() {
             if matches!(n.kind(), "string" | "comment" | "block_comment") {
@@ -438,7 +461,7 @@ fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap) {
             }
         }
     }
-    (std::borrow::Cow::Owned(out), map)
+    (std::borrow::Cow::Owned(out), map, raw_tree)
 }
 
 pub(crate) fn node_span(n: Node, file: FileId, map: &SrcMap) -> Span {
@@ -448,16 +471,29 @@ pub(crate) fn node_span(n: Node, file: FileId, map: &SrcMap) -> Span {
     Span { file, start: start as u32, end: map.orig(n.end_byte()) as u32, line: p.row as u32 + 1, col: (start - line_start) as u32 + 1 }
 }
 
+/// Token texts of a `.tla` file: `tokens`, then `strings` (see `token_texts`).
+pub type TokenTexts = (Vec<String>, Vec<String>);
+
 /// Token texts of a `.tla` file in source order, for reproducing TLC's string
 /// intern order (tlc-semantics.md §1.3): `tokens` are all non-string,
 /// non-comment tokens (identifiers, keywords, operators); `strings` are the
-/// decoded contents of string literals.
-pub fn token_texts(src: &str) -> (Vec<String>, Vec<String>) {
-    let mut tokens = Vec::new();
-    let mut strings = Vec::new();
+/// decoded contents of string literals. (`parse_modules_with_tokens` returns
+/// them too, without parsing the file again.)
+pub fn token_texts(src: &str) -> TokenTexts {
     let fields = neutralize_field_names(src);
     let neutral = neutralize_pluscal(&fields);
-    let Some(tree) = parse_cst(&neutral) else { return (tokens, strings) };
+    match parse_cst(&neutral) {
+        Some(tree) => tree_token_texts(&tree, src),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The token texts of `tree`, a tree of `src` or of a text of the same length
+/// that differs from it only in what `neutralize_field_names` and
+/// `neutralize_pluscal` change (texts are read from `src`).
+fn tree_token_texts(tree: &Tree, src: &str) -> TokenTexts {
+    let mut tokens = Vec::new();
+    let mut strings = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -483,4 +519,35 @@ pub fn token_texts(src: &str) -> (Vec<String>, Vec<String>) {
         stack.extend(kids.into_iter().rev());
     }
     (tokens, strings)
+}
+
+#[cfg(test)]
+mod token_reuse_tests {
+    use super::*;
+
+    /// Each text takes one path of `parse_modules_with_tokens`: no
+    /// preprocessing, a tab (the preprocessing tree), a field named `Nat` and
+    /// a PlusCal marker in a comment (`token_texts` parses a different text
+    /// than the parse), and an operator symbol ending a subexpression path.
+    #[test]
+    fn kept_token_texts_are_token_texts() {
+        let texts = [
+            "---- MODULE A ----\nVARIABLE x\nInit == x = \"a\"\n====\n",
+            "---- MODULE B ----\nVARIABLE x\nInit ==\n\t/\\ x = \"b\"\n\t/\\ TRUE\n====\n",
+            "---- MODULE C ----\nVARIABLE x\nInit == x = [Nat |-> 1]\n====\n",
+            "---- MODULE D ----\n(* --algorithm a { skip } *)\nVARIABLE x\nInit == x = 1\n====\n",
+            "---- MODULE E ----\nVARIABLE x\nOp(a) == a + 1\nInit == x = Op(1)\nT == Op!+\n====\n",
+            "---- MODULE F ----\nVARIABLE x\nInit ==\n\t/\\ x = [Nat |-> \"\\t\"]\n====\n",
+        ];
+        for (i, src) in texts.iter().enumerate() {
+            let (parsed, tokens) = parse_modules_with_tokens(src, FileId(0));
+            assert!(parsed.is_ok(), "text {i}: {parsed:?}");
+            if let Some(t) = tokens {
+                assert_eq!(t, token_texts(src), "text {i}");
+            }
+        }
+        // The common cases keep them.
+        assert!(parse_modules_with_tokens(texts[0], FileId(0)).1.is_some());
+        assert!(parse_modules_with_tokens(texts[1], FileId(0)).1.is_some());
+    }
 }
