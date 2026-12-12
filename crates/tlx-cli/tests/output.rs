@@ -1,6 +1,7 @@
 //! The messages of `tlx check`, plain and with `-tool`, compared with
 //! TLC's (2026.10 output on the same specs).
 
+use crate::common::{check_backends_within, BACKENDS_WITH_PARANOID};
 use tlx_testkit::cli::tests_specs as specs;
 
 fn run(args: &[&str]) -> (String, i32) {
@@ -20,13 +21,71 @@ fn initial_liveness_error_is_not_replaced_by_diagnostic_replay() {
                 args.push("-compile");
             }
             let (out, code) = run(&args);
-            assert_ne!(code, 0, "{out}");
+            // TLC's generic status for the first error (an unmapped
+            // `TLC_MODULE_*` constant), which its replay would raise to 75
+            // under `TLC_NESTED_EXPRESSION`: 255 is an evaluation error, not a
+            // process crash (a crash is a signal, not a status).
+            assert_eq!(code, 255, "{out}");
             assert!(out.contains(error), "{out}");
             assert!(!out.contains("Invariant Inv1 is violated"), "{out}");
             assert!(out.contains("1 states generated, 1 distinct states found"), "{out}");
             assert!(out.contains("depth of the complete state graph search is 1"), "{out}");
         }
     }
+}
+
+/// A temporal property whose state predicate fails on an initial state keeps
+/// the first error and its exit status in every execution tier, also when an
+/// invariant of that state fails too: TLC's command line prints the property's
+/// error, then its diagnostic replay reports the invariant's error and exits 75
+/// (D-27), while tlx reports 255, TLC's generic status for the property's own
+/// `TLC_MODULE_*` constant (`tests/specs/LF7` records the same status for this
+/// class). A consumer reading status 255 as a process crash misreads an
+/// ordinary evaluation error.
+#[test]
+fn initial_state_liveness_error_keeps_the_first_errors_status() {
+    const SPEC: &str = r#"---- MODULE InitStateLiveness ----
+EXTENDS Naturals, Sequences
+VARIABLE step
+Start == step = 0
+Move == UNCHANGED step
+Behaviour == Start /\ [][Move]_step
+Safety == CASE step = 7 -> TRUE
+Watch == <>((IF step = 0 THEN Head(<<>>) ELSE 0) = 0)
+====
+"#;
+    const CFG: &str = "SPECIFICATION Behaviour\nINVARIANT Safety\nPROPERTY Watch\n";
+    check_backends_within(
+        &BACKENDS_WITH_PARANOID,
+        "InitStateLiveness",
+        SPEC,
+        CFG,
+        &["-tlc"],
+        None,
+        (255, "Attempted to apply Head to the empty sequence."),
+    );
+    // The repaired control: the same initial state and property with an
+    // invariant that does not fail passes, so the status above is the failed
+    // liveness predicate's, not the harness's.
+    const OK: &str = r#"---- MODULE InitStateLivenessOk ----
+EXTENDS Naturals, Sequences
+VARIABLE step
+Start == step = 0
+Move == UNCHANGED step
+Behaviour == Start /\ [][Move]_step
+Safety == TRUE
+Watch == <>(step = 0)
+====
+"#;
+    check_backends_within(
+        &BACKENDS_WITH_PARANOID,
+        "InitStateLivenessOk",
+        OK,
+        CFG,
+        &["-tlc"],
+        None,
+        (0, "Model checking completed. No error has been found."),
+    );
 }
 
 #[test]
