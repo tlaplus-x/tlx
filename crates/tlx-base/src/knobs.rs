@@ -181,6 +181,7 @@ pub static KNOBS: &[Knob] = &[
     num("TLX_PRERUN", D, COMPILE, 20_000, "a number of states", "-compile: states of the shape pre-run"),
     num("TLX_PRERUN_MS", D, COMPILE, 1000, "a number of milliseconds", "-compile: time budget of the pre-run"),
     num("TLX_PRERUN_SETTLE", D, COMPILE, 2000, "a number of states", "-compile: end the pre-run once N states (and twice as many as before), or N/4 states for at least 50 ms of CPU time (and twice the CPU time before), fit the layout chosen so far (0: never)"),
+    num("TLX_PROBE_MS", D, COMPILE, 10, "a number of milliseconds", "-compile: CPU budget of the interpreter probe: when the interpreter's search ends within it, its result is the run's and nothing is compiled (0: no probe; off with TLX_PARANOID or TLX_PRERUN_REUSE=0)"),
     flag_on("TLX_PRERUN_REUSE", D, COMPILE, "-compile: a pre-run that is the search (it may create strings) and explores the whole state space gives the run's result (off with TLX_PARANOID)"),
     flag_on("TLX_ARCHIVE", D, COMPILE, "-compile: retain expanded states for resuming on layout miss until closed or relieved by -maxmem"),
     opt_num("TLX_MAX_RESTARTS", D, COMPILE, "a number of restarts", "-compile: layout-miss restarts before the rest of the run uses dynamic values (default 16)").no_blank_unset(),
