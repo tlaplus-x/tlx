@@ -855,9 +855,10 @@ impl Env {
     }
 
     /// Whether `self` and `other` certainly bind the same locals the same
-    /// way: the same ids in the same order (and frames), equal values, and
-    /// by-name arguments of the same expression node in such environments.
-    /// False when unsure (operator arguments, LET caches).
+    /// way: the same ids in the same order (and frames), representation-exact
+    /// inert values (declining lazy values without forcing them), and by-name
+    /// arguments of the same expression node in such environments. False when
+    /// unsure (operator arguments, LET caches, lazy values).
     pub fn same_bindings(&self, other: &Env, prog: &Program) -> bool {
         let (mut a, mut b) = (&self.0, &other.0);
         loop {
@@ -871,7 +872,11 @@ impl Env {
                         && x.slots.iter().zip(y.slots.iter()).all(|(s, t)| {
                             s.id == t.id
                                 && match (&s.binding, &t.binding) {
-                                    (Binding::Val(v), Binding::Val(w)) => v == w,
+                                    (Binding::Val(v), Binding::Val(w)) => {
+                                        tlx_value::order::self_comparison_is_inert(v)
+                                            && tlx_value::order::self_comparison_is_inert(w)
+                                            && v.exact_eq(w)
+                                    }
                                     (p, q) => match (p.by_name(prog), q.by_name(prog)) {
                                         (Some((e, env)), Some((f, fenv))) => Arc::ptr_eq(&e.kind, &f.kind) && env.same_bindings(fenv, prog),
                                         _ => false,
@@ -986,5 +991,49 @@ mod tests {
         let e2 = Env::default().bind(lc0, Binding::LetCache(LetCell::with_value(Value::Int(10)))).bind_val(AT, Value::Int(2));
         assert!(matches!(e2.lookup(AT), Some(Binding::Val(Value::Int(2)))));
         assert!(matches!(e2.lookup(lc0), Some(Binding::LetCache(_))));
+    }
+
+    #[test]
+    fn same_bindings_preserves_witnesses_and_declines_lazy_values_without_forcing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tlx_value::{LazyFcn, LazySet};
+
+        #[derive(Debug)]
+        struct NonEnumLazy(Arc<AtomicUsize>);
+        impl LazyFcn for NonEnumLazy {
+            fn domain(&self) -> tlx_value::Result<Value> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::LazySet(Arc::new(LazySet::Seq(Value::set_from(vec![Value::Int(1)]).unwrap()))))
+            }
+            fn apply(&self, _: &Value) -> tlx_value::Result<Value> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::FALSE)
+            }
+        }
+
+        let dir = tlx_testkit::TempDir::with_spec("EnvSameBindings", "---- MODULE EnvSameBindings ----\n====\n", "");
+        let prog = Program::load(&dir.join("EnvSameBindings.tla"), &[]).unwrap();
+        let l0 = LocalId(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lazy_a = Value::LazyFcn(Arc::new(NonEnumLazy(calls.clone())));
+        let lazy_b = Value::LazyFcn(Arc::new(NonEnumLazy(calls.clone())));
+        let f_iv = Value::fcn_over(&Value::Interval(1, 2), vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))]).unwrap();
+        let f_enum = Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))]).unwrap();
+
+        // Identical inert concrete values match.
+        let e_iv1 = Env::default().bind_val(l0, f_iv.clone());
+        let e_iv2 = Env::default().bind_val(l0, f_iv);
+        assert!(e_iv1.same_bindings(&e_iv2, &prog));
+
+        // Extensionally equal functions with different domain witnesses must not merge.
+        let e_enum = Env::default().bind_val(l0, f_enum);
+        assert!(!e_iv1.same_bindings(&e_enum, &prog));
+
+        // Comparing lazy values (against concrete or lazy) declines reuse with zero forcing.
+        let e_lazy1 = Env::default().bind_val(l0, lazy_a);
+        let e_lazy2 = Env::default().bind_val(l0, lazy_b);
+        assert!(!e_enum.same_bindings(&e_lazy1, &prog));
+        assert!(!e_lazy1.same_bindings(&e_lazy2, &prog));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

@@ -325,3 +325,288 @@ Inv == Len(seq) = Len(rec.log) /\ Len(seq) <= 261 /\ (step # 20 \/ Len(seq) >= 2
     assert!(spilled.1.contains("budget pressure stage                4"), "{}", spilled.1);
     assert!(spilled.1.contains("disk: spilled blocks"), "{}", spilled.1);
 }
+
+#[test]
+fn lazy_function_comparison_preserves_init_choose_error_and_runtime_semantics() {
+    const CFG: &str = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+
+    // 1. Minimized witness of a failing CHOOSE in Init combined with an
+    //    unreachable Next applying a concrete function-domain function to a
+    //    lazy function over Seq(...). Must report the Init CHOOSE error with
+    //    exit 75 and 0 states across all backends without panicking during setup.
+    const MINIMIZED: &str = r#"---- MODULE LazyFcnInitChoose ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES var0, var1, step
+
+Init ==
+  /\ var0 = (\E q \in { (CHOOSE b \in { "" : m \in [a \in Int |-> { [f |-> <<TRUE>>], [f |-> <<FALSE>>] }][1] } : FALSE), "" } : FALSE)
+  /\ var1 = FALSE
+  /\ step = 0
+
+Next ==
+  (\E p \in (Head(<<
+      [k1 \in {[k2 \in {<<{"v1"}>>} |-> TRUE]} |-> {{<<"v1">>}}],
+      [k3 \in {[k4 \in {<<{"v2"}>>} |-> FALSE]} |-> {{<<"v2">>}}]
+    >>))[[a \in Seq({{"v1"}, {"v2"}}) |-> FALSE]]:
+      step < 5 /\ var0' = FALSE /\ UNCHANGED var1 /\ step' = step + 1)
+  \/ UNCHANGED <<var0, var1, step>>
+
+Inv == [field0 |-> var1]["field0"]
+Spec == Init /\ [][Next]_<<var0, var1, step>>
+Prop == TRUE
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnInitChoose",
+        MINIMIZED,
+        CFG,
+        &["-tlc"],
+        75,
+        "CHOOSE x \\in S: P, but no element of S satisfied P.",
+    );
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnInitChoose",
+        MINIMIZED,
+        CFG,
+        &["-tlc"],
+        75,
+        "0 states generated, 0 distinct states found",
+    );
+
+    // 2. Syntactic perturbations: renamed binders, alternative non-enumerable
+    //    domains (Nat / Int / Seq over equivalent sets), product-domain
+    //    application, and EXCEPT with a lazy function key in unreachable Next.
+    const PERTURBED: &str = r#"---- MODULE LazyFcnPerturbed ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES flag, step
+
+Init ==
+  /\ flag = (CHOOSE witness_alt \in {1, 2} : FALSE)
+  /\ step = 0
+
+Next ==
+  \/ (\E elem \in ([dom_fn \in {(<<{"b"}>> :> TRUE)} |-> {{1}}])[[seq_arg \in Seq({{"b"}, {"a"}}) |-> FALSE]]:
+        step' = step + 1 /\ flag' = FALSE)
+  \/ (\E elem \in ([nat_fn \in {(1 :> TRUE)} |-> {1}])[[nat_arg \in Nat |-> FALSE]]:
+        step' = step + 1 /\ flag' = FALSE)
+  \/ (\E elem \in ([p \in {1} \X {(1 :> TRUE)} |-> {1}])[<<1, [i \in Int |-> FALSE]>>]:
+        step' = step + 1 /\ flag' = FALSE)
+  \/ (LET base == [k \in {(1 :> TRUE)} |-> 0]
+          upd == [base EXCEPT ![[s \in Seq({1}) |-> FALSE]] = 1]
+      IN upd[(1 :> TRUE)] = 0 /\ step' = step + 1 /\ flag' = FALSE)
+  \/ UNCHANGED <<flag, step>>
+
+Inv == flag = FALSE
+Spec == Init /\ [][Next]_<<flag, step>>
+Prop == TRUE
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnPerturbed",
+        PERTURBED,
+        CFG,
+        &["-tlc"],
+        75,
+        "0 states generated, 0 distinct states found",
+    );
+
+    // 3. Reachable genuine comparison error: Init succeeds and Next evaluates
+    //    the concrete-vs-lazy-over-Seq function application (and EXCEPT). Must
+    //    report the TLC non-enumerable Seq error, not panic or fabricate a value.
+    const REACHABLE_APPLY: &str = r#"---- MODULE LazyFcnReachableApply ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next ==
+  \E y \in ([f \in {(<<{"a"}>> :> TRUE)} |-> {1}])[[s \in Seq({{"a"}, {"b"}}) |-> FALSE]]:
+    x' = y
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnReachableApply",
+        REACHABLE_APPLY,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        75,
+        "Attempted to compute the number of elements in the overridden value Seq(",
+    );
+
+    const REACHABLE_EXCEPT: &str = r#"---- MODULE LazyFcnReachableExcept ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE f
+Init == f = [k \in {(1 :> TRUE)} |-> 0]
+Next == f' = [f EXCEPT ![[s \in Seq({1}) |-> FALSE]] = 1]
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnReachableExcept",
+        REACHABLE_EXCEPT,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        75,
+        "Attempted to compute the number of elements in the overridden value Seq(",
+    );
+
+    // 4. Repaired passing input + comparable finite functions (both concrete
+    //    and lazy finite function keys, matching Tuple/Fcn domain entries in
+    //    application and EXCEPT).
+    const FINITE_AND_REPAIRED: &str = r#"---- MODULE LazyFcnFiniteComparable ----
+EXTENDS Integers, Sequences, TLC
+VARIABLES var0, step
+
+RecKey[i \in 1..2] == i
+
+Init ==
+  /\ var0 = (CHOOSE b \in {TRUE, FALSE} : b)
+  /\ step = 0
+
+Next ==
+  LET f == [k \in {<<1, 2>>, (<<{"a"}>> :> TRUE)} |-> 10]
+      v1 == f[RecKey]
+      v2 == f[[k \in {<<{"a"}>>} |-> TRUE]]
+      f2 == [f EXCEPT ![RecKey] = 20]
+      v3 == f2[<<1, 2>>]
+  IN /\ step < 2
+     /\ v1 = 10 /\ v2 = 10 /\ v3 = 20
+     /\ step' = step + 1
+     /\ var0' = var0
+
+Inv == var0 = TRUE
+Spec == Init /\ [][Next]_<<var0, step>>
+Prop == TRUE
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnFiniteComparable",
+        FINITE_AND_REPAIRED,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        0,
+        "3 states generated, 3 distinct states found",
+    );
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "LazyFcnFiniteComparableDefault",
+        &FINITE_AND_REPAIRED.replace("LazyFcnFiniteComparable", "LazyFcnFiniteComparableDefault"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &[],
+        0,
+        "3 states generated, 3 distinct states found",
+    );
+
+    // 5. Mixed untyped-model-value / integer enumerated domain and product
+    //    EXCEPT with incomparable constant keys must preserve TLC comparison
+    //    errors rather than silently leaving EXCEPT unchanged.
+    const MIXED_MV_DOM_EXCEPT: &str = r#"---- MODULE MixedMvDomExcept ----
+EXTENDS Integers, TLC
+CONSTANT m1
+VARIABLE f
+Init == f = [k \in {m1, 1} |-> 10]
+Next == f' = [f EXCEPT !["a"] = 20]
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "MixedMvDomExcept",
+        MIXED_MV_DOM_EXCEPT,
+        "CONSTANT m1 = m1\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        75,
+        "Attempted to check equality of integer 1 with non-integer",
+    );
+
+    const PRODUCT_EXCEPT_INCOMP: &str = r#"---- MODULE ProductExceptIncomp ----
+EXTENDS Integers, TLC
+VARIABLE f
+Init == f = [p \in {1} \X {1, 2} |-> 0]
+Next == f' = [f EXCEPT ![<<1, "bad">>] = 1]
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "ProductExceptIncomp",
+        PRODUCT_EXCEPT_INCOMP,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        75,
+        "Attempted to check equality of integer 1 with non-integer",
+    );
+
+    // 6. Lazy function stored as a domain key of a constant or constructed
+    //    function (`F == [s \in Seq({1}) |-> FALSE] :> 1`): shape fitting and
+    //    function construction must decline fixed-domain fitting without
+    //    forcing the stored key during setup, preserving Init's CHOOSE error
+    //    when unreachable, reporting the Seq error when reachable, and keeping
+    //    finite stored lazy keys working.
+    const STORED_LAZY_KEY_UNREACHABLE: &str = r#"---- MODULE StoredLazyKeyUnreachable ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = (CHOOSE b \in {0} : FALSE)
+F == [s \in Seq({1}) |-> FALSE] :> 1
+Next ==
+  \/ x' = F[x]
+  \/ x' = ([k \in {[s \in Seq({1}) |-> FALSE]} |-> x])[x]
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "StoredLazyKeyUnreachable",
+        STORED_LAZY_KEY_UNREACHABLE,
+        "INIT Init\nNEXT Next\n",
+        &["-tlc"],
+        75,
+        "CHOOSE x \\in S: P, but no element of S satisfied P.",
+    );
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "StoredLazyKeyUnreachable",
+        STORED_LAZY_KEY_UNREACHABLE,
+        "INIT Init\nNEXT Next\n",
+        &["-tlc"],
+        75,
+        "0 states generated, 0 distinct states found",
+    );
+
+    const STORED_LAZY_KEY_REACHABLE: &str = r#"---- MODULE StoredLazyKeyReachable ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = (1 :> TRUE)
+F == [s \in Seq({1}) |-> FALSE] :> 1
+Next == x' = F[x]
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "StoredLazyKeyReachable",
+        STORED_LAZY_KEY_REACHABLE,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        75,
+        "Attempted to compute the number of elements in the overridden value Seq(",
+    );
+
+    const STORED_FINITE_LAZY_KEY: &str = r#"---- MODULE StoredFiniteLazyKey ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE step
+RecKey[i \in 1..2] == i
+F == RecKey :> 10
+Init == step = 0
+Next == step < 2 /\ F[<<1, 2>>] = 10 /\ step' = step + 1
+====
+"#;
+    check_backends(
+        &BACKENDS_WITH_PARANOID,
+        "StoredFiniteLazyKey",
+        STORED_FINITE_LAZY_KEY,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        0,
+        "3 states generated, 3 distinct states found",
+    );
+}

@@ -909,6 +909,9 @@ fn singleton_index(s: &Shape) -> Option<i64> {
 /// domains are a `Fcn` even when the keys happen to be `1..n` (TLC keeps the
 /// enumerated construction, `Value::fcn_from_pairs` would pick the tuple).
 fn fcn_shape(dom: Vec<Value>, range: Shape, witness: FcnWitness) -> Shape {
+    if !tlx_layout::shape::fcn_dom_inert(&dom) {
+        return Shape::Dyn;
+    }
     match witness {
         FcnWitness::Interval => {
             let tuple = dom.iter().enumerate().all(|(i, k)| matches!(k, Value::Int(n) if *n == i as i64 + 1));

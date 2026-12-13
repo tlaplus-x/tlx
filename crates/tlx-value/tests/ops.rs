@@ -966,3 +966,51 @@ fn lazy_set_enum_preserves_laziness_in_is_finite_union_and_emptiness() {
     let ok_singleton = Value::set_literal(vec![ok_huge]).unwrap();
     assert!(ops::difference(&ok_singleton, &lazy_bad_singleton).is_err());
 }
+
+#[test]
+fn fcn_domain_index_matches_select_across_witnesses_and_lazy_keys() {
+    use tlx_value::plan::{Witness, SCAN_LIMIT};
+
+    // Tuple witness: 1..n offset, non-int error.
+    let t_dom = [int(1), int(2)];
+    assert_eq!(ops::fcn_domain_index(&t_dom, Witness::Tuple, &int(1)).unwrap(), Some(0));
+    assert_eq!(ops::fcn_domain_index(&t_dom, Witness::Tuple, &int(3)).unwrap(), None);
+    assert!(ops::fcn_domain_index(&t_dom, Witness::Tuple, &s("a")).is_err());
+
+    // Record witness: small linear and large (>8) binary search, non-str error.
+    let small_r = [s("a"), s("b")];
+    assert_eq!(ops::fcn_domain_index(&small_r, Witness::Record, &s("b")).unwrap(), Some(1));
+    assert_eq!(ops::fcn_domain_index(&small_r, Witness::Record, &s("z")).unwrap(), None);
+    assert!(ops::fcn_domain_index(&small_r, Witness::Record, &int(1)).is_err());
+
+    let mut big_r: Vec<Value> = (0..12).map(|i| s(&format!("f{i:02}"))).collect();
+    big_r.sort();
+    assert_eq!(ops::fcn_domain_index(&big_r, Witness::Record, &s("f07")).unwrap(), big_r.iter().position(|x| *x == s("f07")));
+    assert_eq!(ops::fcn_domain_index(&big_r, Witness::Record, &s("zz")).unwrap(), None);
+
+    // Interval witness: offset lookup, rejects non-int (including untyped MV).
+    let iv_dom = [int(5), int(6)];
+    assert_eq!(ops::fcn_domain_index(&iv_dom, Witness::Interval, &int(6)).unwrap(), Some(1));
+    assert_eq!(ops::fcn_domain_index(&iv_dom, Witness::Interval, &int(4)).unwrap(), None);
+    assert!(ops::fcn_domain_index(&iv_dom, Witness::Interval, &mv("u")).is_err());
+
+    // Enumerated witness (scan & bisect): untyped MV absent without error,
+    // equivalent finite functions match, heterogeneous domain errors in order,
+    // and a non-enumerable LazyFcn key returns Err instead of panicking.
+    let fcn_key = ops::single_fcn(tup(vec![set(vec![s("v1")])]), Value::TRUE).unwrap();
+    let fcn_dom = [fcn_key.clone()];
+    let equiv_key = Value::fcn_rcd_from_pairs(vec![(tup(vec![set(vec![s("v1")])]), Value::TRUE)]).unwrap();
+    assert_eq!(ops::fcn_domain_index(&fcn_dom, Witness::Enumerated, &equiv_key).unwrap(), Some(0));
+    assert_eq!(ops::fcn_domain_index(&fcn_dom, Witness::Enumerated, &mv("u")).unwrap(), None);
+
+    let seq_lazy = scale(ops::seq_set(&set(vec![s("v1")])).unwrap(), 1);
+    assert!(ops::fcn_domain_index(&fcn_dom, Witness::Enumerated, &seq_lazy).is_err());
+
+    let het_dom = [int(1), s("a")];
+    assert!(ops::fcn_domain_index(&het_dom, Witness::Enumerated, &s("a")).is_err());
+
+    let big_dom: Vec<Value> = (0..=SCAN_LIMIT as i64).map(|i| int(i * 2)).collect();
+    assert_eq!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &int(10)).unwrap(), Some(5));
+    assert_eq!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &int(11)).unwrap(), None);
+    assert!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &s("bad")).is_err());
+}

@@ -31,7 +31,7 @@ pub enum SafetyWitnessKind<'a> {
 /// representation differences across compiled/interpreted tiers such as
 /// `Interval` vs `Set` or `Tuple` vs `Fcn`).
 fn states_equal(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || tlx_value::order::certainly_equal(x, y))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| tlx_value::order::certainly_equal(x, y))
 }
 
 impl InterpModel {

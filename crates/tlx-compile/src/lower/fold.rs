@@ -204,6 +204,9 @@ impl Lowerer<'_> {
         let s_elems = enumerate_bounded_subset(&sv, limit)?;
         let mut matched = Vec::with_capacity(s_elems.len());
         for k in &s_elems {
+            if !tlx_value::order::self_comparison_is_inert(k) {
+                return None;
+            }
             let (_, slot) = ordered.iter().find(|(d, _)| tlx_value::order::eq_tlc(d, k) == Ok(true))?;
             matched.push((k, slot));
         }
@@ -246,6 +249,9 @@ impl Lowerer<'_> {
             let iv_elems = enumerate_bounded_subset(iv, ordered.len() as i64)?;
             let mut elems = Vec::with_capacity(iv_elems.len());
             for k in &iv_elems {
+                if !tlx_value::order::self_comparison_is_inert(k) {
+                    return None;
+                }
                 let (_, slot) = ordered.iter().find(|(d, _)| tlx_value::order::eq_tlc(d, k) == Ok(true))?;
                 elems.push((slot.clone(), None));
             }
@@ -467,7 +473,7 @@ impl Lowerer<'_> {
         };
         let [p] = &params[..] else { return false };
         let H::Choose { vars: BoundVars::Many(vs), set: Some(set), body } = &*body.kind else { return false };
-        vs.len() == 1 && matches!(&*set.kind, H::Local(l) if l == p) && self.const_value(body, env) == Some(Value::TRUE)
+        vs.len() == 1 && matches!(&*set.kind, H::Local(l) if l == p) && matches!(self.const_value(body, env), Some(Value::Bool(true)))
     }
 
     /// An operator (argument) applied to lowered values; with `into`, its

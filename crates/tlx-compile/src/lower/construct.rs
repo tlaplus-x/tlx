@@ -1003,7 +1003,7 @@ impl Lowerer<'_> {
             return None; // a lazy function in TLC
         }
         let dom = tlx_value::ops::enumerate_normalized(&dv).ok()?;
-        if dom.is_empty() || dom.len() > 64 {
+        if dom.is_empty() || dom.len() > 64 || !tlx_layout::shape::fcn_dom_inert(&dom) {
             return None;
         }
         let mut xs = Vec::new();

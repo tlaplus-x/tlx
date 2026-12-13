@@ -383,7 +383,11 @@ impl<'e> Planner<'e, '_> {
             return self.same_path(&p, &q);
         }
         match (&*a.kind, &*b.kind) {
-            (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
+            (ExprKind::Const(x), ExprKind::Const(y)) => {
+                tlx_value::order::self_comparison_is_inert(x)
+                    && tlx_value::order::self_comparison_is_inert(y)
+                    && tlx_value::order::certainly_equal(x, y)
+            }
             (ExprKind::ConstWords(x), ExprKind::ConstWords(y)) => x == y,
             (ExprKind::Convert(x), ExprKind::Convert(y)) | (ExprKind::Rank(x), ExprKind::Rank(y)) => self.same(x, y),
             (ExprKind::UnionField { base: x, locs: o1 }, ExprKind::UnionField { base: y, locs: o2 }) => o1 == o2 && self.same(x, y),
@@ -522,5 +526,39 @@ mod tests {
         let p = plan_with(&e, &words);
         let Plan::LetHere { body, .. } = &p else { panic!("{p:?}") };
         assert!(matches!(**body, Plan::Copy(_)), "{p:?}");
+    }
+
+    #[test]
+    fn alias_check_declines_lazy_constants_without_forcing_or_panicking() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tlx_value::{LazyFcn, LazySet, Value};
+
+        #[derive(Debug)]
+        struct SeqLazy(Arc<AtomicUsize>);
+        impl LazyFcn for SeqLazy {
+            fn domain(&self) -> tlx_value::Result<Value> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::LazySet(Arc::new(LazySet::Seq(Value::set_from(vec![Value::Int(1)]).unwrap()))))
+            }
+            fn apply(&self, _: &Value) -> tlx_value::Result<Value> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::FALSE)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let concrete = Expr::new(Ty::Val, ExprKind::Const(tlx_value::ops::single_fcn(Value::Int(1), Value::TRUE).unwrap()));
+        let lazy = Expr::new(Ty::Val, ExprKind::Const(Value::LazyFcn(Arc::new(SeqLazy(calls.clone())))));
+        let c1 = Expr::new(Ty::Int, ExprKind::Const(Value::Int(2)));
+        let c2 = Expr::new(Ty::Int, ExprKind::Const(Value::Int(2)));
+
+        let planner = Planner { words: &words, pure: HashMap::new(), st: State::default() };
+        assert!(planner.same(&c1, &c2));
+        assert!(!planner.same(&concrete, &lazy));
+        assert!(!planner.same(&lazy, &lazy));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
