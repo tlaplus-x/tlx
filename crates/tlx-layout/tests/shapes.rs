@@ -1137,3 +1137,35 @@ fn sorted_map_encode_decode_widen_and_dense_transition() {
     assert!(matches!(widened, Shape::Map { max_card, .. } if (4..=16).contains(&max_card)), "got {widened:?}");
     assert_eq!(decode(&widened, &enc(&widened, &wide_val).unwrap()), wide_val);
 }
+
+#[test]
+fn non_inert_fcn_domain_key_stays_dyn_without_forcing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tlx_value::{LazyFcn, LazySet};
+
+    #[derive(Debug)]
+    struct SeqLazy(Arc<AtomicUsize>);
+    impl LazyFcn for SeqLazy {
+        fn domain(&self) -> tlx_value::Result<Value> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Value::LazySet(Arc::new(LazySet::Seq(set(vec![int(1)])))))
+        }
+        fn apply(&self, _: &Value) -> tlx_value::Result<Value> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Value::FALSE)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lazy_key = Value::LazyFcn(Arc::new(SeqLazy(calls.clone())));
+    let fcn_with_lazy_key = fcn(vec![(lazy_key, int(1))]);
+    let concrete_fcn_shape = sfcn(vec![fcn(vec![(int(1), Value::TRUE)])], sint(1, 1));
+
+    // Shape inference keeps a function with a non-inert domain key in Dyn.
+    assert_eq!(Shape::of(&fcn_with_lazy_key), Shape::Dyn);
+    // Exact and semantic containment against a concrete Shape::Fcn decline
+    // without forcing the stored lazy key.
+    assert!(!concrete_fcn_shape.contains(&fcn_with_lazy_key));
+    assert!(!concrete_fcn_shape.contains_semantic(&fcn_with_lazy_key));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}

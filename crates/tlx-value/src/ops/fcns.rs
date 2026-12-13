@@ -28,69 +28,136 @@ fn not_a_function<T>(f: &Value) -> Result<T> {
     err(format!("A non-function ({}) was applied as a function:\n{f}", kind_name(f)))
 }
 
+/// Index of `arg` in sorted domain keys `key(0..len)` under TLC's lookup
+/// schedule for `witness` (`plan::Witness::schedule`).
+fn domain_index_by<'a>(len: usize, key: impl Fn(usize) -> &'a Value, witness: Witness, arg: &Value) -> Result<Option<usize>> {
+    let schedule = witness.schedule(len);
+    match schedule {
+        Schedule::Offset => {
+            if !witness.key_type().admits(arg) {
+                return match witness {
+                    Witness::Tuple => err(format!("Attempted to access tuple at a non integral index: {arg}")),
+                    Witness::Interval => err(format!("Attempted to apply function with integer domain to the non-integer argument {arg}")),
+                    _ => unreachable!("offset schedule is only for Tuple and Interval"),
+                };
+            }
+            let Value::Int(i) = arg else { unreachable!("admitted offset key") };
+            if len == 0 {
+                return Ok(None);
+            }
+            let lo = match witness {
+                Witness::Tuple => 1,
+                Witness::Interval => match key(0) {
+                    Value::Int(lo) => *lo,
+                    _ => return Ok(None),
+                },
+                _ => unreachable!("offset schedule is only for Tuple and Interval"),
+            };
+            let off = i.wrapping_sub(lo);
+            Ok((0..len as i64).contains(&off).then_some(off as usize))
+        }
+        Schedule::Field => {
+            let Value::Str(s) = arg else {
+                return err(format!("Attempted to access record by a non-string argument: {arg}"));
+            };
+            if len <= 8 {
+                for i in 0..len {
+                    if matches!(key(i), Value::Str(n) if n == s) {
+                        return Ok(Some(i));
+                    }
+                }
+                Ok(None)
+            } else {
+                let (mut lo, mut hi) = (0usize, len);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let Value::Str(n) = key(mid) else {
+                        return err(format!("record domain contains non-string key: {}", key(mid)));
+                    };
+                    match n.cmp(s) {
+                        Ordering::Equal => return Ok(Some(mid)),
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                    }
+                }
+                Ok(None)
+            }
+        }
+        Schedule::Scan | Schedule::Bisect => {
+            let direction = Direction::Stored;
+            // Fast path: an integer key of a function over `1..n` is at `key - 1`
+            // (the same result as the search).
+            if let Value::Int(i) = arg {
+                if len > 0
+                    && matches!(key(0), Value::Int(1))
+                    && *i >= 1
+                    && *i <= len as i64
+                    && matches!(key(*i as usize - 1), Value::Int(k) if *k == *i)
+                {
+                    return Ok(Some(*i as usize - 1));
+                }
+            }
+            if schedule == Schedule::Scan {
+                let equality = |k| {
+                    let (a, b) = direction.operands(k, arg);
+                    eq_tlc(a, b)
+                };
+                // (An untyped model value equals a model value key exactly when it
+                // is that key, without an error whatever the key's type: `mv_eq`.)
+                if let Value::ModelValue(a) = arg {
+                    if a.model_value_type().is_none() {
+                        for i in 0..len {
+                            let k = key(i);
+                            let found = match k {
+                                Value::ModelValue(b) => a == b,
+                                _ => equality(k)?,
+                            };
+                            if found {
+                                return Ok(Some(i));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
+                for i in 0..len {
+                    if equality(key(i))? {
+                        return Ok(Some(i));
+                    }
+                }
+                return Ok(None);
+            }
+            let (mut lo, mut hi) = (0usize, len);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (a, b) = direction.operands(key(mid), arg);
+                match cmp_tlc(a, b)? {
+                    Ordering::Equal => return Ok(Some(mid)),
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// Index of `arg` in a canonical `Fcn` (TLC `FcnRcdValue.select`, the
 /// schedule of `plan::Witness::schedule`: linear `equals` search below
 /// `plan::SCAN_LIMIT` entries, binary `compareTo` search otherwise; over an
 /// interval, an integer offset, and any other key is an error).
 fn fcn_index(pairs: &[(Value, Value)], dom: FcnDom, arg: &Value) -> Result<Option<usize>> {
     let witness = if dom == FcnDom::Interval { Witness::Interval } else { Witness::Enumerated };
-    let schedule = witness.schedule(pairs.len());
-    let direction = Direction::Stored;
-    if schedule == Schedule::Offset {
-        if !witness.key_type().admits(arg) {
-            return err(format!("Attempted to apply function with integer domain to the non-integer argument {arg}"));
-        }
-        let Value::Int(i) = arg else { unreachable!("admitted interval key") };
-        let Some((Value::Int(lo), _)) = pairs.first() else { return Ok(None) };
-        let off = i.wrapping_sub(*lo);
-        return Ok((0..pairs.len() as i64).contains(&off).then_some(off as usize));
-    }
-    // Fast path: an integer key of a function over `1..n` is at `key - 1`
-    // (the same result as the search).
-    if let (Value::Int(i), Some((Value::Int(1), _))) = (arg, pairs.first()) {
-        if *i >= 1 && *i <= pairs.len() as i64 && matches!(pairs[*i as usize - 1].0, Value::Int(k) if k == *i) {
-            return Ok(Some(*i as usize - 1));
-        }
-    }
-    let equality = |k| {
-        let (a, b) = direction.operands(k, arg);
-        eq_tlc(a, b)
-    };
-    if schedule == Schedule::Scan {
-        // (An untyped model value equals a model value key exactly when it
-        // is that key, without an error whatever the key's type: `mv_eq`.)
-        if let Value::ModelValue(a) = arg {
-            if a.model_value_type().is_none() {
-                for (i, (k, _)) in pairs.iter().enumerate() {
-                    let found = match k {
-                        Value::ModelValue(b) => a == b,
-                        _ => equality(k)?,
-                    };
-                    if found {
-                        return Ok(Some(i));
-                    }
-                }
-                return Ok(None);
-            }
-        }
-        for (i, (k, _)) in pairs.iter().enumerate() {
-            if equality(k)? {
-                return Ok(Some(i));
-            }
-        }
-        return Ok(None);
-    }
-    let (mut lo, mut hi) = (0usize, pairs.len());
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (a, b) = direction.operands(&pairs[mid].0, arg);
-        match cmp_tlc(a, b)? {
-            Ordering::Equal => return Ok(Some(mid)),
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-        }
-    }
-    Ok(None)
+    domain_index_by(pairs.len(), |i| &pairs[i].0, witness, arg)
+}
+
+/// Index of `arg` in sorted function domain keys `dom` under TLC's lookup
+/// schedule for `witness` (`plan::Witness::schedule`).
+///
+/// Returns `Ok(Some(i))` when `arg` matches `dom[i]`, `Ok(None)` when `arg` is
+/// admitted/comparable and absent, and `Err(_)` when TLC raises a type or
+/// comparison error.
+pub fn fcn_domain_index(dom: &[Value], witness: Witness, arg: &Value) -> Result<Option<usize>> {
+    domain_index_by(dom.len(), |i| &dom[i], witness, arg)
 }
 
 fn record_index(fields: &[(Sym, Value)], name: Sym) -> Option<usize> {

@@ -10,6 +10,80 @@ use tlx_value::{Sym, Value};
 
 use super::*;
 
+/// Outcome of statically looking up a constant key in a fixed-domain shape
+/// (`Tuple`, `Record`, or `Fcn`), without forcing lazy values during lowering.
+enum ConstKeyLookup {
+    /// Key is in the domain at slot `pos` under every permitted witness.
+    InDomain(usize),
+    /// Key is comparable/admitted and outside the domain under every permitted
+    /// witness (`apply` fails; `EXCEPT` leaves the value unchanged).
+    Absent,
+    /// Key triggers a TLC type or comparison error under every permitted
+    /// witness (both `apply` and `EXCEPT` fail).
+    TypeError,
+    /// Only for `FcnWitness::Dynamic` when `k` is absent: the enumerated
+    /// witness and canonical witness disagree on whether `k` is rejected.
+    DynamicAbsent { enum_ok: bool },
+    /// Do not decide statically (e.g. `k` contains a lazy value or oversized
+    /// interval that setup must not force): defer to runtime.
+    Defer,
+}
+
+/// Static lookup of constant key `k` in a `Shape::Fcn` domain under `witness`,
+/// delegating TLC's lookup schedule to `tlx_value::ops::fcn_domain_index`.
+fn lookup_fcn_const_key(dom: &[Value], witness: tlx_layout::FcnWitness, k: &Value) -> ConstKeyLookup {
+    use tlx_layout::FcnWitness as W;
+    use tlx_value::plan::Witness;
+
+    if !tlx_value::order::self_comparison_is_inert(k) {
+        return ConstKeyLookup::Defer;
+    }
+    let from_result = |res: tlx_value::Result<Option<usize>>| match res {
+        Ok(Some(pos)) => ConstKeyLookup::InDomain(pos),
+        Ok(None) => ConstKeyLookup::Absent,
+        Err(_) => ConstKeyLookup::TypeError,
+    };
+    match witness {
+        W::Interval => from_result(tlx_value::ops::fcn_domain_index(dom, Witness::Interval, k)),
+        W::Enumerated => from_result(tlx_value::ops::fcn_domain_index(dom, Witness::Enumerated, k)),
+        W::Dynamic => {
+            let enum_res = tlx_value::ops::fcn_domain_index(dom, Witness::Enumerated, k);
+            if let Ok(Some(pos)) = enum_res {
+                return ConstKeyLookup::InDomain(pos);
+            }
+            let enum_ok = enum_res.is_ok();
+            let canon_w = Witness::canonical_of_sorted_keys(dom.iter());
+            let canon_ok = if canon_w == Witness::Enumerated { enum_ok } else { canon_w.key_type().admits(k) };
+            match (enum_ok, canon_ok) {
+                (true, true) => ConstKeyLookup::Absent,
+                (false, false) => ConstKeyLookup::TypeError,
+                (enum_ok, _) => ConstKeyLookup::DynamicAbsent { enum_ok },
+            }
+        }
+    }
+}
+
+/// Static lookup of constant key `k` in a fixed-domain shape (`Tuple`,
+/// `Record`, or `Fcn`), or `None` for other shapes.
+fn lookup_const_key(shape: &Shape, k: &Value) -> Option<ConstKeyLookup> {
+    match shape {
+        Shape::Tuple(es) => Some(match k {
+            Value::Int(i) if *i >= 1 && (*i as usize) <= es.len() => ConstKeyLookup::InDomain(*i as usize - 1),
+            Value::Int(_) => ConstKeyLookup::Absent,
+            _ => ConstKeyLookup::TypeError,
+        }),
+        Shape::Record(fs) => Some(match k {
+            Value::Str(n) => match fs.iter().position(|(f, _)| f == n) {
+                Some(pos) => ConstKeyLookup::InDomain(pos),
+                None => ConstKeyLookup::Absent,
+            },
+            _ => ConstKeyLookup::TypeError,
+        }),
+        Shape::Fcn { dom, witness, .. } => Some(lookup_fcn_const_key(dom, *witness, k)),
+        _ => None,
+    }
+}
+
 /// How an argument selects a slot of an encoded function/tuple/record.
 #[derive(Clone)]
 pub(super) enum Sel {
@@ -295,17 +369,28 @@ impl Lowerer<'_> {
                 return self.seq_index(f, ai, &elem);
             }
         }
-        // A function of a fixed domain applied to a constant outside it: a
-        // runtime error.
+        // A function of a fixed domain applied to a constant outside it (or
+        // incompatible with its domain): a runtime error. Lazy/non-inert keys
+        // defer to runtime so setup never forces non-enumerable values.
         if let (Some(shape), ExprKind::Const(k)) = (self.shape_of(f.ty).cloned(), &*a.kind) {
-            if self.slots(&shape).is_some_and(|ss| !ss.iter().any(|(d, _, _)| d == k)) {
+            if matches!(
+                lookup_const_key(&shape, k),
+                Some(ConstKeyLookup::Absent | ConstKeyLookup::TypeError | ConstKeyLookup::DynamicAbsent { .. })
+            ) {
                 return Expr::new(Ty::Val, ExprKind::Fail("Attempted to apply a function to an argument not in its domain.".into()));
             }
         }
         match self.select(&f, &a) {
             Some((sel, elem_sid)) => self.apply_sel(f, a, sel, elem_sid),
             None => match (typed::const_of(&f), typed::const_of(&a)) {
-                (Some(fv), Some(av)) if tlx_value::ops::apply(&fv, &av).is_ok() => const_expr(tlx_value::ops::apply(&fv, &av).unwrap()),
+                (Some(fv), Some(av))
+                    if tlx_value::order::self_comparison_is_inert(&fv) && tlx_value::order::self_comparison_is_inert(&av) =>
+                {
+                    match tlx_value::ops::apply(&fv, &av) {
+                        Ok(v) => const_expr(v),
+                        Err(_) => Expr::new(Ty::Val, ExprKind::Apply(to_val(f), to_val(a))),
+                    }
+                }
                 _ => Expr::new(Ty::Val, ExprKind::Apply(to_val(f), to_val(a))),
             },
         }
@@ -435,11 +520,13 @@ impl Lowerer<'_> {
                 let slot = SlotLayout::of_fixed(&first, elems.len());
                 Some((Sel::Index(IndexMap::IntRange { lo: 1, n: elems.len() as u32 }, slot), self.sid(&first)))
             }
-            Shape::Fcn { dom, range, .. } => {
+            Shape::Fcn { dom, range, witness, .. } => {
                 let slot = SlotLayout::of_fixed(&range, dom.len());
                 let rsid = self.sid(&range);
                 if let Some(k) = konst {
-                    let pos = dom.iter().position(|d| d == k)?;
+                    let ConstKeyLookup::InDomain(pos) = lookup_fcn_const_key(&dom, witness, k) else {
+                        return None;
+                    };
                     return Some((Sel::Loc(slot.loc(0, pos)), rsid));
                 }
                 // Contiguous integer domain.
@@ -454,7 +541,13 @@ impl Lowerer<'_> {
                 }
                 // Atom argument: table from its universe to domain positions.
                 if let Some(Shape::Atom(univ)) = self.shape_of(a.ty) {
-                    let table: Vec<i32> = univ.iter().map(|u| dom.iter().position(|d| d == u).map_or(-1, |p| p as i32)).collect();
+                    let table: Vec<i32> = univ
+                        .iter()
+                        .map(|u| match lookup_fcn_const_key(&dom, witness, u) {
+                            ConstKeyLookup::InDomain(p) => p as i32,
+                            _ => -1,
+                        })
+                        .collect();
                     return Some((Sel::Index(IndexMap::Table(table.into()), slot), rsid));
                 }
                 // A flat product argument (e.g. a tuple of atoms) of a
@@ -603,7 +696,15 @@ impl Lowerer<'_> {
     /// (on the position) that `x` is in the column.
     fn column_position(&mut self, col: &[Value], x: Expr) -> Option<(Expr, Option<Box<dyn Fn(Expr) -> Expr>>)> {
         if let ExprKind::Const(v) = &*x.kind {
-            let p = col.iter().position(|c| c == v).map_or(-1, |p| p as i64);
+            if !tlx_value::order::self_comparison_is_inert(v) {
+                return None;
+            }
+            let mut p = -1i64;
+            for (i, c) in col.iter().enumerate() {
+                if tlx_value::order::eq_tlc(c, v).ok()? && p < 0 {
+                    p = i as i64;
+                }
+            }
             let ok: Box<dyn Fn(Expr) -> Expr> = Box::new(|p| Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p, int_lit(0))));
             return Some((int_lit(p), Some(ok)));
         }
@@ -625,7 +726,16 @@ impl Lowerer<'_> {
             return Some((p, Some(ok)));
         }
         let Some(Shape::Atom(univ)) = self.shape_of(x.ty).cloned() else { return None };
-        let table: Vec<i32> = univ.iter().map(|u| col.iter().position(|c| c == u).map_or(-1, |p| p as i32)).collect();
+        let mut table = Vec::with_capacity(univ.len());
+        for u in univ.iter() {
+            let mut pos = -1i32;
+            for (i, c) in col.iter().enumerate() {
+                if tlx_value::order::eq_tlc(c, u).ok()? && pos < 0 {
+                    pos = i as i32;
+                }
+            }
+            table.push(pos);
+        }
         let p = Expr::new(Ty::Int, ExprKind::Lookup { x, table: table.into() });
         let ok: Box<dyn Fn(Expr) -> Expr> = Box::new(|p| Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p, int_lit(0))));
         Some((p, Some(ok)))
@@ -696,43 +806,22 @@ impl Lowerer<'_> {
             return Some(let_in(bind_b, x));
         }
         if let (ExprKind::Const(k), Some(shape)) = (&*key.kind, self.shape_of(b.ty).cloned()) {
-            use tlx_layout::FcnWitness as W;
             // Tuples, records, and fixed-domain functions as the interpreter
             // treats them: a key rejected by the witness is an error; a
-            // comparable key outside the domain leaves the value unchanged.
-            match (&shape, k) {
-                (Shape::Tuple(es), Value::Int(i)) if *i < 1 || *i as usize > es.len() => return Some(let_in(bind_b, b)),
-                (Shape::Tuple(_), Value::Int(_)) => {}
-                (Shape::Record(fs), Value::Str(n)) if !fs.iter().any(|(f, _)| f == n) => return Some(let_in(bind_b, b)),
-                (Shape::Record(_), Value::Str(_)) => {}
-                (Shape::Tuple(_) | Shape::Record(_), _) => {
-                    return Some(Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT with a key of the wrong kind".into())))
+            // comparable key outside the domain leaves the value unchanged;
+            // non-inert/lazy keys defer to boxed runtime EXCEPT.
+            let fail = || Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT with a key of the wrong kind".into()));
+            match lookup_const_key(&shape, k) {
+                Some(ConstKeyLookup::InDomain(_)) | None => {}
+                Some(ConstKeyLookup::Absent) => return Some(let_in(bind_b, b)),
+                Some(ConstKeyLookup::TypeError) => return Some(fail()),
+                Some(ConstKeyLookup::DynamicAbsent { enum_ok: true }) => {
+                    let Shape::Fcn { dom, range, .. } = &shape else { unreachable!("DynamicAbsent is only for Shape::Fcn") };
+                    let w_off = SlotLayout::of_fixed(range, dom.len()).array_words(dom.len());
+                    let w_word = self.int_word(b.clone(), w_off, 1);
+                    return Some(let_in(bind_b, Expr::new(Ty::Enc(bsid), ExprKind::If(eq(w_word, int_lit(1)), b, fail()))));
                 }
-                (Shape::Fcn { dom, range, witness, .. }, _) if !dom.iter().any(|d| d == k) => {
-                    let fail = || Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT with a key of the wrong kind".into()));
-                    let enum_ok = dom.is_empty() || dom.iter().all(|d| tlx_value::order::eq_tlc(d, k).is_ok());
-                    return match witness {
-                        W::Interval => Some(if matches!(k, Value::Int(_)) { let_in(bind_b, b) } else { fail() }),
-                        W::Enumerated => Some(if enum_ok { let_in(bind_b, b) } else { fail() }),
-                        W::Dynamic => {
-                            let canon_w = tlx_value::plan::Witness::canonical_of_sorted_keys(dom.iter());
-                            let canon_ok =
-                                if canon_w == tlx_value::plan::Witness::Enumerated { enum_ok } else { canon_w.key_type().admits(k) };
-                            if enum_ok && canon_ok {
-                                Some(let_in(bind_b, b))
-                            } else if !enum_ok && !canon_ok {
-                                Some(fail())
-                            } else if enum_ok {
-                                let w_off = SlotLayout::of_fixed(range, dom.len()).array_words(dom.len());
-                                let w_word = self.int_word(b.clone(), w_off, 1);
-                                Some(let_in(bind_b, Expr::new(Ty::Enc(bsid), ExprKind::If(eq(w_word, int_lit(1)), b, fail()))))
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                }
-                _ => {}
+                Some(ConstKeyLookup::DynamicAbsent { enum_ok: false }) | Some(ConstKeyLookup::Defer) => return None,
             }
         }
         // A union of function-like arms (e.g. a snapshot that is a function or

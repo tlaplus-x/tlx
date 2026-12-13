@@ -267,16 +267,23 @@ impl Lowerer<'_> {
             return Some(Shape::Tuple(parts.into()));
         }
         if let Some(Value::Fcn(first, dom_kind)) = vals.first() {
-            // Functions with one (fixed) domain.
+            // Functions with one (fixed) domain; non-inert keys (such as a
+            // LazyFcn stored via `k :> v`) must not enter `Shape::Fcn::dom`
+            // or be compared with `exact_eq` during setup.
             if !fits_parts(first.len(), first.iter().map(|(_, x)| x)) {
                 return None;
             }
             let dom: Vec<Value> = first.iter().map(|(k, _)| k.clone()).collect();
+            if !tlx_layout::shape::fcn_dom_inert(&dom) {
+                return None;
+            }
             let mut witness = tlx_layout::FcnWitness::from_dom(*dom_kind);
             let mut range = Vec::new();
             for v in vals {
                 let Value::Fcn(ps, dk) = v else { return None };
-                if ps.len() != dom.len() || ps.iter().zip(&dom).any(|((k, _), d)| !k.exact_eq(d)) {
+                if ps.len() != dom.len()
+                    || ps.iter().zip(&dom).any(|((k, _), d)| !tlx_value::order::self_comparison_is_inert(k) || !k.exact_eq(d))
+                {
                     return None;
                 }
                 witness = witness.join(tlx_layout::FcnWitness::from_dom(*dk));

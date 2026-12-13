@@ -703,7 +703,12 @@ pub unsafe fn decode_unchecked(s: &Shape, words: &[u64]) -> Value {
 /// Whether function pairs `ps` have exactly the domain `dom` (in order).
 #[inline]
 pub(crate) fn same_domain(ps: &[(Value, Value)], dom: &[Value]) -> bool {
-    ps.len() == dom.len() && ps.iter().zip(dom).all(|(p, d)| p.0 == *d)
+    ps.len() == dom.len()
+        && ps.iter().zip(dom).all(|(p, d)| {
+            tlx_value::order::self_comparison_is_inert(&p.0)
+                && tlx_value::order::self_comparison_is_inert(d)
+                && tlx_value::order::certainly_equal(&p.0, d)
+        })
 }
 
 /// Canonical set value from distinct elements in any order.

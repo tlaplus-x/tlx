@@ -455,6 +455,13 @@ pub fn fcn_dom_exact_eq(d1: &[Value], kv1: &[(usize, Arc<[Value]>)], d2: &[Value
         && kv1.iter().zip(kv2.iter()).all(|((p1, v1), (p2, v2))| p1 == p2 && values_exact_eq(v1, v2))
 }
 
+/// Whether every domain key in `dom` is inert under structural comparison and
+/// hashing (`Shape::Fcn` invariant: non-inert/lazy keys must stay `Shape::Dyn`
+/// so shape equality, hashing, and fitting never force them during setup).
+pub fn fcn_dom_inert(dom: &[Value]) -> bool {
+    dom.iter().all(tlx_value::order::self_comparison_is_inert)
+}
+
 /// Match `keys` against `(dom, key_variants)` by `Value::exact_eq`, invoking
 /// `on_variant(kv_slot, variant_idx)` for each dynamic key-variant position.
 pub fn match_fcn_keys_exact<'a>(
@@ -467,11 +474,14 @@ pub fn match_fcn_keys_exact<'a>(
         return false;
     }
     if key_variants.is_empty() {
-        return keys.zip(dom.iter()).all(|(k, d)| k.exact_eq(d));
+        return keys.zip(dom.iter()).all(|(k, d)| tlx_value::order::self_comparison_is_inert(k) && k.exact_eq(d));
     }
     let mut kv_slot = 0usize;
     for (pos, d) in dom.iter().enumerate() {
         let k = keys.next().unwrap();
+        if !tlx_value::order::self_comparison_is_inert(k) {
+            return false;
+        }
         if let Some((kv_pos, variants)) = key_variants.get(kv_slot) {
             if *kv_pos == pos {
                 let Some(idx) = variants.iter().position(|v| k.exact_eq(v)) else {
@@ -898,12 +908,18 @@ impl Shape {
             Value::Interval(..) => Shape::Dyn,
             Value::Tuple(es) => Shape::Tuple(es.iter().map(Shape::of).collect()),
             Value::Record(fs) => Shape::Record(fs.iter().map(|(k, x)| (*k, Shape::of(x))).collect()),
-            Value::Fcn(ps, dom_kind) => Shape::Fcn {
-                dom: ps.iter().map(|p| p.0.clone()).collect(),
-                range: Box::new(join_all(ps.iter().map(|p| Shape::of(&p.1)))),
-                witness: FcnWitness::from_dom(*dom_kind),
-                key_variants: Arc::from([]),
-            },
+            Value::Fcn(ps, dom_kind) => {
+                if ps.iter().any(|(k, _)| !tlx_value::order::self_comparison_is_inert(k)) {
+                    Shape::Dyn
+                } else {
+                    Shape::Fcn {
+                        dom: ps.iter().map(|p| p.0.clone()).collect(),
+                        range: Box::new(join_all(ps.iter().map(|p| Shape::of(&p.1)))),
+                        witness: FcnWitness::from_dom(*dom_kind),
+                        key_variants: Arc::from([]),
+                    }
+                }
+            }
             Value::LazySet(_) | Value::LazyFcn(_) => match force(v) {
                 Some(n) => Shape::of(&n),
                 None => Shape::Dyn,
@@ -1140,11 +1156,7 @@ impl Shape {
             }
             (Shape::Fcn { dom, range, witness, key_variants }, Value::Fcn(ps, d)) => {
                 let witness_ok = SEMANTIC || witness.accepts_dom(*d);
-                let dom_ok = if SEMANTIC {
-                    ps.len() == dom.len() && ps.iter().zip(dom.iter()).all(|(p, d)| p.0 == *d)
-                } else {
-                    fcn_dom_matches_exact(ps, dom, key_variants)
-                };
+                let dom_ok = if SEMANTIC { crate::layout::same_domain(ps, dom) } else { fcn_dom_matches_exact(ps, dom, key_variants) };
                 witness_ok && dom_ok && ps.iter().all(|p| range.contains_impl::<SEMANTIC>(&p.1))
             }
             (Shape::Fcn { dom, range, witness: FcnWitness::Dynamic, key_variants }, Value::Tuple(vs)) => {
@@ -1246,7 +1258,7 @@ pub(crate) fn arm_for_semantic(arms: &[Shape], v: &Value) -> Option<usize> {
         | (Shape::Seq { .. }, Value::Tuple(_)) => true,
         (Shape::Tuple(ss), Value::Tuple(vs)) => ss.len() == vs.len(),
         (Shape::Record(fs), Value::Record(vs)) => same_field_names(fs, vs),
-        (Shape::Fcn { dom, .. }, Value::Fcn(ps, _)) => ps.len() == dom.len() && ps.iter().zip(dom.iter()).all(|(p, k)| p.0 == *k),
+        (Shape::Fcn { dom, .. }, Value::Fcn(ps, _)) => crate::layout::same_domain(ps, dom),
         (Shape::Map { key, .. }, Value::Fcn(ps, _)) => ps.iter().all(|(k, _)| key.contains_semantic(k)),
         _ => false,
     });
