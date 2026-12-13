@@ -76,7 +76,7 @@ impl InterpNode {
         let expr = &self.expr;
         let deferred = &self.deferred;
         fx.with_ctx(|ip, cx| {
-            let env = crate::binding::bind_deferred(ip, &env, deferred, Some(cx.state_frame_id));
+            let env = crate::binding::bind_deferred(ip, &env, deferred, Some(cx.state_frame_id()));
             ip.eval(expr, &env, cx)
         })
     }

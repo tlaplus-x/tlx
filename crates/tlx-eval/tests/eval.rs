@@ -535,8 +535,7 @@ fn synthesized_apply_can_drop_before_its_lazy_result() {
     assert!(matches!(ip.prog.defs[def].kind, DefKind::Op(_)));
     let before = vec![Value::Int(1)];
     let after = vec![Some(Value::Int(2))];
-    let mut context = Ctx::action(&before, &after, 1);
-    context.keep_lazy = true;
+    let context = Ctx::action(&before, &after, 1).lazy(true);
     let result = {
         let argument = Expr::new(ExprKind::Var(VarId(0)), Default::default());
         let apply =

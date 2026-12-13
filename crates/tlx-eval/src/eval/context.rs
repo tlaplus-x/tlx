@@ -1,8 +1,11 @@
 //! The evaluation context and the state-level definition caches: which
-//! states the variables of an expression are read from (`Ctx`), the memo of
-//! 0-ary state-level definitions over one state (`StateMemo`), the
+//! states the variables of an expression are read from (`Ctx`, `StateRef`),
+//! where an action enumeration reads its current state from (`StateOrigin`),
+//! the owned snapshot of a context captured by a lazy value (`Snap`), the
+//! memo of 0-ary state-level definitions over one state (`StateMemo`), the
 //! per-context view of those memos (`DefCache`) and where a `DefCache` takes
-//! a state's memo from when it first needs it (`MemoSource`). The dispatcher
+//! a state's memo from when it first needs it (`MemoSource`). `Ctx` and
+//! `Snap` share this module so they cannot drift apart. The dispatcher
 //! (`eval.rs`) re-exports these; `count_def_eval` accounts the evaluations
 //! that reach the memo path (`-stats`).
 
@@ -11,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tlx_front::ast::Span;
-use tlx_sema::hir::{DefId, DefKind};
+use tlx_sema::hir::{DefId, DefKind, VarId};
 use tlx_value::{LazyFcn, Value};
 
 use crate::env::{Binding, Env, LetCell, LetFrame, LetSlot};
@@ -58,14 +61,14 @@ pub(crate) fn next_state_frame_id() -> u64 {
 /// common case) or partial (`&[Option<Value>]`, e.g. `ENABLED` evaluated over
 /// a partial `Init` or primed `Next` state).
 #[derive(Clone, Copy)]
-pub enum StateRef<'a> {
+pub(crate) enum StateRef<'a> {
     Full(&'a [Value]),
     Partial(&'a [Option<Value>]),
 }
 
 impl<'a> StateRef<'a> {
     #[inline]
-    pub fn get(&self, idx: usize) -> Option<&'a Value> {
+    pub(crate) fn get(&self, idx: usize) -> Option<&'a Value> {
         match *self {
             StateRef::Full(s) => s.get(idx),
             StateRef::Partial(s) => s.get(idx).and_then(Option::as_ref),
@@ -73,19 +76,15 @@ impl<'a> StateRef<'a> {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match *self {
             StateRef::Full(s) => s.len(),
             StateRef::Partial(s) => s.len(),
         }
     }
 
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn to_vec_if_complete(&self) -> Option<Vec<Value>> {
+    /// The values of the state if every one is assigned.
+    pub(crate) fn complete_values(&self) -> Option<Vec<Value>> {
         match *self {
             StateRef::Full(s) => Some(s.to_vec()),
             StateRef::Partial(s) => s.iter().cloned().collect(),
@@ -93,7 +92,7 @@ impl<'a> StateRef<'a> {
     }
 
     #[inline]
-    pub fn any(&self, f: impl FnMut(&Value) -> bool) -> bool {
+    pub(crate) fn any(&self, f: impl FnMut(&Value) -> bool) -> bool {
         match *self {
             StateRef::Full(s) => s.iter().any(f),
             StateRef::Partial(s) => s.iter().flatten().any(f),
@@ -101,36 +100,144 @@ impl<'a> StateRef<'a> {
     }
 }
 
-/// Which states variables are read from.
+/// The current state of an action enumeration and the level it reads (an
+/// `Enumerator`'s `s0`, `ENABLED`'s target state or the intermediate state of
+/// an action composition).
+#[derive(Clone, Copy)]
+pub(crate) struct StateOrigin<'a> {
+    /// Current state of the action, complete or partial.
+    pub(crate) s0: StateRef<'a>,
+    /// BFS level of `s0` (see `Ctx::level`).
+    pub(crate) level: u32,
+    /// `s0` was switched away from the enclosing context's state (see
+    /// `Ctx::shifted`).
+    pub(crate) shifted: bool,
+}
+
+impl<'a> StateOrigin<'a> {
+    /// The origin of the complete current state `s0` at BFS `level`.
+    #[inline]
+    pub(crate) fn full(s0: &'a [Value], level: u32) -> Self {
+        Self { s0: StateRef::Full(s0), level, shifted: false }
+    }
+
+    /// The intermediate state `s0` of an action composition: partial and
+    /// shifted from the enclosing context.
+    #[inline]
+    pub(crate) fn shifted_partial<'b>(&self, s0: &'b [Option<Value>]) -> StateOrigin<'b> {
+        StateOrigin { s0: StateRef::Partial(s0), level: self.level, shifted: true }
+    }
+}
+
+/// Which states variables are read from. The representation (partial or
+/// complete `s0`, the `s1` interpretation, the memo and `KeepLazy` mode) is
+/// private to this module; consumers ask the `#[inline]` accessors below, so
+/// `Ctx` and its owned `Snap` cannot drift apart.
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     /// Current state (unprimed variables in Next, or the snapshot `ENABLED`
     /// runs over — possibly partial in `Init` or under a prime).
-    pub s0: Option<StateRef<'a>>,
+    s0: Option<StateRef<'a>>,
     /// Next state (primed variables in Next) or the partial initial state (Init).
-    pub s1: Option<&'a [Option<Value>]>,
+    s1: Option<&'a [Option<Value>]>,
     /// Inside `e'`: unprimed variables are read from `s1`.
-    pub primed: bool,
+    primed: bool,
     /// Evaluating Init: variables are read from `s1`.
-    pub init: bool,
+    init: bool,
     /// `s0` was switched away from the enclosing context's state (e.g. a
     /// primed `ENABLED` or the right-hand side of `A \cdot B`), so outer
     /// `LetCache` and memoized `Thunk` entries in `env` do not apply.
-    pub shifted: bool,
+    shifted: bool,
     /// BFS level of the current state (`TLCGet("level")`); 0 in constant and Init contexts.
-    pub level: u32,
+    level: u32,
     /// Values of 0-ary state-level definitions for this (complete) context.
-    pub cache: Option<&'a DefCache<'a>>,
+    cache: Option<&'a DefCache<'a>>,
     /// Evaluating (a part of) the function of an application `f[e]`: like
     /// TLC's `EvalControl.KeepLazy`, function constructors stay lazy
     /// (FcnLambdaValue), so only the applied points are evaluated.
-    pub keep_lazy: bool,
+    keep_lazy: bool,
     /// Monotonic identity of the effective `(s0, s1, primed, init, shifted)`
     /// state valuation. `0` is reserved exclusively for `Ctx::NONE`; every
     /// other state/action context, prime transition, shift, or `Enumerator`
     /// `s1` mutation/backtrack gets a fresh globally unique non-zero ID so
     /// frame-scoped `ThunkMemo` entries never alias across differing states.
-    pub state_frame_id: u64,
+    state_frame_id: u64,
+}
+
+/// Owned copy of `StateRef` captured inside a `Snap`.
+#[derive(Clone)]
+enum OwnedState {
+    Full(Arc<[Value]>),
+    Partial(Arc<[Option<Value>]>),
+}
+
+impl OwnedState {
+    fn of(s: StateRef<'_>) -> Self {
+        match s {
+            StateRef::Full(v) => Self::Full(Arc::from(v)),
+            StateRef::Partial(v) => Self::Partial(Arc::from(v)),
+        }
+    }
+
+    fn as_ref(&self) -> StateRef<'_> {
+        match self {
+            Self::Full(v) => StateRef::Full(v),
+            Self::Partial(v) => StateRef::Partial(v),
+        }
+    }
+}
+
+/// Owned snapshot of an evaluation context, captured by a value that outlives
+/// the context it was built in (`LambdaFcn`, `RecursiveFcn`, filters).
+#[derive(Clone)]
+pub(crate) struct Snap {
+    s0: Option<OwnedState>,
+    s1: Option<Arc<[Option<Value>]>>,
+    primed: bool,
+    init: bool,
+    shifted: bool,
+    level: u32,
+    keep_lazy: bool,
+    state_frame_id: u64,
+}
+
+impl Snap {
+    pub(crate) fn of(cx: &Ctx) -> Snap {
+        // Cloning `s0` / `s1` into immutable `OwnedState` / `Arc` freezes the
+        // exact valuation identified by `cx.state_frame_id()`. Any subsequent
+        // mutation in an `Enumerator` bumps the enumerator's `frame_id`, so
+        // preserving `cx.state_frame_id()` keeps captured same-frame `ThunkMemo`
+        // entries valid inside `LambdaFcn` / `FilterSet` while staying
+        // isolated from later frames and other worker threads.
+        Snap {
+            s0: cx.s0.map(OwnedState::of),
+            s1: cx.s1.map(Arc::from),
+            primed: cx.primed,
+            init: cx.init,
+            shifted: cx.shifted,
+            level: cx.level,
+            keep_lazy: cx.keep_lazy,
+            state_frame_id: cx.state_frame_id,
+        }
+    }
+
+    pub(crate) fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            s0: self.s0.as_ref().map(OwnedState::as_ref),
+            s1: self.s1.as_deref(),
+            primed: self.primed,
+            init: self.init,
+            shifted: self.shifted,
+            level: self.level,
+            cache: None,
+            keep_lazy: self.keep_lazy,
+            state_frame_id: self.state_frame_id,
+        }
+    }
+
+    pub(crate) fn has_lazy_callable(&self) -> bool {
+        self.ctx().any_state_value(Value::has_lazy_callable)
+    }
 }
 
 /// Values of 0-ary, deterministic, state-level definitions in one
@@ -296,47 +403,35 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn action(s0: &'a [Value], s1: &'a [Option<Value>], level: u32) -> Ctx<'a> {
-        Ctx {
-            s0: Some(StateRef::Full(s0)),
-            s1: Some(s1),
-            primed: false,
-            init: false,
-            shifted: false,
-            level,
-            cache: None,
-            keep_lazy: false,
-            state_frame_id: next_state_frame_id(),
-        }
-    }
-
-    /// Action context over a complete or partial current state `s0`.
-    pub(crate) fn action_ref(s0: StateRef<'a>, s1: &'a [Option<Value>], level: u32) -> Ctx<'a> {
-        Ctx {
-            s0: Some(s0),
-            s1: Some(s1),
-            primed: false,
-            init: false,
-            shifted: false,
-            level,
-            cache: None,
-            keep_lazy: false,
-            state_frame_id: next_state_frame_id(),
-        }
+        Ctx::action_at(StateOrigin::full(s0, level), s1, None, next_state_frame_id())
     }
 
     /// Context for enumerating Init over the partial state `s1`.
     pub fn init(s1: &'a [Option<Value>]) -> Ctx<'a> {
+        Ctx::init_in_frame(s1, next_state_frame_id())
+    }
+
+    /// An action context over `origin` and the partial next state `s1`.
+    #[inline]
+    fn action_at(origin: StateOrigin<'a>, s1: &'a [Option<Value>], cache: Option<&'a DefCache<'a>>, state_frame_id: u64) -> Ctx<'a> {
         Ctx {
-            s0: None,
+            s0: Some(origin.s0),
             s1: Some(s1),
             primed: false,
-            init: true,
-            shifted: false,
-            level: 0,
-            cache: None,
+            init: false,
+            shifted: origin.shifted,
+            level: origin.level,
+            cache,
             keep_lazy: false,
-            state_frame_id: next_state_frame_id(),
+            state_frame_id,
         }
+    }
+
+    /// Action context over `origin` and the partial next state `s1` outside an
+    /// enumeration frame (no definition memo).
+    #[inline]
+    pub(crate) fn action_origin(origin: StateOrigin<'a>, s1: &'a [Option<Value>]) -> Ctx<'a> {
+        Ctx::action_at(origin, s1, None, next_state_frame_id())
     }
 
     /// Context for enumerating Init over the partial state `s1` using a
@@ -346,18 +441,17 @@ impl<'a> Ctx<'a> {
         Ctx { s0: None, s1: Some(s1), primed: false, init: true, shifted: false, level: 0, cache: None, keep_lazy: false, state_frame_id }
     }
 
-    /// Action context over a complete or partial current state `s0` using a
-    /// caller-owned monotonic `state_frame_id` (`Enumerator`).
+    /// Action context over `origin` and the partial next state `s1`, using a
+    /// caller-owned monotonic `state_frame_id` and definition memo
+    /// (`Enumerator`).
     #[inline]
     pub(crate) fn action_in_frame(
-        s0: StateRef<'a>,
+        origin: StateOrigin<'a>,
         s1: &'a [Option<Value>],
-        level: u32,
         cache: &'a DefCache<'a>,
-        shifted: bool,
         state_frame_id: u64,
     ) -> Ctx<'a> {
-        Ctx { s0: Some(s0), s1: Some(s1), primed: false, init: false, shifted, level, cache: Some(cache), keep_lazy: false, state_frame_id }
+        Ctx::action_at(origin, s1, Some(cache), state_frame_id)
     }
 
     /// The same context inside `e'`: unprimed variables are read from `s1`.
@@ -369,17 +463,6 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The same context with `shifted` set (outer `LetCache` entries do not
-    /// apply to this `s0`). Allocates a fresh `state_frame_id` whenever
-    /// `shifted` changes.
-    pub(crate) fn with_shifted(self, shifted: bool) -> Ctx<'a> {
-        if self.shifted == shifted {
-            self
-        } else {
-            Ctx { shifted, state_frame_id: next_state_frame_id(), ..self }
-        }
-    }
-
     /// Memoize 0-ary state-level definitions in `c` (the context's states
     /// must be complete and fixed while `c` is in use).
     pub fn with_cache(self, c: &'a DefCache<'a>) -> Ctx<'a> {
@@ -388,8 +471,167 @@ impl<'a> Ctx<'a> {
 
     /// The same context with TLC's KeepLazy flag set or cleared, preserving
     /// `state_frame_id` for the unchanged state valuation.
-    pub(crate) fn lazy(&self, keep_lazy: bool) -> Ctx<'a> {
+    pub fn lazy(&self, keep_lazy: bool) -> Ctx<'a> {
         Ctx { keep_lazy, ..*self }
+    }
+
+    /// The value of variable `v` in this context (`None` in a constant
+    /// context or when the state slot holds no value).
+    #[inline]
+    pub(crate) fn var_value(&self, v: VarId) -> Option<&'a Value> {
+        if self.primed || self.init {
+            self.s1.and_then(|s1| s1.get(v.idx())).and_then(Option::as_ref)
+        } else {
+            self.s0.and_then(|s0| s0.get(v.idx()))
+        }
+    }
+
+    /// The value of `v` when it is read from a complete current state (the
+    /// `exec_cow` hot path that borrows directly from it).
+    #[inline]
+    pub(crate) fn full_unprimed_var(&self, v: VarId) -> Option<&'a Value> {
+        if !self.primed && !self.init {
+            if let Some(StateRef::Full(s0)) = self.s0 {
+                return Some(&s0[v.idx()]);
+            }
+        }
+        None
+    }
+
+    /// No state at all: a constant-level context.
+    #[inline]
+    pub(crate) fn is_const(&self) -> bool {
+        self.s0.is_none() && self.s1.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn is_init(&self) -> bool {
+        self.init
+    }
+
+    #[inline]
+    pub(crate) fn is_primed(&self) -> bool {
+        self.primed
+    }
+
+    #[inline]
+    pub(crate) fn keep_lazy(&self) -> bool {
+        self.keep_lazy
+    }
+
+    #[inline]
+    pub(crate) fn s0(&self) -> Option<StateRef<'a>> {
+        self.s0
+    }
+
+    /// A next state exists and this is not `Init`, so `e'` is legal.
+    #[inline]
+    pub(crate) fn can_prime(&self) -> bool {
+        !self.init && self.s1.is_some()
+    }
+
+    /// Env-scoped `Thunk` / `LetCache` memoization applies: the state of the
+    /// enclosing context was neither primed nor shifted away.
+    #[inline]
+    pub(crate) fn can_memo_unprimed_env(&self) -> bool {
+        !self.primed && !self.shifted
+    }
+
+    /// A state argument may be bound call-by-need: a complete unprimed
+    /// current state with no next state and no `KeepLazy`.
+    #[inline]
+    pub(crate) fn can_memo_state_arg(&self) -> bool {
+        self.s0.is_some() && self.s1.is_none() && !self.primed && !self.keep_lazy
+    }
+
+    /// The partial next state read by primed variables (`None` in `Init`).
+    #[inline]
+    pub(crate) fn primed_next_state(&self) -> Option<&'a [Option<Value>]> {
+        if self.primed && !self.init {
+            self.s1
+        } else {
+            None
+        }
+    }
+
+    /// The complete current and next states, when unprimed variables read the
+    /// former and primed variables the latter.
+    #[inline]
+    pub(crate) fn full_action_states(&self) -> Option<(&'a [Value], &'a [Option<Value>])> {
+        if !self.primed && !self.init {
+            if let (Some(StateRef::Full(s0)), Some(s1)) = (self.s0, self.s1) {
+                return Some((s0, s1));
+            }
+        }
+        None
+    }
+
+    /// The origin of an action composition and the partial next state it
+    /// starts from.
+    #[inline]
+    pub(crate) fn composition_target(&self) -> Option<(StateOrigin<'a>, &'a [Option<Value>])> {
+        if self.init {
+            return None;
+        }
+        match (self.s0, self.s1) {
+            (Some(s0), Some(s1)) => Some((StateOrigin { s0, level: self.level, shifted: self.shifted }, s1)),
+            _ => None,
+        }
+    }
+
+    /// The current state `ENABLED` enumerates over, and the memo of that state
+    /// when it is the context's own complete current state.
+    pub(crate) fn enabled_origin(&self, nvars: usize) -> Option<(StateOrigin<'a>, Option<std::rc::Rc<StateMemo>>)> {
+        if self.primed || self.init {
+            // Under a prime (`(ENABLED A)'`), the current state of `A` is the
+            // next state `s1` (possibly partial during Next / outer ENABLED);
+            // in Init, it is the partial initial state being built.
+            let s1 = self.s1?;
+            Some((StateOrigin { s0: StateRef::Partial(&s1[..nvars]), level: self.level + 1, shifted: true }, None))
+        } else {
+            let s0 = self.s0?;
+            Some((StateOrigin { s0, level: self.level, shifted: self.shifted }, self.cache.map(DefCache::current)))
+        }
+    }
+
+    /// The memo of 0-ary state-level definitions usable in this context.
+    #[inline]
+    pub(crate) fn state_memo(&self) -> Option<&'a StateMemo> {
+        self.cache.and_then(|c| c.memo(self))
+    }
+
+    /// `TLCGet("level")` of this context.
+    #[inline]
+    pub(crate) fn tlc_level(&self) -> i64 {
+        if self.init {
+            0
+        } else if self.primed {
+            self.level as i64 + 1
+        } else {
+            self.level as i64
+        }
+    }
+
+    /// The state `TLCExt!Trace` reports as the current one.
+    pub(crate) fn trace_state(&self) -> Option<StateRef<'a>> {
+        if self.init {
+            self.s1.map(StateRef::Partial)
+        } else {
+            self.s0
+        }
+    }
+
+    /// Whether any value of the current or next state satisfies `f`.
+    pub(crate) fn any_state_value(&self, mut f: impl FnMut(&Value) -> bool) -> bool {
+        self.s0.is_some_and(|s| s.any(&mut f)) || self.s1.is_some_and(|s| s.iter().flatten().any(f))
+    }
+
+    /// Monotonic identity of the state valuation: `0` for constant-level
+    /// contexts, otherwise unique per `(s0, s1, primed, init, shifted)`
+    /// valuation and advance (see the field).
+    #[inline]
+    pub fn state_frame_id(&self) -> u64 {
+        self.state_frame_id
     }
 }
 
@@ -442,7 +684,7 @@ impl Interp {
         if let Some(b) = self.prog.defs[d.idx()].builtin {
             return self.builtin(b, &[], env, cx, span);
         }
-        if cx.keep_lazy {
+        if cx.keep_lazy() {
             return self.call_def_keep_lazy(d, env, cx, span);
         }
         self.call_def_cached(d, env, cx, span)
@@ -474,23 +716,21 @@ impl Interp {
             return self.call_def_cached(d, env, &cx.lazy(false), span);
         }
         if self.def_state_cacheable[d.idx()] {
-            if let Some(m) = cx.cache.and_then(|c| c.memo(cx)) {
+            if let Some(m) = cx.state_memo() {
                 return m.get_or_eval_lazy(d, || {
                     count_def_eval(cx);
                     self.def_body(d, &Env::default(), cx, span)
                 });
             }
-            if cx.primed && !cx.init {
-                if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.s1) {
-                    if !crate::memo::is_disabled(self.uid, d) {
-                        return self.call_primed_def_memo(d, vars, s1, cx, span);
-                    }
+            if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.primed_next_state()) {
+                if !crate::memo::is_disabled(self.uid, d) {
+                    return self.call_primed_def_memo(d, vars, s1, cx, span);
                 }
             }
             count_def_eval(cx);
             return self.def_body(d, &Env::default(), cx, span);
         }
-        if self.let_cacheable[d.idx()] && !cx.primed && !cx.shifted {
+        if self.let_cacheable[d.idx()] && cx.can_memo_unprimed_env() {
             if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
                 Binding::LetCache(c) => c.get(),
                 _ => None,
@@ -574,28 +814,24 @@ impl Interp {
         let state_level = self.def_state_cacheable[d.idx()];
         if state_level {
             let eval_primed_or_body = || {
-                if cx.primed && !cx.init {
-                    if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.s1) {
-                        if !crate::memo::is_disabled(self.uid, d) {
-                            return self.call_primed_def_memo(d, vars, s1, cx, span);
-                        }
+                if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.primed_next_state()) {
+                    if !crate::memo::is_disabled(self.uid, d) {
+                        return self.call_primed_def_memo(d, vars, s1, cx, span);
                     }
                 }
                 count_def_eval(cx);
                 self.def_body(d, &Env::default(), cx, span)
             };
-            if let Some(m) = cx.cache.and_then(|c| c.memo(cx)) {
+            if let Some(m) = cx.state_memo() {
                 return m.get_or_eval(d, eval_primed_or_body);
             }
-            if cx.primed && !cx.init {
-                if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.s1) {
-                    if !crate::memo::is_disabled(self.uid, d) {
-                        return self.call_primed_def_memo(d, vars, s1, cx, span);
-                    }
+            if let (Some(vars), Some(s1)) = (self.def_read_vars[d.idx()].as_deref(), cx.primed_next_state()) {
+                if !crate::memo::is_disabled(self.uid, d) {
+                    return self.call_primed_def_memo(d, vars, s1, cx, span);
                 }
             }
         }
-        if self.let_cacheable[d.idx()] && !cx.primed && !cx.shifted {
+        if self.let_cacheable[d.idx()] && cx.can_memo_unprimed_env() {
             if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
                 Binding::LetCache(c) => c.get(),
                 _ => None,

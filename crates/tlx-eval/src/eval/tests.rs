@@ -1,3 +1,4 @@
+use super::context::StateRef;
 use super::*;
 use crate::env::{DeferPurity, ThunkMemo};
 
@@ -84,7 +85,7 @@ fn state_arguments_cache_unprimed_reads_and_keep_the_primed_expression() {
     assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(false)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
     assert_eq!(thunk.memo.as_ref().and_then(|m| m.get(true)).and_then(|r| r.as_ref().ok()), Some(&Value::Int(42)));
     let primed = Ctx::action(&state, &next, 0).primed();
-    assert_ne!(primed.state_frame_id, cx.state_frame_id);
+    assert_ne!(primed.state_frame_id(), cx.state_frame_id());
     assert_eq!(ip.eval(&local, &bound, &primed).unwrap(), Value::Int(43));
 }
 
@@ -130,16 +131,17 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
     let state_a = [Value::Int(1)];
     let next_a = [None];
     let next_b = [Some(Value::Int(2))];
-    for cx in [Ctx::action(&state_a, &next_a, 0).primed(), Ctx::action_ref(StateRef::Partial(&next_a), &next_a, 0).with_shifted(true)] {
+    let shifted_origin = StateOrigin { s0: StateRef::Partial(&next_a), level: 0, shifted: true };
+    for cx in [Ctx::action(&state_a, &next_a, 0).primed(), Ctx::action_origin(shifted_origin, &next_a)] {
         // State-dependent expression gets `owner_frame_id == cx.state_frame_id`.
         let frame_bound =
             state_ip.bind_params(&[state_param], &var_args, &Env::default(), &cx, Env::default(), false, true, false).unwrap();
         let Some(Binding::Thunk(t)) = frame_bound.lookup(state_param) else { panic!("owned thunk") };
         let memo = t.memo.as_ref().expect("primed/shifted state expr gets frame-stamped memo");
-        assert_eq!(memo.owner_frame_id(), cx.state_frame_id);
-        assert!(memo.matches_frame(cx.state_frame_id));
+        assert_eq!(memo.owner_frame_id(), cx.state_frame_id());
+        assert!(memo.matches_frame(cx.state_frame_id()));
         let other = Ctx::action(&state_a, &next_b, 0).primed();
-        assert!(!memo.matches_frame(other.state_frame_id), "frame-stamped memo must not match a different frame");
+        assert!(!memo.matches_frame(other.state_frame_id()), "frame-stamped memo must not match a different frame");
         let local = Expr::new(ExprKind::Local(state_param), Span::default());
         assert_eq!(state_ip.eval(&local, &frame_bound, &other).unwrap(), Value::Int(2));
     }
@@ -723,4 +725,133 @@ fn bind_fn_args_rejects_arity_and_type_mismatches() {
     assert_eq!(ip.read_local(l0, &ok, &Ctx::NONE).unwrap(), Value::Int(1));
     assert_eq!(ip.read_local(l1, &ok, &Ctx::NONE).unwrap(), Value::Int(2));
     assert_eq!(ip.read_local(l2, &ok, &Ctx::NONE).unwrap(), Value::Int(9));
+}
+
+// ------------------------------------------------------------------
+// `Ctx` representation accessors and the `Snap` round trip.
+
+#[test]
+fn ctx_var_reads_follow_the_context_shape() {
+    let s0 = [Value::Int(10), Value::Int(11)];
+    let partial = [Some(Value::Int(20)), None];
+    let next = [Some(Value::Int(20)), Some(Value::Int(21))];
+    let (x, y) = (VarId(0), VarId(1));
+
+    // Constant context: no state, so no variable value.
+    assert_eq!(Ctx::NONE.var_value(x), None);
+    assert_eq!(Ctx::NONE.full_unprimed_var(x), None);
+
+    // State context: every variable reads the complete current state.
+    let state = Ctx::state(&s0, 3);
+    assert_eq!(state.var_value(x), Some(&Value::Int(10)));
+    assert_eq!(state.var_value(y), Some(&Value::Int(11)));
+    assert_eq!(state.full_unprimed_var(y), Some(&Value::Int(11)));
+
+    // Action context: unprimed reads use `s0`, primed reads use `s1`.
+    let action = Ctx::action(&s0, &next, 3);
+    assert_eq!(action.var_value(x), Some(&Value::Int(10)));
+    assert_eq!(action.full_unprimed_var(x), Some(&Value::Int(10)));
+    let primed = action.primed();
+    assert_eq!(primed.var_value(x), Some(&Value::Int(20)));
+    assert_eq!(primed.full_unprimed_var(x), None);
+
+    // Init: reads the partial initial state, so an unassigned slot is `None`.
+    let init = Ctx::init(&partial);
+    assert_eq!(init.var_value(x), Some(&Value::Int(20)));
+    assert_eq!(init.var_value(y), None);
+    assert_eq!(init.full_unprimed_var(x), None);
+
+    // Shifted partial current state: assigned slots read, missing ones stay
+    // missing (they must not fall back to `s1`).
+    let origin = StateOrigin { s0: StateRef::Partial(&partial), level: 3, shifted: true };
+    let shifted = Ctx::action_origin(origin, &next);
+    assert_eq!(shifted.var_value(x), Some(&Value::Int(20)));
+    assert_eq!(shifted.var_value(y), None);
+    assert_eq!(shifted.full_unprimed_var(x), None);
+}
+
+#[test]
+fn ctx_memo_and_level_predicates() {
+    let s0 = [Value::Int(0)];
+    let next = [Some(Value::Int(1))];
+    let state = Ctx::state(&s0, 4);
+    let action = Ctx::action(&s0, &next, 4);
+    assert!(state.can_memo_unprimed_env());
+    assert!(action.can_memo_unprimed_env());
+    assert!(!action.primed().can_memo_unprimed_env(), "a primed context does not reuse outer environment memos");
+    let origin = StateOrigin { s0: StateRef::Partial(&next), level: 4, shifted: true };
+    assert!(!Ctx::action_origin(origin, &next).can_memo_unprimed_env(), "a shifted context does not reuse outer environment memos");
+
+    assert_eq!(Ctx::init(&next).tlc_level(), 0);
+    assert_eq!(action.tlc_level(), 4);
+    assert_eq!(action.primed().tlc_level(), 5);
+}
+
+#[test]
+fn snap_round_trips_the_context_valuation() {
+    let partial = [Some(Value::Int(7)), None];
+    let next = [Some(Value::Int(8))];
+    let cache = DefCache::default();
+    let cache = Box::leak(Box::new(cache));
+
+    // A shifted action context over a partial current state, primed and
+    // under KeepLazy, with a definition memo.
+    let origin = StateOrigin { s0: StateRef::Partial(&partial), level: 2, shifted: true };
+    let cx = Ctx::action_origin(origin, &next).primed().lazy(true).with_cache(cache);
+    let snap = Snap::of(&cx);
+    let back = snap.ctx();
+    let Some(StateRef::Partial(s0)) = back.s0() else { panic!("partial current state") };
+    assert_eq!(s0[0].as_ref(), Some(&Value::Int(7)));
+    assert!(s0[1].is_none());
+    assert_eq!(back.var_value(VarId(0)), Some(&Value::Int(8)), "primed reads use the next state");
+    assert!(back.is_primed());
+    assert!(!back.is_init());
+    assert!(back.keep_lazy());
+    assert!(!back.can_memo_unprimed_env(), "shifted survives the snapshot");
+    assert_eq!(back.tlc_level(), 3);
+    assert_eq!(back.state_frame_id(), cx.state_frame_id(), "the frame identity survives");
+    assert!(back.state_memo().is_none(), "the snapshot clears the definition cache");
+
+    // An Init context round-trips as Init and traces its partial state.
+    let init_snap = Snap::of(&Ctx::init(&partial));
+    let init = init_snap.ctx();
+    assert!(init.is_init());
+    assert!(!init.is_primed());
+    assert_eq!(init.tlc_level(), 0);
+    assert_eq!(init.trace_state().and_then(|s| s.get(0)), Some(&Value::Int(7)));
+    assert_eq!(init.trace_state().and_then(|s| s.get(1)), None);
+}
+
+#[test]
+fn partial_state_diagnostics_do_not_depend_on_the_context_shape() {
+    let dir = tlx_testkit::TempDir::new("partial_diag");
+    let path = dir.write("PartialDiag.tla", "---- MODULE PartialDiag ----\nVARIABLE x, y\n====\n");
+    let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let (x, y) = (VarId(0), VarId(1));
+    let x_assigned = [Some(Value::Int(1)), None];
+    let y_assigned = [None, Some(Value::Int(2))];
+    let next = [Some(Value::Int(1)), Some(Value::Int(2))];
+    let shifted_origin = StateOrigin { s0: StateRef::Partial(&x_assigned), level: 0, shifted: true };
+    let shifted = Ctx::action_origin(shifted_origin, &next);
+
+    let read = |cx: &Ctx, v: VarId| ip.read_var(v, cx, Span::default()).unwrap_err().to_string();
+    let undefined = |name: &str| format!("In evaluation, the identifier {name} is either undefined or not an operator.");
+    let primed_undefined = |name: &str| format!("In evaluation, the identifier {name}' is either undefined or not an operator.");
+    // Both partial Init states report the variable that has no value, whichever
+    // slot of the target state it is.
+    assert_eq!(read(&Ctx::init(&x_assigned), y), undefined("y"));
+    assert_eq!(read(&Ctx::init(&y_assigned), x), undefined("x"));
+    // A shifted partial current state reports the same way.
+    assert_eq!(read(&shifted, y), undefined("y"));
+    // Under a prime (partial next state) the name is primed.
+    assert_eq!(read(&Ctx::action(&[Value::Int(1), Value::Int(2)], &x_assigned, 0).primed(), y), primed_undefined("y"));
+
+    let trace = Expr::new(ExprKind::Builtin { op: tlx_sema::builtins::Builtin::Trace, args: vec![] }, Span::default());
+    let traced = |cx: &Ctx| ip.eval(&trace, &Env::default(), cx).unwrap_err().to_string();
+    let missing =
+        |name: &str| format!("In evaluating TLCExt!Trace, the state is not completely specified yet (variable {name} undefined).");
+    assert_eq!(traced(&Ctx::init(&x_assigned)), missing("y"));
+    assert_eq!(traced(&Ctx::init(&y_assigned)), missing("x"));
+    assert_eq!(traced(&shifted), missing("y"));
 }

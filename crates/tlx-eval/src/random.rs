@@ -113,12 +113,12 @@ impl Interp {
 
     /// Run `f` with the generator for context `cx`.
     pub(crate) fn with_random<T>(&self, cx: &Ctx, f: impl FnOnce(&mut JavaRandom) -> T) -> EResult<T> {
-        let key = if let Some(s0) = cx.s0 {
-            match s0.to_vec_if_complete() {
+        let key = if let Some(s0) = cx.s0() {
+            match s0.complete_values() {
                 Some(v) => Key::State(tlx_value::fingerprint::fingerprint(&Value::tuple(v))?),
                 None => Key::Init,
             }
-        } else if cx.init {
+        } else if cx.is_init() {
             Key::Init
         } else {
             // Constant level: the shared stream.

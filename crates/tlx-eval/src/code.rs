@@ -20,7 +20,7 @@ use crate::apply::{apply_tail, field_tail, Cow};
 use crate::builtins::{builtin1, compare2, is_compare2, is_plain1, is_plain2};
 use crate::env::{Binding, Env, AT};
 use crate::error::EResult;
-use crate::eval::{as_bool, Ctx, StateRef};
+use crate::eval::{as_bool, Ctx};
 use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
@@ -427,13 +427,13 @@ impl Interp {
     #[inline(never)]
     fn exec_call(self: &Arc<Self>, c: &Call, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = if c.recursive { Some(crate::depth::Guard::enter(span)?) } else { None };
-        if c.memo && cx.s0.is_none() && cx.s1.is_none() && !crate::memo::is_disabled(self.uid, c.d) {
+        if c.memo && cx.is_const() && !crate::memo::is_disabled(self.uid, c.d) {
             debug_assert_eq!(c.params.len(), c.args.len());
             debug_assert_eq!(c.params.len(), c.exprs.len());
             return self.call_def_memo_with(c.d, &c.exprs, env, cx, span, |i| self.exec_cow(&c.args[i], env, cx));
         }
         // (`by_name(cx)`.)
-        if c.by_name && !cx.init {
+        if c.by_name && !cx.is_init() {
             let env2 = self.bind_params(&c.params, &c.exprs, env, cx, self.def_env(c.d, env), true, c.defer_errors, c.ho_recursive)?;
             return self.def_body(c.d, &env2, cx, span);
         }
@@ -612,7 +612,7 @@ impl Interp {
             Node::Local(l) => self.read_local(*l, env, cx),
             Node::Call0(d) => self.call_def(*d, env, cx, c.span),
             // (`call_def` of the definition.)
-            Node::StateDef(d) if !cx.keep_lazy => self.call_def_cached(*d, env, cx, c.span),
+            Node::StateDef(d) if !cx.keep_lazy() => self.call_def_cached(*d, env, cx, c.span),
             Node::Call(call) => self.exec_call(call, env, cx, c.span),
             Node::InlineCall(ic) => {
                 if ic.locals.iter().all(|l| matches!(env.lookup(*l), Some(Binding::Val(_)))) {
@@ -652,7 +652,7 @@ impl Interp {
                 let v = self.def_value.get(d).expect("a cfg value");
                 local::get(self.uid, Slot::Def(d.idx()), || Ok::<_, crate::error::EvalError>(v.clone()))?
             }
-            Node::ConstDef(d) | Node::StateDef(d) if cx.keep_lazy => self.call_def(*d, env, cx, c.span)?,
+            Node::ConstDef(d) | Node::StateDef(d) if cx.keep_lazy() => self.call_def(*d, env, cx, c.span)?,
             Node::StateDef(d) => self.call_def_cached(*d, env, cx, c.span)?,
             Node::ConstDef(d) => self.call_def_cached(*d, env, cx, c.span)?,
             Node::Apply(op, args) => self.apply(*op, args, env, cx, c.span)?,
@@ -761,7 +761,7 @@ impl Interp {
         if big.load(Ordering::Relaxed) {
             return self.exec(inner, env, cx);
         }
-        let slot = Slot::Hoist(2 * n + cx.keep_lazy as usize);
+        let slot = Slot::Hoist(2 * n + cx.keep_lazy() as usize);
         if let Some(v) = local::peek(self.uid, slot) {
             return Ok(v);
         }
@@ -993,9 +993,9 @@ impl Interp {
                     return Ok(Cow::Ref(v));
                 }
             }
-            Node::Var(v) if !cx.primed && !cx.init => {
-                if let Some(StateRef::Full(s0)) = cx.s0 {
-                    return Ok(Cow::Ref(&s0[v.idx()]));
+            Node::Var(v) => {
+                if let Some(x) = cx.full_unprimed_var(*v) {
+                    return Ok(Cow::Ref(x));
                 }
             }
             _ => {}
@@ -1008,7 +1008,7 @@ impl Interp {
         match &c.node {
             Node::Lit(v) | Node::Shared(v, _) => Ok(Cow::Ref(v)),
             Node::Var(v) => {
-                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.and_then(|s0| s0.get(v.idx())) };
+                let r = cx.var_value(*v);
                 match r {
                     Some(x) => Ok(Cow::Ref(x)),
                     None => self.exec(c, env, cx).map(Cow::Own),
@@ -1029,7 +1029,7 @@ impl Interp {
             Node::CfgDef(d) => Ok(Cow::Ref(self.def_value.get(d).expect("a cfg value"))),
             Node::ConstDef(d) => match self.const_cache[d.idx()].get() {
                 Some(Ok(v)) => Ok(Cow::Ref(v)),
-                _ if cx.keep_lazy => match self.const_lazy_cache[d.idx()].get() {
+                _ if cx.keep_lazy() => match self.const_lazy_cache[d.idx()].get() {
                     Some(crate::lazy::ConstLazyEntry::Plain(v)) => Ok(Cow::Ref(v)),
                     _ => self.exec(c, env, cx).map(Cow::Own),
                 },

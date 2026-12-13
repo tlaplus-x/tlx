@@ -13,86 +13,10 @@ use tlx_value::{ops, CustomSet, LazyFcn, LazySet, Value, ValueError};
 
 use crate::env::{let_cache_key, Binding, Env, LetCell, LetSlot};
 use crate::error::{EResult, EvalError};
-use crate::eval::{fn_domain, Ctx, StateRef};
+use crate::eval::{fn_domain, Ctx, Snap};
 use crate::interp::Interp;
 use crate::seqfilter::SeqPred;
 use crate::subsetfilter::SubsetPred;
-
-/// Owned copy of `StateRef` captured inside a `Snap`.
-#[derive(Clone)]
-enum OwnedState {
-    Full(Arc<[Value]>),
-    Partial(Arc<[Option<Value>]>),
-}
-
-impl OwnedState {
-    fn of(s: StateRef<'_>) -> Self {
-        match s {
-            StateRef::Full(v) => Self::Full(Arc::from(v)),
-            StateRef::Partial(v) => Self::Partial(Arc::from(v)),
-        }
-    }
-
-    fn as_ref(&self) -> StateRef<'_> {
-        match self {
-            Self::Full(v) => StateRef::Full(v),
-            Self::Partial(v) => StateRef::Partial(v),
-        }
-    }
-}
-
-/// Owned snapshot of an evaluation context.
-#[derive(Clone)]
-pub(crate) struct Snap {
-    s0: Option<OwnedState>,
-    s1: Option<Arc<[Option<Value>]>>,
-    primed: bool,
-    init: bool,
-    shifted: bool,
-    level: u32,
-    keep_lazy: bool,
-    state_frame_id: u64,
-}
-
-impl Snap {
-    pub(crate) fn of(cx: &Ctx) -> Snap {
-        // Cloning `s0` / `s1` into immutable `OwnedState` / `Arc` freezes the
-        // exact valuation identified by `cx.state_frame_id`. Any subsequent
-        // mutation in an `Enumerator` bumps the enumerator's `frame_id`, so
-        // preserving `cx.state_frame_id` keeps captured same-frame `ThunkMemo`
-        // entries valid inside `LambdaFcn` / `FilterSet` while staying
-        // isolated from later frames and other worker threads.
-        Snap {
-            s0: cx.s0.map(OwnedState::of),
-            s1: cx.s1.map(Arc::from),
-            primed: cx.primed,
-            init: cx.init,
-            shifted: cx.shifted,
-            level: cx.level,
-            keep_lazy: cx.keep_lazy,
-            state_frame_id: cx.state_frame_id,
-        }
-    }
-
-    pub(crate) fn ctx(&self) -> Ctx<'_> {
-        Ctx {
-            s0: self.s0.as_ref().map(OwnedState::as_ref),
-            s1: self.s1.as_deref(),
-            primed: self.primed,
-            init: self.init,
-            shifted: self.shifted,
-            level: self.level,
-            cache: None,
-            keep_lazy: self.keep_lazy,
-            state_frame_id: self.state_frame_id,
-        }
-    }
-
-    pub(crate) fn has_lazy_callable(&self) -> bool {
-        self.s0.as_ref().is_some_and(|s| s.as_ref().any(Value::has_lazy_callable))
-            || self.s1.as_ref().is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable))
-    }
-}
 
 /// Cycle-free template stored in `Interp::const_lazy_cache` for a constant
 /// `kept` [`LambdaFcn`]. Holds zero `Arc<Interp>` handles while sharing

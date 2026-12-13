@@ -30,7 +30,7 @@ impl<'a> Enumerator<'a> {
             // (A variable of an instantiated module in ENABLED evaluates its
             // substitution; a state variable unassigned in a partial `s0`
             // falls through to `self.eval`, reporting it undefined.)
-            let cur = match self.s0.unwrap().get(v.idx()) {
+            let cur = match self.origin.unwrap().s0.get(v.idx()) {
                 Some(x) => x.clone(),
                 None => self.eval(e, env)?,
             };

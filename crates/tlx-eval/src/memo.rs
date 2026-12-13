@@ -450,7 +450,7 @@ impl Interp {
             heap_refs = heap.iter().map(|x| &**x).collect();
             &heap_refs
         };
-        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy, refs) } else { Lookup::Disabled };
+        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
             return Ok(v);
         }
@@ -462,7 +462,7 @@ impl Interp {
         if matches!(res, Lookup::Miss) {
             let env2 = Env::default().bind_all(params.iter().copied().zip(owned.iter().cloned().map(Binding::Val)));
             let v = self.def_body(d, &env2, cx, span)?;
-            insert(self.uid, d, cx.keep_lazy, owned, &v);
+            insert(self.uid, d, cx.keep_lazy(), owned, &v);
             return Ok(v);
         }
         let env2 = Env::default().bind_all(params.iter().copied().zip(owned.into_iter().map(Binding::Val)));
@@ -509,7 +509,7 @@ impl Interp {
             }
         }
         let refs: &[&Value] = if n <= MEMO_INLINE { &inline_refs[..n] } else { &heap_refs };
-        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy, refs) } else { Lookup::Disabled };
+        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
             return Ok(v);
         }
@@ -517,7 +517,7 @@ impl Interp {
         let v = self.def_body(d, &Env::default(), cx, span)?;
         if matches!(res, Lookup::Miss) {
             let owned: Vec<Value> = refs.iter().map(|r| (*r).clone()).collect();
-            insert(self.uid, d, cx.keep_lazy, owned, &v);
+            insert(self.uid, d, cx.keep_lazy(), owned, &v);
         }
         Ok(v)
     }
