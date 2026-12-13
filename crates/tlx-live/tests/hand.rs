@@ -236,3 +236,68 @@ fn referenced_atoms_tracks_negated_simplification() {
     let mixed = [dead_leads_to, leads_to(st(5), act(2)), live_leads_to];
     assert_eq!(tlx_live::referenced_atoms(&mixed, &[wf(3, 1)]), (vec![0, 3, 5], vec![1, 2]));
 }
+
+#[test]
+fn referenced_and_tableau_atoms_prune_unreachable_tableau_subformulas() {
+    let implies = |a: Ltl, b: Ltl| or(vec![not(a), b]);
+    let case0 = st(0);
+
+    // <>((<>FALSE ~> (([](State(0)) => FALSE) => FALSE)) ~> FALSE):
+    // Negated simplified is []<>([]([]TRUE \/ <>[](State(0))) /\ []TRUE).
+    // In TBGraph, []TRUE is already in the particle so <>[](State(0)) never splits.
+    let double_neg_box = implies(implies(always(case0.clone()), Ltl::False), Ltl::False);
+    let nested_prop = eventually(leads_to(leads_to(eventually(Ltl::False), double_neg_box), Ltl::False));
+    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &[]), (vec![], vec![]));
+    assert!(tlx_live::tableau_state_atoms(&nested_prop, &[]).is_empty());
+
+    // Under fairness, only fairness atoms survive.
+    let fair = [wf(2, 1), sf(3, 4)];
+    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &fair), (vec![2, 3], vec![1, 4]));
+    assert!(tlx_live::tableau_state_atoms(&nested_prop, &fair).is_empty());
+
+    // ~([]TRUE /\ []([]TRUE \/ <>State(0))): subsumed inside [].
+    let conj_subsumed = not(and(vec![always(Ltl::True), always(or(vec![always(Ltl::True), eventually(case0.clone())]))]));
+    assert_eq!(tlx_live::referenced_atoms([&conj_subsumed], &[]), (vec![], vec![]));
+    assert!(tlx_live::tableau_state_atoms(&conj_subsumed, &[]).is_empty());
+
+    // ~([]TRUE /\ ([]TRUE \/ State(0))): top-level DNF splits out []TRUE /\ State(0),
+    // so State(0) IS reachable in the second branch.
+    let top_dnf_split = not(and(vec![always(Ltl::True), or(vec![always(Ltl::True), case0.clone()])]));
+    assert_eq!(tlx_live::referenced_atoms([&top_dnf_split], &[]), (vec![0], vec![]));
+    assert_eq!(tlx_live::tableau_state_atoms(&top_dnf_split, &[]), vec![0]);
+
+    // ~([]FALSE /\ []State(0)): FALSE precedes State(0) in every particle.
+    let false_before = not(and(vec![always(Ltl::False), always(case0.clone())]));
+    assert_eq!(tlx_live::referenced_atoms([&false_before], &[]), (vec![], vec![]));
+    assert!(tlx_live::tableau_state_atoms(&false_before, &[]).is_empty());
+
+    // ~([]State(0) /\ []FALSE): State(0) precedes FALSE in every particle.
+    let atom_before_false = not(and(vec![always(case0.clone()), always(Ltl::False)]));
+    assert_eq!(tlx_live::referenced_atoms([&atom_before_false], &[]), (vec![0], vec![]));
+    assert_eq!(tlx_live::tableau_state_atoms(&atom_before_false, &[]), vec![0]);
+
+    // <>((<>FALSE ~> []State(0)) ~> TRUE): FALSE precedes State(0) in every particle containing it.
+    let passing_nested = eventually(leads_to(leads_to(eventually(Ltl::False), always(case0.clone())), Ltl::True));
+    assert_eq!(tlx_live::referenced_atoms([&passing_nested], &[]), (vec![], vec![]));
+    assert!(tlx_live::tableau_state_atoms(&passing_nested, &[]).is_empty());
+
+    // <>((<>TRUE ~> []State(0)) ~> FALSE): State(0) is required and stays live.
+    let required_nested = eventually(leads_to(leads_to(eventually(Ltl::True), always(case0.clone())), Ltl::False));
+    assert_eq!(tlx_live::referenced_atoms([&required_nested], &[]), (vec![0], vec![]));
+    assert_eq!(tlx_live::tableau_state_atoms(&required_nested, &[]), vec![0]);
+
+    // ~([]FALSE /\ []TRUE /\ State(0)): 3-conjunct balanced tree places FALSE before State(0),
+    // yet the unpruned formula is NOT a tautology under TLC's simplify().
+    let three_conj = not(and(vec![always(Ltl::False), always(Ltl::True), case0]));
+    assert!(!tlx_live::is_tautology([&three_conj]));
+    assert_eq!(tlx_live::referenced_atoms([&three_conj], &[]), (vec![], vec![]));
+    assert!(tlx_live::tableau_state_atoms(&three_conj, &[]).is_empty());
+
+    // ~(State(0) /\ []FALSE /\ []TRUE /\ []TRUE /\ State(1)): balanced makeBinary places
+    // State(0) before FALSE and State(1) after FALSE. Pruning State(1) must preserve the
+    // ordered initial check on State(0) and omit State(1) from both initial and tableau checks.
+    let ordered_five = not(and(vec![st(0), always(Ltl::False), always(Ltl::True), always(Ltl::True), st(1)]));
+    assert_eq!(tlx_live::referenced_atoms([&ordered_five], &[]), (vec![0], vec![]));
+    assert_eq!(tlx_live::tableau_state_atoms(&ordered_five, &[]), vec![0]);
+    assert_eq!(tlx_live::tableau_initial_checks(&ordered_five, &[]), vec![vec![(0, true), (u32::MAX, true)]]);
+}

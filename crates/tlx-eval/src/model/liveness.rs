@@ -575,13 +575,20 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
 
 impl LiveSpec {
     /// Drop state and action atoms absent from `tlx_live::referenced_atoms`
-    /// (the atoms surviving TLC's `negated_simplified` plus `fairness`),
-    /// compacting all atom vectors and remapping every stored index.
+    /// (atoms unreachable in TLC's PEMs and `TBGraph` particles after
+    /// `negated_simplified`, keeping `fairness` atoms), compacting all live
+    /// atom vectors to `0..live_len` and bijectively renumbering pruned atoms
+    /// to distinct tail indices `live_len..old_len`.
     ///
-    /// TLC simplifies negated temporal properties before evaluating state or
-    /// action predicates on the behavior graph, so pruning unreferenced atoms
-    /// here keeps both `-interp` and `-compile` in parity with TLC without
-    /// runtime bitset overhead.
+    /// Keeping pruned atoms as distinct non-constant atom indices (rather than
+    /// replacing them with `Ltl::False`) preserves the exact `Ltl` structure
+    /// for downstream TLC metadata (`is_tautology`, `branches`,
+    /// `tableau_initial_checks`, `tableau_state_atoms`, `reports_early`) so
+    /// pruning a trailing unreachable atom never collapses a sibling live
+    /// predicate. During liveness checking and lasso evaluation, `Bits::get`
+    /// reads any index `>= live_len` as `false`, which is semantically
+    /// equivalent for every behavior because the pruned atoms are unreachable
+    /// in every accepting run.
     fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) {
         debug_assert!(self.tableau.is_empty());
         debug_assert!(self.next_steps.is_empty());
@@ -613,7 +620,7 @@ impl LiveSpec {
             return;
         }
 
-        let mut action_map = vec![None; self.action_atoms.len()];
+        let mut action_map = vec![0u32; self.action_atoms.len()];
         {
             // Mutate through `DerefMut` so `LiveCacheVec` rotates `generation` (CODE-11).
             let actions = &mut *self.action_atoms;
@@ -625,7 +632,7 @@ impl LiveSpec {
                     continue;
                 }
                 let new_i = actions.len();
-                action_map[old_i] = Some(new_i as u32);
+                action_map[old_i] = new_i as u32;
                 actions.push(atom);
                 let how = old_from_steps.get(old_i).copied().unwrap_or_default();
                 if how != FromSteps::No {
@@ -633,9 +640,16 @@ impl LiveSpec {
                     from_steps[new_i] = how;
                 }
             }
+            let mut next_dead = actions.len() as u32;
+            for (old_i, &live) in live_actions.iter().enumerate() {
+                if !live {
+                    action_map[old_i] = next_dead;
+                    next_dead += 1;
+                }
+            }
         }
 
-        let mut state_map = vec![None; self.state_atoms.len()];
+        let mut state_map = vec![0u32; self.state_atoms.len()];
         let old_states = std::mem::take(&mut self.state_atoms);
         let old_enabled_steps = std::mem::take(&mut self.enabled_steps);
         for (old_i, atom) in old_states.into_iter().enumerate() {
@@ -643,22 +657,35 @@ impl LiveSpec {
                 continue;
             }
             let new_i = self.state_atoms.len();
-            state_map[old_i] = Some(new_i as u32);
+            state_map[old_i] = new_i as u32;
             let atom = match atom {
                 StateAtom::Pred(a) => StateAtom::Pred(a),
-                StateAtom::EnabledVia(t, a) => StateAtom::EnabledVia(action_map[t as usize].expect("live EnabledVia action atom"), a),
+                StateAtom::EnabledVia(t, a) => {
+                    debug_assert!(live_actions[t as usize], "live EnabledVia action atom");
+                    StateAtom::EnabledVia(action_map[t as usize], a)
+                }
             };
             self.state_atoms.push(atom);
             if let Some(t) = old_enabled_steps.get(old_i).copied().flatten() {
-                let new_t = action_map[t as usize].expect("live enabled_steps action atom");
+                debug_assert!(live_actions[t as usize], "live enabled_steps action atom");
+                let new_t = action_map[t as usize];
                 self.enabled_steps.resize(new_i + 1, None);
                 self.enabled_steps[new_i] = Some(new_t);
             }
         }
+        let mut next_dead = self.state_atoms.len() as u32;
+        for (old_i, &live) in live_states.iter().enumerate() {
+            if !live {
+                state_map[old_i] = next_dead;
+                next_dead += 1;
+            }
+        }
 
         for f in &mut self.fairness {
-            f.enabled = state_map[f.enabled as usize].expect("live fairness enabled atom");
-            f.taken = action_map[f.taken as usize].expect("live fairness taken atom");
+            debug_assert!(live_states[f.enabled as usize], "live fairness enabled atom");
+            debug_assert!(live_actions[f.taken as usize], "live fairness taken atom");
+            f.enabled = state_map[f.enabled as usize];
+            f.taken = action_map[f.taken as usize];
         }
         for (_, f) in &mut self.props {
             remap_ltl(f, &state_map, &action_map);
@@ -669,11 +696,11 @@ impl LiveSpec {
     }
 }
 
-fn remap_ltl(f: &mut Ltl, state_map: &[Option<u32>], action_map: &[Option<u32>]) {
+fn remap_ltl(f: &mut Ltl, state_map: &[u32], action_map: &[u32]) {
     match f {
         Ltl::True | Ltl::False => {}
-        Ltl::State(i) => *f = state_map[*i as usize].map_or(Ltl::False, Ltl::State),
-        Ltl::Action(i) => *f = action_map[*i as usize].map_or(Ltl::False, Ltl::Action),
+        Ltl::State(i) => *i = state_map[*i as usize],
+        Ltl::Action(i) => *i = action_map[*i as usize],
         Ltl::Not(x) | Ltl::Always(x) | Ltl::Eventually(x) => remap_ltl(x, state_map, action_map),
         Ltl::And(xs) | Ltl::Or(xs) => xs.iter_mut().for_each(|x| remap_ltl(x, state_map, action_map)),
     }
@@ -1319,7 +1346,9 @@ mod tests {
         assert!(matches!(live.state_atoms[0], StateAtom::EnabledVia(0, _)));
         assert_eq!(live.enabled_steps, vec![None, Some(1)]);
         assert_eq!((live.fairness[0].enabled, live.fairness[0].taken), (1, 1));
-        let expected_ltl = Ltl::And(vec![Ltl::State(0), Ltl::Or(vec![Ltl::True, Ltl::False, Ltl::False])]);
+        // Live atoms compact to 0..2; pruned state/action 0 move to tail index 2
+        // without altering formula structure.
+        let expected_ltl = Ltl::And(vec![Ltl::State(0), Ltl::Or(vec![Ltl::True, Ltl::State(2), Ltl::Action(2)])]);
         assert_eq!(live.props[0].1, expected_ltl);
         assert_eq!(live.alone[0], expected_ltl);
         // After compaction: action 0 is `Other` (`x' = 2`), action 1 is `Atom` (`x' = 1`).

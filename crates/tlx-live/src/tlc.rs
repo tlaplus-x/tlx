@@ -374,33 +374,81 @@ mod tests {
         }
         let fair_cases: [&[Fairness]; 3] =
             [&[], &[Fairness { strong: false, enabled: 1, taken: 0 }], &[Fairness { strong: true, enabled: 1, taken: 0 }]];
+        let want_for = |sols: &[Solution], fair: &[Fairness]| {
+            fn collect_filtered(f: &F, allow: &std::collections::HashSet<u32>, out: &mut Vec<u32>) {
+                match f {
+                    F::Bool(_) => {}
+                    F::Lit { action, atom, .. } => {
+                        if !*action && allow.contains(atom) && !out.contains(atom) {
+                            out.push(*atom);
+                        }
+                    }
+                    F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect_filtered(x, allow, out)),
+                    F::All(x) | F::Even(x) => collect_filtered(x, allow, out),
+                }
+            }
+            fn collect_all(f: &F, states: &mut Vec<u32>, actions: &mut Vec<u32>) {
+                match f {
+                    F::Bool(_) => {}
+                    &F::Lit { action, atom, .. } => {
+                        if action {
+                            actions.push(atom);
+                        } else {
+                            states.push(atom);
+                        }
+                    }
+                    F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect_all(x, states, actions)),
+                    F::All(x) | F::Even(x) => collect_all(x, states, actions),
+                }
+            }
+            let mut want_atoms = Vec::new();
+            let mut want_init = Vec::new();
+            let mut ref_states: Vec<u32> = fair.iter().map(|f| f.enabled).collect();
+            let mut ref_actions: Vec<u32> = fair.iter().map(|f| f.taken).collect();
+            for sol in sols {
+                for pem in &sol.pems {
+                    for e in pem.ae_state.iter().chain(&pem.ae_action).chain(&pem.ea) {
+                        collect_all(e, &mut ref_states, &mut ref_actions);
+                    }
+                }
+                if let Some(tf) = &sol.tf {
+                    let (aut, _) = particle_tableau(tf);
+                    let mut reach_s = std::collections::HashSet::new();
+                    for st in &aut.states {
+                        let mut saw_false = false;
+                        for &(atom, _) in &st.state_lits {
+                            if atom == u32::MAX {
+                                saw_false = true;
+                                break;
+                            }
+                            reach_s.insert(atom);
+                            ref_states.push(atom);
+                        }
+                        if !saw_false {
+                            for &(atom, _) in &st.action_lits {
+                                ref_actions.push(atom);
+                            }
+                        }
+                    }
+                    collect_filtered(tf, &reach_s, &mut want_atoms);
+                    want_init.extend(tableau::initial_checks(tf));
+                }
+            }
+            ref_states.sort_unstable();
+            ref_states.dedup();
+            ref_actions.sort_unstable();
+            ref_actions.dedup();
+            (want_atoms, want_init, (ref_states, ref_actions))
+        };
         for f in &all {
             for fair in fair_cases {
                 assert!(check_size(f, fair).is_ok());
                 let sols = solutions(f, fair);
-                let mut want_atoms = Vec::new();
-                let mut want_init = Vec::new();
-                for sol in &sols {
-                    if let Some(tf) = &sol.tf {
-                        fn collect(f: &F, out: &mut Vec<u32>) {
-                            match f {
-                                F::Bool(_) => {}
-                                F::Lit { action, atom, .. } => {
-                                    if !*action && !out.contains(atom) {
-                                        out.push(*atom);
-                                    }
-                                }
-                                F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect(x, out)),
-                                F::All(x) | F::Even(x) => collect(x, out),
-                            }
-                        }
-                        collect(tf, &mut want_atoms);
-                        want_init.extend(tableau::initial_checks(tf));
-                    }
-                }
+                let (want_atoms, want_init, want_ref) = want_for(&sols, fair);
                 let got_atoms = tableau_state_atoms(f, fair);
                 assert_eq!(got_atoms, want_atoms, "tableau_state_atoms order of {f:?} under {fair:?}");
                 assert_eq!(tableau_initial_checks(f, fair), want_init, "tableau_initial_checks of {f:?} under {fair:?}");
+                assert_eq!(referenced_atoms([f], fair), want_ref, "referenced_atoms of {f:?} under {fair:?}");
 
                 let want_early =
                     sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
@@ -436,28 +484,10 @@ mod tests {
         for (idx, mf) in mixed_cases.iter().enumerate() {
             for fair in fair_cases {
                 let sols = solutions(mf, fair);
-                let mut want_atoms = Vec::new();
-                let mut want_init = Vec::new();
-                for sol in &sols {
-                    if let Some(tf) = &sol.tf {
-                        fn collect(f: &F, out: &mut Vec<u32>) {
-                            match f {
-                                F::Bool(_) => {}
-                                F::Lit { action, atom, .. } => {
-                                    if !*action && !out.contains(atom) {
-                                        out.push(*atom);
-                                    }
-                                }
-                                F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect(x, out)),
-                                F::All(x) | F::Even(x) => collect(x, out),
-                            }
-                        }
-                        collect(tf, &mut want_atoms);
-                        want_init.extend(tableau::initial_checks(tf));
-                    }
-                }
+                let (want_atoms, want_init, want_ref) = want_for(&sols, fair);
                 assert_eq!(tableau_state_atoms(mf, fair), want_atoms, "mixed case {idx} atoms under {fair:?}");
                 assert_eq!(tableau_initial_checks(mf, fair), want_init, "mixed case {idx} init checks under {fair:?}");
+                assert_eq!(referenced_atoms([mf], fair), want_ref, "mixed case {idx} referenced under {fair:?}");
                 let want_early =
                     sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
                 assert_eq!(reports_early(mf, fair), want_early, "mixed case {idx} reports_early under {fair:?}");

@@ -415,3 +415,224 @@ Prop == {prop}
         }
     }
 }
+
+/// Atoms that never appear before `FALSE` in any reachable `TBGraph` particle
+/// (for example `[]TRUE \/ <>[](CASE ...)` under a sibling `[]TRUE` conjunct, or
+/// a predicate after `[]FALSE` in particle order) must stay unevaluated, while
+/// genuine stuttering counterexamples and required `CASE` errors are preserved
+/// across `-tlc`, default mode, compiled/interpreted tiers, fairness, and `VIEW`.
+#[test]
+fn liveness_unreachable_tableau_case_preserves_stuttering_witness() {
+    let modes: [(&str, &[&str], &[(&str, &str)]); 4] = [
+        ("tlc-interp", &["-tlc", "-interp", "-workers", "1"], &[]),
+        ("tlc-compile-paranoid", &["-tlc", "-compile", "-workers", "1"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+        ("default-compile-paranoid", &["-workers", "1"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+        ("default-interp", &["-interp", "-workers", "1"], &[]),
+    ];
+
+    // 1. Original end-to-end control (nested eventually + leads-to + double-negated
+    // box over an undefined CASE, with INVARIANT and implicit stuttering edges).
+    let orig_src = tlx_testkit::module(
+        "UnreachableTemporalCase",
+        "\
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES var0, step
+Init ==
+  var0 \\in {
+    (LET LocalOp(p1, p2) == <<{[a \\in {1} |-> \"v1\"]}, {[b \\in {2} |-> \"v2\"]}, {[c \\in {3} |-> \"v3\"]}>>
+     IN <<{[a \\in {1} |-> \"v1\"]}, {[b \\in {2} |-> \"v2\"]}, {[c \\in {3} |-> \"v3\"]}>>),
+    <<{[a \\in {1} |-> \"v1\"]}, {[b \\in {2} |-> \"v2\"]}, {[c \\in {3} |-> \"v3\"]}>>
+  } /\\ step = 0
+Next ==
+  ((step < 5
+    /\\ var0' = <<{[a \\in {1} |-> \"v1\"]}, {[b \\in {2} |-> \"v2\"]}, {[c \\in {3} |-> \"v3\"]}>>
+    /\\ step' = step + 1))
+  \\/ UNCHANGED <<var0, step>>
+Inv == -step <= step
+Fairness == TRUE
+Spec == Init /\\ [][Next]_<<var0, step>> /\\ Fairness
+Prop == <>((<>FALSE ~> (([](CASE step > 1 -> FALSE) => FALSE) => FALSE)) ~> FALSE)
+",
+    );
+    let orig_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let orig_dir = TempDir::with_spec("unreachable-temporal-orig", &orig_src, orig_cfg);
+    for (mode, args, envs) in modes {
+        let mut cmd = tlx_testkit::tlx!();
+        cmd.check("UnreachableTemporalCase.tla")
+            .cfg("UnreachableTemporalCase.cfg")
+            .dir(orig_dir.path())
+            .args(args)
+            .envs(envs.iter().copied());
+        let out = cmd.run();
+        let text = out.text();
+        assert_eq!(out.code, 13, "orig mode={mode}\n{text}");
+        assert!(text.contains("Temporal property Prop was violated."), "orig mode={mode}\n{text}");
+        assert!(text.contains("State 7: Stuttering"), "orig mode={mode}\n{text}");
+        assert!(text.contains("12 states generated, 6 distinct states found"), "orig mode={mode}\n{text}");
+    }
+
+    // 2. Reduced property, syntactic perturbations (spelled-out leads-to, helper +
+    // binder, fairness with explicit stuttering edges, passing properties, and
+    // required undefined CASE controls).
+    let cases: [(&str, &str, &str, i32, Option<&str>); 11] = [
+        ("reduced_nested", "<>((<>FALSE ~> [](CASE step > 1 -> FALSE)) ~> FALSE)", "", 13, Some("Stuttering")),
+        ("spelled_out_leads_to", r"<>([]((~([](~<>FALSE \/ <>[](CASE step > 1 -> FALSE)))) \/ <>FALSE))", "", 13, Some("Stuttering")),
+        ("helper_and_binder", r"\E k \in {1} : Helper(CASE step > k -> FALSE)", "", 13, Some("Stuttering")),
+        ("with_weak_fairness", "<>((<>FALSE ~> [](CASE step > 1 -> FALSE)) ~> FALSE)", "/\\ WF_step(Next)", 13, Some("Stuttering")),
+        ("with_strong_fairness", "<>((<>FALSE ~> [](CASE step > 1 -> FALSE)) ~> FALSE)", "/\\ SF_step(Next)", 13, Some("Stuttering")),
+        ("passing_nested_true", "<>((<>FALSE ~> [](CASE step > 1 -> FALSE)) ~> TRUE)", "", 0, None),
+        ("passing_three_conj_non_taut", r"~([]FALSE /\ []TRUE /\ (CASE step > 1 -> FALSE))", "", 0, None),
+        (
+            "required_case_leads_to_true",
+            "<>((<>TRUE ~> [](CASE step > 1 -> FALSE)) ~> FALSE)",
+            "",
+            255,
+            Some("CASE with no conditions true"),
+        ),
+        ("required_case_before_false", r"~([](CASE step > 1 -> FALSE) /\ []FALSE)", "", 255, Some("CASE with no conditions true")),
+        (
+            "required_case_top_dnf_split",
+            r"~([]TRUE /\ ([]TRUE \/ (CASE step > 1 -> FALSE)))",
+            "",
+            255,
+            Some("CASE with no conditions true"),
+        ),
+        (
+            "required_case_state_pred_antecedent",
+            "<>((<>(step = 0) ~> [](CASE step > 1 -> FALSE)) ~> FALSE)",
+            "",
+            255,
+            Some("CASE with no conditions true"),
+        ),
+    ];
+
+    for (name, prop, fair, expected, needle) in cases {
+        let src = tlx_testkit::module(
+            "ReducedTemporalCase",
+            &format!(
+                "\
+EXTENDS Integers
+VARIABLE step
+Init == step = 0
+Next == (step < 5 /\\ step' = step + 1) \\/ UNCHANGED step
+Spec == Init /\\ [][Next]_step {fair}
+Helper(Q) == <>((<>FALSE ~> (([](Q) => FALSE) => FALSE)) ~> FALSE)
+Prop == {prop}
+"
+            ),
+        );
+        let dir = TempDir::with_spec("reduced-temporal-case", &src, "SPECIFICATION Spec\nPROPERTY Prop\n");
+        for (mode, args, envs) in modes {
+            let mut cmd = tlx_testkit::tlx!();
+            cmd.check("ReducedTemporalCase.tla").cfg("ReducedTemporalCase.cfg").dir(dir.path()).args(args).envs(envs.iter().copied());
+            let out = cmd.run();
+            let text = out.text();
+            assert_eq!(out.code, expected, "case={name} mode={mode} prop={prop}\n{text}");
+            if let Some(sub) = needle {
+                assert!(text.contains(sub), "case={name} mode={mode} missing `{sub}`\n{text}");
+            }
+            if expected == 0 {
+                assert!(text.contains("Model checking completed. No error has been found."), "case={name} mode={mode}\n{text}");
+            }
+        }
+    }
+
+    // 3. VIEW (ConcreteChecker path) preserves the stuttering violation without evaluating CASE.
+    let view_src = tlx_testkit::module(
+        "ViewTemporalCase",
+        "\
+EXTENDS Integers
+VARIABLES step, tag
+Init == step = 0 /\\ tag \\in {0, 1}
+Next == ((step < 3 /\\ step' = step + 1) \\/ UNCHANGED step) /\\ UNCHANGED tag
+Spec == Init /\\ [][Next]_<<step, tag>>
+View == step
+Prop == <>((<>FALSE ~> (([](CASE step > 1 -> FALSE) => FALSE) => FALSE)) ~> FALSE)
+",
+    );
+    let view_dir = TempDir::with_spec("view-temporal-case", &view_src, "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\n");
+    for (mode, args, envs) in modes {
+        let mut cmd = tlx_testkit::tlx!();
+        cmd.check("ViewTemporalCase.tla").cfg("ViewTemporalCase.cfg").dir(view_dir.path()).args(args).envs(envs.iter().copied());
+        let out = cmd.run();
+        let text = out.text();
+        assert_eq!(out.code, 13, "view mode={mode}\n{text}");
+        assert!(text.contains("Temporal property Prop was violated."), "view mode={mode}\n{text}");
+        assert!(text.contains("Stuttering"), "view mode={mode}\n{text}");
+    }
+
+    // 4. Pruning a trailing unreachable atom behind `[]FALSE` must preserve
+    // ordered initial-state and successor-state checks on earlier live atoms,
+    // including when an invariant violation competes on a later state.
+    let ordered_cases: [(&str, &str, &str, &str, &str, i32, &str, &str); 5] = [
+        (
+            "competing_invariant_init_case",
+            "x' = 1",
+            "Inv == x = 0\n",
+            "INVARIANT Inv\n",
+            r"~((CASE x > 0 -> TRUE) /\ []FALSE /\ []TRUE /\ []TRUE /\ (x = 7))",
+            255,
+            "CASE with no conditions true",
+            "1 states generated, 1 distinct states found, 1 states left on queue.",
+        ),
+        (
+            "unchanged_init_case_immediate",
+            "UNCHANGED x",
+            "",
+            "",
+            r"~((CASE x > 0 -> TRUE) /\ []FALSE /\ []TRUE /\ []TRUE /\ (x = 7))",
+            255,
+            "CASE with no conditions true",
+            "1 states generated, 1 distinct states found, 1 states left on queue.",
+        ),
+        (
+            "competing_invariant_negated_trailing",
+            "x' = 1",
+            "Inv == x = 0\n",
+            "INVARIANT Inv\n",
+            r"~((CASE x > 0 -> TRUE) /\ []FALSE /\ []TRUE /\ []TRUE /\ ~(x = 7))",
+            255,
+            "CASE with no conditions true",
+            "1 states generated, 1 distinct states found, 1 states left on queue.",
+        ),
+        (
+            "successor_case_with_pruned_trailing_case",
+            "x' = 1",
+            "Inv == x < 2\n",
+            "INVARIANT Inv\n",
+            r"~((CASE x = 0 -> TRUE) /\ []FALSE /\ []TRUE /\ []TRUE /\ (CASE x = 99 -> TRUE))",
+            255,
+            "CASE with no conditions true",
+            "2 states generated, 2 distinct states found, 1 states left on queue.",
+        ),
+        (
+            "passing_with_pruned_trailing_case",
+            "UNCHANGED x",
+            "",
+            "",
+            r"~((CASE x = 0 -> TRUE) /\ []FALSE /\ []TRUE /\ []TRUE /\ (CASE x = 99 -> TRUE))",
+            0,
+            "Model checking completed. No error has been found.",
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+        ),
+    ];
+    for (name, next, inv_def, inv_cfg, prop, expected, needle, tlc_stats) in ordered_cases {
+        let src = tlx_testkit::module(
+            "OrderedPruneCase",
+            &format!("EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == {next}\nSpec == Init /\\ [][Next]_x\n{inv_def}Prop == {prop}\n"),
+        );
+        let cfg = format!("SPECIFICATION Spec\n{inv_cfg}PROPERTY Prop\n");
+        let dir = TempDir::with_spec("ordered-prune-case", &src, &cfg);
+        for (mode, args, envs) in modes {
+            let mut cmd = tlx_testkit::tlx!();
+            cmd.check("OrderedPruneCase.tla").cfg("OrderedPruneCase.cfg").dir(dir.path()).args(args).envs(envs.iter().copied());
+            let out = cmd.run();
+            let text = out.text();
+            assert_eq!(out.code, expected, "case={name} mode={mode}\n{text}");
+            assert!(text.contains(needle), "case={name} mode={mode} missing `{needle}`\n{text}");
+            if mode.starts_with("tlc-") {
+                assert!(text.contains(tlc_stats), "case={name} mode={mode} missing `{tlc_stats}`\n{text}");
+            }
+        }
+    }
+}

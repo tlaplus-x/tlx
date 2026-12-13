@@ -251,13 +251,24 @@ pub(super) struct Solution {
     pub(super) pems: Vec<Pem>,
 }
 
+fn unwrap_single(mut f: &F) -> &F {
+    while let F::And(xs) | F::Or(xs) = f {
+        if xs.len() == 1 {
+            f = &xs[0];
+        } else {
+            break;
+        }
+    }
+    f
+}
+
 /// Whether a simplified top-level conjunct `c` is a cycle condition (`<>[]A`
 /// or `[]<>A` with `A` free of temporal operators) rather than a tableau
 /// formula (`solutions`).
 pub(super) fn is_pem(c: &F) -> bool {
-    match c {
-        F::Even(x) => matches!(&**x, F::All(y) if y.level() < TEMPORAL_LEVEL),
-        F::All(x) => matches!(&**x, F::Even(y) if y.level() <= ACTION_LEVEL),
+    match unwrap_single(c) {
+        F::Even(x) => matches!(unwrap_single(x), F::All(y) if y.level() < TEMPORAL_LEVEL),
+        F::All(x) => matches!(unwrap_single(x), F::Even(y) if y.level() <= ACTION_LEVEL),
         _ => false,
     }
 }
@@ -467,41 +478,74 @@ fn visit_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
     }
 }
 
+/// Visit every literal inside top-level PEM leaves (`[]<>A` / `<>[]A`) of a
+/// `merge_ae_or`-normalized formula `f`.
+fn visit_pem_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
+    match f {
+        F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| visit_pem_lits(x, visit)),
+        c if is_pem(c) => visit_lits(c, visit),
+        _ => {}
+    }
+}
+
+/// Visit literals `(action, atom)` of a prepared tableau formula `h`
+/// (from `fold_tableau_pems`) that TLC's `TBGraph` can actually evaluate,
+/// in TLC's first-occurrence row and syntactic order.
+fn visit_tableau_lits(h: &F, visit: &mut impl FnMut(bool, u32)) {
+    if *h == F::Bool(true) {
+        return;
+    }
+    let mut budget = super::tableau::ReachabilityBudget::default();
+    visit_unique_tableau_rows(h, |row| {
+        match super::tableau::reachable_lits_row(row, &mut budget) {
+            Some(reachable) => {
+                for f in row {
+                    visit_lits(f, &mut |action, atom| {
+                        if reachable.contains(&(action, atom)) {
+                            visit(action, atom);
+                        }
+                    });
+                }
+            }
+            None => {
+                for f in row {
+                    visit_lits(f, visit);
+                }
+            }
+        }
+        true
+    });
+}
+
 /// The state atoms of the tableau formulas TLC builds for `prop` under
-/// `fairness`: TLC evaluates them on the successors of each state it
-/// expands (tableau node consistency, `LiveCheck.addNextState`) and on the
-/// initial states; the other atoms only on the state expanded and its steps.
+/// `fairness` that are reachable in `TBGraph` (before any `FALSE` literal):
+/// TLC evaluates them on the successors of each state it expands (tableau
+/// node consistency, `LiveCheck.addNextState`) and on the initial states;
+/// the other atoms only on the state expanded and its steps.
 pub fn tableau_state_atoms(prop: &Ltl, fairness: &[Fairness]) -> Vec<u32> {
     let Some(h) = prepare_tableau_rows(prop, fairness) else {
         return Vec::new();
     };
-    if h == F::Bool(true) {
-        return Vec::new();
-    }
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    visit_unique_tableau_rows(&h, |row| {
-        for f in row {
-            visit_lits(f, &mut |action, atom| {
-                if !action && seen.insert(atom) {
-                    out.push(atom);
-                }
-            });
+    visit_tableau_lits(&h, &mut |action, atom| {
+        if !action && seen.insert(atom) {
+            out.push(atom);
         }
-        true
     });
     out
 }
 
-/// State and action atom indices referenced by `props` under `fairness`
-/// after TLC's `pushNeg(false).simplify()` (`negated_simplified`), plus
-/// every `f.enabled` (state) and `f.taken` (action) in `fairness` so
-/// fairness indices remain valid even when a property simplifies away.
+/// State and action atom indices reachable by TLC for `props` under
+/// `fairness`: atoms appearing in cycle-condition PEMs (`checkState` /
+/// `checkAction`) or reachable before `FALSE` in `TBGraph` particles after
+/// TLC's `pushNeg(false).simplify()` + DNF decomposition, plus every
+/// `f.enabled` (state) and `f.taken` (action) in `fairness` so fairness
+/// indices remain valid even when a property simplifies away.
 ///
-/// Returns deduplicated, sorted `(state_atoms, action_atoms)`. Because TLC
-/// simplifies negated temporal properties before evaluating state/action
-/// predicates on the behavior graph, pruning atoms absent from
-/// `negated_simplified` keeps atom evaluation in exact parity with TLC.
+/// Returns deduplicated, sorted `(state_atoms, action_atoms)`. Pruning
+/// atoms that neither PEMs nor `TBGraph` can evaluate keeps atom evaluation
+/// in parity with TLC without eagerly building unbounded tableaux.
 pub fn referenced_atoms<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> (Vec<u32>, Vec<u32>) {
     let mut states = Vec::new();
     let mut actions = Vec::new();
@@ -509,15 +553,24 @@ pub fn referenced_atoms<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: 
         states.push(f.enabled);
         actions.push(f.taken);
     }
+    let mut push = |action: bool, atom: u32| {
+        if action {
+            actions.push(atom);
+        } else {
+            states.push(atom);
+        }
+    };
     for prop in props {
-        let simplified = negated_simplified(prop, fairness);
-        visit_lits(&simplified, &mut |action, atom| {
-            if action {
-                actions.push(atom);
-            } else {
-                states.push(atom);
-            }
-        });
+        let g = F::nnf(prop, true).simplify();
+        if matches!(g, F::Bool(_)) {
+            continue;
+        }
+        let m = merge_ae_or(g);
+        visit_pem_lits(&m, &mut push);
+        let h = fold_tableau_pems(m);
+        if h != F::Bool(true) {
+            visit_tableau_lits(&h, &mut push);
+        }
     }
     states.sort_unstable();
     states.dedup();
