@@ -12,15 +12,14 @@ impl<'a> Enumerator<'a> {
     /// current values in the intermediate state and checks the conjuncts
     /// after it on both steps: compat.md D-19.)
     pub(super) fn compose(&mut self, a: &Expr, b: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
-        let s0 = self.s0.expect("composition in Next");
-        let origin = StateOrigin { s0, level: self.level, shifted: self.shifted };
+        let origin = self.origin.expect("composition in Next");
         let mids = composition_mids_for(self.ip, origin, a, env, self.enabled)?;
         // TLC counts the intermediate states as generated.
         if self.count_composed {
             self.ip.count_composed_states(mids.len() as u64);
         }
         for mid in mids {
-            let mid_origin = StateOrigin { s0: StateRef::Partial(&mid), level: self.level, shifted: true };
+            let mid_origin = origin.shifted_partial(&mid);
             for fin in partial_successors_for(self.ip, mid_origin, b, env, usize::MAX, self.enabled)?.unwrap_or_default() {
                 let mut conflict = false;
                 for (x, y) in self.s1.iter().zip(&fin) {

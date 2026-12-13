@@ -11,9 +11,9 @@
 //! `keep_lazy` (`FnApp` receiver) modes:
 //!
 //! - Every `ThunkMemo` is stamped with a monotonic `owner_frame_id` (`0` for
-//!   constant-level expressions, or `cx.state_frame_id` for state-level /
+//!   constant-level expressions, or `cx.state_frame_id()` for state-level /
 //!   fixed-frame `Prime`/`Unchanged` expressions) and only hits when
-//!   `memo.matches_frame(cx.state_frame_id)`, preventing stale reads across
+//!   `memo.matches_frame(cx.state_frame_id())`, preventing stale reads across
 //!   nested `ENABLED`, `A \cdot B`, `e'`, or `Enumerator` `s1` backtracks.
 //! - [`Interp::try_bind_ho_recursive_arg`] binds pure value arguments that
 //!   apply an operator parameter inside a higher-order recursive definition
@@ -25,7 +25,7 @@
 //!   in frame-stamped `ThunkMemo::from_err`.
 //! - [`Interp::pre_defer_poisoned_arg`] skips eager evaluation when an
 //!   effect-free argument mentions a local already bound to a poisoned `Thunk`
-//!   in the same `(cx.keep_lazy, cx.state_frame_id)` frame (forwarding a
+//!   in the same `(cx.keep_lazy(), cx.state_frame_id())` frame (forwarding a
 //!   direct `Local` in O(1), or binding a compound expression with
 //!   `ThunkMemo::poisoned_pending` so subsequent fold steps also pre-defer
 //!   without re-forcing).
@@ -37,7 +37,7 @@
 //!   and caching mode-separated `OpVal::Lambda` scans in
 //!   `Lambda::effect_cache`, keeping K-step folds strictly O(K).
 //!
-//! Under `env.has_poisoned_thunk_in(cx.keep_lazy) == false` (every normal
+//! Under `env.has_poisoned_thunk_in(cx.keep_lazy()) == false` (every normal
 //! error-free call), `pre_defer_poisoned_arg` returns `None` after a single
 //! bitmask check.
 
@@ -185,8 +185,8 @@ impl Interp {
     ///
     /// - `Constant` -> `Some((0, Constant))` (state-independent, valid across
     ///   every `state_frame_id`).
-    /// - `StateLevel` | `FrameAction` -> `Some((cx.state_frame_id, purity))`
-    ///   when `cx.state_frame_id != 0`; `None` when `cx.state_frame_id == 0`
+    /// - `StateLevel` | `FrameAction` -> `Some((cx.state_frame_id(), purity))`
+    ///   when `cx.state_frame_id() != 0`; `None` when `cx.state_frame_id() == 0`
     ///   (`Ctx::NONE`) so a state/action expression evaluated without a state
     ///   never receives wildcard frame `0`.
     /// - `Impure` -> `None`.
@@ -194,20 +194,20 @@ impl Interp {
     fn thunk_memo_owner(&self, e: &Expr, env: &Env, cx: &Ctx) -> Option<(u64, DeferPurity)> {
         match self.expr_purity_in(e, env, cx) {
             DeferPurity::Constant => Some((0, DeferPurity::Constant)),
-            p @ (DeferPurity::StateLevel | DeferPurity::FrameAction) if cx.state_frame_id != 0 => Some((cx.state_frame_id, p)),
+            p @ (DeferPurity::StateLevel | DeferPurity::FrameAction) if cx.state_frame_id() != 0 => Some((cx.state_frame_id(), p)),
             _ => None,
         }
     }
 
     /// If `a` is an effect-free argument that references an already-poisoned
-    /// local in `env` for `(cx.keep_lazy, cx.state_frame_id)`, return a
+    /// local in `env` for `(cx.keep_lazy(), cx.state_frame_id())`, return a
     /// deferred `Binding::Thunk` without eagerly forcing `a`.
     ///
     /// Returns `None` in O(1) when `env` contains no poisoned thunks in mode
-    /// `cx.keep_lazy`.
+    /// `cx.keep_lazy()`.
     #[inline]
     pub(crate) fn pre_defer_poisoned_arg(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
-        if !env.has_poisoned_thunk_in(cx.keep_lazy) {
+        if !env.has_poisoned_thunk_in(cx.keep_lazy()) {
             return None;
         }
         self.pre_defer_poisoned_arg_slow(a, env, cx)
@@ -217,18 +217,18 @@ impl Interp {
     fn pre_defer_poisoned_arg_slow(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
         if let ExprKind::Local(l) = &*a.kind {
             match env.lookup(*l) {
-                Some(b @ Binding::Thunk(t)) if t.is_poisoned_in_frame(cx.keep_lazy, cx.state_frame_id) => return Some(b.clone()),
-                Some(Binding::Thunk(t)) if t.env.has_poisoned_thunk_in(cx.keep_lazy) => {}
-                Some(Binding::Name(_, aenv)) if aenv.has_poisoned_thunk_in(cx.keep_lazy) => {}
+                Some(b @ Binding::Thunk(t)) if t.is_poisoned_in_frame(cx.keep_lazy(), cx.state_frame_id()) => return Some(b.clone()),
+                Some(Binding::Thunk(t)) if t.env.has_poisoned_thunk_in(cx.keep_lazy()) => {}
+                Some(Binding::Name(_, aenv)) if aenv.has_poisoned_thunk_in(cx.keep_lazy()) => {}
                 _ => return None,
             }
         }
-        if self.expr_mentions_poisoned_local(a, env, cx.keep_lazy, cx.state_frame_id) {
+        if self.expr_mentions_poisoned_local(a, env, cx.keep_lazy(), cx.state_frame_id()) {
             if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
                 return Some(Binding::Thunk(Arc::new(Thunk {
                     expr: a.clone(),
                     env: env.clone(),
-                    memo: Some(ThunkMemo::poisoned_pending(owner_frame_id, cx.keep_lazy, purity)),
+                    memo: Some(ThunkMemo::poisoned_pending(owner_frame_id, cx.keep_lazy(), purity)),
                 })));
             }
         }
@@ -248,7 +248,7 @@ impl Interp {
         if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
             if let ExprKind::Local(l) = &*a.kind {
                 if let Some(b @ Binding::Thunk(t)) = env.lookup(*l) {
-                    if t.has_err_in_frame(cx.keep_lazy, cx.state_frame_id) {
+                    if t.has_err_in_frame(cx.keep_lazy(), cx.state_frame_id()) {
                         return b.clone();
                     }
                 }
@@ -256,16 +256,16 @@ impl Interp {
             return Binding::Thunk(Arc::new(Thunk {
                 expr: a.clone(),
                 env: env.clone(),
-                memo: Some(ThunkMemo::from_err(owner_frame_id, cx.keep_lazy, err, purity)),
+                memo: Some(ThunkMemo::from_err(owner_frame_id, cx.keep_lazy(), err, purity)),
             }));
         }
         self.bind_by_name(a, env)
     }
 
     /// If `a` is a direct local already bound in `env` to a proven-effect-free
-    /// call-by-need `Thunk` whose `owner_frame_id` matches `cx.state_frame_id`,
+    /// call-by-need `Thunk` whose `owner_frame_id` matches `cx.state_frame_id()`,
     /// forward it without forcing: returns `Some(Binding::Val(v))` if already
-    /// evaluated to `Ok(v)` in mode `cx.keep_lazy`, or `Some(b.clone())` if
+    /// evaluated to `Ok(v)` in mode `cx.keep_lazy()`, or `Some(b.clone())` if
     /// still unforced or failed so non-strict callers (`defer_errors`,
     /// including `call_def_memo_with`) never force a fold accumulator before
     /// its body actually reads it.
@@ -280,10 +280,10 @@ impl Interp {
         let ExprKind::Local(l) = &*a.kind else { return None };
         let Some(b @ Binding::Thunk(t)) = env.lookup(*l) else { return None };
         let memo = t.memo.as_ref()?;
-        if !memo.is_proven_effect_free() || !memo.matches_frame(cx.state_frame_id) {
+        if !memo.is_proven_effect_free() || !memo.matches_frame(cx.state_frame_id()) {
             return None;
         }
-        if let Some(Ok(v)) = memo.get(cx.keep_lazy) {
+        if let Some(Ok(v)) = memo.get(cx.keep_lazy()) {
             return Some(Binding::Val(v.clone()));
         }
         Some(b.clone())
@@ -595,10 +595,7 @@ impl Interp {
     /// - Fails closed (`DeferPurity::Impure`) on depth limits or unresolved
     ///   definitions so effectful arguments are never cached or skipped.
     pub(crate) fn expr_purity_in(&self, e: &Expr, env: &Env, cx: &Ctx) -> DeferPurity {
-        if self.program_has_effects
-            && (cx.s0.is_some_and(|s| s.any(Value::has_lazy_callable))
-                || cx.s1.is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable)))
-        {
+        if self.program_has_effects && cx.any_state_value(Value::has_lazy_callable) {
             return DeferPurity::Impure;
         }
         let mut scope = EnvScope::<DeferPurity>::default();

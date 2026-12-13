@@ -27,22 +27,15 @@ use tlx_value::Value;
 
 use crate::env::Env;
 use crate::error::{EResult, EvalError};
-use crate::eval::{next_state_frame_id, BoundElems, Ctx, DefCache, StateMemo, StateRef};
+use crate::eval::{next_state_frame_id, BoundElems, Ctx, DefCache, StateMemo, StateOrigin};
 use crate::interp::Interp;
 
 /// The evaluation context over a partial target state `s1`: Init when there
-/// is no current state, otherwise an action context memoizing over `s0`.
-fn ctx_over<'b>(
-    s0: Option<StateRef<'b>>,
-    level: u32,
-    s1: &'b [Option<Value>],
-    cache: &'b DefCache<'b>,
-    shifted: bool,
-    frame_id: u64,
-) -> Ctx<'b> {
-    match s0 {
+/// is no current state, otherwise an action context memoizing over `origin.s0`.
+fn ctx_over<'b>(origin: Option<StateOrigin<'b>>, s1: &'b [Option<Value>], cache: &'b DefCache<'b>, frame_id: u64) -> Ctx<'b> {
+    match origin {
         None => Ctx::init_in_frame(s1, frame_id),
-        Some(s0) => Ctx::action_in_frame(s0, s1, level, cache, shifted, frame_id),
+        Some(origin) => Ctx::action_in_frame(origin, s1, cache, frame_id),
     }
 }
 
@@ -128,22 +121,21 @@ pub type Emit<'a> = dyn FnMut(&[Option<Value>]) -> EResult<bool> + 'a;
 /// return `Ok(false)` once `emit` asked to stop.
 pub(crate) struct Enumerator<'a> {
     ip: &'a Arc<Interp>,
-    /// Current state (None when enumerating Init).
-    s0: Option<StateRef<'a>>,
+    /// The state the action is enumerated from (None when enumerating Init),
+    /// with its level and whether it was shifted from the enclosing context.
+    origin: Option<StateOrigin<'a>>,
     /// Target state being built. Every mutation or backtrack goes through
     /// `replace_var` / `replace_s1` / `clear_s1` / `resize_s1_for_enabled` so
     /// `frame_id` always advances monotonically.
     s1: Vec<Option<Value>>,
-    /// Monotonic `Ctx::state_frame_id` of the current `(s0, s1, shifted)`
+    /// Monotonic `Ctx::state_frame_id` of the current `(origin, s1)`
     /// valuation, bumped on every `s1` mutation or backtrack.
     frame_id: u64,
     /// The variables of `s1` without a value.
     unassigned: usize,
-    /// Level of `s0` (0 when enumerating Init).
-    level: u32,
     emit: &'a mut Emit<'a>,
-    /// Memo of state-level definitions over `s0` (unprimed reads only: the
-    /// next state is partial).
+    /// Memo of state-level definitions over `origin.s0` (unprimed reads only:
+    /// the next state is partial).
     cache: Rc<DefCache<'static>>,
     /// Generation mode (TLC's `-generate`): alternatives are tried in a
     /// random order until the action has a successor (TLC's
@@ -151,8 +143,6 @@ pub(crate) struct Enumerator<'a> {
     random: bool,
     /// Evaluating `ENABLED` (only whether there is a successor matters).
     enabled: bool,
-    /// `s0` was shifted from the enclosing context (see `Ctx::shifted`).
-    shifted: bool,
     /// Enumerating the successors of a state for the search: the
     /// intermediate states of an action composition count as generated
     /// (TLC counts them only there: `nss.incrementStatesGenerated` is a
@@ -191,32 +181,29 @@ impl Drop for Enumerator<'_> {
 }
 
 impl<'a> Enumerator<'a> {
-    pub(crate) fn new(ip: &'a Arc<Interp>, s0: Option<StateRef<'a>>, level: u32, emit: &'a mut Emit<'a>) -> Enumerator<'a> {
-        Enumerator::with_cache(ip, s0, level, emit, DefCache::unprimed())
+    pub(crate) fn new(ip: &'a Arc<Interp>, origin: Option<StateOrigin<'a>>, emit: &'a mut Emit<'a>) -> Enumerator<'a> {
+        Enumerator::with_cache(ip, origin, emit, DefCache::unprimed())
     }
 
-    /// An enumerator whose definition memo of `s0` is `cache` (only its
+    /// An enumerator whose definition memo of `origin.s0` is `cache` (only its
     /// unprimed part is used: the next state is partial).
     pub(crate) fn with_cache(
         ip: &'a Arc<Interp>,
-        s0: Option<StateRef<'a>>,
-        level: u32,
+        origin: Option<StateOrigin<'a>>,
         emit: &'a mut Emit<'a>,
         cache: DefCache<'static>,
     ) -> Enumerator<'a> {
         let n = ip.prog.vars.len();
         Enumerator {
             ip,
-            s0,
+            origin,
             s1: target_buffer(n),
             frame_id: next_state_frame_id(),
             unassigned: n,
-            level,
             emit,
             cache: Rc::new(cache),
             random: false,
             enabled: false,
-            shifted: false,
             count_composed: false,
             rejected: 0,
         }
@@ -275,12 +262,12 @@ impl<'a> Enumerator<'a> {
     }
 
     fn init(&self) -> bool {
-        self.s0.is_none()
+        self.origin.is_none()
     }
 
     /// Evaluation context over the current partial target state.
     fn cx(&self) -> Ctx<'_> {
-        ctx_over(self.s0, self.level, &self.s1, &self.cache, self.shifted, self.frame_id)
+        ctx_over(self.origin, &self.s1, &self.cache, self.frame_id)
     }
 
     fn eval(&self, e: &Expr, env: &Env) -> EResult<Value> {
@@ -293,7 +280,7 @@ impl<'a> Enumerator<'a> {
 
     /// `e' = e` over the current partial target state (Next only).
     fn is_unchanged(&self, e: &Expr, env: &Env) -> EResult<bool> {
-        debug_assert!(self.s0.is_some());
+        debug_assert!(self.origin.is_some());
         self.ip.unchanged(e, env, &self.cx())
     }
 
@@ -693,7 +680,7 @@ impl Interp {
     /// Enumerate the states satisfying `init`.
     pub fn init_states(self: &Arc<Self>, init: &Expr, emit: &mut Emit<'_>) -> EResult<()> {
         Interp::begin_random_scope();
-        let mut en = Enumerator::new(self, None, 0, emit);
+        let mut en = Enumerator::new(self, None, emit);
         let r = en.run(init, &Env::default());
         self.init_rejected.store(en.rejected, std::sync::atomic::Ordering::Relaxed);
         r?;
@@ -715,7 +702,7 @@ impl Interp {
         emit: &mut Emit<'_>,
     ) -> EResult<bool> {
         Interp::begin_random_scope();
-        let mut en = Enumerator::with_cache(self, Some(StateRef::Full(s)), level, emit, DefCache::over(memo, None));
+        let mut en = Enumerator::with_cache(self, Some(StateOrigin::full(s, level)), emit, DefCache::over(memo, None));
         en.random = tlx_runtime::live::generating();
         en.count_composed = true;
         en.run(&action.expr, &action.env)
@@ -731,7 +718,7 @@ impl Interp {
         memo: Rc<StateMemo>,
         emit: &'a mut Emit<'a>,
     ) -> ActionRunner<'a> {
-        let mut en = Enumerator::with_cache(self, Some(StateRef::Full(s)), level, emit, DefCache::over(memo, None));
+        let mut en = Enumerator::with_cache(self, Some(StateOrigin::full(s, level)), emit, DefCache::over(memo, None));
         en.count_composed = true;
         ActionRunner { en }
     }
@@ -740,19 +727,8 @@ impl Interp {
     /// evaluated under a prime or in `Init`).
     pub(crate) fn enabled(self: &Arc<Self>, a: &Expr, env: &Env, cx: &Ctx) -> EResult<bool> {
         let nvars = self.prog.vars.len();
-        let (s0, level, shifted) = if cx.primed || cx.init {
-            // Under a prime (`(ENABLED A)'`), the current state of `A` is the
-            // next state `s1` (possibly partial during Next / outer ENABLED);
-            // in Init, it is the partial initial state being built.
-            let Some(s1) = cx.s1 else {
-                return Err(EvalError::new("ENABLED evaluated without a current state"));
-            };
-            (StateRef::Partial(&s1[..nvars]), cx.level + 1, true)
-        } else {
-            let Some(s0) = cx.s0 else {
-                return Err(EvalError::new("ENABLED evaluated without a current state"));
-            };
-            (s0, cx.level, cx.shifted)
+        let Some((origin, memo)) = cx.enabled_origin(nvars) else {
+            return Err(EvalError::new("ENABLED evaluated without a current state"));
         };
         let mut found = false;
         let mut emit = |_: &[Option<Value>]| {
@@ -761,13 +737,12 @@ impl Interp {
         };
         // The memo of the current state carries over (unless this is a
         // primed or Init context, where it is not the memo of `s0`).
-        let cache = match cx.cache {
-            Some(c) if !cx.primed && !cx.init => DefCache::over(c.current(), None),
-            _ => DefCache::unprimed(),
+        let cache = match memo {
+            Some(m) => DefCache::over(m, None),
+            None => DefCache::unprimed(),
         };
-        let mut en = Enumerator::with_cache(self, Some(s0), level, &mut emit, cache);
+        let mut en = Enumerator::with_cache(self, Some(origin), &mut emit, cache);
         en.enabled = true;
-        en.shifted = shifted;
         // The variables of instantiated modules ENABLED quantifies over
         // (`ExprKind::InstVar`) follow the state variables.
         en.resize_s1_for_enabled(nvars + self.prog.inst_vars.len());
@@ -792,14 +767,6 @@ impl ActionRunner<'_> {
         en.random = tlx_runtime::live::generating();
         en.run(&action.expr, &action.env)
     }
-}
-
-/// Starting state context for `composition_mids*` and `partial_successors*`.
-#[derive(Clone, Copy)]
-pub(crate) struct StateOrigin<'a> {
-    pub(crate) s0: StateRef<'a>,
-    pub(crate) level: u32,
-    pub(crate) shifted: bool,
 }
 
 /// The intermediate states of an action composition `A \cdot B` from
@@ -831,7 +798,7 @@ pub(crate) fn partial_successors_at_most(
     env: &Env,
     max: usize,
 ) -> EResult<Option<Vec<Vec<Option<Value>>>>> {
-    let origin = StateOrigin { s0: StateRef::Full(s0), level, shifted: false };
+    let origin = StateOrigin::full(s0, level);
     partial_successors_for(ip, origin, e, env, max, false)
 }
 
@@ -854,8 +821,7 @@ pub(super) fn partial_successors_for(
             out.push(s1.to_vec());
             Ok(true)
         };
-        let mut en = Enumerator::new(ip, Some(origin.s0), origin.level, &mut emit);
-        en.shifted = origin.shifted;
+        let mut en = Enumerator::new(ip, Some(origin), &mut emit);
         if enabled {
             en.enabled = true;
             en.resize_s1_for_enabled(ip.prog.vars.len() + ip.prog.inst_vars.len());

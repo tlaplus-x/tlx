@@ -53,7 +53,7 @@ impl Cow<'_> {
 /// only a lambda application evaluates a body under the caller's KeepLazy
 /// control (`force_kept` unless the caller keeps it lazy).
 pub(crate) fn kept_point(f: &Value, v: Value, cx: &Ctx) -> EResult<Value> {
-    if cx.keep_lazy || !matches!(f, Value::LazyFcn(_)) {
+    if cx.keep_lazy() || !matches!(f, Value::LazyFcn(_)) {
         Ok(v)
     } else {
         force_kept(v)

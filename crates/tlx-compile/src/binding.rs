@@ -340,7 +340,7 @@ pub(crate) fn deferred_local(d: &Deferred) -> LocalId {
 }
 
 /// Bind `deferred` arguments onto `base` in order, so both static walks
-/// (`frame_id: None`) and `InterpNode::eval_with` (`frame_id: Some(cx.state_frame_id)`)
+/// (`frame_id: None`) and `InterpNode::eval_with` (`frame_id: Some(cx.state_frame_id())`)
 /// bind deferred arguments in their exact lexical environments with
 /// frame-isolated `ThunkMemo`s for `Deferred::Once`.
 pub(crate) fn bind_deferred(ip: &Interp, base: &Env, deferred: &[Deferred], frame_id: Option<u64>) -> Env {

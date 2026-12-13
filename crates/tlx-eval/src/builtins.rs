@@ -245,7 +245,7 @@ impl Interp {
         }
         match op {
             B::Prime => {
-                if cx.init || cx.s1.is_none() {
+                if !cx.can_prime() {
                     return Err(EvalError::at("primed expression evaluated in a non-action context", span));
                 }
                 self.eval(&args[0], env, &cx.primed())
@@ -688,22 +688,15 @@ impl Interp {
                 span,
             )
         };
-        let cur: Vec<Value> = match (cx.init, cx.s0, cx.s1) {
-            (true, _, Some(s1)) => {
-                let missing: Vec<&str> = s1.iter().zip(vars).filter(|(v, _)| v.is_none()).map(|(_, d)| &*d.name).collect();
-                if !missing.is_empty() {
-                    return Err(unassigned(missing));
-                }
-                s1.iter().map(|v| v.clone().expect("assigned")).collect()
-            }
-            (false, Some(s0), _) => match s0.to_vec_if_complete() {
+        let cur: Vec<Value> = match cx.trace_state() {
+            Some(s) => match s.complete_values() {
                 Some(v) => v,
                 None => {
-                    let missing: Vec<&str> = (0..vars.len()).filter(|&i| s0.get(i).is_none()).map(|i| &*vars[i].name).collect();
+                    let missing: Vec<&str> = (0..vars.len()).filter(|&i| s.get(i).is_none()).map(|i| &*vars[i].name).collect();
                     return Err(unassigned(missing));
                 }
             },
-            _ => return Err(unassigned(vars.iter().map(|d| &*d.name).collect())),
+            None => return Err(unassigned(vars.iter().map(|d| &*d.name).collect())),
         };
         let sim = self.is_simulation();
         let action = |a: Option<u32>| -> Value {
@@ -1063,12 +1056,11 @@ impl Interp {
     /// `A \cdot B` step: a B step from one of the intermediate states (see
     /// `enumerate::composition_mids`).
     fn composition_holds(self: &Arc<Self>, a: &Expr, b: &Expr, env: &Env, cx: &Ctx, span: Span) -> EResult<bool> {
-        let (Some(s0), Some(s1), false) = (cx.s0, cx.s1, cx.init) else {
+        let Some((origin, s1)) = cx.composition_target() else {
             return Err(EvalError::at("action composition evaluated in a non-action context", span));
         };
-        let origin = crate::enumerate::StateOrigin { s0, level: cx.level, shifted: cx.shifted };
         for mid in crate::enumerate::composition_mids(self, origin, a, env)? {
-            if self.eval_bool(b, env, &Ctx::action_ref(crate::eval::StateRef::Partial(&mid), s1, cx.level).with_shifted(true))? {
+            if self.eval_bool(b, env, &Ctx::action_origin(origin.shifted_partial(&mid), s1))? {
                 return Ok(true);
             }
         }
@@ -1088,13 +1080,7 @@ impl Interp {
             Value::Str(s) => match s.as_str() {
                 // Primed: the level of the next state (TLC evaluates `e'`
                 // over the next state, one level deeper).
-                "level" => Ok(Value::Int(if cx.init {
-                    0
-                } else if cx.primed {
-                    cx.level as i64 + 1
-                } else {
-                    cx.level as i64
-                })),
+                "level" => Ok(Value::Int(cx.tlc_level())),
                 "config" => {
                     let (workers, deadlock) = self.run_config();
                     Ok(match self.sim_config() {

@@ -20,8 +20,8 @@ use crate::except::{self, Unchanged};
 use crate::interp::local::{self, Slot};
 use crate::interp::{ConstVal, Interp};
 use crate::lazy::LambdaFcn;
-pub(crate) use context::{count_def_eval, next_state_frame_id};
-pub use context::{Ctx, DefCache, MemoSource, StateMemo, StateRef};
+pub(crate) use context::{count_def_eval, next_state_frame_id, Snap, StateOrigin};
+pub use context::{Ctx, DefCache, MemoSource, StateMemo};
 
 pub(crate) use crate::env::AT;
 
@@ -31,7 +31,7 @@ pub(crate) use crate::env::AT;
 /// action contexts and also in state contexts, where ENABLED primes them
 /// (`Foo(A) == ENABLED (A' = 1)` in an invariant, `Foo(y)`).
 fn by_name(cx: &Ctx) -> bool {
-    !cx.init
+    !cx.is_init()
 }
 
 /// The domain of a function whose arguments range over `sets`: a single set,
@@ -190,26 +190,15 @@ impl Interp {
     }
 
     pub(crate) fn read_var(&self, v: VarId, cx: &Ctx, span: Span) -> EResult<Value> {
-        if cx.primed || cx.init {
-            if let Some(s1) = cx.s1 {
-                if let Some(x) = &s1[v.idx()] {
-                    return Ok(x.clone());
-                }
-            }
-            let name = self.var_name(v);
-            let shown = if cx.primed && !cx.init { format!("{name}'") } else { name.to_string() };
-            return Err(EvalError::at(format!("In evaluation, the identifier {shown} is either undefined or not an operator."), span));
+        if let Some(x) = cx.var_value(v) {
+            return Ok(x.clone());
         }
-        match cx.s0 {
-            Some(s0) => match s0.get(v.idx()) {
-                Some(x) => Ok(x.clone()),
-                None => Err(EvalError::at(
-                    format!("In evaluation, the identifier {} is either undefined or not an operator.", self.var_name(v)),
-                    span,
-                )),
-            },
-            None => Err(EvalError::at(format!("Attempted to evaluate variable {} in a constant context.", self.var_name(v)), span)),
+        let name = self.var_name(v);
+        if !cx.is_primed() && !cx.is_init() && cx.s0().is_none() {
+            return Err(EvalError::at(format!("Attempted to evaluate variable {name} in a constant context."), span));
         }
+        let shown = if cx.is_primed() && !cx.is_init() { format!("{name}'") } else { name.to_string() };
+        Err(EvalError::at(format!("In evaluation, the identifier {shown} is either undefined or not an operator."), span))
     }
 
     pub(crate) fn const_value(self: &Arc<Self>, c: ConstId, span: Span) -> EResult<Value> {
@@ -262,7 +251,7 @@ impl Interp {
         }
         match &*e.kind {
             ExprKind::Var(v) => {
-                let r = if cx.primed || cx.init { cx.s1.and_then(|s1| s1[v.idx()].as_ref()) } else { cx.s0.and_then(|s0| s0.get(v.idx())) };
+                let r = cx.var_value(*v);
                 match r {
                     Some(x) => Ok(Cow::Ref(x)),
                     None => self.eval(e, env, cx).map(Cow::Own),
@@ -347,10 +336,8 @@ impl Interp {
             ExprKind::Var(v) => self.read_var(*v, cx, span)?,
             // Primed in an ENABLED that quantifies over it: its own value
             // in the partial next state (see `Interp::enabled`).
-            ExprKind::InstVar { slot, subst } => match cx.s1 {
-                Some(s1) if cx.primed && !cx.init && self.prog.vars.len() + (*slot as usize) < s1.len() => {
-                    self.read_var(self.inst_var(*slot), cx, span)?
-                }
+            ExprKind::InstVar { slot, subst } => match cx.primed_next_state() {
+                Some(s1) if self.prog.vars.len() + (*slot as usize) < s1.len() => self.read_var(self.inst_var(*slot), cx, span)?,
                 _ => self.eval(subst, env, cx)?,
             },
             ExprKind::Const(c) => self.const_value(*c, span)?,
@@ -558,32 +545,32 @@ impl Interp {
     /// Read local `l` from `env` under `cx`.
     ///
     /// For a memoized `Binding::Thunk` whose `owner_frame_id` matches
-    /// `cx.state_frame_id` (`owner_frame_id == 0 || owner_frame_id == cx.state_frame_id`):
-    /// - Mode `0` (`!cx.keep_lazy`) caches strict outcomes (`Ok(v)` or
+    /// `cx.state_frame_id()` (`owner_frame_id == 0 || owner_frame_id == cx.state_frame_id()`):
+    /// - Mode `0` (`!cx.keep_lazy()`) caches strict outcomes (`Ok(v)` or
     ///   non-depth `Err(e)`); a `LazyFcn` cached under `keep_lazy = true` is
     ///   never returned to a strict reader.
-    /// - Mode `1` (`cx.keep_lazy`) returns its own cached outcome, or reuses a
+    /// - Mode `1` (`cx.keep_lazy()`) returns its own cached outcome, or reuses a
     ///   cached strict `Ok(v)` from mode `0` (a strictly materialized value is
     ///   also valid lazily), while never reusing a strict `Err(e)` from mode
     ///   `0` so partial `LazyFcn` values keep TLC's lazy semantics.
     /// - `depth::Guard` errors are never cached in either mode.
     ///
-    /// When `memo.matches_frame(cx.state_frame_id)` is `false`, `memo` is
+    /// When `memo.matches_frame(cx.state_frame_id())` is `false`, `memo` is
     /// bypassed completely without reading or polluting the outer frame's cells.
     pub(crate) fn read_local(self: &Arc<Self>, l: LocalId, env: &Env, cx: &Ctx) -> EResult<Value> {
         match env.lookup(l) {
             Some(Binding::Val(v)) => Ok(v.clone()),
             Some(Binding::Thunk(t)) => {
                 if let Some(memo) = &t.memo {
-                    if memo.matches_frame(cx.state_frame_id) {
-                        if let Some(cached) = memo.get(cx.keep_lazy) {
+                    if memo.matches_frame(cx.state_frame_id()) {
+                        if let Some(cached) = memo.get(cx.keep_lazy()) {
                             return cached.clone();
                         }
                         let res = self.eval(&t.expr, &t.env, cx);
                         if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
                             return res;
                         }
-                        return memo.get_or_init(cx.keep_lazy, || res).clone();
+                        return memo.get_or_init(cx.keep_lazy(), || res).clone();
                     }
                 }
                 self.eval(&t.expr, &t.env, cx)
@@ -603,7 +590,7 @@ impl Interp {
         // `UNCHANGED <<x, y, ...>>` of variables with values in both
         // states: the tuples compare element by element (`eq_seq`), so the
         // variables are compared in order without building the tuples.
-        if let (ExprKind::Tuple(es), Some(StateRef::Full(s0)), Some(s1), false, false) = (&*e.kind, cx.s0, cx.s1, cx.primed, cx.init) {
+        if let (ExprKind::Tuple(es), Some((s0, s1))) = (&*e.kind, cx.full_action_states()) {
             let var = |x: &Expr| match &*x.kind {
                 ExprKind::Var(v) if v.idx() < s0.len() && s1.get(v.idx()).is_some_and(Option::is_some) => Some(*v),
                 _ => None,
@@ -700,7 +687,7 @@ impl Interp {
             return self.bound_elems_of(&v, set);
         };
         // KeepLazy may change the representation of the elements.
-        let slot = Slot::Bound(2 * i as usize + cx.keep_lazy as usize);
+        let slot = Slot::Bound(2 * i as usize + cx.keep_lazy() as usize);
         match local::peek(self.uid, slot) {
             Some(Value::Tuple(es)) => return Ok(BoundElems::Elems(Elems::Shared(es, 0))),
             Some(Value::Interval(lo, hi)) => return Ok(BoundElems::Elems(Elems::of(&Value::Interval(lo, hi))?)),
@@ -843,7 +830,7 @@ impl Interp {
         // is not the function of an application (KeepLazy).
         let plain = sets.iter().all(|s| matches!(s, Value::Set(_) | Value::Interval(..)));
         let domain = fn_domain(sets)?;
-        if !plain || cx.keep_lazy {
+        if !plain || cx.keep_lazy() {
             let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body_expr.clone(), domain, env.clone(), cx, plain);
             return Ok(Value::LazyFcn(f));
         }
@@ -1077,11 +1064,11 @@ impl Interp {
                 // their unprimed bindings builds quadratic recursive chains.
                 if let Some(b) = self.try_bind_ho_recursive_arg(a, env, cx, defer_errors, ho_recursive, false) {
                     b
-                } else if cx.s0.is_some() && cx.s1.is_none() && !cx.primed && !cx.keep_lazy && self.state_argument_in(a, env) {
+                } else if cx.can_memo_state_arg() && self.state_argument_in(a, env) {
                     Binding::Thunk(Arc::new(Thunk {
                         expr: a.clone(),
                         env: env.clone(),
-                        memo: Some(crate::env::ThunkMemo::new(cx.state_frame_id)),
+                        memo: Some(crate::env::ThunkMemo::new(cx.state_frame_id())),
                     }))
                 } else {
                     self.bind_by_name(a, env)
@@ -1208,7 +1195,7 @@ impl Interp {
     /// in action contexts.
     fn call_def_with_args(self: &Arc<Self>, d: DefId, args: &[Expr], env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = self.depth_guard(d, span)?;
-        if self.def_memo[d.idx()] && cx.s0.is_none() && cx.s1.is_none() && !crate::memo::is_disabled(self.uid, d) {
+        if self.def_memo[d.idx()] && cx.is_const() && !crate::memo::is_disabled(self.uid, d) {
             return self.call_def_memo(d, args, env, cx, span);
         }
         let lazy = by_name(cx) && self.def_by_name[d.idx()];

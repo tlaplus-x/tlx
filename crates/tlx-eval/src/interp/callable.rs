@@ -41,9 +41,7 @@ impl Interp {
     /// The state and environment half of [`Self::expr_or_state_has_lazy_callable`],
     /// for callers that test several expressions in one context.
     pub(crate) fn state_or_env_has_lazy_callable(&self, env: &Env, cx: &Ctx) -> bool {
-        cx.s0.is_some_and(|s| s.any(Value::has_lazy_callable))
-            || cx.s1.is_some_and(|s| s.iter().flatten().any(Value::has_lazy_callable))
-            || self.env_has_lazy_callable(env, cx, 0)
+        cx.any_state_value(Value::has_lazy_callable) || self.env_has_lazy_callable(env, cx, 0)
     }
 
     fn expr_reads_lazy_callable_in(&self, e: &Expr, env: &Env, cx: &Ctx, seen_defs: &mut HashSet<DefId>, depth: usize) -> bool {
@@ -75,23 +73,8 @@ impl Interp {
                 }
                 None => false,
             },
-            H::Var(v) => {
-                let cur = if cx.primed || cx.init {
-                    cx.s1.and_then(|s| s.get(v.idx())).and_then(|x| x.as_ref())
-                } else {
-                    cx.s0.and_then(|s| s.get(v.idx()))
-                };
-                cur.is_some_and(Value::has_lazy_callable)
-            }
-            H::InstVar { slot, .. } => {
-                let v = self.inst_var(*slot);
-                let cur = if cx.primed || cx.init {
-                    cx.s1.and_then(|s| s.get(v.idx())).and_then(|x| x.as_ref())
-                } else {
-                    cx.s0.and_then(|s| s.get(v.idx()))
-                };
-                cur.is_some_and(Value::has_lazy_callable)
-            }
+            H::Var(v) => cx.var_value(*v).is_some_and(Value::has_lazy_callable),
+            H::InstVar { slot, .. } => cx.var_value(self.inst_var(*slot)).is_some_and(Value::has_lazy_callable),
             _ => false,
         };
         if here {
