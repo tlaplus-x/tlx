@@ -64,6 +64,33 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `x` as a bitset when it is a constant set: in the element shape of
+    /// `like` if that is a bitset universe holding every element, else in the
+    /// constant's own shape. Any other `x` is returned unchanged.
+    fn const_bitset_like(&mut self, x: Expr, like: &Expr) -> Expr {
+        let ExprKind::Const(v) = &*x.kind else { return x };
+        let Ok(v) = v.normalize() else { return x };
+        let Ok(elems) = tlx_value::ops::enumerate_normalized(&v) else { return x };
+        let mut candidates = Vec::new();
+        if let Some(Shape::Set { elem, .. }) = self.shape_of(like.ty) {
+            candidates.push((**elem).clone());
+        }
+        if let Shape::Set { elem, .. } = Shape::of(&v) {
+            candidates.push(*elem);
+        }
+        for elem in candidates {
+            let Some(n) = bitset_universe(&elem) else { continue };
+            if !elems.iter().all(|e| elem.contains_semantic(e)) {
+                continue;
+            }
+            let sid = self.sid(&Shape::Set { elem: Box::new(elem), max_card: n as usize });
+            if let Some(w) = self.const_words(&v, sid) {
+                return w;
+            }
+        }
+        x
+    }
+
     pub(super) fn is_bitset(&self, t: Ty) -> bool {
         matches!(self.shape_of(t), Some(Shape::Set { elem, .. }) if bitset_universe(elem).is_some())
     }
@@ -399,6 +426,11 @@ impl Lowerer<'_> {
         let [a, b] = args else { return None };
         let x = self.expr_with_mode(a, env, st, mode);
         let y = self.expr_with_mode(b, env, st, mode);
+        // A constant operand (`{n} \X CardIdx`) is encoded as a bitset in the
+        // element shape of the other operand when its elements fit there, so
+        // the product's tuples share the encoding of that operand's elements.
+        let x = self.const_bitset_like(x, &y);
+        let y = self.const_bitset_like(y, &x);
         let (Some(Shape::Set { elem: ea, .. }), Some(Shape::Set { elem: eb, .. })) =
             (self.shape_of(x.ty).cloned(), self.shape_of(y.ty).cloned())
         else {

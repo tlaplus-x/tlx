@@ -63,6 +63,7 @@ mod refs;
 mod regions;
 mod select;
 mod seq_rec;
+mod set_rec;
 mod sets;
 mod sort_seq;
 mod stmt;

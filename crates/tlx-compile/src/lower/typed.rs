@@ -675,6 +675,15 @@ impl Lowerer<'_> {
             // A failing branch takes no value.
             ExprKind::If(_, a, b) if matches!(&*b.kind, ExprKind::Fail(_)) => self.int_range_in(a, ctx.as_deref_mut())?,
             ExprKind::If(_, a, b) if matches!(&*a.kind, ExprKind::Fail(_)) => self.int_range_in(b, ctx.as_deref_mut())?,
+            // `IF t < k THEN a ELSE t` (Max0-style clamps): the else branch is
+            // at least `k` (`<= k`: above `k`), so the bound of `t` that the
+            // guard excludes does not reach the result.
+            ExprKind::If(c, a, b) if clamp_floor(c, b).is_some() => {
+                let floor = clamp_floor(c, b)?;
+                let a = self.int_range_in(a, ctx.as_deref_mut())?;
+                let b = self.int_range_in(b, ctx.as_deref_mut())?;
+                (a.0.min(b.0.max(floor)), a.1.max(b.1))
+            }
             ExprKind::If(_, a, b) => {
                 let a = self.int_range_in(a, ctx.as_deref_mut())?;
                 let b = self.int_range_in(b, ctx.as_deref_mut())?;
@@ -1315,6 +1324,10 @@ pub(super) fn no_common_value(a: &Shape, b: &Shape) -> bool {
         (S::Record(fs), S::Tuple(es)) | (S::Tuple(es), S::Record(fs)) => !fs.is_empty() || !es.is_empty(),
         (S::Record(fs), S::Seq { .. }) | (S::Seq { .. }, S::Record(fs)) => !fs.is_empty(),
         (S::Tuple(xs), S::Tuple(ys)) => xs.len() != ys.len(),
+        // An atom (string or model value) is never a set, function, record
+        // or tuple: `rsv[g] = c` with a model-value range and a card tuple.
+        (S::Atom(_), S::Set { .. } | S::Fcn { .. } | S::Map { .. } | S::Record(_) | S::Tuple(_) | S::Seq { .. })
+        | (S::Set { .. } | S::Fcn { .. } | S::Map { .. } | S::Record(_) | S::Tuple(_) | S::Seq { .. }, S::Atom(_)) => true,
         _ => false,
     }
 }
@@ -1436,5 +1449,25 @@ pub(super) fn eq_comparable(s: &Shape, elems: &[Value]) -> bool {
         Shape::Atom(u) => u.iter().all(|a| elems.iter().all(|e| tlx_value::order::eq_tlc(a, e).is_ok())),
         Shape::Union(arms) => arms.iter().all(|a| eq_comparable(a, elems)),
         _ => elems.iter().all(|e| comparable(s, e)),
+    }
+}
+
+/// The lower bound of the else branch `b` of `IF c THEN _ ELSE b` when `b` is
+/// a temp `t` and `c` is `t < k` / `t <= k` (or `k > t` / `k >= t`) with a
+/// constant `k`: `b` is taken only when `t >= k` (`t > k`).
+fn clamp_floor(c: &Expr, b: &Expr) -> Option<i64> {
+    let ExprKind::Temp(t) = &*b.kind else { return None };
+    let ExprKind::IntCmp(op, x, y) = &*c.kind else { return None };
+    let is_t = |e: &Expr| matches!(&*e.kind, ExprKind::Temp(u) if u == t);
+    let konst = |e: &Expr| match &*e.kind {
+        ExprKind::Const(Value::Int(k)) => Some(*k),
+        _ => None,
+    };
+    match op {
+        CmpOp::Lt if is_t(x) => konst(y),
+        CmpOp::Le if is_t(x) => konst(y)?.checked_add(1),
+        CmpOp::Gt if is_t(y) => konst(x),
+        CmpOp::Ge if is_t(y) => konst(x)?.checked_add(1),
+        _ => None,
     }
 }
