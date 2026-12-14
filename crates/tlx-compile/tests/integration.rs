@@ -31,6 +31,7 @@ mod jit_mixed;
 mod map_family;
 mod mixed_cgen;
 mod mixed_regions;
+mod native_set_lowering;
 mod operation_matrix;
 mod orbit_prefilter;
 mod ordered_function_sets;
@@ -86,6 +87,7 @@ fn all_test_files_registered() {
         "map_family",
         "mixed_cgen",
         "mixed_regions",
+        "native_set_lowering",
         "operation_matrix",
         "orbit_prefilter",
         "ordered_function_sets",

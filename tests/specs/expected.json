@@ -1755,6 +1755,14 @@
   "result": "safety failure",
   "violated": "Inv"
  },
+ "LayoutMissDisjoint": {
+  "depth": 5,
+  "distinct": 7,
+  "exit": 0,
+  "generated": 11,
+  "result": "success",
+  "violated": null
+ },
  "LazySelectedFunction": {
   "depth": 3,
   "distinct": 3,
