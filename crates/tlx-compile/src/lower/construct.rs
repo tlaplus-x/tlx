@@ -235,6 +235,17 @@ impl Lowerer<'_> {
         if let Some(r) = self.set_recode(&x, sid) {
             return r;
         }
+        // No value of the source shape fits the target (a card tuple into a
+        // slot the pre-run saw only as model values): a layout miss on every
+        // path. `Fail` is TLX_ERR in C, and the interpreter path that reruns
+        // the pair records the miss, as for a constant outside the layout.
+        if let (Ty::Enc(_), Some(src), Some(dst)) = (x.ty, self.shape_of(x.ty).cloned(), self.shape_of(Ty::Enc(sid)).cloned()) {
+            if super::typed::no_common_value(&src, &dst) {
+                let (_, bind) = self.share(x);
+                let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("value outside the layout".into()));
+                return let_in(bind, fail);
+            }
+        }
         // Re-encode scalars through their unboxed form.
         let x = match self.shape_of(Ty::Enc(sid)) {
             Some(Shape::Int { .. }) => either(self.as_int(x)),
