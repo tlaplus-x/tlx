@@ -855,6 +855,9 @@ impl Lowerer<'_> {
         let skip_refine = def.is_some_and(|d| self.calls.compiling(d));
         let mut defer_plan = (!eager && !by_name).then(|| self.prepare_defer_plan(&params, args, &body, env, &base, st, skip_refine));
         if let Some(d) = def {
+            if let Some(x) = self.set_rec_call(d, &params, &body, &base, args, env, st, into) {
+                return Some(x);
+            }
             if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
                 return Some(x);
             }
