@@ -5,47 +5,16 @@
 
 use std::sync::Arc;
 
+use crate::support::backends;
 use tlx_compile::enc::EncModel;
 use tlx_compile::exec::fast;
 use tlx_compile::ir::{Expr, ExprKind};
-use tlx_compile::settings::Settings;
 use tlx_layout::{Layout, Shape};
 use tlx_native::native::{InvAllResult, NativeLib, NextAllResult, ERR, OK, UNSUPPORTED};
 use tlx_runtime::{explore, Model, Options, Outcome};
 use tlx_testkit::diff::Harness;
 use tlx_testkit::spec::load;
 use tlx_value::Value;
-
-fn backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
-    let p = if paranoid { "1" } else { "0" };
-    let ir = Settings::from_lookup(|k| match k {
-        "TLX_NO_NATIVE" => Some("1".into()),
-        "TLX_PARANOID" => Some(p.into()),
-        _ => None,
-    })
-    .unwrap();
-    let c = Settings::from_lookup(|k| match k {
-        "TLX_JIT" => Some("0".into()),
-        "TLX_NATIVE_SYNC" => Some("1".into()),
-        "TLX_PARANOID" => Some(p.into()),
-        _ => None,
-    })
-    .unwrap();
-    #[cfg(feature = "jit")]
-    {
-        let jit = Settings::from_lookup(|k| match k {
-            "TLX_JIT" => Some("only".into()),
-            "TLX_PARANOID" => Some(p.into()),
-            _ => None,
-        })
-        .unwrap();
-        vec![("ir", ir), ("c", c), ("jit", jit)]
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        vec![("ir", ir), ("c", c)]
-    }
-}
 
 /// Build both the C `NativeLib` (from `Harness`) and the Cranelift JIT `NativeLib`
 /// (when the `jit` feature is active) for `h`.

@@ -177,9 +177,24 @@ impl Lowerer<'_> {
         Some(and_all(parts))
     }
 
+    /// Whether `e` is guaranteed to evaluate to `Ok(false)` without errors or
+    /// side effects (literal `FALSE`, or a `BitMember` with an all-zero
+    /// constant mask and a total rank expression such as a disjoint tag atom).
+    fn is_statically_false(&mut self, e: &Expr) -> bool {
+        if is_false(e) {
+            return true;
+        }
+        match &*e.kind {
+            ExprKind::BitMember { set, rank } => {
+                matches!(&*set.kind, ExprKind::ConstWords(ws) if ws.iter().all(|&w| w == 0)) && self.total_filter_predicate(rank)
+            }
+            _ => false,
+        }
+    }
+
     /// Structural membership of `xs` (of `shape`) in `[f1 : S1, ...]` where
     /// `fields` is sorted by field `Sym`, preserving earlier-field errors
-    /// before any later field-name mismatch.
+    /// before any later field-name mismatch or statically `FALSE` field check.
     pub(super) fn member_record_set_with<T>(
         &mut self,
         xs: &Expr,
@@ -197,16 +212,52 @@ impl Lowerer<'_> {
         if slots.len() != fields.len() {
             return Some(bool_lit(false));
         }
-        let mut parts = Vec::with_capacity(slots.len());
-        for ((k, loc, sh), (name, fset)) in slots.iter().zip(fields.iter()) {
-            if *k != Value::Str(*name) {
-                return parts.is_empty().then(|| bool_lit(false));
-            }
+        let mismatch_at = slots.iter().zip(fields.iter()).position(|((k, _, _), (name, _))| *k != Value::Str(*name));
+        if mismatch_at == Some(0) {
+            return Some(bool_lit(false));
+        }
+        let prefix_len = mismatch_at.unwrap_or(slots.len());
+        let mut guaranteed_false = mismatch_at.is_some();
+        let entry_mark = self.frame.snapshot();
+        let mut parts: Vec<(Expr, frame::FrameMark)> = Vec::with_capacity(prefix_len);
+        let mut restore_to: Option<frame::FrameMark> = None;
+        for ((_, loc, sh), (_, fset)) in slots[..prefix_len].iter().zip(fields[..prefix_len].iter()) {
+            let mark = self.frame.snapshot();
             let ssid = self.sid(sh);
             let slot = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: xs.clone(), loc: *loc });
-            parts.push(check_field(self, slot, ssid, fset)?);
+            let Some(part) = check_field(self, slot, ssid, fset) else {
+                self.frame.restore(entry_mark);
+                return None;
+            };
+            if self.is_statically_false(&part) {
+                guaranteed_false = true;
+                restore_to = Some(mark);
+                break;
+            }
+            parts.push((part, mark));
         }
-        Some(and_all(parts))
+        if guaranteed_false {
+            // Trailing total, side-effect-free prefix checks cannot fail before
+            // the field-name mismatch (or `FALSE` field check) returns `FALSE`.
+            // Dropping them preserves exact left-to-right error/short-circuit
+            // semantics while folding all-total mismatched arms to
+            // `bool_lit(false)` so enclosing `Cup`/`Union` lowerers eliminate
+            // dead arms completely.
+            while parts.last().is_some_and(|(p, _)| self.total_filter_predicate(p)) {
+                let (_, mark) = parts.pop().unwrap();
+                restore_to = Some(mark);
+            }
+            if let Some(mark) = restore_to {
+                self.frame.restore(mark);
+            }
+            if parts.is_empty() {
+                return Some(bool_lit(false));
+            }
+            let mut exprs: Vec<Expr> = parts.into_iter().map(|(p, _)| p).collect();
+            exprs.push(bool_lit(false));
+            return Some(and_all(exprs));
+        }
+        Some(and_all(parts.into_iter().map(|(p, _)| p).collect()))
     }
 
     /// Structural membership of `xs` (of `shape`) in `S1 \X ... \X Sn`.

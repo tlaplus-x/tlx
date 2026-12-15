@@ -14,9 +14,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::support::assert_all_tiers_agree;
 use tlx_compile::enc;
 use tlx_layout::Shape;
-use tlx_runtime::{explore, Model, Options};
+use tlx_runtime::{explore, Options};
 use tlx_testkit::diff::{expr_kinds, DiffReport, Harness};
 use tlx_testkit::{module, spec};
 use tlx_value::{Sym, Value};
@@ -46,36 +47,6 @@ fn assert_zero_host_regions(h: &Harness, inv_names: &[&str]) {
             "invariant {name} still has boxed/host-region nodes {k:?}:\n{}",
             h.dump(name)
         );
-    }
-}
-
-/// Verify IR closure executor, generated C, and Cranelift JIT agree with the
-/// interpreter on all reachable states of `h`.
-fn assert_all_tiers_agree(h: &Harness, label: &str, max_states: usize, expect_error: bool) {
-    let report = h.run_reachable(max_states);
-    report.assert_ok(label);
-    let (ir, native) = report.totals();
-    assert_eq!(ir.wrong + native.wrong + ir.bailout + native.bailout, 0, "{label}:\n{}", report.render());
-    if expect_error {
-        assert!(ir.both_fail > 0 && native.both_fail + native.unsupported > 0, "{label}:\n{}", report.render());
-    } else {
-        assert!(ir.agree > 0 && native.agree > 0 && native.unsupported == 0, "{label}:\n{}", report.render());
-    }
-    #[cfg(feature = "jit")]
-    if let Some(c_lib) = &h.lib {
-        let verified = tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops)
-            .expect("verified IR for JIT");
-        let jit = tlx_compile::jit::library(&verified, None, None, h.base.action_names(), h.base.invariant_names())
-            .expect("Cranelift JIT builds");
-        let (states, _) = h.reachable(max_states);
-        for s in &states {
-            let enc_s = h.encode(s).expect("state fits layout");
-            for i in 0..h.invariants.len() as u32 {
-                let c_rc = c_lib.invariant_raw(&enc_s, i);
-                let j_rc = jit.lib.invariant_raw(&enc_s, i);
-                assert_eq!(c_rc, j_rc, "{label}: C vs JIT mismatch on invariant {} for state {s:?}", h.base.invariant_names()[i as usize]);
-            }
-        }
     }
 }
 

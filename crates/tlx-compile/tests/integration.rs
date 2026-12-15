@@ -37,6 +37,7 @@ mod ordered_function_sets;
 mod packed_top_level;
 mod raw_state;
 mod read_only_inputs;
+mod record_set_space_member;
 mod recursive_ops;
 mod region_formation;
 mod regions;
@@ -48,6 +49,7 @@ mod set_ranking_order_union;
 mod set_space_and_subset_fold;
 mod structural_member;
 mod subword_composites_and_small_sym;
+mod support;
 mod union_construction;
 mod union_of_ranges;
 mod union_record_except_lowering;
@@ -90,6 +92,7 @@ fn all_test_files_registered() {
         "packed_top_level",
         "raw_state",
         "read_only_inputs",
+        "record_set_space_member",
         "recursive_ops",
         "region_formation",
         "regions",
