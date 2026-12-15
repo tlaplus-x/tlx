@@ -18,6 +18,8 @@
 //!   the interpreter fallback;
 //! - `typed`: typed fast paths (dispatch, arithmetic, equality, conditionals,
 //!   action operators in expressions);
+//! - `compare`: static TLC comparability and representation-disjointness proofs
+//!   over `Shape` and `Value`;
 //! - `select`: function application, record fields, EXCEPT, sequences;
 //! - `const_proj`: compile-time column projection of constant indexed tables;
 //! - `quant_opt`: boolean quantifier pruning, guard hoisting, and subset narrowing;
@@ -46,6 +48,7 @@ mod binder_narrow;
 mod binders;
 mod calls;
 mod choose;
+mod compare;
 mod const_proj;
 mod construct;
 mod consts;

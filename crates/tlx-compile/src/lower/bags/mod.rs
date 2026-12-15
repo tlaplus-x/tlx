@@ -64,7 +64,9 @@ impl MapBagInfo {
 /// Resolved lookup key against a bag of shape `MapBagInfo`.
 pub(super) enum BagKey {
     /// Key is comparable with the bag's key shape and statically absent.
-    Absent,
+    /// `pre` preserves evaluation of a non-trivial probe expression so any
+    /// error while computing it is still reported.
+    Absent { pre: Option<(Temp, Expr)> },
     /// Dense map key rank (`Ty::Int`, may be `< 0` or `>= universe` when absent).
     DenseRank(Expr),
     /// Sorted map key encoding (`Ty::Enc(ksid)`).
@@ -283,12 +285,12 @@ impl Lowerer<'_> {
             return if !info.sorted {
                 match tlx_layout::layout::rank_semantic(&info.key, v) {
                     Ok(r) => Some(BagKey::DenseRank(int_lit(r as i64))),
-                    Err(_) => Some(BagKey::Absent),
+                    Err(_) => Some(BagKey::Absent { pre: None }),
                 }
             } else {
                 match self.const_words_semantic(v, ksid) {
                     Some(cw) => Some(BagKey::Sorted { pre: None, guard: None, key: cw }),
-                    None => Some(BagKey::Absent),
+                    None => Some(BagKey::Absent { pre: None }),
                 }
             };
         }
@@ -299,7 +301,8 @@ impl Lowerer<'_> {
                 return None;
             }
             if typed::no_common_value(xs, &info.key) {
-                return Some(BagKey::Absent);
+                let (_, pre) = self.share(x);
+                return Some(BagKey::Absent { pre });
             }
         } else if src.is_none_or(|e| !self.constructs(e, env)) {
             return None;
@@ -352,7 +355,7 @@ impl Lowerer<'_> {
     /// `BagKey`.
     pub(super) fn copies_in_resolved(&mut self, bs: Expr, info: &MapBagInfo, key: BagKey) -> Option<Expr> {
         match key {
-            BagKey::Absent => Some(int_lit(0)),
+            BagKey::Absent { pre } => Some(let_in(pre, int_lit(0))),
             BagKey::DenseRank(rank) => {
                 let (r, br) = self.share(rank);
                 let dom = self.map_domain(bs.clone(), &info.key);
@@ -378,7 +381,7 @@ impl Lowerer<'_> {
     /// `BagKey`.
     fn bag_in_resolved(&mut self, bs: Expr, info: &MapBagInfo, key: BagKey) -> Option<Expr> {
         match key {
-            BagKey::Absent => Some(bool_lit(false)),
+            BagKey::Absent { pre } => Some(let_in(pre, bool_lit(false))),
             BagKey::DenseRank(rank) => {
                 let (r, br) = self.share(rank);
                 let dom = self.map_domain(bs.clone(), &info.key);

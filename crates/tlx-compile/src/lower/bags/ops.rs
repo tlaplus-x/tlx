@@ -441,12 +441,9 @@ impl Lowerer<'_> {
     fn bag_diff_step(&mut self, cur: Expr, key: &BagKey, dst: &MapBagInfo) -> Option<Expr> {
         let insert_w = dst.insert_witness();
         match key {
-            BagKey::Absent => {
-                if dst.witness == FcnWitness::Dynamic {
-                    self.ensure_enum_witness(cur, dst)
-                } else {
-                    Some(cur)
-                }
+            BagKey::Absent { pre } => {
+                let out = if dst.witness == FcnWitness::Dynamic { self.ensure_enum_witness(cur, dst)? } else { cur };
+                Some(let_in(pre.clone(), out))
             }
             BagKey::DenseRank(r) => {
                 let dom = self.map_domain(cur.clone(), &dst.key);
@@ -516,11 +513,29 @@ impl Lowerer<'_> {
             return Some(let_in(b_bind, checked));
         }
         let mut keys: Vec<BagKey> = Vec::with_capacity(elems.len());
+        let mut elem_shapes: Vec<Shape> = Vec::with_capacity(elems.len());
         let mut k_binds = Vec::new();
         for e in elems {
             let xl = self.expr(e, elem_env, st);
+            // `SetToBag({e1, ..., ek})` normalizes the set literal before
+            // taking the bag difference, so every pair of elements must be
+            // comparable even when each is individually comparable with
+            // `dst.key` (e.g. an untyped-model-value bag key).
+            if elems.len() > 1 {
+                let es = match &*xl.kind {
+                    ExprKind::Const(v) => Shape::of(&v.normalize().ok()?),
+                    _ => self.key_expr_shape(&xl).or_else(|| self.constructs(e, elem_env).then(|| dst.key.clone()))?,
+                };
+                if elem_shapes.iter().any(|prev| !typed::shapes_comparable(prev, &es)) {
+                    return None;
+                }
+                elem_shapes.push(es);
+            }
             let rk = match self.resolve_bag_key(&dst, xl, Some(e), elem_env, st)? {
-                BagKey::Absent => BagKey::Absent,
+                BagKey::Absent { pre } => {
+                    k_binds.extend(pre);
+                    BagKey::Absent { pre: None }
+                }
                 BagKey::DenseRank(r) => {
                     let (rs, rb) = self.share(r);
                     k_binds.extend(rb);
