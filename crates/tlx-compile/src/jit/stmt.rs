@@ -470,7 +470,7 @@ impl Gen<'_, '_, '_> {
         }
         if let ExprKind::OrderedSet { set, plan } = &*set.kind {
             let Ty::Enc(sid) = set.ty else { return no("ordered boxed set") };
-            let Shape::Set { elem, max_card } = self.cx.ty.shape(sid).clone() else { return no("ordered non-set") };
+            let Shape::Set { elem, max_card, .. } = self.cx.ty.shape(sid).clone() else { return no("ordered non-set") };
             if let Some(u) = bitset_universe(&elem) {
                 let ib = self.buf(u as usize);
                 let ip = self.addr(ib);
@@ -920,6 +920,15 @@ impl Gen<'_, '_, '_> {
                     self.store(q, out, off);
                 }
             }
+            Shape::Set { .. } if crate::lower::interval_ranked_set(s) => {
+                let tbl_words = crate::lower::interval_unrank_table(s).expect("interval_ranked_set");
+                let arr = self.cx.statics.words(&tbl_words);
+                let base = self.iconst(arr);
+                let p = self.index(base, q, 1);
+                let val = self.load(p, 0);
+                self.store(val, out, off);
+            }
+            Shape::Set { elem, witness: tlx_layout::SetWitness::Interval, .. } if **elem == Shape::Never => {}
             Shape::Tuple(_) | Shape::Record(_) => {
                 let parts: Vec<Shape> = match s {
                     Shape::Tuple(es) => es.to_vec(),

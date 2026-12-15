@@ -615,7 +615,11 @@ InvBag == Cardinality(bag) <= 4
 
         // Attempt 0: bag has max_card 1.
         let int03 = Shape::Int { lo: 0, hi: 3 };
-        let layout0 = Arc::new(Layout::new(vec![Shape::Set { elem: Box::new(int03.clone()), max_card: 1 }, int03.clone(), int03.clone()]));
+        let layout0 = Arc::new(Layout::new(vec![
+            Shape::Set { elem: Box::new(int03.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
+            int03.clone(),
+            int03.clone(),
+        ]));
         let mut lw0 = Lowerer::with_typing(&base.ip, Typing::new(layout0));
         let init0 = lw0.lower_init(base.init_expr()).ok();
         let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
@@ -626,7 +630,11 @@ InvBag == Cardinality(bag) <= 4
         cache.update(&base, &lw0, &[], &acts0, &invs0, &[]);
 
         // Attempt 1: var 0 (`bag`) widens to max_card 4, shifting offsets of x and y.
-        let layout1 = Arc::new(Layout::new(vec![Shape::Set { elem: Box::new(int03.clone()), max_card: 4 }, int03.clone(), int03.clone()]));
+        let layout1 = Arc::new(Layout::new(vec![
+            Shape::Set { elem: Box::new(int03.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
+            int03.clone(),
+            int03.clone(),
+        ]));
         let mut lw1 = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
         let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], acts0.len(), invs0.len(), 0).expect("reuse session");
 

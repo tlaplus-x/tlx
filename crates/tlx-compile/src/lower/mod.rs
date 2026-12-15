@@ -92,7 +92,7 @@ use frame::Frame;
 use materialize::Materialized;
 
 pub(crate) use regions::{free_temps, stmt_bound_temps};
-pub(crate) use sets::{flat_radices, rankable, union_radices, word_ranked_set};
+pub(crate) use sets::{flat_radices, interval_ranked_set, interval_unrank_table, rankable, union_radices, word_ranked_set};
 
 /// Why an action could not be lowered (it is then interpreted).
 #[derive(Clone, Debug)]

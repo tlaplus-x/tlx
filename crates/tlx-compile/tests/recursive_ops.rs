@@ -632,7 +632,7 @@ fn totality_extremum_choose_symmetric_with_let_cse_is_native() {
     use tlx_value::Value;
     let node = Shape::Int { lo: 1, hi: 3 };
     let pair = Shape::Tuple(Arc::from(vec![node.clone(), node.clone()]));
-    let pair_set = Shape::Set { elem: Box::new(pair), max_card: 9 };
+    let pair_set = Shape::Set { elem: Box::new(pair), max_card: 9, witness: tlx_layout::SetWitness::Enumerated };
     let prio = Shape::Fcn {
         dom: Arc::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
         range: Box::new(node.clone()),

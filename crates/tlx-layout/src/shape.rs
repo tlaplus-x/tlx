@@ -86,6 +86,148 @@ impl FcnWitness {
     }
 }
 
+/// How an integer set shape (`Shape::Set`) records TLC's `Value::Set` vs.
+/// `Value::Interval` construction witness.
+///
+/// - `Enumerated` (every non-integer set and every enumerated integer set) and
+///   `Interval` (integer intervals `a..b`) are statically fixed: zero extra
+///   words and canonical encoding (`encode(a) == encode(b)` iff `a == b`).
+/// - `Dynamic` is chosen only when `Value::Set` and `Value::Interval` values
+///   share one integer set slot: one trailing word records `0` for `Value::Set`
+///   and `1` for `Value::Interval`. Semantic fingerprints, equality and
+///   symmetry orbit comparisons ignore that trailing word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SetWitness {
+    /// Every value is `Value::Set`.
+    Enumerated,
+    /// Every value is `Value::Interval` (empty `1..0` or contiguous `lo..hi`).
+    Interval,
+    /// Values of both `Value::Set` and `Value::Interval` share this shape;
+    /// one trailing word records `0` (`Value::Set`) or `1` (`Value::Interval`).
+    Dynamic,
+}
+
+impl SetWitness {
+    /// Trailing tag word for `Value::Set` in a `SetWitness::Dynamic` encoding.
+    pub const TAG_ENUMERATED: u64 = 0;
+    /// Trailing tag word for `Value::Interval` in a `SetWitness::Dynamic` encoding.
+    pub const TAG_INTERVAL: u64 = 1;
+
+    /// Trailing tag word for a fixed (`Enumerated` or `Interval`) witness inside
+    /// a `SetWitness::Dynamic` encoding (`None` for `Dynamic`).
+    #[inline]
+    pub const fn dynamic_tag(self) -> Option<u64> {
+        match self {
+            Self::Enumerated => Some(Self::TAG_ENUMERATED),
+            Self::Interval => Some(Self::TAG_INTERVAL),
+            Self::Dynamic => None,
+        }
+    }
+
+    /// Decode a `SetWitness::Dynamic` trailing tag word into its fixed witness
+    /// (`None` if out of range).
+    #[inline]
+    pub const fn from_dynamic_tag(tag: u64) -> Option<Self> {
+        match tag {
+            Self::TAG_ENUMERATED => Some(Self::Enumerated),
+            Self::TAG_INTERVAL => Some(Self::Interval),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::Dynamic
+        }
+    }
+
+    #[inline]
+    pub fn extra_words(self) -> usize {
+        usize::from(self == Self::Dynamic)
+    }
+
+    #[inline]
+    pub fn accepts(self, other: Self) -> bool {
+        self == Self::Dynamic || self == other
+    }
+
+    #[inline]
+    pub fn accepts_value(self, v: &Value) -> bool {
+        matches!(
+            (self, v),
+            (Self::Enumerated, Value::Set(_))
+                | (Self::Interval, Value::Interval(..))
+                | (Self::Dynamic, Value::Set(_) | Value::Interval(..))
+        )
+    }
+
+    pub fn decode_set(self, es: Vec<Value>, dyn_word: impl FnOnce() -> u64) -> Value {
+        match self {
+            Self::Enumerated => crate::layout::sorted_set(es),
+            Self::Interval => interval_from_values(es),
+            Self::Dynamic if dyn_word() == Self::TAG_ENUMERATED => crate::layout::sorted_set(es),
+            Self::Dynamic => interval_from_values(es),
+        }
+    }
+}
+
+fn interval_from_values(mut es: Vec<Value>) -> Value {
+    if es.is_empty() {
+        return Value::Interval(1, 0);
+    }
+    if !es.windows(2).all(|w| w[0] < w[1]) {
+        es.sort_unstable();
+        es.dedup();
+    }
+    match (es.first(), es.last()) {
+        (Some(Value::Int(lo)), Some(Value::Int(hi))) => Value::Interval(*lo, *hi),
+        _ => panic!("decode: Interval witness on non-integer set"),
+    }
+}
+
+/// Number of distinct `Value::Interval` values over an integer range of size
+/// `n` with length at most `max_card`: `1` empty interval plus
+/// `sum_{k=1..=m} (n - k + 1)` where `m = min(max_card, n)`.
+pub fn interval_cardinality(n: u64, max_card: usize) -> Option<u64> {
+    let m = (max_card as u64).min(n) as u128;
+    let n = n as u128;
+    let total = 1u128 + m * (2 * n - m + 1) / 2;
+    u64::try_from(total).ok()
+}
+
+/// Whether `v` is an empty set or a contiguous integer set (so it equals some
+/// `Value::Interval`).
+#[inline]
+pub(crate) fn is_contiguous_int_set(v: &Value) -> bool {
+    match v {
+        Value::Interval(..) => true,
+        Value::Set(es) => {
+            es.is_empty()
+                || (matches!(es[0], Value::Int(_))
+                    && es.windows(2).all(|w| matches!((&w[0], &w[1]), (Value::Int(a), Value::Int(b)) if b.checked_sub(*a) == Some(1))))
+        }
+        _ => false,
+    }
+}
+
+/// Shape of a single `Value::Interval(lo, hi)`, capped at `MAX_BITSET_UNIVERSE`
+/// elements so giant intervals stay `Shape::Dyn` rather than allocating huge
+/// bitsets (`CODE-15`).
+pub fn interval_shape(lo: i64, hi: i64) -> Shape {
+    if hi < lo {
+        return Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Interval };
+    }
+    let span = (hi as i128) - (lo as i128) + 1;
+    if span <= MAX_BITSET_UNIVERSE as i128 {
+        Shape::Set { elem: Box::new(Shape::Int { lo, hi }), max_card: span as usize, witness: SetWitness::Interval }
+    } else {
+        Shape::Dyn
+    }
+}
+
 /// Universes up to this many elements are encoded as bitsets.
 pub const MAX_BITSET_UNIVERSE: u64 = 4096;
 /// Unions with more alternatives than this collapse to `Dyn`.
@@ -111,10 +253,13 @@ pub enum Shape {
     /// Atomic values (model values, strings) from a finite universe, sorted in
     /// TLC order (`Value::cmp`), without duplicates.
     Atom(Arc<[Value]>),
-    /// Sets of `elem` with at most `max_card` elements.
+    /// Sets of `elem` with at most `max_card` elements, and construction
+    /// witness `witness` (`Enumerated`, `Interval`, or `Dynamic` for integer
+    /// sets; always `Enumerated` for non-integer sets).
     Set {
         elem: Box<Shape>,
         max_card: usize,
+        witness: SetWitness,
     },
     /// Functions with the fixed finite domain `dom` (sorted, canonical),
     /// construction witness `witness` (`Enumerated`, `Interval`, or `Dynamic`),
@@ -174,7 +319,9 @@ impl PartialEq for Shape {
             (Shape::Never, Shape::Never) | (Shape::Bool, Shape::Bool) | (Shape::Dyn, Shape::Dyn) => true,
             (Shape::Int { lo: l1, hi: h1 }, Shape::Int { lo: l2, hi: h2 }) => l1 == l2 && h1 == h2,
             (Shape::Atom(a), Shape::Atom(b)) => a == b,
-            (Shape::Set { elem: e1, max_card: m1 }, Shape::Set { elem: e2, max_card: m2 }) => m1 == m2 && e1 == e2,
+            (Shape::Set { elem: e1, max_card: m1, witness: w1 }, Shape::Set { elem: e2, max_card: m2, witness: w2 }) => {
+                m1 == m2 && w1 == w2 && e1 == e2
+            }
             (
                 Shape::Fcn { dom: d1, range: r1, witness: w1, key_variants: kv1 },
                 Shape::Fcn { dom: d2, range: r2, witness: w2, key_variants: kv2 },
@@ -204,9 +351,10 @@ impl std::hash::Hash for Shape {
                 hi.hash(state);
             }
             Shape::Atom(u) => u.hash(state),
-            Shape::Set { elem, max_card } => {
+            Shape::Set { elem, max_card, witness } => {
                 elem.hash(state);
                 max_card.hash(state);
+                witness.hash(state);
             }
             Shape::Fcn { dom, range, witness, key_variants } => {
                 dom.len().hash(state);
@@ -295,7 +443,7 @@ impl Shape {
     /// encoding; it also avoids one layout miss per position.
     pub fn homogenize(&self) -> Shape {
         match self {
-            Shape::Set { elem, max_card } => set_shape(elem.homogenize(), *max_card),
+            Shape::Set { elem, max_card, witness } => set_shape_with_witness(elem.homogenize(), *max_card, *witness),
             Shape::Seq { elem, max_len } => Shape::Seq { elem: Box::new(elem.homogenize()), max_len: *max_len },
             Shape::Fcn { dom, range, witness, key_variants } => {
                 Shape::Fcn { dom: dom.clone(), range: Box::new(range.homogenize()), witness: *witness, key_variants: key_variants.clone() }
@@ -339,15 +487,27 @@ fn same_family(a: &Shape, b: &Shape) -> bool {
     }
 }
 
-/// `Set { elem, max_card }` when elements have canonical encodings (or are
-/// `Shape::Dyn`, whose compiled set ops already stay boxed), else `Dyn` (a
-/// dynamic-witness element cannot be deduplicated by raw encoded words).
+/// `Set { elem, max_card, witness: Enumerated }` when elements have canonical
+/// encodings (or are `Shape::Dyn`, whose compiled set ops already stay boxed),
+/// else `Dyn` (a dynamic-witness element cannot be deduplicated by raw encoded
+/// words).
 pub fn set_shape(elem: Shape, max_card: usize) -> Shape {
+    set_shape_with_witness(elem, max_card, SetWitness::Enumerated)
+}
+
+/// `Set { elem, max_card, witness }` when elements have canonical encodings and
+/// any non-`Enumerated` witness accompanies an integer (or `Never`) element
+/// shape, else `Dyn`.
+pub fn set_shape_with_witness(elem: Shape, max_card: usize, witness: SetWitness) -> Shape {
     if elem != Shape::Dyn && elem.has_dynamic_witness() {
-        crate::decisions::note(|| "Dyn: set elements carry dynamic function-domain witnesses".to_string());
+        crate::decisions::note(|| "Dyn: set elements carry dynamic witnesses".to_string());
         return Shape::Dyn;
     }
-    Shape::Set { elem: Box::new(elem), max_card }
+    if witness != SetWitness::Enumerated && !matches!(elem, Shape::Never | Shape::Int { .. }) {
+        crate::decisions::note(|| "Dyn: non-integer set cannot carry interval witness".to_string());
+        return Shape::Dyn;
+    }
+    Shape::Set { elem: Box::new(elem), max_card, witness }
 }
 
 /// Join of shapes of the same family.
@@ -356,7 +516,9 @@ fn join_same(a: &Shape, b: &Shape) -> Shape {
         (Shape::Bool, Shape::Bool) => Shape::Bool,
         (Shape::Int { lo: l1, hi: h1 }, Shape::Int { lo: l2, hi: h2 }) => Shape::Int { lo: (*l1).min(*l2), hi: (*h1).max(*h2) },
         (Shape::Atom(x), Shape::Atom(y)) => Shape::Atom(merge_atoms(x, y)),
-        (Shape::Set { elem: e1, max_card: m1 }, Shape::Set { elem: e2, max_card: m2 }) => set_shape(e1.join(e2), (*m1).max(*m2)),
+        (Shape::Set { elem: e1, max_card: m1, witness: w1 }, Shape::Set { elem: e2, max_card: m2, witness: w2 }) => {
+            set_shape_with_witness(e1.join(e2), (*m1).max(*m2), w1.join(*w2))
+        }
         (
             Shape::Fcn { dom: d1, range: r1, witness: w1, key_variants: kv1 },
             Shape::Fcn { dom: d2, range: r2, witness: w2, key_variants: kv2 },
@@ -851,7 +1013,7 @@ pub(crate) fn set_elems(v: &Value) -> Option<Cow<'_, [Value]>> {
 pub(crate) fn set_len(v: &Value) -> Option<u64> {
     match v {
         Value::Set(es) => Some(es.len() as u64),
-        Value::Interval(lo, hi) => Some(if hi < lo { 0 } else { (hi - lo) as u64 + 1 }),
+        Value::Interval(lo, hi) => Some(if hi < lo { 0 } else { u64::try_from((*hi as i128) - (*lo as i128) + 1).unwrap_or(u64::MAX) }),
         _ => None,
     }
 }
@@ -902,10 +1064,7 @@ impl Shape {
             Value::Int(n) => Shape::Int { lo: *n, hi: *n },
             Value::Str(_) | Value::ModelValue(_) => Shape::Atom(Arc::from(vec![v.clone()])),
             Value::Set(es) => set_shape(join_all(es.iter().map(Shape::of)), es.len()),
-            // Preserve `Value::Interval` vs `Value::Set` witness: `Shape::Set`
-            // always decodes as `Value::Set`, so intervals take `Shape::Dyn`
-            // (exact handle in `dynval`, canonicalized with equal sets).
-            Value::Interval(..) => Shape::Dyn,
+            Value::Interval(lo, hi) => interval_shape(*lo, *hi),
             Value::Tuple(es) => Shape::Tuple(es.iter().map(Shape::of).collect()),
             Value::Record(fs) => Shape::Record(fs.iter().map(|(k, x)| (*k, Shape::of(x))).collect()),
             Value::Fcn(ps, dom_kind) => {
@@ -929,10 +1088,11 @@ impl Shape {
 
     /// Whether this shape or any nested shape carries non-canonical witness
     /// state that must be canonicalized before hashing (`Shape::Dyn`,
-    /// `FcnWitness::Dynamic`, or non-empty `key_variants`).
+    /// `SetWitness::Dynamic`, `FcnWitness::Dynamic`, or non-empty `key_variants`).
     pub fn has_dynamic_witness(&self) -> bool {
         let mut found = match self {
             Shape::Dyn => true,
+            Shape::Set { witness, .. } => *witness == SetWitness::Dynamic,
             Shape::Fcn { witness, key_variants, .. } => *witness == FcnWitness::Dynamic || !key_variants.is_empty(),
             Shape::Map { witness, .. } => *witness == FcnWitness::Dynamic,
             _ => false,
@@ -1069,18 +1229,26 @@ impl Shape {
                 u64::try_from(n.max(0)).ok()
             }
             Shape::Atom(u) => Some(u.len() as u64),
-            Shape::Set { elem, max_card } => {
-                let n = elem.cardinality()?;
-                let m = *max_card as u64;
-                if m >= n {
-                    return if n < 64 { Some(1u64 << n) } else { None };
+            Shape::Set { elem, max_card, witness } => match witness {
+                SetWitness::Dynamic => None,
+                SetWitness::Interval => match &**elem {
+                    Shape::Never => Some(1),
+                    Shape::Int { .. } => interval_cardinality(elem.cardinality()?, *max_card),
+                    _ => None,
+                },
+                SetWitness::Enumerated => {
+                    let n = elem.cardinality()?;
+                    let m = *max_card as u64;
+                    if m >= n {
+                        return if n < 64 { Some(1u64 << n) } else { None };
+                    }
+                    let mut total: u64 = 0;
+                    for j in 0..=m {
+                        total = total.checked_add(binom(n, j)?)?;
+                    }
+                    Some(total)
                 }
-                let mut total: u64 = 0;
-                for j in 0..=m {
-                    total = total.checked_add(binom(n, j)?)?;
-                }
-                Some(total)
-            }
+            },
             Shape::Fcn { dom, range, witness, key_variants } => {
                 if *witness == FcnWitness::Dynamic || !key_variants.is_empty() {
                     return None;
@@ -1145,11 +1313,14 @@ impl Shape {
             (Shape::Bool, Value::Bool(_)) => true,
             (Shape::Int { lo, hi }, Value::Int(n)) => lo <= n && n <= hi,
             (Shape::Atom(u), Value::Str(_) | Value::ModelValue(_)) => u.binary_search(v).is_ok(),
-            (Shape::Set { elem, max_card }, Value::Set(_) | Value::Interval(..)) => {
-                if !SEMANTIC && matches!(v, Value::Interval(..)) {
+            (Shape::Set { elem, max_card, witness }, Value::Set(_) | Value::Interval(..)) => {
+                if !SEMANTIC && !witness.accepts_value(v) {
                     return false;
                 }
                 if set_len(v).unwrap() > *max_card as u64 {
+                    return false;
+                }
+                if *witness == SetWitness::Interval && !is_contiguous_int_set(v) {
                     return false;
                 }
                 set_elems(v).unwrap().iter().all(|e| elem.contains_impl::<SEMANTIC>(e))
@@ -1224,8 +1395,8 @@ pub(crate) fn arm_for(arms: &[Shape], v: &Value) -> Option<usize> {
         (Shape::Bool, Value::Bool(_))
         | (Shape::Int { .. }, Value::Int(_))
         | (Shape::Atom(_), Value::Str(_) | Value::ModelValue(_))
-        | (Shape::Set { .. }, Value::Set(_))
         | (Shape::Seq { .. }, Value::Tuple(_)) => true,
+        (Shape::Set { witness, .. }, Value::Set(_) | Value::Interval(..)) => witness.accepts_value(v),
         (Shape::Tuple(ss), Value::Tuple(vs)) => ss.len() == vs.len(),
         (Shape::Record(fs), Value::Record(vs)) => same_field_names(fs, vs),
         (Shape::Fcn { dom, witness, key_variants, .. }, Value::Fcn(ps, d)) => {

@@ -289,9 +289,11 @@ fn function_domain_key_witness_variants_preserve_decode_and_share_escape_key() {
     assert_eq!(dyn_escape.key(&de_enum), dyn_escape.key(&de_tup));
     assert_eq!(dyn_escape.key(&de_enum), dyn_escape.key(&dyn_escape.force_escape(std::slice::from_ref(&s_tup_set)).unwrap()));
 
-    // Stored intervals vs equal enumerated sets: `Shape::Set` rejects intervals
-    // in exact mode (so escape mode escapes them and widening joins to `Dyn`),
-    // preserving `Value::Interval` on decode while keeping visited keys equal.
+    // Stored intervals vs equal enumerated sets: `SetWitness::Enumerated` rejects
+    // intervals in exact mode (so escape mode escapes them), while joining them
+    // produces `SetWitness::Dynamic` which stores both inline with a trailing
+    // witness word, preserving `Value::Interval` on decode while keeping visited
+    // keys equal. Huge intervals beyond the bitset cap still widen to `Shape::Dyn`.
     let enum_set = Value::set_from(vec![Value::Int(0), Value::Int(1)]).unwrap();
     let iv_set = Value::Interval(0, 1);
     let set_layout = EscapeLayout::new(Arc::new(Layout::new(vec![Shape::of(&enum_set)])));
@@ -303,7 +305,22 @@ fn function_domain_key_witness_variants_preserve_decode_and_share_escape_key() {
     assert!(set_layout.decode(&w_iv)[0].exact_eq(&iv_set));
     assert_eq!(set_layout.key(&w_es), set_layout.key(&w_iv));
 
-    assert_eq!(Shape::of(&enum_set).join(&Shape::of(&iv_set)), Shape::Dyn);
+    let joined_set = Shape::of(&enum_set).join(&Shape::of(&iv_set));
+    assert_eq!(
+        joined_set,
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 1 }), max_card: 2, witness: tlx_layout::SetWitness::Dynamic }
+    );
+    let dyn_set_layout = EscapeLayout::new(Arc::new(Layout::new(vec![joined_set])));
+    let j_es = dyn_set_layout.encode(std::slice::from_ref(&enum_set)).unwrap();
+    let j_iv = dyn_set_layout.encode(std::slice::from_ref(&iv_set)).unwrap();
+    assert!(!dyn_set_layout.is_escaped(&j_es));
+    assert!(!dyn_set_layout.is_escaped(&j_iv));
+    assert!(dyn_set_layout.decode(&j_es)[0].exact_eq(&enum_set));
+    assert!(dyn_set_layout.decode(&j_iv)[0].exact_eq(&iv_set));
+    assert_eq!(dyn_set_layout.key(&j_es), dyn_set_layout.key(&j_iv));
+    assert_eq!(dyn_set_layout.key(&j_es), dyn_set_layout.key(&dyn_set_layout.force_escape(std::slice::from_ref(&iv_set)).unwrap()));
+
+    assert_eq!(Shape::of(&enum_set).join(&Shape::of(&Value::Interval(1, 1_000_000))), Shape::Dyn);
     let d_es = dyn_escape.encode(std::slice::from_ref(&enum_set)).unwrap();
     let d_iv = dyn_escape.encode(std::slice::from_ref(&iv_set)).unwrap();
     assert!(dyn_escape.decode(&d_es)[0].exact_eq(&enum_set));

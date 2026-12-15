@@ -1,6 +1,6 @@
 //! Random values of layout shapes (for property tests on encoded states).
 
-use tlx_layout::{layout, Shape};
+use tlx_layout::{layout, SetWitness, Shape};
 use tlx_value::Value;
 
 use crate::Rng;
@@ -36,7 +36,28 @@ fn gen(s: &Shape, rng: &mut Rng) -> Value {
             _ => Value::Int(rng.range(*lo, *hi)),
         },
         Shape::Atom(u) => u[rng.below(u.len() as u64) as usize].clone(),
-        Shape::Set { elem, max_card } => {
+        Shape::Set { elem, max_card, witness } => {
+            let want_interval = match witness {
+                SetWitness::Interval => true,
+                SetWitness::Dynamic => rng.chance(1, 2),
+                SetWitness::Enumerated => false,
+            };
+            if want_interval {
+                return match &**elem {
+                    Shape::Int { lo, hi } if *max_card > 0 => {
+                        let span = hi.abs_diff(*lo).saturating_add(1).min(*max_card as u64).min(usize::MAX as u64) as usize;
+                        let n = size(span, rng);
+                        if n == 0 {
+                            Value::Interval(1, 0)
+                        } else {
+                            let max_start = hi.saturating_sub((n - 1) as i64);
+                            let start = rng.range(*lo, max_start);
+                            Value::Interval(start, start + (n - 1) as i64)
+                        }
+                    }
+                    _ => Value::Interval(1, 0),
+                };
+            }
             if matches!(**elem, Shape::Never) {
                 return Value::empty_set();
             }
@@ -121,7 +142,7 @@ fn gen(s: &Shape, rng: &mut Rng) -> Value {
 mod tests {
     use super::{random_state, random_value};
     use crate::Rng;
-    use tlx_layout::Shape;
+    use tlx_layout::{SetWitness, Shape};
     use tlx_value::Value;
 
     /// Every sampled value lies inside its shape: this is the contract the
@@ -131,7 +152,9 @@ mod tests {
         let shapes = [
             Shape::Bool,
             Shape::Int { lo: -3, hi: 5 },
-            Shape::Set { elem: Box::new(Shape::Bool), max_card: 3 },
+            Shape::Set { elem: Box::new(Shape::Bool), max_card: 3, witness: SetWitness::Enumerated },
+            Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: SetWitness::Interval },
+            Shape::Set { elem: Box::new(Shape::Int { lo: -1, hi: 3 }), max_card: 5, witness: SetWitness::Dynamic },
             Shape::Seq { elem: Box::new(Shape::Int { lo: 0, hi: 2 }), max_len: 4 },
             Shape::Tuple(vec![Shape::Bool, Shape::Int { lo: 0, hi: 1 }].into()),
         ];

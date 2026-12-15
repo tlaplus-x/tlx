@@ -829,10 +829,10 @@ Next ==
         let mut mvs = vec![Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")];
         mvs.sort();
         let mv_atom = Shape::Atom(mvs.clone().into());
-        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0 };
+        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated };
         let cfg_rec = record_shape(vec![
             (Sym::new("learners"), empty_set),
-            (Sym::new("voters"), Shape::Set { elem: Box::new(mv_atom.clone()), max_card: 3 }),
+            (Sym::new("voters"), Shape::Set { elem: Box::new(mv_atom.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
         ]);
         let cfg_fcn =
             Shape::Fcn { dom: mvs.clone().into(), range: Box::new(cfg_rec), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
@@ -886,7 +886,7 @@ Next ==
         let mixed_atom = atom_shape(vec![Value::str("none"), Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")]);
         let mixed_union = Shape::Int { lo: 0, hi: 0 }.join(&mixed_atom);
         let rec_shape = record_shape(vec![
-            (Sym::new("learners"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0 }),
+            (Sym::new("learners"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated }),
             (
                 Sym::new("votedFor"),
                 Shape::Fcn { dom: mvs.into(), range: Box::new(mixed_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) },
@@ -1035,7 +1035,10 @@ Next == UNCHANGED <<w, flag>>
                             "a = [empty |-> {}, vf |-> [s \\in S |-> 0]]",
                             "\\E s \\in S, t \\in S : a' = [a EXCEPT !.vf[s] = t]",
                             record_shape(vec![
-                                (Sym::new("empty"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0 }),
+                                (
+                                    Sym::new("empty"),
+                                    Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated },
+                                ),
                                 (
                                     Sym::new("vf"),
                                     Shape::Fcn {
@@ -1052,7 +1055,7 @@ Next == UNCHANGED <<w, flag>>
                             "a = <<{}, [s \\in S |-> 0]>>",
                             "\\E s \\in S, t \\in S : a' = <<{}, [a[2] EXCEPT ![s] = t]>>",
                             Shape::Tuple(Arc::from([
-                                Shape::Set { elem: Box::new(Shape::Never), max_card: 0 },
+                                Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated },
                                 Shape::Fcn {
                                     dom: mvs.clone().into(),
                                     range: Box::new(mixed_union.clone()),

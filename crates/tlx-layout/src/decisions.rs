@@ -92,9 +92,11 @@ pub fn summary(s: &Shape) -> String {
         Shape::Bool => "Bool".into(),
         Shape::Int { lo, hi } => format!("Int {lo}..{hi}"),
         Shape::Atom(u) => format!("Atom({})", u.len()),
-        Shape::Set { elem, max_card } => match bitset_universe(elem) {
-            Some(u) => format!("Set bitset({u}) of {}", summary(elem)),
-            None => format!("Set sorted(max {max_card}) of {}", summary(elem)),
+        Shape::Set { elem, max_card, witness } => match bitset_universe(elem) {
+            Some(u) if *witness == crate::SetWitness::Enumerated => format!("Set bitset({u}) of {}", summary(elem)),
+            Some(u) => format!("Set bitset({u}, {witness:?}) of {}", summary(elem)),
+            None if *witness == crate::SetWitness::Enumerated => format!("Set sorted(max {max_card}) of {}", summary(elem)),
+            None => format!("Set sorted(max {max_card}, {witness:?}) of {}", summary(elem)),
         },
         Shape::Seq { elem, max_len } => format!("Seq(max {max_len}) of {}", summary(elem)),
         Shape::Fcn { dom, range, witness, key_variants } => {
@@ -130,7 +132,11 @@ mod tests {
     #[test]
     fn dyn_maps_note_their_reason_on_their_slot() {
         enable();
-        let f = Value::fcn_rcd_from_pairs(vec![(Value::Interval(1, 2), Value::Int(0)), (Value::Interval(1, 3), Value::Int(1))]).unwrap();
+        let f = Value::fcn_rcd_from_pairs(vec![
+            (Value::Interval(1, 2), Value::Int(0)),
+            (Value::set_from(vec![Value::Int(1), Value::Int(3)]).unwrap(), Value::Int(1)),
+        ])
+        .unwrap();
         let g = Value::fcn_rcd_from_pairs(vec![(Value::Interval(2, 3), Value::Int(0))]).unwrap();
         let mut obs = Observer::for_slots(vec![Slot::Def(901), Slot::Def(902)]);
         obs.observe(&[f, Value::Int(3)]);

@@ -377,11 +377,11 @@ pub(crate) fn scalar_arm(arms: &[Shape], ty: Ty) -> Option<(usize, i64, i64)> {
 /// over the key universe (the prefix of the map's encoding).
 pub fn map_domain_shape(key: &Shape) -> Shape {
     let u = key.cardinality().expect("map key universe") as usize;
-    Shape::Set { elem: Box::new(key.clone()), max_card: u }
+    Shape::Set { elem: Box::new(key.clone()), max_card: u, witness: tlx_layout::SetWitness::Enumerated }
 }
 
 /// The shape of `DOMAIN m` for sorted maps with keys of shape `key` and
 /// bounded cardinality `max_card`.
 pub fn sorted_map_domain_shape(key: &Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(key.clone()), max_card }
+    Shape::Set { elem: Box::new(key.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated }
 }

@@ -46,13 +46,30 @@ enum ZeroAryDef<'a> {
     Body { body: hir::Expr, env: LEnv, def: hir::DefId },
 }
 
-fn shape_free_of_lazy(s: &Shape) -> bool {
-    !s.has_dynamic_witness() && !tlx_layout::layout::has_ref(s)
+fn shape_has_interval_set(s: &Shape) -> bool {
+    if matches!(s, Shape::Set { witness, .. } if *witness != tlx_layout::SetWitness::Enumerated) {
+        return true;
+    }
+    let mut found = false;
+    s.for_each_child(|c| found |= shape_has_interval_set(c));
+    found
 }
 
-fn shape_preserves_lazy(src: &Shape, target: &Shape) -> bool {
-    matches!(target, Shape::Ref(_))
-        || (shape_free_of_lazy(src) && (!matches!(target, Shape::Set { .. }) || matches!(src, Shape::Set { .. })))
+fn shape_free_of_lazy(s: &Shape) -> bool {
+    !s.has_dynamic_witness() && !tlx_layout::layout::has_ref(s) && !shape_has_interval_set(s)
+}
+
+fn shape_preserves_lazy(src: &Shape, target: &Shape, mode: expr::SetMode) -> bool {
+    if matches!(target, Shape::Ref(_)) {
+        return true;
+    }
+    if src == target && !select::has_dyn_or_ref(src) {
+        return true;
+    }
+    if let (Shape::Set { elem: se, witness: sw, .. }, Shape::Set { elem: te, witness: tw, .. }) = (src, target) {
+        return (mode.is_extensional() || tw.accepts(*sw)) && shape_preserves_lazy(se, te, expr::SetMode::Exact);
+    }
+    shape_free_of_lazy(src) && !matches!(target, Shape::Set { .. })
 }
 
 fn mentions_def(e: &hir::Expr, def: hir::DefId, ip: &tlx_eval::Interp) -> bool {
@@ -336,12 +353,16 @@ impl Lowerer<'_> {
     fn ir_preserves_lazy(&self, x: &Expr, target: &Shape, mode: expr::SetMode) -> bool {
         match x.ty {
             Ty::Bool | Ty::Int => true,
-            Ty::Enc(xsid) => shape_preserves_lazy(self.typing.shape(xsid), target),
+            Ty::Enc(xsid) => shape_preserves_lazy(self.typing.shape(xsid), target, mode),
             Ty::Val => match &*x.kind {
                 ExprKind::Const(v) => {
                     let is_set = matches!(target, Shape::Set { .. });
                     let cmode = if is_set { mode } else { expr::SetMode::Exact };
-                    const_preserves_lazy(v, cmode) && (!is_set || mode.is_extensional() || matches!(v, Value::Set(_)))
+                    let ok_witness = match target {
+                        Shape::Set { witness, .. } => mode.is_extensional() || witness.accepts_value(v),
+                        _ => true,
+                    };
+                    const_preserves_lazy(v, cmode) && ok_witness
                 }
                 _ => false,
             },
@@ -454,6 +475,44 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Project the static layout shape of a variable/field/application chain
+    /// (returns `None` when the base has no static encoded shape).
+    fn projected_shape(&self, e: &hir::Expr, env: &LEnv, depth: usize, primed: bool, st: &St, at: AtLazy<'_>) -> Option<Shape> {
+        if depth == 0 {
+            return None;
+        }
+        let (p, penv) = self.peel_thunks(e, env)?;
+        match &*p.kind {
+            H::Var(v) => self.readable_var_shape(*v, primed, st).cloned(),
+            H::Builtin { op: B::Prime, args } if !st.init && !primed && args.len() == 1 => {
+                self.projected_shape(&args[0], &penv, depth - 1, true, st, at)
+            }
+            H::Local(l) => match penv.lookup(*l, &self.ip.prog) {
+                Some(LBind::Ir(x)) => self.shape_of(x.ty).cloned(),
+                _ => None,
+            },
+            H::At => match at {
+                AtLazy::Outer => self.at.as_ref().and_then(|x| self.shape_of(x.ty).cloned()),
+                AtLazy::Inner(s) => Some(s.clone()),
+                AtLazy::Free => None,
+            },
+            H::Field { record, field } => match self.projected_shape(record, &penv, depth - 1, primed, st, at)? {
+                Shape::Record(fs) => {
+                    let sym = tlx_value::Sym::new(field);
+                    fs.iter().find(|(n, _)| *n == sym).map(|(_, s)| s.clone())
+                }
+                _ => None,
+            },
+            H::FnApp { func, .. } => match self.projected_shape(func, &penv, depth - 1, primed, st, at)? {
+                Shape::Fcn { range, .. } | Shape::Map { range, .. } => Some(*range),
+                Shape::Seq { elem, .. } => Some(*elem),
+                Shape::Tuple(es) if !es.is_empty() && es.windows(2).all(|w| w[0] == w[1]) => Some(es[0].clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether applying `func` (when it expands through primes, thunks, and
     /// 0-ary definitions to an `[x \in S |-> body]` constructor) produces a
     /// value preserving `shape` in `Exact` mode.
@@ -545,13 +604,17 @@ impl Lowerer<'_> {
         if let Some(v) = self.const_value(e, env) {
             let is_set = matches!(shape, Shape::Set { .. });
             let cmode = if is_set { mode } else { expr::SetMode::Exact };
-            return const_preserves_lazy(&v, cmode) && (!is_set || extensional || matches!(v, Value::Set(_)));
+            let ok_witness = match shape {
+                Shape::Set { witness, .. } => extensional || witness.accepts_value(&v),
+                _ => true,
+            };
+            return const_preserves_lazy(&v, cmode) && ok_witness;
         }
         let Some((p, penv)) = self.peel_thunks(e, env) else {
             return false;
         };
         match &*p.kind {
-            H::Var(v) => return self.readable_var_shape(*v, primed, st).is_some_and(|vs| shape_preserves_lazy(vs, shape)),
+            H::Var(v) => return self.readable_var_shape(*v, primed, st).is_some_and(|vs| shape_preserves_lazy(vs, shape, mode)),
             H::Builtin { op: B::Prime, args } if !st.init && !primed && args.len() == 1 => {
                 return self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, mode, true, st, at, seen);
             }
@@ -563,7 +626,7 @@ impl Lowerer<'_> {
             H::Apply { op: hir::OpRef::Def(d), args } if args.is_empty() => {
                 return match self.resolve_zero_ary_def(*d, &penv, primed, st) {
                     Some(ZeroAryDef::Cached(x)) => self.ir_preserves_lazy(&x, shape, mode),
-                    Some(ZeroAryDef::Materialized(ds)) => shape_preserves_lazy(ds, shape),
+                    Some(ZeroAryDef::Materialized(ds)) => shape_preserves_lazy(ds, shape, mode),
                     Some(ZeroAryDef::Body { body, env: base, def }) => {
                         if seen.iter().any(|s| s.def == def) {
                             return false;
@@ -582,12 +645,17 @@ impl Lowerer<'_> {
                         return self.ir_preserves_lazy(at_ir, shape, mode);
                     }
                 }
-                AtLazy::Inner(s) => return shape_preserves_lazy(s, shape),
+                AtLazy::Inner(s) => return shape_preserves_lazy(s, shape, mode),
                 AtLazy::Free => return false,
             },
             H::Field { .. } | H::FnApp { .. } => {
                 if self.expr_free_of_lazy(&p, &penv, depth, primed, st, at) {
                     return true;
+                }
+                if let Some(proj) = self.projected_shape(&p, &penv, depth, primed, st, at) {
+                    if shape_preserves_lazy(&proj, shape, mode) {
+                        return true;
+                    }
                 }
                 if let H::FnApp { func, .. } = &*p.kind {
                     if self.fn_construct_app_preserves_lazy(func, &penv, shape, depth - 1, primed, st, at, seen) {
@@ -659,16 +727,19 @@ impl Lowerer<'_> {
                     || (matches!(&*bound.set.kind, H::Builtin { op: B::DotDot, .. }) && !self.ip.is_builtin_overridden(B::DotDot))
                     || self.preserves_lazy_into_in(&bound.set, &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
-            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, .. })
-                if extensional && !self.ip.is_builtin_overridden(B::DotDot) && args.len() == 2 && matches!(&**elem, Shape::Int { .. }) =>
+            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, witness, .. })
+                if (extensional || *witness != tlx_layout::SetWitness::Enumerated)
+                    && !self.ip.is_builtin_overridden(B::DotDot)
+                    && args.len() == 2
+                    && matches!(&**elem, Shape::Never | Shape::Int { .. }) =>
             {
                 true
             }
             (H::Builtin { op: B::Times, args }, Shape::Set { elem, .. }) if extensional && !self.ip.is_builtin_overridden(B::Times) => {
                 let [a, b] = args.as_slice() else { return false };
                 matches!(&**elem, Shape::Tuple(parts) if parts.len() == 2
-                    && self.preserves_lazy_into_in(a, &penv, &Shape::Set { elem: Box::new(parts[0].clone()), max_card: usize::MAX }, depth - 1, mode, primed, st, at, seen)
-                    && self.preserves_lazy_into_in(b, &penv, &Shape::Set { elem: Box::new(parts[1].clone()), max_card: usize::MAX }, depth - 1, mode, primed, st, at, seen))
+                    && self.preserves_lazy_into_in(a, &penv, &Shape::Set { elem: Box::new(parts[0].clone()), max_card: usize::MAX, witness: tlx_layout::SetWitness::Enumerated }, depth - 1, mode, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(b, &penv, &Shape::Set { elem: Box::new(parts[1].clone()), max_card: usize::MAX, witness: tlx_layout::SetWitness::Enumerated }, depth - 1, mode, primed, st, at, seen))
             }
             (H::Builtin { op: B::Union, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Union) => {
                 // Lazy `UNION` preserves enumeration multiplicity (e.g.
@@ -683,18 +754,34 @@ impl Lowerer<'_> {
                         }
                         H::SetMap { expr: f, .. } => self.preserves_lazy_into_in(f, &apenv, shape, depth - 1, mode, primed, st, at, seen),
                         _ => {
-                            let outer = Shape::Set { elem: Box::new(shape.clone()), max_card: usize::MAX };
+                            let outer = Shape::Set {
+                                elem: Box::new(shape.clone()),
+                                max_card: usize::MAX,
+                                witness: tlx_layout::SetWitness::Enumerated,
+                            };
                             self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, exact, primed, st, at, seen)
                         }
                     }
                 } else {
-                    let outer = Shape::Set { elem: Box::new(shape.clone()), max_card: usize::MAX };
+                    let inner = match shape {
+                        Shape::Set { elem, max_card, .. } => {
+                            Shape::Set { elem: elem.clone(), max_card: *max_card, witness: tlx_layout::SetWitness::Enumerated }
+                        }
+                        _ => shape.clone(),
+                    };
+                    let outer = Shape::Set { elem: Box::new(inner), max_card: usize::MAX, witness: tlx_layout::SetWitness::Enumerated };
                     self.preserves_lazy_into_in(&args[0], &penv, &outer, depth - 1, exact, primed, st, at, seen)
                 }
             }
-            (H::Builtin { op: op @ (B::Cup | B::Cap | B::SetMinus), args }, Shape::Set { .. })
-                if !self.ip.is_builtin_overridden(*op) && args.len() == 2 =>
+            (H::Builtin { op: op @ (B::Cap | B::SetMinus), args }, Shape::Set { witness, .. })
+                if (extensional || *witness != tlx_layout::SetWitness::Interval)
+                    && !self.ip.is_builtin_overridden(*op)
+                    && args.len() == 2 =>
             {
+                self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, expr::SetMode::SetExt, primed, st, at, seen)
+                    && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, expr::SetMode::SetExt, primed, st, at, seen)
+            }
+            (H::Builtin { op: B::Cup, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Cup) && args.len() == 2 => {
                 self.preserves_lazy_into_in(&args[0], &penv, shape, depth - 1, exact, primed, st, at, seen)
                     && self.preserves_lazy_into_in(&args[1], &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
@@ -747,7 +834,7 @@ impl Lowerer<'_> {
             }
             (H::FnConstruct { bounds, body }, Shape::Map { key, range, .. }) => {
                 let dom_ok = !shape_may_hold_set(key)
-                    || matches!(bounds.as_slice(), [b] if self.preserves_lazy_into_in(&b.set, &penv, &Shape::Set { elem: key.clone(), max_card: usize::MAX }, depth - 1, exact, primed, st, at, seen));
+                    || matches!(bounds.as_slice(), [b] if self.preserves_lazy_into_in(&b.set, &penv, &Shape::Set { elem: key.clone(), max_card: usize::MAX, witness: tlx_layout::SetWitness::Enumerated }, depth - 1, exact, primed, st, at, seen));
                 dom_ok && self.preserves_lazy_into_in(body, &penv, range, depth - 1, exact, primed, st, at, seen)
             }
             (H::Builtin { op: B::ColonGt, args }, Shape::Map { key, range, .. }) if !self.ip.is_builtin_overridden(B::ColonGt) => {
@@ -766,7 +853,7 @@ impl Lowerer<'_> {
                     || self.preserves_lazy_into_in(
                         &args[0],
                         &penv,
-                        &Shape::Set { elem: key.clone(), max_card: usize::MAX },
+                        &Shape::Set { elem: key.clone(), max_card: usize::MAX, witness: tlx_layout::SetWitness::Enumerated },
                         depth - 1,
                         expr::SetMode::SetExt,
                         primed,

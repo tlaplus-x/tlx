@@ -6,7 +6,7 @@
 
 use crate::dynval;
 use crate::layout::{FieldLoc, SlotLayout};
-use crate::shape::FcnWitness;
+use crate::shape::{FcnWitness, SetWitness};
 
 use super::{Kind, LayoutNode, MapLayout};
 
@@ -42,7 +42,7 @@ impl LayoutNode {
             Kind::Atom(u) => (words[0] < u.len() as u64).then_some(()).ok_or_else(|| "Atom encoding out of range".into()),
             Kind::Dyn => dynval::try_lookup(words[0]).map(|_| ()).ok_or_else(|| "invalid Dyn handle".into()),
             Kind::Ref(store) => store.is_valid(words[0]).then_some(()).ok_or_else(|| "invalid value store handle".into()),
-            Kind::Set { elem, max_card, bitset, .. } => self.validate_set::<STRICT>(elem, *max_card, *bitset, words),
+            Kind::Set { elem, max_card, bitset, witness, .. } => self.validate_set::<STRICT>(elem, *max_card, *bitset, *witness, words),
             Kind::Seq { elem, max_len, slot, .. } => validate_seq::<STRICT>(elem, *max_len, *slot, words),
             Kind::Fcn { dom, range, slot, witness, key_variants } => {
                 validate_fcn::<STRICT>(dom.len(), range, *slot, *witness, key_variants, words)
@@ -79,16 +79,27 @@ impl LayoutNode {
         elem: &LayoutNode,
         max_card: usize,
         bitset: Option<u64>,
+        witness: SetWitness,
         words: &[u64],
     ) -> Result<(), String> {
+        let payload_words = self.words - witness.extra_words();
+        let effective_witness = match witness {
+            SetWitness::Dynamic => SetWitness::from_dynamic_tag(words[payload_words]).ok_or("invalid set witness")?,
+            fixed => fixed,
+        };
+        let is_interval = effective_witness == SetWitness::Interval;
         if let Some(n) = bitset {
             let rem = (n % 64) as u32;
-            if rem != 0 && (words[self.words - 1] >> rem) != 0 {
+            if rem != 0 && payload_words > 0 && (words[payload_words - 1] >> rem) != 0 {
                 return Err("non-zero padding bits in bitset".into());
             }
-            let ones: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+            let payload = &words[..payload_words];
+            let ones: usize = payload.iter().map(|w| w.count_ones() as usize).sum();
             if ones > max_card {
                 return Err("set cardinality exceeds max_card".into());
+            }
+            if is_interval && ones > 0 && !is_contiguous_bitset(payload, ones) {
+                return Err("non-contiguous interval bitset".into());
             }
             return Ok(());
         }
@@ -99,11 +110,24 @@ impl LayoutNode {
         for i in 0..n {
             elem.validate_words_impl::<STRICT>(&words[1 + i * elem.words..])?;
         }
-        if STRICT && words[1 + n * elem.words..].iter().any(|&w| w != 0) {
+        if is_interval && n > 1 && (elem.words != 1 || (1..n).any(|i| words[1 + i] != words[1 + i - 1].wrapping_add(1))) {
+            return Err("non-contiguous interval sorted set".into());
+        }
+        if STRICT && words[1 + n * elem.words..payload_words].iter().any(|&w| w != 0) {
             return Err("non-zero inactive set tail words".into());
         }
         Ok(())
     }
+}
+
+fn is_contiguous_bitset(payload: &[u64], ones: usize) -> bool {
+    let Some(first) = payload.iter().position(|&w| w != 0) else {
+        return true;
+    };
+    let last = payload.iter().rposition(|&w| w != 0).unwrap();
+    let lo_bit = first * 64 + payload[first].trailing_zeros() as usize;
+    let hi_bit = last * 64 + (63 - payload[last].leading_zeros() as usize);
+    hi_bit - lo_bit + 1 == ones
 }
 
 #[inline]

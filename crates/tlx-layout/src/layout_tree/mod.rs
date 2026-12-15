@@ -26,7 +26,7 @@ use crate::layout::{
 };
 use crate::shape::{
     binom, fcn_dom_exact_eq, fcn_dom_matches_exact, fcn_dom_matches_record, fcn_dom_matches_tuple, fcn_key_at, fit_repr, force,
-    match_fcn_keys_exact, set_elems, set_len, FcnWitness, Shape, MAX_BITSET_UNIVERSE,
+    is_contiguous_int_set, match_fcn_keys_exact, set_elems, set_len, FcnWitness, SetWitness, Shape, MAX_BITSET_UNIVERSE,
 };
 use tlx_value::{FcnDom, Sym, Value};
 
@@ -76,6 +76,7 @@ enum Kind {
         max_card: usize,
         /// Element universe size if encoded as a bitset.
         bitset: Option<u64>,
+        witness: SetWitness,
         rank: SetRank,
     },
     Fcn {
@@ -126,9 +127,10 @@ impl PartialEq for Kind {
             (Kind::Never, Kind::Never) | (Kind::Bool, Kind::Bool) | (Kind::Dyn, Kind::Dyn) => true,
             (Kind::Int { lo: l1, hi: h1 }, Kind::Int { lo: l2, hi: h2 }) => l1 == l2 && h1 == h2,
             (Kind::Atom(a), Kind::Atom(b)) => a == b,
-            (Kind::Set { elem: e1, max_card: m1, bitset: b1, rank: r1 }, Kind::Set { elem: e2, max_card: m2, bitset: b2, rank: r2 }) => {
-                m1 == m2 && b1 == b2 && r1 == r2 && e1 == e2
-            }
+            (
+                Kind::Set { elem: e1, max_card: m1, bitset: b1, witness: w1, rank: r1 },
+                Kind::Set { elem: e2, max_card: m2, bitset: b2, witness: w2, rank: r2 },
+            ) => m1 == m2 && b1 == b2 && w1 == w2 && r1 == r2 && e1 == e2,
             (
                 Kind::Fcn { dom: d1, range: r1, witness: w1, key_variants: kv1, .. },
                 Kind::Fcn { dom: d2, range: r2, witness: w2, key_variants: kv2, .. },
@@ -161,6 +163,20 @@ enum SetRank {
     /// By size, then by the combinatorial number system:
     /// `by_size[k]` = number of subsets with fewer than `k` elements.
     Comb { n: u64, by_size: Box<[u64]> },
+    /// Contiguous integer intervals over `lo .. lo + n`, of length `0..=max_len`,
+    /// ordered by length then start (`0` = empty `1..0`), monotone in TLC order.
+    Interval { lo: i64, n: u64, max_len: u64 },
+}
+
+#[inline]
+fn interval_rank_base(n: u64, k: u64) -> u64 {
+    if k == 0 {
+        0
+    } else {
+        let k1 = (k - 1) as u128;
+        let span = 2u128 * (n as u128) - (k as u128) + 2;
+        (1u128 + k1 * span / 2) as u64
+    }
 }
 
 impl LayoutNode {
@@ -185,16 +201,26 @@ impl LayoutNode {
             Shape::Atom(u) => (1, Kind::Atom(u.clone())),
             Shape::Dyn => (1, Kind::Dyn),
             Shape::Ref(store) => (1, Kind::Ref(store.clone())),
-            Shape::Set { elem, max_card } => {
+            Shape::Set { elem, max_card, witness } => {
                 let elem = Box::new(LayoutNode::new_impl::<WITH_ORDER>(elem));
                 let bitset = elem.card.filter(|&n| n <= MAX_BITSET_UNIVERSE);
-                let words = match bitset {
+                let payload_words = match bitset {
                     Some(n) => n.div_ceil(64) as usize,
                     None => 1usize.saturating_add(max_card.saturating_mul(elem.words)),
                 };
-                let rank = match (card, elem.card) {
-                    (Some(_), Some(n)) if *max_card as u64 >= n => SetRank::Mask,
-                    (Some(_), Some(n)) => SetRank::Comb {
+                let words = payload_words.saturating_add(witness.extra_words());
+                let rank = match (witness, card, elem.card) {
+                    (SetWitness::Dynamic, _, _) => SetRank::None,
+                    (SetWitness::Interval, Some(_), _) => match &elem.kind {
+                        Kind::Never => SetRank::Interval { lo: 1, n: 0, max_len: 0 },
+                        Kind::Int { lo, .. } => {
+                            let n = elem.card.unwrap();
+                            SetRank::Interval { lo: *lo, n, max_len: (*max_card as u64).min(n) }
+                        }
+                        _ => SetRank::None,
+                    },
+                    (SetWitness::Enumerated, Some(_), Some(n)) if *max_card as u64 >= n => SetRank::Mask,
+                    (SetWitness::Enumerated, Some(_), Some(n)) => SetRank::Comb {
                         n,
                         by_size: (0..=*max_card as u64)
                             .scan(0u64, |acc, k| {
@@ -206,7 +232,7 @@ impl LayoutNode {
                     },
                     _ => SetRank::None,
                 };
-                (words, Kind::Set { elem, max_card: *max_card, bitset, rank })
+                (words, Kind::Set { elem, max_card: *max_card, bitset, witness: *witness, rank })
             }
             Shape::Fcn { dom, range: range_shape, witness, key_variants } => {
                 let slot = SlotLayout::of_fixed(range_shape, dom.len());
@@ -407,8 +433,8 @@ impl LayoutNode {
                     arm.canonicalize_words_impl::<CANON_DYN>(&mut words[1..]);
                 }
             }
-            Kind::Set { elem, bitset: None, .. } => {
-                if elem.has_dynamic_witness {
+            Kind::Set { elem, bitset, witness, .. } => {
+                if bitset.is_none() && elem.has_dynamic_witness {
                     let len = words[0] as usize;
                     let ew = elem.words;
                     for i in 0..len {
@@ -421,6 +447,9 @@ impl LayoutNode {
                         let snap = slice.to_vec();
                         crate::layout::sort_word_chunks(&snap, ew, slice);
                     }
+                }
+                if *witness == SetWitness::Dynamic {
+                    words[self.words - 1] = SetWitness::TAG_ENUMERATED;
                 }
             }
             Kind::Dyn => {
@@ -519,6 +548,7 @@ impl LayoutNode {
             return match (&self.kind, v) {
                 (Kind::Record { fields, .. }, Value::Record(vs)) => fields.is_empty() && vs.is_empty(),
                 (Kind::Tuple { elems, .. }, Value::Tuple(vs)) => elems.is_empty() && vs.is_empty(),
+                (Kind::Set { .. }, Value::Set(_) | Value::Interval(..)) => set_len(v) == Some(0),
                 _ => false,
             };
         }
@@ -609,11 +639,14 @@ impl LayoutNode {
                 Ok(i) => out[0] = i as u64,
                 Err(_) => return Err(Miss::new(v)),
             },
-            (Kind::Set { elem, max_card, bitset, .. }, Value::Set(_) | Value::Interval(..)) => {
-                if !SEMANTIC && matches!(v, Value::Interval(..)) {
+            (Kind::Set { elem, max_card, bitset, witness, .. }, Value::Set(_) | Value::Interval(..)) => {
+                if !SEMANTIC && !witness.accepts_value(v) {
                     return Err(Miss::new(v));
                 }
                 if set_len(v).unwrap() > *max_card as u64 {
+                    return Err(Miss::new(v));
+                }
+                if *witness == SetWitness::Interval && !is_contiguous_int_set(v) {
                     return Err(Miss::new(v));
                 }
                 let es = set_elems(v).unwrap();
@@ -630,13 +663,17 @@ impl LayoutNode {
                         if let Some(e) = es.first() {
                             return Err(Miss::new(e).under("{}"));
                         }
-                        return Ok(());
+                    } else {
+                        let mut buf = vec![0u64; es.len() * ew];
+                        for (i, e) in es.iter().enumerate() {
+                            elem.enc_impl::<SEMANTIC, DIGEST_REF>(e, &mut buf[i * ew..]).map_err(|m| m.under("{}"))?;
+                        }
+                        crate::layout::sort_word_chunks(&buf, ew, &mut out[1..]);
                     }
-                    let mut buf = vec![0u64; es.len() * ew];
-                    for (i, e) in es.iter().enumerate() {
-                        elem.enc_impl::<SEMANTIC, DIGEST_REF>(e, &mut buf[i * ew..]).map_err(|m| m.under("{}"))?;
-                    }
-                    crate::layout::sort_word_chunks(&buf, ew, &mut out[1..]);
+                }
+                if *witness == SetWitness::Dynamic {
+                    out[self.words - 1] =
+                        if !SEMANTIC && matches!(v, Value::Interval(..)) { SetWitness::TAG_INTERVAL } else { SetWitness::TAG_ENUMERATED };
                 }
             }
             (Kind::Fcn { dom, range, slot, witness, key_variants }, Value::Fcn(ps, d)) => {
@@ -844,7 +881,7 @@ impl LayoutNode {
                 Kind::Bool => Value::Bool(words[0] != 0),
                 Kind::Int { lo, .. } => Value::Int(lo.wrapping_add(words[0] as i64)),
                 Kind::Atom(u) => u[words[0] as usize].clone(),
-                Kind::Set { elem, bitset, .. } => {
+                Kind::Set { elem, bitset, witness, .. } => {
                     let mut es: Vec<Value> = Vec::new();
                     if let Some(n) = bitset {
                         for (wi, &w) in words[..n.div_ceil(64) as usize].iter().enumerate() {
@@ -860,7 +897,7 @@ impl LayoutNode {
                         let len = words[0] as usize;
                         es.extend((0..len).map(|i| elem.decode_unchecked_impl::<CACHE_UNIVERSE>(&words[1 + i * ew..])));
                     }
-                    sorted_set(es)
+                    witness.decode_set(es, || words[self.words - 1])
                 }
                 Kind::Fcn { dom, range, slot, witness, key_variants } => {
                     let payload_words = slot.array_words(dom.len());
@@ -966,16 +1003,39 @@ impl LayoutNode {
             (Kind::Bool, Value::Bool(b)) => *b as u64,
             (Kind::Int { lo, hi }, Value::Int(n)) if lo <= n && n <= hi => n.wrapping_sub(*lo) as u64,
             (Kind::Atom(u), Value::Str(_) | Value::ModelValue(_)) => u.binary_search(v).map_err(|_| Miss::new(v))? as u64,
-            (Kind::Set { elem, max_card, rank, .. }, Value::Set(_) | Value::Interval(..)) => {
-                if !SEMANTIC && matches!(v, Value::Interval(..)) {
+            (Kind::Set { elem, max_card, witness, rank, .. }, Value::Set(_) | Value::Interval(..)) => {
+                if !SEMANTIC && !witness.accepts_value(v) {
                     return Err(Miss::new(v));
                 }
-                if set_len(v).unwrap() > *max_card as u64 {
+                let len = set_len(v).unwrap();
+                if len > *max_card as u64 {
                     return Err(Miss::new(v));
                 }
-                let es = set_elems(v).unwrap();
                 match rank {
+                    SetRank::Interval { lo, n, max_len } => {
+                        if !is_contiguous_int_set(v) || len > *max_len {
+                            return Err(Miss::new(v));
+                        }
+                        if len == 0 {
+                            0
+                        } else {
+                            let a = match v {
+                                Value::Interval(a, _) => *a,
+                                Value::Set(es) => match es[0] {
+                                    Value::Int(a) => a,
+                                    _ => unreachable!("checked by is_contiguous_int_set"),
+                                },
+                                _ => unreachable!(),
+                            };
+                            let start = (a as i128) - (*lo as i128);
+                            if start < 0 || start + (len as i128) > (*n as i128) {
+                                return Err(Miss::new(v));
+                            }
+                            interval_rank_base(*n, len) + start as u64
+                        }
+                    }
                     SetRank::Mask => {
+                        let es = set_elems(v).unwrap();
                         let mut r = 0u64;
                         for e in es.iter() {
                             r |= 1u64 << elem.rank_finite_impl::<SEMANTIC>(e).map_err(|m| m.under("{}"))?;
@@ -983,6 +1043,7 @@ impl LayoutNode {
                         r
                     }
                     SetRank::Comb { by_size, .. } => {
+                        let es = set_elems(v).unwrap();
                         let mut ranks = Vec::with_capacity(es.len());
                         for e in es.iter() {
                             ranks.push(elem.rank_finite_impl::<SEMANTIC>(e).map_err(|m| m.under("{}"))?);
@@ -1082,6 +1143,24 @@ impl LayoutNode {
             Kind::Int { lo, .. } => Value::Int(lo.wrapping_add(r as i64)),
             Kind::Atom(u) => u[r as usize].clone(),
             Kind::Set { elem, rank, .. } => {
+                if let SetRank::Interval { lo, n, max_len } = rank {
+                    if r == 0 {
+                        return Value::Interval(1, 0);
+                    }
+                    let (mut k_lo, mut k_hi) = (1u64, *max_len);
+                    while k_lo < k_hi {
+                        let mid = k_lo + (k_hi - k_lo).div_ceil(2);
+                        if interval_rank_base(*n, mid) <= r {
+                            k_lo = mid;
+                        } else {
+                            k_hi = mid - 1;
+                        }
+                    }
+                    let start = r - interval_rank_base(*n, k_lo);
+                    let a = lo.wrapping_add(start as i64);
+                    let b = a.wrapping_add((k_lo - 1) as i64);
+                    return Value::Interval(a, b);
+                }
                 let mut ranks = Vec::new();
                 match rank {
                     SetRank::Mask => {
@@ -1111,6 +1190,7 @@ impl LayoutNode {
                             ranks.push(lo);
                         }
                     }
+                    SetRank::Interval { .. } => unreachable!(),
                     SetRank::None => unreachable!("unrank: set shape without finite universe"),
                 }
                 sorted_set(ranks.into_iter().map(|e| elem.unrank_finite(e)).collect())
@@ -1208,8 +1288,8 @@ fn arm_for(arms: &[LayoutNode], v: &Value) -> Option<usize> {
         (Kind::Bool, Value::Bool(_))
         | (Kind::Int { .. }, Value::Int(_))
         | (Kind::Atom(_), Value::Str(_) | Value::ModelValue(_))
-        | (Kind::Set { .. }, Value::Set(_))
         | (Kind::Seq { .. }, Value::Tuple(_)) => true,
+        (Kind::Set { witness, .. }, Value::Set(_) | Value::Interval(..)) => witness.accepts_value(v),
         (Kind::Tuple { elems: ss, .. }, Value::Tuple(vs)) => ss.len() == vs.len(),
         (Kind::Record { fields: fs, .. }, Value::Record(vs)) => fs.len() == vs.len() && fs.iter().zip(vs.iter()).all(|(f, x)| f.0 == x.0),
         (Kind::Fcn { dom, witness, key_variants, .. }, Value::Fcn(ps, d)) => {

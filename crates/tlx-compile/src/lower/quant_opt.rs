@@ -720,7 +720,7 @@ impl Lowerer<'_> {
             let (key, _, max_card, _, _) = self.sorted_map_info(m.ty)?;
             return Some((key, max_card));
         }
-        let Shape::Set { elem, max_card } = self.shape_of(s.ty)? else { return None };
+        let Shape::Set { elem, max_card, .. } = self.shape_of(s.ty)? else { return None };
         let cap = bitset_universe(elem).and_then(|u| usize::try_from(u).ok()).map_or(*max_card, |u| (*max_card).min(u));
         Some(((**elem).clone(), cap))
     }

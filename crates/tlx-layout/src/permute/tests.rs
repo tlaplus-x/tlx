@@ -116,9 +116,9 @@ fn unions_sets_and_sequences() {
     let a = atoms(&["a", "b", "c"]);
     let u = Shape::Union(vec![a.clone(), Shape::Record(vec![(Sym::new("n"), a.clone())].into())].into());
     check_all(&Shape::Seq { elem: Box::new(u.clone()), max_len: 2 }, &swap("a", "b"));
-    check_all(&Shape::Set { elem: Box::new(a.clone()), max_card: 3 }, &swap("b", "c"));
+    check_all(&Shape::Set { elem: Box::new(a.clone()), max_card: 3, witness: crate::SetWitness::Enumerated }, &swap("b", "c"));
     let pairs = Shape::Tuple(vec![a.clone(), Shape::Bool].into());
-    check_all(&Shape::Set { elem: Box::new(pairs), max_card: 2 }, &swap("a", "c"));
+    check_all(&Shape::Set { elem: Box::new(pairs), max_card: 2, witness: crate::SetWitness::Enumerated }, &swap("a", "c"));
 }
 
 #[test]
@@ -202,10 +202,10 @@ fn factor_plans_cover_compound_shapes_and_rank_maps() {
     let mixed = atoms(&["p1", "p2", "p3", "q1", "q2", "fixed"]);
     check_factor_all(&a1, &fg, &img);
     check_factor_all(&mixed, &fg, &img);
-    check_factor_all(&Shape::Set { elem: Box::new(a1.clone()), max_card: 3 }, &fg, &img);
-    check_factor_all(&Shape::Set { elem: Box::new(mixed.clone()), max_card: 3 }, &fg, &img);
+    check_factor_all(&Shape::Set { elem: Box::new(a1.clone()), max_card: 3, witness: crate::SetWitness::Enumerated }, &fg, &img);
+    check_factor_all(&Shape::Set { elem: Box::new(mixed.clone()), max_card: 3, witness: crate::SetWitness::Enumerated }, &fg, &img);
     let pair = Shape::Tuple(vec![a1.clone(), Shape::Bool].into());
-    check_factor_all(&Shape::Set { elem: Box::new(pair.clone()), max_card: 2 }, &fg, &img);
+    check_factor_all(&Shape::Set { elem: Box::new(pair.clone()), max_card: 2, witness: crate::SetWitness::Enumerated }, &fg, &img);
     check_factor_all(&Shape::Seq { elem: Box::new(a1.clone()), max_len: 2 }, &fg, &img);
     let mut rec_fields = vec![(Sym::new("a"), a1.clone()), (Sym::new("b"), a2.clone())];
     rec_fields.sort_by_key(|f| f.0);
@@ -244,7 +244,7 @@ fn factor_plans_cover_compound_shapes_and_rank_maps() {
     let u = Shape::Union(vec![a1.clone(), Shape::Record(vec![(Sym::new("n"), a2.clone())].into())].into());
     check_factor_all(&u, &fg, &img);
     // Set with Comb rank (max_card < universe) inside a bitset.
-    let sub_set = Shape::Set { elem: Box::new(a1.clone()), max_card: 2 };
+    let sub_set = Shape::Set { elem: Box::new(a1.clone()), max_card: 2, witness: crate::SetWitness::Enumerated };
     let rp = RankPlan::compile(&sub_set, &fg).unwrap();
     for r in 0..sub_set.cardinality().unwrap() {
         let v = unrank(&sub_set, r);
@@ -578,12 +578,12 @@ fn word_perm_matches_perm_plan_and_value_permute_across_all_shapes() {
         Shape::Fcn { dom: a3.clone().into(), range: Box::new(s_a3.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
     let s_nested = Shape::Fcn {
         dom: vec![b4[0].clone(), b4[1].clone(), b4[2].clone(), b4[3].clone()].into(),
-        range: Box::new(Shape::Set { elem: Box::new(s_a3.clone()), max_card: 3 }),
+        range: Box::new(Shape::Set { elem: Box::new(s_a3.clone()), max_card: 3, witness: crate::SetWitness::Enumerated }),
         witness: FcnWitness::Enumerated,
         key_variants: Arc::from([]),
     };
-    let s_bs4 = Shape::Set { elem: Box::new(s_b4.clone()), max_card: 4 };
-    let s_bs12 = Shape::Set { elem: Box::new(Shape::Atom(wide_bs_u.clone().into())), max_card: 12 };
+    let s_bs4 = Shape::Set { elem: Box::new(s_b4.clone()), max_card: 4, witness: crate::SetWitness::Enumerated };
+    let s_bs12 = Shape::Set { elem: Box::new(Shape::Atom(wide_bs_u.clone().into())), max_card: 12, witness: crate::SetWitness::Enumerated };
     let s_big = Shape::Atom(big_u.clone().into());
 
     // 1. Standalone 1-word plans: Atom(3), 4-bit bitset, 12-bit (>8) bitset, wide Atom(300), nested sub-word Fcn.

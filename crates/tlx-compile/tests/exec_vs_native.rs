@@ -99,7 +99,10 @@ Next == r' = CHOOSE c \in {r} \cup {[generation |-> 1, members |-> {2, 3}]}: TRU
     for hi in [1, 10000] {
         let elem = Shape::Record(Arc::from(vec![
             (tlx_value::intern::Sym::new("generation"), Shape::Int { lo: 0, hi }),
-            (tlx_value::intern::Sym::new("members"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 }),
+            (
+                tlx_value::intern::Sym::new("members"),
+                Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
+            ),
         ]));
         let h = Harness::with_shapes(&src, CFG, vec![elem]);
         let rep = h.run_reachable(20);
@@ -268,7 +271,11 @@ Inv2 == msg.type = "ack" => msg.dst > 3
 };
 
 fn recode_shapes() -> Vec<Shape> {
-    vec![atoms(&["a", "b"]), atoms(&["a", "b", "c"]), Shape::Set { elem: Box::new(atoms(&["a", "b", "c"])), max_card: 3 }]
+    vec![
+        atoms(&["a", "b"]),
+        atoms(&["a", "b", "c"]),
+        Shape::Set { elem: Box::new(atoms(&["a", "b", "c"])), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+    ]
 }
 
 const RECODE: Case = Case {
@@ -492,9 +499,9 @@ fn bound_set_shapes() -> Vec<Shape> {
     let mut arms = vec![rec(vec![("type", atoms(&["p", "v"]))]), rec(vec![("type", atoms(&["p", "v"])), ("v", int(0, 3))])];
     arms.sort_by_cached_key(|a| a.kind_key());
     vec![
-        Shape::Set { elem: Box::new(int(0, 7)), max_card: 8 },
-        Shape::Set { elem: Box::new(int(1, 3)), max_card: 3 },
-        Shape::Set { elem: Box::new(Shape::Union(Arc::from(arms))), max_card: 10 },
+        Shape::Set { elem: Box::new(int(0, 7)), max_card: 8, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(int(1, 3)), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(Shape::Union(Arc::from(arms))), max_card: 10, witness: tlx_layout::SetWitness::Enumerated },
     ]
 }
 
@@ -1198,7 +1205,10 @@ Next == Pick \/ Drop
     );
     let mut fields = vec![
         (tlx_value::Sym::new("id"), Shape::Int { lo: 0, hi: 5000 }),
-        (tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }),
+        (
+            tlx_value::Sym::new("s"),
+            Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+        ),
     ];
     fields.sort_by_key(|f| f.0);
     let map_shape = Shape::Map {
@@ -1273,8 +1283,13 @@ Fill == m' = (K({{2}}) :> 1) @@ (K({{1, 2}}) :> 2) @@ (K({{1}}) :> 3) /\ UNCHANG
 "#
             ),
         );
-        let key =
-            Shape::Record(vec![(tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 })].into());
+        let key = Shape::Record(
+            vec![(
+                tlx_value::Sym::new("s"),
+                Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+            )]
+            .into(),
+        );
         assert!(tlx_layout::layout::bitset_universe(&key).is_some());
         let map_shape = Shape::Map {
             key: Box::new(key.clone()),
@@ -1282,7 +1297,7 @@ Fill == m' = (K({{2}}) :> 1) @@ (K({{1, 2}}) :> 2) @@ (K({{1}}) :> 3) /\ UNCHANG
             max_card: 4,
             witness: tlx_layout::FcnWitness::Enumerated,
         };
-        let set_shape = Shape::Set { elem: Box::new(key.clone()), max_card: 4 };
+        let set_shape = Shape::Set { elem: Box::new(key.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
         let h = Harness::with_shapes(&src, CFG, vec![map_shape, set_shape, key]);
         assert!(h.not_native().is_empty(), "{name}: {:?}", h.not_native());
         assert!(h.node_kinds().contains("SortedMapKeys"), "{name}");

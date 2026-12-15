@@ -182,7 +182,7 @@ impl Gen<'_, '_, '_> {
             }
             ExprKind::MapSet { bind, set, elem, cond } => {
                 let Ty::Enc(sid) = e.ty else { return no("boxed set") };
-                let Shape::Set { elem: es, max_card } = self.cx.ty.shape(sid).clone() else { return no("map into a non-set") };
+                let Shape::Set { elem: es, max_card, .. } = self.cx.ty.shape(sid).clone() else { return no("map into a non-set") };
                 let n = self.words_of(sid);
                 let buf = self.buf(n);
                 let bp = self.addr(buf);

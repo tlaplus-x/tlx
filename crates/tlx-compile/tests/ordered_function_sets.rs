@@ -70,16 +70,26 @@ fn harness() -> Harness {
                     .into(),
                 ),
             ),
-            (tlx_value::Sym::new("empty"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0 }),
-            (tlx_value::Sym::new("slot"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }),
+            (
+                tlx_value::Sym::new("empty"),
+                Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated },
+            ),
+            (
+                tlx_value::Sym::new("slot"),
+                Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+            ),
         ]
         .into(),
     );
-    let tags = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let tags = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     Harness::with_shapes(
         &module("OrderedFunctionSet", SRC),
         CFG,
-        vec![Shape::Set { elem: Box::new(elem), max_card: 2 }, Shape::Int { lo: 0, hi: 2 }, tags],
+        vec![
+            Shape::Set { elem: Box::new(elem), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+            Shape::Int { lo: 0, hi: 2 },
+            tags,
+        ],
     )
 }
 

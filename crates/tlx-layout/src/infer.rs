@@ -20,7 +20,9 @@ pub use crate::cap::{cap_layout_words, cap_layout_words_with, cap_shape_words, M
 
 use tlx_value::{Sym, Value};
 
-use crate::shape::{fcn_dom_matches_record, fcn_dom_matches_tuple, set_shape, Shape};
+use crate::shape::{
+    fcn_dom_matches_record, fcn_dom_matches_tuple, interval_cardinality, set_shape, set_shape_with_witness, SetWitness, Shape,
+};
 
 /// Static information that widens observed shapes.
 #[derive(Clone, Debug, Default)]
@@ -152,7 +154,7 @@ fn cap_strings(s: &Shape, hints: &Hints) -> Option<Shape> {
             Shape::Dyn
         }),
         Shape::Never | Shape::Bool | Shape::Int { .. } | Shape::Dyn | Shape::Ref(_) => None,
-        Shape::Set { elem, max_card } => Some(set_shape(cap(elem)?, *max_card)),
+        Shape::Set { elem, max_card, witness } => Some(set_shape_with_witness(cap(elem)?, *max_card, *witness)),
         Shape::Seq { elem, max_len } => Some(Shape::Seq { elem: Box::new(cap(elem)?), max_len: *max_len }),
         Shape::Fcn { dom, range, witness, key_variants } => {
             Some(Shape::Fcn { dom: dom.clone(), range: Box::new(cap(range)?), witness: *witness, key_variants: key_variants.clone() })
@@ -254,7 +256,9 @@ fn escalate(old: &Shape, new: &Shape, hints: &Hints, prior: u32, value: bool) ->
         }
         (Shape::Atom(u0), Shape::Atom(u)) if open_ended(u0, u, hints, prior) => open_dyn(),
         (Shape::Never, Shape::Atom(u)) if open_ended(&[], u, hints, prior) => open_dyn(),
-        (Shape::Set { elem: e1, .. }, Shape::Set { elem: e2, max_card }) => set_shape(escalate(e1, e2, hints, prior, false), *max_card),
+        (Shape::Set { elem: e1, .. }, Shape::Set { elem: e2, max_card, witness }) => {
+            set_shape_with_witness(escalate(e1, e2, hints, prior, false), *max_card, *witness)
+        }
         (Shape::Seq { elem: e1, .. }, Shape::Seq { elem: e2, max_len }) => {
             Shape::Seq { elem: Box::new(escalate(e1, e2, hints, prior, true)), max_len: *max_len }
         }
@@ -379,7 +383,7 @@ fn grow_len(n: usize) -> usize {
 /// restarts the search once or twice. Unless the set is part of a set
 /// element (`in_elem`: there `max_card` sizes the enclosing set's universe
 /// and the ranks of its elements), it admits every subset.
-fn set_headroom(elem: Shape, max_card: usize, in_elem: bool) -> Shape {
+fn set_headroom(elem: Shape, max_card: usize, witness: SetWitness, in_elem: bool) -> Shape {
     let mut m = grow_len(max_card);
     if let Some(n) = elem.cardinality() {
         let n_usize = usize::try_from(n).unwrap_or(usize::MAX);
@@ -387,15 +391,14 @@ fn set_headroom(elem: Shape, max_card: usize, in_elem: bool) -> Shape {
         if crate::layout::bitset_universe(&elem).is_some() {
             if !in_elem {
                 m = n_usize.max(max_card);
-            } else if n <= 62 {
-                // When the full powerset (2^n) fits in the same 64-bit bitset
-                // word count as the capped subset universe (within
-                // MAX_BITSET_UNIVERSE), widening max_card to n costs zero extra
-                // words and enables direct bitmask ranking (`word_ranked_set`)
-                // for nested bitsets.
-                let full_card = 1u64 << n;
-                if full_card <= crate::shape::MAX_BITSET_UNIVERSE {
-                    let cur_card = set_shape(elem.clone(), m).cardinality().unwrap_or(u64::MAX);
+            } else {
+                let full_card = match witness {
+                    SetWitness::Enumerated if n <= 62 => Some(1u64 << n),
+                    SetWitness::Interval => interval_cardinality(n, n_usize),
+                    _ => None,
+                };
+                if let Some(full_card) = full_card.filter(|&c| c <= crate::shape::MAX_BITSET_UNIVERSE) {
+                    let cur_card = set_shape_with_witness(elem.clone(), m, witness).cardinality().unwrap_or(u64::MAX);
                     if full_card.div_ceil(64) <= cur_card.div_ceil(64) && full_card <= cur_card.saturating_mul(2) {
                         m = n_usize.max(max_card);
                     }
@@ -403,7 +406,7 @@ fn set_headroom(elem: Shape, max_card: usize, in_elem: bool) -> Shape {
             }
         }
     }
-    set_shape(elem, m)
+    set_shape_with_witness(elem, m, witness)
 }
 
 /// The hint atoms that extend an observed atom universe: the strings when the
@@ -489,7 +492,7 @@ fn headroom_at(s: &Shape, hints: &Hints, in_elem: bool) -> Shape {
             Shape::Int { lo, hi }
         }
         Shape::Atom(u) => Shape::Atom(extend_atoms(u, hints)),
-        Shape::Set { elem, max_card } => set_headroom(headroom_at(elem, hints, true), *max_card, in_elem),
+        Shape::Set { elem, max_card, witness } => set_headroom(headroom_at(elem, hints, true), *max_card, *witness, in_elem),
         Shape::Fcn { dom, range, witness, key_variants } => {
             Shape::Fcn { dom: dom.clone(), range: Box::new(headroom(range, hints)), witness: *witness, key_variants: key_variants.clone() }
         }
@@ -541,7 +544,7 @@ fn grow_at(old: &Shape, new: &Shape, obs: Option<&Shape>, hints: &Hints, in_elem
     }
     match (old, new) {
         (Shape::Int { .. }, Shape::Int { .. }) | (Shape::Atom(_), Shape::Atom(_)) => headroom(new, hints),
-        (Shape::Set { elem: e1, max_card: m1 }, Shape::Set { elem: e2, max_card: m2 }) => {
+        (Shape::Set { elem: e1, max_card: m1, .. }, Shape::Set { elem: e2, max_card: m2, witness }) => {
             let oset = obs_part(obs, |o| matches!(o, Shape::Set { .. }).then_some(o));
             let elem = grow_at(e1, e2, obs_part(oset, |o| if let Shape::Set { elem, .. } = o { Some(&**elem) } else { None }), hints, true);
             let was_full = crate::layout::bitset_universe(e1).is_some_and(|u| *m1 as u64 >= u);
@@ -553,11 +556,11 @@ fn grow_at(old: &Shape, new: &Shape, obs: Option<&Shape>, hints: &Hints, in_elem
                     Some(Shape::Set { max_card, .. }) => *max_card,
                     _ => *m2,
                 };
-                set_headroom(elem, n, in_elem)
+                set_headroom(elem, n, *witness, in_elem)
             } else if m1 == m2 && (in_elem || !bitset) {
-                set_shape(elem, *m2)
+                set_shape_with_witness(elem, *m2, *witness)
             } else {
-                set_headroom(elem, *m2, in_elem)
+                set_headroom(elem, *m2, *witness, in_elem)
             }
         }
         (Shape::Seq { elem: e1, max_len: l1 }, Shape::Seq { elem: e2, max_len: l2 }) => Shape::Seq {
@@ -700,13 +703,13 @@ fn replace_records(s: &Shape, joined: &[(Vec<Sym>, Shape)]) -> Shape {
                 _ => Shape::Record(fs.iter().map(|(k, f)| (*k, replace_records(f, joined))).collect()),
             }
         }
-        Shape::Set { elem, max_card } => {
+        Shape::Set { elem, max_card, witness } => {
             let e = replace_records(elem, joined);
             // A larger element universe may allow more elements.
             if e == **elem {
                 s.clone()
             } else {
-                set_shape(e, *max_card)
+                set_shape_with_witness(e, *max_card, *witness)
             }
         }
         Shape::Seq { elem, max_len } => Shape::Seq { elem: Box::new(replace_records(elem, joined)), max_len: *max_len },
@@ -889,7 +892,7 @@ pub fn bound_covers(b: &Shape, o: &Shape) -> bool {
         (Shape::Bool, Shape::Bool) => true,
         (Shape::Int { lo: bl, hi: bh }, Shape::Int { lo: ol, hi: oh }) => bl <= ol && oh <= bh,
         (Shape::Atom(bu), Shape::Atom(ou)) => ou.iter().all(|a| bu.binary_search(a).is_ok()),
-        (Shape::Set { elem: be, max_card: bm }, Shape::Set { elem: oe, max_card: om }) => om <= bm && bound_covers(be, oe),
+        (Shape::Set { elem: be, max_card: bm, .. }, Shape::Set { elem: oe, max_card: om, .. }) => om <= bm && bound_covers(be, oe),
         (Shape::Fcn { dom: bd, range: br, .. }, Shape::Fcn { dom: od, range: or, .. }) => bd == od && bound_covers(br, or),
         (Shape::Fcn { dom: bd, range: br, .. }, Shape::Tuple(ot)) => {
             fcn_dom_matches_tuple(bd, ot.len()) && ot.iter().all(|y| bound_covers(br, y))
@@ -938,7 +941,7 @@ pub fn refine(s: &Shape, b: &Shape) -> Shape {
     match (s, b) {
         (_, Shape::Dyn) | (Shape::Never | Shape::Dyn, _) => s.clone(),
         (Shape::Int { lo: sl, hi: sh }, Shape::Int { lo: bl, hi: bh }) => Shape::Int { lo: (*sl).min(*bl), hi: (*sh).max(*bh) },
-        (Shape::Set { elem: se, max_card: sm }, Shape::Set { elem: be, max_card: bm }) => {
+        (Shape::Set { elem: se, max_card: sm, witness: sw }, Shape::Set { elem: be, max_card: bm, .. }) => {
             let now = match crate::layout::bitset_universe(se) {
                 Some(m) => m.div_ceil(64),
                 None => 1 + ((*sm).min(*bm) * crate::layout::words(se)) as u64,
@@ -959,10 +962,11 @@ pub fn refine(s: &Shape, b: &Shape) -> Shape {
             if let Some(least) = cands.iter().map(|c| c.1.div_ceil(64)).min() {
                 let (elem, n) = cands.into_iter().find(|c| c.1.div_ceil(64) <= 2 * least).unwrap();
                 // A bitset holds any subset: only the bound limits it.
-                return Shape::Set { elem: Box::new(elem), max_card: (*bm).min(usize::try_from(n).unwrap_or(usize::MAX)) };
+                let refined = set_shape_with_witness(elem, (*bm).min(usize::try_from(n).unwrap_or(usize::MAX)), *sw);
+                return if refined == Shape::Dyn { s.clone() } else { refined };
             }
             match crate::layout::bitset_universe(se) {
-                None => Shape::Set { elem: se.clone(), max_card: (*sm).min(*bm) },
+                None => set_shape_with_witness((**se).clone(), (*sm).min(*bm), *sw),
                 // (Its cardinality bound costs nothing.)
                 Some(_) => s.clone(),
             }
@@ -1038,13 +1042,18 @@ fn refine_elem(s: &Shape, b: &Shape, exact: Exact) -> Shape {
                 s.join(b)
             }
         }
-        (Shape::Set { elem: se, max_card: sm }, Shape::Set { elem: be, max_card: bm }) => {
+        (Shape::Set { elem: se, max_card: sm, witness: sw }, Shape::Set { elem: be, max_card: bm, .. }) => {
             let elem = refine_elem(se, be, exact);
             let max_card = match crate::layout::bitset_universe(&elem) {
                 Some(n) => (*bm).min(usize::try_from(n).unwrap_or(usize::MAX)),
                 None => (*sm).min(*bm),
             };
-            set_shape(elem, max_card)
+            let refined = set_shape_with_witness(elem, max_card, *sw);
+            if refined == Shape::Dyn {
+                s.clone()
+            } else {
+                refined
+            }
         }
         (Shape::Fcn { dom: sd, range: sr, witness, key_variants }, Shape::Fcn { dom: bd, range: br, .. }) if sd == bd => Shape::Fcn {
             dom: sd.clone(),

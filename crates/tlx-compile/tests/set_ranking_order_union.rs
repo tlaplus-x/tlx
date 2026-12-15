@@ -71,7 +71,7 @@ CheckWiden == \A m \in Msg : (m \in bcast) \/ (m \notin bcast)
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Check CheckWiden\n";
     let wide_rec =
         rec_shape(vec![("sndr", Shape::Int { lo: 0, hi: 6 }), ("type", atom_shape(&["A", "B"])), ("value", atom_shape(&["X", "Y"]))]);
-    let bcast_shape = Shape::Set { elem: Box::new(wide_rec), max_card: 28 };
+    let bcast_shape = Shape::Set { elem: Box::new(wide_rec), max_card: 28, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&module("SubtypeBitRankWiden", src), cfg, vec![bcast_shape, Shape::Bool]);
     assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
 
@@ -128,7 +128,7 @@ Check == (r.sndr = 0 \/ r.sndr = 5 \/ r.type = "C") => ~(r \in s)
         rec_shape(vec![("sndr", Shape::Int { lo: 1, hi: 4 }), ("type", atom_shape(&["A", "B"])), ("value", atom_shape(&["X", "Y"]))]);
     let wide_rec =
         rec_shape(vec![("sndr", Shape::Int { lo: 0, hi: 6 }), ("type", atom_shape(&["A", "B", "C"])), ("value", atom_shape(&["X", "Y"]))]);
-    let s_shape = Shape::Set { elem: Box::new(narrow_rec), max_card: 16 };
+    let s_shape = Shape::Set { elem: Box::new(narrow_rec), max_card: 16, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&module("SubtypeBitRankNarrow", src), cfg, vec![s_shape, wide_rec, Shape::Bool]);
     assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
 
@@ -207,18 +207,18 @@ Next == AddMore \/ Step \/ PickFirst
     let cfg = "INIT Init\nNEXT Next\n";
     let pair_rec = rec_shape(vec![("x", Shape::Int { lo: 1, hi: 2 }), ("y", Shape::Int { lo: 1, hi: 2 })]);
     let arm_a = rec_shape(vec![
-        ("big", Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 10000 }), max_card: 3 }),
+        ("big", Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 10000 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
         ("kind", atom_shape(&["A"])),
-        ("pairs", Shape::Set { elem: Box::new(pair_rec), max_card: 4 }),
+        ("pairs", Shape::Set { elem: Box::new(pair_rec), max_card: 4, witness: tlx_layout::SetWitness::Enumerated }),
     ]);
     let arm_b = rec_shape(vec![
-        ("flags", Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 }),
+        ("flags", Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
         ("kind", atom_shape(&["B"])),
         ("tag", Shape::Int { lo: 1, hi: 3 }),
     ]);
     let arm_c = rec_shape(vec![("kind", atom_shape(&["C"])), ("note", atom_shape(&["ok"])), ("score", Shape::Int { lo: 1, hi: 5 })]);
     let union = union_shape(vec![arm_a, arm_b, arm_c]);
-    let msgs_shape = Shape::Set { elem: Box::new(union), max_card: 5 };
+    let msgs_shape = Shape::Set { elem: Box::new(union), max_card: 5, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&module("OrderedUnionNestedSets", src), cfg, vec![msgs_shape, Shape::Int { lo: 0, hi: 20 }]);
     assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
     assert!(h.node_kinds().contains("OrderedSet"), "expected OrderedSet: {:?}", h.node_kinds());
@@ -321,7 +321,7 @@ Next == SendRightMap \/ SendLeftMap \/ SendRightEnum \/ SendLeftEnum
         ("val", Shape::Int { lo: 0, hi: 10000 }),
     ]);
     let union = union_shape(vec![arm_init, arm_ack, arm_req]);
-    let msgs_shape = Shape::Set { elem: Box::new(union), max_card: 10 };
+    let msgs_shape = Shape::Set { elem: Box::new(union), max_card: 10, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&module("SubtypeSortedUnion", src), cfg, vec![msgs_shape, Shape::Int { lo: 0, hi: 10 }]);
     assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
 
@@ -424,8 +424,8 @@ Next == SwitchToB \/ SwitchToA
         &module("UnionBitRank", src),
         cfg,
         vec![
-            Shape::Set { elem: Box::new(rec_a), max_card: 2 },
-            Shape::Set { elem: Box::new(u.clone()), max_card: 4 },
+            Shape::Set { elem: Box::new(rec_a), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+            Shape::Set { elem: Box::new(u.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
             u,
             Shape::Bool,
             Shape::Bool,
@@ -473,7 +473,7 @@ Next == Pick \/ Step
     let h = Harness::with_shapes(
         &module("RankedUnionIter", src),
         cfg,
-        vec![Shape::Set { elem: Box::new(u), max_card: 4 }, Shape::Int { lo: 0, hi: 2 }],
+        vec![Shape::Set { elem: Box::new(u), max_card: 4, witness: tlx_layout::SetWitness::Enumerated }, Shape::Int { lo: 0, hi: 2 }],
     );
     assert!(h.notes.is_empty(), "not lowered: {:?}", h.notes);
     assert!(h.node_kinds().contains("OrderedSet"), "expected OrderedSet: {:?}", h.node_kinds());

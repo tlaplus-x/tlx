@@ -84,6 +84,7 @@ impl Lowerer<'_> {
             }
         }
         let set = self.set_operand(set);
+        let set = self.strip_set_witness(set);
         if !self.ip.is_builtin_overridden(B::Subset) {
             if let ExprKind::ValOp { op: B::Subset, args } = &*set.kind {
                 let base = match &*args[0].kind {
@@ -232,7 +233,7 @@ impl Lowerer<'_> {
     /// binary-search error behavior. Bound the product before enumerating it.
     fn atom_bitset_member(&mut self, x: &Expr, set: &Expr) -> Option<Expr> {
         let Shape::Atom(atoms) = self.shape_of(x.ty)? else { return None };
-        let Shape::Set { elem, max_card } = self.shape_of(set.ty)? else { return None };
+        let Shape::Set { elem, max_card, .. } = self.shape_of(set.ty)? else { return None };
         let Shape::Atom(elements) = &**elem else { return None };
         if elements.len() > 12 {
             return None;
@@ -426,6 +427,7 @@ impl Lowerer<'_> {
                 if is_composite_bitset_elem(&elem) {
                     return None;
                 }
+                let s = self.strip_set_witness(s);
                 let sty = s.ty;
                 let esid = self.sid(&elem);
                 let t = self.temp(Ty::Enc(esid));
@@ -794,7 +796,7 @@ impl Lowerer<'_> {
                 LazySet::Product(sets) => {
                     self.member_product_with(x, &shape, sets, |this, slot, ssid, s| this.member_any(&slot, ssid, s, depth + 1))
                 }
-                LazySet::Subset(t) => self.member_subset(x, sid, &shape, t, depth),
+                LazySet::Subset(t) => self.member_subset(x, &shape, t, depth),
                 LazySet::Nat | LazySet::Int => {
                     let xi = self.as_int(x.clone()).ok()?;
                     self.member_const_int(&xi, set)
@@ -875,7 +877,7 @@ impl Lowerer<'_> {
     }
 
     /// `x \in SUBSET t` for a bitset `x`: no element outside `t`'s mask.
-    pub(super) fn member_subset(&mut self, x: &Expr, sid: ShapeId, shape: &Shape, t: &Value, depth: usize) -> Option<Expr> {
+    pub(super) fn member_subset(&mut self, x: &Expr, shape: &Shape, t: &Value, depth: usize) -> Option<Expr> {
         let Shape::Set { elem, .. } = shape else { return None };
         let Some(n) = bitset_universe(elem) else {
             // Not a bitset: every element is in `t`.
@@ -891,7 +893,9 @@ impl Lowerer<'_> {
         if n == 0 {
             return Some(bool_lit(true));
         }
-        let mut mask = vec![0u64; self.words(sid) as usize];
+        let x = self.strip_set_witness(x.clone());
+        let Ty::Enc(esid) = x.ty else { return None };
+        let mut mask = vec![0u64; self.words(esid) as usize];
         let elem_node = tlx_layout::LayoutNode::new(elem);
         for r in 0..n {
             let v = elem_node.unrank(r);
@@ -899,9 +903,9 @@ impl Lowerer<'_> {
                 set_bit(&mut mask, r);
             }
         }
-        let m = Expr::new(Ty::Enc(sid), ExprKind::ConstWords(mask.into()));
-        let outside = Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Diff, x.clone(), m));
-        Some(eq(outside, self.zero_enc(sid)))
+        let m = Expr::new(Ty::Enc(esid), ExprKind::ConstWords(mask.into()));
+        let outside = Expr::new(Ty::Enc(esid), ExprKind::BitSetOp(SetOp::Diff, x, m));
+        Some(eq(outside, self.zero_enc(esid)))
     }
 
     /// `x \in {e1, ..., en}`: a rank bitmask for scalars, comparisons with
@@ -924,7 +928,8 @@ impl Lowerer<'_> {
                     set_bit(&mut mask, r);
                 }
             }
-            let ssid = self.sid(&Shape::Set { elem: Box::new(shape.clone()), max_card: n as usize });
+            let ssid =
+                self.sid(&Shape::Set { elem: Box::new(shape.clone()), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
             if self.words(ssid) as usize != mask.len() {
                 return None;
             }

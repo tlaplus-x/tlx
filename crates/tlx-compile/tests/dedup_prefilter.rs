@@ -354,7 +354,11 @@ Inv == Cardinality(s) <= 3
     let sym_interp = explore(&*sym_base, &Options { workers: 1, ..Default::default() });
     let mut atoms = vec![Value::model_value("n1"), Value::model_value("n2"), Value::model_value("n3")];
     atoms.sort();
-    let sym_layout = Arc::new(Layout::new(vec![Shape::Set { elem: Box::new(Shape::Atom(atoms.into())), max_card: 3 }]));
+    let sym_layout = Arc::new(Layout::new(vec![Shape::Set {
+        elem: Box::new(Shape::Atom(atoms.into())),
+        max_card: 3,
+        witness: tlx_layout::SetWitness::Enumerated,
+    }]));
 
     for paranoid in [false, true] {
         for (name, settings) in backend_list(paranoid) {

@@ -23,8 +23,8 @@ struct Vector {
 
 fn vectors() -> Vec<Vector> {
     let scalar = Shape::Int { lo: 0, hi: 10000 };
-    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
-    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4 };
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
+    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
     vec![
         Vector {
             name: "empty",
@@ -160,7 +160,7 @@ fn common_comparison_and_index_vectors() {
 
 #[test]
 fn common_rank_key_vectors() {
-    let elem = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
+    let elem = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
     let plan = encoded_order::with_rank_keys(encoded_order::plan(&elem).unwrap(), &elem, 16);
     let expected = [1, 1, 4, 0, 0, 1, 2, 5, 3, 6, 8, 11, 4, 7, 9, 12, 10, 13, 14, 15];
     assert_eq!(&*plan, expected, "rank-key wire words");
@@ -171,7 +171,7 @@ fn common_rank_key_vectors() {
     );
     // Rank keys are compared directly, including empty input and ranks on
     // both sides of a word boundary. The order is intentionally nonnumeric.
-    let elem = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 7 }), max_card: 7 };
+    let elem = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 7 }), max_card: 7, witness: tlx_layout::SetWitness::Enumerated };
     let plan = encoded_order::with_rank_keys(encoded_order::plan(&elem).unwrap(), &elem, 128);
     encoded_order::CheckedPlan::new(&plan, &elem).unwrap();
     let keys = &plan[4..];
@@ -225,7 +225,7 @@ fn heterogeneous_function_shapes_policy_and_ranked_union() {
     assert!(encoded_order::plan(&Shape::Union(vec![record.clone(), fcn].into())).is_none());
     let seq = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 2 };
     assert!(encoded_order::plan(&Shape::Union(vec![record, seq].into())).is_none());
-    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let map = Shape::Map {
         key: Box::new(Shape::Int { lo: 1, hi: 2 }),
         range: Box::new(Shape::Bool),
@@ -242,7 +242,7 @@ fn extended_opcodes_match_between_rust_and_c() {
         include_str!("../src/cgen/runtime.h")
     );
 
-    let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65 };
+    let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65, witness: tlx_layout::SetWitness::Enumerated };
     let wide_vals = vec![
         Value::set_from(vec![]).unwrap(),
         Value::set_from(vec![Value::Int(0)]).unwrap(),
@@ -252,15 +252,15 @@ fn extended_opcodes_match_between_rust_and_c() {
         Value::set_from(vec![Value::Int(63), Value::Int(64)]).unwrap(),
     ];
 
-    let inner_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
-    let ranked_bitset = Shape::Set { elem: Box::new(inner_set.clone()), max_card: 3 };
+    let inner_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
+    let ranked_bitset = Shape::Set { elem: Box::new(inner_set.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
     let ranked_bitset_vals: Vec<Value> = (0..16u64).map(|r| layout::unrank(&ranked_bitset, r)).collect();
 
     let big_int = Shape::Int { lo: 0, hi: 10000 };
     let mut sset_fields = vec![(Sym::new("id"), big_int), (Sym::new("s"), inner_set.clone())];
     sset_fields.sort_by_key(|f| f.0);
     let sset_elem = Shape::Record(sset_fields.into());
-    let sorted_set = Shape::Set { elem: Box::new(sset_elem), max_card: 3 };
+    let sorted_set = Shape::Set { elem: Box::new(sset_elem), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
     let mk_rec = |id: i64, xs: &[i64]| {
         Value::record(vec![
             (Sym::new("id"), Value::Int(id)),
@@ -347,8 +347,8 @@ fn extended_opcodes_match_between_rust_and_c() {
     bad_ru[encoded_order::schema::HEADER + 1] = 1;
     assert!(encoded_order::CheckedPlan::new_tree(&bad_ru, &ru).is_err());
 
-    let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
-    let rb = Shape::Set { elem: Box::new(inner), max_card: 2 };
+    let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
+    let rb = Shape::Set { elem: Box::new(inner), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let mut bad_rb = encoded_order::plan(&rb).unwrap().to_vec();
     bad_rb[encoded_order::schema::HEADER + 1] = bad_rb[encoded_order::schema::HEADER];
     assert!(encoded_order::CheckedPlan::new_tree(&bad_rb, &rb).is_err());
@@ -375,7 +375,10 @@ fn function_and_nested_record_orders_follow_tlc() {
                     key_variants: std::sync::Arc::from([]),
                 },
             ),
-            (Sym::new("set"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 }),
+            (
+                Sym::new("set"),
+                Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+            ),
         ]
         .into(),
     );
@@ -386,7 +389,11 @@ fn function_and_nested_record_orders_follow_tlc() {
                 Sym::new("dom"),
                 Shape::Fcn {
                     dom: dom.clone(),
-                    range: Box::new(Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }),
+                    range: Box::new(Shape::Set {
+                        elem: Box::new(Shape::Int { lo: 1, hi: 2 }),
+                        max_card: 2,
+                        witness: tlx_layout::SetWitness::Enumerated,
+                    }),
                     witness: tlx_layout::FcnWitness::Enumerated,
                     key_variants: std::sync::Arc::from([]),
                 },

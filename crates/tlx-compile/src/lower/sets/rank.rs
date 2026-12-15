@@ -50,8 +50,19 @@ impl Lowerer<'_> {
         }
         if let Shape::Set { .. } = &*elem {
             if word_ranked_set(&elem) {
-                let x = self.bitset_retype(x, esid)?;
-                return Some(Expr::new(Ty::Int, ExprKind::Rank(x)));
+                let x = if semantic { self.strip_set_witness(x.clone()) } else { x.clone() };
+                if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+                    let x = self.bitset_retype(&x, esid)?;
+                    return Some(Expr::new(Ty::Int, ExprKind::Rank(x)));
+                }
+                return None;
+            }
+            if interval_ranked_set(&elem) {
+                if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Interval, .. })) {
+                    let x = self.bitset_retype(x, esid)?;
+                    return Some(Expr::new(Ty::Int, ExprKind::Lookup { x, table: interval_rank_table(&elem)? }));
+                }
+                return None;
             }
             return None;
         }
@@ -63,8 +74,19 @@ impl Lowerer<'_> {
 
     /// Rank of `x` whose type is already `Ty::Enc(self.sid(elem))`.
     fn rank_exact(&mut self, x: Expr, elem: &Shape) -> Option<Expr> {
-        if let Shape::Set { .. } = elem {
-            return word_ranked_set(elem).then(|| Expr::new(Ty::Int, ExprKind::Rank(x)));
+        if let Shape::Set { elem: inner, witness, .. } = elem {
+            if word_ranked_set(elem) {
+                return Some(Expr::new(Ty::Int, ExprKind::Rank(x)));
+            }
+            if *witness == tlx_layout::SetWitness::Interval {
+                if **inner == Shape::Never {
+                    return Some(self.after_eval(x, int_lit(0)));
+                }
+                if interval_ranked_set(elem) {
+                    return Some(Expr::new(Ty::Int, ExprKind::Lookup { x, table: interval_rank_table(elem)? }));
+                }
+            }
+            return None;
         }
         if let Some(arms) = union_radices(elem) {
             let arms: Vec<Arc<[u64]>> = arms.into_iter().map(Arc::from).collect();
@@ -91,6 +113,14 @@ impl Lowerer<'_> {
         debug_assert_eq!(x.ty, Ty::Enc(sid));
         if s.is_scalar() || word_ranked_set(s) {
             return Some(Expr::new(Ty::Int, ExprKind::Rank(x)));
+        }
+        if let Shape::Set { elem: inner, witness: tlx_layout::SetWitness::Interval, .. } = s {
+            if **inner == Shape::Never {
+                return Some(self.after_eval(x, int_lit(0)));
+            }
+            if interval_ranked_set(s) {
+                return Some(Expr::new(Ty::Int, ExprKind::Lookup { x, table: interval_rank_table(s)? }));
+            }
         }
         if let Some(radices) = flat_radices(s) {
             return Some(Expr::new(Ty::Int, ExprKind::RankFlat { x, radices: radices.into() }));
@@ -179,9 +209,9 @@ impl Lowerer<'_> {
         if x.ty == Ty::Enc(tsid) {
             return Some((self.rank_exact(x, target)?, false));
         }
-        // Infallible widening: every value of `xs` fits `target`, so coerce
-        // natively into `target` and rank via `RankFlat`/`RankUnion`/`Rank`.
-        if tlx_layout::infer::bound_covers(target, xs) && !matches!(xs, Shape::Dyn | Shape::Ref(_)) {
+        // Infallible widening: every value of `xs` fits `target` (including
+        // witness compatibility), so coerce natively into `target` and rank.
+        if target.accepts_shape(xs) && !matches!(xs, Shape::Dyn | Shape::Ref(_)) {
             let mark = self.frame.snapshot();
             let coerced = self.coerce_enc(x.clone(), tsid);
             if coerced.ty == Ty::Enc(tsid) && super::is_native_coercion(&coerced) {
@@ -267,9 +297,20 @@ impl Lowerer<'_> {
                 }
                 self.rank_product_into(x, xs, e1, e2, semantic)
             }
-            (Shape::Set { elem: e1, .. }, Shape::Set { elem: e2, .. }) if word_ranked_set(target) && e1 == e2 => {
+            (Shape::Set { elem: e1, witness: w1, .. }, Shape::Set { elem: e2, .. })
+                if word_ranked_set(target) && e1 == e2 && (semantic || *w1 == tlx_layout::SetWitness::Enumerated) =>
+            {
+                let x = if semantic { self.strip_set_witness(x) } else { x };
                 let retyped = self.bitset_retype(&x, tsid)?;
                 Some((Expr::new(Ty::Int, ExprKind::Rank(retyped)), false))
+            }
+            (Shape::Set { elem: e1, witness: w1, .. }, Shape::Set { elem: e2, .. })
+                if interval_ranked_set(target) && e1 == e2 && *w1 == tlx_layout::SetWitness::Interval =>
+            {
+                let table = interval_rank_table(target)?;
+                let may_miss = table.contains(&-1);
+                let retyped = self.bitset_retype(&x, tsid)?;
+                Some((Expr::new(Ty::Int, ExprKind::Lookup { x: retyped, table }), may_miss))
             }
             // Untyped model values are TLC-comparable with every non-atom kind
             // and never equal to any value of a different kind.
@@ -378,18 +419,75 @@ pub(in crate::lower) fn is_composite_bitset_elem(elem: &Shape) -> bool {
 /// tuples, records and unions of rankable shapes.
 pub(crate) fn rankable(s: &Shape) -> bool {
     match s {
-        _ if s.is_scalar() || word_ranked_set(s) => true,
+        _ if s.is_scalar() || word_ranked_set(s) || interval_ranked_set(s) => true,
+        Shape::Set { elem, witness: tlx_layout::SetWitness::Interval, .. } if **elem == Shape::Never => true,
         Shape::Tuple(es) | Shape::Union(es) => es.iter().all(rankable),
         Shape::Record(fs) => fs.iter().all(|(_, f)| rankable(f)),
         _ => false,
     }
 }
 
-/// Whether `s` is a set shape whose values are any subset of a universe of
-/// at most 62 elements: its layout rank is its (one-word) bitset.
+/// Whether `s` is an enumerated set shape whose values are any subset of a
+/// universe of at most 62 elements: its layout rank is its (one-word) bitset.
 pub(crate) fn word_ranked_set(s: &Shape) -> bool {
-    let Shape::Set { elem, max_card } = s else { return false };
-    elem.cardinality().is_some_and(|n| n <= 62 && *max_card as u64 >= n) && bitset_universe(elem).is_some()
+    let Shape::Set { elem, max_card, witness } = s else { return false };
+    *witness == tlx_layout::SetWitness::Enumerated
+        && elem.cardinality().is_some_and(|n| n <= 62 && *max_card as u64 >= n)
+        && bitset_universe(elem).is_some()
+}
+
+/// Whether `s` is a 1-word interval-witness integer set shape small enough
+/// (`1 <= n <= 12`, so `2^n <= 4096`) to rank/unrank via a compact lookup table.
+pub(crate) fn interval_ranked_set(s: &Shape) -> bool {
+    let Shape::Set { elem, witness, .. } = s else { return false };
+    if *witness != tlx_layout::SetWitness::Interval {
+        return false;
+    }
+    match &**elem {
+        Shape::Int { lo, hi } => {
+            let n = hi.abs_diff(*lo).saturating_add(1);
+            (1..=12).contains(&n) && s.cardinality().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Dense `[0 .. 1 << n]` bitmask -> interval rank (`-1` for non-contiguous
+/// or over-cardinality masks) for an `interval_ranked_set` shape `s`.
+pub(crate) fn interval_rank_table(s: &Shape) -> Option<Arc<[i32]>> {
+    if !interval_ranked_set(s) {
+        return None;
+    }
+    let Shape::Set { elem, .. } = s else { return None };
+    let n = elem.cardinality()? as u32;
+    let card = s.cardinality()?;
+    let node = tlx_layout::LayoutNode::new(s);
+    let mut tbl = vec![-1i32; 1usize << n];
+    let mut buf = [0u64; 1];
+    for r in 0..card {
+        let v = node.unrank(r);
+        node.encode(&v, &mut buf).expect("unranked interval encodes");
+        tbl[buf[0] as usize] = r as i32;
+    }
+    Some(tbl.into())
+}
+
+/// Dense `[0 .. card]` interval rank -> 1-word bitmask for an
+/// `interval_ranked_set` shape `s`.
+pub(crate) fn interval_unrank_table(s: &Shape) -> Option<Vec<u64>> {
+    if !interval_ranked_set(s) {
+        return None;
+    }
+    let card = s.cardinality()?;
+    let node = tlx_layout::LayoutNode::new(s);
+    let mut tbl = Vec::with_capacity(card as usize);
+    let mut buf = [0u64; 1];
+    for r in 0..card {
+        let v = node.unrank(r);
+        node.encode(&v, &mut buf).expect("unranked interval encodes");
+        tbl.push(buf[0]);
+    }
+    Some(tbl)
 }
 
 /// Radices of each arm of a union whose arms are scalars (one radix) or

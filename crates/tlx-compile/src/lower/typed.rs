@@ -865,6 +865,9 @@ impl Lowerer<'_> {
                 continue;
             }
             let Some(arm) = arms.iter().find(|a| a.kind_key() == vs.kind_key()) else { continue };
+            if matches!((&vs, arm), (Shape::Set { witness: w1, .. }, Shape::Set { witness: w2, .. }) if !w2.accepts(*w1)) {
+                continue;
+            }
             let asid = self.sid(arm);
             let v2 = self.coerce_enc(v.clone(), asid);
             if matches!(&*v2.kind, ExprKind::Convert(y) if y.ty == Ty::Val || matches!(y.ty, Ty::Enc(_))) {
@@ -872,6 +875,16 @@ impl Lowerer<'_> {
             }
             let Some(w) = self.union_arm_coerce(&v2, us) else { continue };
             return Some(if swap { (w, u.clone()) } else { (u.clone(), w) });
+        }
+        if let (Shape::Set { elem: ex, .. }, Shape::Set { elem: ey, .. }) = (&sx, &sy) {
+            if ex == ey && tlx_layout::layout::bitset_universe(ex).is_some() {
+                let a2 = self.strip_set_witness(a.clone());
+                let b2 = self.strip_set_witness(b.clone());
+                let Ty::Enc(a2_sid) = a2.ty else { unreachable!() };
+                if let Some(b3) = self.bitset_retype(&b2, a2_sid) {
+                    return Some((a2, b3));
+                }
+            }
         }
         if let Some(b2) = self.bitset_retype(b, x) {
             return Some((a.clone(), b2));
@@ -1094,6 +1107,9 @@ impl Lowerer<'_> {
                                 );
                                 same_repr.then_some(stripped)
                             }
+                            Shape::Set { elem, max_card, witness: tlx_layout::SetWitness::Dynamic } => {
+                                Some(Shape::Set { elem: elem.clone(), max_card: *max_card, witness: tlx_layout::SetWitness::Enumerated })
+                            }
                             _ => None,
                         };
                         if let Some(payload) = payload {
@@ -1181,7 +1197,7 @@ impl Lowerer<'_> {
             for (enc, other, enc_first) in [(&a, &b, true), (&b, &a, false)] {
                 if let (Ty::Enc(sid), ExprKind::ValOp { op: B::DotDot, args }) = (enc.ty, &*other.kind) {
                     if args.len() == 2 {
-                        if let Some(Shape::Set { elem, max_card }) = self.shape_of(enc.ty).cloned() {
+                        if let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(enc.ty).cloned() {
                             if let Shape::Int { lo, hi } = *elem {
                                 if let Some(x) =
                                     self.int_set_eq_dotdot_valop(enc.clone(), &args[0], &args[1], sid, lo, hi, max_card, enc_first)

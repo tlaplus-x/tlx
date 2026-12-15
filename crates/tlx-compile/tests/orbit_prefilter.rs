@@ -280,7 +280,8 @@ Sym == Permutations(N)
 "#;
     let w9_cfg = "CONSTANT N = {a, b, c}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n";
     let w9_base = Arc::new(tlx_testkit::spec::load(w9_src, w9_cfg));
-    let mut w9_shapes = vec![Shape::Set { elem: Box::new(Shape::Atom(abc.into())), max_card: 3 }];
+    let mut w9_shapes =
+        vec![Shape::Set { elem: Box::new(Shape::Atom(abc.into())), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }];
     w9_shapes.extend(std::iter::repeat_n(wide_int, 8));
     let w9_layout = Arc::new(Layout::new(w9_shapes));
     assert_eq!(w9_layout.words, 9, "must exceed TLXC_ORBIT_MAX_WORDS = 8");

@@ -50,17 +50,20 @@ fn set_membership_assignments_use_the_element_shape() {
 #[test]
 fn subset_assignments_become_set_shapes() {
     let m = model("EXTENDS Naturals\nVARIABLE x\nInit == x = {}\nNext == x' \\subseteq 1..3");
-    assert_eq!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 3 }]), Ok(()));
-    assert!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 2 }]).is_err());
+    assert_eq!(
+        closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }]),
+        Ok(())
+    );
+    assert!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 2, witness: tlx_layout::SetWitness::Enumerated }]).is_err());
 }
 
 #[test]
-fn an_interval_value_only_fits_a_dyn_slot() {
+fn an_interval_value_fits_dynamic_or_dyn_but_not_enumerated_set() {
     let src = "EXTENDS Naturals\nVARIABLE x\nInit == x = {}\nNext == x' = 1..3";
     let m = model(src);
-    // A `Value::Interval` is not encoded as a fixed `Set` layout.
     assert_eq!(closed(&m, vec![Shape::Dyn]), Ok(()));
-    assert!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 3 }]).is_err());
+    assert_eq!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 3, witness: tlx_layout::SetWitness::Dynamic }]), Ok(()));
+    assert!(closed(&m, vec![Shape::Set { elem: Box::new(int(1, 3)), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }]).is_err());
 }
 
 #[test]
@@ -190,7 +193,7 @@ fn function_set_uses_range_element_shape_and_cardinality() {
     let m = model(src);
     let set_range = Shape::Fcn {
         dom: Arc::from([Value::Int(1)]),
-        range: Box::new(Shape::Set { elem: Box::new(int(0, 0)), max_card: 1 }),
+        range: Box::new(Shape::Set { elem: Box::new(int(0, 0)), max_card: 1, witness: tlx_layout::SetWitness::Enumerated }),
         witness: FcnWitness::Enumerated,
         key_variants: Arc::from([]),
     };
@@ -275,7 +278,7 @@ fn dyn_membership_guard_does_not_assume_compound_representation() {
         Init == s = 1..2 /\\ y = {1, 2}\n\
         Next == s' = s /\\ y' = IF s \\in {{1, 2}} THEN s ELSE {1, 2}";
     let m = model(src);
-    let set_slot = Shape::Set { elem: Box::new(int(1, 2)), max_card: 2 };
+    let set_slot = Shape::Set { elem: Box::new(int(1, 2)), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     assert!(closed(&m, vec![Shape::Dyn, set_slot]).is_err());
 }
 

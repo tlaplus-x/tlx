@@ -150,16 +150,23 @@ pub(crate) fn shape_metrics(s: &Shape) -> ShapeMetrics {
             ShapeMetrics { pack_bits: eb.filter(|&b| b > 0), entry_bits: eb, words: usize::from(!matches!(s, Shape::Never)) }
         }
         Shape::Dyn | Shape::Ref(_) => ShapeMetrics { pack_bits: None, entry_bits: None, words: 1 },
-        Shape::Set { elem, max_card } => match bitset_universe(elem) {
-            Some(n) => {
-                let pb = (MIN_PACK_BITS as u64..=MAX_PACK_BITS as u64).contains(&n).then_some(n as u8);
-                ShapeMetrics { pack_bits: pb, entry_bits: pb, words: n.div_ceil(64) as usize }
+        Shape::Set { elem, max_card, witness } => {
+            let extra = witness.extra_words();
+            match bitset_universe(elem) {
+                Some(n) => {
+                    let pb = (extra == 0 && (MIN_PACK_BITS as u64..=MAX_PACK_BITS as u64).contains(&n)).then_some(n as u8);
+                    ShapeMetrics { pack_bits: pb, entry_bits: pb, words: (n.div_ceil(64) as usize).saturating_add(extra) }
+                }
+                None => {
+                    let ew = shape_metrics(elem).words;
+                    ShapeMetrics {
+                        pack_bits: None,
+                        entry_bits: None,
+                        words: 1usize.saturating_add(max_card.saturating_mul(ew)).saturating_add(extra),
+                    }
+                }
             }
-            None => {
-                let ew = shape_metrics(elem).words;
-                ShapeMetrics { pack_bits: None, entry_bits: None, words: 1usize.saturating_add(max_card.saturating_mul(ew)) }
-            }
-        },
+        }
         Shape::Record(fs) => product_metrics(fs.iter().map(|(_, f)| f)),
         Shape::Tuple(es) => product_metrics(es.iter()),
         Shape::Fcn { dom, range, witness, key_variants } => {

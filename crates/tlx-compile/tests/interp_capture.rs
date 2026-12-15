@@ -45,7 +45,10 @@ fn setup() -> (InterpModel, Typing) {
     let x = Shape::Int { lo: 0, hi: 4 };
     let y = Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_len: 4 };
     let seen = model.ip.prog.defs.iter().position(|d| &*d.name == "Seen").expect("Seen");
-    let defs = [(tlx_sema::hir::DefId(seen as u32), Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 4 }), max_card: 5 })];
+    let defs = [(
+        tlx_sema::hir::DefId(seen as u32),
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 4 }), max_card: 5, witness: tlx_layout::SetWitness::Enumerated },
+    )];
     let typing = Typing::with_defs(Arc::new(Layout::new(vec![x, y])), &defs);
     (model, typing)
 }
@@ -184,7 +187,8 @@ fn materialized_definitions_reached_through_operator_parameters() {
     let x = Shape::Int { lo: 0, hi: 4 };
     let y = Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_len: 4 };
     let seen = tlx_sema::hir::DefId(model.ip.prog.defs.iter().position(|d| &*d.name == "Seen").expect("Seen") as u32);
-    let defs = [(seen, Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 4 }), max_card: 5 })];
+    let defs =
+        [(seen, Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 4 }), max_card: 5, witness: tlx_layout::SetWitness::Enumerated })];
     let typing = Typing::with_defs(Arc::new(Layout::new(vec![x, y])), &defs);
     let mut n = 0;
     for a in &model.live.state_atoms {

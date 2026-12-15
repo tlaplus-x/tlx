@@ -97,7 +97,7 @@ impl CGen<'_> {
             }
             ExprKind::MapSet { bind, set, elem, cond } => {
                 let Ty::Enc(sid) = e.ty else { return no("boxed set") };
-                let Shape::Set { elem: es, max_card } = self.ty.shape(sid).clone() else { return no("map into a non-set") };
+                let Shape::Set { elem: es, max_card, .. } = self.ty.shape(sid).clone() else { return no("map into a non-set") };
                 let n = self.words(sid);
                 let buf = self.buf(n)?;
                 let h0 = self.loop_start(set)?;

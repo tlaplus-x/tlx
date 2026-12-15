@@ -90,7 +90,8 @@ const BUDGET: usize = 500_000;
 const DEPTH: usize = 96;
 
 /// An abstract value: a value shape, or an integer-interval value
-/// (`Value::Interval`, which only a `Dyn`/`Ref` slot can hold).
+/// (`Value::Interval`), which lowers to an interval-witness `Shape::Set` when
+/// within the bitset universe cap (else `Shape::Dyn`).
 #[derive(Clone)]
 enum VShape {
     Shape(Shape),
@@ -101,7 +102,7 @@ impl VShape {
     fn as_shape(&self) -> Shape {
         match self {
             VShape::Shape(s) => s.clone(),
-            VShape::Interval { .. } => Shape::Dyn,
+            VShape::Interval { lo, hi } => tlx_layout::shape::interval_shape(*lo, *hi),
         }
     }
 
@@ -125,7 +126,7 @@ impl VShape {
     /// set or an interval.
     fn as_set(&self) -> Option<(Shape, usize)> {
         match self {
-            VShape::Shape(Shape::Set { elem, max_card }) => Some(((**elem).clone(), *max_card)),
+            VShape::Shape(Shape::Set { elem, max_card, .. }) => Some(((**elem).clone(), *max_card)),
             VShape::Interval { lo, hi } => {
                 if hi < lo {
                     return Some((Shape::Never, 0));
@@ -141,9 +142,7 @@ impl VShape {
         match (self, other) {
             (VShape::Shape(Shape::Never), x) | (x, VShape::Shape(Shape::Never)) => x.clone(),
             (VShape::Shape(a), VShape::Shape(b)) => VShape::Shape(a.join(b)),
-            // Two interval values are both intervals at runtime, but no `Shape`
-            // describes interval values; any other mix is beyond the domain.
-            _ => VShape::Shape(Shape::Dyn),
+            (a, b) => VShape::Shape(a.as_shape().join(&b.as_shape())),
         }
     }
 }

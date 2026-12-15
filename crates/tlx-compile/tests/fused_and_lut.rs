@@ -302,7 +302,10 @@ A2 == x' = 2 /\ s' = s
 Next == A0 \/ A1 \/ A2
 ====
 "#;
-    let unsup_shapes = vec![Shape::Int { lo: 0, hi: 2 }, Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }];
+    let unsup_shapes = vec![
+        Shape::Int { lo: 0, hi: 2 },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+    ];
     let uh = Harness::with_shapes(unsup_src, cfg, unsup_shapes);
     assert!(
         uh.native.actions[0] && !uh.native.actions[1] && uh.native.actions[2],

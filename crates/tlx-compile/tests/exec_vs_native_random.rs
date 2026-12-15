@@ -44,7 +44,7 @@ struct Family {
 /// Sets of records too large for a bitset (sorted arrays), with an integer.
 fn sorted_shapes() -> Vec<Shape> {
     let rec = record(&[("k", int(0, 99)), ("v", int(0, 99))]);
-    vec![Shape::Set { elem: Box::new(rec), max_card: 4 }, int(0, 99)]
+    vec![Shape::Set { elem: Box::new(rec), max_card: 4, witness: tlx_layout::SetWitness::Enumerated }, int(0, 99)]
 }
 
 const SORTED: Family = Family {
@@ -117,7 +117,10 @@ fn union_shapes() -> Vec<Shape> {
     let req = record(&[("type", Shape::Atom(Arc::from(vec![Value::str("ack"), Value::str("req")]))), ("src", int(0, 3))]);
     let ack =
         record(&[("type", Shape::Atom(Arc::from(vec![Value::str("ack"), Value::str("req")]))), ("src", int(2, 6)), ("ok", Shape::Bool)]);
-    vec![Shape::Union(Arc::from(vec![req, ack])), Shape::Set { elem: Box::new(int(0, 6)), max_card: 7 }]
+    vec![
+        Shape::Union(Arc::from(vec![req, ack])),
+        Shape::Set { elem: Box::new(int(0, 6)), max_card: 7, witness: tlx_layout::SetWitness::Enumerated },
+    ]
 }
 
 const UNIONS: Family = Family {

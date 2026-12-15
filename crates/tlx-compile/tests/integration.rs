@@ -27,6 +27,7 @@ mod field_comparability;
 mod fused_and_lut;
 mod industrial_lowering;
 mod interp_capture;
+mod interval_set_witness;
 #[cfg(feature = "jit")]
 mod jit_mixed;
 mod map_extensional_domain;
@@ -87,6 +88,7 @@ fn all_test_files_registered() {
         "industrial_lowering",
         "integration",
         "interp_capture",
+        "interval_set_witness",
         "jit_mixed",
         "map_extensional_domain",
         "map_family",

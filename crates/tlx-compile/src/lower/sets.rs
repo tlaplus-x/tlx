@@ -11,6 +11,7 @@
 mod dotdot;
 mod lazy;
 mod rank;
+mod witness;
 
 use tlx_layout::layout::bitset_universe;
 use tlx_sema::builtins::Builtin as B;
@@ -18,7 +19,7 @@ use tlx_sema::hir::{self, ExprKind as H};
 
 pub(super) use lazy::{const_preserves_lazy, has_non_reducible_lazy_set, EAGER_DEPTH};
 pub(super) use rank::is_composite_bitset_elem;
-pub(crate) use rank::{flat_radices, rankable, union_radices, word_ranked_set};
+pub(crate) use rank::{flat_radices, interval_ranked_set, interval_unrank_table, rankable, union_radices, word_ranked_set};
 
 use super::*;
 
@@ -45,7 +46,9 @@ impl Lowerer<'_> {
         if !typed::shapes_comparable(&a, &b) {
             return None;
         }
-        let (s, t, sid) = self.same_bitsets(s, t, true, true).or_else(|| self.converted_bitsets(s, t, false))?;
+        let s = self.strip_set_witness(s.clone());
+        let t = self.strip_set_witness(t.clone());
+        let (s, t, sid) = self.same_bitsets(&s, &t, true, true).or_else(|| self.converted_bitsets(&s, &t, false))?;
         let outside = Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Diff, s, t));
         Some(eq(outside, self.zero_enc(sid)))
     }
@@ -84,7 +87,7 @@ impl Lowerer<'_> {
             if !elems.iter().all(|e| elem.contains_semantic(e)) {
                 continue;
             }
-            let sid = self.sid(&Shape::Set { elem: Box::new(elem), max_card: n as usize });
+            let sid = self.sid(&Shape::Set { elem: Box::new(elem), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
             if let Some(w) = self.const_words(&v, sid) {
                 return w;
             }
@@ -93,13 +96,16 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn is_bitset(&self, t: Ty) -> bool {
-        matches!(self.shape_of(t), Some(Shape::Set { elem, .. }) if bitset_universe(elem).is_some())
+        matches!(
+            self.shape_of(t),
+            Some(Shape::Set { elem, witness, .. }) if *witness != tlx_layout::SetWitness::Dynamic && bitset_universe(elem).is_some()
+        )
     }
 
     /// Element shape id, element words and max cardinality of a sorted-array set.
     pub(super) fn sorted_elem(&mut self, t: Ty) -> Option<(ShapeId, u32, u32)> {
-        let Some(Shape::Set { elem, max_card }) = self.shape_of(t).cloned() else { return None };
-        if bitset_universe(&elem).is_some() || elem.has_dynamic_witness() {
+        let Some(Shape::Set { elem, max_card, witness }) = self.shape_of(t).cloned() else { return None };
+        if witness == tlx_layout::SetWitness::Dynamic || bitset_universe(&elem).is_some() || elem.has_dynamic_witness() {
             return None;
         }
         let esid = self.sid(&elem);
@@ -108,14 +114,15 @@ impl Lowerer<'_> {
     }
 
     /// `x` (a bitset) as a bitset of shape `sid` over the same element
-    /// universe: the same words (bitset encodings do not depend on the
-    /// maximum cardinality).
+    /// universe and witness: the same words (bitset encodings do not depend on
+    /// the maximum cardinality).
     pub(super) fn bitset_retype(&self, x: &Expr, sid: ShapeId) -> Option<Expr> {
-        let (Some(Shape::Set { elem: a, .. }), Some(Shape::Set { elem: b, .. })) = (self.shape_of(x.ty), self.shape_of(Ty::Enc(sid)))
+        let (Some(Shape::Set { elem: a, witness: wa, .. }), Some(Shape::Set { elem: b, witness: wb, .. })) =
+            (self.shape_of(x.ty), self.shape_of(Ty::Enc(sid)))
         else {
             return None;
         };
-        if a != b || !self.is_bitset(x.ty) {
+        if a != b || wa != wb || !self.is_bitset(x.ty) || !self.is_bitset(Ty::Enc(sid)) {
             return None;
         }
         Some(Expr::new(Ty::Enc(sid), ExprKind::Slice { base: x.clone(), loc: FieldLoc::Words(0) }))
@@ -144,14 +151,15 @@ impl Lowerer<'_> {
         if !self.typing.in_layout(sid) {
             return x;
         }
-        let Some(Shape::Set { elem, max_card }) = self.shape_of(x.ty).cloned() else { return x };
+        let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(x.ty).cloned() else { return x };
         let Some(n) = bitset_universe(&elem) else { return x };
         if max_card as u64 >= n.min(bound.unwrap_or(u64::MAX)) {
             return x;
         }
         let ty = x.ty;
         let (xs, bind) = self.share(x);
-        let card = Expr::new(Ty::Int, ExprKind::BitCard(xs.clone()));
+        let card_src = self.strip_set_witness(xs.clone());
+        let card = Expr::new(Ty::Int, ExprKind::BitCard(card_src));
         let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, card, int_lit(max_card as i64)));
         let fail = Expr::new(ty, ExprKind::Fail("set larger than the layout allows".into()));
         let_in(bind, Expr::new(ty, ExprKind::If(fits, xs, fail)))
@@ -165,7 +173,7 @@ impl Lowerer<'_> {
     /// nothing.
     pub(super) fn within_set_bound(&mut self, x: Expr) -> Expr {
         let Ty::Enc(sid) = x.ty else { return x };
-        let Some(Shape::Set { elem, max_card }) = self.shape_of(x.ty).cloned() else { return x };
+        let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(x.ty).cloned() else { return x };
         let limit = tlx_value::limits::growth_limit();
         if max_card as i64 <= limit {
             return x;
@@ -177,7 +185,12 @@ impl Lowerer<'_> {
             return x;
         }
         let (xs, bind) = self.share(x);
-        let card = if bitset { Expr::new(Ty::Int, ExprKind::BitCard(xs.clone())) } else { self.int_word(xs.clone(), 0, max_card as i64) };
+        let card = if bitset {
+            let card_src = self.strip_set_witness(xs.clone());
+            Expr::new(Ty::Int, ExprKind::BitCard(card_src))
+        } else {
+            self.int_word(xs.clone(), 0, max_card as i64)
+        };
         let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, card, int_lit(limit)));
         let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail(tlx_value::limits::too_many_elements().into_message().into()));
         let_in(bind, Expr::new(Ty::Enc(sid), ExprKind::If(fits, xs, fail)))
@@ -186,7 +199,7 @@ impl Lowerer<'_> {
     /// The maximal number of elements of a bitset of the type `t`.
     pub(super) fn bitset_bound(&self, t: Ty) -> Option<u64> {
         match self.shape_of(t) {
-            Some(Shape::Set { elem, max_card }) => Some(bitset_universe(elem)?.min(*max_card as u64)),
+            Some(Shape::Set { elem, max_card, .. }) => Some(bitset_universe(elem)?.min(*max_card as u64)),
             _ => None,
         }
     }
@@ -226,7 +239,8 @@ impl Lowerer<'_> {
                 return Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, card, int_lit(0))));
             }
         }
-        let Some(Shape::Set { elem, max_card }) = self.shape_of(s.ty).cloned() else { return None };
+        let s = self.strip_set_witness(s);
+        let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(s.ty).cloned() else { return None };
         let card = if bitset_universe(&elem).is_some() {
             Expr::new(Ty::Int, ExprKind::BitCard(s))
         } else {
@@ -253,6 +267,7 @@ impl Lowerer<'_> {
             return (Expr::new(Ty::Val, ExprKind::RefElems(set)), h);
         }
         let set = self.set_operand(set);
+        let set = self.strip_set_witness(set);
         if let Some(m) = self.peel_sorted_map_domain(&set) {
             if let Some((key, _, _, _, _)) = self.sorted_map_info(m.ty) {
                 let ksid = self.sid(&key);
@@ -320,6 +335,7 @@ impl Lowerer<'_> {
             _ => args[0].clone(),
         };
         let base = self.set_operand(base);
+        let base = self.strip_set_witness(base);
         let Some(Shape::Set { elem, .. }) = self.shape_of(base.ty).cloned() else { return None };
         if !self.is_bitset(base.ty) || !(order_safe(&elem) || pure) {
             return None;
@@ -340,7 +356,7 @@ impl Lowerer<'_> {
             if let Some((_, ety)) = self.subsets_source(&set, true) {
                 let Shape::Set { elem, .. } = self.shape_of(ety)?.clone() else { return None };
                 let universe = bitset_universe(&elem)?;
-                let subset = Shape::Set { elem, max_card: usize::try_from(universe).ok()? };
+                let subset = Shape::Set { elem, max_card: usize::try_from(universe).ok()?, witness: tlx_layout::SetWitness::Enumerated };
                 let count = subset.cardinality()?;
                 // Same inferred-universe budget as computed interval filters;
                 // a lazy powerset filter whose universe exceeds `-maxSetSize`
@@ -349,7 +365,11 @@ impl Lowerer<'_> {
                 if count > 4096 || count as i64 > tlx_value::limits::growth_limit() {
                     return None;
                 }
-                let sid = self.sid(&Shape::Set { elem: Box::new(subset.clone()), max_card: count as usize });
+                let sid = self.sid(&Shape::Set {
+                    elem: Box::new(subset.clone()),
+                    max_card: count as usize,
+                    witness: tlx_layout::SetWitness::Enumerated,
+                });
                 let mapped = self.set_filter_into(bound, pred, &subset, env, st, sid)?;
                 // SUBSET filters are lazy. Materialize only a total predicate:
                 // no errors or effects may appear beyond an early quantifier hit.
@@ -364,7 +384,7 @@ impl Lowerer<'_> {
             // A filter over a constant set: a bitset over its universe.
             let enc = self.const_bitset(v)?;
             let Ty::Enc(sid) = enc.ty else { return None };
-            let Some(Shape::Set { elem, max_card }) = self.shape_of(enc.ty).cloned() else { return None };
+            let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(enc.ty).cloned() else { return None };
             if !reducible && max_card as i64 > tlx_value::limits::growth_limit() {
                 return None;
             }
@@ -389,7 +409,11 @@ impl Lowerer<'_> {
                 return None;
             }
             let elem = Shape::Int { lo, hi };
-            let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card: (hi - lo + 1) as usize });
+            let sid = self.sid(&Shape::Set {
+                elem: Box::new(elem.clone()),
+                max_card: (hi - lo + 1) as usize,
+                witness: tlx_layout::SetWitness::Enumerated,
+            });
             return self.set_filter_into(bound, pred, &elem, env, st, sid).map(|m| self.within_set_bound(m));
         }
         let (set, lazy_domain) = match set.ty {
@@ -397,6 +421,7 @@ impl Lowerer<'_> {
             _ if extensional => (self.expr_with_mode(&bound.set, env, st, mode), true),
             _ => return None,
         };
+        let set = self.strip_set_witness(set);
         let Ty::Enc(sid) = set.ty else { return None };
         let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() else { return None };
         if is_composite_bitset_elem(&elem) {
@@ -432,6 +457,8 @@ impl Lowerer<'_> {
         // the product's tuples share the encoding of that operand's elements.
         let x = self.const_bitset_like(x, &y);
         let y = self.const_bitset_like(y, &x);
+        let x = self.strip_set_witness(x);
+        let y = self.strip_set_witness(y);
         let (Some(Shape::Set { elem: ea, .. }), Some(Shape::Set { elem: eb, .. })) =
             (self.shape_of(x.ty).cloned(), self.shape_of(y.ty).cloned())
         else {
@@ -445,7 +472,7 @@ impl Lowerer<'_> {
         let n = bitset_universe(&pair)?;
         let fl = FieldLayout::of_shape(&pair)?;
         let psid = self.sid(&pair);
-        let rsid = self.sid(&Shape::Set { elem: Box::new(pair), max_card: n as usize });
+        let rsid = self.sid(&Shape::Set { elem: Box::new(pair), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
         let (esid, fsid) = (self.sid(&ea), self.sid(&eb));
         let nw = self.words(rsid);
         let (xs, bx) = self.share(x);
@@ -528,12 +555,12 @@ impl Lowerer<'_> {
     ///   triggers a runtime layout miss for clean widening).
     pub(super) fn sorted_set_coerce(&mut self, x: &Expr, sid: ShapeId) -> Option<Expr> {
         let Ty::Enc(from) = x.ty else { return None };
-        let (Shape::Set { elem: e1, max_card: m1 }, Shape::Set { elem: e2, max_card: m2 }) =
+        let (Shape::Set { elem: e1, max_card: m1, witness: w1 }, Shape::Set { elem: e2, max_card: m2, witness: w2 }) =
             (self.shape_of(Ty::Enc(from))?.clone(), self.shape_of(Ty::Enc(sid))?.clone())
         else {
             return None;
         };
-        if self.is_bitset(Ty::Enc(sid)) {
+        if w1 != w2 || w2 == tlx_layout::SetWitness::Dynamic || self.is_bitset(Ty::Enc(sid)) {
             return None;
         }
         if e1 == e2 && !self.is_bitset(x.ty) {
@@ -578,6 +605,9 @@ impl Lowerer<'_> {
     /// into `sid`), merged up to its maximal cardinality (None: an operand does
     /// not lower natively into it).
     pub(super) fn sorted_union_into(&mut self, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+        if !matches!(self.shape_of(Ty::Enc(sid)), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+            return None;
+        }
         let (esid, ew, max_card) = self.sorted_elem(Ty::Enc(sid))?;
         let elem = self.shape_of(Ty::Enc(esid))?;
         if !typed::shapes_comparable(elem, elem) {
@@ -612,7 +642,7 @@ impl Lowerer<'_> {
     fn set_shape_within_growth_limit(&self, ty: Ty) -> bool {
         let limit = tlx_value::limits::growth_limit();
         match self.shape_of(ty) {
-            Some(Shape::Set { elem, max_card }) => match bitset_universe(elem) {
+            Some(Shape::Set { elem, max_card, .. }) => match bitset_universe(elem) {
                 Some(n) => (n as i64) <= limit,
                 None => (*max_card as i64) <= limit,
             },
@@ -683,7 +713,7 @@ impl Lowerer<'_> {
                 self.frame.restore(mark);
                 return self.reducible_set_operands(op, a, b, env, st, expr::SetMode::Exact);
             }
-            return Ok((la, lb));
+            return Ok((self.strip_set_witness(la), self.strip_set_witness(lb)));
         }
         let la = self.expr(a, env, st);
         let la = self.set_operand(la);
@@ -694,7 +724,7 @@ impl Lowerer<'_> {
         let lb = self.expr(b, env, st);
         let lb = self.set_operand(lb);
         let b_ok = if op == B::Cup {
-            matches!(self.shape_of(lb.ty), Some(Shape::Set { .. }))
+            matches!(self.shape_of(lb.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. }))
                 || matches!(&*lb.kind, ExprKind::Const(Value::Set(_)))
                 || self.constructs_eager_set(b, env, EAGER_DEPTH)
         } else {
@@ -703,7 +733,7 @@ impl Lowerer<'_> {
         if !b_ok {
             return Err(self.val_op(op, vec![la, lb]));
         }
-        Ok((la, lb))
+        Ok((self.strip_set_witness(la), self.strip_set_witness(lb)))
     }
 
     /// `A \cup B`: inserting enumerated elements into a sorted-array set,
@@ -748,7 +778,7 @@ impl Lowerer<'_> {
                 let total = ma as usize + mb;
                 if total > ma as usize && total <= MAX_UNION_CARD {
                     let Some(Shape::Set { elem, .. }) = self.shape_of(a.ty).cloned() else { unreachable!() };
-                    let wshape = Shape::Set { elem, max_card: total };
+                    let wshape = Shape::Set { elem, max_card: total, witness: tlx_layout::SetWitness::Enumerated };
                     if self.preserves_lazy_into(ha, env, &wshape, st) && self.preserves_lazy_into(b, env, &wshape, st) {
                         let wsid = self.sid(&wshape);
                         if let Some(x) = self.sorted_union_into(ha, b, env, st, wsid) {
@@ -1032,6 +1062,13 @@ impl Lowerer<'_> {
         let t = self.temp(ety);
         let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
         let x = binders::checked(check, self.expr_with_mode(f, &env2, st, mode));
+        let x = if mode == expr::SetMode::SetExt {
+            self.strip_set_witness(x)
+        } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+            x
+        } else {
+            return None;
+        };
         // The union of subsets of one universe: the members' own bitset
         // shape holds it whatever capacity it was inferred with (a bitset
         // represents every subset of its universe; only the shapes of the
@@ -1051,7 +1088,10 @@ impl Lowerer<'_> {
     /// like `big_union_mapped`, but the member is lowered as the
     /// destination's encoding, so a recursive operator's result takes it and
     /// the recursion stays encoded to its unrolling limit.
-    pub(super) fn big_union_into(&mut self, arg: &hir::Expr, sid: ShapeId, env: &LEnv, st: &St) -> Option<Expr> {
+    pub(super) fn big_union_into(&mut self, arg: &hir::Expr, sid: ShapeId, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
+        if !matches!(self.shape_of(Ty::Enc(sid)), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+            return None;
+        }
         let (p, penv) = self.peel(arg, env)?;
         let H::SetMap { expr: f, bounds } = &*p.kind else { return None };
         let [b] = &bounds[..] else { return None };
@@ -1069,6 +1109,13 @@ impl Lowerer<'_> {
         let t = self.temp(ety);
         let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
         let x = binders::checked(check, self.expr_into(f, &env2, st, sid));
+        let x = if mode == expr::SetMode::SetExt {
+            self.strip_set_witness(x)
+        } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated) {
+            return None;
+        } else {
+            x
+        };
         // An inlined recursive body keeps the shape its own branches gave it
         // (a singleton `{x}` bounds it): re-encode it as the destination's
         // bitset, which is free when the element shape already matches. Only a
@@ -1088,16 +1135,20 @@ impl Lowerer<'_> {
     /// bitset of the universe).
     fn big_union_of_bitsets(&mut self, arg: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         const MAX_UNIVERSE: u64 = 256;
+        let extensional = mode == expr::SetMode::SetExt;
         let s = self.expr_with_mode(arg, env, st, mode);
         let s = self.set_operand(s);
         let Some(Shape::Set { elem: inner, .. }) = self.shape_of(s.ty).cloned() else { return None };
-        let Shape::Set { elem, .. } = &*inner else { return None };
+        let Shape::Set { elem, witness: inner_witness, .. } = &*inner else { return None };
+        if !extensional && *inner_witness != tlx_layout::SetWitness::Enumerated {
+            return None;
+        }
         let n = bitset_universe(elem).filter(|&n| n <= MAX_UNIVERSE)?;
         let (src, ity) = self.typed_iter_in(s, true);
         if !src.is_typed_source() || ity != Ty::Enc(self.sid(&inner)) {
             return None;
         }
-        let rsid = self.sid(&Shape::Set { elem: elem.clone(), max_card: n as usize });
+        let rsid = self.sid(&Shape::Set { elem: elem.clone(), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
         let esid = self.sid(elem);
         let mut full = vec![0u64; self.words(rsid) as usize];
         for r in 0..n as usize {
@@ -1105,8 +1156,9 @@ impl Lowerer<'_> {
         }
         let (src, bind) = self.share(src);
         let (u, x) = (self.temp(Ty::Enc(esid)), self.temp(ity));
-        let rank = self.bit_rank(&temp_ref(ity, x), &temp_ref(Ty::Enc(esid), u), true)?;
-        let member = Expr::new(Ty::Bool, ExprKind::BitMember { set: temp_ref(ity, x), rank });
+        let x_set = if extensional { self.strip_set_witness(temp_ref(ity, x)) } else { temp_ref(ity, x) };
+        let rank = self.bit_rank(&x_set, &temp_ref(Ty::Enc(esid), u), true)?;
+        let member = Expr::new(Ty::Bool, ExprKind::BitMember { set: x_set, rank });
         let some = Expr::new(Ty::Bool, ExprKind::Exists { bind: x, set: src, body: member });
         let full = Expr::new(Ty::Enc(rsid), ExprKind::ConstWords(full.into()));
         let r = Expr::new(Ty::Enc(rsid), ExprKind::Filter { bind: u, set: full, pred: some });
@@ -1140,12 +1192,29 @@ impl Lowerer<'_> {
                     if m.ty == Ty::Val && !matches!(&*m.kind, ExprKind::Const(_)) {
                         return None;
                     }
+                    let m = if extensional {
+                        self.strip_set_witness(m)
+                    } else if matches!(self.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                    {
+                        return None;
+                    } else {
+                        m
+                    };
                     members.push(m);
                 }
             }
             H::SetEnum(es) if !es.is_empty() && es.len() <= 64 => {
                 for e in es {
-                    members.push(self.expr_with_mode(e, &penv, st, mode));
+                    let m = self.expr_with_mode(e, &penv, st, mode);
+                    let m = if extensional {
+                        self.strip_set_witness(m)
+                    } else if matches!(self.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                    {
+                        return None;
+                    } else {
+                        m
+                    };
+                    members.push(m);
                 }
             }
             _ => return None,
@@ -1203,7 +1272,7 @@ impl Lowerer<'_> {
         }
         let n = es.len();
         let max_card = elem.cardinality().map_or(n, |c| (c.min(n as u64)) as usize);
-        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card });
+        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
         if self.is_bitset(Ty::Enc(sid)) {
             if is_composite_bitset_elem(&elem) {
                 return None;
@@ -1227,6 +1296,7 @@ impl Lowerer<'_> {
             return self.ref_op(crate::ir::RefOp::Cardinality, vec![s]);
         }
         let s = self.set_operand(s);
+        let s = self.strip_set_witness(s);
         if self.is_bitset(s.ty) {
             return Expr::new(Ty::Int, ExprKind::BitCard(s));
         }
@@ -1278,7 +1348,7 @@ impl Lowerer<'_> {
             return None;
         }
         let max_card = elem.cardinality().map_or(bound, |c| (c.min(usize::MAX as u64) as usize).min(bound)).max(1);
-        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card });
+        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
         let x = if self.is_bitset(Ty::Enc(sid)) {
             let probe = self.zero_enc(sid);
             self.bit_rank(&probe, &x, false)?
@@ -1364,7 +1434,7 @@ impl Lowerer<'_> {
             }
             ExprKind::Const(v) => tlx_value::ops::size_if_known(v).and_then(|n| usize::try_from(n).ok()),
             _ => match self.shape_of(src.ty) {
-                Some(Shape::Set { elem, max_card }) => Some(match bitset_universe(elem) {
+                Some(Shape::Set { elem, max_card, .. }) => Some(match bitset_universe(elem) {
                     // The bitsets of the layout's shapes respect their
                     // cardinality (`card_checked`); other bitsets
                     // may hold any subset of their universe.

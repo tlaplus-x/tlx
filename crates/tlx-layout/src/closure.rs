@@ -58,7 +58,9 @@ impl Shape {
             (Bool, Bool) => true,
             (Int { lo, hi }, Int { lo: olo, hi: ohi }) => lo <= olo && ohi <= hi,
             (Atom(u), Atom(v)) => v.iter().all(|x| u.binary_search(x).is_ok()),
-            (Set { elem, max_card }, Set { elem: oelem, max_card: omax }) => omax <= max_card && elem.accepts_shape(oelem),
+            (Set { elem, max_card, witness }, Set { elem: oelem, max_card: omax, witness: owitness }) => {
+                omax <= max_card && witness.accepts(*owitness) && elem.accepts_shape(oelem)
+            }
             (Fcn { dom, range, witness, key_variants }, Fcn { dom: odom, range: orange, witness: owitness, key_variants: okv }) => {
                 // The slot's `match_fcn_keys_exact` accepts a key that is a
                 // variant, and `dom[pos]` is `variants[0]`: a value shape
@@ -158,7 +160,7 @@ mod tests {
     }
 
     fn set(elem: Shape, max_card: usize) -> Shape {
-        Shape::Set { elem: Box::new(elem), max_card }
+        Shape::Set { elem: Box::new(elem), max_card, witness: crate::SetWitness::Enumerated }
     }
 
     #[test]

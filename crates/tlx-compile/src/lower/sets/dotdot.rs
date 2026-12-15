@@ -30,9 +30,14 @@ impl Lowerer<'_> {
         Some(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: item, cond: None }))
     }
 
-    /// Lower `a..b` into `Shape::Set { elem: Shape::Int { lo, hi }, max_card }`
-    /// `sid` under an extensional `SetMode` (`SetExt` or `ActionIter`).
+    /// Lower `a..b` into `Shape::Set { elem, max_card, witness }` `sid`.
     ///
+    /// - Under `SetWitness::Enumerated`, callers must only invoke this in an
+    ///   extensional `SetMode` (`SetExt` or `ActionIter`).
+    /// - Under `SetWitness::Interval`, builds directly into `sid`.
+    /// - Under `SetWitness::Dynamic`, builds the `Interval` payload once and
+    ///   wraps it into `sid` via `wrap_set_witness` (checking `sid`'s layout
+    ///   cardinality bound consistently).
     /// - `b < a` yields the empty set even when `a` or `b` lies outside `lo..hi`.
     /// - `a <= b` with `a < lo || b > hi` or size exceeding `max_card` /
     ///   `-maxSetSize` emits `Fail` so the caller falls back cleanly.
@@ -47,7 +52,29 @@ impl Lowerer<'_> {
         st: &St,
         sid: ShapeId,
     ) -> Option<Expr> {
-        let Shape::Int { lo, hi } = *elem else { return None };
+        let Shape::Set { witness, .. } = self.typing.shape(sid).clone() else { return None };
+        let payload_sid = match witness {
+            tlx_layout::SetWitness::Dynamic => {
+                self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Interval })
+            }
+            tlx_layout::SetWitness::Enumerated | tlx_layout::SetWitness::Interval => sid,
+        };
+        let built = self.dotdot_into_payload(a, b, elem, max_card, env, st, payload_sid, self.typing.in_layout(sid))?;
+        Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Interval, Some(max_card as u64)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dotdot_into_payload(
+        &mut self,
+        a: &hir::Expr,
+        b: &hir::Expr,
+        elem: &Shape,
+        max_card: usize,
+        env: &LEnv,
+        st: &St,
+        sid: ShapeId,
+        in_layout: bool,
+    ) -> Option<Expr> {
         let mark = self.frame.snapshot();
         let la_raw = self.expr(a, env, st);
         let Ok(la) = self.as_int(la_raw) else {
@@ -56,6 +83,15 @@ impl Lowerer<'_> {
         };
         let lb_raw = self.expr(b, env, st);
         let Ok(lb) = self.as_int(lb_raw) else {
+            self.frame.restore(mark);
+            return None;
+        };
+        if *elem == Shape::Never {
+            let is_empty = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Lt, lb, la));
+            let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("interval outside set universe".into()));
+            return Some(Expr::new(Ty::Enc(sid), ExprKind::If(is_empty, self.zero_enc(sid), fail)));
+        }
+        let Shape::Int { lo, hi } = *elem else {
             self.frame.restore(mark);
             return None;
         };
@@ -73,7 +109,7 @@ impl Lowerer<'_> {
         let limit = tlx_value::limits::growth_limit().min(i32::MAX as i64);
         let cap: Option<i64> = match bitset_universe(elem) {
             Some(u) => {
-                let layout_cap = if self.typing.in_layout(sid) { (max_card as u64).min(u) } else { u };
+                let layout_cap = if in_layout { (max_card as u64).min(u) } else { u };
                 let bound = (layout_cap as i64).min(limit);
                 (bound < u as i64).then_some(bound)
             }
@@ -143,7 +179,7 @@ impl Lowerer<'_> {
         enc: Expr,
         raw_a: &Expr,
         raw_b: &Expr,
-        sid: ShapeId,
+        _sid: ShapeId,
         lo: i64,
         hi: i64,
         max_card: usize,
@@ -155,6 +191,11 @@ impl Lowerer<'_> {
             return None;
         };
         let Ok(lb) = self.as_int(raw_b.clone()) else {
+            self.frame.restore(mark);
+            return None;
+        };
+        let enc = self.strip_set_witness(enc);
+        let Ty::Enc(sid) = enc.ty else {
             self.frame.restore(mark);
             return None;
         };

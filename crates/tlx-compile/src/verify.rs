@@ -131,7 +131,7 @@ impl<'a> Check<'a> {
             }
             ExprKind::Subsets { set: x, min_card, max_card } => {
                 self.expr(x)?;
-                self.bitset(x.ty)?;
+                self.bitset_enum(x.ty)?;
                 // A lower bound above the element universe is a valid, empty
                 // range: every backend's loop then yields no subset (a quorum
                 // larger than the base cannot be formed).
@@ -151,9 +151,10 @@ impl<'a> Check<'a> {
             ExprKind::OrderedSet { set, plan } => {
                 self.expr(set)?;
                 require(matches!(set.ty, Ty::Enc(_)), "ordered iteration over a boxed set")?;
-                let Shape::Set { elem, .. } = self.shape(set.ty)? else {
+                let Shape::Set { elem, witness, .. } = self.shape(set.ty)? else {
                     return Err("ordered iteration source is not a set".into());
                 };
+                require(*witness != tlx_layout::SetWitness::Dynamic, "ordered iteration over dynamic-witness set")?;
                 let ty = self.shape_ty(elem)?;
                 let width = self.width(ty)?;
                 let plan = crate::encoded_order::CheckedPlan::new(plan, elem)?;
@@ -181,9 +182,10 @@ impl<'a> Check<'a> {
                 if e.ty == Ty::Val {
                     return Ok(Ty::Val);
                 }
-                let Shape::Set { elem, .. } = self.shape(e.ty)? else {
+                let Shape::Set { elem, witness, .. } = self.shape(e.ty)? else {
                     return Err("iteration source is not a set".into());
                 };
+                require(*witness != tlx_layout::SetWitness::Dynamic, "iteration over dynamic-witness set")?;
                 self.shape_ty(elem)
             }
         }
@@ -239,8 +241,16 @@ impl<'a> Check<'a> {
     }
     fn bitset(&self, ty: Ty) -> Result<&'a Shape> {
         match self.shape(ty)? {
-            Shape::Set { elem, .. } if bitset_universe(elem).is_some() => Ok(elem),
+            Shape::Set { elem, witness, .. } if *witness != tlx_layout::SetWitness::Dynamic && bitset_universe(elem).is_some() => Ok(elem),
             _ => Err("expected bitset shape".into()),
+        }
+    }
+    fn bitset_enum(&self, ty: Ty) -> Result<&'a Shape> {
+        match self.shape(ty)? {
+            Shape::Set { elem, witness, .. } if *witness == tlx_layout::SetWitness::Enumerated && bitset_universe(elem).is_some() => {
+                Ok(elem)
+            }
+            _ => Err("expected enumerated bitset shape".into()),
         }
     }
     fn sequence(&self, ty: Ty, slot: SlotLayout) -> Result<(&'a Shape, usize)> {
@@ -254,11 +264,20 @@ impl<'a> Check<'a> {
     }
     fn sorted(&self, ty: Ty, width: u32) -> Result<(&'a Shape, usize)> {
         match self.shape(ty)? {
-            Shape::Set { elem, max_card } if bitset_universe(elem).is_none() => {
+            Shape::Set { elem, max_card, witness } if *witness != tlx_layout::SetWitness::Dynamic && bitset_universe(elem).is_none() => {
                 require(words(elem) == width as usize, "sorted set element width mismatch")?;
                 Ok((elem, *max_card))
             }
             _ => Err("expected sorted set shape".into()),
+        }
+    }
+    fn sorted_enum(&self, ty: Ty, width: u32) -> Result<(&'a Shape, usize)> {
+        match self.shape(ty)? {
+            Shape::Set { elem, max_card, witness } if *witness == tlx_layout::SetWitness::Enumerated && bitset_universe(elem).is_none() => {
+                require(words(elem) == width as usize, "sorted set element width mismatch")?;
+                Ok((elem, *max_card))
+            }
+            _ => Err("expected enumerated sorted set shape".into()),
         }
     }
     fn span(&self, base: Ty, loc: FieldLoc, value: Ty) -> Result {
@@ -402,21 +421,23 @@ impl<'a> Check<'a> {
                 // The fold is the word-wise or of the members' encodings: it is
                 // the union of the members only where a set is a bitset of one
                 // element universe (a larger universe is a sorted array).
-                match self.shape(e.ty)? {
-                    Shape::Set { elem, .. } if bitset_universe(elem).is_some() => {}
-                    _ => return Err("UnionFold over a non-bitset set".into()),
-                }
+                self.bitset_enum(e.ty)?;
                 let ty = self.source(set)?;
                 self.bind(*bind, ty, |c| c.expect(body, e.ty))
             }
             Filter { bind, set, pred } => {
                 same(e.ty, set.ty)?;
+                if let Ok(Shape::Set { witness, .. }) = self.shape(e.ty) {
+                    require(*witness == tlx_layout::SetWitness::Enumerated, "Filter requires enumerated set")?;
+                }
                 let ty = self.source(set)?;
                 self.bind(*bind, ty, |c| c.expect(pred, Ty::Bool))
             }
             MapSet { bind, set, elem, .. } | Collect { bind, set, elem } => {
                 let dest = match self.shape(e.ty)? {
-                    Shape::Set { elem, .. } if matches!(&*e.kind, MapSet { .. }) => {
+                    Shape::Set { elem, witness, .. }
+                        if matches!(&*e.kind, MapSet { .. }) && *witness != tlx_layout::SetWitness::Dynamic =>
+                    {
                         if bitset_universe(elem).is_some() {
                             Ty::Int
                         } else {
@@ -466,7 +487,7 @@ impl<'a> Check<'a> {
                 self.expect(rank, Ty::Int)
             }
             BitSetOp(_, a, b) => {
-                self.bitset(e.ty)?;
+                self.bitset_enum(e.ty)?;
                 self.expect(a, e.ty)?;
                 self.expect(b, e.ty)
             }
@@ -520,7 +541,7 @@ impl<'a> Check<'a> {
                 Ok(())
             }
             BitSet(xs) => {
-                self.bitset(e.ty)?;
+                self.bitset_enum(e.ty)?;
                 for x in xs {
                     self.expect(x, Ty::Int)?;
                 }
@@ -567,7 +588,7 @@ impl<'a> Check<'a> {
             SortedOp { a, b, elem_words, max_card, .. } => {
                 self.expect(a, e.ty)?;
                 self.expect(b, e.ty)?;
-                let (_, n) = self.sorted(e.ty, *elem_words)?;
+                let (_, n) = self.sorted_enum(e.ty, *elem_words)?;
                 require(n == *max_card as usize, "sorted set capacity mismatch")
             }
             // A constant sorted array of composite encodings (`member_enum`
@@ -593,7 +614,11 @@ impl<'a> Check<'a> {
             }
             SortedMember { set, elem, elem_words } | SortedInsert { set, elem, elem_words, .. } => {
                 self.expr(set)?;
-                let (s, n) = self.sorted(set.ty, *elem_words)?;
+                let (s, n) = if matches!(&*e.kind, SortedInsert { .. }) {
+                    self.sorted_enum(set.ty, *elem_words)?
+                } else {
+                    self.sorted(set.ty, *elem_words)?
+                };
                 self.expect(elem, self.shape_ty(s)?)?;
                 if let SortedInsert { max_card, .. } = &*e.kind {
                     same(e.ty, set.ty)?;
@@ -663,7 +688,8 @@ impl<'a> Check<'a> {
             Lookup { x, .. } => {
                 same(e.ty, Ty::Int)?;
                 self.expr(x)?;
-                require(self.shape(x.ty)?.is_scalar(), "lookup argument is not scalar")
+                let s = self.shape(x.ty)?;
+                require(s.is_scalar() || crate::lower::interval_ranked_set(s), "lookup argument is not scalar")
             }
             Recode { x, arm_base, table, words: w } => {
                 self.expr(x)?;
@@ -807,9 +833,10 @@ impl<'a> Check<'a> {
                 let s = self.shape(m.ty)?;
                 require(crate::types::sorted_map_dims(s).is_some(), "sorted map domain on non-sorted map")?;
                 let Shape::Map { key, max_card, .. } = s else { unreachable!() };
-                let Shape::Set { elem, max_card: smc } = self.shape(e.ty)? else {
+                let Shape::Set { elem, max_card: smc, witness } = self.shape(e.ty)? else {
                     return Err("sorted map domain result is not a set".into());
                 };
+                require(*witness == tlx_layout::SetWitness::Enumerated, "sorted map domain result must be enumerated")?;
                 require(bitset_universe(elem).is_none(), "sorted map domain result must be sorted-array set")?;
                 require(elem == key && smc == max_card, "sorted map domain set shape mismatch")
             }

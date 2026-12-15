@@ -14,7 +14,7 @@ use crate::dynval;
 use crate::layout::{
     bitset_universe, dense_map_dims, rank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, MapDims, SlotLayout, SortedMapDims,
 };
-use crate::shape::{binom, FcnWitness};
+use crate::shape::{binom, FcnWitness, SetWitness};
 use crate::Shape;
 
 /// Compiled atom-code mapping for `Shape::Atom(u)` under a [`FactorGroupSpec`].
@@ -432,10 +432,15 @@ impl RankPlan {
                     RankPlan::Seq { elem_card: c, elem: Box::new(ep), shorter }
                 }
             }
-            Shape::Set { elem, max_card } => {
+            Shape::Set { elem, max_card, witness } => {
+                if *witness == SetWitness::Dynamic {
+                    return None;
+                }
                 let ep = RankPlan::compile_with_layout(elem, fg, layout.set_elem())?;
                 if ep.is_identity() || *max_card == 0 {
                     RankPlan::Identity
+                } else if *witness != SetWitness::Enumerated {
+                    return None;
                 } else {
                     let n = elem.cardinality()?;
                     if *max_card as u64 >= n {
@@ -772,17 +777,19 @@ impl FactorPlan {
                 None => FactorPlan::Copy(n),
                 Some(table) => FactorPlan::Atom(table),
             },
-            Shape::Set { elem, .. } if bitset_universe(elem).is_some() => {
+            Shape::Set { elem, witness, .. } if bitset_universe(elem).is_some() => {
                 let rp = RankPlan::compile_with_layout(elem, fg, layout.set_elem())?;
                 match rp {
                     RankPlan::Identity => FactorPlan::Copy(n),
+                    _ if *witness != SetWitness::Enumerated => return None,
                     RankPlan::Atom(table) => FactorPlan::BitsetAtom { table, words: n },
                     other => FactorPlan::BitsetRank { rank: Box::new(other), words: n },
                 }
             }
-            Shape::Set { elem, .. } => match FactorPlan::compile_with_layout(elem, fg, layout.set_elem())? {
+            Shape::Set { elem, witness, .. } => match FactorPlan::compile_with_layout(elem, fg, layout.set_elem())? {
                 FactorPlan::Copy(_) => FactorPlan::Copy(n),
-                p => FactorPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
+                p if *witness == SetWitness::Enumerated => FactorPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
+                _ => return None,
             },
             Shape::Seq { elem, .. } => {
                 if layout.tuple_int_key_range().is_some() {
