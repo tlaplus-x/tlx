@@ -1,0 +1,41 @@
+name: CI Retry
+
+# Retry runs whose only failed jobs were hosted-runner queue cancellations.
+# The policy lives in scripts/ci_retry.py. This workflow checks out only the
+# base repository's default branch and never executes code from the triggering
+# run (which may come from an untrusted fork).
+on:
+  workflow_run:
+    workflows: ["CI", "Sanitizers"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Retry runnerless cancellations
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retry runnerless cancellations
+        env:
+          REPO: ${{ github.event.workflow_run.repository.full_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "ci-retry: conclusion=$CONCLUSION run=$RUN_ID attempt=$RUN_ATTEMPT repo=$REPO"
+          python3 scripts/ci_retry.py \
+            --repo "$REPO" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --max-attempts 3
