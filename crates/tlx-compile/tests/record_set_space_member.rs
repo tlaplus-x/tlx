@@ -15,15 +15,14 @@
 
 use std::sync::Arc;
 
-use crate::support::{assert_all_tiers_agree, backends};
+use crate::support::{assert_all_tiers_agree, assert_explore_all_backends_and_paranoid as explore_all_backends_and_paranoid};
 use tlx_compile::coverage::Coverage;
-use tlx_compile::enc::EncModel;
 use tlx_layout::{Layout, Shape};
 #[cfg(feature = "jit")]
 use tlx_runtime::Model;
-use tlx_runtime::{explore, Options, Outcome};
+use tlx_runtime::Outcome;
 use tlx_testkit::diff::{DiffReport, Harness};
-use tlx_testkit::{module, spec};
+use tlx_testkit::module;
 use tlx_value::{Sym, Value};
 
 fn assert_zero_boxed_and_zero_regions(h: &Harness, inv_names: &[&str]) {
@@ -59,22 +58,9 @@ fn assert_zero_boxed_and_zero_regions(h: &Harness, inv_names: &[&str]) {
 /// Run `src`/`cfg` end-to-end through `-interp` and every compiled backend
 /// (`ir`, `c`, `jit`) in both normal and `TLX_PARANOID=1` modes.
 fn assert_explore_all_backends_and_paranoid(src: &str, cfg: &str, layout: &Arc<Layout>, label: &str, expected_outcome: Option<&Outcome>) {
-    let base = Arc::new(spec::load(src, cfg));
-    base.ip.set_compatibility(true);
-    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
-    let interp = explore(base.as_ref(), &opts);
+    let interp = explore_all_backends_and_paranoid(src, cfg, layout, label);
     if let Some(want) = expected_outcome {
         assert_eq!(&interp.outcome, want, "{label}: unexpected interpreter outcome");
-    }
-    for paranoid in [false, true] {
-        for (backend, settings) in backends(paranoid) {
-            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
-            let compiled = explore(&model, &opts);
-            assert_eq!(compiled.outcome, interp.outcome, "{label}: {backend} (paranoid={paranoid}) outcome mismatch");
-            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{label}: {backend} (paranoid={paranoid}) distinct mismatch");
-            assert_eq!(compiled.stats.generated, interp.stats.generated, "{label}: {backend} (paranoid={paranoid}) generated mismatch");
-            assert_eq!(compiled.stats.depth, interp.stats.depth, "{label}: {backend} (paranoid={paranoid}) depth mismatch");
-        }
     }
 }
 
