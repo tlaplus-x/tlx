@@ -102,14 +102,21 @@ fn hits_depend_on_the_variables_read_and_the_inputs() {
     // `x` differs: a miss.
     assert_eq!(eval([2, 3], 0), Value::Int(3));
     assert_eq!(thread_counts(), (4, 2));
-    // Bound inputs are part of the key.
+    // Bound inputs are part of the key. The table is direct-mapped, so a
+    // different key may evict this one; repeat each key immediately to test
+    // its hit without assuming two distinct keys avoid the same slot.
     assert_eq!(eval([1, 0], 1), Value::Int(4));
+    assert_eq!(eval([1, 0], 1), Value::Int(4));
+    assert_eq!(thread_counts(), (6, 3));
     assert_eq!(eval([1, 0], 2), Value::Int(1));
+    assert_eq!(eval([1, 0], 2), Value::Int(1));
+    assert_eq!(thread_counts(), (8, 4));
+    // Different inputs stay separate even when their entries collide.
     assert_eq!(eval([1, 0], 1), Value::Int(4));
-    assert_eq!(thread_counts(), (7, 3));
     // Impure nodes are not memoized.
+    let before_impure = thread_counts();
     assert_eq!(eval([1, 0], 3), Value::Int(1));
-    assert_eq!(thread_counts(), (7, 3));
+    assert_eq!(thread_counts(), before_impure);
 }
 
 #[test]
