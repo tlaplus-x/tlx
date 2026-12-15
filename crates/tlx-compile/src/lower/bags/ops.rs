@@ -398,8 +398,8 @@ impl Lowerer<'_> {
             return None;
         }
         let dom_sid = if bits { self.sid(&map_domain_shape(&dst.key)) } else { self.sid(&sorted_map_domain_shape(&dst.key, dst.max_card)) };
-        let d1 = self.bag_domain_as_set(bs1.clone(), i1, &dst.key, dom_sid)?;
-        let d2 = self.bag_domain_as_set(bs2.clone(), i2, &dst.key, dom_sid)?;
+        let d1 = self.map_domain_into_set(bs1.clone(), &dst.key, dom_sid)?;
+        let d2 = self.map_domain_into_set(bs2.clone(), &dst.key, dom_sid)?;
         let dom_union = if bits {
             Expr::new(Ty::Enc(dom_sid), ExprKind::BitSetOp(SetOp::Union, d1, d2))
         } else {

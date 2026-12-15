@@ -26,6 +26,11 @@ impl Lowerer<'_> {
     pub(super) fn expr_into_mode(&mut self, e: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId, mode: expr::SetMode) -> Expr {
         let shape = self.typing.shape(sid).clone();
         if let Some(v) = self.const_value(e, env) {
+            if mode.is_extensional() && matches!(shape, Shape::Set { .. }) {
+                if let Some(c) = self.const_set_words_exact_elems(&v, sid) {
+                    return c;
+                }
+            }
             return self.coerce_enc(const_expr(v), sid);
         }
         if let Shape::Ref(_) = shape {
@@ -66,6 +71,14 @@ impl Lowerer<'_> {
             (H::Builtin { op: B::Union, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Union) => {
                 self.big_union_into(&args[0], sid, env, st)
             }
+            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, max_card })
+                if mode.is_extensional()
+                    && !self.ip.is_builtin_overridden(B::DotDot)
+                    && args.len() == 2
+                    && matches!(&**elem, Shape::Int { .. }) =>
+            {
+                self.dotdot_into_set(&args[0], &args[1], elem, *max_card, env, st, sid)
+            }
             (H::Builtin { op: B::Times, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Times) => {
                 self.typed_times(args, env, st, expr::SetMode::SetExt).map(|x| self.coerce_enc(x, sid))
             }
@@ -100,7 +113,7 @@ impl Lowerer<'_> {
                     self.set_filter_into(bound, pred, elem, env, st, sid).map(|m| self.within_set_bound(m))
                 }
             }
-            (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => self.def_into(e, *d, env, st, sid),
+            (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => self.def_into(e, *d, env, st, sid, mode),
             (H::Apply { op, args }, _) if !args.is_empty() && !matches!(op, OpRef::Builtin(_)) => {
                 self.inline_with_mode(*op, args, env, st, Some(sid), mode)
             }
@@ -962,7 +975,7 @@ impl Lowerer<'_> {
         }
         let (p, penv) = self.peel(set, env)?;
         let H::Builtin { op: B::Domain, args } = &*p.kind else { return None };
-        let d = self.typed_domain(&args[0], &penv, st)?;
+        let d = self.typed_domain(&args[0], &penv, st, expr::SetMode::Exact)?;
         typed::const_of(&d)
     }
 
@@ -1413,7 +1426,7 @@ impl Lowerer<'_> {
     }
 
     /// Through a 0-ary definition (materialized ones are already encoded).
-    fn def_into(&mut self, e: &hir::Expr, d: hir::DefId, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
+    fn def_into(&mut self, e: &hir::Expr, d: hir::DefId, env: &LEnv, st: &St, sid: ShapeId, mode: expr::SetMode) -> Option<Expr> {
         if let Some(x) = self.materialized(d, st) {
             return Some(self.coerce_enc(x, sid));
         }
@@ -1426,13 +1439,13 @@ impl Lowerer<'_> {
             }
             let def = self.ip.redirect_def(d);
             self.inline_stack.push(def);
-            let x = self.inline_with(*op, args, &benv, st, Some(sid));
+            let x = self.inline_with_mode(*op, args, &benv, st, Some(sid), mode);
             self.inline_stack.pop();
             return x;
         }
         let def = self.ip.redirect_def(d);
         self.inline_stack.push(def);
-        let x = self.expr_into(&b, &benv, st, sid);
+        let x = self.expr_into_mode(&b, &benv, st, sid, mode);
         self.inline_stack.pop();
         Some(x)
     }

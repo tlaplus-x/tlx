@@ -32,7 +32,7 @@ use tlx_sema::hir;
 use tlx_value::Value;
 
 use super::*;
-use crate::types::{map_dims, map_domain_shape, sorted_map_dims, sorted_map_domain_shape};
+use crate::types::{map_dims, map_domain_shape, sorted_map_dims};
 
 /// Metadata of an encoded `Shape::Map` whose range is `Shape::Int { lo, hi }`.
 #[derive(Clone)]
@@ -413,29 +413,6 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Materialize the domain of bag `bs` as a `Shape::Set` of shape `dom_sid`
-    /// (`bitset` if `bitset_universe(&dst_key).is_some()`, else sorted-array
-    /// set of `dst_key` with `max_card`).
-    pub(super) fn bag_domain_as_set(&mut self, bs: Expr, info: &MapBagInfo, dst_key: &Shape, dom_sid: ShapeId) -> Option<Expr> {
-        let bits = bitset_universe(dst_key).is_some();
-        if !info.sorted && bits {
-            let d = self.map_domain(bs, &info.key);
-            return if d.ty == Ty::Enc(dom_sid) { Some(d) } else { self.bitset_retype(&d, dom_sid) };
-        }
-        if info.sorted && !bits && info.key == *dst_key && info.witness == FcnWitness::Enumerated {
-            if let Some(Shape::Set { max_card, .. }) = self.shape_of(Ty::Enc(dom_sid)).cloned() {
-                if info.max_card == max_card {
-                    return Some(Expr::new(Ty::Enc(dom_sid), ExprKind::SortedMapDom(bs)));
-                }
-            }
-        }
-        let (src, ety) = self.bag_keys_iter(bs, info, true)?;
-        let t = self.temp(ety);
-        let x = temp_ref(ety, t);
-        let elem = if bits { self.map_key_rank(dst_key, x, false)? } else { self.sorted_map_coerce_key(dst_key, x) };
-        Some(Expr::new(Ty::Enc(dom_sid), ExprKind::MapSet { bind: t, set: src, elem, cond: None }))
-    }
-
     // ------------------------------------------------------------------
     // Queries: IsABag, BagToSet, BagIn, CopiesIn, BagCardinality, \sqsubseteq
     // ------------------------------------------------------------------
@@ -500,23 +477,8 @@ impl Lowerer<'_> {
     fn typed_bag_to_set(&mut self, b: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         let mark = self.frame.snapshot();
         let bl = self.expr(b, env, st);
-        if let Some(dom) = self.typed_domain_of(bl.clone()) {
+        if let Some(dom) = self.typed_domain_of(bl, mode) {
             return Some(dom);
-        }
-        // In extensional set contexts (`SetMode::SetExt`), even a `Dynamic`-witness
-        // map has an extensional domain set (empty `<<>>` and `EmptyBag` share `{}`).
-        if mode.is_extensional() {
-            if let Some(info) = self.map_bag_info(bl.ty) {
-                if !info.sorted {
-                    return Some(self.map_domain(bl, &info.key));
-                }
-                if bitset_universe(&info.key).is_none() {
-                    let dsid = self.sid(&sorted_map_domain_shape(&info.key, info.max_card));
-                    if let Some(dom) = self.bag_domain_as_set(bl, &info, &info.key, dsid) {
-                        return Some(dom);
-                    }
-                }
-            }
         }
         self.frame.restore(mark);
         None

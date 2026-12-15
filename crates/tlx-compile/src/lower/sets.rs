@@ -8,6 +8,7 @@
 //! order is TLC's enumeration order, unless the result cannot depend on the
 //! order (`pure`).
 
+mod dotdot;
 mod lazy;
 mod rank;
 

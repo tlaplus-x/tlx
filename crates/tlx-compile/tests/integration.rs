@@ -29,6 +29,7 @@ mod industrial_lowering;
 mod interp_capture;
 #[cfg(feature = "jit")]
 mod jit_mixed;
+mod map_extensional_domain;
 mod map_family;
 mod materialized_def_lazy;
 mod mixed_cgen;
@@ -87,6 +88,7 @@ fn all_test_files_registered() {
         "integration",
         "interp_capture",
         "jit_mixed",
+        "map_extensional_domain",
         "map_family",
         "materialized_def_lazy",
         "mixed_cgen",

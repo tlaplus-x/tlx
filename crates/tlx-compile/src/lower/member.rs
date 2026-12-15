@@ -32,7 +32,7 @@ impl Lowerer<'_> {
                     if self.is_ref(f.ty) {
                         return self.ref_member(x, f, true, env, st);
                     }
-                    if let Some(domain) = self.typed_domain_of(f.clone()) {
+                    if let Some(domain) = self.typed_domain_of(f.clone(), expr::SetMode::SetExt) {
                         return self.member(x, env, domain, st);
                     }
                     // No typed domain (a boxed value): evaluate the operand

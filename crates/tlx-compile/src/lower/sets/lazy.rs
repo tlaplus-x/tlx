@@ -659,6 +659,11 @@ impl Lowerer<'_> {
                     || (matches!(&*bound.set.kind, H::Builtin { op: B::DotDot, .. }) && !self.ip.is_builtin_overridden(B::DotDot))
                     || self.preserves_lazy_into_in(&bound.set, &penv, shape, depth - 1, exact, primed, st, at, seen)
             }
+            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, .. })
+                if extensional && !self.ip.is_builtin_overridden(B::DotDot) && args.len() == 2 && matches!(&**elem, Shape::Int { .. }) =>
+            {
+                true
+            }
             (H::Builtin { op: B::Times, args }, Shape::Set { elem, .. }) if extensional && !self.ip.is_builtin_overridden(B::Times) => {
                 let [a, b] = args.as_slice() else { return false };
                 matches!(&**elem, Shape::Tuple(parts) if parts.len() == 2

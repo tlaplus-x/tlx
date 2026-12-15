@@ -241,6 +241,9 @@ pub(super) fn comparable(s: &Shape, v: &Value) -> bool {
         (Shape::Atom(_), Value::Str(_) | Value::ModelValue(_)) => shapes_comparable(s, &Shape::of(v)),
         (Shape::Atom(u), _) => u.iter().all(untyped_mv),
         (Shape::Set { elem, .. }, Value::Set(es)) => es.iter().all(|e| comparable(elem, e)),
+        (Shape::Set { elem, .. }, Value::Interval(lo, hi)) => {
+            tlx_value::ops::cardinality(v).is_ok() && (hi < lo || comparable(elem, &Value::Int(*lo)))
+        }
         (Shape::Record(fs), Value::Record(vs)) => {
             fs.len() != vs.len()
                 || fs.iter().zip(vs.iter()).any(|(f, x)| f.0 != x.0)

@@ -1229,15 +1229,17 @@ impl Lowerer<'_> {
     }
 
     /// `DOMAIN f` of an encoded function-like value: a constant for fixed
-    /// domains, `1..Len(s)` for sequences (`None`: boxed).
-    pub(super) fn typed_domain(&mut self, f: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
+    /// domains, `1..Len(s)` for sequences, or an encoded `Shape::Set` for maps
+    /// (enumerated-witness maps in any mode; interval/dynamic-witness maps only
+    /// under extensional `SetMode` so `Exact` preserves `Value::Interval`).
+    pub(super) fn typed_domain(&mut self, f: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         let x = self.expr(f, env, st);
-        self.typed_domain_of(x)
+        self.typed_domain_of(x, mode)
     }
 
     /// `DOMAIN f` of the already-lowered operand `x` (so a caller that
     /// evaluated `f` once, such as `\in DOMAIN f`, does not lower it twice).
-    pub(super) fn typed_domain_of(&mut self, x: Expr) -> Option<Expr> {
+    pub(super) fn typed_domain_of(&mut self, x: Expr, mode: expr::SetMode) -> Option<Expr> {
         // A domain fixed by the shape: the operand is still evaluated (TLC
         // reports its errors, e.g. a division by zero in an EXCEPT value).
         let fixed = |me: &mut Self, x: Expr, d: Value| me.after_eval(x, val_lit(d));
@@ -1246,15 +1248,15 @@ impl Lowerer<'_> {
         }
         match self.shape_of(x.ty)?.clone() {
             Shape::Tuple(es) => Some(fixed(self, x, Value::Interval(1, es.len() as i64))),
-            // Only an enumerated-witness map is guaranteed to have a `Value::Set`
-            // domain; an interval or dynamic map can hold a `Value::Tuple`
-            // (including `<<>>`) whose `DOMAIN` is `Value::Interval(1, n)`.
-            Shape::Map { key, max_card, witness: tlx_layout::FcnWitness::Enumerated, .. } => {
-                if self.map_parts(x.ty).is_some() {
-                    Some(self.map_domain(x, &key))
-                } else {
-                    self.sorted_map_domain(x, &key, max_card)
-                }
+            // In `SetMode::Exact`, only an enumerated-witness map is guaranteed
+            // to have a `Value::Set` domain; an interval or dynamic map can
+            // hold a `Value::Tuple` (including `<<>>`) whose `DOMAIN` is
+            // `Value::Interval(1, n)`. Under extensional modes (`SetExt`,
+            // `ActionIter`), the outer `Interval` vs `Set` witness is
+            // unobserved, so any dense or sorted map projects directly to its
+            // encoded `Shape::Set` domain.
+            Shape::Map { witness, .. } if witness == tlx_layout::FcnWitness::Enumerated || mode.is_extensional() => {
+                self.map_domain_set(x, mode.is_extensional())
             }
             Shape::Fcn { dom, witness, key_variants, .. } => {
                 use tlx_value::plan::Witness as PW;

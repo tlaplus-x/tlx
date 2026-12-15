@@ -99,7 +99,7 @@ impl Lowerer<'_> {
             H::Builtin { op: Append, args } if !overridden(Append) => Some(self.typed_append(&args[0], &args[1], env, st)),
             H::Builtin { op: Concat, args } if !overridden(Concat) => Some(self.typed_concat(&args[0], &args[1], env, st)),
             H::Builtin { op: SelectSeq, args } if !overridden(SelectSeq) => self.typed_select_seq(&args[0], &args[1], env, st),
-            H::Builtin { op: Domain, args } => self.typed_domain(&args[0], env, st),
+            H::Builtin { op: Domain, args } => self.typed_domain(&args[0], env, st, mode),
             H::Builtin { op: MapThenFoldSet, args } => self.typed_fold(args, env, st),
             H::Builtin { op: FoldSet, args } => self.typed_fold_set(args, env, st),
             H::Builtin { op: IsInjective, args } if !overridden(IsInjective) => self.typed_is_injective(&args[0], env, st),
@@ -1176,6 +1176,25 @@ impl Lowerer<'_> {
                 if v.normalize().is_ok_and(|v| comparable(self.typing.shape(sid), &v)) {
                     let (_, bind) = self.share(enc.clone());
                     return let_in(bind, bool_lit(false));
+                }
+            }
+        }
+        // Encoded integer set vs dynamic interval `a..b` (`DOMAIN m = 0..2*n`,
+        // `0..2*n = DOMAIN m`, `S = a..b`): compare directly without boxing.
+        if !self.ip.is_builtin_overridden(B::DotDot) {
+            for (enc, other, enc_first) in [(&a, &b, true), (&b, &a, false)] {
+                if let (Ty::Enc(sid), ExprKind::ValOp { op: B::DotDot, args }) = (enc.ty, &*other.kind) {
+                    if args.len() == 2 {
+                        if let Some(Shape::Set { elem, max_card }) = self.shape_of(enc.ty).cloned() {
+                            if let Shape::Int { lo, hi } = *elem {
+                                if let Some(x) =
+                                    self.int_set_eq_dotdot_valop(enc.clone(), &args[0], &args[1], sid, lo, hi, max_card, enc_first)
+                                {
+                                    return x;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

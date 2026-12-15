@@ -150,6 +150,8 @@ fn prerun_shapes_inner(
         observed: AtomicUsize::new(0),
         last_miss: AtomicUsize::new(0),
         last_miss_at: AtomicU64::new(0),
+        init_observed: AtomicUsize::new(0),
+        init_cpu: AtomicU64::new(0),
     };
     let within = |n: usize| n < max_states && Instant::now() < deadline && !chooser.settled();
     let mut obs = Observed { watch: Watch::new(base, defs), chosen: None };
@@ -159,6 +161,7 @@ fn prerun_shapes_inner(
         let live = live_makes_strings(base, &strings);
         return faithful_prerun(base, &chooser, obs, max_states, &within, hints, reuse, live, continue_on_violation);
     }
+    let init_cap = if max_states >= INIT_RESERVE_MIN_BUDGET { max_states / 2 } else { max_states };
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
     let mut inits = Vec::new();
@@ -170,10 +173,20 @@ fn prerun_shapes_inner(
             }
             queue.push_back(s);
         }
-        // All initial states (up to the state budget) regardless of time:
+        // All initial states (up to the initial-state cap) regardless of time:
         // the search starts with them.
-        seen.len() < max_states
+        seen.len() < init_cap
     })?;
+    chooser.finish_init();
+    let rem = max_states.saturating_sub(seen.len());
+    let (frontier, frontier_cap, init_sampled) =
+        if max_states >= INIT_RESERVE_MIN_BUDGET && budget.walk_depth == 0 && (seen.len() >= init_cap || queue.len() > rem / 32) {
+            let cap = (rem / 128).clamp(16, 128);
+            let sampled = stride_frontier(queue.into(), cap);
+            (sampled, Some(cap), true)
+        } else {
+            (queue.into(), None, false)
+        };
     // Like the search: every generated state is encoded (so observed), but
     // only states satisfying the CONSTRAINTs are expanded, and transitions
     // violating an ACTION_CONSTRAINT are dropped (their targets observed).
@@ -183,11 +196,11 @@ fn prerun_shapes_inner(
     if budget.walk_depth > 0 || base.search_is_volatile() {
         threads = 1;
     }
-    let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
+    let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, frontier), frontier_cap, &within)?;
     if !errored && budget.walk_depth > 0 {
         random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
     }
-    let settled = !errored && chooser.settled() && rest;
+    let settled = !errored && chooser.settled() && (rest || init_sampled);
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
 }
 
@@ -296,8 +309,15 @@ impl SearchObserver<State> for Faithful<'_, '_> {
     /// The states the search checks: those it finds, and those outside the
     /// model (CONSTRAINT, ACTION_CONSTRAINT) every time they are generated
     /// (all are encoded by the compiled search).
-    fn on_new_state(&self, s: &State, _fp: u64, _depth: u32, _parent: Option<u64>) {
+    fn on_new_state(&self, s: &State, _fp: u64, depth: u32, _parent: Option<u64>) {
         self.obs.lock().unwrap().state(self.chooser, &s.vals);
+        // `tlx-runtime` delivers initial states at `depth == 1` (and successors
+        // at `depth >= 2`), then checks `observer_stops()` before the first
+        // expansion. Keep the settle baseline anchored at `Init` so a wide
+        // shape-stable `Init` cannot settle the layout before any successor runs.
+        if depth <= 1 {
+            self.chooser.finish_init();
+        }
     }
 
     fn stop(&self, init: bool, distinct: u64) -> bool {
@@ -385,6 +405,43 @@ fn join_into(a: &mut Observer, b: &Observer) {
     }
 }
 
+/// Minimum `PrerunBudget::states` at which `prerun_shapes` caps initial-state
+/// enumeration and strides wide frontiers to reserve transition budget for
+/// deeper BFS levels (smaller explicit budgets such as `TLX_PRERUN=1` or
+/// `TLX_PRERUN=100` keep exact un-capped initial enumeration).
+const INIT_RESERVE_MIN_BUDGET: usize = 1_000;
+
+/// Deterministically subsample `states` down to at most `limit` evenly spaced
+/// entries (always keeping both endpoints when `limit >= 2`) so a wide initial
+/// or intermediate frontier does not starve deeper BFS levels of the pre-run
+/// budget.
+fn stride_frontier(mut states: Vec<State>, limit: usize) -> Vec<State> {
+    let n = states.len();
+    if n <= limit || limit == 0 {
+        return states;
+    }
+    if limit == 1 {
+        states.truncate(1);
+        return states;
+    }
+    let mut out = Vec::with_capacity(limit);
+    let mut keep = 0usize;
+    let mut next_idx = 0usize;
+    let last = (n - 1) as u128;
+    let denom = (limit - 1) as u128;
+    for (i, s) in states.into_iter().enumerate() {
+        if i == next_idx {
+            out.push(s);
+            keep += 1;
+            if keep == limit {
+                break;
+            }
+            next_idx = ((keep as u128) * last / denom) as usize;
+        }
+    }
+    out
+}
+
 /// Chooses layouts from observations and decides when the layout has
 /// settled (see `PrerunBudget::settle`).
 struct Chooser<'a> {
@@ -403,6 +460,12 @@ struct Chooser<'a> {
     last_miss: AtomicUsize,
     /// When that state was observed (CPU nanoseconds since `start_cpu`).
     last_miss_at: AtomicU64,
+    /// States observed during initial-state enumeration; settle progress is
+    /// measured from post-`Init` transitions so a large `Init` never settles
+    /// the layout before `Next` has run.
+    init_observed: AtomicUsize,
+    /// Process CPU nanoseconds elapsed when initial-state enumeration ended.
+    init_cpu: AtomicU64,
 }
 
 /// A layout that has fit for at least `SETTLE_TIME` of CPU time and at least
@@ -447,10 +510,21 @@ impl Chooser<'_> {
         (vs, ds)
     }
 
+    /// Anchor the settle baseline after initial-state enumeration finishes so
+    /// post-`Init` transitions are always observed before settling.
+    fn finish_init(&self) {
+        self.init_observed.store(self.observed.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.init_cpu.store(self.cpu().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+
     fn settled(&self) -> bool {
-        let (n, last) = (self.observed.load(Ordering::Relaxed), self.last_miss.load(Ordering::Relaxed));
-        let found = Duration::from_nanos(self.last_miss_at.load(Ordering::Relaxed));
-        settle_rule(self.settle, n, last, found, self.cpu())
+        let init_n = self.init_observed.load(Ordering::Relaxed);
+        let init_cpu = Duration::from_nanos(self.init_cpu.load(Ordering::Relaxed));
+        let n = self.observed.load(Ordering::Relaxed).saturating_sub(init_n);
+        let last = self.last_miss.load(Ordering::Relaxed).saturating_sub(init_n);
+        let found = Duration::from_nanos(self.last_miss_at.load(Ordering::Relaxed)).saturating_sub(init_cpu);
+        let now = self.cpu().saturating_sub(init_cpu);
+        settle_rule(self.settle, n, last, found, now)
     }
 
     /// Count a state observed by `w` (values `vals`): whether it did not fit
@@ -537,6 +611,7 @@ fn search_exprs(base: &InterpModel) -> impl Iterator<Item = (&hir::Expr, &Env)> 
 ///
 /// The distinct states seen, whether states were left unexpanded, and whether
 /// generation stopped on a runtime error (after observing at least one state).
+#[allow(clippy::too_many_arguments)]
 fn generation_bfs<'a>(
     base: &InterpModel,
     threads: usize,
@@ -544,6 +619,7 @@ fn generation_bfs<'a>(
     chooser: &Chooser,
     obs: &mut Observed<'a>,
     (seen, mut frontier): (HashSet<u64>, Vec<State>),
+    frontier_cap: Option<usize>,
     within: &(dyn Fn(usize) -> bool + Sync),
 ) -> Result<(usize, bool, bool), ModelError> {
     const SHARDS: usize = 64;
@@ -558,6 +634,7 @@ fn generation_bfs<'a>(
     }
     let err: Mutex<Option<ModelError>> = Mutex::new(None);
     let stop = AtomicBool::new(false);
+    let mut sampled = false;
     // (One thread: `within` is checked at each state, as the queue of a
     // sequential BFS is, not before each level.)
     while !frontier.is_empty() && (eager || within(count.load(Ordering::Relaxed))) {
@@ -669,9 +746,15 @@ fn generation_bfs<'a>(
         if unexpanded || (eager && halted && !next.is_empty()) {
             return Ok((count.load(Ordering::Relaxed), true, false));
         }
+        if let Some(cap) = frontier_cap {
+            if next.len() > cap {
+                next = stride_frontier(next, cap);
+                sampled = true;
+            }
+        }
         frontier = next;
     }
-    Ok((count.load(Ordering::Relaxed), !frontier.is_empty(), false))
+    Ok((count.load(Ordering::Relaxed), !frontier.is_empty() || sampled, false))
 }
 
 /// The pre-run's result from what `w` observed in `states` distinct states

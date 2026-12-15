@@ -21,7 +21,7 @@ use super::*;
 const MAX_SPACE_DEPTH: usize = 8;
 
 /// Prepared component set of a composite set-space expression.
-enum SpaceOperand<'a> {
+pub(super) enum SpaceOperand<'a> {
     /// HIR expression proven not to fail or produce effects on construction.
     InfallibleHir(&'a hir::Expr),
     /// Dynamic set expression already evaluated and shared up front.
@@ -422,7 +422,7 @@ impl Lowerer<'_> {
 
     /// Prepare one component set operand: leave construct-infallible set spaces
     /// as HIR, or evaluate dynamic typed/interval sets once up front into `binds`.
-    fn prepare_space_operand<'a>(
+    pub(super) fn prepare_space_operand<'a>(
         &mut self,
         e: &'a hir::Expr,
         env: &LEnv,
@@ -454,7 +454,7 @@ impl Lowerer<'_> {
 
     /// Test membership of an already-lowered element `slot` in a prepared
     /// `SpaceOperand`.
-    fn member_space_operand(&mut self, slot: Expr, op: &SpaceOperand<'_>, senv: &LEnv, st: &St, depth: usize) -> Expr {
+    pub(super) fn member_space_operand(&mut self, slot: Expr, op: &SpaceOperand<'_>, senv: &LEnv, st: &St, depth: usize) -> Expr {
         match op {
             SpaceOperand::InfallibleHir(e) => self.member_of_at(slot, e, senv, st, depth),
             SpaceOperand::Evaluated(s) => self.member_lowered(slot, None, s.clone(), senv, st),
@@ -480,7 +480,7 @@ impl Lowerer<'_> {
     ) -> Option<Expr> {
         let shape = self.typing.shape(sid).clone();
         if matches!(shape, Shape::Map { .. }) {
-            return self.map_in_fn_set_hir(xs.clone(), domain, range, senv, st);
+            return self.map_in_fn_set_hir(xs.clone(), domain, range, senv, st, depth, binds);
         }
         let dom_const = self.const_value(domain, senv);
         let dom = match &dom_const {
@@ -526,7 +526,9 @@ impl Lowerer<'_> {
         }
         if matches!(shape, Shape::Map { .. }) {
             if matches!(dom, FnSpaceDomain::Const(_)) && matches!(range_op, SpaceOperand::InfallibleHir(_)) {
-                return self.map_in_fn_set_hir(xs.clone(), domain_hir, range_hir, senv, st);
+                let mut arm_binds = Vec::new();
+                let body = self.map_in_fn_set_hir(xs.clone(), domain_hir, range_hir, senv, st, depth, &mut arm_binds)?;
+                return Some(let_in(arm_binds.into_iter().rev(), body));
             }
             return None;
         }
