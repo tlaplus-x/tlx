@@ -215,8 +215,8 @@ impl Lowerer<'_> {
                 // the recursion's order. The accumulation order differs, so
                 // only addends of one sign are folded (no partial sum can
                 // overflow before the total does).
-                let (lo, hi) = self.int_range(&g)?;
-                if !(lo >= 0 || hi <= 0) {
+                let r = self.int_range(&g)?;
+                if !fold::same_sign_sum((0, 0), r) {
                     return None;
                 }
                 let set = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), Expr::new(Ty::Int, ExprKind::SeqLen(src))));
