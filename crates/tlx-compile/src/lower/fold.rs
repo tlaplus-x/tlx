@@ -111,8 +111,8 @@ impl Lowerer<'_> {
         let body = self.as_int(body).ok()?;
         let b = self.expr(base, env, st);
         let b = self.as_int(b).ok()?;
-        let ((bl, bh), (xl, xh)) = (self.int_range(&b)?, self.int_range(&body)?);
-        if !(bl >= 0 && xl >= 0 || bh <= 0 && xh <= 0) {
+        let (br, xr) = (self.int_range(&b)?, self.int_range(&body)?);
+        if !same_sign_sum(br, xr) {
             return None;
         }
         let sum = Expr::new(Ty::Int, ExprKind::Fold { product: false, bind: t, set: src, body });
@@ -515,6 +515,13 @@ impl Lowerer<'_> {
         };
         Some(let_in(binds.into_iter().rev(), out))
     }
+}
+
+/// Whether every partial sum `base + x_1 + ... + x_k` stays monotonic
+/// (all non-negative or all non-positive), so reordered accumulation
+/// overflows if and only if the original sum does.
+pub(super) fn same_sign_sum(base: (i64, i64), addend: (i64, i64)) -> bool {
+    (base.0 >= 0 && addend.0 >= 0) || (base.1 <= 0 && addend.1 <= 0)
 }
 
 /// Enumerate `v` in TLC's normalized order only when its size is statically

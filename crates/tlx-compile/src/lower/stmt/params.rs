@@ -105,23 +105,32 @@ impl Lowerer<'_> {
     /// temporal operators, or inside an operator that shifts its parameter).
     fn local_used_in_shifted_state(&self, body: &hir::Expr, l: LocalId) -> bool {
         let mut seen = Vec::new();
-        self.local_shifted_in(body, l, false, &[], &mut seen)
+        let mut clean = tlx_base::hash::FxSet::default();
+        self.local_shifted_in(body, l, false, &[], &mut seen, &mut clean)
     }
 
     /// Whether `e` mentions local `l` (as a value or higher-order operator
     /// parameter) or any tainted `LET` definition (including enclosing `LET`
     /// definitions not listed in `taint`) closing over `l`.
     fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
-        self.expr_mentions_tainted_in(e, l, taint, &mut Vec::new())
+        let mut clean = tlx_base::hash::FxSet::default();
+        self.expr_mentions_tainted_in(e, l, taint, &mut Vec::new(), &mut clean)
     }
 
-    fn expr_mentions_tainted_in(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId], seen: &mut Vec<hir::DefId>) -> bool {
-        let def_mentions = |d: hir::DefId, seen: &mut Vec<hir::DefId>| -> bool {
+    fn expr_mentions_tainted_in(
+        &self,
+        e: &hir::Expr,
+        l: LocalId,
+        taint: &[hir::DefId],
+        seen: &mut Vec<hir::DefId>,
+        clean: &mut tlx_base::hash::FxSet<hir::DefId>,
+    ) -> bool {
+        let def_mentions = |d: hir::DefId, seen: &mut Vec<hir::DefId>, clean: &mut tlx_base::hash::FxSet<hir::DefId>| -> bool {
             let rd = self.ip.redirect_def(d);
             if taint.contains(&rd) {
                 return true;
             }
-            if !self.ip.prog.def_is_let(rd) {
+            if !self.ip.prog.def_is_let(rd) || clean.contains(&rd) {
                 return false;
             }
             if seen.contains(&rd) {
@@ -129,48 +138,55 @@ impl Lowerer<'_> {
             }
             seen.push(rd);
             let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen),
+                DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen, clean),
                 DefKind::Fn { bounds, body: b } => {
-                    bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen))
-                        || self.expr_mentions_tainted_in(b, l, taint, seen)
+                    bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen, clean))
+                        || self.expr_mentions_tainted_in(b, l, taint, seen, clean)
                 }
                 DefKind::Pending => true,
             };
             seen.pop();
+            if !hit {
+                clean.insert(rd);
+            }
             hit
         };
         match &*e.kind {
             H::Local(x) | H::OpArg(OpRef::Param(x)) => return *x == l,
-            H::OpArg(OpRef::Def(d)) => return def_mentions(*d, seen),
+            H::OpArg(OpRef::Def(d)) => return def_mentions(*d, seen, clean),
             H::Apply { op, args } => {
                 let op_hit = match op {
                     OpRef::Param(x) => *x == l,
-                    OpRef::Def(d) => def_mentions(*d, seen),
+                    OpRef::Def(d) => def_mentions(*d, seen, clean),
                     OpRef::Const(_) | OpRef::Builtin(_) => false,
                 };
-                return op_hit || args.iter().any(|a| self.expr_mentions_tainted_in(a, l, taint, seen));
+                return op_hit || args.iter().any(|a| self.expr_mentions_tainted_in(a, l, taint, seen, clean));
             }
             H::Let { defs, body } => {
                 for &d in defs {
                     let rd = self.ip.redirect_def(d);
+                    if clean.contains(&rd) {
+                        continue;
+                    }
                     let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen),
+                        DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen, clean),
                         DefKind::Fn { bounds, body: b } => {
-                            bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen))
-                                || self.expr_mentions_tainted_in(b, l, taint, seen)
+                            bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen, clean))
+                                || self.expr_mentions_tainted_in(b, l, taint, seen, clean)
                         }
                         DefKind::Pending => true,
                     };
                     if hit {
                         return true;
                     }
+                    clean.insert(rd);
                 }
-                return self.expr_mentions_tainted_in(body, l, taint, seen);
+                return self.expr_mentions_tainted_in(body, l, taint, seen, clean);
             }
             _ => {}
         }
         let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted_in(c, l, taint, seen));
+        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted_in(c, l, taint, seen, clean));
         found
     }
 
@@ -183,8 +199,9 @@ impl Lowerer<'_> {
         shifted: bool,
         taint: &[hir::DefId],
         seen: &mut Vec<(hir::DefId, usize)>,
+        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
     ) -> bool {
-        if !self.ip.prog.def_is_let(rd) {
+        if !self.ip.prog.def_is_let(rd) || clean.contains(&(rd, shifted)) {
             return false;
         }
         let key = (rd, usize::MAX);
@@ -193,17 +210,21 @@ impl Lowerer<'_> {
         }
         seen.push(key);
         let hit = match &self.ip.prog.defs[rd.idx()].kind {
-            DefKind::Op(b) => self.local_shifted_in(b, l, shifted, taint, seen),
+            DefKind::Op(b) => self.local_shifted_in(b, l, shifted, taint, seen, clean),
             DefKind::Fn { bounds, body: b } => {
-                bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, taint, seen))
-                    || self.local_shifted_in(b, l, shifted, taint, seen)
+                bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, taint, seen, clean))
+                    || self.local_shifted_in(b, l, shifted, taint, seen, clean)
             }
             DefKind::Pending => true,
         };
         seen.pop();
+        if !hit {
+            clean.insert((rd, shifted));
+        }
         hit
     }
 
+    #[allow(clippy::too_many_arguments)] // internal recursive walker threading `(l, shifted, taint, seen, clean)`
     fn builtin_shifted_in(
         &self,
         op: B,
@@ -212,16 +233,17 @@ impl Lowerer<'_> {
         shifted: bool,
         taint: &[hir::DefId],
         seen: &mut Vec<(hir::DefId, usize)>,
+        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
     ) -> bool {
         match op {
             B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo | B::WhilePlus => {
-                args.iter().any(|a| self.local_shifted_in(a, l, true, taint, seen))
+                args.iter().any(|a| self.local_shifted_in(a, l, true, taint, seen, clean))
             }
             B::Compose => {
-                args.first().is_some_and(|a| self.local_shifted_in(a, l, shifted, taint, seen))
-                    || args[1..].iter().any(|a| self.local_shifted_in(a, l, true, taint, seen))
+                args.first().is_some_and(|a| self.local_shifted_in(a, l, shifted, taint, seen, clean))
+                    || args[1..].iter().any(|a| self.local_shifted_in(a, l, true, taint, seen, clean))
             }
-            _ => args.iter().any(|a| self.local_shifted_in(a, l, shifted, taint, seen)),
+            _ => args.iter().any(|a| self.local_shifted_in(a, l, shifted, taint, seen, clean)),
         }
     }
 
@@ -232,23 +254,25 @@ impl Lowerer<'_> {
         shifted: bool,
         taint: &[hir::DefId],
         seen: &mut Vec<(hir::DefId, usize)>,
+        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
     ) -> bool {
         match &*e.kind {
             H::Local(x) | H::OpArg(OpRef::Param(x)) if *x == l => return shifted,
             H::OpArg(OpRef::Def(d)) => {
                 let rd = self.ip.redirect_def(*d);
-                return if taint.contains(&rd) { shifted } else { self.let_def_shifted(rd, l, shifted, taint, seen) };
+                return if taint.contains(&rd) { shifted } else { self.let_def_shifted(rd, l, shifted, taint, seen, clean) };
             }
-            H::Builtin { op, args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
+            H::Builtin { op, args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen, clean),
             H::BoxAction { action, sub } | H::AngleAction { action, sub } => {
-                return self.local_shifted_in(action, l, shifted, taint, seen) || self.local_shifted_in(sub, l, true, taint, seen);
+                return self.local_shifted_in(action, l, shifted, taint, seen, clean)
+                    || self.local_shifted_in(sub, l, true, taint, seen, clean);
             }
             H::Fairness { action, sub, enabled, .. } => {
-                return self.local_shifted_in(action, l, true, taint, seen)
-                    || self.local_shifted_in(sub, l, true, taint, seen)
-                    || enabled.as_ref().is_some_and(|x| self.local_shifted_in(x, l, true, taint, seen));
+                return self.local_shifted_in(action, l, true, taint, seen, clean)
+                    || self.local_shifted_in(sub, l, true, taint, seen, clean)
+                    || enabled.as_ref().is_some_and(|x| self.local_shifted_in(x, l, true, taint, seen, clean));
             }
-            H::TemporalQuant { body, .. } => return self.local_shifted_in(body, l, true, taint, seen),
+            H::TemporalQuant { body, .. } => return self.local_shifted_in(body, l, true, taint, seen, clean),
             H::Let { defs, body } => {
                 // Compute the transitive closure of LET definitions that mention
                 // `l` or an already-tainted LET definition so chained LETs,
@@ -277,39 +301,45 @@ impl Lowerer<'_> {
                         break;
                     }
                 }
+                let mut inner_clean = tlx_base::hash::FxSet::default();
+                let active_clean = if next_taint.len() == taint.len() { clean } else { &mut inner_clean };
                 for &d in defs {
                     let rd = self.ip.redirect_def(d);
+                    if active_clean.contains(&(rd, shifted)) {
+                        continue;
+                    }
                     match &self.ip.prog.defs[rd.idx()].kind {
                         DefKind::Op(b) => {
-                            if self.local_shifted_in(b, l, shifted, &next_taint, seen) {
+                            if self.local_shifted_in(b, l, shifted, &next_taint, seen, active_clean) {
                                 return true;
                             }
                         }
                         DefKind::Fn { bounds, body: b } => {
-                            if bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, &next_taint, seen))
-                                || self.local_shifted_in(b, l, shifted, &next_taint, seen)
+                            if bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, &next_taint, seen, active_clean))
+                                || self.local_shifted_in(b, l, shifted, &next_taint, seen, active_clean)
                             {
                                 return true;
                             }
                         }
                         DefKind::Pending => return true,
                     }
+                    active_clean.insert((rd, shifted));
                 }
-                return self.local_shifted_in(body, l, shifted, &next_taint, seen);
+                return self.local_shifted_in(body, l, shifted, &next_taint, seen, active_clean);
             }
-            H::Apply { op: OpRef::Builtin(op), args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen),
+            H::Apply { op: OpRef::Builtin(op), args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen, clean),
             H::Apply { op: OpRef::Def(d), args } => {
                 let rd = self.ip.redirect_def(*d);
                 if taint.contains(&rd) {
                     if shifted {
                         return true;
                     }
-                } else if self.let_def_shifted(rd, l, shifted, taint, seen) {
+                } else if self.let_def_shifted(rd, l, shifted, taint, seen, clean) {
                     return true;
                 }
                 let def = &self.ip.prog.defs[rd.idx()];
                 for (i, arg) in args.iter().enumerate() {
-                    if self.local_shifted_in(arg, l, shifted, taint, seen) {
+                    if self.local_shifted_in(arg, l, shifted, taint, seen, clean) {
                         return true;
                     }
                     if !shifted && self.expr_mentions_tainted(arg, l, taint) {
@@ -323,7 +353,8 @@ impl Lowerer<'_> {
                             return false;
                         }
                         seen.push((rd, i));
-                        let bad = self.local_shifted_in(dbody, param, false, &[], seen);
+                        let mut callee_clean = tlx_base::hash::FxSet::default();
+                        let bad = self.local_shifted_in(dbody, param, false, &[], seen, &mut callee_clean);
                         seen.pop();
                         if bad {
                             return true;
@@ -337,18 +368,18 @@ impl Lowerer<'_> {
                     return true;
                 }
                 return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
+                    self.local_shifted_in(arg, l, shifted, taint, seen, clean) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
                 });
             }
             H::Apply { op: OpRef::Const(_), args } => {
                 return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
+                    self.local_shifted_in(arg, l, shifted, taint, seen, clean) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
                 });
             }
             _ => {}
         }
         let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.local_shifted_in(c, l, shifted, taint, seen));
+        tlx_sema::visit::children(e, &mut |c| found = found || self.local_shifted_in(c, l, shifted, taint, seen, clean));
         found
     }
 

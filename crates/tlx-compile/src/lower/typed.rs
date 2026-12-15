@@ -675,19 +675,15 @@ impl Lowerer<'_> {
             // A failing branch takes no value.
             ExprKind::If(_, a, b) if matches!(&*b.kind, ExprKind::Fail(_)) => self.int_range_in(a, ctx.as_deref_mut())?,
             ExprKind::If(_, a, b) if matches!(&*a.kind, ExprKind::Fail(_)) => self.int_range_in(b, ctx.as_deref_mut())?,
-            // `IF t < k THEN a ELSE t` (Max0-style clamps): the else branch is
-            // at least `k` (`<= k`: above `k`), so the bound of `t` that the
-            // guard excludes does not reach the result.
-            ExprKind::If(c, a, b) if clamp_floor(c, b).is_some() => {
-                let floor = clamp_floor(c, b)?;
-                let a = self.int_range_in(a, ctx.as_deref_mut())?;
-                let b = self.int_range_in(b, ctx.as_deref_mut())?;
-                (a.0.min(b.0.max(floor)), a.1.max(b.1))
-            }
-            ExprKind::If(_, a, b) => {
-                let a = self.int_range_in(a, ctx.as_deref_mut())?;
-                let b = self.int_range_in(b, ctx.as_deref_mut())?;
-                (a.0.min(b.0), a.1.max(b.1))
+            // `IF t < k THEN a ELSE t` / `IF t >= k THEN t ELSE b` (Max0-style
+            // clamps): the clamped branch is bounded below by the threshold
+            // excluded by `c`.
+            ExprKind::If(c, a, b) => {
+                let ar = self.int_range_in(a, ctx.as_deref_mut())?;
+                let br = self.int_range_in(b, ctx.as_deref_mut())?;
+                let a_lo = clamp_floor(c, a, true).map_or(ar.0, |floor| ar.0.max(floor));
+                let b_lo = clamp_floor(c, b, false).map_or(br.0, |floor| br.0.max(floor));
+                (a_lo.min(b_lo), ar.1.max(br.1))
             }
             ExprKind::Neg(a) => {
                 let (lo, hi) = self.int_range_in(a, ctx.as_deref_mut())?;
@@ -1259,16 +1255,42 @@ fn seq_like(s: &Shape) -> Option<(Shape, usize)> {
 
 pub(super) use super::compare::{comparable, eq_comparable, no_common_value, pair_comparable, shapes_comparable};
 
-/// The lower bound of the else branch `b` of `IF c THEN _ ELSE b` when `b` is
-/// a temp `t` and `c` is `t < k` / `t <= k` (or `k > t` / `k >= t`) with a
-/// constant `k`: `b` is taken only when `t >= k` (`t > k`).
-fn clamp_floor(c: &Expr, b: &Expr) -> Option<i64> {
-    let ExprKind::Temp(t) = &*b.kind else { return None };
+/// The integer temp directly read by `e` (unboxed `Temp(t)` or decoded
+/// `Convert(Temp(t))`).
+fn int_temp(e: &Expr) -> Option<Temp> {
+    match &*e.kind {
+        ExprKind::Temp(t) => Some(*t),
+        ExprKind::Convert(inner) => match &*inner.kind {
+            ExprKind::Temp(t) => Some(*t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The lower bound of `branch` in `IF c THEN a ELSE b` when `branch` reads an
+/// integer temp `t` and `c` compares `t` against a constant `k`:
+/// - `on_true == false` (else branch): `c` is `t < k` / `t <= k` (or `k > t` /
+///   `k >= t`), so `branch` runs only when `t >= k` (`t > k`);
+/// - `on_true == true` (then branch): `c` is `t >= k` / `t > k` (or `k <= t` /
+///   `k < t`), so `branch` runs only when `t >= k` (`t > k`).
+fn clamp_floor(c: &Expr, branch: &Expr, on_true: bool) -> Option<i64> {
+    let t = int_temp(branch)?;
     let ExprKind::IntCmp(op, x, y) = &*c.kind else { return None };
-    let is_t = |e: &Expr| matches!(&*e.kind, ExprKind::Temp(u) if u == t);
+    let is_t = |e: &Expr| int_temp(e) == Some(t);
     let konst = |e: &Expr| match &*e.kind {
         ExprKind::Const(Value::Int(k)) => Some(*k),
         _ => None,
+    };
+    let op = if on_true {
+        match op {
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+        }
+    } else {
+        *op
     };
     match op {
         CmpOp::Lt if is_t(x) => konst(y),
@@ -1278,3 +1300,7 @@ fn clamp_floor(c: &Expr, b: &Expr) -> Option<i64> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "typed_tests.rs"]
+mod tests;
