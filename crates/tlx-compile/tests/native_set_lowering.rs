@@ -126,3 +126,189 @@ Inv == \A p \in Pods : assign[p] \subseteq Nodes \X Idx
     let h = Harness::new(&src, "CONSTANTS Pods = {q1, q2} Nodes = {n1, n2} Idx = {k1, k2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
     assert_native_and_agree(&h, "product with a constant", 5104);
 }
+
+fn backend_configs() -> Vec<(&'static str, &'static [(&'static str, &'static str)])> {
+    let mut configs: Vec<(&str, &[(&str, &str)])> = vec![
+        ("closure", &[("TLX_NO_NATIVE", "1"), ("TLX_JIT", "0"), ("TLX_PARANOID", "1")]),
+        ("c", &[("TLX_JIT", "0"), ("TLX_CC_DELAY_MS", "0"), ("TLX_PARANOID", "1")]),
+    ];
+    #[cfg(feature = "jit")]
+    configs.push(("jit", &[("TLX_JIT", "1"), ("TLX_PARANOID", "1")]));
+    configs
+}
+
+fn disjoint_rsv_shapes() -> (tlx_layout::Shape, tlx_layout::Shape, tlx_layout::Shape) {
+    use std::sync::Arc;
+    use tlx_layout::{FcnWitness, Shape};
+    use tlx_value::{Sym, Value};
+
+    let mut g_vals = vec![Value::ModelValue(Sym::new("a")), Value::ModelValue(Sym::new("b"))];
+    g_vals.sort();
+    let g_dom: Arc<[Value]> = Arc::from(g_vals);
+    let none_atom = Shape::Atom(Arc::from(vec![Value::ModelValue(Sym::new("None"))]));
+    let narrow_rsv =
+        Shape::Fcn { dom: g_dom.clone(), range: Box::new(none_atom.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+    let wide_rsv = Shape::Fcn {
+        dom: g_dom.clone(),
+        range: Box::new(Shape::Union(Arc::from(vec![
+            none_atom,
+            Shape::Tuple(Arc::from(vec![Shape::Atom(g_dom), Shape::Int { lo: 1, hi: 1 }])),
+        ]))),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    (narrow_rsv, wide_rsv, Shape::Int { lo: 0, hi: 4 })
+}
+
+/// Representation disjointness stays available to `coerce_enc`:
+/// a guarded dead disjoint coercion (`IF step = 2 THEN tuple ELSE mv` while
+/// `step < 2`) lowers natively to `Fail` with zero boxed nodes and completes
+/// across closure, C, and JIT with no layout miss, while an error while
+/// computing its source (`<<g, f[3]>>`) reports a real evaluation error.
+#[test]
+fn disjoint_coercion_dead_branch_and_source_error() {
+    use std::sync::Arc;
+
+    use tlx_compile::enc::EncModel;
+    use tlx_compile::settings::Settings;
+    use tlx_runtime::{explore, Options, Outcome};
+
+    let (narrow_rsv, _, step_shape) = disjoint_rsv_shapes();
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let configs = backend_configs();
+
+    // 1. Guarded dead coercion: `step < 2` so `step = 2` is never taken.
+    let dead_src = module(
+        "DeadDisjointCoercion",
+        r#"EXTENDS Naturals
+CONSTANTS G, None
+VARIABLES rsv, step
+Init == rsv = [g \in G |-> None] /\ step = 0
+Next == /\ step < 2
+        /\ step' = step + 1
+        /\ \E g \in G : IF step = 2 THEN rsv' = [rsv EXCEPT ![g] = <<g, 1>>] ELSE UNCHANGED rsv
+Inv == \A g \in G : rsv[g] = None
+"#,
+    );
+    let dead_cfg = "CONSTANTS G = {a, b} None = None\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let h_dead = Harness::with_shapes(&dead_src, dead_cfg, vec![narrow_rsv.clone(), step_shape.clone()]);
+    assert!(h_dead.not_native().is_empty(), "dead coercion not native: {:?}", h_dead.not_native());
+    let k_dead = all_kinds(&h_dead);
+    assert!(!k_dead.contains("ValOp") && !k_dead.contains("Interp"), "dead coercion boxed: {k_dead:?}");
+    assert!(k_dead.contains("Fail"), "dead coercion should lower to Fail: {k_dead:?}");
+    let want_dead = explore(&h_dead.base, &opts);
+    assert!(matches!(want_dead.outcome, Outcome::Ok), "{:?}", want_dead.outcome);
+    for (label, env) in &configs {
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).expect("settings");
+        let base = Arc::new(tlx_testkit::spec::load(&dead_src, dead_cfg));
+        let model = EncModel::new(base, h_dead.layout.clone(), Vec::new(), &settings);
+        let got = explore(&model, &opts);
+        assert!(matches!(got.outcome, Outcome::Ok), "dead coercion [{label}]: {:?}", got.outcome);
+        assert_eq!(
+            (got.stats.generated, got.stats.distinct, got.stats.depth),
+            (want_dead.stats.generated, want_dead.stats.distinct, want_dead.stats.depth),
+            "dead coercion [{label}] stats mismatch"
+        );
+    }
+
+    // 2. Source error while computing the disjoint coercion's value (`f[step + 1]`).
+    let err_src = module(
+        "SourceErrorDisjointCoercion",
+        r#"EXTENDS Naturals
+CONSTANTS G, None
+VARIABLES rsv, step, f
+Init == rsv = [g \in G |-> None] /\ step = 0 /\ f = <<1, 2>>
+Next == /\ step < 3
+        /\ step' = step + 1
+        /\ UNCHANGED f
+        /\ \E g \in G : IF step = 2 THEN rsv' = [rsv EXCEPT ![g] = <<g, f[step + 1]>>] ELSE UNCHANGED rsv
+Inv == \A g \in G : rsv[g] = None
+"#,
+    );
+    let err_cfg = "CONSTANTS G = {a, b} None = None\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let f_shape =
+        tlx_layout::Shape::Tuple(Arc::from(vec![tlx_layout::Shape::Int { lo: 1, hi: 2 }, tlx_layout::Shape::Int { lo: 1, hi: 2 }]));
+    let h_err = Harness::with_shapes(&err_src, err_cfg, vec![narrow_rsv, step_shape, f_shape]);
+    assert!(h_err.not_native().is_empty(), "source-error coercion not native: {:?}", h_err.not_native());
+    let k_err = all_kinds(&h_err);
+    assert!(!k_err.contains("ValOp") && !k_err.contains("Interp"), "source-error coercion boxed: {k_err:?}");
+    assert!(k_err.contains("Fail"), "source-error coercion should still lower to Fail: {k_err:?}");
+    let want_err = explore(&h_err.base, &opts);
+    assert!(matches!(want_err.outcome, Outcome::Error(_)), "expected interp error: {:?}", want_err.outcome);
+    for (label, env) in &configs {
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).expect("settings");
+        let base = Arc::new(tlx_testkit::spec::load(&err_src, err_cfg));
+        let model = EncModel::new(base, h_err.layout.clone(), Vec::new(), &settings);
+        let got = explore(&model, &opts);
+        assert!(
+            matches!(&got.outcome, Outcome::Error(e) if !e.is_layout_miss()),
+            "source-error coercion [{label}]: expected evaluation error (not layout miss), got {:?}",
+            got.outcome
+        );
+    }
+}
+
+/// Reaching the disjoint coercion (`LayoutMissDisjoint` from a narrow
+/// atom-only slot) reports a layout miss across closure, C, and JIT, and the
+/// widened union layout reproduces the exact oracle (11 generated, 7 distinct,
+/// depth 5).
+#[test]
+fn disjoint_coercion_reached_layout_miss_and_widened_oracle() {
+    use std::sync::Arc;
+
+    use tlx_compile::enc::EncModel;
+    use tlx_compile::settings::Settings;
+    use tlx_runtime::{explore, Options, Outcome};
+
+    let (narrow_rsv, wide_rsv, step_shape) = disjoint_rsv_shapes();
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let configs = backend_configs();
+
+    let miss_src = module(
+        "LayoutMissDisjointInline",
+        r#"EXTENDS Naturals
+CONSTANTS G, None
+VARIABLES rsv, step
+Init == rsv = [g \in G |-> None] /\ step = 0
+Next == /\ step < 4
+        /\ step' = step + 1
+        /\ \E g \in G : IF step = 2 THEN rsv' = [rsv EXCEPT ![g] = <<g, 1>>] ELSE UNCHANGED rsv
+Inv == \A g \in G : rsv[g] = None \/ rsv[g][2] = 1
+"#,
+    );
+    let miss_cfg = "CONSTANTS G = {a, b} None = None\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let h_narrow = Harness::with_shapes(&miss_src, miss_cfg, vec![narrow_rsv, step_shape.clone()]);
+    assert!(h_narrow.native.actions.iter().all(|&n| n), "narrow miss action not native: {:?}", h_narrow.not_native());
+    let mut act_kinds = BTreeSet::new();
+    for f in h_narrow.actions.iter().flatten() {
+        stmt_kinds(&f.body, &mut act_kinds);
+    }
+    assert!(!act_kinds.contains("ValOp") && !act_kinds.contains("Interp"), "narrow miss action boxed: {act_kinds:?}");
+    assert!(act_kinds.contains("Fail"), "narrow miss action should lower to Fail: {act_kinds:?}");
+
+    let want_miss = explore(&h_narrow.base, &opts);
+    assert!(matches!(want_miss.outcome, Outcome::Ok), "{:?}", want_miss.outcome);
+    assert_eq!((want_miss.stats.generated, want_miss.stats.distinct, want_miss.stats.depth), (11, 7, 5));
+
+    let h_wide = Harness::with_shapes(&miss_src, miss_cfg, vec![wide_rsv, step_shape]);
+    assert!(h_wide.not_native().is_empty(), "widened layout not native: {:?}", h_wide.not_native());
+
+    for (label, env) in &configs {
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).expect("settings");
+
+        let base_narrow = Arc::new(tlx_testkit::spec::load(&miss_src, miss_cfg));
+        let model_narrow = EncModel::new(base_narrow, h_narrow.layout.clone(), Vec::new(), &settings);
+        let got_narrow = explore(&model_narrow, &opts);
+        assert!(
+            matches!(&got_narrow.outcome, Outcome::Error(e) if e.is_layout_miss()),
+            "narrow miss [{label}]: expected layout miss, got {:?}",
+            got_narrow.outcome
+        );
+
+        let base_wide = Arc::new(tlx_testkit::spec::load(&miss_src, miss_cfg));
+        let model_wide = EncModel::new(base_wide, h_wide.layout.clone(), Vec::new(), &settings);
+        let got_wide = explore(&model_wide, &opts);
+        assert!(matches!(got_wide.outcome, Outcome::Ok), "wide [{label}]: {:?}", got_wide.outcome);
+        assert_eq!((got_wide.stats.generated, got_wide.stats.distinct, got_wide.stats.depth), (11, 7, 5), "wide [{label}] stats mismatch");
+    }
+}

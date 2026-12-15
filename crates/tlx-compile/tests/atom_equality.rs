@@ -347,3 +347,625 @@ DivZeroRight == d = (1 \div 0)
         }
     }
 }
+
+/// Build a canonical `Shape::Atom` sorted in `Value::cmp` (TLC / `Sym` intern)
+/// order so `binary_search` during state encoding is independent of test
+/// execution order.
+fn atom_shape(mut values: Vec<Value>) -> Shape {
+    values.sort();
+    values.dedup();
+    Shape::Atom(Arc::from(values))
+}
+
+/// Run `EncModel` BFS across closure, generated C, and Cranelift JIT (all with
+/// `TLX_PARANOID=1`) and assert outcome-kind and stats parity against the
+/// interpreter (`InterpModel`).
+fn assert_backends_match_interp(name: &str, src: &str, cfg: &str, shapes: Vec<Shape>) {
+    use tlx_compile::enc::EncModel;
+    use tlx_compile::settings::Settings;
+    use tlx_runtime::{explore, Options, Outcome};
+
+    let h = Harness::with_shapes(src, cfg, shapes);
+    let opts = Options { workers: 1, ..Options::default() };
+    let want = explore(&h.base, &opts);
+
+    let mut configs: Vec<(&str, &[(&str, &str)])> = vec![
+        ("closure", &[("TLX_NO_NATIVE", "1"), ("TLX_JIT", "0"), ("TLX_PARANOID", "1")]),
+        ("c", &[("TLX_JIT", "0"), ("TLX_CC_DELAY_MS", "0"), ("TLX_PARANOID", "1")]),
+    ];
+    #[cfg(feature = "jit")]
+    configs.push(("jit", &[("TLX_JIT", "1"), ("TLX_PARANOID", "1")]));
+
+    for (label, env) in configs {
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).expect("settings");
+        let base = Arc::new(tlx_testkit::spec::load(src, cfg));
+        let model = EncModel::new(base, h.layout.clone(), Vec::new(), &settings);
+        let got = explore(&model, &opts);
+        match (&want.outcome, &got.outcome) {
+            (Outcome::Error(_), Outcome::Error(e)) => {
+                assert!(!e.is_layout_miss(), "{name} [{label}]: expected evaluation error, got layout miss: {e:?}");
+            }
+            _ => {
+                assert_eq!(
+                    format!("{:?}", got.outcome),
+                    format!("{:?}", want.outcome),
+                    "{name} [{label}]: outcome mismatch (notes: {:?})",
+                    model.notes
+                );
+                assert_eq!(
+                    (got.stats.distinct, got.stats.generated, got.stats.depth),
+                    (want.stats.distinct, want.stats.generated, want.stats.depth),
+                    "{name} [{label}]: stats mismatch"
+                );
+            }
+        }
+    }
+}
+
+/// Strings and typed model values against composites (tuple, record, set,
+/// sequence, fixed-domain function, sparse map) must raise TLC comparison
+/// errors in either operand order and for both `=` and `#`. Untyped model
+/// values remain native and unequal, while still evaluating both operands.
+#[test]
+fn encoded_atom_against_composite_preserves_tlc_errors_and_untyped_mv_stays_native() {
+    use tlx_layout::FcnWitness;
+
+    let src = module(
+        "AtomCompositeEq",
+        r#"VARIABLES x, y
+Init == x = "idle" /\ y = <<1>>
+Next == UNCHANGED <<x, y>>
+EqXY == x = y
+NeqXY == x # y
+EqYX == y = x
+NeqYX == y # x
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS EqXY NeqXY EqYX NeqYX\n";
+
+    let int_shape = Shape::Int { lo: 1, hi: 2 };
+    let tuple_shape = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let record_shape = Shape::Record(Arc::from(vec![(Sym::new("a"), int_shape.clone())]));
+    let set_shape = Shape::Set { elem: Box::new(int_shape.clone()), max_card: 2 };
+    let seq_shape = Shape::Seq { elem: Box::new(int_shape.clone()), max_len: 2 };
+    let fcn_shape = Shape::Fcn {
+        dom: Arc::from(vec![Value::Int(1)]),
+        range: Box::new(int_shape.clone()),
+        witness: FcnWitness::Enumerated,
+        key_variants: Arc::from([]),
+    };
+    let map_shape =
+        Shape::Map { key: Box::new(int_shape.clone()), range: Box::new(int_shape.clone()), max_card: 2, witness: FcnWitness::Enumerated };
+
+    let composites: Vec<(&str, Shape, Value)> = vec![
+        ("tuple", tuple_shape.clone(), Value::tuple(vec![Value::Int(1)])),
+        ("record", record_shape, record_value(&[("a", 1)])),
+        ("set", set_shape, Value::set_from(vec![Value::Int(1)]).unwrap()),
+        ("seq", seq_shape, Value::tuple(vec![Value::Int(1)])),
+        ("fcn", fcn_shape, Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::Int(1))]).unwrap()),
+        ("map", map_shape, Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::Int(1))]).unwrap()),
+    ];
+
+    let str_atom = atom_shape(vec![Value::str("busy"), Value::str("idle")]);
+    let typed_mv = atom_shape(vec![Value::ModelValue(Sym::new("T_1")), Value::ModelValue(Sym::new("T_2"))]);
+    let untyped_mv = atom_shape(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("u2"))]);
+    let mixed_atom = atom_shape(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("T_1")), Value::str("idle")]);
+
+    for (kind, comp_shape, comp_val) in &composites {
+        // String vs composite: both polarities and both operand orders error.
+        let h_str = Harness::with_shapes(&src, cfg, vec![str_atom.clone(), comp_shape.clone()]);
+        let mut rep = DiffReport::default();
+        h_str.check_state(&[Value::str("idle"), comp_val.clone()], &mut rep);
+        rep.assert_ok(&format!("string vs {kind}"));
+        for name in ["EqXY", "NeqXY", "EqYX", "NeqYX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "string vs {kind} {name}\n{}", rep.render());
+        }
+
+        // Typed model value vs composite: both polarities and both orders error.
+        let h_typed = Harness::with_shapes(&src, cfg, vec![typed_mv.clone(), comp_shape.clone()]);
+        let mut rep = DiffReport::default();
+        h_typed.check_state(&[Value::ModelValue(Sym::new("T_1")), comp_val.clone()], &mut rep);
+        rep.assert_ok(&format!("typed mv vs {kind}"));
+        for name in ["EqXY", "NeqXY", "EqYX", "NeqYX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "typed mv vs {kind} {name}\n{}", rep.render());
+        }
+
+        // Untyped model value vs composite: native, zero boxed ops, always unequal.
+        let h_untyped = Harness::with_shapes(&src, cfg, vec![untyped_mv.clone(), comp_shape.clone()]);
+        assert!(h_untyped.not_native().is_empty(), "untyped mv vs {kind}: {:?}", h_untyped.not_native());
+        assert_not_boxed(&h_untyped, &["EqXY", "NeqXY", "EqYX", "NeqYX"]);
+        let mut rep = DiffReport::default();
+        h_untyped.check_state(&[Value::ModelValue(Sym::new("u1")), comp_val.clone()], &mut rep);
+        rep.assert_ok(&format!("untyped mv vs {kind}"));
+        for name in ["EqXY", "NeqXY", "EqYX", "NeqYX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.agree, native.agree), (1, 1), "untyped mv vs {kind} {name}\n{}", rep.render());
+        }
+    }
+
+    // Mixed atom universe (untyped mv + string + typed mv) against tuple:
+    // untyped agrees, string and typed mv fail in both orders and polarities.
+    let h_mixed = Harness::with_shapes(&src, cfg, vec![mixed_atom, tuple_shape.clone()]);
+    for (atom_val, expect_fail) in
+        [(Value::ModelValue(Sym::new("u1")), false), (Value::str("idle"), true), (Value::ModelValue(Sym::new("T_1")), true)]
+    {
+        let mut rep = DiffReport::default();
+        h_mixed.check_state(&[atom_val.clone(), Value::tuple(vec![Value::Int(1)])], &mut rep);
+        rep.assert_ok(&format!("mixed atom {atom_val:?} vs tuple"));
+        for name in ["EqXY", "NeqXY", "EqYX", "NeqYX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            if expect_fail {
+                assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "{atom_val:?} {name}\n{}", rep.render());
+            } else {
+                assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "{atom_val:?} {name}\n{}", rep.render());
+            }
+        }
+    }
+
+    // Exact two-state probe (`x = "idle"`, `y = <<1>>`, `x # y` and `x = y`)
+    // plus typed-MV probe across closure, C, and JIT under `TLX_PARANOID=1`.
+    for (label, inv) in [("eq", "x = y"), ("neq", "x # y"), ("eq_rev", "y = x"), ("neq_rev", "y # x")] {
+        let probe_src = module(
+            "StringTupleProbe",
+            &format!(
+                r#"VARIABLES x, y
+Init == x = "idle" /\ y = <<1>>
+Next == x' = IF x = "idle" THEN "busy" ELSE "idle" /\ y' = y
+Inv == {inv}
+"#
+            ),
+        );
+        let probe_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        assert_backends_match_interp(label, &probe_src, probe_cfg, vec![str_atom.clone(), tuple_shape.clone()]);
+
+        let typed_probe_src = module(
+            "TypedMvTupleProbe",
+            &format!(
+                r#"CONSTANTS T1, T2
+VARIABLES x, y
+Init == x = T1 /\ y = <<1>>
+Next == x' = IF x = T1 THEN T2 ELSE T1 /\ y' = y
+Inv == {inv}
+"#
+            ),
+        );
+        let typed_probe_cfg = "CONSTANTS T1 = T_1 T2 = T_2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        assert_backends_match_interp(
+            &format!("typed_{label}"),
+            &typed_probe_src,
+            typed_probe_cfg,
+            vec![typed_mv.clone(), tuple_shape.clone()],
+        );
+    }
+}
+
+/// Untyped model value vs tuple with a failing encoded operand on either side
+/// must stay native and preserve evaluation of both operands.
+#[test]
+fn untyped_mv_against_composite_preserves_operand_errors() {
+    let untyped_mv = atom_shape(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("u2"))]);
+    let tuple_shape = Shape::Tuple(Arc::from(vec![Shape::Int { lo: 1, hi: 2 }]));
+    let err_src = module(
+        "UntypedMvOperandErrors",
+        r#"CONSTANTS U1, U2
+VARIABLES f, g, u, t, idx
+Init == f = <<U1, U2>> /\ g = <<<<1>>, <<2>>>> /\ u = U1 /\ t = <<1>> /\ idx = 3
+Next == UNCHANGED <<f, g, u, t, idx>>
+FailLeft == f[idx] = t
+FailRight == u = g[idx]
+FailLeftRev == t = f[idx]
+FailRightRev == g[idx] = u
+FailLeftNeq == f[idx] # t
+FailRightNeq == u # g[idx]
+"#,
+    );
+    let err_cfg = "CONSTANTS U1 = u1 U2 = u2\nINIT Init\nNEXT Next\nINVARIANTS FailLeft FailRight FailLeftRev FailRightRev FailLeftNeq FailRightNeq\n";
+    let h_err = Harness::with_shapes(
+        &err_src,
+        err_cfg,
+        vec![
+            Shape::Tuple(Arc::from(vec![untyped_mv.clone(), untyped_mv.clone()])),
+            Shape::Tuple(Arc::from(vec![tuple_shape.clone(), tuple_shape.clone()])),
+            untyped_mv,
+            tuple_shape,
+            Shape::Int { lo: 1, hi: 3 },
+        ],
+    );
+    assert!(h_err.not_native().is_empty(), "{:?}", h_err.not_native());
+    assert_not_boxed(&h_err, &["FailLeft", "FailRight", "FailLeftRev", "FailRightRev", "FailLeftNeq", "FailRightNeq"]);
+    let mut rep = DiffReport::default();
+    h_err.check_state(
+        &[
+            Value::tuple(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("u2"))]),
+            Value::tuple(vec![Value::tuple(vec![Value::Int(1)]), Value::tuple(vec![Value::Int(2)])]),
+            Value::ModelValue(Sym::new("u1")),
+            Value::tuple(vec![Value::Int(1)]),
+            Value::Int(3),
+        ],
+        &mut rep,
+    );
+    rep.assert_ok("untyped mv operand errors");
+    for name in ["FailLeft", "FailRight", "FailLeftRev", "FailRightRev", "FailLeftNeq", "FailRightNeq"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, native.both_fail), (1, 1), "{name}\n{}", rep.render());
+    }
+}
+
+/// Recursive `pair_comparable` through union arms must preserve TLC
+/// comparison errors for strings and typed model values while keeping
+/// untyped-model-value unions native.
+#[test]
+fn union_atom_composite_equality_preserves_errors() {
+    let int_shape = Shape::Int { lo: 1, hi: 2 };
+    let tuple_shape = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let record_shape = Shape::Record(Arc::from(vec![(Sym::new("a"), int_shape.clone())]));
+    let str_atom = atom_shape(vec![Value::str("idle")]);
+    let typed_mv = atom_shape(vec![Value::ModelValue(Sym::new("T_1"))]);
+    let untyped_mv = atom_shape(vec![Value::ModelValue(Sym::new("u1"))]);
+    let mixed_atom = atom_shape(vec![Value::ModelValue(Sym::new("u1")), Value::str("idle")]);
+
+    // 1. Same-encoding union (`u = v`, `u # v`) and cross-encoding union vs
+    //    tuple / record (`u = t`, `t = u`, `u = r`, `r = u`).
+    let u_src = module(
+        "UnionAtomCompositeEq",
+        r#"VARIABLES u, v, t, r
+Init == u = <<1>> /\ v = <<1>> /\ t = <<1>> /\ r = [a |-> 1]
+Next == UNCHANGED <<u, v, t, r>>
+SameEq == u = v
+SameNeq == u # v
+WithTuple == u = t
+TupleWith == t = u
+WithRec == u = r
+RecWith == r = u
+"#,
+    );
+    let u_cfg = "INIT Init\nNEXT Next\nINVARIANTS SameEq SameNeq WithTuple TupleWith WithRec RecWith\n";
+
+    // String + tuple union: equal arms agree, string vs tuple/record errors.
+    let str_union = Shape::Union(Arc::from(vec![str_atom, tuple_shape.clone()]));
+    let h_str_u =
+        Harness::with_shapes(&u_src, u_cfg, vec![str_union.clone(), str_union.clone(), tuple_shape.clone(), record_shape.clone()]);
+    let mut rep = DiffReport::default();
+    h_str_u.check_state(
+        &[Value::str("idle"), Value::tuple(vec![Value::Int(1)]), Value::tuple(vec![Value::Int(1)]), record_value(&[("a", 1)])],
+        &mut rep,
+    );
+    rep.assert_ok("string union vs tuple/record");
+    for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "string union {name}\n{}", rep.render());
+    }
+    let mut rep_eq = DiffReport::default();
+    h_str_u
+        .check_state(&[Value::str("idle"), Value::str("idle"), Value::tuple(vec![Value::Int(1)]), record_value(&[("a", 1)])], &mut rep_eq);
+    rep_eq.assert_ok("string union equal arms");
+    for name in ["SameEq", "SameNeq"] {
+        let (ir, native) = rep_eq.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "string union equal {name}\n{}", rep_eq.render());
+    }
+
+    // Typed model value + tuple union: typed mv vs tuple/record errors.
+    let typed_union = Shape::Union(Arc::from(vec![typed_mv, tuple_shape.clone()]));
+    let h_typed_u = Harness::with_shapes(&u_src, u_cfg, vec![typed_union.clone(), typed_union, tuple_shape.clone(), record_shape.clone()]);
+    let mut rep = DiffReport::default();
+    h_typed_u.check_state(
+        &[
+            Value::ModelValue(Sym::new("T_1")),
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            record_value(&[("a", 1)]),
+        ],
+        &mut rep,
+    );
+    rep.assert_ok("typed mv union vs tuple/record");
+    for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "typed union {name}\n{}", rep.render());
+    }
+
+    // Mixed (untyped mv + string) + tuple union: untyped agrees, string errors.
+    let mixed_union = Shape::Union(Arc::from(vec![mixed_atom, tuple_shape.clone()]));
+    let h_mixed_u = Harness::with_shapes(&u_src, u_cfg, vec![mixed_union.clone(), mixed_union, tuple_shape.clone(), record_shape.clone()]);
+    for (u_val, expect_fail) in [(Value::ModelValue(Sym::new("u1")), false), (Value::str("idle"), true)] {
+        let mut rep = DiffReport::default();
+        h_mixed_u.check_state(
+            &[u_val.clone(), Value::tuple(vec![Value::Int(1)]), Value::tuple(vec![Value::Int(1)]), record_value(&[("a", 1)])],
+            &mut rep,
+        );
+        rep.assert_ok(&format!("mixed union {u_val:?}"));
+        for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            if expect_fail {
+                assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "mixed union {u_val:?} {name}\n{}", rep.render());
+            } else {
+                assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "mixed union {u_val:?} {name}\n{}", rep.render());
+            }
+        }
+    }
+
+    // Full C + JIT + closure check on same-encoding string+tuple union.
+    let union_probe = module(
+        "UnionStringTupleProbe",
+        r#"VARIABLES u, v
+Init == u = "idle" /\ v = <<1>>
+Next == UNCHANGED <<u, v>>
+Inv == u # v
+"#,
+    );
+    assert_backends_match_interp(
+        "union_str_tuple",
+        &union_probe,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        vec![str_union.clone(), str_union],
+    );
+
+    // Untyped model value + tuple union: stays fully native and agrees everywhere.
+    let untyped_union = Shape::Union(Arc::from(vec![untyped_mv, tuple_shape.clone()]));
+    let h_untyped_u = Harness::with_shapes(&u_src, u_cfg, vec![untyped_union.clone(), untyped_union, tuple_shape, record_shape]);
+    assert!(h_untyped_u.not_native().is_empty(), "{:?}", h_untyped_u.not_native());
+    assert_not_boxed(&h_untyped_u, &["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"]);
+    let mut rep = DiffReport::default();
+    h_untyped_u.check_state(
+        &[
+            Value::ModelValue(Sym::new("u1")),
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            record_value(&[("a", 1)]),
+        ],
+        &mut rep,
+    );
+    rep.assert_ok("untyped mv union");
+    for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, native.agree), (1, 1), "untyped union {name}\n{}", rep.render());
+    }
+}
+
+/// Recursive `pair_comparable` through container shapes (tuples, records,
+/// sets, sequences, fixed-domain functions, sparse maps) must preserve TLC
+/// comparison errors for strings and typed model values while keeping
+/// untyped-model-value containers agreeing natively.
+#[test]
+fn nested_container_atom_composite_equality_preserves_errors() {
+    use tlx_layout::FcnWitness;
+
+    let int_shape = Shape::Int { lo: 1, hi: 2 };
+    let tuple_shape = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let str_atom = Shape::Atom(Arc::from(vec![Value::str("idle")]));
+    let typed_mv = Shape::Atom(Arc::from(vec![Value::ModelValue(Sym::new("T_1"))]));
+    let untyped_mv = Shape::Atom(Arc::from(vec![Value::ModelValue(Sym::new("u1"))]));
+
+    let c_src = module(
+        "NestedAtomCompositeEq",
+        r#"VARIABLES x, y
+Init == x = <<"idle">> /\ y = <<<<1>>>>
+Next == UNCHANGED <<x, y>>
+EqXY == x = y
+NeqXY == x # y
+EqYX == y = x
+NeqYX == y # x
+"#,
+    );
+    let c_cfg = "INIT Init\nNEXT Next\nINVARIANTS EqXY NeqXY EqYX NeqYX\n";
+    let nested_cases: Vec<(&str, Shape, Shape, Value, Value, bool)> = vec![
+        (
+            "tuple_str",
+            Shape::Tuple(Arc::from(vec![str_atom.clone()])),
+            Shape::Tuple(Arc::from(vec![tuple_shape.clone()])),
+            Value::tuple(vec![Value::str("idle")]),
+            Value::tuple(vec![Value::tuple(vec![Value::Int(1)])]),
+            true,
+        ),
+        (
+            "tuple_typed_mv",
+            Shape::Tuple(Arc::from(vec![typed_mv.clone()])),
+            Shape::Tuple(Arc::from(vec![tuple_shape.clone()])),
+            Value::tuple(vec![Value::ModelValue(Sym::new("T_1"))]),
+            Value::tuple(vec![Value::tuple(vec![Value::Int(1)])]),
+            true,
+        ),
+        (
+            "record_str",
+            Shape::Record(Arc::from(vec![(Sym::new("k"), str_atom.clone())])),
+            Shape::Record(Arc::from(vec![(Sym::new("k"), tuple_shape.clone())])),
+            Value::record(vec![(Sym::new("k"), Value::str("idle"))]),
+            Value::record(vec![(Sym::new("k"), Value::tuple(vec![Value::Int(1)]))]),
+            true,
+        ),
+        (
+            "set_str",
+            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1 },
+            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1 },
+            Value::set_from(vec![Value::str("idle")]).unwrap(),
+            Value::set_from(vec![Value::tuple(vec![Value::Int(1)])]).unwrap(),
+            true,
+        ),
+        (
+            "set_empty_agrees",
+            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1 },
+            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1 },
+            Value::empty_set(),
+            Value::empty_set(),
+            false,
+        ),
+        (
+            "seq_str",
+            Shape::Seq { elem: Box::new(str_atom.clone()), max_len: 1 },
+            Shape::Seq { elem: Box::new(tuple_shape.clone()), max_len: 1 },
+            Value::tuple(vec![Value::str("idle")]),
+            Value::tuple(vec![Value::tuple(vec![Value::Int(1)])]),
+            true,
+        ),
+        (
+            "fcn_str",
+            Shape::Fcn {
+                dom: Arc::from(vec![Value::Int(1)]),
+                range: Box::new(str_atom.clone()),
+                witness: FcnWitness::Enumerated,
+                key_variants: Arc::from([]),
+            },
+            Shape::Fcn {
+                dom: Arc::from(vec![Value::Int(1)]),
+                range: Box::new(tuple_shape.clone()),
+                witness: FcnWitness::Enumerated,
+                key_variants: Arc::from([]),
+            },
+            Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::str("idle"))]).unwrap(),
+            Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::tuple(vec![Value::Int(1)]))]).unwrap(),
+            true,
+        ),
+        (
+            "map_str",
+            Shape::Map { key: Box::new(int_shape.clone()), range: Box::new(str_atom), max_card: 1, witness: FcnWitness::Enumerated },
+            Shape::Map { key: Box::new(int_shape), range: Box::new(tuple_shape.clone()), max_card: 1, witness: FcnWitness::Enumerated },
+            Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::str("idle"))]).unwrap(),
+            Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::tuple(vec![Value::Int(1)]))]).unwrap(),
+            true,
+        ),
+        (
+            "tuple_untyped_mv",
+            Shape::Tuple(Arc::from(vec![untyped_mv])),
+            Shape::Tuple(Arc::from(vec![tuple_shape])),
+            Value::tuple(vec![Value::ModelValue(Sym::new("u1"))]),
+            Value::tuple(vec![Value::tuple(vec![Value::Int(1)])]),
+            false,
+        ),
+    ];
+
+    for (label, sx, sy, vx, vy, expect_fail) in nested_cases {
+        let h = Harness::with_shapes(&c_src, c_cfg, vec![sx, sy]);
+        let mut rep = DiffReport::default();
+        h.check_state(&[vx, vy], &mut rep);
+        rep.assert_ok(label);
+        for name in ["EqXY", "NeqXY", "EqYX", "NeqYX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            if expect_fail {
+                assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "{label} {name}\n{}", rep.render());
+            } else {
+                assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "{label} {name}\n{}", rep.render());
+            }
+        }
+    }
+}
+
+/// Bag-key consumers (`BagIn`, `CopiesIn`, `b (-) SetToBag({...})`) must
+/// preserve comparison errors for strings and typed model values against
+/// composite bag keys, evaluate non-trivial absent probe expressions (so
+/// operand errors are not dropped), and preserve set-normalization errors in
+/// multi-element `SetToBag` difference literals.
+#[test]
+fn bag_key_disjoint_atom_preserves_errors_and_operand_evaluation() {
+    use tlx_layout::FcnWitness;
+
+    let int_shape = Shape::Int { lo: 1, hi: 2 };
+    let tuple_shape = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let bag_shape = Shape::Map {
+        key: Box::new(tuple_shape.clone()),
+        range: Box::new(Shape::Int { lo: 1, hi: 2 }),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    };
+    let str_atom = atom_shape(vec![Value::str("idle")]);
+    let typed_mv = atom_shape(vec![Value::ModelValue(Sym::new("T_1"))]);
+    let untyped_mv = atom_shape(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("u2"))]);
+
+    let src = module(
+        "BagKeyAtomDisjoint",
+        r#"EXTENDS Bags
+VARIABLES b, x
+Init == b = SetToBag({<<1>>}) /\ x = "idle"
+Next == UNCHANGED <<b, x>>
+HasX == BagIn(x, b)
+CountX == CopiesIn(x, b) = 0
+DiffX == (b (-) SetToBag({x})) = b
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS HasX CountX DiffX\n";
+    let nonempty_bag = Value::fcn_rcd_from_pairs(vec![(Value::tuple(vec![Value::Int(1)]), Value::Int(1))]).unwrap();
+    let empty_bag = Value::fcn_rcd_from_pairs(Vec::new()).unwrap();
+
+    // String and typed model value against non-empty tuple-keyed bag error;
+    // against empty bag they agree.
+    for (label, atom_shape, atom_val) in [("str", str_atom, Value::str("idle")), ("typed_mv", typed_mv, Value::ModelValue(Sym::new("T_1")))]
+    {
+        let h = Harness::with_shapes(&src, cfg, vec![bag_shape.clone(), atom_shape]);
+        let mut rep = DiffReport::default();
+        h.check_state(&[nonempty_bag.clone(), atom_val.clone()], &mut rep);
+        rep.assert_ok(&format!("{label} nonempty bag"));
+        for name in ["HasX", "CountX", "DiffX"] {
+            let (ir, native) = rep.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "{label} {name}\n{}", rep.render());
+        }
+        let mut rep_empty = DiffReport::default();
+        h.check_state(&[empty_bag.clone(), atom_val], &mut rep_empty);
+        rep_empty.assert_ok(&format!("{label} empty bag"));
+        for name in ["HasX", "CountX"] {
+            let (ir, native) = rep_empty.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "{label} empty {name}\n{}", rep_empty.render());
+        }
+        let (ir_d, native_d) = rep_empty.tallies["invariant DiffX"];
+        assert_eq!((ir_d.agree + ir_d.bailout, ir_d.wrong, native_d.wrong), (1, 0, 0), "{label} empty DiffX\n{}", rep_empty.render());
+    }
+    assert_backends_match_interp("bag_str_nonempty", &src, cfg, vec![bag_shape.clone(), Shape::Atom(Arc::from(vec![Value::str("idle")]))]);
+
+    // Untyped model value against tuple-keyed bag stays native, and a failing
+    // encoded probe expression (`f[idx]`) is still evaluated in `BagIn`,
+    // `CopiesIn`, and `b (-) SetToBag({f[idx]})`.
+    let err_src = module(
+        "BagKeyAbsentOperandError",
+        r#"EXTENDS Bags
+CONSTANTS U1, U2
+VARIABLES b, f, idx
+Init == b = SetToBag({<<1>>}) /\ f = <<U1, U2>> /\ idx = 3
+Next == UNCHANGED <<b, f, idx>>
+OkIn == ~BagIn(f[1], b)
+OkCount == CopiesIn(f[1], b) = 0
+OkDiff == (b (-) SetToBag({f[1]})) = b
+ErrIn == BagIn(f[idx], b)
+ErrCount == CopiesIn(f[idx], b) = 0
+ErrDiff == (b (-) SetToBag({f[idx]})) = b
+"#,
+    );
+    let err_cfg = "CONSTANTS U1 = u1 U2 = u2\nINIT Init\nNEXT Next\nINVARIANTS OkIn OkCount OkDiff ErrIn ErrCount ErrDiff\n";
+    let f_shape = Shape::Tuple(Arc::from(vec![untyped_mv.clone(), untyped_mv.clone()]));
+    let h_err = Harness::with_shapes(&err_src, err_cfg, vec![bag_shape, f_shape, Shape::Int { lo: 1, hi: 3 }]);
+    assert!(h_err.not_native().is_empty(), "{:?}", h_err.not_native());
+    assert_not_boxed(&h_err, &["OkIn", "OkCount", "OkDiff", "ErrIn", "ErrCount", "ErrDiff"]);
+    let mut rep = DiffReport::default();
+    h_err.check_state(
+        &[nonempty_bag, Value::tuple(vec![Value::ModelValue(Sym::new("u1")), Value::ModelValue(Sym::new("u2"))]), Value::Int(3)],
+        &mut rep,
+    );
+    rep.assert_ok("bag absent operand evaluation");
+    for name in ["OkIn", "OkCount", "OkDiff"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, native.agree), (1, 1), "{name}\n{}", rep.render());
+    }
+    for name in ["ErrIn", "ErrCount", "ErrDiff"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, native.both_fail), (1, 1), "{name}\n{}", rep.render());
+    }
+
+    // Multi-element `b (-) SetToBag({"a", y})` over an untyped-MV bag must
+    // still raise the set-normalization comparison error between `"a"` and `<<1>>`.
+    let norm_src = module(
+        "BagDiffSetNormError",
+        r#"EXTENDS Bags
+CONSTANT U1
+VARIABLES b, y
+Init == b = SetToBag({U1}) /\ y = <<1>>
+Next == UNCHANGED <<b, y>>
+Inv == (b (-) SetToBag({"a", y})) = b
+"#,
+    );
+    let norm_cfg = "CONSTANT U1 = u1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let mv_bag = Shape::Map {
+        key: Box::new(untyped_mv),
+        range: Box::new(Shape::Int { lo: 1, hi: 2 }),
+        max_card: 2,
+        witness: FcnWitness::Enumerated,
+    };
+    assert_backends_match_interp("bag_diff_set_norm", &norm_src, norm_cfg, vec![mv_bag, tuple_shape]);
+}
