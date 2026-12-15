@@ -134,13 +134,68 @@ impl Lowerer<'_> {
         })
     }
 
-    /// `DOMAIN m` for a sorted map `m` whose key lacks a bitset universe.
-    pub(super) fn sorted_map_domain(&mut self, m: Expr, key: &Shape, max_card: usize) -> Option<Expr> {
-        if tlx_layout::layout::bitset_universe(key).is_some() {
+    /// Project the domain of an encoded dense or sorted `Shape::Map` `m` into
+    /// `Shape::Set` shape `dom_sid` (element shape `dst_key`).
+    ///
+    /// Uses a direct presence slice (`Slice` / `bitset_retype`) or `SortedMapDom`
+    /// when `m`'s key representation already matches `dom_sid`, and falls back
+    /// to `MapSet` over `m`'s keys when re-encoding into another destination key
+    /// shape or projecting a sorted map whose key has a bitset universe.
+    /// Callers enforce any `SetMode::Exact` witness check.
+    pub(super) fn map_domain_into_set(&mut self, m: Expr, dst_key: &Shape, dom_sid: ShapeId) -> Option<Expr> {
+        let bits = tlx_layout::layout::bitset_universe(dst_key).is_some();
+        if let Some((key, _)) = self.map_parts(m.ty) {
+            if bits && key == *dst_key {
+                let d = self.map_domain(m, &key);
+                return if d.ty == Ty::Enc(dom_sid) { Some(d) } else { self.bitset_retype(&d, dom_sid) };
+            }
+            if bits && !rankable(dst_key) {
+                return None;
+            }
+            let dom = self.map_domain(m, &key);
+            let (src, ety) = self.typed_iter_in(dom, true);
+            if !src.is_typed_source() {
+                return None;
+            }
+            let t = self.temp(ety);
+            let x = temp_ref(ety, t);
+            let elem = if bits { self.map_key_rank(dst_key, x, false)? } else { self.sorted_map_coerce_key(dst_key, x) };
+            return Some(Expr::new(Ty::Enc(dom_sid), ExprKind::MapSet { bind: t, set: src, elem, cond: None }));
+        }
+        let (key, _, max_card, _, _) = self.sorted_map_info(m.ty)?;
+        if !bits && key == *dst_key {
+            if let Some(Shape::Set { max_card: dst_mc, .. }) = self.shape_of(Ty::Enc(dom_sid)).cloned() {
+                if max_card == dst_mc {
+                    return Some(Expr::new(Ty::Enc(dom_sid), ExprKind::SortedMapDom(m)));
+                }
+            }
+        }
+        if bits && !rankable(dst_key) {
             return None;
         }
-        let dsid = self.sid(&sorted_map_domain_shape(key, max_card));
-        Some(Expr::new(Ty::Enc(dsid), ExprKind::SortedMapDom(m)))
+        let ksid = self.sid(&key);
+        let src = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: None });
+        let t = self.temp(Ty::Enc(ksid));
+        let x = temp_ref(Ty::Enc(ksid), t);
+        let elem = if bits { self.map_key_rank(dst_key, x, false)? } else { self.sorted_map_coerce_key(dst_key, x) };
+        Some(Expr::new(Ty::Enc(dom_sid), ExprKind::MapSet { bind: t, set: src, elem, cond: None }))
+    }
+
+    /// Project the domain of an encoded dense or sorted `Shape::Map` `m` into
+    /// its natural `Shape::Set` encoding (`map_domain_shape` when the key has a
+    /// bitset universe, else `sorted_map_domain_shape`). When
+    /// `allow_sorted_bitset` is false, sorted maps whose key has a bitset
+    /// universe return `None`. Callers enforce any `SetMode::Exact` witness
+    /// check.
+    pub(super) fn map_domain_set(&mut self, m: Expr, allow_sorted_bitset: bool) -> Option<Expr> {
+        let Shape::Map { key, max_card, .. } = self.shape_of(m.ty)?.clone() else { return None };
+        let bits = tlx_layout::layout::bitset_universe(&key).is_some();
+        if !allow_sorted_bitset && bits && self.sorted_map_info(m.ty).is_some() {
+            return None;
+        }
+        let dom_shape = if bits { map_domain_shape(&key) } else { sorted_map_domain_shape(&key, max_card) };
+        let dsid = self.sid(&dom_shape);
+        self.map_domain_into_set(m, &key, dsid)
     }
 
     /// If `e` is `DOMAIN m` (or `BagToSet(m)`) for an enumerated sorted map `m`
@@ -504,38 +559,39 @@ impl Lowerer<'_> {
         Some(Expr::new(Ty::Enc(sid), ExprKind::MapMerge(a, b)))
     }
 
-    /// Prepare source-map iteration `(bind_temp, iter_src, key_expr, coerced_val)`
-    /// for coercing an encoded dense or sorted map `xs` (of shape `src`) into a
-    /// destination map with range encoding `dst_rsid`.
-    fn map_coerce_source(
-        &mut self,
-        xs: Expr,
-        src: &Shape,
-        src_key: &Shape,
-        src_range: &Shape,
-        dst_rsid: ShapeId,
-    ) -> Option<(Temp, Expr, Expr, Expr)> {
-        if sorted_map_dims(src).is_some() {
-            let k2sid = self.sid(src_key);
+    /// Prepare source-map entry iteration `(bind_temp, iter_src, key_expr, slot_expr)`
+    /// over an encoded dense or sorted map `xs`. `semantic_rank` selects the
+    /// `map_key_rank` mode on dense maps (`false` for coercion, `true` for
+    /// membership).
+    fn map_entry_iter(&mut self, xs: Expr, key: &Shape, range: &Shape, semantic_rank: bool) -> Option<(Temp, Expr, Expr, Expr)> {
+        if self.sorted_map_info(xs.ty).is_some() {
+            let ksid = self.sid(key);
             let it = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: xs.clone(), plan: None });
-            let t = self.temp(Ty::Enc(k2sid));
-            let e = temp_ref(Ty::Enc(k2sid), t);
-            let v = self.sorted_map_get(xs, e.clone(), src_range);
-            let value = self.coerce_enc(v, dst_rsid);
-            Some((t, it, e, value))
+            let t = self.temp(Ty::Enc(ksid));
+            let e = temp_ref(Ty::Enc(ksid), t);
+            let slot = self.sorted_map_get(xs, e.clone(), range);
+            Some((t, it, e, slot))
         } else {
-            let dom = self.map_domain(xs.clone(), src_key);
+            let dom = self.map_domain(xs.clone(), key);
             let (it, ety) = self.typed_iter_in(dom, true);
             if !it.is_typed_source() {
                 return None;
             }
             let t = self.temp(ety);
             let e = temp_ref(ety, t);
-            let from = self.map_key_rank(src_key, e.clone(), false)?;
-            let v = self.map_get(xs, from, src_range);
-            let value = self.coerce_enc(v, dst_rsid);
-            Some((t, it, e, value))
+            let rank = self.map_key_rank(key, e.clone(), semantic_rank)?;
+            let slot = self.map_get(xs, rank, range);
+            Some((t, it, e, slot))
         }
+    }
+
+    /// Prepare source-map iteration `(bind_temp, iter_src, key_expr, coerced_val)`
+    /// for coercing an encoded dense or sorted map `xs` into a destination map
+    /// with range encoding `dst_rsid`.
+    fn map_coerce_source(&mut self, xs: Expr, src_key: &Shape, src_range: &Shape, dst_rsid: ShapeId) -> Option<(Temp, Expr, Expr, Expr)> {
+        let (t, it, e, v) = self.map_entry_iter(xs, src_key, src_range, false)?;
+        let value = self.coerce_enc(v, dst_rsid);
+        Some((t, it, e, value))
     }
 
     /// Coerce a fixed-domain function, tuple, or record `xs` (of shape `src`)
@@ -582,7 +638,7 @@ impl Lowerer<'_> {
         let (xs, bind) = self.share(x.clone());
         let out = if let Shape::Map { key: k2, range: r2, witness: src_w, .. } = &src {
             let build_w = map_witness_word(dst_w, *src_w)?;
-            let (t, it, e, value) = self.map_coerce_source(xs, &src, k2, r2, rsid)?;
+            let (t, it, e, value) = self.map_coerce_source(xs, k2, r2, rsid)?;
             let to = self.map_key_rank(&key, e, false)?;
             Expr::new(Ty::Enc(sid), ExprKind::MapBuild { bind: t, set: it, rank: to, value, witness: build_w })
         } else {
@@ -608,7 +664,7 @@ impl Lowerer<'_> {
         let (xs, bind) = self.share(x.clone());
         let out = if let Shape::Map { key: k2, range: r2, witness: src_w, .. } = &src {
             let build_w = map_witness_word(dst_w, *src_w)?;
-            let (t, it, e, value) = self.map_coerce_source(xs, &src, k2, r2, rsid)?;
+            let (t, it, e, value) = self.map_coerce_source(xs, k2, r2, rsid)?;
             let k_enc = self.sorted_map_coerce_key(&key, e);
             Expr::new(Ty::Enc(sid), ExprKind::SortedMapBuild { bind: t, set: it, key: k_enc, value, witness: build_w })
         } else {
@@ -655,42 +711,88 @@ impl Lowerer<'_> {
         Some(and_all(parts))
     }
 
+    /// Evaluate domain HIR `d` into `binds` (preserving TLC's `[d -> r]`
+    /// left-to-right evaluation order before `r`) and compare it extensionally
+    /// against `dom_x` (of set shape `dsid`).
+    #[allow(clippy::too_many_arguments)]
+    fn map_domain_eq_hir(
+        &mut self,
+        dom_x: Expr,
+        d: &hir::Expr,
+        key: &Shape,
+        max_card: usize,
+        dsid: ShapeId,
+        env: &LEnv,
+        st: &St,
+        binds: &mut Vec<(Temp, Expr)>,
+    ) -> Option<Expr> {
+        if let Some(v) = self.const_value(d, env) {
+            if let Some(c) = self.const_words_semantic(&v, dsid) {
+                return Some(to_bool(self.typed_eq(c, dom_x)));
+            }
+            if v.normalize().is_ok_and(|n| typed::comparable(self.typing.shape(dsid), &n)) {
+                return Some(bool_lit(false));
+            }
+            return Some(to_bool(self.typed_eq(const_expr(v), dom_x)));
+        }
+        if let Shape::Int { lo, hi } = *key {
+            if !self.ip.is_builtin_overridden(B::DotDot) {
+                if let Some((dp, dpenv)) = self.peel_call(d, env) {
+                    if let H::Builtin { op: B::DotDot, args } = &*dp.kind {
+                        if args.len() == 2 {
+                            let mark = self.frame.snapshot();
+                            let la_raw = self.expr(&args[0], &dpenv, st);
+                            let lb_raw = self.expr(&args[1], &dpenv, st);
+                            if let (Ok(la), Ok(lb)) = (self.as_int(la_raw), self.as_int(lb_raw)) {
+                                let (la, bla) = self.share(la);
+                                let (lb, blb) = self.share(lb);
+                                if let Some(eq_expr) = self.int_set_eq_dotdot_parts(dom_x.clone(), la, lb, dsid, lo, hi, max_card) {
+                                    binds.extend(bla);
+                                    binds.extend(blb);
+                                    return Some(eq_expr);
+                                }
+                            }
+                            self.frame.restore(mark);
+                        }
+                    }
+                }
+            }
+        }
+        let dl = self.expr_into_mode(d, env, st, dsid, expr::SetMode::SetExt);
+        let (dl, bd) = self.share(dl);
+        binds.extend(bd);
+        Some(to_bool(self.typed_eq(dl, dom_x)))
+    }
+
     /// `x \in [d -> r]` (HIR function set with computed parts) for an
     /// encoded map `x`: `DOMAIN x = d /\ \A k \in DOMAIN x : x[k] \in r`.
-    pub(super) fn map_in_fn_set_hir(&mut self, x: Expr, d: &hir::Expr, r: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        if let Some((key, range, max_card, _, _)) = self.sorted_map_info(x.ty) {
-            if tlx_layout::layout::bitset_universe(&key).is_some() {
-                return None;
-            }
-            let dsid = self.sid(&sorted_map_domain_shape(&key, max_card));
-            let dl = self.expr_into(d, env, st, dsid);
-            let (xs, bx) = self.share(x);
-            let dom_x = self.sorted_map_domain(xs.clone(), &key, max_card)?;
-            let same_dom = to_bool(self.typed_eq(dl, dom_x));
-            let ksid = self.sid(&key);
-            let it = Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: xs.clone(), plan: None });
-            let t = self.temp(Ty::Enc(ksid));
-            let slot = self.sorted_map_get(xs, temp_ref(Ty::Enc(ksid), t), &range);
-            let m = to_bool(self.member_of(slot, r, env, st));
-            let all = Expr::new(Ty::Bool, ExprKind::Forall { bind: t, set: it, body: m });
-            return Some(let_in(bx, and(vec![same_dom, all])));
-        }
-        let (key, range) = self.map_parts(x.ty)?;
-        let dsid = self.sid(&map_domain_shape(&key));
-        let dl = self.expr_into(d, env, st, dsid);
+    /// Evaluates `d` then `r` into `binds` (preserving TLC's `[d -> r]`
+    /// evaluation order before any domain-mismatch short-circuit).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn map_in_fn_set_hir(
+        &mut self,
+        x: Expr,
+        d: &hir::Expr,
+        r: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        depth: usize,
+        binds: &mut Vec<(Temp, Expr)>,
+    ) -> Option<Expr> {
         let (xs, bx) = self.share(x);
-        let dom_x = self.map_domain(xs.clone(), &key);
-        let same_dom = to_bool(self.typed_eq(dl, dom_x.clone()));
-        let (it, ety) = self.typed_iter_in(dom_x, true);
-        if !it.is_typed_source() {
-            return None;
+        binds.extend(bx);
+        let Shape::Map { key, range, .. } = self.shape_of(xs.ty)?.clone() else { return None };
+        let dom_x = self.map_domain_set(xs.clone(), true)?;
+        let Ty::Enc(dsid) = dom_x.ty else { return None };
+        let Shape::Set { max_card, .. } = *self.shape_of(dom_x.ty)? else { return None };
+        let same_dom = self.map_domain_eq_hir(dom_x, d, &key, max_card, dsid, env, st, binds)?;
+        let range_op = self.prepare_space_operand(r, env, st, binds)?;
+        if is_false(&same_dom) {
+            return Some(bool_lit(false));
         }
-        let t = self.temp(ety);
-        let rank = self.map_key_rank(&key, temp_ref(ety, t), true)?;
-        let slot = self.map_get(xs, rank, &range);
-        // The range is evaluated for every key (it may not depend on it).
-        let m = to_bool(self.member_of(slot, r, env, st));
+        let (t, it, _, slot) = self.map_entry_iter(xs, &key, &range, true)?;
+        let m = to_bool(self.member_space_operand(slot, &range_op, env, st, depth + 1));
         let all = Expr::new(Ty::Bool, ExprKind::Forall { bind: t, set: it, body: m });
-        Some(let_in(bx, and(vec![same_dom, all])))
+        Some(and_all(vec![same_dom, all]))
     }
 }

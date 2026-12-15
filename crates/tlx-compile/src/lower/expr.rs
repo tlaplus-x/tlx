@@ -808,11 +808,8 @@ impl Lowerer<'_> {
     }
 
     /// Inline an operator application; with `into`, its body is built
-    /// directly in that encoding (destination-driven construction).
-    pub(super) fn inline_with(&mut self, op: OpRef, args: &[hir::Expr], env: &LEnv, st: &St, into: Option<ShapeId>) -> Option<Expr> {
-        self.inline_with_mode(op, args, env, st, into, SetMode::Exact)
-    }
-
+    /// directly in that encoding (destination-driven construction), preserving
+    /// `mode`.
     pub(super) fn inline_with_mode(
         &mut self,
         op: OpRef,

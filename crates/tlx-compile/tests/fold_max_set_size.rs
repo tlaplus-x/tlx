@@ -62,4 +62,23 @@ Inv == FoldFunctionOnSet(+, 0, f, {i \in 1..20 : i <= hi}) = 55
     let (_, compiled_ok) = enc::check(base_ok, &opts, 4).expect("enc::check");
     assert!(matches!(interp_ok.outcome, Outcome::Ok), "expected Ok, got {:?}", interp_ok.outcome);
     assert!(matches!(compiled_ok.outcome, Outcome::Ok), "expected Ok, got {:?}", compiled_ok.outcome);
+
+    // Dynamic `B::DotDot` into `SetMode::SetExt` (`SetToBag(1..hi)` and
+    // `f \in [1..hi -> 1..20]`) under `-maxSetSize 10` must match `InterpModel`:
+    // `f \in [1..hi -> 1..20]` succeeds (intervals are lazy in equality), while
+    // `SetToBag(1..hi)` enforces the set bound when `hi > 10` if materialized.
+    let map_dom_spec = module(
+        "MapExtDomMaxSetSize",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES hi, f
+Init == hi = 12 /\ f = [i \in 1..12 |-> i]
+Next == UNCHANGED <<hi, f>>
+Inv == f \in [1..hi -> 1..20] /\ DOMAIN f = 1..hi /\ Cardinality(DOMAIN f) = hi
+"#,
+    );
+    let base_map = Arc::new(spec::load(&map_dom_spec, cfg));
+    let interp_map = explore(base_map.as_ref(), &opts);
+    let (_, compiled_map) = enc::check(base_map, &opts, 4).expect("enc::check");
+    assert_eq!(compiled_map.outcome, interp_map.outcome);
+    assert_eq!(compiled_map.stats.distinct, interp_map.stats.distinct);
 }

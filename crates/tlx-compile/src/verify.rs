@@ -806,8 +806,7 @@ impl<'a> Check<'a> {
                 self.expr(m)?;
                 let s = self.shape(m.ty)?;
                 require(crate::types::sorted_map_dims(s).is_some(), "sorted map domain on non-sorted map")?;
-                let Shape::Map { key, max_card, witness, .. } = s else { unreachable!() };
-                require(*witness == tlx_layout::FcnWitness::Enumerated, "sorted map domain requires enumerated witness")?;
+                let Shape::Map { key, max_card, .. } = s else { unreachable!() };
                 let Shape::Set { elem, max_card: smc } = self.shape(e.ty)? else {
                     return Err("sorted map domain result is not a set".into());
                 };
