@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+RETRY_WORKFLOW = ROOT / ".github/workflows/ci-retry.yml"
 sys.path.insert(0, str(SCRIPTS))
 
 import ci_scope
@@ -27,6 +28,47 @@ def split_workflow_jobs(text: str) -> dict[str, str]:
         end = headers[index + 1].start() if index + 1 < len(headers) else len(body)
         jobs[header.group(1)] = body[header.start():end]
     return jobs
+
+
+def workflow_steps(block: str) -> list[str]:
+    """Split a job block into step-item texts at the six-space `- ` indent."""
+    steps = []
+    current = None
+    for line in block.splitlines():
+        if line.startswith("      - "):
+            if current is not None:
+                steps.append("\n".join(current))
+            current = [line]
+        elif current is not None and line.startswith("      #"):
+            steps.append("\n".join(current))
+            current = None
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        steps.append("\n".join(current))
+    return steps
+
+
+def anchored_steps(block: str) -> dict[str, str]:
+    """Return `{anchor: step text}` for `- &anchor` mappings in a job block."""
+    anchored = {}
+    for step in workflow_steps(block):
+        first = step.splitlines()[0]
+        match = re.match(r"^      - &([A-Za-z0-9_-]+)\s*$", first)
+        if match:
+            anchored[match.group(1)] = step
+    return anchored
+
+
+def alias_steps(block: str) -> list[str]:
+    """Return anchor names of `- *alias` items in a job block, in order."""
+    aliases = []
+    for step in workflow_steps(block):
+        first = step.splitlines()[0]
+        match = re.match(r"^      - \*([A-Za-z0-9_-]+)\s*$", first)
+        if match:
+            aliases.append(match.group(1))
+    return aliases
 
 
 class ClassifyPathsTest(unittest.TestCase):
@@ -300,7 +342,7 @@ class WorkflowWiringTest(unittest.TestCase):
         jobs = split_workflow_jobs(text)
         self.assertEqual(
             set(jobs),
-            {"changes", "quality", "lean", "rust-test", "spectest", "ci"},
+            {"changes", "quality", "lean", "rust-test", "spectest", "macos", "ci"},
         )
 
         # `changes` exports every key from SCOPE_KEYS and runs ci_scope.py.
@@ -315,6 +357,47 @@ class WorkflowWiringTest(unittest.TestCase):
             self.assertIn("needs: [changes]", block)
             self.assertIn(f"if: needs.changes.outputs.{key} == 'true'", block)
 
+        # One unified macOS job replaces separate macOS Rust-test and conformance VMs.
+        macos = jobs["macos"]
+        self.assertIn("runs-on: macos-15", macos)
+        self.assertIn("needs: [changes]", macos)
+        self.assertIn(
+            "if: needs.changes.outputs.rust_test == 'true' || needs.changes.outputs.spectest == 'true'",
+            macos,
+        )
+        self.assertIn("cargo test --workspace --profile test-release --locked --no-fail-fast", macos)
+        suites = (
+            "spectest",
+            "spectest-compile",
+            "spectest-paranoid",
+            "spectest-jit-paranoid",
+            "spectest-c",
+            "spectest-compile-w8",
+            "spectest-default",
+        )
+        shared_steps = anchored_steps(jobs["spectest"])
+        macos_aliases = alias_steps(macos)
+        self.assertEqual(len(shared_steps), 7)
+        self.assertEqual(len(macos_aliases), 7)
+        self.assertEqual(len(set(macos_aliases)), 7)
+        self.assertNotIn("--suite ", macos)
+        for suite in suites:
+            with self.subTest(suite=suite):
+                self.assertEqual(text.count(f"--suite {suite} "), 1)
+        aliased_suites = []
+        for alias in macos_aliases:
+            with self.subTest(alias=alias):
+                self.assertIn(alias, shared_steps)
+                definition = shared_steps[alias]
+                self.assertIn("if: needs.changes.outputs.spectest == 'true'", definition)
+                self.assertIn('-j "$CARGO_BUILD_JOBS"', definition)
+                matches = [suite for suite in suites if f"--suite {suite} " in definition]
+                self.assertEqual(len(matches), 1)
+                aliased_suites.append(matches[0])
+        self.assertEqual(aliased_suites, list(suites))
+        self.assertNotIn("macos-15", jobs["rust-test"])
+        self.assertNotIn("macos-15", jobs["spectest"])
+
         # `quality` depends on `changes` and gates Rust steps + doccheck --require-examples.
         quality = jobs["quality"]
         self.assertIn("needs: [changes]", quality)
@@ -324,12 +407,45 @@ class WorkflowWiringTest(unittest.TestCase):
 
         # Aggregator `ci` requires `changes` + `quality` and validates every gated job against its flag.
         ci_job = jobs["ci"]
-        self.assertIn("needs: [changes, quality, lean, rust-test, spectest]", ci_job)
+        self.assertIn("needs: [changes, quality, lean, rust-test, spectest, macos]", ci_job)
         self.assertIn('test "$CHANGES_RESULT" = success', ci_job)
         self.assertIn('test "$QUALITY_RESULT" = success', ci_job)
         self.assertIn('check_job lean "$RUN_LEAN" "$LEAN_RESULT"', ci_job)
         self.assertIn('check_job rust-test "$RUN_RUST_TEST" "$RUST_TEST_RESULT"', ci_job)
         self.assertIn('check_job spectest "$RUN_SPECTEST" "$SPECTEST_RESULT"', ci_job)
+        self.assertIn('check_job macos "$RUN_MACOS" "$MACOS_RESULT"', ci_job)
+        self.assertIn("contains(needs.*.result, 'failure')", ci_job)
+
+    def test_ci_retry_workflow_runs_trusted_policy_only(self):
+        self.assertTrue(RETRY_WORKFLOW.is_file())
+        text = RETRY_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("workflow_run:", text)
+        self.assertIn('workflows: ["CI", "Sanitizers"]', text)
+        self.assertIn("types: [completed]", text)
+        self.assertIn("permissions:\n  actions: write\n  contents: read", text)
+        self.assertIn(
+            "github.event.workflow_run.conclusion == 'failure'",
+            text,
+        )
+        self.assertIn(
+            "github.event.workflow_run.conclusion == 'cancelled'",
+            text,
+        )
+        self.assertIn(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            text,
+        )
+        self.assertIn("persist-credentials: false", text)
+        self.assertNotIn("head_sha", text)
+        self.assertNotIn("head_repository", text)
+        self.assertNotRegex(text, r"(?m)^\s+ref:")
+        for name in ("REPO", "RUN_ID", "RUN_ATTEMPT", "CONCLUSION"):
+            with self.subTest(env=name):
+                self.assertIn(f"{name}: ${{{{ github.event.", text)
+        self.assertIn("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", text)
+        self.assertIn("python3 scripts/ci_retry.py", text)
+        run_section = text.split("run: |", 1)[1]
+        self.assertNotIn("${{", run_section)
 
 
 if __name__ == "__main__":

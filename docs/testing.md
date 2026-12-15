@@ -15,28 +15,46 @@ cloud-provider commands additionally need their SDKs, described in [cloud-verifi
 ## Continuous integration
 
 GitHub Actions runs on pushes to `main`, pull requests and manual dispatches. The `CI`
-summary check aggregates Linux x86_64, Linux arm64 and macOS arm64 Rust test and spec-conformance
-jobs, sharded Linux Lean 4 certificate verification jobs, and the Linux quality job (formatting,
-Clippy, Python driver tests, documentation and benchmark-report checks). On pushes to `main` and
+summary check aggregates Linux (`ubuntu-24.04`, `ubuntu-24.04-arm`) Rust test and
+spec-conformance matrices, one unified `macos` job on `macos-15` that runs whichever of the
+Rust tests and seven conformance modes the change scope requires on a single macOS VM, sharded
+Linux Lean 4 certificate verification jobs, and the Linux quality job (formatting, Clippy,
+Python driver tests, documentation and benchmark-report checks). On pushes to `main` and
 manual dispatches, every job runs. On pull requests, a `changes` job runs `scripts/ci_scope.py`
-to classify the changed paths so the heavy `rust-test`, `spectest`, and `lean` matrices — as well
-as Rust formatting, Clippy, and `--require-examples` builds inside `quality` — run only when the
-PR touches paths that can affect them (failing closed to the full suite if the diff cannot be
+to classify the changed paths so the heavy `rust-test`, `spectest`, `macos`, and `lean` jobs — as
+well as Rust formatting, Clippy, and `--require-examples` builds inside `quality` — run only when
+the PR touches paths that can affect them (failing closed to the full suite if the diff cannot be
 computed or if `ci.yml` / `scripts/ci_scope.py` itself changed). The `quality` job and the `CI`
 summary check always run, and `CI` enforces that every scheduled job succeeded.
-Actions are pinned by commit and run with read-only repository permissions. The workflow does not
+A run whose only failed jobs are runnerless cancellations from GitHub's hosted-runner queue
+(for example a queued `macos-15` job cancelled before a runner was assigned) is retried
+automatically by `.github/workflows/ci-retry.yml` after `CI` or `Sanitizers` completes. The policy
+in `scripts/ci_retry.py` allows at most three attempts and refuses the rerun when any
+non-aggregator job failed, timed out or was cancelled after acquiring a runner, or when a newer
+run for the same pull request (matched by fork head repository and branch when GitHub omits the
+PR number) or branch ref supersedes the triggering run, so genuine failures and stale runs are
+not retried. The `CI` failure notification fires only when a scheduled job actually
+reported `failure`, not when a runnerless cancellation is awaiting that retry.
+Actions are pinned by commit. The `CI` and `Sanitizers` workflows use read-only repository
+permissions, while the separate `ci-retry.yml` workflow holds `actions: write` only to request a
+rerun and checks out only the base repository's default branch, never code from the triggering
+run. The release workflow's `publish` job has its own `contents: write` permission for publishing
+release assets. The workflows do not
 use cloud credentials or run performance benchmarks. Corpus-wide model-checking runs remain separate cloud jobs.
-The `main` branch accepts changes only through pull requests with a linear history; squash
+The `main` branch accepts changes only through pull requests with a linear history; rebase
 merging is the only enabled merge method, and direct pushes, force pushes, merge commits and
 deletion are rejected. CI runs after each push; its result is not a precondition for pushing.
 
-The Python quality and spec-conformance jobs use `bash scripts/fetch-deps.sh --tests-only`, without
-the Examples corpus. Rust test jobs use the full dependency fetch because their parser and resolver
-corpus tests require it; these front-end checks do not exhaustively model-check the corpus. The exact TLC oracle jar and
+The Linux `rust-test` job and the unified `macos` job when it runs Rust tests use the full
+`bash scripts/fetch-deps.sh`, because their parser and resolver corpus tests require the Examples
+corpus. `quality`, the Linux `spectest` job, and the unified `macos` job when it only runs
+conformance use `bash scripts/fetch-deps.sh --tests-only`, without the Examples corpus; these
+front-end checks do not exhaustively model-check the corpus. The exact TLC oracle jar and
 its license are retained in `tests/deps/` and verified
 against the pin in `scripts/dependencies.py`; the mutable upstream release asset is not trusted to
 supply the historical oracle bytes. With Java available for trace validation, spec tests run all
-seven `spectest` modes on every OS/architecture runner, matching the suites of `scripts/verify.py`:
+seven `spectest` modes on every OS/architecture (the two Linux matrices and the unified macOS
+job), matching the suites of `scripts/verify.py`:
 interpreter (`-interp`), compiled with default tiering, paranoid compiled (`TLX_PARANOID=1`, C
 tier), paranoid JIT compiled (`TLX_JIT=1 TLX_PARANOID=1`, Cranelift codegen), C-only without
 pre-run reuse (`TLX_JIT=0 TLX_PRERUN_REUSE=0 TLX_NATIVE_SYNC=1`, run after the paranoid suite has
