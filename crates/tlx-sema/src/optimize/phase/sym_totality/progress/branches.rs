@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::super::super::ordinary_unchanged;
+use super::super::super::{ordinary_unchanged, subst_primed_var};
 use super::super::narrow::{guard_proves_nonempty_set, is_empty_set_lit};
 use super::super::shape::*;
 use super::super::{CheckEnv, Shape, TotalityChecker};
@@ -430,13 +430,30 @@ fn split_action(
         ExprKind::Builtin { op: B::Eq | B::In | B::SubsetEq, .. } => split_action_leaf_assign(checker, e, branch, out),
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => split_action(checker, &args[0], branch, cur_shapes, out),
         _ => {
-            if expr_mentions_prime(e) {
+            let mut resolved = e.clone();
+            if expr_mentions_prime(&resolved) {
+                subst_branch_primes(&mut resolved, &branch.updates);
+            }
+            if expr_mentions_prime(&resolved) {
                 return None;
             }
-            if push_guard_pol(checker, &mut branch, e.clone(), true) {
+            if push_guard_pol(checker, &mut branch, resolved, true) {
                 out.push(branch);
             }
             Some(())
+        }
+    }
+}
+
+fn subst_branch_primes(e: &mut Expr, updates: &[Option<VarUpdate>]) {
+    for (idx, upd) in updates.iter().enumerate() {
+        match upd {
+            Some(VarUpdate::Expr(rhs)) => subst_primed_var(e, VarId(idx as u32), rhs),
+            Some(VarUpdate::Unchanged) => {
+                let var_e = Expr::new(ExprKind::Var(VarId(idx as u32)), e.span);
+                subst_primed_var(e, VarId(idx as u32), &var_e);
+            }
+            _ => {}
         }
     }
 }
@@ -445,16 +462,19 @@ fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch:
     let ExprKind::Builtin { op, args } = &*e.kind else { return None };
     if args.len() == 2 {
         if let Some(v) = target_var(&args[0], true) {
+            let mut rhs = args[1].clone();
+            if expr_mentions_prime(&rhs) {
+                subst_branch_primes(&mut rhs, &branch.updates);
+            }
             if branch.updates[v.idx()].is_none() {
                 match op {
                     B::Eq => {
-                        branch.updates[v.idx()] =
-                            Some(if expr_mentions_prime(&args[1]) { VarUpdate::Other } else { VarUpdate::Expr(args[1].clone()) });
+                        branch.updates[v.idx()] = Some(if expr_mentions_prime(&rhs) { VarUpdate::Other } else { VarUpdate::Expr(rhs) });
                         out.push(branch);
                         return Some(());
                     }
                     B::In | B::SubsetEq => {
-                        if expr_mentions_prime(&args[1]) {
+                        if expr_mentions_prime(&rhs) {
                             return None;
                         }
                         branch.updates[v.idx()] = Some(VarUpdate::Other);
@@ -463,13 +483,13 @@ fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch:
                     }
                     _ => {}
                 }
-            } else if !expr_mentions_prime(&args[1]) {
+            } else if !expr_mentions_prime(&rhs) {
                 // Additional predicate on an already-assigned primed variable `v'`
                 // only restricts the branch's transitions, so retaining the first
                 // assignment over-approximates every feasible transition soundly.
                 if *op == B::Eq {
                     if let Some(VarUpdate::Expr(first)) = branch.updates[v.idx()].clone() {
-                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, args[1].clone()] }, e.span);
+                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, rhs] }, e.span);
                         if !push_guard_pol(checker, &mut branch, eq_guard, true) {
                             return Some(());
                         }
@@ -480,9 +500,13 @@ fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch:
             }
         } else if *op == B::Eq {
             if let Some(v) = target_var(&args[1], true) {
-                if branch.updates[v.idx()].is_some() && !expr_mentions_prime(&args[0]) {
+                let mut lhs = args[0].clone();
+                if expr_mentions_prime(&lhs) {
+                    subst_branch_primes(&mut lhs, &branch.updates);
+                }
+                if branch.updates[v.idx()].is_some() && !expr_mentions_prime(&lhs) {
                     if let Some(VarUpdate::Expr(first)) = branch.updates[v.idx()].clone() {
-                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, args[0].clone()] }, e.span);
+                        let eq_guard = Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![first, lhs] }, e.span);
                         if !push_guard_pol(checker, &mut branch, eq_guard, true) {
                             return Some(());
                         }
@@ -493,10 +517,14 @@ fn split_action_leaf_assign(checker: &TotalityChecker<'_>, e: &Expr, mut branch:
             }
         }
     }
-    if expr_mentions_prime(e) {
+    let mut resolved = e.clone();
+    if expr_mentions_prime(&resolved) {
+        subst_branch_primes(&mut resolved, &branch.updates);
+    }
+    if expr_mentions_prime(&resolved) {
         return None;
     }
-    if push_guard_pol(checker, &mut branch, e.clone(), true) {
+    if push_guard_pol(checker, &mut branch, resolved, true) {
         out.push(branch);
     }
     Some(())

@@ -10,7 +10,7 @@ pub use const_eval::{is_closed_expr, ConstOracle, IntLeafCollector, PosStep, Raw
 pub(in crate::optimize::phase) mod lower;
 pub(in crate::optimize::phase) mod output;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
@@ -413,24 +413,9 @@ pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> O
     if !sort_moved.iter().all(|&m| m) {
         return None;
     }
-    // Verify 2 <= |<generators>| <= SUBGROUP_MAX_ORDER via bounded BFS closure.
-    let id: Vec<usize> = (0..universe).collect();
-    let mut visited: HashSet<Vec<usize>> = HashSet::new();
-    let mut queue: VecDeque<Vec<usize>> = VecDeque::new();
-    visited.insert(id.clone());
-    queue.push_back(id);
-    while let Some(cur) = queue.pop_front() {
-        for gen in &flat_gens {
-            let next: Vec<usize> = cur.iter().map(|&x| gen[x]).collect();
-            if visited.insert(next.clone()) {
-                if (visited.len() as u128) > super::SUBGROUP_MAX_ORDER {
-                    return None;
-                }
-                queue.push_back(next);
-            }
-        }
-    }
-    if visited.len() < 2 {
+    // Verify 2 <= |<generators>| <= SUBGROUP_MAX_ORDER via shared bounded BFS closure.
+    let order = super::bounded_perm_group_order(universe, &flat_gens, super::SUBGROUP_MAX_ORDER as usize)?;
+    if order < 2 {
         return None;
     }
     Some((groups, all_keys, subgroup.generators.clone()))

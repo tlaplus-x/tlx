@@ -154,7 +154,7 @@ fn is_allowed_builtin(op: B) -> bool {
 }
 
 /// Static `O(1)`-per-node HIR admission gate: rejects unsupported constructs
-/// (`FnSet`, `RecordSet`, infinite sets, bags, exotic/higher-order/effectful/
+/// (`RecordSet`, infinite sets, bags, exotic/higher-order/effectful/
 /// overridden builtins, uncached definition-backed constants, oversized
 /// literals/constants) before evaluation.
 fn is_admitted_hir(ip: &Interp, e: &Expr, allow_lambda: bool, budget: &mut usize) -> bool {
@@ -162,7 +162,7 @@ fn is_admitted_hir(ip: &Interp, e: &Expr, allow_lambda: bool, budget: &mut usize
         return false;
     }
     match &*e.kind {
-        ExprKind::FnSet { .. } | ExprKind::RecordSet(_) => false,
+        ExprKind::RecordSet(_) => false,
         ExprKind::Lambda { body, .. } => allow_lambda && is_admitted_hir(ip, body, false, budget),
         ExprKind::Str(s) => s.len() <= MAX_CONST_NODES,
         ExprKind::Tuple(es) | ExprKind::SetEnum(es) => es.len() <= MAX_SET_CARD && es.iter().all(|c| is_admitted_hir(ip, c, false, budget)),
@@ -254,6 +254,14 @@ fn check_bounded(ip: &Arc<Interp>, e: &Expr, env: &Env, work: &mut usize) -> boo
         ExprKind::Quant { bounds, body, .. } => check_bounds(ip, bounds, body, env, false, work),
         ExprKind::SetFilter { bound, pred } => {
             check_bounds(ip, std::slice::from_ref(bound), pred, env, false, work) && eval_result_bounded(ip, e, env, work)
+        }
+        ExprKind::FnSet { domain, range } => {
+            let Some(dv) = eval_checked(ip, domain, env, work) else { return false };
+            let Some(rv) = eval_checked(ip, range, env, work) else { return false };
+            let Some(d) = bounded_set_elems(&dv, true) else { return false };
+            let Some(r) = bounded_set_elems(&rv, true) else { return false };
+            let Some(card) = checked_pow_bounded(r.len(), d.len(), MAX_SET_CARD) else { return false };
+            d.len().saturating_mul(card) <= MAX_CONST_NODES && charge(work, card.max(1))
         }
         ExprKind::Choose { vars, set: Some(set), body } => {
             check_bounds(ip, &[Bound { vars: vars.clone(), set: set.clone() }], body, env, false, work)
@@ -462,6 +470,23 @@ fn check_bounds(ip: &Arc<Interp>, bounds: &[Bound], body: &Expr, env: &Env, cap_
     ok && res.is_ok()
 }
 
+fn checked_pow_bounded(base: usize, exp: usize, cap: usize) -> Option<usize> {
+    if exp == 0 {
+        return (1 <= cap).then_some(1);
+    }
+    if base <= 1 {
+        return (base <= cap).then_some(base);
+    }
+    let mut acc = 1usize;
+    for _ in 0..exp {
+        acc = acc.checked_mul(base)?;
+        if acc > cap {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
 fn binomial_bounded(n: usize, k: usize, cap: usize) -> Option<usize> {
     if k > n {
         return Some(0);
@@ -517,13 +542,16 @@ fn bounded_set_elems(v: &Value, allow_opaque_lazy: bool) -> Option<Vec<Value>> {
             Some((lo32, hi32, _)) => Some((lo32..=hi32).map(|n| Value::Int(i64::from(n))).collect()),
         },
         Value::LazySet(ls) => match &**ls {
-            LazySet::Nat
-            | LazySet::Int
-            | LazySet::StringSet
-            | LazySet::Any
-            | LazySet::Seq(_)
-            | LazySet::FcnSet(..)
-            | LazySet::RecordSet(_) => None,
+            LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any | LazySet::Seq(_) | LazySet::RecordSet(_) => None,
+            LazySet::FcnSet(dom, range) => {
+                let d = bounded_set_elems(dom, allow_opaque_lazy)?;
+                let r = bounded_set_elems(range, allow_opaque_lazy)?;
+                let card = checked_pow_bounded(r.len(), d.len(), MAX_SET_CARD)?;
+                if d.len().saturating_mul(card) > MAX_CONST_NODES {
+                    return None;
+                }
+                stream_bounded_set(v)
+            }
             LazySet::Enum(es) => {
                 if es.len() > MAX_SET_CARD || !es.iter().all(|e| value_bounded(e, allow_opaque_lazy)) {
                     return None;
@@ -686,12 +714,30 @@ NEXT Next
         };
         let hir_ok = |e: &Expr| is_admitted_hir(&ip, e, false, &mut MAX_ORACLE_EVAL_WORK.clone());
 
-        // Static HIR rejection of unsupported constructs (FnSet, infinite sets, Bags, Atoi, Permutations, IsFiniteSet).
+        // Static HIR rejection of unsupported constructs (RecordSet, infinite sets, Bags, Atoi, Permutations, IsFiniteSet).
         let huge_iv = builtin(B::DotDot, vec![num(1), num(1_000_000_000)]);
-        assert!(!hir_ok(&Expr::new(
-            ExprKind::FnSet { domain: huge_iv.clone(), range: Expr::new(ExprKind::SetEnum(vec![num(1)]), sp) },
-            sp
-        )));
+        assert!(!hir_ok(&Expr::new(ExprKind::RecordSet(vec![(Arc::from("a"), huge_iv.clone())]), sp)));
+        assert!(oracle
+            .eval_closed(&Expr::new(ExprKind::FnSet { domain: huge_iv.clone(), range: Expr::new(ExprKind::SetEnum(vec![num(1)]), sp) }, sp))
+            .is_none());
+        assert!(oracle
+            .eval_closed(&Expr::new(
+                ExprKind::FnSet {
+                    domain: builtin(B::DotDot, vec![num(1), num(10)]),
+                    range: Expr::new(ExprKind::SetEnum(vec![num(1), num(2)]), sp),
+                },
+                sp
+            ))
+            .is_none());
+        assert!(oracle
+            .eval_closed(&Expr::new(
+                ExprKind::FnSet {
+                    domain: Expr::new(ExprKind::SetEnum(vec![num(1), num(2)]), sp),
+                    range: Expr::new(ExprKind::SetEnum(vec![num(3), num(4)]), sp),
+                },
+                sp
+            ))
+            .is_some());
         assert!(!hir_ok(&builtin(B::In, vec![huge_iv.clone(), builtin(B::Subset, vec![builtin(B::Nat, vec![])])])));
         assert!(!hir_ok(&builtin(B::SetToBag, vec![Expr::new(ExprKind::SetEnum(vec![num(1), num(2)]), sp)])));
         assert!(!hir_ok(&builtin(B::Atoi, vec![Expr::new(ExprKind::Str("42".into()), sp)])));

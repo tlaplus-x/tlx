@@ -12,6 +12,7 @@
 
 mod bounds;
 mod domain_infer;
+pub(in crate::optimize::phase) use domain_infer::expr_has_choose;
 mod expressions;
 mod invariant;
 mod keyed_fd;
@@ -26,8 +27,8 @@ use super::{max_local, mentions_any_var, mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use bounds::{infer_model_bounds, LocalBounds, ModelBounds};
 use domain_infer::{
-    classify_var, collect_projected_fields, exact_k_subset_family, expr_has_choose, group_mask_exact, independent, mask_atoms_domain,
-    max_local_in_branches, split_branches, validate_typed_groups, VarShape,
+    classify_var, collect_projected_fields, exact_k_subset_family, group_mask_exact, independent, mask_atoms_domain, max_local_in_branches,
+    split_branches, validate_typed_groups, VarShape,
 };
 use expressions::ast_equiv;
 use invariant::{FlagInitKind, InvPlan, MsgInitKind};

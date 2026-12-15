@@ -381,6 +381,217 @@ fn compare(
     Ok(None)
 }
 
+/// Orbit-simulation counterpart of `compare`: verifies state predicates
+/// commute under `f`, and that successor orbits under `canon_model`'s group
+/// (and optional projected `VIEW`) match bijectively with matching state
+/// predicates, action constraints, and action properties.
+fn compare_orbit(
+    m: &InterpModel,
+    canon: &InterpModel,
+    s: &State,
+    ts: &[(State, u32)],
+    f: &symmetry::FastPerm,
+    initial: bool,
+    edges: usize,
+) -> Result<Option<Mismatch>, ModelError> {
+    let ps = image(m, s, f, None)?;
+    if let Some(part) = state_difference(m, s, &ps, f, None, initial)? {
+        return Ok(Some(Mismatch { part, image: ps, edge: None }));
+    }
+    let us = successors(m, &ps, edges)?;
+    let mut u_by_fp: HashMap<u64, Vec<&State>> = HashMap::new();
+    for (u, _) in &us {
+        let ofp = canon.orbit_fp(u).map_err(|e| m.error(e))?;
+        u_by_fp.entry(ofp).or_default().push(u);
+    }
+    let mut t_fps: HashSet<u64> = HashSet::new();
+    for (t, a) in ts {
+        let ofp = canon.orbit_fp(t).map_err(|e| m.error(e))?;
+        t_fps.insert(ofp);
+        let action = &m.action_names[*a as usize];
+        let Some(cands) = u_by_fp.get(&ofp) else {
+            return Ok(Some(Mismatch {
+                part: format!("successor of s has no orbit-equivalent counterpart at p(s) (action {action})"),
+                image: ps,
+                edge: Some(Edge::Images { original: t.clone(), image: image(m, t, f, None)? }),
+            }));
+        };
+        let mut matched = false;
+        for &u in cands {
+            let mut ok = true;
+            for i in 0..m.invariant_names.len() {
+                if m.check_invariant(t, i)? != m.check_invariant(u, i)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for i in 0..m.constraints.len() {
+                    if m.check_constraint(t, i)? != m.check_constraint(u, i)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for i in 0..m.action_constraints.len() {
+                    if m.check_action_constraint(s, t, i)? != m.check_action_constraint(&ps, u, i)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for i in 0..m.action_prop_names.len() {
+                    if m.check_action_property(s, t, i)? != m.check_action_property(&ps, u, i)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Ok(Some(Mismatch {
+                part: format!("orbit-equivalent successor differs on observation or constraint (action {action})"),
+                image: ps,
+                edge: Some(Edge::Images { original: t.clone(), image: image(m, t, f, None)? }),
+            }));
+        }
+    }
+    for (u, a) in &us {
+        let ofp = canon.orbit_fp(u).map_err(|e| m.error(e))?;
+        if !t_fps.contains(&ofp) {
+            let part = format!("successor of p(s) has no orbit-equivalent counterpart in Next(s) (action {})", m.action_names[*a as usize]);
+            return Ok(Some(Mismatch { part, image: ps, edge: Some(Edge::ExtraSuccessor(u.clone())) }));
+        }
+    }
+    Ok(None)
+}
+
+/// Orbit-simulation counterpart of [`compare_state`].
+pub(super) fn compare_state_orbit(
+    m: &InterpModel,
+    canon: &InterpModel,
+    s: &State,
+    perms: &[Perm],
+    edges: usize,
+) -> Result<Option<(String, Mismatch)>, ModelError> {
+    let ts = successors(m, s, edges)?;
+    for p in perms {
+        if let Some(d) = compare_orbit(m, canon, s, &ts, &symmetry::FastPerm::new(p), s.level <= 1, edges)? {
+            return Ok(Some((label(p), d)));
+        }
+    }
+    Ok(None)
+}
+
+enum CrossCheckMode<'a> {
+    Pointwise { layouts: Option<&'a [ScalarsetLayout]>, tau_count: usize },
+    Orbit { canon: &'a InterpModel },
+}
+
+fn run_cross_check(target: &InterpModel, perms: Vec<Perm>, mode: CrossCheckMode<'_>, bounds: &Bounds) -> Result<Report, ModelError> {
+    struct CrossCheckVisitor<'a> {
+        started: std::time::Instant,
+        mode: CrossCheckMode<'a>,
+        perms: Vec<Perm>,
+        fast: Vec<symmetry::FastPerm>,
+        bounds: &'a Bounds,
+        nodes: Vec<Node>,
+        report: Report,
+    }
+
+    impl BfsVisitor for CrossCheckVisitor<'_> {
+        fn on_candidate(
+            &mut self,
+            m: &InterpModel,
+            parent: Option<(usize, &State, u32)>,
+            s: &State,
+            seen: &HashSet<u64>,
+        ) -> Result<Admit, ModelError> {
+            match parent {
+                None => {
+                    if seen.contains(&s.fp) {
+                        return Ok(Admit::Skip);
+                    }
+                    if seen.len() >= self.bounds.states {
+                        self.report.limited = true;
+                        return Ok(Admit::StopEnum);
+                    }
+                    Ok(Admit::Enqueue)
+                }
+                Some((_, p, _)) => {
+                    if !probe::state_admitted(m, Some(p), s)? || seen.contains(&s.fp) {
+                        return Ok(Admit::Skip);
+                    }
+                    if p.level > self.bounds.depth || seen.len() >= self.bounds.states {
+                        self.report.limited = true;
+                        return Ok(Admit::Skip);
+                    }
+                    Ok(Admit::Enqueue)
+                }
+            }
+        }
+
+        fn on_enqueued(&mut self, idx: usize, parent: Option<(usize, u32)>, s: &State) {
+            debug_assert_eq!(idx, self.nodes.len());
+            self.nodes.push(Node { state: s.clone(), parent: parent.map(|(p, _)| p), action: parent.map(|(_, a)| a) });
+        }
+
+        fn on_visit(&mut self, m: &InterpModel, idx: usize, s: &State, _depth: u32, _seen_count: usize) -> Result<Visit, ModelError> {
+            self.report.checked += 1;
+            self.report.depth = self.report.depth.max(s.level - 1);
+            if self.bounds.time.is_some_and(|t| self.started.elapsed() >= t) {
+                self.report.limited = true;
+                return Ok(Visit::Stop);
+            }
+            let ts = successors(m, s, self.bounds.edges)?;
+            let is_initial = self.nodes[idx].parent.is_none();
+            for (p, f) in self.perms.iter().zip(&self.fast) {
+                let mismatch = match self.mode {
+                    CrossCheckMode::Pointwise { layouts, tau_count } => {
+                        compare(m, s, &ts, f, layouts, is_initial, tau_count, self.bounds.edges)?
+                    }
+                    CrossCheckMode::Orbit { canon } => compare_orbit(m, canon, s, &ts, f, is_initial, self.bounds.edges)?,
+                };
+                if let Some(d) = mismatch {
+                    self.report.witness = Some(witness(&self.nodes, idx, p, d.image, d.part, d.edge));
+                    return Ok(Visit::Stop);
+                }
+            }
+            if m.constraint(s)? {
+                Ok(Visit::ExpandGiven(ts))
+            } else {
+                Ok(Visit::Skip)
+            }
+        }
+    }
+
+    let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
+    let report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
+    let mut visitor = CrossCheckVisitor { started: std::time::Instant::now(), mode, perms, fast, bounds, nodes: Vec::new(), report };
+    probe::bfs(target, FpMode::Plain, &mut visitor)?;
+    Ok(visitor.report)
+}
+
+/// Bounded orbit-simulation cross-check for `GeneratedFreshAllocSymmetry`
+/// groups/subgroups (including omitting reconstructible tuple `VIEW`s).
+pub fn check_orbit_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Result<Report, ModelError> {
+    if bounds.states == 0 || bounds.edges == 0 {
+        return Err(ModelError::new("symmetry limits must be positive"));
+    }
+    let mut canon = model.clone();
+    canon.apply_symmetry(perms.clone()).map_err(|e| model.error(e))?;
+    if canon.tuple_view_vars().is_some() && !canon.view_retains_all() {
+        canon.install_view_projection();
+    }
+    run_cross_check(model, perms, CrossCheckMode::Orbit { canon: &canon }, bounds)
+}
+
 /// `compare` of state `s` with its image under each permutation of `perms`
 /// (`m` unreduced): the label of the first permutation that differs, and how.
 pub(super) fn compare_state(
@@ -429,87 +640,10 @@ pub fn check_perms_with_layout(
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
-
-    struct CheckVisitor<'a> {
-        started: std::time::Instant,
-        perms: Vec<Perm>,
-        fast: Vec<symmetry::FastPerm>,
-        layouts: Option<&'a [ScalarsetLayout]>,
-        tau_count: usize,
-        bounds: &'a Bounds,
-        nodes: Vec<Node>,
-        report: Report,
-    }
-
-    impl BfsVisitor for CheckVisitor<'_> {
-        fn on_candidate(
-            &mut self,
-            m: &InterpModel,
-            parent: Option<(usize, &State, u32)>,
-            s: &State,
-            seen: &HashSet<u64>,
-        ) -> Result<Admit, ModelError> {
-            match parent {
-                None => {
-                    if seen.contains(&s.fp) {
-                        return Ok(Admit::Skip);
-                    }
-                    if seen.len() >= self.bounds.states {
-                        self.report.limited = true;
-                        return Ok(Admit::StopEnum);
-                    }
-                    Ok(Admit::Enqueue)
-                }
-                Some((_, p, _)) => {
-                    if !probe::state_admitted(m, Some(p), s)? || seen.contains(&s.fp) {
-                        return Ok(Admit::Skip);
-                    }
-                    if p.level > self.bounds.depth || seen.len() >= self.bounds.states {
-                        self.report.limited = true;
-                        return Ok(Admit::Skip);
-                    }
-                    Ok(Admit::Enqueue)
-                }
-            }
-        }
-
-        fn on_enqueued(&mut self, idx: usize, parent: Option<(usize, u32)>, s: &State) {
-            debug_assert_eq!(idx, self.nodes.len());
-            self.nodes.push(Node { state: s.clone(), parent: parent.map(|(p, _)| p), action: parent.map(|(_, a)| a) });
-        }
-
-        fn on_visit(&mut self, m: &InterpModel, idx: usize, s: &State, _depth: u32, _seen_count: usize) -> Result<Visit, ModelError> {
-            self.report.checked += 1;
-            self.report.depth = self.report.depth.max(s.level - 1);
-            if self.bounds.time.is_some_and(|t| self.started.elapsed() >= t) {
-                self.report.limited = true;
-                return Ok(Visit::Stop);
-            }
-            let ts = successors(m, s, self.bounds.edges)?;
-            let is_initial = self.nodes[idx].parent.is_none();
-            for (p, f) in self.perms.iter().zip(&self.fast) {
-                if let Some(d) = compare(m, s, &ts, f, self.layouts, is_initial, self.tau_count, self.bounds.edges)? {
-                    self.report.witness = Some(witness(&self.nodes, idx, p, d.image, d.part, d.edge));
-                    return Ok(Visit::Stop);
-                }
-            }
-            if m.constraint(s)? {
-                Ok(Visit::ExpandGiven(ts))
-            } else {
-                Ok(Visit::Skip)
-            }
-        }
-    }
-
     let tau_count = model.tau_action_count;
     let unprioritized = (tau_count > 0).then(|| InterpModel { tau_action_count: 0, ..model.clone() });
     let target = unprioritized.as_ref().unwrap_or(model);
-    let fast: Vec<_> = perms.iter().map(symmetry::FastPerm::new).collect();
-    let report = Report { checked: 0, permutations: perms.len(), depth: 0, limited: false, witness: None };
-    let mut visitor =
-        CheckVisitor { started: std::time::Instant::now(), perms, fast, layouts, tau_count, bounds, nodes: Vec::new(), report };
-    probe::bfs(target, FpMode::Plain, &mut visitor)?;
-    Ok(visitor.report)
+    run_cross_check(target, perms, CrossCheckMode::Pointwise { layouts, tau_count }, bounds)
 }
 
 /// Explore at most `bounds.states` admitted states (filtered by state and

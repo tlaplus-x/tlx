@@ -3,6 +3,7 @@
 mod confluence;
 mod const_oracle;
 mod erasure_sym;
+mod fresh_alloc;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
@@ -29,6 +30,10 @@ pub enum SymmetryCertKind {
     /// `GeneratedThresholdSymmetry`, `GeneratedSubgroupSymmetry`, or
     /// `GeneratedChooseSymmetry`).
     Safety,
+    /// Orbit-simulation safety symmetry certificate (`GeneratedFreshAllocSymmetry`),
+    /// where `Next` commutes up to a fresh-slot transposition in `G` (and optional
+    /// reconstructible tuple `VIEW`) rather than pointwise with the same permutation.
+    OrbitSafety,
     /// Full-group temporal equivariant-symmetry certificate
     /// (`GeneratedTemporalSymmetry`).
     Temporal,
@@ -42,6 +47,12 @@ impl SymmetryCertKind {
     /// quotient behavior graph.
     pub fn is_temporal(self) -> bool {
         matches!(self, Self::Temporal | Self::TemporalSubgroup)
+    }
+
+    /// Whether this certificate proves orbit simulation (not pointwise
+    /// equivariance) on `Next` transitions.
+    pub fn is_orbit_simulation(self) -> bool {
+        matches!(self, Self::OrbitSafety)
     }
 }
 
@@ -682,6 +693,14 @@ impl InterpModel {
         &self,
         groups: &[tlx_sema::optimize::SymGroup],
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
+        self.symmetry_certificate_with_layout_opts(groups, true)
+    }
+
+    pub(super) fn symmetry_certificate_with_layout_opts(
+        &self,
+        groups: &[tlx_sema::optimize::SymGroup],
+        allow_orbit: bool,
+    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
         let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
         let next = self.symmetry_cert_next()?;
         if self.tau_action_count > 0 {
@@ -751,7 +770,7 @@ impl InterpModel {
                 ));
             }
             let span = self.view.as_ref()?.span;
-            let cert = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
+            if let Some(cert) = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
                 &self.ip.prog,
                 cfg,
                 &self.init,
@@ -760,10 +779,16 @@ impl InterpModel {
                 groups,
                 &retained,
                 span,
-            )?;
-            Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None))
+            ) {
+                return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None));
+            }
+            if allow_orbit {
+                self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
+            } else {
+                None
+            }
         } else {
-            let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+            if let Some(certified) = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
                 &self.ip.prog,
                 cfg,
                 &self.init,
@@ -771,15 +796,23 @@ impl InterpModel {
                 spec,
                 groups,
                 Some(&oracle),
-            )?;
-            Some((SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate), convert_var_layouts(certified.var_layouts)))
+            ) {
+                return Some((
+                    SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate),
+                    convert_var_layouts(certified.var_layouts),
+                ));
+            }
+            if allow_orbit {
+                self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
+            } else {
+                None
+            }
         }
     }
 
-    /// Certify a constant-stabilizing permutation subgroup (`SubgroupSymCertificate.lean`).
-    /// Only applies when no state projection or omitting `VIEW` is installed (a
-    /// full-retention tuple `VIEW` is a bijection on states and stays eligible).
-    /// This does not install the subgroup.
+    /// Certify a constant-stabilizing permutation subgroup (`SubgroupSymCertificate.lean`,
+    /// or `FreshAllocSymCertificate.lean` when fresh-slot allocator `CHOOSE` / omitting
+    /// reconstructible tuple `VIEW` is present). This does not install the subgroup.
     pub fn subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<SymmetryCertificate> {
         self.subgroup_symmetry_certificate_with_layout(subgroup).map(|(cert, _)| cert)
     }
@@ -790,8 +823,19 @@ impl InterpModel {
         &self,
         subgroup: &tlx_sema::optimize::SymSubgroup,
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if self.state_projection || (self.has_view() && !self.view_retains_all()) {
+        self.subgroup_symmetry_certificate_with_layout_opts(subgroup, true)
+    }
+
+    pub(super) fn subgroup_symmetry_certificate_with_layout_opts(
+        &self,
+        subgroup: &tlx_sema::optimize::SymSubgroup,
+        allow_orbit: bool,
+    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
+        if self.state_projection {
             return None;
+        }
+        if self.has_view() && !self.view_retains_all() {
+            return if allow_orbit { self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None)) } else { None };
         }
         let next = self.symmetry_cert_next()?;
         if self.tau_action_count > 0 {
@@ -801,7 +845,7 @@ impl InterpModel {
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let oracle = InterpConstOracle::new(&self.ip);
-        let (kind, certified) = if !self.live.is_empty() {
+        if !self.live.is_empty() {
             let reified = self.live.reify_temporal(&self.ip)?;
             let mut fair_buf = Vec::new();
             let temporal = reified.as_temporal_spec(&mut fair_buf);
@@ -815,20 +859,24 @@ impl InterpModel {
                 subgroup,
                 Some(&oracle),
             )?;
-            (SymmetryCertKind::TemporalSubgroup, c)
+            return Some((SymmetryCertificate::new(SymmetryCertKind::TemporalSubgroup, c.certificate), convert_var_layouts(c.var_layouts)));
+        }
+        if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+            &self.ip.prog,
+            cfg,
+            &self.init,
+            &next,
+            spec,
+            subgroup,
+            Some(&oracle),
+        ) {
+            return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, c.certificate), convert_var_layouts(c.var_layouts)));
+        }
+        if allow_orbit {
+            self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
         } else {
-            let c = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                subgroup,
-                Some(&oracle),
-            )?;
-            (SymmetryCertKind::Safety, c)
-        };
-        Some((SymmetryCertificate::new(kind, certified.certificate), convert_var_layouts(certified.var_layouts)))
+            None
+        }
     }
 
     /// Certify `combined` — the declared `.cfg` `SYMMETRY` factors plus extra
@@ -884,20 +932,37 @@ impl InterpModel {
     /// choice-symmetry certificate (`ChooseSymCertificate`), which proves
     /// `Init` equivariance as well as `CHOOSE` invariance. This does not install it.
     pub fn choose_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
+        self.choose_symmetry_certificate_opts(groups, true)
+    }
+
+    pub(super) fn choose_symmetry_certificate_opts(
+        &self,
+        groups: &[tlx_sema::optimize::SymGroup],
+        allow_orbit: bool,
+    ) -> Option<SymmetryCertificate> {
         if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
             return None;
         }
-        // Choice symmetry has no erasure counterpart, so a declared `VIEW` that
-        // omits a variable cannot use it; a full-retention tuple view is a
-        // bijection on states and the plain certificate still covers it.
-        if self.has_view() && !self.view_retains_all() {
-            return None;
+        if !self.has_view() || self.view_retains_all() {
+            let next = self.symmetry_cert_next()?;
+            let init_props = self.init_prop_exprs();
+            let spec = self.check_spec(&init_props);
+            if let Some(lean) = tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                &next,
+                spec,
+                groups,
+            ) {
+                return Some(SymmetryCertificate::new(SymmetryCertKind::Safety, lean));
+            }
         }
-        let next = self.symmetry_cert_next()?;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(&self.ip.prog, &self.ip.cfg, &self.init, &next, spec, groups)
-            .map(|lean| SymmetryCertificate::new(SymmetryCertKind::Safety, lean))
+        if allow_orbit {
+            self.fresh_alloc_symmetry_certificate(groups)
+        } else {
+            None
+        }
     }
 
     /// Retain the proof of the automatic group actually installed by the caller.

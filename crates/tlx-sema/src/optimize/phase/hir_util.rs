@@ -337,6 +337,17 @@ pub(in crate::optimize::phase) fn expr_alpha_eq(a: &Expr, b: &Expr) -> bool {
     expr_alpha_eq_primed(a, false, b, false, &[])
 }
 
+/// Replace every `target'` (`B::Prime(Var(target))`) in `e` with `repl`.
+pub(in crate::optimize::phase) fn subst_primed_var(e: &mut Expr, target: VarId, repl: &Expr) {
+    if let ExprKind::Builtin { op: B::Prime, args } = &*e.kind {
+        if args.len() == 1 && matches!(&*args[0].kind, ExprKind::Var(v) if *v == target) {
+            *e = repl.clone();
+            return;
+        }
+    }
+    crate::visit::children_mut(e, &mut |c| subst_primed_var(c, target, repl));
+}
+
 /// Alpha-equivalent structural equality seeded with an initial local-binder mapping.
 pub(in crate::optimize::phase) fn expr_alpha_eq_with_locals(a: &Expr, b: &Expr, locals: &[(LocalId, LocalId)]) -> bool {
     expr_alpha_eq_primed(a, false, b, false, locals)

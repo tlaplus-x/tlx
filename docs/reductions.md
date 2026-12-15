@@ -120,11 +120,14 @@ while leaving `Seq(K)` sequence operations intact. Within the scalarset pass (`t
 `*`, `\cup`, `\cap`). When another `CHOOSE` over a candidate's elements rejects the set and no
 non-`CHOOSE` breaker applies, `autosym::analyze` records the atom-partitioned candidate group in
 `choose_verdict`. Before suggesting or applying symmetry (`crates/tlx-cli/src/autosym.rs`),
-`tlx` promotes `choose_verdict` candidates if and only if a connected `ChooseSymCertificate` proves
+`tlx` promotes `choose_verdict` candidates when a connected `ChooseSymCertificate` proves
 every `CHOOSE` in the model choice-irrelevant — covering unique-witness key selections (including
 inductively proved at-most-one active key in a key set or Boolean flag map), projected
 uniform/constant-value selections, and commutative-associative recursive `CHOOSE` integer set-sum
-folds (`chooseFoldAdd`) — while preserving empty-witness `CHOOSE` errors; uncertified `CHOOSE`
+folds (`chooseFoldAdd`) — or, under `-optimize`, when `FreshAllocSymCertificate` proves orbit
+simulation for an injective-memo fresh-slot allocator `CHOOSE` (optionally coupled with `Aut(C)`
+subgroups and an inductively reconstructible omitting tuple `VIEW`) — while preserving
+empty-witness `CHOOSE` errors; uncertified `CHOOSE`
 forms remain rejected at their source span. Effects — `Print`/`PrintT`, `TLCGet`/`TLCSet`,
 `JavaTime`, `Trace`, IO and JSON — do not break the proof by themselves but rule out any
 count-changing reduction for that specification. The proof covers safety checking only: initial

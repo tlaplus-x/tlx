@@ -229,7 +229,7 @@ impl<'a> TotalityChecker<'a> {
                 } else if let Some(v) = target_var(&args[1], primed) {
                     let s = self.infer_expr(&args[0], false, vars, env, steps);
                     out[v.idx()] = cap_shape(join_shape(&out[v.idx()], &s));
-                } else if may_hide_target(&args[0], primed, env) {
+                } else if self.may_hide_target(&args[0], primed, env) {
                     out.fill(Shape::Top);
                 }
             }
@@ -237,7 +237,7 @@ impl<'a> TotalityChecker<'a> {
                 if let Some(v) = target_var(&args[0], primed) {
                     let s = self.infer_set_elem(&args[1], false, vars, env, steps);
                     out[v.idx()] = cap_shape(join_shape(&out[v.idx()], &s));
-                } else if may_hide_target(&args[0], primed, env) {
+                } else if self.may_hide_target(&args[0], primed, env) {
                     out.fill(Shape::Top);
                 }
             }
@@ -246,7 +246,7 @@ impl<'a> TotalityChecker<'a> {
                     let (elem, finite, max_card) = self.infer_set_info(&args[1], false, vars, env, steps);
                     let s = if finite { Shape::Set { elem: Box::new(elem), finite: true, max_card } } else { Shape::Top };
                     out[v.idx()] = cap_shape(join_shape(&out[v.idx()], &s));
-                } else if may_hide_target(&args[0], primed, env) {
+                } else if self.may_hide_target(&args[0], primed, env) {
                     out.fill(Shape::Top);
                 }
             }
@@ -646,19 +646,24 @@ impl<'a> TotalityChecker<'a> {
         }
         Shape::Str { groups: 0, unmoved: Some(BTreeSet::from([Arc::from(s)])) }
     }
-}
-
-/// True if `lhs` could resolve to an assignment target via `Enumerator::target`
-/// (`Let`, `Apply`, or a by-name `Local`, directly or inside `Prime`).
-fn may_hide_target(lhs: &Expr, primed: bool, env: &CheckEnv) -> bool {
-    let inner = if primed {
-        match &*lhs.kind {
-            ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => &args[0],
-            _ => lhs,
+    /// True if `lhs` could resolve to an assignment target via `Enumerator::target`
+    /// (`Let`, `Apply` other than pure normalized recursive value operators in
+    /// `self.rec_ops`, or a by-name `Local`, directly or inside `Prime`).
+    fn may_hide_target(&self, lhs: &Expr, primed: bool, env: &CheckEnv) -> bool {
+        let inner = if primed {
+            match &*lhs.kind {
+                ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => &args[0],
+                _ => lhs,
+            }
+        } else {
+            lhs
+        };
+        if let ExprKind::Apply { op: OpRef::Def(id), .. } = &*inner.kind {
+            if self.rec_ops.contains_key(id) {
+                return false;
+            }
         }
-    } else {
-        lhs
-    };
-    matches!(&*inner.kind, ExprKind::Let { .. } | ExprKind::Apply { .. })
-        || matches!(&*inner.kind, ExprKind::Local(l) if !env.locals.contains_key(l))
+        matches!(&*inner.kind, ExprKind::Let { .. } | ExprKind::Apply { .. })
+            || matches!(&*inner.kind, ExprKind::Local(l) if !env.locals.contains_key(l))
+    }
 }

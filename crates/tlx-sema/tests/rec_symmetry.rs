@@ -666,3 +666,96 @@ Inv == \A h \in Hash : Walk(ledger, h) \in PublicKey \cup {NoHash}
         "tuple-bound existential overwrite cycle must fail closed"
     );
 }
+
+#[test]
+fn memo_coupled_dag_agreement_negative_controls() {
+    let pk_only = [vec!["pk1".into(), "pk2".into()]];
+    let cfg = "\
+CONSTANTS
+  PublicKey = {pk1, pk2}
+  Hash = {h1, h2, h3}
+  NoBlock = NoBlockVal
+  InitOwner = InitOwnerVal
+  h1 = h1
+INIT Init
+NEXT Next
+INVARIANT Inv
+";
+    let memo_spec = |mod_name: &str, init_ledger: &str, extra_action: &str| {
+        format!(
+            r#"---- MODULE {mod_name} ----
+CONSTANTS PublicKey, Hash, NoBlock, InitOwner, h1
+VARIABLES hashFunction, ledger
+
+HashOf(b) ==
+  IF \E h \in Hash : hashFunction[h] = b
+  THEN CHOOSE h \in Hash : hashFunction[h] = b
+  ELSE CHOOSE h \in Hash : hashFunction[h] = NoBlock
+
+RECURSIVE PublicKeyOf(_, _)
+PublicKeyOf(l, hash) ==
+  LET block == l[hash] IN
+  CASE block.type = "open" -> block.owner
+    [] OTHER -> PublicKeyOf(l, block.previous)
+
+Init ==
+  /\ hashFunction = [h \in Hash |-> NoBlock]
+  /\ ledger = {init_ledger}
+
+AddOpen(pk) ==
+  /\ \E h \in Hash : hashFunction[h] = NoBlock
+  /\ LET b == [type |-> "open", owner |-> pk]
+         h == HashOf(b)
+     IN /\ hashFunction' = [hashFunction EXCEPT ![h] = b]
+        /\ ledger' = [ledger EXCEPT ![h] = b]
+
+AddSend(prev) ==
+  /\ \E h \in Hash : hashFunction[h] = NoBlock
+  /\ ledger[prev] # NoBlock
+  /\ LET b == [type |-> "send", previous |-> prev]
+         h == HashOf(b)
+     IN /\ hashFunction' = [hashFunction EXCEPT ![h] = b]
+        /\ ledger' = [ledger EXCEPT ![h] = b]
+
+Next ==
+  \/ \E pk \in PublicKey : AddOpen(pk)
+  \/ \E prev \in Hash : AddSend(prev){extra_action}
+
+Inv ==
+  \A h \in Hash :
+    ledger[h] # NoBlock => PublicKeyOf(ledger, h) \in PublicKey \cup {{InitOwner}}
+====
+"#
+        )
+    };
+
+    // (1) Positive control: both `hashFunction` and `ledger` start all-sentinel
+    //     and any reset of `ledger` is also strictly all-sentinel -> certifies.
+    let all_sentinel = "[h \\in Hash |-> NoBlock]";
+    let clean_reset = "\n  \\/ (/\\ ledger' = [h \\in Hash |-> NoBlock]\n      /\\ UNCHANGED hashFunction)";
+    let ok_spec = memo_spec("MemoDagClean", all_sentinel, clean_reset);
+    assert!(
+        certify_single("MemoDagClean", &ok_spec, cfg, &pk_only).is_some(),
+        "memo-coupled DAG with all-sentinel Init and all-sentinel reset must certify"
+    );
+
+    // (2) Seeded-ledger Init: `ledger[h1]` starts with a symmetric unmoved
+    //     terminal record while `hashFunction` is empty; `AddSend(h1)` can
+    //     allocate `h1` and form a 1-step self-loop -> MUST fail closed.
+    let seeded_ledger = "[h \\in Hash |-> IF h = h1 THEN [type |-> \"open\", owner |-> InitOwner] ELSE NoBlock]";
+    let seeded_init_spec = memo_spec("MemoDagSeededInit", seeded_ledger, "");
+    assert!(
+        certify_single("MemoDagSeededInit", &seeded_init_spec, cfg, &pk_only).is_none(),
+        "memo-coupled DAG with seeded terminal record in Init must fail closed"
+    );
+
+    // (3) Seeded-ledger Next reset: `Init` is all-sentinel, but a `Next` branch
+    //     resets `ledger` to a seeded terminal record while `hashFunction` stays
+    //     unchanged -> breaks agreement and allows a self-loop -> MUST fail closed.
+    let seeded_reset = format!("\n  \\/ (/\\ ledger' = {seeded_ledger}\n      /\\ UNCHANGED hashFunction)");
+    let seeded_reset_spec = memo_spec("MemoDagSeededReset", all_sentinel, &seeded_reset);
+    assert!(
+        certify_single("MemoDagSeededReset", &seeded_reset_spec, cfg, &pk_only).is_none(),
+        "memo-coupled DAG with seeded terminal reset in Next must fail closed"
+    );
+}

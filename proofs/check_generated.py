@@ -29,6 +29,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedSubgroupSymmetry",
     "GeneratedChooseSymmetry",
     "GeneratedKeyedChooseSymmetry",
+    "GeneratedFreshAllocSymmetry",
     "GeneratedNested",
     "GeneratedLive",
     "GeneratedErasedSymmetry",
@@ -88,6 +89,7 @@ DEFAULT_CASES = (
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
     ("GeneratedKeyedChooseSymmetry", "check", "proofs/symmetry/KeyedFdChoose.tla", None, ("-compile",), (0,)),
+    ("GeneratedFreshAllocSymmetry", "check", "proofs/symmetry/FreshAllocChoose.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedLive", "check", "proofs/ordered/LiveVersions.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedErasedSymmetry", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize"), (0,)),
@@ -535,6 +537,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"orbit_key_equivalent"}
     if namespace in {"GeneratedChooseSymmetry", "GeneratedKeyedChooseSymmetry"}:
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
+    if namespace == "GeneratedFreshAllocSymmetry":
+        theorems |= {"generators_valid", "generated_subgroup_sound", "inductive_invariant", "orbit_key_equivalent"}
     if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
     if namespace == "GeneratedConfluenceSymmetry":
@@ -715,6 +719,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
                 ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
             ] if namespace == "GeneratedKeyedChooseSymmetry" else [
+            ] if namespace == "GeneratedFreshAllocSymmetry" else [
                 ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
                 ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),
                 ("next a b := ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "discarded quotient successors"),
@@ -1046,22 +1051,57 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "mismatched projField on keyed-FD CHOOSE site",
                     )
 
+            if namespace == "GeneratedFreshAllocSymmetry":
+                add_corrupt_finperm_inv_mutation()
+                # Decouple the first coupled generator (one moving >= 2 groups).
+                gen_lines = list(re.finditer(r"(?m)^(  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])", gen_block))
+                for gm in gen_lines:
+                    tables = json.loads(gm.group(2))
+                    moved = [i for i, row in enumerate(tables) if row != list(range(len(row)))]
+                    if len(moved) >= 2:
+                        mut = [list(row) for row in tables]
+                        mut[moved[0]] = list(range(len(mut[moved[0]])))
+                        inv = []
+                        for row in mut:
+                            inv_row = [0] * len(row)
+                            for s, d in enumerate(row):
+                                inv_row[d] = s
+                            inv.append(inv_row)
+                        old_entry = gm.group(0)
+                        new_entry = f"{gm.group(1)}{json.dumps(mut)} {json.dumps(inv)}"
+                        new_gen = replace_once_in(gen_block, old_entry, new_entry, path, "decoupled coupled generator in fresh-alloc cert")
+                        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "decoupled coupled generator in fresh-alloc cert")
+                        break
+                # Drop witnessSources when tblVar is omitted from VIEW.
+                if "witnessSources := [(" in gen_block:
+                    add_gen_decl_mutation(
+                        r"^  witnessSources := \[[^\n]+\]$",
+                        lambda _: "  witnessSources := []",
+                        "dropped witnessSources on omitted allocator table",
+                    )
+                # Corrupt emptyAtom sentinel so spec_valid fails.
+                add_gen_decl_mutation(
+                    r"^  emptyAtom := (\d+)$",
+                    lambda m: f"  emptyAtom := {int(m.group(1)) + 999}",
+                    "corrupted emptyAtom allocator sentinel",
+                )
+
             after_pat = (
                 r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
                 if namespace == "GeneratedConfluence"
                 else r"^def after := \(model sem\)\.reduced$"
             )
             after_base = "reduced (before sem) (tauPrio sem)" if namespace == "GeneratedConfluence" else "(model sem).reduced"
-            if namespace == "GeneratedLive":
+            if namespace in {"GeneratedLive", "GeneratedFreshAllocSymmetry"}:
                 add_gen_decl_mutation(
                     after_pat,
                     lambda _: "def after := { (model sem).reduced with next := fun _ _ => False }",
-                    "discarded live-version successors",
+                    "discarded quotient successors",
                 )
                 add_gen_decl_mutation(
                     after_pat,
                     lambda _: "def after := { (model sem).reduced with initial := fun _ => False }",
-                    "discarded live-version initialization",
+                    "discarded quotient initialization",
                 )
             if namespace == "GeneratedConfluenceSymmetry":
                 add_gen_decl_mutation(

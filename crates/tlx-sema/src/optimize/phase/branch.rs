@@ -118,34 +118,82 @@ pub(in crate::optimize::phase) struct Branch {
     pub(in crate::optimize::phase) terms: Vec<Expr>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::optimize::phase) enum ExistsHandling {
+    Hoist,
+    KeepAtomic,
+    Reject,
+}
+
+/// Caller-supplied hooks for bounded disjunctive branch expansion.
+///
+/// The shared splitter owns `Or`/`And`/`Exists`/`If` distribution and depth,
+/// work, branch-count, term-count, and bound-count caps; each pass supplies
+/// its own existential eligibility and `CHOOSE`-ordering predicates.
+pub(in crate::optimize::phase) trait BranchSplitHooks {
+    fn split_if(&self) -> bool {
+        false
+    }
+    fn max_branches(&self) -> usize {
+        512
+    }
+    fn on_exists(&self, _bounds: &[Bound], _body: &Expr) -> ExistsHandling {
+        ExistsHandling::Hoist
+    }
+    fn allow_empty_and_factor(&self, _prior: &Branch) -> bool {
+        true
+    }
+    fn allow_and_join(&self, _prior: &Branch, _next: &Branch) -> bool {
+        true
+    }
+    fn allow_if_split(&self, _cond: &Expr, _then_empty: bool, _els_empty: bool, _then_has_bounds: bool, _els_has_bounds: bool) -> bool {
+        true
+    }
+}
+
+struct DefaultSplitHooks {
+    split_if: bool,
+}
+
+impl BranchSplitHooks for DefaultSplitHooks {
+    fn split_if(&self) -> bool {
+        self.split_if
+    }
+}
+
 pub(in crate::optimize::phase) fn branches(e: &Expr) -> Option<Vec<Branch>> {
-    Some(split_branches(e, false)?.into_iter().map(|(b, _)| b).collect())
+    branches_with_hooks(e, &DefaultSplitHooks { split_if: false })
 }
 
 pub(in crate::optimize::phase) fn branches_with_if(e: &Expr) -> Option<Vec<Branch>> {
-    Some(split_branches(e, true)?.into_iter().map(|(b, _)| b).collect())
+    branches_with_hooks(e, &DefaultSplitHooks { split_if: true })
+}
+
+pub(in crate::optimize::phase) fn branches_with_hooks(e: &Expr, hooks: &impl BranchSplitHooks) -> Option<Vec<Branch>> {
+    Some(split_branches_with_hooks(e, hooks)?.into_iter().map(|(b, _)| b).collect())
 }
 
 pub(in crate::optimize::phase) fn branches_positioned(e: &Expr) -> Option<Vec<(Branch, Vec<usize>)>> {
-    split_branches(e, false)
+    split_branches_with_hooks(e, &DefaultSplitHooks { split_if: false })
 }
 
 pub(in crate::optimize::phase) fn branches_with_if_positioned(e: &Expr) -> Option<Vec<(Branch, Vec<usize>)>> {
-    split_branches(e, true)
+    split_branches_with_hooks(e, &DefaultSplitHooks { split_if: true })
 }
 
-fn split_branches(e: &Expr, split_if: bool) -> Option<Vec<(Branch, Vec<usize>)>> {
-    fn split(e: &Expr, split_if: bool, remaining: &mut usize, depth: usize) -> Option<Vec<(Branch, Vec<usize>)>> {
+fn split_branches_with_hooks(e: &Expr, hooks: &impl BranchSplitHooks) -> Option<Vec<(Branch, Vec<usize>)>> {
+    fn split(e: &Expr, hooks: &impl BranchSplitHooks, remaining: &mut usize, depth: usize) -> Option<Vec<(Branch, Vec<usize>)>> {
         if *remaining == 0 || depth >= 128 {
             return None;
         }
         *remaining -= 1;
+        let max_branches = hooks.max_branches();
         match &*e.kind {
             ExprKind::Or(es) => {
                 let mut out = Vec::new();
                 for e in es {
-                    out.extend(split(e, split_if, remaining, depth + 1)?);
-                    if out.len() > 512 {
+                    out.extend(split(e, hooks, remaining, depth + 1)?);
+                    if out.len() > max_branches {
                         return None;
                     }
                 }
@@ -154,14 +202,20 @@ fn split_branches(e: &Expr, split_if: bool) -> Option<Vec<(Branch, Vec<usize>)>>
             ExprKind::And(es) => {
                 let mut out = vec![(Branch { bounds: vec![], terms: vec![] }, vec![])];
                 for e in es {
-                    let alternatives = split(e, split_if, remaining, depth + 1)?;
-                    if out.len().saturating_mul(alternatives.len()) > 512 {
+                    let alternatives = split(e, hooks, remaining, depth + 1)?;
+                    if out.len().saturating_mul(alternatives.len()) > max_branches {
+                        return None;
+                    }
+                    if alternatives.is_empty() && out.iter().any(|(a, _)| !hooks.allow_empty_and_factor(a)) {
                         return None;
                     }
                     let mut combined = Vec::new();
                     for (a, a_pos) in &out {
                         let offset = a.terms.len();
                         for (b, b_pos) in &alternatives {
+                            if !hooks.allow_and_join(a, b) {
+                                return None;
+                            }
                             if a.terms.len() + b.terms.len() > 512 || a.bounds.len() + b.bounds.len() > 128 {
                                 return None;
                             }
@@ -177,24 +231,33 @@ fn split_branches(e: &Expr, split_if: bool) -> Option<Vec<(Branch, Vec<usize>)>>
                 }
                 Some(out)
             }
-            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                let mut out = split(body, split_if, remaining, depth + 1)?;
-                for (b, pos) in &mut out {
-                    if bounds.len() + b.bounds.len() > 128 {
-                        return None;
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => match hooks.on_exists(bounds, body) {
+                ExistsHandling::Reject => None,
+                ExistsHandling::KeepAtomic => Some(vec![(Branch { bounds: vec![], terms: vec![e.clone()] }, vec![])]),
+                ExistsHandling::Hoist => {
+                    let mut out = split(body, hooks, remaining, depth + 1)?;
+                    for (b, pos) in &mut out {
+                        if bounds.len() + b.bounds.len() > 128 {
+                            return None;
+                        }
+                        let mut combined = bounds.clone();
+                        combined.append(&mut b.bounds);
+                        b.bounds = combined;
+                        let mut combined_pos = vec![0; bounds.len()];
+                        combined_pos.append(pos);
+                        *pos = combined_pos;
                     }
-                    let mut combined = bounds.clone();
-                    combined.append(&mut b.bounds);
-                    b.bounds = combined;
-                    let mut combined_pos = vec![0; bounds.len()];
-                    combined_pos.append(pos);
-                    *pos = combined_pos;
+                    Some(out)
                 }
-                Some(out)
-            }
-            ExprKind::If { cond, then, els } if split_if => {
-                let mut left = split(then, split_if, remaining, depth + 1)?;
-                let mut right = split(els, split_if, remaining, depth + 1)?;
+            },
+            ExprKind::If { cond, then, els } if hooks.split_if() => {
+                let mut left = split(then, hooks, remaining, depth + 1)?;
+                let mut right = split(els, hooks, remaining, depth + 1)?;
+                let left_has_bounds = left.iter().any(|(b, _)| !b.bounds.is_empty());
+                let right_has_bounds = right.iter().any(|(b, _)| !b.bounds.is_empty());
+                if !hooks.allow_if_split(cond, left.is_empty(), right.is_empty(), left_has_bounds, right_has_bounds) {
+                    return None;
+                }
                 let neg = Expr::new(ExprKind::Builtin { op: B::Not, args: vec![cond.clone()] }, cond.span);
                 for (b, pos) in &mut left {
                     b.terms.insert(0, cond.clone());
@@ -209,7 +272,7 @@ fn split_branches(e: &Expr, split_if: bool) -> Option<Vec<(Branch, Vec<usize>)>>
                     }
                 }
                 left.extend(right);
-                if left.len() > 512 {
+                if left.len() > max_branches {
                     return None;
                 }
                 Some(left)
@@ -217,7 +280,7 @@ fn split_branches(e: &Expr, split_if: bool) -> Option<Vec<(Branch, Vec<usize>)>>
             _ => Some(vec![(Branch { bounds: vec![], terms: vec![e.clone()] }, vec![])]),
         }
     }
-    split(e, split_if, &mut 100_000, 0)
+    split(e, hooks, &mut 100_000, 0)
 }
 
 pub(in crate::optimize::phase) fn variable(e: &Expr, primed: bool) -> Option<VarId> {
