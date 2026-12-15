@@ -62,11 +62,13 @@ impl Lowerer<'_> {
         }
         let mut hoisted: Vec<(LocalId, LBind)> = Vec::new();
         let mut lets: Vec<(Temp, Expr)> = Vec::new();
+        let param_modes = (!strict_order.is_empty()).then(|| self.call_param_set_modes(params, body, true, &base, st));
         for idx in strict_order {
             let p = params[idx];
             let a = &args[idx];
+            let arg_mode = param_modes.as_ref().map_or(expr::SetMode::Exact, |ms| ms[idx]);
             let mark = self.frame.snapshot();
-            let x = self.expr(a, env, st);
+            let x = self.expr_with_mode(a, env, st, arg_mode);
             if x.ty == Ty::Val {
                 // Keep `p` and every later strict parameter as thunks so evaluation
                 // order relative to `p` is never reordered and boxed temps are avoided.
@@ -534,11 +536,13 @@ impl Lowerer<'_> {
     ) -> Option<(LEnv, Vec<(Temp, Expr)>)> {
         let mut binds: Vec<Option<LBind>> = vec![None; params.len()];
         let mut lets: Vec<(Temp, Expr)> = Vec::new();
+        let param_modes = (!by_name).then(|| self.call_param_set_modes(params, body, false, &base, st));
         for (idx, (p, a)) in params.iter().zip(args).enumerate() {
+            let arg_mode = param_modes.as_ref().map_or(expr::SetMode::Exact, |ms| ms[idx]);
             if self.ip.prog.locals[p.idx()].arity > 0 {
                 binds[idx] = Some(LBind::Op(self.op_arg(a, env).ok()?));
             } else if eager {
-                let x = self.expr(a, env, st);
+                let x = self.expr_with_mode(a, env, st, arg_mode);
                 binds[idx] = Some(self.share_inline_arg(x, &mut lets));
             } else {
                 let uses = super::super::expr::local_uses(&self.ip.prog, body, *p);
@@ -557,7 +561,12 @@ impl Lowerer<'_> {
             let strict_order: Vec<usize> = plan.as_ref().map_or_else(Vec::new, |p| p.strict_order.clone());
             for idx in strict_order {
                 if binds[idx].is_none() {
-                    let x = plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(&args[idx], env, st));
+                    let arg_mode = param_modes.as_ref().map_or(expr::SetMode::Exact, |ms| ms[idx]);
+                    let x = if arg_mode == expr::SetMode::Exact {
+                        plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(&args[idx], env, st))
+                    } else {
+                        self.expr_with_mode(&args[idx], env, st, arg_mode)
+                    };
                     binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                 }
             }
@@ -565,13 +574,14 @@ impl Lowerer<'_> {
                 if binds[idx].is_some() {
                     continue;
                 }
+                let arg_mode = param_modes.as_ref().map_or(expr::SetMode::Exact, |ms| ms[idx]);
                 if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) {
                     let is_total = match plan.as_deref_mut() {
                         Some(p) => self.probe_arg_total(idx, a, env, st, p),
                         None if self.probing_totality => false,
                         None => {
                             let mark = self.frame.snapshot();
-                            let x = self.with_totality_probe(|this| this.expr(a, env, st));
+                            let x = self.with_totality_probe(|this| this.expr_with_mode(a, env, st, arg_mode));
                             if self.total_filter_predicate(&x) {
                                 binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                                 continue;
@@ -581,13 +591,24 @@ impl Lowerer<'_> {
                         }
                     };
                     if is_total {
-                        let x = plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st));
+                        let x = if arg_mode == expr::SetMode::Exact {
+                            plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st))
+                        } else {
+                            let mark = self.frame.snapshot();
+                            let cand = self.expr_with_mode(a, env, st, arg_mode);
+                            if self.total_filter_predicate(&cand) {
+                                cand
+                            } else {
+                                self.frame.restore(mark);
+                                plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st))
+                            }
+                        };
                         binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                     } else {
                         binds[idx] = Some(LBind::Thunk(a.clone(), env.clone()));
                     }
                 } else {
-                    let x = self.expr(a, env, st);
+                    let x = self.expr_with_mode(a, env, st, arg_mode);
                     binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                 }
             }

@@ -1,9 +1,15 @@
 //! Shared helpers for the consolidated `tlx-compile` integration test binary.
 
+use std::sync::Arc;
+
+use tlx_compile::enc::EncModel;
 use tlx_compile::settings::Settings;
+use tlx_layout::Layout;
 #[cfg(feature = "jit")]
 use tlx_runtime::Model;
+use tlx_runtime::{explore, Options, Report};
 use tlx_testkit::diff::Harness;
+use tlx_testkit::spec;
 
 /// Compiled backend configurations (`ir`, `c`, and `jit` when enabled) for
 /// normal or `TLX_PARANOID=1` exploration.
@@ -36,6 +42,34 @@ pub(crate) fn backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
     {
         vec![("ir", ir), ("c", c)]
     }
+}
+
+/// Explore `src`/`cfg` in compatibility mode (`-tlc`, single worker, deadlock
+/// check disabled) through the interpreter and every compiled backend (`ir`,
+/// `c`, `jit`) under both normal and `TLX_PARANOID=1` settings, asserting
+/// identical outcome, distinct states, generated states, and depth, and
+/// returning the interpreter [`Report`].
+pub(crate) fn assert_explore_all_backends_and_paranoid(
+    src: &str,
+    cfg: &str,
+    layout: &Arc<Layout>,
+    label: &str,
+) -> Report<tlx_eval::model::State> {
+    let base = Arc::new(spec::load(src, cfg));
+    base.ip.set_compatibility(true);
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let interp = explore(base.as_ref(), &opts);
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+            let compiled = explore(&model, &opts);
+            assert_eq!(compiled.outcome, interp.outcome, "{label}: {backend} (paranoid={paranoid}) outcome mismatch");
+            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{label}: {backend} (paranoid={paranoid}) distinct mismatch");
+            assert_eq!(compiled.stats.generated, interp.stats.generated, "{label}: {backend} (paranoid={paranoid}) generated mismatch");
+            assert_eq!(compiled.stats.depth, interp.stats.depth, "{label}: {backend} (paranoid={paranoid}) depth mismatch");
+        }
+    }
+    interp
 }
 
 /// Verify IR closure executor, generated C, and Cranelift JIT agree with the

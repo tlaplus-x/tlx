@@ -597,9 +597,10 @@ impl Lowerer<'_> {
             || self.constructs_eager_set(src, env, EAGER_DEPTH)
     }
 
-    /// Whether lowered `x` is acceptable as an operand of `\cup`/`\cap`/`\`
-    /// under `SetMode::SetExt` without risking `-maxSetSize` divergence.
-    fn is_ext_set_operand(&self, x: &Expr, src: &hir::Expr, env: &LEnv) -> bool {
+    /// Whether lowered `x` is acceptable as an operand of a set operation
+    /// under `mode` (`SetExt` or `ActionIter`) without risking `-maxSetSize`
+    /// divergence or (for `ActionIter`) losing enumeration multiplicity.
+    fn is_ext_set_operand(&self, x: &Expr, src: &hir::Expr, env: &LEnv, mode: expr::SetMode) -> bool {
         let limit = tlx_value::limits::growth_limit();
         if matches!(self.shape_of(x.ty), Some(Shape::Set { .. })) {
             return self.set_shape_within_growth_limit(x.ty);
@@ -609,7 +610,7 @@ impl Lowerer<'_> {
                 &*x.kind,
                 ExprKind::Const(v)
                     if v.is_set()
-                        && typed::const_preserves_lazy(v, expr::SetMode::SetExt)
+                        && typed::const_preserves_lazy(v, mode)
                         && tlx_value::ops::size_if_known(v).is_some_and(|n| n <= limit)
             )
             || self.constructs_eager_set(src, env, EAGER_DEPTH)
@@ -619,9 +620,12 @@ impl Lowerer<'_> {
     /// with the boxed `val_op` fallback whenever either operand cannot be
     /// proven reducible (or, for `\cup`, when the right operand is not
     /// guaranteed to be an enumerated `Value::Set`, since `{} \cup (a..b)`
-    /// yields `Value::Interval`). Under `SetMode::SetExt`, operands are lowered
-    /// extensionally and `Shape::Set` / total lazy sets within `-maxSetSize`
-    /// are accepted.
+    /// yields `Value::Interval`). Under `SetMode::SetExt`, both operands are
+    /// lowered extensionally and `Shape::Set` / total lazy sets within
+    /// `-maxSetSize` are accepted. Under `SetMode::ActionIter`, `\` and `\cap`
+    /// accept a duplicate-free `ActionIter` left operand and a `SetExt` right
+    /// operand (never relaxing `\cup`, whose lazy enumeration preserves
+    /// duplicates).
     fn reducible_set_operands(
         &mut self,
         op: B,
@@ -631,18 +635,18 @@ impl Lowerer<'_> {
         st: &St,
         mode: expr::SetMode,
     ) -> Result<(Expr, Expr), Expr> {
-        let ext = mode == expr::SetMode::SetExt;
-        if ext {
+        let relaxed = mode == expr::SetMode::SetExt || (mode == expr::SetMode::ActionIter && matches!(op, B::SetMinus | B::Cap));
+        if relaxed {
             let mark = self.frame.snapshot();
-            let la = self.extensional_set_expr(a, env, st);
+            let la = self.expr_with_mode(a, env, st, mode);
             let la = self.set_operand(la);
-            if !self.is_ext_set_operand(&la, a, env) {
+            if !self.is_ext_set_operand(&la, a, env, mode) {
                 self.frame.restore(mark);
                 return self.reducible_set_operands(op, a, b, env, st, expr::SetMode::Exact);
             }
             let lb = self.extensional_set_expr(b, env, st);
             let lb = self.set_operand(lb);
-            if !self.is_ext_set_operand(&lb, b, env) {
+            if !self.is_ext_set_operand(&lb, b, env, expr::SetMode::SetExt) {
                 self.frame.restore(mark);
                 return self.reducible_set_operands(op, a, b, env, st, expr::SetMode::Exact);
             }
@@ -862,11 +866,12 @@ impl Lowerer<'_> {
     }
 
     /// `A \cap B` / `A \ B` (`op`) as a bitset or sorted-set operation where
-    /// both operands are provably reducible (or extensional `Shape::Set`s
-    /// within `-maxSetSize` under `SetMode::SetExt`).
+    /// both operands are provably reducible (or extensional `Shape::Set`s /
+    /// duplicate-free `ActionIter` sets within `-maxSetSize` under
+    /// `SetMode::SetExt` / `SetMode::ActionIter`).
     pub(super) fn typed_set_op(&mut self, op: B, a: &hir::Expr, b: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Expr {
         let (ha, hb) = (a, b);
-        let ext = mode == expr::SetMode::SetExt;
+        let ext = mode.is_extensional();
         let mark = ext.then(|| self.frame.snapshot());
         let (a, lb) = match self.reducible_set_operands(op, a, b, env, st, mode) {
             Ok(p) => p,

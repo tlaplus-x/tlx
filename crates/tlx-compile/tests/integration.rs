@@ -5,6 +5,7 @@
 //! `value_store_switch.rs` stay in their own binaries because they mutate
 //! process-wide environment variables.
 
+mod action_let_setmode;
 mod atom_equality;
 mod bags;
 mod composition;
@@ -59,6 +60,7 @@ mod volatile;
 #[test]
 fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
+        "action_let_setmode",
         "atom_equality",
         "bags",
         "composition",
