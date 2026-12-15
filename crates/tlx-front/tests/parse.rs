@@ -3,7 +3,7 @@
 //! (`tlx_front::parse::sexp`).
 
 use tlx_front::ast::*;
-use tlx_front::parse::{parse_module, sexp};
+use tlx_front::parse::{blank_comments, parse_module, sexp};
 
 fn module(body: &str) -> Module {
     let src = format!("---- MODULE T ----\n{body}\n====\n");
@@ -717,4 +717,111 @@ fn misc_forms() {
     assert_eq!(ex("[]A /\\ ENABLED B"), "(/\\ ([] A) (ENABLED B))");
     assert_eq!(units("X ≜ 1"), ["(def X () 1)"]);
     assert_eq!(units("I == INSTANCE M WITH F <- LAMBDA x : x"), ["(instance I () M (F <- (LAMBDA [x] x)))"]);
+}
+
+// ------------------------------------------------------- blank_comments
+
+#[test]
+fn blank_comments_lexical_cases() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("string_only_control", "X == \"(* λ *) \\* not a comment\"", "X == \"(* λ *) \\* not a comment\""),
+        ("line_comment_multibyte_lf", "A \\* é\nB", "A      \nB"),
+        ("line_comment_multibyte_crlf", "A \\* é\r\nB", "A       \nB"),
+        ("block_comment_multibyte_nested", "A(*λ(*界*)μ*)B", "A               B"),
+        ("block_markers_in_line_comment", "A \\* (*x*)\nB", "A         \nB"),
+        ("quotes_in_block_comment", "A(* \" only *)B", "A            B"),
+        ("line_marker_in_block_comment", "A(* \\* *)B", "A        B"),
+        ("odd_one_escape_keeps_quote_in_string", r#"A "x\"(*y*)z" B"#, r#"A "x\"(*y*)z" B"#),
+        ("even_two_escapes_close_string", "A \"x\\\\\"(*y*)B", "A \"x\\\\\"     B"),
+        ("odd_three_escapes_keep_quote_in_string", r#"A "x\\\"(*y*)z" B"#, r#"A "x\\\"(*y*)z" B"#),
+        ("even_four_escapes_close_string", r#"A "x\\\\"(*y*)B"#, r#"A "x\\\\"     B"#),
+        ("block_comment_lf", "A(*x\ny*)B", "A   \n   B"),
+        ("block_comment_crlf", "A(*x\r\ny*)B", "A    \n   B"),
+        ("unterminated_string_at_eof", "A \"xyz(* kept *)", "A \"xyz(* kept *)"),
+        ("unterminated_string_trailing_escape_eof", r#"A "xyz\"#, r#"A "xyz\"#),
+        ("unterminated_nested_block_consumes_rest", "A(*x(*y*)z", "A         "),
+    ];
+    let newlines = |s: &str| s.match_indices('\n').map(|(i, _)| i).collect::<Vec<_>>();
+    for &(name, input, expected) in cases {
+        assert_eq!(input.len(), expected.len(), "{name}: fixture lengths differ");
+        let blanked = blank_comments(input);
+        assert_eq!(blanked.as_bytes(), expected.as_bytes(), "{name}");
+        assert_eq!(blanked.len(), input.len(), "{name}: byte length changed");
+        assert_eq!(newlines(&blanked), newlines(input), "{name}: newlines moved");
+    }
+
+    // The CR byte inside a CRLF comment is blanked, and the LF stays put.
+    let line_src = "A \\* é\r\nB";
+    assert_eq!(line_src.as_bytes()[7], b'\r');
+    let line = blank_comments(line_src);
+    assert_eq!(line.as_bytes()[7], b' ');
+    assert_eq!(line.as_bytes()[8], b'\n');
+    assert_eq!(line.as_bytes()[9], b'B');
+    let block_src = "A(*x\r\ny*)B";
+    assert_eq!(block_src.as_bytes()[4], b'\r');
+    let block = blank_comments(block_src);
+    assert_eq!(block.as_bytes()[4], b' ');
+    assert_eq!(block.as_bytes()[5], b'\n');
+    assert_eq!(block.as_bytes()[6], b' ');
+}
+
+#[test]
+fn blank_comments_valid_module_lowers_tokens_at_same_positions() {
+    let src = "---- MODULE T ----\n\
+               X == 1 (* λ *) + 2\n\
+               Y == X \\* 界\n\
+               Z == 3\n\
+               ====\n";
+    let blanked = blank_comments(src);
+    assert_eq!(blanked.len(), src.len());
+    let newlines = |s: &str| s.match_indices('\n').map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(newlines(&blanked), newlines(src));
+
+    // Explicit byte offsets: the same-line block and the line comment become
+    // spaces without moving later tokens or LF bytes.
+    assert_eq!(&blanked.as_bytes()[26..34], b"        ");
+    assert_eq!(blanked.as_bytes()[35], b'+');
+    assert_eq!(&blanked.as_bytes()[46..52], b"      ");
+    assert_eq!(blanked.as_bytes()[52], b'\n');
+    assert_eq!(blanked.as_bytes()[53], b'Z');
+
+    let original = parse_module(src, FileId(7)).unwrap();
+    let lowered = parse_module(&blanked, FileId(7)).unwrap();
+    assert_eq!(format!("{original:?}"), format!("{lowered:?}"));
+
+    // A token after the same-line Unicode block keeps its slice and position.
+    let Unit::OpDef(x) = &lowered.units[0] else { panic!() };
+    let ExprKind::OpAppl { name, args, .. } = &*x.body.kind else { panic!() };
+    assert_eq!(&*name.name, "+");
+    assert_eq!((name.span.start, name.span.end), (35, 36));
+    assert_eq!((name.span.line, name.span.col), (2, 17));
+    assert_eq!(&src[name.span.start as usize..name.span.end as usize], "+");
+    assert_eq!(&src[args[1].span.start as usize..args[1].span.end as usize], "2");
+
+    // A token after the line comment keeps its slice and position.
+    let Unit::OpDef(z) = &lowered.units[2] else { panic!() };
+    assert_eq!(&*z.name.name, "Z");
+    assert_eq!((z.name.span.start, z.name.span.end), (53, 54));
+    assert_eq!((z.name.span.line, z.name.span.col), (4, 1));
+    assert_eq!(&src[z.name.span.start as usize..z.name.span.end as usize], "Z");
+}
+
+#[test]
+fn blank_comments_keeps_unrelated_syntax_error_diagnostics() {
+    let src = "---- MODULE T ----\n\
+               A == 1 (* λ *)\n\
+               B == 2 \\* 界\n\
+               C == [x \\in S |-> ]\n\
+               ====\n";
+    let blanked = blank_comments(src);
+    let diagnostics = |text: &str| match parse_module(text, FileId(11)) {
+        Ok(m) => panic!("expected a syntax error, parsed {}", sexp::module(&m)),
+        Err(ds) => ds,
+    };
+    let before = diagnostics(src);
+    let after = diagnostics(&blanked);
+    assert!(!before.is_empty());
+    assert!(before.iter().any(|d| d.span.line == 4), "{before:?}");
+    let key = |ds: &[tlx_front::Diagnostic]| ds.iter().map(|d| (d.span, d.message.clone())).collect::<Vec<_>>();
+    assert_eq!(key(&before), key(&after));
 }
