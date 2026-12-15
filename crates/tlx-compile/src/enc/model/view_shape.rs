@@ -33,7 +33,7 @@ fn shape(base: &InterpModel, e: &Expr, layout: &Layout, remaining: &mut usize, d
             for item in es {
                 elem = elem.join(&sub(item)?);
             }
-            Some(Shape::Set { elem: Box::new(elem), max_card: es.len() })
+            Some(tlx_layout::shape::set_shape(elem, es.len()))
         }
         ExprKind::Record(fs) => {
             let mut pairs: Vec<(Sym, Shape)> = fs.iter().map(|(k, v)| Some((Sym::new(k), sub(v)?))).collect::<Option<_>>()?;

@@ -119,14 +119,21 @@ Inv == \A a \in A : \A b \in B : grid[a][b].cnt \in 0..2 /\ seen[a] \subseteq B
     // Perturbation 1: 0..1 domains (Interval witness), order (grid, seen) -> 2*2*3 + 2*2 = 16 bits -> 1 word.
     let dom01 = vec![Value::Int(0), Value::Int(1)];
     let grid01 = sfcn_w(dom01.clone(), sfcn_w(dom01.clone(), leaf_rec.clone(), FcnWitness::Interval), FcnWitness::Interval);
-    let seen01 = sfcn_w(dom01.clone(), Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 1 }), max_card: 2 }, FcnWitness::Interval);
+    let seen01 = sfcn_w(
+        dom01.clone(),
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 1 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+        FcnWitness::Interval,
+    );
     let l1 = Arc::new(Layout::new(vec![grid01, seen01]));
     assert_eq!(l1.words, 1, "expected 16-bit 3-level nested state in 1 word");
     let s1 = check_all_backends(&make_spec("VARIABLES grid, seen", "0..1", "0..1"), cfg, l1);
 
     // Perturbation 2: 1..2 domains (canonicalized as Tuple), swapped variable order (seen, grid) -> 1 word, identical counts.
     let grid12 = Shape::Tuple(vec![Shape::Tuple(vec![leaf_rec.clone(); 2].into()); 2].into());
-    let seen12 = Shape::Tuple(vec![Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 }; 2].into());
+    let seen12 = Shape::Tuple(
+        vec![Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated }; 2]
+            .into(),
+    );
     let l2 = Arc::new(Layout::new(vec![seen12, grid12]));
     assert_eq!(l2.words, 1);
     let s2 = check_all_backends(&make_spec("VARIABLES seen, grid", "1..2", "1..2"), cfg, l2);
@@ -138,7 +145,7 @@ Inv == \A a \in A : \A b \in B : grid[a][b].cnt \in 0..2 /\ seen[a] \subseteq B
     let dom_a = vec![mv("a1"), mv("a2")];
     let dom_b = vec![mv("b1"), mv("b2")];
     let grid_mv = sfcn(dom_a.clone(), sfcn(dom_b.clone(), leaf_rec));
-    let seen_mv = sfcn(dom_a, Shape::Set { elem: Box::new(satom(dom_b)), max_card: 2 });
+    let seen_mv = sfcn(dom_a, Shape::Set { elem: Box::new(satom(dom_b)), max_card: 2, witness: tlx_layout::SetWitness::Enumerated });
     let l3 = Arc::new(Layout::new(vec![grid_mv, seen_mv]));
     assert_eq!(l3.words, 1);
     let s3 = check_all_backends(&src_mv, cfg_mv, l3);
@@ -198,8 +205,8 @@ Next ==
     let v_opt = satom(vec![mv("NoVal"), mv("v1"), mv("v2")]); // 2 bits
                                                               // Total bits: active (3) + written (3*3=9) + store (3*2=6) + snap (3*3*2=18) = 36 bits -> 1 word!
     let kvs_layout = Arc::new(Layout::new(vec![
-        Shape::Set { elem: Box::new(satom(t_dom.clone())), max_card: 3 },
-        sfcn(t_dom.clone(), Shape::Set { elem: Box::new(satom(k_dom.clone())), max_card: 3 }),
+        Shape::Set { elem: Box::new(satom(t_dom.clone())), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+        sfcn(t_dom.clone(), Shape::Set { elem: Box::new(satom(k_dom.clone())), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
         sfcn(k_dom.clone(), v_opt.clone()),
         sfcn(t_dom, sfcn(k_dom, v_opt)),
     ]));
@@ -227,8 +234,16 @@ Next ==
 "#;
     let cfg_256 = "CONSTANTS A1={a1,a2} A2={b1,b2} A3={c1,c2} A4={d1,d2} A5={e1,e2} A6={f1,f2} A7={g1,g2} A8={h1,h2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let pairs = [("a1", "a2"), ("b1", "b2"), ("c1", "c2"), ("d1", "d2"), ("e1", "e2"), ("f1", "f2"), ("g1", "g2"), ("h1", "h2")];
-    let l256 =
-        Arc::new(Layout::new(pairs.iter().map(|(x, y)| Shape::Set { elem: Box::new(satom(vec![mv(x), mv(y)])), max_card: 2 }).collect()));
+    let l256 = Arc::new(Layout::new(
+        pairs
+            .iter()
+            .map(|(x, y)| Shape::Set {
+                elem: Box::new(satom(vec![mv(x), mv(y)])),
+                max_card: 2,
+                witness: tlx_layout::SetWitness::Enumerated,
+            })
+            .collect(),
+    ));
     assert_eq!(l256.words, 1, "8 x 2-bit sets pack into 1 word");
     let s256 = check_all_backends(s2_8_src, cfg_256, l256);
     assert_eq!(s256.0, 4, "S_2^8 symmetry collapses 4 orbit steps to 4 distinct states");
@@ -261,7 +276,10 @@ Next == Step \/ StepInc
     let n_dom: Vec<Value> = (1..=6).map(|i| mv(&format!("n{i}"))).collect();
     let rec3 = srec(&[("cnt", Shape::Int { lo: 0, hi: 2 }), ("flag", Shape::Bool)]); // 3 bits
                                                                                      // state = 6 * 3 = 18 bits, active = 6 bits -> 24 bits -> 1 single state word!
-    let l720 = Arc::new(Layout::new(vec![sfcn(n_dom.clone(), rec3), Shape::Set { elem: Box::new(satom(n_dom)), max_card: 6 }]));
+    let l720 = Arc::new(Layout::new(vec![
+        sfcn(n_dom.clone(), rec3),
+        Shape::Set { elem: Box::new(satom(n_dom)), max_card: 6, witness: tlx_layout::SetWitness::Enumerated },
+    ]));
     assert_eq!(l720.words, 1, "S_6 24-bit nested record-fcn + bitset must pack into 1 word");
     let s720 = check_all_backends(s6_src, cfg_720, l720.clone());
     let s720_sv = check_all_backends(s6_src, &format!("{cfg_720}VIEW View\n"), l720);
@@ -373,7 +391,10 @@ Next ==
     let cfg = "CONSTANTS n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let n_dom: Vec<Value> = (1..=4).map(|i| mv(&format!("n{i}"))).collect();
     let s_n = satom(n_dom.clone());
-    let layout = Arc::new(Layout::new(vec![sfcn(n_dom, s_n.clone()), Shape::Set { elem: Box::new(s_n), max_card: 4 }]));
+    let layout = Arc::new(Layout::new(vec![
+        sfcn(n_dom, s_n.clone()),
+        Shape::Set { elem: Box::new(s_n), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
+    ]));
     // owner (4 * 2b = 8b) + active (4b) -> 1 packed word.
     assert_eq!(layout.words, 1);
     let stats = check_all_backends(src, cfg, layout);

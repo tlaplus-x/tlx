@@ -1284,4 +1284,48 @@ Next == \/ /\ pc = 0 /\ pc' = 1 /\ s' = s \cap (a \X a) /\ UNCHANGED a
         assert_eq!(out.code, 0, "SortedRightLazy {backend}\n{}", out.text());
         assert_eq!(counts(&out.text()), counts(&interp_srl.text()), "SortedRightLazy {backend}\n{}", out.text());
     }
+
+    // Integer `Shape::Set` with `SetWitness::Interval` and `SetWitness::Dynamic`:
+    // preserves `ToString(1..2)` vs `ToString({1, 2})`, `(1..3) \ {3}` -> `"{1, 2}"`,
+    // `{} \cup (1..2)` -> `"1..2"`, empty `1..0` vs `{}` deduplication, and keeps
+    // huge `1..1000000` out of bitset layouts across closure IR, C, and JIT under
+    // `TLX_PARANOID=1`.
+    const SET_WITNESS_LITMUS: &str = r#"---- MODULE SetWitnessLitmus ----
+EXTENDS Naturals, TLC
+VARIABLES s, big, pc
+Init == s = 1..2 /\ big = 1..1000000 /\ pc = 0
+Next ==
+    \/ /\ pc = 0 /\ pc' = 1 /\ s' = {1, 2} /\ UNCHANGED big
+    \/ /\ pc = 1 /\ pc' = 2 /\ s' = (1..3) \ {3} /\ UNCHANGED big
+    \/ /\ pc = 2 /\ pc' = 3 /\ s' = {} \cup (1..2) /\ UNCHANGED big
+    \/ /\ pc = 3 /\ pc' = 4 /\ s' = 1..0 /\ UNCHANGED big
+    \/ /\ pc = 0 /\ pc' = 5 /\ s' = {} /\ UNCHANGED big
+    \/ /\ pc = 5 /\ pc' = 4 /\ s' = {} /\ UNCHANGED big
+Inv ==
+    /\ (pc = 0 => ToString(s) = "1..2")
+    /\ (pc = 1 => ToString(s) = "{1, 2}")
+    /\ (pc = 2 => ToString(s) = "{1, 2}")
+    /\ (pc = 3 => ToString(s) = "1..2")
+    /\ (pc = 4 => s = {} /\ s = 1..0)
+    /\ (pc = 5 => ToString(s) = "{}")
+    /\ 500000 \in big /\ ToString(big) = "1..1000000"
+====
+"#;
+    let dir_swl = tlx_testkit::TempDir::with_spec(
+        "repr-SetWitnessLitmus",
+        SET_WITNESS_LITMUS,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let interp_swl = run_dir(dir_swl.path(), "SetWitnessLitmus.tla", "SetWitnessLitmus.cfg", false, &[]);
+    assert_eq!(interp_swl.code, 0, "SetWitnessLitmus interp\n{}", interp_swl.text());
+    for (backend, env, _) in BACKENDS {
+        for store in ["0", "1"] {
+            let mut env = env.to_vec();
+            env.push(("TLX_VALUE_STORE", store));
+            let out = run_dir(dir_swl.path(), "SetWitnessLitmus.tla", "SetWitnessLitmus.cfg", true, &env);
+            let text = out.text();
+            assert_eq!(out.code, 0, "SetWitnessLitmus {backend} store={store}\n{text}");
+            assert_eq!(counts(&text), counts(&interp_swl.text()), "SetWitnessLitmus {backend} store={store}\n{text}");
+        }
+    }
 }

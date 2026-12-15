@@ -127,7 +127,7 @@ fn checked_layouts_reject_nested_invalid_handles() {
             vec![bad],
         ),
         (Shape::Seq { elem: Box::new(Shape::Dyn), max_len: 2 }, vec![1, bad, 0]),
-        (Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2 }, vec![1, bad, 0]),
+        (Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2, witness: tlx_layout::SetWitness::Enumerated }, vec![1, bad, 0]),
         (
             Shape::Map { key: Box::new(Shape::Bool), range: Box::new(Shape::Dyn), max_card: 2, witness: FcnWitness::Enumerated },
             vec![1, bad, 0],

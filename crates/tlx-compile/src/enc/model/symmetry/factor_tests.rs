@@ -145,7 +145,7 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     let dom_key: Arc<[Value]> = f_key.iter().map(|a| a.to_value()).collect();
     let dom_val: Arc<[Value]> = f_val.iter().map(|a| a.to_value()).collect();
 
-    let bitset_u9 = Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9 };
+    let bitset_u9 = Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9, witness: tlx_layout::SetWitness::Enumerated };
     let fcn_key_val =
         Shape::Fcn { dom: dom_key.clone(), range: Box::new(s_u9.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
     let fcn_tx_bitset = Shape::Fcn {
@@ -165,7 +165,11 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
     let mut rec_fields = vec![(Sym::new("aa_fcn"), fcn_tx_atom), (Sym::new("zz_tail"), s_u9.clone())];
     rec_fields.sort_by_key(|f| f.0);
     let rec_pending = Shape::Record(rec_fields.into());
-    let pair_set = Shape::Set { elem: Box::new(Shape::Tuple(vec![s_tx, Shape::Bool].into())), max_card: 6 };
+    let pair_set = Shape::Set {
+        elem: Box::new(Shape::Tuple(vec![s_tx, Shape::Bool].into())),
+        max_card: 6,
+        witness: tlx_layout::SetWitness::Enumerated,
+    };
     // Wide (> 16-word) nested Fcn exercising FactorScratch::word_pool (3 * 3 * 2 = 18 words).
     let wide_fcn = Shape::Fcn {
         dom: dom_tx.clone(),
@@ -397,6 +401,7 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
                     key_variants: Arc::from([]),
                 }),
                 max_card: 8,
+                witness: tlx_layout::SetWitness::Enumerated,
             },
             Value::set_from(
                 vec![Value::fcn_rcd_from_pairs(vec![(t(0), Value::FALSE), (t(1), Value::FALSE), (t(2), Value::TRUE)]).unwrap()],
@@ -414,19 +419,28 @@ fn factorized_orbit_and_least_img_zero_alloc_steady_state() {
                     witness: FcnWitness::Enumerated,
                 }),
                 max_card: 8,
+                witness: tlx_layout::SetWitness::Enumerated,
             },
             Value::set_from(vec![Value::fcn_rcd_from_pairs(vec![(t(2), Value::TRUE)]).unwrap()]).unwrap(),
         ),
         (
             "BitsetRank(Seq)",
             true,
-            Shape::Set { elem: Box::new(Shape::Seq { elem: Box::new(s_node.clone()), max_len: 2 }), max_card: 8 },
+            Shape::Set {
+                elem: Box::new(Shape::Seq { elem: Box::new(s_node.clone()), max_len: 2 }),
+                max_card: 8,
+                witness: tlx_layout::SetWitness::Enumerated,
+            },
             Value::set_from(vec![Value::tuple(vec![t(2), t(1)])]).unwrap(),
         ),
         (
             "BitsetRank(SetComb)",
             false,
-            Shape::Set { elem: Box::new(Shape::Set { elem: Box::new(s_node.clone()), max_card: 2 }), max_card: 6 },
+            Shape::Set {
+                elem: Box::new(Shape::Set { elem: Box::new(s_node.clone()), max_card: 2, witness: tlx_layout::SetWitness::Enumerated }),
+                max_card: 6,
+                witness: tlx_layout::SetWitness::Enumerated,
+            },
             Value::set_from(vec![Value::set_from(vec![t(1), t(2)]).unwrap()]).unwrap(),
         ),
     ];
@@ -980,7 +994,7 @@ fn equivariant_keyed_functions_avoid_factorial_blowup_and_preserve_tie_breaking(
         let w3v = |i: usize| Value::ModelValue(w3s[i]);
         let fcn3 =
             Shape::Fcn { dom: d3t.clone(), range: Box::new(sw3.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
-        let tset3 = Shape::Set { elem: Box::new(st3.clone()), max_card: 3 };
+        let tset3 = Shape::Set { elem: Box::new(st3.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         let lay3 = Layout::new(vec![fcn3, st3.clone(), sw3, tset3]);
         let pl3: Vec<FactorPlan> = lay3.vars.iter().map(|s| FactorPlan::compile(s, &fg33).unwrap()).collect();
         let fs3 = FactorSymmetry::new(fg33.clone(), pl3, &lay3);
@@ -1152,11 +1166,11 @@ fn factorized_orbit_and_least_img_match_explicit_across_perturbations() {
 
         // Unified universe layout: BitsetAtom(u9), Map(u9 -> Bool), Fcn(f1 -> BitsetAtom(u9)), Atom(u9)
         let unified_shapes = vec![
-            Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9 },
+            Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9, witness: tlx_layout::SetWitness::Enumerated },
             Shape::Map { key: Box::new(s_u9.clone()), range: Box::new(Shape::Bool), max_card: 9, witness: FcnWitness::Enumerated },
             Shape::Fcn {
                 dom: dom_f1.clone(),
-                range: Box::new(Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9 }),
+                range: Box::new(Shape::Set { elem: Box::new(s_u9.clone()), max_card: 9, witness: tlx_layout::SetWitness::Enumerated }),
                 witness: FcnWitness::Enumerated,
                 key_variants: Arc::from([]),
             },
@@ -1215,11 +1229,11 @@ fn factorized_orbit_and_least_img_match_explicit_across_perturbations() {
 
         // Disjoint atom universes layout: Set(f0), Map(f1 -> f2), Fcn(f1 -> Set(f0))
         let disjoint_shapes = vec![
-            Shape::Set { elem: Box::new(s_f0.clone()), max_card: 3 },
+            Shape::Set { elem: Box::new(s_f0.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
             Shape::Map { key: Box::new(s_f1), range: Box::new(s_f2), max_card: 3, witness: FcnWitness::Enumerated },
             Shape::Fcn {
                 dom: dom_f1,
-                range: Box::new(Shape::Set { elem: Box::new(s_f0), max_card: 3 }),
+                range: Box::new(Shape::Set { elem: Box::new(s_f0), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
                 witness: FcnWitness::Enumerated,
                 key_variants: Arc::from([]),
             },
@@ -1262,7 +1276,7 @@ fn factorized_orbit_and_least_img_match_explicit_across_perturbations() {
         univ.sort();
         let s_u = Shape::Atom(univ.clone().into());
         let shapes = vec![
-            Shape::Set { elem: Box::new(s_u.clone()), max_card: 10 },
+            Shape::Set { elem: Box::new(s_u.clone()), max_card: 10, witness: tlx_layout::SetWitness::Enumerated },
             Shape::Map { key: Box::new(s_u), range: Box::new(Shape::Int { lo: 0, hi: 2 }), max_card: 6, witness: FcnWitness::Enumerated },
         ];
         let mut states = Vec::new();
@@ -1309,10 +1323,10 @@ fn factorized_orbit_and_least_img_match_explicit_across_perturbations() {
         let s_u = Shape::Atom(u.clone().into());
         let dom0: Arc<[Value]> = factors[0].iter().map(|a| a.to_value()).collect();
         let shapes = vec![
-            Shape::Set { elem: Box::new(s_u.clone()), max_card: 9 },
+            Shape::Set { elem: Box::new(s_u.clone()), max_card: 9, witness: tlx_layout::SetWitness::Enumerated },
             Shape::Fcn {
                 dom: dom0,
-                range: Box::new(Shape::Set { elem: Box::new(s_u.clone()), max_card: 9 }),
+                range: Box::new(Shape::Set { elem: Box::new(s_u.clone()), max_card: 9, witness: tlx_layout::SetWitness::Enumerated }),
                 witness: FcnWitness::Enumerated,
                 key_variants: Arc::from([]),
             },
@@ -1385,7 +1399,10 @@ fn coupled_injection_unused_block_and_unified_bitset_differential_regressions() 
         let owner_sw = Value::fcn_rcd_from_pairs(vec![(t[0].to_value(), w[1].to_value()), (t[1].to_value(), w[0].to_value())]).unwrap();
 
         // Single Tuple(owner, Set(univ)) covering all 16 subsets (including {t0, w1}).
-        let tup_shape = Shape::Tuple(vec![fcn_tw.clone(), Shape::Set { elem: Box::new(s_u.clone()), max_card: 4 }].into());
+        let tup_shape = Shape::Tuple(
+            vec![fcn_tw.clone(), Shape::Set { elem: Box::new(s_u.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated }]
+                .into(),
+        );
         let mut tup_states = Vec::with_capacity(32);
         for mask in 0u32..16 {
             let elems: Vec<Value> = univ.iter().enumerate().filter(|(i, _)| (mask >> i) & 1 != 0).map(|(_, v)| v.clone()).collect();
@@ -1442,7 +1459,12 @@ fn coupled_injection_unused_block_and_unified_bitset_differential_regressions() 
             let elems: Vec<Value> = univ.iter().enumerate().filter(|(i, _)| (mask >> i) & 1 != 0).map(|(_, v)| v.clone()).collect();
             states.push(vec![owner.clone(), Value::set_from(elems).unwrap()]);
         }
-        check_layout_and_states(&fg, vec![fcn_tw, Shape::Set { elem: Box::new(s_u), max_card: 6 }], &states, "coupled_3x3_unified_set");
+        check_layout_and_states(
+            &fg,
+            vec![fcn_tw, Shape::Set { elem: Box::new(s_u), max_card: 6, witness: tlx_layout::SetWitness::Enumerated }],
+            &states,
+            "coupled_3x3_unified_set",
+        );
     }
 
     // 4. S_8 x S_8 coupled bijection + unified BitsetAtom (16 keys): 0 steady-state allocs.
@@ -1460,7 +1482,8 @@ fn coupled_injection_unused_block_and_unified_bitset_differential_regressions() 
         let mut univ: Vec<Value> = t.iter().chain(&w).map(|a| a.to_value()).collect();
         univ.sort();
         let s_u = Shape::Atom(univ.clone().into());
-        let layout = Layout::new(vec![fcn_tw, Shape::Set { elem: Box::new(s_u), max_card: 16 }]);
+        let layout =
+            Layout::new(vec![fcn_tw, Shape::Set { elem: Box::new(s_u), max_card: 16, witness: tlx_layout::SetWitness::Enumerated }]);
         let plans: Vec<FactorPlan> = layout.vars.iter().map(|s| FactorPlan::compile(s, &fg).unwrap()).collect();
         let fsym = FactorSymmetry::new(fg, plans, &layout);
         let perm = [3usize, 6, 0, 5, 1, 4, 2, 7];

@@ -39,7 +39,7 @@ fn small_orbit_factorized_packed_and_atom3_parity() {
     let dom_t: Arc<[Value]> = t.iter().map(|a| a.to_value()).collect();
     let s_store =
         Shape::Fcn { dom: dom_k.clone(), range: Box::new(s_atom.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
-    let s_tx = Shape::Set { elem: Box::new(s_atom.clone()), max_card: 8 };
+    let s_tx = Shape::Set { elem: Box::new(s_atom.clone()), max_card: 8, witness: tlx_layout::SetWitness::Enumerated };
     let s_snap =
         Shape::Fcn { dom: dom_t.clone(), range: Box::new(s_store.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
     let s_written =
@@ -144,7 +144,7 @@ fn small_orbit_explicit_cyclic_subgroup_parity() {
     let s_n = Shape::Atom(ns.iter().map(|a| a.to_value()).collect());
     let dom: Arc<[Value]> = ns.iter().map(|a| a.to_value()).collect();
     let s_fcn = Shape::Fcn { dom: dom.clone(), range: Box::new(s_n.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
-    let s_set = Shape::Set { elem: Box::new(s_n.clone()), max_card: 4 };
+    let s_set = Shape::Set { elem: Box::new(s_n.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
     let layout = Layout::new(vec![s_fcn, s_set, s_n]);
     assert_eq!(layout.words, 1);
 
@@ -502,7 +502,7 @@ fn build_packed_c_cases() -> (Layout, FactorSymmetry, Vec<Vec<u64>>) {
     let dom_t: Arc<[Value]> = t.iter().map(|a| a.to_value()).collect();
     let s_store =
         Shape::Fcn { dom: dom_k.clone(), range: Box::new(s_atom.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
-    let s_tx = Shape::Set { elem: Box::new(s_atom.clone()), max_card: 8 };
+    let s_tx = Shape::Set { elem: Box::new(s_atom.clone()), max_card: 8, witness: tlx_layout::SetWitness::Enumerated };
     let s_snap =
         Shape::Fcn { dom: dom_t.clone(), range: Box::new(s_store.clone()), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
     let s_written =
@@ -565,7 +565,8 @@ fn build_wide_c_cases() -> (Layout, FactorSymmetry, Vec<Vec<u64>>) {
         wide_set_elems.push(Value::ModelValue(Sym::new(&format!("ws_fix_{i:02}"))));
     }
     wide_set_elems.sort();
-    let s_wide_set = Shape::Set { elem: Box::new(Shape::Atom(wide_set_elems.into())), max_card: 13 }; // 13b bitset -> + & - ShiftOp
+    let s_wide_set =
+        Shape::Set { elem: Box::new(Shape::Atom(wide_set_elems.into())), max_card: 13, witness: tlx_layout::SetWitness::Enumerated }; // 13b bitset -> + & - ShiftOp
     let fg = FactorGroupSpec::new(&[&wide_sym]);
     let layout = Layout::new(vec![Shape::Int { lo: 0, hi: i64::MAX }, s_wide_atom.clone(), s_wide_set, s_wide_atom]);
     assert!(layout.words <= 3);

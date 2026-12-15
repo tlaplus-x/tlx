@@ -550,7 +550,7 @@ InvRecord == FoldFunctionOnSet(-, 0, rec, {k \in {"a", "b", "c"} : k # "b"}) = 3
         (Sym::new("b"), Shape::Int { lo: 2, hi: 2 }),
         (Sym::new("c"), Shape::Int { lo: 3, hi: 3 }),
     ]));
-    let set_shape = Shape::Set { elem: Box::new(key_shape), max_card: 2 };
+    let set_shape = Shape::Set { elem: Box::new(key_shape), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, cfg, vec![f_shape, rec_shape, set_shape]);
     assert_zero_host_regions(&h, &["InvSortedSet", "InvRecord"]);
     assert_all_tiers_agree(&h, "sorted-array set and record domain fold", 10, false);

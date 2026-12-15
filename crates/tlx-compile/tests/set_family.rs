@@ -200,7 +200,11 @@ fn atoms(names: &[&str]) -> Shape {
 
 /// The recode case's atom universe `{a, b, c}` and a padded set over it.
 fn recode_shapes() -> Vec<Shape> {
-    vec![atoms(&["a", "b"]), atoms(&["a", "b", "c"]), Shape::Set { elem: Box::new(atoms(&["a", "b", "c"])), max_card: 3 }]
+    vec![
+        atoms(&["a", "b"]),
+        atoms(&["a", "b", "c"]),
+        Shape::Set { elem: Box::new(atoms(&["a", "b", "c"])), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+    ]
 }
 
 /// The union-typed element set: a `{type}` arm, a `{type, v}` arm and a set
@@ -215,9 +219,9 @@ fn bound_set_shapes() -> Vec<Shape> {
     let mut arms = vec![rec(vec![("type", atoms(&["p", "v"]))]), rec(vec![("type", atoms(&["p", "v"])), ("v", int(0, 3))])];
     arms.sort_by_cached_key(|a| a.kind_key());
     vec![
-        Shape::Set { elem: Box::new(int(0, 7)), max_card: 8 },
-        Shape::Set { elem: Box::new(int(1, 3)), max_card: 3 },
-        Shape::Set { elem: Box::new(Shape::Union(Arc::from(arms))), max_card: 10 },
+        Shape::Set { elem: Box::new(int(0, 7)), max_card: 8, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(int(1, 3)), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(Shape::Union(Arc::from(arms))), max_card: 10, witness: tlx_layout::SetWitness::Enumerated },
     ]
 }
 

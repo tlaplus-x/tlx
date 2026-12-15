@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use tlx_eval::env::{Binding, Env, OpVal};
 use tlx_eval::eval::Ctx;
-use tlx_layout::shape::{join_all, set_shape};
-use tlx_layout::{FcnWitness, Shape};
+use tlx_layout::shape::{interval_shape, join_all, set_shape, set_shape_with_witness};
+use tlx_layout::{FcnWitness, SetWitness, Shape};
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{Bound, BoundVars, ConstId, DefId, DefKind, ExceptKey, Expr, ExprKind as H, LocalId, OpRef};
 use tlx_value::{Sym, Value};
@@ -76,12 +76,9 @@ impl<'a> Analyzer<'a> {
             H::SetFilter { bound, pred } => {
                 let source = self.value(&bound.set, env);
                 let _ = pred;
-                match source {
-                    // A comprehension over an interval value may keep the
-                    // interval representation; only `Set`-shaped sources are
-                    // provably sets.
-                    VShape::Shape(Shape::Set { elem, max_card }) => VShape::Shape(set_shape((*elem).clone(), max_card)),
-                    _ => VShape::Shape(Shape::Dyn),
+                match source.as_set() {
+                    Some((elem, max_card)) => VShape::Shape(set_shape(elem, max_card)),
+                    None => VShape::Shape(Shape::Dyn),
                 }
             }
             H::SetMap { expr, bounds } => {
@@ -375,15 +372,12 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// The construction witness of a function over the abstract set `domain`:
-    /// `Dynamic` unless the value is known to be a `Set` (enumerated domain).
+    /// The construction witness of a function over the abstract set `domain`.
     fn domain_witness(&mut self, domain: &VShape) -> FcnWitness {
         match domain {
             VShape::Interval { .. } => FcnWitness::Interval,
-            VShape::Shape(s) if s.is_unbounded() => FcnWitness::Dynamic,
-            // A non-`Dyn` slot holds a `Set` (an interval value cannot be
-            // encoded there).
-            VShape::Shape(Shape::Set { .. }) => FcnWitness::Enumerated,
+            VShape::Shape(Shape::Set { witness: SetWitness::Enumerated, .. }) => FcnWitness::Enumerated,
+            VShape::Shape(Shape::Set { witness: SetWitness::Interval, .. }) => FcnWitness::Interval,
             _ => FcnWitness::Dynamic,
         }
     }
@@ -625,7 +619,7 @@ impl<'a> Analyzer<'a> {
             | B::Not
             | B::Implies
             | B::Equiv => VShape::Shape(Shape::Bool),
-            B::Boolean => VShape::Shape(Shape::Set { elem: Box::new(Shape::Bool), max_card: 2 }),
+            B::Boolean => VShape::Shape(set_shape(Shape::Bool, 2)),
             B::Nat | B::Int | B::StringSet | B::Any | B::Seq => VShape::Shape(Shape::Dyn),
             B::Plus => VShape::Shape(int_binop(&args, |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)))),
             B::Minus => VShape::Shape(int_binop(&args, |a, b| (a.0.saturating_sub(b.1), a.1.saturating_sub(b.0)))),
@@ -659,8 +653,8 @@ impl<'a> Analyzer<'a> {
                 None => VShape::Shape(Shape::Dyn),
             },
             B::Union => match args.first() {
-                Some(VShape::Shape(Shape::Set { elem, max_card })) => match &**elem {
-                    Shape::Set { elem: inner, max_card: inner_card } => match max_card.checked_mul(*inner_card) {
+                Some(VShape::Shape(Shape::Set { elem, max_card, .. })) => match &**elem {
+                    Shape::Set { elem: inner, max_card: inner_card, .. } => match max_card.checked_mul(*inner_card) {
                         Some(card) => VShape::Shape(set_shape((**inner).clone(), card)),
                         None => VShape::Shape(Shape::Dyn),
                     },
@@ -669,20 +663,27 @@ impl<'a> Analyzer<'a> {
                 _ => VShape::Shape(Shape::Dyn),
             },
             B::Cup | B::Cap | B::SetMinus => {
-                if matches!(args.first(), Some(VShape::Interval { .. })) || matches!(args.get(1), Some(VShape::Interval { .. })) {
-                    // A union/difference can return one of its operands, an
-                    // interval value; a `Set` shape does not describe it.
-                    return VShape::Shape(Shape::Dyn);
-                }
                 let a = args.first().and_then(VShape::as_set);
                 let b = args.get(1).and_then(VShape::as_set);
                 match (op, a, b) {
                     (B::SetMinus, Some((ea, ma)), Some(_)) => VShape::Shape(set_shape(ea, ma)),
-                    (B::Cup, Some((ea, ma)), Some((eb, mb))) => match ma.checked_add(mb) {
-                        Some(card) => VShape::Shape(set_shape(ea.join(&eb), card)),
-                        None => VShape::Shape(Shape::Dyn),
-                    },
                     (B::Cap, Some((ea, ma)), Some((eb, mb))) => VShape::Shape(set_shape(ea.join(&eb), ma.min(mb))),
+                    (B::Cup, Some((ea, ma)), Some((eb, mb))) => {
+                        let rhs_witness = match args.get(1) {
+                            Some(VShape::Interval { lo, hi }) => match interval_shape(*lo, *hi) {
+                                Shape::Set { witness, .. } => Some(witness),
+                                _ => None,
+                            },
+                            Some(VShape::Shape(Shape::Set { witness, .. })) => Some(*witness),
+                            _ => None,
+                        };
+                        match (rhs_witness, ma.checked_add(mb)) {
+                            (Some(SetWitness::Enumerated), Some(card)) => VShape::Shape(set_shape(ea.join(&eb), card)),
+                            (Some(rw), Some(_)) if ma == 0 => VShape::Shape(set_shape_with_witness(eb, mb, rw)),
+                            (Some(_), Some(card)) => VShape::Shape(set_shape_with_witness(ea.join(&eb), card, SetWitness::Dynamic)),
+                            _ => VShape::Shape(Shape::Dyn),
+                        }
+                    }
                     _ => VShape::Shape(Shape::Dyn),
                 }
             }

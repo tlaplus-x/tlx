@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tlx_layout::shape::{FcnWitness, Shape};
+use tlx_layout::shape::{FcnWitness, SetWitness, Shape};
 use tlx_layout::{dynval, ser, Layout};
 use tlx_value::ser::{Reader, Writer};
 use tlx_value::{Sym, Value};
@@ -41,7 +41,19 @@ fn shape(r: &mut Rng, depth: u32) -> Shape {
     let d = depth - 1;
     let n = r.below(5) as usize;
     match r.below(8) {
-        0 => Shape::Set { elem: Box::new(shape(r, d)), max_card: r.below(1 << 20) as usize },
+        0 => {
+            let elem = shape(r, d);
+            let witness = if matches!(elem, Shape::Never | Shape::Int { .. }) {
+                match r.below(3) {
+                    0 => SetWitness::Enumerated,
+                    1 => SetWitness::Interval,
+                    _ => SetWitness::Dynamic,
+                }
+            } else {
+                SetWitness::Enumerated
+            };
+            Shape::Set { elem: Box::new(elem), max_card: r.below(1 << 20) as usize, witness }
+        }
         1 => {
             if n > 0 && r.below(4) == 0 {
                 let tup_key = Value::tuple(vec![Value::Int(0)]);
@@ -243,4 +255,18 @@ fn rejects_invalid_fcn_key_variants() {
         key_variants: Arc::from([(0, Arc::from([lo, hi]))]),
     };
     assert_eq!(round_trip(&good), good);
+}
+
+#[test]
+fn rejects_non_integer_interval_set_witness() {
+    for bad in [
+        Shape::Set { elem: Box::new(Shape::Bool), max_card: 2, witness: SetWitness::Interval },
+        Shape::Set { elem: Box::new(Shape::Bool), max_card: 2, witness: SetWitness::Dynamic },
+    ] {
+        let mut w = Writer::new();
+        ser::write_shape(&mut w, &bad);
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        assert!(ser::read_shape(&mut r).is_err(), "decoder must reject non-integer interval witness: {bad:?}");
+    }
 }

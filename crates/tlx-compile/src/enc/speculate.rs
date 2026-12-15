@@ -821,7 +821,7 @@ fn collect_bounds(base: &InterpModel, e: &hir::Expr, depth: usize, out: &mut Vec
                 _ if elem == Shape::Dyn => elem,
                 _ => {
                     let max_card = tlx_value::ops::cardinality(&set).ok().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
-                    Shape::Set { elem: Box::new(elem), max_card }
+                    tlx_layout::shape::set_shape(elem, max_card)
                 }
             };
             if b != Shape::Dyn {

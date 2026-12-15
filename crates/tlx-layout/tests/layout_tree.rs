@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tlx_layout::layout::{bitset_universe, decode, encode, rank, unrank, words};
 use tlx_layout::layout_tree::{transcode, LayoutTranscoder};
-use tlx_layout::shape::{map_shape, set_shape, FcnWitness};
+use tlx_layout::shape::{map_shape, set_shape_with_witness, FcnWitness, SetWitness};
 use tlx_layout::{Layout, LayoutNode, Shape};
 use tlx_value::{Sym, Value};
 
@@ -91,7 +91,16 @@ fn shape(rng: &mut Rng, depth: u32) -> Shape {
     match rng.below_or_zero(9) {
         0 => {
             let elem = shape(rng, depth + 1);
-            set_shape(elem, rng.below_or_zero(5) as usize)
+            let witness = if matches!(elem, Shape::Never | Shape::Int { .. }) {
+                match rng.below_or_zero(3) {
+                    0 => SetWitness::Enumerated,
+                    1 => SetWitness::Interval,
+                    _ => SetWitness::Dynamic,
+                }
+            } else {
+                SetWitness::Enumerated
+            };
+            set_shape_with_witness(elem, rng.below_or_zero(5) as usize, witness)
         }
         1 => {
             let n = 1 + rng.below_or_zero(3);
@@ -144,7 +153,7 @@ fn shape(rng: &mut Rng, depth: u32) -> Shape {
             }
             s
         }
-        _ => Shape::Set { elem: Box::new(Shape::Never), max_card: 0 },
+        _ => Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Enumerated },
     }
 }
 
@@ -161,7 +170,27 @@ fn value(rng: &mut Rng, s: &Shape, depth: u32) -> Value {
         Shape::Bool => Value::Bool(rng.chance_inclusive(0.5)),
         Shape::Int { lo, hi } => Value::Int(rng.range(*lo, (*hi).min(*lo + 6000))),
         Shape::Atom(u) => u[rng.below_or_zero(u.len() as u64) as usize].clone(),
-        Shape::Set { elem, max_card } => {
+        Shape::Set { elem, max_card, witness } => {
+            let want_interval = match witness {
+                SetWitness::Interval => true,
+                SetWitness::Dynamic => rng.chance_inclusive(0.5),
+                SetWitness::Enumerated => false,
+            };
+            if want_interval {
+                match &**elem {
+                    Shape::Int { lo, hi } if *max_card > 0 => {
+                        let span = ((*hi).min(*lo + 6000) - *lo + 1).min(*max_card as i64) as u64;
+                        let len = rng.below_or_zero(span + 1) as i64;
+                        if len == 0 {
+                            return Value::Interval(1, 0);
+                        }
+                        let max_start = (*hi).min(*lo + 6000) - len + 1;
+                        let start = rng.range(*lo, max_start);
+                        return Value::Interval(start, start + len - 1);
+                    }
+                    _ => return Value::Interval(1, 0),
+                }
+            }
             let n = rng.below_or_zero(*max_card as u64 + 1);
             let mut es: Vec<Value> =
                 if **elem == Shape::Never { Vec::new() } else { (0..n).map(|_| value(rng, elem, depth + 1)).collect() };
@@ -390,7 +419,7 @@ fn transcode_matches_reencoding() {
 }
 
 fn set_of(elem: Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(elem), max_card }
+    Shape::Set { elem: Box::new(elem), max_card, witness: SetWitness::Enumerated }
 }
 
 fn atoms(names: &[&str]) -> Shape {
@@ -682,7 +711,7 @@ fn cmp_tlc_words_edge_cases() {
     check_all(&packed_rec, &rec_vals, true);
 
     // 2. Multi-word bitset (130 elements -> 3 words) with differing and equal cardinalities.
-    let big_bitset = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 129 }), max_card: 130 };
+    let big_bitset = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 129 }), max_card: 130, witness: SetWitness::Enumerated };
     assert_eq!(LayoutNode::new(&big_bitset).words(), 3);
     let bs_vals: Vec<Value> =
         [vec![], vec![0], vec![64], vec![129], vec![1, 120], vec![2, 70], vec![0, 64, 129], vec![0, 65, 128], vec![1, 64, 128]]
@@ -692,9 +721,9 @@ fn cmp_tlc_words_edge_cases() {
     check_all(&big_bitset, &bs_vals, true);
 
     // 3. Sorted-array set of bitsets (raw word order != TLC order: {2, 3} has smaller bitmask than {1, 4}).
-    let inner_set = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 12 }), max_card: 13 };
+    let inner_set = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 12 }), max_card: 13, witness: SetWitness::Enumerated };
     assert!(inner_set.cardinality().unwrap() > tlx_layout::shape::MAX_BITSET_UNIVERSE);
-    let outer_set = Shape::Set { elem: Box::new(inner_set), max_card: 3 };
+    let outer_set = Shape::Set { elem: Box::new(inner_set), max_card: 3, witness: SetWitness::Enumerated };
     let s14 = Value::set_from(vec![Value::Int(1), Value::Int(4)]).unwrap();
     let s23 = Value::set_from(vec![Value::Int(2), Value::Int(3)]).unwrap();
     let s0 = Value::set_from(vec![Value::Int(0)]).unwrap();
@@ -1033,8 +1062,8 @@ fn top_level_packing_12_vars_padding_validation_and_dyn_ref_alignment() {
     // 2. Mixed Dyn, Ref, 64-element Bitset, and narrow scalars/bitsets:
     //    Dyn, Ref, and 64-element Bitset MUST stay word-aligned; narrow vars pack together.
     let store = StoreRef::new(usize::MAX);
-    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10 };
-    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
+    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10, witness: SetWitness::Enumerated };
+    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64, witness: SetWitness::Enumerated };
     let mixed = Layout::new(vec![Shape::Bool, Shape::Dyn, bset10.clone(), Shape::Ref(store.clone()), bset64.clone(), int_m2_5.clone()]);
     // Word 0: Bool (1b) + bset10 (10b) + int_m2_5 (3b) = 14b; Words 1,2,3: Dyn, Ref, bset64.
     assert_eq!(mixed.words, 4);
@@ -1125,10 +1154,10 @@ fn top_level_packed_layout_transcoder_widening_round_trips() {
     // (c) Widen a 10-element Bitset (packed with a Bool) to:
     //     - 64-element word-aligned Bitset (same lo and shifted lo)
     //     - multi-word sorted Set (Int 0..5000)
-    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10 };
-    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
-    let bset64_shifted = Shape::Set { elem: Box::new(Shape::Int { lo: -4, hi: 59 }), max_card: 64 };
-    let sorted_set = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 10 };
+    let bset10 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 9 }), max_card: 10, witness: SetWitness::Enumerated };
+    let bset64 = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64, witness: SetWitness::Enumerated };
+    let bset64_shifted = Shape::Set { elem: Box::new(Shape::Int { lo: -4, hi: 59 }), max_card: 64, witness: SetWitness::Enumerated };
+    let sorted_set = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 10, witness: SetWitness::Enumerated };
     let old_c = Layout::new(vec![bset10, Shape::Bool, Shape::Int { lo: 0, hi: 7 }]);
     assert_eq!(old_c.words, 1);
     assert!(matches!(old_c.var_loc(0), FieldLoc::Bits(_)));
@@ -1149,8 +1178,14 @@ fn top_level_packed_layout_transcoder_widening_round_trips() {
     check_transcode(&old_c, &new_csorted, &vals_c);
 
     // (d) Atom bitset widening (3 atoms -> 5 atoms) inside a packed word.
-    let old_ab = Layout::new(vec![Shape::Set { elem: Box::new(atoms(&["a", "c", "e"])), max_card: 3 }, Shape::Bool]);
-    let new_ab = Layout::new(vec![Shape::Set { elem: Box::new(atoms(&["a", "b", "c", "d", "e"])), max_card: 5 }, Shape::Bool]);
+    let old_ab = Layout::new(vec![
+        Shape::Set { elem: Box::new(atoms(&["a", "c", "e"])), max_card: 3, witness: SetWitness::Enumerated },
+        Shape::Bool,
+    ]);
+    let new_ab = Layout::new(vec![
+        Shape::Set { elem: Box::new(atoms(&["a", "b", "c", "d", "e"])), max_card: 5, witness: SetWitness::Enumerated },
+        Shape::Bool,
+    ]);
     assert_eq!(old_ab.words, 1);
     assert_eq!(new_ab.words, 1);
     check_transcode(&old_ab, &new_ab, &[Value::set_from(vec![Value::str("a"), Value::str("e")]).unwrap(), Value::TRUE]);
@@ -1212,7 +1247,7 @@ fn cap_shape_words_is_monotone_idempotent_and_bounded() {
 
     // 3. Non-bitset Set of tuples with large max_card degrades monotonically while compact bitset stays untouched.
     let pair = Shape::Tuple(Arc::from([int_wide.clone(), int_wide.clone()]));
-    let big_set = Shape::Set { elem: Box::new(pair), max_card: 1500 };
+    let big_set = Shape::Set { elem: Box::new(pair), max_card: 1500, witness: SetWitness::Enumerated };
     assert!(words(&big_set) > MAX_SLOT_WORDS);
     let capped_set = cap_shape_words(&big_set, MAX_SLOT_WORDS);
     assert_all_nodes_bounded(&capped_set, MAX_SLOT_WORDS);
@@ -1221,7 +1256,7 @@ fn cap_shape_words_is_monotone_idempotent_and_bounded() {
     assert!(big_set.contains(&sample_set));
     assert!(capped_set.contains(&sample_set));
 
-    let compact_bitset = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64 };
+    let compact_bitset = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 63 }), max_card: 64, witness: SetWitness::Enumerated };
     assert_eq!(cap_shape_words(&compact_bitset, MAX_SLOT_WORDS), compact_bitset, "compact bitsets stay flat");
 
     // 4. 20-field Record: mixed scalar + wide fields keeps scalar fields inline and downgrades widest fields to Dyn.

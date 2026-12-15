@@ -11,7 +11,7 @@
 //! | 1 | `Bool` | — |
 //! | 2 | `Int` | ivar lo, ivar hi |
 //! | 3 | `Atom` | uvar n, n values |
-//! | 4 | `Set` | elem, uvar max_card |
+//! | 4 | `Set` | elem, uvar max_card, witness |
 //! | 5 | `Fcn` | uvar n, n domain values, range |
 //! | 6 | `Map` | key, range, uvar max_card, witness |
 //! | 7 | `Record` | uvar n, n × (symbol reference, shape) |
@@ -34,7 +34,7 @@ use std::sync::Arc;
 use tlx_value::ser::{decode_arc, DecodeResult, Reader, Writer};
 
 use crate::layout::Layout;
-use crate::shape::{FcnWitness, Shape};
+use crate::shape::{FcnWitness, SetWitness, Shape};
 
 const S_NEVER: u8 = 0;
 const S_BOOL: u8 = 1;
@@ -70,6 +70,23 @@ fn read_witness(r: &mut Reader<'_>) -> DecodeResult<FcnWitness> {
     })
 }
 
+fn write_set_witness(w: &mut Writer, witness: SetWitness) {
+    w.u8(match witness {
+        SetWitness::Enumerated => W_ENUM,
+        SetWitness::Interval => W_INTV,
+        SetWitness::Dynamic => W_DYN,
+    });
+}
+
+fn read_set_witness(r: &mut Reader<'_>) -> DecodeResult<SetWitness> {
+    Ok(match r.u8()? {
+        W_ENUM => SetWitness::Enumerated,
+        W_INTV => SetWitness::Interval,
+        W_DYN => SetWitness::Dynamic,
+        t => return r.error(format!("unknown set witness tag {t}")),
+    })
+}
+
 const MAX_DEPTH: u32 = 1000;
 
 pub fn write_shape(w: &mut Writer, s: &Shape) {
@@ -85,10 +102,11 @@ pub fn write_shape(w: &mut Writer, s: &Shape) {
             w.u8(S_ATOM);
             write_values(w, vs);
         }
-        Shape::Set { elem, max_card } => {
+        Shape::Set { elem, max_card, witness } => {
             w.u8(S_SET);
             write_shape(w, elem);
             w.usize(*max_card);
+            write_set_witness(w, *witness);
         }
         Shape::Fcn { dom, range, witness, key_variants } => {
             w.u8(S_FCN);
@@ -165,7 +183,15 @@ fn read_shape_at(r: &mut Reader<'_>, depth: u32) -> DecodeResult<Shape> {
         S_BOOL => Shape::Bool,
         S_INT => Shape::Int { lo: r.ivar()?, hi: r.ivar()? },
         S_ATOM => Shape::Atom(read_values(r)?),
-        S_SET => Shape::Set { elem: Box::new(read_shape_at(r, d)?), max_card: r.usize()? },
+        S_SET => {
+            let elem = Box::new(read_shape_at(r, d)?);
+            let max_card = r.usize()?;
+            let witness = read_set_witness(r)?;
+            if witness != SetWitness::Enumerated && !matches!(*elem, Shape::Never | Shape::Int { .. }) {
+                return r.error("non-integer set cannot carry interval witness");
+            }
+            Shape::Set { elem, max_card, witness }
+        }
         S_FCN => {
             let dom = read_values(r)?;
             let range = Box::new(read_shape_at(r, d)?);

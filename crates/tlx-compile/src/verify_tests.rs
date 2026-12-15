@@ -156,7 +156,7 @@ fn sequences_and_sorted_sets() {
     let seq = enc(&mut t, Shape::Seq { elem: Box::new(Shape::Int { lo: 0, hi: 2 }), max_len: 3 });
     reject(&t, Expr::new(Ty::Enc(0), ExprKind::SeqIndex { base: seq.clone(), arg: int(), slot: SlotLayout::Words(2) }), "width");
     reject(&t, Expr::new(seq.ty, ExprKind::SeqConcat { a: seq.clone(), b: seq, slot: SlotLayout::bits_msb(2), max_len: 4 }), "capacity");
-    let set = enc(&mut t, Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2 });
+    let set = enc(&mut t, Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2, witness: tlx_layout::SetWitness::Enumerated });
     reject(&t, Expr::new(set.ty, ExprKind::SortedOp { op: SetOp::Union, a: set.clone(), b: set, elem_words: 1, max_card: 3 }), "capacity");
 }
 #[test]
@@ -176,8 +176,8 @@ fn union_fold_requires_a_bitset_result() {
     let mut t = typing();
     // A set of `Dyn` elements has no bitset universe: its encoding is a sorted
     // array, which the word-wise fold would corrupt.
-    let sorted = enc(&mut t, Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2 });
-    let member = enc(&mut t, Shape::Set { elem: Box::new(Shape::Bool), max_card: 2 });
+    let sorted = enc(&mut t, Shape::Set { elem: Box::new(Shape::Dyn), max_card: 2, witness: tlx_layout::SetWitness::Enumerated });
+    let member = enc(&mut t, Shape::Set { elem: Box::new(Shape::Bool), max_card: 2, witness: tlx_layout::SetWitness::Enumerated });
     reject(&t, Expr::new(sorted.ty, ExprKind::UnionFold { bind: 0, set: member, body: sorted }), "bitset");
 }
 #[test]
@@ -205,7 +205,7 @@ fn sorted_map_ops_verify() {
     let dense = enc(&mut t, dense_shape);
     let k = enc(&mut t, big_key.clone());
     let v = enc(&mut t, val_shape.clone());
-    let dom_ty = Ty::Enc(t.id(&Shape::Set { elem: Box::new(big_key.clone()), max_card: 4 }));
+    let dom_ty = Ty::Enc(t.id(&Shape::Set { elem: Box::new(big_key.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated }));
 
     // Valid sorted-map expressions.
     expression(&t, &[], &[], &Expr::new(v.ty, ExprKind::SortedMapGet { base: smap.clone(), key: k.clone() })).unwrap();
@@ -242,8 +242,13 @@ fn sorted_map_ops_verify() {
 
     // SortedMapKeys with a bitset-universe key (e.g. Record holding a small Set):
     // accepts a tree-only plan and rejects a plan with trailing rank keys.
-    let small_set_key =
-        Shape::Record(vec![(tlx_value::Sym::new("s"), Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 })].into());
+    let small_set_key = Shape::Record(
+        vec![(
+            tlx_value::Sym::new("s"),
+            Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated },
+        )]
+        .into(),
+    );
     let small_u = tlx_layout::layout::bitset_universe(&small_set_key).unwrap();
     let small_smap_shape =
         Shape::Map { key: Box::new(small_set_key.clone()), range: Box::new(val_shape), max_card: 4, witness: FcnWitness::Enumerated };
@@ -285,7 +290,7 @@ fn iteration_source_context_and_width() {
 fn ordered_set_sources() {
     let mut t = typing();
     let elem = Shape::Int { lo: 0, hi: 100 };
-    let set = enc(&mut t, Shape::Set { elem: Box::new(elem.clone()), max_card: 3 });
+    let set = enc(&mut t, Shape::Set { elem: Box::new(elem.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated });
     let ety = Ty::Enc(t.id(&elem));
     let plan = crate::encoded_order::plan(&elem).expect("an integer has a plan");
     let plan = crate::encoded_order::with_rank_keys(plan, &elem, bitset_universe(&elem).unwrap());
@@ -304,7 +309,7 @@ fn ordered_set_sources() {
 
 fn check_ordered_plan(elem: Shape, plan: Vec<u64>) -> Result {
     let mut t = typing();
-    let set = enc(&mut t, Shape::Set { elem: Box::new(elem.clone()), max_card: 3 });
+    let set = enc(&mut t, Shape::Set { elem: Box::new(elem.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated });
     let ety = Ty::Enc(t.id(&elem));
     let source = Expr::new(Ty::Val, ExprKind::OrderedSet { set, plan: plan.into() });
     let expr = Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: source, body: boolean() });
@@ -313,7 +318,7 @@ fn check_ordered_plan(elem: Shape, plan: Vec<u64>) -> Result {
 
 #[test]
 fn ordered_plan_rejects_malformed_subtrees() {
-    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
     let union = Shape::Union(vec![Shape::Atom(vec![Value::model_value("NULL")].into()), set].into());
     let elem = Shape::Tuple(vec![union, Shape::Int { lo: 0, hi: 10000 }].into());
     let valid = crate::encoded_order::plan(&elem).unwrap().to_vec();
@@ -360,8 +365,8 @@ fn ordered_plan_rank_cardinality_and_permutation() {
 #[test]
 fn ordered_plan_wire_fixtures() {
     let scalar = Shape::Int { lo: 0, hi: 10000 };
-    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
-    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4 };
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
+    let wide_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
     let union = Shape::Union(vec![Shape::Atom(vec![Value::model_value("NULL")].into()), set.clone()].into());
     for (elem, tree) in [
         (scalar.clone(), vec![0, 1, 4, 0]),
@@ -455,7 +460,11 @@ fn unused_shape_hints_are_not_runtime_encodings() {
     let mut t = typing();
     // Lowering can intern a candidate shape before rejecting specialization.
     // It may also annotate an iteration-only node with such a set shape.
-    let huge = t.id(&Shape::Set { elem: Box::new(Shape::Int { lo: i32::MIN.into(), hi: i32::MAX.into() }), max_card: 1usize << 32 });
+    let huge = t.id(&Shape::Set {
+        elem: Box::new(Shape::Int { lo: i32::MIN.into(), hi: i32::MAX.into() }),
+        max_card: 1usize << 32,
+        witness: tlx_layout::SetWitness::Enumerated,
+    });
     super::typing(&t).unwrap();
     reject(&t, Expr::new(Ty::Enc(huge), ExprKind::Fail("never reached".into())), "width exceeds");
     let source = Expr::new(Ty::Enc(huge), ExprKind::ConstElems { elem: 0, words: vec![0, 1].into(), count: 2 });

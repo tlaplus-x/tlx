@@ -37,7 +37,7 @@ impl Lowerer<'_> {
     pub(super) fn typed_set_to_bag(&mut self, s: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         let mark = self.frame.snapshot();
         let sl = self.extensional_set_expr(s, env, st);
-        let Some(Shape::Set { elem, max_card }) = self.shape_of(sl.ty).cloned() else {
+        let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(sl.ty).cloned() else {
             self.frame.restore(mark);
             return None;
         };

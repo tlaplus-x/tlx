@@ -41,7 +41,12 @@ impl Lowerer<'_> {
             (H::Record(fields), Shape::Union(arms)) => self.union_record_into(e, fields, arms, env, st, sid),
             (H::Tuple(es), Shape::Tuple(shapes)) => self.tuple_into(es, shapes, env, st, sid),
             (H::Tuple(es), Shape::Seq { elem, max_len }) => self.seq_into(es, elem, *max_len, env, st, sid),
-            (H::SetEnum(es), Shape::Set { elem, .. }) => self.set_enum_into(es, elem, env, st, sid),
+            (H::SetEnum(es), Shape::Set { elem, max_card, witness }) => {
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let built = self.set_enum_into(es, elem, env, st, esid)?;
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, Some(es.len() as u64)))
+                })
+            }
             (H::FnConstruct { bounds, body }, Shape::Fcn { .. } | Shape::Tuple(_)) => self.fcn_into(bounds, body, env, st, sid),
             (H::FnConstruct { bounds, body }, Shape::Map { .. }) => self.map_build_into(bounds, body, env, st, sid),
             (H::FnConstruct { bounds, body }, Shape::Seq { elem, max_len }) => {
@@ -61,57 +66,78 @@ impl Lowerer<'_> {
             {
                 self.bag_into(*op, args, env, st, sid)
             }
-            (H::Builtin { op: B::BagToSet, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::BagToSet) => {
-                self.bag_to_set_into(&args[0], env, st, sid, mode)
+            (H::Builtin { op: B::BagToSet, args }, Shape::Set { elem, max_card, witness })
+                if !self.ip.is_builtin_overridden(B::BagToSet) =>
+            {
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let built = self.bag_to_set_into(&args[0], env, st, esid, mode)?;
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                })
             }
             (H::Builtin { op: B::FoldBag, args }, _) if !self.ip.is_builtin_overridden(B::FoldBag) => {
                 self.typed_fold_bag(args, env, st, Some(sid))
             }
-            (H::SetMap { expr: f, bounds }, Shape::Set { elem, .. }) => self.set_map_into(f, bounds, elem, env, st, sid),
-            (H::Builtin { op: B::Union, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Union) => {
-                self.big_union_into(&args[0], sid, env, st)
+            (H::SetMap { expr: f, bounds }, Shape::Set { elem, max_card, witness }) => {
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let built = self.set_map_into(f, bounds, elem, env, st, esid)?;
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                })
             }
-            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, max_card })
-                if mode.is_extensional()
+            (H::Builtin { op: B::Union, args }, Shape::Set { elem, max_card, witness }) if !self.ip.is_builtin_overridden(B::Union) => {
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let built = self.big_union_into(&args[0], esid, env, st, mode)?;
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                })
+            }
+            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, max_card, witness })
+                if (mode.is_extensional() || *witness != tlx_layout::SetWitness::Enumerated)
                     && !self.ip.is_builtin_overridden(B::DotDot)
                     && args.len() == 2
-                    && matches!(&**elem, Shape::Int { .. }) =>
+                    && matches!(&**elem, Shape::Never | Shape::Int { .. }) =>
             {
                 self.dotdot_into_set(&args[0], &args[1], elem, *max_card, env, st, sid)
             }
-            (H::Builtin { op: B::Times, args }, Shape::Set { .. }) if !self.ip.is_builtin_overridden(B::Times) => {
+            (H::Builtin { op: B::Times, args }, Shape::Set { witness, .. })
+                if *witness != tlx_layout::SetWitness::Interval && !self.ip.is_builtin_overridden(B::Times) =>
+            {
                 self.typed_times(args, env, st, expr::SetMode::SetExt).map(|x| self.coerce_enc(x, sid))
             }
-            (H::Builtin { op: B::Cup, args }, Shape::Set { elem, .. })
+            (H::Builtin { op: B::Cup, args }, Shape::Set { elem, max_card, witness })
                 if !self.ip.is_builtin_overridden(B::Cup)
                     && typed::shapes_comparable(elem, elem)
                     && self.domain_witness(&args[1], env, st) == Some(tlx_layout::FcnWitness::Enumerated)
                     && self.domain_witness(&args[0], env, st) != Some(tlx_layout::FcnWitness::Interval) =>
             {
-                if self.is_bitset(Ty::Enc(sid)) {
-                    // The destination consumes a normalized set, so lazy
-                    // operands may be constructed directly into its bitset.
-                    // General union expressions still retain their lazy
-                    // enumeration (including duplicates) in typed_union.
-                    let a = self.expr_into(&args[0], env, st, sid);
-                    let b = self.expr_into(&args[1], env, st, sid);
-                    let bound = self.bitset_bound(a.ty).zip(self.bitset_bound(b.ty)).map(|(a, b)| a + b);
-                    let union = Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Union, a, b));
-                    let union = self.card_checked(union, bound);
-                    // (TLC's cup copies into a fresh growing vector: the
-                    // materialization bound applies to the union's size.)
-                    Some(self.within_set_bound(union))
-                } else {
-                    self.sorted_union_into(&args[0], &args[1], env, st, sid)
-                }
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let built = if self.is_bitset(Ty::Enc(esid)) {
+                        // The destination consumes a normalized set, so lazy
+                        // operands may be constructed directly into its bitset.
+                        // General union expressions still retain their lazy
+                        // enumeration (including duplicates) in typed_union.
+                        let a = self.expr_into(&args[0], env, st, esid);
+                        let b = self.expr_into(&args[1], env, st, esid);
+                        let bound = self.bitset_bound(a.ty).zip(self.bitset_bound(b.ty)).map(|(a, b)| a + b);
+                        let union = Expr::new(Ty::Enc(esid), ExprKind::BitSetOp(SetOp::Union, a, b));
+                        let union = self.card_checked(union, bound);
+                        // (TLC's cup copies into a fresh growing vector: the
+                        // materialization bound applies to the union's size.)
+                        self.within_set_bound(union)
+                    } else {
+                        self.sorted_union_into(&args[0], &args[1], env, st, esid)?
+                    };
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                })
             }
-            (H::SetFilter { bound, pred }, Shape::Set { elem, .. }) => {
-                let x = self.extensional_set_expr(e, env, st);
-                if x.ty == Ty::Enc(sid) {
-                    Some(x)
-                } else {
-                    self.set_filter_into(bound, pred, elem, env, st, sid).map(|m| self.within_set_bound(m))
-                }
+            (H::SetFilter { bound, pred }, Shape::Set { elem, max_card, witness }) => {
+                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                    let x = self.extensional_set_expr(e, env, st);
+                    let built = if x.ty == Ty::Enc(esid) {
+                        x
+                    } else {
+                        self.set_filter_into(bound, pred, elem, env, st, esid).map(|m| self.within_set_bound(m))?
+                    };
+                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                })
             }
             (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => self.def_into(e, *d, env, st, sid, mode),
             (H::Apply { op, args }, _) if !args.is_empty() && !matches!(op, OpRef::Builtin(_)) => {
@@ -221,6 +247,9 @@ impl Lowerer<'_> {
             }
         }
         if let Some(r) = self.recode(&x, sid) {
+            return r;
+        }
+        if let Some(r) = self.set_witness_coerce(&x, sid) {
             return r;
         }
         if let Some(r) = self.bitset_retype(&x, sid) {
@@ -602,11 +631,14 @@ impl Lowerer<'_> {
     /// element outside the target universe is a runtime layout miss.
     fn set_recode(&mut self, x: &Expr, sid: ShapeId) -> Option<Expr> {
         let Ty::Enc(from) = x.ty else { return None };
-        let (Some(Shape::Set { elem: e1, .. }), Some(Shape::Set { elem: e2, .. })) =
+        let (Some(Shape::Set { elem: e1, witness: w1, .. }), Some(Shape::Set { elem: e2, witness: w2, .. })) =
             (self.shape_of(Ty::Enc(from)).cloned(), self.shape_of(Ty::Enc(sid)).cloned())
         else {
             return None;
         };
+        if w1 != w2 || w2 == tlx_layout::SetWitness::Dynamic {
+            return None;
+        }
         if e1.cardinality() == Some(0) {
             return Some(self.after_eval(x.clone(), self.zero_enc(sid)));
         }
@@ -655,7 +687,7 @@ impl Lowerer<'_> {
 
     /// One raw word (a union arm index or a sequence length) as a part of
     /// a `Concat`.
-    fn raw_word(&mut self, w: u64) -> Expr {
+    pub(super) fn raw_word(&mut self, w: u64) -> Expr {
         let sid = self.sid(&Shape::Int { lo: i64::MIN, hi: i64::MAX });
         Expr::new(Ty::Enc(sid), ExprKind::ConstWords(vec![w].into()))
     }
@@ -773,7 +805,13 @@ impl Lowerer<'_> {
         let esid = self.sid(elem);
         let mut ranks = Vec::new();
         for x in es {
-            let lx = if self.constructs(x, env) { self.expr_into(x, env, st, esid) } else { self.expr(x, env, st) };
+            let lx = if self.constructs(x, env)
+                || matches!(elem, Shape::Set { witness: tlx_layout::SetWitness::Interval | tlx_layout::SetWitness::Dynamic, .. })
+            {
+                self.expr_into(x, env, st, esid)
+            } else {
+                self.expr(x, env, st)
+            };
             ranks.push(self.bit_rank(&set_e, &lx, false)?);
         }
         let bound = ranks.len() as u64;
@@ -833,9 +871,13 @@ impl Lowerer<'_> {
             _ => {
                 let mark = self.frame.snapshot();
                 let x = self.expr(&p, &penv, st);
-                let is_enum = matches!(self.shape_of(x.ty), Some(Shape::Set { .. }));
+                let w = match self.shape_of(x.ty) {
+                    Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. }) => Some(W::Enumerated),
+                    Some(Shape::Set { witness: tlx_layout::SetWitness::Interval, .. }) => Some(W::Interval),
+                    _ => None,
+                };
                 self.frame.restore(mark);
-                is_enum.then_some(W::Enumerated)
+                w
             }
         }
     }

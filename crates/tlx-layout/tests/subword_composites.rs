@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tlx_layout::layout::{decode, encode, words};
 use tlx_layout::pack::{pack_bits, FieldLoc, SlotLayout};
 use tlx_layout::permute::{AtomPerm, FactorGroupSpec, FactorPlan, PermPlan};
-use tlx_layout::{FcnWitness, Layout, LayoutNode, Shape};
+use tlx_layout::{FcnWitness, Layout, LayoutNode, SetWitness, Shape};
 use tlx_value::{Sym, SymAtom, Value};
 
 fn mv(s: &str) -> Value {
@@ -23,7 +23,7 @@ fn satom(mut vs: Vec<Value>) -> Shape {
 }
 
 fn sset(elem: Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(elem), max_card }
+    Shape::Set { elem: Box::new(elem), max_card, witness: SetWitness::Enumerated }
 }
 
 fn srec(fields: &[(&str, Shape)]) -> Shape {

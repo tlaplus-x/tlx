@@ -68,7 +68,13 @@ pub(crate) fn order_safe(s: &Shape) -> bool {
         // Canonical sorted-array sets store `[len, elem_0, ..., elem_{len-1}, 0...]`
         // sorted by raw word order. When `elem` is `order_safe`, raw word order
         // is TLC ascending order, `len` compares first, and zeroed tails match.
-        Shape::Set { elem, max_card } if layout::bitset_universe(elem).is_none() && (*max_card == 0 || order_safe(elem)) => true,
+        Shape::Set { elem, max_card, witness }
+            if *witness != tlx_layout::SetWitness::Dynamic
+                && layout::bitset_universe(elem).is_none()
+                && (*max_card == 0 || order_safe(elem)) =>
+        {
+            true
+        }
         Shape::Record(fs) => fs.iter().all(|(_, f)| order_safe(f)),
         Shape::Tuple(es) => es.iter().all(order_safe),
         // A function of a fixed domain (without a trailing dynamic witness
@@ -168,7 +174,9 @@ fn slot_parts<'a>(slot: layout::SlotLayout, len: usize, elem: &'a Shape) -> Vec<
 fn node_spec(s: &Shape) -> Option<NodeSpec<'_>> {
     Some(match s {
         _ if order_safe(s) => NodeSpec::Words,
-        Shape::Set { elem, .. } if layout::bitset_universe(elem).is_some_and(|n| n > 0) => {
+        Shape::Set { elem, witness, .. }
+            if *witness != tlx_layout::SetWitness::Dynamic && layout::bitset_universe(elem).is_some_and(|n| n > 0) =>
+        {
             let n = layout::bitset_universe(elem).unwrap();
             if LayoutNode::new(elem).is_rank_in_tlc_order() {
                 NodeSpec::Set
@@ -179,8 +187,11 @@ fn node_spec(s: &Shape) -> Option<NodeSpec<'_>> {
                 NodeSpec::BitsetRanked { elem, universe: n }
             }
         }
-        Shape::Set { elem, max_card }
-            if layout::bitset_universe(elem).is_none() && *max_card <= MAX_SORTED_SET_CARD && layout::words(elem) > 0 =>
+        Shape::Set { elem, max_card, witness }
+            if *witness != tlx_layout::SetWitness::Dynamic
+                && layout::bitset_universe(elem).is_none()
+                && *max_card <= MAX_SORTED_SET_CARD
+                && layout::words(elem) > 0 =>
         {
             NodeSpec::SortedSet { elem, max_card: *max_card }
         }
@@ -731,7 +742,7 @@ mod tests {
 
     #[test]
     fn encoded_records_and_nullable_sets_follow_tlc() {
-        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4 };
+        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 4 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
         let nullable = Shape::Union(Arc::from(vec![Shape::Atom(Arc::from(vec![Value::model_value("NULL")])), set.clone()]));
         let shape = Shape::Record(Arc::from(vec![(Sym::new("members"), set), (Sym::new("newMembers"), nullable)]));
         let p = plan(&shape).unwrap();
@@ -790,7 +801,7 @@ mod tests {
     #[test]
     fn mixed_packed_scalars_and_sets_follow_tlc_order() {
         // Sub-word packed record (1 + 2 + 3 + 1 = 7 bits -> 1 word with PACKED_WORD).
-        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
+        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         let shape = Shape::Record(Arc::from(vec![
             (Sym::new("a"), Shape::Bool),
             (Sym::new("b"), Shape::Int { lo: 0, hi: 2 }),
@@ -802,7 +813,7 @@ mod tests {
         assert_plan_matches_tlc(&shape);
 
         // Multi-word record mixing packed word + word-aligned non-order-safe set.
-        let big_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 2 };
+        let big_set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 64 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
         let multi = Shape::Record(Arc::from(vec![
             (Sym::new("a"), Shape::Bool),
             (Sym::new("s"), set),
@@ -829,7 +840,8 @@ mod tests {
         let mut atom_vals = vec![Value::model_value("a"), Value::model_value("b")];
         atom_vals.sort();
         let atoms = Shape::Atom(Arc::from(atom_vals));
-        let set_range = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+        let set_range =
+            Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
         let set_map = Shape::Map {
             key: Box::new(atoms.clone()),
             range: Box::new(set_range),
@@ -871,7 +883,7 @@ mod tests {
         let typed = Shape::Union(Arc::from(vec![Shape::Atom(Arc::from(vec![Value::model_value("m_NULL")])), Shape::Bool]));
         assert!(plan(&typed).is_none());
         // Cross-arm Set vs Map is TLC-incomparable and must stay boxed.
-        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+        let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
         let map = Shape::Map {
             key: Box::new(Shape::Int { lo: 1, hi: 2 }),
             range: Box::new(Shape::Int { lo: 0, hi: 1 }),
@@ -890,13 +902,18 @@ mod tests {
         assert!(plan(&bad_rec).is_none());
         // Non-order-safe sorted set exceeding MAX_SORTED_SET_CARD stays boxed.
         let big_elem = rec_shape(vec![(Sym::new("id"), Shape::Int { lo: 0, hi: 10000 }), (Sym::new("s"), set)]);
-        assert!(plan(&Shape::Set { elem: Box::new(big_elem), max_card: MAX_SORTED_SET_CARD + 1 }).is_none());
+        assert!(plan(&Shape::Set {
+            elem: Box::new(big_elem),
+            max_card: MAX_SORTED_SET_CARD + 1,
+            witness: tlx_layout::SetWitness::Enumerated
+        })
+        .is_none());
     }
 
     #[test]
     fn multi_word_and_composite_bitsets_follow_tlc() {
         // Multi-word (> 64 bits) scalar bitset uses SET over 2 words.
-        let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65 };
+        let wide = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 64 }), max_card: 65, witness: tlx_layout::SetWitness::Enumerated };
         let wp = plan(&wide).expect("wide scalar bitset plan");
         assert_eq!(wp[OPCODE], SET);
         assert_eq!(wp[WIDTH], 2);
@@ -925,14 +942,14 @@ mod tests {
 
         // Composite rank-ordered bitset (Record of scalars) uses SET directly.
         let rec = rec_shape(vec![(Sym::new("a"), Shape::Int { lo: 1, hi: 2 }), (Sym::new("b"), Shape::Bool)]);
-        let rec_set = Shape::Set { elem: Box::new(rec), max_card: 4 };
+        let rec_set = Shape::Set { elem: Box::new(rec), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
         let rp = plan(&rec_set).expect("composite rank-ordered bitset plan");
         assert_eq!(rp[OPCODE], SET);
         assert_plan_matches_tlc(&rec_set);
 
         // Composite non-rank-ordered bitset (Set of Set) uses BITSET_RANKED.
-        let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
-        let nested = Shape::Set { elem: Box::new(inner), max_card: 3 };
+        let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
+        let nested = Shape::Set { elem: Box::new(inner), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         let np = plan(&nested).expect("ranked bitset plan");
         assert_eq!(np[OPCODE], BITSET_RANKED);
         CheckedPlan::new_tree(&np, &nested).unwrap();
@@ -943,15 +960,15 @@ mod tests {
     fn sorted_sets_and_multi_arm_unions_follow_tlc() {
         // Order-safe sorted set is raw-word-ordered (`order_safe == true`).
         let big_int = Shape::Int { lo: 0, hi: 10000 };
-        let os_set = Shape::Set { elem: Box::new(big_int.clone()), max_card: 3 };
+        let os_set = Shape::Set { elem: Box::new(big_int.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         assert!(order_safe(&os_set));
         let p = plan(&os_set).unwrap();
         assert_eq!(p[OPCODE], WORDS);
 
         // Non-order-safe sorted set uses SORTED_SET.
-        let bit = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
+        let bit = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         let elem = rec_shape(vec![(Sym::new("id"), big_int), (Sym::new("s"), bit.clone())]);
-        let sset = Shape::Set { elem: Box::new(elem), max_card: 3 };
+        let sset = Shape::Set { elem: Box::new(elem), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
         assert!(!order_safe(&sset));
         let sp = plan(&sset).expect("SORTED_SET plan");
         assert_eq!(sp[OPCODE], SORTED_SET);

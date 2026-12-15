@@ -322,8 +322,8 @@ Next ==
     /\ keys' \in {{{1, 2}, {3}}, {{1}, {2, 3}}}
 "#,
     );
-    let key = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3 };
-    let keys = Shape::Set { elem: Box::new(key), max_card: 8 };
+    let key = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
+    let keys = Shape::Set { elem: Box::new(key), max_card: 8, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\n", vec![keys, Shape::Bool]);
     assert!(!h.dump("Next").contains("mapbuild"), "set-key map must decline MapBuild:\n{}", h.dump("Next"));
     let mut report = h.run_reachable(40);

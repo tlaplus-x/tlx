@@ -21,7 +21,7 @@ use std::collections::BinaryHeap;
 use crate::decisions::{note, summary};
 use crate::layout::{bitset_universe, dense_map_dims, state_words, words};
 use crate::pack::{product_words, shape_metrics};
-use crate::shape::{map_shape, set_shape, Shape};
+use crate::shape::{map_shape, set_shape_with_witness, Shape};
 
 /// Maximum inline words for a single collection node (`Seq`, non-bitset `Set`,
 /// `Fcn`, `Map`). Sized generously (8 KiB) so standard protocol benchmark maps
@@ -47,18 +47,18 @@ pub fn cap_shape_words(s: &Shape, max_words: usize) -> Shape {
 fn cap_node(s: &Shape, max_words: usize, col_cap: usize) -> Shape {
     match s {
         Shape::Never | Shape::Bool | Shape::Int { .. } | Shape::Atom(_) | Shape::Dyn | Shape::Ref(_) => s.clone(),
-        Shape::Set { elem, max_card } => {
+        Shape::Set { elem, max_card, witness } => {
             let cap = max_words.min(col_cap);
             let e = cap_node(elem, cap, col_cap);
-            let cur = set_shape(e.clone(), *max_card);
+            let cur = set_shape_with_witness(e.clone(), *max_card, *witness);
             let w = words(&cur);
             if w <= cap {
                 return cur;
             }
             if *max_card > 0 && bitset_universe(&e).is_none() {
-                let eb = cap.saturating_sub(1) / *max_card;
+                let eb = cap.saturating_sub(1 + witness.extra_words()) / *max_card;
                 if eb >= 1 {
-                    let s2 = set_shape(cap_node(&e, eb, col_cap), *max_card);
+                    let s2 = set_shape_with_witness(cap_node(&e, eb, col_cap), *max_card, *witness);
                     if words(&s2) <= cap {
                         return s2;
                     }

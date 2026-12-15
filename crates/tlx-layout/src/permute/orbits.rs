@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
-use crate::shape::{join_all, map_shape, set_shape};
+use crate::shape::{join_all, map_shape, set_shape_with_witness};
 use crate::Shape;
 
 /// Disjoint orbits of moved `ModelValue`/`Str` atoms and position-typed `Int` scalarsets.
@@ -141,7 +141,9 @@ impl AtomOrbits {
                 }
             }
             Shape::Union(arms) => join_all(arms.iter().map(|a| self.close_with_layout(a, layout))),
-            Shape::Set { elem, max_card } => set_shape(self.close_with_layout(elem, layout.set_elem()), *max_card),
+            Shape::Set { elem, max_card, witness } => {
+                set_shape_with_witness(self.close_with_layout(elem, layout.set_elem()), *max_card, *witness)
+            }
             Shape::Seq { elem, max_len } => {
                 Shape::Seq { elem: Box::new(self.close_with_layout(elem, layout.seq_elem())), max_len: *max_len }
             }

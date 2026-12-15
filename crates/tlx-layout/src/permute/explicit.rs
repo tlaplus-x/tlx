@@ -18,6 +18,7 @@ use crate::dynval;
 use crate::layout::{
     bitset_universe, dense_map_dims, rank, unrank, words, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout, SortedMapDims,
 };
+use crate::shape::SetWitness;
 use crate::Shape;
 
 /// Maximum integer interval length compiled into an explicit `PermPlan::Atom` table.
@@ -174,18 +175,21 @@ impl PermPlan {
                     PermPlan::Atom(map.into())
                 }
             }
-            Shape::Set { elem, .. } if bitset_universe(elem).is_some() => {
+            Shape::Set { elem, witness, .. } if bitset_universe(elem).is_some() => {
                 let elem_l = layout.set_elem();
                 let map = rank_map(elem, &|v| permute_with(v, elem_l))?;
                 if is_identity(map.iter().map(|m| *m as usize)) {
                     PermPlan::Copy(n)
+                } else if *witness != SetWitness::Enumerated {
+                    return None;
                 } else {
                     PermPlan::Bitset { map: map.into(), words: n }
                 }
             }
-            Shape::Set { elem, .. } => match PermPlan::compile_with_layout(elem, perm, layout.set_elem())? {
+            Shape::Set { elem, witness, .. } => match PermPlan::compile_with_layout(elem, perm, layout.set_elem())? {
                 PermPlan::Copy(_) => PermPlan::Copy(n),
-                p => PermPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
+                p if *witness == SetWitness::Enumerated => PermPlan::Sorted { elem: Box::new(p), elem_words: words(elem), words: n },
+                _ => return None,
             },
             Shape::Seq { elem, .. } => {
                 if layout.tuple_int_key_range().is_some() {

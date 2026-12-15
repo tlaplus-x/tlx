@@ -289,6 +289,7 @@ impl Lowerer<'_> {
     /// predicate is total on `base`'s elements.
     fn element_filter_source(&mut self, base: &hir::Expr, fb: &hir::Bound, pred: &hir::Expr, env: &LEnv, st: &St) -> Option<(Expr, Ty)> {
         let set = self.expr(base, env, st);
+        let set = self.strip_set_witness(set);
         let Ty::Enc(sid) = set.ty else { return None };
         let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() else { return None };
         if !self.is_bitset(set.ty) || is_composite_bitset_elem(&elem) || !crate::encoded_order::order_safe(&elem) {

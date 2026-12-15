@@ -303,7 +303,7 @@ impl Lowerer<'_> {
         let dom_val = Value::set_from(ordered.iter().map(|(k, _)| k.clone()).collect()).ok()?;
         let (idx, b_idx) = self.share(idx);
         pre_binds.extend(b_idx);
-        let subset_ok = self.member_subset(&idx, isid, &idx_shape, &dom_val, 0)?;
+        let subset_ok = self.member_subset(&idx, &idx_shape, &dom_val, 0)?;
         let mut elems = Vec::with_capacity(ordered.len());
         for (k, slot) in ordered {
             let g = to_bool(self.member_lowered(const_expr(k.clone()), None, idx.clone(), env, st));

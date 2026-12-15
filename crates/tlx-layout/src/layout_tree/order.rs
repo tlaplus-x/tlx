@@ -101,16 +101,19 @@ impl OrderFacts {
                 has_dyn: false,
                 has_ref: true,
             },
-            Kind::Set { elem, max_card, bitset, .. } => {
+            Kind::Set { elem, max_card, bitset, witness, .. } => {
                 let empty_only = *max_card == 0 || *bitset == Some(0);
+                let no_extra = *witness != crate::shape::SetWitness::Dynamic;
                 let safe = empty_only
                     || match bitset {
                         Some(_) => elem.order.rank_in_tlc_order,
                         None => elem.order.raw_word_order || (*max_card <= 64 && elem.order.orbit_cmp_safe),
                     };
                 OrderFacts {
-                    raw_word_order: empty_only || (bitset.is_none() && elem.order.raw_word_order),
-                    rank_in_tlc_order: empty_only && card == Some(1),
+                    raw_word_order: no_extra && (empty_only || (bitset.is_none() && elem.order.raw_word_order)),
+                    rank_in_tlc_order: card.is_some()
+                        && no_extra
+                        && ((empty_only && card == Some(1)) || *witness == crate::shape::SetWitness::Interval),
                     orbit_cmp_safe: safe,
                     orbit_cmp_safe_modulo_ref: safe,
                     has_dyn: !empty_only && elem.order.has_dyn,
@@ -1262,14 +1265,14 @@ mod tests {
     use std::cmp::Ordering;
     use std::sync::Arc;
 
-    use crate::shape::{FcnWitness, Shape};
+    use crate::shape::{FcnWitness, SetWitness, Shape};
     use crate::LayoutNode;
     use tlx_value::{Sym, Value};
 
     #[test]
     fn empty_collections_and_untyped_mv_unions_have_safe_order_facts() {
         // 0-word bitset empty set `{}` (`Set { elem: Never, max_card: 0 }`).
-        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0 };
+        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Enumerated };
         let n_set = LayoutNode::new(&empty_set);
         assert_eq!(n_set.words(), 0);
         assert!(n_set.is_orbit_cmp_safe());
@@ -1278,13 +1281,13 @@ mod tests {
         assert_eq!(n_set.cmp_tlc_words(&[], &[]), Some(Ordering::Equal));
 
         // Non-empty universe with max_card == 0 bitset set and sorted set.
-        let zero_bool_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Bool), max_card: 0 });
+        let zero_bool_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Bool), max_card: 0, witness: SetWitness::Enumerated });
         assert!(zero_bool_set.is_orbit_cmp_safe());
         assert!(zero_bool_set.is_raw_word_order());
         assert!(zero_bool_set.order.rank_in_tlc_order);
         assert_eq!(zero_bool_set.cmp_tlc_words(&[0], &[0]), Some(Ordering::Equal));
 
-        let zero_dyn_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Dyn), max_card: 0 });
+        let zero_dyn_set = LayoutNode::new(&Shape::Set { elem: Box::new(Shape::Dyn), max_card: 0, witness: SetWitness::Enumerated });
         assert!(zero_dyn_set.is_orbit_cmp_safe());
         assert!(zero_dyn_set.is_raw_word_order());
         assert!(!zero_dyn_set.has_dyn());

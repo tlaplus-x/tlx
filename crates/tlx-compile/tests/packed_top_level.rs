@@ -108,7 +108,7 @@ ActGuard == w' <= 2 /\ z' <= 5
         Shape::Int { lo: 0, hi: 3 },
         Shape::Int { lo: 0, hi: 5 },
         Shape::Bool,
-        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4 },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
     ]));
     assert_eq!(layout.words, 1, "all 6 scalar/bitset variables must pack into 1 word");
     let (distinct, generated, _) = check_all_backends(src, cfg, layout);
@@ -119,7 +119,7 @@ ActGuard == w' <= 2 /\ z' <= 5
 #[test]
 fn packed_symmetry_factorized_and_explicit_subgroup_across_backends() {
     let atom = atom_shape(&["n1", "n2", "n3"]);
-    let bset = Shape::Set { elem: Box::new(atom.clone()), max_card: 3 };
+    let bset = Shape::Set { elem: Box::new(atom.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
     let layout = Arc::new(Layout::new(vec![atom.clone(), atom.clone(), bset, Shape::Bool, Shape::Int { lo: 0, hi: 2 }]));
     assert_eq!(layout.words, 1, "Atom + Atom + 3-bit Bitset + Bool + Int(0..2) must pack into 1 word");
 
@@ -207,7 +207,15 @@ Inv == a >= {lo} /\ a <= {hi}
         key_variants: Arc::from([]),
     };
     let narrow_for = |lo: i64, hi: i64| {
-        (Shape::Int { lo, hi }, Shape::Bool, Shape::Set { elem: Box::new(Shape::Int { lo, hi }), max_card: (hi - lo + 1) as usize })
+        (
+            Shape::Int { lo, hi },
+            Shape::Bool,
+            Shape::Set {
+                elem: Box::new(Shape::Int { lo, hi }),
+                max_card: (hi - lo + 1) as usize,
+                witness: tlx_layout::SetWitness::Enumerated,
+            },
+        )
     };
 
     // Order 1: VARIABLES a, b, big_map, c (0..3)

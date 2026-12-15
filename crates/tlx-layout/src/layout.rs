@@ -424,6 +424,15 @@ pub fn bitset_universe(elem: &Shape) -> Option<u64> {
     elem.cardinality().filter(|&n| n <= MAX_BITSET_UNIVERSE)
 }
 
+/// Payload word count of `Shape::Set { elem, max_card, .. }`, excluding any
+/// trailing `SetWitness::Dynamic` word.
+pub fn set_payload_words(elem: &Shape, max_card: usize) -> usize {
+    match bitset_universe(elem) {
+        Some(n) => n.div_ceil(64) as usize,
+        None => 1usize.saturating_add(max_card.saturating_mul(words(elem))),
+    }
+}
+
 /// Dense bitset-indexed encoding of a `Shape::Map` using a precomputed range
 /// [`SlotLayout`], avoiding redundant range shape traversals.
 pub(crate) fn dense_map_dims_with_slot(key: &Shape, range_slot: SlotLayout, witness: FcnWitness) -> Option<MapDims> {
@@ -750,6 +759,7 @@ pub fn unrank(s: &Shape, r: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SetWitness;
     use tlx_value::{FcnDom, Sym};
 
     #[test]
@@ -780,7 +790,7 @@ mod tests {
         assert_eq!(unrank(&atom_shape, 1), Value::model_value("b"));
 
         // 2. Bitset Set & Sorted-array Set (large element universe)
-        let bitset_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4 };
+        let bitset_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Enumerated };
         let set_val = Value::set_from(vec![Value::Int(0), Value::Int(2)]).unwrap();
         let mut bset = vec![0u64; words(&bitset_s)];
         encode(&bitset_s, &set_val, &mut bset).unwrap();
@@ -796,7 +806,7 @@ mod tests {
         assert_eq!(bset, vec![0b0111]);
         assert_eq!(rank_semantic(&bitset_s, &iv).unwrap(), 0b0111);
 
-        let sorted_set_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 3 };
+        let sorted_set_s = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 5000 }), max_card: 3, witness: SetWitness::Enumerated };
         let sset_val = Value::set_from(vec![Value::Int(10), Value::Int(200)]).unwrap();
         let mut sset_w = vec![0u64; words(&sorted_set_s)];
         encode(&sorted_set_s, &sset_val, &mut sset_w).unwrap();
@@ -928,7 +938,7 @@ mod tests {
         // a sparse bitset set or dense map holding only rank 0 must decode without
         // materializing the 1,023 absent sequences.
         let seq_elem = Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 1 }), max_len: 1023 };
-        let sparse_set = Shape::Set { elem: Box::new(seq_elem), max_card: 1 };
+        let sparse_set = Shape::Set { elem: Box::new(seq_elem), max_card: 1, witness: SetWitness::Enumerated };
         let empty_seq = Value::tuple(vec![]);
         let set_val = Value::set_from(vec![empty_seq]).unwrap();
         let mut set_words = vec![0u64; words(&sparse_set)];

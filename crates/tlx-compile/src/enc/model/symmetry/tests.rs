@@ -142,7 +142,7 @@ fn check_compound_orbits(atom: fn(Sym) -> SymAtom) {
 
     // 3: Bitset over compound Tuple(Atom, Bool) (BitsetRank -> Case B)
     let pair_shape = Shape::Tuple(vec![s_a.clone(), Shape::Bool].into());
-    let bitset_pair = Shape::Set { elem: Box::new(pair_shape), max_card: 4 };
+    let bitset_pair = Shape::Set { elem: Box::new(pair_shape), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
 
     // 4: SeqBits over K_1
     let seq_bits = Shape::Seq { elem: Box::new(s_a.clone()), max_len: 3 };
@@ -228,7 +228,7 @@ fn wide_two_word_bitset_is_orbit_invariant() {
     let mut univ: Vec<Value> = (0..64).map(|i| Value::Str(Sym::new(&format!("f{i:02}")))).collect();
     univ.extend(keys.iter().copied().map(Value::ModelValue));
     univ.sort();
-    let set_shape = Shape::Set { elem: Box::new(Shape::Atom(univ.into())), max_card: 8 };
+    let set_shape = Shape::Set { elem: Box::new(Shape::Atom(univ.into())), max_card: 8, witness: tlx_layout::SetWitness::Enumerated };
     let layout = Layout::new(vec![set_shape]);
     assert!(layout.words >= 2, "must exercise multi-word bitset");
     let plans = vec![FactorPlan::compile(&layout.vars[0], &fg).unwrap()];
@@ -529,7 +529,7 @@ fn string_symmetry_least_words_agree_with_interpreter() {
             .unwrap();
         let shape = Shape::Atom(atoms.iter().map(|a| a.to_value()).collect());
         let pair = Shape::Tuple(vec![shape.clone(), Shape::Int { lo: 1, hi: 1 }].into());
-        let set = Shape::Set { elem: Box::new(pair), max_card: size };
+        let set = Shape::Set { elem: Box::new(pair), max_card: size, witness: tlx_layout::SetWitness::Enumerated };
         let layout = Layout::new(vec![Shape::Tuple(vec![set, shape, Shape::Atom(vec![Value::ModelValue(symbols[0])].into())].into())]);
         let fg = FactorGroupSpec::new(&[&atoms]);
         let fsym = FactorSymmetry::new(fg.clone(), vec![FactorPlan::compile(&layout.vars[0], &fg).unwrap()], &layout);

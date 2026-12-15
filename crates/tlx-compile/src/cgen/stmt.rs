@@ -425,7 +425,7 @@ impl CGen<'_> {
         }
         if let ExprKind::OrderedSet { set, plan } = &*set.kind {
             let Ty::Enc(sid) = set.ty else { return no("ordered boxed set") };
-            let Shape::Set { elem, max_card } = self.ty.shape(sid).clone() else { return no("ordered non-set") };
+            let Shape::Set { elem, max_card, .. } = self.ty.shape(sid).clone() else { return no("ordered non-set") };
             if let Some(u) = bitset_universe(&elem) {
                 let nw = self.words(sid);
                 let keys = self.static_words(&plan[plan[crate::encoded_order::schema::SPAN] as usize..]);
@@ -620,6 +620,13 @@ impl CGen<'_> {
                     write!(d, "{dst}[{off}] = {q}; ").unwrap();
                 }
             }
+            Shape::Set { .. } if crate::lower::interval_ranked_set(s) => {
+                let tbl_words = crate::lower::interval_unrank_table(s).expect("interval_ranked_set");
+                let items: Vec<String> = tbl_words.iter().map(|w| format!("{w}ULL")).collect();
+                let tbl = self.static_array("iv", "uint64_t", &items, "0ULL");
+                write!(d, "{dst}[{off}] = {tbl}[{q}]; ").unwrap();
+            }
+            Shape::Set { elem, witness: tlx_layout::SetWitness::Interval, .. } if **elem == Shape::Never => {}
             Shape::Tuple(_) | Shape::Record(_) => {
                 let parts: Vec<Shape> = match s {
                     Shape::Tuple(es) => es.to_vec(),

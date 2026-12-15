@@ -112,7 +112,7 @@ impl Lowerer<'_> {
         }
         let elem = self.const_elem_shape(v)?;
         let n = cardinality(v).unwrap_or(0) as usize;
-        let ssid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card: n.max(1) });
+        let ssid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card: n.max(1), witness: tlx_layout::SetWitness::Enumerated });
         let c = self.const_set_words_exact_elems(v, ssid)?;
         let esid = self.sid(&elem);
         Some((c, Ty::Enc(esid)))
@@ -168,7 +168,7 @@ impl Lowerer<'_> {
         }
         let es = self.fit_shape(&elems)?;
         let card = es.cardinality()? as usize;
-        let ssid = self.sid(&Shape::Set { elem: Box::new(es), max_card: card });
+        let ssid = self.sid(&Shape::Set { elem: Box::new(es), max_card: card, witness: tlx_layout::SetWitness::Enumerated });
         if !self.is_bitset(Ty::Enc(ssid)) {
             return None;
         }
@@ -198,24 +198,43 @@ impl Lowerer<'_> {
             let s = Value::set_from(vals.to_vec()).ok()?;
             return self.const_elem_shape(&s);
         }
-        if vals.iter().all(|v| matches!(v, Value::Set(_))) {
+        if vals.iter().all(|v| matches!(v, Value::Set(_) | Value::Interval(..))) {
+            let mut witness: Option<tlx_layout::SetWitness> = None;
             let mut inner = Vec::new();
             let mut max_card = 0;
             for v in vals {
+                let vw =
+                    if matches!(v, Value::Interval(..)) { tlx_layout::SetWitness::Interval } else { tlx_layout::SetWitness::Enumerated };
+                witness = Some(match witness {
+                    None => vw,
+                    Some(prev) => prev.join(vw),
+                });
+                if let Value::Interval(lo, hi) = v {
+                    if hi >= lo && ((*hi as i128) - (*lo as i128) + 1) > MAX_CONST_ELEMS as i128 {
+                        return None;
+                    }
+                }
                 let es = enumerate_normalized(v).ok()?;
                 max_card = max_card.max(es.len());
                 inner.extend(es);
             }
+            let witness = witness.unwrap_or(tlx_layout::SetWitness::Enumerated);
             if inner.is_empty() {
                 // Every member is the empty set: the smallest element shape
                 // that admits them (and every future value of a shape must
                 // admit the encoded value, so a wider element shape buys
                 // nothing here).
-                return Some(Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
+                return Some(Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness });
             }
             let elem = self.fit_shape(&inner)?;
+            if witness != tlx_layout::SetWitness::Enumerated && !matches!(elem, Shape::Never | Shape::Int { .. }) {
+                return None;
+            }
+            if elem.has_dynamic_witness() {
+                return None;
+            }
             let card = elem.cardinality()? as usize;
-            return Some(Shape::Set { elem: Box::new(elem), max_card: if card <= MAX_CONST_ELEMS { card } else { max_card } });
+            return Some(Shape::Set { elem: Box::new(elem), max_card: if card <= MAX_CONST_ELEMS { card } else { max_card }, witness });
         }
         if let Some(Value::Record(first)) = vals.first() {
             if vals
@@ -338,8 +357,9 @@ fn unify_empty_sets(parts: &mut [Shape]) {
         }
     }
     let Some(widest) = widest else { return };
+    let Shape::Set { witness: ww, .. } = &widest else { return };
     for p in parts.iter_mut() {
-        if matches!(p, Shape::Set { elem, .. } if elem.cardinality() == Some(0)) {
+        if matches!(p, Shape::Set { elem, witness, .. } if elem.cardinality() == Some(0) && ww.accepts(*witness)) {
             *p = widest.clone();
         }
     }

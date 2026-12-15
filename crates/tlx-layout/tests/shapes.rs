@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tlx_layout::infer::{widen, widen_int, widen_repeated, Hints, Observer};
 use tlx_layout::layout::{decode, encode, rank, unrank, words};
 use tlx_layout::shape::{KindKey, MAX_UNION_ARMS};
-use tlx_layout::{dynval, FcnWitness, Layout, Shape};
+use tlx_layout::{dynval, FcnWitness, Layout, SetWitness, Shape};
 use tlx_value::{Sym, Value};
 
 // ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ fn satom(vs: Vec<Value>) -> Shape {
     Shape::Atom(Arc::from(vs))
 }
 fn sset(elem: Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(elem), max_card }
+    Shape::Set { elem: Box::new(elem), max_card, witness: SetWitness::Enumerated }
 }
 fn sseq(elem: Shape, max_len: usize) -> Shape {
     Shape::Seq { elem: Box::new(elem), max_len }
@@ -148,8 +148,9 @@ fn shape_of() {
     assert_eq!(Shape::of(&mv("m")), satom(vec![mv("m")]));
     assert_eq!(Shape::of(&set(vec![int(1), int(3)])), sset(sint(1, 3), 2));
     assert_eq!(Shape::of(&Value::empty_set()), sset(Shape::Never, 0));
-    assert_eq!(Shape::of(&Value::Interval(2, 4)), Shape::Dyn);
-    assert_eq!(Shape::of(&Value::Interval(2, 1)), Shape::Dyn);
+    assert_eq!(Shape::of(&Value::Interval(2, 4)), Shape::Set { elem: Box::new(sint(2, 4)), max_card: 3, witness: SetWitness::Interval });
+    assert_eq!(Shape::of(&Value::Interval(2, 1)), Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Interval });
+    assert_eq!(Shape::of(&Value::Interval(1, 1_000_000)), Shape::Dyn);
     assert_eq!(Shape::of(&tup(vec![])), stup(vec![]));
     assert_eq!(Shape::of(&tup(vec![int(1), st("a")])), stup(vec![sint(1, 1), satom(vec![st("a")])]));
     assert_eq!(Shape::of(&rec(&[("b", int(1)), ("a", Value::TRUE)])), srec(&[("a", Shape::Bool), ("b", sint(1, 1))]));
@@ -157,7 +158,7 @@ fn shape_of() {
     // Heterogeneous set: union element shape.
     let s = Shape::of(&set(vec![int(1), st("a")]));
     match s {
-        Shape::Set { elem, max_card: 2 } => assert!(matches!(*elem, Shape::Union(_))),
+        Shape::Set { elem, max_card: 2, witness: SetWitness::Enumerated } => assert!(matches!(*elem, Shape::Union(_))),
         _ => panic!("{s:?}"),
     }
 }
@@ -1168,4 +1169,103 @@ fn non_inert_fcn_domain_key_stays_dyn_without_forcing() {
     assert!(!concrete_fcn_shape.contains(&fcn_with_lazy_key));
     assert!(!concrete_fcn_shape.contains_semantic(&fcn_with_lazy_key));
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn interval_and_dynamic_set_witness_shapes_rank_validate_and_transcode() {
+    use tlx_layout::layout_tree::transcode;
+    use tlx_layout::LayoutNode;
+
+    // 1. Shape::of and join rules for Interval, Enumerated, Dynamic, and huge intervals.
+    let iv_1_4 = Shape::of(&Value::Interval(1, 4));
+    assert_eq!(iv_1_4, Shape::Set { elem: Box::new(sint(1, 4)), max_card: 4, witness: SetWitness::Interval });
+    assert_eq!(iv_1_4.cardinality(), Some(11)); // 1 + 4 + 3 + 2 + 1
+    assert_eq!(words(&iv_1_4), 1);
+
+    let enum_1_3 = Shape::of(&set(vec![int(1), int(3)]));
+    let dyn_1_4 = iv_1_4.join(&enum_1_3);
+    assert_eq!(dyn_1_4, Shape::Set { elem: Box::new(sint(1, 4)), max_card: 4, witness: SetWitness::Dynamic });
+    assert_eq!(dyn_1_4.cardinality(), None);
+    assert_eq!(words(&dyn_1_4), 2);
+    assert!(dyn_1_4.has_dynamic_witness());
+
+    // Empty interval + empty set join to 1-word Dynamic empty set.
+    let empty_iv = Shape::of(&Value::Interval(2, 1));
+    let empty_enum = Shape::of(&Value::empty_set());
+    let empty_dyn = empty_iv.join(&empty_enum);
+    assert_eq!(empty_dyn, Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Dynamic });
+    assert_eq!(words(&empty_dyn), 1);
+    let w_e = enc(&empty_dyn, &Value::empty_set()).unwrap();
+    let w_i = enc(&empty_dyn, &Value::Interval(1, 0)).unwrap();
+    assert_eq!(w_e, vec![0]);
+    assert_eq!(w_i, vec![1]);
+    assert!(decode(&empty_dyn, &w_e).exact_eq(&Value::empty_set()));
+    assert!(decode(&empty_dyn, &w_i).exact_eq(&Value::Interval(1, 0)));
+
+    // Huge interval stays Dyn; set of Dynamic-witness sets widens to Dyn;
+    // set of Interval-witness sets stays a compact bitset.
+    assert_eq!(Shape::of(&Value::Interval(1, 1_000_000)), Shape::Dyn);
+    let set_of_iv = Shape::of(&set(vec![Value::Interval(1, 2), Value::Interval(3, 4)]));
+    assert_eq!(
+        set_of_iv,
+        Shape::Set {
+            elem: Box::new(Shape::Set { elem: Box::new(sint(1, 4)), max_card: 2, witness: SetWitness::Interval }),
+            max_card: 2,
+            witness: SetWitness::Enumerated,
+        }
+    );
+    assert_eq!(words(&set_of_iv), 1);
+    let set_of_mixed = Shape::of(&set(vec![Value::Interval(1, 2), set(vec![int(1), int(3)])]));
+    assert_eq!(set_of_mixed, Shape::Dyn);
+
+    // 2. Exhaustive monotone TLC-order rank/unrank bijection for Interval sets
+    //    (full span, capped max_card < n, negative bounds, empty Never).
+    for s in [
+        Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: SetWitness::Interval },
+        Shape::Set { elem: Box::new(sint(1, 4)), max_card: 4, witness: SetWitness::Interval },
+        Shape::Set { elem: Box::new(sint(1, 4)), max_card: 2, witness: SetWitness::Interval },
+        Shape::Set { elem: Box::new(sint(-2, 2)), max_card: 3, witness: SetWitness::Interval },
+    ] {
+        exhaustive(&s, true);
+        let node = LayoutNode::new(&s);
+        assert!(node.is_rank_in_tlc_order(), "Interval rank must be TLC-monotone: {s:?}");
+    }
+
+    // 3. Non-contiguous sets are rejected by Interval encode and validate_words,
+    //    and corrupted witness words / non-contiguous Interval bitmasks are rejected by Dynamic validate_words.
+    let non_contig = set(vec![int(1), int(3)]);
+    assert!(!iv_1_4.contains(&non_contig));
+    assert!(!iv_1_4.contains_semantic(&non_contig));
+    assert!(enc(&iv_1_4, &non_contig).is_err());
+
+    let iv_node = LayoutNode::new(&iv_1_4);
+    assert!(iv_node.validate_words(&[0b0101]).is_err(), "non-contiguous bitmask must fail Interval validation");
+    assert!(iv_node.validate_words(&[0b0110]).is_ok(), "contiguous 2..3 must pass Interval validation");
+
+    let dyn_node = LayoutNode::new(&dyn_1_4);
+    assert!(dyn_node.validate_words(&[0b0101, 0]).is_ok(), "non-contiguous Enumerated must pass Dynamic validation");
+    assert!(dyn_node.validate_words(&[0b0101, 1]).is_err(), "non-contiguous Interval must fail Dynamic validation");
+    assert!(dyn_node.validate_words(&[0b0110, 2]).is_err(), "witness > 1 must fail Dynamic validation");
+
+    // 4. Transcoding across witnesses (Never -> Dynamic, Enumerated -> Dynamic,
+    //    Interval -> Dynamic, Dynamic -> wider shifted Dynamic).
+    let wide_dyn = Shape::Set { elem: Box::new(sint(0, 6)), max_card: 6, witness: SetWitness::Dynamic };
+    let wide_node = LayoutNode::new(&wide_dyn);
+    for (old_s, v) in [
+        (&empty_enum, Value::empty_set()),
+        (&empty_iv, Value::Interval(1, 0)),
+        (&empty_dyn, Value::empty_set()),
+        (&empty_dyn, Value::Interval(1, 0)),
+        (&enum_1_3, set(vec![int(1), int(3)])),
+        (&iv_1_4, Value::Interval(2, 4)),
+        (&dyn_1_4, Value::Interval(1, 3)),
+        (&dyn_1_4, set(vec![int(1), int(4)])),
+    ] {
+        let old_node = LayoutNode::new(old_s);
+        let src = enc(old_s, &v).unwrap();
+        let mut dst = vec![0u64; wide_node.words()];
+        assert!(transcode(&old_node, &wide_node, &src, &mut dst), "transcode {old_s:?} -> {wide_dyn:?} failed for {v}");
+        wide_node.validate_words(&dst).unwrap();
+        assert!(wide_node.decode(&dst).exact_eq(&v), "transcode decode mismatch for {v}");
+    }
 }

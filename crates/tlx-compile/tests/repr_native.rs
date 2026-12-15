@@ -49,7 +49,7 @@ Inv == (s \in Q(t)) <=> (s \subseteq t /\ Cardinality(s) > 0)
 "#,
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, cfg, vec![set.clone(), set]);
     let mut report = h.run_reachable(30);
     h.run_random(&mut tlx_testkit::Rng::new(913), 100, &mut report);
@@ -157,7 +157,8 @@ NotMember == x \notin s
     );
     let xs = atoms(&["T_a", "T_b", "S_c", "plain"]);
     for ys in [xs.clone(), atoms(&["T_b", "S_c"])] {
-        let shape = Shape::Set { elem: Box::new(Shape::Atom(ys.clone().into())), max_card: ys.len() };
+        let shape =
+            Shape::Set { elem: Box::new(Shape::Atom(ys.clone().into())), max_card: ys.len(), witness: tlx_layout::SetWitness::Enumerated };
         let h = Harness::with_shapes(
             &src,
             "CONSTANTS A = T_a B = T_b\nINIT Init\nNEXT Next\nINVARIANTS Member NotMember\n",
@@ -190,7 +191,8 @@ Power == s \in Q(t)
 "#,
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS Direct Constant Empty Filter Cup Cap Diff Map Power\n";
-    let shape = |hi| Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi }), max_card: hi as usize };
+    let shape =
+        |hi| Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi }), max_card: hi as usize, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, cfg, vec![shape(3), shape(2)]);
     assert!(h.dump("Direct").contains("Diff"), "{}", h.dump("Direct"));
     let ss = subsets(&[Value::Int(1), Value::Int(2), Value::Int(3)]);
@@ -213,7 +215,7 @@ Power == s \in Q(t)
 Guarded == (s = {}) \/ (s \in Q(t))
 "#,
     );
-    let shape = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2 };
+    let shape = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANTS Filter Empty Power Guarded\n", vec![shape.clone(), shape]);
     let sets = subsets(&[Value::Int(1), Value::Int(2)]);
     // Fallible filters may remain boxed: demand exact values/errors in IR,
@@ -243,7 +245,8 @@ Power == s \in SUBSET t
 "#,
     );
     let vs = atoms(&["T_a", "T_b", "S_c", "plain"]);
-    let shape = Shape::Set { elem: Box::new(Shape::Atom(vs.clone().into())), max_card: vs.len() };
+    let shape =
+        Shape::Set { elem: Box::new(Shape::Atom(vs.clone().into())), max_card: vs.len(), witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(
         &src,
         "CONSTANTS A = T_a B = T_b\nINIT Init\nNEXT Next\nINVARIANTS Subset Power\n",
@@ -274,7 +277,7 @@ Member == x \in s
         vs.sort();
         let shape = Shape::Atom(vs.into());
         // Large runtime sets must not allocate a table of all 2^n masks.
-        let set = Shape::Set { elem: Box::new(shape.clone()), max_card: n };
+        let set = Shape::Set { elem: Box::new(shape.clone()), max_card: n, witness: tlx_layout::SetWitness::Enumerated };
         let h = Harness::with_shapes(&src, cfg, vec![shape.clone(), shape, set]);
         assert_eq!(h.dump("Pair").contains("Lookup"), n == 64, "{}", h.dump("Pair"));
         assert!(!h.dump("Member").contains("Lookup"), "{}", h.dump("Member"));
@@ -295,7 +298,7 @@ Q(S) == {q \in SUBSET S : Cardinality(q) > 0}
 Power == s \in Q(t)
 "#,
     );
-    let shape = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 129 }), max_card: 129 };
+    let shape = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 129 }), max_card: 129, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANTS Subset Power\n", vec![shape.clone(), shape]);
     let sets = subsets(&[Value::Int(1), Value::Int(64), Value::Int(65), Value::Int(129)]);
     assert!(h.dump("Subset").contains("bitDiff"), "{}", h.dump("Subset"));
@@ -318,7 +321,8 @@ Lowered == s \in Q(t)
 "#,
     );
     for hi in [7, 63, 64] {
-        let shape = Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi }), max_card: hi as usize + 1 };
+        let shape =
+            Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi }), max_card: hi as usize + 1, witness: tlx_layout::SetWitness::Enumerated };
         let h = Harness::with_shapes(&src, "INIT Init\nNEXT Next\nINVARIANTS Subset Power Runtime Lowered\n", vec![shape.clone(), shape]);
         for name in ["Subset", "Power"] {
             let dump = h.dump(name);

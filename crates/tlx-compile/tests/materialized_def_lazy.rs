@@ -423,13 +423,22 @@ PropWitness ==
     let base = load_spec(&witness_src, &[], witness_cfg);
     let (layout, def_shapes) = speculate_layout_and_defs(&base, false);
 
-    // Neither interval nor lazy-set 0-ary definitions may be materialized into
-    // `Shape::Set`.
-    for bad in ["BadConstInterval", "BadDynInterval", "BadConstLazy", "BadStateLazy", "BadAliasInterval", "BadAliasLazy"] {
+    // Lazy-set 0-ary definitions must never be materialized into a fixed shape,
+    // and any materialized interval definition must carry `SetWitness::Interval`
+    // (never `SetWitness::Enumerated`).
+    for bad_lazy in ["BadConstLazy", "BadStateLazy", "BadAliasLazy"] {
         assert!(
-            !def_shapes.iter().any(|(d, _)| &*base.ip.prog.defs[d.idx()].name == bad),
-            "{bad} must not be materialized into a fixed shape"
+            !def_shapes.iter().any(|(d, _)| &*base.ip.prog.defs[d.idx()].name == bad_lazy),
+            "{bad_lazy} must not be materialized into a fixed shape"
         );
+    }
+    for interval_def in ["BadConstInterval", "BadDynInterval", "BadAliasInterval"] {
+        if let Some((_, shape)) = def_shapes.iter().find(|(d, _)| &*base.ip.prog.defs[d.idx()].name == interval_def) {
+            assert!(
+                matches!(shape, tlx_layout::Shape::Set { witness: tlx_layout::SetWitness::Interval, .. }),
+                "{interval_def} must keep SetWitness::Interval, got {shape:?}"
+            );
+        }
     }
 
     assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "zero-ary witness preservation", Some(&Outcome::Ok));

@@ -12,7 +12,7 @@ use std::cell::RefCell;
 
 use super::{Kind, LayoutNode, MapLayout};
 use crate::layout::{BitPos, FieldGroup, FieldLoc, Layout, MapDims, SlotLayout, SortedMapDims};
-use crate::shape::{values_exact_eq, FcnWitness};
+use crate::shape::{values_exact_eq, FcnWitness, SetWitness};
 
 thread_local! {
     /// Reusable scratch buffer for re-sorting multi-word sorted sets after
@@ -256,11 +256,11 @@ enum NodeOp {
     Map { u0: u64, u1: u64, shift: i64, d0: MapDims, d1: MapDims, max_card: usize, range: Box<NodeTranscoder>, witness: WitnessOut },
     SortedMapCopy { entry_words: usize, max_card: usize, witness: WitnessOut },
     SortedMap { d0: SortedMapDims, d1: SortedMapDims, key: Box<NodeTranscoder>, range: Box<NodeTranscoder>, witness: WitnessOut },
-    SetBitset { words: usize, max_card: usize },
-    SetBitsetShift { n0: u64, n1: u64, shift: i64, max_card: usize },
-    SetBitsetAtomMap { n0: u64, map: Box<[Option<u16>]>, max_card: usize },
-    SortedSetCopy { elem_words: usize, max_card: usize },
-    SortedSet { old_elem_words: usize, new_elem_words: usize, max_card: usize, elem: Box<NodeTranscoder> },
+    SetBitset { words: usize, max_card: usize, witness: WitnessOut },
+    SetBitsetShift { n0: u64, n1: u64, shift: i64, max_card: usize, witness: WitnessOut },
+    SetBitsetAtomMap { n0: u64, map: Box<[Option<u16>]>, max_card: usize, witness: WitnessOut },
+    SortedSetCopy { elem_words: usize, max_card: usize, witness: WitnessOut },
+    SortedSet { old_elem_words: usize, new_elem_words: usize, max_card: usize, elem: Box<NodeTranscoder>, witness: WitnessOut },
     Union { arms: Box<[UnionArmOp]> },
     DecodeEncode { old: Box<LayoutNode>, new: Box<LayoutNode> },
 }
@@ -392,11 +392,17 @@ impl NodeTranscoder {
                     apply_witness(*witness, src, dst);
                     true
                 }
-                NodeOp::SetBitset { words, max_card } => {
-                    dst[..*words].copy_from_slice(&src[..*words]);
-                    src[..*words].iter().map(|x| x.count_ones() as usize).sum::<usize>() <= *max_card
+                NodeOp::SetBitset { words, max_card, witness } => {
+                    if *words > 0 {
+                        dst[..*words].copy_from_slice(&src[..*words]);
+                        if src[..*words].iter().map(|x| x.count_ones() as usize).sum::<usize>() > *max_card {
+                            return false;
+                        }
+                    }
+                    apply_witness(*witness, src, dst);
+                    true
                 }
-                NodeOp::SetBitsetShift { n0, n1, shift, max_card } => {
+                NodeOp::SetBitsetShift { n0, n1, shift, max_card, witness } => {
                     let w0 = n0.div_ceil(64) as usize;
                     let mut count = 0usize;
                     for (wi, &word) in src[..w0].iter().enumerate() {
@@ -419,9 +425,10 @@ impl NodeTranscoder {
                             dst[q / 64] |= 1u64 << (q % 64);
                         }
                     }
+                    apply_witness(*witness, src, dst);
                     true
                 }
-                NodeOp::SetBitsetAtomMap { n0, map, max_card } => {
+                NodeOp::SetBitsetAtomMap { n0, map, max_card, witness } => {
                     let w0 = n0.div_ceil(64) as usize;
                     let mut count = 0usize;
                     for (wi, &word) in src[..w0].iter().enumerate() {
@@ -443,39 +450,41 @@ impl NodeTranscoder {
                             dst[q / 64] |= 1u64 << (q % 64);
                         }
                     }
+                    apply_witness(*witness, src, dst);
                     true
                 }
-                NodeOp::SortedSetCopy { elem_words, max_card } => {
+                NodeOp::SortedSetCopy { elem_words, max_card, witness } => {
                     let n = src[0] as usize;
                     if n > *max_card {
                         return false;
                     }
                     let w = 1 + n * *elem_words;
                     dst[..w].copy_from_slice(&src[..w]);
+                    apply_witness(*witness, src, dst);
                     true
                 }
-                NodeOp::SortedSet { old_elem_words, new_elem_words, max_card, elem } => {
+                NodeOp::SortedSet { old_elem_words, new_elem_words, max_card, elem, witness } => {
                     let n = src[0] as usize;
                     if n > *max_card {
                         return false;
                     }
                     dst[0] = src[0];
-                    if n == 0 {
-                        return true;
-                    }
-                    if *new_elem_words == 0 {
-                        return false;
-                    }
-                    for i in 0..n {
-                        let s_start = 1 + i * *old_elem_words;
-                        let d_start = 1 + i * *new_elem_words;
-                        if !elem.exec::<TRUSTED>(&src[s_start..], &mut dst[d_start..d_start + *new_elem_words]) {
+                    if n > 0 {
+                        if *new_elem_words == 0 {
                             return false;
                         }
+                        for i in 0..n {
+                            let s_start = 1 + i * *old_elem_words;
+                            let d_start = 1 + i * *new_elem_words;
+                            if !elem.exec::<TRUSTED>(&src[s_start..], &mut dst[d_start..d_start + *new_elem_words]) {
+                                return false;
+                            }
+                        }
+                        if n > 1 {
+                            sort_transcoded_set(&mut dst[1..1 + n * *new_elem_words], *new_elem_words);
+                        }
                     }
-                    if n > 1 {
-                        sort_transcoded_set(&mut dst[1..1 + n * *new_elem_words], *new_elem_words);
-                    }
+                    apply_witness(*witness, src, dst);
                     true
                 }
                 NodeOp::Union { arms } => {
@@ -602,6 +611,16 @@ fn compile_witness(w0: FcnWitness, src_word: usize, w1: FcnWitness, dst_word: us
     }
 }
 
+fn compile_set_witness(w0: SetWitness, src_word: usize, w1: SetWitness, dst_word: usize) -> WitnessOut {
+    if w1 != SetWitness::Dynamic {
+        return WitnessOut::None;
+    }
+    match w0.dynamic_tag() {
+        Some(value) => WitnessOut::Const { dst_word, value },
+        None => WitnessOut::Copy { src_word, dst_word },
+    }
+}
+
 fn compile_node(old: &LayoutNode, new: &LayoutNode) -> NodeOp {
     if old == new {
         return NodeOp::Copy(new.words);
@@ -673,33 +692,42 @@ fn compile_node(old: &LayoutNode, new: &LayoutNode) -> NodeOp {
                 }
             }
         }
-        (Kind::Set { elem: e0, bitset: b0, .. }, Kind::Set { elem: e1, max_card, bitset: b1, .. }) => match (b0, b1) {
-            (Some(n), Some(_)) if e0 == e1 => NodeOp::SetBitset { words: n.div_ceil(64) as usize, max_card: *max_card },
-            (Some(n0), Some(n1)) => match (&e0.kind, &e1.kind) {
-                (Kind::Int { lo: l0, .. }, Kind::Int { lo: l1, .. }) => {
-                    if *l0 == *l1 && n0 <= n1 {
-                        NodeOp::SetBitset { words: n0.div_ceil(64) as usize, max_card: *max_card }
-                    } else if let Some(shift) = l0.checked_sub(*l1) {
-                        NodeOp::SetBitsetShift { n0: *n0, n1: *n1, shift, max_card: *max_card }
-                    } else {
-                        NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) }
+        (Kind::Set { elem: e0, bitset: b0, witness: w0, .. }, Kind::Set { elem: e1, max_card, bitset: b1, witness: w1, .. })
+            if w0 == w1 || *w1 == SetWitness::Dynamic =>
+        {
+            let src_payload = old.words - w0.extra_words();
+            let dst_payload = new.words - w1.extra_words();
+            let witness = compile_set_witness(*w0, src_payload, *w1, dst_payload);
+            match (b0, b1) {
+                (Some(0), Some(_)) => NodeOp::SetBitset { words: 0, max_card: *max_card, witness },
+                (Some(n), Some(_)) if e0 == e1 => NodeOp::SetBitset { words: n.div_ceil(64) as usize, max_card: *max_card, witness },
+                (Some(n0), Some(n1)) => match (&e0.kind, &e1.kind) {
+                    (Kind::Int { lo: l0, .. }, Kind::Int { lo: l1, .. }) => {
+                        if *l0 == *l1 && n0 <= n1 {
+                            NodeOp::SetBitset { words: n0.div_ceil(64) as usize, max_card: *max_card, witness }
+                        } else if let Some(shift) = l0.checked_sub(*l1) {
+                            NodeOp::SetBitsetShift { n0: *n0, n1: *n1, shift, max_card: *max_card, witness }
+                        } else {
+                            NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) }
+                        }
                     }
-                }
-                (Kind::Atom(u0), Kind::Atom(u1)) => {
-                    let map = u0.iter().map(|v| u1.binary_search(v).ok().and_then(|i| u16::try_from(i).ok())).collect();
-                    NodeOp::SetBitsetAtomMap { n0: *n0, map, max_card: *max_card }
-                }
+                    (Kind::Atom(u0), Kind::Atom(u1)) => {
+                        let map = u0.iter().map(|v| u1.binary_search(v).ok().and_then(|i| u16::try_from(i).ok())).collect();
+                        NodeOp::SetBitsetAtomMap { n0: *n0, map, max_card: *max_card, witness }
+                    }
+                    _ => NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) },
+                },
+                (None, None) if e0 == e1 => NodeOp::SortedSetCopy { elem_words: e0.words, max_card: *max_card, witness },
+                (None, None) => NodeOp::SortedSet {
+                    old_elem_words: e0.words,
+                    new_elem_words: e1.words,
+                    max_card: *max_card,
+                    elem: Box::new(NodeTranscoder::new(e0, e1)),
+                    witness,
+                },
                 _ => NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) },
-            },
-            (None, None) if e0 == e1 => NodeOp::SortedSetCopy { elem_words: e0.words, max_card: *max_card },
-            (None, None) => NodeOp::SortedSet {
-                old_elem_words: e0.words,
-                new_elem_words: e1.words,
-                max_card: *max_card,
-                elem: Box::new(NodeTranscoder::new(e0, e1)),
-            },
-            _ => NodeOp::DecodeEncode { old: Box::new(old.clone()), new: Box::new(new.clone()) },
-        },
+            }
+        }
         (Kind::Union { arms: arms0, .. }, Kind::Union { arms: arms1, .. }) => {
             let arms = arms0
                 .iter()
@@ -735,9 +763,9 @@ fn arm_always_matches(a0: &LayoutNode, a1: &LayoutNode) -> bool {
         (Kind::Bool, Kind::Bool)
         | (Kind::Int { .. }, Kind::Int { .. })
         | (Kind::Atom(_), Kind::Atom(_))
-        | (Kind::Set { .. }, Kind::Set { .. })
         | (Kind::Seq { .. }, Kind::Seq { .. })
         | (Kind::Tuple { .. }, Kind::Seq { .. }) => true,
+        (Kind::Set { witness: w0, .. }, Kind::Set { witness: w1, .. }) => w1.accepts(*w0),
         (Kind::Tuple { elems: e0, .. }, Kind::Tuple { elems: e1, .. }) => e0.len() == e1.len(),
         (Kind::Record { fields: f0, .. }, Kind::Record { fields: f1, .. }) => {
             f0.len() == f1.len() && f0.iter().zip(f1.iter()).all(|(a, b)| a.0 == b.0)

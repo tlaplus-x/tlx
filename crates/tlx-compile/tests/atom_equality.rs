@@ -188,7 +188,7 @@ Absent == <<3, 4>> \in s
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS Member Absent\n";
     let tuple = Shape::Tuple(Arc::from(vec![Shape::Int { lo: 1, hi: 4 }, Shape::Int { lo: 1, hi: 4 }]));
     let record = Shape::Record(Arc::from(vec![(Sym::new("a"), Shape::Int { lo: 1, hi: 5000 })]));
-    let set = Shape::Set { elem: Box::new(record), max_card: 3 };
+    let set = Shape::Set { elem: Box::new(record), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
     let h = Harness::with_shapes(&src, cfg, vec![tuple, set]);
     let mut report = DiffReport::default();
     h.check_state(
@@ -246,7 +246,12 @@ Next == UNCHANGED <<x, i, b, s>>
         cfg.push_str(&format!(" P{index}"));
     }
     let int = Shape::Int { lo: -8, hi: 8 };
-    let shapes = vec![Shape::Dyn, int.clone(), Shape::Bool, Shape::Set { elem: Box::new(int), max_card: 3 }];
+    let shapes = vec![
+        Shape::Dyn,
+        int.clone(),
+        Shape::Bool,
+        Shape::Set { elem: Box::new(int), max_card: 3, witness: tlx_layout::SetWitness::Enumerated },
+    ];
     let h = Harness::with_shapes(&module("DynamicScalar", &body), &cfg, shapes);
     assert!(h.native.invariants.iter().all(|&native| native), "{:?}", h.not_native());
     assert_eq!(h.lib.as_ref().unwrap().n_regions(), 0);
@@ -426,7 +431,7 @@ NeqYX == y # x
     let int_shape = Shape::Int { lo: 1, hi: 2 };
     let tuple_shape = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
     let record_shape = Shape::Record(Arc::from(vec![(Sym::new("a"), int_shape.clone())]));
-    let set_shape = Shape::Set { elem: Box::new(int_shape.clone()), max_card: 2 };
+    let set_shape = Shape::Set { elem: Box::new(int_shape.clone()), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let seq_shape = Shape::Seq { elem: Box::new(int_shape.clone()), max_len: 2 };
     let fcn_shape = Shape::Fcn {
         dom: Arc::from(vec![Value::Int(1)]),
@@ -776,16 +781,16 @@ NeqYX == y # x
         ),
         (
             "set_str",
-            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1 },
-            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1 },
+            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
+            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
             Value::set_from(vec![Value::str("idle")]).unwrap(),
             Value::set_from(vec![Value::tuple(vec![Value::Int(1)])]).unwrap(),
             true,
         ),
         (
             "set_empty_agrees",
-            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1 },
-            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1 },
+            Shape::Set { elem: Box::new(str_atom.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
+            Shape::Set { elem: Box::new(tuple_shape.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
             Value::empty_set(),
             Value::empty_set(),
             false,
