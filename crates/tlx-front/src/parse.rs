@@ -99,16 +99,27 @@ pub fn parse_cst(src: &str) -> Option<Tree> {
     parser.parse(src, None)
 }
 
+/// Whether a parse collects the file's token texts for a consumer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenDemand {
+    /// Lower the AST only; do not run the token-only neutralization or leaf
+    /// extraction.
+    Skip,
+    /// Also return the token texts a tree built here can supply.
+    Collect,
+}
+
 /// Parse the text of a `.tla` file and lower its first top-level module.
 /// Text outside the module (and PlusCal in comments) is ignored.
 pub fn parse_module(src: &str, file: FileId) -> Result<Module, Vec<Diagnostic>> {
-    parse_modules(src, file).map(|mut ms| ms.swap_remove(0))
+    parse_modules_with_demand(src, file, TokenDemand::Skip).0.map(|mut ms| ms.swap_remove(0))
 }
 
 /// Parse the text of a `.tla` file and lower all of its top-level modules
 /// (a file may contain several, e.g. a spec followed by a helper module).
+/// AST-only callers do not collect token texts.
 pub fn parse_modules(src: &str, file: FileId) -> Result<Vec<Module>, Vec<Diagnostic>> {
-    parse_modules_with_tokens(src, file).0
+    parse_modules_with_demand(src, file, TokenDemand::Skip).0
 }
 
 /// `parse_modules`, and also the file's `token_texts` when one of the syntax
@@ -117,14 +128,23 @@ pub fn parse_modules(src: &str, file: FileId) -> Result<Vec<Module>, Vec<Diagnos
 /// caller need not parse the file once more for them. `None`: no such tree
 /// (call `token_texts`).
 pub fn parse_modules_with_tokens(src: &str, file: FileId) -> (Result<Vec<Module>, Vec<Diagnostic>>, Option<TokenTexts>) {
+    parse_modules_with_demand(src, file, TokenDemand::Collect)
+}
+
+fn parse_modules_with_demand(src: &str, file: FileId, demand: TokenDemand) -> (Result<Vec<Module>, Vec<Diagnostic>>, Option<TokenTexts>) {
     let original = src;
-    // The text `token_texts` parses.
-    let token_fields = neutralize_field_names(original);
-    let token_text = neutralize_pluscal(&token_fields);
+    let collect_tokens = demand == TokenDemand::Collect;
+    // The text `token_texts` parses (only for callers requesting them).
+    let token_text = collect_tokens.then(|| token_text_input(original));
     // Parse a preprocessed copy (tabs expanded, operator symbols ending
     // subexpression paths replaced); spans are mapped back to `src`.
-    let (expanded, map, raw_tree) = preprocess(src);
-    let mut tokens = raw_tree.filter(|_| *token_text == *original).map(|t| tree_token_texts(&t, original));
+    let (expanded, map, raw_tree) = preprocess(src, collect_tokens);
+    let mut tokens = None;
+    if let (Some(token_text), Some(tree)) = (&token_text, &raw_tree) {
+        if token_text.as_ref() == original {
+            tokens = Some(tree_token_texts(tree, original));
+        }
+    }
     let src: &str = &expanded;
     // PlusCal is irrelevant to us, but the grammar parses `--algorithm` blocks
     // inside comments, and a malformed algorithm can derail the parse of the
@@ -135,9 +155,11 @@ pub fn parse_modules_with_tokens(src: &str, file: FileId) -> (Result<Vec<Module>
     let fields = neutralize_field_names(src);
     let neutral = neutralize_pluscal(&fields);
     let mut attempt = check_syntax(&neutral, file, &map);
-    if tokens.is_none() && *neutral == *token_text {
-        if let Ok(tree) = &attempt {
-            tokens = Some(tree_token_texts(tree, original));
+    if let Some(token_text) = &token_text {
+        if tokens.is_none() && neutral.as_ref() == token_text.as_ref() {
+            if let Ok(tree) = &attempt {
+                tokens = Some(tree_token_texts(tree, original));
+            }
         }
     }
     if attempt.is_err() && neutral != fields {
@@ -183,6 +205,15 @@ fn check_syntax(text: &str, file: FileId, map: &SrcMap) -> Result<Tree, Vec<Diag
         Ok(tree)
     } else {
         Err(diags)
+    }
+}
+
+/// The neutralized text `token_texts` parses: field names respelled where the
+/// grammar would lex keywords, then PlusCal markers made inert.
+fn token_text_input(src: &str) -> std::borrow::Cow<'_, str> {
+    match neutralize_field_names(src) {
+        std::borrow::Cow::Borrowed(original) => neutralize_pluscal(original),
+        std::borrow::Cow::Owned(fields) => std::borrow::Cow::Owned(neutralize_pluscal(&fields).into_owned()),
     }
 }
 
@@ -454,7 +485,7 @@ pub(crate) fn canonical_symbol(sym: &str) -> Option<&'static str> {
 /// - an operator symbol ending a subexpression path (`Def!++`, which the
 ///   grammar rejects) becomes an identifier of the same length, recorded in
 ///   the map.
-fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap, Option<Tree>) {
+fn preprocess(src: &str, keep_tree: bool) -> (std::borrow::Cow<'_, str>, SrcMap, Option<Tree>) {
     let b = src.as_bytes();
     let path_syms: Vec<usize> = (2..b.len())
         .filter(|&i| {
@@ -519,7 +550,7 @@ fn preprocess(src: &str) -> (std::borrow::Cow<'_, str>, SrcMap, Option<Tree>) {
             }
         }
     }
-    (std::borrow::Cow::Owned(out), map, raw_tree)
+    (std::borrow::Cow::Owned(out), map, if keep_tree { raw_tree } else { None })
 }
 
 pub(crate) fn node_span(n: Node, file: FileId, map: &SrcMap) -> Span {
@@ -538,18 +569,24 @@ pub type TokenTexts = (Vec<String>, Vec<String>);
 /// decoded contents of string literals. (`parse_modules_with_tokens` returns
 /// them too, without parsing the file again.)
 pub fn token_texts(src: &str) -> TokenTexts {
-    let fields = neutralize_field_names(src);
-    let neutral = neutralize_pluscal(&fields);
+    let neutral = token_text_input(src);
     match parse_cst(&neutral) {
         Some(tree) => tree_token_texts(&tree, src),
         None => (Vec::new(), Vec::new()),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TOKEN_COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The token texts of `tree`, a tree of `src` or of a text of the same length
 /// that differs from it only in what `neutralize_field_names` and
 /// `neutralize_pluscal` change (texts are read from `src`).
 fn tree_token_texts(tree: &Tree, src: &str) -> TokenTexts {
+    #[cfg(test)]
+    TOKEN_COLLECTIONS.with(|n| n.set(n.get() + 1));
     let mut tokens = Vec::new();
     let mut strings = Vec::new();
     let mut stack = vec![tree.root_node()];
@@ -607,5 +644,74 @@ mod token_reuse_tests {
         // The common cases keep them.
         assert!(parse_modules_with_tokens(texts[0], FileId(0)).1.is_some());
         assert!(parse_modules_with_tokens(texts[1], FileId(0)).1.is_some());
+    }
+
+    #[test]
+    fn ast_only_parsing_collects_no_tokens() {
+        let complex = "---- MODULE A ----\nVARIABLE x\nInit ==\n\t/\\ x = [Nat |-> 1]\n====\n";
+        let reusable = "---- MODULE B ----\nVARIABLE x\nInit == x = 1\n====\n";
+        TOKEN_COLLECTIONS.with(|n| n.set(0));
+        assert!(parse_modules(complex, FileId(0)).is_ok());
+        assert!(parse_module(complex, FileId(0)).is_ok());
+        assert_eq!(TOKEN_COLLECTIONS.with(|n| n.get()), 0, "AST-only parses collected token texts");
+        let (parsed, tokens) = parse_modules_with_tokens(reusable, FileId(0));
+        assert!(parsed.is_ok());
+        assert!(tokens.is_some());
+        assert_eq!(TOKEN_COLLECTIONS.with(|n| n.get()), 1);
+    }
+
+    /// The token/string sequence is written out independently of
+    /// `token_texts`: nested and adjacent modules in order, UTF-8 string
+    /// literals decoded into `strings`, and extramodular text skipped.
+    #[test]
+    fn token_texts_nested_adjacent_utf8_and_extramodular() {
+        let src = "ignored header __OUTSIDE__ = \"ignored\"\n---- MODULE Outer ----\nVARIABLE x\nInit == x = \"héllo 🌍\"\n---- MODULE Inner ----\nInside == \"né\"\n====\n====\ntrailing __BETWEEN__ \"ignored too\"\n---- MODULE Next ----\nY == 2\n====\n";
+        let expected = (
+            [
+                "----", "MODULE", "Outer", "----", "VARIABLE", "x", "Init", "==", "x", "=", "----", "MODULE", "Inner", "----", "Inside",
+                "==", "====", "====", "----", "MODULE", "Next", "----", "Y", "==", "2", "====",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+            ["héllo 🌍", "né"].into_iter().map(str::to_string).collect::<Vec<_>>(),
+        );
+        assert_eq!(token_texts(src), expected);
+        let (parsed, kept) = parse_modules_with_tokens(src, FileId(2));
+        let names: Vec<_> = parsed.unwrap().iter().map(|m| m.name.name.to_string()).collect();
+        assert_eq!(names, ["Outer", "Next"]);
+        assert_eq!(kept.as_ref(), Some(&expected));
+        let ast_only = parse_modules(src, FileId(2)).unwrap();
+        assert_eq!(ast_only.iter().map(|m| m.name.name.to_string()).collect::<Vec<_>>(), names);
+    }
+
+    /// An expanded tab changes the parsed text and a neutralized field name
+    /// changes the token text, so neither tree is the tree `token_texts`
+    /// builds: the parse returns `None` and the lazy fallback computes the
+    /// token texts from the original bytes.
+    #[test]
+    fn tab_and_neutralized_field_force_token_fallback() {
+        let src = "---- MODULE Fallback ----\nVARIABLE x\nInit ==\n\t/\\ x = [Nat |-> 1]\n====\n";
+        let (parsed, kept) = parse_modules_with_tokens(src, FileId(0));
+        assert!(parsed.is_ok(), "{parsed:?}");
+        assert!(kept.is_none(), "expanded tab plus neutralized field must fall back to token_texts");
+        let expected = (
+            ["----", "MODULE", "Fallback", "----", "VARIABLE", "x", "Init", "==", "/\\", "x", "=", "[", "Nat", "|->", "1", "]", "===="]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+        );
+        assert_eq!(token_texts(src), expected);
+    }
+
+    #[test]
+    fn malformed_utf8_module_diagnostics_match_both_entry_points() {
+        let src = "---- MODULE Broken ----\nX == \"日本語🌍\"\nBad == 1 + \"日本語🌍\" 2\n====\n";
+        let ast_only = parse_modules(src, FileId(7)).unwrap_err();
+        let (with_tokens, _) = parse_modules_with_tokens(src, FileId(7));
+        let with_tokens = with_tokens.unwrap_err();
+        assert!(!ast_only.is_empty());
+        assert_eq!(format!("{ast_only:?}"), format!("{with_tokens:?}"));
     }
 }

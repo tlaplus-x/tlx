@@ -11,16 +11,29 @@ use crate::builtins::{COMMUNITY_MODULES, STD_MODULES};
 use crate::hir::{DefId, RootSymbol};
 
 impl Program {
-    /// Parse a source file and register all of its modules (and their nested
-    /// modules). Returns the first top-level module.
-    pub(super) fn add_module_source(&mut self, path: PathBuf, src: Arc<str>, origin: ModuleOrigin) -> Result<ModIdx, Vec<SemaError>> {
+    /// Parse `src` into a new `SourceFile`, seeding its token-text cache when
+    /// the parse built a tree that supplies them.
+    pub(super) fn parse_source_file(
+        &mut self,
+        path: PathBuf,
+        src: Arc<str>,
+        origin: ModuleOrigin,
+    ) -> (FileId, Result<Vec<ast::Module>, Vec<SemaError>>) {
         let file = FileId(self.files.len() as u32);
-        self.files.push(SourceFile::with_origin(path.clone(), src.clone(), origin));
+        self.files.push(SourceFile::with_origin(path, src.clone(), origin));
         let (parsed, tokens) = tlx_front::parse::parse_modules_with_tokens(&src, file);
         if let Some(t) = tokens {
             self.files[file.0 as usize].set_token_texts(t);
         }
-        let ms = parsed.map_err(|ds| ds.into_iter().map(|d| err(d.span, d.message)).collect::<Vec<_>>())?;
+        let ms = parsed.map_err(|ds| ds.into_iter().map(|d| err(d.span, d.message)).collect::<Vec<_>>());
+        (file, ms)
+    }
+
+    /// Parse a source file and register all of its modules (and their nested
+    /// modules). Returns the first top-level module.
+    pub(super) fn add_module_source(&mut self, path: PathBuf, src: Arc<str>, origin: ModuleOrigin) -> Result<ModIdx, Vec<SemaError>> {
+        let (_, ms) = self.parse_source_file(path.clone(), src, origin);
+        let ms = ms?;
         // SANY: the first module of a file must be named after the file.
         if let (Some(m), Some(stem)) = (ms.first(), path.file_stem().and_then(|s| s.to_str())) {
             if origin == ModuleOrigin::User && *m.name.name != *stem {
@@ -398,5 +411,48 @@ mod blanked_bundled_modules {
                 stack.extend(n.children(&mut c));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_token_texts {
+    use super::*;
+
+    fn loaded_root(tag: &str) -> (tlx_testkit::TempDir, Program) {
+        let dir = tlx_testkit::TempDir::with_spec(
+            tag,
+            "---- MODULE Root ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+        );
+        let prog = Program::load(&dir.join("Root.tla"), &[]).unwrap();
+        (dir, prog)
+    }
+
+    fn overlay_file(prog: &Program) -> FileId {
+        (0..prog.files.len() as u32).map(FileId).find(|&f| prog.is_cli_overlay_file(f)).expect("overlay SourceFile")
+    }
+
+    #[test]
+    fn reusable_overlay_parse_seeds_token_cache_before_intern() {
+        let (_dir, mut prog) = loaded_root("overlay-seeded-tokens");
+        assert!(prog.file(FileId(0)).tokens.get().is_some(), "ordinary file cache must be seeded");
+        assert_eq!(prog.add_cli_invariant_expr("x = 0", 1).unwrap(), "__DebuggerExpr__1");
+        let file = prog.file(overlay_file(&prog));
+        assert!(file.tokens.get().is_some(), "reusable overlay parse must seed the token cache");
+        let expected = tlx_front::parse::token_texts(&file.src);
+        assert_eq!(file.token_texts(), &expected);
+    }
+
+    #[test]
+    fn fallback_parse_caches_overlay_token_texts_lazily() {
+        let (_dir, mut prog) = loaded_root("overlay-fallback-tokens");
+        let expr = "LET r == [Nat |-> 1] IN\n\t/\\ r.Nat = 1\n\t/\\ TRUE";
+        assert_eq!(prog.add_cli_invariant_expr(expr, 1).unwrap(), "__DebuggerExpr__1");
+        let file = prog.file(overlay_file(&prog));
+        assert!(file.tokens.get().is_none(), "expanded tab plus neutralized field must force lazy token fallback");
+        let expected = tlx_front::parse::token_texts(&file.src);
+        assert!(expected.0.iter().any(|t| t == "Nat"), "{expected:?}");
+        assert_eq!(file.token_texts(), &expected);
+        assert!(file.tokens.get().is_some(), "lazy fallback must be cached");
     }
 }

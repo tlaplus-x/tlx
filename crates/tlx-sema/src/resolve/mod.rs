@@ -519,17 +519,13 @@ impl Program {
         let start_ctx = self.ctxs.len();
         let start_def = self.defs.len();
 
-        let file = FileId(self.files.len() as u32);
         let path = PathBuf::from(format!("<cli>/{mod_name}.tla"));
-        self.files.push(SourceFile::with_origin(path, src.clone(), ModuleOrigin::User));
+        let (file, parsed) = self.parse_source_file(path, src, ModuleOrigin::User);
         self.cli_overlay_files.push(file);
 
-        let ms = match tlx_front::parse::parse_modules(&src, file) {
+        let ms = match parsed {
             Ok(ms) => ms,
-            Err(ds) => {
-                let es = ds.into_iter().map(|d| err(d.span, d.message)).collect();
-                return Err(self.annotate_files(es));
-            }
+            Err(es) => return Err(self.annotate_files(es)),
         };
         let valid_single_expr = ms.len() == 1
             && ms[0].proofs.is_empty()
