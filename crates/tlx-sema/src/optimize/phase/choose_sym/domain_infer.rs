@@ -4,8 +4,9 @@
 pub(super) use super::super::hir_util::mentions_primed_var;
 pub(super) use super::super::sym_groups::{comparable, group_mask_exact, independent, mask_atoms_domain, validate_typed_groups, GroupInfo};
 use super::super::{
+    branches_with_hooks,
     domain::{self, Atom, Domain},
-    max_local, variable, Branch,
+    max_local, variable, Branch, BranchSplitHooks, ExistsHandling,
 };
 use super::GroupMask;
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
@@ -184,7 +185,7 @@ fn binomial(n: usize, k: usize) -> usize {
     res
 }
 
-pub(super) fn expr_has_choose(e: &Expr) -> bool {
+pub(in crate::optimize::phase) fn expr_has_choose(e: &Expr) -> bool {
     if matches!(&*e.kind, ExprKind::Choose { .. }) {
         return true;
     }
@@ -226,96 +227,36 @@ pub(super) fn collect_projected_fields(e: &Expr, fold_vars: &HashMap<LocalId, Op
     visit::children(e, &mut |c| collect_projected_fields(c, fold_vars, out));
 }
 
-pub(super) fn split_branches(e: &Expr) -> Option<Vec<Branch>> {
-    fn split(e: &Expr, remaining: &mut usize, depth: usize) -> Option<Vec<Branch>> {
-        if *remaining == 0 || depth >= 128 {
-            return None;
-        }
-        *remaining -= 1;
-        match &*e.kind {
-            ExprKind::Or(es) => {
-                let mut out = Vec::new();
-                for e in es {
-                    out.extend(split(e, remaining, depth + 1)?);
-                    if out.len() > 512 {
-                        return None;
-                    }
-                }
-                Some(out)
-            }
-            ExprKind::And(es) => {
-                let mut out = vec![Branch { bounds: vec![], terms: vec![] }];
-                for e in es {
-                    let alts = split(e, remaining, depth + 1)?;
-                    if out.len().saturating_mul(alts.len()) > 512 {
-                        return None;
-                    }
-                    if alts.is_empty() && out.iter().any(|a| a.terms.iter().any(expr_has_choose)) {
-                        return None;
-                    }
-                    let mut combined = Vec::new();
-                    for a in &out {
-                        let prior_has_choose = a.terms.iter().any(expr_has_choose);
-                        for b in &alts {
-                            if prior_has_choose && !b.bounds.is_empty() {
-                                return None;
-                            }
-                            if a.terms.len() + b.terms.len() > 512 || a.bounds.len() + b.bounds.len() > 128 {
-                                return None;
-                            }
-                            let mut branch = a.clone();
-                            branch.bounds.extend(b.bounds.iter().cloned());
-                            branch.terms.extend(b.terms.iter().cloned());
-                            combined.push(branch);
-                        }
-                    }
-                    out = combined;
-                }
-                Some(out)
-            }
-            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                if bounds.iter().any(|b| expr_has_choose(&b.set)) {
-                    return None;
-                }
-                let mut out = split(body, remaining, depth + 1)?;
-                for b in &mut out {
-                    if bounds.len() + b.bounds.len() > 128 {
-                        return None;
-                    }
-                    let mut combined = bounds.clone();
-                    combined.append(&mut b.bounds);
-                    b.bounds = combined;
-                }
-                Some(out)
-            }
-            ExprKind::If { cond, then, els } => {
-                let mut left = split(then, remaining, depth + 1)?;
-                let mut right = split(els, remaining, depth + 1)?;
-                if expr_has_choose(cond)
-                    && (left.is_empty()
-                        || right.is_empty()
-                        || left.iter().any(|b| !b.bounds.is_empty())
-                        || right.iter().any(|b| !b.bounds.is_empty()))
-                {
-                    return None;
-                }
-                let neg = Expr::new(ExprKind::Builtin { op: B::Not, args: vec![cond.clone()] }, cond.span);
-                for b in &mut left {
-                    b.terms.insert(0, cond.clone());
-                }
-                for b in &mut right {
-                    b.terms.insert(0, neg.clone());
-                }
-                left.extend(right);
-                if left.len() > 512 {
-                    return None;
-                }
-                Some(left)
-            }
-            _ => Some(vec![Branch { bounds: vec![], terms: vec![e.clone()] }]),
+struct ChooseSplitHooks;
+
+impl BranchSplitHooks for ChooseSplitHooks {
+    fn split_if(&self) -> bool {
+        true
+    }
+
+    fn on_exists(&self, bounds: &[Bound], _body: &Expr) -> ExistsHandling {
+        if bounds.iter().any(|b| expr_has_choose(&b.set)) {
+            ExistsHandling::Reject
+        } else {
+            ExistsHandling::Hoist
         }
     }
-    split(e, &mut 100_000, 0)
+
+    fn allow_empty_and_factor(&self, prior: &Branch) -> bool {
+        !prior.terms.iter().any(expr_has_choose)
+    }
+
+    fn allow_and_join(&self, prior: &Branch, next: &Branch) -> bool {
+        !prior.terms.iter().any(expr_has_choose) || next.bounds.is_empty()
+    }
+
+    fn allow_if_split(&self, cond: &Expr, then_empty: bool, els_empty: bool, then_has_bounds: bool, els_has_bounds: bool) -> bool {
+        !(expr_has_choose(cond) && (then_empty || els_empty || then_has_bounds || els_has_bounds))
+    }
+}
+
+pub(super) fn split_branches(e: &Expr) -> Option<Vec<Branch>> {
+    branches_with_hooks(e, &ChooseSplitHooks)
 }
 
 pub(super) fn max_local_in_branches(bs: &[Branch]) -> u32 {

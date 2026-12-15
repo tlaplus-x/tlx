@@ -918,33 +918,20 @@ fn decompose_generator_factors(layout: &AutLayout, gens: &[Vec<u16>], total_orde
 /// if the subgroup exceeds `cap`.
 fn bounded_group_order(layout: &AutLayout, gens: &[&Vec<u16>], cap: usize) -> Option<u128> {
     let total = layout.total_keys();
-    let mut id = vec![0u16; total];
-    for g in 0..layout.num_factors() {
-        let (off, len) = layout.factor_range(g);
-        for k in 0..len {
-            id[off + k] = k as u16;
-        }
-    }
-    let mut seen: HashSet<Vec<u16>> = HashSet::from([id.clone()]);
-    let mut queue: VecDeque<Vec<u16>> = VecDeque::from([id]);
-    while let Some(cur) = queue.pop_front() {
-        for gen in gens {
-            let mut nxt = vec![0u16; total];
+    let flat_gens: Vec<Vec<usize>> = gens
+        .iter()
+        .map(|gen| {
+            let mut flat = vec![0usize; total];
             for g in 0..layout.num_factors() {
                 let (off, len) = layout.factor_range(g);
                 for k in 0..len {
-                    nxt[off + k] = gen[off + cur[off + k] as usize];
+                    flat[off + k] = off + gen[off + k] as usize;
                 }
             }
-            if seen.insert(nxt.clone()) {
-                if seen.len() > cap {
-                    return None;
-                }
-                queue.push_back(nxt);
-            }
-        }
-    }
-    Some(seen.len() as u128)
+            flat
+        })
+        .collect();
+    tlx_sema::optimize::bounded_perm_group_order(total, &flat_gens, cap).map(|n| n as u128)
 }
 
 #[cfg(test)]

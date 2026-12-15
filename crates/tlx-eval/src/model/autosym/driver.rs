@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::augment::apply_augmented;
-use super::product::{candidate_keys, certify_choose_groups, certify_groups, eligible_proven, CertifiedProduct, MAX_ORDER};
-use super::subgroup::certify_subgroups;
+use super::product::{
+    candidate_keys, certify_choose_groups, certify_fresh_alloc_groups, certify_groups, eligible_proven, CertifiedProduct, MAX_ORDER,
+};
+use super::subgroup::{certify_subgroups, CertifiedSubgroup};
 use super::{analyze, sym_group_from_candidate, Analysis, SetResult, Verdict};
 use crate::model::symcheck::{self, Bounds};
 use crate::model::{InterpModel, ProjectionMode, ReducedProbe};
@@ -137,10 +139,22 @@ impl CrossCheckFailure {
     }
 }
 
-struct Precertified {
+struct PrecertifiedFull {
     names: Vec<String>,
     group_text: String,
     certificate: crate::model::SymmetryCertificate,
+}
+
+enum Precertified {
+    Full(PrecertifiedFull),
+    Subgroup(CertifiedSubgroup),
+}
+
+#[derive(Clone, Copy)]
+struct SymApplyPolicy<'a> {
+    off: bool,
+    allow_orbit: bool,
+    forced: &'a [&'a str],
 }
 
 /// Run automatic symmetry analysis, optional `-optimize` state projection,
@@ -149,9 +163,11 @@ struct Precertified {
 pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Result<ReductionOutcome, Box<CrossCheckFailure>> {
     let mut report = ReductionReport::default();
     let mut an = analyze(model);
+    let allow_orbit = opts.optimize;
 
     // Promote `CHOOSE`-rejected candidates only when a connected Lean
-    // choice-symmetry certificate (`ChooseSymCertificate`) proves them statically.
+    // choice-symmetry certificate (`ChooseSymCertificate`, or `FreshAllocSymCertificate`
+    // under `-optimize`) proves them statically.
     let mut precertified: Option<Precertified> = None;
     if (opts.tlc || !opts.noautosymmetry)
         && opts.forced.is_empty()
@@ -159,13 +175,13 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         && not_applicable(model, &an).is_none()
         && an.sets.iter().any(|s| matches!(&s.choose_verdict, Some(Verdict::Proven { .. })))
     {
-        precertified = promote_certified_choices(model, &mut an);
+        precertified = promote_certified_choices(model, &mut an, allow_orbit);
     }
     report.phases.push(("auto symmetry analysis", an.elapsed));
     record_analysis_lines(&an, &mut report.stats_lines);
 
     if opts.tlc {
-        let suggestion = tlc_suggestion(model, &an, precertified.as_ref());
+        let suggestion = tlc_suggestion(model, &an, precertified.as_ref(), allow_orbit);
         return Ok(ReductionOutcome { kind: ReductionKind::Suggestion(suggestion), report });
     }
 
@@ -195,16 +211,16 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         .map(|(rule, omitted)| ProjectionApplied { rule, omitted });
     let reusable = if projection.is_none() { precertified.take() } else { None };
     let forced_refs: Vec<&str> = opts.forced.iter().map(String::as_str).collect();
+    let sym_policy = SymApplyPolicy { off: opts.noautosymmetry, allow_orbit, forced: &forced_refs };
 
     let mut apply_notes = Vec::new();
-    let mut applied =
-        match apply_symmetry(model, &mut an, opts.noautosymmetry, &forced_refs, reusable, &mut apply_notes, &mut report.phases) {
-            Ok(a) => a,
-            Err(w) => {
-                report.stats_lines.extend(apply_notes);
-                return Err(Box::new(CrossCheckFailure::from_witness(w, report)));
-            }
-        };
+    let mut applied = match apply_symmetry(model, &mut an, sym_policy, reusable, &mut apply_notes, &mut report.phases) {
+        Ok(a) => a,
+        Err(w) => {
+            report.stats_lines.extend(apply_notes);
+            return Err(Box::new(CrossCheckFailure::from_witness(w, report)));
+        }
+    };
 
     // When `unobserved-state-projection` composed with an uncertified declared
     // `.cfg` `SYMMETRY` (`applied.is_none()`), run a bounded `symcheck` sanity
@@ -235,7 +251,8 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         if let Some(sym_model) = unprojected {
             let proj_rule = projection.as_ref().map_or("projection", |p| p.rule);
             let mut sym_report = ReductionReport::default();
-            let race = race_projection_vs_symmetry(model, sym_model, proj_rule, &an, &forced_refs, precertified, &mut sym_report);
+            let race_policy = SymApplyPolicy { off: false, allow_orbit, forced: &forced_refs };
+            let race = race_projection_vs_symmetry(model, sym_model, proj_rule, &an, race_policy, precertified, &mut sym_report);
             report.phases.extend(sym_report.phases);
             match race {
                 Ok(Some((sym_model, sym_applied))) => {
@@ -270,7 +287,7 @@ fn record_analysis_lines(an: &Analysis, lines: &mut Vec<String>) {
     }
 }
 
-fn tlc_suggestion(model: &InterpModel, an: &Analysis, precertified: Option<&Precertified>) -> Option<String> {
+fn tlc_suggestion(model: &InterpModel, an: &Analysis, precertified: Option<&Precertified>, allow_orbit: bool) -> Option<String> {
     // With a `VIEW`, TLC's verbatim path (least orbit state, then the view)
     // needs the view to be a symmetry-compatible encoding of the whole
     // state: only a full-retention tuple is a bijection. An omitting tuple's
@@ -282,12 +299,13 @@ fn tlc_suggestion(model: &InterpModel, an: &Analysis, precertified: Option<&Prec
     let cert_group = if model.live.is_empty() {
         if !an.group_text().is_empty() && not_applicable(model, an).is_none() {
             let text = match precertified {
-                Some(pc) => Some(pc.group_text.clone()),
+                Some(Precertified::Full(pc)) => Some(pc.group_text.clone()),
+                Some(Precertified::Subgroup(sub)) => Some(sub.text.clone()),
                 None => {
                     let eligible = eligible_proven(an);
-                    let full_res = certify_groups(model, &eligible);
+                    let full_res = certify_groups(model, &eligible, allow_orbit);
                     let full_ord = full_res.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
-                    if let Some(sub) = certify_subgroups(model, &an.subgroups, &eligible, full_ord) {
+                    if let Some(sub) = certify_subgroups(model, &an.subgroups, &eligible, full_ord, allow_orbit) {
                         Some(sub.text)
                     } else {
                         full_res.map(|(sel, _)| sel.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x "))
@@ -330,13 +348,13 @@ fn race_projection_vs_symmetry(
     mut sym_model: InterpModel,
     proj_rule: &'static str,
     an: &Analysis,
-    forced: &[&str],
+    policy: SymApplyPolicy<'_>,
     precertified: Option<Precertified>,
     sym_report: &mut ReductionReport,
 ) -> Result<Option<(InterpModel, Applied)>, CrossCheckWitness> {
     let mut an_sym = an.clone();
     let Some(sym_applied) =
-        apply_symmetry(&mut sym_model, &mut an_sym, false, forced, precertified, &mut sym_report.stats_lines, &mut sym_report.phases)?
+        apply_symmetry(&mut sym_model, &mut an_sym, policy, precertified, &mut sym_report.stats_lines, &mut sym_report.phases)?
     else {
         return Ok(None);
     };
@@ -416,8 +434,8 @@ fn probe_candidate_movement(model: &InterpModel, eligible: &[&SetResult], phases
 fn select_full_product<'a>(
     model: &InterpModel,
     eligible: &[&'a SetResult],
-    forced: &[&str],
-    mut precertified: Option<Precertified>,
+    policy: SymApplyPolicy<'_>,
+    mut precertified: Option<PrecertifiedFull>,
     pending_notes: &mut Vec<String>,
     phases: &mut Vec<(&'static str, Duration)>,
 ) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
@@ -429,7 +447,7 @@ fn select_full_product<'a>(
     let mut fallback: Option<(Vec<&'a SetResult>, CertifiedProduct)> = None;
     loop {
         let remaining: Vec<&'a SetResult> = eligible.iter().copied().filter(|s| !excluded.contains(&s.candidate.name)).collect();
-        let reused = if forced.is_empty() {
+        let reused = if policy.forced.is_empty() {
             precertified.take().and_then(|pc| {
                 let sel = pc
                     .names
@@ -441,7 +459,7 @@ fn select_full_product<'a>(
         } else {
             None
         };
-        let Some((selected, cert_out)) = reused.or_else(|| certify_groups(model, &remaining)) else {
+        let Some((selected, cert_out)) = reused.or_else(|| certify_groups(model, &remaining, policy.allow_orbit)) else {
             if let Some(prev) = fallback.take() {
                 pending_notes.clear();
                 return Some(prev);
@@ -473,6 +491,18 @@ fn select_full_product<'a>(
     }
 }
 
+/// True when `model` and `an` have candidates that `FreshAllocSym` (`OrbitSafety`)
+/// could evaluate, used to emit a clear `-stats` note when `-optimize` is off.
+fn orbit_safety_candidates_present(model: &InterpModel, an: &Analysis) -> bool {
+    if !model.live.is_empty() || model.has_automatic_projection() {
+        return false;
+    }
+    let has_choose_cand = an.sets.iter().any(|s| matches!(&s.choose_verdict, Some(Verdict::Proven { .. })));
+    let has_omitting_view_subgroup =
+        !an.subgroups.is_empty() && model.has_view() && !model.view_retains_all() && model.tuple_view_vars().is_some();
+    has_choose_cand || has_omitting_view_subgroup
+}
+
 /// Apply the proven symmetry of `an` to `model` when it is allowed: the
 /// safety search only (no temporal properties), no unsupported VIEW, and no
 /// builtin whose output or result depends on the states explored. A declared
@@ -483,17 +513,16 @@ fn select_full_product<'a>(
 fn apply_symmetry(
     model: &mut InterpModel,
     an: &mut Analysis,
-    off: bool,
-    forced: &[&str],
+    policy: SymApplyPolicy<'_>,
     precertified: Option<Precertified>,
     notes: &mut Vec<String>,
     phases: &mut Vec<(&'static str, Duration)>,
 ) -> Result<Option<Applied>, CrossCheckWitness> {
-    if off {
+    if policy.off {
         notes.push("not applied: -noautosymmetry".into());
         return Ok(None);
     }
-    an.force(forced);
+    an.force(policy.forced);
     if model.ip.cfg.symmetry.is_some() {
         if let Some(why) = not_applicable_with(model, an, true) {
             notes.push(format!("not applied: {why}"));
@@ -507,7 +536,13 @@ fn apply_symmetry(
     }
     let proven: Vec<&SetResult> = an.proven().collect();
     let has_subgroups = !an.subgroups.is_empty();
+    let note_orbit_gated = |notes: &mut Vec<String>| {
+        if !policy.allow_orbit && orbit_safety_candidates_present(model, an) {
+            notes.push("fresh-slot allocator orbit symmetry: not applied (requires -optimize)".into());
+        }
+    };
     if proven.is_empty() && !has_subgroups {
+        note_orbit_gated(notes);
         return Ok(None);
     }
     let eligible = eligible_proven(an);
@@ -515,17 +550,36 @@ fn apply_symmetry(
         notes.push(format!("{}: not applied (the group would have more than {MAX_ORDER} elements)", s.candidate.name));
     }
     if eligible.is_empty() && !has_subgroups {
+        note_orbit_gated(notes);
         return Ok(None);
     }
 
-    let mut pending_notes = Vec::new();
-    let full_choice = select_full_product(model, &eligible, forced, precertified, &mut pending_notes, phases);
-    let full_order = full_choice.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
-    let sub_choice = if has_subgroups && !model.has_automatic_projection() && (!model.has_view() || model.view_retains_all()) {
-        certify_subgroups(model, &an.subgroups, &eligible, full_order)
-    } else {
-        None
+    let (precert_full, precert_sub) = match precertified {
+        Some(Precertified::Full(full)) => (Some(full), None),
+        Some(Precertified::Subgroup(sub)) => (None, Some(sub)),
+        None => (None, None),
     };
+    let subgroups_allowed = has_subgroups
+        && !model.has_automatic_projection()
+        && (!model.has_view() || model.view_retains_all() || model.tuple_view_vars().is_some());
+    let max_full_order = eligible.iter().fold(1u128, |o, s| o.saturating_mul(s.group_order()));
+
+    let mut pending_notes = Vec::new();
+    let (full_choice, sub_choice) =
+        if subgroups_allowed && policy.forced.is_empty() && precert_sub.as_ref().is_some_and(|sub| sub.order >= max_full_order) {
+            (None, precert_sub)
+        } else {
+            let full_choice = select_full_product(model, &eligible, policy, precert_full, &mut pending_notes, phases);
+            let full_order = full_choice.as_ref().map_or(1u128, |(sel, _)| sel.iter().fold(1u128, |o, s| o * s.group_order()));
+            let sub_choice = if subgroups_allowed {
+                precert_sub
+                    .filter(|sub| policy.forced.is_empty() && sub.order > full_order)
+                    .or_else(|| certify_subgroups(model, &an.subgroups, &eligible, full_order, policy.allow_orbit))
+            } else {
+                None
+            };
+            (full_choice, sub_choice)
+        };
 
     let (gens, text, certificate, var_layouts) = if let Some(sub) = sub_choice {
         (sub.gens, sub.text, sub.certificate, sub.var_layouts)
@@ -540,12 +594,17 @@ fn apply_symmetry(
         } else {
             notes.push("not applied: no connected Lean certificate for automatic symmetry".into());
         }
+        note_orbit_gated(notes);
         return Ok(None);
     };
 
     let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
     let t0 = Instant::now();
-    let check = symcheck::check_perms_with_layout(model, gens.clone(), var_layouts.as_deref(), &bounds);
+    let check = if certificate.kind.is_orbit_simulation() {
+        symcheck::check_orbit_perms(model, gens.clone(), &bounds)
+    } else {
+        symcheck::check_perms_with_layout(model, gens.clone(), var_layouts.as_deref(), &bounds)
+    };
     phases.push(("auto symmetry cross-check", t0.elapsed()));
     match check {
         Ok(r) => {
@@ -573,20 +632,7 @@ fn apply_symmetry(
     Ok(Some(Applied { group: text }))
 }
 
-fn promote_certified_choices(model: &InterpModel, an: &mut Analysis) -> Option<Precertified> {
-    let mut trial = an.clone();
-    let mut has_promotable = false;
-    for s in &mut trial.sets {
-        if let Some(v @ Verdict::Proven { .. }) = &s.choose_verdict {
-            s.verdict = v.clone();
-            has_promotable = true;
-        }
-    }
-    if !has_promotable {
-        return None;
-    }
-    let eligible = eligible_proven(&trial);
-    let (selected, certificate) = certify_choose_groups(model, &eligible)?;
+fn promote_full_choice(an: &mut Analysis, selected: &[&SetResult], certificate: crate::model::SymmetryCertificate) -> Option<Precertified> {
     let names: Vec<String> = selected.iter().map(|s| s.candidate.name.clone()).collect();
     let certified_names: HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut promoted_any = false;
@@ -607,7 +653,49 @@ fn promote_certified_choices(model: &InterpModel, an: &mut Analysis) -> Option<P
         return None;
     }
     let group_text = selected.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ");
-    Some(Precertified { names, group_text, certificate })
+    Some(Precertified::Full(PrecertifiedFull { names, group_text, certificate }))
+}
+
+fn promote_certified_choices(model: &InterpModel, an: &mut Analysis, allow_orbit: bool) -> Option<Precertified> {
+    let mut trial = an.clone();
+    let mut has_promotable = false;
+    for s in &mut trial.sets {
+        if let Some(v @ Verdict::Proven { .. }) = &s.choose_verdict {
+            s.verdict = v.clone();
+            has_promotable = true;
+        }
+    }
+    if !has_promotable {
+        return None;
+    }
+    let eligible = eligible_proven(&trial);
+    if let Some((selected, certificate)) = certify_choose_groups(model, &eligible, false) {
+        return promote_full_choice(an, &selected, certificate);
+    }
+    if !allow_orbit {
+        return None;
+    }
+    // Coupled subgroup + fresh-slot allocator `CHOOSE` (gated on `-optimize`):
+    // prefer the joint subgroup certification and thread `CertifiedSubgroup`
+    // through `Precertified` so `apply_symmetry` does not re-run it.
+    if !an.subgroups.is_empty() && (!model.has_view() || model.view_retains_all() || model.tuple_view_vars().is_some()) {
+        let base_order = eligible_proven(an).iter().fold(1u128, |o, s| o.saturating_mul(s.group_order()));
+        if let Some(sub) = certify_subgroups(model, &trial.subgroups, &eligible, base_order, true) {
+            let promoted_set: HashSet<&str> = sub.full_names.iter().map(String::as_str).collect();
+            for s in &mut an.sets {
+                if promoted_set.contains(s.candidate.name.as_str()) {
+                    if let Some(v @ Verdict::Proven { .. }) = &s.choose_verdict {
+                        s.verdict = v.clone();
+                    }
+                }
+            }
+            return Some(Precertified::Subgroup(sub));
+        }
+    }
+    if let Some((selected, certificate)) = certify_fresh_alloc_groups(model, &eligible) {
+        return promote_full_choice(an, &selected, certificate);
+    }
+    None
 }
 
 /// Why no symmetry is applied to `model` at all, if so.

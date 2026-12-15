@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::super::env::RecArgGuard;
 use super::super::infer::collect_rec_call_args;
-use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode};
+use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode, FieldPath};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
 use crate::{builtins::Builtin as B, hir::*};
@@ -657,7 +657,7 @@ impl<'a> TotalityChecker<'a> {
         steps: &mut usize,
     ) -> Option<(u32, Shape, CheckEnv)> {
         let mut map_expr: Option<Expr> = None;
-        let mut all_fields: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut all_fields: BTreeSet<FieldPath> = BTreeSet::new();
         let mut saw_direct = false;
         let mut saw_field = false;
         for arg in rec_args {
@@ -678,7 +678,7 @@ impl<'a> TotalityChecker<'a> {
             return None;
         }
         let map_expr = map_expr?;
-        let fields_vec: Vec<Arc<str>> = all_fields.into_iter().collect();
+        let fields_vec: Vec<FieldPath> = all_fields.into_iter().collect();
         let fact = self.lookup_acyclic_map(&map_expr, &fields_vec)?.clone();
         let map_sh = self.check_expr(&map_expr, allow_prime, in_prime, env, steps)?;
         let (dom_sh, map_range, _) = fn_dom_range(&map_sh)?;

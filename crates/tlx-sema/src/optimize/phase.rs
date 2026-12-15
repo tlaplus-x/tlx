@@ -18,6 +18,7 @@ mod const_subst;
 mod domain;
 mod equiv_sym;
 mod erasure;
+mod fresh_alloc_sym;
 mod hir_util;
 mod history;
 mod keyed;
@@ -54,6 +55,7 @@ pub use equiv_sym::{
     ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
 };
 pub use erasure::{unobserved_projection, unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding};
+pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::{classify_extrema_ite, unwrap_tlc_eval, ExtremaKind};
 pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
@@ -62,6 +64,7 @@ pub use spec::{
     CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec,
     AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
+pub use sym_groups::bounded_perm_group_order;
 pub use sym_norm::{
     classify_ac_op_body, infer_var_domains, match_rec_fold_let, proves_var_membership, AcOpKind, RecFoldStep, SymNormalizer,
 };
@@ -77,8 +80,9 @@ pub use threshold::{threshold_counter_projection, threshold_counter_projection_w
 
 // Supporting items the `phase` submodules import from `super`.
 pub(in crate::optimize::phase) use branch::{
-    binding, binding_with_index, branches, branches_positioned, branches_with_if, branches_with_if_positioned, mentions_phase_var,
-    split_aliased_branches, unchanged, variable, AliasedBranch, Branch, BranchBindings,
+    binding, binding_with_index, branches, branches_positioned, branches_with_hooks, branches_with_if, branches_with_if_positioned,
+    mentions_phase_var, split_aliased_branches, unchanged, variable, AliasedBranch, Branch, BranchBindings, BranchSplitHooks,
+    ExistsHandling,
 };
 pub(in crate::optimize::phase) use cert::OpenCert;
 pub(in crate::optimize::phase) use cfg_override::{
@@ -89,7 +93,7 @@ pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exac
 pub(in crate::optimize::phase) use hir_util::{
     atom_nat, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive, expr_alpha_eq,
     expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_any_var, mentions_local, mentions_prime_or_unchanged,
-    mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged,
+    mentions_var, mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, subst_primed_var,
 };
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,

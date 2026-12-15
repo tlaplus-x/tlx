@@ -3,7 +3,7 @@
 The automatic symmetry pipeline supports disjoint products of full permutation
 groups (2–7 model values, opaque strings, or sort-separated position-typed `Int`
 scalarset keys per group, total group order at most 5,040) and constant-stabilizing
-subgroups of the colored constant hypergraph through five connected Lean certificate
+subgroups of the colored constant hypergraph through six connected Lean certificate
 emitters:
 
 1. **`KeyedCertificate.lean` (`phase/keyed/`):**
@@ -48,6 +48,15 @@ emitters:
    Every read constant structure is lifted into Lean `ConstVal` and every
    runtime generator is decidably verified (`generatorsValid consts generators = true`)
    so Lean rejects non-automorphic permutations violating coupled or ring constants.
+6. **`FreshAllocSymCertificate.lean` (`phase/fresh_alloc_sym/`, enabled under `-optimize`):** injective-memo
+   fresh-slot allocator `CHOOSE` orbit symmetry and reconstructible `VIEW`s layered
+   over `ChooseSymPrelude.lean`, `EquivSymCertificate.lean`, `OrbitQuotient.lean`,
+   and `SubgroupSymCertificate.lean`. Covers order-dependent fresh-key allocation
+   (`IF \E h \in K : tbl[h] = v THEN CHOOSE h \in K : tbl[h] = v ELSE CHOOSE h \in K : tbl[h] = Empty`)
+   under an arbitrary universally quantified `valRank`, proving free-slot transposition
+   orbit simulation (`StepBranchRel_sim`) jointly with constant-stabilizing coupled
+   subgroups (`Aut(...) x Permutations(K)`) and reconstructible tuple `VIEW`s omitting
+   the memo table (`tbl`) and/or `lastIndiff` cursor (`lastHash`).
 
 ## Examples
 
@@ -114,6 +123,13 @@ emitters:
   2-key functional dependency `(ins, bal) -> val` across one-shot `rmState`,
   2D provenance map `aState`, and derived `"phase1b"` witnesses discharging
   `(CHOOSE m \in mset : m.mbal = maxbal).mval` under `KeyedChooseEquivCertificate`.
+- [FreshAllocChoose.tla](FreshAllocChoose.tla) ([FreshAllocChoose.cfg](FreshAllocChoose.cfg)):
+  content-addressed fresh-hash allocator (`HashOf`) with coupled node/key constants
+  (`PrivKeyOf`, `PubKeyOf`) and omitting `VIEW == <<ledger, received>>`. Under `-optimize`,
+  automatic symmetry proves `Aut(Node, PrivKey, PubKey; order 2) x Permutations(Hash)` under
+  `FreshAllocSymCertificate` (`GeneratedFreshAllocSymmetry`), reducing 609 concrete
+  states to 289 orbit classes while preserving safety verdicts and concrete
+  counterexample replay.
 - [TupleView.tla](TupleView.tla) ([TupleView.cfg](TupleView.cfg)): a nested,
   reordered **declared** tuple `VIEW` built from zero-arity variable-group
   definitions (`View == <<logVars, serverVars>>`) that retains every variable, so

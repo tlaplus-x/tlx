@@ -749,7 +749,12 @@ impl InterpModel {
     pub fn check_symmetry_claim(&self, s: &State) {
         let Some(c) = &self.claim else { return };
         // (An evaluation error is the search's to report.)
-        if let Ok(Some((perm, d))) = symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX) {
+        let mismatch = if self.symmetry_cert_kind.is_some_and(SymmetryCertKind::is_orbit_simulation) {
+            symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
+        } else {
+            symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX)
+        };
+        if let Ok(Some((perm, d))) = mismatch {
             let edge = match &d.edge {
                 Some(symcheck::Edge::Images { original, image }) => {
                     format!("\nsuccessor t:\n{}\np(t):\n{}", c.plain.render(original), c.plain.render(image))
@@ -1005,10 +1010,27 @@ impl InterpModel {
         Ok(self.compute_fp_and_var_fps(vals, level, base)?.0)
     }
 
+    /// Reduced orbit fingerprint of `s` under this model's installed symmetry
+    /// group and optional projected `VIEW`, always computing the reduced orbit
+    /// key even when invoked through a `FpMode::Plain` wrapper (e.g.
+    /// `CompiledModel::base` under `TLX_SYMMETRY_PARANOID`).
+    pub(super) fn orbit_fp(&self, s: &State) -> EResult<u64> {
+        Ok(self.compute_fp_and_var_fps_with_plain(&s.vals, s.level, None, false)?.0)
+    }
+
     /// `compute_fp`, and the fingerprints of the variable values when they
     /// were computed (no VIEW).
     fn compute_fp_and_var_fps(&self, vals: &Arc<[Value]>, level: u32, base: Option<&State>) -> EResult<(u64, Option<Arc<[u64]>>)> {
-        let plain = self.fp_mode == FpMode::Plain;
+        self.compute_fp_and_var_fps_with_plain(vals, level, base, self.fp_mode == FpMode::Plain)
+    }
+
+    fn compute_fp_and_var_fps_with_plain(
+        &self,
+        vals: &Arc<[Value]>,
+        level: u32,
+        base: Option<&State>,
+        plain: bool,
+    ) -> EResult<(u64, Option<Arc<[u64]>>)> {
         if let (Some(v), false) = (&self.view, plain) {
             if self.has_projected_symmetry() {
                 return Ok((self.projected_orbit_fp(v, vals, level)?, None));

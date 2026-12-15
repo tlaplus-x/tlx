@@ -41,6 +41,7 @@ mod erasure_record_fields;
 mod escape;
 mod exists_elision;
 mod fpset_full;
+mod fresh_alloc_sym;
 mod fuzztla_regressions;
 mod history_projection;
 mod java_only;
@@ -119,6 +120,7 @@ fn all_test_files_registered() {
         "escape",
         "exists_elision",
         "fpset_full",
+        "fresh_alloc_sym",
         "fuzztla_regressions",
         "history_projection",
         "integration",

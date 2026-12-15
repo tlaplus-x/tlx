@@ -720,11 +720,13 @@ impl<'a> TotalityChecker<'a> {
                 if let ExprKind::Local(l) = &*args[0].kind {
                     env.discharge_dom_set(*l, &args[1], in_prime);
                 }
+                self.narrow_non_membership_fact(&args[0], &args[1], in_prime, vars, env);
             }
             ExprKind::Builtin { op: B::NotIn, args } if positive && args.len() == 2 => {
                 if let ExprKind::Local(l) = &*args[0].kind {
                     env.discharge_dom_set(*l, &args[1], in_prime);
                 }
+                self.narrow_non_membership_fact(&args[0], &args[1], in_prime, vars, env);
             }
             ExprKind::Builtin { op: B::NotIn, args } if !positive && args.len() == 2 => {
                 self.narrow_membership_fact(&args[0], &args[1], in_prime, vars, env);
@@ -774,6 +776,24 @@ impl<'a> TotalityChecker<'a> {
                 self.narrow_affine_seq_cmp(&args[0], eff, &args[1], in_prime, vars, env);
             }
             _ => {}
+        }
+    }
+
+    /// Soundly refine `elem \notin {e_1, ..., e_k}` (or `~(elem \in {e_1, ..., e_k})`)
+    /// by applying `elem /= e_i` for every enumerated member.
+    fn narrow_non_membership_fact(&self, elem_expr: &Expr, set_expr: &Expr, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        let mut s = set_expr;
+        while let ExprKind::Builtin { op: B::TLCEval, args } = &*s.kind {
+            if args.len() == 1 {
+                s = &args[0];
+            } else {
+                break;
+            }
+        }
+        if let ExprKind::SetEnum(es) = &*s.kind {
+            for e in es {
+                self.narrow_eq(elem_expr, e, false, in_prime, vars, env);
+            }
         }
     }
 
@@ -1211,12 +1231,21 @@ impl<'a> TotalityChecker<'a> {
                 Some(field_of_shape(&rs, field))
             }
             ExprKind::FnApp { func, args } => {
-                let key = fn_app_place(func, args, in_prime)?;
-                if let Some(ov) = env.fn_app_overrides.get(&key) {
-                    return Some(ov.clone());
+                if let Some(key) = fn_app_place(func, args, in_prime) {
+                    if let Some(ov) = env.fn_app_overrides.get(&key) {
+                        return Some(ov.clone());
+                    }
                 }
-                let fs = self.read_place(func, in_prime, vars, env)?;
-                Some(fn_app_range(&fs))
+                let mut base = self.read_place(func, in_prime, vars, env).map(|fs| fn_app_range(&fs));
+                for (oe, op, os) in &env.expr_overrides {
+                    if expr_alpha_eq(e, in_prime, oe, *op) {
+                        base = Some(match base {
+                            Some(b) => narrow_shape(&b, os),
+                            None => os.clone(),
+                        });
+                    }
+                }
+                base
             }
             _ => None,
         }
@@ -1283,6 +1312,14 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::FnApp { func, args } => {
                 if let Some(key) = fn_app_place(func, args, in_prime) {
                     env.fn_app_overrides.insert(key, shape);
+                } else if !expr_mentions_free_at(e) {
+                    if let Some((_, _, existing)) =
+                        env.expr_overrides.iter_mut().rev().find(|(oe, op, _)| expr_alpha_eq(e, in_prime, oe, *op))
+                    {
+                        *existing = narrow_shape(existing, &shape);
+                    } else {
+                        env.expr_overrides.push((e.clone(), in_prime, shape));
+                    }
                 }
             }
             _ => {}

@@ -556,6 +556,14 @@ impl<'a> LowerCtx<'a> {
         self.locals.pop();
     }
 
+    pub(in crate::optimize::phase) fn push_at_local(&mut self) {
+        self.locals.push(Slot::At);
+    }
+
+    pub(in crate::optimize::phase) fn pop_at_local(&mut self) {
+        self.locals.pop();
+    }
+
     pub(in crate::optimize::phase) fn pop_bound_local(&mut self, id: LocalId) {
         self.locals.pop();
         self.check_env.unbind_local(id);

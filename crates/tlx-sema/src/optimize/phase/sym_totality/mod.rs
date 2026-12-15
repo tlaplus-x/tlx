@@ -943,7 +943,7 @@ impl<'a> TotalityChecker<'a> {
     pub(in crate::optimize::phase::sym_totality) fn lookup_acyclic_map(
         &self,
         map: &Expr,
-        fields: &[Arc<str>],
+        fields: &[map_dag::FieldPath],
     ) -> Option<&map_dag::AcyclicMapFact> {
         let fact = self.find_acyclic_map(map)?;
         if fields.is_empty() {
@@ -1003,21 +1003,23 @@ impl<'a> TotalityChecker<'a> {
             return None;
         }
         let fact = self.find_acyclic_map(map)?;
-        let (src_key, target_sh) = match &*arg.kind {
-            ExprKind::Field { record, field } => {
-                let ExprKind::FnApp { func, args } = &*record.kind else { return None };
-                if args.len() != 1 || !expr_alpha_eq(func, in_prime, map, in_prime) || !fact.fields.contains(field) {
+        let (src_key, target_sh) = match map_dag::peel_field_chain(arg) {
+            Some((base, path)) => {
+                let ExprKind::FnApp { func, args } = &*base.kind else { return None };
+                if args.len() != 1 || !expr_alpha_eq(func, in_prime, map, in_prime) || !fact.fields.contains(&path) {
                     return None;
                 }
-                (&args[0], fact.field_target_shapes.get(field)?)
+                (&args[0], fact.field_target_shapes.get(&path)?)
             }
-            ExprKind::FnApp { func, args } if args.len() == 1 && fact.direct_ptr => {
-                if !expr_alpha_eq(func, in_prime, map, in_prime) {
-                    return None;
+            None => match &*arg.kind {
+                ExprKind::FnApp { func, args } if args.len() == 1 && fact.direct_ptr => {
+                    if !expr_alpha_eq(func, in_prime, map, in_prime) {
+                        return None;
+                    }
+                    (&args[0], fact.direct_target_shape.as_ref()?)
                 }
-                (&args[0], fact.direct_target_shape.as_ref()?)
-            }
-            _ => return None,
+                _ => return None,
+            },
         };
         if !self.is_acyclic_slot_allocated(map, src_key, in_prime, env, fact, depth + 1) {
             return None;

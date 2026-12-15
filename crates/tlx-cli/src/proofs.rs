@@ -31,6 +31,8 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
             "parametric phase-field/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedThresholdSymmetry")) {
             "parametric threshold-counter/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedFreshAllocSymmetry")) {
+            "parametric fresh-slot allocator orbit-symmetry and reconstructible-VIEW rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
         } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
             "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasure")) {
@@ -56,6 +58,8 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
         } else {
             "parametric well-founded tau-confluence rule-IR certificate; lowering and runtime remain trusted"
         }
+    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedFreshAllocSymmetry")) {
+        "parametric fresh-slot allocator orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedKeyedChooseSymmetry")) {
         "parametric keyed-FD choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
     } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {

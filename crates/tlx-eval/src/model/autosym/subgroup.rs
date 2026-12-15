@@ -19,6 +19,7 @@ pub(super) struct CertifiedSubgroup {
     pub(super) certificate: SymmetryCertificate,
     pub(super) var_layouts: Option<Vec<ScalarsetLayout>>,
     pub(super) order: u128,
+    pub(super) full_names: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ struct SubgroupComp {
     text: String,
     order: u128,
     is_subgroup: bool,
+    cand_name: Option<String>,
 }
 
 fn full_sym_index_gens(n: usize) -> Vec<Vec<Vec<usize>>> {
@@ -97,6 +99,7 @@ fn collect_subgroup_comps(ip: &Interp, subgroups: &[SubgroupResult]) -> Vec<Subg
                 text: sg.group_text(),
                 order: sg.order,
                 is_subgroup: true,
+                cand_name: None,
             })
         })
         .collect();
@@ -129,6 +132,7 @@ fn collect_full_comps(ip: &Interp, eligible_full: &[&SetResult]) -> Vec<Subgroup
                 text,
                 order: ord,
                 is_subgroup: false,
+                cand_name: Some(s.candidate.name.clone()),
             })
         })
         .collect();
@@ -169,6 +173,7 @@ pub(super) fn certify_subgroups(
     subgroups: &[SubgroupResult],
     eligible_full: &[&SetResult],
     min_order: u128,
+    allow_orbit: bool,
 ) -> Option<CertifiedSubgroup> {
     if min_order >= SUBGROUP_MAX_ORDER {
         return None;
@@ -188,8 +193,9 @@ pub(super) fn certify_subgroups(
         if order <= min_order {
             return None;
         }
-        let (certificate, var_layouts) = model.subgroup_symmetry_certificate_with_layout(&sg)?;
-        Some(CertifiedSubgroup { gens, text, certificate, var_layouts, order })
+        let (certificate, var_layouts) = model.subgroup_symmetry_certificate_with_layout_opts(&sg, allow_orbit)?;
+        let full_names = chosen.iter().filter_map(|c| c.cand_name.clone()).collect();
+        Some(CertifiedSubgroup { gens, text, certificate, var_layouts, order, full_names })
     };
 
     // Fast path: greedily combine all disjoint subgroup + full components in
@@ -204,9 +210,9 @@ pub(super) fn certify_subgroups(
     let mut best: Option<(Vec<&SubgroupComp>, CertifiedSubgroup)> = None;
     for c in &sub_comps {
         if let Some((sg, gens, text, order)) = assemble_subgroup(&[c]) {
-            if let Some((certificate, var_layouts)) = model.subgroup_symmetry_certificate_with_layout(&sg) {
+            if let Some((certificate, var_layouts)) = model.subgroup_symmetry_certificate_with_layout_opts(&sg, allow_orbit) {
                 if best.as_ref().is_none_or(|(_, prev)| order > prev.order) {
-                    best = Some((vec![c], CertifiedSubgroup { gens, text, certificate, var_layouts, order }));
+                    best = Some((vec![c], CertifiedSubgroup { gens, text, certificate, var_layouts, order, full_names: Vec::new() }));
                 }
             }
         }
@@ -220,10 +226,11 @@ pub(super) fn certify_subgroups(
         let mut trial = chosen.clone();
         trial.push(c);
         if let Some((sg, gens, text, order)) = assemble_subgroup(&trial) {
-            if let Some((certificate, var_layouts)) = model.subgroup_symmetry_certificate_with_layout(&sg) {
+            if let Some((certificate, var_layouts)) = model.subgroup_symmetry_certificate_with_layout_opts(&sg, allow_orbit) {
                 used.extend(c.atoms.iter().copied());
+                let full_names = trial.iter().filter_map(|x| x.cand_name.clone()).collect();
                 chosen = trial;
-                best_res = CertifiedSubgroup { gens, text, certificate, var_layouts, order };
+                best_res = CertifiedSubgroup { gens, text, certificate, var_layouts, order, full_names };
             }
         }
     }

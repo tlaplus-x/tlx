@@ -11,15 +11,16 @@ mod projection;
 
 pub use lean::projection_lean;
 pub use phase::{
-    age_projection, age_projection_with_spec, cfg_constants_supported, cfg_constants_supported_with_value_defs,
+    age_projection, age_projection_with_spec, bounded_perm_group_order, cfg_constants_supported, cfg_constants_supported_with_value_defs,
     choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups, classify_ac_op_body,
     classify_extrema_ite, confluence_reduction, confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate,
     confluence_symmetry_certificate, equiv_symmetry_certificate, equiv_symmetry_certificate_with_spec,
     equiv_symmetry_certificate_with_typed_groups, equiv_symmetry_certificate_with_typed_groups_and_layout,
-    equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle, history_projection, history_projection_with_spec,
-    infer_var_domains, is_closed_expr, match_rec_fold_let, ordered_projection, ordered_projection_with_spec, phase_projection,
-    phase_projection_with_spec, phase_projection_with_spec_avoiding, proves_var_membership, sequence_length_projection,
-    sequence_length_projection_with_spec, subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
+    equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle, fresh_alloc_subgroup_symmetry_certificate_with_spec,
+    fresh_alloc_symmetry_certificate_with_spec, history_projection, history_projection_with_spec, infer_var_domains, is_closed_expr,
+    match_rec_fold_let, ordered_projection, ordered_projection_with_spec, phase_projection, phase_projection_with_spec,
+    phase_projection_with_spec_avoiding, proves_var_membership, sequence_length_projection, sequence_length_projection_with_spec,
+    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate, symmetry_certificate_with_spec,
     symmetry_certificate_with_typed_groups, symmetry_certificate_with_typed_groups_and_layout,
     symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate,

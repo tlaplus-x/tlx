@@ -384,17 +384,31 @@ fn fallback_certify_groups<'a, R, F: FnMut(&[SymGroup]) -> Option<R>>(
     Some((vec![full[best_idx].cand], best_cert))
 }
 
-pub(super) fn certify_groups<'a>(model: &InterpModel, chosen: &[&'a SetResult]) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
+pub(super) fn certify_groups<'a>(
+    model: &InterpModel,
+    chosen: &[&'a SetResult],
+    allow_orbit: bool,
+) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
     certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| {
-        model.symmetry_certificate_with_layout(groups).map(|(certificate, var_layouts)| CertifiedProduct { certificate, var_layouts })
+        model
+            .symmetry_certificate_with_layout_opts(groups, allow_orbit)
+            .map(|(certificate, var_layouts)| CertifiedProduct { certificate, var_layouts })
     })
 }
 
 pub(super) fn certify_choose_groups<'a>(
     model: &InterpModel,
     chosen: &[&'a SetResult],
+    allow_orbit: bool,
 ) -> Option<(Vec<&'a SetResult>, SymmetryCertificate)> {
-    certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate(groups))
+    certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| model.choose_symmetry_certificate_opts(groups, allow_orbit))
+}
+
+pub(super) fn certify_fresh_alloc_groups<'a>(
+    model: &InterpModel,
+    chosen: &[&'a SetResult],
+) -> Option<(Vec<&'a SetResult>, SymmetryCertificate)> {
+    certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| model.fresh_alloc_symmetry_certificate(groups))
 }
 
 #[cfg(test)]
