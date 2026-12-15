@@ -427,7 +427,7 @@ impl Interp {
     #[inline(never)]
     fn exec_call(self: &Arc<Self>, c: &Call, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = if c.recursive { Some(crate::depth::Guard::enter(span)?) } else { None };
-        if c.memo && cx.is_const() && !crate::memo::is_disabled(self.uid, c.d) {
+        if c.memo && (cx.is_const() || (!self.paranoid && !cx.is_init())) && !crate::memo::is_disabled(self.uid, c.d) {
             debug_assert_eq!(c.params.len(), c.args.len());
             debug_assert_eq!(c.params.len(), c.exprs.len());
             return self.call_def_memo_with(c.d, &c.exprs, env, cx, span, |i| self.exec_cow(&c.args[i], env, cx));

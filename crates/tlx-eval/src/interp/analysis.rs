@@ -32,11 +32,17 @@ impl Interp {
     }
 
     /// Whether an application of `b` is constant-level (TLC level 0) when its
-    /// arguments are: no prime, UNCHANGED, ENABLED or temporal operator, and
-    /// deterministic without effects (the builtin metadata's effect, refined
-    /// by `is_effectful_builtin` for immutable external inputs).
+    /// arguments are: no prime, UNCHANGED, ENABLED, action composition or
+    /// temporal operator, and deterministic without effects (the builtin
+    /// metadata's effect, refined by `is_effectful_builtin` for immutable
+    /// external inputs).
     pub fn constant_level_builtin(&self, b: B) -> bool {
-        !(matches!(b, B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo) || self.is_effectful_builtin(b))
+        self.builtin_is_const(b, false)
+    }
+
+    fn builtin_is_const(&self, b: B, startup: bool) -> bool {
+        !(matches!(b, B::Prime | B::Unchanged | B::Enabled | B::Compose | B::Always | B::Eventually | B::LeadsTo | B::WhilePlus)
+            || (self.is_effectful_builtin(b) && !(startup && b.cached_at_startup())))
     }
 }
 
@@ -100,12 +106,13 @@ impl Interp {
     pub(super) fn analyze_defs(&mut self) {
         self.inputs_immutable = !self.program_mutates_inputs();
         let n = self.prog.defs.len();
-        let (is_const, const_deps) = self.constness(false);
+        let override_deps = self.builtin_override_deps();
+        let (is_const, const_deps) = self.constness(false, &override_deps);
         let (act, act_deps) = self.action_levels(true);
         // TLC evaluates the 0-ary constant-level module definitions once, at
         // startup (SpecProcessor.processConstantDefns), even when they make
         // random choices (e.g. a random graph), print or read files.
-        let (const_level, _) = self.constness(true);
+        let (const_level, _) = self.constness(true, &override_deps);
         self.def_const =
             (0..n).map(|i| const_level[i] && self.prog.defs[i].params.is_empty() && !self.prog.def_is_let(DefId(i as u32))).collect();
         let eff = self.effects(&const_deps, &act_deps, true);
@@ -119,17 +126,20 @@ impl Interp {
         // operator bound to anything.
         let (act_ho, act_deps_ho) = self.action_levels(false);
         let eff_ho = self.effects(&const_deps, &act_deps_ho, false);
+        self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps, &override_deps);
         self.def_memo = (0..n)
             .map(|i| {
+                let d = DefId(i as u32);
                 let def = &self.prog.defs[i];
                 is_const[i]
+                    && !self.def_effectful_strict[i]
                     && !def.params.is_empty()
                     && def.params.iter().all(|p| self.prog.locals[p.idx()].arity == 0)
                     && matches!(def.kind, DefKind::Op(_))
                     && def.builtin.is_none()
-                    && !self.prog.def_is_let(DefId(i as u32))
-                    && !self.def_value.contains_key(&DefId(i as u32))
-                    && !self.def_redirect.contains_key(&DefId(i as u32))
+                    && !self.prog.def_is_let(d)
+                    && !self.def_value.contains_key(&d)
+                    && !self.def_redirect.contains_key(&d)
             })
             .collect();
         self.uses_trace = self.prog.defs.iter().any(|def| match &def.kind {
@@ -139,7 +149,6 @@ impl Interp {
         });
         self.def_pure = is_const;
         self.def_effectful = eff_ho.clone();
-        self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps);
         self.program_has_effects = self.compute_program_has_effects();
         self.const_cache = (0..n).map(|_| OnceLock::new()).collect();
         self.const_lazy_cache = (0..n).map(|_| OnceLock::new()).collect();
@@ -380,10 +389,74 @@ impl Interp {
         closed(self, e) && self.is_constant_in(e, &crate::env::Env::default())
     }
 
+    /// If `e` directly references a builtin operator (builtin expression,
+    /// apply, operator argument, or constant bound to a builtin), return it.
+    fn expr_builtin_ref(&self, e: &Expr) -> Option<B> {
+        match &*e.kind {
+            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
+                Some(*op)
+            }
+            ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
+                match &self.consts[c.idx()] {
+                    Some(ConstVal::Op(OpRef::Builtin(op))) => Some(*op),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Configuration builtin-override dependencies (`builtin_override`) per
+    /// definition: collects override edges from `def.builtin` (when overridden
+    /// to another definition) and from every builtin reference in the
+    /// definition's body and bounds. Shared by `constness` and `strict_effects`
+    /// so override-edge discovery has a single owner.
+    fn builtin_override_deps(&self) -> Vec<Vec<DefId>> {
+        let n = self.prog.defs.len();
+        let mut deps: Vec<Vec<DefId>> = vec![Vec::new(); n];
+        if self.builtin_override.is_empty() {
+            return deps;
+        }
+        for (i, ov_deps) in deps.iter_mut().enumerate() {
+            let d = DefId(i as u32);
+            if self.def_value.contains_key(&d) || self.def_redirect.contains_key(&d) {
+                continue;
+            }
+            let def = &self.prog.defs[i];
+            if let Some(b) = def.builtin {
+                if let Some(ov) = self.builtin_override(b) {
+                    if ov != d {
+                        ov_deps.push(ov);
+                    }
+                }
+            }
+            match &def.kind {
+                DefKind::Op(e) => self.scan_builtin_override_deps(e, ov_deps),
+                DefKind::Fn { body, bounds } => {
+                    self.scan_builtin_override_deps(body, ov_deps);
+                    for b in bounds {
+                        self.scan_builtin_override_deps(&b.set, ov_deps);
+                    }
+                }
+                DefKind::Pending => {}
+            }
+        }
+        deps
+    }
+
+    fn scan_builtin_override_deps(&self, e: &Expr, deps: &mut Vec<DefId>) {
+        if let Some(op) = self.expr_builtin_ref(e) {
+            if let Some(ov) = self.builtin_override(op) {
+                deps.push(ov);
+            }
+        }
+        tlx_sema::visit::children(e, &mut |c| self.scan_builtin_override_deps(c, deps));
+    }
+
     /// Constant-level definitions (any arity): the body is locally constant
     /// and so is every definition it uses (`startup`: see `scan_const`).
     /// Also returns, per definition, the definitions it uses.
-    fn constness(&self, startup: bool) -> (Vec<bool>, Vec<Vec<DefId>>) {
+    fn constness(&self, startup: bool, override_deps: &[Vec<DefId>]) -> (Vec<bool>, Vec<Vec<DefId>>) {
         let n = self.prog.defs.len();
         let mut is_const = vec![true; n];
         let mut deps: Vec<Vec<DefId>> = vec![Vec::new(); n];
@@ -394,6 +467,12 @@ impl Interp {
             }
             if let Some(&t) = self.def_redirect.get(&d) {
                 deps[i].push(t);
+                continue;
+            }
+            if let Some(b) = self.prog.defs[i].builtin {
+                if !matches!(self.builtin_override(b), Some(ov) if ov != d) {
+                    is_const[i] = self.builtin_is_const(b, startup);
+                }
                 continue;
             }
             let ds = &mut deps[i];
@@ -409,7 +488,7 @@ impl Interp {
                 }
             };
         }
-        propagate(&mut is_const, &[&deps], false);
+        propagate(&mut is_const, &[&deps, override_deps], false);
         (is_const, deps)
     }
 
@@ -473,12 +552,11 @@ impl Interp {
     /// Strict effect classification: unlike `effects`, does not exclude
     /// `def_const` dependencies (a cached constant may hold a `LazyFcn` or
     /// `FilterSet` whose body contains a volatile builtin) and also follows
-    /// cfg builtin overrides (`builtin_override`) and operator parameters.
-    fn strict_effects(&self, const_deps: &[Vec<DefId>], act_deps: &[Vec<DefId>]) -> Vec<bool> {
+    /// cfg builtin overrides (`override_deps`) and operator parameters.
+    fn strict_effects(&self, const_deps: &[Vec<DefId>], act_deps: &[Vec<DefId>], override_deps: &[Vec<DefId>]) -> Vec<bool> {
         let n = self.prog.defs.len();
         let mut eff: Vec<bool> = Vec::with_capacity(n);
-        let mut override_deps: Vec<Vec<DefId>> = vec![Vec::new(); n];
-        for (i, ov_deps) in override_deps.iter_mut().enumerate() {
+        for i in 0..n {
             let d = DefId(i as u32);
             if self.def_value.contains_key(&d) || self.def_redirect.contains_key(&d) {
                 eff.push(false);
@@ -486,61 +564,38 @@ impl Interp {
             }
             let def = &self.prog.defs[i];
             let local = match &def.kind {
-                DefKind::Op(e) => self.scan_strict_effects(e, ov_deps),
+                DefKind::Op(e) => self.scan_strict_effects(e),
                 DefKind::Fn { body, bounds } => {
-                    let mut found = self.scan_strict_effects(body, ov_deps);
+                    let mut found = self.scan_strict_effects(body);
                     for b in bounds {
-                        found |= self.scan_strict_effects(&b.set, ov_deps);
+                        found |= self.scan_strict_effects(&b.set);
                     }
                     found
                 }
                 DefKind::Pending => true,
             };
-            let builtin_eff = match def.builtin {
-                Some(b) => match self.builtin_override(b) {
-                    Some(ov) if ov != d => {
-                        ov_deps.push(ov);
-                        false
-                    }
-                    _ => self.is_effectful_builtin(b),
-                },
-                None => false,
-            };
+            let builtin_eff =
+                def.builtin.is_some_and(|b| !matches!(self.builtin_override(b), Some(ov) if ov != d) && self.is_effectful_builtin(b));
             eff.push(local || builtin_eff);
         }
-        propagate(&mut eff, &[const_deps, act_deps, &override_deps], true);
+        propagate(&mut eff, &[const_deps, act_deps, override_deps], true);
         eff
     }
 
-    fn scan_strict_effects(&self, e: &Expr, deps: &mut Vec<DefId>) -> bool {
-        let here = match &*e.kind {
-            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op)) => {
-                if let Some(ov) = self.builtin_override(*op) {
-                    deps.push(ov);
-                    false
-                } else {
-                    self.is_effectful_builtin(*op)
+    fn scan_strict_effects(&self, e: &Expr) -> bool {
+        let here = if let Some(op) = self.expr_builtin_ref(e) {
+            self.builtin_override(op).is_none() && self.is_effectful_builtin(op)
+        } else {
+            match &*e.kind {
+                ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => true,
+                ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
+                    matches!(&self.consts[c.idx()], Some(ConstVal::Op(OpRef::Param(_)) | ConstVal::Table(_)))
                 }
+                _ => false,
             }
-            ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => true,
-            ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
-                match &self.consts[c.idx()] {
-                    Some(ConstVal::Op(OpRef::Builtin(op))) => {
-                        if let Some(ov) = self.builtin_override(*op) {
-                            deps.push(ov);
-                            false
-                        } else {
-                            self.is_effectful_builtin(*op)
-                        }
-                    }
-                    Some(ConstVal::Op(OpRef::Param(_)) | ConstVal::Table(_)) => true,
-                    _ => false,
-                }
-            }
-            _ => false,
         };
         let mut found = here;
-        tlx_sema::visit::children(e, &mut |c| found |= self.scan_strict_effects(c, deps));
+        tlx_sema::visit::children(e, &mut |c| found |= self.scan_strict_effects(c));
         found
     }
 
@@ -967,39 +1022,34 @@ impl Interp {
         ok
     }
 
-    /// Whether `e` is locally constant-level; collects the definitions it uses.
-    /// `startup`: volatile builtins that TLC evaluates in startup-cached
-    /// definitions (`Builtin::cached_at_startup`) count as constant-level.
+    /// Whether `e` is locally constant-level; collects the definitions it uses
+    /// (configuration builtin-override edges are supplied separately by
+    /// `builtin_override_deps`). `startup`: volatile builtins that TLC
+    /// evaluates in startup-cached definitions (`Builtin::cached_at_startup`)
+    /// count as constant-level.
     fn scan_const(&self, e: &Expr, deps: &mut Vec<DefId>, startup: bool) -> bool {
-        let here = match &*e.kind {
-            ExprKind::Var(_) => false,
-            ExprKind::Builtin { op, .. } => {
-                !(matches!(op, B::Prime | B::Unchanged | B::Enabled)
-                    || (self.is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
-            }
-            ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
-                deps.push(*d);
-                true
-            }
-            ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
-                match &self.consts[c.idx()] {
-                    Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => {
-                        deps.push(*d);
-                        true
-                    }
-                    Some(ConstVal::Op(OpRef::Builtin(op))) => {
-                        !(matches!(op, B::Prime | B::Unchanged | B::Enabled)
-                            || (self.is_effectful_builtin(*op) && !(startup && op.cached_at_startup())))
-                    }
-                    _ => true,
+        let here = if let Some(op) = self.expr_builtin_ref(e) {
+            self.builtin_override(op).is_some() || self.builtin_is_const(op, startup)
+        } else {
+            match &*e.kind {
+                ExprKind::Var(_) | ExprKind::InstVar { .. } | ExprKind::TemporalQuant { .. } => false,
+                ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => {
+                    deps.push(*d);
+                    true
                 }
+                ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
+                    if let Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) = &self.consts[c.idx()] {
+                        deps.push(*d);
+                    }
+                    true
+                }
+                ExprKind::Let { defs, .. } => {
+                    deps.extend(defs.iter().copied());
+                    true
+                }
+                ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } | ExprKind::Fairness { .. } => false,
+                _ => true,
             }
-            ExprKind::Let { defs, .. } => {
-                deps.extend(defs.iter().copied());
-                true
-            }
-            ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } | ExprKind::Fairness { .. } => false,
-            _ => true,
         };
         let mut ok = here;
         tlx_sema::visit::children(e, &mut |c| ok &= self.scan_const(c, deps, startup));

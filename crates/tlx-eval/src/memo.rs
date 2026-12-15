@@ -1,24 +1,31 @@
-//! Memoization of constant-level operator applications in constant
-//! contexts (ASSUME, constant definitions, the cfg): a pure operator's value
-//! depends only on its arguments, and constant-level tests often apply the
-//! same operator to the same arguments many times (MCReachabilityTest:
-//! `ReachableFrom(T)` for every pair `S, T \in SUBSET Nodes`). TLC does not
-//! memoize; the values are the same, so results are unchanged.
+//! Memoization of strictly effect-free, constant-level operator applications
+//! (`def_memo`): a pure constant-level operator's value depends only on its
+//! arguments, so repeated calls across constant contexts (ASSUME, constant
+//! definitions, the cfg) and — outside `TLX_PARANOID=1` and `Init` — across
+//! state invariants, actions, and mixed-mode host regions (`code.rs`) return
+//! identical values without re-evaluating the body. TLC does not memoize; the
+//! values are identical, so results are unchanged.
 //!
-//! Per thread, keyed by the interpreter, the definition, KeepLazy and the
-//! argument values compared by representation (not TLC equality: `<<>>`
-//! and the empty function of an enumerated domain behave differently).
-//! Only small, fully built arguments (no lazy values) are keys, and only
-//! small values are kept. Errors are not memoized. A definition whose lookups rarely hit is no longer
-//! memoized on that thread; the table is cleared when it is full.
+//! Per thread, keyed by the interpreter (`uid`), the definition, `KeepLazy`,
+//! and the argument values compared by representation (not TLC equality:
+//! `<<>>` and the empty function of an enumerated domain behave differently,
+//! and `FcnDom::Enumerated` differs from `FcnDom::Interval`). Only small,
+//! fully built arguments (no lazy values) are keys, and only small values are
+//! kept. Errors are not memoized. On a cache miss, the operator body runs
+//! under a state-detached `Ctx::NONE.lazy(cx.keep_lazy())` so any returned
+//! lazy value (`FilterSet`, `LambdaFcn`, `RecursiveFcn`) never pins `s0`/`s1`
+//! state buffers and can reuse its internal cache across states. A definition
+//! whose lookups rarely hit is no longer memoized on that thread; the table is
+//! cleared when it is full.
 //!
 //! The same table is also reached from the parallel search loop
-//! (`call_primed_def_memo`), so it stays bounded per thread (`MAX_ENTRIES`,
-//! halved under Stage 1 pressure via `cache_mem::shrink_shift()` down to
-//! `MIN_ENTRIES`) and polls `cache_mem::epoch()` on every access: when Stage 1
-//! memory pressure fires (`cache_mem::shrink`), the next access clears the
-//! table and drops its bucket allocation immediately. Total heap usage is
-//! tracked automatically via global live-heap accounting.
+//! (`call_def_memo_with` in `code.rs` and `call_primed_def_memo`), so it stays
+//! bounded per thread (`MAX_ENTRIES`, halved under Stage 1 pressure via
+//! `cache_mem::shrink_shift()` down to `MIN_ENTRIES`) and polls
+//! `cache_mem::epoch()` on every access: when Stage 1 memory pressure fires
+//! (`cache_mem::shrink`), the next access clears the table and drops its
+//! bucket allocation immediately. Total heap usage is tracked automatically
+//! via global live-heap accounting.
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -184,14 +191,21 @@ fn hash_repr<H: Hasher>(v: &Value, state: &mut H) {
             es.len().hash(state);
             es.iter().for_each(|e| hash_repr(e, state));
         }
-        Value::Record(fs) => fs.iter().for_each(|(k, e)| {
-            k.hash(state);
-            hash_repr(e, state);
-        }),
-        Value::Fcn(ps, _) => ps.iter().for_each(|(k, e)| {
-            hash_repr(k, state);
-            hash_repr(e, state);
-        }),
+        Value::Record(fs) => {
+            fs.len().hash(state);
+            fs.iter().for_each(|(k, e)| {
+                k.hash(state);
+                hash_repr(e, state);
+            });
+        }
+        Value::Fcn(ps, dom) => {
+            dom.hash(state);
+            ps.len().hash(state);
+            ps.iter().for_each(|(k, e)| {
+                hash_repr(k, state);
+                hash_repr(e, state);
+            });
+        }
         // (Not keys: see `plain`.)
         Value::LazySet(_) | Value::LazyFcn(_) => {}
     }
@@ -370,13 +384,19 @@ fn insert(uid: u64, def: DefId, keep_lazy: bool, args: Vec<Value>, v: &Value) {
 }
 
 impl Interp {
-    /// Shared constant-context memoized call protocol across the AST and
-    /// compiled-`Code` interpreter tiers. Evaluates arguments left to right as
-    /// borrowed `Cow`s (stack-allocated for arity `<= 4`, avoiding heap
-    /// allocation and `Value` clones on cache hits), pre-defers poisoned
-    /// arguments and defers non-depth argument errors via `bind_deferred_err`
-    /// when `self.def_defer_errors[d]` is set, and probes/populates the
-    /// thread-local memo table.
+    /// Shared memoized call protocol for strictly effect-free, constant-level
+    /// operators (`def_memo`) across the AST (`eval.rs`, constant contexts
+    /// only) and compiled-`Code` (`code.rs`, constant and non-`Init`
+    /// non-paranoid contexts) interpreter tiers.
+    ///
+    /// Evaluates arguments left to right as borrowed `Cow`s (stack-allocated
+    /// for arity `<= 4`, avoiding heap allocation and `Value` clones on cache
+    /// hits), pre-defers poisoned arguments and defers non-depth argument
+    /// errors via `bind_deferred_err` when `self.def_defer_errors[d]` is set
+    /// (bypassing the cache and evaluating in the caller's `cx`), and
+    /// probes/populates the thread-local memo table. On a cache miss, the body
+    /// runs under a state-detached `Ctx::NONE.lazy(cx.keep_lazy())` so
+    /// returned lazy values capture no state buffers.
     pub(crate) fn call_def_memo_with<'a>(
         self: &'a Arc<Self>,
         d: DefId,
@@ -387,6 +407,7 @@ impl Interp {
         mut eval_arg: impl FnMut(usize) -> EResult<Cow<'a>>,
     ) -> EResult<Value> {
         const MEMO_INLINE: usize = 4;
+        debug_assert!(!cx.is_init());
         let params = &self.prog.defs[d.idx()].params;
         let defer_errors = self.def_defer_errors[d.idx()];
         let n = params.len();
@@ -461,12 +482,33 @@ impl Interp {
         };
         if matches!(res, Lookup::Miss) {
             let env2 = Env::default().bind_all(params.iter().copied().zip(owned.iter().cloned().map(Binding::Val)));
-            let v = self.def_body(d, &env2, cx, span)?;
+            let pure_cx = Ctx::NONE.lazy(cx.keep_lazy());
+            let v = self.def_body(d, &env2, &pure_cx, span)?;
             insert(self.uid, d, cx.keep_lazy(), owned, &v);
             return Ok(v);
         }
         let env2 = Env::default().bind_all(params.iter().copied().zip(owned.into_iter().map(Binding::Val)));
         self.def_body(d, &env2, cx, span)
+    }
+
+    /// Whether `d` is eligible for operator-call memoization (`def_memo`).
+    #[doc(hidden)]
+    pub fn is_memo_def(&self, d: DefId) -> bool {
+        self.def_memo[d.idx()]
+    }
+
+    /// Thread-local memo `(lookups, hits)` counters for `d` on this
+    /// interpreter (reads existing probation stats; zero hot-path overhead).
+    #[doc(hidden)]
+    pub fn memo_stats(&self, d: DefId) -> (u32, u32) {
+        TABLE.with(|t| t.borrow().stats.get(&(self.uid, d)).copied().unwrap_or((0, 0)))
+    }
+
+    /// Number of entries currently stored in this thread's memo table for
+    /// this interpreter.
+    #[doc(hidden)]
+    pub fn memo_entry_count(&self) -> usize {
+        TABLE.with(|t| t.borrow().entries.keys().filter(|k| k.uid == self.uid).count())
     }
 
     /// Memoized evaluation of a strictly effect-free, 0-ary `def_state_cacheable`
@@ -789,5 +831,20 @@ PrimedSum == x + y
         let p3 = ip.call_primed_def_memo(d_primed, &vars, &s1, &cx, Default::default()).unwrap();
         assert_eq!(p3, Value::Int(42));
         assert_eq!(stats_of(ip.uid, d_primed), (3, 1));
+    }
+
+    #[test]
+    fn hash_repr_distinguishes_fcn_dom_witness() {
+        let pairs: Arc<[(Value, Value)]> = Arc::from([(Value::Int(2), Value::Int(10)), (Value::Int(3), Value::Int(20))]);
+        let enumerated = Value::Fcn(pairs.clone(), tlx_value::FcnDom::Enumerated);
+        let interval = Value::Fcn(pairs, tlx_value::FcnDom::Interval);
+        assert!(!same(&enumerated, &interval));
+
+        let hash_of = |v: &Value| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_repr(v, &mut h);
+            h.finish()
+        };
+        assert_ne!(hash_of(&enumerated), hash_of(&interval), "FcnDom must participate in hash_repr");
     }
 }
