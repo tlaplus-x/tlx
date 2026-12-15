@@ -1,0 +1,504 @@
+//! Regression and differential tests for lazy-set preservation across 0-ary
+//! and materialized definitions (`crates/tlx-compile/src/lower/sets/lazy.rs`).
+//!
+//! Covers:
+//! 1. Zero-region, zero-boxed-node, zero-interpreter-node native lowering for
+//!    `INSTANCE` refinement action properties (`[][V!Next]_V!vars`) comparing
+//!    and updating materialized 0-ary function-of-sets definitions (`votes' =
+//!    [votes EXCEPT ![a] = votes[a] \cup {<<b, v>>}]` and `@ \cup ...`).
+//! 2. Negative witness-preservation tests ensuring 0-ary definitions returning
+//!    `Value::Interval` (`1..n`) or non-reducible `LazySet` (`SUBSET S`) are
+//!    NOT normalized into `Shape::Set` in exact contexts where `ToString`,
+//!    function-domain witnesses, or lazy enumeration multiplicity observe them,
+//!    plus O(1) termination on recursive 0-ary definition cycles.
+//! 3. Syntactic-perturbation invariance (chained 0-ary aliases, `@` vs
+//!    explicit self-index, 2-tuple vs 3-tuple / record vote payloads, `INSTANCE
+//!    ... WITH`, primed 0-ary / `LET` definitions, and non-materialized action
+//!    contexts) and full multi-backend parity (`-interp`, IR, JIT, C, and
+//!    `TLX_PARANOID=1`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::support::backends;
+use tlx_compile::cgen::CGen;
+use tlx_compile::coverage::Coverage;
+use tlx_compile::enc::{self, EncModel, Prerun, PrerunBudget};
+use tlx_compile::lower::Lowerer;
+use tlx_compile::types::Typing;
+use tlx_compile::verify;
+use tlx_eval::InterpModel;
+use tlx_layout::{Layout, Shape};
+use tlx_runtime::{explore, Model, Options, Outcome};
+use tlx_sema::hir::DefId;
+use tlx_testkit::{module, spec};
+
+fn load_spec(main_src: &str, extra: &[&str], cfg: &str) -> Arc<InterpModel> {
+    Arc::new(spec::try_load_with(main_src, extra, cfg).unwrap_or_else(|e| panic!("failed to load spec: {e}\n{main_src}")))
+}
+
+fn speculate_layout_and_defs(base: &Arc<InterpModel>, no_materialize: bool) -> (Arc<Layout>, Vec<(DefId, Shape)>) {
+    let hints = enc::hints(base);
+    let defs = if no_materialize { Vec::new() } else { enc::materialize_candidates(base) };
+    let budget = PrerunBudget { states: 200, time: Duration::from_secs(5), walk_depth: 20, settle: 0, workers: 1 };
+    let pre = enc::prerun_shapes(base, budget, &hints, &defs, &|p: Prerun| (p.shapes, Vec::new()), None)
+        .expect("prerun effects")
+        .expect("prerun ok");
+    let def_shapes: Vec<(DefId, Shape)> = defs.into_iter().zip(pre.defs).filter_map(|(d, s)| s.map(|s| (d, s))).collect();
+    (Arc::new(Layout::new(pre.shapes)), def_shapes)
+}
+
+/// Lower every action, invariant, and action property of `base` under
+/// `(layout, def_shapes)`, verify IR, run C codegen planning, and assert
+/// zero boxed nodes, zero interpreter nodes, and zero host regions.
+fn assert_zero_boxed_interp_and_regions(base: &Arc<InterpModel>, layout: &Arc<Layout>, def_shapes: &[(DefId, Shape)], label: &str) {
+    let ip = base.ip.clone();
+    let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(layout.clone(), def_shapes));
+    let init = lw.lower_init(base.init_expr()).unwrap_or_else(|e| panic!("{label}: Init not lowered: {}", e.0));
+    let actions: Vec<_> = base
+        .actions()
+        .iter()
+        .map(|a| Some(lw.lower_action(a).unwrap_or_else(|e| panic!("{label}: action {} not lowered: {}", a.name, e.0))))
+        .collect();
+    let invariants: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+    let aprops: Vec<_> =
+        base.action_property_exprs().iter().zip(base.action_property_names()).map(|(e, n)| lw.lower_trans_pred(n, e)).collect();
+    let typing = lw.into_typing();
+    let verified = verify::Program::new(&typing, Some(&init), &actions, &invariants, &aprops).expect("valid lowered IR");
+
+    for a in actions.iter().flatten() {
+        let cov = Coverage::of_stmt(&a.body);
+        assert!(cov.fully_typed(), "{label}: action {} has boxed={} interp={}:\n{a:#?}", a.name, cov.boxed, cov.interp);
+    }
+    for p in &invariants {
+        let mut cov = Coverage::default();
+        cov.expr(&p.body);
+        assert!(cov.fully_typed(), "{label}: invariant {} has boxed={} interp={}:\n{p:#?}", p.name, cov.boxed, cov.interp);
+    }
+    for p in &aprops {
+        let mut cov = Coverage::default();
+        cov.expr(&p.body);
+        assert!(cov.fully_typed(), "{label}: action property {} has boxed={} interp={}:\n{p:#?}", p.name, cov.boxed, cov.interp);
+    }
+
+    let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
+    let gen = CGen::new(&verified).with_refops(refops).library(base.action_names(), base.invariant_names());
+    assert!(gen.plan.native.init, "{label}: Init not native");
+    assert!(gen.plan.native.actions.iter().all(|&ok| ok), "{label}: actions not all native: {:?}", gen.plan.native.actions);
+    assert!(gen.plan.native.invariants.iter().all(|&ok| ok), "{label}: invariants not all native: {:?}", gen.plan.native.invariants);
+    assert!(
+        gen.plan.native.action_properties.iter().all(|&ok| ok),
+        "{label}: action properties not all native: {:?}",
+        gen.plan.native.action_properties
+    );
+    assert_eq!(
+        gen.plan.native.mixed, 0,
+        "{label}: expected 0 host regions, got mixed={} (actions={:?}, invariants={:?}, aprops={:?})",
+        gen.plan.native.mixed, gen.plan.native.mixed_actions, gen.plan.native.mixed_invariants, gen.plan.native.mixed_action_properties
+    );
+}
+
+/// Run `base` end-to-end through `-interp` and every compiled backend
+/// (`ir`, `c`, `jit`) in both normal and `TLX_PARANOID=1` modes.
+fn assert_explore_all_backends_and_paranoid(
+    base: &Arc<InterpModel>,
+    layout: &Arc<Layout>,
+    def_shapes: &[(DefId, Shape)],
+    label: &str,
+    expected_outcome: Option<&Outcome>,
+) {
+    base.ip.set_compatibility(true);
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let interp = explore(base.as_ref(), &opts);
+    if let Some(want) = expected_outcome {
+        assert_eq!(&interp.outcome, want, "{label}: unexpected interpreter outcome");
+    }
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let model = EncModel::new(base.clone(), layout.clone(), def_shapes.to_vec(), &settings);
+            let compiled = explore(&model, &opts);
+            assert_eq!(compiled.outcome, interp.outcome, "{label}: {backend} (paranoid={paranoid}) outcome mismatch");
+            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{label}: {backend} (paranoid={paranoid}) distinct mismatch");
+            assert_eq!(compiled.stats.generated, interp.stats.generated, "{label}: {backend} (paranoid={paranoid}) generated mismatch");
+            assert_eq!(compiled.stats.depth, interp.stats.depth, "{label}: {backend} (paranoid={paranoid}) depth mismatch");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Zero-region INSTANCE refinement action property with materialized `votes`
+// ---------------------------------------------------------------------------
+
+const VOTING_ABS: &str = r#"---- MODULE VotingAbs ----
+EXTENDS Naturals
+CONSTANTS Acceptor, Ballot, Value
+VARIABLE votes
+
+Init == votes = [a \in Acceptor |-> {}]
+
+VoteForExplicit(a, b, v) ==
+    /\ votes' = [votes EXCEPT ![a] = votes[a] \cup {<<b, v>>}]
+    /\ votes'[a] = votes[a] \cup {<<b, v>>}
+
+VoteForAt(a, b, v) ==
+    /\ votes' = [votes EXCEPT ![a] = @ \cup {<<b, v>>}]
+
+Next ==
+    \E a \in Acceptor, b \in Ballot, v \in Value :
+        VoteForExplicit(a, b, v) \/ VoteForAt(a, b, v)
+
+Inv == \A a \in Acceptor : \A p \in votes[a] : p[1] \in Ballot /\ p[2] \in Value
+vars == <<votes>>
+Spec == Init /\ [][Next]_vars
+===="#;
+
+#[test]
+fn instance_refinement_materialized_votes_lowers_with_zero_regions() {
+    let main_src = module(
+        "PaxosLikeRefinement",
+        r#"EXTENDS Naturals
+CONSTANTS Acceptor, Ballot, Value
+VARIABLE msgs
+
+Init == msgs = {}
+
+Send1a(b) ==
+    /\ [type |-> "1a", bal |-> b] \notin msgs
+    /\ msgs' = msgs \cup {[type |-> "1a", bal |-> b]}
+
+Send2a(a, b, v) ==
+    /\ [type |-> "1a", bal |-> b] \in msgs
+    /\ [type |-> "2a", acc |-> a, bal |-> b, val |-> v] \notin msgs
+    /\ msgs' = msgs \cup {[type |-> "2a", acc |-> a, bal |-> b, val |-> v]}
+
+Next ==
+    \/ \E b \in Ballot : Send1a(b)
+    \/ \E a \in Acceptor, b \in Ballot, v \in Value : Send2a(a, b, v)
+
+votes ==
+    [a \in Acceptor |->
+        {<<m.bal, m.val>> : m \in {m \in msgs : m.type = "2a" /\ m.acc = a}}]
+
+V == INSTANCE VotingAbs
+
+Inv == V!Inv /\ (\A a \in Acceptor : [votes EXCEPT ![a] = votes[a] \cup {<<1, "v1">>}] # votes \/ <<1, "v1">> \in votes[a])
+RefinementStep == [][V!Next]_V!vars
+Spec == Init /\ [][Next]_msgs
+"#,
+    );
+    let cfg = "CONSTANTS Acceptor = {a1, a2} Ballot = {1, 2} Value = {\"v1\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY RefinementStep\nCHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&main_src, &[VOTING_ABS], cfg);
+    let (layout, def_shapes) = speculate_layout_and_defs(&base, false);
+
+    assert!(
+        def_shapes.iter().any(|(d, _)| &*base.ip.prog.defs[d.idx()].name == "votes"),
+        "expected `votes` to be materialized, got def_shapes={:?}",
+        def_shapes.iter().map(|(d, s)| (&*base.ip.prog.defs[d.idx()].name, s)).collect::<Vec<_>>()
+    );
+
+    assert_zero_boxed_interp_and_regions(&base, &layout, &def_shapes, "instance refinement materialized votes");
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "instance refinement materialized votes", Some(&Outcome::Ok));
+
+    // Also verify the exact same refinement spec detects a real refinement
+    // violation identically across all backends and TLX_PARANOID=1.
+    let bad_src = module(
+        "PaxosLikeRefinementViolation",
+        r#"EXTENDS Naturals
+CONSTANTS Acceptor, Ballot, Value
+VARIABLE msgs
+
+Init == msgs = {}
+
+SendTwoVotes ==
+    /\ msgs = {}
+    /\ msgs' = {
+        [type |-> "2a", acc |-> "a1", bal |-> 1, val |-> "v1"],
+        [type |-> "2a", acc |-> "a2", bal |-> 1, val |-> "v1"]
+       }
+
+Next == SendTwoVotes \/ UNCHANGED msgs
+
+votes ==
+    [a \in Acceptor |->
+        {<<m.bal, m.val>> : m \in {m \in msgs : m.type = "2a" /\ m.acc = a}}]
+
+V == INSTANCE VotingAbs WITH Acceptor <- Acceptor, Ballot <- Ballot, Value <- Value, votes <- votes
+RefinementStep == [][V!Next]_V!vars
+"#,
+    );
+    let bad_cfg = "CONSTANTS Acceptor = {\"a1\", \"a2\"} Ballot = {1} Value = {\"v1\"}\nINIT Init\nNEXT Next\nPROPERTY RefinementStep\nCHECK_DEADLOCK FALSE\n";
+    let bad_base = load_spec(&bad_src, &[VOTING_ABS], bad_cfg);
+    let (bad_layout, bad_defs) = speculate_layout_and_defs(&bad_base, false);
+    assert_zero_boxed_interp_and_regions(&bad_base, &bad_layout, &bad_defs, "instance refinement violation");
+    assert_explore_all_backends_and_paranoid(
+        &bad_base,
+        &bad_layout,
+        &bad_defs,
+        "instance refinement violation",
+        Some(&Outcome::ActionPropertyViolated("RefinementStep".into())),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Syntactic perturbations: chained aliases, WITH, 3-tuples, non-materialized
+// ---------------------------------------------------------------------------
+
+const VOTING_TRIPLE: &str = r#"---- MODULE VotingTriple ----
+EXTENDS Naturals
+CONSTANTS Acceptor, Ballot, Value
+VARIABLE ballots
+
+Init == ballots = [a \in Acceptor |-> {}]
+
+VoteTriple(a, b, v) ==
+    /\ ballots' = [ballots EXCEPT ![a] = ballots[a] \cup {<<b, v, a>>}]
+    /\ ballots' = [ballots EXCEPT ![a] = @ \cup {<<b, v, a>>}]
+
+Next == \E a \in Acceptor, b \in Ballot, v \in Value : VoteTriple(a, b, v)
+vars == <<ballots>>
+===="#;
+
+#[test]
+fn syntactic_perturbations_chained_aliases_and_non_materialized_actions_lower_natively() {
+    // Chained 0-ary aliases (Alias2 == Alias1 == rawVotes), explicit INSTANCE
+    // WITH substitution, 3-tuple vote payloads, LET-cached 0-ary def (both
+    // unprimed and primed), checked both with materialization AND without.
+    let chained_src = module(
+        "ChainedAliasRefinement",
+        r#"EXTENDS Naturals
+CONSTANTS Acceptor, Ballot, Value
+VARIABLE msgs
+
+Init == msgs = {}
+
+Send(a, b, v) ==
+    /\ [acc |-> a, bal |-> b, val |-> v] \notin msgs
+    /\ msgs' = msgs \cup {[acc |-> a, bal |-> b, val |-> v]}
+
+Next == \E a \in Acceptor, b \in Ballot, v \in Value : Send(a, b, v)
+
+rawVotes ==
+    [a \in Acceptor |-> {<<m.bal, m.val, m.acc>> : m \in {m \in msgs : m.acc = a}}]
+Alias1 == rawVotes
+Alias2 == Alias1
+
+VT == INSTANCE VotingTriple WITH ballots <- Alias2
+
+Inv ==
+    LET localVotes == Alias2 IN
+    \A a \in Acceptor :
+        localVotes[a] = Alias1[a]
+        /\ [localVotes EXCEPT ![a] = localVotes[a] \cup {<<1, "v1", a>>}][a] = Alias2[a] \cup {<<1, "v1", a>>}
+
+RefinementProp == [][VT!Next]_VT!vars
+PrimedLetProp ==
+    [][
+        LET lv == Alias2 IN
+        \E a \in Acceptor, b \in Ballot, v \in Value :
+            lv' = [lv EXCEPT ![a] = lv[a] \cup {<<b, v, a>>}]
+    ]_Alias2
+"#,
+    );
+    let chained_cfg = "CONSTANTS Acceptor = {a1, a2} Ballot = {1, 2} Value = {\"v1\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTIES RefinementProp PrimedLetProp\nCHECK_DEADLOCK FALSE\n";
+    let chained_base = load_spec(&chained_src, &[VOTING_TRIPLE], chained_cfg);
+
+    for no_mat in [false, true] {
+        let (layout, def_shapes) = speculate_layout_and_defs(&chained_base, no_mat);
+        let label = if no_mat { "chained aliases (non-materialized)" } else { "chained aliases (materialized)" };
+        assert_zero_boxed_interp_and_regions(&chained_base, &layout, &def_shapes, label);
+        assert_explore_all_backends_and_paranoid(&chained_base, &layout, &def_shapes, label, Some(&Outcome::Ok));
+    }
+
+    // Non-materialized 0-ary definitions used directly inside Next actions:
+    // state-var alias, chained EXCEPT helper, set helper, and FnConstruct helper.
+    let action_src = module(
+        "NonMaterializedActionZeroAry",
+        r#"EXTENDS Naturals
+CONSTANTS Acceptor, Val
+VARIABLES f, s, msgs
+
+HelperF == f
+HelperF2 == HelperF
+HelperSet == s
+HelperExcept == [HelperF EXCEPT !["a1"] = HelperF["a1"] \cup {1}]
+HelperConstruct == [a \in Acceptor |-> {m.val : m \in {m \in msgs : m.acc = a}}]
+
+Init ==
+    /\ f = [a \in Acceptor |-> {}]
+    /\ s = {}
+    /\ msgs = {}
+
+UpdateDirect ==
+    \E a \in Acceptor, v \in Val :
+        /\ v \notin HelperF2[a]
+        /\ f' = [HelperF2 EXCEPT ![a] = HelperF2[a] \cup {v}]
+        /\ s' = HelperSet \cup {v}
+        /\ msgs' = msgs \cup {[acc |-> a, val |-> v]}
+
+UpdateViaExceptHelper ==
+    \E v \in Val :
+        /\ v \notin HelperExcept["a2"]
+        /\ f' = [HelperExcept EXCEPT !["a2"] = HelperExcept["a2"] \cup {v}]
+        /\ s' = HelperSet \cup {v}
+        /\ msgs' = msgs
+
+UpdateViaConstructHelper ==
+    \E a \in Acceptor, v \in Val :
+        /\ v \notin HelperConstruct[a]
+        /\ f' = [HelperConstruct EXCEPT ![a] = HelperConstruct[a] \cup {v}]
+        /\ s' = HelperSet \cup {v}
+        /\ msgs' = msgs \cup {[acc |-> a, val |-> v]}
+
+Next == UpdateDirect \/ UpdateViaExceptHelper \/ UpdateViaConstructHelper
+Inv == \A a \in Acceptor : HelperF2[a] \subseteq Val /\ HelperSet \subseteq Val
+"#,
+    );
+    let action_cfg = "CONSTANTS Acceptor = {\"a1\", \"a2\"} Val = {1, 2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let action_base = load_spec(&action_src, &[], action_cfg);
+    let (action_layout, action_defs) = speculate_layout_and_defs(&action_base, false);
+    assert_zero_boxed_interp_and_regions(&action_base, &action_layout, &action_defs, "non-materialized action 0-ary helpers");
+    assert_explore_all_backends_and_paranoid(
+        &action_base,
+        &action_layout,
+        &action_defs,
+        "non-materialized action 0-ary helpers",
+        Some(&Outcome::Ok),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Negative witness-preservation tests (`Value::Interval` and `LazySet`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_ary_interval_and_lazy_set_defs_preserve_exact_witnesses() {
+    // 0-ary constant and state-level definitions returning `Value::Interval`
+    // (`1..2`, `1..n`) or non-reducible `LazySet` (`SUBSET {1}`, `SUBSET s`)
+    // MUST NOT be prematurely normalized into `Shape::Set` inside `EXCEPT`
+    // where `ToString`, function-domain witnesses, or lazy enumeration
+    // multiplicity observe the distinction.
+    let witness_src = module(
+        "ZeroAryWitnessPreservation",
+        r#"EXTENDS Naturals, FiniteSets, TLC
+VARIABLES f, g, n, s, pick
+
+BadConstInterval == 1..2
+BadDynInterval == 1..n
+BadConstLazy == SUBSET {1}
+BadStateLazy == SUBSET s
+BadAliasInterval == BadDynInterval
+BadAliasLazy == BadStateLazy
+
+Init ==
+    /\ f = [k \in 1..2 |-> {1, 2}]
+    /\ g = [k \in 1..2 |-> {{}, {1}}]
+    /\ n = 2
+    /\ s = {1}
+    /\ pick = {}
+
+Next ==
+    /\ n' = IF n = 2 THEN 3 ELSE 2
+    /\ s' = IF s = {1} THEN {1, 2} ELSE {1}
+    /\ f' = f
+    /\ g' = g
+    /\ pick' \in (([g EXCEPT ![1] = BadConstLazy])[1] \cup (SUBSET {2}))
+
+InvIntervalWitness ==
+    /\ ToString(([f EXCEPT ![1] = BadConstInterval])[1]) = "1..2"
+    /\ ToString(([f EXCEPT ![1] = BadAliasInterval])[1]) = IF n = 2 THEN "1..2" ELSE "1..3"
+    /\ ToString(DOMAIN [x \in ([f EXCEPT ![1] = BadAliasInterval])[1] |-> x]) = IF n = 2 THEN "1..2" ELSE "1..3"
+
+InvLazyWitness ==
+    /\ IsFiniteSet({q \in ([g EXCEPT ![1] = BadConstLazy])[1] : 1 \div 0 = 0})
+    /\ IsFiniteSet({q \in ([g EXCEPT ![1] = BadAliasLazy])[1] : 1 \div 0 = 0})
+
+PropWitness ==
+    [][
+        /\ ToString(([f EXCEPT ![1] = BadAliasInterval'])[1]) = IF n' = 2 THEN "1..2" ELSE "1..3"
+        /\ IsFiniteSet({q \in ([g EXCEPT ![1] = BadAliasLazy'])[1] : 1 \div 0 = 0})
+    ]_<<f, g, n, s, pick>>
+"#,
+    );
+    let witness_cfg = "INIT Init\nNEXT Next\nINVARIANTS InvIntervalWitness InvLazyWitness\nPROPERTY PropWitness\nCHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&witness_src, &[], witness_cfg);
+    let (layout, def_shapes) = speculate_layout_and_defs(&base, false);
+
+    // Neither interval nor lazy-set 0-ary definitions may be materialized into
+    // `Shape::Set`.
+    for bad in ["BadConstInterval", "BadDynInterval", "BadConstLazy", "BadStateLazy", "BadAliasInterval", "BadAliasLazy"] {
+        assert!(
+            !def_shapes.iter().any(|(d, _)| &*base.ip.prog.defs[d.idx()].name == bad),
+            "{bad} must not be materialized into a fixed shape"
+        );
+    }
+
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "zero-ary witness preservation", Some(&Outcome::Ok));
+    // Verify lazy `\cup` multiplicity was preserved (each state enumerates
+    // `(SUBSET {1}) \cup (SUBSET {2})` with 4 items including duplicate `{}`,
+    // not 3 deduplicated items).
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let interp_stats = explore(base.as_ref(), &opts).stats;
+    assert_eq!(interp_stats.generated, 1 + interp_stats.distinct * 4, "expected duplicate lazy-union multiplicity");
+
+    // Also test a function-domain comparability error that ONLY fires when
+    // `1..2` keeps its `Value::Interval` witness (enumerated `{1, 2}` vs
+    // interval `1..2` on `[x \in S |-> x]["non_int"]`): both interpreter and
+    // compiled backends must agree on the exact error outcome.
+    let dom_err_src = module(
+        "ZeroAryIntervalDomainError",
+        r#"EXTENDS Naturals
+VARIABLES f, n
+BadInterval == 1..n
+Init == f = [k \in 1..1 |-> {1, 2}] /\ n = 2
+Next == UNCHANGED <<f, n>>
+Inv == ([x \in ([f EXCEPT ![1] = BadInterval])[1] |-> x]["k"]) = 1
+"#,
+    );
+    let dom_err_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let err_base = load_spec(&dom_err_src, &[], dom_err_cfg);
+    let (err_layout, err_defs) = speculate_layout_and_defs(&err_base, false);
+    assert_explore_all_backends_and_paranoid(&err_base, &err_layout, &err_defs, "zero-ary interval domain error", None);
+    let interp_res = explore(err_base.as_ref(), &Options { workers: 1, check_deadlock: false, ..Options::default() });
+    assert!(matches!(interp_res.outcome, Outcome::Error(_)), "expected domain error, got {:?}", interp_res.outcome);
+}
+
+#[test]
+fn recursive_zero_ary_cycle_terminates_cleanly_during_lowering() {
+    // Direct, mutual, and branching 0-ary recursive definitions inside EXCEPT
+    // must terminate in O(1) during lazy-preservation analysis (never looping
+    // or blowing up exponentially) and leave the expression safely delegated.
+    let cycle_src = module(
+        "ZeroAryRecursiveCycle",
+        r#"EXTENDS Naturals
+VARIABLES f, flag
+
+RECURSIVE Loop
+Loop == Loop
+
+RECURSIVE Ping, Pong
+Ping == IF flag = 0 THEN Pong ELSE Pong
+Pong == IF flag = 1 THEN Ping ELSE Ping
+
+Init == f = [k \in 1..1 |-> {1}] /\ flag = 0
+Next == UNCHANGED <<f, flag>>
+
+InvDirect == (flag = 1) => ([f EXCEPT ![1] = Loop] = f)
+InvMutual == (flag = 1) => ([f EXCEPT ![1] = Ping] = f)
+InvFnApp == (flag = 1) => ([f EXCEPT ![1] = Loop[1] \cup {1}] = f)
+"#,
+    );
+    let cycle_cfg = "INIT Init\nNEXT Next\nINVARIANTS InvDirect InvMutual InvFnApp\nCHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&cycle_src, &[], cycle_cfg);
+    let (layout, def_shapes) = speculate_layout_and_defs(&base, false);
+
+    // Lowering must finish quickly and produce valid IR.
+    let ip = base.ip.clone();
+    let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(layout.clone(), &def_shapes));
+    let init = lw.lower_init(base.init_expr()).expect("Init lowers");
+    let actions: Vec<_> = base.actions().iter().map(|a| lw.lower_action(a).ok()).collect();
+    let invariants: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+    let typing = lw.into_typing();
+    verify::Program::new(&typing, Some(&init), &actions, &invariants, &[]).expect("valid lowered IR");
+
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "recursive zero-ary cycle", Some(&Outcome::Ok));
+}

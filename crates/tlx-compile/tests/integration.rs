@@ -29,6 +29,7 @@ mod interp_capture;
 #[cfg(feature = "jit")]
 mod jit_mixed;
 mod map_family;
+mod materialized_def_lazy;
 mod mixed_cgen;
 mod mixed_regions;
 mod native_set_lowering;
@@ -85,6 +86,7 @@ fn all_test_files_registered() {
         "interp_capture",
         "jit_mixed",
         "map_family",
+        "materialized_def_lazy",
         "mixed_cgen",
         "mixed_regions",
         "native_set_lowering",
