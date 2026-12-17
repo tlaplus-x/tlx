@@ -3,13 +3,17 @@
 //! (`operator_param_ext` / `call_param_set_modes`) across expression and
 //! action-statement contexts.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+
 use tlx_eval::env::Env;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
 
+use super::super::calls::{DemandCtx, ParamDemand, ParamDemandKey};
 use super::super::expr::SetMode;
 use super::super::{temp_ref, LBind, LEnv, Lowerer, St};
-use super::lhs_may_target_with_params;
+use super::{env_key, lhs_may_target_with_params};
 use crate::ir::{Expr, ExprKind, Temp};
 
 /// Target of a syntactic set-mode demand check.
@@ -17,29 +21,6 @@ use crate::ir::{Expr, ExprKind, Temp};
 enum ExtTarget {
     Local(LocalId),
     LetDef(hir::DefId),
-}
-
-/// Evaluation context for syntactic set-mode demand analysis.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DemandCtx {
-    /// Expression position evaluated under `SetMode`.
-    Expr(SetMode),
-    /// Action statement position (`Lowerer::go`), where `\E` bounds and
-    /// unassigned `v' \in S` observe `ActionIter`, assignments observe
-    /// `Exact`, and guards/tests observe expressions.
-    Stmt,
-}
-
-/// Demand placed on an operator parameter or `LET` binding across a body.
-/// Ordered `Stmt < Expr(Exact) < Expr(ActionIter) < Expr(SetExt)`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParamDemand {
-    /// Used in statement position (or as a potential assignment LHS or lazy
-    /// function applied as a statement), so caller arguments must be analyzed
-    /// in statement position.
-    Stmt,
-    /// Used only in expression positions with strictest required `SetMode`.
-    Expr(SetMode),
 }
 
 impl ParamDemand {
@@ -92,13 +73,135 @@ fn sibling_demand_ctx(in_stmt_ctx: bool, mode: SetMode) -> DemandCtx {
     }
 }
 
-/// Coinductive context for the operator currently being analyzed by
-/// [`Lowerer::operator_param_modes_at`].
-#[derive(Clone, Copy)]
-struct DemandSelf<'a> {
+/// Active coinductive call-stack frame for nested `LET` operators so direct
+/// and mutual `LET` recursion terminates in `O(1)` cycle depth.
+struct ActiveDemand<'a> {
     def: hir::DefId,
     ctx: DemandCtx,
     param_demands: &'a [ParamDemand],
+    parent: Option<&'a ActiveDemand<'a>>,
+}
+
+struct SolveEntry {
+    key: ParamDemandKey,
+    demands: Vec<ParamDemand>,
+    /// Entry IDs (callers, or self on direct recursion) that consulted this
+    /// entry's provisional value and must be re-evaluated if it tightens.
+    dependents: Vec<usize>,
+    queued: bool,
+}
+
+#[derive(Default)]
+struct ModuleSolveState {
+    index: HashMap<ParamDemandKey, usize>,
+    entries: Vec<SolveEntry>,
+    worklist: VecDeque<usize>,
+    current: Option<usize>,
+}
+
+/// Joint greatest-fixpoint worklist state for a connected subgraph of uncached
+/// module-level operators (`!def_is_let`).
+///
+/// Discovered keys start at `init_param_demands` (`TOP` for used arity-0
+/// parameters) and monotonically decrease under `ParamDemand::meet`. Reverse
+/// caller edges (`dependents`) re-enqueue only callers whose consulted callee
+/// changed, keeping cold walks `O(|V| + |E|)` on forwarding chains and dense
+/// SCCs alike. Entries are committed to `Calls::param_demands` only after the
+/// worklist drains completely, so no provisional cycle-dependent estimate ever
+/// enters the persistent cache.
+#[derive(Default)]
+struct ModuleSolve {
+    state: RefCell<ModuleSolveState>,
+}
+
+impl ModuleSolve {
+    fn link_dependent(entry: &mut SolveEntry, caller: Option<usize>) {
+        if let Some(c) = caller {
+            if !entry.dependents.contains(&c) {
+                entry.dependents.push(c);
+            }
+        }
+    }
+
+    fn get_and_link(&self, key: &ParamDemandKey) -> Option<Vec<ParamDemand>> {
+        let mut st = self.state.borrow_mut();
+        let id = *st.index.get(key)?;
+        let caller = st.current;
+        let entry = &mut st.entries[id];
+        Self::link_dependent(entry, caller);
+        Some(entry.demands.clone())
+    }
+
+    fn insert_and_link(&self, key: ParamDemandKey, init: Vec<ParamDemand>) -> Vec<ParamDemand> {
+        let mut st = self.state.borrow_mut();
+        let caller = st.current;
+        if let Some(&id) = st.index.get(&key) {
+            let entry = &mut st.entries[id];
+            Self::link_dependent(entry, caller);
+            return entry.demands.clone();
+        }
+        let id = st.entries.len();
+        let mut dependents = Vec::new();
+        if let Some(c) = caller {
+            dependents.push(c);
+        }
+        st.index.insert(key.clone(), id);
+        st.entries.push(SolveEntry { key, demands: init.clone(), dependents, queued: true });
+        st.worklist.push_back(id);
+        init
+    }
+
+    fn pop_work(&self) -> Option<(usize, ParamDemandKey, Vec<ParamDemand>)> {
+        let mut st = self.state.borrow_mut();
+        let id = st.worklist.pop_front()?;
+        st.entries[id].queued = false;
+        st.current = Some(id);
+        let entry = &st.entries[id];
+        Some((id, entry.key.clone(), entry.demands.clone()))
+    }
+
+    fn finish_eval(&self, id: usize, demands: Vec<ParamDemand>, changed: bool) {
+        let mut st = self.state.borrow_mut();
+        st.current = None;
+        if !changed {
+            return;
+        }
+        st.entries[id].demands = demands;
+        let deps = st.entries[id].dependents.clone();
+        for dep in deps {
+            if !st.entries[dep].queued {
+                st.entries[dep].queued = true;
+                st.worklist.push_back(dep);
+            }
+        }
+    }
+
+    fn into_entries(self, root_key: &ParamDemandKey) -> (Vec<ParamDemand>, Vec<(ParamDemandKey, Box<[ParamDemand]>)>) {
+        let st = self.state.into_inner();
+        let root_id = st.index[root_key];
+        let result = st.entries[root_id].demands.clone();
+        let all = st.entries.into_iter().map(|e| (e.key, e.demands.into_boxed_slice())).collect();
+        (result, all)
+    }
+}
+
+/// Bitmask of argument positions syntactically mentioning `q.target` (indices
+/// `>= 64` are conservatively treated as mentioning the target when `overflow`
+/// is set).
+#[derive(Clone, Copy)]
+struct ArgMask {
+    bits: u64,
+    overflow: bool,
+}
+
+impl ArgMask {
+    fn contains(self, idx: usize) -> bool {
+        if idx < 64 {
+            (self.bits & (1u64 << idx)) != 0
+        } else {
+            self.overflow
+        }
+    }
 }
 
 /// Shared read-only context carried through one demand walk.
@@ -106,7 +209,8 @@ struct DemandSelf<'a> {
 struct DemandQuery<'a> {
     target: ExtTarget,
     env: &'a LEnv,
-    self_ctx: Option<DemandSelf<'a>>,
+    active_stack: Option<&'a ActiveDemand<'a>>,
+    solve: Option<&'a ModuleSolve>,
     action_params: &'a [LocalId],
     st: &'a St,
     in_stmt_ctx: bool,
@@ -134,7 +238,7 @@ fn with_extended_params<R>(outer: &[LocalId], inner: &[LocalId], f: impl FnOnce(
     }
 }
 
-/// Traversal budget for nested `LET` / cross-operator set-mode demand analysis.
+/// Traversal budget for nested `LET` / `LET`-operator set-mode demand analysis.
 const SET_MODE_DEPTH: usize = 8;
 
 impl Lowerer<'_> {
@@ -182,18 +286,7 @@ impl Lowerer<'_> {
         if self.primed {
             return (env2, lets);
         }
-        let let_modes = ctx.map(|c| {
-            let q = DemandQuery {
-                target: ExtTarget::Local(LocalId(0)),
-                env,
-                self_ctx: None,
-                action_params: &[],
-                st,
-                in_stmt_ctx: c == DemandCtx::Stmt,
-                depth: SET_MODE_DEPTH,
-            };
-            self.let_set_modes(defs, body, c, q)
-        });
+        let mut cacheable = Vec::new();
         for (idx, d) in defs.iter().enumerate() {
             if !self.ip.is_let_cacheable(*d) {
                 continue;
@@ -202,12 +295,30 @@ impl Lowerer<'_> {
             for o in defs {
                 uses += tlx_sema::visit::zero_ary_def_uses_in_def(&self.ip.prog, *o, *d);
             }
-            if uses < 2 {
-                continue;
+            if uses >= 2 {
+                cacheable.push((idx, *d));
             }
+        }
+        if cacheable.is_empty() {
+            return (env2, lets);
+        }
+        let let_modes = ctx.map(|c| {
+            let q = DemandQuery {
+                target: ExtTarget::Local(LocalId(0)),
+                env,
+                active_stack: None,
+                solve: None,
+                action_params: &[],
+                st,
+                in_stmt_ctx: c == DemandCtx::Stmt,
+                depth: SET_MODE_DEPTH,
+            };
+            self.let_set_modes(defs, body, c, q)
+        });
+        for (idx, d) in cacheable {
             let hir::DefKind::Op(b) = &self.ip.prog.defs[d.idx()].kind else { continue };
             let b = b.clone();
-            if self.is_const_table_spine(&b, &env2, st) && !self.hir_volatile(&b, &env2, 0) && self.let_def_all_projected(*d, defs, body) {
+            if self.is_const_table_spine(&b, &env2, st) && !self.hir_volatile(&b, &env2, 0) && self.let_def_all_projected(d, defs, body) {
                 continue;
             }
             let mode = let_modes.as_ref().map_or(SetMode::Exact, |ms| ms[idx]);
@@ -216,12 +327,12 @@ impl Lowerer<'_> {
                 return (env2, lets);
             }
             if matches!(&*v.kind, ExprKind::Const(_) | ExprKind::ConstWords(_)) {
-                env2 = env2.bind(tlx_eval::env::let_cache_key(*d), LBind::Ir(v));
+                env2 = env2.bind(tlx_eval::env::let_cache_key(d), LBind::Ir(v));
                 continue;
             }
             let t = self.temp(v.ty);
             self.note_temp(t, &v);
-            env2 = env2.bind(tlx_eval::env::let_cache_key(*d), LBind::Ir(temp_ref(v.ty, t)));
+            env2 = env2.bind(tlx_eval::env::let_cache_key(d), LBind::Ir(temp_ref(v.ty, t)));
             lets.push((t, v));
         }
         (env2, lets)
@@ -230,7 +341,7 @@ impl Lowerer<'_> {
     /// For a state-level operator `d(params) == body` whose return value is
     /// observed under `ret_mode`, report for each parameter whether every
     /// syntactic reference to it sits in a pure `SetMode::SetExt` position
-    /// (coinductively across recursive self-calls).
+    /// (coinductively across direct and mutually recursive calls).
     pub(in crate::lower) fn operator_param_ext(
         &self,
         d: hir::DefId,
@@ -239,17 +350,24 @@ impl Lowerer<'_> {
         ret_mode: SetMode,
         st: &St,
     ) -> Vec<bool> {
+        let callee = self.ip.redirect_def(d);
+        if callee == d && !self.ip.prog.def_is_let(callee) {
+            if let Some(demands) = self.module_param_demands(callee, params.len(), DemandCtx::Expr(ret_mode), st, None) {
+                return demands.into_iter().map(|m| m == ParamDemand::Expr(SetMode::SetExt)).collect();
+            }
+        }
         let env = LEnv::new(Env::default());
         let q = DemandQuery {
             target: ExtTarget::Local(LocalId(0)),
             env: &env,
-            self_ctx: None,
+            active_stack: None,
+            solve: None,
             action_params: &[],
             st,
             in_stmt_ctx: false,
             depth: SET_MODE_DEPTH,
         };
-        self.operator_param_modes_at(d, params, body, DemandCtx::Expr(ret_mode), q)
+        self.let_operator_param_modes(d, params, body, DemandCtx::Expr(ret_mode), q)
             .into_iter()
             .map(|m| m == ParamDemand::Expr(SetMode::SetExt))
             .collect()
@@ -266,17 +384,31 @@ impl Lowerer<'_> {
         env: &LEnv,
         st: &St,
     ) -> Vec<SetMode> {
+        if params.is_empty() {
+            return Vec::new();
+        }
+        if env_key(env) == (0, 0) {
+            if let Some(d) = self.calls.module_def_for_body(&self.ip.prog, body, params) {
+                if self.ip.redirect_def(d) == d {
+                    let ctx = if in_stmt { DemandCtx::Stmt } else { DemandCtx::Expr(SetMode::Exact) };
+                    if let Some(demands) = self.module_param_demands(d, params.len(), ctx, st, None) {
+                        return demands.into_iter().map(ParamDemand::as_set_mode).collect();
+                    }
+                }
+            }
+        }
         let action_params = if in_stmt { params } else { &[] };
         params
             .iter()
             .map(|p| {
-                if self.ip.prog.locals[p.idx()].arity != 0 || super::super::expr::local_uses(&self.ip.prog, body, *p) == 0 {
+                if self.ip.prog.locals[p.idx()].arity != 0 || !self.expr_mentions_target(body, ExtTarget::Local(*p)) {
                     return SetMode::Exact;
                 }
                 let q = DemandQuery {
                     target: ExtTarget::Local(*p),
                     env,
-                    self_ctx: None,
+                    active_stack: None,
+                    solve: None,
                     action_params,
                     st,
                     in_stmt_ctx: in_stmt,
@@ -288,7 +420,123 @@ impl Lowerer<'_> {
             .collect()
     }
 
-    fn operator_param_modes_at(
+    fn op_demand_body(&self, callee: hir::DefId, argc: usize, callee_ctx: DemandCtx) -> Option<(&[LocalId], &hir::Expr)> {
+        if argc == 0 {
+            return None;
+        }
+        if matches!(callee_ctx, DemandCtx::Expr(_)) && self.ip.is_action_level(callee) {
+            return None;
+        }
+        let def = &self.ip.prog.defs[callee.idx()];
+        if def.builtin.is_some()
+            || self.ip.has_def_value(callee)
+            || def.params.len() != argc
+            || def.params.iter().any(|p| self.ip.prog.locals[p.idx()].arity != 0)
+        {
+            return None;
+        }
+        let DefKind::Op(cbody) = &def.kind else { return None };
+        Some((&def.params, cbody))
+    }
+
+    fn init_param_demands(&self, params: &[LocalId], body: &hir::Expr) -> Vec<ParamDemand> {
+        params
+            .iter()
+            .map(|p| {
+                if self.ip.prog.locals[p.idx()].arity == 0 && self.expr_mentions_target(body, ExtTarget::Local(*p)) {
+                    ParamDemand::TOP
+                } else {
+                    ParamDemand::Expr(SetMode::Exact)
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve or solve memoized parameter demands for a non-`LET` module
+    /// operator. When invoked inside an active [`ModuleSolve`], registers
+    /// uncached callees in `solve` without recursing so mutually recursive
+    /// SCCs converge in a flat greatest-fixpoint loop.
+    fn module_param_demands(
+        &self,
+        callee: hir::DefId,
+        argc: usize,
+        callee_ctx: DemandCtx,
+        st: &St,
+        solve: Option<&ModuleSolve>,
+    ) -> Option<Vec<ParamDemand>> {
+        if self.ip.prog.def_is_let(callee) {
+            return None;
+        }
+        let (params, cbody) = self.op_demand_body(callee, argc, callee_ctx)?;
+        let key = ParamDemandKey::new(callee, callee_ctx, st.init, &st.assigned);
+        if let Some(cached) = self.calls.param_demands(&key) {
+            return Some(cached);
+        }
+        if let Some(active) = solve {
+            if let Some(cur) = active.get_and_link(&key) {
+                return Some(cur);
+            }
+            let init = self.init_param_demands(params, cbody);
+            return Some(active.insert_and_link(key, init));
+        }
+        Some(self.solve_module_demands(key, params, cbody))
+    }
+
+    /// Compute the simultaneous greatest fixpoint for `root_key` and all
+    /// uncached module-level callees reachable from it via a reverse-dependency
+    /// worklist, then commit every converged entry to `self.calls.param_demands`.
+    fn solve_module_demands(&self, root_key: ParamDemandKey, root_params: &[LocalId], root_body: &hir::Expr) -> Vec<ParamDemand> {
+        let solve = ModuleSolve::default();
+        let root_init = self.init_param_demands(root_params, root_body);
+        solve.insert_and_link(root_key.clone(), root_init);
+        let empty_env = LEnv::new(Env::default());
+        while let Some((id, key, mut cur)) = solve.pop_work() {
+            let def = &self.ip.prog.defs[key.def.idx()];
+            let DefKind::Op(cbody) = &def.kind else {
+                solve.finish_eval(id, cur, false);
+                continue;
+            };
+            let st = if key.ctx == DemandCtx::Stmt {
+                St { init: key.init, assigned: key.assigned.to_vec(), depth: 0, partial: false }
+            } else {
+                St::new(self.nvars(), false, false)
+            };
+            let action_params: &[LocalId] = if key.ctx == DemandCtx::Stmt { &def.params } else { &[] };
+            let mut updated = false;
+            for (i, p) in def.params.iter().enumerate() {
+                if cur[i] == ParamDemand::Stmt || !self.expr_mentions_target(cbody, ExtTarget::Local(*p)) {
+                    continue;
+                }
+                #[cfg(test)]
+                self.calls.demand_evals.set(self.calls.demand_evals.get() + 1);
+                let q = DemandQuery {
+                    target: ExtTarget::Local(*p),
+                    env: &empty_env,
+                    active_stack: None,
+                    solve: Some(&solve),
+                    action_params,
+                    st: &st,
+                    in_stmt_ctx: key.ctx == DemandCtx::Stmt,
+                    depth: SET_MODE_DEPTH,
+                };
+                let next = match key.ctx {
+                    DemandCtx::Stmt => self.demand_stmt(cbody, q),
+                    DemandCtx::Expr(m) => self.demand_expr(cbody, m, q),
+                };
+                let meet = cur[i].meet(next);
+                if meet != cur[i] {
+                    cur[i] = meet;
+                    updated = true;
+                }
+            }
+            solve.finish_eval(id, cur, updated);
+        }
+        let (result, entries) = solve.into_entries(&root_key);
+        self.calls.insert_param_demands(entries);
+        result
+    }
+
+    fn let_operator_param_modes(
         &self,
         d: hir::DefId,
         params: &[LocalId],
@@ -296,16 +544,7 @@ impl Lowerer<'_> {
         ctx: DemandCtx,
         base_q: DemandQuery<'_>,
     ) -> Vec<ParamDemand> {
-        let mut demands: Vec<ParamDemand> = params
-            .iter()
-            .map(|p| {
-                if self.ip.prog.locals[p.idx()].arity == 0 && super::super::expr::local_uses(&self.ip.prog, body, *p) > 0 {
-                    ParamDemand::TOP
-                } else {
-                    ParamDemand::Expr(SetMode::Exact)
-                }
-            })
-            .collect();
+        let mut demands = self.init_param_demands(params, body);
         if !demands.iter().any(|&m| m != ParamDemand::Expr(SetMode::Exact)) {
             return demands;
         }
@@ -314,11 +553,14 @@ impl Lowerer<'_> {
             loop {
                 let mut changed = false;
                 let snapshot = demands.clone();
-                let self_ctx = Some(DemandSelf { def: d, ctx, param_demands: &snapshot });
+                let frame = ActiveDemand { def: d, ctx, param_demands: &snapshot, parent: base_q.active_stack };
                 for (i, p) in params.iter().enumerate() {
+                    if demands[i] == ParamDemand::Stmt || !self.expr_mentions_target(body, ExtTarget::Local(*p)) {
+                        continue;
+                    }
                     let q = DemandQuery {
                         target: ExtTarget::Local(*p),
-                        self_ctx,
+                        active_stack: Some(&frame),
                         action_params,
                         in_stmt_ctx: ctx == DemandCtx::Stmt,
                         ..base_q
@@ -367,17 +609,23 @@ impl Lowerer<'_> {
                     continue;
                 }
                 let q = DemandQuery { target: ExtTarget::LetDef(self.ip.redirect_def(*d)), in_stmt_ctx, ..base_q };
-                let mut m = match body_ctx {
-                    DemandCtx::Stmt => self.demand_stmt(body, q),
-                    DemandCtx::Expr(em) => self.demand_expr(body, em, q),
-                }
-                .as_set_mode();
+                let mut m = if self.expr_mentions_target(body, q.target) {
+                    match body_ctx {
+                        DemandCtx::Stmt => self.demand_stmt(body, q),
+                        DemandCtx::Expr(em) => self.demand_expr(body, em, q),
+                    }
+                    .as_set_mode()
+                } else {
+                    SetMode::SetExt
+                };
                 for (j, o) in defs.iter().enumerate() {
                     if m == SetMode::Exact {
                         break;
                     }
-                    let sibling_ctx = sibling_demand_ctx(in_stmt_ctx, modes[j]);
-                    m = meet_set_mode(m, self.def_demand(*o, sibling_ctx, q).as_set_mode());
+                    if self.def_mentions_target(*o, q.target) {
+                        let sibling_ctx = sibling_demand_ctx(in_stmt_ctx, modes[j]);
+                        m = meet_set_mode(m, self.def_demand(*o, sibling_ctx, q).as_set_mode());
+                    }
                 }
                 let updated = meet_set_mode(modes[i], m);
                 if updated != modes[i] {
@@ -416,60 +664,107 @@ impl Lowerer<'_> {
     /// preserving captured action parameters and selecting statement context
     /// for `Exact` sibling definitions whenever enclosed in an action.
     fn demand_let(&self, defs: &[hir::DefId], body: &hir::Expr, body_ctx: DemandCtx, q: DemandQuery<'_>) -> ParamDemand {
+        let body_has = self.expr_mentions_target(body, q.target);
+        let defs_have = defs.iter().any(|&d| self.def_mentions_target(d, q.target));
+        if !body_has && !defs_have {
+            return ParamDemand::TOP;
+        }
+        let in_stmt_ctx = q.in_stmt_ctx || body_ctx == DemandCtx::Stmt;
+        let mut acc = if body_has {
+            match body_ctx {
+                DemandCtx::Stmt => self.demand_stmt(body, q),
+                DemandCtx::Expr(em) => self.demand_expr(body, em, q),
+            }
+        } else {
+            ParamDemand::TOP
+        };
+        if !defs_have || acc == ParamDemand::Stmt {
+            return acc;
+        }
         let dmodes = if q.depth > 0 {
             let sub_q = DemandQuery { depth: q.depth - 1, ..q };
             self.let_set_modes(defs, body, body_ctx, sub_q)
         } else {
             vec![SetMode::Exact; defs.len()]
         };
-        let in_stmt_ctx = q.in_stmt_ctx || body_ctx == DemandCtx::Stmt;
-        let mut acc = match body_ctx {
-            DemandCtx::Stmt => self.demand_stmt(body, q),
-            DemandCtx::Expr(em) => self.demand_expr(body, em, q),
-        };
         for (d, &dm) in defs.iter().zip(&dmodes) {
-            acc = acc.meet(self.def_demand(*d, sibling_demand_ctx(in_stmt_ctx, dm), q));
+            if self.def_mentions_target(*d, q.target) {
+                acc = acc.meet(self.def_demand(*d, sibling_demand_ctx(in_stmt_ctx, dm), q));
+                if acc == ParamDemand::Stmt {
+                    break;
+                }
+            }
         }
         acc
     }
 
     /// Resolve per-argument demands for a call `callee(args)` in `callee_ctx`.
     fn callee_param_demands(&self, callee: hir::DefId, argc: usize, callee_ctx: DemandCtx, q: DemandQuery<'_>) -> Option<Vec<ParamDemand>> {
-        if let Some(sc) = q.self_ctx {
-            if sc.def == callee && sc.param_demands.len() == argc && demand_ctx_covers(sc.ctx, callee_ctx) {
-                return Some(sc.param_demands.to_vec());
-            }
+        if !self.ip.prog.def_is_let(callee) {
+            return self.module_param_demands(callee, argc, callee_ctx, q.st, q.solve);
         }
-        if let DemandCtx::Expr(call_mode) = callee_ctx {
-            let prog_mode = if call_mode == SetMode::SetExt { SetMode::SetExt } else { SetMode::Exact };
-            let assigned = if q.st.init || self.primed { q.st.assigned.as_slice() } else { &[] };
-            if let Some(ext) = self.calls.progress_param_ext(callee, self.primed, q.st.init, assigned, prog_mode) {
-                if ext.len() == argc {
-                    return Some(
-                        ext.iter().map(|&is_ext| ParamDemand::Expr(if is_ext { SetMode::SetExt } else { SetMode::Exact })).collect(),
-                    );
+        let mut frame = q.active_stack;
+        while let Some(sc) = frame {
+            if sc.def == callee {
+                return (sc.param_demands.len() == argc && demand_ctx_covers(sc.ctx, callee_ctx)).then(|| sc.param_demands.to_vec());
+            }
+            frame = sc.parent;
+        }
+        if q.depth == 0 {
+            return None;
+        }
+        let (params, cbody) = self.op_demand_body(callee, argc, callee_ctx)?;
+        let base = self.def_env(callee, q.env);
+        let sub_q = DemandQuery { env: &base, action_params: q.action_params, depth: q.depth - 1, ..q };
+        Some(self.let_operator_param_modes(callee, params, cbody, callee_ctx, sub_q))
+    }
+
+    /// Whether `e` syntactically mentions `target` anywhere, including inside
+    /// nested `LET` definitions (delegating traversal, `DefKind::Pending`
+    /// conservatism, short-circuiting, and cycle guarding to `tlx_sema::visit`).
+    fn expr_mentions_target(&self, e: &hir::Expr, target: ExtTarget) -> bool {
+        tlx_sema::visit::any_in_expr(&self.ip.prog, e, &mut |x| self.node_mentions_target(x, target))
+    }
+
+    fn def_mentions_target(&self, def_id: hir::DefId, target: ExtTarget) -> bool {
+        tlx_sema::visit::any_in_def(&self.ip.prog, def_id, &mut |x| self.node_mentions_target(x, target))
+    }
+
+    fn node_mentions_target(&self, e: &hir::Expr, target: ExtTarget) -> bool {
+        match &*e.kind {
+            H::Local(l) => target == ExtTarget::Local(*l),
+            H::OpArg(op) | H::Apply { op, .. } => self.op_ref_mentions_target(*op, target),
+            _ => false,
+        }
+    }
+
+    fn op_ref_mentions_target(&self, op: OpRef, target: ExtTarget) -> bool {
+        let resolved = match op {
+            OpRef::Const(c) => self.ip.const_op_ref(c).unwrap_or(op),
+            _ => op,
+        };
+        match resolved {
+            OpRef::Param(l) => target == ExtTarget::Local(l),
+            OpRef::Def(d) => target == ExtTarget::LetDef(self.ip.redirect_def(d)),
+            _ => false,
+        }
+    }
+
+    fn args_mention_target(&self, args: &[hir::Expr], target: ExtTarget) -> Option<ArgMask> {
+        let mut bits = 0u64;
+        let mut overflow = false;
+        let mut any = false;
+        for (i, a) in args.iter().enumerate() {
+            if self.expr_mentions_target(a, target) {
+                any = true;
+                if i < 64 {
+                    bits |= 1u64 << i;
+                } else {
+                    overflow = true;
                 }
             }
         }
-        if q.depth == 0 || argc == 0 {
-            return None;
-        }
-        if matches!(callee_ctx, DemandCtx::Expr(_)) && self.ip.is_action_level(callee) {
-            return None;
-        }
-        let def = &self.ip.prog.defs[callee.idx()];
-        if def.builtin.is_some()
-            || self.ip.has_def_value(callee)
-            || def.params.len() != argc
-            || def.params.iter().any(|p| self.ip.prog.locals[p.idx()].arity != 0)
-        {
-            return None;
-        }
-        let DefKind::Op(cbody) = &def.kind else { return None };
-        let base = self.def_env(callee, q.env);
-        let base_action_params = if self.ip.prog.def_is_let(callee) { q.action_params } else { &[] };
-        let sub_q = DemandQuery { env: &base, self_ctx: None, action_params: base_action_params, depth: q.depth - 1, ..q };
-        Some(self.operator_param_modes_at(callee, &def.params, cbody, callee_ctx, sub_q))
+        any.then_some(ArgMask { bits, overflow })
     }
 
     /// Conservative syntactic demand placed on `q.target` by expression `e`
@@ -549,6 +844,9 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
+        let Some(arg_mask) = self.args_mention_target(args, q.target) else {
+            return ParamDemand::TOP;
+        };
         let arg_demands = match resolved_op {
             OpRef::Def(d) => {
                 let callee = self.ip.redirect_def(d);
@@ -557,6 +855,9 @@ impl Lowerer<'_> {
             _ => None,
         };
         args.iter().enumerate().fold(ParamDemand::TOP, |acc, (i, a)| {
+            if !arg_mask.contains(i) {
+                return acc;
+            }
             let am = arg_demands.as_ref().map_or(SetMode::Exact, |ds| ds[i].as_set_mode());
             acc.meet(self.demand_expr(a, am, q))
         })
@@ -690,17 +991,26 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
-        let OpRef::Def(d) = op else {
-            return args.iter().fold(ParamDemand::TOP, |acc, a| acc.meet(self.demand_stmt(a, q)));
-        };
-        if args.is_empty() {
+        let Some(arg_mask) = self.args_mention_target(args, q.target) else {
             return ParamDemand::TOP;
-        }
+        };
+        let OpRef::Def(d) = op else {
+            return args.iter().enumerate().fold(ParamDemand::TOP, |acc, (i, a)| {
+                if arg_mask.contains(i) {
+                    acc.meet(self.demand_stmt(a, q))
+                } else {
+                    acc
+                }
+            });
+        };
         let callee = self.ip.redirect_def(d);
         let callee_ctx = if self.action_op_body(d).is_some() { DemandCtx::Stmt } else { DemandCtx::Expr(SetMode::Exact) };
         let arg_demands = self.callee_param_demands(callee, args.len(), callee_ctx, q);
         let fallback = if callee_ctx == DemandCtx::Stmt { ParamDemand::Stmt } else { ParamDemand::Expr(SetMode::Exact) };
         args.iter().enumerate().fold(ParamDemand::TOP, |acc, (i, a)| {
+            if !arg_mask.contains(i) {
+                return acc;
+            }
             let m = match arg_demands.as_ref().map_or(fallback, |ds| ds[i]) {
                 ParamDemand::Stmt => self.demand_stmt(a, q),
                 ParamDemand::Expr(em) => self.demand_expr(a, em, q),
@@ -717,5 +1027,225 @@ impl Lowerer<'_> {
             return !st.assigned[v];
         }
         lhs_may_target_with_params(self.ip, lhs, env, st.init, action_params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_eval::env::Env;
+    use tlx_layout::{Layout, Shape};
+    use tlx_sema::hir::{self, DefKind, LocalId};
+    use tlx_testkit::{module, spec};
+
+    use super::super::super::expr::SetMode;
+    use super::super::super::{LEnv, Lowerer, St, Typing};
+
+    fn load_lowerer(src: &str, cfg: &str) -> (tlx_eval::InterpModel, Arc<Layout>) {
+        let model = spec::load(src, cfg);
+        let nvars = model.ip.prog.vars.len();
+        let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 8 }; nvars]));
+        (model, layout)
+    }
+
+    fn find_op<'a>(prog: &'a tlx_sema::Program, name: &str) -> (hir::DefId, &'a [LocalId], &'a hir::Expr) {
+        let (idx, def) = prog.defs.iter().enumerate().find(|(_, d)| &*d.name == name).unwrap_or_else(|| panic!("missing def {name}"));
+        let DefKind::Op(body) = &def.kind else { panic!("def {name} is not an Op") };
+        (hir::DefId(idx as u32), &def.params, body)
+    }
+
+    #[test]
+    fn mutual_recursion_four_op_clique_demand_walks_stay_linear_and_memoized() {
+        let src = module(
+            "MutualCliqueLinear",
+            r#"EXTENDS Naturals, FiniteSets
+VARIABLE x
+RECURSIVE BalanceAt(_, _), ValueOfSendBlock(_, _, _), ValueOfReceiveBlock(_, _), PreviousBalance(_, _)
+BalanceAt(hash, ledger) ==
+    IF hash = 0 THEN 0
+    ELSE LET b == ledger[hash]
+         IN IF b = 1 THEN ValueOfSendBlock(b, hash, ledger)
+            ELSE IF b = 2 THEN ValueOfReceiveBlock(b, ledger)
+            ELSE PreviousBalance(b, ledger) + BalanceAt(hash - 1, ledger)
+ValueOfSendBlock(block, hash, ledger) ==
+    IF hash = 0 THEN 0
+    ELSE LET prev == PreviousBalance(block, ledger)
+             bal == BalanceAt(hash - 1, ledger)
+         IN prev + bal + ValueOfReceiveBlock(block, ledger)
+ValueOfReceiveBlock(block, ledger) ==
+    IF block = 0 THEN 0
+    ELSE LET h == block - 1
+         IN BalanceAt(h, ledger) + ValueOfSendBlock(h, h, ledger) + PreviousBalance(h, ledger)
+PreviousBalance(block, ledger) ==
+    IF block = 0 THEN 0
+    ELSE LET h == block - 1
+         IN BalanceAt(h, ledger) + ValueOfSendBlock(h, h, ledger) + ValueOfReceiveBlock(h, ledger)
+Init == x = 0
+Next == x' = BalanceAt(x, [i \in 0..2 |-> i])
+"#,
+        );
+        let (model, layout) = load_lowerer(&src, "INIT Init\nNEXT Next\n");
+        let lw = Lowerer::with_typing(&model.ip, Typing::new(layout));
+        let st = St::new(lw.nvars(), false, false);
+        let empty = LEnv::new(Env::default());
+
+        let (bal_id, bal_params, bal_body) = find_op(&model.ip.prog, "BalanceAt");
+        let (_, send_params, send_body) = find_op(&model.ip.prog, "ValueOfSendBlock");
+        let (_, recv_params, recv_body) = find_op(&model.ip.prog, "ValueOfReceiveBlock");
+        let (_, prev_params, prev_body) = find_op(&model.ip.prog, "PreviousBalance");
+
+        let modes = lw.call_param_set_modes(bal_params, bal_body, false, &empty, &st);
+        assert_eq!(modes, vec![SetMode::Exact, SetMode::Exact]);
+        let evals_after_first = lw.calls.demand_evals.get();
+        assert!(
+            evals_after_first > 0 && evals_after_first <= 48,
+            "expected linear O(|defs| * |params|) demand walks on 4-op mutual clique, got {evals_after_first}"
+        );
+
+        // Repeated calls across all four operators in the SCC must hit the
+        // memoized cache with zero additional demand walks.
+        for _ in 0..50 {
+            assert_eq!(lw.call_param_set_modes(bal_params, bal_body, false, &empty, &st), vec![SetMode::Exact, SetMode::Exact]);
+            assert_eq!(
+                lw.call_param_set_modes(send_params, send_body, false, &empty, &st),
+                vec![SetMode::Exact, SetMode::Exact, SetMode::Exact]
+            );
+            assert_eq!(lw.call_param_set_modes(recv_params, recv_body, false, &empty, &st), vec![SetMode::Exact, SetMode::Exact]);
+            assert_eq!(lw.call_param_set_modes(prev_params, prev_body, false, &empty, &st), vec![SetMode::Exact, SetMode::Exact]);
+            assert_eq!(lw.operator_param_ext(bal_id, bal_params, bal_body, SetMode::Exact, &st), vec![false, false]);
+        }
+        assert_eq!(lw.calls.demand_evals.get(), evals_after_first, "expected 0 additional demand walks on cached SCC lookups");
+    }
+
+    #[test]
+    fn mutual_recursion_negative_coinductive_exact_does_not_pollute_cache() {
+        let src = module(
+            "MutualCoinductiveSound",
+            r#"EXTENDS Naturals
+VARIABLE x
+RECURSIVE ActA(_), ActB(_), FcnA(_, _), FcnB(_, _)
+ActA(S) == ActB(S) /\ (x' = S)
+ActB(T) == ActA(T)
+FcnA(S, k) == IF k = 0 THEN [p \in S |-> p] ELSE FcnB(S, k - 1)
+FcnB(T, k) == FcnA(T, k)
+Init == x = {}
+Next == ActA({1}) \/ ActB({1})
+"#,
+        );
+        let (model, layout) = load_lowerer(&src, "INIT Init\nNEXT Next\n");
+        let lw = Lowerer::with_typing(&model.ip, Typing::new(layout));
+        let st = St::new(lw.nvars(), false, false);
+        let empty = LEnv::new(Env::default());
+
+        let (_, act_a_params, act_a_body) = find_op(&model.ip.prog, "ActA");
+        let (_, act_b_params, act_b_body) = find_op(&model.ip.prog, "ActB");
+        assert_eq!(lw.call_param_set_modes(act_a_params, act_a_body, true, &empty, &st), vec![SetMode::Exact]);
+        let after_act = lw.calls.demand_evals.get();
+        // `ActB` must ALSO resolve to `Exact` (no stale provisional `SetExt`)
+        // and hit the converged SCC entry directly.
+        assert_eq!(lw.call_param_set_modes(act_b_params, act_b_body, true, &empty, &st), vec![SetMode::Exact]);
+        assert_eq!(lw.calls.demand_evals.get(), after_act);
+
+        let (fcn_a_id, fcn_a_params, fcn_a_body) = find_op(&model.ip.prog, "FcnA");
+        let (fcn_b_id, fcn_b_params, fcn_b_body) = find_op(&model.ip.prog, "FcnB");
+        assert_eq!(lw.operator_param_ext(fcn_a_id, fcn_a_params, fcn_a_body, SetMode::SetExt, &st), vec![false, false]);
+        let after_fcn = lw.calls.demand_evals.get();
+        assert_eq!(lw.operator_param_ext(fcn_b_id, fcn_b_params, fcn_b_body, SetMode::SetExt, &st), vec![false, false]);
+        assert_eq!(lw.calls.demand_evals.get(), after_fcn);
+    }
+
+    #[test]
+    fn mutual_recursion_mixed_ctx_positive_ext_and_recursive_let_terminate_soundly() {
+        let src = module(
+            "MutualMixedCtxAndLet",
+            r#"EXTENDS Naturals, FiniteSets
+VARIABLE x
+RECURSIVE MixA(_, _), MixB(_, _), EvenIn(_, _, _), OddIn(_, _, _)
+MixA(S, d) == IF d = 0 THEN S ELSE MixB(S, d - 1)
+MixB(T, d) == IF d = 0 THEN 1 \in T ELSE (1 \in MixA(T, d - 1) /\ [k \in MixA(T, d - 1) |-> k][1] = 1)
+EvenIn(e, S, k) == IF k = 0 THEN e \in S ELSE OddIn(e, S, k - 1)
+OddIn(e, T, k) == IF k = 0 THEN Cardinality(T) > 0 ELSE EvenIn(e, T, k - 1)
+LetMutual(S) ==
+    LET RECURSIVE L1(_), L2(_)
+        L1(a) == L2(a)
+        L2(b) == IF b = {} THEN TRUE ELSE (L1(b) /\ x' = b)
+    IN L1(S)
+Init == x = {}
+Next == LetMutual({1})
+"#,
+        );
+        let (model, layout) = load_lowerer(&src, "INIT Init\nNEXT Next\n");
+        let lw = Lowerer::with_typing(&model.ip, Typing::new(layout));
+        let st = St::new(lw.nvars(), false, false);
+        let empty = LEnv::new(Env::default());
+
+        // Mixed DemandCtx: `MixA` under `SetExt` calls `MixB` under `SetExt`,
+        // which calls `MixA` under `Exact` (`[k \in MixA(...) |-> k]`), so both
+        // `MixA` and `MixB` must resolve `S`/`T` to `Exact`.
+        let (mix_a_id, mix_a_params, mix_a_body) = find_op(&model.ip.prog, "MixA");
+        let (mix_b_id, mix_b_params, mix_b_body) = find_op(&model.ip.prog, "MixB");
+        assert_eq!(lw.operator_param_ext(mix_a_id, mix_a_params, mix_a_body, SetMode::SetExt, &st), vec![false, false]);
+        assert_eq!(lw.operator_param_ext(mix_b_id, mix_b_params, mix_b_body, SetMode::SetExt, &st), vec![false, false]);
+
+        // Positive mutual recursion: pure extensional uses stay `SetExt`.
+        let (even_id, even_params, even_body) = find_op(&model.ip.prog, "EvenIn");
+        let (odd_id, odd_params, odd_body) = find_op(&model.ip.prog, "OddIn");
+        assert_eq!(lw.operator_param_ext(even_id, even_params, even_body, SetMode::Exact, &st), vec![false, true, false]);
+        let after_even = lw.calls.demand_evals.get();
+        assert_eq!(lw.operator_param_ext(odd_id, odd_params, odd_body, SetMode::Exact, &st), vec![false, true, false]);
+        assert_eq!(lw.calls.demand_evals.get(), after_even);
+
+        // Mutually recursive LET operators terminate via `active_stack` and
+        // preserve `Exact` when one branch escapes into an assignment.
+        let (_, let_params, let_body) = find_op(&model.ip.prog, "LetMutual");
+        assert_eq!(lw.call_param_set_modes(let_params, let_body, true, &empty, &st), vec![SetMode::Exact]);
+    }
+
+    #[test]
+    fn forwarding_chain_cold_lookup_scales_linearly_and_commits_jointly() {
+        for n in [8usize, 16, 32] {
+            let mut defs = String::from("EXTENDS Naturals\nVARIABLE x\n");
+            defs.push_str(&format!("F{n}(S) == [k \\in S |-> k]\n"));
+            defs.push_str(&format!("G{n}(S) == 1 \\in S\n"));
+            for i in (1..n).rev() {
+                defs.push_str(&format!("F{i}(S) == F{}(S)\n", i + 1));
+                defs.push_str(&format!("G{i}(S) == G{}(S)\n", i + 1));
+            }
+            defs.push_str("RECURSIVE Swap(_, _, _)\n");
+            defs.push_str("Swap(S, T, d) == IF d = 0 THEN [k \\in S |-> k][1] = 1 ELSE Swap(T, S, d - 1)\n");
+            defs.push_str("Init == x = 1\nNext == G1({1}) /\\ x' = F1({1})[1]\n");
+
+            let src = module(&format!("ForwardingChain{n}"), &defs);
+            let (model, layout) = load_lowerer(&src, "INIT Init\nNEXT Next\n");
+            let lw = Lowerer::with_typing(&model.ip, Typing::new(layout));
+            let st = St::new(lw.nvars(), false, false);
+            let empty = LEnv::new(Env::default());
+
+            // Cold lookup on an Exact-leaf forwarding chain of length `n`:
+            // discovery (n) + reverse propagation (n - 1) = 2n - 1 walks.
+            let (_, f1_params, f1_body) = find_op(&model.ip.prog, "F1");
+            assert_eq!(lw.call_param_set_modes(f1_params, f1_body, false, &empty, &st), vec![SetMode::Exact]);
+            let after_f = lw.calls.demand_evals.get();
+            assert_eq!(after_f, 2 * n - 1, "n={n}: expected strictly linear 2n-1 cold walks on Exact forwarding chain, got {after_f}");
+            // Every operator in the chain must now be cached jointly (0 extra walks).
+            for i in 1..=n {
+                let (_, fi_params, fi_body) = find_op(&model.ip.prog, &format!("F{i}"));
+                assert_eq!(lw.call_param_set_modes(fi_params, fi_body, false, &empty, &st), vec![SetMode::Exact]);
+            }
+            assert_eq!(lw.calls.demand_evals.get(), after_f, "n={n}: expected 0 extra walks after joint commit");
+
+            // Cold lookup on a SetExt-leaf forwarding chain of length `n`:
+            // stays TOP throughout, requiring only `n` walks total.
+            let (_, g1_params, g1_body) = find_op(&model.ip.prog, "G1");
+            assert_eq!(lw.call_param_set_modes(g1_params, g1_body, false, &empty, &st), vec![SetMode::SetExt]);
+            let g_evals = lw.calls.demand_evals.get() - after_f;
+            assert_eq!(g_evals, n, "n={n}: expected n cold walks on SetExt forwarding chain, got {g_evals}");
+
+            // Direct self-recursion swapping parameters re-enqueues itself so
+            // both `S` and `T` converge to `Exact`.
+            let (swap_id, swap_params, swap_body) = find_op(&model.ip.prog, "Swap");
+            assert_eq!(lw.operator_param_ext(swap_id, swap_params, swap_body, SetMode::Exact, &st), vec![false, false, false]);
+        }
     }
 }
