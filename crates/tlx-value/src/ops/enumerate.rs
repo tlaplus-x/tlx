@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::{cardinality, is_empty_set, is_enumerable, member, next_combination};
+use super::prepared::{prepare_elements, prepare_enumerated};
+use super::{cardinality, is_enumerable, next_combination};
 use crate::error::{err, ValueError, ValueErrorKind};
 use crate::intern::Sym;
 use crate::lazy::LazySet;
@@ -35,7 +36,7 @@ pub fn for_each_element(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> 
             }
             Ok(true)
         }
-        Value::LazySet(l) => for_each_lazy(s, l, f),
+        Value::LazySet(_) => prepare_elements(s)?.for_each(f),
         _ => err(format!("Attempted to enumerate a non-set value:\n{s}")),
     }
 }
@@ -47,49 +48,50 @@ pub fn for_each_element(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> 
 /// there), so a bounded traversal over `1..4000000 \X {1}` stops at the
 /// limit without allocating the interval.
 #[derive(Clone)]
-enum Comp<'a> {
+pub(super) enum Comp<'a> {
     Slice(&'a [Value]),
     Range(i64, usize),
-    Owned(Arc<[Value]>),
 }
 
 impl Comp<'_> {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Comp::Slice(es) => es.len(),
             Comp::Range(_, n) => *n,
-            Comp::Owned(es) => es.len(),
         }
     }
 
-    fn get(&self, i: usize) -> Value {
+    pub(super) fn get(&self, i: usize) -> Value {
         match self {
             Comp::Slice(es) => es[i].clone(),
             Comp::Range(lo, _) => Value::Int(lo + i as i64),
-            Comp::Owned(es) => es[i].clone(),
         }
     }
 }
 
-/// The component view of a set (`Comp`): an enumerated set or an interval is
-/// read in place, any other lazy set is materialized in its enumeration order
-/// (the order TLC's enumerators use) — without the materialization bound,
-/// which applies to the set being enumerated, not to its pieces.
-fn comp_of(v: &Value) -> Result<Comp<'_>> {
-    Ok(match v {
-        Value::Set(es) => Comp::Slice(es),
-        Value::Interval(lo, hi) => Comp::Range(*lo, interval_len(*lo, *hi)? as usize),
-        _ => Comp::Owned(Arc::from(enumerate_unbounded(v)?)),
-    })
+/// Advance an odometer index vector (last component fastest); returns `false`
+/// after the last tuple.
+pub(super) fn odometer_step(comps: &[Comp<'_>], idx: &mut [usize]) -> bool {
+    let mut i = comps.len();
+    while i > 0 {
+        i -= 1;
+        idx[i] += 1;
+        if idx[i] < comps[i].len() {
+            return true;
+        }
+        idx[i] = 0;
+    }
+    false
 }
 
-/// Odometer over component enumerations, last component fastest.
-fn odometer(comps: &[Comp<'_>], f: &mut dyn FnMut(&[Value]) -> Result<bool>) -> Result<bool> {
+/// Odometer over component enumerations starting from `start`, last component
+/// fastest.
+pub(super) fn odometer_from(comps: &[Comp<'_>], start: &[usize], f: &mut dyn FnMut(&[Value]) -> Result<bool>) -> Result<bool> {
     if comps.iter().any(|c| c.len() == 0) {
         return Ok(true);
     }
-    let mut idx = vec![0usize; comps.len()];
-    let mut cur: Vec<Value> = comps.iter().map(|c| c.get(0)).collect();
+    let mut idx = start.to_vec();
+    let mut cur: Vec<Value> = comps.iter().zip(&idx).map(|(c, &j)| c.get(j)).collect();
     loop {
         if !f(&cur)? {
             return Ok(false);
@@ -111,17 +113,23 @@ fn odometer(comps: &[Comp<'_>], f: &mut dyn FnMut(&[Value]) -> Result<bool>) -> 
     }
 }
 
+/// Odometer over component enumerations, last component fastest.
+pub(super) fn odometer(comps: &[Comp<'_>], f: &mut dyn FnMut(&[Value]) -> Result<bool>) -> Result<bool> {
+    let start = vec![0usize; comps.len()];
+    odometer_from(comps, &start, f)
+}
+
 /// The shape of the functions of `[D -> R]` with a given (normalized)
 /// domain (TLC `SetOfFcnsValue`: FcnRcdValues over the interval `D`, or over
 /// the enumerated domain otherwise, see `Value::fcn_over`).
-enum FcnShape {
+pub(super) enum FcnShape {
     Tuple,
     /// Records (`[a: S, b: T]`, TLC `SetOfRcdsValue`).
     Record(Vec<Sym>),
     Fcn(Vec<Value>, FcnDom),
 }
 
-fn shape_of(dom_set: &Value, dom: Vec<Value>) -> FcnShape {
+pub(super) fn shape_of(dom_set: &Value, dom: Vec<Value>) -> FcnShape {
     if !matches!(dom_set, Value::Interval(..)) {
         FcnShape::Fcn(dom, FcnDom::Enumerated)
     } else if dom.iter().enumerate().all(|(i, k)| matches!(k, Value::Int(n) if *n == i as i64 + 1)) {
@@ -131,245 +139,11 @@ fn shape_of(dom_set: &Value, dom: Vec<Value>) -> FcnShape {
     }
 }
 
-fn build_fcn(shape: &FcnShape, vals: &[Value]) -> Value {
+pub(super) fn build_fcn(shape: &FcnShape, vals: &[Value]) -> Value {
     match shape {
         FcnShape::Tuple => Value::Tuple(Arc::from(vals)),
         FcnShape::Record(names) => Value::Record(names.iter().copied().zip(vals.iter().cloned()).collect()),
         FcnShape::Fcn(keys, d) => Value::Fcn(keys.iter().cloned().zip(vals.iter().cloned()).collect(), *d),
-    }
-}
-
-/// Whether a component can be read by index in place (`Comp`): an enumerated
-/// set or an interval. Any other set is streamed by `for_each_product`.
-fn indexable(v: &Value) -> bool {
-    matches!(v, Value::Set(_) | Value::Interval(..))
-}
-
-/// What is known about a set's emptiness without enumerating it:
-/// `Some(true)` empty, `Some(false)` certainly non-empty, `None` undecided.
-/// The infinite built-in sets (`Seq(S)`, `Nat`, `Int`, `STRING`, `Any`) are
-/// certainly non-empty; a finite size decides; an unknown shape stays
-/// undecided (`SUBSET {}` is one element, not empty).
-fn empty_fact(v: &Value) -> Option<bool> {
-    match v {
-        Value::LazySet(l) if matches!(&**l, LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any) => {
-            Some(false)
-        }
-        _ => match size_fact(v) {
-            SizeFact::Known(0) => Some(true),
-            SizeFact::Known(_) | SizeFact::Overflow => Some(false),
-            SizeFact::Unknown => None,
-        },
-    }
-}
-
-/// Whether a component is empty, at traversal time: a size fact decides
-/// without evaluating, and an undecided lazy set asks TLC's `isEmpty`, which
-/// looks for the first element (a filter's predicate runs only up to it).
-/// Non-sets are left to the enumerability check that follows.
-fn is_empty_component(v: &Value) -> Result<bool> {
-    match v {
-        Value::Set(es) => Ok(es.is_empty()),
-        Value::Interval(lo, hi) => Ok(hi < lo),
-        Value::LazySet(_) => match empty_fact(v) {
-            Some(b) => Ok(b),
-            None => crate::ops::is_empty_checked(v),
-        },
-        _ => Ok(false),
-    }
-}
-
-/// Traverse a product, record set or set of functions over components that
-/// may be lazy, last component fastest: each component is enumerated with
-/// `for_each_element`, which stops when the consumer does, so an outer
-/// collector's limit stops a lazy component before it is evaluated in full
-/// (`NestedStop` must report the bound, not a later predicate's error).
-fn for_each_product(
-    comps: &[Value],
-    cur: &mut Vec<Value>,
-    build: &dyn Fn(&[Value]) -> Result<Value>,
-    f: &mut dyn FnMut(Value) -> Result<bool>,
-) -> Result<bool> {
-    fn go(
-        comps: &[Value],
-        level: usize,
-        cur: &mut Vec<Value>,
-        build: &dyn Fn(&[Value]) -> Result<Value>,
-        f: &mut dyn FnMut(Value) -> Result<bool>,
-    ) -> Result<bool> {
-        if level == comps.len() {
-            return f(build(cur)?);
-        }
-        let mut done = true;
-        // (`for_each_enumerated` streams each component in TLC's order,
-        // matching `SetOfTuplesValue`/`SetOfRcdsValue` enumerators, so the
-        // consumer's early stop stops before visiting the rest of a component.)
-        for_each_enumerated(&comps[level], &mut |x| {
-            cur.push(x);
-            let r = go(comps, level + 1, cur, build, f);
-            cur.pop();
-            match r {
-                Ok(true) => Ok(true),
-                Ok(false) => {
-                    done = false;
-                    Ok(false)
-                }
-                Err(e) => Err(e),
-            }
-        })?;
-        Ok(done)
-    }
-    go(comps, 0, cur, build, f)
-}
-
-fn for_each_lazy(s: &Value, l: &LazySet, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
-    match l {
-        LazySet::Enum(es) => {
-            // SetEnumValue.Enumerator normalizes, unlike cap/diff.
-            for e in normalize_vec(es.clone())? {
-                if !f(e)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        LazySet::KSubset(k, base) => super::ksubset::ksubset_for_each(*k, base, f),
-        LazySet::Subset(base) => {
-            let elems = subset_base_elems(base)?;
-            for_each_subset_of(&elems, f)
-        }
-        LazySet::FcnSet(dom, range) => {
-            // `[D -> R]` is empty iff D is non-empty and R is empty; the
-            // domain decides first (`[{} -> R]` is the singleton of the empty
-            // function, not empty), and an empty range ends the traversal
-            // before the domain is enumerated.
-            if !is_empty_component(dom)? && is_empty_component(range)? {
-                return Ok(true);
-            }
-            let d = match (is_enumerable(dom), set_elems(dom)) {
-                (true, Ok(Some(e))) => e.into_vec(),
-                (true, Err(e)) => return Err(e),
-                _ => {
-                    return err(format!(
-                        "Attempted to enumerate a set of the form [D -> R],but the domain D:\n{dom}\ncannot be enumerated."
-                    ))
-                }
-            };
-            if d.is_empty() {
-                // TLC: an FcnRcdValue over the (enumerated) domain.
-                return f(Value::fcn_over(dom, Vec::new())?);
-            }
-            if !is_enumerable(range) {
-                return err(format!("Attempted to enumerate a set of the form [D -> R],but the range R:\n{range}\ncannot be enumerated."));
-            }
-            let n = d.len();
-            let shape = shape_of(dom, d);
-            if indexable(range) {
-                let r = comp_of(range)?;
-                let comps = vec![r; n];
-                return odometer(&comps, &mut |vals| f(build_fcn(&shape, vals)));
-            }
-            let comps = vec![range.clone(); n];
-            let build = |vals: &[Value]| Ok(build_fcn(&shape, vals));
-            let mut cur = Vec::with_capacity(comps.len());
-            for_each_product(&comps, &mut cur, &build, f)
-        }
-        LazySet::Product(sets) => {
-            // TLC's enumerator converts each constituent in order and stops at
-            // the first empty one; the emptiness test looks for the first
-            // element (a filter's predicate runs only up to it), before the
-            // enumerability checks and before any sibling traversal.
-            for c in sets {
-                if is_empty_component(c)? {
-                    return Ok(true);
-                }
-            }
-            for (i, c) in sets.iter().enumerate() {
-                if !is_enumerable(c) {
-                    return err(format!("Attempted to enumerate a set of the form s1 \\X s2 ... \\X sn,\nbut can't enumerate s{i}:\n{c}"));
-                }
-            }
-            let build = |vals: &[Value]| Ok(Value::Tuple(Arc::from(vals)));
-            if sets.iter().all(indexable) {
-                let comps: Vec<Comp> = sets.iter().map(comp_of).collect::<Result<_>>()?;
-                return odometer(&comps, &mut |vals| f(Value::Tuple(Arc::from(vals))));
-            }
-            let mut cur = Vec::with_capacity(sets.len());
-            for_each_product(sets, &mut cur, &build, f)
-        }
-        LazySet::RecordSet(fields) => {
-            // (As products: an empty field empties the record set before the
-            // other fields are traversed.)
-            for (_, c) in fields.iter() {
-                if is_empty_component(c)? {
-                    return Ok(true);
-                }
-            }
-            for (name, c) in fields.iter() {
-                if !is_enumerable(c) {
-                    return err(format!(
-                        "Attempted to enumerate a set of the form [l1 : v1, ..., ln : vn],\nbut can't enumerate the value of the `{}' field:\n{c}",
-                        name.as_str()
-                    ));
-                }
-            }
-            let shape = if fields.is_empty() { FcnShape::Tuple } else { FcnShape::Record(fields.iter().map(|(n, _)| *n).collect()) };
-            if fields.iter().all(|(_, c)| indexable(c)) {
-                let comps: Vec<Comp> = fields.iter().map(|(_, c)| comp_of(c)).collect::<Result<_>>()?;
-                return odometer(&comps, &mut |vals| f(build_fcn(&shape, vals)));
-            }
-            let sets: Vec<Value> = fields.iter().map(|(_, c)| c.clone()).collect();
-            let build = |vals: &[Value]| Ok(build_fcn(&shape, vals));
-            let mut cur = Vec::with_capacity(sets.len());
-            for_each_product(&sets, &mut cur, &build, f)
-        }
-        LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => {
-            err(format!("TLC encountered the non-enumerable quantifier bound\n{s}."))
-        }
-        LazySet::Union(sets) => {
-            if !is_enumerable(sets) {
-                return err(format!("Attempted to enumerate the nonenumerable set:\n{s}"));
-            }
-            for_each_element(sets, &mut |e| {
-                if !is_enumerable(&e) {
-                    return err("Attempted to enumerate UNION(s), but some element of s is nonenumerable.");
-                }
-                for_each_element(&e, f)
-            })
-        }
-        LazySet::Cup(a, b) => {
-            if !is_enumerable(a) || !is_enumerable(b) {
-                return err(format!("Attempted to enumerate S \\cup T when S:\n{a}\nand T:\n{b}\nare not both enumerable"));
-            }
-            Ok(for_each_element(a, f)? && for_each_element(b, f)?)
-        }
-        LazySet::Cap(a, b) => {
-            let (src, other) = if is_enumerable(a) {
-                (a, b)
-            } else if is_enumerable(b) {
-                (b, a)
-            } else {
-                return err(format!("Attempted to enumerate S \\cap T when neither S:\n{a}\nnor T:\n{b}\nis enumerable"));
-            };
-            for_each_element(src, &mut |e| if member(&e, other)? { f(e) } else { Ok(true) })
-        }
-        LazySet::Diff(a, b) => {
-            if !is_enumerable(a) {
-                return err(format!("Attempted to enumerate S \\ T when S:\n{a}\nis not enumerable."));
-            }
-            for_each_element(a, &mut |e| if member(&e, b)? { Ok(true) } else { f(e) })
-        }
-        LazySet::Custom(c) => match c.enumerate()? {
-            Some(elems) => {
-                for e in elems {
-                    if !f(e)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            None => Err(c.not_enumerable(s)),
-        },
     }
 }
 
@@ -392,14 +166,6 @@ pub fn enumerate(s: &Value) -> Result<Vec<Value>> {
     enumerate_impl(s, true)
 }
 
-/// `enumerate` of a piece of a streamed traversal (a product's component, a
-/// set of functions' range): TLC's enumerators stream those, and the bound
-/// applies to the set being enumerated, not to its pieces. The size overflow
-/// of the piece still reports its own error.
-fn enumerate_unbounded(s: &Value) -> Result<Vec<Value>> {
-    enumerate_impl(s, false)
-}
-
 fn subset_base_elems(base: &Value) -> Result<crate::repr::Elems<'_>> {
     match (is_enumerable(base), set_elems(base)) {
         (true, Ok(Some(e))) => Ok(e),
@@ -408,21 +174,96 @@ fn subset_base_elems(base: &Value) -> Result<crate::repr::Elems<'_>> {
     }
 }
 
-fn for_each_subset_of(elems: &crate::repr::Elems<'_>, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
-    let n = elems.len();
-    for k in 0..=n {
-        let mut idx: Vec<usize> = (0..k).collect();
-        loop {
-            let subset: Arc<[Value]> = idx.iter().map(|&i| elems.get(i).into_owned()).collect();
-            if !f(Value::Set(subset))? {
-                return Ok(false);
-            }
-            if !next_combination(&mut idx, n) {
-                break;
+/// Advance `idx` (an index combination into `0..n_opt` of length `<= max_k_opt`)
+/// to the next subset in TLC's increasing-cardinality lexicographic order;
+/// returns `false` after the last subset.
+pub(super) fn constrained_subset_step(idx: &mut Vec<usize>, n_opt: usize, max_k_opt: usize) -> bool {
+    if next_combination(idx, n_opt) {
+        return true;
+    }
+    if idx.len() < max_k_opt {
+        *idx = (0..idx.len() + 1).collect();
+        return true;
+    }
+    false
+}
+
+/// Build one subset from `base`, `required` indices, and `optional[idx[..]]`
+/// (strictly increasing and disjoint) in TLC's normalized order.
+pub(super) fn build_constrained_subset(base: &crate::repr::Elems<'_>, required: &[usize], optional: &[usize], idx: &[usize]) -> Value {
+    let subset: Arc<[Value]> = if required.is_empty() {
+        idx.iter().map(|&j| base.get(optional[j]).into_owned()).collect()
+    } else if idx.is_empty() {
+        required.iter().map(|&i| base.get(i).into_owned()).collect()
+    } else {
+        let mut merged = Vec::with_capacity(required.len() + idx.len());
+        let (mut ri, mut oi) = (0usize, 0usize);
+        while ri < required.len() && oi < idx.len() {
+            let r = required[ri];
+            let o = optional[idx[oi]];
+            debug_assert!(r != o, "required and optional must be disjoint");
+            if r < o {
+                merged.push(base.get(r).into_owned());
+                ri += 1;
+            } else {
+                merged.push(base.get(o).into_owned());
+                oi += 1;
             }
         }
+        for &r in &required[ri..] {
+            merged.push(base.get(r).into_owned());
+        }
+        for &j in &idx[oi..] {
+            merged.push(base.get(optional[j]).into_owned());
+        }
+        Arc::from(merged)
+    };
+    Value::Set(subset)
+}
+
+pub(super) fn for_each_constrained_subset_from(
+    base: &crate::repr::Elems<'_>,
+    required: &[usize],
+    optional: &[usize],
+    max_k_opt: usize,
+    start: &[usize],
+    f: &mut dyn FnMut(Value) -> Result<bool>,
+) -> Result<bool> {
+    let n_opt = optional.len();
+    let mut idx = start.to_vec();
+    loop {
+        if !f(build_constrained_subset(base, required, optional, &idx))? {
+            return Ok(false);
+        }
+        if !constrained_subset_step(&mut idx, n_opt, max_k_opt) {
+            return Ok(true);
+        }
     }
-    Ok(true)
+}
+
+/// Advance a powerset index vector `idx` to the next subset in TLC's
+/// increasing-cardinality lexicographic order over `0..n`; returns `false`
+/// after the full set `0..n`.
+pub(super) fn subset_step(idx: &mut Vec<usize>, n: usize) -> bool {
+    constrained_subset_step(idx, n, n)
+}
+
+pub(super) fn for_each_subset_from(
+    elems: &crate::repr::Elems<'_>,
+    start: &[usize],
+    f: &mut dyn FnMut(Value) -> Result<bool>,
+) -> Result<bool> {
+    let n = elems.len();
+    let mut idx = start.to_vec();
+    loop {
+        let subset: Arc<[Value]> = idx.iter().map(|&i| elems.get(i).into_owned()).collect();
+        if !f(Value::Set(subset))? {
+            return Ok(false);
+        }
+        if !subset_step(&mut idx, n) {
+            return Ok(true);
+        }
+    }
 }
 
 /// Whether `v`'s cardinality is computed from its parts without materializing
@@ -456,7 +297,7 @@ fn enumerate_subset(s: &Value, base: &Value) -> Result<Vec<Value>> {
         return Err(ValueError::lazy(ValueErrorKind::Overflow, move || format!("Overflow when computing the number of elements in:\n{s}")));
     }
     let mut out = Vec::new();
-    for_each_subset_of(&elems, &mut |subset| {
+    for_each_subset_from(&elems, &[], &mut |subset| {
         out.push(subset);
         Ok(true)
     })?;
@@ -497,20 +338,7 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
         }
     }
     let limit = if bounded { Some(crate::limits::growth_limit()) } else { None };
-    let mut out = Vec::new();
-    let mut over = false;
-    for_each_enumerated(s, &mut |e| {
-        if limit.is_some_and(|limit| out.len() as i64 >= limit) {
-            over = true;
-            return Ok(false);
-        }
-        out.push(e);
-        Ok(true)
-    })?;
-    if over {
-        return Err(crate::limits::too_many_elements());
-    }
-    Ok(out)
+    super::prepared::collect_with_limit(limit, |f| for_each_enumerated(s, f))
 }
 
 /// Visit the elements `enumerate` returns, in the same order and with the
@@ -522,59 +350,27 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
 /// element is reached). Used where `x \in S` enumerates the values of a
 /// variable (Init), `isEmpty()`, and `\subseteq`.
 pub fn for_each_enumerated(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
-    if let Value::LazySet(l) = s {
-        match &**l {
-            LazySet::Custom(c) => {
-                return match c.for_each(f)? {
-                    Some(done) => Ok(done),
-                    None => Err(c.not_enumerable(s)),
-                };
-            }
-            LazySet::Union(sets) => {
-                if !is_enumerable(sets) {
-                    return err(format!("Attempted to enumerate the nonenumerable set:\n{s}"));
+    match s {
+        Value::Set(elems) => {
+            for e in elems.iter() {
+                if !f(e.clone())? {
+                    return Ok(false);
                 }
-                return for_each_enumerated(sets, &mut |e| {
-                    if !is_enumerable(&e) {
-                        return err("Attempted to enumerate UNION(s), but some element of s is nonenumerable.");
-                    }
-                    for_each_enumerated(&e, f)
-                });
             }
-            LazySet::Cup(a, b) => {
-                if !is_enumerable(a) || !is_enumerable(b) {
-                    return err(format!("Attempted to enumerate S \\cup T when S:\n{a}\nand T:\n{b}\nare not both enumerable"));
-                }
-                return Ok(for_each_enumerated(a, f)? && for_each_enumerated(b, f)?);
-            }
-            LazySet::Cap(a, b) => {
-                let (src, other) = if is_enumerable(a) {
-                    (a, b)
-                } else if is_enumerable(b) {
-                    (b, a)
-                } else {
-                    return err(format!("Attempted to enumerate S \\cap T when neither S:\n{a}\nnor T:\n{b}\nis enumerable"));
-                };
-                return for_each_enumerated(src, &mut |e| if member(&e, other)? { f(e) } else { Ok(true) });
-            }
-            LazySet::Diff(a, b) => {
-                if !is_enumerable(a) {
-                    return err(format!("Attempted to enumerate S \\ T when S:\n{a}\nis not enumerable."));
-                }
-                return for_each_enumerated(a, &mut |e| if member(&e, b)? { Ok(true) } else { f(e) });
-            }
-            _ => {}
+            Ok(true)
         }
+        Value::Interval(lo, hi) => {
+            let n = interval_len(*lo, *hi)?;
+            for i in 0..n as i64 {
+                if !f(Value::Int(lo + i))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Value::LazySet(_) => prepare_enumerated(s)?.for_each(f),
+        _ => err(format!("Attempted to enumerate a non-set value:\n{s}")),
     }
-    // No size check: this is TLC's `Enumerable.elements()` (the default
-    // order), which never asks a set for its `size()`, so a set whose size
-    // overflows the int range (a `SUBSET` of 31 or more elements, a function,
-    // record or tuple set whose product of component sizes does) is still
-    // enumerated element by element; a caller that stops early (an `x' \in S`
-    // whose continuation stopped) never needs the whole set. (A *bound* asks
-    // TLC for the normalized order, which materializes all but `SUBSET S`;
-    // see `docs/compat.md` section 5 and `tlx_eval::eval::BoundElems`.)
-    for_each_element(s, f)
 }
 
 /// What `for_each_enumerated_seqs` visits.
@@ -595,37 +391,13 @@ pub trait SeqsVisitor {
 /// (e.g. to filter it without visiting every element). Same order, same
 /// errors.
 pub fn for_each_enumerated_seqs(s: &Value, v: &mut dyn SeqsVisitor) -> Result<bool> {
-    let Value::LazySet(l) = s else { return for_each_element(s, &mut |x| v.elem(x)) };
-    match &**l {
-        LazySet::FcnSet(dom, range) => {
-            // (No size check: as in `for_each_enumerated`, TLC enumerates a
-            // set of sequences element by element whatever its size.)
-            seqs_with(s, dom, range, v)
-        }
-        LazySet::Union(sets) => {
-            if !is_enumerable(sets) {
-                return err(format!("Attempted to enumerate the nonenumerable set:\n{s}"));
-            }
-            for_each_element(sets, &mut |e| {
-                if !is_enumerable(&e) {
-                    return err("Attempted to enumerate UNION(s), but some element of s is nonenumerable.");
-                }
-                match &e {
-                    Value::LazySet(l) => match &**l {
-                        LazySet::FcnSet(dom, range) => seqs_with(&e, dom, range, v),
-                        _ => for_each_element(&e, &mut |x| v.elem(x)),
-                    },
-                    _ => for_each_element(&e, &mut |x| v.elem(x)),
-                }
-            })
-        }
-        _ => for_each_enumerated(s, &mut |x| v.elem(x)),
-    }
+    let Value::LazySet(_) = s else { return for_each_element(s, &mut |x| v.elem(x)) };
+    prepare_enumerated(s)?.for_each_seqs(v)
 }
 
 /// Normalized read-only view over the base elements of `SUBSET base`, in TLC's
 /// order (avoiding materializing an integer interval just to inspect it).
-pub struct SubsetBase<'a>(crate::repr::Elems<'a>);
+pub struct SubsetBase<'a>(pub(super) crate::repr::Elems<'a>);
 
 impl<'a> SubsetBase<'a> {
     pub fn len(&self) -> usize {
@@ -664,36 +436,8 @@ pub trait SubsetVisitor {
 /// set itself or an element of a `UNION`) is offered to `v.subsets` as a whole
 /// (e.g. to filter it without visiting every subset). Same order, same errors.
 pub fn for_each_enumerated_subsets(s: &Value, v: &mut dyn SubsetVisitor) -> Result<bool> {
-    let Value::LazySet(l) = s else { return for_each_element(s, &mut |x| v.elem(x)) };
-    match &**l {
-        LazySet::Subset(base) => subsets_with(base, v),
-        LazySet::Union(sets) => {
-            if !is_enumerable(sets) {
-                return err(format!("Attempted to enumerate the nonenumerable set:\n{s}"));
-            }
-            for_each_enumerated(sets, &mut |e| {
-                if !is_enumerable(&e) {
-                    return err("Attempted to enumerate UNION(s), but some element of s is nonenumerable.");
-                }
-                match &e {
-                    Value::LazySet(l) => match &**l {
-                        LazySet::Subset(base) => subsets_with(base, v),
-                        _ => for_each_enumerated(&e, &mut |x| v.elem(x)),
-                    },
-                    _ => for_each_enumerated(&e, &mut |x| v.elem(x)),
-                }
-            })
-        }
-        _ => for_each_enumerated(s, &mut |x| v.elem(x)),
-    }
-}
-
-fn subsets_with(base: &Value, v: &mut dyn SubsetVisitor) -> Result<bool> {
-    let elems = SubsetBase(subset_base_elems(base)?);
-    if let Some(done) = v.subsets(&elems)? {
-        return Ok(done);
-    }
-    for_each_subset_of(&elems.0, &mut |x| v.elem(x))
+    let Value::LazySet(_) = s else { return for_each_element(s, &mut |x| v.elem(x)) };
+    prepare_enumerated(s)?.for_each_subsets(v)
 }
 
 /// Visit all subsets `E` of `base` (already in TLC's normalized order) such
@@ -723,62 +467,8 @@ pub fn for_each_constrained_subset(
     }
     let k_lo = min_card.saturating_sub(required.len());
     let k_hi = (max_card - required.len()).min(optional.len());
-    let n_opt = optional.len();
-    for k_opt in k_lo..=k_hi {
-        let mut idx: Vec<usize> = (0..k_opt).collect();
-        let total_len = required.len() + k_opt;
-        loop {
-            let subset: Arc<[Value]> = if required.is_empty() {
-                idx.iter().map(|&j| base.get(optional[j]).into_owned()).collect()
-            } else if k_opt == 0 {
-                required.iter().map(|&i| base.get(i).into_owned()).collect()
-            } else {
-                let mut merged = Vec::with_capacity(total_len);
-                let (mut ri, mut oi) = (0usize, 0usize);
-                while ri < required.len() && oi < k_opt {
-                    let r = required[ri];
-                    let o = optional[idx[oi]];
-                    debug_assert!(r != o, "required and optional must be disjoint");
-                    if r < o {
-                        merged.push(base.get(r).into_owned());
-                        ri += 1;
-                    } else {
-                        merged.push(base.get(o).into_owned());
-                        oi += 1;
-                    }
-                }
-                for &r in &required[ri..] {
-                    merged.push(base.get(r).into_owned());
-                }
-                for &j in &idx[oi..] {
-                    merged.push(base.get(optional[j]).into_owned());
-                }
-                Arc::from(merged)
-            };
-            if !f(Value::Set(subset))? {
-                return Ok(false);
-            }
-            if !next_combination(&mut idx, n_opt) {
-                break;
-            }
-        }
-    }
-    Ok(true)
-}
-
-/// The elements of `s` = `[dom -> range]` (as `for_each_element`), offered
-/// to `v.seqs` if they are sequences.
-fn seqs_with(s: &Value, dom: &Value, range: &Value, v: &mut dyn SeqsVisitor) -> Result<bool> {
-    if let Value::Interval(1, n) = dom {
-        if *n >= 1 && is_enumerable(range) && !is_empty_set(range) {
-            if let Ok(r) = enumerate_unbounded(range) {
-                if let Some(done) = v.seqs(*n as usize, &r)? {
-                    return Ok(done);
-                }
-            }
-        }
-    }
-    for_each_element(s, &mut |x| v.elem(x))
+    let start: Vec<usize> = (0..k_lo).collect();
+    for_each_constrained_subset_from(&base.0, required, optional, k_hi, &start, f)
 }
 
 /// `enumerate` refuses to materialize a set whose TLC int `size()` overflows
@@ -1146,6 +836,9 @@ mod tests {
             }
             fn enumerate(&self) -> crate::Result<Option<Vec<Value>>> {
                 Err(crate::ValueError::new("enumerate should not be called"))
+            }
+            fn prepare_enumerable(&self, _: &Value) -> crate::Result<Option<crate::ops::PreparedEnum>> {
+                Ok(None)
             }
             fn for_each(&self, f: &mut dyn FnMut(Value) -> crate::Result<bool>) -> crate::Result<Option<bool>> {
                 if !f(Value::Int(1))? {

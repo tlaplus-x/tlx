@@ -253,6 +253,9 @@ fn union_tail_predicate_keeps_later_effects_and_errors() {
                 Err(tlx_value::ValueError::new("predicate evaluated twice"))
             }
         }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let predicate = lazy(LazySet::Custom(Box::new(Predicate(calls.clone()))));
@@ -632,6 +635,9 @@ impl CustomSet for Evens {
     fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
         Ok(None)
     }
+    fn prepare_enumerable(&self, shown: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+        Err(self.not_enumerable(shown))
+    }
 }
 
 #[derive(Debug)]
@@ -643,6 +649,9 @@ impl CustomSet for Small {
     }
     fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
         Ok(Some(vec![int(2), int(1), int(2)]))
+    }
+    fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+        Ok(None)
     }
 }
 
@@ -869,6 +878,9 @@ fn lazy_set_enum_preserves_laziness_in_is_finite_union_and_emptiness() {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(ValueError::new("unexpected normalization of LazySet::Enum"))
         }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
     }
 
     // Oversized intervals must not certify `same_comparison_family` (which would
@@ -1013,4 +1025,399 @@ fn fcn_domain_index_matches_select_across_witnesses_and_lazy_keys() {
     assert_eq!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &int(10)).unwrap(), Some(5));
     assert_eq!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &int(11)).unwrap(), None);
     assert!(ops::fcn_domain_index(&big_dom, Witness::Enumerated, &s("bad")).is_err());
+}
+
+#[test]
+fn cup_validates_all_operands_before_yielding_first_element() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let one = set(vec![int(1)]);
+    let two = set(vec![int(2)]);
+    let three = set(vec![int(3)]);
+    let zero = set(vec![int(0)]);
+    let int_set = lazy(LazySet::Int);
+    let nat_set = lazy(LazySet::Nat);
+    let int_diff = lazy(LazySet::Diff(int_set.clone(), zero.clone()));
+    let nat_diff = lazy(LazySet::Diff(nat_set.clone(), zero));
+
+    #[derive(Debug)]
+    struct LazyCountingCustom(Arc<AtomicUsize>);
+    impl CustomSet for LazyCountingCustom {
+        fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+            Ok(*v == int(2))
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(vec![int(2)]))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
+        fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(f(int(2))?))
+        }
+    }
+
+    let diff_int_err = "Attempted to enumerate S \\ T when S:\nInt\nis not enumerable.";
+    let diff_nat_err = "Attempted to enumerate S \\ T when S:\nNat\nis not enumerable.";
+    let failing_cases: Vec<(&str, Value, &str)> = vec![
+        ("cup_right_diff", ops::union(&one, &int_diff).unwrap(), diff_int_err),
+        ("cup_left_diff_via_union", ops::union(&int_diff, &one).unwrap(), diff_int_err),
+        ("cup_left_diff_direct", lazy(LazySet::Cup(int_diff.clone(), one.clone())), diff_int_err),
+        ("cup_right_int", ops::union(&one, &int_set).unwrap(), "Attempted to enumerate S \\cup T"),
+        ("cup_left_int", ops::union(&int_set, &one).unwrap(), "Attempted to enumerate S \\cup T"),
+        ("cup_non_enum_custom", ops::union(&one, &lazy(LazySet::Custom(Box::new(Evens)))).unwrap(), "non-enumerable"),
+        ("nested_cup_diff", ops::union(&ops::union(&one, &two).unwrap(), &ops::union(&three, &nat_diff).unwrap()).unwrap(), diff_nat_err),
+        ("cup_product_diff", ops::union(&one, &lazy(LazySet::Product(vec![one.clone(), int_diff.clone()]))).unwrap(), diff_int_err),
+        ("cup_subset_diff", ops::union(&one, &lazy(LazySet::Subset(int_diff.clone()))).unwrap(), diff_int_err),
+        ("cup_fcn_diff", ops::union(&one, &lazy(LazySet::FcnSet(one.clone(), int_diff.clone()))).unwrap(), diff_int_err),
+        (
+            "cup_record_diff",
+            ops::union(&one, &lazy(LazySet::RecordSet(vec![(Sym::new("a"), one.clone()), (Sym::new("b"), int_diff.clone())]))).unwrap(),
+            diff_int_err,
+        ),
+        (
+            "cup_cap_diff_left",
+            ops::union(&one, &lazy(LazySet::Cap(int_diff.clone(), lazy(LazySet::Subset(one.clone()))))).unwrap(),
+            diff_int_err,
+        ),
+        (
+            "cup_union_first_diff",
+            ops::union(&one, &lazy(LazySet::Union(lazy(LazySet::Enum(vec![int_diff.clone()]))))).unwrap(),
+            diff_int_err,
+        ),
+        ("product_subset_diff", lazy(LazySet::Product(vec![one.clone(), lazy(LazySet::Subset(int_diff.clone()))])), diff_int_err),
+    ];
+
+    for (label, set, expected_substr) in failing_cases {
+        let chk_err = ops::check_enumerable(&set).expect_err(&format!("{label}: check_enumerable must fail"));
+        assert!(chk_err.to_string().contains(expected_substr), "{label}: unexpected check_enumerable error: {chk_err}");
+
+        let mut calls = 0;
+        let err = ops::for_each_enumerated(&set, &mut |_| {
+            calls += 1;
+            Ok(false)
+        })
+        .expect_err(&format!("{label}: for_each_enumerated must fail"));
+        assert_eq!(calls, 0, "{label}: for_each_enumerated yielded before validation failed");
+        assert!(err.to_string().contains(expected_substr), "{label}: unexpected error: {err}");
+
+        let mut elem_calls = 0;
+        let elem_err = ops::for_each_element(&set, &mut |_| {
+            elem_calls += 1;
+            Ok(false)
+        })
+        .expect_err(&format!("{label}: for_each_element must fail"));
+        assert_eq!(elem_calls, 0, "{label}: for_each_element yielded before validation failed");
+        assert!(elem_err.to_string().contains(expected_substr), "{label}: unexpected element error: {elem_err}");
+    }
+
+    // Lazy enumerable right operand must NOT be evaluated when the visitor stops early on the left.
+    let right_evals = Arc::new(AtomicUsize::new(0));
+    let cup = ops::union(&one, &lazy(LazySet::Custom(Box::new(LazyCountingCustom(right_evals.clone()))))).unwrap();
+    let mut seen = Vec::new();
+    let done = ops::for_each_enumerated(&cup, &mut |v| {
+        seen.push(v);
+        Ok(false)
+    })
+    .unwrap();
+    assert!(!done);
+    assert_eq!(seen, vec![int(1)]);
+    assert_eq!(right_evals.load(Ordering::SeqCst), 0, "validating Cup must not evaluate a lazy enumerable CustomSet");
+
+    // Empty product / empty-domain function set on the right remain valid, and Diff RHS is membership-tested only.
+    for valid in [
+        ops::union(&one, &lazy(LazySet::Product(vec![Value::empty_set(), int_diff.clone()]))).unwrap(),
+        ops::union(&one, &lazy(LazySet::FcnSet(Value::empty_set(), int_diff))).unwrap(),
+        lazy(LazySet::Diff(one, int_set)),
+    ] {
+        ops::check_enumerable(&valid).unwrap();
+        let mut got = Vec::new();
+        let done = ops::for_each_enumerated(&valid, &mut |v| {
+            got.push(v);
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!done || got.is_empty());
+    }
+}
+
+#[test]
+fn prepared_enumerators_never_replay_base_materialization_across_full_traversal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingTwoElems(Arc<AtomicUsize>);
+    impl CustomSet for CountingTwoElems {
+        fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+            Ok(*v == int(1) || *v == int(2))
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(vec![int(1), int(2)]))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
+        fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            for v in [int(1), int(2)] {
+                if !f(v)? {
+                    return Ok(Some(false));
+                }
+            }
+            Ok(Some(true))
+        }
+    }
+
+    let empty_singleton = set(vec![Value::empty_set()]);
+    let one = set(vec![int(1)]);
+    let two_set = set(vec![int(1), int(2)]);
+    let cases: Vec<(&str, Box<dyn Fn(Value) -> Value>, usize)> = vec![
+        ("cup_subset", Box::new(|c| ops::union(&empty_singleton, &lazy(LazySet::Subset(c))).unwrap()), 5),
+        ("cup_ksubset", Box::new(|c| ops::union(&empty_singleton, &ops::ksubset(&int(1), &c).unwrap()).unwrap()), 3),
+        (
+            "cup_enum",
+            Box::new(|c| ops::union(&lazy(LazySet::Subset(Value::empty_set())), &lazy(LazySet::Enum(vec![one.clone(), c]))).unwrap()),
+            3,
+        ),
+        (
+            "cup_union_subset",
+            Box::new(|c| ops::union(&empty_singleton, &lazy(LazySet::Union(lazy(LazySet::Enum(vec![lazy(LazySet::Subset(c))]))))).unwrap()),
+            5,
+        ),
+        (
+            "cup_diff_subset",
+            Box::new(|c| ops::union(&empty_singleton, &lazy(LazySet::Diff(lazy(LazySet::Subset(c)), empty_singleton.clone()))).unwrap()),
+            4,
+        ),
+        (
+            "cup_cap_subset",
+            Box::new(|c| ops::union(&empty_singleton, &lazy(LazySet::Cap(lazy(LazySet::Subset(c)), empty_singleton.clone()))).unwrap()),
+            2,
+        ),
+        (
+            "cup_product_subset",
+            Box::new(|c| ops::union(&one, &lazy(LazySet::Product(vec![two_set.clone(), lazy(LazySet::Subset(c))]))).unwrap()),
+            9,
+        ),
+        ("cup_fcn_subset", Box::new(|c| ops::union(&one, &lazy(LazySet::FcnSet(two_set.clone(), lazy(LazySet::Subset(c))))).unwrap()), 17),
+        (
+            "product_cup_subset",
+            Box::new(|c| lazy(LazySet::Product(vec![two_set.clone(), ops::union(&empty_singleton, &lazy(LazySet::Subset(c))).unwrap()]))),
+            10,
+        ),
+    ];
+
+    for (label, build, expected_elems) in cases {
+        for use_for_each_element in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let custom = lazy(LazySet::Custom(Box::new(CountingTwoElems(calls.clone()))));
+            let composite = build(custom);
+            let mut visited = 0usize;
+            let done = if use_for_each_element {
+                ops::for_each_element(&composite, &mut |_| {
+                    visited += 1;
+                    Ok(true)
+                })
+                .unwrap()
+            } else {
+                ops::for_each_enumerated(&composite, &mut |_| {
+                    visited += 1;
+                    Ok(true)
+                })
+                .unwrap()
+            };
+            assert!(done, "{label} (elem={use_for_each_element}): traversal should complete");
+            assert_eq!(visited, expected_elems, "{label} (elem={use_for_each_element}): unexpected element count");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{label} (elem={use_for_each_element}): prepared base must be materialized exactly once"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_structural_emptiness_and_incremental_pop_first() {
+    #[derive(Debug)]
+    struct SingleEmptyCustom;
+    impl CustomSet for SingleEmptyCustom {
+        fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+            Ok(*v == Value::empty_set())
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            Ok(Some(vec![Value::empty_set()]))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
+    }
+
+    let one = set(vec![int(1)]);
+    let two = set(vec![int(1), int(2)]);
+    let int_diff = lazy(LazySet::Diff(lazy(LazySet::Int), set(vec![int(0)])));
+    let bad_subset = lazy(LazySet::Subset(int_diff));
+    let custom = lazy(LazySet::Custom(Box::new(SingleEmptyCustom)));
+
+    // Nested RecordSet / Product / FcnSet with an unknown-size component and
+    // SUBSET (Int \ {0}) inside an outer empty product must stay structurally
+    // non-empty without materializing SUBSET (Int \ {0}).
+    for nested in [
+        lazy(LazySet::RecordSet(vec![(Sym::new("a"), bad_subset.clone()), (Sym::new("b"), custom.clone())])),
+        lazy(LazySet::Product(vec![bad_subset.clone(), custom.clone()])),
+        lazy(LazySet::FcnSet(custom.clone(), bad_subset.clone())),
+        lazy(LazySet::FcnSet(bad_subset, custom)),
+    ] {
+        let cup = ops::union(&one, &lazy(LazySet::Product(vec![nested, Value::empty_set()]))).unwrap();
+        let mut got = Vec::new();
+        assert!(ops::for_each_enumerated(&cup, &mut |v| {
+            got.push(v);
+            Ok(true)
+        })
+        .unwrap());
+        assert_eq!(got, vec![int(1)]);
+    }
+
+    // Repeated pop_first followed by for_each must reproduce exact enumeration
+    // order across Subset, KSubset, indexed and lazy Product/RecordSet/FcnSet,
+    // Cup, Diff, Cap, and Union.
+    let sub12 = lazy(LazySet::Subset(two.clone()));
+    let pop_cases: Vec<(&str, Value)> = vec![
+        ("subset", sub12.clone()),
+        ("ksubset", ops::ksubset(&int(2), &set(vec![int(1), int(2), int(3)])).unwrap()),
+        ("product_indexed", lazy(LazySet::Product(vec![two.clone(), set(vec![int(10), int(20)])]))),
+        ("product_lazy", lazy(LazySet::Product(vec![sub12.clone(), two.clone()]))),
+        ("record_lazy", lazy(LazySet::RecordSet(vec![(Sym::new("a"), sub12.clone()), (Sym::new("b"), two.clone())]))),
+        ("fcn_indexed", lazy(LazySet::FcnSet(two.clone(), set(vec![int(10), int(20)])))),
+        ("fcn_lazy", lazy(LazySet::FcnSet(two.clone(), sub12.clone()))),
+        ("cup", ops::union(&sub12, &lazy(LazySet::Product(vec![one, two]))).unwrap()),
+    ];
+
+    for (label, s) in pop_cases {
+        let mut full = Vec::new();
+        ops::for_each_enumerated(&s, &mut |v| {
+            full.push(v);
+            Ok(true)
+        })
+        .unwrap();
+        for pops in 1..=full.len().min(4) {
+            let mut prep = ops::prepare_enumerated(&s).unwrap();
+            let mut got = Vec::new();
+            for _ in 0..pops {
+                if let Some(v) = prep.pop_first().unwrap() {
+                    got.push(v);
+                }
+            }
+            assert!(prep.is_advanced());
+            prep.for_each(&mut |v| {
+                got.push(v);
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(got, full, "{label} after {pops} pop_first calls");
+        }
+    }
+
+    // Narrowing a large SUBSET powerset via constrain_next_subset visits only
+    // the constrained candidates across pop_first and for_each continuation.
+    let mut sub30 = ops::prepare_enumerated(&lazy(LazySet::Subset(Value::Interval(1, 30)))).unwrap();
+    assert!(sub30.constrain_next_subset((0..29).collect(), vec![29], 29, 30));
+    let first = sub30.pop_first().unwrap().unwrap();
+    assert_eq!(ops::cardinality(&first).unwrap(), 29);
+    let mut rest = Vec::new();
+    sub30
+        .for_each(&mut |v| {
+            rest.push(v);
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(ops::cardinality(&rest[0]).unwrap(), 30);
+
+    // `for_each_seqs` must stream a lazy/fallible range rather than collecting
+    // it eagerly (which would surface a later element's error before an
+    // early-stopping caller sees the first valid sequence), while still
+    // offering pure intervals to `SeqsVisitor::seqs`.
+    #[derive(Debug)]
+    struct FailAfterFirst;
+    impl CustomSet for FailAfterFirst {
+        fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+            Ok(*v == int(1))
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            Err(tlx_value::ValueError::new("enumerate should not be called"))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
+        fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
+            if !f(int(1))? {
+                return Ok(Some(false));
+            }
+            Err(tlx_value::ValueError::new("later range element fails"))
+        }
+    }
+    struct StopFirstSeq {
+        seqs_called: bool,
+        seen: Vec<Value>,
+    }
+    impl ops::SeqsVisitor for StopFirstSeq {
+        fn elem(&mut self, v: Value) -> tlx_value::Result<bool> {
+            self.seen.push(v);
+            Ok(false)
+        }
+        fn seqs(&mut self, _n: usize, _range: &[Value]) -> tlx_value::Result<Option<bool>> {
+            self.seqs_called = true;
+            Ok(Some(true))
+        }
+    }
+    let fallible_fcn = lazy(LazySet::FcnSet(Value::Interval(1, 1), lazy(LazySet::Custom(Box::new(FailAfterFirst)))));
+    let mut visitor = StopFirstSeq { seqs_called: false, seen: Vec::new() };
+    let done = ops::for_each_enumerated_seqs(&fallible_fcn, &mut visitor).unwrap();
+    assert!(!done, "early stop on first valid sequence must not hit failing second element");
+    assert!(!visitor.seqs_called, "fallible lazy range must not be eagerly collected for v.seqs");
+    assert_eq!(visitor.seen, vec![Value::Tuple(Arc::from([int(1)]))]);
+
+    let pure_fcn = lazy(LazySet::FcnSet(Value::Interval(1, 2), Value::Interval(1, 3)));
+    let mut pure_visitor = StopFirstSeq { seqs_called: false, seen: Vec::new() };
+    assert!(ops::for_each_enumerated_seqs(&pure_fcn, &mut pure_visitor).unwrap());
+    assert!(pure_visitor.seqs_called, "pure interval range should still use v.seqs fast path");
+
+    // Safe composite alphabets (`UNION {0..1, 1..2}`, `(0..1) \cup (1..2)`,
+    // `(0..5) \ {2}`) must also reach `v.seqs`, while a union with a fallible
+    // later member (`UNION {{1}, 42}`) must remain streaming.
+    for (label, range) in [
+        ("union_intervals", lazy(LazySet::Union(set(vec![Value::Interval(0, 1), Value::Interval(1, 2)])))),
+        ("cup_intervals", ops::union(&Value::Interval(0, 1), &Value::Interval(1, 2)).unwrap()),
+        ("int_diff", lazy(LazySet::Diff(Value::Interval(0, 5), set(vec![int(2)])))),
+    ] {
+        let fcn = lazy(LazySet::FcnSet(Value::Interval(1, 16), range));
+        let mut vis = StopFirstSeq { seqs_called: false, seen: Vec::new() };
+        assert!(ops::for_each_enumerated_seqs(&fcn, &mut vis).unwrap(), "{label}");
+        assert!(vis.seqs_called, "{label}: pure bounded composite alphabet must reach v.seqs");
+    }
+    let fallible_union_range = lazy(LazySet::Union(lazy(LazySet::Cup(set(vec![set(vec![int(1)])]), set(vec![int(42)])))));
+    let fallible_union_fcn = lazy(LazySet::FcnSet(Value::Interval(1, 1), fallible_union_range));
+    let mut vis = StopFirstSeq { seqs_called: false, seen: Vec::new() };
+    let done = ops::for_each_enumerated_seqs(&fallible_union_fcn, &mut vis).unwrap();
+    assert!(!done, "early stop on first valid union member must not fail on later non-set 42");
+    assert!(!vis.seqs_called, "union with non-set member must not eagerly collect for v.seqs");
+    assert_eq!(vis.seen, vec![Value::Tuple(Arc::from([int(1)]))]);
+
+    // `kSubset(0, base)` runs `no_elements` (checking `size(base)` when
+    // finite), surfacing cardinality overflow on `SUBSET (1..31)` while keeping
+    // `kSubset(0, Nat)` valid.
+    let ks0_overflow = ops::ksubset(&int(0), &lazy(LazySet::Subset(Value::Interval(1, 31)))).unwrap();
+    assert!(ops::prepare_enumerated(&ks0_overflow).is_err(), "kSubset(0, SUBSET (1..31)) must overflow");
+    let ks0_nat = ops::ksubset(&int(0), &lazy(LazySet::Nat)).unwrap();
+    let mut got = Vec::new();
+    ops::for_each_enumerated(&ks0_nat, &mut |v| {
+        got.push(v);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(got, vec![Value::empty_set()]);
 }

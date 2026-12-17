@@ -65,6 +65,34 @@ pub trait CustomSet: Send + Sync + Debug {
     fn is_finite(&self) -> crate::Result<bool> {
         Ok(self.enumerate()?.is_some())
     }
+    /// Prepare this set's enumerator up front before any element is yielded
+    /// (matching TLC's `SetPredValue$Enumerator.<init>`, which constructs
+    /// `inVal.elements()` without evaluating the filter predicate).
+    ///
+    /// Returning `Ok(Some(base))` hands the prepared base enumerator back to
+    /// [`CustomSet::for_each_prepared`] when traversal starts so base
+    /// materialization and effects are never replayed. Returning `Ok(None)`
+    /// indicates no separate prepared base is needed (traversal calls
+    /// `for_each` / `enumerate`).
+    fn prepare_enumerable(&self, shown: &Value) -> crate::Result<Option<crate::ops::PreparedEnum>>;
+    /// Visit elements using the prepared base returned by
+    /// [`CustomSet::prepare_enumerable`].
+    fn for_each_prepared(
+        &self,
+        _base: &crate::ops::PreparedEnum,
+        f: &mut dyn FnMut(Value) -> crate::Result<bool>,
+    ) -> crate::Result<Option<bool>> {
+        self.for_each(f)
+    }
+    /// Pull and return the next element using a prepared base returned by
+    /// [`CustomSet::prepare_enumerable`], advancing `base` past every tested
+    /// element so subsequent traversal never replays them or their effects.
+    ///
+    /// Returns `Ok(None)` when this custom set does not support incremental
+    /// pulling (callers fall back to `enumerate`).
+    fn pop_first_prepared(&self, _base: &mut crate::ops::PreparedEnum) -> crate::Result<Option<Option<Value>>> {
+        Ok(None)
+    }
     /// The error of an enumeration of the set when it cannot be enumerated
     /// (`enumerate` gave `None`); by default TLC's error for a quantifier
     /// over a non-enumerable set.

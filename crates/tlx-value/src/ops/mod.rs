@@ -22,12 +22,12 @@ mod enumerate;
 mod fcns;
 pub(crate) mod ksubset;
 mod member;
+mod prepared;
 mod seqs;
 mod sets;
 
 use std::sync::Arc;
 
-use crate::error::err;
 use crate::lazy::LazySet;
 use crate::value::Value;
 use crate::Result;
@@ -41,6 +41,7 @@ pub use enumerate::{
 pub use fcns::{apply, apply_ref, apply_tuple_ref, domain, except, fcn_domain_index, fcn_merge, field, field_ref, select, single_fcn};
 pub use ksubset::ksubset;
 pub use member::member;
+pub use prepared::{check_enumerable, prepare_enumerated, PreparedEnum};
 pub use seqs::{append, concat, head, len, seq_set, subseq, tail};
 pub use sets::{
     big_union, cardinality, cardinality_of_normalized, difference, fcn_set, intersect, interval, is_finite_set, overridden_size_error,
@@ -93,42 +94,7 @@ pub(super) fn next_combination(idx: &mut [usize], n: usize) -> bool {
 /// TLC's `isEmpty` with its errors: for a value that is not a set (and for
 /// `Any`), and for a set TLC must enumerate but cannot.
 pub fn is_empty_checked(s: &Value) -> Result<bool> {
-    match s {
-        Value::LazySet(l) => match &**l {
-            LazySet::Enum(es) => Ok(es.is_empty()),
-            LazySet::Any => err(format!("Shouldn't call isEmpty() on value {s}")),
-            LazySet::KSubset(k, base) => ksubset::no_elements(*k, base),
-            LazySet::FcnSet(d, r) => Ok(!is_empty_checked(d)? && is_empty_checked(r)?),
-            LazySet::Product(sets) => {
-                for x in sets {
-                    if is_empty_checked(x)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            LazySet::RecordSet(fields) => {
-                for (_, x) in fields {
-                    if is_empty_checked(x)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            // (Value.isEmpty: whether the enumeration has a first element.)
-            LazySet::Union(_) | LazySet::Cup(..) | LazySet::Cap(..) | LazySet::Diff(..) | LazySet::Custom(_) => {
-                let mut none = true;
-                for_each_enumerated(s, &mut |_| {
-                    none = false;
-                    Ok(false)
-                })?;
-                Ok(none)
-            }
-            _ => Ok(is_empty_set(s)),
-        },
-        Value::Set(_) | Value::Interval(..) => Ok(is_empty_set(s)),
-        _ => err(format!("Shouldn't call isEmpty() on value {s}")),
-    }
+    prepared::is_empty_checked(s)
 }
 
 /// Cheap emptiness test (TLC `isEmpty`); unknown cases count as non-empty.

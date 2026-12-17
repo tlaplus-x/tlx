@@ -98,40 +98,126 @@ pub(crate) fn ksubset_member(v: &Value, k: i64, base: &Value) -> Result<bool> {
     Ok(res)
 }
 
-/// The k-subsets in TLC's order (`SubsetValue.kElements`): the combinations
-/// of the normalized base in lexicographic order of their indices, which
-/// is the normalized order of the sets.
-pub(crate) fn ksubset_for_each(k: i64, base: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
-    if no_elements(k, base)? {
-        return Ok(true);
-    }
-    if k == 0 {
-        return f(Value::Set(Vec::new().into()));
-    }
-    let n = size(base)?;
-    if n < k {
-        return Ok(true);
-    }
+fn check_ksubset_count(k: i64, n: i64) -> Result<()> {
     // (`numberOfKElements`, `KElementEnumerator`.)
     match choose(n, k) {
         Some(c) if c <= i64::MAX as u128 => {
             if c > i32::MAX as u128 {
                 return err("Subset too large.");
             }
+            Ok(())
         }
-        _ => return err(format!("k={k} and n={n}")),
+        _ => err(format!("k={k} and n={n}")),
     }
+}
+
+/// A prepared `kSubset(k, S)` enumerator, carrying its normalized base into
+/// traversal so validation never re-enumerates `S`.
+pub(crate) enum PreparedKSubset {
+    Empty,
+    SingleEmptySet,
+    Elems { elems: Vec<Value>, next: Option<Vec<usize>> },
+}
+
+impl PreparedKSubset {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, PreparedKSubset::Empty | PreparedKSubset::Elems { next: None, .. })
+    }
+
+    pub(crate) fn for_each(&self, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+        match self {
+            PreparedKSubset::Empty => Ok(true),
+            PreparedKSubset::SingleEmptySet => f(Value::Set(Vec::new().into())),
+            PreparedKSubset::Elems { elems, next } => {
+                let Some(start) = next else {
+                    return Ok(true);
+                };
+                let n = elems.len();
+                let mut idx = start.clone();
+                loop {
+                    if !f(Value::Set(idx.iter().map(|&i| elems[i].clone()).collect()))? {
+                        return Ok(false);
+                    }
+                    if !next_combination(&mut idx, n) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pop_first(&mut self) -> Option<Value> {
+        match self {
+            PreparedKSubset::Empty => None,
+            PreparedKSubset::SingleEmptySet => {
+                *self = PreparedKSubset::Empty;
+                Some(Value::Set(Vec::new().into()))
+            }
+            PreparedKSubset::Elems { elems, next } => {
+                let idx = next.as_mut()?;
+                let out = Value::Set(idx.iter().map(|&i| elems[i].clone()).collect());
+                if !next_combination(idx, elems.len()) {
+                    *next = None;
+                }
+                Some(out)
+            }
+        }
+    }
+}
+
+/// Prepare a `kSubset(k, base)` enumerator matching `KSubsetValue.elements()` /
+/// `SubsetValue.kElements`, materializing `base` at most once.
+pub(crate) fn prepare_ksubset(k: i64, base: &Value) -> Result<PreparedKSubset> {
+    if k < 0 {
+        return Ok(PreparedKSubset::Empty);
+    }
+    if k == 0 {
+        // `KSubsetValue.hasNoElements` calls `isFinite(base)` and, when finite,
+        // `size(base)` before returning `{{}}` (surfacing both `isFinite`
+        // errors such as `Int \ Nat` and cardinality overflows such as
+        // `SUBSET (1..31)`, while preserving valid `kSubset(0, Nat)`).
+        if no_elements(0, base)? {
+            return Ok(PreparedKSubset::Empty);
+        }
+        return Ok(PreparedKSubset::SingleEmptySet);
+    }
+    if !is_enumerable(base) {
+        let _ = is_finite_set(base)?;
+        let _ = size(base)?;
+        unreachable!("non-enumerable set size must fail");
+    }
+    // Sets whose `size` enumerates `base`: normalize once so effectful filters
+    // in `base` are never replayed.
+    if matches!(
+        base,
+        Value::LazySet(l)
+            if matches!(**l, LazySet::Union(_) | LazySet::Cup(..) | LazySet::Cap(..) | LazySet::Diff(..) | LazySet::Custom(_))
+    ) {
+        let elems = enumerate_normalized(base)?;
+        let n = elems.len() as i64;
+        if n < k {
+            return Ok(PreparedKSubset::Empty);
+        }
+        check_ksubset_count(k, n)?;
+        return Ok(PreparedKSubset::Elems { elems, next: Some((0..k as usize).collect()) });
+    }
+    if no_elements(k, base)? {
+        return Ok(PreparedKSubset::Empty);
+    }
+    let n = size(base)?;
+    if n < k {
+        return Ok(PreparedKSubset::Empty);
+    }
+    check_ksubset_count(k, n)?;
     let elems = enumerate_normalized(base)?;
-    let (n, k) = (elems.len(), k as usize);
-    let mut idx: Vec<usize> = (0..k).collect();
-    loop {
-        if !f(Value::Set(idx.iter().map(|&i| elems[i].clone()).collect()))? {
-            return Ok(false);
-        }
-        if !next_combination(&mut idx, n) {
-            return Ok(true);
-        }
-    }
+    Ok(PreparedKSubset::Elems { elems, next: Some((0..k as usize).collect()) })
+}
+
+/// The k-subsets in TLC's order (`SubsetValue.kElements`): the combinations
+/// of the normalized base in lexicographic order of their indices, which
+/// is the normalized order of the sets.
+pub(crate) fn ksubset_for_each(k: i64, base: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+    prepare_ksubset(k, base)?.for_each(f)
 }
 
 /// `SubsetValue.convertAndCache` of a k-subset: its elements as an

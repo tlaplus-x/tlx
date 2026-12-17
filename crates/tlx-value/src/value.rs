@@ -921,6 +921,9 @@ mod tests {
         fn enumerate(&self) -> crate::Result<Option<Vec<Value>>> {
             Ok(Some(Vec::new()))
         }
+        fn prepare_enumerable(&self, _: &Value) -> crate::Result<Option<crate::ops::PreparedEnum>> {
+            Ok(None)
+        }
     }
 
     struct DummyFcn;

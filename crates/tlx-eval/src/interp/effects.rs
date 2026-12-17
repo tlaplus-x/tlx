@@ -543,6 +543,9 @@ mod tests {
             fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
                 Ok(None)
             }
+            fn prepare_enumerable(&self, shown: &Value) -> tlx_value::Result<Option<tlx_value::ops::PreparedEnum>> {
+                Err(self.not_enumerable(shown))
+            }
             fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
                 Ok(matches!(v, Value::Tuple(es) if es[0] == Value::Int(self.0)))
             }

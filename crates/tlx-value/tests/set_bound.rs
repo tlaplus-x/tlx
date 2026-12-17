@@ -200,6 +200,9 @@ fn the_size_preflight_never_enumerates_a_lazy_set() {
         fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
             unreachable!("the size must not be computed by enumerating")
         }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
         fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
             for i in 0..12 {
                 self.0.fetch_add(1, Ordering::Relaxed);
@@ -248,6 +251,9 @@ fn the_size_facts_are_recursive_and_never_enumerate() {
         }
         fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
             unreachable!("a size must not be computed by enumerating")
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
         }
         fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
             for i in 0..12 {
@@ -315,6 +321,9 @@ impl tlx_value::CustomSet for UnknownSet {
     fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
         unreachable!("a fact must not enumerate")
     }
+    fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+        Ok(None)
+    }
     fn for_each(&self, _: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
         unreachable!("a fact must not enumerate")
     }
@@ -335,6 +344,9 @@ fn ksubset_facts_do_not_enumerate_the_base() {
         fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
             self.0.store(true, Ordering::Relaxed);
             Ok(Some((0..12).map(Value::Int).collect()))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
         }
         fn for_each(&self, _: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
             self.0.store(true, Ordering::Relaxed);
@@ -618,6 +630,9 @@ fn powerset_of_compositional_base_over_lazy_filter_reports_overflow_without_coll
             self.visits.fetch_add(1, Ordering::Relaxed);
             Ok(Some((1..=self.n).map(Value::Int).collect()))
         }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
         fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
             self.visits.fetch_add(1, Ordering::Relaxed);
             for i in 1..=self.n {
@@ -767,4 +782,27 @@ fn lazy_enum_rhs_union_compacts_inert_duplicates_under_set_bound() {
     let more = Value::set_from((11..=17).map(|k| set([k])).collect()).unwrap();
     let cross_outer = ops::union(&cross_inner, &more).unwrap();
     assert_eq!(ops::cardinality(&cross_outer).unwrap(), 10);
+}
+
+#[test]
+fn probed_lazy_fcn_domain_honors_max_set_size() {
+    #[derive(Debug)]
+    struct BigCustom(usize);
+    impl tlx_value::CustomSet for BigCustom {
+        fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+            Ok(matches!(v, Value::Int(i) if *i >= 1 && (*i as usize) <= self.0))
+        }
+        fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+            Ok(Some((1..=self.0 as i64).map(Value::Int).collect()))
+        }
+        fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+            Ok(None)
+        }
+    }
+
+    let _b = Bound::new(10);
+    let dom = Value::LazySet(Arc::new(LazySet::Custom(Box::new(BigCustom(25)))));
+    let fcn = Value::LazySet(Arc::new(LazySet::FcnSet(dom, set([0]))));
+    let e = ops::prepare_enumerated(&fcn).err().expect("domain > maxSetSize must fail");
+    assert_eq!(e.to_string(), too_many(10));
 }
