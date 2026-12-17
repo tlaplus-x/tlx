@@ -47,6 +47,7 @@ mod fuzztla_regressions;
 mod history_projection;
 mod java_only;
 mod keyed_fd_choose_sym;
+mod let_chain;
 mod live_coverage;
 mod live_edges;
 mod live_mem;
@@ -130,6 +131,7 @@ fn all_test_files_registered() {
         "integration",
         "java_only",
         "keyed_fd_choose_sym",
+        "let_chain",
         "live_coverage",
         "live_edges",
         "live_mem",

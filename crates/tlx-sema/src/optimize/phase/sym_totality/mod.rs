@@ -419,6 +419,8 @@ pub(crate) struct TotalityChecker<'a> {
     phase_int_bounds: progress::PhaseIntMap,
     /// Inductive write-once DAG acyclicity facts for finite-domain map variables.
     acyclic_maps: Vec<map_dag::AcyclicMapFact>,
+    /// Shared work limit for mutually recursive shape inference and guard refinement.
+    inference_work: infer::InferenceWork,
 }
 
 /// True if `cfg` contains any definition override (`Def = v`, `Def <- Other`, or module-scoped
@@ -841,6 +843,7 @@ impl<'a> TotalityChecker<'a> {
             bool_tags: BTreeMap::new(),
             phase_int_bounds: BTreeMap::new(),
             acyclic_maps: Vec::new(),
+            inference_work: infer::InferenceWork::default(),
         };
         checker.infer_and_store_shapes(init_norm, next_norm);
         checker.acyclic_maps = map_dag::analyze_acyclic_maps(&checker, init_norm, next_norm);
