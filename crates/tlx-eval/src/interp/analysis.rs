@@ -117,22 +117,33 @@ impl Interp {
             (0..n).map(|i| const_level[i] && self.prog.defs[i].params.is_empty() && !self.prog.def_is_let(DefId(i as u32))).collect();
         let eff = self.effects(&const_deps, &act_deps, true);
         // The same, not counting applications of operator parameters: the
-        // operator a 0-ary module-level definition ends up applying is a
-        // LAMBDA in it or in a definition it calls (scanned there) or a
-        // definition it passes (a dependency), so a call of a higher-order
-        // definition (MapSeq(s, LAMBDA x : 2 * x)) does not make it
-        // action-level or effectful. Only for state caching: a
-        // LET definition or an argument passed by name can apply an
-        // operator bound to anything.
+        // operator a module-level definition with no operator parameters ends
+        // up applying is a LAMBDA in it or in a definition it calls (scanned
+        // there) or a definition/builtin/constant it passes (tracked via
+        // dependencies and override edges), so a call of a higher-order
+        // definition (MapSeq(s, LAMBDA x : 2 * x), FoldFunction, ReduceSet)
+        // does not make it action-level or effectful. Only for closed
+        // module-level definitions without operator parameters (0-ary
+        // `def_state_cacheable` and first-order `def_memo`): a LET definition
+        // or a higher-order definition can apply an operator bound outside it.
         let (act_ho, act_deps_ho) = self.action_levels(false);
         let eff_ho = self.effects(&const_deps, &act_deps_ho, false);
-        self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps, &override_deps);
+        self.def_effectful_strict = self.strict_effects(&const_deps, &act_deps, &override_deps, true);
+        let eff_strict_ho = self.strict_effects(&const_deps, &act_deps_ho, &override_deps, false);
+        // Memoizable operators: strictly constant-level, non-LET module
+        // definitions taking only value parameters (`arity == 0`). Because no
+        // enclosing or formal operator parameter is in scope and `memo` only
+        // keys on plain (non-lazy) argument values, `!eff_strict_ho[i]` and
+        // `!act_ho[i]` soundly admit pure callers of higher-order helpers while
+        // excluding any transitive effectful LAMBDA, OpArg, `def_const` lazy
+        // callable, or cfg builtin override.
         self.def_memo = (0..n)
             .map(|i| {
                 let d = DefId(i as u32);
                 let def = &self.prog.defs[i];
                 is_const[i]
-                    && !self.def_effectful_strict[i]
+                    && !act_ho[i]
+                    && !eff_strict_ho[i]
                     && !def.params.is_empty()
                     && def.params.iter().all(|p| self.prog.locals[p.idx()].arity == 0)
                     && matches!(def.kind, DefKind::Op(_))
@@ -216,6 +227,7 @@ impl Interp {
             })
             .collect();
         self.def_recursive = recursive_defs(&call_deps);
+        self.def_cheap_actual = self.compute_def_cheap_actual(&const_deps, &override_deps);
         self.def_ho_recursive = (0..n)
             .map(|i| {
                 let d = DefId(i as u32);
@@ -551,24 +563,33 @@ impl Interp {
 
     /// Strict effect classification: unlike `effects`, does not exclude
     /// `def_const` dependencies (a cached constant may hold a `LazyFcn` or
-    /// `FilterSet` whose body contains a volatile builtin) and also follows
-    /// cfg builtin overrides (`override_deps`) and operator parameters.
-    fn strict_effects(&self, const_deps: &[Vec<DefId>], act_deps: &[Vec<DefId>], override_deps: &[Vec<DefId>]) -> Vec<bool> {
+    /// `FilterSet` whose body contains a volatile builtin), follows cfg builtin
+    /// overrides (`override_deps`), and fails closed on lazy-callable constant
+    /// values (`Value::has_lazy_callable`). `params`: whether an application or
+    /// reference of an operator parameter (`OpRef::Param`) counts as effectful
+    /// (`true` for general expressions and `LET` bodies; `false` for closed
+    /// first-order module-level callers where every operator argument
+    /// originates inside the caller's transitive call graph).
+    fn strict_effects(&self, const_deps: &[Vec<DefId>], act_deps: &[Vec<DefId>], override_deps: &[Vec<DefId>], params: bool) -> Vec<bool> {
         let n = self.prog.defs.len();
         let mut eff: Vec<bool> = Vec::with_capacity(n);
         for i in 0..n {
             let d = DefId(i as u32);
-            if self.def_value.contains_key(&d) || self.def_redirect.contains_key(&d) {
+            if let Some(v) = self.def_value.get(&d) {
+                eff.push(v.has_lazy_callable());
+                continue;
+            }
+            if self.def_redirect.contains_key(&d) {
                 eff.push(false);
                 continue;
             }
             let def = &self.prog.defs[i];
             let local = match &def.kind {
-                DefKind::Op(e) => self.scan_strict_effects(e),
+                DefKind::Op(e) => self.scan_strict_effects(e, params),
                 DefKind::Fn { body, bounds } => {
-                    let mut found = self.scan_strict_effects(body);
+                    let mut found = self.scan_strict_effects(body, params);
                     for b in bounds {
-                        found |= self.scan_strict_effects(&b.set);
+                        found |= self.scan_strict_effects(&b.set, params);
                     }
                     found
                 }
@@ -582,20 +603,24 @@ impl Interp {
         eff
     }
 
-    fn scan_strict_effects(&self, e: &Expr) -> bool {
+    fn scan_strict_effects(&self, e: &Expr, params: bool) -> bool {
         let here = if let Some(op) = self.expr_builtin_ref(e) {
             self.builtin_override(op).is_none() && self.is_effectful_builtin(op)
         } else {
             match &*e.kind {
-                ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => true,
+                ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => params,
                 ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
-                    matches!(&self.consts[c.idx()], Some(ConstVal::Op(OpRef::Param(_)) | ConstVal::Table(_)))
+                    match &self.consts[c.idx()] {
+                        Some(ConstVal::Op(OpRef::Param(_) | OpRef::Const(_)) | ConstVal::Table(_)) => true,
+                        Some(ConstVal::Value(v)) => v.has_lazy_callable(),
+                        _ => false,
+                    }
                 }
                 _ => false,
             }
         };
         let mut found = here;
-        tlx_sema::visit::children(e, &mut |c| found |= self.scan_strict_effects(c));
+        tlx_sema::visit::children(e, &mut |c| found |= self.scan_strict_effects(c, params));
         found
     }
 
@@ -980,6 +1005,76 @@ impl Interp {
         check(self, e, env, 0)
     }
 
+    /// Definitions that are guaranteed terminating and cheap to evaluate
+    /// eagerly as actual arguments of `def_by_name` `def_memo` calls: acyclic,
+    /// non-recursive `DefKind::Op`s without quantifiers, `CHOOSE`, filters,
+    /// function constructions, combinatorial builtins, or higher-order
+    /// parameter calls, propagated along `const_deps` and `override_deps`.
+    fn compute_def_cheap_actual(&self, const_deps: &[Vec<DefId>], override_deps: &[Vec<DefId>]) -> Vec<bool> {
+        let n = self.prog.defs.len();
+        let mut cheap = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if let Some(v) = self.def_value.get(&d) {
+                cheap.push(crate::memo::is_cheap_value(v));
+                continue;
+            }
+            if self.def_redirect.contains_key(&d) {
+                cheap.push(true);
+                continue;
+            }
+            let def = &self.prog.defs[i];
+            if let Some(b) = def.builtin {
+                let ok = matches!(self.builtin_override(b), Some(ov) if ov != d)
+                    || (def.params.iter().all(|p| self.prog.locals[p.idx()].arity == 0) && crate::memo::builtin_is_cheap_actual(b));
+                cheap.push(ok);
+                continue;
+            }
+            let local = !self.def_recursive[i]
+                && !self.def_recursive_fn[i]
+                && match &def.kind {
+                    DefKind::Op(e) => self.scan_local_cheap_actual(e, true),
+                    DefKind::Fn { .. } | DefKind::Pending => false,
+                };
+            cheap.push(local);
+        }
+        propagate(&mut cheap, &[const_deps, override_deps], false);
+        cheap
+    }
+
+    fn scan_local_cheap_actual(&self, e: &Expr, allow_domain_map: bool) -> bool {
+        if let Some((target, body)) = self.domain_set_map(e) {
+            return allow_domain_map && self.scan_local_cheap_actual(target, false) && self.scan_local_cheap_actual(body, false);
+        }
+        let here = if let Some(op) = self.expr_builtin_ref(e) {
+            self.builtin_override(op).is_some() || crate::memo::builtin_is_cheap_actual(op)
+        } else if !crate::memo::expr_kind_is_cheap_actual(&e.kind) {
+            false
+        } else {
+            match &*e.kind {
+                ExprKind::Apply { op: OpRef::Param(_), .. } | ExprKind::OpArg(OpRef::Param(_)) => false,
+                ExprKind::Const(c) | ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => {
+                    match &self.consts[c.idx()] {
+                        Some(ConstVal::Op(OpRef::Param(_) | OpRef::Const(_)) | ConstVal::Table(_)) => false,
+                        Some(ConstVal::Value(v)) => crate::memo::is_cheap_value(v),
+                        _ => true,
+                    }
+                }
+                _ => true,
+            }
+        };
+        if !here {
+            return false;
+        }
+        let mut ok = true;
+        tlx_sema::visit::children(e, &mut |c| {
+            if ok {
+                ok = self.scan_local_cheap_actual(c, allow_domain_map);
+            }
+        });
+        ok
+    }
+
     /// A deterministic state argument can retain its unprimed value while
     /// keeping its expression for a later prime. Be conservative about
     /// higher-order calls and LET definitions with captured bindings.
@@ -1266,5 +1361,58 @@ mod tests {
         assert_eq!(defs(&[&[1], &[]]), [false, false]); // acyclic call
         assert_eq!(defs(&[&[1], &[2], &[1]]), [false, true, true]); // chain into a cycle
         assert_eq!(defs(&[&[9]]), [false]); // out-of-range edge is ignored
+    }
+
+    #[test]
+    fn strict_effects_fails_closed_on_lazy_values_and_const_op_variants() {
+        let dir = tlx_testkit::TempDir::new("strict_eff_closed");
+        let body = r#"EXTENDS Integers
+CONSTANTS LazyVal, BuiltinOp(_), IndirOp(_), OtherOp(_)
+ApplyHO(op(_), x) == op(x)
+DefVal == 0
+UseConstVal(k) == LazyVal[k]
+UseDefVal(k) == DefVal[k]
+UseBuiltinOp(S) == ApplyHO(BuiltinOp, S)
+UseIndirOp(k) == ApplyHO(IndirOp, k)
+SeedLazy == [i \in Nat |-> i]
+"#;
+        let path = dir.write("StrictEff.tla", &tlx_testkit::module("StrictEff", body));
+        let seed_prog = tlx_sema::Program::load(&path, &[]).expect("load seed");
+        let seed_ip = Interp::new(seed_prog, Default::default()).expect("seed interp");
+        let def_of = |ip: &Interp, name: &str| match ip.prog.lookup_resolved_root(name) {
+            Some(RootSymbol::Def(d)) => d,
+            _ => panic!("missing def {name}"),
+        };
+        let const_of = |ip: &Interp, name: &str| match ip.prog.lookup_resolved_root(name) {
+            Some(RootSymbol::Const(c)) => c,
+            _ => panic!("missing const {name}"),
+        };
+        let seed_call = Expr::new(ExprKind::Apply { op: OpRef::Def(def_of(&seed_ip, "SeedLazy")), args: vec![] }, Default::default());
+        let lazy_fcn = seed_ip.eval(&seed_call, &crate::env::Env::default(), &crate::eval::Ctx::NONE).expect("lazy fcn");
+        assert!(lazy_fcn.has_lazy_callable());
+
+        let prog = tlx_sema::Program::load(&path, &[]).expect("load");
+        let mut ip = Interp::new(prog, Default::default()).expect("interp");
+
+        let c_lazy = const_of(&ip, "LazyVal");
+        let c_builtin = const_of(&ip, "BuiltinOp");
+        let c_indir = const_of(&ip, "IndirOp");
+        let c_other = const_of(&ip, "OtherOp");
+        let d_def_val = def_of(&ip, "DefVal");
+
+        let ip_mut = Arc::get_mut(&mut ip).expect("unique");
+        ip_mut.consts[c_lazy.idx()] = Some(ConstVal::Value(lazy_fcn.clone()));
+        ip_mut.consts[c_builtin.idx()] = Some(ConstVal::Op(OpRef::Builtin(B::RandomElement)));
+        ip_mut.consts[c_indir.idx()] = Some(ConstVal::Op(OpRef::Const(c_other)));
+        let mut def_vals = std::collections::HashMap::new();
+        def_vals.insert(d_def_val, lazy_fcn);
+        ip_mut.def_value = crate::interp::DefTable::new(ip_mut.prog.defs.len(), def_vals);
+        ip_mut.analyze_defs();
+
+        for name in ["UseConstVal", "UseDefVal", "UseBuiltinOp", "UseIndirOp"] {
+            let d = def_of(&ip, name);
+            assert!(!ip.is_memo_def(d), "{name} must fail closed and stay excluded from def_memo");
+            assert!(ip.def_effectful_strict[d.idx()], "{name} must be strictly effectful");
+        }
     }
 }
