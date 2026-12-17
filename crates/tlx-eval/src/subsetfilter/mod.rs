@@ -29,14 +29,12 @@
 
 mod narrow;
 
-use std::collections::HashSet;
-
 use tlx_front::ast::QuantKind;
 use tlx_sema::builtins::Builtin as B;
-use tlx_sema::hir::{BoundVars, DefId, DefKind, Expr, ExprKind as H, LocalId, OpRef, VarId};
+use tlx_sema::hir::{BoundVars, Expr, ExprKind as H, LocalId, OpRef, VarId};
 use tlx_value::Value;
 
-use crate::env::Env;
+use crate::env::{expr_depends_on_local, Env, LocalDependencyOptions};
 use crate::interp::{Interp, PrimedVarPolicy};
 
 pub(crate) use narrow::{apply_constraint, narrow_action_guards, Applied, CandidateState, MAX_PROBE_BASE};
@@ -334,7 +332,14 @@ fn builtin_op<'a>(ip: &Interp, e: &'a Expr) -> Option<(B, &'a [Expr])> {
 fn is_pure_independent(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> bool {
     match target {
         Target::Local(l) => {
-            ip.is_effect_free_in(e, env, PrimedVarPolicy::Forbid) && !expr_mentions_local(ip, e, l, env, &mut HashSet::new())
+            ip.is_effect_free_in(e, env, PrimedVarPolicy::Forbid)
+                && !expr_depends_on_local(
+                    &ip.prog,
+                    e,
+                    env,
+                    &mut |candidate| candidate == l,
+                    LocalDependencyOptions { pending_matches: true, global_def_guard: true, guard_local_cycles: false },
+                )
         }
         Target::PrimedVar { var, s1 } => ip.is_effect_free_in(e, env, PrimedVarPolicy::AllowAssignedExcept { exclude: var, s1 }),
     }
@@ -471,53 +476,6 @@ fn is_single_elem_binder(vars: &BoundVars) -> bool {
     match vars {
         BoundVars::Many(ls) => ls.len() == 1,
         BoundVars::Tuple(_) => true,
-    }
-}
-
-/// Whether `e` mentions `target`, following by-name bindings and `LET` bodies.
-fn expr_mentions_local(ip: &Interp, e: &Expr, target: LocalId, env: &Env, seen_defs: &mut HashSet<DefId>) -> bool {
-    match &*e.kind {
-        H::Local(l) => {
-            if *l == target {
-                return true;
-            }
-            if let Some(b) = env.lookup(*l) {
-                if let Some((a, aenv)) = b.by_name(&ip.prog) {
-                    return expr_mentions_local(ip, a, target, aenv, seen_defs);
-                }
-            }
-            false
-        }
-        H::Let { defs, body } => {
-            defs.iter().any(|&d| def_mentions_local(ip, d, target, env, seen_defs)) || expr_mentions_local(ip, body, target, env, seen_defs)
-        }
-        H::Apply { op: OpRef::Def(d), args } if ip.prog.def_is_let(*d) => {
-            def_mentions_local(ip, *d, target, env, seen_defs) || args.iter().any(|a| expr_mentions_local(ip, a, target, env, seen_defs))
-        }
-        H::OpArg(OpRef::Def(d)) if ip.prog.def_is_let(*d) => def_mentions_local(ip, *d, target, env, seen_defs),
-        _ => {
-            let mut found = false;
-            tlx_sema::visit::children(e, &mut |c| {
-                if !found {
-                    found = expr_mentions_local(ip, c, target, env, seen_defs);
-                }
-            });
-            found
-        }
-    }
-}
-
-fn def_mentions_local(ip: &Interp, d: DefId, target: LocalId, env: &Env, seen_defs: &mut HashSet<DefId>) -> bool {
-    if !seen_defs.insert(d) {
-        return false;
-    }
-    match &ip.prog.defs[d.idx()].kind {
-        DefKind::Op(body) => expr_mentions_local(ip, body, target, env, seen_defs),
-        DefKind::Fn { bounds, body } => {
-            bounds.iter().any(|b| expr_mentions_local(ip, &b.set, target, env, seen_defs))
-                || expr_mentions_local(ip, body, target, env, seen_defs)
-        }
-        DefKind::Pending => true,
     }
 }
 

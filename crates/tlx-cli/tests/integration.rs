@@ -148,6 +148,7 @@ fn all_test_files_registered() {
         "parse_only",
         "phase_projection",
         "prerun",
+        "property_classify",
         "repr_litmus",
         "representative_order",
         "resume_effects",
