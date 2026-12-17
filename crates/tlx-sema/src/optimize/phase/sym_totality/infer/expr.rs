@@ -42,7 +42,9 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
         steps: &mut usize,
     ) -> Shape {
-        if *steps == 0 {
+        let _scope = self.inference_work.enter(*steps);
+        if *steps == 0 || !self.inference_work.step() {
+            *steps = 0;
             return Shape::Top;
         }
         *steps -= 1;
@@ -55,6 +57,10 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         let sh = self.infer_expr_kind(e, in_prime, vars, env, steps);
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return Shape::Top;
+        }
         if self.subgroup_generators.is_some()
             && !matches!(
                 &*e.kind,
