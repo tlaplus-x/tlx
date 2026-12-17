@@ -21,13 +21,16 @@
 //!    `TLX_PARANOID=1`.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::support::{assert_all_tiers_agree, assert_explore_all_backends_and_paranoid};
 use tlx_compile::coverage::Coverage;
+use tlx_compile::enc::EncModel;
+use tlx_compile::settings::Settings;
 use tlx_layout::Layout;
 use tlx_runtime::{Outcome, Report};
 use tlx_testkit::diff::Harness;
-use tlx_testkit::module;
+use tlx_testkit::{module, spec};
 
 fn assert_actions_fully_native(h: &Harness, label: &str) {
     assert!(
@@ -415,4 +418,223 @@ Inv == Cardinality(UNION cells3) = 2 /\ cells2 \subseteq Grid1Based
     assert_actions_fully_native(&h, "syntactic perturbations (3D, 1..n, multi-binder, nested LET, helpers)");
     assert_all_tiers_agree(&h, "syntactic perturbations", 64, false);
     assert_explore_ok_all_backends(&src, cfg, &h.layout, "syntactic perturbations");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mutual-recursion complexity, coinductive cache soundness, and parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mutual_recursion_four_op_nano_shape_lowers_fast_and_agrees_all_backends() {
+    // Models a Nano.tla-shaped 4-operator mutually recursive call graph
+    // (`BalanceAt` <-> `ValueOfSendBlock` <-> `ValueOfReceiveBlock` <->
+    // `PreviousBalance`), each taking multiple parameters, performing 3+
+    // cross-calls, using nested `LET`s referencing outer parameters and
+    // `CHOOSE`, unrolled during IR lowering.
+    // Without target-presence short-circuiting, cycle guards, and SCC
+    // memoization, IR lowering hangs >60s.
+    let src = module(
+        "MutualRecursionNanoShape",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES ledger, tip, bal
+RECURSIVE BalanceAt(_, _), ValueOfSendBlock(_, _, _), ValueOfReceiveBlock(_, _), PreviousBalance(_, _)
+BalanceAt(hash, ld) ==
+    IF hash = 0 THEN 10
+    ELSE LET b == ld[hash]
+             prev == PreviousBalance(b, ld)
+         IN IF b.kind = "send" THEN prev - ValueOfSendBlock(b, hash, ld)
+            ELSE IF b.kind = "recv" THEN prev + ValueOfReceiveBlock(b, ld)
+            ELSE prev + BalanceAt(hash - 1, ld)
+ValueOfSendBlock(block, hash, ld) ==
+    IF hash = 0 \/ block.prev = 0 THEN block.amt
+    ELSE LET p == PreviousBalance(block, ld)
+             r == ValueOfReceiveBlock(ld[block.prev], ld)
+             b == BalanceAt(hash - 1, ld)
+         IN IF p >= r /\ b >= block.amt THEN block.amt ELSE 0
+ValueOfReceiveBlock(block, ld) ==
+    IF block.prev = 0 THEN block.amt
+    ELSE LET src == ld[block.prev]
+             s == ValueOfSendBlock(src, block.prev, ld)
+             b == BalanceAt(block.prev, ld)
+         IN IF s >= 0 /\ b >= 0 THEN block.amt ELSE 0
+PreviousBalance(block, ld) ==
+    IF block.prev = 0 THEN 10
+    ELSE LET h == block.prev
+             base == BalanceAt(h, ld)
+         IN IF base >= 0 THEN base ELSE 0
+Genesis == [kind |-> "open", prev |-> 0, amt |-> 1]
+Init ==
+    /\ ledger = [i \in 0..2 |-> Genesis]
+    /\ tip = 0
+    /\ bal = 10
+Step ==
+    /\ tip < 2
+    /\ LET nextHash == tip + 1
+           chosen == CHOOSE k \in {"send", "recv"} : k = IF tip = 0 THEN "send" ELSE "recv"
+           blk == [kind |-> chosen, prev |-> tip, amt |-> 1]
+           ld2 == [ledger EXCEPT ![nextHash] = blk]
+       IN /\ ledger' = ld2
+          /\ tip' = nextHash
+          /\ bal' = BalanceAt(nextHash, ld2)
+Next == Step
+Inv == bal >= 0 /\ tip <= 2
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // Measure pure IR lowering time directly (excluding C compiler startup).
+    let base = Arc::new(spec::load(&src, cfg));
+    let layout = Arc::new(Layout::new(crate::support::observe_shapes(&base)));
+    let ir_settings = Settings::from_lookup(|k| (k == "TLX_NO_NATIVE").then(|| "1".into())).unwrap();
+    let t0 = Instant::now();
+    let _enc = EncModel::new(base, layout.clone(), Vec::new(), &ir_settings);
+    let lower_elapsed = t0.elapsed();
+    assert!(
+        lower_elapsed < Duration::from_millis(500),
+        "4-op mutually recursive Nano-shaped IR lowering took {:?} (expected < 500ms)",
+        lower_elapsed
+    );
+
+    let h = Harness::new(&src, cfg);
+    assert_all_tiers_agree(&h, "4-op Nano-shaped mutual recursion", 64, false);
+    assert_explore_ok_all_backends(&src, cfg, &h.layout, "4-op Nano-shaped mutual recursion");
+}
+
+#[test]
+fn mutual_recursion_coinductive_exact_soundness_and_positive_extensional() {
+    // 1. Negative coinductive soundness: `ActA` calls `ActB` before forcing
+    // `Exact` (`x' = S`), and `FcnA` calls `FcnB` before building `[k \in S |-> k]`
+    // over a `1..2` interval witness; `ActB` and `FcnB` are then invoked
+    // directly in separate disjuncts. Both must resolve to `Exact` (no stale
+    // provisional `SetExt` cache pollution), and `DupA`/`DupB` must preserve
+    // `ActionIter` duplicate multiplicity on `P \cup P`.
+    let neg_src = module(
+        "MutualCoinductiveNegative",
+        r#"EXTENDS Naturals
+Pos == (0..1) \X (0..1)
+Drop == {<<1, 1>>}
+VARIABLES x, f, m
+RECURSIVE ActA(_, _), ActB(_, _), FcnA(_, _), FcnB(_, _), DupA(_, _), DupB(_, _)
+ActA(S, d) == IF d = 0 THEN x' = S ELSE ActB(S, d - 1)
+ActB(T, d) == ActA(T, d)
+FcnA(S, k) == IF k = 0 THEN [p \in S |-> p] ELSE FcnB(S, k - 1)
+FcnB(T, k) == FcnA(T, k)
+DupA(S, d) == IF d = 0 THEN \E e \in S : m' = e ELSE DupB(S, d - 1)
+DupB(T, d) == DupA(T, d)
+Init ==
+    /\ x = {}
+    /\ f = [p \in 1..2 |-> p]
+    /\ m = <<0, 0>>
+CallActA ==
+    LET s == Pos \ Drop
+    IN /\ <<0, 0>> \in s
+       /\ ActA(s, 1)
+       /\ UNCHANGED <<f, m>>
+CallActB ==
+    LET s == Pos \ Drop
+    IN /\ <<0, 0>> \in s
+       /\ ActB(s, 1)
+       /\ UNCHANGED <<f, m>>
+CallFcnA ==
+    LET dom == 1..2
+    IN /\ 1 \in dom
+       /\ f' = FcnA(dom, 1)
+       /\ UNCHANGED <<x, m>>
+CallFcnB ==
+    LET dom == 1..2
+    IN /\ 1 \in dom
+       /\ f' = FcnB(dom, 1)
+       /\ UNCHANGED <<x, m>>
+CallDupA ==
+    LET u == Pos \cup Pos
+    IN /\ <<0, 0>> \in u
+       /\ DupA(u, 1)
+       /\ UNCHANGED <<x, f>>
+CallDupB ==
+    LET u == Pos \cup Pos
+    IN /\ <<0, 0>> \in u
+       /\ DupB(u, 1)
+       /\ UNCHANGED <<x, f>>
+Next == CallActA \/ CallActB \/ CallFcnA \/ CallFcnB \/ CallDupA \/ CallDupB
+Inv == m \in Pos /\ f[1] = 1 /\ f[2] = 2
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let h_neg = Harness::new(&neg_src, cfg);
+    assert_all_tiers_agree(&h_neg, "mutual recursion coinductive Exact soundness", 64, false);
+    assert_explore_ok_all_backends(&neg_src, cfg, &h_neg.layout, "mutual recursion coinductive Exact soundness");
+
+    // 2. Positive extensional propagation across mutually recursive helpers:
+    // `EvenIn` <-> `OddIn` observe `empty` purely extensionally, so `Pos \ UNION pieces`
+    // lowers fully native with zero host regions or boxed nodes.
+    let pos_src = module(
+        "MutualCoinductivePositive",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLE pieces
+Pos == (0..2) \X (0..2)
+RECURSIVE EvenIn(_, _, _), OddIn(_, _, _)
+EvenIn(e, S, k) == IF k = 0 THEN e \in S ELSE OddIn(e, S, k - 1)
+OddIn(e, T, k) == IF k = 0 THEN Cardinality(T) > 0 ELSE EvenIn(e, T, k - 1)
+Init == pieces = { {<<0, 0>>, <<0, 1>>}, {<<1, 1>>} }
+Next ==
+    /\ Cardinality(pieces) > 0
+    /\ LET empty == Pos \ UNION pieces
+       IN \E e \in empty :
+           /\ EvenIn(e, empty, 2)
+           /\ OddIn(e, empty, 1)
+           /\ \E p \in pieces : pieces' = (pieces \ {p}) \cup {{e}}
+Inv == Cardinality(pieces) = 2
+"#,
+    );
+    let h_pos = Harness::new(&pos_src, cfg);
+    assert_actions_fully_native(&h_pos, "mutual recursion positive extensional propagation");
+    assert_all_tiers_agree(&h_pos, "mutual recursion positive extensional propagation", 64, false);
+    assert_explore_ok_all_backends(&pos_src, cfg, &h_pos.layout, "mutual recursion positive extensional propagation");
+}
+
+#[test]
+fn mutual_recursion_syntactic_perturbations_2way_3way_nested_let_all_backends() {
+    // Covers 2-way mutual recursion, 3-way mutual recursion (`Ring1 -> Ring2 -> Ring3 -> Ring1`),
+    // mixed DemandCtx (`MixA` under `SetExt` calling `MixB` calling `MixA` under `Exact`),
+    // and nested `LET`s referencing outer parameters (including mutually recursive `LET`s).
+    let src = module(
+        "MutualRecursionPerturbations",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES x, y
+RECURSIVE Ring1(_, _), Ring2(_, _), Ring3(_, _), MixA(_, _), MixB(_, _)
+Ring1(S, k) ==
+    IF k = 0 THEN x \in S
+    ELSE LET sub == S \ {0}
+         IN Ring2(sub, k - 1) /\ Ring3(S, 0)
+Ring2(S, k) ==
+    IF k = 0 THEN Cardinality(S) > 0
+    ELSE Ring3(S, k - 1)
+Ring3(S, k) ==
+    IF k = 0 THEN 1 \in S
+    ELSE Ring1(S, k - 1)
+MixA(S, d) == IF d = 0 THEN S ELSE MixB(S, d - 1)
+MixB(T, d) == IF d = 0 THEN T ELSE IF 1 \in MixA(T, d - 1) THEN MixA(T, d - 1) ELSE T
+LetCycle(S) ==
+    LET RECURSIVE L1(_, _), L2(_, _)
+        L1(a, k) == IF k = 0 THEN a \in S ELSE L2(a, k - 1)
+        L2(b, k) == IF k = 0 THEN b \in S ELSE L1(b, k - 1)
+    IN L1(x, 1)
+Init == x = 1 /\ y = 1..2
+Next ==
+    \/ /\ LET dom == 1..2
+          IN /\ Ring1(dom, x)
+             /\ LetCycle(dom)
+             /\ x' \in dom
+             /\ y' = MixB(dom, 1)
+    \/ /\ LET dom == 1..2
+          IN /\ 1 \in MixA(dom, 1)
+             /\ x' = x
+             /\ y' = MixA(dom, 0)
+Inv == x \in 1..2 /\ y = 1..2
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let h = Harness::new(&src, cfg);
+    assert_all_tiers_agree(&h, "mutual recursion syntactic perturbations", 64, false);
+    assert_explore_ok_all_backends(&src, cfg, &h.layout, "mutual recursion syntactic perturbations");
 }

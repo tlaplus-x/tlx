@@ -404,32 +404,97 @@ pub fn let_uses_local(prog: &crate::Program, e: &Expr, pred: &mut impl FnMut(Loc
     walk(prog, e, pred, &mut Vec::new())
 }
 
+/// Visit `d`'s body and bound domains (including nested `LET` definitions),
+/// calling `visit(Some(e))` on each expression node and `visit(None)` on
+/// unresolved `DefKind::Pending`. Stops and returns `true` as soon as `visit`
+/// returns `true`. Tracks active `DefId`s in `seen` to guard against cycles.
+fn walk_def_with_lets_in(prog: &crate::Program, d: DefId, visit: &mut impl FnMut(Option<&Expr>) -> bool, seen: &mut Vec<DefId>) -> bool {
+    if seen.contains(&d) {
+        return false;
+    }
+    seen.push(d);
+    let stop = match &prog.defs[d.idx()].kind {
+        DefKind::Op(b) => walk_expr_with_lets_in(prog, b, visit, seen),
+        // A LET function's body and its bound domains can reference enclosing
+        // locals and definitions.
+        DefKind::Fn { bounds, body } => {
+            bounds.iter().any(|b| walk_expr_with_lets_in(prog, &b.set, visit, seen)) || walk_expr_with_lets_in(prog, body, visit, seen)
+        }
+        // An unresolved body may use anything.
+        DefKind::Pending => visit(None),
+    };
+    seen.pop();
+    stop
+}
+
+/// Visit `e` and all direct sub-expressions, plus the bodies and bound domains
+/// of nested `LET` definitions (which [`children`] does not visit). Stops and
+/// returns `true` as soon as `visit` returns `true`.
+fn walk_expr_with_lets_in(prog: &crate::Program, e: &Expr, visit: &mut impl FnMut(Option<&Expr>) -> bool, seen: &mut Vec<DefId>) -> bool {
+    if visit(Some(e)) {
+        return true;
+    }
+    if let ExprKind::Let { defs, .. } = &*e.kind {
+        for &d in defs {
+            if walk_def_with_lets_in(prog, d, visit, seen) {
+                return true;
+            }
+        }
+    }
+    let mut stop = false;
+    children(e, &mut |c| {
+        if !stop && walk_expr_with_lets_in(prog, c, visit, seen) {
+            stop = true;
+        }
+    });
+    stop
+}
+
+/// Whether any expression node in `e` — including the bodies and bound domains
+/// of nested `LET` definitions — matches `pred`, conservatively returning
+/// `true` for unresolved `DefKind::Pending` and short-circuiting at the first
+/// match.
+pub fn any_in_expr(prog: &crate::Program, e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
+    walk_expr_with_lets_in(prog, e, &mut |node| node.is_none_or(&mut *pred), &mut Vec::new())
+}
+
+/// Like [`any_in_expr`], checking definition `d`'s body and bound domains
+/// (including nested `LET` definitions and conservative `DefKind::Pending`
+/// handling).
+pub fn any_in_def(prog: &crate::Program, d: DefId, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
+    walk_def_with_lets_in(prog, d, &mut |node| node.is_none_or(&mut *pred), &mut Vec::new())
+}
+
 /// Count expression nodes matching `pred` inside a `LET` definition's body
 /// and bound domains, conservatively returning `1` for unresolved
 /// `DefKind::Pending`.
 fn count_in_def(prog: &crate::Program, d: DefId, pred: &mut impl FnMut(&Expr) -> bool) -> usize {
-    match &prog.defs[d.idx()].kind {
-        DefKind::Op(b) => count_in_expr(prog, b, pred),
-        // A LET function's body and its bound domains can reference enclosing
-        // locals and definitions.
-        DefKind::Fn { bounds, body } => {
-            bounds.iter().map(|b| count_in_expr(prog, &b.set, pred)).sum::<usize>() + count_in_expr(prog, body, pred)
-        }
-        // An unresolved body may use anything.
-        DefKind::Pending => 1,
-    }
+    let mut n = 0;
+    walk_def_with_lets_in(
+        prog,
+        d,
+        &mut |node| {
+            n += node.is_none_or(&mut *pred) as usize;
+            false
+        },
+        &mut Vec::new(),
+    );
+    n
 }
 
 /// Count expression nodes in `e` matching `pred`, including the bodies and
 /// bound domains of nested `LET` definitions (which `children` does not visit).
 fn count_in_expr(prog: &crate::Program, e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> usize {
-    let mut n = pred(e) as usize;
-    if let ExprKind::Let { defs, .. } = &*e.kind {
-        for d in defs {
-            n += count_in_def(prog, *d, pred);
-        }
-    }
-    children(e, &mut |c| n += count_in_expr(prog, c, pred));
+    let mut n = 0;
+    walk_expr_with_lets_in(
+        prog,
+        e,
+        &mut |node| {
+            n += node.is_none_or(&mut *pred) as usize;
+            false
+        },
+        &mut Vec::new(),
+    );
     n
 }
 
@@ -567,5 +632,57 @@ RecInFn(n) ==
         assert_eq!(zero_ary_def_uses_in_def(&prog, pending_id, two_id), 1);
         assert_eq!(def_calls(&prog, &let_expr, two_id), 1);
         assert_eq!(local_uses(&prog, &let_expr, LocalId(0)), 1);
+    }
+
+    #[test]
+    fn any_in_expr_and_def_short_circuit_and_guard_cycles() {
+        let mut prog = load_prog(
+            "VisitAnyShortCircuit",
+            r#"EXTENDS Naturals
+Multi(x) ==
+    LET a == x + x
+        f[k \in {x}] == k + x
+    IN a + f[x] + x
+"#,
+        );
+        let (multi_id, multi_body) = find_def(&prog, "Multi");
+        let x_local = prog.defs[multi_id.idx()].params[0];
+
+        // Counting visits all 6 occurrences; `any_in_expr` stops at the first match.
+        let mut count_visits = 0usize;
+        assert_eq!(
+            count_in_expr(&prog, multi_body, &mut |e| {
+                count_visits += 1;
+                matches!(&*e.kind, ExprKind::Local(id) if *id == x_local)
+            }),
+            6
+        );
+        let mut any_visits = 0usize;
+        assert!(any_in_expr(&prog, multi_body, &mut |e| {
+            any_visits += 1;
+            matches!(&*e.kind, ExprKind::Local(id) if *id == x_local)
+        }));
+        assert!(any_visits < count_visits, "expected short-circuit: any_visits={any_visits}, count_visits={count_visits}");
+
+        // `DefKind::Pending` conservatively returns `true`.
+        let pending_id = DefId(prog.defs.len() as u32);
+        prog.defs.push(Def { name: "PendingAny".into(), params: Vec::new(), kind: DefKind::Pending, builtin: None, span: Span::default() });
+        let let_pending =
+            Expr::new(ExprKind::Let { defs: vec![pending_id], body: Expr::new(ExprKind::Bool(false), Span::default()) }, Span::default());
+        assert!(any_in_expr(&prog, &let_pending, &mut |_| false));
+        assert!(any_in_def(&prog, pending_id, &mut |_| false));
+
+        // Active-definition cycle guard prevents infinite recursion on a cyclic LET graph.
+        let cyc_id = DefId(prog.defs.len() as u32);
+        let cyc_body =
+            Expr::new(ExprKind::Let { defs: vec![cyc_id], body: Expr::new(ExprKind::Bool(false), Span::default()) }, Span::default());
+        prog.defs.push(Def {
+            name: "CycDef".into(),
+            params: Vec::new(),
+            kind: DefKind::Op(cyc_body),
+            builtin: None,
+            span: Span::default(),
+        });
+        assert!(!any_in_def(&prog, cyc_id, &mut |_| false));
     }
 }

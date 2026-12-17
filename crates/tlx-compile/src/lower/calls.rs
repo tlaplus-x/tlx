@@ -87,6 +87,51 @@ pub(super) struct InProgress {
     param_ext: Vec<bool>,
 }
 
+/// Evaluation context for syntactic set-mode demand analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(in crate::lower) enum DemandCtx {
+    /// Expression position evaluated under `SetMode`.
+    Expr(expr::SetMode),
+    /// Action statement position (`Lowerer::go`), where `\E` bounds and
+    /// unassigned `v' \in S` observe `ActionIter`, assignments observe
+    /// `Exact`, and guards/tests observe expressions.
+    Stmt,
+}
+
+/// Demand placed on an operator parameter or `LET` binding across a body.
+/// Ordered `Stmt < Expr(Exact) < Expr(ActionIter) < Expr(SetExt)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::lower) enum ParamDemand {
+    /// Used in statement position (or as a potential assignment LHS or lazy
+    /// function applied as a statement), so caller arguments must be analyzed
+    /// in statement position.
+    Stmt,
+    /// Used only in expression positions with strictest required `SetMode`.
+    Expr(expr::SetMode),
+}
+
+/// Cache key for completed module-level operator parameter demands.
+///
+/// For `DemandCtx::Expr(_)`, demand analysis does not observe `init` or
+/// `assigned`, so those fields are normalized to `(false, [])`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(in crate::lower) struct ParamDemandKey {
+    pub(in crate::lower) def: hir::DefId,
+    pub(in crate::lower) ctx: DemandCtx,
+    pub(in crate::lower) init: bool,
+    pub(in crate::lower) assigned: Box<[bool]>,
+}
+
+impl ParamDemandKey {
+    pub(in crate::lower) fn new(def: hir::DefId, ctx: DemandCtx, init: bool, assigned: &[bool]) -> Self {
+        if ctx == DemandCtx::Stmt {
+            Self { def, ctx, init, assigned: assigned.into() }
+        } else {
+            Self { def, ctx, init: false, assigned: Box::default() }
+        }
+    }
+}
+
 /// Compiled-function state of a lowerer.
 #[derive(Default)]
 pub(super) struct Calls {
@@ -101,6 +146,15 @@ pub(super) struct Calls {
     /// (so a 1-call-site helper shared across multiple split action instances
     /// is outlined from its second encounter onward).
     seen_helpers: std::collections::HashSet<hir::DefId>,
+    /// Memoized converged parameter demands for non-`LET` module operators.
+    param_demands: std::cell::RefCell<HashMap<ParamDemandKey, Box<[ParamDemand]>>>,
+    /// Map from `(body Arc ptr, first param LocalId)` to non-`LET` module
+    /// operator `DefId` (built lazily once per lowerer for `call_param_set_modes`).
+    module_op_bodies: std::cell::OnceCell<HashMap<(usize, LocalId), hir::DefId>>,
+    /// Total per-parameter demand walks executed during module-level fixpoint
+    /// solving (test instrumentation for complexity regression assertions).
+    #[cfg(test)]
+    pub(in crate::lower) demand_evals: std::cell::Cell<usize>,
 }
 
 impl Calls {
@@ -110,27 +164,40 @@ impl Calls {
         self.progress.iter().any(|p| p.key.def == d)
     }
 
-    /// Parameter extensional-demand mask of a matching in-progress compiled
-    /// function for `d` in the current lowering context, if any.
-    pub(super) fn progress_param_ext(
+    /// Look up memoized parameter demands for a completed module operator key.
+    pub(in crate::lower) fn param_demands(&self, key: &ParamDemandKey) -> Option<Vec<ParamDemand>> {
+        self.param_demands.borrow().get(key).map(|ds| ds.to_vec())
+    }
+
+    /// Commit converged module-operator parameter demands into the cache.
+    pub(in crate::lower) fn insert_param_demands(&self, entries: impl IntoIterator<Item = (ParamDemandKey, Box<[ParamDemand]>)>) {
+        self.param_demands.borrow_mut().extend(entries);
+    }
+
+    /// Resolve a cloned module-level operator `(body, params)` pair back to
+    /// its `DefId` (indexed lazily once per lowerer).
+    pub(in crate::lower) fn module_def_for_body(
         &self,
-        d: hir::DefId,
-        primed: bool,
-        init: bool,
-        assigned: &[bool],
-        cur_mode: expr::SetMode,
-    ) -> Option<&[bool]> {
-        self.progress
-            .iter()
-            .rev()
-            .find(|p| {
-                p.key.def == d
-                    && p.key.primed == primed
-                    && p.key.init == init
-                    && p.key.assigned == assigned
-                    && (p.key.ret_mode == expr::SetMode::Exact || cur_mode == expr::SetMode::SetExt)
-            })
-            .map(|p| p.param_ext.as_slice())
+        prog: &tlx_sema::Program,
+        body: &hir::Expr,
+        params: &[LocalId],
+    ) -> Option<hir::DefId> {
+        let first_param = *params.first()?;
+        let map = self.module_op_bodies.get_or_init(|| {
+            let mut m = HashMap::new();
+            for (idx, def) in prog.defs.iter().enumerate() {
+                let d = hir::DefId(idx as u32);
+                if prog.def_is_let(d) || def.builtin.is_some() || def.params.is_empty() {
+                    continue;
+                }
+                if let DefKind::Op(b) = &def.kind {
+                    m.insert((Arc::as_ptr(&b.kind) as usize, def.params[0]), d);
+                }
+            }
+            m
+        });
+        let d = *map.get(&(Arc::as_ptr(&body.kind) as usize, first_param))?;
+        (prog.defs[d.idx()].params.as_slice() == params).then_some(d)
     }
 }
 
