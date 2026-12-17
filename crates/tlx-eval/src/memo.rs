@@ -34,14 +34,15 @@ use std::sync::Arc;
 
 use tlx_base::hash::FxMap;
 use tlx_runtime::cache_mem;
-use tlx_sema::hir::{DefId, Expr, Span, VarId};
+use tlx_sema::builtins::Builtin as B;
+use tlx_sema::hir::{ConstId, DefId, DefKind, Expr, ExprKind, LocalId, OpRef, Span, VarId};
 use tlx_value::Value;
 
 use crate::apply::Cow;
 use crate::env::{Binding, Env};
 use crate::error::EResult;
 use crate::eval::{count_def_eval, Ctx};
-use crate::interp::Interp;
+use crate::interp::{ConstVal, Interp};
 
 /// Most entries per thread at baseline (cleared when full; halved per Stage 1
 /// pressure shrink step down to `MIN_ENTRIES`).
@@ -229,20 +230,39 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Whether `v` is fully built (no lazy value) and small enough to be part
-/// of a key; counts its nodes against `budget`.
-pub(crate) fn plain(v: &Value, budget: &mut usize) -> bool {
+/// Whether `v` is fully built (no lazy value) and within `budget` nodes;
+/// when `bound_intervals` is set, also rejects `Value::Interval` spans of
+/// `MAX_ARG_NODES` or more elements whose set algebra would materialize large
+/// sets eagerly.
+fn plain_in(v: &Value, budget: &mut usize, bound_intervals: bool) -> bool {
     if *budget == 0 {
         return false;
     }
     *budget -= 1;
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) | Value::Interval(..) => true,
-        Value::Set(es) | Value::Tuple(es) => es.iter().all(|e| plain(e, budget)),
-        Value::Record(fs) => fs.iter().all(|(_, e)| plain(e, budget)),
-        Value::Fcn(ps, _) => ps.iter().all(|(k, e)| plain(k, budget) && plain(e, budget)),
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) => true,
+        Value::Interval(lo, hi) => !bound_intervals || hi.saturating_sub(*lo) < MAX_ARG_NODES as i64,
+        Value::Set(es) | Value::Tuple(es) => es.iter().all(|e| plain_in(e, budget, bound_intervals)),
+        Value::Record(fs) => fs.iter().all(|(_, e)| plain_in(e, budget, bound_intervals)),
+        Value::Fcn(ps, _) => ps.iter().all(|(k, e)| plain_in(k, budget, bound_intervals) && plain_in(e, budget, bound_intervals)),
         Value::LazySet(_) | Value::LazyFcn(_) => false,
     }
+}
+
+/// Whether `v` is fully built (no lazy value) and small enough to be part
+/// of a key; counts its nodes against `budget`.
+pub(crate) fn plain(v: &Value, budget: &mut usize) -> bool {
+    plain_in(v, budget, false)
+}
+
+/// Whether `v` is fully materialized (no `LazySet` or `LazyFcn`, including
+/// nested elements), bounded in interval span, and within `MAX_ARG_NODES`
+/// nodes so referencing it inside a `def_by_name` actual cannot trigger
+/// lazy-set enumeration, lazy-function evaluation, or large-interval
+/// materialization.
+pub(crate) fn is_cheap_value(v: &Value) -> bool {
+    let mut budget = MAX_ARG_NODES;
+    plain_in(v, &mut budget, true)
 }
 
 /// Whether `v` has at most `budget` nodes (a lazy value counts as one).
@@ -383,7 +403,275 @@ fn insert(uid: u64, def: DefId, keep_lazy: bool, args: Vec<Value>, v: &Value) {
     });
 }
 
+/// Whether builtin `b` is pure, non-combinatorial, and cheap enough to
+/// evaluate eagerly as an actual argument of a `def_by_name` `def_memo` call
+/// (explicit allowlist: excludes powersets, permutations, Cartesian products,
+/// `UNION`, higher-order folds, graph searches, `ENABLED`, temporal ops, and
+/// volatile builtins).
+pub(crate) fn builtin_is_cheap_actual(b: B) -> bool {
+    matches!(
+        b,
+        B::Eq
+            | B::Neq
+            | B::In
+            | B::NotIn
+            | B::Not
+            | B::Implies
+            | B::Equiv
+            | B::Prime
+            | B::Domain
+            | B::Cup
+            | B::Cap
+            | B::SetMinus
+            | B::SubsetEq
+            | B::Boolean
+            | B::StringSet
+            | B::Nat
+            | B::Int
+            | B::Plus
+            | B::Minus
+            | B::Mul
+            | B::Pow
+            | B::Lt
+            | B::Gt
+            | B::Le
+            | B::Ge
+            | B::Div
+            | B::Mod
+            | B::Neg
+            | B::Len
+            | B::Concat
+            | B::Append
+            | B::Head
+            | B::Tail
+            | B::SubSeq
+            | B::IsFiniteSet
+            | B::Cardinality
+            | B::ColonGt
+            | B::AtAt
+            | B::Gcd
+            | B::EmptyBag
+            | B::IsABag
+            | B::BagCardinality
+            | B::BagIn
+            | B::CopiesIn
+            | B::BagCup
+            | B::BagDiff
+            | B::SqSubseteq
+            | B::BagToSet
+            | B::SetToBag
+            | B::IsInjective
+    )
+}
+
+/// Whether expression node `kind` is syntactically allowed inside a cheap
+/// actual argument (excluding quantifiers, `CHOOSE`, filters, arbitrary set
+/// maps, function/record sets, function constructions, lambdas, and action /
+/// temporal wrappers). Single-binder `DOMAIN` set maps are handled separately
+/// by [`Interp::domain_set_map`].
+pub(crate) fn expr_kind_is_cheap_actual(kind: &ExprKind) -> bool {
+    !matches!(
+        kind,
+        ExprKind::Quant { .. }
+            | ExprKind::QuantUnbounded { .. }
+            | ExprKind::TemporalQuant { .. }
+            | ExprKind::Choose { .. }
+            | ExprKind::SetFilter { .. }
+            | ExprKind::SetMap { .. }
+            | ExprKind::FnSet { .. }
+            | ExprKind::RecordSet { .. }
+            | ExprKind::FnConstruct { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::BoxAction { .. }
+            | ExprKind::AngleAction { .. }
+            | ExprKind::Fairness { .. }
+    )
+}
+
 impl Interp {
+    /// If `e` is a single-binder `SetMap` over `DOMAIN <target>` (such as
+    /// `Functions!Range(f) == { f[x] : x \in DOMAIN f }`) with unoverridden
+    /// `DOMAIN`, return `(target, body)`.
+    pub(crate) fn domain_set_map<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
+        let ExprKind::SetMap { bounds, expr } = &*e.kind else {
+            return None;
+        };
+        if bounds.len() != 1 || self.builtin_override(B::Domain).is_some() {
+            return None;
+        }
+        let target = match &*bounds[0].set.kind {
+            ExprKind::Builtin { op: B::Domain, args } | ExprKind::Apply { op: OpRef::Builtin(B::Domain), args } if args.len() == 1 => {
+                &args[0]
+            }
+            _ => return None,
+        };
+        Some((target, expr))
+    }
+
+    /// Whether it is sound and cheap to evaluate `args` eagerly once (with
+    /// error deferral) before probing `def_memo` for `d`.
+    ///
+    /// Definitions with `def_by_name == false` already evaluate arguments
+    /// eagerly in both `eval.rs` and `code.rs`. When `def_by_name == true`
+    /// (first-order pure constant-level callers of higher-order helpers),
+    /// eager evaluation preserves call-by-name semantics only when every
+    /// actual is proven non-impure in its live environment (`expr_purity_in`
+    /// when `program_has_effects`) and guaranteed terminating and cheap
+    /// (`expr_is_cheap_actual`: no recursion, quantifiers, `CHOOSE`, filters,
+    /// combinatorial builtins, or uncached function constructions).
+    #[inline]
+    pub(crate) fn memo_args_safe(&self, d: DefId, args: &[Expr], env: &Env, cx: &Ctx) -> bool {
+        if !self.def_by_name[d.idx()] {
+            return true;
+        }
+        if self.program_has_effects && args.iter().any(|a| self.expr_purity_in(a, env, cx).is_impure()) {
+            return false;
+        }
+        args.iter().all(|a| self.expr_is_cheap_actual(a, env, cx))
+    }
+
+    /// Conservative check whether eagerly evaluating `e` in `(env, cx)` is
+    /// guaranteed terminating and cheap (no recursion, quantifiers, `CHOOSE`,
+    /// filters, function constructions, combinatorial builtins, higher-order
+    /// parameter calls, or lazy/oversized values; permits fully materialized
+    /// small cached 0-ary `def_const`s, top-level `lo..hi`, and single-binder
+    /// `DOMAIN` set maps such as `Functions!Range`).
+    fn expr_is_cheap_actual(&self, e: &Expr, env: &Env, cx: &Ctx) -> bool {
+        #[derive(Clone, Copy)]
+        struct Flags {
+            domain_map: bool,
+            dotdot: bool,
+        }
+        struct Checker<'a> {
+            ip: &'a Interp,
+            seen: Vec<DefId>,
+        }
+        impl Checker<'_> {
+            fn check_def(&mut self, d: DefId, env: &Env, cx: &Ctx, depth: usize, flags: Flags) -> bool {
+                if depth > 16 {
+                    return false;
+                }
+                if let Some(v) = self.ip.def_value.get(&d) {
+                    return is_cheap_value(v);
+                }
+                let t = self.ip.redirect_def(d);
+                if let Some(v) = self.ip.def_value.get(&t) {
+                    return is_cheap_value(v);
+                }
+                if let Some(b) = self.ip.prog.defs[t.idx()].builtin {
+                    return match self.ip.builtin_override(b) {
+                        Some(ov) if ov != t => self.check_def(ov, env, cx, depth + 1, Flags { dotdot: false, ..flags }),
+                        _ => self.ip.def_cheap_actual[t.idx()],
+                    };
+                }
+                if self.ip.def_const[t.idx()] {
+                    if let Some(res) = self.ip.const_cache[t.idx()].get() {
+                        return res.as_ref().is_ok_and(is_cheap_value);
+                    }
+                }
+                let is_let = self.ip.prog.def_is_let(t);
+                if is_let || !self.ip.def_pure[t.idx()] {
+                    if !self.ip.def_cheap_actual[t.idx()] || self.seen.contains(&t) {
+                        return false;
+                    }
+                    self.seen.push(t);
+                    let body_env = if is_let { env } else { &Env::EMPTY };
+                    let body_flags = if is_let { flags } else { Flags { dotdot: false, ..flags } };
+                    let ok = match &self.ip.prog.defs[t.idx()].kind {
+                        DefKind::Op(body) => self.check(body, body_env, cx, depth + 1, body_flags),
+                        DefKind::Fn { .. } | DefKind::Pending => false,
+                    };
+                    self.seen.pop();
+                    return ok;
+                }
+                self.ip.def_cheap_actual[t.idx()]
+            }
+            fn check_builtin(&mut self, b: B, env: &Env, cx: &Ctx, depth: usize, flags: Flags) -> bool {
+                match self.ip.builtin_override(b) {
+                    Some(ov) => self.check_def(ov, env, cx, depth + 1, Flags { dotdot: false, ..flags }),
+                    None => builtin_is_cheap_actual(b),
+                }
+            }
+            fn check_const(&mut self, c: ConstId, env: &Env, cx: &Ctx, depth: usize, flags: Flags) -> bool {
+                match &self.ip.consts[c.idx()] {
+                    None => true,
+                    Some(ConstVal::Value(v)) => is_cheap_value(v),
+                    Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => self.check_def(*d, env, cx, depth, flags),
+                    Some(ConstVal::Op(OpRef::Builtin(b))) => self.check_builtin(*b, env, cx, depth, flags),
+                    Some(ConstVal::Op(OpRef::Param(_) | OpRef::Const(_)) | ConstVal::Table(_)) => false,
+                }
+            }
+            fn check_local(&self, l: LocalId, env: &Env, cx: &Ctx, depth: usize, flags: Flags) -> bool {
+                match env.lookup(l) {
+                    None => true,
+                    Some(Binding::Val(v)) => is_cheap_value(v),
+                    Some(Binding::Name(id, aenv)) => {
+                        let mut sub = Checker { ip: self.ip, seen: Vec::new() };
+                        sub.check(self.ip.prog.arena_expr(*id), aenv, cx, depth + 1, flags)
+                    }
+                    Some(Binding::Thunk(t)) => {
+                        !t.memo.as_ref().is_some_and(|m| m.any_ok(|v| !is_cheap_value(v))) && {
+                            let mut sub = Checker { ip: self.ip, seen: Vec::new() };
+                            sub.check(&t.expr, &t.env, cx, depth + 1, flags)
+                        }
+                    }
+                    Some(Binding::Op(_) | Binding::LetCache(_)) => false,
+                }
+            }
+            fn check(&mut self, e: &Expr, env: &Env, cx: &Ctx, depth: usize, flags: Flags) -> bool {
+                if depth > 16 {
+                    return false;
+                }
+                if let Some((target, body)) = self.ip.domain_set_map(e) {
+                    let inner = Flags { domain_map: false, dotdot: false };
+                    return flags.domain_map && self.check(target, env, cx, depth, inner) && self.check(body, env, cx, depth, inner);
+                }
+                if let ExprKind::Builtin { op: B::DotDot, args } | ExprKind::Apply { op: OpRef::Builtin(B::DotDot), args } = &*e.kind {
+                    if flags.dotdot && args.len() == 2 && self.ip.builtin_override(B::DotDot).is_none() {
+                        let inner = Flags { dotdot: false, ..flags };
+                        return self.check(&args[0], env, cx, depth, inner) && self.check(&args[1], env, cx, depth, inner);
+                    }
+                }
+                if let ExprKind::Builtin { op: B::Prime, args } | ExprKind::Apply { op: OpRef::Builtin(B::Prime), args } = &*e.kind {
+                    if args.len() == 1 && self.ip.builtin_override(B::Prime).is_none() {
+                        return self.check(&args[0], env, &cx.primed(), depth + 1, flags);
+                    }
+                }
+                if !expr_kind_is_cheap_actual(&e.kind) {
+                    return false;
+                }
+                let here = match &*e.kind {
+                    ExprKind::Apply { op, .. } | ExprKind::OpArg(op) => match *op {
+                        OpRef::Def(d) => self.check_def(d, env, cx, depth, flags),
+                        OpRef::Const(c) => self.check_const(c, env, cx, depth, flags),
+                        OpRef::Builtin(b) => self.check_builtin(b, env, cx, depth, flags),
+                        OpRef::Param(_) => false,
+                    },
+                    ExprKind::Builtin { op, .. } => self.check_builtin(*op, env, cx, depth, flags),
+                    ExprKind::Const(c) => self.check_const(*c, env, cx, depth, flags),
+                    ExprKind::Local(l) => self.check_local(*l, env, cx, depth, flags),
+                    ExprKind::At => self.check_local(crate::env::AT, env, cx, depth, flags),
+                    ExprKind::Var(v) => cx.var_value(*v).is_none_or(is_cheap_value),
+                    ExprKind::InstVar { slot, .. } => cx.var_value(self.ip.inst_var(*slot)).is_none_or(is_cheap_value),
+                    _ => true,
+                };
+                if !here {
+                    return false;
+                }
+                let child_flags = Flags { dotdot: false, ..flags };
+                let mut ok = true;
+                tlx_sema::visit::children(e, &mut |c| {
+                    if ok {
+                        ok = self.check(c, env, cx, depth, child_flags);
+                    }
+                });
+                ok
+            }
+        }
+        let mut checker = Checker { ip: self, seen: Vec::new() };
+        checker.check(e, env, cx, 0, Flags { domain_map: true, dotdot: true })
+    }
+
     /// Shared memoized call protocol for strictly effect-free, constant-level
     /// operators (`def_memo`) across the AST (`eval.rs`, constant contexts
     /// only) and compiled-`Code` (`code.rs`, constant and non-`Init`

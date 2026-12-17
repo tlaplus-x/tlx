@@ -64,6 +64,12 @@ pub struct Interp {
     /// Definitions that can call themselves (on a cycle of the static call
     /// graph): the ones the recursion-depth guard is applied to.
     def_recursive: Vec<bool>,
+    /// Definitions that are guaranteed terminating and cheap to evaluate
+    /// eagerly as actual arguments of `def_by_name` `def_memo` calls (acyclic,
+    /// non-recursive, no quantifiers/CHOOSE/filters/combinatorial builtins or
+    /// higher-order parameter applications, permitting single-binder
+    /// `DOMAIN`-based set maps such as `Functions!Range`).
+    pub(crate) def_cheap_actual: Vec<bool>,
     /// Higher-order recursive definitions with lazy argument semantics
     /// (`def_recursive && def_defer_errors`, taking an operator parameter or a
     /// `LET` recursive helper inside one): pure value arguments that apply an
@@ -351,6 +357,7 @@ impl Interp {
             def_const: Vec::new(),
             def_recursive_fn: Vec::new(),
             def_recursive: Vec::new(),
+            def_cheap_actual: Vec::new(),
             def_ho_recursive: Vec::new(),
             def_by_name: Vec::new(),
             uses_trace: false,

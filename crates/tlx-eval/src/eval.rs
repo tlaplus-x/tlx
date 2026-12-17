@@ -1195,7 +1195,7 @@ impl Interp {
     /// in action contexts.
     fn call_def_with_args(self: &Arc<Self>, d: DefId, args: &[Expr], env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = self.depth_guard(d, span)?;
-        if self.def_memo[d.idx()] && cx.is_const() && !crate::memo::is_disabled(self.uid, d) {
+        if self.def_memo[d.idx()] && cx.is_const() && !crate::memo::is_disabled(self.uid, d) && self.memo_args_safe(d, args, env, cx) {
             return self.call_def_memo(d, args, env, cx, span);
         }
         let lazy = by_name(cx) && self.def_by_name[d.idx()];

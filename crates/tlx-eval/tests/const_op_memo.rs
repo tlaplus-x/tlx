@@ -417,3 +417,569 @@ Inv ==
         assert_eq!(ip_ref.memo_stats(dr), (0, 0), "paranoid mode must not memoize {name} in non-const contexts");
     }
 }
+
+#[test]
+fn higher_order_callers_memoize_pure_folds_chains_and_predicates() {
+    let _shared = CACHE_MEM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let body = r#"EXTENDS Integers, Sequences, FiniteSets, Functions
+CONSTANT PureBinOp(_, _)
+VARIABLES ops, step
+
+AddPair(a, b) == a + b
+
+\* Recursive LET set fold (Util!ReduceSet pattern).
+ReduceSet(op(_, _), set, acc) ==
+    LET f[s \in SUBSET set] ==
+        IF s = {} THEN acc
+        ELSE LET x == CHOOSE x \in s : TRUE
+             IN op(x, f[s \ {x}])
+    IN f[set]
+
+\* Multi-level higher-order chain: OuterHO -> MidHO -> ReduceSet.
+MidHO(op(_, _), s, base) == ReduceSet(op, s, base)
+OuterHO(op(_, _), s, base) == MidHO(op, s, base)
+
+\* Sequence fold (Util!ReduceSeq pattern).
+ReduceSeq(op(_, _), seq, acc) ==
+    LET f[i \in 0..Len(seq)] ==
+        IF i = 0 THEN acc
+        ELSE op(seq[i], f[i - 1])
+    IN f[Len(seq)]
+
+\* Predicate combinator (ClientCentric!satisfyIsolationLevel pattern).
+CT_SI(init, tx) == init <= tx
+SatisfyIsolation(init, txs, commitTest(_, _)) ==
+    \A tx \in txs : commitTest(init, tx)
+
+\* First-order constant-level callers of higher-order helpers.
+FoldFunSum(f) == FoldFunction(LAMBDA a, b : a + b, 0, f)
+IntersectSets(S) ==
+    IF S = {} THEN {}
+    ELSE LET first == CHOOSE x \in S : TRUE
+         IN ReduceSet(\intersect, S \ {first}, first)
+UnionSets(S) == ReduceSet(\cup, S, {})
+ChainSum(S) == OuterHO(+, S, 0)
+CfgOpSum(S) == ReduceSet(PureBinOp, S, 0)
+SeqEffects(init, seq) == ReduceSeq(LAMBDA o, acc : acc + o, seq, init)
+SnapshotIsolation(init, txs) == SatisfyIsolation(init, txs, CT_SI)
+
+Init ==
+    /\ ops \in {[k \in {1, 2} |-> v] : v \in {1, 2}}
+    /\ step \in {0, 1}
+Next ==
+    /\ step < 2
+    /\ ops' = [k \in {1, 2} |-> IF k = 1 THEN ops[2] ELSE ops[1]]
+    /\ step' = step + 1
+Inv ==
+    /\ FoldFunSum(ops) = ops[1] + ops[2]
+    /\ IntersectSets({{ops[1], 3}, {3, ops[1] + 1}}) = {3}
+    /\ UnionSets({{ops[1]}, {ops[2]}}) = Range(ops)
+    /\ ChainSum(Range(ops)) = CfgOpSum(Range(ops))
+    /\ SeqEffects(0, <<ops[1], ops[2]>>) = FoldFunSum(ops)
+    /\ SnapshotIsolation(1, Range(ops))
+"#;
+    let cfg = "CONSTANT PureBinOp <- AddPair\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(body, cfg, false);
+    let (v_ref, g_ref, d_ref, ip_ref) = bfs(body, cfg, true);
+    assert_eq!(v_fast, Outcome::Ok);
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+    assert!(d_fast >= 4, "non-trivial state space expected, got {d_fast}");
+
+    for ho in ["ReduceSet", "MidHO", "OuterHO", "ReduceSeq", "SatisfyIsolation"] {
+        assert!(!ip_fast.is_memo_def(def_id(&ip_fast, ho)), "higher-order def {ho} must not be def_memo");
+    }
+    for pure in ["FoldFunSum", "IntersectSets", "UnionSets", "ChainSum", "CfgOpSum", "SeqEffects", "SnapshotIsolation"] {
+        let df = def_id(&ip_fast, pure);
+        let dr = def_id(&ip_ref, pure);
+        assert!(ip_fast.is_memo_def(df), "first-order pure HO caller {pure} should be def_memo");
+        let (lookups, hits) = ip_fast.memo_stats(df);
+        assert!(hits > 0, "expected memo hits for {pure}, got ({lookups}, {hits})");
+        assert_eq!(ip_ref.memo_stats(dr), (0, 0), "paranoid mode must bypass non-const memo for {pure}");
+    }
+}
+
+#[test]
+fn higher_order_effect_and_capture_exclusions() {
+    // 1. Effectful LAMBDA, effectful named OpArg, transitive 0-ary def_const
+    //    LazyFcn effect, multi-level HO chain, and LET capturing outer op(_)
+    //    must all stay def_memo == false and preserve exact side-effect counts.
+    let eff_body = r#"EXTENDS Integers, Functions, TLC
+VARIABLES x
+
+ApplyHO(op(_), v) == op(v)
+ChainHO(op(_), v) == ApplyHO(op, v)
+LetCaptureHO(op(_), v) ==
+    LET Inner(u) == op(u)
+    IN Inner(v)
+
+Bump(u) == IF TLCSet(1, TLCGet(1) + 1) THEN u ELSE 0
+LazyConst == [i \in Nat |-> IF TLCSet(2, TLCGet(2) + 1) THEN i ELSE 0]
+ReadLazyConst(u) == LazyConst[u]
+
+CallFoldEff(f) == FoldFunction(LAMBDA a, b : IF TLCSet(3, TLCGet(3) + 1) THEN a + b ELSE 0, 0, f)
+CallNamedEff(v) == ChainHO(Bump, v)
+CallLazyConstEff(v) == ApplyHO(ReadLazyConst, v)
+CallLetCapEff(v) == LetCaptureHO(Bump, v)
+CallStateLambda(v) == ApplyHO(LAMBDA u : u + x, v)
+
+Init ==
+    /\ x = 0
+    /\ TLCSet(1, 0) /\ TLCSet(2, 0) /\ TLCSet(3, 0)
+Next ==
+    /\ x < 3
+    /\ CallNamedEff(1) = 1
+    /\ CallLetCapEff(1) = 1
+    /\ CallLazyConstEff(1) = 1
+    /\ CallFoldEff(<<1>>) = 1
+    /\ CallStateLambda(1) = x + 1
+    /\ x' = x + 1
+Inv ==
+    /\ TLCGet(1) = 2 * x
+    /\ TLCGet(2) = x
+    /\ TLCGet(3) = x
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(eff_body, cfg, false);
+    let (v_ref, g_ref, d_ref, _) = bfs(eff_body, cfg, true);
+    assert_eq!(v_fast, Outcome::Ok);
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+
+    for name in
+        ["ApplyHO", "ChainHO", "LetCaptureHO", "CallFoldEff", "CallNamedEff", "CallLazyConstEff", "CallLetCapEff", "CallStateLambda"]
+    {
+        assert!(!ip_fast.is_memo_def(def_id(&ip_fast, name)), "{name} must not be def_memo");
+    }
+    // Every LET definition (including `Inner` capturing `op(_)` inside
+    // `LetCaptureHO`) must have def_memo == false.
+    let inner_ids: Vec<DefId> =
+        ip_fast.prog.defs.iter().enumerate().filter(|(_, d)| &*d.name == "Inner").map(|(i, _)| DefId(i as u32)).collect();
+    assert!(!inner_ids.is_empty(), "expected LET def Inner");
+    for d in inner_ids {
+        assert!(!ip_fast.is_memo_def(d), "LET def Inner capturing op(_) must not be def_memo");
+    }
+
+    // 2. .cfg CONSTANT Op <- EffectfulHelper, CONSTANT RandOp <- RandomElement,
+    //    and .cfg builtin overrides on FoldFunction and Nat inside HO LAMBDA.
+    let cfg_body = r#"EXTENDS Integers, Functions, TLC
+CONSTANT CfgOp(_), RandOp(_)
+VARIABLE x
+
+ApplyHO(op(_), v) == op(v)
+EffHelper(v) == IF TLCSet(1, TLCGet(1) + 1) THEN v ELSE 0
+EffFold(op(_, _), base, fun) == IF TLCSet(2, TLCGet(2) + 1) THEN base ELSE base
+EffNat == IF TLCSet(3, TLCGet(3) + 1) THEN 0..5 ELSE {}
+
+CallCfgEff(v) == ApplyHO(CfgOp, v)
+CallCfgRand(S) == ApplyHO(RandOp, S)
+CallOverriddenFold(f) == FoldFunction(LAMBDA a, b : a + b, 0, f)
+CallOverriddenNat(k) == ApplyHO(LAMBDA u : u \in Nat, k)
+
+Init == x = 0 /\ TLCSet(1, 0) /\ TLCSet(2, 0) /\ TLCSet(3, 0)
+Next ==
+    /\ x < 3
+    /\ CallCfgEff(1) = 1
+    /\ CallCfgRand({1}) = 1
+    /\ CallOverriddenFold(<<1>>) = 0
+    /\ CallOverriddenNat(1)
+    /\ x' = x + 1
+Inv == TLCGet(1) = x /\ TLCGet(2) = x /\ TLCGet(3) = x
+"#;
+    let cfg_ov = "\
+CONSTANT CfgOp <- EffHelper
+CONSTANT RandOp <- RandomElement
+CONSTANT FoldFunction <- EffFold
+CONSTANT Nat <- EffNat
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+    let (v_cfg, g_cfg, d_cfg, ip_cfg) = bfs(cfg_body, cfg_ov, false);
+    let (v_cfg_ref, g_cfg_ref, d_cfg_ref, _) = bfs(cfg_body, cfg_ov, true);
+    assert_eq!(v_cfg, Outcome::Ok);
+    assert_eq!((v_cfg, g_cfg, d_cfg), (v_cfg_ref, g_cfg_ref, d_cfg_ref));
+    for name in ["CallCfgEff", "CallCfgRand", "CallOverriddenFold", "CallOverriddenNat"] {
+        assert!(!ip_cfg.is_memo_def(def_id(&ip_cfg, name)), "{name} must not be def_memo");
+    }
+}
+
+#[test]
+fn higher_order_memo_preserves_by_name_for_effectful_actuals_and_memoizes_safe_actuals() {
+    let _shared = CACHE_MEM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    // 1. Exact TLC regression: `UseIf(x # 0, TLCSet(1, 99))` must not evaluate
+    //    the unused effectful actual; TLC passes with 2 distinct states
+    //    (x = 0 -> x = 1, register 1 untouched at 0). Safe actuals to the same
+    //    operator in the same effectful spec must still memoize and hit.
+    let probe_body = r#"EXTENDS Integers, TLC
+VARIABLE x
+ApplyHO(op(_), v) == op(v)
+UseIf(b, a) == IF b THEN ApplyHO(LAMBDA y : y, a) ELSE TRUE
+Init == x = 0
+Next ==
+    /\ x = 0
+    /\ TLCSet(1, 0)
+    /\ x' = IF UseIf(x # 0, TLCSet(1, 99)) THEN TLCGet(1) + 1 ELSE 2
+Inv == x <= 1
+SafeCall == UseIf(TRUE, x + 1)
+UnusedErr == UseIf(FALSE, 1 \div 0)
+UnusedEff == UseIf(FALSE, TLCSet(1, 99))
+ReadReg == TLCGet(1)
+"#;
+    let probe_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(probe_body, probe_cfg, false);
+    let (v_ref, g_ref, d_ref, ip_ref) = bfs(probe_body, probe_cfg, true);
+    assert_eq!(v_fast, Outcome::Ok, "TLC passes Probe with x = 0 -> x = 1");
+    assert_eq!((g_fast, d_fast), (2, 2));
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+
+    let d_use_if = def_id(&ip_fast, "UseIf");
+    assert!(ip_fast.is_memo_def(d_use_if), "UseIf should remain def_memo for safe actuals");
+    assert!(ip_fast.is_action_level(d_use_if), "UseIf must preserve def_by_name for effectful actuals");
+    assert_eq!(ip_ref.memo_stats(def_id(&ip_ref, "UseIf")), (0, 0));
+
+    // Safe actuals to `UseIf` memoize and hit across states even when
+    // `program_has_effects` is true, while unused erroring actuals defer cleanly.
+    let s0 = vec![Value::Int(0)];
+    let cx = Ctx::state(&s0, 1);
+    assert_eq!(eval_op0(&ip_fast, "SafeCall", &cx).expect("safe 1"), Value::Int(1));
+    assert_eq!(eval_op0(&ip_fast, "SafeCall", &cx).expect("safe 2"), Value::Int(1));
+    assert_eq!(ip_fast.memo_stats(d_use_if), (2, 1));
+    assert_eq!(eval_op0(&ip_fast, "UnusedErr", &cx).expect("unused err"), Value::Bool(true));
+
+    // Probation fallthrough: after >= 1024 misses disable memoization for
+    // `UseIf`, unused effectful actuals must still stay by-name and leave reg 1 at 0.
+    for i in 1..=1030 {
+        let si = vec![Value::Int(i)];
+        assert_eq!(eval_op0(&ip_fast, "SafeCall", &Ctx::state(&si, 1)).expect("miss"), Value::Int(i + 1));
+    }
+    let reg_before = eval_op0(&ip_fast, "ReadReg", &cx).expect("reg before");
+    assert_eq!(eval_op0(&ip_fast, "UnusedEff", &cx).expect("unused eff post-probation"), Value::Bool(true));
+    assert_eq!(eval_op0(&ip_fast, "ReadReg", &cx).expect("reg after"), reg_before);
+
+    // 2. Constant context (ASSUME), repeated-use effectful actual, def_const
+    //    LazyFcn actual, and state-held LazyFcn actual must all preserve
+    //    by-name semantics without spurious writes.
+    let lazy_and_assume_body = r#"EXTENDS Integers, TLC
+VARIABLE x
+ApplyHO(op(_), v) == op(v)
+UseIf(b, a) == IF b THEN ApplyHO(LAMBDA y : y, a) ELSE TRUE
+UseTwice(a) == ApplyHO(LAMBDA y : y, a) /\ ApplyHO(LAMBDA y : y, a)
+C == [i \in Nat |-> TLCSet(1, 99)]
+
+ASSUME TLCSet(1, 0) /\ UseIf(FALSE, TLCSet(1, 99)) /\ TLCGet(1) = 0
+
+Init == x = 0
+Next ==
+    /\ x = 0
+    /\ TLCSet(1, 0)
+    /\ TLCSet(2, 0)
+    /\ UseIf(x # 0, C[1])
+    /\ UseTwice(TLCSet(2, TLCGet(2) + 1))
+    /\ x' = IF TLCGet(1) = 0 /\ TLCGet(2) = 2 THEN 1 ELSE 100
+Inv == x <= 1
+"#;
+    let (v_la, g_la, d_la, ip_la) = bfs(lazy_and_assume_body, probe_cfg, false);
+    let (v_la_ref, g_la_ref, d_la_ref, ip_la_ref) = bfs(lazy_and_assume_body, probe_cfg, true);
+    InterpModel::new(ip_la.clone()).expect("model").check_assumes().expect("ASSUME must preserve by-name");
+    InterpModel::new(ip_la_ref).expect("model").check_assumes().expect("paranoid ASSUME must preserve by-name");
+    assert_eq!(v_la, Outcome::Ok, "def_const LazyFcn, ASSUME, and UseTwice must preserve by-name");
+    assert_eq!((g_la, d_la), (2, 2));
+    assert_eq!((v_la, g_la, d_la), (v_la_ref, g_la_ref, d_la_ref));
+    assert!(ip_la.is_memo_def(def_id(&ip_la, "UseIf")));
+    assert!(ip_la.is_memo_def(def_id(&ip_la, "UseTwice")));
+
+    // State-held LazyFcn wrapping TLCSet(1, 99) passed as an unused actual
+    // must bypass memoization and leave register 1 untouched.
+    let state_lazy_body = r#"EXTENDS Integers, TLC
+VARIABLES x, f
+ApplyHO(op(_), v) == op(v)
+UseIf(b, a) == IF b THEN ApplyHO(LAMBDA y : y, a) ELSE TRUE
+MkEffLazy == [i \in Nat |-> TLCSet(1, 99)]
+ResetReg == TLCSet(1, 0)
+CallStateLazy == UseIf(x # 0, f[1])
+ReadReg == TLCGet(1)
+"#;
+    let (_dir_sl, ip_sl) = load_interp("StateLazyActual", state_lazy_body, "", false);
+    let eff_lazy = eval_op0(&ip_sl, "MkEffLazy", &Ctx::NONE).expect("lazy fcn");
+    assert!(matches!(eff_lazy, Value::LazyFcn(_)));
+    let s_lazy = vec![Value::Int(0), eff_lazy];
+    let cx_sl = Ctx::state(&s_lazy, 1);
+    assert_eq!(eval_op0(&ip_sl, "ResetReg", &cx_sl).expect("reset"), Value::Bool(true));
+    assert_eq!(eval_op0(&ip_sl, "CallStateLazy", &cx_sl).expect("call"), Value::Bool(true));
+    assert_eq!(eval_op0(&ip_sl, "ReadReg", &cx_sl).expect("reg"), Value::Int(0));
+}
+
+#[test]
+fn higher_order_memo_guards_captured_let_and_ho_aliases() {
+    let _shared = CACHE_MEM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    // 1. Exact TLC regression (`Captured.tla`): a LET alias capturing an
+    //    unevaluated effectful actual must bypass memoization at the inner
+    //    `UseIf(b, payload)` call so TLC's verdict (Ok, 2 distinct states,
+    //    x = 0 -> x = 1) is preserved.
+    let captured_body = r#"EXTENDS Integers, TLC
+VARIABLE x
+ApplyHO(op(_), v) == op(v)
+UseIf(b, a) == IF b THEN ApplyHO(LAMBDA y : y, a) ELSE TRUE
+Guard(b, a) == LET payload == a IN UseIf(b, payload)
+Init == x = 0
+Next ==
+    /\ x = 0
+    /\ TLCSet(1, 0)
+    /\ x' = IF Guard(x # 0, TLCSet(1, 99)) THEN TLCGet(1) + 1 ELSE 2
+Inv == x <= 1
+SafeGuard == Guard(TRUE, x + 1)
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(captured_body, cfg, false);
+    let (v_ref, g_ref, d_ref, ip_ref) = bfs(captured_body, cfg, true);
+    assert_eq!(v_fast, Outcome::Ok, "TLC passes Captured with x = 0 -> x = 1");
+    assert_eq!((g_fast, d_fast), (2, 2));
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+    let d_guard = def_id(&ip_fast, "Guard");
+    assert!(ip_fast.is_memo_def(d_guard));
+    assert!(ip_fast.is_memo_def(def_id(&ip_fast, "UseIf")));
+    assert_eq!(ip_ref.memo_stats(def_id(&ip_ref, "Guard")), (0, 0));
+
+    // Safe actuals through `Guard` still memoize and hit across states.
+    let s0 = vec![Value::Int(0)];
+    let cx = Ctx::state(&s0, 1);
+    assert_eq!(eval_op0(&ip_fast, "SafeGuard", &cx).expect("safe 1"), Value::Int(1));
+    assert_eq!(eval_op0(&ip_fast, "SafeGuard", &cx).expect("safe 2"), Value::Int(1));
+    assert_eq!(ip_fast.memo_stats(d_guard), (2, 1));
+
+    // 2. Nested/parameterized LET aliases, LET OpArg passed to a HO helper,
+    //    outer HO parameter captured by a LET, and ASSUME constant context.
+    let nested_let_body = r#"EXTENDS Integers, TLC
+VARIABLE x
+ApplyHO(op(_), v) == op(v)
+UseIf(b, a) == IF b THEN ApplyHO(LAMBDA y : y, a) ELSE TRUE
+GuardNested(b, a) ==
+    LET p1 == a
+        F(u) == IF u = 1 THEN p1 ELSE 0
+        p2 == ApplyHO(F, 1)
+    IN UseIf(b, p2)
+GuardHO(op(_), b) ==
+    LET payload == op(1)
+    IN UseIf(b, payload)
+
+ASSUME TLCSet(1, 0) /\ GuardNested(FALSE, TLCSet(1, 99)) /\ TLCGet(1) = 0
+
+Init == x = 0
+Next ==
+    /\ x = 0
+    /\ TLCSet(1, 0)
+    /\ GuardNested(x # 0, TLCSet(1, 99))
+    /\ GuardHO(LAMBDA u : TLCSet(1, 99), x # 0)
+    /\ x' = TLCGet(1) + 1
+Inv == x <= 1
+"#;
+    let (v_nl, g_nl, d_nl, ip_nl) = bfs(nested_let_body, cfg, false);
+    let (v_nl_ref, g_nl_ref, d_nl_ref, ip_nl_ref) = bfs(nested_let_body, cfg, true);
+    InterpModel::new(ip_nl).expect("model").check_assumes().expect("ASSUME must preserve by-name through LET");
+    InterpModel::new(ip_nl_ref).expect("model").check_assumes().expect("paranoid ASSUME must pass");
+    assert_eq!(v_nl, Outcome::Ok);
+    assert_eq!((g_nl, d_nl), (2, 2));
+    assert_eq!((v_nl, g_nl, d_nl), (v_nl_ref, g_nl_ref, d_nl_ref));
+}
+
+#[test]
+fn higher_order_memo_preserves_by_name_for_guarded_recursive_actuals() {
+    let _shared = CACHE_MEM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    // 1. Exact TLC regression (`Guarded.tla`): in an effect-free spec,
+    //    `Count(n) == When(n > 0, Count(n - 1))` must not force `Count(-1)`
+    //    when building a memo key for `When`. TLC and TLX_PARANOID=1 pass with
+    //    2 generated states and 1 distinct state, while non-recursive calls to
+    //    `Count` and `When` still memoize and hit.
+    let guarded_body = r#"EXTENDS Integers
+VARIABLE x
+Apply(op(_), v) == op(v)
+When(b, v) == IF b THEN Apply(LAMBDA y : y + 1, v) ELSE 0
+RECURSIVE Count(_)
+Count(n) == When(n > 0, Count(n - 1))
+ASSUME Count(2) = 2
+Init == x = 2
+Next == x' = x
+Inv == Count(x) = x
+SafeWhen == When(TRUE, x)
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(guarded_body, cfg, false);
+    let (v_ref, g_ref, d_ref, ip_ref) = bfs(guarded_body, cfg, true);
+    InterpModel::new(ip_fast.clone()).expect("model").check_assumes().expect("ASSUME Count(2) = 2");
+    InterpModel::new(ip_ref).expect("model").check_assumes().expect("paranoid ASSUME Count(2) = 2");
+    assert_eq!(v_fast, Outcome::Ok, "TLC passes Guarded with Count(2) = 2");
+    assert_eq!((g_fast, d_fast), (2, 1));
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+
+    let d_count = def_id(&ip_fast, "Count");
+    let d_when = def_id(&ip_fast, "When");
+    assert!(ip_fast.is_memo_def(d_count));
+    assert!(ip_fast.is_memo_def(d_when));
+    let s0 = vec![Value::Int(2)];
+    let cx = Ctx::state(&s0, 1);
+    assert_eq!(eval_op0(&ip_fast, "SafeWhen", &cx).expect("safe when 1"), Value::Int(3));
+    assert_eq!(eval_op0(&ip_fast, "SafeWhen", &cx).expect("safe when 2"), Value::Int(3));
+    assert_eq!(ip_fast.memo_stats(d_when), (2, 1));
+
+    // 2. Guarded recursion routed through a LET alias and a recursive function
+    //    must likewise bypass eager memo-key evaluation at the false branch.
+    let let_rec_body = r#"EXTENDS Integers
+VARIABLE x
+Apply(op(_), v) == op(v)
+When(b, v) == IF b THEN Apply(LAMBDA y : y + 1, v) ELSE 0
+Guard(b, a) == LET payload == a IN When(b, payload)
+RECURSIVE CountLet(_)
+CountLet(n) == Guard(n > 0, CountLet(n - 1))
+RecFn[n \in Int] == IF n <= 0 THEN 0 ELSE RecFn[n - 1] + 1
+Init == x = 2
+Next == x' = x
+Inv == CountLet(x) = x /\ When(FALSE, RecFn[-1]) = 0
+"#;
+    let (v_lr, g_lr, d_lr, _) = bfs(let_rec_body, cfg, false);
+    let (v_lr_ref, g_lr_ref, d_lr_ref, _) = bfs(let_rec_body, cfg, true);
+    assert_eq!(v_lr, Outcome::Ok);
+    assert_eq!((g_lr, d_lr), (2, 1));
+    assert_eq!((v_lr, g_lr, d_lr), (v_lr_ref, g_lr_ref, d_lr_ref));
+}
+
+#[test]
+fn higher_order_memo_skips_expensive_unused_actuals_and_keeps_range_memoized() {
+    let _shared = CACHE_MEM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    // 1. Exact TLC regression (`Quorum.tla`): `HasQuorum(votes)` searches
+    //    `SUBSET (1..30)` (2^30 subsets) behind a false guard. Memo key
+    //    construction must stay by-name so `HasQuorum` is evaluated 0 times
+    //    and TLC's verdict (Ok, 2 generated, 1 distinct) completes immediately,
+    //    while cheap actuals to `CheckIf` still memoize and hit.
+    let quorum_body = r#"EXTENDS Naturals, FiniteSets
+VARIABLE votes
+Apply(op(_), v) == op(v)
+CheckIf(ready, test) == IF ready THEN Apply(LAMBDA b : b, test) ELSE TRUE
+HasQuorum(v) == \E q \in SUBSET (1..30) : Cardinality(q) > 15 /\ q \subseteq v
+Guard(ready, test) == LET p == test IN CheckIf(ready, p)
+Init == votes = {1}
+Next == UNCHANGED votes
+Inv ==
+    /\ CheckIf(Cardinality(votes) > 15, HasQuorum(votes))
+    /\ Guard(Cardinality(votes) > 15, HasQuorum(votes))
+    /\ CheckIf(FALSE, {q \in SUBSET (1..30) : Cardinality(q) > 15} # {})
+    /\ CheckIf(FALSE, (CHOOSE x \in 1..1000000 : x = 999999) = 0)
+SafeCheck == CheckIf(Cardinality(votes) > 15, votes = {})
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (v_fast, g_fast, d_fast, ip_fast) = bfs(quorum_body, cfg, false);
+    let (v_ref, g_ref, d_ref, ip_ref) = bfs(quorum_body, cfg, true);
+    assert_eq!(v_fast, Outcome::Ok, "TLC passes Quorum without enumerating SUBSET (1..30)");
+    assert_eq!((g_fast, d_fast), (2, 1));
+    assert_eq!((v_fast, g_fast, d_fast), (v_ref, g_ref, d_ref));
+
+    let d_check_if = def_id(&ip_fast, "CheckIf");
+    let d_has_quorum = def_id(&ip_fast, "HasQuorum");
+    assert!(ip_fast.is_memo_def(d_check_if));
+    assert!(ip_fast.is_memo_def(d_has_quorum));
+    // `HasQuorum` is itself `def_memo`: any eager evaluation would record a
+    // lookup, so `(0, 0)` proves the skipped helper ran zero times.
+    assert_eq!(ip_fast.memo_stats(d_has_quorum), (0, 0), "skipped HasQuorum helper must never be evaluated");
+    assert_eq!(ip_ref.memo_stats(def_id(&ip_ref, "HasQuorum")), (0, 0));
+
+    // Safe cheap actuals to `CheckIf` still memoize and hit across calls.
+    let s0 = vec![Value::set_from(vec![Value::Int(1)]).expect("votes")];
+    let cx = Ctx::state(&s0, 1);
+    assert_eq!(eval_op0(&ip_fast, "SafeCheck", &cx).expect("safe 1"), Value::Bool(true));
+    assert_eq!(eval_op0(&ip_fast, "SafeCheck", &cx).expect("safe 2"), Value::Bool(true));
+    assert_eq!(ip_fast.memo_stats(d_check_if), (2, 1));
+
+    // 2. Exact TLC regression (`Remaining20.tla`): a cached 0-ary `def_const`
+    //    holding a symbolic `LazySet::Subset` (direct, nested in a tuple/record,
+    //    forwarded via a value parameter, or stored in a state variable) or a
+    //    large interval must not pass the cheap-actual shortcut and force set
+    //    enumeration behind a false guard.
+    let remaining_body = r#"EXTENDS Naturals, FiniteSets
+VARIABLES ruledOut, box
+Candidates == SUBSET (1..20)
+NestedTuple == <<SUBSET (1..20)>>
+NestedRec == [c |-> SUBSET (1..20)]
+BigInterval == 1..1000000
+Apply(op(_), v) == op(v)
+CheckIf(ready, test) == IF ready THEN Apply(LAMBDA b : b, test) ELSE TRUE
+Forward(s) == CheckIf(ruledOut # {}, Cardinality(s \ ruledOut) > 0)
+Init == ruledOut = {} /\ box = <<SUBSET (1..20)>>
+Next == UNCHANGED <<ruledOut, box>>
+Inv ==
+    /\ CheckIf(ruledOut # {}, Cardinality(Candidates \ ruledOut) > 0)
+    /\ CheckIf(ruledOut # {}, Cardinality(NestedTuple[1] \ ruledOut) > 0)
+    /\ CheckIf(ruledOut # {}, Cardinality(NestedRec.c \ ruledOut) > 0)
+    /\ Forward(Candidates)
+    /\ CheckIf(ruledOut # {}, Cardinality(box[1] \ ruledOut) > 0)
+    /\ CheckIf(ruledOut # {}, Cardinality(BigInterval \ ruledOut) > 0)
+    /\ CheckIf(ruledOut # {}, Cardinality((1..1000000) \ ruledOut) > 0)
+"#;
+    let (v_rem, g_rem, d_rem, ip_rem) = bfs(remaining_body, cfg, false);
+    let (v_rem_ref, g_rem_ref, d_rem_ref, _) = bfs(remaining_body, cfg, true);
+    assert_eq!(v_rem, Outcome::Ok, "TLC passes Remaining20 without enumerating Candidates \\ ruledOut");
+    assert_eq!((g_rem, d_rem), (2, 1));
+    assert_eq!((v_rem, g_rem, d_rem), (v_rem_ref, g_rem_ref, d_rem_ref));
+    // Every `CheckIf` call in `Inv` passes a lazy/oversized set and must bypass
+    // memo key construction (`(0, 0)` lookups/hits), proving none of the 2^20
+    // powersets or 10^6 intervals were forced.
+    assert_eq!(
+        ip_rem.memo_stats(def_id(&ip_rem, "CheckIf")),
+        (0, 0),
+        "cached LazySet / large-interval actuals must bypass memo key construction"
+    );
+
+    // 3. Exact TLC regression (`StateAlias.tla`): a module-level state alias
+    //    (`Candidates == pool.available`), chained alias, or parameterized
+    //    state helper reading a large interval in `pool` must check the live
+    //    state variable against `is_cheap_value` and bypass memo key
+    //    construction on false guards just like inline `pool.available`.
+    let state_alias_body = r#"EXTENDS Naturals, FiniteSets
+VARIABLES pool, ruledOut
+Candidates == pool.available
+Alias2 == Candidates
+StateDiff(r) == Alias2 \ r
+Apply(op(_), v) == op(v)
+CheckIf(ready, test) == IF ready THEN Apply(LAMBDA b : b, test) ELSE TRUE
+Init == ruledOut = {2} /\ pool = [available |-> 1..1000000]
+Next == /\ Cardinality(ruledOut) < 4
+        /\ ruledOut' = ruledOut \cup {Cardinality(ruledOut) + 2}
+        /\ UNCHANGED pool
+Inv ==
+    /\ CheckIf(Cardinality(ruledOut) >= 4, Cardinality(Candidates \ ruledOut) > 0)
+    /\ CheckIf(Cardinality(ruledOut) >= 4, Cardinality(Alias2 \ ruledOut) > 0)
+    /\ CheckIf(Cardinality(ruledOut) >= 4, Cardinality(StateDiff(ruledOut)) > 0)
+"#;
+    let (v_sa, g_sa, d_sa, ip_sa) = bfs(state_alias_body, cfg, false);
+    let (v_sa_ref, g_sa_ref, d_sa_ref, _) = bfs(state_alias_body, cfg, true);
+    assert_eq!(v_sa, Outcome::Ok, "TLC passes StateAlias without eager interval materialization");
+    assert_eq!((g_sa, d_sa), (4, 4));
+    assert_eq!((v_sa, g_sa, d_sa), (v_sa_ref, g_sa_ref, d_sa_ref));
+    assert_eq!(
+        ip_sa.memo_stats(def_id(&ip_sa, "CheckIf")),
+        (0, 0),
+        "module-level state aliases to oversized intervals must bypass memo key construction"
+    );
+
+    // 4. Verify a 0-ary `def_const` (`InitialState == [k \in {1, 2} |-> 0]`),
+    //    `Range(ops)`, a small state alias (`SmallOps == ops`), and a top-level
+    //    `1..n` interval all still memoize and hit across states.
+    let snap_body = r#"EXTENDS Integers, Functions
+VARIABLES ops, step
+InitialState == [k \in {1, 2} |-> 0]
+SmallOps == ops
+Satisfy(init, txs, pred(_, _)) == \A tx \in txs : pred(init, tx)
+CT(init, tx) == init[1] <= tx
+SnapshotIsolation(init, txs) == Satisfy(init, txs, CT)
+SumInterval(S) == Satisfy(InitialState, S, CT)
+Init == ops \in {[k \in {1, 2} |-> v] : v \in {1, 2}} /\ step \in {0, 1}
+Next == step < 2 /\ ops' = ops /\ step' = step + 1
+Inv == SnapshotIsolation(InitialState, Range(SmallOps)) /\ SumInterval(1..ops[1])
+"#;
+    let (v_s, g_s, d_s, ip_s) = bfs(snap_body, cfg, false);
+    let (v_sr, g_sr, d_sr, _) = bfs(snap_body, cfg, true);
+    assert_eq!(v_s, Outcome::Ok);
+    assert_eq!((v_s, g_s, d_s), (v_sr, g_sr, d_sr));
+    let (lookups, hits) = ip_s.memo_stats(def_id(&ip_s, "SnapshotIsolation"));
+    assert!(hits > 0, "SnapshotIsolation(InitialState, Range(ops)) must hit memo, got ({lookups}, {hits})");
+    let (iv_lookups, iv_hits) = ip_s.memo_stats(def_id(&ip_s, "SumInterval"));
+    assert!(iv_hits > 0, "top-level interval actual SumInterval(1..ops[1]) must hit memo, got ({iv_lookups}, {iv_hits})");
+}
