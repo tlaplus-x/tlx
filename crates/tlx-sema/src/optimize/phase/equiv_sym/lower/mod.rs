@@ -3,6 +3,7 @@
 //! lowering live in [`expr`].
 
 mod expr;
+mod init;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use tlx_front::cfg::CfgValue;
 
 use super::const_eval::{self, ConstOracle, ConstVal};
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
-use crate::optimize::phase::sym_totality::{CheckEnv, MvType, Shape, TotalityChecker};
+use crate::optimize::phase::sym_totality::{CheckEnv, InitEvalPlan, MvType, Shape, TotalityChecker};
 use crate::optimize::phase::SymGroupKind;
 use crate::{builtins::Builtin as B, hir::*, Program};
 
@@ -63,6 +64,7 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     lowered_const_ids: BTreeMap<ConstVal, usize>,
     recheck_choose_key_free: bool,
     active_rec: Option<DefId>,
+    init_eval_plan: Option<InitEvalPlan>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -155,11 +157,17 @@ impl<'a> LowerCtx<'a> {
             lowered_const_ids: BTreeMap::new(),
             recheck_choose_key_free: false,
             active_rec: None,
+            init_eval_plan: None,
         }
     }
 
     pub(in crate::optimize::phase) fn enable_choose_key_free_recheck(&mut self) {
         self.recheck_choose_key_free = true;
+    }
+
+    pub(in crate::optimize::phase) fn enable_partial_mode(&mut self, init_plan: InitEvalPlan) {
+        self.check_env.set_partial_key_free(true);
+        self.init_eval_plan = Some(init_plan);
     }
 
     pub(super) fn state_var_term(&self, idx: usize) -> String {
@@ -640,7 +648,9 @@ impl<'a> LowerCtx<'a> {
                 let saved = self.check_env.clone();
                 let mut acc = self.lower_form_rec(&es[0], allow_prime, in_prime, in_action_pos);
                 if acc.is_some() {
-                    self.totality.apply_negative_fact(&es[0], in_prime, &mut self.check_env);
+                    if !in_action_pos {
+                        self.totality.apply_negative_fact(&es[0], in_prime, &mut self.check_env);
+                    }
                     for item in &es[1..] {
                         match self.lower_form_rec(item, allow_prime, in_prime, in_action_pos) {
                             Some(rhs) => {
@@ -648,7 +658,9 @@ impl<'a> LowerCtx<'a> {
                                 if acc.is_none() {
                                     break;
                                 }
-                                self.totality.apply_negative_fact(item, in_prime, &mut self.check_env);
+                                if !in_action_pos {
+                                    self.totality.apply_negative_fact(item, in_prime, &mut self.check_env);
+                                }
                             }
                             None => {
                                 acc = None;
@@ -994,13 +1006,66 @@ impl<'a> LowerCtx<'a> {
                 return None;
             }
             self.in_verified_quant = true;
-            let res = self.lower_quant_inner(kind, bounds, body, allow_prime, in_prime, body_action_pos);
+            let res = self.lower_quant_with_eager_bounds(kind, bounds, body, allow_prime, in_prime, body_action_pos, None);
             self.in_verified_quant = false;
             return res;
         }
-        self.lower_quant_inner(kind, bounds, body, allow_prime, in_prime, body_action_pos)
+        self.lower_quant_with_eager_bounds(kind, bounds, body, allow_prime, in_prime, body_action_pos, None)
     }
 
+    /// Lower a quantifier preserving `tlx-eval`'s eager left-to-right domain evaluation
+    /// across simultaneous bounds in the same quantifier (`bounds.len() >= 2`) under
+    /// partial mode, while leaving explicitly nested single-bound quantifiers lazy.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_quant_with_eager_bounds(
+        &mut self,
+        kind: QuantKind,
+        bounds: &[Bound],
+        body: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        in_action_pos: bool,
+        init_plan: Option<&InitEvalPlan>,
+    ) -> Option<String> {
+        if self.check_env.is_partial_key_free() && bounds.len() >= 2 {
+            let mut hoisted_exprs = Vec::with_capacity(bounds.len());
+            let mut hoisted_slots = Vec::with_capacity(bounds.len());
+            let mut all_expr = true;
+            for b in bounds {
+                if let Some(e) = self.lower_expr_rec(&b.set, allow_prime, in_prime) {
+                    hoisted_exprs.push(e);
+                    self.locals.push(Slot::Temp);
+                    hoisted_slots.push(self.locals.len() - 1);
+                } else {
+                    all_expr = false;
+                    break;
+                }
+            }
+            if all_expr {
+                let inner =
+                    self.lower_quant_inner(kind, bounds, body, allow_prime, in_prime, in_action_pos, Some(&hoisted_slots), init_plan);
+                for _ in 0..hoisted_slots.len() {
+                    self.locals.pop();
+                }
+                let mut acc = inner?;
+                for e in hoisted_exprs.into_iter().rev() {
+                    acc = self.charge(format!("(Form.letBind {e} {acc})"))?;
+                }
+                return Some(acc);
+            }
+            for _ in 0..hoisted_slots.len() {
+                self.locals.pop();
+            }
+            // Non-materializable later domains (e.g. `SetPred`-only infinite sets) cannot be
+            // hoisted into `Form.letBind`; fail closed unless all later domains are strictly total.
+            if !self.totality.check_quant_domains_strict(&bounds[1..], allow_prime, in_prime, &self.check_env) {
+                return None;
+            }
+        }
+        self.lower_quant_inner(kind, bounds, body, allow_prime, in_prime, in_action_pos, None, init_plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_quant_inner(
         &mut self,
         kind: QuantKind,
@@ -1009,12 +1074,19 @@ impl<'a> LowerCtx<'a> {
         allow_prime: bool,
         in_prime: bool,
         in_action_pos: bool,
+        hoisted_slots: Option<&[usize]>,
+        init_plan: Option<&InitEvalPlan>,
     ) -> Option<String> {
         if bounds.is_empty() {
-            return self.lower_form_rec(body, allow_prime, in_prime, in_action_pos);
+            return match init_plan {
+                Some(plan) => self.lower_init_form_rec(body, plan),
+                None => self.lower_form_rec(body, allow_prime, in_prime, in_action_pos),
+            };
         }
         let b = &bounds[0];
         let rest = &bounds[1..];
+        let rest_hoisted = hoisted_slots.map(|hs| &hs[1..]);
+        let hoisted_slot = hoisted_slots.map(|hs| hs[0]);
         let ctor = match kind {
             QuantKind::Forall => "Form.all",
             QuantKind::Exists => "Form.some",
@@ -1023,11 +1095,19 @@ impl<'a> LowerCtx<'a> {
             BoundVars::Many(ids) => {
                 let ak = self.elem_atom_kind(&b.set);
                 let (elem_shape, dom_origin) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
+                let saved_partial = self.check_env.is_partial_key_free();
                 let mut doms = Vec::with_capacity(ids.len());
                 let mut bound_ids = Vec::with_capacity(ids.len());
                 let mut ok = true;
                 for &id in ids {
-                    match self.lower_set_pred_rec(&b.set, allow_prime, in_prime) {
+                    let dom_opt = match hoisted_slot {
+                        Some(slot) => {
+                            let depth = self.locals.len() - 1 - slot;
+                            self.charge(format!("(SetPred.expr (Expr.localVar {depth}))"))
+                        }
+                        None => self.lower_set_pred_rec(&b.set, allow_prime, in_prime),
+                    };
+                    match dom_opt {
                         Some(dom) => {
                             doms.push(dom);
                             self.locals.push(Slot::Local(id, ak));
@@ -1040,7 +1120,15 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
-                let inner = if ok { self.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos) } else { None };
+                if !in_action_pos && !self.totality.is_shape_key_free(&elem_shape) {
+                    self.check_env.set_partial_key_free(false);
+                }
+                let inner = if ok {
+                    self.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos, rest_hoisted, init_plan)
+                } else {
+                    None
+                };
+                self.check_env.set_partial_key_free(saved_partial);
                 for id in bound_ids.into_iter().rev() {
                     self.locals.pop();
                     self.check_env.unbind_local(id);
@@ -1053,12 +1141,23 @@ impl<'a> LowerCtx<'a> {
             }
             BoundVars::Tuple(ids) => {
                 let elem_shapes = self.totality.prove_tuple_set_arity(&b.set, ids.len(), in_prime, &self.check_env)?;
-                let dom = self.lower_set_pred_rec(&b.set, allow_prime, in_prime)?;
+                let dom = match hoisted_slot {
+                    Some(slot) => {
+                        let depth = self.locals.len() - 1 - slot;
+                        self.charge(format!("(SetPred.expr (Expr.localVar {depth}))"))?
+                    }
+                    None => self.lower_set_pred_rec(&b.set, allow_prime, in_prime)?,
+                };
+                let saved_partial = self.check_env.is_partial_key_free();
+                if !in_action_pos && !elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s)) {
+                    self.check_env.set_partial_key_free(false);
+                }
                 self.locals.push(Slot::Temp);
                 let inner = self.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| {
-                    ctx.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos)
+                    ctx.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos, rest_hoisted, init_plan)
                 });
                 self.locals.pop();
+                self.check_env.set_partial_key_free(saved_partial);
                 let inner = inner?;
                 self.charge(format!("({ctor} {dom} {inner})"))
             }

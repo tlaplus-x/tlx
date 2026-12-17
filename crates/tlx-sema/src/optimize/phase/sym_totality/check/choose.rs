@@ -87,11 +87,13 @@ impl<'a> TotalityChecker<'a> {
         if !self.check_form(body, allow_prime, in_prime, &local_env, steps) {
             return None;
         }
-        if !self.is_set_provably_nonempty(s, in_prime, env, steps) {
-            return None;
-        }
-        if !self.choose_witness_exists(vars, s, body, allow_prime, in_prime, env, &local_env, steps) {
-            return None;
+        if !env.partial_key_free {
+            if !self.is_set_provably_nonempty(s, in_prime, env, steps) {
+                return None;
+            }
+            if !self.choose_witness_exists(vars, s, body, allow_prime, in_prime, env, &local_env, steps) {
+                return None;
+            }
         }
         Some(elem)
     }
@@ -408,7 +410,55 @@ impl<'a> TotalityChecker<'a> {
             body_env.bind_local(x_var, x_union, None);
             return Some((fuel, ret, body_env));
         }
-        self.compute_iter_rec_acyclic_map(init, &init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
+        if let Some(res) = self.compute_iter_rec_acyclic_map(init, &init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
+        {
+            return Some(res);
+        }
+        if env.partial_key_free {
+            return self.compute_iter_rec_partial(&init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_iter_rec_partial(
+        &self,
+        init_shape: &Shape,
+        x_var: LocalId,
+        cond: &Expr,
+        step: &Expr,
+        base: &Expr,
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let mut x_union = init_shape.clone();
+        for round in 0..8 {
+            if shape_contains_top(&x_union) {
+                return None;
+            }
+            let mut iter_env = env.clone();
+            iter_env.bind_local(x_var, x_union.clone(), None);
+            if !self.check_form(cond, allow_prime, in_prime, &iter_env, steps) {
+                return None;
+            }
+            let mut t_env = iter_env.clone();
+            self.apply_positive_fact(cond, in_prime, &mut t_env);
+            let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
+            if shape_leq(&step_sh, &x_union) {
+                let mut f_env = iter_env.clone();
+                self.apply_negative_fact(cond, in_prime, &mut f_env);
+                let base_sh = if f_env.unreachable { Shape::Bottom } else { self.check_expr(base, allow_prime, in_prime, &f_env, steps)? };
+                if shape_contains_top(&x_union) || shape_contains_top(&base_sh) {
+                    return None;
+                }
+                return Some((0, base_sh, iter_env));
+            }
+            let joined = cap_shape(join_shape(&x_union, &step_sh));
+            x_union = if round >= 4 { cap_shape(widen_diff(&x_union, &joined)) } else { joined };
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -558,7 +608,63 @@ impl<'a> TotalityChecker<'a> {
             body_env.bind_local(x_var, x_union, None);
             return Some((fuel, ret, body_env));
         }
-        self.compute_let_rec_acyclic_map(id, init, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps)
+        if let Some(res) =
+            self.compute_let_rec_acyclic_map(id, init, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps)
+        {
+            return Some(res);
+        }
+        if env.partial_key_free {
+            return self.compute_let_rec_partial(id, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_let_rec_partial(
+        &self,
+        id: DefId,
+        init_shape: &Shape,
+        x_var: LocalId,
+        body: &Expr,
+        rec_args: &[Expr],
+        allow_prime: bool,
+        in_prime: bool,
+        env: &CheckEnv,
+        steps: &mut usize,
+    ) -> Option<(u32, Shape, CheckEnv)> {
+        let mut x_union = init_shape.clone();
+        let mut ret_union = Shape::Bottom;
+        for round in 0..8 {
+            if shape_contains_top(&x_union) || shape_contains_top(&ret_union) {
+                return None;
+            }
+            let mut body_env = env.clone();
+            body_env.bind_local(x_var, x_union.clone(), None);
+            body_env.active_rec = Some((id, RecArgGuard::Shape(x_union.clone()), ret_union.clone()));
+            let mut next_x = x_union.clone();
+            for ra in rec_args {
+                let s = self.infer_expr(ra, in_prime, &self.var_shapes, &body_env, steps);
+                next_x = cap_shape(join_shape(&next_x, &s));
+            }
+            if round >= 4 && next_x != x_union {
+                next_x = cap_shape(widen_diff(&x_union, &next_x));
+            }
+            if next_x != x_union {
+                x_union = next_x;
+                continue;
+            }
+            let out = self.check_expr(body, allow_prime, in_prime, &body_env, steps)?;
+            let next_ret = cap_shape(join_shape(&ret_union, &out));
+            if shape_leq(&out, &ret_union) && next_ret == ret_union {
+                if shape_contains_top(&x_union) || shape_contains_top(&ret_union) {
+                    return None;
+                }
+                body_env.active_rec = None;
+                return Some((0, ret_union, body_env));
+            }
+            ret_union = if round >= 4 { cap_shape(widen_diff(&ret_union, &next_ret)) } else { next_ret };
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]

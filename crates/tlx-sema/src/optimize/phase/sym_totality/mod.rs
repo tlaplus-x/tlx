@@ -32,6 +32,30 @@ pub(crate) use env::CheckEnv;
 use shape::*;
 pub(in crate::optimize::phase) use shape::{disjoint_shapes, join_shape as join_shape_pub};
 
+/// Per-occurrence `Init` evaluation mode recorded once by [`TotalityChecker`] and
+/// consumed by partial `Init` lowering so checking and certificate emission cannot
+/// diverge on enumerative action evaluation vs. short-circuiting predicate evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InitEvalPlan {
+    /// All state variables are definitely assigned (`unassigned == 0`): runtime
+    /// `tlx-eval` evaluates this subtree via short-circuiting predicate `self.test`.
+    Predicate,
+    /// Leaf enumerative formula (assignment, `Bool`, or non-branching guard) while
+    /// at least one state variable may still be unassigned.
+    ActionLeaf,
+    And(Vec<InitEvalPlan>),
+    Or(Vec<InitEvalPlan>),
+    Exists(Box<InitEvalPlan>),
+    If {
+        then: Box<InitEvalPlan>,
+        els: Box<InitEvalPlan>,
+    },
+    Case {
+        arms: Vec<InitEvalPlan>,
+        other: Box<InitEvalPlan>,
+    },
+}
+
 const MAX_STEPS: usize = 80_000;
 const MAX_I32_U32: u32 = i32::MAX as u32;
 const MAX_UNION_MEMBERS: usize = 8;
@@ -415,6 +439,8 @@ pub(crate) struct TotalityChecker<'a> {
     const_oracle: Option<&'a dyn super::ConstOracle>,
     /// Inductive `(var, bool_field) -> (when_false, when_true)` record correlations from `Init`+`Next`.
     bool_tags: infer::BoolTagMap,
+    /// Inductive `(phase_var, lit) -> [(var, shape)]` correlations from `Init`+`Next`.
+    phase_var_shapes: infer::PhaseShapeMap,
     /// Inductive `(phase_var, lit) -> [(counter_var, lo, hi)]` correlations from `Init`+`Next`.
     phase_int_bounds: progress::PhaseIntMap,
     /// Inductive write-once DAG acyclicity facts for finite-domain map variables.
@@ -839,6 +865,7 @@ impl<'a> TotalityChecker<'a> {
             subgroup_generators,
             const_oracle,
             bool_tags: BTreeMap::new(),
+            phase_var_shapes: BTreeMap::new(),
             phase_int_bounds: BTreeMap::new(),
             acyclic_maps: Vec::new(),
         };
@@ -1039,6 +1066,37 @@ impl<'a> TotalityChecker<'a> {
     /// Check complete observations, constraints, action predicates, value-position expressions
     /// in `Init`/`Next`, and runtime orbit-canonicalizer comparability of all retained state variables.
     pub(crate) fn check_all_with_spec(&self, init_norm: &Expr, next_norm: &Expr, spec: super::CheckSpec<'_>, omitted: &[VarId]) -> bool {
+        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, false, None)
+    }
+
+    /// Error-equivariant partial variant of [`Self::check_all_with_spec`] targeting
+    /// `EquivRule.PartialModel`: keeps state-variable comparability, set-cardinality
+    /// safety, exhaustive `CASE` without `OTHER`, key-free `CHOOSE` domains, and
+    /// strict totality inside moved-key quantifiers/comprehensions, while permitting
+    /// error-equivariant partial operations and unbounded recursion on key-free control paths.
+    ///
+    /// Returns the recorded [`InitEvalPlan`] for `init_norm` on success so lowering
+    /// consumes the exact enumerative-vs-predicate decisions validated here.
+    pub(crate) fn check_all_error_equiv_with_spec(
+        &self,
+        init_norm: &Expr,
+        next_norm: &Expr,
+        spec: super::CheckSpec<'_>,
+        omitted: &[VarId],
+    ) -> Option<InitEvalPlan> {
+        let mut init_plan = InitEvalPlan::ActionLeaf;
+        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, true, Some(&mut init_plan)).then_some(init_plan)
+    }
+
+    fn check_all_with_spec_mode(
+        &self,
+        init_norm: &Expr,
+        next_norm: &Expr,
+        spec: super::CheckSpec<'_>,
+        omitted: &[VarId],
+        partial_key_free: bool,
+        init_plan: Option<&mut InitEvalPlan>,
+    ) -> bool {
         // Runtime orbit canonicalization compares `state` with `π(state)` across all
         // retained state variables; every retained variable must therefore be self-comparable
         // and have safe <= i32::MAX set cardinality bounds.
@@ -1051,7 +1109,7 @@ impl<'a> TotalityChecker<'a> {
                 return false;
             }
         }
-        let obs_env = CheckEnv::default();
+        let obs_env = if partial_key_free { CheckEnv::partial_default() } else { CheckEnv::default() };
         for obs in spec.all_state_preds() {
             if !self.check_form_total(obs, false, false, &obs_env) {
                 return false;
@@ -1064,16 +1122,17 @@ impl<'a> TotalityChecker<'a> {
         }
         let mut steps = MAX_STEPS;
         let num_vars = self.program.vars.len();
-        let mut init_env = CheckEnv::with_var_tracking(false);
+        let mut init_env = CheckEnv::with_var_tracking_partial(false, partial_key_free);
         let mut init_bound = BTreeSet::new();
-        if !self.check_action_formula(init_norm, false, &mut init_env, &mut init_bound, &mut steps)
+        if !self.check_action_formula(init_norm, false, &mut init_env, &mut init_bound, init_plan, &mut steps)
             || !init_env.has_bound_all_vars(num_vars)
         {
             return false;
         }
-        let mut next_env = CheckEnv::with_var_tracking(true);
+        let mut next_env = CheckEnv::with_var_tracking_partial(true, partial_key_free);
         let mut next_bound = BTreeSet::new();
-        self.check_action_formula(next_norm, true, &mut next_env, &mut next_bound, &mut steps) && next_env.has_bound_all_vars(num_vars)
+        self.check_action_formula(next_norm, true, &mut next_env, &mut next_bound, None, &mut steps)
+            && next_env.has_bound_all_vars(num_vars)
     }
 
     pub(crate) fn check_form_total(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv) -> bool {
@@ -1098,7 +1157,7 @@ impl<'a> TotalityChecker<'a> {
         let mut steps = MAX_STEPS;
         let mut act_env = CheckEnv::with_var_tracking(true);
         let mut bound = BTreeSet::new();
-        if !self.check_action_formula(inner, true, &mut act_env, &mut bound, &mut steps) {
+        if !self.check_action_formula(inner, true, &mut act_env, &mut bound, None, &mut steps) {
             return false;
         }
         sub.is_none_or(|s| self.check_expr(s, true, true, &act_env, &mut steps).is_some())
@@ -1113,7 +1172,14 @@ impl<'a> TotalityChecker<'a> {
         let mut steps = MAX_STEPS;
         let mut bound = BTreeSet::new();
         let mut local_env = env.clone();
-        self.check_action_formula(e, true, &mut local_env, &mut bound, &mut steps)
+        self.check_action_formula(e, true, &mut local_env, &mut bound, None, &mut steps)
+    }
+
+    pub(crate) fn check_quant_domains_strict(&self, bounds: &[Bound], allow_prime: bool, in_prime: bool, env: &CheckEnv) -> bool {
+        let mut strict_env = env.clone();
+        strict_env.partial_key_free = false;
+        let mut steps = MAX_STEPS;
+        bounds.iter().all(|b| self.check_quant_domain(&b.set, allow_prime, in_prime, &strict_env, &mut steps).is_some())
     }
 
     pub(crate) fn is_definitely_seq(&self, e: &Expr, in_prime: bool, env: &CheckEnv) -> bool {

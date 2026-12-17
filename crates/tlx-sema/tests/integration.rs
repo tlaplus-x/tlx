@@ -16,6 +16,7 @@ mod live_versions;
 mod modules;
 mod nested_allocation;
 mod optimization;
+mod partial_equiv_symmetry;
 mod phase_projection;
 mod projection;
 mod rec_symmetry;
@@ -45,6 +46,7 @@ fn all_test_files_registered() {
         "modules",
         "nested_allocation",
         "optimization",
+        "partial_equiv_symmetry",
         "phase_projection",
         "projection",
         "rec_symmetry",

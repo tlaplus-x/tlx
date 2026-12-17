@@ -46,7 +46,9 @@ pub use confluence::{
     ConfluenceActionInput, ConfluencePlan,
 };
 pub use equiv_sym::{
-    is_closed_expr, subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
+    is_closed_expr, partial_symmetry_certificate_with_spec as partial_equiv_symmetry_certificate_with_spec,
+    partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle as partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate as equiv_symmetry_certificate,
     symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
     symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups,

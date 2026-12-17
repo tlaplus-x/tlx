@@ -67,13 +67,22 @@ impl<'a> TotalityChecker<'a> {
             (B::Mod, [a, b]) => self.check_arith_bin((a, b), allow_prime, in_prime, env, steps, arith_mod_pos),
             (B::Pow, [a, b]) => self.check_arith_bin((a, b), allow_prime, in_prime, env, steps, arith_pow),
             (B::Gcd, [a, b]) => {
-                let Shape::Int(Some((al, _))) = self.check_expr(a, allow_prime, in_prime, env, steps)? else { return None };
-                let Shape::Int(Some((bl, _))) = self.check_expr(b, allow_prime, in_prime, env, steps)? else { return None };
-                (al > i32::MIN && bl > i32::MIN).then_some(Shape::Int(Some((0, i32::MAX))))
+                let sa = self.check_expr(a, allow_prime, in_prime, env, steps)?;
+                let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
+                match (sa, sb) {
+                    (Shape::Int(Some((al, _))), Shape::Int(Some((bl, _)))) if al > i32::MIN && bl > i32::MIN => {
+                        Some(Shape::Int(Some((0, i32::MAX))))
+                    }
+                    (sa, sb) if env.partial_key_free && is_int_shape(&sa) && is_int_shape(&sb) => Some(Shape::Int(None)),
+                    _ => None,
+                }
             }
             (B::Neg, [a]) => match self.check_expr(a, allow_prime, in_prime, env, steps)? {
                 Shape::Bottom => Some(Shape::Bottom),
-                Shape::Int(Some((lo, hi))) => Some(Shape::Int(Some(arith_neg(lo, hi)?))),
+                Shape::Int(Some((lo, hi))) => {
+                    arith_neg(lo, hi).map(|b| Shape::Int(Some(b))).or_else(|| env.partial_key_free.then_some(Shape::Int(None)))
+                }
+                Shape::Int(None) if env.partial_key_free => Some(Shape::Int(None)),
                 _ => None,
             },
             (B::FoldSet, [op_lam, base, set]) => self.check_fold_set(op_lam, base, set, allow_prime, in_prime, env, steps),
@@ -269,7 +278,7 @@ impl<'a> TotalityChecker<'a> {
                 Shape::Seq { min_len, max_len: Some(hi), .. } if hi <= MAX_I32_U32 => {
                     Some(Shape::Int(Some((min_len.min(MAX_I32_U32) as i32, hi as i32))))
                 }
-                Shape::Seq { .. } if self.allow_unbounded_seq_len => Some(Shape::Int(None)),
+                Shape::Seq { .. } if self.allow_unbounded_seq_len || env.partial_key_free => Some(Shape::Int(None)),
                 _ => None,
             },
             (B::Append, [s, x]) => {
@@ -285,6 +294,13 @@ impl<'a> TotalityChecker<'a> {
                             return None;
                         }
                         Some(Shape::Seq { elem: Box::new(joined), min_len: min_len.saturating_add(1), max_len: Some(hi + 1) })
+                    }
+                    Shape::Seq { elem, min_len, .. } if env.partial_key_free => {
+                        let joined = join_shape(&elem, &ex);
+                        if self.has_int_groups() && shape_contains_top(&joined) {
+                            return None;
+                        }
+                        Some(Shape::Seq { elem: Box::new(joined), min_len: min_len.saturating_add(1), max_len: None })
                     }
                     _ => None,
                 }
@@ -304,20 +320,25 @@ impl<'a> TotalityChecker<'a> {
                         if self.has_int_groups() && shape_contains_top(&joined) {
                             return None;
                         }
-                        let hi = hi1?.checked_add(hi2?).filter(|&v| v <= MAX_I32_U32)?;
-                        Some(Shape::Seq { elem: Box::new(joined), min_len: lo1.saturating_add(lo2), max_len: Some(hi) })
+                        let hi = hi1.and_then(|x| hi2.and_then(|y| x.checked_add(y))).filter(|&v| v <= MAX_I32_U32);
+                        if hi.is_none() && !env.partial_key_free {
+                            return None;
+                        }
+                        Some(Shape::Seq { elem: Box::new(joined), min_len: lo1.saturating_add(lo2), max_len: hi })
                     }
                 }
             }
             (B::Head, [s]) => match self.check_expr(s, allow_prime, in_prime, env, steps)? {
                 Shape::Tuple(ts) if !ts.is_empty() => Some(ts[0].clone()),
-                Shape::Seq { elem, min_len, .. } if min_len >= 1 => Some(*elem),
+                Shape::Tuple(_) if env.partial_key_free => Some(Shape::Bottom),
+                Shape::Seq { elem, min_len, .. } if min_len >= 1 || env.partial_key_free => Some(*elem),
                 _ => None,
             },
             (B::Tail, [s]) => match self.check_expr(s, allow_prime, in_prime, env, steps)? {
                 Shape::Tuple(ts) if !ts.is_empty() => Some(Shape::Tuple(ts[1..].to_vec())),
-                Shape::Seq { elem, min_len, max_len } if min_len >= 1 => {
-                    Some(Shape::Seq { elem, min_len: min_len - 1, max_len: max_len.map(|m| m.saturating_sub(1)) })
+                Shape::Tuple(_) if env.partial_key_free => Some(Shape::Bottom),
+                Shape::Seq { elem, min_len, max_len } if min_len >= 1 || env.partial_key_free => {
+                    Some(Shape::Seq { elem, min_len: min_len.saturating_sub(1), max_len: max_len.map(|m| m.saturating_sub(1)) })
                 }
                 _ => None,
             },
@@ -327,9 +348,14 @@ impl<'a> TotalityChecker<'a> {
                 if self.has_int_groups() && shape_contains_top(&elem) {
                     return None;
                 }
-                let Shape::Int(Some((l_lo, _))) = self.check_expr(lo, allow_prime, in_prime, env, steps)? else { return None };
-                let Shape::Int(Some((h_lo, h_hi))) = self.check_expr(hi, allow_prime, in_prime, env, steps)? else { return None };
-                if l_lo > h_hi || (l_lo >= 1 && (h_hi as u32) <= min_len && h_lo >= 0) {
+                let s_lo = self.check_expr(lo, allow_prime, in_prime, env, steps)?;
+                let s_hi = self.check_expr(hi, allow_prime, in_prime, env, steps)?;
+                if let (Shape::Int(Some((l_lo, _))), Shape::Int(Some((h_lo, h_hi)))) = (&s_lo, &s_hi) {
+                    if *l_lo > *h_hi || (*l_lo >= 1 && (*h_hi as u32) <= min_len && *h_lo >= 0) {
+                        return Some(Shape::Seq { elem: Box::new(elem), min_len: 0, max_len });
+                    }
+                }
+                if env.partial_key_free && is_int_shape(&s_lo) && is_int_shape(&s_hi) {
                     Some(Shape::Seq { elem: Box::new(elem), min_len: 0, max_len })
                 } else {
                     None
@@ -485,8 +511,14 @@ impl<'a> TotalityChecker<'a> {
         if matches!(sa, Shape::Bottom) || matches!(sb, Shape::Bottom) {
             return Some(Shape::Bottom);
         }
-        let Shape::Int(Some(ba)) = sa else { return None };
-        let Shape::Int(Some(bb)) = sb else { return None };
-        Some(Shape::Int(Some(op(ba, bb)?)))
+        if let (Shape::Int(Some(ba)), Shape::Int(Some(bb))) = (&sa, &sb) {
+            if let Some(res) = op(*ba, *bb) {
+                return Some(Shape::Int(Some(res)));
+            }
+        }
+        if env.partial_key_free && is_int_shape(&sa) && is_int_shape(&sb) {
+            return Some(Shape::Int(None));
+        }
+        None
     }
 }

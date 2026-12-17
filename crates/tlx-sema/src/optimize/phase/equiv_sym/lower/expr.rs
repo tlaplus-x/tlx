@@ -144,24 +144,33 @@ impl LowerCtx<'_> {
             ExprKind::FnConstruct { bounds, body } => self.lower_fn_construct(bounds, body, allow_prime, in_prime),
             ExprKind::SetFilter { bound, pred } => {
                 let dom = self.lower_expr_rec(&bound.set, allow_prime, in_prime)?;
+                let saved_partial = self.check_env.is_partial_key_free();
                 match &bound.vars {
                     BoundVars::Many(ids) if ids.len() == 1 => {
                         let ak = self.elem_atom_kind(&bound.set);
                         let (elem_shape, dom_origin) = self.totality.bound_elem_info(&bound.set, in_prime, &self.check_env);
+                        if !self.totality.is_shape_key_free(&elem_shape) {
+                            self.check_env.set_partial_key_free(false);
+                        }
                         self.locals.push(Slot::Local(ids[0], ak));
                         self.check_env.bind_local(ids[0], elem_shape, dom_origin);
                         let f = self.lower_form_rec(pred, allow_prime, in_prime, false);
                         self.locals.pop();
                         self.check_env.unbind_local(ids[0]);
+                        self.check_env.set_partial_key_free(saved_partial);
                         let f = f?;
                         self.charge(format!("(Expr.setFilter {dom} {f})"))
                     }
                     BoundVars::Tuple(ids) => {
                         let elem_shapes = self.totality.prove_tuple_set_arity(&bound.set, ids.len(), in_prime, &self.check_env)?;
+                        if !elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s)) {
+                            self.check_env.set_partial_key_free(false);
+                        }
                         self.locals.push(Slot::Temp);
                         let f =
                             self.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| ctx.lower_form_rec(pred, allow_prime, in_prime, false));
                         self.locals.pop();
+                        self.check_env.set_partial_key_free(saved_partial);
                         let f = f?;
                         self.charge(format!("(Expr.setFilter {dom} {f})"))
                     }
@@ -719,6 +728,31 @@ impl LowerCtx<'_> {
         if path.is_empty() {
             return None;
         }
+        if self.check_env.is_partial_key_free() && path.len() >= 2 {
+            let target_slot = self.locals.len() - 1 - target_depth;
+            let mut hoisted_keys = Vec::with_capacity(path.len());
+            let mut key_slots = Vec::with_capacity(path.len());
+            for k in path {
+                let Some(ke) = self.lower_except_key(k, allow_prime, in_prime) else {
+                    for _ in 0..hoisted_keys.len() {
+                        self.locals.pop();
+                    }
+                    return None;
+                };
+                hoisted_keys.push(ke);
+                self.locals.push(Slot::Temp);
+                key_slots.push(self.locals.len() - 1);
+            }
+            let inner = self.lower_except_path_hoisted(target_slot, &key_slots, rhs, at_shape, allow_prime, in_prime);
+            for _ in 0..hoisted_keys.len() {
+                self.locals.pop();
+            }
+            let mut acc = inner?;
+            for ke in hoisted_keys.into_iter().rev() {
+                acc = self.charge(format!("(Expr.letBind {ke} {acc})"))?;
+            }
+            return Some(acc);
+        }
         let key_e = self.lower_except_key(&path[0], allow_prime, in_prime)?;
         self.locals.push(Slot::Temp);
         let target_ref = format!("(Expr.localVar {})", target_depth + 1);
@@ -740,7 +774,39 @@ impl LowerCtx<'_> {
         self.charge(format!("(Expr.letBind {key_e} {body})"))
     }
 
+    fn lower_except_path_hoisted(
+        &mut self,
+        target_slot: usize,
+        key_slots: &[usize],
+        rhs: &Expr,
+        at_shape: Option<Shape>,
+        allow_prime: bool,
+        in_prime: bool,
+    ) -> Option<String> {
+        let target_depth = self.locals.len() - 1 - target_slot;
+        let key_depth = self.locals.len() - 1 - key_slots[0];
+        let target_ref = format!("(Expr.localVar {target_depth})");
+        let key_ref = format!("(Expr.localVar {key_depth})");
+        if key_slots.len() == 1 {
+            self.locals.push(Slot::At);
+            let prev_at = self.check_env.replace_at_shape(at_shape);
+            let rhs_e = self.lower_expr_rec(rhs, allow_prime, in_prime);
+            self.check_env.replace_at_shape(prev_at);
+            self.locals.pop();
+            let r = rhs_e?;
+            self.charge(format!("(Expr.except {target_ref} {key_ref} {r})"))
+        } else {
+            self.locals.push(Slot::Temp);
+            let sub_target_slot = self.locals.len() - 1;
+            let sub = self.lower_except_path_hoisted(sub_target_slot, &key_slots[1..], rhs, at_shape, allow_prime, in_prime);
+            self.locals.pop();
+            let s = sub?;
+            self.charge(format!("(Expr.except {target_ref} {key_ref} {s})"))
+        }
+    }
+
     fn lower_fn_construct(&mut self, bounds: &[Bound], body: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+        let saved_partial = self.check_env.is_partial_key_free();
         if bounds.len() == 1 {
             let b = &bounds[0];
             match &b.vars {
@@ -748,20 +814,28 @@ impl LowerCtx<'_> {
                     let dom = self.lower_expr_rec(&b.set, allow_prime, in_prime)?;
                     let ak = self.elem_atom_kind(&b.set);
                     let (elem_shape, dom_origin) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
+                    if !self.totality.is_shape_key_free(&elem_shape) {
+                        self.check_env.set_partial_key_free(false);
+                    }
                     self.locals.push(Slot::Local(ids[0], ak));
                     self.check_env.bind_local(ids[0], elem_shape, dom_origin);
                     let eb = self.lower_expr_rec(body, allow_prime, in_prime);
                     self.locals.pop();
                     self.check_env.unbind_local(ids[0]);
+                    self.check_env.set_partial_key_free(saved_partial);
                     let eb = eb?;
                     return self.charge(format!("(Expr.fnConstruct {dom} {eb})"));
                 }
                 BoundVars::Tuple(ids) => {
                     let elem_shapes = self.totality.prove_tuple_set_arity(&b.set, ids.len(), in_prime, &self.check_env)?;
                     let dom = self.lower_expr_rec(&b.set, allow_prime, in_prime)?;
+                    if !elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s)) {
+                        self.check_env.set_partial_key_free(false);
+                    }
                     self.locals.push(Slot::Temp);
                     let eb = self.bind_tuple_expr_step(ids, &elem_shapes, 0, 0, |ctx| ctx.lower_expr_rec(body, allow_prime, in_prime));
                     self.locals.pop();
+                    self.check_env.set_partial_key_free(saved_partial);
                     let eb = eb?;
                     return self.charge(format!("(Expr.fnConstruct {dom} {eb})"));
                 }
@@ -770,11 +844,13 @@ impl LowerCtx<'_> {
         }
         let mut doms = Vec::new();
         let mut vars: Vec<(BoundVars, Vec<Shape>)> = Vec::new();
+        let mut all_key_free = true;
         for b in bounds {
             let d = self.lower_expr_rec(&b.set, allow_prime, in_prime)?;
             match &b.vars {
                 BoundVars::Many(ids) => {
                     let (es, _) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
+                    all_key_free &= self.totality.is_shape_key_free(&es);
                     for &id in ids {
                         doms.push(d.clone());
                         vars.push((BoundVars::Many(vec![id]), vec![es.clone()]));
@@ -782,15 +858,20 @@ impl LowerCtx<'_> {
                 }
                 BoundVars::Tuple(ids) => {
                     let elem_shapes = self.totality.prove_tuple_set_arity(&b.set, ids.len(), in_prime, &self.check_env)?;
+                    all_key_free &= elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s));
                     doms.push(d);
                     vars.push((BoundVars::Tuple(ids.clone()), elem_shapes));
                 }
             }
         }
         let cart = self.charge(format!("(Expr.cartesian [{}])", doms.join(", ")))?;
+        if !all_key_free {
+            self.check_env.set_partial_key_free(false);
+        }
         self.locals.push(Slot::Temp);
         let eb = self.bind_fn_multi(&vars, 0, 0, body, allow_prime, in_prime);
         self.locals.pop();
+        self.check_env.set_partial_key_free(saved_partial);
         let eb = eb?;
         self.charge(format!("(Expr.fnConstruct {cart} {eb})"))
     }
@@ -833,31 +914,70 @@ impl LowerCtx<'_> {
     }
 
     fn lower_set_map(&mut self, expr: &Expr, bounds: &[Bound], allow_prime: bool, in_prime: bool) -> Option<String> {
-        let mut flat: Vec<(&Expr, BoundVars)> = Vec::new();
-        for b in bounds {
+        let hoist = self.check_env.is_partial_key_free() && bounds.len() >= 2;
+        let mut hoisted_exprs = Vec::new();
+        let mut bound_slots: Vec<Option<usize>> = Vec::with_capacity(bounds.len());
+        if hoist {
+            for b in bounds {
+                let Some(e) = self.lower_expr_rec(&b.set, allow_prime, in_prime) else {
+                    for _ in 0..hoisted_exprs.len() {
+                        self.locals.pop();
+                    }
+                    return None;
+                };
+                hoisted_exprs.push(e);
+                self.locals.push(Slot::Temp);
+                bound_slots.push(Some(self.locals.len() - 1));
+            }
+        } else {
+            bound_slots.resize(bounds.len(), None);
+        }
+        let mut flat: Vec<(&Expr, BoundVars, Option<usize>)> = Vec::new();
+        for (b, slot) in bounds.iter().zip(bound_slots) {
             match &b.vars {
                 BoundVars::Many(ids) => {
                     for &id in ids {
-                        flat.push((&b.set, BoundVars::Many(vec![id])));
+                        flat.push((&b.set, BoundVars::Many(vec![id]), slot));
                     }
                 }
-                BoundVars::Tuple(ids) => flat.push((&b.set, BoundVars::Tuple(ids.clone()))),
+                BoundVars::Tuple(ids) => flat.push((&b.set, BoundVars::Tuple(ids.clone()), slot)),
             }
         }
-        if flat.is_empty() {
-            return None;
+        let res = if flat.is_empty() { None } else { self.lower_set_map_step(expr, &flat, allow_prime, in_prime) };
+        for _ in 0..hoisted_exprs.len() {
+            self.locals.pop();
         }
-        self.lower_set_map_step(expr, &flat, allow_prime, in_prime)
+        let mut acc = res?;
+        for e in hoisted_exprs.into_iter().rev() {
+            acc = self.charge(format!("(Expr.letBind {e} {acc})"))?;
+        }
+        Some(acc)
     }
 
-    fn lower_set_map_step(&mut self, expr: &Expr, flat: &[(&Expr, BoundVars)], allow_prime: bool, in_prime: bool) -> Option<String> {
-        let (set, vars) = &flat[0];
-        let dom = self.lower_expr_rec(set, allow_prime, in_prime)?;
+    fn lower_set_map_step(
+        &mut self,
+        expr: &Expr,
+        flat: &[(&Expr, BoundVars, Option<usize>)],
+        allow_prime: bool,
+        in_prime: bool,
+    ) -> Option<String> {
+        let (set, vars, hoisted_slot) = &flat[0];
+        let dom = match hoisted_slot {
+            Some(slot) => {
+                let depth = self.locals.len() - 1 - slot;
+                format!("(Expr.localVar {depth})")
+            }
+            None => self.lower_expr_rec(set, allow_prime, in_prime)?,
+        };
         let is_last = flat.len() == 1;
+        let saved_partial = self.check_env.is_partial_key_free();
         let mapped = match vars {
             BoundVars::Many(ids) if ids.len() == 1 => {
                 let ak = self.elem_atom_kind(set);
                 let (elem_shape, dom_origin) = self.totality.bound_elem_info(set, in_prime, &self.check_env);
+                if !self.totality.is_shape_key_free(&elem_shape) {
+                    self.check_env.set_partial_key_free(false);
+                }
                 self.locals.push(Slot::Local(ids[0], ak));
                 self.check_env.bind_local(ids[0], elem_shape, dom_origin);
                 let inner = if is_last {
@@ -867,11 +987,15 @@ impl LowerCtx<'_> {
                 };
                 self.locals.pop();
                 self.check_env.unbind_local(ids[0]);
+                self.check_env.set_partial_key_free(saved_partial);
                 let inner = inner?;
                 self.charge(format!("(Expr.setMap {dom} {inner})"))?
             }
             BoundVars::Tuple(ids) => {
                 let elem_shapes = self.totality.prove_tuple_set_arity(set, ids.len(), in_prime, &self.check_env)?;
+                if !elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s)) {
+                    self.check_env.set_partial_key_free(false);
+                }
                 self.locals.push(Slot::Temp);
                 let inner = self.bind_tuple_expr_step(ids, &elem_shapes, 0, 0, |ctx| {
                     if is_last {
@@ -881,6 +1005,7 @@ impl LowerCtx<'_> {
                     }
                 });
                 self.locals.pop();
+                self.check_env.set_partial_key_free(saved_partial);
                 let inner = inner?;
                 self.charge(format!("(Expr.setMap {dom} {inner})"))?
             }

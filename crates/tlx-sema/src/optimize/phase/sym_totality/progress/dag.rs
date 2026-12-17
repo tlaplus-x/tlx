@@ -15,6 +15,7 @@ const MAX_DAG_VALUES: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::optimize::phase::sym_totality) enum LitVal {
     Str(Arc<str>),
+    Model(Arc<str>),
     Int(i32),
     Bool(bool),
 }
@@ -30,17 +31,26 @@ pub(super) struct DagComponent {
 
 // ---- Finite-literal DAG components ----
 
-pub(super) fn extract_lit(checker: &TotalityChecker<'_>, e: &Expr) -> Option<LitVal> {
+fn extract_cfg_lit(checker: &TotalityChecker<'_>, v: &tlx_front::cfg::CfgValue) -> Option<LitVal> {
+    match v {
+        tlx_front::cfg::CfgValue::Str(s) if !checker.all_keys.contains_str(s.as_str()) => Some(LitVal::Str(Arc::from(s.as_str()))),
+        tlx_front::cfg::CfgValue::ModelValue(m) if !checker.all_keys.contains_model(m.as_str()) => {
+            Some(LitVal::Model(Arc::from(m.as_str())))
+        }
+        tlx_front::cfg::CfgValue::Bool(b) => Some(LitVal::Bool(*b)),
+        tlx_front::cfg::CfgValue::Int(n) => i32::try_from(*n).ok().map(LitVal::Int),
+        _ => None,
+    }
+}
+
+pub(in crate::optimize::phase::sym_totality) fn extract_lit(checker: &TotalityChecker<'_>, e: &Expr) -> Option<LitVal> {
     match &*e.kind {
         ExprKind::Str(s) if !checker.all_keys.contains_str(s) => Some(LitVal::Str(s.clone())),
         ExprKind::Bool(b) => Some(LitVal::Bool(*b)),
         ExprKind::Num(n) => i32::try_from(*n).ok().map(LitVal::Int),
+        ExprKind::CfgLiteral(v) => extract_cfg_lit(checker, v),
         ExprKind::Const(c) => match checker.consts.get(c) {
-            Some(ConstInfo::Value(tlx_front::cfg::CfgValue::Str(s))) if !checker.all_keys.contains_str(s.as_str()) => {
-                Some(LitVal::Str(Arc::from(s.as_str())))
-            }
-            Some(ConstInfo::Value(tlx_front::cfg::CfgValue::Bool(b))) => Some(LitVal::Bool(*b)),
-            Some(ConstInfo::Value(tlx_front::cfg::CfgValue::Int(n))) => i32::try_from(*n).ok().map(LitVal::Int),
+            Some(ConstInfo::Value(v)) => extract_cfg_lit(checker, v),
             _ => None,
         },
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => extract_lit(checker, &args[0]),
@@ -48,11 +58,14 @@ pub(super) fn extract_lit(checker: &TotalityChecker<'_>, e: &Expr) -> Option<Lit
     }
 }
 
-pub(super) fn extract_finite_lit_domain(s: &Shape) -> Option<BTreeSet<LitVal>> {
+pub(in crate::optimize::phase::sym_totality) fn extract_finite_lit_domain(s: &Shape) -> Option<BTreeSet<LitVal>> {
     match s {
         Shape::Bool => Some(BTreeSet::from([LitVal::Bool(false), LitVal::Bool(true)])),
         Shape::Str { groups: 0, unmoved: Some(ss) } if (2..=MAX_DAG_VALUES).contains(&ss.len()) => {
             Some(ss.iter().cloned().map(LitVal::Str).collect())
+        }
+        Shape::Model { groups: 0, unmoved: Some(ms), .. } if (2..=MAX_DAG_VALUES).contains(&ms.len()) => {
+            Some(ms.iter().cloned().map(LitVal::Model).collect())
         }
         Shape::Int(Some((lo, hi))) if *lo < *hi && (*hi as i128 - *lo as i128 + 1) <= MAX_DAG_VALUES as i128 => {
             Some((*lo..=*hi).map(LitVal::Int).collect())
@@ -61,7 +74,7 @@ pub(super) fn extract_finite_lit_domain(s: &Shape) -> Option<BTreeSet<LitVal>> {
     }
 }
 
-pub(super) fn narrow_lit_set_from_guards(
+pub(in crate::optimize::phase::sym_totality) fn narrow_lit_set_from_guards(
     checker: &TotalityChecker<'_>,
     place: &Expr,
     base: &BTreeSet<LitVal>,
@@ -169,7 +182,7 @@ fn narrow_lit_set_from_expr(checker: &TotalityChecker<'_>, place: &Expr, g: &Exp
 
 /// Collect possible literal post-values of a DAG slot RHS; returns `false` if unrecognized.
 /// `may_be_unchanged` signals that a branch leaves the slot unchanged (adds no transition edge).
-pub(super) fn collect_dag_rhs_lits(
+pub(in crate::optimize::phase::sym_totality) fn collect_dag_rhs_lits(
     checker: &TotalityChecker<'_>,
     guards: &[Expr],
     e: &Expr,
@@ -195,6 +208,25 @@ pub(super) fn collect_dag_rhs_lits(
                     && collect_dag_rhs_lits(checker, guards, els, unchanged_place, allow_at, out, may_be_unchanged)
             }
         },
+        ExprKind::Case { arms, other } => {
+            for (cond, body) in arms {
+                match eval_branch_bool(checker, guards, cond) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        return collect_dag_rhs_lits(checker, guards, body, unchanged_place, allow_at, out, may_be_unchanged);
+                    }
+                    None => {
+                        if !collect_dag_rhs_lits(checker, guards, body, unchanged_place, allow_at, out, may_be_unchanged) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            match other {
+                Some(o) => collect_dag_rhs_lits(checker, guards, o, unchanged_place, allow_at, out, may_be_unchanged),
+                None => !arms.is_empty(),
+            }
+        }
         ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
             collect_dag_rhs_lits(checker, guards, &args[0], unchanged_place, allow_at, out, may_be_unchanged)
         }

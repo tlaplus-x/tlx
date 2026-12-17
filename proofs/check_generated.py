@@ -71,6 +71,16 @@ DEFAULT_CASES = (
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/FixedAtomSubsets.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/ExtremumFolds.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/IntScalarset.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/PartialPointerTree.tla", None, ("-interp",), (0,)),
+    (
+        "GeneratedEquivSymmetry",
+        "check",
+        "proofs/symmetry/PartialPointerTree.tla",
+        "CONSTANTS\n  Vals = {v1, v2, v3}\n  MaxNode = 3\n  KeyMax = 2\n  Nil = Nil\n"
+        "INIT Init\nNEXT Next\nINVARIANTS\n  TypeOk\n  ChildKeysValid\nCONSTRAINT TypeOk\nCHECK_DEADLOCK FALSE\n",
+        ("-interp",),
+        (0,),
+    ),
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/CoupledClientKey.tla", None, ("-interp",), (0,)),
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/CoupledIntKey.tla", None, ("-interp",), (0,)),
     (
@@ -515,6 +525,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     has_bind = has_preamble_decl(preamble, "theorem Test.bind_concrete")
     has_commutes = has_preamble_decl(preamble, "theorem Decision.commutes")
     is_constrained = has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
+    is_partial = namespace == "GeneratedEquivSymmetry" and has_preamble_decl(preamble, "structure PartialModel")
     has_int_sorts = has_decl_line(gen_block, "def groupIsInt (g : Fin GroupCount) : Bool :=")
     has_erasure_constrained = has_decl_line(gen_block, "def constrainedIntermediate := (model sem).erased.constrainedConcrete")
     has_const_declared = has_decl_line(gen_block, "def constSubstDeclared (i : Fin ConstSubstCount) : String :=")
@@ -535,6 +546,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
+    if is_partial:
+        theorems |= {"init_error_preserved", "error_preserved", "error_reachable_preserved"}
+        if is_constrained:
+            theorems |= {"constrained_error_reachable_preserved"}
     if namespace in {"GeneratedChooseSymmetry", "GeneratedKeyedChooseSymmetry"}:
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
     if namespace == "GeneratedFreshAllocSymmetry":
@@ -681,6 +696,17 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
                 ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
             ] if namespace in {"GeneratedSymmetry", "GeneratedErasedSymmetry"} else [
+                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
+                ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
+                ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
+                ("| .fn ps => .fn (renameRawPairs p ps)", "| .fn ps => .fn ps", "failed to rename function entries"),
+                ("| .key _ => false", "| .key _ => true", "treated symmetric keys as key-free in rawHasNoKey"),
+                ("def stateErr (s : State V sizes A) : Prop :=\n  m.initErr s ∨ m.stepErr s ∨ m.obsErr s", "def stateErr (s : State V sizes A) : Prop :=\n  False ∧ (m.initErr s ∨ m.stepErr s ∨ m.obsErr s)", "dropped partial error obligations"),
+                ("m.obsErr t ∨ m.actionObsErr s t ∨ m.constraintErr t ∨", "m.obsErr t ∨ m.actionObsErr s t ∨ (False ∧ m.constraintErr t) ∨", "dropped constrained state-constraint error obligation"),
+                ("evalIterRecPStep cond step base n x'", "some (base x')", "dropped recursive step in evalIterRecPStep"),
+                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded partial orbit quotient successors"),
+                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded partial orbit quotient initialization"),
+            ] if is_partial else [
                 ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
                 ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
                 ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
@@ -1092,7 +1118,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 else r"^def after := \(model sem\)\.reduced$"
             )
             after_base = "reduced (before sem) (tauPrio sem)" if namespace == "GeneratedConfluence" else "(model sem).reduced"
-            if namespace in {"GeneratedLive", "GeneratedFreshAllocSymmetry"}:
+            if namespace in {"GeneratedLive", "GeneratedFreshAllocSymmetry"} or is_partial:
                 add_gen_decl_mutation(
                     after_pat,
                     lambda _: "def after := { (model sem).reduced with next := fun _ _ => False }",

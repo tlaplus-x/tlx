@@ -62,6 +62,7 @@ mod optimization_ordered;
 mod output;
 mod paranoid;
 mod parse_only;
+mod partial_equiv_sym;
 mod phase_projection;
 mod prerun;
 mod repr_litmus;
@@ -146,6 +147,7 @@ fn all_test_files_registered() {
         "output",
         "paranoid",
         "parse_only",
+        "partial_equiv_sym",
         "phase_projection",
         "prerun",
         "property_classify",

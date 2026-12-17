@@ -119,11 +119,14 @@ pub(in crate::optimize::phase::sym_totality) fn infer_scalar_phase_bounds(
     out
 }
 
-fn extract_init_lits(s: &Shape) -> Option<BTreeSet<LitVal>> {
+pub(in crate::optimize::phase::sym_totality) fn extract_init_lits(s: &Shape) -> Option<BTreeSet<LitVal>> {
     match s {
         Shape::Bool => Some(BTreeSet::from([LitVal::Bool(false), LitVal::Bool(true)])),
         Shape::Str { groups: 0, unmoved: Some(ss) } if !ss.is_empty() && ss.len() <= 16 => {
             Some(ss.iter().cloned().map(LitVal::Str).collect())
+        }
+        Shape::Model { groups: 0, unmoved: Some(ms), .. } if !ms.is_empty() && ms.len() <= 16 => {
+            Some(ms.iter().cloned().map(LitVal::Model).collect())
         }
         Shape::Int(Some((lo, hi))) if *lo <= *hi && (*hi as i128 - *lo as i128 + 1) <= 16 => Some((*lo..=*hi).map(LitVal::Int).collect()),
         _ => None,
