@@ -450,7 +450,7 @@ impl EncModel {
                 .count()
         });
         let typing = lw.into_typing();
-        let symmetry = compile_symmetry(&base, &layout, &mut notes);
+        let symmetry = if base.has_projected_symmetry() { None } else { compile_symmetry(&base, &layout, &mut notes) };
         let bijective_view = symmetry.is_some() && !base.has_projected_symmetry() && view::is_bijective_tuple(&base);
         let view = if bijective_view { None } else { View::compile(&base, &layout, &def_shapes, settings, &mut notes) };
         let fast_regions = match native.as_deref().and_then(|n| n.regions.as_ref()) {
@@ -527,19 +527,30 @@ impl EncModel {
         } else {
             Box::new([])
         };
+        let has_store = sem.as_ref().and_then(|s| s.store.as_ref()).is_some();
         let can_dedup = !settings.paranoid
             && settings.inject.is_none()
             && escape.is_none()
-            && sem.is_none()
             && base.action_constraint_exprs().is_empty()
             && base.action_property_names().is_empty()
             && base.can_pipeline_successors()
             && match &fp {
-                Fingerprint::Words => true,
+                Fingerprint::Words => sem.is_none(),
                 Fingerprint::Symmetry { engine, check_tlc_errors: false, .. }
-                    if base.constraint_exprs().is_empty() || !base.needs_representative_order() =>
+                    if sem.is_none() && (base.constraint_exprs().is_empty() || !base.needs_representative_order()) =>
                 {
                     engine.small_table().is_some() || matches!(engine, symmetry::SymmetryEngine::Factorized(_))
+                }
+                Fingerprint::View(View::Projected(p))
+                    if !has_store
+                        && p.ref_offsets.is_empty()
+                        && !p.has_dyn
+                        && (base.constraint_exprs().is_empty() || !base.needs_representative_order()) =>
+                {
+                    match &p.orbit {
+                        None => true,
+                        Some(orb) => orb.engine.small_table().is_some() || matches!(orb.engine, symmetry::SymmetryEngine::Factorized(_)),
+                    }
                 }
                 _ => false,
             };
@@ -699,6 +710,14 @@ impl EncModel {
                 }
             }
             exec::DedupMode::FactorSym(_) => "factor_sym_fp_fn",
+            exec::DedupMode::ProjectedView(_) => "projected_view_fp_fn",
+            exec::DedupMode::ProjectedOrbit(orb) => {
+                if orb.engine.small_table().is_some() {
+                    "projected_small_orbit_fp_fn"
+                } else {
+                    "projected_factor_sym_fp_fn"
+                }
+            }
         }
     }
 

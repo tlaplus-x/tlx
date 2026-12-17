@@ -3,104 +3,29 @@
 //! `ProbeCtx` across C (`TLX_JIT=0`), Cranelift JIT (`TLX_JIT=only`),
 //! `Raw64`, `Compact48`, `TLX_PARANOID=1`, and `-interp`.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tlx_compile::enc::EncModel;
 use tlx_compile::settings::Settings;
 use tlx_eval::InterpModel;
-use tlx_layout::infer::{Hints, Observer};
 use tlx_layout::{FcnWitness, Layout, Shape};
-use tlx_runtime::fpset::MIN_SLOTS;
-use tlx_runtime::{explore, FpConfig, Model, Options, Outcome};
+use tlx_runtime::{explore, Options, Outcome};
 use tlx_value::Value;
 
-fn settings_c(paranoid: bool) -> Settings {
-    Settings::from_lookup(|k| match k {
-        "TLX_JIT" => Some("0".into()),
-        "TLX_NATIVE_SYNC" => Some("1".into()),
-        "TLX_PARANOID" if paranoid => Some("1".into()),
-        _ => None,
-    })
-    .unwrap()
-}
-
-fn native_backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
-    #[cfg(feature = "jit")]
-    {
-        let jit = Settings::from_lookup(|k| match k {
-            "TLX_JIT" => Some("only".into()),
-            "TLX_PARANOID" if paranoid => Some("1".into()),
-            _ => None,
-        })
-        .unwrap();
-        vec![("c", settings_c(paranoid)), ("jit", jit)]
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        vec![("c", settings_c(paranoid))]
-    }
-}
+use crate::support::{assert_dedup_matrix, native_backends, observe_shapes, DedupMatrix};
 
 fn infer_layout(base: &InterpModel) -> Arc<Layout> {
-    let mut obs = Observer::new(base.ip.prog.vars.len());
-    let mut seen = HashSet::new();
-    let mut frontier = Vec::new();
-    base.init_states(&mut |s| {
-        obs.observe(&s.vals);
-        if seen.insert(base.fingerprint(&s)) {
-            frontier.push(s);
-        }
-    })
-    .unwrap();
-    let mut idx = 0;
-    while idx < frontier.len() {
-        let cur = frontier[idx].clone();
-        idx += 1;
-        base.successors(&cur, &mut |t, _| {
-            obs.observe(&t.vals);
-            if seen.insert(base.fingerprint(&t)) {
-                frontier.push(t);
-            }
-            true
-        })
-        .unwrap();
-    }
-    let shapes = obs.finalize(&Hints::default());
-    Arc::new(Layout::new(shapes))
+    Arc::new(Layout::new(observe_shapes(base)))
 }
 
 fn check_symmetry_model(label: &str, base: Arc<InterpModel>, layout: Arc<Layout>, want_strategy: &str, expect_zero_cb: bool) {
-    let interp = explore(&*base, &Options { workers: 1, check_deadlock: true, ..Default::default() });
-    assert_eq!(interp.outcome, Outcome::Ok, "{label}: interp outcome");
-    assert!(interp.stats.distinct > 0, "{label}: non-empty state space");
-
-    for (backend, settings) in native_backends(false) {
-        let raw64_slots = (interp.stats.distinct as usize).saturating_mul(2).max(MIN_SLOTS).next_power_of_two();
-        for (tier, fp_cfg) in [("Raw64", FpConfig::fixed(raw64_slots)), ("Compact48", FpConfig::fixed(1 << 21))] {
-            for workers in [1usize, 4] {
-                let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
-                assert_eq!(model.dedup_strategy(), want_strategy, "{label} {backend} {tier} {workers}w strategy");
-                let rep = explore(&model, &Options { workers, check_deadlock: true, fp: fp_cfg, ..Default::default() });
-                assert_eq!(rep.outcome, interp.outcome, "{label} {backend} {tier} {workers}w outcome");
-                assert_eq!(rep.stats.distinct, interp.stats.distinct, "{label} {backend} {tier} {workers}w distinct");
-                assert_eq!(rep.stats.generated, interp.stats.generated, "{label} {backend} {tier} {workers}w generated");
-                if expect_zero_cb {
-                    assert_eq!(model.emit_cb_calls(), 0, "{label} {backend} {tier} {workers}w must execute 0 emit_cb calls");
-                }
-            }
-        }
-    }
-
-    // Cross-check under `TLX_PARANOID=1` on both C and JIT (`dedup_strategy == "none"`).
-    for (backend, settings) in native_backends(true) {
-        let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
-        assert_eq!(model.dedup_strategy(), "none", "{label} paranoid {backend} must bypass dedup");
-        let rep = explore(&model, &Options { workers: 2, check_deadlock: true, ..Default::default() });
-        assert_eq!(rep.outcome, interp.outcome, "{label} paranoid {backend} outcome");
-        assert_eq!(rep.stats.distinct, interp.stats.distinct, "{label} paranoid {backend} distinct");
-        assert_eq!(rep.stats.generated, interp.stats.generated, "{label} paranoid {backend} generated");
-    }
+    assert_dedup_matrix(
+        &DedupMatrix { label, check_deadlock: true, want_strategy, expect_zero_cb },
+        base,
+        layout,
+        native_backends,
+        |_, _| {},
+    );
 }
 
 /// Zero-`emit_cb` verification on PaxosCommit-style (`S_3 x S_2`) and

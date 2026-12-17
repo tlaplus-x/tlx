@@ -3,14 +3,52 @@
 
 use tlx_eval::StateVals;
 use tlx_layout::permute::PermPlan;
+use tlx_layout::Layout;
 use tlx_native::fp_words;
 use tlx_runtime::{Model, ModelError};
-use tlx_value::Value;
+use tlx_value::{ScalarsetLayout, Value};
 
-use super::symmetry::{apply_factor_img, orbit_fp_explicit_plans, orbit_fp_factorized, FactorSymmetry, SymmetryPlans};
-use super::view::{CompiledView, ProjectedView, ViewEncoded};
-use super::{EState, EncModel};
+use super::symmetry::{apply_factor_img, apply_var_perm_in, orbit_fp_factorized, FactorSymmetry, SymmetryEngine, SymmetryPlans};
+use super::view::{CompiledView, ProjectedOrbit, ProjectedView, ViewEncoded};
+use super::{EState, EncModel, SemFp};
 use crate::paranoid::{mismatch, state_list};
+
+/// Layout, semantic fingerprint metadata, and slot-to-source-variable mapping
+/// for shared paranoid orbit walks over either full states or `ProjectedOrbit`
+/// sub-layouts.
+struct OrbitCheckTarget<'a> {
+    layout: &'a Layout,
+    sem: Option<&'a SemFp>,
+    var_layouts: Option<&'a [ScalarsetLayout]>,
+    /// Source state variable index per slot in `layout` (`None` = identity `0..n`).
+    slot_vars: Option<&'a [usize]>,
+    label: &'static str,
+}
+
+impl OrbitCheckTarget<'_> {
+    fn has_store(&self) -> bool {
+        self.sem.and_then(|s| s.store.as_ref()).is_some()
+    }
+
+    fn permute_slots(&self, model: &EncModel, full_vals: &[Value], map: &impl Fn(tlx_value::SymAtom) -> Option<Value>) -> Vec<Value> {
+        match self.slot_vars {
+            Some(vars) => vars
+                .iter()
+                .map(|&v| {
+                    model.permute_var_value(v, &full_vals[v], map).expect("permute projected var").unwrap_or_else(|| full_vals[v].clone())
+                })
+                .collect(),
+            None => model.permute_state_values(full_vals, map).expect("permute"),
+        }
+    }
+
+    fn member_fp(&self, words: &[u64]) -> u64 {
+        match self.sem {
+            Some(s) => s.fp_state(self.layout, words),
+            None => fp_words(words),
+        }
+    }
+}
 
 impl EncModel {
     /// Paranoid: verify that `state_is_orbit_cmp_safe` returning `true` agrees
@@ -127,10 +165,28 @@ impl EncModel {
     /// Since adjacent transpositions generate `prod_g Sym(K_g)`, this verifies
     /// full orbit invariance in `O(sum_g n_g)` checks even when `|G| > 720`.
     pub(super) fn check_factor_generators(&self, fsym: &FactorSymmetry, words: &[u64], check_orbit: Option<u64>) {
-        let has_store = self.value_store().is_some();
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
         let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        let target = OrbitCheckTarget {
+            layout: &self.layout,
+            sem: self.sem.as_ref(),
+            var_layouts: self.base.scalarset_layouts(),
+            slot_vars: None,
+            label: "SYMMETRY (factorized)",
+        };
+        self.check_factor_generators_in(&target, fsym, &vals, words, check_orbit);
+    }
+
+    fn check_factor_generators_in(
+        &self,
+        target: &OrbitCheckTarget<'_>,
+        fsym: &FactorSymmetry,
+        full_vals: &[Value],
+        words: &[u64],
+        check_orbit: Option<u64>,
+    ) {
+        let has_store = target.has_store();
         let mut gen_img = fsym.fg.identity_img();
         let mut buf = Vec::with_capacity(words.len());
         for factor in fsym.fg.factors.iter() {
@@ -138,31 +194,31 @@ impl EncModel {
             for k in 0..factor.keys.len() - 1 {
                 gen_img[off + k] = (k + 1) as u16;
                 gen_img[off + k + 1] = k as u16;
-                apply_factor_img(fsym, &self.layout, &gen_img, words, &mut buf);
+                apply_factor_img(fsym, target.layout, &gen_img, words, &mut buf);
                 if has_store && tlx_layout::store::peek_full_hit() {
                     return;
                 }
-                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                let got = unsafe { self.layout.decode_state_unchecked(&buf) };
-                let want = self.permute_state_values(&vals, &|m| fsym.fg.map_atom(m, &gen_img).cloned()).expect("permute");
+                // SAFETY: valid words for `target.layout`, with published Dyn handles.
+                let got = unsafe { target.layout.decode_state_unchecked(&buf) };
+                let want = target.permute_slots(self, full_vals, &|m| fsym.fg.map_atom(m, &gen_img).cloned());
                 if got != want {
                     mismatch(format_args!(
-                        "SYMMETRY (factorized): generator swap ({}, {}) on\n{}\ndecodes to\n{}\ninstead of\n{}",
+                        "{}: generator swap ({}, {}) on\n{}\ndecodes to {got:?}\ninstead of {want:?}",
+                        target.label,
                         factor.keys[k].to_value(),
                         factor.keys[k + 1].to_value(),
-                        state_list(&self.base, std::slice::from_ref(&vals)),
-                        state_list(&self.base, &[got]),
-                        state_list(&self.base, &[want])
+                        state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
                     ));
                 }
                 if let Some(expected_fp) = check_orbit {
-                    let gen_fp = orbit_fp_factorized(fsym, &self.layout, &buf, self.sem.as_ref());
+                    let gen_fp = orbit_fp_factorized(fsym, target.layout, &buf, target.sem);
                     if gen_fp != expected_fp {
                         mismatch(format_args!(
-                            "SYMMETRY (factorized): orbit_fp not invariant under generator swap ({}, {}) on\n{}\noriginal fp: {expected_fp:#018x}\nswapped fp:  {gen_fp:#018x}",
+                            "{}: orbit_fp not invariant under generator swap ({}, {}) on\n{}\noriginal fp: {expected_fp:#018x}\nswapped fp:  {gen_fp:#018x}",
+                            target.label,
                             factor.keys[k].to_value(),
                             factor.keys[k + 1].to_value(),
-                            state_list(&self.base, std::slice::from_ref(&vals))
+                            state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
                         ));
                     }
                 }
@@ -176,59 +232,79 @@ impl EncModel {
     /// encoding of the permuted values, and (when `check_orbit` is set for
     /// bijective plain-word explicit symmetry) preserves `orbit_fp_explicit_plans`.
     pub(super) fn check_permutations(&self, group: &[Vec<PermPlan>], words: &[u64], check_orbit: Option<(&SymmetryPlans, &[usize], u64)>) {
-        let has_store = self.value_store().is_some();
         // SAFETY: the matching encoder/program produced these words.
         // Active Dyn handles were published before this call.
         let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        let target = OrbitCheckTarget {
+            layout: &self.layout,
+            sem: self.sem.as_ref(),
+            var_layouts: self.base.scalarset_layouts(),
+            slot_vars: None,
+            label: "SYMMETRY (explicit)",
+        };
+        self.check_permutations_in(&target, group, &vals, words, check_orbit).expect("plain-word explicit orbit check");
+    }
+
+    fn check_permutations_in(
+        &self,
+        target: &OrbitCheckTarget<'_>,
+        group: &[Vec<PermPlan>],
+        full_vals: &[Value],
+        words: &[u64],
+        check_orbit: Option<(&SymmetryPlans, &[usize], u64)>,
+    ) -> Result<(), ModelError> {
+        let has_store = target.has_store();
         let mut buf = vec![0u64; words.len()];
-        let mut found_orbit_fp = check_orbit.is_some_and(|(_, _, expected_fp)| fp_words(words) == expected_fp);
+        let check_member = check_orbit.filter(|(plans, _, _)| plans.bijective);
+        let mut found_orbit_fp = check_member.is_some_and(|(_, _, expected_fp)| target.member_fp(words) == expected_fp);
         for (plans, m) in group.iter().zip(self.base.symmetry_maps()) {
             buf.fill(0);
             for (i, p) in plans.iter().enumerate() {
-                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                unsafe { self.apply_var_perm(p, i, words, &mut buf) };
+                // SAFETY: valid words for `target.layout`, with published Dyn handles.
+                unsafe { apply_var_perm_in(target.layout, p, i, words, &mut buf) };
             }
             if has_store && tlx_layout::store::peek_full_hit() {
-                return;
+                return Ok(());
             }
-            // SAFETY: the matching encoder/program produced these words.
-            // Active Dyn handles were published before this call.
-            let got = unsafe { self.layout.decode_state_unchecked(&buf) };
-            let want = self.permute_state_values(&vals, &|s| m.get(&s).cloned()).expect("permute");
+            // SAFETY: valid words for `target.layout`, with published Dyn handles.
+            let got = unsafe { target.layout.decode_state_unchecked(&buf) };
+            let want = target.permute_slots(self, full_vals, &|s| m.get(&s).cloned());
             if got != want {
                 mismatch(format_args!(
-                    "SYMMETRY: the permuted encoding (permutation {m:?}) of\n{}\ndecodes to\n{}\ninstead of\n{}",
-                    state_list(&self.base, std::slice::from_ref(&vals)),
-                    state_list(&self.base, &[got]),
-                    state_list(&self.base, &[want])
+                    "{}: the permuted encoding (permutation {m:?}) of\n{}\ndecodes to {got:?}\ninstead of {want:?}",
+                    target.label,
+                    state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
                 ));
             }
             if let Some((sym_plans, order, expected_fp)) = check_orbit {
-                found_orbit_fp |= fp_words(&buf) == expected_fp;
-                let perm_fp =
-                    orbit_fp_explicit_plans(sym_plans, order, &self.layout, &buf, self.sem.as_ref(), None).expect("plain-word orbit_fp");
+                if sym_plans.bijective {
+                    found_orbit_fp |= target.member_fp(&buf) == expected_fp;
+                }
+                let (perm_fp, _) = self.explicit_orbit_fp_in(sym_plans, order, target.layout, target.sem, target.var_layouts, &buf)?;
                 if perm_fp != expected_fp {
                     mismatch(format_args!(
-                        "SYMMETRY (explicit): orbit_fp not invariant under permutation {m:?} on\n{}\noriginal fp: {expected_fp:#018x}\npermuted fp: {perm_fp:#018x}",
-                        state_list(&self.base, std::slice::from_ref(&vals))
+                        "{}: orbit_fp not invariant under permutation {m:?} on\n{}\noriginal fp: {expected_fp:#018x}\npermuted fp: {perm_fp:#018x}",
+                        target.label,
+                        state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
                     ));
                 }
             }
         }
-        if let Some((_, _, expected_fp)) = check_orbit {
+        if let Some((_, _, expected_fp)) = check_member {
             if !found_orbit_fp {
                 mismatch(format_args!(
-                    "SYMMETRY (explicit): orbit_fp {expected_fp:#018x} does not match any orbit member of\n{}",
-                    state_list(&self.base, std::slice::from_ref(&vals))
+                    "{}: orbit_fp {expected_fp:#018x} does not match any orbit member of\n{}",
+                    target.label,
+                    state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
                 ));
             }
         }
+        Ok(())
     }
 
     /// Paranoid: verify that the interpreter's `VIEW` evaluation matches the
-    /// static variable-tuple skeleton of `p.vars`, and that re-encoding each
-    /// retained variable canonically reproduces `got` bit-for-bit.
-    pub(super) fn check_projected_view(&self, p: &ProjectedView, words: &[u64], level: u32, got: &[u64]) -> Result<(), ModelError> {
+    /// static variable-tuple skeleton of `p.vars`.
+    fn verify_projected_view_structure(&self, p: &ProjectedView, vals: &[Value], level: u32) -> Result<(), ModelError> {
         fn build_expected(
             ip: &tlx_eval::Interp,
             e: &tlx_sema::hir::Expr,
@@ -253,20 +329,28 @@ impl EncModel {
                 _ => None,
             }
         }
-        // SAFETY: the matching encoder/program produced these words.
-        // Active Dyn handles were published before this call.
-        let vals = unsafe { self.layout.decode_state_unchecked(words) };
-        let interp_val = self.view_value(&vals, level)?;
+        let interp_val = self.view_value(vals, level)?;
         let mut iter = p.vars.iter();
-        let expected_val = build_expected(&self.base.ip, self.base.view_expr().expect("VIEW"), &vals, &mut iter)
+        let expected_val = build_expected(&self.base.ip, self.base.view_expr().expect("VIEW"), vals, &mut iter)
             .filter(|_| iter.next().is_none())
             .and_then(|v| v.normalize().ok());
         if expected_val.as_ref() != Some(&interp_val) {
             mismatch(format_args!(
                 "projected VIEW structure mismatch on state\n{}\ninterpreter: {interp_val:?}\nprojected:   {expected_val:?}",
-                state_list(&self.base, std::slice::from_ref(&vals))
+                state_list(&self.base, std::slice::from_ref(&vals.to_vec()))
             ));
         }
+        Ok(())
+    }
+
+    /// Paranoid: verify that the interpreter's `VIEW` evaluation matches the
+    /// static variable-tuple skeleton of `p.vars`, and that re-encoding each
+    /// retained variable canonically reproduces `got` bit-for-bit.
+    pub(super) fn check_projected_view(&self, p: &ProjectedView, words: &[u64], level: u32, got: &[u64]) -> Result<(), ModelError> {
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        self.verify_projected_view_structure(p, &vals, level)?;
         let mut want = vec![0u64; p.words];
         let mut off = 0usize;
         for &var in &p.vars {
@@ -289,6 +373,63 @@ impl EncModel {
                 "projected VIEW canonical words mismatch on state\n{}\nexpected: {want:?}\ngot:      {got:?}",
                 state_list(&self.base, std::slice::from_ref(&vals))
             ));
+        }
+        Ok(())
+    }
+
+    /// Paranoid: verify that `ProjectedOrbit` extracts the exact retained tuple
+    /// into `orb.layout`, that every symmetry generator/element on `orb.layout`
+    /// agrees with value-level `permute_var_value` (respecting `ScalarsetLayout`s),
+    /// and that `expected_fp` is invariant across the entire projected orbit.
+    pub(super) fn check_projected_orbit(
+        &self,
+        p: &ProjectedView,
+        orb: &ProjectedOrbit,
+        words: &[u64],
+        level: u32,
+        expected_fp: u64,
+        used_digest_fallback: bool,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        self.verify_projected_view_structure(p, &vals, level)?;
+        let proj = orb.with_projected_words(words, |s| s.to_vec());
+        // SAFETY: `proj` was assembled from valid `self.layout` words into `orb.layout`
+        // (whose slots match `p.vars` shapes), with published Dyn handles.
+        let proj_vals = unsafe { orb.layout.decode_state_unchecked(&proj) };
+        let want_proj: Vec<Value> = p.vars.iter().map(|&v| vals[v].clone()).collect();
+        if proj_vals != want_proj {
+            mismatch(format_args!(
+                "projected orbit layout decode mismatch on state\n{}\nexpected: {want_proj:?}\ngot:      {proj_vals:?}",
+                state_list(&self.base, std::slice::from_ref(&vals))
+            ));
+        }
+        let has_store = orb.sem.as_ref().and_then(|s| s.store.as_ref()).is_some();
+        if used_digest_fallback || (has_store && self.store_pressure()) {
+            return Ok(());
+        }
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        let target = OrbitCheckTarget {
+            layout: &orb.layout,
+            sem: orb.sem.as_ref(),
+            var_layouts: orb.var_layouts.as_deref(),
+            slot_vars: Some(&p.vars),
+            label: match &orb.engine {
+                SymmetryEngine::Factorized(_) => "projected orbit (factorized)",
+                SymmetryEngine::Explicit(_) => "projected orbit (explicit)",
+            },
+        };
+        match &orb.engine {
+            SymmetryEngine::Factorized(fsym) => self.check_factor_generators_in(&target, fsym, &vals, &proj, Some(expected_fp)),
+            SymmetryEngine::Explicit(plans) => {
+                self.check_permutations_in(&target, &plans.group, &vals, &proj, Some((plans, &orb.order, expected_fp)))?;
+            }
+        }
+        if has_store {
+            let _ = tlx_layout::store::take_full_hit();
         }
         Ok(())
     }

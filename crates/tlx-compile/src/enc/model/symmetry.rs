@@ -229,10 +229,22 @@ pub(super) struct SymmetryPlans {
     small_table: Option<Box<SmallOrbitTable>>,
 }
 
-/// Compile encoded-word SYMMETRY support for `layout` (`None` if the model has
-/// no symmetry or some variable's shape is not closed under the group).
+/// Compile encoded-word SYMMETRY support for full state `layout` (`None` if the
+/// model has no symmetry or some variable's shape is not closed under the group).
 pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut Vec<String>) -> Option<SymmetryEngine> {
-    let var_layouts = base.scalarset_layouts();
+    compile_symmetry_with_layouts(base, layout, base.scalarset_layouts(), |i| base.ip.prog.vars.get(i).map_or("VIEW", |v| &*v.name), notes)
+}
+
+/// Compile encoded-word SYMMETRY support for `layout` using explicit per-slot
+/// `var_layouts` (e.g. projected onto a variable-tuple `VIEW`'s retained slots)
+/// and diagnostic slot names from `var_name`.
+pub(super) fn compile_symmetry_with_layouts<'a>(
+    base: &'a InterpModel,
+    layout: &Layout,
+    var_layouts: Option<&[ScalarsetLayout]>,
+    var_name: impl Fn(usize) -> &'a str,
+    notes: &mut Vec<String>,
+) -> Option<SymmetryEngine> {
     let var_layout = |i: usize| var_layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain);
     if let Some(factors) = base.symmetry_factors() {
         let fg = FactorGroupSpec::new(&factors);
@@ -241,8 +253,7 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
             match FactorPlan::compile_with_layout(s, &fg, var_layout(i)) {
                 Some(p) => plans.push(p),
                 None => {
-                    let name = base.ip.prog.vars.get(i).map_or("VIEW", |v| &*v.name);
-                    notes.push(format!("symmetry: cannot permute the encoding of {name} ({s:?})"));
+                    notes.push(format!("symmetry: cannot permute the encoding of {} ({s:?})", var_name(i)));
                     return None;
                 }
             }
@@ -266,8 +277,7 @@ pub(super) fn compile_symmetry(base: &InterpModel, layout: &Layout, notes: &mut 
             match PermPlan::compile_with_layout(s, &perm, var_layout(i)) {
                 Some(p) => plans.push(p),
                 None => {
-                    let name = base.ip.prog.vars.get(i).map_or("VIEW", |v| &*v.name);
-                    notes.push(format!("symmetry: cannot permute the encoding of {name} ({s:?})"));
+                    notes.push(format!("symmetry: cannot permute the encoding of {} ({s:?})", var_name(i)));
                     return None;
                 }
             }
@@ -358,6 +368,33 @@ unsafe fn apply_factor_packed_group<const ORBIT: bool>(
             tmp[0]
         };
         pos.set_zeroed(dst, out_w);
+    }
+}
+
+/// Apply `plan` for variable `var` of `layout` into `dst`, copying directly
+/// when `plan` is identity.
+///
+/// # Safety
+/// `words` must be valid encoded state words for `layout`, with published `Dyn`
+/// handles.
+#[inline]
+pub(super) unsafe fn apply_var_perm_in(layout: &Layout, plan: &PermPlan, var: usize, words: &[u64], dst: &mut [u64]) {
+    if plan.is_identity() {
+        layout.copy_var(var, words, dst);
+        return;
+    }
+    match layout.var_loc(var) {
+        FieldLoc::Words(o) => {
+            let r = o..o + layout.node(var).words();
+            // SAFETY: caller upholds `PermPlan::apply_unchecked`'s valid-words and Dyn publication contract.
+            unsafe { plan.apply_unchecked(&words[r.clone()], &mut dst[r]) };
+        }
+        FieldLoc::Bits(pos) => {
+            let mut tmp = [0u64];
+            // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
+            unsafe { plan.apply_unchecked(&[pos.extract(words)], &mut tmp) };
+            pos.insert(dst, tmp[0]);
+        }
     }
 }
 

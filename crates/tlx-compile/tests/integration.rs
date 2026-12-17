@@ -40,6 +40,7 @@ mod operation_matrix;
 mod orbit_prefilter;
 mod ordered_function_sets;
 mod packed_top_level;
+mod projected_view_orbit;
 mod raw_state;
 mod read_only_inputs;
 mod record_set_space_member;
@@ -100,6 +101,7 @@ fn all_test_files_registered() {
         "orbit_prefilter",
         "ordered_function_sets",
         "packed_top_level",
+        "projected_view_orbit",
         "raw_state",
         "read_only_inputs",
         "record_set_space_member",
