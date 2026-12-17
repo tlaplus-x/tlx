@@ -225,6 +225,25 @@ impl SmallOrbitTable {
         (size_of::<Self>() - size_of::<WordPermPool>() + self.pool.retained_bytes()).saturating_add(w).saturating_add(p)
     }
 
+    /// Write the word-ordered canonical representative of plain-word state
+    /// `words` into `dst`.
+    #[inline]
+    pub(super) fn canonicalize_into(&self, words: &[u64], dst: &mut Vec<u64>) {
+        let w = words.len();
+        dst.resize(w, 0);
+        if w <= INLINE_WORDS {
+            let mut cand = [0u64; INLINE_WORDS];
+            self.canonicalize(words, dst, &mut cand[..w]);
+            return;
+        }
+        FACTOR_SCRATCH.with(|s| {
+            let mut scratch = s.borrow_mut();
+            let mut cand = scratch.take_words(w);
+            self.canonicalize(words, dst, &mut cand);
+            scratch.recycle_words(cand);
+        });
+    }
+
     /// Word-ordered canonical orbit fingerprint of plain-word state `words`.
     #[inline]
     pub(in crate::enc::model) fn orbit_fp(&self, words: &[u64]) -> u64 {

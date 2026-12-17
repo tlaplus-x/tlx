@@ -17,7 +17,7 @@ use tlx_runtime::ModelError;
 use tlx_sema::hir::{DefId, VarId};
 use tlx_value::{ScalarsetLayout, Value};
 
-use super::symmetry::{compile_symmetry_with_layouts, orbit_fp_factorized, symmetry_order, SymmetryEngine};
+use super::symmetry::{compile_symmetry_with_layouts, orbit_fp_factorized, orbit_fp_semi_factorized, symmetry_order, SymmetryEngine};
 use super::{EncModel, SemFp};
 use crate::enc::native;
 use crate::exec::fast;
@@ -170,18 +170,31 @@ impl ProjectedOrbit {
         })
     }
 
+    /// Whether this `ProjectedOrbit` supports infallible in-kernel `ProbeCtx` dedup.
+    #[inline]
+    pub(super) fn can_dedup(&self) -> bool {
+        self.engine.small_table().is_some()
+            || matches!(&self.engine, SymmetryEngine::Factorized(_))
+            || matches!(&self.engine, SymmetryEngine::SemiFactorized(semi) if self.sem.is_none() && semi.can_dedup())
+    }
+
     /// Pure infallible orbit fingerprint for `ProbeCtx` in-kernel dedup
-    /// (`SmallOrbitTable` or `FactorSymmetry`, no `Shape::Ref` store, no `Dyn`).
+    /// (`SmallOrbitTable`, `FactorSymmetry`, or `SemiFactorSymmetry`, no
+    /// `Shape::Ref` store, no `Dyn`).
     #[inline]
     pub(super) fn dedup_fp(&self, words: &[u64]) -> u64 {
         debug_assert!(self.sem.as_ref().and_then(|s| s.store.as_ref()).is_none());
         self.with_projected_words(words, |proj| {
             if let Some(tbl) = self.engine.small_table() {
                 tbl.orbit_fp(proj)
-            } else if let SymmetryEngine::Factorized(fsym) = &self.engine {
-                orbit_fp_factorized(fsym, &self.layout, proj, self.sem.as_ref())
             } else {
-                unreachable!("ProjectedOrbit dedup requires SmallOrbitTable or FactorSymmetry")
+                match &self.engine {
+                    SymmetryEngine::Factorized(fsym) => orbit_fp_factorized(fsym, &self.layout, proj, self.sem.as_ref()),
+                    SymmetryEngine::SemiFactorized(semi) => orbit_fp_semi_factorized(semi, &self.layout, proj, self.sem.as_ref()),
+                    SymmetryEngine::Explicit(_) => {
+                        unreachable!("ProjectedOrbit dedup requires SmallOrbitTable, FactorSymmetry, or SemiFactorSymmetry")
+                    }
+                }
             }
         })
     }
@@ -564,6 +577,7 @@ impl EncModel {
     pub(super) fn compute_projected_orbit_fp(&self, orb: &ProjectedOrbit, proj: &[u64]) -> Result<(u64, bool), ModelError> {
         match &orb.engine {
             SymmetryEngine::Factorized(fsym) => Ok((orbit_fp_factorized(fsym, &orb.layout, proj, orb.sem.as_ref()), false)),
+            SymmetryEngine::SemiFactorized(semi) => Ok((orbit_fp_semi_factorized(semi, &orb.layout, proj, orb.sem.as_ref()), false)),
             SymmetryEngine::Explicit(plans) => {
                 self.explicit_orbit_fp_in(plans, &orb.order, &orb.layout, orb.sem.as_ref(), orb.var_layouts.as_deref(), proj)
             }

@@ -112,13 +112,13 @@ pub(crate) enum Shape {
     /// set of unmoved string literals (`None` = widened/unbounded string).
     Str {
         groups: GroupMask,
-        unmoved: Option<BTreeSet<Arc<str>>>,
+        unmoved: Option<Arc<BTreeSet<Arc<str>>>>,
     },
     /// Model values: moved symmetry `groups`, typing, and optional exact set of unmoved names.
     Model {
         groups: GroupMask,
         mv_type: MvType,
-        unmoved: Option<BTreeSet<Arc<str>>>,
+        unmoved: Option<Arc<BTreeSet<Arc<str>>>>,
     },
     /// Set (`finite == true` iff guaranteed finitely enumerable; `max_card` = optional
     /// verified `<= i32::MAX` upper bound on cardinality).
@@ -134,9 +134,9 @@ pub(crate) enum Shape {
         max_len: Option<u32>,
     },
     /// Fixed-length tuple.
-    Tuple(Vec<Shape>),
+    Tuple(Arc<Vec<Shape>>),
     /// Fixed-field record.
-    Record(BTreeMap<Arc<str>, Shape>),
+    Record(Arc<BTreeMap<Arc<str>, Shape>>),
     /// Finite function with domain shape, exactness flag, range shape, and optional domain-size bound.
     Func {
         dom: Box<Shape>,
@@ -145,12 +145,29 @@ pub(crate) enum Shape {
         max_dom: Option<u32>,
     },
     /// Small finite union of distinct shapes.
-    Union(Vec<Shape>),
+    Union(Arc<Vec<Shape>>),
 }
 
 impl Shape {
+    pub(crate) fn empty_str_set() -> Arc<BTreeSet<Arc<str>>> {
+        static EMPTY: std::sync::LazyLock<Arc<BTreeSet<Arc<str>>>> = std::sync::LazyLock::new(|| Arc::new(BTreeSet::new()));
+        Arc::clone(&EMPTY)
+    }
+
     pub(super) fn str_unmoved(set: BTreeSet<Arc<str>>) -> Self {
-        Self::Str { groups: 0, unmoved: Some(set) }
+        Self::Str { groups: 0, unmoved: Some(Arc::new(set)) }
+    }
+
+    pub(crate) fn record(map: BTreeMap<Arc<str>, Shape>) -> Self {
+        Self::Record(Arc::new(map))
+    }
+
+    pub(crate) fn tuple(elems: Vec<Shape>) -> Self {
+        Self::Tuple(Arc::new(elems))
+    }
+
+    pub(super) fn union(members: Vec<Shape>) -> Self {
+        Self::Union(Arc::new(members))
     }
 }
 
@@ -1314,12 +1331,12 @@ impl<'a> TotalityChecker<'a> {
         }
         match (model_mask != 0, str_mask != 0) {
             (true, false) => {
-                Shape::Model { groups: model_mask, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(BTreeSet::new()) }
+                Shape::Model { groups: model_mask, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(Shape::empty_str_set()) }
             }
-            (false, true) => Shape::Str { groups: str_mask, unmoved: Some(BTreeSet::new()) },
+            (false, true) => Shape::Str { groups: str_mask, unmoved: Some(Shape::empty_str_set()) },
             (true, true) => join_shape(
-                &Shape::Model { groups: model_mask, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(BTreeSet::new()) },
-                &Shape::Str { groups: str_mask, unmoved: Some(BTreeSet::new()) },
+                &Shape::Model { groups: model_mask, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(Shape::empty_str_set()) },
+                &Shape::Str { groups: str_mask, unmoved: Some(Shape::empty_str_set()) },
             ),
             (false, false) => Shape::Bottom,
         }

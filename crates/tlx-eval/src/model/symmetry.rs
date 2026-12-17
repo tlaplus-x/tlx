@@ -11,6 +11,7 @@
 mod bag_cache;
 mod factor;
 mod refine;
+mod semi;
 #[cfg(test)]
 mod tests;
 
@@ -28,13 +29,14 @@ use crate::error::{EResult, EvalError};
 
 use bag_cache::{narrow_explicit_candidates, BagCache};
 pub(in crate::model) use factor::symmetry_group;
-use factor::{recognize_disjoint_factors, FactorizedGroup, FallbackOrder};
+use factor::{decompose_semi_factorized, recognize_disjoint_factors, FactorizedGroup, FallbackOrder};
 #[cfg(test)]
 use refine::branch_general_value;
 use refine::{
     has_any_moved_atom, is_orbit_cmp_safe, is_orbit_cmp_safe_by, minimize_across_candidates, refine_deterministic, DetOutcome,
     FactorScratch,
 };
+use semi::{choose_semi_factorized_lazy_ordered, SemiFactorizedGroup};
 
 /// A permutation of model values: maps each moved model value to its image
 /// (fixed points are left out).
@@ -127,6 +129,8 @@ enum ChosenPermInner<'a> {
     Borrowed(&'a FastPerm),
     FactorInline { fg: &'a FactorizedGroup, img: [u16; INLINE_KEYS] },
     FactorHeap { fg: &'a FactorizedGroup, img: Vec<u16> },
+    SemiInline { coset: &'a FastPerm, fg: &'a FactorizedGroup, img: [u16; INLINE_KEYS] },
+    SemiHeap { coset: &'a FastPerm, fg: &'a FactorizedGroup, img: Vec<u16> },
 }
 
 impl<'a> ChosenPerm<'a> {
@@ -142,11 +146,21 @@ impl<'a> ChosenPerm<'a> {
         Self(ChosenPermInner::FactorHeap { fg, img })
     }
 
+    fn semi_inline(coset: &'a FastPerm, fg: &'a FactorizedGroup, img: [u16; INLINE_KEYS]) -> Self {
+        Self(ChosenPermInner::SemiInline { coset, fg, img })
+    }
+
+    fn semi_heap(coset: &'a FastPerm, fg: &'a FactorizedGroup, img: Vec<u16>) -> Self {
+        Self(ChosenPermInner::SemiHeap { coset, fg, img })
+    }
+
     pub(super) fn apply(&self, v: &Value) -> tlx_value::Result<Option<Value>> {
         match &self.0 {
             ChosenPermInner::Borrowed(p) => p.apply(v),
             ChosenPermInner::FactorInline { fg, img } => PermMap::Table(fg, &img[..fg.total_keys]).apply(v),
             ChosenPermInner::FactorHeap { fg, img } => PermMap::Table(fg, img).apply(v),
+            ChosenPermInner::SemiInline { coset, fg, img } => PermMap::Semi(coset, fg, &img[..fg.total_keys]).apply(v),
+            ChosenPermInner::SemiHeap { coset, fg, img } => PermMap::Semi(coset, fg, img).apply(v),
         }
     }
 
@@ -158,6 +172,8 @@ impl<'a> ChosenPerm<'a> {
             ChosenPermInner::Borrowed(p) => p.apply_with_layout(v, layout),
             ChosenPermInner::FactorInline { fg, img } => PermMap::Table(fg, &img[..fg.total_keys]).apply_with_layout(v, layout),
             ChosenPermInner::FactorHeap { fg, img } => PermMap::Table(fg, img).apply_with_layout(v, layout),
+            ChosenPermInner::SemiInline { coset, fg, img } => PermMap::Semi(coset, fg, &img[..fg.total_keys]).apply_with_layout(v, layout),
+            ChosenPermInner::SemiHeap { coset, fg, img } => PermMap::Semi(coset, fg, img).apply_with_layout(v, layout),
         }
     }
 }
@@ -169,9 +185,21 @@ enum PermMap<'a> {
     Fast(&'a FastPerm),
     /// Direct factorized key-index -> target-index lookup table.
     Table(&'a FactorizedGroup, &'a [u16]),
+    /// Support-disjoint semi-factorized `(coset, factor_img)` product.
+    Semi(&'a FastPerm, &'a FactorizedGroup, &'a [u16]),
 }
 
 impl<'a> PermMap<'a> {
+    #[inline]
+    fn from_semi(coset: Option<&'a FastPerm>, fg: &'a FactorizedGroup, img: Option<&'a [u16]>) -> Self {
+        match (coset, img) {
+            (None, None) => PermMap::Id,
+            (Some(h), None) => PermMap::Fast(h),
+            (None, Some(f)) => PermMap::Table(fg, f),
+            (Some(h), Some(f)) => PermMap::Semi(h, fg, f),
+        }
+    }
+
     #[inline]
     fn is_id(self) -> bool {
         matches!(self, PermMap::Id)
@@ -183,6 +211,7 @@ impl<'a> PermMap<'a> {
             PermMap::Id => None,
             PermMap::Fast(p) => p.get(m),
             PermMap::Table(fg, img) => fg.map_atom(m, img),
+            PermMap::Semi(h, fg, img) => h.get(m).or_else(|| fg.map_atom(m, img)),
         }
     }
 
@@ -190,7 +219,7 @@ impl<'a> PermMap<'a> {
         match self {
             PermMap::Id => Ok(None),
             PermMap::Fast(p) => p.apply(v),
-            PermMap::Table(..) => ops::permute_shared(v, &|m| self.get(m).cloned()),
+            PermMap::Table(..) | PermMap::Semi(..) => ops::permute_shared(v, &|m| self.get(m).cloned()),
         }
     }
 
@@ -201,7 +230,7 @@ impl<'a> PermMap<'a> {
         match self {
             PermMap::Id => Ok(None),
             PermMap::Fast(p) => p.apply_with_layout(v, layout),
-            PermMap::Table(..) => ops::permute_shared_with_layout(v, layout, &|m| self.get(m).cloned()),
+            PermMap::Table(..) | PermMap::Semi(..) => ops::permute_shared_with_layout(v, layout, &|m| self.get(m).cloned()),
         }
     }
 }
@@ -487,6 +516,7 @@ enum GroupKind {
     #[default]
     Empty,
     Factorized(FactorizedGroup),
+    SemiFactorized(Box<SemiFactorizedGroup>),
     Explicit {
         perms: Vec<FastPerm>,
         moved: Vec<u64>,
@@ -546,8 +576,9 @@ impl Group {
     }
 
     /// Build a group from a generator list, recognizing disjoint symmetric-group
-    /// products without running group closure, and falling back to explicit
-    /// closure for arbitrary subgroups.
+    /// products and semi-factorized `H x prod_g Sym(K_g)` direct products
+    /// without running full group closure, falling back to explicit closure for
+    /// arbitrary subgroups.
     pub(super) fn from_generators(gens: Vec<Perm>) -> EResult<Group> {
         if gens.iter().all(HashMap::is_empty) {
             return Ok(Group::default());
@@ -558,7 +589,36 @@ impl Group {
             fg.set_fallback(FallbackOrder::ExplicitGens(flat_gens));
             return Ok(Group { kind: GroupKind::Factorized(fg), maps: Arc::new(OnceLock::new()), var_layouts: None, id: Self::next_id() });
         }
+        if let Some((raw_cosets, full_factors)) = decompose_semi_factorized(&gens) {
+            let semi = SemiFactorizedGroup::new(&gens, raw_cosets, full_factors)?;
+            return Ok(Group {
+                kind: GroupKind::SemiFactorized(Box::new(semi)),
+                maps: Arc::new(OnceLock::new()),
+                var_layouts: None,
+                id: Self::next_id(),
+            });
+        }
         Ok(Self::explicit(closure(gens)))
+    }
+
+    /// Whether `gens` generates a symmetry group eligible for fast default-mode
+    /// `OrbitSafety` (`FreshAllocSym`) activation without `-optimize`:
+    /// - any factorized product `prod_g Sym(K_g)`,
+    /// - any semi-factorized product `H x prod_g Sym(K_g)` with `|H| <= 16`, or
+    /// - any small explicit group with `|G| <= 16`.
+    pub(in crate::model) fn is_fast_default_orbit_gens(gens: &[Perm]) -> bool {
+        const DEFAULT_ORBIT_MAX_COSET_ORDER: usize = 16;
+        const DEFAULT_ORBIT_MAX_EXPLICIT_ORDER: usize = 16;
+        if gens.iter().all(HashMap::is_empty) {
+            return false;
+        }
+        if recognize_disjoint_factors(gens).is_some() {
+            return true;
+        }
+        if let Some((cosets, _)) = decompose_semi_factorized(gens) {
+            return cosets.len() < DEFAULT_ORBIT_MAX_COSET_ORDER;
+        }
+        close_under_composition_bounded(gens, DEFAULT_ORBIT_MAX_EXPLICIT_ORDER - 1).is_some_and(|perms| !perms.is_empty())
     }
 
     pub(super) fn set_var_layouts(&mut self, layouts: Option<Vec<ScalarsetLayout>>) {
@@ -602,6 +662,12 @@ impl Group {
         match &self.kind {
             GroupKind::Empty => HashSet::new(),
             GroupKind::Factorized(fg) => fg.factors.iter().flat_map(|f| f.keys.iter().copied()).collect(),
+            GroupKind::SemiFactorized(semi) => semi
+                .raw_cosets
+                .iter()
+                .flat_map(|p| p.keys().copied())
+                .chain(semi.fg.factors.iter().flat_map(|f| f.keys.iter().copied()))
+                .collect(),
             GroupKind::Explicit { raw, .. } => raw.iter().flat_map(|p| p.keys().copied()).collect(),
         }
     }
@@ -613,6 +679,7 @@ impl Group {
         match &self.kind {
             GroupKind::Empty => tlx_value::order::self_comparison_is_inert(v),
             GroupKind::Factorized(fg) => is_orbit_cmp_safe(v, layout, fg),
+            GroupKind::SemiFactorized(semi) => is_orbit_cmp_safe_by(v, layout, &|a| semi.is_moved(a)),
             GroupKind::Explicit { moved, kind_preserving, .. } => {
                 *kind_preserving && is_orbit_cmp_safe_by(v, layout, &|a| moved.binary_search(&a.compact_key()).is_ok())
             }
@@ -628,8 +695,18 @@ impl Group {
         }
     }
 
+    /// Read-only `(non_identity_H_cosets, full_factors)` when this group is a
+    /// semi-factorized direct product `H x prod_g Sym(K_g)`.
+    pub(super) fn semi_factorized_symmetry(&self) -> Option<(&[Perm], Vec<&[SymAtom]>)> {
+        match &self.kind {
+            GroupKind::SemiFactorized(semi) => Some((&semi.raw_cosets, semi.fg.factors.iter().map(|f| f.keys.as_ref()).collect())),
+            _ => None,
+        }
+    }
+
     /// The non-identity permutation maps for `InterpModel::symmetry_maps()`,
-    /// materialized on demand for factorized groups while `|G| <= 720`.
+    /// materialized on demand for factorized and semi-factorized groups while
+    /// `|G| <= 720`.
     pub(super) fn symmetry_maps(&self) -> &[Perm] {
         match &self.kind {
             GroupKind::Empty => &[],
@@ -639,6 +716,12 @@ impl Group {
                     return &[];
                 }
                 self.maps.get_or_init(|| fg.materialize_perms())
+            }
+            GroupKind::SemiFactorized(semi) => {
+                if semi.order > MAX_MATERIALIZED_ORDER {
+                    return &[];
+                }
+                self.maps.get_or_init(|| semi.materialize_perms())
             }
         }
     }
@@ -668,6 +751,19 @@ impl Group {
                 .ok()?;
                 Some(order)
             }
+            GroupKind::SemiFactorized(semi) => {
+                if semi.order > MAX_MATERIALIZED_ORDER {
+                    return None;
+                }
+                let mut order = Vec::with_capacity(semi.order.saturating_sub(1) as usize);
+                semi.for_each_perm_tlc_order(|h_idx, f_img| {
+                    let rank = semi.rank_of_semi(h_idx, Some(f_img)).expect("a non-identity permutation has a rank");
+                    order.push(rank);
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })
+                .ok()?;
+                Some(order)
+            }
         }
     }
 
@@ -689,7 +785,7 @@ impl Group {
     pub(super) fn least_total_perm(&self, val: &Value) -> EResult<Option<ChosenPerm<'_>>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Factorized(_) => {
+            GroupKind::Factorized(_) | GroupKind::SemiFactorized(_) => {
                 let slice = std::slice::from_ref(val);
                 self.choose_perm(&mut StateVals::Given(slice), &[0], CmpMode::Total, false)
             }
@@ -708,11 +804,13 @@ impl Group {
     }
 
     /// Canonicalize a state under `try_total_cmp` (used by compiled escape
-    /// mode for genuine outlier states under factorized symmetry).
+    /// mode for genuine outlier states under factorized or semi-factorized symmetry).
     pub(super) fn least_total_state_perm(&self, vals: &[Value], order: &[usize]) -> EResult<Option<ChosenPerm<'_>>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Factorized(_) => self.choose_perm(&mut StateVals::Given(vals), order, CmpMode::Total, false),
+            GroupKind::Factorized(_) | GroupKind::SemiFactorized(_) => {
+                self.choose_perm(&mut StateVals::Given(vals), order, CmpMode::Total, false)
+            }
             GroupKind::Explicit { perms, moved, .. } => {
                 // Explicit groups are small (`<= 720`): compare under `try_total_cmp`.
                 let mut best: Option<usize> = None;
@@ -762,6 +860,21 @@ impl Group {
         }
     }
 
+    /// Winning `(coset_idx, f_img)` for a semi-factorized group of any order
+    /// (including `|G| > 720`), or `None` when identity is least or the group
+    /// is not semi-factorized.
+    pub(super) fn least_semi_factor_perm(
+        &self,
+        vals: &mut StateVals,
+        order: &[usize],
+        cache_bags: bool,
+    ) -> EResult<Option<(Option<usize>, Option<Vec<u16>>)>> {
+        let GroupKind::SemiFactorized(semi) = &self.kind else {
+            return Ok(None);
+        };
+        self.choose_semi_factorized(semi, vals, order, CmpMode::Tlc, cache_bags)
+    }
+
     /// Index in `symmetry_maps()` of the permutation giving the least state of
     /// `vals` (used by `tlx-compile` `SymView` when `|G| <= 720`).
     pub(super) fn least_perm_index(&self, vals: &mut StateVals, order: &[usize], cache_bags: bool) -> EResult<Option<usize>> {
@@ -776,6 +889,13 @@ impl Group {
                     Ok(choose_factorized_lazy_ordered(fg, vals, order, self.var_layouts())?.and_then(|img| fg.rank_of_img(&img)))
                 }
             },
+            GroupKind::SemiFactorized(semi) => {
+                let Some((coset_idx, f_img)) = self.choose_semi_factorized(semi, vals, order, CmpMode::Tlc, cache_bags)? else {
+                    return Ok(None);
+                };
+                let h_idx = coset_idx.map_or(0u8, |ci| (ci + 1) as u8);
+                Ok(semi.rank_of_semi(h_idx, f_img.as_deref()))
+            }
         }
     }
 
@@ -792,7 +912,78 @@ impl Group {
                     Ok(choose_factorized_lazy_ordered(fg, vals, order, self.var_layouts())?.map(|img| ChosenPerm::factor_heap(fg, img)))
                 }
             },
+            GroupKind::SemiFactorized(semi) => {
+                let Some((coset_idx, f_img)) = self.choose_semi_factorized(semi, vals, order, mode, cache_bags)? else {
+                    return Ok(None);
+                };
+                Ok(semi.to_chosen_perm(coset_idx, f_img))
+            }
         }
+    }
+
+    fn choose_semi_factorized(
+        &self,
+        semi: &SemiFactorizedGroup,
+        vals: &mut StateVals,
+        order: &[usize],
+        mode: CmpMode,
+        cache_bags: bool,
+    ) -> EResult<Option<(Option<usize>, Option<Vec<u16>>)>> {
+        if mode == CmpMode::Tlc {
+            let safe = order.iter().all(|&var| is_orbit_cmp_safe_by(vals.get(var), self.var_layout(var), &|a| semi.is_moved(a)));
+            if !safe {
+                return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+            }
+        }
+        let mut best_h: Option<usize> = None;
+        let mut best_f: Option<Vec<u16>> =
+            match self.choose_factorized(&semi.fg, vals, order, mode, cache_bags, |win| semi.extract_img(win))? {
+                FactorChoice::Done(img) => img,
+                FactorChoice::FallbackOrdered => {
+                    return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+                }
+            };
+
+        let mut h_vals = vec![Value::Bool(false); vals.len()];
+        for (ci, h) in semi.cosets.iter().enumerate() {
+            let mut changed = false;
+            for &var in order {
+                let v = vals.get(var);
+                match h.apply_with_layout(v, self.var_layout(var))? {
+                    Some(hv) => {
+                        h_vals[var] = hv;
+                        changed = true;
+                    }
+                    None => h_vals[var] = v.clone(),
+                }
+            }
+            if !changed {
+                continue;
+            }
+            let cand_f = match self
+                .choose_factorized(&semi.fg, &mut StateVals::Given(&h_vals), order, mode, cache_bags, |win| semi.extract_img(win))?
+            {
+                FactorChoice::Done(img) => img,
+                FactorChoice::FallbackOrdered => {
+                    return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+                }
+            };
+            let cand_pm = PermMap::from_semi(Some(h), &semi.fg, cand_f.as_deref());
+            let best_pm = PermMap::from_semi(best_h.map(|bi| &semi.cosets[bi]), &semi.fg, best_f.as_deref());
+            for &var in order {
+                let v = vals.get(var);
+                match cmp_images_mode(mode, cand_pm, v, best_pm, v, self.var_layout(var))? {
+                    Ordering::Greater => break,
+                    Ordering::Equal => {}
+                    Ordering::Less => {
+                        best_h = Some(ci);
+                        best_f = cand_f;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((best_h.is_some() || best_f.is_some()).then_some((best_h, best_f)))
     }
 
     fn choose_factorized<R>(
@@ -1223,17 +1414,23 @@ fn compose(p: &Perm, q: &Perm) -> Perm {
 }
 
 fn closure(gens: Vec<Perm>) -> Vec<Perm> {
+    close_under_composition(gens, None).expect("unbounded closure completes")
+}
+
+fn close_under_composition_bounded(gens: &[Perm], max_non_id: usize) -> Option<Vec<Perm>> {
+    close_under_composition(gens.iter().cloned(), Some(max_non_id))
+}
+
+fn close_under_composition(gens: impl IntoIterator<Item = Perm>, max_non_id: Option<usize>) -> Option<Vec<Perm>> {
     let mut perms: Vec<Perm> = Vec::new();
     for g in gens {
         if !g.is_empty() && !perms.contains(&g) {
+            if max_non_id.is_some_and(|limit| perms.len() >= limit) {
+                return None;
+            }
             perms.push(g);
         }
     }
-    close_under_composition(&mut perms);
-    perms
-}
-
-fn close_under_composition(perms: &mut Vec<Perm>) {
     let generators = perms.len();
     let mut start = 0;
     loop {
@@ -1242,12 +1439,15 @@ fn close_under_composition(perms: &mut Vec<Perm>) {
             for j in start..end {
                 let c = compose(&perms[i], &perms[j]);
                 if !c.is_empty() && !perms.contains(&c) {
+                    if max_non_id.is_some_and(|limit| perms.len() >= limit) {
+                        return None;
+                    }
                     perms.push(c);
                 }
             }
         }
         if perms.len() == end {
-            break;
+            return Some(perms);
         }
         start = end;
     }

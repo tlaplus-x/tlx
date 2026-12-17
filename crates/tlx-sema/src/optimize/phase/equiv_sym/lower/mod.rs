@@ -5,7 +5,7 @@
 mod expr;
 mod init;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
@@ -546,9 +546,9 @@ impl<'a> LowerCtx<'a> {
                         Some(_) => MvType::Unknown,
                     });
                 }
-                Shape::Model { groups: mask, mv_type: mv_type.unwrap_or(MvType::Untyped), unmoved: Some(BTreeSet::new()) }
+                Shape::Model { groups: mask, mv_type: mv_type.unwrap_or(MvType::Untyped), unmoved: Some(Shape::empty_str_set()) }
             }
-            SymGroupKind::Str => Shape::Str { groups: mask, unmoved: Some(BTreeSet::new()) },
+            SymGroupKind::Str => Shape::Str { groups: mask, unmoved: Some(Shape::empty_str_set()) },
             SymGroupKind::Int => Shape::IntKey { groups: mask },
         };
         self.used_groups |= mask;

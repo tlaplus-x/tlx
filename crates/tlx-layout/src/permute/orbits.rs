@@ -82,6 +82,16 @@ impl AtomOrbits {
         Self { atoms, ints }
     }
 
+    /// Combine orbits from a support-disjoint semi-factorized direct product
+    /// `H x prod_g Sym(K_g)` without materializing `|H| * prod_g |K_g|!` maps.
+    pub fn from_semi_factorized(cosets: &[HashMap<SymAtom, Value>], factors: &[&[SymAtom]]) -> Self {
+        let mut h = Self::from_group(cosets);
+        let f = Self::from_factors(factors);
+        h.atoms.extend(f.atoms);
+        h.ints.extend(f.ints);
+        h
+    }
+
     /// Preserve fixed function domains and container bounds. Rebuild maps
     /// through their checked constructor as expanded keys may exceed its limits.
     pub fn close(&self, shape: &Shape) -> Shape {

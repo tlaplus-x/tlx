@@ -56,7 +56,7 @@ emitters:
    Every read constant structure is lifted into Lean `ConstVal` and every
    runtime generator is decidably verified (`generatorsValid consts generators = true`)
    so Lean rejects non-automorphic permutations violating coupled or ring constants.
-6. **`FreshAllocSymCertificate.lean` (`phase/fresh_alloc_sym/`, enabled under `-optimize`):** injective-memo
+6. **`FreshAllocSymCertificate.lean` (`phase/fresh_alloc_sym/`):** injective-memo
    fresh-slot allocator `CHOOSE` orbit symmetry and reconstructible `VIEW`s layered
    over `ChooseSymPrelude.lean`, `EquivSymCertificate.lean`, `OrbitQuotient.lean`,
    and `SubgroupSymCertificate.lean`. Covers order-dependent fresh-key allocation
@@ -64,7 +64,9 @@ emitters:
    under an arbitrary universally quantified `valRank`, proving free-slot transposition
    orbit simulation (`StepBranchRel_sim`) jointly with constant-stabilizing coupled
    subgroups (`Aut(...) x Permutations(K)`) and reconstructible tuple `VIEW`s omitting
-   the memo table (`tbl`) and/or `lastIndiff` cursor (`lastHash`).
+   the memo table (`tbl`) and/or `lastIndiff` cursor (`lastHash`). Enabled in default
+   mode when the certified group is factorized, semi-factorized (`|H| <= 16`), or small
+   explicit (`|G| <= 16`), and unconditionally under `-optimize`.
 
 ## Examples
 

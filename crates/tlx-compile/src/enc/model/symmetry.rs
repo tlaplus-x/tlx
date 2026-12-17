@@ -7,11 +7,13 @@
 //! completion of a single irreducible item.
 
 mod branch;
+mod candidates;
 #[cfg(test)]
 mod factor_tests;
 mod order;
 mod refine;
 mod scratch;
+mod semi;
 mod small_orbit;
 #[cfg(test)]
 mod tests;
@@ -31,9 +33,10 @@ use tlx_native::fp_words;
 use tlx_runtime::ModelError;
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
-use branch::choose_factorized_words;
+use branch::{choose_factorized_words, choose_factorized_words_with_coset};
 use order::WordOrder;
 use scratch::FactorScratch;
+pub(super) use semi::{apply_coset_words, choose_least_semi_factor_words, orbit_fp_semi_factorized, SemiFactorSymmetry};
 pub(super) use small_orbit::SmallOrbitTable;
 
 use super::SemFp;
@@ -44,9 +47,11 @@ static NEXT_SYM_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compiled encoded-word SYMMETRY engine: factorized partition refinement for
 /// disjoint symmetric-group products of any order (`|G| <= 720` and `|G| > 720`),
+/// semi-factorized coset-by-factorized canonicalization for `H x prod_g Sym(K_g)`,
 /// or explicit per-element `PermPlan` iteration for arbitrary non-full subgroups.
 pub(super) enum SymmetryEngine {
     Factorized(FactorSymmetry),
+    SemiFactorized(Box<SemiFactorSymmetry>),
     Explicit(SymmetryPlans),
 }
 
@@ -55,6 +60,7 @@ impl SymmetryEngine {
     pub(super) fn id(&self) -> u64 {
         match self {
             SymmetryEngine::Factorized(f) => f.id,
+            SymmetryEngine::SemiFactorized(s) => s.id,
             SymmetryEngine::Explicit(e) => e.id,
         }
     }
@@ -63,6 +69,7 @@ impl SymmetryEngine {
     pub(super) fn is_moved(&self, atom: SymAtom) -> bool {
         match self {
             SymmetryEngine::Factorized(f) => f.fg.lookup(atom).is_some(),
+            SymmetryEngine::SemiFactorized(s) => s.moved_keys.binary_search(&atom.compact_key()).is_ok(),
             SymmetryEngine::Explicit(e) => e.moved_keys.binary_search(&atom.compact_key()).is_ok(),
         }
     }
@@ -72,7 +79,7 @@ impl SymmetryEngine {
     #[inline]
     pub(super) fn is_kind_preserving(&self) -> bool {
         match self {
-            SymmetryEngine::Factorized(_) => true,
+            SymmetryEngine::Factorized(_) | SymmetryEngine::SemiFactorized(_) => true,
             SymmetryEngine::Explicit(e) => e.kind_preserving,
         }
     }
@@ -82,6 +89,7 @@ impl SymmetryEngine {
     pub(super) fn small_table(&self) -> Option<&SmallOrbitTable> {
         match self {
             SymmetryEngine::Factorized(f) => f.small_table.as_deref(),
+            SymmetryEngine::SemiFactorized(_) => None,
             SymmetryEngine::Explicit(e) => e.small_table.as_deref(),
         }
     }
@@ -92,15 +100,15 @@ pub(super) struct FactorSymmetry {
     pub(super) id: u64,
     pub(super) fg: FactorGroupSpec,
     /// Precomputed identity image table for `fg` (zero-alloc identity evaluation).
-    id_img: Box<[u16]>,
+    pub(super) id_img: Box<[u16]>,
     /// One factor plan per variable in the layout (no `|G|` materialization).
     pub(super) plans: Vec<FactorPlan>,
     /// Precomputed: whether variable `i` contains any `>= 2`-word bitset.
-    wide_bitset: Box<[bool]>,
+    pub(super) wide_bitset: Box<[bool]>,
     /// Precomputed: whether variable `i` contains any `Shape::Dyn` slot.
-    has_dyn_var: Box<[bool]>,
+    pub(super) has_dyn_var: Box<[bool]>,
     /// Precomputed: whether any variable in the layout contains `Shape::Dyn`.
-    has_dyn: bool,
+    pub(super) has_dyn: bool,
     /// Precomputed: `!has_dyn` and no variable has a dynamic witness, so
     /// `orbit_fp_factorized` can permute words directly without per-variable
     /// `SemFp` / dynamic-witness checks whenever `sem.is_none()`.
@@ -108,7 +116,7 @@ pub(super) struct FactorSymmetry {
     /// Non-identity variables ordered for `orbit_fp`: zero-branching
     /// deterministic plans (`Atom`, `BitsetAtom`, invariant-payload `Fcn`/`Map`)
     /// first, then remaining variables narrowest-first.
-    orbit_order: Box<[usize]>,
+    pub(super) orbit_order: Box<[usize]>,
     /// Precomputed: every variable is `!has_dyn_or_ref() && is_orbit_cmp_safe()`,
     /// so `SymView` word-level TLC comparison is statically total and error-free.
     pub(super) all_orbit_cmp_safe: bool,
@@ -123,7 +131,7 @@ pub(super) struct FactorSymmetry {
     ref_offsets: Box<[usize]>,
     /// Precompiled word-level orbit canonicalizer for small plain-word
     /// factor groups (`2 <= |G| <= 256`).
-    small_table: Option<Box<SmallOrbitTable>>,
+    pub(super) small_table: Option<Box<SmallOrbitTable>>,
 }
 
 impl FactorSymmetry {
@@ -133,6 +141,16 @@ impl FactorSymmetry {
     }
 
     fn new_with_layouts(fg: FactorGroupSpec, plans: Vec<FactorPlan>, layout: &Layout, var_layouts: Option<&[ScalarsetLayout]>) -> Self {
+        Self::new_with_layouts_opts(fg, plans, layout, var_layouts, true)
+    }
+
+    pub(super) fn new_with_layouts_opts(
+        fg: FactorGroupSpec,
+        plans: Vec<FactorPlan>,
+        layout: &Layout,
+        var_layouts: Option<&[ScalarsetLayout]>,
+        allow_multiword_small_table: bool,
+    ) -> Self {
         let id = NEXT_SYM_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let id_img: Box<[u16]> = fg.identity_img().into();
         let wide_bitset: Box<[bool]> = plans.iter().map(FactorPlan::has_wide_bitset).collect();
@@ -166,8 +184,14 @@ impl FactorSymmetry {
         } else {
             (None, Box::from([]))
         };
+        let small_table_allowed = plain_words_orbit
+            && (allow_multiword_small_table
+                || layout.word_groups().iter().all(|g| match g {
+                    tlx_layout::pack::FieldGroup::Word { index, words, .. } => *words <= 1 || plans[*index].is_identity(),
+                    tlx_layout::pack::FieldGroup::Packed { .. } => true,
+                }));
         let small_table =
-            if plain_words_orbit { SmallOrbitTable::from_factor_group(&fg, layout, &plans, var_layouts).map(Box::new) } else { None };
+            if small_table_allowed { SmallOrbitTable::from_factor_group(&fg, layout, &plans, var_layouts).map(Box::new) } else { None };
         Self {
             id,
             fg,
@@ -259,6 +283,10 @@ pub(super) fn compile_symmetry_with_layouts<'a>(
             }
         }
         return Some(SymmetryEngine::Factorized(FactorSymmetry::new_with_layouts(fg, plans, layout, var_layouts)));
+    }
+    if let Some((raw_cosets, factors)) = base.semi_factorized_symmetry() {
+        return SemiFactorSymmetry::compile(raw_cosets, &factors, layout, var_layouts, var_name, notes)
+            .map(|semi| SymmetryEngine::SemiFactorized(Box::new(semi)));
     }
     let maps = base.symmetry_maps();
     if maps.is_empty() {
@@ -498,6 +526,7 @@ pub(super) fn orbit_fp(
 ) -> Result<u64, ModelError> {
     match engine {
         SymmetryEngine::Factorized(fsym) => Ok(orbit_fp_factorized(fsym, layout, words, sem)),
+        SymmetryEngine::SemiFactorized(semi) => Ok(orbit_fp_semi_factorized(semi, layout, words, sem)),
         SymmetryEngine::Explicit(plans) => orbit_fp_explicit_plans(plans, order, layout, words, sem, ref_digests),
     }
 }
@@ -529,6 +558,126 @@ pub(super) fn orbit_fp_factorized(fsym: &FactorSymmetry, layout: &Layout, words:
     orbit_fp_factorized_search(fsym, layout, words, sem)
 }
 
+/// Write the `FactorSymmetry`-canonical word vector of `words` (with optional
+/// support-disjoint `coset` composed on `Shape::Ref`/`Shape::Dyn` leaves) into
+/// `dst`. Shared by `SemiFactorSymmetry` (`CODE-08`).
+pub(super) fn canonical_words_factorized(
+    fsym: &FactorSymmetry,
+    layout: &Layout,
+    words: &[u64],
+    sem: Option<&SemFp>,
+    coset: Option<&HashMap<SymAtom, Value>>,
+    dst: &mut Vec<u64>,
+) {
+    let sem = sem.filter(|s| s.state_needs_canonical(layout));
+    if sem.is_none() && coset.is_none() {
+        if let Some(table) = &fsym.small_table {
+            table.canonicalize_into(words, dst);
+            return;
+        }
+    }
+    canonical_words_factorized_search(fsym, layout, words, sem, coset, dst);
+}
+
+fn canonical_words_factorized_search(
+    fsym: &FactorSymmetry,
+    layout: &Layout,
+    words: &[u64],
+    sem: Option<&SemFp>,
+    coset: Option<&HashMap<SymAtom, Value>>,
+    dst: &mut Vec<u64>,
+) {
+    let sem = sem.filter(|s| s.state_needs_canonical(layout));
+    FACTOR_SCRATCH.with(|s| {
+        let mut scratch = s.borrow_mut();
+        let non_id = choose_factorized_words_with_coset(fsym, &fsym.orbit_order, layout, words, sem, coset, WordOrder::Orbit, &mut scratch);
+        if !non_id && !fsym.has_dyn && (coset.is_none() || sem.is_none()) {
+            match sem {
+                Some(s) => s.semantic_state(layout, words, dst),
+                None => {
+                    dst.clear();
+                    dst.extend_from_slice(words);
+                }
+            }
+            return;
+        }
+        let img = if non_id { scratch.img.as_slice() } else { &fsym.id_img };
+        write_factor_orbit_words(fsym, layout, img, coset, words, sem, dst);
+    });
+}
+
+fn write_factor_orbit_words(
+    fsym: &FactorSymmetry,
+    layout: &Layout,
+    img: &[u16],
+    coset: Option<&HashMap<SymAtom, Value>>,
+    words: &[u64],
+    sem: Option<&SemFp>,
+    out_buf: &mut Vec<u64>,
+) {
+    out_buf.clear();
+    out_buf.resize(words.len(), 0);
+    if fsym.plain_words_orbit && sem.is_none() && coset.is_none() {
+        for group in layout.word_groups() {
+            match group {
+                FieldGroup::Word { index, offset, words: w } => {
+                    let i = *index;
+                    let r = *offset..*offset + *w;
+                    let plan = &fsym.plans[i];
+                    if plan.is_identity() {
+                        out_buf[r.clone()].copy_from_slice(&words[r]);
+                    } else {
+                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                        unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r]) };
+                    }
+                }
+                FieldGroup::Packed { word, fields } => {
+                    // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
+                    unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, out_buf) };
+                }
+            }
+        }
+    } else {
+        for group in layout.word_groups() {
+            match group {
+                FieldGroup::Word { index, offset, words: w } => {
+                    let i = *index;
+                    let r = *offset..*offset + *w;
+                    let plan = &fsym.plans[i];
+                    let node = layout.node(i);
+                    if plan.is_identity() {
+                        out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
+                        if let Some(s) = sem {
+                            if let Some(store) = &s.store {
+                                let refs = &s.state[s.var_refs[i].clone()];
+                                if !refs.is_empty() {
+                                    let pin = store.pin();
+                                    for &off in refs {
+                                        out_buf[off] = pin.digest(out_buf[off]);
+                                    }
+                                }
+                            }
+                            if node.has_dynamic_witness() {
+                                node.canonicalize_orbit_words(&mut out_buf[r]);
+                            }
+                        }
+                    } else {
+                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                        unsafe { plan.apply_orbit_with_coset_unchecked(&fsym.fg, img, coset, &words[r.clone()], &mut out_buf[r.clone()]) };
+                        if node.has_dynamic_witness() {
+                            node.canonicalize_orbit_words(&mut out_buf[r]);
+                        }
+                    }
+                }
+                FieldGroup::Packed { word, fields } => {
+                    // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
+                    unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, out_buf) };
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn orbit_fp_factorized_search(fsym: &FactorSymmetry, layout: &Layout, words: &[u64], sem: Option<&SemFp>) -> u64 {
     let sem = sem.filter(|s| s.state_needs_canonical(layout));
     FACTOR_SCRATCH.with(|s| {
@@ -541,68 +690,8 @@ pub(super) fn orbit_fp_factorized_search(fsym: &FactorSymmetry, layout: &Layout,
             };
         }
         let mut out_buf = std::mem::take(&mut scratch.out_buf);
-        out_buf.clear();
-        out_buf.resize(words.len(), 0);
         let img = if non_id { scratch.img.as_slice() } else { &fsym.id_img };
-        if fsym.plain_words_orbit && sem.is_none() {
-            for group in layout.word_groups() {
-                match group {
-                    FieldGroup::Word { index, offset, words: w } => {
-                        let i = *index;
-                        let r = *offset..*offset + *w;
-                        let plan = &fsym.plans[i];
-                        if plan.is_identity() {
-                            out_buf[r.clone()].copy_from_slice(&words[r]);
-                        } else {
-                            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                            unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r]) };
-                        }
-                    }
-                    FieldGroup::Packed { word, fields } => {
-                        // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
-                        unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, &mut out_buf) };
-                    }
-                }
-            }
-        } else {
-            for group in layout.word_groups() {
-                match group {
-                    FieldGroup::Word { index, offset, words: w } => {
-                        let i = *index;
-                        let r = *offset..*offset + *w;
-                        let plan = &fsym.plans[i];
-                        let node = layout.node(i);
-                        if plan.is_identity() {
-                            out_buf[r.clone()].copy_from_slice(&words[r.clone()]);
-                            if let Some(s) = sem {
-                                if let Some(store) = &s.store {
-                                    let refs = &s.state[s.var_refs[i].clone()];
-                                    if !refs.is_empty() {
-                                        let pin = store.pin();
-                                        for &off in refs {
-                                            out_buf[off] = pin.digest(out_buf[off]);
-                                        }
-                                    }
-                                }
-                                if node.has_dynamic_witness() {
-                                    node.canonicalize_orbit_words(&mut out_buf[r]);
-                                }
-                            }
-                        } else {
-                            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                            unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, &words[r.clone()], &mut out_buf[r.clone()]) };
-                            if node.has_dynamic_witness() {
-                                node.canonicalize_orbit_words(&mut out_buf[r]);
-                            }
-                        }
-                    }
-                    FieldGroup::Packed { word, fields } => {
-                        // SAFETY: valid words from the matching encoder/program; `out_buf` was zeroed above.
-                        unsafe { apply_factor_packed_group::<true>(fsym, img, *word, fields, words, &mut out_buf) };
-                    }
-                }
-            }
-        }
+        write_factor_orbit_words(fsym, layout, img, None, words, sem, &mut out_buf);
         let fp = fp_words(&out_buf);
         scratch.out_buf = out_buf;
         fp

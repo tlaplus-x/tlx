@@ -190,10 +190,10 @@ pub(super) fn tighten_shape_with_hint(shape: &Shape, hint: &IntBoundHint) -> Sha
         (Shape::Set { elem, finite, max_card }, IntBoundHint::Set(eh)) => {
             Shape::Set { elem: Box::new(tighten_shape_with_hint(elem, eh)), finite: *finite, max_card: *max_card }
         }
-        (Shape::Record(fs), IntBoundHint::Record(hfs)) => Shape::Record(
+        (Shape::Record(fs), IntBoundHint::Record(hfs)) => Shape::record(
             fs.iter().map(|(k, v)| (k.clone(), hfs.get(k).map_or_else(|| v.clone(), |h| tighten_shape_with_hint(v, h)))).collect(),
         ),
-        (Shape::Union(us), _) => Shape::Union(us.iter().map(|u| tighten_shape_with_hint(u, hint)).collect()),
+        (Shape::Union(us), _) => Shape::union(us.iter().map(|u| tighten_shape_with_hint(u, hint)).collect()),
         _ => shape.clone(),
     }
 }
@@ -252,9 +252,15 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
         (Shape::Str { groups: g1, unmoved: u1 }, Shape::Str { groups: g2, unmoved: u2 }) => {
             let unmoved = match (u1, u2) {
                 (Some(s1), Some(s2)) => {
-                    let mut m = s1.clone();
-                    m.extend(s2.iter().cloned());
-                    (m.len() <= MAX_STR_SET).then_some(m)
+                    if s2.is_empty() || Arc::ptr_eq(s1, s2) {
+                        Some(Arc::clone(s1))
+                    } else if s1.is_empty() {
+                        Some(Arc::clone(s2))
+                    } else {
+                        let mut m = (**s1).clone();
+                        m.extend(s2.iter().cloned());
+                        (m.len() <= MAX_STR_SET).then(|| Arc::new(m))
+                    }
                 }
                 _ => None,
             };
@@ -263,9 +269,15 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
         (Shape::Model { groups: g1, mv_type: t1, unmoved: u1 }, Shape::Model { groups: g2, mv_type: t2, unmoved: u2 }) => {
             let unmoved = match (u1, u2) {
                 (Some(a), Some(b)) => {
-                    let mut m = a.clone();
-                    m.extend(b.iter().cloned());
-                    (m.len() <= MAX_UNMOVED_SET).then_some(m)
+                    if b.is_empty() || Arc::ptr_eq(a, b) {
+                        Some(Arc::clone(a))
+                    } else if a.is_empty() {
+                        Some(Arc::clone(b))
+                    } else {
+                        let mut m = (**a).clone();
+                        m.extend(b.iter().cloned());
+                        (m.len() <= MAX_UNMOVED_SET).then(|| Arc::new(m))
+                    }
                 }
                 _ => None,
             };
@@ -279,7 +291,7 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
             Shape::Set { elem: Box::new(join_shape(e1, e2)), finite: *f1 && *f2, max_card }
         }
         (Shape::Tuple(t1), Shape::Tuple(t2)) if t1.len() == t2.len() => {
-            Shape::Tuple(t1.iter().zip(t2).map(|(x, y)| join_shape(x, y)).collect())
+            Shape::tuple(t1.iter().zip(t2.iter()).map(|(x, y)| join_shape(x, y)).collect())
         }
         (Shape::Tuple(t1), Shape::Tuple(t2)) => {
             let mut e = Shape::Bottom;
@@ -293,14 +305,14 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
         }
         (Shape::Seq { elem, min_len, max_len }, Shape::Tuple(ts)) | (Shape::Tuple(ts), Shape::Seq { elem, min_len, max_len }) => {
             let mut e = (**elem).clone();
-            for x in ts {
+            for x in ts.iter() {
                 e = join_shape(&e, x);
             }
             let len = ts.len() as u32;
             Shape::Seq { elem: Box::new(e), min_len: (*min_len).min(len), max_len: max_len.map(|h| h.max(len)) }
         }
         (Shape::Record(r1), Shape::Record(r2)) if r1.len() == r2.len() && r1.keys().eq(r2.keys()) => {
-            Shape::Record(r1.iter().map(|(k, v)| (k.clone(), join_shape(v, &r2[k]))).collect())
+            Shape::record(r1.iter().map(|(k, v)| (k.clone(), join_shape(v, &r2[k]))).collect())
         }
         (
             Shape::Func { dom: d1, exact_dom: ed1, range: r1, max_dom: c1 },
@@ -336,7 +348,7 @@ pub(in crate::optimize::phase) fn join_shape(a: &Shape, b: &Shape) -> Shape {
                 merged.pop().unwrap()
             } else if merged.len() <= MAX_UNION_MEMBERS {
                 merged.sort();
-                Shape::Union(merged)
+                Shape::union(merged)
             } else {
                 Shape::Top
             }
@@ -376,10 +388,10 @@ pub(super) fn widen_diff(old: &Shape, new: &Shape) -> Shape {
             max_len: if hi1 == hi2 { *hi2 } else { None },
         },
         (Shape::Tuple(t1), Shape::Tuple(t2)) if t1.len() == t2.len() => {
-            Shape::Tuple(t1.iter().zip(t2).map(|(a, b)| widen_diff(a, b)).collect())
+            Shape::tuple(t1.iter().zip(t2.iter()).map(|(a, b)| widen_diff(a, b)).collect())
         }
         (Shape::Record(r1), Shape::Record(r2)) if r1.len() == r2.len() && r1.keys().eq(r2.keys()) => {
-            Shape::Record(r1.iter().map(|(k, v)| (k.clone(), widen_diff(v, &r2[k]))).collect())
+            Shape::record(r1.iter().map(|(k, v)| (k.clone(), widen_diff(v, &r2[k]))).collect())
         }
         (Shape::Func { dom: d1, range: r1, max_dom: c1, .. }, Shape::Func { dom: d2, exact_dom, range: r2, max_dom: c2 }) => {
             let wdom = widen_diff(d1, d2);
@@ -392,9 +404,9 @@ pub(super) fn widen_diff(old: &Shape, new: &Shape) -> Shape {
             }
         }
         (Shape::Union(u1), Shape::Union(u2)) if u1.len() == u2.len() => {
-            let mut next: Vec<Shape> = u1.iter().zip(u2).map(|(a, b)| widen_diff(a, b)).collect();
+            let mut next: Vec<Shape> = u1.iter().zip(u2.iter()).map(|(a, b)| widen_diff(a, b)).collect();
             next.sort();
-            Shape::Union(next)
+            Shape::union(next)
         }
         _ => widen_shape(new),
     }
@@ -405,8 +417,8 @@ pub(super) fn widen_shape(s: &Shape) -> Shape {
         Shape::Int(_) => Shape::Int(None),
         Shape::Set { elem, finite, .. } => Shape::Set { elem: Box::new(widen_shape(elem)), finite: *finite, max_card: None },
         Shape::Seq { elem, .. } => Shape::Seq { elem: Box::new(widen_shape(elem)), min_len: 0, max_len: None },
-        Shape::Tuple(ts) => Shape::Tuple(ts.iter().map(widen_shape).collect()),
-        Shape::Record(fs) => Shape::Record(fs.iter().map(|(k, v)| (k.clone(), widen_shape(v))).collect()),
+        Shape::Tuple(ts) => Shape::tuple(ts.iter().map(widen_shape).collect()),
+        Shape::Record(fs) => Shape::record(fs.iter().map(|(k, v)| (k.clone(), widen_shape(v))).collect()),
         Shape::Func { dom, exact_dom, range, max_dom } => {
             let wdom = widen_shape(dom);
             let exact = *exact_dom && wdom == **dom;
@@ -415,7 +427,7 @@ pub(super) fn widen_shape(s: &Shape) -> Shape {
         Shape::Union(us) => {
             let mut next: Vec<Shape> = us.iter().map(widen_shape).collect();
             next.sort();
-            Shape::Union(next)
+            Shape::union(next)
         }
         other => other.clone(),
     }
@@ -440,14 +452,14 @@ pub(super) fn narrow_record_field_eq(cur: &Shape, field: &str, other: &Shape, eq
         if &updated == fval {
             return None;
         }
-        let mut next = fs.clone();
+        let mut next = (**fs).clone();
         next.insert(Arc::from(field), updated);
-        return Some(Shape::Record(next));
+        return Some(Shape::record(next));
     }
     let Shape::Union(us) = cur else { return None };
     let mut kept = Vec::new();
     let mut changed = false;
-    for u in us {
+    for u in us.iter() {
         let Shape::Record(fs) = u else {
             kept.push(u.clone());
             continue;
@@ -480,7 +492,7 @@ pub(super) fn narrow_record_field_eq(cur: &Shape, field: &str, other: &Shape, eq
         1 => Some(kept.pop().unwrap()),
         _ => {
             kept.sort();
-            Some(Shape::Union(kept))
+            Some(Shape::union(kept))
         }
     }
 }
@@ -511,7 +523,7 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
                 1 => kept.pop().unwrap(),
                 _ => {
                     kept.sort();
-                    Shape::Union(kept)
+                    Shape::union(kept)
                 }
             }
         }
@@ -537,11 +549,11 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
         (Shape::Str { groups: g1, unmoved: u1 }, Shape::Str { groups: g2, unmoved: u2 }) => {
             let g = g1 & g2;
             let u = match (u1, u2) {
-                (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
-                (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+                (Some(a), Some(b)) => Some(Arc::new(a.intersection(b).cloned().collect::<std::collections::BTreeSet<_>>())),
+                (Some(a), None) | (None, Some(a)) => Some(Arc::clone(a)),
                 (None, None) => None,
             };
-            if g == 0 && u.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
+            if g == 0 && u.as_deref().is_some_and(std::collections::BTreeSet::is_empty) {
                 Shape::Bottom
             } else {
                 Shape::Str { groups: g, unmoved: u }
@@ -550,11 +562,11 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
         (Shape::Model { groups: g1, mv_type: t1, unmoved: u1 }, Shape::Model { groups: g2, mv_type: t2, unmoved: u2 }) => {
             let g = g1 & g2;
             let u = match (u1, u2) {
-                (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
-                (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+                (Some(a), Some(b)) => Some(Arc::new(a.intersection(b).cloned().collect::<std::collections::BTreeSet<_>>())),
+                (Some(a), None) | (None, Some(a)) => Some(Arc::clone(a)),
                 (None, None) => None,
             };
-            if g == 0 && u.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
+            if g == 0 && u.as_deref().is_some_and(std::collections::BTreeSet::is_empty) {
                 Shape::Bottom
             } else {
                 let mv_type = if *t1 == MvType::Unknown { *t2 } else { *t1 };
@@ -576,7 +588,7 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
                 if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
                     Shape::Bottom
                 } else {
-                    Shape::Tuple(narrowed)
+                    Shape::tuple(narrowed)
                 }
             }
         }
@@ -589,7 +601,7 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
                 if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
                     Shape::Bottom
                 } else {
-                    Shape::Tuple(narrowed)
+                    Shape::tuple(narrowed)
                 }
             }
         }
@@ -597,16 +609,16 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
             if t1.len() != t2.len() {
                 Shape::Bottom
             } else {
-                let narrowed: Vec<Shape> = t1.iter().zip(t2).map(|(a, b)| narrow_shape(a, b)).collect();
+                let narrowed: Vec<Shape> = t1.iter().zip(t2.iter()).map(|(a, b)| narrow_shape(a, b)).collect();
                 if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
                     Shape::Bottom
                 } else {
-                    Shape::Tuple(narrowed)
+                    Shape::tuple(narrowed)
                 }
             }
         }
         (Shape::Record(r1), Shape::Record(r2)) if r1.len() == r2.len() && r1.keys().eq(r2.keys()) => {
-            Shape::Record(r1.iter().map(|(k, v)| (k.clone(), narrow_shape(v, &r2[k]))).collect())
+            Shape::record(r1.iter().map(|(k, v)| (k.clone(), narrow_shape(v, &r2[k]))).collect())
         }
         (
             Shape::Func { dom: d1, exact_dom: ed1, range: r1, max_dom: c1 },
@@ -667,18 +679,18 @@ pub(super) fn exclude_single_value(cur: &Shape, lit: &Shape) -> Option<Shape> {
             if !set.contains(removed) {
                 return None;
             }
-            let mut next = set.clone();
+            let mut next = (**set).clone();
             next.remove(removed);
             if *groups == 0 && next.is_empty() {
                 Some(Shape::Bottom)
             } else {
-                Some(Shape::Model { groups: *groups, mv_type: *mv_type, unmoved: Some(next) })
+                Some(Shape::Model { groups: *groups, mv_type: *mv_type, unmoved: Some(Arc::new(next)) })
             }
         }
         (Shape::Union(us), ex) => {
             let mut changed = false;
             let mut kept = Vec::new();
-            for u in us {
+            for u in us.iter() {
                 if let Some(n) = exclude_single_value(u, ex) {
                     changed = true;
                     if !matches!(n, Shape::Bottom) {
@@ -696,7 +708,7 @@ pub(super) fn exclude_single_value(cur: &Shape, lit: &Shape) -> Option<Shape> {
             match kept.len() {
                 0 => Some(Shape::Bottom),
                 1 => Some(kept.pop().unwrap()),
-                _ => Some(Shape::Union(kept)),
+                _ => Some(Shape::union(kept)),
             }
         }
         (Shape::Str { groups, unmoved: Some(set) }, Shape::Str { groups: 0, unmoved: Some(ex) }) if ex.len() == 1 => {
@@ -704,12 +716,12 @@ pub(super) fn exclude_single_value(cur: &Shape, lit: &Shape) -> Option<Shape> {
             if !set.contains(s) {
                 return None;
             }
-            let mut next = set.clone();
+            let mut next = (**set).clone();
             next.remove(s);
             if *groups == 0 && next.is_empty() {
                 Some(Shape::Bottom)
             } else {
-                Some(Shape::Str { groups: *groups, unmoved: Some(next) })
+                Some(Shape::Str { groups: *groups, unmoved: Some(Arc::new(next)) })
             }
         }
         (Shape::Int(Some((lo, hi))), Shape::Int(Some((k, k2)))) if k == k2 => {

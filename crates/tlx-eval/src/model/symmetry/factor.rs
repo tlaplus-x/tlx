@@ -1,7 +1,7 @@
 //! Factorized representation of disjoint symmetric-group products
 //! `prod_g Sym(K_g)`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
 
@@ -17,7 +17,15 @@ use crate::interp::Interp;
 
 #[cfg(test)]
 use super::FastPerm;
-use super::{perm_of, ChosenPerm, Group, Perm, MAX_MATERIALIZED_ORDER};
+use super::{close_under_composition_bounded, perm_of, ChosenPerm, Group, Perm, MAX_MATERIALIZED_ORDER};
+
+/// Maximum residual subgroup order `|H|` (including identity) for
+/// `GroupKind::SemiFactorized`.
+pub(super) const SEMI_MAX_H_ORDER: usize = 64;
+
+/// Minimum full-factor product order `prod_g |K_g|!` required to form a
+/// `GroupKind::SemiFactorized` direct product (`|K| >= 3` or `>= 3` pairs).
+pub(super) const SEMI_MIN_FACTOR_ORDER: u128 = 6;
 
 /// Original generator presentation retained when a `FactorizedGroup` was
 /// constructed from overlapping `Permutations(...)` unions or raw generators,
@@ -251,6 +259,96 @@ pub(super) fn recognize_disjoint_factors(gens: &[Perm]) -> Option<Vec<Vec<SymAto
     Some(factors)
 }
 
+/// Decompose a generator list into a support-disjoint direct product
+/// `H x prod_g Sym(K_g)` where:
+/// - each connected generator co-movement component that generates a full
+///   symmetric product `prod Sym(K_g)` contributes its full factors `K_g`,
+/// - all remaining non-full components close under composition into a
+///   kind-preserving bijective residual subgroup `H` with `2 <= |H| <= 64`
+///   (`1 <= H.len() <= 63` non-identity elements), and
+/// - `prod_g |K_g|! >= 6`.
+///
+/// Returns `(non_identity_H_perms, full_factors)` when both `H` and at least
+/// one full factor are present, or `None` otherwise.
+pub(super) fn decompose_semi_factorized(gens: &[Perm]) -> Option<(Vec<Perm>, Vec<Vec<SymAtom>>)> {
+    let mut moved: Vec<SymAtom> = Vec::new();
+    let mut parsed: Vec<(usize, Vec<(SymAtom, SymAtom)>)> = Vec::new();
+    for (gi, p) in gens.iter().enumerate() {
+        if p.is_empty() {
+            continue;
+        }
+        let mut pairs = Vec::with_capacity(p.len());
+        let mut imgs = HashSet::with_capacity(p.len());
+        for (&k, v) in p {
+            let img = SymAtom::from_any_value(v)?;
+            if !k.same_kind(img) || !imgs.insert(img) {
+                return None;
+            }
+            pairs.push((k, img));
+            moved.push(k);
+            moved.push(img);
+        }
+        if pairs.iter().any(|(_, img)| !p.contains_key(img)) {
+            return None;
+        }
+        parsed.push((gi, pairs));
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    moved.sort_unstable();
+    moved.dedup();
+    let idx_of = |s: SymAtom| moved.binary_search(&s).unwrap();
+
+    // Atoms co-moved by the same generator belong to one connected support
+    // component; distinct components have strictly disjoint supports and
+    // therefore commute pointwise.
+    let mut comp_uf = UnionFind::new(moved.len());
+    for (_, pairs) in &parsed {
+        let first = idx_of(pairs[0].0);
+        for &(k, _) in &pairs[1..] {
+            comp_uf.union(first, idx_of(k));
+        }
+    }
+    let mut comp_gens: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(gi, ref pairs) in &parsed {
+        let root = comp_uf.find(idx_of(pairs[0].0));
+        comp_gens.entry(root).or_default().push(gi);
+    }
+
+    let mut full_factors: Vec<Vec<SymAtom>> = Vec::new();
+    let mut h_roots: HashSet<usize> = HashSet::new();
+    for (root, gen_idxs) in comp_gens {
+        let cg: Vec<Perm> = gen_idxs.iter().map(|&gi| gens[gi].clone()).collect();
+        if let Some(fs) = recognize_disjoint_factors(&cg).filter(|fs| !fs.is_empty()) {
+            full_factors.extend(fs);
+        } else {
+            h_roots.insert(root);
+        }
+    }
+    if full_factors.is_empty() || h_roots.is_empty() {
+        return None;
+    }
+
+    let factor_order = full_factors.iter().fold(1u128, |acc, f| (2..=f.len() as u128).fold(acc, |a, k| a.saturating_mul(k)));
+    if factor_order < SEMI_MIN_FACTOR_ORDER {
+        return None;
+    }
+    full_factors.sort_by_key(|g| (g.len(), g[0]));
+
+    let h_gens: Vec<Perm> =
+        parsed.iter().filter(|(_, pairs)| h_roots.contains(&comp_uf.find(idx_of(pairs[0].0)))).map(|&(gi, _)| gens[gi].clone()).collect();
+    let h_perms = close_under_composition_bounded(&h_gens, SEMI_MAX_H_ORDER - 1)?;
+    if h_perms.is_empty() {
+        return None;
+    }
+    debug_assert!({
+        let f_set: HashSet<SymAtom> = full_factors.iter().flatten().copied().collect();
+        h_perms.iter().all(|p| p.keys().all(|k| !f_set.contains(k)))
+    });
+    Some((h_perms, full_factors))
+}
+
 fn has_full_cycle_with_adj_transp(
     parsed: &[Vec<(SymAtom, SymAtom)>],
     orbit_uf: &mut UnionFind,
@@ -396,7 +494,7 @@ impl FactorizedGroup {
             }
             rank = rank * fact + lehmer_rank(&img[f.offset..f.offset + n]);
         }
-        (rank > 0).then_some(rank - 1)
+        rank.checked_sub(1)
     }
 
     /// Mixed-radix Lehmer rank of `part`'s canonical representative permutation
@@ -423,7 +521,7 @@ impl FactorizedGroup {
             }
             rank = rank * fact + lehmer_rank(&img[..n]);
         }
-        (rank > 0).then_some(rank - 1)
+        rank.checked_sub(1)
     }
 
     /// Build a zero-allocation `ChosenPerm` for `self.total_keys <= INLINE_KEYS`,
@@ -507,7 +605,7 @@ impl FactorizedGroup {
             FallbackOrder::OverlappingSets(sets) => {
                 let id_img = self.identity_img();
                 let target = self.order.saturating_sub(1);
-                let mut perms: Vec<Vec<u16>> = Vec::new();
+                let mut perms: Vec<(u8, Vec<u16>)> = Vec::new();
                 let mut left_set: Vec<Option<usize>> = Vec::new();
                 let mut seen: HashSet<Vec<u16>> = HashSet::new();
                 for (set_idx, s) in sets.iter().enumerate() {
@@ -528,7 +626,7 @@ impl FactorizedGroup {
                             if visit(&img)?.is_break() {
                                 return Ok(());
                             }
-                            perms.push(img);
+                            perms.push((0, img));
                             left_set.push(Some(set_idx));
                             if perms.len() as u128 >= target {
                                 return Ok(());
@@ -536,81 +634,105 @@ impl FactorizedGroup {
                         }
                     }
                 }
-                self.stream_bfs_closure(id_img, perms, left_set, seen, &mut visit)
+                self.stream_bfs_closure_with_residual(self.order, id_img, perms, left_set, vec![seen], |_, _| 0, &mut |_, img| visit(img))
             }
             FallbackOrder::ExplicitGens(gens) => {
-                let id_img = self.identity_img();
-                let target = self.order.saturating_sub(1);
-                let mut perms: Vec<Vec<u16>> = Vec::with_capacity(gens.len());
-                let mut left_set: Vec<Option<usize>> = Vec::with_capacity(gens.len());
-                let mut seen: HashSet<Vec<u16>> = HashSet::with_capacity(gens.len());
-                for g in gens {
-                    if *g != id_img && seen.insert(g.clone()) {
-                        if visit(g)?.is_break() {
-                            return Ok(());
-                        }
-                        perms.push(g.clone());
-                        left_set.push(None);
-                        if perms.len() as u128 >= target {
-                            return Ok(());
-                        }
-                    }
-                }
-                self.stream_bfs_closure(id_img, perms, left_set, seen, &mut visit)
+                self.stream_explicit_bfs_closure(self.order, 1, gens.iter().map(|g| (0u8, g.as_slice())), |_, _| 0, &mut |_, img| {
+                    visit(img)
+                })
             }
         }
     }
 
+    /// Seed an explicit generator list `(h_idx, f_img)` and stream exact
+    /// `close_under_composition` BFS rounds with residual multiplication `mul_h`.
+    pub(super) fn stream_explicit_bfs_closure<'a>(
+        &self,
+        order: u128,
+        h_order: usize,
+        gens: impl IntoIterator<Item = (u8, &'a [u16])>,
+        mul_h: impl FnMut(u8, u8) -> u8,
+        visit: &mut impl FnMut(u8, &[u16]) -> EResult<ControlFlow<()>>,
+    ) -> EResult<()> {
+        let id_img = self.identity_img();
+        let target = order.saturating_sub(1);
+        let gens_iter = gens.into_iter();
+        let (hint, _) = gens_iter.size_hint();
+        let mut perms: Vec<(u8, Vec<u16>)> = Vec::with_capacity(hint);
+        let mut seen_by_h: Vec<HashSet<Vec<u16>>> = (0..h_order.max(1)).map(|_| HashSet::new()).collect();
+        for (h, img) in gens_iter {
+            if (h != 0 || img != id_img.as_slice()) && seen_by_h[h as usize].insert(img.to_vec()) {
+                if visit(h, img)?.is_break() {
+                    return Ok(());
+                }
+                perms.push((h, img.to_vec()));
+                if perms.len() as u128 >= target {
+                    return Ok(());
+                }
+            }
+        }
+        self.stream_bfs_closure_with_residual(order, id_img, perms, Vec::new(), seen_by_h, mul_h, visit)
+    }
+
     /// Stream the exact `close_under_composition` BFS rounds starting from
-    /// already-visited generators `perms`, invoking `visit` as soon as each
-    /// composed image is discovered and stopping immediately once all
-    /// `self.order - 1` non-identity permutations are found or `visit` breaks.
+    /// already-visited generators `perms` (`(h_idx, f_img)` with `h_idx == 0`
+    /// for pure factor groups), invoking `visit` as soon as each composed image
+    /// is discovered and stopping immediately once all `order - 1` non-identity
+    /// permutations are found or `visit` breaks.
     ///
     /// When generators come from closed `Sym(S_k)` subgroups (`left_set[idx] == Some(k)`),
     /// any composition `g_i * (g_k * tail)` with `left_set[i] == left_set[j] == Some(k)`
     /// collapses inside `Sym(S_k)` to an already-visited element of an earlier
     /// round and is skipped without changing the first-visit sequence.
-    fn stream_bfs_closure(
+    #[allow(clippy::too_many_arguments)]
+    fn stream_bfs_closure_with_residual(
         &self,
+        order: u128,
         id_img: Vec<u16>,
-        mut perms: Vec<Vec<u16>>,
+        mut perms: Vec<(u8, Vec<u16>)>,
         mut left_set: Vec<Option<usize>>,
-        mut seen: HashSet<Vec<u16>>,
-        visit: &mut impl FnMut(&[u16]) -> EResult<ControlFlow<()>>,
+        mut seen_by_h: Vec<HashSet<Vec<u16>>>,
+        mut mul_h: impl FnMut(u8, u8) -> u8,
+        visit: &mut impl FnMut(u8, &[u16]) -> EResult<ControlFlow<()>>,
     ) -> EResult<()> {
-        let target = self.order.saturating_sub(1);
+        let target = order.saturating_sub(1);
         if perms.len() as u128 >= target {
             return Ok(());
         }
         let generators = perms.len();
+        let track_left_set = !left_set.is_empty();
+        debug_assert!(!track_left_set || left_set.len() == perms.len());
         let mut start = 0usize;
         let mut composed = vec![0u16; self.total_keys];
         loop {
             let end = perms.len();
             for i in 0..generators {
-                let si = left_set[i];
+                let si = if track_left_set { left_set[i] } else { None };
                 for j in start..end {
                     if si.is_some() && si == left_set[j] {
                         continue;
                     }
                     #[cfg(test)]
                     BFS_COMPOSITIONS.with(|c| c.set(c.get() + 1));
-                    let p = &perms[i];
-                    let q = &perms[j];
+                    let ch = mul_h(perms[i].0, perms[j].0);
+                    let p = &perms[i].1;
+                    let q = &perms[j].1;
                     for f in &self.factors {
                         let off = f.offset;
                         for k in 0..f.keys.len() {
                             composed[off + k] = p[off + q[off + k] as usize];
                         }
                     }
-                    if composed != id_img && !seen.contains(&composed) {
-                        if visit(&composed)?.is_break() {
+                    if (ch != 0 || composed != id_img) && !seen_by_h[ch as usize].contains(&composed) {
+                        if visit(ch, &composed)?.is_break() {
                             return Ok(());
                         }
                         let next = composed.clone();
-                        seen.insert(next.clone());
-                        perms.push(next);
-                        left_set.push(si);
+                        seen_by_h[ch as usize].insert(next.clone());
+                        perms.push((ch, next));
+                        if track_left_set {
+                            left_set.push(si);
+                        }
                         if perms.len() as u128 >= target {
                             return Ok(());
                         }

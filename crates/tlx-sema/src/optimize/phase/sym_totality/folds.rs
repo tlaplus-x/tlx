@@ -144,7 +144,7 @@ impl<'a> TotalityChecker<'a> {
                 Shape::Record(fs) => {
                     let Shape::Str { groups: 0, unmoved: Some(ks) } = &idx_s else { return None };
                     let mut out = Shape::Bottom;
-                    for k in ks {
+                    for k in ks.iter() {
                         out = join_shape(&out, fs.get(k)?);
                     }
                     out

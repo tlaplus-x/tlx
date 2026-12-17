@@ -73,6 +73,13 @@ pub(super) struct FactorFpCtx<'a> {
     pub(super) layout: &'a Layout,
 }
 
+/// Borrowed context for `semi_factor_sym_fp_cb` on the caller's stack for the
+/// duration of a synchronous native dedup call.
+pub(super) struct SemiFactorFpCtx<'a> {
+    pub(super) semi: &'a SemiFactorSymmetry,
+    pub(super) layout: &'a Layout,
+}
+
 /// Borrowed context for `projected_view_fp_cb` on the caller's stack for the
 /// duration of a synchronous native dedup call.
 pub(super) struct ProjectedViewFpCtx<'a> {
@@ -105,6 +112,20 @@ unsafe extern "C" fn factor_sym_fp_cb(fp_ctx: *const c_void, state: *const u64, 
     let ctx = unsafe { &*(fp_ctx as *const FactorFpCtx<'_>) };
     let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
     orbit_fp_factorized(ctx.fsym, ctx.layout, s, None)
+}
+
+/// Direct non-unwinding `extern "C"` fingerprint hook for `SemiFactorSymmetry`
+/// (`H x prod_g Sym(K_g)` canonicalizer over plain-word states with `|H| <= 16`).
+unsafe extern "C" fn semi_factor_sym_fp_cb(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64 {
+    // SAFETY: `fp_ctx` is the `&SemiFactorFpCtx` installed by
+    // `raw_probe_semi_factor_sym` for the duration of this synchronous native
+    // call; when `words > 0`, `state` points to `words` initialized `u64`s
+    // matching `ctx.layout` (`sem == None`). `orbit_fp_semi_factorized` is
+    // infallible over non-`Ref`/non-`Dyn` layouts and `extern "C"` aborts
+    // rather than unwinding across FFI.
+    let ctx = unsafe { &*(fp_ctx as *const SemiFactorFpCtx<'_>) };
+    let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
+    orbit_fp_semi_factorized(ctx.semi, ctx.layout, s, None)
 }
 
 /// Convert a lifetime-bounded [`FpProbeView`] into a matching C-ABI [`RawProbe`]
@@ -188,6 +209,15 @@ pub(super) fn raw_probe_factor_sym<'a>(view: &'a FpProbeView<'_>, ctx: &'a Facto
     unsafe { raw.with_fp_fn(factor_sym_fp_cb, (ctx as *const FactorFpCtx<'a>).cast()) }
 }
 
+/// Build a `RawProbe` for `DedupMode::SemiFactorSym` attaching `semi_factor_sym_fp_cb`.
+#[inline(always)]
+pub(super) fn raw_probe_semi_factor_sym<'a>(view: &'a FpProbeView<'_>, ctx: &'a SemiFactorFpCtx<'a>) -> RawProbe<'a> {
+    let raw = raw_probe_of(view);
+    // SAFETY: `ctx` is borrowed for `'a` (the entire synchronous native call),
+    // and `semi_factor_sym_fp_cb` is thread-safe, non-unwinding `extern "C"`.
+    unsafe { raw.with_fp_fn(semi_factor_sym_fp_cb, (ctx as *const SemiFactorFpCtx<'a>).cast()) }
+}
+
 /// Build a `RawProbe` for `DedupMode::ProjectedView` attaching `projected_view_fp_cb`.
 #[inline(always)]
 pub(super) fn raw_probe_projected_view<'a>(view: &'a FpProbeView<'_>, ctx: &'a ProjectedViewFpCtx<'a>) -> RawProbe<'a> {
@@ -206,7 +236,7 @@ pub(super) fn raw_probe_projected_orbit<'a>(view: &'a FpProbeView<'_>, orb: &'a 
     unsafe { raw.with_fp_fn(projected_orbit_fp_cb, (orb as *const ProjectedOrbit).cast()) }
 }
 
-use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable};
+use super::symmetry::{orbit_fp_factorized, orbit_fp_semi_factorized, FactorSymmetry, SemiFactorSymmetry, SmallOrbitTable};
 use super::view::{ProjectedOrbit, ProjectedView};
 use super::{EState, EncModel, StateBatch, MIXED};
 use crate::cgen::UNSUPPORTED;

@@ -602,14 +602,14 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::Tuple(es) => {
                 let parts = es.iter().map(|x| self.check_expr(x, allow_prime, in_prime, env, steps)).collect::<Option<Vec<_>>>()?;
-                Some(Shape::Tuple(parts))
+                Some(Shape::tuple(parts))
             }
             ExprKind::Record(fs) => {
                 let mut map = BTreeMap::new();
                 for (name, val) in fs {
                     map.insert(name.clone(), self.check_expr(val, allow_prime, in_prime, env, steps)?);
                 }
-                Some(Shape::Record(map))
+                Some(Shape::record(map))
             }
             ExprKind::Field { record, field } => {
                 let rs = self.check_expr(record, allow_prime, in_prime, env, steps)?;
@@ -735,7 +735,7 @@ impl<'a> TotalityChecker<'a> {
                     map.insert(name.clone(), elem);
                     card = card.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
                 }
-                let elem = Shape::Record(map);
+                let elem = Shape::record(map);
                 let card = card.or_else(|| shape_universe_size(&elem, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
                 Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(card) })
             }
@@ -904,7 +904,7 @@ impl<'a> TotalityChecker<'a> {
         }
         let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
         let range = self.check_expr(body, allow_prime, in_prime, &local_env, steps)?;
-        let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::Tuple(doms) };
+        let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::tuple(doms) };
         let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
         Some(Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(range), max_dom: Some(max_dom) })
     }
@@ -951,7 +951,7 @@ impl<'a> TotalityChecker<'a> {
                                     (ExprKind::Local(l), Some(ce)) => env.local_is_in_dom(*l, ce, in_prime),
                                     _ => false,
                                 };
-                            let key_shape = if ix_shapes.len() == 1 { ix_shapes.pop().unwrap() } else { Shape::Tuple(ix_shapes) };
+                            let key_shape = if ix_shapes.len() == 1 { ix_shapes.pop().unwrap() } else { Shape::tuple(ix_shapes) };
                             let valid = except_index_valid_for_with_dom_proof(&step_shape, &key_shape, dom_nonempty, self.groups)
                                 || (env.partial_key_free && except_index_error_equiv(&step_shape, &key_shape, dom_nonempty, self.groups));
                             if !valid {
@@ -998,7 +998,7 @@ impl<'a> TotalityChecker<'a> {
         func_env.in_fn_app_head = true;
         let fs = self.check_expr(func, allow_prime, in_prime, &func_env, steps)?;
         let arg_shapes = args.iter().map(|a| self.check_expr(a, allow_prime, in_prime, env, steps)).collect::<Option<Vec<_>>>()?;
-        let key_shape = if arg_shapes.len() == 1 { arg_shapes[0].clone() } else { Shape::Tuple(arg_shapes) };
+        let key_shape = if arg_shapes.len() == 1 { arg_shapes[0].clone() } else { Shape::tuple(arg_shapes) };
         if matches!(fs, Shape::Bottom) || matches!(key_shape, Shape::Bottom) {
             return Some(Shape::Bottom);
         }
@@ -1118,7 +1118,7 @@ impl<'a> TotalityChecker<'a> {
                     return None;
                 }
                 let mut out = Shape::Bottom;
-                for item in ts {
+                for item in ts.iter() {
                     out = join_shape(&out, item);
                 }
                 (!(self.has_int_groups() && shape_contains_top(&out))).then_some(out)
@@ -1136,7 +1136,7 @@ impl<'a> TotalityChecker<'a> {
             Shape::Union(us) if !us.is_empty() => {
                 let mut out = Shape::Bottom;
                 let mut saw_callable = false;
-                for u in us {
+                for u in us.iter() {
                     match u {
                         Shape::Model { mv_type: MvType::Untyped, .. } | Shape::Bottom => {}
                         _ => {

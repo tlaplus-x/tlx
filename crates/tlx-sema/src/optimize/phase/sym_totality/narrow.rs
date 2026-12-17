@@ -1,6 +1,8 @@
 //! Branch-guard refinement and unified domain, affine sequence-bound, and
 //! non-emptiness fact extraction for `TotalityChecker`.
 
+use std::sync::Arc;
+
 use super::shape::*;
 use super::{CheckEnv, PlaceKey, Shape, TotalityChecker};
 use crate::{builtins::Builtin as B, hir::*};
@@ -1340,7 +1342,7 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Local(l) => env.refine_local_shape(*l, shape, origin),
             ExprKind::Field { record, field } => match self.read_place(record, in_prime, vars, env) {
                 Some(Shape::Record(mut map)) => {
-                    map.insert(field.clone(), shape);
+                    std::sync::Arc::make_mut(&mut map).insert(field.clone(), shape);
                     self.write_place(record, in_prime, vars, Shape::Record(map), None, env);
                 }
                 // A tagged-record union narrows the field inside every variant
@@ -1352,16 +1354,16 @@ impl<'a> TotalityChecker<'a> {
                         .map(|u| match u {
                             Shape::Record(fs) => match fs.get(field) {
                                 Some(cur) => {
-                                    let mut map = fs.clone();
+                                    let mut map = (**fs).clone();
                                     map.insert(field.clone(), narrow_shape(cur, &shape));
-                                    Shape::Record(map)
+                                    Shape::record(map)
                                 }
                                 None => u.clone(),
                             },
                             _ => u.clone(),
                         })
                         .collect();
-                    self.write_place(record, in_prime, vars, Shape::Union(updated), None, env);
+                    self.write_place(record, in_prime, vars, Shape::union(updated), None, env);
                 }
                 _ => {}
             },
@@ -1370,7 +1372,9 @@ impl<'a> TotalityChecker<'a> {
                     if let ExprKind::Num(idx) = &*idx_expr.kind {
                         if let Some(Shape::Tuple(mut ts)) = self.read_place(func, in_prime, vars, env) {
                             if *idx >= 1 && (*idx as usize) <= ts.len() {
-                                ts[*idx as usize - 1] = narrow_shape(&ts[*idx as usize - 1], &shape);
+                                let i = *idx as usize - 1;
+                                let narrowed = narrow_shape(&ts[i], &shape);
+                                Arc::make_mut(&mut ts)[i] = narrowed;
                                 self.write_place(func, in_prime, vars, Shape::Tuple(ts), None, env);
                                 return;
                             }

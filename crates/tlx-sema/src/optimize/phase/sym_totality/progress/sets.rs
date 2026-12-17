@@ -235,7 +235,7 @@ pub(super) fn find_shrink_set_components(
                     candidates.push(ShrinkSetComponent { var, dom: Some(((**dom).clone(), *d)), field: None, pure: false, max_potential });
                 }
                 Shape::Record(fs) => {
-                    for (fname, fshape) in fs {
+                    for (fname, fshape) in fs.iter() {
                         let Shape::Set { elem, finite: true, .. } = fshape else { continue };
                         let Some(card) = init_set_card_bound(&init_shapes[var], true, Some(fname), elem, checker) else {
                             continue;

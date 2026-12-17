@@ -156,7 +156,7 @@ fn detect_alloc_mode(dom: &Shape, exact_dom: bool, range: &Shape) -> Option<Allo
 fn collect_record_pointer_paths(sh: &Shape, dom: &Shape, prefix: &mut FieldPath, out: &mut BTreeSet<FieldPath>) {
     match sh {
         Shape::Union(ms) => {
-            for m in ms {
+            for m in ms.iter() {
                 collect_record_pointer_paths(m, dom, prefix, out);
             }
         }
@@ -164,7 +164,7 @@ fn collect_record_pointer_paths(sh: &Shape, dom: &Shape, prefix: &mut FieldPath,
             if prefix.len() >= MAX_FIELD_PATH_DEPTH {
                 return;
             }
-            for (name, fsh) in fs {
+            for (name, fsh) in fs.iter() {
                 prefix.push(name.clone());
                 if !disjoint_shapes(fsh, dom) {
                     out.insert(prefix.clone());
@@ -1201,7 +1201,7 @@ fn shape_finite_upper_bound(sh: &Shape, groups: &[super::super::equiv_sym::Group
         }
         Shape::Union(ms) => {
             let mut total = 0u32;
-            for m in ms {
+            for m in ms.iter() {
                 total = total.checked_add(shape_finite_upper_bound(m, groups)?)?;
             }
             Some(total)

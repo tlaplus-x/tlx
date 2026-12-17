@@ -40,9 +40,12 @@ fn settings_ir(paranoid: bool) -> Settings {
 }
 
 fn infer_layout_with_store(base: &InterpModel, store: Option<StoreRef>) -> Arc<Layout> {
-    let orbits = match base.symmetry_factors() {
-        Some(factors) => AtomOrbits::from_factors(&factors),
-        None => AtomOrbits::from_group(base.symmetry_maps()),
+    let orbits = if let Some(factors) = base.symmetry_factors() {
+        AtomOrbits::from_factors(&factors)
+    } else if let Some((cosets, factors)) = base.semi_factorized_symmetry() {
+        AtomOrbits::from_semi_factorized(cosets, &factors)
+    } else {
+        AtomOrbits::from_group(base.symmetry_maps())
     };
     let mut shapes: Vec<Shape> = observe_shapes(base)
         .into_iter()
@@ -379,9 +382,9 @@ fn fresh_alloc_choose_uses_projected_orbit_and_dedup() {
     assert_eq!(drv_rep.outcome, Outcome::Ok);
     assert_eq!(drv_rep.stats.distinct, interp_rep.stats.distinct, "FreshAllocChoose driver::check distinct");
 
-    // Plain layout: ProjectedOrbit + SmallOrbitTable + ProbeCtx dedup (0 emit_cb calls).
+    // Plain layout: ProjectedOrbit + SemiFactorSymmetry + ProbeCtx dedup (0 emit_cb calls).
     let plain_layout = infer_layout(&opt_base);
-    check_projected_model("FreshAllocChoose", opt_base.clone(), plain_layout, true, "projected_small_orbit_fp_fn", true);
+    check_projected_model("FreshAllocChoose", opt_base.clone(), plain_layout, true, "projected_semi_factor_sym_fp_fn", true);
 
     // Value-store layout (`TLX_VALUE_STORE=1`, `Shape::Ref`): ProjectedOrbit still activates!
     let ref_layout = infer_layout_with_store(&opt_base, Some(StoreRef::new(1 << 20)));

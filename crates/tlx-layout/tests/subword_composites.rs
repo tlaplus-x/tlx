@@ -467,8 +467,15 @@ fn perm_plan_retained_bytes_counts_shared_atom_arc_once() {
         panic!("expected Flat plan for 16-slot Atom(8) Fcn, got {plan:?}");
     };
     let atom_table_bytes = atoms.len() * size_of::<u64>();
-    let expected = ops.len() * size_of::<FlatOp>() + atom_table_bytes;
-    assert_eq!(plan.retained_bytes(), expected, "shared Arc<[u64]> across 16 BitAtom ops must be counted once");
+    let packed_entry_bytes: usize = ops
+        .iter()
+        .map(|op| match op {
+            FlatOp::PackedAtoms { atoms, .. } => atoms.len() * size_of::<(tlx_layout::pack::BitPos, Arc<[u64]>)>(),
+            _ => 0,
+        })
+        .sum();
+    let expected = ops.len() * size_of::<FlatOp>() + packed_entry_bytes + atom_table_bytes;
+    assert_eq!(plan.retained_bytes(), expected, "shared Arc<[u64]> across 16 atom slots must be counted once");
     let est = PermPlan::estimate_bytes(&s_fcn, &ScalarsetLayout::Plain).unwrap();
-    assert!(est >= 16 * size_of::<FlatOp>() + atom_table_bytes, "estimate {est} too low");
+    assert!(est >= plan.retained_bytes(), "estimate {est} too low vs retained {}", plan.retained_bytes());
 }

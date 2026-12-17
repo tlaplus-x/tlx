@@ -490,8 +490,15 @@ fn uniform_dyn_fcn_keeps_single_unpinned_block_as_domain_grows() {
         let mut canon = vec![0u64; layout.words];
         // SAFETY: valid encoded words from `layout.encode_state`.
         unsafe { fsym.plans[0].apply_orbit_unchecked(&fg, &fsym.id_img, &words, &mut canon) };
-        let item =
-            WorkItem { plan: &fsym.plans[0], node: layout.node(0), raw: &words, canon: &canon, wide_bitset: false, group_id: fsym.id };
+        let item = WorkItem {
+            plan: &fsym.plans[0],
+            node: layout.node(0),
+            raw: &words,
+            canon: &canon,
+            wide_bitset: false,
+            group_id: fsym.id,
+            coset: None,
+        };
         let RefineResult::One(win) = branch_single_word(&fg, part, item, WordOrder::Orbit, &mut scratch) else {
             panic!("n={n}: uniform Dyn payloads must collapse to 1 candidate, not n!");
         };
@@ -803,6 +810,24 @@ Next == UNCHANGED s
 
 #[test]
 fn factorized_int_key_tuple_large_group_matches_explicit() {
+    // Exercise both record field orders deterministically (fresh unique Syms so
+    // `owner < seq` and `seq < owner` do not depend on global intern order).
+    for (owner_first, owner_name, seq_name) in
+        [(true, "sym_test_int_key_owner_a", "sym_test_int_key_seq_b"), (false, "sym_test_int_key_owner_d", "sym_test_int_key_seq_c")]
+    {
+        let (k_owner, k_seq) = if owner_first {
+            (Sym::new(owner_name), Sym::new(seq_name))
+        } else {
+            let s = Sym::new(seq_name);
+            let o = Sym::new(owner_name);
+            (o, s)
+        };
+        assert_eq!(k_owner < k_seq, owner_first);
+        run_factorized_int_key_tuple_large_group_case(k_owner, k_seq);
+    }
+}
+
+fn run_factorized_int_key_tuple_large_group_case(k_owner: Sym, k_seq: Sym) {
     use tlx_value::ScalarsetLayout;
 
     // N = 6 => |S_6| = 720 > 256, bypassing SmallOrbitTable and exercising
@@ -813,8 +838,6 @@ fn factorized_int_key_tuple_large_group_matches_explicit() {
 
     let int_phase = Shape::Int { lo: 0, hi: 2 };
     let int_proc = Shape::Int { lo: 1, hi: 6 };
-    let k_owner = Sym::new("owner");
-    let k_seq = Sym::new("seq");
     let mut rec_fields = vec![(k_owner, int_proc.clone()), (k_seq, Shape::Seq { elem: Box::new(int_proc.clone()), max_len: 2 })];
     rec_fields.sort_by_key(|f| f.0);
     let word_rec = Shape::Record(rec_fields.into());
@@ -910,6 +933,15 @@ fn factorized_int_key_tuple_large_group_matches_explicit() {
                 mk_rec(2, &[6]),
                 mk_rec(3, &[1, 6]),
             ]),
+        ],
+        // Self-referential invariant-prefix tie inside one block: keys 1,2 have
+        // `len = 1` pointing to key 3 (`len = 2`), so minimizing slot 0 pins
+        // key 3 to slot 1 ahead of the other `len = 1` key (proves prefix
+        // pre-split must not split tied unpinned minimal classes).
+        vec![
+            mk_ints(&[0, 0, 0, 1, 1, 1]),
+            mk_ints(&[1, 2, 3, 4, 5, 6]),
+            Value::tuple(vec![mk_rec(1, &[3]), mk_rec(2, &[3]), mk_rec(3, &[1, 2]), mk_rec(4, &[6]), mk_rec(5, &[6]), mk_rec(6, &[4, 5])]),
         ],
     ];
 
@@ -1069,5 +1101,69 @@ Next == UNCHANGED r
         let got_fp_2 = tight_model.words_fp(&w, 0).expect("direct store-pressure path must succeed");
         assert_eq!(got_fp_2, expected_fp, "{label}: direct store-pressure path must match pressure-free fingerprint");
         assert_eq!(tight_store.stats().nodes, nodes_before, "{label}: direct pressure path must not intern permuted images");
+    }
+}
+
+#[test]
+fn cmp_invariant_prefix_is_strictly_permutation_invariant_and_sound() {
+    use super::order::cmp_invariant_prefix;
+    use tlx_layout::permute::{FactorGroupSpec, FactorPlan};
+    use tlx_layout::{Layout, Shape};
+    use tlx_value::{Sym, SymAtom, Value};
+
+    // Mix fixed atoms below, between, and above moved factor `{h1, h2, h3}` to
+    // test both `direct_range` (contiguous) and non-contiguous `inv_class`.
+    let mv = Value::model_value;
+    let mut contig_u = vec![mv("a0"), mv("h1"), mv("h2"), mv("h3"), mv("z0")];
+    contig_u.sort();
+    let mut split_u = vec![mv("a0"), mv("h1"), mv("h2"), mv("h2_mid"), mv("h3"), mv("z0")];
+    split_u.sort();
+
+    let (kf1, kf2, kf3) = (Sym::new("inv_f1"), Sym::new("inv_f2"), Sym::new("inv_f3"));
+    let mut rec_fs = vec![(kf1, Shape::Atom(contig_u.into())), (kf2, Shape::Atom(split_u.into())), (kf3, Shape::Int { lo: 0, hi: 3 })];
+    rec_fs.sort_by_key(|f| f.0);
+    let s_union = Shape::Union(vec![Shape::Atom(vec![mv("none")].into()), Shape::Record(rec_fs.into())].into());
+
+    let h_keys: Vec<SymAtom> = ["h1", "h2", "h3"].into_iter().map(|s| SymAtom::from_value(&mv(s)).unwrap()).collect();
+    let fg = FactorGroupSpec::new(&[&h_keys]);
+    let plan = FactorPlan::compile(&s_union, &fg).expect("compile FactorPlan");
+    let lay = Layout::new(vec![s_union]);
+
+    let samples = [
+        mv("none"),
+        Value::record(vec![(kf1, mv("a0")), (kf2, mv("a0")), (kf3, Value::Int(0))]),
+        Value::record(vec![(kf1, mv("a0")), (kf2, mv("h1")), (kf3, Value::Int(2))]),
+        Value::record(vec![(kf1, mv("a0")), (kf2, mv("h2_mid")), (kf3, Value::Int(1))]),
+        Value::record(vec![(kf1, mv("a0")), (kf2, mv("z0")), (kf3, Value::Int(0))]),
+        Value::record(vec![(kf1, mv("h1")), (kf2, mv("a0")), (kf3, Value::Int(3))]),
+        Value::record(vec![(kf1, mv("h3")), (kf2, mv("z0")), (kf3, Value::Int(0))]),
+        Value::record(vec![(kf1, mv("z0")), (kf2, mv("h2")), (kf3, Value::Int(1))]),
+    ];
+    let encoded: Vec<Vec<u64>> = samples
+        .iter()
+        .map(|v| {
+            let mut w = vec![0u64; lay.words];
+            lay.encode_state(std::slice::from_ref(v), &mut w).unwrap();
+            w
+        })
+        .collect();
+    let perms = [[0u16, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut pa = vec![0u64; lay.words];
+    let mut pb = vec![0u64; lay.words];
+
+    for a in &encoded {
+        for b in &encoded {
+            let base_cmp = cmp_invariant_prefix(&plan, a, b);
+            for img in &perms {
+                plan.apply(&fg, img, a, &mut pa);
+                plan.apply(&fg, img, b, &mut pb);
+                assert_eq!(cmp_invariant_prefix(&plan, &pa, &pb), base_cmp, "cmp_invariant_prefix must be strictly permutation-invariant");
+                if let Some(ord) = base_cmp {
+                    if ord != std::cmp::Ordering::Equal {
+                        assert_eq!(pa.cmp(&pb), ord, "Some(Less|Greater) must hold under every permutation");
+                    }
+                }
+            }
+        }
     }
 }
