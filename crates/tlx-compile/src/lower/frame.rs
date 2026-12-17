@@ -58,13 +58,20 @@ pub struct Frame {
     /// Definitions being inlined (to stop at recursion).
     pub(super) inline_stack: Vec<hir::DefId>,
     /// Assumed result types of the recursive function definitions being
-    /// unrolled (the type of an application deeper than the unrolling).
-    pub(super) fn_result: Vec<(hir::DefId, Ty)>,
+    /// unrolled (the type of an application deeper than the unrolling), plus
+    /// whether the cutoff actually consulted that assumed type.
+    pub(super) fn_result: Vec<(hir::DefId, Ty, bool)>,
     /// Lowering the argument of a prime: variables read the next state.
     pub(super) primed: bool,
     /// Lowering the function operand of a `FnApp` (TLC's `KeepLazy`):
     /// function constructors must not be built eagerly.
     pub(super) keep_lazy: bool,
+    /// Nesting depth of `expr_with_mode` / `expr_into_mode` within this frame.
+    pub(super) expr_depth: usize,
+    /// Set when expression lowering exceeds its deterministic work budget or
+    /// hits a shadowed `capture()` conflict, unwinding to the enclosing clean
+    /// expression boundary where `ExprKind::Interp` is sound.
+    pub(super) expr_unwind: bool,
 }
 
 impl Frame {

@@ -14,8 +14,9 @@
 //! - `stmt`: actions and Init as CPS statement trees (enumeration);
 //! - `analysis`: syntactic queries on HIR in a lowering environment
 //!   (assignment targets, may-assign/may-branch, constness, peeling);
-//! - `expr`: expression lowering with value semantics, operator inlining and
-//!   the interpreter fallback;
+//! - `expr`: expression lowering with value semantics and operator inlining;
+//! - `interp`: interpreter fallback (`ExprKind::Interp`) and environment
+//!   capture;
 //! - `typed`: typed fast paths (dispatch, arithmetic, equality, conditionals,
 //!   action operators in expressions);
 //! - `compare`: static TLC comparability and representation-disjointness proofs
@@ -57,6 +58,7 @@ mod cse;
 mod expr;
 mod fold;
 mod frame;
+mod interp;
 mod maps;
 mod materialize;
 mod member;
@@ -109,6 +111,14 @@ const STMT_BUDGET: usize = 20_000;
 /// Cumulative lowering work budget per action pass (monotone: never rewound
 /// when speculative probes discard `stmts`).
 const WORK_BUDGET: usize = STMT_BUDGET * 8;
+/// Cumulative expression-lowering step budget per entry point (deterministic,
+/// monotone: never rewound by speculative probes).
+const EXPR_WORK_BUDGET: usize = WORK_BUDGET;
+/// Per-call expression-lowering step budget at an outermost operator/function
+/// inlining site so one pathological recursive expansion falls back cleanly to
+/// `ExprKind::Interp` without forcing unrelated sibling expressions out of
+/// native compilation.
+const EXPR_CALL_BUDGET: usize = 12_000;
 const BUDGET_EXCEEDED: &str = "statement budget exceeded";
 /// Maximum operator inlining depth.
 const INLINE_DEPTH: usize = 64;
@@ -251,6 +261,14 @@ pub struct Lowerer<'a> {
     /// Monotone cumulative lowering work since the current entry point was
     /// entered, against `WORK_BUDGET`. Never rewound by speculative probes.
     total_work: usize,
+    /// Monotone expression-lowering step count since the current entry point
+    /// was entered, against `expr_limit` (capped by `EXPR_WORK_BUDGET`). Never
+    /// rewound by speculative probes.
+    expr_work: usize,
+    /// Active upper bound on `expr_work` for the current expression scope
+    /// (`EXPR_WORK_BUDGET` at entry, tightened to `expr_work + EXPR_CALL_BUDGET`
+    /// around outermost inlined calls).
+    expr_limit: usize,
     /// Next `Repeat` id. Not frame-scoped: the C backend names the loop
     /// state of a `Stmt::Repeat` after the id (`cgen/stmt.rs`), so the
     /// numbering continues across frames instead of restarting with them.
@@ -321,6 +339,8 @@ impl<'a> Lowerer<'a> {
             frame: Frame::default(),
             stmts: 0,
             total_work: 0,
+            expr_work: 0,
+            expr_limit: EXPR_WORK_BUDGET,
             repeats: 0,
             strings: tlx_eval::strings::StringMakers::typed(ip),
             order_plans: Default::default(),
@@ -424,10 +444,15 @@ impl<'a> Lowerer<'a> {
     fn lower_stmt_fn(&mut self, name: Arc<str>, e: &hir::Expr, env: LEnv, init: bool) -> LResult<ActionFn> {
         self.stmts = 0;
         self.total_work = 0;
+        self.expr_work = 0;
+        self.expr_limit = EXPR_WORK_BUDGET;
         debug_assert!(self.stmt_stack.is_empty() && self.count_stack.is_empty());
         self.in_frame(|this| {
             let st = St::new(this.nvars(), init, false);
             let mut body = this.go(e, &env, &Cont::default(), &st)?;
+            if this.expr_unwind {
+                return unsupported("shadowed expression fallback");
+            }
             this.hoist_stmt(&mut body);
             crate::ir::lut::fold_stmt(&mut body, &this.typing);
             // The action's temps are the frame's; `ActionFn` keeps them and
@@ -452,9 +477,14 @@ impl<'a> Lowerer<'a> {
         let sid = *self.typing.var_sid.get(var)?;
         // No fallible step follows, so the plain swap is the whole scope.
         let outer = self.frame.swap();
+        self.stmts = 0;
+        self.total_work = 0;
+        self.expr_work = 0;
+        self.expr_limit = EXPR_WORK_BUDGET;
         let st = St::new(self.nvars(), false, false);
         self.mat = Some(Materialized::default());
         let v = self.expr_into(e, &LEnv::new(Env::default()), &st, sid);
+        debug_assert!(!self.expr_unwind);
         let v = self.coerce_enc(v, sid);
         let mut value = self.wrap_materialized(v);
         self.hoist_pred(&mut value);
@@ -473,9 +503,12 @@ impl<'a> Lowerer<'a> {
         let outer = self.frame.swap();
         self.stmts = 0;
         self.total_work = 0;
+        self.expr_work = 0;
+        self.expr_limit = EXPR_WORK_BUDGET;
         let st = St::new(self.nvars(), false, transition);
         self.mat = Some(Materialized::default());
         let body = self.bool_expr(e, &env, &st);
+        debug_assert!(!self.expr_unwind);
         let mut body = self.wrap_materialized(body);
         self.hoist_pred(&mut body);
         crate::ir::lut::fold_expr(&mut body, &self.typing);
@@ -625,6 +658,9 @@ impl<'a> Lowerer<'a> {
     /// (`STMT_BUDGET`, rewound when a speculative probe is discarded) and the
     /// monotone cumulative lowering-work budget (`WORK_BUDGET`, never rewound).
     fn count(&mut self) -> LResult<()> {
+        if self.expr_unwind {
+            return unsupported("shadowed expression fallback");
+        }
         self.stmts += 1;
         self.total_work += 1;
         if self.stmts > STMT_BUDGET {
@@ -634,6 +670,86 @@ impl<'a> Lowerer<'a> {
             return unsupported(if self.count_branches { "action lowering work budget exceeded" } else { BUDGET_EXCEEDED });
         }
         Ok(())
+    }
+
+    /// Account one expression-lowering step against `expr_limit`. Returns
+    /// `true` once unwinding (setting `expr_unwind`) so callers short-circuit.
+    fn step_expr_work(&mut self) -> bool {
+        if self.expr_unwind {
+            return true;
+        }
+        self.expr_work += 1;
+        if self.expr_work > self.expr_limit {
+            self.expr_unwind = true;
+            return true;
+        }
+        false
+    }
+
+    /// Guard a top-level expression lowering (`expr_depth == 0 && !keep_lazy`):
+    /// if the expression budget or a shadowed `capture()` triggers unwinding,
+    /// restores the frame and falls back cleanly to `try_interp(e, env)`.
+    fn with_root_expr_guard(&mut self, e: &hir::Expr, env: &LEnv, into: Option<ShapeId>, f: impl FnOnce(&mut Self) -> Expr) -> Expr {
+        let is_root = self.expr_depth == 0 && !self.keep_lazy;
+        if is_root && self.expr_work >= self.expr_limit {
+            if let Some(x) = self.try_interp(e, env) {
+                return match into {
+                    Some(sid) => self.coerce_enc(x, sid),
+                    None => x,
+                };
+            }
+            self.expr_unwind = true;
+            return Expr::new(into.map_or(Ty::Val, Ty::Enc), ExprKind::Fail("expression lowering unwind".into()));
+        }
+        let mark = is_root.then(|| self.frame.snapshot());
+        self.expr_depth += 1;
+        let out = f(self);
+        self.expr_depth -= 1;
+        if let Some(mark) = mark {
+            if self.expr_unwind {
+                self.frame.restore(mark);
+                if let Some(x) = self.try_interp(e, env) {
+                    self.expr_unwind = false;
+                    return match into {
+                        Some(sid) => self.coerce_enc(x, sid),
+                        None => x,
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    /// Guard an outermost operator/function inlining (`inline_stack.is_empty()`
+    /// and `!keep_lazy`) with a per-call `EXPR_CALL_BUDGET` window; on unwind,
+    /// restores the frame and falls back to `try_interp(fallback, env)`.
+    fn with_expr_call_guard(
+        &mut self,
+        fallback: &hir::Expr,
+        env: &LEnv,
+        into: Option<ShapeId>,
+        f: impl FnOnce(&mut Self) -> Option<Expr>,
+    ) -> Option<Expr> {
+        if !self.inline_stack.is_empty() || self.keep_lazy {
+            return f(self);
+        }
+        let mark = self.frame.snapshot();
+        let prev_limit = self.expr_limit;
+        self.expr_limit = prev_limit.min(self.expr_work.saturating_add(EXPR_CALL_BUDGET));
+        let out = f(self);
+        self.expr_limit = prev_limit;
+        if self.expr_unwind {
+            self.frame.restore(mark);
+            if let Some(x) = self.try_interp(fallback, env) {
+                self.expr_unwind = false;
+                return Some(match into {
+                    Some(sid) => self.coerce_enc(x, sid),
+                    None => x,
+                });
+            }
+            return None;
+        }
+        out
     }
 
     /// Run `f` with `frame` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
@@ -1027,8 +1143,10 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         lw.frame.mat = Some(Materialized::default());
         lw.frame.at = Some(int_lit(7));
         lw.frame.inline_stack = vec![hir::DefId(0)];
-        lw.frame.fn_result = vec![(hir::DefId(0), Ty::Int)];
+        lw.frame.fn_result = vec![(hir::DefId(0), Ty::Int, false)];
         lw.frame.primed = true;
+        lw.frame.expr_depth = 1;
+        lw.frame.expr_unwind = true;
     }
 
     /// Every field of `junk` is still there.
@@ -1040,8 +1158,10 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert!(lw.frame.mat.is_some(), "mat");
         assert!(lw.frame.at.is_some(), "at");
         assert_eq!(lw.frame.inline_stack, vec![hir::DefId(0)], "inline_stack");
-        assert_eq!(lw.frame.fn_result, vec![(hir::DefId(0), Ty::Int)], "fn_result");
+        assert_eq!(lw.frame.fn_result, vec![(hir::DefId(0), Ty::Int, false)], "fn_result");
         assert!(lw.frame.primed, "primed");
+        assert_eq!(lw.frame.expr_depth, 1, "expr_depth");
+        assert!(lw.frame.expr_unwind, "expr_unwind");
     }
 
     /// No frame-scoped field is left behind.
@@ -1055,6 +1175,8 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert!(lw.frame.inline_stack.is_empty(), "inline_stack");
         assert!(lw.frame.fn_result.is_empty(), "fn_result");
         assert!(!lw.frame.primed, "primed");
+        assert_eq!(lw.frame.expr_depth, 0, "expr_depth");
+        assert!(!lw.frame.expr_unwind, "expr_unwind");
     }
 
     fn dump(s: &Stmt) -> String {

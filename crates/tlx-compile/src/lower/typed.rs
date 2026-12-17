@@ -117,6 +117,9 @@ impl Lowerer<'_> {
                 let prev_lazy = std::mem::replace(&mut self.keep_lazy, true);
                 let f = self.expr(func, env, st);
                 self.keep_lazy = prev_lazy;
+                if self.expr_unwind {
+                    return Some(f);
+                }
                 let f = self.encode_const_fn(f);
                 let comps: Vec<Expr> = args.iter().map(|a| self.expr(a, env, st)).collect();
                 self.apply_product(f, comps)
@@ -257,8 +260,19 @@ impl Lowerer<'_> {
         if let Some(b) = self.const_bool(cond, env) {
             return self.expr_with_mode(if b { then } else { els }, env, st, mode);
         }
+        let cond_mark = self.frame.snapshot();
         let c = self.bool_expr(cond, env, st);
+        if self.expr_unwind {
+            return c;
+        }
+        if let Some(b) = const_bool_of(&c) {
+            self.frame.restore(cond_mark);
+            return self.expr_with_mode(if b { then } else { els }, env, st, mode);
+        }
         let plan = self.share_if_thunks(c, then, els, env, st);
+        if self.expr_unwind {
+            return plan.cond;
+        }
         // A constructor in the THEN branch and an encoded value in the ELSE
         // branch (`IF n > 0 THEN MkArray(n, f) ELSE file`): build the
         // constructor in the other branch's encoding, which a constructor of
@@ -280,16 +294,50 @@ impl Lowerer<'_> {
         let_in(plan.outer_lets.into_iter().rev(), Expr::new(t.ty, ExprKind::If(plan.cond, t, f)))
     }
 
+    /// Lower live `CASE` guards left-to-right, dropping guards that fold to
+    /// `FALSE` and stopping at the first guard that folds to `TRUE` (promoting
+    /// its body to `OTHER`) so unreachable arms are never lowered.
+    pub(super) fn lower_live_case_arms<'e>(
+        &mut self,
+        arms: &'e [(hir::Expr, hir::Expr)],
+        other: Option<&'e hir::Expr>,
+        env: &LEnv,
+        st: &St,
+    ) -> (Vec<(Expr, &'e hir::Expr)>, Option<&'e hir::Expr>) {
+        let (arms, other) = self.live_case_arms(arms, other, env);
+        let mut live = Vec::with_capacity(arms.len());
+        for (g, v) in arms {
+            let mark = self.frame.snapshot();
+            let c = self.bool_expr(g, env, st);
+            if self.expr_unwind {
+                return (Vec::new(), None);
+            }
+            match const_bool_of(&c) {
+                Some(true) => {
+                    self.frame.restore(mark);
+                    return (live, Some(v));
+                }
+                Some(false) => {
+                    self.frame.restore(mark);
+                }
+                None => live.push((c, v)),
+            }
+        }
+        (live, other)
+    }
+
     /// `CASE g1 -> e1 [] ... [] OTHER -> e`: guards in order, the first true
     /// one selects its value; no true guard and no OTHER is an error.
     fn typed_case(&mut self, arms: &[(hir::Expr, hir::Expr)], other: Option<&hir::Expr>, env: &LEnv, st: &St, mode: expr::SetMode) -> Expr {
-        let (arms, other) = self.live_case_arms(arms, other, env);
+        let (arms, other) = self.lower_live_case_arms(arms, other, env, st);
+        if self.expr_unwind {
+            return Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()));
+        }
         let mut acc = match other {
             Some(o) => self.expr_with_mode(o, env, st, mode),
             None => Expr::new(Ty::Val, ExprKind::Fail("No CASE arm is true.".into())),
         };
-        for (g, v) in arms.iter().rev() {
-            let c = self.bool_expr(g, env, st);
+        for (c, v) in arms.into_iter().rev() {
             let t = self.expr_with_mode(v, env, st, mode);
             let (t, f) = self.unify_branches(t, acc, mode);
             acc = Expr::new(t.ty, ExprKind::If(c, t, f));
@@ -1243,6 +1291,37 @@ pub(super) fn const_of(x: &Expr) -> Option<Value> {
     match &*x.kind {
         ExprKind::Const(v) => Some(v.clone()),
         ExprKind::Convert(y) => const_of(y),
+        _ => None,
+    }
+}
+
+/// Pure constant boolean value of a lowered condition (never dropping side
+/// effects or fallible subexpressions).
+pub(super) fn const_bool_of(x: &Expr) -> Option<bool> {
+    match &*x.kind {
+        ExprKind::Const(Value::Bool(b)) => Some(*b),
+        ExprKind::Convert(y) if x.ty == Ty::Bool => const_bool_of(y),
+        ExprKind::Not(y) => const_bool_of(y).map(|b| !b),
+        ExprKind::And(parts) => {
+            for p in parts {
+                match const_bool_of(p) {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => return None,
+                }
+            }
+            Some(true)
+        }
+        ExprKind::Or(parts) => {
+            for p in parts {
+                match const_bool_of(p) {
+                    Some(false) => {}
+                    Some(true) => return Some(true),
+                    None => return None,
+                }
+            }
+            Some(false)
+        }
         _ => None,
     }
 }

@@ -423,16 +423,6 @@ fn has_interp_and_loop(x: &Expr) -> (bool, bool) {
     acc
 }
 
-/// Whether the HIR expression mentions `@` (bound only while lowering an
-/// EXCEPT, not in the interpreter's environment).
-fn mentions_at(e: &hir::Expr) -> bool {
-    let mut found = matches!(&*e.kind, H::At);
-    if !found {
-        tlx_sema::visit::children(e, &mut |c| found = found || mentions_at(c));
-    }
-    found
-}
-
 /// `w` (a boxed value) in representation `ty`.
 fn in_repr(w: Expr, ty: Ty) -> Expr {
     if ty == Ty::Val {
@@ -465,10 +455,9 @@ impl Lowerer<'_> {
         if candidate && self.split_memoizable(&mut x) {
             return x;
         }
-        if self.at.is_some() && mentions_at(e) {
+        let Some(w) = self.try_interp(e, env) else {
             return x;
-        }
-        let w = self.interp(e, env);
+        };
         // The interpreter must see every value the IR computed outside `x`
         // (captured locals, LET values), else it would recompute them;
         // materialized definitions it computes once per state, too.

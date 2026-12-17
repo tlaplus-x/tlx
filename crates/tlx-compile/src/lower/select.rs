@@ -276,6 +276,9 @@ impl Lowerer<'_> {
         let prev_lazy = std::mem::replace(&mut self.keep_lazy, true);
         let f = self.expr(func, env, st);
         self.keep_lazy = prev_lazy;
+        if self.expr_unwind {
+            return f;
+        }
         let f = self.encode_const_fn(f);
         if self.is_ref(f.ty) {
             let k = self.ref_expr(arg, env, st);

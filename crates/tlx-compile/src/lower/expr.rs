@@ -7,7 +7,6 @@
 //! assigned on the path; otherwise the interpreter reports the error), and
 //! in Init the state being built.
 
-use tlx_eval::env::Env;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, BoundVars, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
 
@@ -84,11 +83,20 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn expr_with_mode(&mut self, e: &hir::Expr, env: &LEnv, st: &St, mode: SetMode) -> Expr {
-        let x = self.expr_lowered(e, env, st, mode);
-        self.regions_post(e, env, x)
+        self.with_root_expr_guard(e, env, None, |this| {
+            let x = this.expr_lowered(e, env, st, mode);
+            if this.expr_unwind {
+                x
+            } else {
+                this.regions_post(e, env, x)
+            }
+        })
     }
 
     fn expr_lowered(&mut self, e: &hir::Expr, env: &LEnv, st: &St, mode: SetMode) -> Expr {
+        if self.step_expr_work() {
+            return Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()));
+        }
         if let Some(v) = self.const_value(e, env) {
             return const_expr(v);
         }
@@ -164,12 +172,15 @@ impl Lowerer<'_> {
                 let args = args.iter().map(|a| self.val_expr(a, env, st)).collect();
                 self.val_op(*op, args)
             }
-            H::Apply { op, args } => match self.inline_apply_mode(*op, args, env, st, mode) {
+            H::Apply { op, args } => match self.inline_apply_mode(*op, args, e.span, env, st, mode) {
                 Some(x) => x,
                 None => self.interp(e, env),
             },
             H::Let { defs, body } => {
                 let (env2, lets) = self.let_temps(defs, body, env, st, Some(mode));
+                if self.expr_unwind {
+                    return Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()));
+                }
                 let out = self.expr_with_mode(body, &env2, st, mode);
                 let_in(lets.into_iter().rev(), out)
             }
@@ -803,17 +814,27 @@ impl Lowerer<'_> {
     /// Inline a user-defined operator application in expression position.
     /// Arguments are passed by name in action-level contexts (as TLC
     /// does), by value (bound to temps) otherwise.
-    fn inline_apply_mode(&mut self, op: OpRef, args: &[hir::Expr], env: &LEnv, st: &St, mode: SetMode) -> Option<Expr> {
-        self.inline_with_mode(op, args, env, st, None, mode)
+    fn inline_apply_mode(
+        &mut self,
+        op: OpRef,
+        args: &[hir::Expr],
+        span: tlx_sema::hir::Span,
+        env: &LEnv,
+        st: &St,
+        mode: SetMode,
+    ) -> Option<Expr> {
+        self.inline_with_mode(op, args, span, env, st, None, mode)
     }
 
     /// Inline an operator application; with `into`, its body is built
     /// directly in that encoding (destination-driven construction), preserving
     /// `mode`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inline_with_mode(
         &mut self,
         op: OpRef,
         args: &[hir::Expr],
+        span: tlx_sema::hir::Span,
         env: &LEnv,
         st: &St,
         into: Option<ShapeId>,
@@ -828,73 +849,91 @@ impl Lowerer<'_> {
                 });
             }
         }
-        let (params, body, base, def) = match op {
-            OpRef::Def(d) => self.def_target(d, env)?,
-            OpRef::Const(c) => match self.ip.const_op_ref(c)? {
-                OpRef::Def(d) => self.def_target(d, env)?,
-                _ => return None,
-            },
-            OpRef::Param(l) => match env.lookup(l, &self.ip.prog)? {
-                LBind::Op(LOp::Ref(OpRef::Def(d))) => self.def_target(d, env)?,
-                LBind::Op(LOp::Lambda(params, body, lenv)) => (params.to_vec(), body, lenv, None),
-                _ => return None,
-            },
-            OpRef::Builtin(_) => return None,
-        };
-        if params.len() != args.len() || self.inline_stack.len() >= INLINE_DEPTH {
-            return None;
-        }
-        let by_name = !st.init && def.is_none_or(|d| self.ip.is_action_level(d));
-        // Definitions TLC overrides by Java methods (standard and community
-        // modules) evaluate every argument, used or not (the
-        // interpreter's `bind_params` without `defer_errors`).
-        let eager = !by_name && !self.defers_arg_errors(def, &body);
-        let skip_refine = def.is_some_and(|d| self.calls.compiling(d));
-        let mut defer_plan = (!eager && !by_name).then(|| self.prepare_defer_plan(&params, args, &body, env, &base, st, skip_refine));
-        if let Some(d) = def {
-            if let Some(x) = self.set_rec_call(d, &params, &body, &base, args, env, st, into) {
-                return Some(x);
+        let call_expr = hir::Expr::new(H::Apply { op, args: args.to_vec() }, span);
+        self.with_expr_call_guard(&call_expr, env, into, |this| {
+            let (params, body, base, def) = match op {
+                OpRef::Def(d) => this.def_target(d, env)?,
+                OpRef::Const(c) => match this.ip.const_op_ref(c)? {
+                    OpRef::Def(d) => this.def_target(d, env)?,
+                    _ => return None,
+                },
+                OpRef::Param(l) => match env.lookup(l, &this.ip.prog)? {
+                    LBind::Op(LOp::Ref(OpRef::Def(d))) => this.def_target(d, env)?,
+                    LBind::Op(LOp::Lambda(params, body, lenv)) => (params.to_vec(), body, lenv, None),
+                    _ => return None,
+                },
+                OpRef::Builtin(_) => return None,
+            };
+            if params.len() != args.len() || this.inline_stack.len() >= INLINE_DEPTH {
+                return None;
             }
-            if let Some(x) = self.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
-                return Some(x);
+            let by_name = !st.init && def.is_none_or(|d| this.ip.is_action_level(d));
+            // Definitions TLC overrides by Java methods (standard and community
+            // modules) evaluate every argument, used or not (the
+            // interpreter's `bind_params` without `defer_errors`).
+            let eager = !by_name && !this.defers_arg_errors(def, &body);
+            let skip_refine = def.is_some_and(|d| this.calls.compiling(d));
+            let mut defer_plan = (!eager && !by_name).then(|| this.prepare_defer_plan(&params, args, &body, env, &base, st, skip_refine));
+            if this.expr_unwind {
+                return None;
             }
-            if mode != SetMode::ActionIter {
-                if let Some(x) = self.helper_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
+            if let Some(d) = def {
+                if let Some(x) = this.set_rec_call(d, &params, &body, &base, args, env, st, into) {
                     return Some(x);
                 }
+                if this.expr_unwind {
+                    return None;
+                }
+                if let Some(x) = this.recursive_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
+                    return Some(x);
+                }
+                if this.expr_unwind {
+                    return None;
+                }
+                if mode != SetMode::ActionIter {
+                    if let Some(x) = this.helper_call(d, &params, &body, &base, args, env, st, into, mode, defer_plan.as_mut()) {
+                        return Some(x);
+                    }
+                    if this.expr_unwind {
+                        return None;
+                    }
+                }
             }
-        }
-        if let Some(d) = def {
-            // RECURSIVE operators that do not compile to a function are
-            // unrolled a few levels; a deeper call is evaluated by the
-            // interpreter. Only linear recursion (one self-call) is
-            // unrolled: otherwise the unrolled code grows exponentially. (A
-            // definition that cannot call itself is on the stack again when
-            // an application of it was passed to it as a lazily lowered
-            // argument, `Wrap(Wrap(x))`: that is no recursion.)
-            let depth = self.inline_stack.iter().filter(|x| **x == d).count();
-            let deep = self.recursion_limit_hit(depth, &params, args, env);
-            if depth > 0 && self.ip.is_recursive(d) && (deep || tlx_sema::visit::def_calls(&self.ip.prog, &body, d) != 1) {
-                let call = hir::Expr::new(H::Apply { op, args: args.to_vec() }, body.span);
-                let x = self.interp(&call, env);
-                return Some(match into {
-                    Some(sid) => self.coerce_enc(x, sid),
-                    None => x,
-                });
+            if let Some(d) = def {
+                // RECURSIVE operators that do not compile to a function are
+                // unrolled a few levels; a deeper call is evaluated by the
+                // interpreter. Only linear recursion (one self-call) is
+                // unrolled: otherwise the unrolled code grows exponentially. (A
+                // definition that cannot call itself is on the stack again when
+                // an application of it was passed to it as a lazily lowered
+                // argument, `Wrap(Wrap(x))`: that is no recursion.)
+                let depth = this.inline_stack.iter().filter(|x| **x == d).count();
+                let limit = this.expr_unroll_limit(d);
+                let deep = depth >= limit && !(depth < CONST_RECURSION_UNROLL && this.const_driven(&params, args, env));
+                if depth > 0 && this.ip.is_recursive(d) && (deep || tlx_sema::visit::def_calls(&this.ip.prog, &body, d) != 1) {
+                    let x = this.interp(&call_expr, env);
+                    return Some(match into {
+                        Some(sid) => this.coerce_enc(x, sid),
+                        None => x,
+                    });
+                }
             }
-        }
-        let (env2, lets) = self.bind_inline_params(&params, args, &body, defer_plan.as_mut(), by_name, eager, env, base, st)?;
-        if let Some(d) = def {
-            self.inline_stack.push(d);
-        }
-        let out = match into {
-            Some(sid) => self.expr_into_mode(&body, &env2, st, sid, mode),
-            None => self.expr_with_mode(&body, &env2, st, mode),
-        };
-        if def.is_some() {
-            self.inline_stack.pop();
-        }
-        Some(let_in(lets.into_iter().rev(), out))
+            let (env2, lets) = this.bind_inline_params(&params, args, &body, defer_plan.as_mut(), by_name, eager, env, base, st)?;
+            if this.expr_unwind {
+                return None;
+            }
+            if let Some(d) = def {
+                this.inline_stack.push(d);
+            }
+            let out = match into {
+                Some(sid) => this.expr_into_mode(&body, &env2, st, sid, mode),
+                None => this.expr_with_mode(&body, &env2, st, mode),
+            };
+            if def.is_some() {
+                this.inline_stack.pop();
+            }
+            Some(let_in(lets.into_iter().rev(), out))
+        })
     }
 
     /// `f[a]` / `f[a, b, ...]` for a function definition
@@ -918,75 +957,120 @@ impl Lowerer<'_> {
         st: &St,
         into: Option<ShapeId>,
     ) -> Option<Expr> {
-        let (d, denv) = self.fn_def_of(func, env)?;
-        let DefKind::Fn { bounds, body } = &self.ip.prog.defs[d.idx()].kind else { return None };
-        // The binders (a local or a tuple binder) with their domains.
-        let mut vars: Vec<(BoundVars, hir::Expr)> = Vec::new();
-        for b in bounds {
-            match &b.vars {
-                BoundVars::Many(vs) => vars.extend(vs.iter().map(|v| (BoundVars::Many(vec![*v]), b.set.clone()))),
-                BoundVars::Tuple(_) => vars.push((b.vars.clone(), b.set.clone())),
-            }
-        }
-        // The arguments: one per binder (`f[a, b]`, or `f[<<a, b>>]`).
-        let args: Vec<(hir::Expr, LEnv)> = if args.len() == vars.len() {
-            args.iter().map(|a| (a.clone(), env.clone())).collect()
-        } else if args.len() == 1 && vars.len() > 1 {
-            let (t, tenv) = self.peel(&args[0], env)?;
-            let H::Tuple(es) = &*t.kind else { return None };
-            if es.len() != vars.len() {
-                return None;
-            }
-            es.iter().map(|a| (a.clone(), tenv.clone())).collect()
-        } else {
-            return None;
-        };
-        let calls = tlx_sema::visit::def_calls(&self.ip.prog, body, d);
-        if calls > 0 {
-            if let Some(x) = self.recursive_fn_call(d, &vars, body, &args, &denv, calls, into, st) {
-                return Some(x);
-            }
-        }
-        // Else linear recursion only (possibly through LET definitions).
-        if calls > 1 {
-            return None;
-        }
-        let depth = self.inline_stack.iter().filter(|x| **x == d).count();
-        if calls == 0 && depth > 0 {
-            return None;
-        }
-        let const_args = depth < CONST_RECURSION_UNROLL && args.iter().all(|(a, aenv)| self.const_value(a, aenv).is_some());
-        if depth >= RECURSION_UNROLL && !const_args {
-            // Deeper applications are evaluated by the interpreter,
-            // in the result representation the unrolling assumes.
-            let ty = self.fn_result.iter().rev().find(|(x, _)| *x == d).map_or(Ty::Val, |(_, t)| *t);
-            let app = hir::Expr::new(H::FnApp { func: func.clone(), args: args.iter().map(|(a, _)| a.clone()).collect() }, func.span);
-            let x = self.interp(&app, env);
-            return Some(match ty {
-                Ty::Val => x,
-                Ty::Int | Ty::Bool => Expr::new(ty, ExprKind::Convert(x)),
-                Ty::Enc(sid) => self.coerce_enc(x, sid),
-            });
-        }
-        if depth == 0 && calls == 1 {
-            // The result type is not known before lowering the body: assume
-            // a scalar one and keep the first assumption the unrolling
-            // confirms (else the result is boxed).
-            let mut ty = Ty::Int;
-            loop {
-                self.fn_result.push((d, ty));
-                let out = self.inline_fn_level(d, &vars, body, &args, &denv, st);
-                self.fn_result.pop();
-                match out.as_ref().map(|x| x.ty) {
-                    None => return None,
-                    Some(t) if t == ty || ty == Ty::Val => return out,
-                    // Retry with the type the unrolling produced (if scalar).
-                    Some(Ty::Bool) if ty == Ty::Int => ty = Ty::Bool,
-                    _ => ty = Ty::Val,
+        let app_expr = hir::Expr::new(H::FnApp { func: func.clone(), args: args.to_vec() }, func.span);
+        self.with_expr_call_guard(&app_expr, env, into, |this| {
+            let (d, denv) = this.fn_def_of(func, env)?;
+            let DefKind::Fn { bounds, body } = &this.ip.prog.defs[d.idx()].kind else { return None };
+            // The binders (a local or a tuple binder) with their domains.
+            let mut vars: Vec<(BoundVars, hir::Expr)> = Vec::new();
+            for b in bounds {
+                match &b.vars {
+                    BoundVars::Many(vs) => vars.extend(vs.iter().map(|v| (BoundVars::Many(vec![*v]), b.set.clone()))),
+                    BoundVars::Tuple(_) => vars.push((b.vars.clone(), b.set.clone())),
                 }
             }
+            // The arguments: one per binder (`f[a, b]`, or `f[<<a, b>>]`).
+            let args: Vec<(hir::Expr, LEnv)> = if args.len() == vars.len() {
+                args.iter().map(|a| (a.clone(), env.clone())).collect()
+            } else if args.len() == 1 && vars.len() > 1 {
+                let (t, tenv) = this.peel(&args[0], env)?;
+                let H::Tuple(es) = &*t.kind else { return None };
+                if es.len() != vars.len() {
+                    return None;
+                }
+                es.iter().map(|a| (a.clone(), tenv.clone())).collect()
+            } else {
+                return None;
+            };
+            let calls = tlx_sema::visit::def_calls(&this.ip.prog, body, d);
+            if calls > 0 {
+                if let Some(x) = this.recursive_fn_call(d, &vars, body, &args, &denv, calls, into, st) {
+                    return Some(x);
+                }
+                if this.expr_unwind {
+                    return None;
+                }
+            }
+            // Else linear recursion only (possibly through LET definitions).
+            if calls > 1 {
+                return None;
+            }
+            let depth = this.inline_stack.iter().filter(|x| **x == d).count();
+            if calls == 0 && depth > 0 {
+                return None;
+            }
+            let limit = this.expr_unroll_limit(d);
+            let const_args = depth < CONST_RECURSION_UNROLL && args.iter().all(|(a, aenv)| this.const_value(a, aenv).is_some());
+            if depth >= limit && !const_args {
+                // Deeper applications are evaluated by the interpreter,
+                // in the result representation the unrolling assumes.
+                let ty = match this.fn_result.iter_mut().rev().find(|(x, _, _)| *x == d) {
+                    Some((_, t, used)) => {
+                        *used = true;
+                        *t
+                    }
+                    None => Ty::Val,
+                };
+                let x = this.interp(&app_expr, env);
+                return Some(match ty {
+                    Ty::Val => x,
+                    Ty::Int | Ty::Bool => Expr::new(ty, ExprKind::Convert(x)),
+                    Ty::Enc(sid) => this.coerce_enc(x, sid),
+                });
+            }
+            if depth == 0 && calls == 1 {
+                // The result type is not known before lowering the body: assume
+                // a scalar one when the body could produce an Int/Bool and keep
+                // the first assumption that either was never consulted or matches
+                // the lowered result, restoring the frame on every retry/abort.
+                let non_scalar_into = into.is_some_and(|sid| !matches!(this.typing.shape(sid), Shape::Int { .. } | Shape::Bool));
+                let mut ty = if non_scalar_into || this.expr_clearly_non_scalar(body) { Ty::Val } else { Ty::Int };
+                loop {
+                    let mark = this.frame.snapshot();
+                    this.fn_result.push((d, ty, false));
+                    let out = this.inline_fn_level(d, &vars, body, &args, &denv, st);
+                    let (_, _, used) = this.fn_result.pop().expect("balanced fn_result");
+                    if this.expr_unwind {
+                        this.frame.restore(mark);
+                        return None;
+                    }
+                    match out.as_ref().map(|x| x.ty) {
+                        None => {
+                            this.frame.restore(mark);
+                            return None;
+                        }
+                        Some(t) if !used || t == ty || ty == Ty::Val => return out,
+                        // Retry with the type the unrolling produced (if scalar).
+                        Some(Ty::Bool) if ty == Ty::Int => {
+                            this.frame.restore(mark);
+                            ty = Ty::Bool;
+                        }
+                        _ => {
+                            this.frame.restore(mark);
+                            ty = Ty::Val;
+                        }
+                    }
+                }
+            }
+            this.inline_fn_level(d, &vars, body, &args, &denv, st)
+        })
+    }
+
+    /// Maximum non-constant unroll depth for recursive definition `d`, scaled
+    /// down when already nested inside distinct enclosing recursive definitions
+    /// on `inline_stack` to prevent multiplicative `RECURSION_UNROLL^k` blowup.
+    fn expr_unroll_limit(&self, d: hir::DefId) -> usize {
+        let mut outer_rec = 0usize;
+        for (i, &x) in self.inline_stack.iter().enumerate() {
+            if x != d && (self.ip.is_recursive(x) || self.ip.is_recursive_fn(x)) && !self.inline_stack[..i].contains(&x) {
+                outer_rec += 1;
+            }
         }
-        self.inline_fn_level(d, &vars, body, &args, &denv, st)
+        match outer_rec {
+            0 => RECURSION_UNROLL,
+            1 => 2,
+            _ => 1,
+        }
     }
 
     /// Whether recursive unrolling of a `RECURSIVE` definition at `depth` has
@@ -1162,160 +1246,6 @@ impl Lowerer<'_> {
     pub(super) fn is_product_literal(&self, e: &hir::Expr, env: &LEnv) -> bool {
         self.peel(e, env).is_some_and(|(p, _)| matches!(&*p.kind, H::Record(_) | H::Tuple(_)))
     }
-
-    /// Interpreter fallback: binds every IR-bound local the expression uses
-    /// (transitively through LET definitions, call-by-name arguments and
-    /// operator arguments).
-    pub(super) fn interp(&mut self, e: &hir::Expr, env: &LEnv) -> Expr {
-        if self.primed {
-            // Inside a primed expression: the interpreter evaluates `e'`.
-            let p = hir::Expr::new(H::Builtin { op: B::Prime, args: vec![e.clone()] }, e.span);
-            self.primed = false;
-            let x = self.interp(&p, env);
-            self.primed = true;
-            return x;
-        }
-        let mut c = Captures { binds: Vec::new(), deferred: Vec::new(), base: env.base.clone(), done: Vec::new() };
-        let mut used = Vec::new();
-        self.free_locals(e, &mut used, &mut Vec::new());
-        for l in used {
-            self.capture(l, env, &mut c);
-        }
-        Expr::new(Ty::Val, ExprKind::Interp { expr: e.clone(), binds: c.binds, deferred: c.deferred, env: c.base })
-    }
-
-    /// Capture local `l` (and, for by-name and operator arguments, the
-    /// locals they use) for an interpreter fallback.
-    fn capture(&self, l: LocalId, env: &LEnv, c: &mut Captures) {
-        if c.done.contains(&l) {
-            return;
-        }
-        c.done.push(l);
-        let Some(b) = env.binds.iter().rev().find(|(x, _)| *x == l).map(|(_, b)| b.clone()) else {
-            return; // bound in the constant base environment (or inside the expression)
-        };
-        match b {
-            LBind::Ir(x) => c.binds.push((l, to_val(x))),
-            LBind::Thunk(te, tenv) => {
-                self.capture_free(&te, &tenv, c);
-                let once = self.single_valued(&te, &tenv, 0);
-                c.deferred.push(if once { Deferred::Once(l, te) } else { Deferred::Thunk(l, te) });
-            }
-            LBind::Op(LOp::Ref(OpRef::Def(d))) if self.ip.prog.def_is_let(d) => {
-                if let DefKind::Op(body) = &self.ip.prog.defs[d.idx()].kind {
-                    let params: Arc<[LocalId]> = self.ip.prog.defs[d.idx()].params.clone().into();
-                    self.capture_free(body, env, c);
-                    c.deferred.push(Deferred::Lambda(l, params, body.clone()));
-                } else {
-                    c.deferred.push(Deferred::OpRef(l, OpRef::Def(d)));
-                }
-            }
-            LBind::Op(LOp::Ref(r)) => c.deferred.push(Deferred::OpRef(l, r)),
-            LBind::Op(LOp::Lambda(params, body, lenv)) => {
-                self.capture_free(&body, &lenv, c);
-                c.deferred.push(Deferred::Lambda(l, params, body));
-            }
-        }
-    }
-
-    /// Whether by-name argument `e` (bound in `env`) has one value in a
-    /// given (unprimed) context: deterministic, without effects and not
-    /// action-level, also through the LET definitions it calls and the
-    /// by-name arguments it reads. Its first evaluation can then serve every
-    /// use, as when the interpreter evaluates the argument at the call.
-    fn single_valued(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
-        if depth > 8 || self.expr_volatile(e) || self.action_level_expr(e) {
-            return false;
-        }
-        let mut used = Vec::new();
-        self.free_locals(e, &mut used, &mut Vec::new());
-        used.iter().all(|l| {
-            if tlx_eval::env::is_let_cache_key(*l) {
-                return true;
-            }
-            match env.lookup(*l, &self.ip.prog) {
-                None | Some(LBind::Ir(_)) => true,
-                Some(LBind::Thunk(te, tenv)) => self.single_valued(&te, &tenv, depth + 1),
-                Some(LBind::Op(_)) => false,
-            }
-        })
-    }
-
-    /// Whether `e` (with the LET definitions it calls) may observe the next
-    /// state or apply an operator argument.
-    fn action_level_expr(&self, e: &hir::Expr) -> bool {
-        let here = match &*e.kind {
-            H::Builtin { op: B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo, .. }
-            | H::BoxAction { .. }
-            | H::AngleAction { .. }
-            | H::Fairness { .. }
-            | H::TemporalQuant { .. }
-            | H::Apply { op: OpRef::Param(_), .. } => true,
-            H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => self.ip.is_action_level(*d),
-            H::Apply { op: OpRef::Const(c), .. } => match self.ip.const_op_ref(*c) {
-                Some(OpRef::Def(d)) => self.ip.is_action_level(d),
-                Some(OpRef::Builtin(_)) => false,
-                _ => true,
-            },
-            H::Let { defs, .. } => defs.iter().any(|d| self.ip.is_action_level(*d)),
-            _ => false,
-        };
-        let mut found = here;
-        if !found {
-            tlx_sema::visit::children(e, &mut |c| found = found || self.action_level_expr(c));
-        }
-        found
-    }
-
-    /// Capture the locals of deferred expression `e` (bound in `env`).
-    fn capture_free(&self, e: &hir::Expr, env: &LEnv, c: &mut Captures) {
-        c.base = c.base.extend_from(&env.base);
-        let mut used = Vec::new();
-        self.free_locals(e, &mut used, &mut Vec::new());
-        for u in used {
-            self.capture(u, env, c);
-        }
-    }
-
-    /// Locals referenced by `e`, including inside the LET definitions it calls.
-    pub(super) fn free_locals(&self, e: &hir::Expr, out: &mut Vec<LocalId>, seen: &mut Vec<hir::DefId>) {
-        match &*e.kind {
-            H::Local(l) | H::Apply { op: OpRef::Param(l), .. } | H::OpArg(OpRef::Param(l)) => {
-                if !out.contains(l) {
-                    out.push(*l);
-                }
-            }
-            H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) if self.ip.prog.def_is_let(*d) && !seen.contains(d) => {
-                seen.push(*d);
-                // Its value, if computed once at its LET (see `let_temps`).
-                out.push(tlx_eval::env::let_cache_key(*d));
-                match &self.ip.prog.defs[d.idx()].kind {
-                    DefKind::Op(body) => self.free_locals(body, out, seen),
-                    DefKind::Fn { bounds, body } => {
-                        for b in bounds {
-                            self.free_locals(&b.set, out, seen);
-                        }
-                        self.free_locals(body, out, seen);
-                    }
-                    DefKind::Pending => {}
-                }
-            }
-            _ => {}
-        }
-        tlx_sema::visit::children(e, &mut |c| self.free_locals(c, out, seen));
-    }
-}
-
-/// What an interpreter fallback captures from the lowering environment.
-struct Captures {
-    /// IR values of locals.
-    binds: Vec<(LocalId, Expr)>,
-    /// By-name and operator arguments, bound lazily in this order.
-    deferred: Vec<Deferred>,
-    /// The constant environment (extended by those of deferred arguments).
-    base: Env,
-    /// Locals already captured.
-    done: Vec<LocalId>,
 }
 
 /// Builtins that are pure functions of their (evaluated) arguments.
