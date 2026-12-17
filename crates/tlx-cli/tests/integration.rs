@@ -40,6 +40,7 @@ mod equiv_soundness;
 mod erasure_record_fields;
 mod escape;
 mod exists_elision;
+mod fairness_property_order;
 mod fpset_full;
 mod fresh_alloc_sym;
 mod fuzztla_regressions;
@@ -119,6 +120,7 @@ fn all_test_files_registered() {
         "erasure_record_fields",
         "escape",
         "exists_elision",
+        "fairness_property_order",
         "fpset_full",
         "fresh_alloc_sym",
         "fuzztla_regressions",

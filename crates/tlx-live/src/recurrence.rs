@@ -414,4 +414,20 @@ mod tests {
         assert_eq!(d[0].recur.len(), 12);
         assert!(d[0].rest.is_none());
     }
+
+    #[test]
+    fn boxed_weak_fairness_is_tableau_free_persistence() {
+        let wf = crate::Fairness { strong: false, enabled: 0, taken: 0 }.to_ltl();
+        for prop in [wf.clone(), al(wf.clone()), al(al(wf))] {
+            let d = split_negation(&prop);
+            assert_eq!(d.len(), 1);
+            assert!(d[0].recur.is_empty());
+            assert_eq!(d[0].persist.len(), 1);
+            assert!(d[0].rest.is_none());
+            // Negated WF body holds iff `enabled /\ ~taken`.
+            assert!(d[0].persist[0].holds(&Bits::from_u64(1), &Bits::from_u64(0)));
+            assert!(!d[0].persist[0].holds(&Bits::from_u64(1), &Bits::from_u64(1)));
+            assert!(!d[0].persist[0].holds(&Bits::from_u64(0), &Bits::from_u64(0)));
+        }
+    }
 }

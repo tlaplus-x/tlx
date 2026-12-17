@@ -128,7 +128,9 @@ fn collapse_pem_only(f: Ltl) -> Ltl {
     }
 }
 
-/// Negation normal form of `f`, negated if `neg`.
+/// Negation normal form of `f`, negated if `neg`, collapsing idempotent
+/// temporal operators (`[][]X -> []X`, `<><>X -> <>X`) as TLC's
+/// `LNAll.simplify` / `LNEven.simplify` do.
 fn nnf(f: &Ltl, neg: bool) -> Ltl {
     match (f, neg) {
         (Ltl::Not(x), _) => nnf(x, !neg),
@@ -139,22 +141,16 @@ fn nnf(f: &Ltl, neg: bool) -> Ltl {
         (Ltl::Or(xs), true) => Ltl::And(xs.iter().map(|x| nnf(x, true)).collect()),
         (Ltl::And(xs), false) => Ltl::And(xs.iter().map(|x| nnf(x, false)).collect()),
         (Ltl::Or(xs), false) => Ltl::Or(xs.iter().map(|x| nnf(x, false)).collect()),
-        (Ltl::Always(x), _) => {
-            let x = Box::new(nnf(x, neg));
-            if neg {
-                Ltl::Eventually(x)
-            } else {
-                Ltl::Always(x)
-            }
-        }
-        (Ltl::Eventually(x), _) => {
-            let x = Box::new(nnf(x, neg));
-            if neg {
-                Ltl::Always(x)
-            } else {
-                Ltl::Eventually(x)
-            }
-        }
+        (Ltl::Always(x), _) => match (neg, nnf(x, neg)) {
+            (true, y @ Ltl::Eventually(_)) | (false, y @ Ltl::Always(_)) => y,
+            (true, y) => Ltl::Eventually(Box::new(y)),
+            (false, y) => Ltl::Always(Box::new(y)),
+        },
+        (Ltl::Eventually(x), _) => match (neg, nnf(x, neg)) {
+            (true, y @ Ltl::Always(_)) | (false, y @ Ltl::Eventually(_)) => y,
+            (true, y) => Ltl::Always(Box::new(y)),
+            (false, y) => Ltl::Eventually(Box::new(y)),
+        },
         _ => f.clone(),
     }
 }
@@ -481,5 +477,23 @@ mod tests {
         // the second one does, so the traversal must reach it.
         let late = Ltl::And(vec![p(0), always(eventually(p(1)))]);
         assert!(needs_cycle_conditions(&late));
+        // ~(<><>[]P) is [][]<>~P, which simplifies to []<>~P (a PEM).
+        assert!(needs_cycle_conditions(&eventually(eventually(always(p(0))))));
+    }
+
+    #[test]
+    fn boxed_weak_fairness_collapses_idempotently() {
+        let wf = |enabled: u32, taken: u32| crate::Fairness { strong: false, enabled, taken }.to_ltl();
+        let boxed1 = always(wf(0, 0));
+        let boxed2 = always(wf(1, 1));
+        let nested = always(boxed1.clone());
+
+        assert_eq!(branches([&boxed1]), 1);
+        assert_eq!(branches([&nested]), 1);
+        assert_eq!(branches([&boxed1, &boxed2]), 1);
+        assert_eq!(branches([&nested, &boxed2]), 1);
+        assert_eq!(branches([&Ltl::And(vec![boxed1.clone(), boxed2])]), 1);
+        assert!(needs_cycle_conditions(&boxed1));
+        assert!(needs_cycle_conditions(&nested));
     }
 }

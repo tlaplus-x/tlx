@@ -57,6 +57,25 @@ pub struct Fairness {
     pub taken: u32,
 }
 
+impl Fairness {
+    /// LTL expansion of this fairness constraint, matching TLC's
+    /// `Liveness.astToLiveAppl`:
+    /// - weak fairness (`WF_v(A)`): `[]<>(~ENABLED <<A>>_v \/ <<A>>_v)`;
+    /// - strong fairness (`SF_v(A)`): `<>[]~ENABLED <<A>>_v \/ []<><<A>>_v`.
+    pub fn to_ltl(self) -> Ltl {
+        let not_enabled = Ltl::Not(Box::new(Ltl::State(self.enabled)));
+        let taken = Ltl::Action(self.taken);
+        if self.strong {
+            Ltl::Or(vec![
+                Ltl::Eventually(Box::new(Ltl::Always(Box::new(not_enabled)))),
+                Ltl::Always(Box::new(Ltl::Eventually(Box::new(taken)))),
+            ])
+        } else {
+            Ltl::Always(Box::new(Ltl::Eventually(Box::new(Ltl::Or(vec![not_enabled, taken])))))
+        }
+    }
+}
+
 /// The behavior graph. States are `0..n`. `edges[s]` lists the successors of
 /// `s` with the action-atom bits of that step. Callers include a stuttering
 /// self-loop `s -> s` in `edges[s]` for every state.
@@ -340,6 +359,11 @@ mod tests {
         let never_en = [Bits::from_indices([0]), Bits::new(), Bits::new()];
         assert!(eval_fairness(&wf, &never_en, &steps, 1));
         assert!(eval_fairness(&sf, &never_en, &steps, 1));
+
+        for (st, sp) in [(&states, &steps), (&always_en, &steps), (&always_en, &taken_close), (&never_en, &steps)] {
+            assert_eq!(eval_lasso(&wf[0].to_ltl(), st, sp, 1), eval_fairness(&wf, st, sp, 1));
+            assert_eq!(eval_lasso(&sf[0].to_ltl(), st, sp, 1), eval_fairness(&sf, st, sp, 1));
+        }
 
         // Multiple fairness constraints: conjunction must hold.
         let both = [Fairness { strong: false, enabled: 0, taken: 0 }, Fairness { strong: true, enabled: 1, taken: 1 }];
