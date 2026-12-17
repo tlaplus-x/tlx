@@ -548,23 +548,8 @@ impl EncModel {
     /// published `Dyn` handles.
     #[inline]
     pub(super) unsafe fn apply_var_perm(&self, plan: &PermPlan, var: usize, words: &[u64], dst: &mut [u64]) {
-        if plan.is_identity() {
-            self.layout.copy_var(var, words, dst);
-            return;
-        }
-        match self.layout.var_loc(var) {
-            tlx_layout::pack::FieldLoc::Words(o) => {
-                let r = o..o + self.layout.node(var).words();
-                // SAFETY: caller upholds `PermPlan::apply_unchecked`'s valid-words and Dyn publication contract.
-                unsafe { plan.apply_unchecked(&words[r.clone()], &mut dst[r]) };
-            }
-            tlx_layout::pack::FieldLoc::Bits(pos) => {
-                let mut tmp = [0u64];
-                // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
-                unsafe { plan.apply_unchecked(&[pos.extract(words)], &mut tmp) };
-                pos.insert(dst, tmp[0]);
-            }
-        }
+        // SAFETY: caller upholds `apply_var_perm_in`'s valid-words and Dyn publication contract for `self.layout`.
+        unsafe { super::symmetry::apply_var_perm_in(&self.layout, plan, var, words, dst) };
     }
 
     /// Copy any non-`Ref` identity variables from `prefix` into `dst` so a

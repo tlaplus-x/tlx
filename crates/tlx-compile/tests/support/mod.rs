@@ -1,13 +1,15 @@
 //! Shared helpers for the consolidated `tlx-compile` integration test binary.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tlx_compile::enc::EncModel;
 use tlx_compile::settings::Settings;
-use tlx_layout::Layout;
-#[cfg(feature = "jit")]
-use tlx_runtime::Model;
-use tlx_runtime::{explore, Options, Report};
+use tlx_eval::InterpModel;
+use tlx_layout::infer::{Hints, Observer};
+use tlx_layout::{Layout, Shape};
+use tlx_runtime::fpset::MIN_SLOTS;
+use tlx_runtime::{explore, FpConfig, Model, Options, Outcome, Report};
 use tlx_testkit::diff::Harness;
 use tlx_testkit::spec;
 
@@ -41,6 +43,94 @@ pub(crate) fn backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
     #[cfg(not(feature = "jit"))]
     {
         vec![("ir", ir), ("c", c)]
+    }
+}
+
+/// Native-only backend configurations (`c`, plus `jit` when enabled).
+pub(crate) fn native_backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
+    backends(paranoid).into_iter().filter(|(name, _)| *name != "ir").collect()
+}
+
+/// Observe all reachable states of `base` via BFS and finalize their inferred
+/// variable [`Shape`]s (without symmetry orbit closure or value-store rewrites).
+pub(crate) fn observe_shapes(base: &InterpModel) -> Vec<Shape> {
+    let mut obs = Observer::new(base.ip.prog.vars.len());
+    let mut seen = HashSet::new();
+    let mut frontier = Vec::new();
+    base.init_states(&mut |s| {
+        obs.observe(&s.vals);
+        if seen.insert(base.fingerprint(&s)) {
+            frontier.push(s);
+        }
+    })
+    .unwrap();
+    let mut idx = 0;
+    while idx < frontier.len() {
+        let cur = frontier[idx].clone();
+        idx += 1;
+        base.successors(&cur, &mut |t, _| {
+            obs.observe(&t.vals);
+            if seen.insert(base.fingerprint(&t)) {
+                frontier.push(t);
+            }
+            true
+        })
+        .unwrap();
+    }
+    obs.finalize(&Hints::default())
+}
+
+/// Parameters for [`assert_dedup_matrix`].
+pub(crate) struct DedupMatrix<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) check_deadlock: bool,
+    pub(crate) want_strategy: &'a str,
+    pub(crate) expect_zero_cb: bool,
+}
+
+/// Explore `base` through the interpreter baseline and compare against `EncModel`
+/// across `Raw64` / `Compact48`, `1` / `4` workers, all backends returned by
+/// `backends_fn(false)` (asserting `want_strategy` and optional `0` `emit_cb`
+/// calls on native backends), and `TLX_PARANOID=1` (`2` workers, `dedup_strategy
+/// == "none"`). `check_model` runs on every constructed `EncModel`.
+pub(crate) fn assert_dedup_matrix(
+    cfg: &DedupMatrix<'_>,
+    base: Arc<InterpModel>,
+    layout: Arc<Layout>,
+    backends_fn: impl Fn(bool) -> Vec<(&'static str, Settings)>,
+    check_model: impl Fn(&EncModel, &str),
+) {
+    let interp = explore(&*base, &Options { workers: 1, check_deadlock: cfg.check_deadlock, ..Default::default() });
+    assert_eq!(interp.outcome, Outcome::Ok, "{}: interp outcome", cfg.label);
+    assert!(interp.stats.distinct > 0, "{}: non-empty state space", cfg.label);
+
+    for (backend, settings) in backends_fn(false) {
+        let raw64_slots = (interp.stats.distinct as usize).saturating_mul(2).max(MIN_SLOTS).next_power_of_two();
+        for (tier, fp_cfg) in [("Raw64", FpConfig::fixed(raw64_slots)), ("Compact48", FpConfig::fixed(1 << 21))] {
+            for workers in [1usize, 4] {
+                let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+                check_model(&model, &format!("{} {backend}", cfg.label));
+                assert_eq!(model.dedup_strategy(), cfg.want_strategy, "{} {backend} {tier} {workers}w strategy", cfg.label);
+                let rep = explore(&model, &Options { workers, check_deadlock: cfg.check_deadlock, fp: fp_cfg, ..Default::default() });
+                assert_eq!(rep.outcome, interp.outcome, "{} {backend} {tier} {workers}w outcome", cfg.label);
+                assert_eq!(rep.stats.distinct, interp.stats.distinct, "{} {backend} {tier} {workers}w distinct", cfg.label);
+                assert_eq!(rep.stats.generated, interp.stats.generated, "{} {backend} {tier} {workers}w generated", cfg.label);
+                if cfg.expect_zero_cb && backend != "ir" {
+                    assert_eq!(model.emit_cb_calls(), 0, "{} {backend} {tier} {workers}w must execute 0 emit_cb calls", cfg.label);
+                }
+            }
+        }
+    }
+
+    // Cross-check under `TLX_PARANOID=1` (`dedup_strategy == "none"`).
+    for (backend, settings) in backends_fn(true) {
+        let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+        check_model(&model, &format!("{} paranoid {backend}", cfg.label));
+        assert_eq!(model.dedup_strategy(), "none", "{} paranoid {backend} must bypass dedup", cfg.label);
+        let rep = explore(&model, &Options { workers: 2, check_deadlock: cfg.check_deadlock, ..Default::default() });
+        assert_eq!(rep.outcome, interp.outcome, "{} paranoid {backend} outcome", cfg.label);
+        assert_eq!(rep.stats.distinct, interp.stats.distinct, "{} paranoid {backend} distinct", cfg.label);
+        assert_eq!(rep.stats.generated, interp.stats.generated, "{} paranoid {backend} generated", cfg.label);
     }
 }
 

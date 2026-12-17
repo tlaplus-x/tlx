@@ -9,13 +9,16 @@
 use tlx_eval::env::Env;
 use tlx_eval::eval::Ctx;
 use tlx_layout::permute::PermPlan;
+use tlx_layout::Layout;
 use tlx_native::fp_words;
 use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::ModelError;
-use tlx_value::{SymAtom, Value, ValueError};
+use tlx_value::{ScalarsetLayout, SymAtom, Value, ValueError};
 
-use super::symmetry::{orbit_fp, orbit_fp_explicit, orbit_fp_explicit_plans, orbit_fp_factorized, RefDigests, SymmetryEngine};
-use super::{EncModel, View};
+use super::symmetry::{
+    orbit_fp, orbit_fp_explicit, orbit_fp_explicit_plans, orbit_fp_factorized, RefDigests, SymmetryEngine, SymmetryPlans,
+};
+use super::{EncModel, SemFp, View};
 
 /// How an `EncModel` fingerprints its states.
 #[allow(clippy::large_enum_variant)] // one per model; boxing only adds an indirection on the fingerprint path
@@ -94,25 +97,20 @@ impl EncModel {
                     }
                     SymmetryEngine::Explicit(plans) => {
                         let has_store = self.value_store().is_some();
-                        if has_store {
-                            tlx_layout::store::clear_full_hit();
-                        }
-                        if has_store && self.store_pressure() {
-                            return self.symmetry_fp_values(&plans.group, order, words);
-                        }
-                        let fp = orbit_fp_explicit_plans(plans, order, &self.layout, words, self.sem.as_ref(), None)?;
-                        if has_store && tlx_layout::store::take_full_hit() {
-                            // The failed insertion requested a collection: subsequent
-                            // fingerprints take the digest path until it runs. Finish
-                            // this one from decoded values instead of rematerializing
-                            // the image on a retry.
-                            return self.symmetry_fp_values(&plans.group, order, words);
-                        }
-                        if self.paranoid {
+                        let (fp, used_digest_fallback) =
+                            self.explicit_orbit_fp_in(plans, order, &self.layout, self.sem.as_ref(), self.base.scalarset_layouts(), words)?;
+                        if !used_digest_fallback && self.paranoid {
                             let check_orbit = (plans.bijective && self.sem.is_none()).then_some((plans, order.as_slice(), fp));
                             self.check_permutations(&plans.group, words, check_orbit);
                             if has_store && tlx_layout::store::take_full_hit() {
-                                return self.symmetry_fp_values(&plans.group, order, words);
+                                return self.explicit_orbit_fp_values(
+                                    &plans.group,
+                                    order,
+                                    &self.layout,
+                                    self.sem.as_ref(),
+                                    self.base.scalarset_layouts(),
+                                    words,
+                                );
                             }
                         }
                         Ok(fp)
@@ -127,13 +125,53 @@ impl EncModel {
         }
     }
 
-    /// `Fingerprint::Symmetry` under persistent value-store pressure (or
-    /// after an interning attempt failed): compare and hash the same canonical
-    /// words, but take each permuted top-level `Ref` variable's digest from its
-    /// decoded value instead of interning the image.
-    fn symmetry_fp_values(&self, group: &[Vec<PermPlan>], order: &[usize], words: &[u64]) -> Result<u64, ModelError> {
-        let digests = RefDigests::new(&self.layout, words, self.base.symmetry_maps(), self.base.scalarset_layouts());
-        orbit_fp_explicit(group, order, &self.layout, words, self.sem.as_ref(), Some(&digests))
+    /// Explicit-symmetry orbit fingerprint over `layout` with value-store
+    /// pressure handling (`store_pressure()` and mid-orbit `StoreFull` retry
+    /// fall back to `RefDigests` without interning losing permutation images).
+    /// Returns `(fp, used_digest_fallback)` so paranoid callers can skip
+    /// store-interning permutation walks once digest fallback has been chosen.
+    pub(super) fn explicit_orbit_fp_in(
+        &self,
+        plans: &SymmetryPlans,
+        order: &[usize],
+        layout: &Layout,
+        sem: Option<&SemFp>,
+        var_layouts: Option<&[ScalarsetLayout]>,
+        words: &[u64],
+    ) -> Result<(u64, bool), ModelError> {
+        let has_store = sem.and_then(|s| s.store.as_ref()).is_some();
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        if has_store && self.store_pressure() {
+            return self.explicit_orbit_fp_values(&plans.group, order, layout, sem, var_layouts, words).map(|fp| (fp, true));
+        }
+        let fp = orbit_fp_explicit_plans(plans, order, layout, words, sem, None)?;
+        if has_store && tlx_layout::store::take_full_hit() {
+            // The failed insertion requested a collection: subsequent
+            // fingerprints take the digest path until it runs. Finish
+            // this one from decoded values instead of rematerializing
+            // the image on a retry.
+            return self.explicit_orbit_fp_values(&plans.group, order, layout, sem, var_layouts, words).map(|fp| (fp, true));
+        }
+        Ok((fp, false))
+    }
+
+    /// Explicit-symmetry orbit fingerprint under persistent value-store
+    /// pressure (or after an interning attempt failed): compare and hash the
+    /// same canonical words, taking each permuted top-level `Ref` slot's digest
+    /// from its decoded value instead of interning the image.
+    pub(super) fn explicit_orbit_fp_values(
+        &self,
+        group: &[Vec<PermPlan>],
+        order: &[usize],
+        layout: &Layout,
+        sem: Option<&SemFp>,
+        var_layouts: Option<&[ScalarsetLayout]>,
+        words: &[u64],
+    ) -> Result<u64, ModelError> {
+        let digests = RefDigests::new(layout, words, self.base.symmetry_maps(), var_layouts);
+        orbit_fp_explicit(group, order, layout, words, sem, Some(&digests))
     }
 
     /// Whether an interning attempt already failed and the store is waiting

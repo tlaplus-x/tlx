@@ -73,6 +73,13 @@ pub(super) struct FactorFpCtx<'a> {
     pub(super) layout: &'a Layout,
 }
 
+/// Borrowed context for `projected_view_fp_cb` on the caller's stack for the
+/// duration of a synchronous native dedup call.
+pub(super) struct ProjectedViewFpCtx<'a> {
+    pub(super) view: &'a ProjectedView,
+    pub(super) layout: &'a Layout,
+}
+
 /// Direct non-unwinding `extern "C"` fingerprint hook for `SmallOrbitTable`
 /// (used by Cranelift JIT and by C when `plan_groups` is non-empty or
 /// `words > ORBIT_MAX_WORDS`).
@@ -144,6 +151,34 @@ pub(super) fn raw_probe_small_orbit<'a>(view: &'a FpProbeView<'_>, tbl: &'a Smal
     }
 }
 
+/// Direct non-unwinding `extern "C"` fingerprint hook for plain `ProjectedView`
+/// (no `ProjectedOrbit`, no `Shape::Ref`, no `Shape::Dyn`).
+unsafe extern "C" fn projected_view_fp_cb(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64 {
+    // SAFETY: `fp_ctx` is the `&ProjectedViewFpCtx` installed by
+    // `raw_probe_projected_view` for the duration of this synchronous native
+    // call; when `words > 0`, `state` points to `words` initialized `u64`s
+    // matching `ctx.layout`. `ProjectedView::plain_words_fp` is pure word
+    // arithmetic over non-`Ref`/non-`Dyn` slots and `extern "C"` aborts rather
+    // than unwinding across FFI.
+    let ctx = unsafe { &*(fp_ctx as *const ProjectedViewFpCtx<'_>) };
+    let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
+    ctx.view.plain_words_fp(ctx.layout, s)
+}
+
+/// Direct non-unwinding `extern "C"` fingerprint hook for `ProjectedOrbit`
+/// (`SmallOrbitTable` or `FactorSymmetry`, no `Shape::Ref`, no `Shape::Dyn`).
+unsafe extern "C" fn projected_orbit_fp_cb(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64 {
+    // SAFETY: `fp_ctx` is the `&ProjectedOrbit` installed by
+    // `raw_probe_projected_orbit` for the duration of this synchronous native
+    // call; when `words > 0`, `state` points to `words` initialized `u64`s
+    // matching the model's full layout. `ProjectedOrbit::dedup_fp` is
+    // infallible over non-`Ref`/non-`Dyn` slots and `extern "C"` aborts rather
+    // than unwinding across FFI.
+    let orb = unsafe { &*(fp_ctx as *const ProjectedOrbit) };
+    let s = if words == 0 { &[] } else { unsafe { std::slice::from_raw_parts(state, words as usize) } };
+    orb.dedup_fp(s)
+}
+
 /// Build a `RawProbe` for `DedupMode::FactorSym` attaching `factor_sym_fp_cb`.
 #[inline(always)]
 pub(super) fn raw_probe_factor_sym<'a>(view: &'a FpProbeView<'_>, ctx: &'a FactorFpCtx<'a>) -> RawProbe<'a> {
@@ -153,7 +188,26 @@ pub(super) fn raw_probe_factor_sym<'a>(view: &'a FpProbeView<'_>, ctx: &'a Facto
     unsafe { raw.with_fp_fn(factor_sym_fp_cb, (ctx as *const FactorFpCtx<'a>).cast()) }
 }
 
+/// Build a `RawProbe` for `DedupMode::ProjectedView` attaching `projected_view_fp_cb`.
+#[inline(always)]
+pub(super) fn raw_probe_projected_view<'a>(view: &'a FpProbeView<'_>, ctx: &'a ProjectedViewFpCtx<'a>) -> RawProbe<'a> {
+    let raw = raw_probe_of(view);
+    // SAFETY: `ctx` is borrowed for `'a` (the entire synchronous native call),
+    // and `projected_view_fp_cb` is thread-safe, non-unwinding `extern "C"`.
+    unsafe { raw.with_fp_fn(projected_view_fp_cb, (ctx as *const ProjectedViewFpCtx<'a>).cast()) }
+}
+
+/// Build a `RawProbe` for `DedupMode::ProjectedOrbit` attaching `projected_orbit_fp_cb`.
+#[inline(always)]
+pub(super) fn raw_probe_projected_orbit<'a>(view: &'a FpProbeView<'_>, orb: &'a ProjectedOrbit) -> RawProbe<'a> {
+    let raw = raw_probe_of(view);
+    // SAFETY: `orb` is borrowed for `'a` (the entire synchronous native call),
+    // and `projected_orbit_fp_cb` is thread-safe, non-unwinding `extern "C"`.
+    unsafe { raw.with_fp_fn(projected_orbit_fp_cb, (orb as *const ProjectedOrbit).cast()) }
+}
+
 use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable};
+use super::view::{ProjectedOrbit, ProjectedView};
 use super::{EState, EncModel, StateBatch, MIXED};
 use crate::cgen::UNSUPPORTED;
 use crate::enc::adapt::{self, Choice, ACTION, STATE_PRED, TRANS_PRED};

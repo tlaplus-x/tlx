@@ -9,14 +9,16 @@ use std::sync::Arc;
 use tlx_eval::env::Env;
 use tlx_eval::eval::Ctx;
 use tlx_eval::InterpModel;
+use tlx_layout::pack::FieldLoc;
 use tlx_layout::{Layout, Shape};
 use tlx_native::fp_words;
 use tlx_native::native::{NativeLib, OK};
 use tlx_runtime::ModelError;
-use tlx_sema::hir::DefId;
-use tlx_value::Value;
+use tlx_sema::hir::{DefId, VarId};
+use tlx_value::{ScalarsetLayout, Value};
 
-use super::EncModel;
+use super::symmetry::{compile_symmetry_with_layouts, orbit_fp_factorized, symmetry_order, SymmetryEngine};
+use super::{EncModel, SemFp};
 use crate::enc::native;
 use crate::exec::fast;
 use crate::ir::{ActionFn, Stmt, Ty};
@@ -50,8 +52,9 @@ pub(super) enum View {
     /// A `VIEW` whose expression is a (possibly nested) tuple of distinct
     /// state variables (or a single state variable), peeled through 0-ary
     /// pure definitions (`InterpModel::tuple_view_vars`), with no
-    /// `ProjectionOrbit` or `ordered_projection`. Fingerprinted directly
-    /// from the retained variables' state-word slices.
+    /// `ordered_projection`. Fingerprinted directly from the retained
+    /// variables' state-word slices, optionally canonicalizing the projected
+    /// sub-layout under certified projected symmetry ([`ProjectedOrbit`]).
     Projected(ProjectedView),
     /// A general `VIEW` evaluated into an extra variable of an extended
     /// layout (natively or via the closure executor).
@@ -66,14 +69,132 @@ pub(super) enum ViewCopyStep {
     Bits(tlx_layout::pack::BitPos),
 }
 
+/// Copy step from full encoded state words into a [`ProjectedOrbit`]'s packed
+/// tuple sub-layout (`Layout::from_tuple_parts`).
+pub(super) enum OrbitCopyStep {
+    /// Contiguous range of word-aligned state words copied to `dst_off`.
+    Words { src: Range<usize>, dst_off: usize },
+    /// Single-word or sub-word variable transferred from `src` to `dst`.
+    Field { src: FieldLoc, dst: FieldLoc },
+}
+
+/// Direct encoded-word symmetry canonicalizer over the projected sub-layout of
+/// an omitting variable-tuple `VIEW` (`base.has_projected_symmetry() == true`).
+pub(super) struct ProjectedOrbit {
+    pub(super) engine: SymmetryEngine,
+    pub(super) order: Vec<usize>,
+    pub(super) layout: Layout,
+    pub(super) sem: Option<SemFp>,
+    /// Projected per-slot `ScalarsetLayout`s (`0..vars.len()`) when
+    /// `base.scalarset_layouts()` is present (for explicit `RefDigests`).
+    pub(super) var_layouts: Option<Box<[ScalarsetLayout]>>,
+    /// If `Some(span)`, `&words[span]` already matches `self.layout` verbatim
+    /// without copying (contiguous word-aligned retained variables).
+    pub(super) direct_span: Option<Range<usize>>,
+    /// Compiled copy steps into a zeroed `self.layout.words` buffer.
+    pub(super) copy_steps: Box<[OrbitCopyStep]>,
+}
+
+impl ProjectedOrbit {
+    fn compile(base: &InterpModel, layout: &Layout, vars: &[usize], notes: &mut Vec<String>) -> Option<Self> {
+        let proj_layout = Layout::from_tuple_parts(vars.iter().map(|&v| layout.vars[v].clone()).collect());
+        let var_layouts: Option<Box<[ScalarsetLayout]>> =
+            base.scalarset_layouts().map(|ls| vars.iter().map(|&v| ls.get(v).cloned().unwrap_or(ScalarsetLayout::Plain)).collect());
+        let engine = compile_symmetry_with_layouts(
+            base,
+            &proj_layout,
+            var_layouts.as_deref(),
+            |i| base.ip.prog.vars.get(vars[i]).map_or("VIEW", |v| &*v.name),
+            notes,
+        )?;
+        let order = symmetry_order(&proj_layout);
+        let sem = SemFp::of(&proj_layout, None);
+        let mut copy_steps: Vec<OrbitCopyStep> = Vec::with_capacity(vars.len());
+        for (dst_idx, &src_var) in vars.iter().enumerate() {
+            let w = layout.node(src_var).words();
+            if w == 0 {
+                continue;
+            }
+            match (layout.var_loc(src_var), proj_layout.var_loc(dst_idx)) {
+                (FieldLoc::Words(s), FieldLoc::Words(d)) => {
+                    if let Some(OrbitCopyStep::Words { src, dst_off }) = copy_steps.last_mut() {
+                        if src.end == s && *dst_off + src.len() == d {
+                            src.end = s + w;
+                            continue;
+                        }
+                    }
+                    copy_steps.push(OrbitCopyStep::Words { src: s..s + w, dst_off: d });
+                }
+                (src, dst) => copy_steps.push(OrbitCopyStep::Field { src, dst }),
+            }
+        }
+        let direct_span = match copy_steps.as_slice() {
+            [] if proj_layout.words == 0 => Some(0..0),
+            [OrbitCopyStep::Words { src, dst_off: 0 }] if src.len() == proj_layout.words => Some(src.clone()),
+            _ => None,
+        };
+        Some(Self { engine, order, layout: proj_layout, sem, var_layouts, direct_span, copy_steps: copy_steps.into() })
+    }
+
+    /// Assemble projected words matching `self.layout` (borrowing
+    /// `&words[span]` directly when contiguous and word-aligned, else copying
+    /// `self.copy_steps` into `VIEW_BUF`) and invoke `f`.
+    #[inline]
+    pub(super) fn with_projected_words<R>(&self, words: &[u64], f: impl FnOnce(&[u64]) -> R) -> R {
+        if let Some(span) = &self.direct_span {
+            return f(&words[span.clone()]);
+        }
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let out = &mut b.1;
+            out.clear();
+            out.resize(self.layout.words, 0);
+            for step in &self.copy_steps {
+                match step {
+                    OrbitCopyStep::Words { src, dst_off } => {
+                        out[*dst_off..*dst_off + src.len()].copy_from_slice(&words[src.clone()]);
+                    }
+                    OrbitCopyStep::Field { src, dst } => {
+                        let val = match *src {
+                            FieldLoc::Words(off) => words[off],
+                            FieldLoc::Bits(pos) => pos.extract(words),
+                        };
+                        match *dst {
+                            FieldLoc::Words(off) => out[off] = val,
+                            FieldLoc::Bits(pos) => pos.set_zeroed(out, val),
+                        }
+                    }
+                }
+            }
+            f(out)
+        })
+    }
+
+    /// Pure infallible orbit fingerprint for `ProbeCtx` in-kernel dedup
+    /// (`SmallOrbitTable` or `FactorSymmetry`, no `Shape::Ref` store, no `Dyn`).
+    #[inline]
+    pub(super) fn dedup_fp(&self, words: &[u64]) -> u64 {
+        debug_assert!(self.sem.as_ref().and_then(|s| s.store.as_ref()).is_none());
+        self.with_projected_words(words, |proj| {
+            if let Some(tbl) = self.engine.small_table() {
+                tbl.orbit_fp(proj)
+            } else if let SymmetryEngine::Factorized(fsym) = &self.engine {
+                orbit_fp_factorized(fsym, &self.layout, proj, self.sem.as_ref())
+            } else {
+                unreachable!("ProjectedOrbit dedup requires SmallOrbitTable or FactorSymmetry")
+            }
+        })
+    }
+}
+
 /// Zero-copy projection plan for a variable-tuple `VIEW`.
 ///
 /// A fixed variable-tuple `VIEW` has an identical tuple skeleton in every
 /// state, and each variable's `Layout` encoding is canonical once `Shape::Ref`
 /// handles are replaced by digests and dynamic witnesses / `Dyn` slots are
 /// canonicalized, so hashing the concatenated canonical standalone words of
-/// `vars` preserves exact `VIEW` equality without compiling or evaluating a
-/// `VIEW` action.
+/// `vars` (or canonicalizing their projected sub-layout under [`ProjectedOrbit`])
+/// preserves exact `VIEW` equality without compiling or evaluating a `VIEW` action.
 pub(super) struct ProjectedView {
     /// Ordered state-variable indices retained by the `VIEW`.
     pub(super) vars: Box<[usize]>,
@@ -86,20 +207,24 @@ pub(super) struct ProjectedView {
     /// `(var_index, projected_word_offset)` for retained variables that need
     /// `LayoutNode::canonicalize_words` (dynamic function witnesses or `Shape::Dyn`).
     pub(super) witness_vars: Box<[(usize, usize)]>,
+    /// Whether any retained variable contains a `Shape::Dyn` slot.
+    pub(super) has_dyn: bool,
+    /// Projected-symmetry orbit canonicalizer when `base.has_projected_symmetry()`.
+    pub(super) orbit: Option<Box<ProjectedOrbit>>,
 }
 
 impl ProjectedView {
-    fn compile(base: &InterpModel, layout: &Layout, notes: &mut Vec<String>) -> Option<Self> {
-        if base.ordered_projection().is_some() || base.has_projected_symmetry() {
-            return None;
-        }
-        let vars: Box<[usize]> = base.tuple_view_vars()?.into_iter().map(|v| v.idx()).collect();
+    fn compile(base: &InterpModel, layout: &Layout, raw_vars: &[VarId], notes: &mut Vec<String>) -> Option<Self> {
+        let vars: Box<[usize]> = raw_vars.iter().map(|v| v.idx()).collect();
+        let orbit = if base.has_projected_symmetry() { Some(Box::new(ProjectedOrbit::compile(base, layout, &vars, notes)?)) } else { None };
         let mut steps: Vec<ViewCopyStep> = Vec::with_capacity(vars.len());
         let mut ref_offsets = Vec::new();
         let mut witness_vars = Vec::new();
+        let mut has_dyn = false;
         let mut words = 0usize;
         for &v in &vars {
             let node = layout.node(v);
+            has_dyn |= node.has_dyn();
             if node.has_dynamic_witness() {
                 witness_vars.push((v, words));
             }
@@ -107,7 +232,7 @@ impl ProjectedView {
                 tlx_layout::layout::ref_offsets(&layout.vars[v], words, &mut ref_offsets).expect("value store handles at fixed positions");
             }
             match layout.var_loc(v) {
-                tlx_layout::pack::FieldLoc::Words(off) => {
+                FieldLoc::Words(off) => {
                     let w = node.words();
                     let range = off..off + w;
                     words += w;
@@ -119,14 +244,62 @@ impl ProjectedView {
                         steps.push(ViewCopyStep::Words(range));
                     }
                 }
-                tlx_layout::pack::FieldLoc::Bits(pos) => {
+                FieldLoc::Bits(pos) => {
                     words += 1;
                     steps.push(ViewCopyStep::Bits(pos));
                 }
             }
         }
-        notes.push(format!("view: projected variable-tuple fingerprint ({}/{} vars, {} words)", vars.len(), layout.vars.len(), words));
-        Some(Self { vars, words, steps: steps.into(), ref_offsets: ref_offsets.into(), witness_vars: witness_vars.into() })
+        match &orbit {
+            Some(orb) => notes.push(format!(
+                "view: projected variable-tuple fingerprint with orbit ({}/{} vars, {} words)",
+                vars.len(),
+                layout.vars.len(),
+                orb.layout.words
+            )),
+            None => notes.push(format!(
+                "view: projected variable-tuple fingerprint ({}/{} vars, {} words)",
+                vars.len(),
+                layout.vars.len(),
+                words
+            )),
+        }
+        Some(Self { vars, words, steps: steps.into(), ref_offsets: ref_offsets.into(), witness_vars: witness_vars.into(), has_dyn, orbit })
+    }
+
+    #[inline]
+    fn extract_words(&self, words: &[u64], out: &mut Vec<u64>) {
+        out.clear();
+        if out.capacity() < self.words {
+            out.reserve(self.words - out.len());
+        }
+        for step in &self.steps {
+            match step {
+                ViewCopyStep::Words(r) => out.extend_from_slice(&words[r.clone()]),
+                ViewCopyStep::Bits(pos) => out.push(pos.extract(words)),
+            }
+        }
+    }
+
+    /// Pure infallible fingerprint for plain (non-orbit, non-`Ref`, non-`Dyn`)
+    /// `ProjectedView`, shared between `ProbeCtx` dedup and closure dedup.
+    #[inline]
+    pub(super) fn plain_words_fp(&self, layout: &Layout, words: &[u64]) -> u64 {
+        debug_assert!(self.orbit.is_none() && self.ref_offsets.is_empty() && !self.has_dyn);
+        if let [ViewCopyStep::Words(span)] = self.steps.as_ref() {
+            if self.witness_vars.is_empty() {
+                return fp_words(&words[span.clone()]);
+            }
+        }
+        VIEW_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let out = &mut b.1;
+            self.extract_words(words, out);
+            for &(var, off) in &self.witness_vars {
+                layout.node(var).canonicalize_words(&mut out[off..]);
+            }
+            fp_words(out)
+        })
     }
 }
 
@@ -199,8 +372,11 @@ impl View {
             notes.push("view: structural order projection on decoded values".into());
             return None;
         }
-        if let Some(projected) = ProjectedView::compile(base, layout, notes) {
-            return Some(View::Projected(projected));
+        if base.has_projected_symmetry() && settings.escape {
+            return None;
+        }
+        if let Some(vars) = base.tuple_view_vars() {
+            return ProjectedView::compile(base, layout, &vars, notes).map(View::Projected);
         }
         CompiledView::compile(base, layout, def_shapes, settings, notes).map(|v| View::Compiled(Box::new(v)))
     }
@@ -346,28 +522,27 @@ impl EncModel {
     /// retained variables' word slices, without compiling a `VIEW` action or
     /// heap-allocating per-state buffers.
     fn projected_view_fp(&self, p: &ProjectedView, words: &[u64], level: u32) -> Result<u64, ModelError> {
+        if let Some(orb) = &p.orbit {
+            let (fp, used_digest_fallback) = orb.with_projected_words(words, |proj| self.compute_projected_orbit_fp(orb, proj))?;
+            if self.paranoid {
+                self.check_projected_orbit(p, orb, words, level, fp, used_digest_fallback)?;
+            }
+            return Ok(fp);
+        }
+        if !self.paranoid && p.ref_offsets.is_empty() && !p.has_dyn {
+            return Ok(p.plain_words_fp(&self.layout, words));
+        }
         if let [ViewCopyStep::Words(span)] = p.steps.as_ref() {
             if p.ref_offsets.is_empty() && p.witness_vars.is_empty() {
                 let slice = &words[span.clone()];
-                if self.paranoid {
-                    self.check_projected_view(p, words, level, slice)?;
-                }
+                self.check_projected_view(p, words, level, slice)?;
                 return Ok(fp_words(slice));
             }
         }
         VIEW_BUF.with(|b| {
             let mut b = b.borrow_mut();
             let out = &mut b.1;
-            out.clear();
-            if out.capacity() < p.words {
-                out.reserve(p.words - out.len());
-            }
-            for step in &p.steps {
-                match step {
-                    ViewCopyStep::Words(r) => out.extend_from_slice(&words[r.clone()]),
-                    ViewCopyStep::Bits(pos) => out.push(pos.extract(words)),
-                }
-            }
+            p.extract_words(words, out);
             if !p.ref_offsets.is_empty() {
                 if let Some(store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {
                     let pin = store.pin();
@@ -384,6 +559,15 @@ impl EncModel {
             }
             Ok(fp_words(out))
         })
+    }
+
+    pub(super) fn compute_projected_orbit_fp(&self, orb: &ProjectedOrbit, proj: &[u64]) -> Result<(u64, bool), ModelError> {
+        match &orb.engine {
+            SymmetryEngine::Factorized(fsym) => Ok((orbit_fp_factorized(fsym, &orb.layout, proj, orb.sem.as_ref()), false)),
+            SymmetryEngine::Explicit(plans) => {
+                self.explicit_orbit_fp_in(plans, &orb.order, &orb.layout, orb.sem.as_ref(), orb.var_layouts.as_deref(), proj)
+            }
+        }
     }
 
     fn compiled_view_fp(&self, v: &CompiledView, words: &[u64], level: u32) -> Result<u64, ModelError> {
@@ -458,6 +642,7 @@ impl EncModel {
     /// retained variables that do not fit inline carry their semantic digest in
     /// a fixed suffix slot (`p.words + idx`).
     pub(super) fn projected_values_fp(&self, p: &ProjectedView, vals: &[Value], allow_outlier: bool) -> Result<u64, ModelError> {
+        debug_assert!(p.orbit.is_none(), "projected_values_fp is only used without ProjectedOrbit");
         let mut out = vec![0u64; p.words + p.vars.len()];
         let mut off = 0usize;
         let mut outlier = false;

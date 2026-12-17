@@ -17,7 +17,11 @@ use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, Successor
 
 use super::fingerprint::Fingerprint;
 use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable, SymmetryEngine};
-use super::tier::{raw_probe_factor_sym, raw_probe_of, raw_probe_small_orbit, FactorFpCtx};
+use super::tier::{
+    raw_probe_factor_sym, raw_probe_of, raw_probe_projected_orbit, raw_probe_projected_view, raw_probe_small_orbit, FactorFpCtx,
+    ProjectedViewFpCtx,
+};
+use super::view::{ProjectedOrbit, ProjectedView, View};
 use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, StateWords, TransientFallbackScope, MISS_MSG};
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::native::Native;
@@ -41,6 +45,14 @@ pub(super) enum DedupMode<'a> {
     /// `factor_sym_fp_cb` `fp_fn` + inline `tlx_probe_contains` + direct
     /// `ProbeCtx` slab writes.
     FactorSym(&'a FactorSymmetry),
+    /// Plain `ProjectedView` (no `ProjectedOrbit`, no `Ref`/`Dyn`): direct
+    /// `projected_view_fp_cb` `fp_fn` + inline `tlx_probe_contains` + direct
+    /// `ProbeCtx` slab writes.
+    ProjectedView(&'a ProjectedView),
+    /// `ProjectedView` with `ProjectedOrbit` (`SmallOrbitTable` or
+    /// `FactorSymmetry`, no `Ref`/`Dyn`): direct `projected_orbit_fp_cb`
+    /// `fp_fn` + inline `tlx_probe_contains` + direct `ProbeCtx` slab writes.
+    ProjectedOrbit(&'a ProjectedOrbit),
 }
 
 impl DedupMode<'_> {
@@ -169,6 +181,10 @@ impl EncModel {
                     DedupMode::None
                 }
             }
+            Fingerprint::View(View::Projected(p)) => match &p.orbit {
+                None => DedupMode::ProjectedView(p),
+                Some(orb) => DedupMode::ProjectedOrbit(orb),
+            },
             _ => DedupMode::None,
         }
     }
@@ -179,6 +195,8 @@ impl EncModel {
             DedupMode::Words => tlx_native::fp_words(w),
             DedupMode::SmallOrbit(tbl) => tbl.orbit_fp(w),
             DedupMode::FactorSym(fsym) => orbit_fp_factorized(fsym, &self.layout, w, None),
+            DedupMode::ProjectedView(p) => p.plain_words_fp(&self.layout, w),
+            DedupMode::ProjectedOrbit(orb) => orb.dedup_fp(w),
             DedupMode::None => unreachable!("dedup_fp requires active DedupMode"),
         }
     }
@@ -200,6 +218,11 @@ impl EncModel {
                 let ctx = FactorFpCtx { fsym, layout: &self.layout };
                 self.lib_next_dedup(lib, s, i, buf, &raw_probe_factor_sym(view, &ctx))
             }
+            DedupMode::ProjectedView(p) => {
+                let ctx = ProjectedViewFpCtx { view: p, layout: &self.layout };
+                self.lib_next_dedup(lib, s, i, buf, &raw_probe_projected_view(view, &ctx))
+            }
+            DedupMode::ProjectedOrbit(orb) => self.lib_next_dedup(lib, s, i, buf, &raw_probe_projected_orbit(view, orb)),
             DedupMode::None => unreachable!("call_next_dedup requires active DedupMode"),
         }
     }
@@ -221,6 +244,11 @@ impl EncModel {
                 let ctx = FactorFpCtx { fsym, layout: &self.layout };
                 self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_factor_sym(view, &ctx))
             }
+            DedupMode::ProjectedView(p) => {
+                let ctx = ProjectedViewFpCtx { view: p, layout: &self.layout };
+                self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_projected_view(view, &ctx))
+            }
+            DedupMode::ProjectedOrbit(orb) => self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_projected_orbit(view, orb)),
             DedupMode::None => unreachable!("call_next_all_dedup requires active DedupMode"),
         }
     }
