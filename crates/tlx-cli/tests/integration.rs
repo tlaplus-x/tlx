@@ -79,6 +79,7 @@ mod temporal_symmetry;
 mod threshold_counter_projection;
 mod tiers;
 mod tlc_equality;
+mod union_enumerability;
 mod value_store;
 mod view_symmetry;
 mod view_trace;
@@ -161,6 +162,7 @@ fn all_test_files_registered() {
         "threshold_counter_projection",
         "tiers",
         "tlc_equality",
+        "union_enumerability",
         "value_store",
         "view_difftrace",
         "view_symmetry",

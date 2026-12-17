@@ -438,18 +438,31 @@ impl CustomSet for FilterSet {
     /// (with the base's error), and otherwise refuses.
     fn not_enumerable(&self, _: &Value) -> tlx_value::ValueError {
         if ops::is_enumerable(&self.base) {
-            if let Err(e) = ops::for_each_element(&self.base, &mut |_| Ok(false)) {
+            if let Err(e) = ops::check_enumerable(&self.base) {
                 return e;
             }
         }
         tlx_value::ValueError::new(format!("Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable", self.base))
     }
 
+    fn prepare_enumerable(&self, _shown: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+        if self.memo.get().is_some() {
+            return Ok(None);
+        }
+        if !ops::is_enumerable(&self.base) {
+            return Err(tlx_value::ValueError::new(format!(
+                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+                self.base
+            )));
+        }
+        Ok(Some(ops::prepare_enumerated(&self.base)?))
+    }
+
     fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
         if let Some(m) = self.memo.get() {
             return Ok(Some(m.to_vec()));
         }
-        if !ops::is_finite_set(&self.base)? {
+        if !ops::is_enumerable(&self.base) {
             return Ok(None);
         }
         let mut out = Vec::new();
@@ -469,11 +482,78 @@ impl CustomSet for FilterSet {
             }
             return Ok(Some(true));
         }
-        if !ops::is_finite_set(&self.base)? {
+        if !ops::is_enumerable(&self.base) {
             return Ok(None);
         }
+        let base = ops::prepare_enumerated(&self.base)?;
+        self.for_each_prepared(&base, f)
+    }
+
+    fn pop_first_prepared(&self, base: &mut ops::PreparedEnum) -> tlx_value::Result<Option<Option<Value>>> {
         let cx = self.snap.ctx();
-        let mut kept = self.can_memoize(&cx).then(Vec::new);
+        let can_narrow =
+            !self.ip.paranoid && matches!(&self.base, Value::LazySet(l) if matches!(**l, LazySet::Subset(_) | LazySet::Union(_)));
+        let subset_pred = if can_narrow {
+            self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env)).as_ref()
+        } else {
+            None
+        };
+        let mut active_narrow = None;
+        loop {
+            base.advance_empty_union_head()?;
+            if !base.in_constrained_subset() {
+                active_narrow = None;
+            }
+            if let Some(pred) = subset_pred {
+                let narrowed = base.next_subset_base().and_then(|sub_base| pred.narrow(&self.ip, &self.env, &cx, &sub_base));
+                if let Some(narrowed) = narrowed {
+                    let empty = narrowed.state.is_empty();
+                    base.constrain_next_subset(
+                        narrowed.state.required.clone(),
+                        narrowed.state.optional.clone(),
+                        narrowed.state.min_card,
+                        narrowed.state.max_card,
+                    );
+                    if empty {
+                        continue;
+                    }
+                    active_narrow = Some((pred, narrowed));
+                }
+            }
+            let Some(x) = base.pop_first()? else {
+                return Ok(Some(None));
+            };
+            let keep = match &active_narrow {
+                Some((pred, narrowed)) => pred.eval_remaining(narrowed, &x, &self.env, &self.ip, &cx).map_err(verr)?,
+                None => {
+                    let env = self.ip.bind_bound_vars(&self.vars, x.clone(), &self.env).map_err(verr)?;
+                    self.ip.eval_bool(&self.pred, &env, &cx).map_err(verr)?
+                }
+            };
+            if keep {
+                return Ok(Some(Some(x)));
+            }
+        }
+    }
+
+    fn for_each_prepared(
+        &self,
+        base: &ops::PreparedEnum,
+        f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>,
+    ) -> tlx_value::Result<Option<bool>> {
+        let advanced = base.is_advanced();
+        if !advanced {
+            if let Some(m) = self.memo.get() {
+                for x in m.iter() {
+                    if !f(x.clone())? {
+                        return Ok(Some(false));
+                    }
+                }
+                return Ok(Some(true));
+            }
+        }
+        let cx = self.snap.ctx();
+        let mut kept = (!advanced && self.can_memoize(&cx)).then(Vec::new);
         let mut visit = |x: Value, known: Option<bool>| {
             let member = match known {
                 Some(b) => b,
@@ -499,39 +579,39 @@ impl CustomSet for FilterSet {
             // Under TLX_PARANOID=1, keep FilterSet on plain unpruned enumeration
             // so compiled execution is cross-checked against unpruned reference
             // semantics rather than seqfilter/subsetfilter fast paths.
-            ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?
+            base.for_each(&mut |x| visit(x, None))?
         } else {
             match &self.base {
                 Value::LazySet(l) if matches!(**l, LazySet::Subset(_)) => {
                     match self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                        Some(pred) => ops::for_each_enumerated_subsets(
-                            &self.base,
-                            &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
-                        )?,
-                        None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                        Some(pred) => base.for_each_subsets(&mut FilterSubsetVisitor {
+                            ip: &self.ip,
+                            env: &self.env,
+                            cx: &cx,
+                            pred,
+                            visit: &mut visit,
+                        })?,
+                        None => base.for_each(&mut |x| visit(x, None))?,
                     }
                 }
                 Value::LazySet(l) if matches!(**l, LazySet::FcnSet(..)) => {
                     match self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                        Some(pred) => ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?,
-                        None => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                        Some(pred) => base.for_each_seqs(&mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?,
+                        None => base.for_each(&mut |x| visit(x, None))?,
                     }
                 }
                 Value::LazySet(l) if matches!(**l, LazySet::Union(_)) => {
                     if let Some(pred) = self.seq_pred.get_or_init(|| SeqPred::compile(&self.ip, &self.vars, &self.pred, &self.env)) {
-                        ops::for_each_enumerated_seqs(&self.base, &mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?
+                        base.for_each_seqs(&mut SeqVisitor { ip: &self.ip, pred, visit: &mut visit })?
                     } else if let Some(pred) =
                         self.subset_pred.get_or_init(|| SubsetPred::compile(&self.ip, &self.vars, &self.pred, &self.env))
                     {
-                        ops::for_each_enumerated_subsets(
-                            &self.base,
-                            &mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit },
-                        )?
+                        base.for_each_subsets(&mut FilterSubsetVisitor { ip: &self.ip, env: &self.env, cx: &cx, pred, visit: &mut visit })?
                     } else {
-                        ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?
+                        base.for_each(&mut |x| visit(x, None))?
                     }
                 }
-                _ => ops::for_each_enumerated(&self.base, &mut |x| visit(x, None))?,
+                _ => base.for_each(&mut |x| visit(x, None))?,
             }
         };
         if done {
@@ -725,5 +805,93 @@ UnionSubF == {E \\in UNION {SUBSET (1..4)} : 2 \\in E /\\ Cardinality(E) =< 2}
             assert!(para.seq_pred.get().is_none(), "{name}: paranoid FilterSet must bypass SeqPred");
             assert!(para.subset_pred.get().is_none(), "{name}: paranoid FilterSet must bypass SubsetPred");
         }
+    }
+
+    #[test]
+    fn filtered_union_preserves_subset_pruning_candidate_count() {
+        let dir = tlx_testkit::TempDir::new("lazy-union-subset-prune");
+        let path = dir.write(
+            "UnionSubsetPrune.tla",
+            &tlx_testkit::module(
+                "UnionSubsetPrune",
+                "\
+EXTENDS Naturals, FiniteSets
+Exact20 == {s \\in SUBSET (1..20) : Cardinality(s) = 20}
+AtLeast19 == {s \\in SUBSET (1..20) : Cardinality(s) >= 19}
+UnionSub20 == {s \\in UNION {SUBSET (1..5), SUBSET (1..20)} : Cardinality(s) = 20}
+",
+            ),
+        );
+        let prog = tlx_sema::Program::load(&path, &[]).expect("load");
+        let ip = Interp::new(prog, Default::default()).expect("interp");
+
+        // Exact20: 1 surviving subset out of 2^20; after pop_first_prepared,
+        // the constrained base has 0 remaining candidates.
+        let exact = build_filter_set(&ip, "Exact20");
+        let mut base = exact.prepare_enumerable(&Value::empty_set()).unwrap().expect("prepared base");
+        let first = exact.pop_first_prepared(&mut base).unwrap().expect("incremental").expect("first element");
+        assert_eq!(ops::cardinality(&first).unwrap(), 20);
+        assert_eq!(exact.diagnostic_routes(), &["subsetfilter"]);
+        let mut raw_remaining = 0usize;
+        base.for_each(&mut |_| {
+            raw_remaining += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(raw_remaining, 0, "Exact20 continuation must visit 0 raw candidates");
+
+        // AtLeast19: 21 surviving subsets out of 2^20; after popping 1, the
+        // constrained base must emit exactly 20 raw remaining candidates.
+        let ge19 = build_filter_set(&ip, "AtLeast19");
+        let mut base = ge19.prepare_enumerable(&Value::empty_set()).unwrap().expect("prepared base");
+        let first = ge19.pop_first_prepared(&mut base).unwrap().expect("incremental").expect("first element");
+        assert_eq!(ops::cardinality(&first).unwrap(), 19);
+        assert!(base.in_constrained_subset());
+        let mut raw_remaining = 0usize;
+        base.for_each(&mut |_| {
+            raw_remaining += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(raw_remaining, 20, "AtLeast19 continuation must visit exactly 20 raw candidates");
+        let mut kept_remaining = 0usize;
+        ge19.for_each_prepared(&base, &mut |_| {
+            kept_remaining += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(kept_remaining, 20);
+
+        // UnionSub20: skips SUBSET (1..5) as empty without raw iteration and
+        // narrows SUBSET (1..20) to its single 20-element subset.
+        let union_sub = build_filter_set(&ip, "UnionSub20");
+        let mut base = union_sub.prepare_enumerable(&Value::empty_set()).unwrap().expect("prepared base");
+        let first = union_sub.pop_first_prepared(&mut base).unwrap().expect("incremental").expect("first element");
+        assert_eq!(ops::cardinality(&first).unwrap(), 20);
+        let mut raw_remaining = 0usize;
+        base.for_each(&mut |_| {
+            raw_remaining += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(raw_remaining, 0, "UnionSub20 continuation must visit 0 raw candidates");
+
+        // Composite pure alphabet (`UNION {0..1, 1..2}`) over length-16
+        // sequences must still install and execute `SeqPred`.
+        let seq_path = dir.write(
+            "UnionAlphabetSeq.tla",
+            &tlx_testkit::module(
+                "UnionAlphabetSeq",
+                "\
+EXTENDS Naturals, Sequences
+AlphabetSet == UNION {0..1, 1..2}
+EmptySeqs == {t \\in [1..16 -> AlphabetSet] : t[1] = 9}
+",
+            ),
+        );
+        let seq_ip = Interp::new(tlx_sema::Program::load(&seq_path, &[]).expect("load"), Default::default()).expect("interp");
+        let seq_filter = build_filter_set(&seq_ip, "EmptySeqs");
+        assert!(seq_filter.enumerate().unwrap().expect("finite").is_empty());
+        assert_eq!(seq_filter.diagnostic_routes(), &["seqfilter"]);
     }
 }

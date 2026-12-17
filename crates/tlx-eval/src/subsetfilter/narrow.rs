@@ -190,22 +190,23 @@ pub(crate) enum Applied {
     Stop,
 }
 
+/// Runtime narrowing plan produced by [`SubsetPred::narrow`], ready for either
+/// streaming (`SubsetPred::filter`) or incremental `pop_first` pulls.
+pub(crate) struct NarrowedSubset {
+    pub(crate) state: CandidateState,
+    aliases: Vec<LocalId>,
+    stop_idx: usize,
+}
+
 impl SubsetPred {
-    /// Stream filtered subsets of `base` in TLC's `SUBSET` order. Returns
-    /// `Ok(None)` if no leading constraint could be applied at runtime (caller
-    /// falls back to unpruned `SUBSET` streaming), else `Ok(Some(completed))`.
-    pub(crate) fn filter(
-        &self,
-        ip: &Arc<Interp>,
-        env: &Env,
-        cx: &Ctx,
-        base: &ops::SubsetBase<'_>,
-        visit: &mut dyn FnMut(Value, Option<bool>) -> tlx_value::Result<bool>,
-    ) -> tlx_value::Result<Option<bool>> {
+    /// Narrow `SUBSET base` by the leading pure prefix of `self.steps`.
+    /// Returns `None` if `base.len() > MAX_PROBE_BASE` or zero constraints
+    /// could be applied (caller falls back to unpruned `SUBSET` streaming).
+    pub(crate) fn narrow(&self, ip: &Arc<Interp>, env: &Env, cx: &Ctx, base: &ops::SubsetBase<'_>) -> Option<NarrowedSubset> {
         // Candidate index storage and up-front probing must stay bounded
         // even when a consumer stops after the first surviving subset.
         if base.len() > MAX_PROBE_BASE {
-            return Ok(None);
+            return None;
         }
         let mut aliases: Vec<LocalId> = vec![self.var];
         let mut state = CandidateState::new(base.len());
@@ -219,33 +220,31 @@ impl SubsetPred {
                         aliases.push(*alias);
                     }
                 }
-                Step::Constraint { kind, .. } => {
-                    match apply_constraint(kind, ip, env, cx, base, &mut state) {
-                        Applied::Consumed => {
-                            applied += 1;
-                            state.canonicalize();
-                            if state.is_empty() {
-                                // Earlier prefix conjunct already proved the set empty
-                                // without error: short-circuit before evaluating any
-                                // later conjuncts.
-                                return Ok(Some(true));
-                            }
-                        }
-                        Applied::TightenedKeepResidual => {
-                            applied += 1;
-                            state.canonicalize();
-                            if state.is_empty() {
-                                return Ok(Some(true));
-                            }
-                            stop_idx = i;
-                            break;
-                        }
-                        Applied::Stop => {
-                            stop_idx = i;
-                            break;
+                Step::Constraint { kind, .. } => match apply_constraint(kind, ip, env, cx, base, &mut state) {
+                    Applied::Consumed => {
+                        applied += 1;
+                        state.canonicalize();
+                        if state.is_empty() {
+                            // Earlier prefix conjunct already proved the set empty
+                            // without error: short-circuit before evaluating any
+                            // later conjuncts.
+                            return Some(NarrowedSubset { state, aliases, stop_idx: self.steps.len() });
                         }
                     }
-                }
+                    Applied::TightenedKeepResidual => {
+                        applied += 1;
+                        state.canonicalize();
+                        if state.is_empty() {
+                            return Some(NarrowedSubset { state, aliases, stop_idx: self.steps.len() });
+                        }
+                        stop_idx = i;
+                        break;
+                    }
+                    Applied::Stop => {
+                        stop_idx = i;
+                        break;
+                    }
+                },
                 Step::Residual(_) => {
                     stop_idx = i;
                     break;
@@ -254,21 +253,60 @@ impl SubsetPred {
         }
 
         if applied == 0 {
-            return Ok(None);
+            return None;
         }
-        if state.is_empty() {
+        Some(NarrowedSubset { state, aliases, stop_idx })
+    }
+
+    /// Evaluate the remaining unconsumed steps of `narrowed` on one surviving
+    /// candidate subset.
+    pub(crate) fn eval_remaining(
+        &self,
+        narrowed: &NarrowedSubset,
+        subset: &Value,
+        env: &Env,
+        ip: &Arc<Interp>,
+        cx: &Ctx,
+    ) -> crate::error::EResult<bool> {
+        let remaining = &self.steps[narrowed.stop_idx..];
+        if remaining.is_empty() {
+            return Ok(true);
+        }
+        eval_remaining(remaining, subset, env, &narrowed.aliases, ip, cx)
+    }
+
+    /// Stream filtered subsets of `base` in TLC's `SUBSET` order. Returns
+    /// `Ok(None)` if no leading constraint could be applied at runtime (caller
+    /// falls back to unpruned `SUBSET` streaming), else `Ok(Some(completed))`.
+    pub(crate) fn filter(
+        &self,
+        ip: &Arc<Interp>,
+        env: &Env,
+        cx: &Ctx,
+        base: &ops::SubsetBase<'_>,
+        visit: &mut dyn FnMut(Value, Option<bool>) -> tlx_value::Result<bool>,
+    ) -> tlx_value::Result<Option<bool>> {
+        let Some(narrowed) = self.narrow(ip, env, cx, base) else {
+            return Ok(None);
+        };
+        if narrowed.state.is_empty() {
             return Ok(Some(true));
         }
 
-        let remaining = &self.steps[stop_idx..];
-        let done =
-            ops::for_each_constrained_subset(base, &state.required, &state.optional, state.min_card, state.max_card, &mut |subset| {
-                if remaining.is_empty() || eval_remaining(remaining, &subset, env, &aliases, ip, cx).map_err(verr)? {
+        let done = ops::for_each_constrained_subset(
+            base,
+            &narrowed.state.required,
+            &narrowed.state.optional,
+            narrowed.state.min_card,
+            narrowed.state.max_card,
+            &mut |subset| {
+                if self.eval_remaining(&narrowed, &subset, env, ip, cx).map_err(verr)? {
                     visit(subset, Some(true))
                 } else {
                     Ok(true)
                 }
-            })?;
+            },
+        )?;
         Ok(Some(done))
     }
 }
