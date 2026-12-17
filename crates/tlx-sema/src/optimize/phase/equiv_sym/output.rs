@@ -248,11 +248,39 @@ pub(super) fn render(
     forms: &Forms<'_>,
     var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<super::super::OpenCert> {
+    render_with_mode(program, groups, ctx, initial, forms, var_layouts, false)
+}
+
+pub(super) fn render_partial(
+    program: &Program,
+    groups: &[GroupInfo],
+    ctx: &mut LowerCtx<'_>,
+    initial: &Expr,
+    forms: &Forms<'_>,
+    var_layouts: Option<&[ScalarsetLayout]>,
+) -> Option<super::super::OpenCert> {
+    render_with_mode(program, groups, ctx, initial, forms, var_layouts, true)
+}
+
+fn render_with_mode(
+    program: &Program,
+    groups: &[GroupInfo],
+    ctx: &mut LowerCtx<'_>,
+    initial: &Expr,
+    forms: &Forms<'_>,
+    var_layouts: Option<&[ScalarsetLayout]>,
+    partial: bool,
+) -> Option<super::super::OpenCert> {
     let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
         Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
         None => None,
     };
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
+    if partial {
+        out.push_str(include_str!("../../OrbitQuotient.lean"));
+        out.push_str(include_str!("../../PartialEval.lean"));
+        out.push_str(include_str!("../../PartialEquivSymCertificate.lean"));
+    }
     out.push_str("\nnamespace TlxOptimization.GeneratedEquivSymmetry\n");
     out.push_str(
         "open TlxOptimization EquivRule\n\
@@ -264,20 +292,31 @@ pub(super) fn render(
     if let Some(ref vs) = rendered_var_sorts {
         write_sort_defs(&mut out, groups, vs, &ctx.atoms);
     }
-    out.push_str(
-        "-- A contains key-free atoms only (integers, strings, booleans, unmoved model values).\n\
-         -- Lowering, leaf atom interpretation, totality, group closure and runtime\n\
-         -- canonicalization remain trusted.\n\
-         abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
-    );
+    if partial {
+        out.push_str(
+            "-- A contains key-free atoms only (integers, strings, booleans, unmoved model values).\n\
+             -- Lowering, leaf atom interpretation, error-equivariance gating, group closure,\n\
+             -- and runtime canonicalization remain trusted.\n\
+             abbrev Semantics (A : Type) := EquivRule.PartialAtomOps A\n",
+        );
+    } else {
+        out.push_str(
+            "-- A contains key-free atoms only (integers, strings, booleans, unmoved model values).\n\
+             -- Lowering, leaf atom interpretation, totality, group closure and runtime\n\
+             -- canonicalization remain trusted.\n\
+             abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
+        );
+    }
     write_safety_forms(&mut out, "VarId", forms);
+    let model_ty = if partial { "EquivRule.PartialModel" } else { "EquivRule.Model" };
     if forms.constrained {
         if rendered_var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, false, true);
         }
-        out.push_str(
-            "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
-             def model : EquivRule.Model GroupCount groupSizes VarId A where\n\
+        writeln!(
+            out,
+            "variable {{A : Type}} [HasNatAtom A] (sem : Semantics A)\n\
+             def model : {model_ty} GroupCount groupSizes VarId A where\n\
              \x20 ops := sem\n\
              \x20 initForm := initForm\n\
              \x20 nextForm := nextForm\n\
@@ -285,22 +324,48 @@ pub(super) fn render(
              \x20 initObsForm := initObsForm\n\
              \x20 constraintForm := constraintForm\n\
              \x20 actionConstraintForm := actionConstraintForm\n\
-             \x20 actionObsForm := actionObsForm\n",
-        );
+             \x20 actionObsForm := actionObsForm"
+        )
+        .unwrap();
     } else {
         if rendered_var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, false, false);
         }
-        out.push_str(
-            "variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
-             def model : EquivRule.Model GroupCount groupSizes VarId A where\n\
+        writeln!(
+            out,
+            "variable {{A : Type}} [HasNatAtom A] (sem : Semantics A)\n\
+             def model : {model_ty} GroupCount groupSizes VarId A where\n\
              \x20 ops := sem\n\
              \x20 initForm := initForm\n\
              \x20 nextForm := nextForm\n\
-             \x20 obsForm := obsForm\n",
-        );
+             \x20 obsForm := obsForm"
+        )
+        .unwrap();
     }
-    Some(super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedEquivSymmetry", forms.constrained, false, false))
+    let tail_owned: String;
+    let tail = if partial {
+        if forms.constrained {
+            tail_owned = format!(
+                "{}\n\
+                 theorem constrained_error_reachable_preserved :\n\
+                 ((∃ s, (model sem).initErr s) ∨\n\
+                  (∃ s, (before sem).initial s ∧ (model sem).initCheckErr s) ∨\n\
+                  (∃ s, AdmittedReachable (model sem).constrainedConcrete s ∧ (model sem).constrainedStepErr s)) ↔\n\
+                 ((∃ a, (model sem).reducedInitErr a) ∨\n\
+                  (∃ a, (after sem).initial a ∧ (model sem).reducedInitCheckErr a) ∨\n\
+                  (∃ a, AdmittedReachable (model sem).constrainedReduced a ∧ (model sem).reducedConstrainedStepErr a)) :=\n\
+                 (model sem).constrained_error_reachable_preserved\n\
+                 #print axioms constrained_error_reachable_preserved\n",
+                include_str!("certificate_partial.lean")
+            );
+            &tail_owned
+        } else {
+            include_str!("certificate_partial.lean")
+        }
+    } else {
+        include_str!("certificate.lean")
+    };
+    Some(super::super::OpenCert::new(out, tail, "GeneratedEquivSymmetry", forms.constrained, false, false))
 }
 
 pub(super) fn render_subgroup(

@@ -115,7 +115,7 @@ pub(in crate::optimize::phase) fn lower_safety_forms(
     norm_spec: CheckSpec<'_>,
 ) -> Option<output::OwnedForms> {
     Some(output::OwnedForms {
-        init: ctx.lower_form(init_norm, false)?,
+        init: ctx.lower_init_form(init_norm)?,
         next: ctx.lower_form(next_norm, true)?,
         obs: lower_form_conj(ctx, norm_spec.invariants, false)?,
         init_obs: lower_form_conj(ctx, norm_spec.init_props, false)?,
@@ -191,6 +191,49 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     groups: &[SymGroup],
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<CertifiedSymmetry> {
+    symmetry_certificate_inner(program, cfg, init, next, spec, groups, oracle, false)
+}
+
+/// Error-equivariant partial variant of [`symmetry_certificate_with_spec`] targeting
+/// `EquivRule.PartialModel` (`PartialEquivSymCertificate.lean`).
+pub fn partial_symmetry_certificate_with_spec(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[Vec<String>],
+) -> Option<String> {
+    let typed = model_groups(groups);
+    partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, &typed, None)
+        .map(|c| c.certificate)
+}
+
+/// Error-equivariant partial variant of [`symmetry_certificate_with_typed_groups_and_layout_with_oracle`]
+/// targeting `EquivRule.PartialModel` (`PartialEquivSymCertificate.lean`).
+pub fn partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<CertifiedSymmetry> {
+    symmetry_certificate_inner(program, cfg, init, next, spec, groups, oracle, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn symmetry_certificate_inner(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    groups: &[SymGroup],
+    oracle: Option<&dyn ConstOracle>,
+    partial: bool,
+) -> Option<CertifiedSymmetry> {
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
@@ -213,12 +256,20 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
         None,
         oracle,
     );
-    if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
-        return None;
-    }
+    let init_plan = if partial {
+        Some(totality.check_all_error_equiv_with_spec(&init_norm, &next_norm, norm_spec, &[])?)
+    } else {
+        if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
+            return None;
+        }
+        None
+    };
     let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
     let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
     let mut ctx = lower::LowerCtx::new_with_oracle(program, &groups, &all_keys, &const_bindings, &totality, oracle);
+    if let Some(plan) = init_plan {
+        ctx.enable_partial_mode(plan);
+    }
     let owned_forms = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
 
     // Refuse if any group in the product is never referenced by the spec.
@@ -228,7 +279,11 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     }
 
     let forms = owned_forms.as_forms();
-    let open = output::render(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?;
+    let open = if partial {
+        output::render_partial(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?
+    } else {
+        output::render(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?
+    };
     let cert = norm.attach_const_subst(open)?;
     Some(CertifiedSymmetry { certificate: cert, var_layouts })
 }

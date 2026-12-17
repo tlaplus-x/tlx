@@ -696,6 +696,36 @@ impl InterpModel {
         self.symmetry_certificate_with_layout_opts(groups, true)
     }
 
+    fn certify_full_symmetry_groups(
+        &self,
+        next: &Expr,
+        spec: tlx_sema::optimize::CheckSpec<'_>,
+        groups: &[tlx_sema::optimize::SymGroup],
+        oracle: &dyn tlx_sema::optimize::ConstOracle,
+    ) -> Option<tlx_sema::optimize::CertifiedSymmetry> {
+        let cfg = &self.ip.cfg;
+        tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+            &self.ip.prog,
+            cfg,
+            &self.init,
+            next,
+            spec,
+            groups,
+            Some(oracle),
+        )
+        .or_else(|| {
+            tlx_sema::optimize::partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                next,
+                spec,
+                groups,
+                Some(oracle),
+            )
+        })
+    }
+
     pub(super) fn symmetry_certificate_with_layout_opts(
         &self,
         groups: &[tlx_sema::optimize::SymGroup],
@@ -755,15 +785,7 @@ impl InterpModel {
                 return None;
             }
             if has_int {
-                let certified = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                    &self.ip.prog,
-                    cfg,
-                    &self.init,
-                    &next,
-                    spec,
-                    groups,
-                    Some(&oracle),
-                )?;
+                let certified = self.certify_full_symmetry_groups(&next, spec, groups, &oracle)?;
                 return Some((
                     SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate),
                     convert_var_layouts(certified.var_layouts),
@@ -788,15 +810,7 @@ impl InterpModel {
                 None
             }
         } else {
-            if let Some(certified) = tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                groups,
-                Some(&oracle),
-            ) {
+            if let Some(certified) = self.certify_full_symmetry_groups(&next, spec, groups, &oracle) {
                 return Some((
                     SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate),
                     convert_var_layouts(certified.var_layouts),
@@ -916,16 +930,8 @@ impl InterpModel {
             )
             .map(|c| SymmetryCertificate::new(SymmetryCertKind::Temporal, c.certificate));
         }
-        tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-            &self.ip.prog,
-            &self.ip.cfg,
-            &self.init,
-            &next,
-            spec,
-            combined,
-            Some(&oracle),
-        )
-        .map(|c| SymmetryCertificate::new(SymmetryCertKind::Safety, c.certificate))
+        self.certify_full_symmetry_groups(&next, spec, combined, &oracle)
+            .map(|c| SymmetryCertificate::new(SymmetryCertKind::Safety, c.certificate))
     }
 
     /// Certify a disjoint product of full key permutation groups via the

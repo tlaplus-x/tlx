@@ -457,6 +457,79 @@ pub(in crate::optimize::phase::sym_totality) fn field_of_shape(s: &Shape, field:
     }
 }
 
+pub(in crate::optimize::phase::sym_totality) fn except_field_error_equiv(container: &Shape) -> bool {
+    if shape_contains_top(container) {
+        return false;
+    }
+    match container {
+        Shape::Bottom
+        | Shape::Record(_)
+        | Shape::Bool
+        | Shape::Int(_)
+        | Shape::Str { .. }
+        | Shape::Set { .. }
+        | Shape::Model { mv_type: MvType::Untyped, .. } => true,
+        Shape::Union(us) if !us.is_empty() => us.iter().all(except_field_error_equiv),
+        _ => false,
+    }
+}
+
+pub(in crate::optimize::phase::sym_totality) fn except_index_error_equiv(
+    container: &Shape,
+    key: &Shape,
+    dom_nonempty: bool,
+    groups: &[GroupInfo],
+) -> bool {
+    if shape_contains_top(container) || shape_contains_top(key) || !shape_has_safe_set_cards(key, groups) {
+        return false;
+    }
+    match container {
+        Shape::Bottom => true,
+        Shape::Union(us) => !us.is_empty() && us.iter().all(|u| except_index_error_equiv(u, key, dom_nonempty, groups)),
+        Shape::Func { dom, exact_dom, .. } => {
+            if is_int_shape(dom) {
+                is_int_shape(key)
+            } else if (*exact_dom && shape_provably_nonempty(dom, groups)) || dom_nonempty {
+                key_inhabits_domain_kind(key, dom, *exact_dom, groups)
+            } else {
+                matches!(key, Shape::Bottom)
+            }
+        }
+        Shape::Tuple(_) | Shape::Seq { .. } => is_int_shape(key),
+        Shape::Record(_) => matches!(key, Shape::Str { .. } | Shape::Bottom),
+        // Non-function arms (e.g. untyped sentinel `NIL`) fail deterministically and equivariantly.
+        Shape::Model { mv_type: MvType::Untyped, .. } => true,
+        _ => false,
+    }
+}
+
+pub(in crate::optimize::phase::sym_totality) fn field_of_shape_partial(s: &Shape, field: &str) -> Option<Shape> {
+    if shape_contains_top(s) {
+        return None;
+    }
+    match s {
+        Shape::Bottom => Some(Shape::Bottom),
+        Shape::Record(fs) => Some(fs.get(field).cloned().unwrap_or(Shape::Bottom)),
+        Shape::Union(us) if !us.is_empty() => {
+            let mut acc = Shape::Bottom;
+            let mut saw_record = false;
+            for u in us {
+                match u {
+                    Shape::Record(_) => {
+                        saw_record = true;
+                        acc = join_shape(&acc, &field_of_shape_partial(u, field)?);
+                    }
+                    Shape::Bottom => {}
+                    Shape::Model { mv_type: MvType::Untyped, .. } => {}
+                    _ => return None,
+                }
+            }
+            saw_record.then_some(acc)
+        }
+        _ => None,
+    }
+}
+
 pub(in crate::optimize::phase::sym_totality) fn field_of_shape_total(s: &Shape, field: &str) -> Option<Shape> {
     match s {
         Shape::Record(fs) => fs.get(field).cloned(),

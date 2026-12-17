@@ -74,11 +74,37 @@ pub(crate) struct CheckEnv {
     /// Active bounded `LetRec` operator `(def_id, arg_guard, ret_shape)` while
     /// inferring or checking its body.
     pub(super) active_rec: Option<(DefId, RecArgGuard, Shape)>,
+    /// True when verifying error-equivariant partial semantics (`PartialModel`):
+    /// permits key-free `CHOOSE` without witness proof, shape-closed `IterRec`/`LetRec`
+    /// without finite fuel, partial `FnApp`/`EXCEPT`/`Head`/`Tail`/`SubSeq`/`Concat`/`Append`/`Len`,
+    /// and checked integer arithmetic outside moved-key value-position quantifiers and
+    /// moved-key comprehensions. Automatically reset to `false` upon entering any
+    /// moved-key quantifier or comprehension.
+    pub(super) partial_key_free: bool,
+    /// True while checking the function-head subexpression of `FnApp { func, .. }`
+    /// (where `tlx-eval` sets `KeepLazy`, keeping `FnConstruct` lazy).
+    pub(super) in_fn_app_head: bool,
 }
 
 impl CheckEnv {
+    pub(crate) fn partial_default() -> Self {
+        Self { partial_key_free: true, ..Self::default() }
+    }
+
     pub(crate) fn with_var_tracking(primed: bool) -> Self {
-        Self { bound_vars: Some((primed, BTreeSet::new())), ..Self::default() }
+        Self::with_var_tracking_partial(primed, false)
+    }
+
+    pub(crate) fn with_var_tracking_partial(primed: bool, partial_key_free: bool) -> Self {
+        Self { bound_vars: Some((primed, BTreeSet::new())), partial_key_free, ..Self::default() }
+    }
+
+    pub(in crate::optimize::phase) fn is_partial_key_free(&self) -> bool {
+        self.partial_key_free
+    }
+
+    pub(in crate::optimize::phase) fn set_partial_key_free(&mut self, partial: bool) {
+        self.partial_key_free = partial;
     }
 
     pub(crate) fn mark_var_bound(&mut self, v: VarId) {

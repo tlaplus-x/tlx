@@ -88,6 +88,7 @@ fn singleton_lit_val(s: &Shape) -> Option<super::progress::dag::LitVal> {
     match s {
         Shape::Int(Some((lo, hi))) if lo == hi => Some(LitVal::Int(*lo)),
         Shape::Str { groups: 0, unmoved: Some(ss) } if ss.len() == 1 => Some(LitVal::Str(ss.iter().next().unwrap().clone())),
+        Shape::Model { groups: 0, unmoved: Some(ms), .. } if ms.len() == 1 => Some(LitVal::Model(ms.iter().next().unwrap().clone())),
         _ => None,
     }
 }
@@ -617,9 +618,51 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(super) fn apply_fact_with_vars(&self, cond: &Expr, positive: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        self.apply_eval_domain_facts(cond, in_prime, vars, env);
         self.apply_fact_with_vars_inner(cond, positive, in_prime, vars, env);
         if !in_prime && !env.cond_prime_shapes.is_empty() {
             self.apply_cond_prime_shapes(vars, env);
+        }
+    }
+
+    /// Narrow variable/local shapes from `FnApp` subexpressions that MUST be
+    /// evaluated without error whenever `e` yields a boolean result.
+    fn apply_eval_domain_facts(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        match &*e.kind {
+            ExprKind::Builtin { op: B::TLCEval | B::Not, args } if args.len() == 1 => {
+                self.apply_eval_domain_facts(&args[0], in_prime, vars, env);
+            }
+            ExprKind::Builtin { op: B::In | B::NotIn | B::Eq | B::Neq | B::Lt | B::Le | B::Gt | B::Ge, args } if args.len() == 2 => {
+                self.apply_eval_domain_facts(&args[0], in_prime, vars, env);
+                self.apply_eval_domain_facts(&args[1], in_prime, vars, env);
+            }
+            ExprKind::And(es) | ExprKind::Or(es) if !es.is_empty() => {
+                self.apply_eval_domain_facts(&es[0], in_prime, vars, env);
+            }
+            ExprKind::FnApp { func, args } if args.len() == 1 => {
+                let mut steps = 1000;
+                let fs = self.infer_expr(func, in_prime, vars, env, &mut steps);
+                let dom_shape = match fs {
+                    Shape::Func { dom, .. } => Some(*dom),
+                    Shape::Seq { max_len: Some(hi), .. } if hi <= i32::MAX as u32 => {
+                        Some(if hi == 0 { Shape::Bottom } else { Shape::Int(Some((1, hi as i32))) })
+                    }
+                    Shape::Tuple(ts) if ts.len() <= i32::MAX as usize => {
+                        Some(if ts.is_empty() { Shape::Bottom } else { Shape::Int(Some((1, ts.len() as i32))) })
+                    }
+                    _ => None,
+                };
+                if let Some(dom) = dom_shape {
+                    let cur = self.infer_expr(&args[0], in_prime, vars, env, &mut steps);
+                    let narrowed = narrow_shape(&cur, &dom);
+                    if matches!(narrowed, Shape::Bottom) {
+                        env.unreachable = true;
+                    } else if narrowed != cur {
+                        self.write_place(&args[0], in_prime, vars, narrowed, None, env);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1024,7 +1067,7 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn narrow_non_place_eq(&self, place: &Expr, other: &Expr, eq: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
-        if matches!(&*place.kind, ExprKind::FnApp { .. }) {
+        if matches!(&*place.kind, ExprKind::FnApp { .. } | ExprKind::If { .. } | ExprKind::Case { .. }) && !expr_mentions_free_at(place) {
             let mut steps = 2000;
             let cur = self.infer_expr(place, in_prime, vars, env, &mut steps);
             let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
@@ -1254,9 +1297,22 @@ impl<'a> TotalityChecker<'a> {
     fn write_place(&self, e: &Expr, in_prime: bool, vars: &[Shape], shape: Shape, origin: Option<(Expr, bool)>, env: &mut CheckEnv) {
         match &*e.kind {
             ExprKind::Var(v) => {
-                let phase_lit = (!in_prime && !self.phase_int_bounds.is_empty()).then(|| singleton_lit_val(&shape)).flatten();
+                let phase_lit = (!in_prime && (!self.phase_int_bounds.is_empty() || !self.phase_var_shapes.is_empty()))
+                    .then(|| singleton_lit_val(&shape))
+                    .flatten();
                 env.bind_var_override(*v, in_prime, shape);
                 if let Some(lit) = phase_lit {
+                    if let Some(shapes) = self.phase_var_shapes.get(&(*v, lit.clone())) {
+                        for (tv, tsh) in shapes {
+                            let cur = env.var_overrides.get(&(*tv, false)).cloned().unwrap_or_else(|| vars[tv.idx()].clone());
+                            let refined = narrow_shape(&cur, tsh);
+                            if matches!(refined, Shape::Bottom) {
+                                env.unreachable = true;
+                            } else {
+                                env.bind_var_override(*tv, false, refined);
+                            }
+                        }
+                    }
                     if let Some(bounds) = self.phase_int_bounds.get(&(*v, lit)) {
                         for &(cv, lo, hi) in bounds {
                             let cur = env.var_overrides.get(&(cv, false)).cloned().unwrap_or_else(|| vars[cv.idx()].clone());
@@ -1310,6 +1366,17 @@ impl<'a> TotalityChecker<'a> {
                 _ => {}
             },
             ExprKind::FnApp { func, args } => {
+                if let [idx_expr] = args.as_slice() {
+                    if let ExprKind::Num(idx) = &*idx_expr.kind {
+                        if let Some(Shape::Tuple(mut ts)) = self.read_place(func, in_prime, vars, env) {
+                            if *idx >= 1 && (*idx as usize) <= ts.len() {
+                                ts[*idx as usize - 1] = narrow_shape(&ts[*idx as usize - 1], &shape);
+                                self.write_place(func, in_prime, vars, Shape::Tuple(ts), None, env);
+                                return;
+                            }
+                        }
+                    }
+                }
                 if let Some(key) = fn_app_place(func, args, in_prime) {
                     env.fn_app_overrides.insert(key, shape);
                 } else if !expr_mentions_free_at(e) {

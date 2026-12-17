@@ -27,6 +27,14 @@ emitters:
    `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, and index-ordered sequence folds
    `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`;
    non-bag/overflowing multiset operations and non-CA/overflowing folds fail closed).
+   When strict totality declines because key-free operations depend on checked
+   invariants (fixed-domain key-free `CHOOSE`, unbounded pointer-chasing `RECURSIVE`
+   descent `IterRec`, invariant-guarded function/sequence indexing), the same
+   `GeneratedEquivSymmetry` pipeline falls back to **`PartialEval.lean` +
+   `PartialEquivSymCertificate.lean` (`PartialModel`)**, proving exact
+   error-equivariant quotient soundness (`error_preserved`,
+   `error_reachable_preserved`) while keeping moved-key value-position
+   quantifiers/comprehensions and non-exhaustive `CASE` strictly total.
 3. **`ChooseSymCertificate.lean` (`phase/choose_sym/`):** choice-irrelevant
    `CHOOSE` specifications (unique-witness key `CHOOSE` including `ChooseOne` and
    inductively proved at-most-one active key, projected uniform/constant-value
@@ -100,6 +108,12 @@ emitters:
   `ScalarsetLayout` marks as `IntKey` permute; every other integer stays fixed, and
   `EquivSymCertificate` certifies `Permutations(Key)`. 270 concrete states become 52
   classes.
+- [PartialPointerTree.tla](PartialPointerTree.tla)
+  ([PartialPointerTree.cfg](PartialPointerTree.cfg)): pointer-tree model over
+  `Permutations(Vals)` with ordered integer keys/nodes, fixed-domain key-free
+  `CHOOSE`, unbounded pointer-chasing `RECURSIVE` descent (`IterRec`), `CASE ... [] OTHER`,
+  and phase-correlated tuples certified via `PartialEval.lean` +
+  `PartialEquivSymCertificate.lean` (`PartialModel`).
 - [CfgValueOverride.tla](CfgValueOverride.tla)
   ([CfgValueOverride.cfg](CfgValueOverride.cfg)): `.cfg` value assignments on
   zero-arity definitions (`NoVal = NoVal`, `Slot = {0, 1}`, `Tag = "idle"`) that

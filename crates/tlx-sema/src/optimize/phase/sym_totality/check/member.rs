@@ -58,7 +58,7 @@ impl<'a> TotalityChecker<'a> {
     /// model, and the reason `check_enumerable_set` caps `SUBSET` results — is
     /// not required here. Value-position `SUBSET` keeps the exact guard, so
     /// `Cardinality(SUBSET X)` still refuses when `2^|X|` would overflow.
-    pub(super) fn check_quant_domain(
+    pub(in crate::optimize::phase::sym_totality) fn check_quant_domain(
         &self,
         s: &Expr,
         allow_prime: bool,

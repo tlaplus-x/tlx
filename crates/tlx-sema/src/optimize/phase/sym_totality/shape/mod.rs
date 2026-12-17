@@ -567,7 +567,44 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
         (Shape::Seq { elem: e1, min_len: lo1, max_len: hi1 }, Shape::Seq { elem: e2, min_len: lo2, max_len: hi2 }) => {
             Shape::Seq { elem: Box::new(narrow_shape(e1, e2)), min_len: (*lo1).max(*lo2), max_len: min_opt_u32(*hi1, *hi2) }
         }
-        (Shape::Tuple(ts), Shape::Seq { .. }) => Shape::Tuple(ts.clone()),
+        (Shape::Seq { elem, min_len, max_len }, Shape::Tuple(ts)) => {
+            let len = ts.len() as u32;
+            if len < *min_len || max_len.is_some_and(|hi| len > hi) {
+                Shape::Bottom
+            } else {
+                let narrowed: Vec<Shape> = ts.iter().map(|t| narrow_shape(elem, t)).collect();
+                if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
+                    Shape::Bottom
+                } else {
+                    Shape::Tuple(narrowed)
+                }
+            }
+        }
+        (Shape::Tuple(ts), Shape::Seq { elem, min_len, max_len }) => {
+            let len = ts.len() as u32;
+            if len < *min_len || max_len.is_some_and(|hi| len > hi) {
+                Shape::Bottom
+            } else {
+                let narrowed: Vec<Shape> = ts.iter().map(|t| narrow_shape(t, elem)).collect();
+                if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
+                    Shape::Bottom
+                } else {
+                    Shape::Tuple(narrowed)
+                }
+            }
+        }
+        (Shape::Tuple(t1), Shape::Tuple(t2)) => {
+            if t1.len() != t2.len() {
+                Shape::Bottom
+            } else {
+                let narrowed: Vec<Shape> = t1.iter().zip(t2).map(|(a, b)| narrow_shape(a, b)).collect();
+                if narrowed.iter().any(|s| matches!(s, Shape::Bottom)) {
+                    Shape::Bottom
+                } else {
+                    Shape::Tuple(narrowed)
+                }
+            }
+        }
         (Shape::Record(r1), Shape::Record(r2)) if r1.len() == r2.len() && r1.keys().eq(r2.keys()) => {
             Shape::Record(r1.iter().map(|(k, v)| (k.clone(), narrow_shape(v, &r2[k]))).collect())
         }
@@ -584,6 +621,7 @@ pub(super) fn narrow_shape(cur: &Shape, fact: &Shape) -> Shape {
             };
             Shape::Func { dom: Box::new(dom), exact_dom, range: Box::new(narrow_shape(r1, r2)), max_dom: min_opt_u32(*c1, *c2) }
         }
+        _ if disjoint_shapes(cur, fact) => Shape::Bottom,
         _ => cur.clone(),
     }
 }

@@ -2111,13 +2111,15 @@ Inv == clock * 2 > 0
 "#;
     assert!(certify_equiv_direct("EmptyBatch", empty_batch, cfg, group).is_none(), "possibly-empty batch shrink must refuse");
 
-    // 13. Non-additive counter update `clock' = clock * 2` even with DAG progress must refuse.
+    // 13. Non-additive counter update `clock' = clock * 2` under finite set-shrink progress must refuse.
     let mul_clock = r#"---- MODULE MulClock ----
 EXTENDS Integers
 CONSTANTS KeyEntries
-VARIABLES s, phase, clock
-Init == s \in SUBSET KeyEntries /\ phase = "New" /\ clock = 1
-Next == phase = "New" /\ phase' = "Done" /\ clock' = clock * 2 /\ s' = s
+VARIABLES pending, phase, clock
+Init == pending = KeyEntries /\ phase = "New" /\ clock = 1
+Next ==
+    \/ (phase = "New" /\ \E e \in pending : pending' = pending \ {e} /\ phase' = "New" /\ clock' = clock * 2)
+    \/ (phase = "New" /\ phase' = "Done" /\ pending' = pending /\ clock' = clock)
 Inv == clock * 2 > 0
 ====
 "#;

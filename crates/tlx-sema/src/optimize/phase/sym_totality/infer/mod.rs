@@ -3,9 +3,11 @@
 
 mod bool_tag;
 mod expr;
+mod phase_shape;
 
 pub(super) use bool_tag::BoolTagMap;
 pub(super) use expr::collect_rec_call_args;
+pub(super) use phase_shape::PhaseShapeMap;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -36,6 +38,18 @@ impl<'a> TotalityChecker<'a> {
                 cur = tightened;
             } else {
                 self.bool_tags.clear();
+            }
+        }
+        let phase_shapes = phase_shape::infer_phase_var_shapes(self, init, next, &cur);
+        if !phase_shapes.is_empty() {
+            let old_tops = cur.iter().filter(|s| shape_contains_top(s)).count();
+            self.phase_var_shapes = phase_shapes;
+            let tightened = self.infer_var_shapes(init, next);
+            let new_tops = tightened.iter().filter(|s| shape_contains_top(s)).count();
+            if new_tops <= old_tops {
+                cur = tightened;
+            } else {
+                self.phase_var_shapes.clear();
             }
         }
         self.phase_int_bounds = super::progress::infer_scalar_phase_bounds(self, init, next, &cur);
@@ -195,11 +209,15 @@ impl<'a> TotalityChecker<'a> {
                 self.collect_assignments(els, primed, vars, &e_env, out, steps);
             }
             ExprKind::Case { arms, other } => {
-                for (_, body) in arms {
-                    self.collect_assignments(body, primed, vars, env, out, steps);
+                let mut rem_env = env.clone();
+                for (cond, body) in arms {
+                    let mut arm_env = rem_env.clone();
+                    self.apply_fact_with_vars(cond, true, false, vars, &mut arm_env);
+                    self.collect_assignments(body, primed, vars, &arm_env, out, steps);
+                    self.apply_fact_with_vars(cond, false, false, vars, &mut rem_env);
                 }
                 if let Some(o) = other {
-                    self.collect_assignments(o, primed, vars, env, out, steps);
+                    self.collect_assignments(o, primed, vars, &rem_env, out, steps);
                 }
             }
             ExprKind::Quant { kind: QuantKind::Exists | QuantKind::Forall, bounds, body } => {

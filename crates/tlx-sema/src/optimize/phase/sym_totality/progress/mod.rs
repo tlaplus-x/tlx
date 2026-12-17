@@ -16,7 +16,7 @@ pub(super) mod dag;
 mod phase_counter;
 mod sets;
 
-pub(in crate::optimize::phase::sym_totality) use phase_counter::{infer_scalar_phase_bounds, PhaseIntMap};
+pub(in crate::optimize::phase::sym_totality) use phase_counter::{extract_init_lits, infer_scalar_phase_bounds, PhaseIntMap};
 
 use super::shape::*;
 use super::{Shape, TotalityChecker, MAX_I32_U32};
