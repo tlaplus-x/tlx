@@ -620,9 +620,16 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(super) fn apply_fact_with_vars(&self, cond: &Expr, positive: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        let _scope = self.inference_work.enter(super::MAX_STEPS);
+        if !self.inference_work.step() {
+            return;
+        }
         self.apply_eval_domain_facts(cond, in_prime, vars, env);
+        if self.inference_work.exceeded() {
+            return;
+        }
         self.apply_fact_with_vars_inner(cond, positive, in_prime, vars, env);
-        if !in_prime && !env.cond_prime_shapes.is_empty() {
+        if !self.inference_work.exceeded() && !in_prime && !env.cond_prime_shapes.is_empty() {
             self.apply_cond_prime_shapes(vars, env);
         }
     }

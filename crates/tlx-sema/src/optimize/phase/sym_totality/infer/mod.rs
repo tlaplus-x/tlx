@@ -4,10 +4,12 @@
 mod bool_tag;
 mod expr;
 mod phase_shape;
+mod work;
 
 pub(super) use bool_tag::BoolTagMap;
 pub(super) use expr::collect_rec_call_args;
 pub(super) use phase_shape::PhaseShapeMap;
+pub(super) use work::InferenceWork;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
