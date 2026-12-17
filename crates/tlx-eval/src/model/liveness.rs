@@ -917,14 +917,8 @@ impl Builder<'_> {
                 Ltl::Always(Box::new(Ltl::Or(vec![neg(p), Ltl::Eventually(Box::new(q))])))
             }
             ExprKind::Fairness { kind, sub, action, enabled } => {
-                // WF: []<>~ENABLED <<A>>_v \/ []<><<A>>_v; SF: <>[]~ENABLED \/ []<><<A>>_v.
                 let (enabled, taken) = self.fairness_atoms(sub, action, enabled.as_ref(), e.span, env);
-                let not_enabled = neg(Ltl::State(enabled));
-                let disabled = match kind {
-                    FairnessKind::Weak => always(eventually(not_enabled)),
-                    FairnessKind::Strong => eventually(always(not_enabled)),
-                };
-                Ltl::Or(vec![disabled, always(eventually(Ltl::Action(taken)))])
+                tlx_live::Fairness { strong: matches!(kind, FairnessKind::Strong), enabled, taken }.to_ltl()
             }
             ExprKind::Quant { kind, bounds, body } => {
                 let ip = self.ip.clone();
@@ -1017,14 +1011,6 @@ fn leaves(ip: &Arc<Interp>, e: &Expr, env: &Env, out: &mut Vec<(Expr, Env)>) {
 
 fn neg(f: Ltl) -> Ltl {
     Ltl::Not(Box::new(f))
-}
-
-fn always(f: Ltl) -> Ltl {
-    Ltl::Always(Box::new(f))
-}
-
-fn eventually(f: Ltl) -> Ltl {
-    Ltl::Eventually(Box::new(f))
 }
 
 /// Evaluation of the atoms of a `LiveSpec` on the states of some model

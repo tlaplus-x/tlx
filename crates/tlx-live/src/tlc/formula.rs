@@ -604,16 +604,7 @@ pub(super) struct DnfTooLarge;
 
 /// Negation of `prop` conjoined with `fairness`, simplified before DNF.
 fn negated_simplified(prop: &Ltl, fairness: &[Fairness]) -> F {
-    let ev = |f: F| F::Even(Box::new(f));
-    let al = |f: F| F::All(Box::new(f));
-    let mut conj: Vec<F> = fairness
-        .iter()
-        .map(|f| {
-            let disabled = F::Lit { action: false, atom: f.enabled, pos: false };
-            let taken = al(ev(F::Lit { action: true, atom: f.taken, pos: true }));
-            F::Or(vec![if f.strong { ev(al(disabled)) } else { al(ev(disabled)) }, taken])
-        })
-        .collect();
+    let mut conj: Vec<F> = fairness.iter().map(|f| F::nnf(&f.to_ltl(), false)).collect();
     conj.push(F::nnf(prop, true));
     F::junction(true, conj).simplify()
 }
@@ -739,8 +730,8 @@ pub(super) fn solutions_of_dnf(dnf: F) -> Vec<Solution> {
 
 /// The decomposition of the negation of `prop` under `fairness`
 /// (`Liveness.processLiveness`). As TLC, fairness is part of the formula:
-/// `WF_v(A)` is `[]<>~ENABLED <<A>>_v \/ []<><<A>>_v` (merged into one
-/// `[]<>` condition on steps, `ENABLED` evaluated on their first state),
+/// `WF_v(A)` is `[]<>(~ENABLED <<A>>_v \/ <<A>>_v)` (one `[]<>` condition
+/// on steps, `ENABLED` evaluated on their first state),
 /// `SF_v(A)` is `<>[]~ENABLED <<A>>_v \/ []<><<A>>_v`.
 pub(super) fn solutions(prop: &Ltl, fairness: &[Fairness]) -> Vec<Solution> {
     let dnf = negated_dnf(prop, fairness).expect("the size of the formula is checked by check_size");
@@ -766,4 +757,76 @@ pub(super) fn has_pem_free_accepting_sink(prop: &Ltl) -> bool {
         true
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn al(f: Ltl) -> Ltl {
+        Ltl::Always(Box::new(f))
+    }
+
+    fn not(f: Ltl) -> Ltl {
+        Ltl::Not(Box::new(f))
+    }
+
+    fn wf(en: u32, taken: u32) -> Ltl {
+        Fairness { strong: false, enabled: en, taken }.to_ltl()
+    }
+
+    fn sf(en: u32, taken: u32) -> Ltl {
+        Fairness { strong: true, enabled: en, taken }.to_ltl()
+    }
+
+    #[test]
+    fn boxed_weak_fairness_simplifies_to_tableau_free_pem() {
+        let base = wf(0, 0);
+        let boxed = al(base.clone());
+        let nested = al(boxed.clone());
+        let want_body = F::And(vec![F::Lit { action: false, atom: 0, pos: true }, F::Lit { action: true, atom: 0, pos: false }]);
+        let want_simplified = F::Even(Box::new(F::All(Box::new(want_body.clone()))));
+
+        for prop in [&base, &boxed, &nested] {
+            assert_eq!(F::nnf(prop, true).simplify(), want_simplified);
+            let sols = solutions(prop, &[]);
+            assert_eq!(sols.len(), 1);
+            assert!(sols[0].tf.is_none());
+            assert_eq!(sols[0].pems.len(), 1);
+            assert!(sols[0].pems[0].ae_state.is_empty());
+            assert!(sols[0].pems[0].ae_action.is_empty());
+            assert_eq!(sols[0].pems[0].ea, vec![want_body.clone()]);
+            assert!(tableau_state_atoms(prop, &[]).is_empty());
+            assert!(tableau_initial_checks(prop, &[]).is_empty());
+            assert!(!super::super::reports_early(prop, &[]));
+            assert_eq!(referenced_atoms([prop], &[]), (vec![0], vec![0]));
+        }
+
+        // Conjunction of boxed WFs shares one tableau-free solution with two PEMs.
+        let conj = Ltl::And(vec![al(wf(0, 0)), al(wf(1, 1))]);
+        let sols = solutions(&conj, &[]);
+        assert_eq!(sols.len(), 1);
+        assert!(sols[0].tf.is_none());
+        assert_eq!(sols[0].pems.len(), 2);
+        assert!(tableau_state_atoms(&conj, &[]).is_empty());
+        assert!(tableau_initial_checks(&conj, &[]).is_empty());
+
+        // Implication `P => [](WF)` keeps only `P` in the tableau, not `WF`'s ENABLED atom.
+        let guarded = Ltl::Or(vec![not(Ltl::State(2)), al(wf(0, 0))]);
+        let sols = solutions(&guarded, &[]);
+        assert_eq!(sols.len(), 1);
+        assert_eq!(sols[0].tf, Some(F::Lit { action: false, atom: 2, pos: true }));
+        assert_eq!(sols[0].pems.len(), 1);
+        assert_eq!(sols[0].pems[0].ea, vec![want_body]);
+        assert_eq!(tableau_state_atoms(&guarded, &[]), vec![2]);
+        assert_eq!(tableau_initial_checks(&guarded, &[]), vec![vec![(2, true)]]);
+
+        // Boxed SF still produces a tableau containing `en`.
+        let boxed_sf = al(sf(0, 0));
+        let sf_sols = solutions(&boxed_sf, &[]);
+        assert_eq!(sf_sols.len(), 1);
+        assert!(sf_sols[0].tf.is_some());
+        assert_eq!(tableau_state_atoms(&boxed_sf, &[]), vec![0]);
+        assert!(!tableau_initial_checks(&boxed_sf, &[]).is_empty());
+    }
 }
