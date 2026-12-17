@@ -451,18 +451,26 @@ impl Lowerer<'_> {
         (live, other)
     }
 
+    /// Maximum node visits across a single `const_value` probe (including
+    /// nested `LBind::Thunk` probes) so shared `LET`/thunk DAGs stay strictly
+    /// bounded before expression lowering runs.
+    const CONST_PROBE_BUDGET: usize = 2_048;
+
     /// Value of `e` if it is a closed constant-level expression.
     pub(super) fn const_value(&self, e: &hir::Expr, env: &LEnv) -> Option<Value> {
-        self.const_value_at(e, env, 0)
+        let mut budget = Self::CONST_PROBE_BUDGET;
+        self.const_value_at(e, env, 0, &mut budget)
     }
 
-    fn const_value_at(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> Option<Value> {
+    fn const_value_at(&self, e: &hir::Expr, env: &LEnv, depth: usize, budget: &mut usize) -> Option<Value> {
         let key = std::sync::Arc::as_ptr(&e.kind) as *const u8 as usize;
         if let Some((_, v)) = self.const_cache.borrow().get(&key) {
             return v.clone();
         }
         let mut consts = Vec::new();
-        if !self.closed_const(e, env, &mut consts, depth) {
+        let mut shadowed_lets = Vec::new();
+        let mut checked_lets = Vec::new();
+        if !self.closed_const(e, env, &mut consts, &mut shadowed_lets, &mut checked_lets, depth, budget) {
             return None;
         }
         // Not if it may create strings: strings are ordered by creation, as
@@ -481,7 +489,9 @@ impl Lowerer<'_> {
         }
         let mut base = env.base.clone();
         for (l, v) in consts {
-            base = base.bind_val(l, v);
+            let b =
+                if tlx_eval::env::is_let_cache_key(l) { Binding::LetCache(tlx_eval::env::LetCell::with_value(v)) } else { Binding::Val(v) };
+            base = base.bind(l, b);
         }
         if self.strings.expr_in(e, &base) {
             return None;
@@ -689,29 +699,41 @@ impl Lowerer<'_> {
     /// Whether `e` reads a local bound in the environment (rather than
     /// inside `e`).
     fn uses_env_locals(&self, e: &hir::Expr, env: &LEnv) -> bool {
-        self.uses_env_locals_at(e, env, 0)
+        self.uses_env_locals_at(e, env, 0, &mut Vec::new())
     }
 
     /// `uses_env_locals`, also through the LET definitions `e` applies
     /// (their bodies see the environment of the LET).
-    fn uses_env_locals_at(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
+    fn uses_env_locals_at(&self, e: &hir::Expr, env: &LEnv, depth: usize, clean_lets: &mut Vec<hir::DefId>) -> bool {
         let here = match &*e.kind {
             H::Local(l) | H::Apply { op: OpRef::Param(l), .. } | H::OpArg(OpRef::Param(l)) => {
                 env.base.lookup(*l).is_some() || env.binds.iter().any(|(x, _)| x == l)
             }
             H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) if self.ip.prog.def_is_let(self.ip.redirect_def(*d)) => {
                 let d = self.ip.redirect_def(*d);
-                depth >= 4
-                    || match &self.ip.prog.defs[d.idx()].kind {
-                        DefKind::Op(b) => self.uses_env_locals_at(b, env, depth + 1),
-                        _ => true,
+                if clean_lets.contains(&d) {
+                    false
+                } else {
+                    let uses = depth >= 4
+                        || match &self.ip.prog.defs[d.idx()].kind {
+                            DefKind::Op(b) => self.uses_env_locals_at(b, env, depth + 1, clean_lets),
+                            _ => true,
+                        };
+                    if !uses {
+                        clean_lets.push(d);
                     }
+                    uses
+                }
             }
             _ => false,
         };
         let mut found = here;
         if !found {
-            tlx_sema::visit::children(e, &mut |c| found = found || self.uses_env_locals_at(c, env, depth));
+            tlx_sema::visit::children(e, &mut |c| {
+                if !found {
+                    found = self.uses_env_locals_at(c, env, depth, clean_lets);
+                }
+            });
         }
         found
     }
@@ -719,11 +741,35 @@ impl Lowerer<'_> {
     /// Closed (no IR-bound locals, except constant ones, collected in
     /// `consts`) and constant-level (no state access): can be evaluated
     /// once, now, by the interpreter.
-    fn closed_const(&self, e: &hir::Expr, env: &LEnv, consts: &mut Vec<(LocalId, Value)>, depth: usize) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn closed_const(
+        &self,
+        e: &hir::Expr,
+        env: &LEnv,
+        consts: &mut Vec<(LocalId, Value)>,
+        shadowed_lets: &mut Vec<hir::DefId>,
+        checked_lets: &mut Vec<hir::DefId>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        const CLOSED_CONST_DEPTH: usize = 16;
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
         let here = match &*e.kind {
             H::Var(_) | H::At => false,
-            // LET definitions are checked where they are applied.
-            H::Let { .. } => true,
+            // LET definitions introduced inside `e` shadow any outer cached
+            // `let_cache_key` for the same `DefId` (e.g. across recursive
+            // unrolling of a `LET RECURSIVE` operator).
+            H::Let { defs, body } => {
+                let prev = shadowed_lets.len();
+                shadowed_lets.extend_from_slice(defs);
+                let mut inner_checked = Vec::new();
+                let ok = self.closed_const(body, env, consts, shadowed_lets, &mut inner_checked, depth, budget);
+                shadowed_lets.truncate(prev);
+                return ok;
+            }
             H::Builtin { op: B::Prime | B::Unchanged | B::Enabled, .. } => false,
             H::Builtin { op, .. } if self.ip.is_effectful_builtin(*op) => false,
             // Locals bound inside `e` are not in `env`; locals of the action
@@ -737,7 +783,7 @@ impl Lowerer<'_> {
                     }
                     let v = match b {
                         LBind::Ir(x) => super::typed::const_of(x),
-                        LBind::Thunk(te, tenv) if depth < 4 => self.const_value_at(te, tenv, depth + 1),
+                        LBind::Thunk(te, tenv) if depth < CLOSED_CONST_DEPTH => self.const_value_at(te, tenv, depth + 1, budget),
                         _ => None,
                     };
                     match v {
@@ -753,13 +799,42 @@ impl Lowerer<'_> {
             H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => {
                 let d = self.ip.redirect_def(*d);
                 if self.ip.prog.def_is_let(d) {
-                    // A LET definition: constant if its body is.
-                    depth < 4
-                        && (self.ip.is_pure_def(d) || self.ip.is_let_cacheable(d))
-                        && match &self.ip.prog.defs[d.idx()].kind {
-                            DefKind::Op(b) => self.closed_const(b, env, consts, depth + 1),
-                            _ => false,
+                    if !self.primed
+                        && !shadowed_lets.contains(&d)
+                        && matches!(&*e.kind, H::Apply { args, .. } if args.is_empty())
+                        && self.ip.is_let_cacheable(d)
+                    {
+                        let k = tlx_eval::env::let_cache_key(d);
+                        if let Some(LBind::Ir(x)) = env.lookup(k, &self.ip.prog) {
+                            if consts.iter().any(|(id, _)| *id == k) {
+                                return true;
+                            }
+                            return match super::typed::const_of(&x) {
+                                Some(v) => {
+                                    consts.push((k, v));
+                                    true
+                                }
+                                None => false,
+                            };
                         }
+                    }
+                    // A LET definition: constant if its body is. Reuse the
+                    // verdict within the same `(env, shadowed_lets)` scope so
+                    // shared LET DAGs stay linear instead of expanding `k^D`.
+                    if checked_lets.contains(&d) {
+                        true
+                    } else {
+                        let ok = depth < CLOSED_CONST_DEPTH
+                            && (self.ip.is_pure_def(d) || self.ip.is_let_cacheable(d))
+                            && match &self.ip.prog.defs[d.idx()].kind {
+                                DefKind::Op(b) => self.closed_const(b, env, consts, shadowed_lets, checked_lets, depth + 1, budget),
+                                _ => false,
+                            };
+                        if ok {
+                            checked_lets.push(d);
+                        }
+                        ok
+                    }
                 } else {
                     // (A constant definition is evaluated once.)
                     self.ip.is_const_def(d) || self.ip.is_pure_def(d) && !self.def_volatile(d)
@@ -777,7 +852,11 @@ impl Lowerer<'_> {
             return false;
         }
         let mut ok = true;
-        tlx_sema::visit::children(e, &mut |c| ok = ok && self.closed_const(c, env, consts, depth));
+        tlx_sema::visit::children(e, &mut |c| {
+            if ok {
+                ok = self.closed_const(c, env, consts, shadowed_lets, checked_lets, depth, budget);
+            }
+        });
         ok
     }
 
@@ -887,6 +966,45 @@ impl Lowerer<'_> {
             }
         }
         None
+    }
+
+    /// Whether `e` syntactically produces a compound (non-`Int`, non-`Bool`)
+    /// value, so recursive function unrolling can skip a speculative `Ty::Int`
+    /// probe.
+    pub(super) fn expr_clearly_non_scalar(&self, e: &hir::Expr) -> bool {
+        match &*e.kind {
+            H::SetEnum(_)
+            | H::SetFilter { .. }
+            | H::SetMap { .. }
+            | H::Tuple(_)
+            | H::Record(_)
+            | H::FnConstruct { .. }
+            | H::Except { .. } => true,
+            H::Builtin { op, .. } if !self.ip.is_builtin_overridden(*op) => matches!(
+                op,
+                B::Cup
+                    | B::Cap
+                    | B::SetMinus
+                    | B::Union
+                    | B::Subset
+                    | B::Times
+                    | B::DotDot
+                    | B::Domain
+                    | B::Append
+                    | B::Concat
+                    | B::SubSeq
+                    | B::Tail
+                    | B::SelectSeq
+                    | B::ColonGt
+                    | B::AtAt
+            ),
+            H::Let { body, .. } => self.expr_clearly_non_scalar(body),
+            H::If { then, els, .. } => self.expr_clearly_non_scalar(then) || self.expr_clearly_non_scalar(els),
+            H::Case { arms, other } => {
+                arms.iter().any(|(_, v)| self.expr_clearly_non_scalar(v)) || other.as_ref().is_some_and(|o| self.expr_clearly_non_scalar(o))
+            }
+            _ => false,
+        }
     }
 }
 

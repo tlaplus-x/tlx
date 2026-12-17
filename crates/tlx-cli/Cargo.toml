@@ -31,6 +31,10 @@ path = "tests/archive_elision.rs"
 name = "view_difftrace"
 path = "tests/view_difftrace.rs"
 
+[[test]]
+name = "fold_lowering_budget"
+path = "tests/fold_lowering_budget.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

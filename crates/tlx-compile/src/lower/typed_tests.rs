@@ -71,3 +71,181 @@ fn clamp_floor_checked_i64_boundaries() {
     assert_eq!(clamp_floor(&cmp(CmpOp::Le, t(0), int_lit(i64::MIN)), &t(0), false), Some(i64::MIN + 1));
     assert_eq!(clamp_floor(&cmp(CmpOp::Gt, t(0), int_lit(i64::MIN)), &t(0), true), Some(i64::MIN + 1));
 }
+
+#[test]
+fn const_bool_of_preserves_short_circuit_and_rejects_fallible_wrappers() {
+    let fallible = Expr::new(Ty::Bool, ExprKind::Fail("boom".into()));
+    assert_eq!(const_bool_of(&bool_lit(true)), Some(true));
+    assert_eq!(const_bool_of(&bool_lit(false)), Some(false));
+    assert_eq!(const_bool_of(&not(bool_lit(true))), Some(false));
+    assert_eq!(const_bool_of(&not(bool_lit(false))), Some(true));
+    assert_eq!(const_bool_of(&to_bool(val_lit(Value::TRUE))), Some(true));
+    assert_eq!(const_bool_of(&and(vec![bool_lit(true), bool_lit(false), fallible.clone()])), Some(false));
+    assert_eq!(const_bool_of(&and(vec![fallible.clone(), bool_lit(false)])), None);
+    assert_eq!(const_bool_of(&or(vec![bool_lit(false), bool_lit(true), fallible.clone()])), Some(true));
+    assert_eq!(const_bool_of(&or(vec![fallible.clone(), bool_lit(true)])), None);
+    let let_wrapped = Expr::new(Ty::Bool, ExprKind::Let { temp: 0, value: fallible, body: bool_lit(true) });
+    assert_eq!(const_bool_of(&let_wrapped), None);
+}
+
+#[test]
+fn constant_and_dynamic_fold_with_recursive_closure_lower_cleanly_within_budget() {
+    use tlx_layout::{Layout, Shape};
+    use tlx_testkit::spec;
+
+    fn count_expr_kinds(s: &Stmt) -> (usize, usize, bool) {
+        fn walk(e: &Expr, ifs: &mut usize, interps: &mut usize, has_unwind_fail: &mut bool) {
+            match &*e.kind {
+                ExprKind::If(..) => *ifs += 1,
+                ExprKind::Interp { .. } => *interps += 1,
+                ExprKind::Fail(m) if m.contains("unwind") => *has_unwind_fail = true,
+                _ => {}
+            }
+            e.for_each_child(&mut |c| walk(c, ifs, interps, has_unwind_fail));
+        }
+        let (mut ifs, mut interps, mut has_unwind_fail) = (0, 0, false);
+        s.for_each_expr_deep(&mut |e| walk(e, &mut ifs, &mut interps, &mut has_unwind_fail));
+        (ifs, interps, has_unwind_fail)
+    }
+
+    let const_spec = r#"---- MODULE ConstFoldUnit ----
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+RECURSIVE Fold(_, _, _)
+Fold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN Fold(Op, Op(v, w), T)
+Closure(R) ==
+    LET tc[n \in Nat] ==
+        IF n = 0 THEN R
+        ELSE LET prev == tc[n - 1]
+             IN prev \cup {<<a[1], b[2]>> : a \in prev, b \in R}
+    IN tc[3]
+Step(acc, e) == Closure(acc \cup {<<e, e>>})
+Init == x = {}
+Next == x' = Fold(Step, {<<1, 2>>}, {1, 2, 3})
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    let m = spec::load(const_spec, cfg);
+    let pair = Shape::Tuple(vec![Shape::Int { lo: 1, hi: 3 }, Shape::Int { lo: 1, hi: 3 }].into());
+    let set_pairs = Shape::Set { elem: Box::new(pair), max_card: 16, witness: tlx_layout::SetWitness::Enumerated };
+    let mut lw = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(Layout::new(vec![set_pairs.clone()]))));
+    let act = m.actions().iter().find(|a| &*a.name == "Next").expect("Next");
+    let lowered = lw.lower_action(act).expect("constant FoldLower must lower");
+    let (ifs, interps, has_unwind_fail) = count_expr_kinds(&lowered.body);
+    assert!(!has_unwind_fail, "unwind placeholder leaked into IR");
+    assert_eq!(ifs, 0, "constant FoldLower must prune dead branches completely, temps={}", lowered.temps.len());
+    assert_eq!(interps, 0, "constant FoldLower must fold without interpreter fallback");
+    assert!(lowered.temps.len() <= 8, "unexpected temp bloat: {}", lowered.temps.len());
+
+    let dyn_spec = r#"---- MODULE DynFoldUnit ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x, y
+RECURSIVE Fold(_, _, _)
+Fold(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE e \in S : TRUE
+         IN LET T == S \ {w}
+            IN Fold(Op, Op(v, w), T)
+Closure(R) ==
+    LET tc[n \in Nat] ==
+        IF n = 0 THEN R
+        ELSE LET prev == tc[n - 1]
+             IN prev \cup {<<a[1], b[2]>> : a \in prev, b \in R}
+    IN tc[3]
+Step(acc, e) == IF e = 2 THEN 1 \div 0 ELSE Closure(Closure(acc \cup {<<e, e>>}))
+Init == x = {} /\ y = {1, 2, 3}
+Next == x' = Fold(Step, {<<1, 2>>}, y) /\ y' = y
+====
+"#;
+    let md = spec::load(dyn_spec, cfg);
+    let set_ints = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 8, witness: tlx_layout::SetWitness::Enumerated };
+    let mut lwd = Lowerer::with_typing(&md.ip, Typing::new(Arc::new(Layout::new(vec![set_pairs, set_ints]))));
+    let dact = md.actions().iter().find(|a| &*a.name == "Next").expect("Next");
+    let dlowered = lwd.lower_action(dact).expect("dynamic DoubleClosure FoldLower must lower cleanly");
+    let (_, dinterps, dunwind_fail) = count_expr_kinds(&dlowered.body);
+    let mut dumped = String::new();
+    crate::ir_fmt::stmt(&dlowered.body, 0, &mut dumped);
+    assert!(!dunwind_fail, "unwind placeholder leaked into dynamic FoldLower IR");
+    assert!(
+        dinterps >= 1,
+        "expected clean ExprKind::Interp fallback on fallible dynamic double-closure fold (expr_work={}, temps={}):\n{dumped}",
+        lwd.expr_work,
+        dlowered.temps.len()
+    );
+    assert!(dlowered.temps.len() <= 16, "frame restore must discard partial temps on unwind, got {}", dlowered.temps.len());
+}
+
+#[test]
+fn closed_const_handles_shared_and_nested_let_diamonds_linearly() {
+    use tlx_layout::{Layout, Shape};
+    use tlx_testkit::spec;
+
+    // 1. Single 16-level 4-way LET diamond (4^15 = 10^9 paths without memoization).
+    let mut flat_defs = String::from("    LET A0 == TRUE\n");
+    for i in 1..=15 {
+        let p = format!("A{}", i - 1);
+        flat_defs.push_str(&format!("        A{i} == ({p} /\\ {p} /\\ {p} /\\ {p})\n"));
+    }
+    flat_defs.push_str("    IN A15\n");
+    let flat_spec =
+        format!("---- MODULE SharedLetDiamond ----\nVARIABLE x\nInit == x = TRUE\nNext == x' = x\nInv == x = (\n{flat_defs})\n====\n");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let m = spec::load(&flat_spec, cfg);
+    let mut lw = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(Layout::new(vec![Shape::Bool]))));
+    let inv = lw.lower_pred("Inv", &m.invariant_exprs()[0]);
+    let mut dumped = String::new();
+    crate::ir_fmt::expr(&inv.body, 0, &mut dumped);
+    assert!(
+        matches!(
+            &*inv.body.kind,
+            ExprKind::Eq(_, rhs) if matches!(&*rhs.kind, ExprKind::Const(Value::Bool(true)) | ExprKind::ConstWords(_))
+        ),
+        "expected shared LET diamond to constant-fold cleanly without blowup (expr_work={}):\n{dumped}",
+        lw.expr_work
+    );
+    assert!(lw.expr_work < 64, "shared LET diamond burned unexpected expr_work={}", lw.expr_work);
+
+    // 2. Nested-LET diamond where each level opens a fresh H::Let inside its body
+    //    (proves CONST_PROBE_BUDGET bounds probe work even across fresh H::Let scopes).
+    let mut nested_defs = String::from("    LET A0 == TRUE\n");
+    for i in 1..=15 {
+        let p = format!("A{}", i - 1);
+        nested_defs.push_str(&format!("        A{i} == LET B{i} == {p} IN (B{i} /\\ B{i} /\\ B{i} /\\ B{i})\n"));
+    }
+    nested_defs.push_str("    IN A15\n");
+    let nested_spec =
+        format!("---- MODULE NestedLetDiamond ----\nVARIABLE x\nInit == x = TRUE\nNext == x' = x\nInv == x = (\n{nested_defs})\n====\n");
+    let mn = spec::load(&nested_spec, cfg);
+    let mut lwn = Lowerer::with_typing(&mn.ip, Typing::new(Arc::new(Layout::new(vec![Shape::Bool]))));
+    let _inv_n = lwn.lower_pred("Inv", &mn.invariant_exprs()[0]);
+    assert!(lwn.expr_work <= EXPR_WORK_BUDGET, "nested LET diamond must stay within budget");
+}
+
+#[test]
+fn regions_post_declines_widening_without_setting_expr_unwind() {
+    use tlx_layout::{Layout, Shape};
+    use tlx_testkit::spec;
+
+    let src = "---- MODULE RegionsPostRefusal ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0\n====\n";
+    let m = spec::load(src, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let mut lw = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }]))));
+    let span = m.invariant_exprs()[0].span;
+    let l0 = LocalId(0);
+    // Construct a shadowed self-referential Thunk (`l0 -> Thunk(l0, inner)`)
+    // that `try_interp` declines, and a foldable IR node `x` containing an
+    // inner `Interp`. `regions_post` must return `x` intact with
+    // `expr_unwind == false`.
+    let inner_env = LEnv::new(Env::default()).bind(l0, LBind::Ir(int_lit(1)));
+    let l0_expr = hir::Expr::new(H::Local(l0), span);
+    let shadowed_env = LEnv::new(Env::default()).bind(l0, LBind::Thunk(l0_expr.clone(), inner_env));
+    let wrapped_e = hir::Expr::new(H::Builtin { op: B::Neg, args: vec![l0_expr.clone()] }, span);
+    let inner_interp = Expr::new(Ty::Val, ExprKind::Interp { expr: l0_expr, binds: vec![], deferred: vec![], env: Env::default() });
+    let x = Expr::new(Ty::Val, ExprKind::ValOp { op: B::Neg, args: vec![inner_interp] });
+    let out = lw.regions_post(&wrapped_e, &shadowed_env, x);
+    assert!(!lw.expr_unwind, "optional regions_post refusal must never set expr_unwind");
+    assert!(matches!(&*out.kind, ExprKind::ValOp { op: B::Neg, .. }), "regions_post must preserve existing usable IR `x`");
+}

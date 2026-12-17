@@ -212,6 +212,9 @@ impl Lowerer<'_> {
             }
             let mode = let_modes.as_ref().map_or(SetMode::Exact, |ms| ms[idx]);
             let v = self.expr_with_mode(&b, &env2, st, mode);
+            if self.expr_unwind {
+                return (env2, lets);
+            }
             if matches!(&*v.kind, ExprKind::Const(_) | ExprKind::ConstWords(_)) {
                 env2 = env2.bind(tlx_eval::env::let_cache_key(*d), LBind::Ir(v));
                 continue;

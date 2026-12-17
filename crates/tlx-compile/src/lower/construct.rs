@@ -24,201 +24,229 @@ impl Lowerer<'_> {
     /// Lower `e` directly into the encoding of shape `sid`, preserving `mode`
     /// across control flow, `LET` bindings, and operator calls.
     pub(super) fn expr_into_mode(&mut self, e: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId, mode: expr::SetMode) -> Expr {
-        let shape = self.typing.shape(sid).clone();
-        if let Some(v) = self.const_value(e, env) {
-            if mode.is_extensional() && matches!(shape, Shape::Set { .. }) {
-                if let Some(c) = self.const_set_words_exact_elems(&v, sid) {
-                    return c;
+        self.with_root_expr_guard(e, env, Some(sid), |this| {
+            if this.step_expr_work() {
+                return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
+            }
+            let shape = this.typing.shape(sid).clone();
+            if let Some(v) = this.const_value(e, env) {
+                if mode.is_extensional() && matches!(shape, Shape::Set { .. }) {
+                    if let Some(c) = this.const_set_words_exact_elems(&v, sid) {
+                        return c;
+                    }
                 }
+                return this.coerce_enc(const_expr(v), sid);
             }
-            return self.coerce_enc(const_expr(v), sid);
-        }
-        if let Shape::Ref(_) = shape {
-            return self.ref_expr(e, env, st);
-        }
-        let built = match (&*e.kind, &shape) {
-            (H::Record(fields), Shape::Record(fs)) => self.record_into(fields, fs, env, st, sid),
-            (H::Record(fields), Shape::Union(arms)) => self.union_record_into(e, fields, arms, env, st, sid),
-            (H::Tuple(es), Shape::Tuple(shapes)) => self.tuple_into(es, shapes, env, st, sid),
-            (H::Tuple(es), Shape::Seq { elem, max_len }) => self.seq_into(es, elem, *max_len, env, st, sid),
-            (H::SetEnum(es), Shape::Set { elem, max_card, witness }) => {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let built = self.set_enum_into(es, elem, env, st, esid)?;
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, Some(es.len() as u64)))
-                })
+            if let Shape::Ref(_) = shape {
+                return this.ref_expr(e, env, st);
             }
-            (H::FnConstruct { bounds, body }, Shape::Fcn { .. } | Shape::Tuple(_)) => self.fcn_into(bounds, body, env, st, sid),
-            (H::FnConstruct { bounds, body }, Shape::Map { .. }) => self.map_build_into(bounds, body, env, st, sid),
-            (H::FnConstruct { bounds, body }, Shape::Seq { elem, max_len }) => {
-                self.seq_fcn_into(bounds, body, elem, *max_len, env, st, sid)
-            }
-            (H::Builtin { op: B::ColonGt, args }, Shape::Map { .. }) if !self.ip.is_builtin_overridden(B::ColonGt) => {
-                self.map_single_into(&args[0], &args[1], env, st, sid)
-            }
-            (H::Builtin { op: B::AtAt, args }, Shape::Map { .. }) if !self.ip.is_builtin_overridden(B::AtAt) => {
-                self.map_merge_into(&args[0], &args[1], env, st, sid)
-            }
-            (H::Builtin { op: B::AtAt, args }, Shape::Fcn { .. }) if !self.ip.is_builtin_overridden(B::AtAt) => {
-                self.fcn_merge_into(&args[0], &args[1], env, st, sid)
-            }
-            (H::Builtin { op: op @ (B::SetToBag | B::BagCup | B::BagDiff), args }, Shape::Map { .. })
-                if !self.ip.is_builtin_overridden(*op) =>
-            {
-                self.bag_into(*op, args, env, st, sid)
-            }
-            (H::Builtin { op: B::BagToSet, args }, Shape::Set { elem, max_card, witness })
-                if !self.ip.is_builtin_overridden(B::BagToSet) =>
-            {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let built = self.bag_to_set_into(&args[0], env, st, esid, mode)?;
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
-                })
-            }
-            (H::Builtin { op: B::FoldBag, args }, _) if !self.ip.is_builtin_overridden(B::FoldBag) => {
-                self.typed_fold_bag(args, env, st, Some(sid))
-            }
-            (H::SetMap { expr: f, bounds }, Shape::Set { elem, max_card, witness }) => {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let built = self.set_map_into(f, bounds, elem, env, st, esid)?;
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
-                })
-            }
-            (H::Builtin { op: B::Union, args }, Shape::Set { elem, max_card, witness }) if !self.ip.is_builtin_overridden(B::Union) => {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let built = self.big_union_into(&args[0], esid, env, st, mode)?;
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
-                })
-            }
-            (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, max_card, witness })
-                if (mode.is_extensional() || *witness != tlx_layout::SetWitness::Enumerated)
-                    && !self.ip.is_builtin_overridden(B::DotDot)
-                    && args.len() == 2
-                    && matches!(&**elem, Shape::Never | Shape::Int { .. }) =>
-            {
-                self.dotdot_into_set(&args[0], &args[1], elem, *max_card, env, st, sid)
-            }
-            (H::Builtin { op: B::Times, args }, Shape::Set { witness, .. })
-                if *witness != tlx_layout::SetWitness::Interval && !self.ip.is_builtin_overridden(B::Times) =>
-            {
-                self.typed_times(args, env, st, expr::SetMode::SetExt).map(|x| self.coerce_enc(x, sid))
-            }
-            (H::Builtin { op: B::Cup, args }, Shape::Set { elem, max_card, witness })
-                if !self.ip.is_builtin_overridden(B::Cup)
-                    && typed::shapes_comparable(elem, elem)
-                    && self.domain_witness(&args[1], env, st) == Some(tlx_layout::FcnWitness::Enumerated)
-                    && self.domain_witness(&args[0], env, st) != Some(tlx_layout::FcnWitness::Interval) =>
-            {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let built = if self.is_bitset(Ty::Enc(esid)) {
-                        // The destination consumes a normalized set, so lazy
-                        // operands may be constructed directly into its bitset.
-                        // General union expressions still retain their lazy
-                        // enumeration (including duplicates) in typed_union.
-                        let a = self.expr_into(&args[0], env, st, esid);
-                        let b = self.expr_into(&args[1], env, st, esid);
-                        let bound = self.bitset_bound(a.ty).zip(self.bitset_bound(b.ty)).map(|(a, b)| a + b);
-                        let union = Expr::new(Ty::Enc(esid), ExprKind::BitSetOp(SetOp::Union, a, b));
-                        let union = self.card_checked(union, bound);
-                        // (TLC's cup copies into a fresh growing vector: the
-                        // materialization bound applies to the union's size.)
-                        self.within_set_bound(union)
-                    } else {
-                        self.sorted_union_into(&args[0], &args[1], env, st, esid)?
-                    };
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
-                })
-            }
-            (H::SetFilter { bound, pred }, Shape::Set { elem, max_card, witness }) => {
-                self.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
-                    let x = self.extensional_set_expr(e, env, st);
-                    let built = if x.ty == Ty::Enc(esid) {
-                        x
-                    } else {
-                        self.set_filter_into(bound, pred, elem, env, st, esid).map(|m| self.within_set_bound(m))?
-                    };
-                    Some(self.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
-                })
-            }
-            (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => self.def_into(e, *d, env, st, sid, mode),
-            (H::Apply { op, args }, _) if !args.is_empty() && !matches!(op, OpRef::Builtin(_)) => {
-                self.inline_with_mode(*op, args, env, st, Some(sid), mode)
-            }
-            (H::If { cond, then, els }, _) => {
-                if let Some(b) = self.const_bool(cond, env) {
-                    return self.expr_into_mode(if b { then } else { els }, env, st, sid, mode);
+            let built = match (&*e.kind, &shape) {
+                (H::Record(fields), Shape::Record(fs)) => this.record_into(fields, fs, env, st, sid),
+                (H::Record(fields), Shape::Union(arms)) => this.union_record_into(e, fields, arms, env, st, sid),
+                (H::Tuple(es), Shape::Tuple(shapes)) => this.tuple_into(es, shapes, env, st, sid),
+                (H::Tuple(es), Shape::Seq { elem, max_len }) => this.seq_into(es, elem, *max_len, env, st, sid),
+                (H::SetEnum(es), Shape::Set { elem, max_card, witness }) => {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let built = this.set_enum_into(es, elem, env, st, esid)?;
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, Some(es.len() as u64)))
+                    })
                 }
-                let c = self.bool_expr(cond, env, st);
-                let plan = self.share_if_thunks(c, then, els, env, st);
-                let t = let_in(plan.then_lets.into_iter().rev(), self.expr_into_mode(then, &plan.then_env, st, sid, mode));
-                let f = let_in(plan.else_lets.into_iter().rev(), self.expr_into_mode(els, &plan.else_env, st, sid, mode));
-                Some(let_in(plan.outer_lets.into_iter().rev(), Expr::new(Ty::Enc(sid), ExprKind::If(plan.cond, t, f))))
-            }
-            (H::Except { base, updates }, _) => {
-                // Build the base in the target encoding, then update it.
-                let b = self.expr_into(base, env, st, sid);
-                if b.ty != Ty::Enc(sid) {
-                    None
-                } else {
-                    let mut cur = b;
-                    let mut ok = true;
-                    for (keys, val) in updates {
-                        match self.except_path(cur.clone(), keys, val, env, st) {
-                            Some(x) => cur = x,
-                            None => {
-                                ok = false;
-                                break;
+                (H::FnConstruct { bounds, body }, Shape::Fcn { .. } | Shape::Tuple(_)) => this.fcn_into(bounds, body, env, st, sid),
+                (H::FnConstruct { bounds, body }, Shape::Map { .. }) => this.map_build_into(bounds, body, env, st, sid),
+                (H::FnConstruct { bounds, body }, Shape::Seq { elem, max_len }) => {
+                    this.seq_fcn_into(bounds, body, elem, *max_len, env, st, sid)
+                }
+                (H::Builtin { op: B::ColonGt, args }, Shape::Map { .. }) if !this.ip.is_builtin_overridden(B::ColonGt) => {
+                    this.map_single_into(&args[0], &args[1], env, st, sid)
+                }
+                (H::Builtin { op: B::AtAt, args }, Shape::Map { .. }) if !this.ip.is_builtin_overridden(B::AtAt) => {
+                    this.map_merge_into(&args[0], &args[1], env, st, sid)
+                }
+                (H::Builtin { op: B::AtAt, args }, Shape::Fcn { .. }) if !this.ip.is_builtin_overridden(B::AtAt) => {
+                    this.fcn_merge_into(&args[0], &args[1], env, st, sid)
+                }
+                (H::Builtin { op: op @ (B::SetToBag | B::BagCup | B::BagDiff), args }, Shape::Map { .. })
+                    if !this.ip.is_builtin_overridden(*op) =>
+                {
+                    this.bag_into(*op, args, env, st, sid)
+                }
+                (H::Builtin { op: B::BagToSet, args }, Shape::Set { elem, max_card, witness })
+                    if !this.ip.is_builtin_overridden(B::BagToSet) =>
+                {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let built = this.bag_to_set_into(&args[0], env, st, esid, mode)?;
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                    })
+                }
+                (H::Builtin { op: B::FoldBag, args }, _) if !this.ip.is_builtin_overridden(B::FoldBag) => {
+                    this.typed_fold_bag(args, env, st, Some(sid))
+                }
+                (H::SetMap { expr: f, bounds }, Shape::Set { elem, max_card, witness }) => {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let built = this.set_map_into(f, bounds, elem, env, st, esid)?;
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                    })
+                }
+                (H::Builtin { op: B::Union, args }, Shape::Set { elem, max_card, witness }) if !this.ip.is_builtin_overridden(B::Union) => {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let built = this.big_union_into(&args[0], esid, env, st, mode)?;
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                    })
+                }
+                (H::Builtin { op: B::DotDot, args }, Shape::Set { elem, max_card, witness })
+                    if (mode.is_extensional() || *witness != tlx_layout::SetWitness::Enumerated)
+                        && !this.ip.is_builtin_overridden(B::DotDot)
+                        && args.len() == 2
+                        && matches!(&**elem, Shape::Never | Shape::Int { .. }) =>
+                {
+                    this.dotdot_into_set(&args[0], &args[1], elem, *max_card, env, st, sid)
+                }
+                (H::Builtin { op: B::Times, args }, Shape::Set { witness, .. })
+                    if *witness != tlx_layout::SetWitness::Interval && !this.ip.is_builtin_overridden(B::Times) =>
+                {
+                    this.typed_times(args, env, st, expr::SetMode::SetExt).map(|x| this.coerce_enc(x, sid))
+                }
+                (H::Builtin { op: B::Cup, args }, Shape::Set { elem, max_card, witness })
+                    if !this.ip.is_builtin_overridden(B::Cup)
+                        && typed::shapes_comparable(elem, elem)
+                        && this.domain_witness(&args[1], env, st) == Some(tlx_layout::FcnWitness::Enumerated)
+                        && this.domain_witness(&args[0], env, st) != Some(tlx_layout::FcnWitness::Interval) =>
+                {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let built = if this.is_bitset(Ty::Enc(esid)) {
+                            // The destination consumes a normalized set, so lazy
+                            // operands may be constructed directly into its bitset.
+                            // General union expressions still retain their lazy
+                            // enumeration (including duplicates) in typed_union.
+                            let a = this.expr_into(&args[0], env, st, esid);
+                            let b = this.expr_into(&args[1], env, st, esid);
+                            let bound = this.bitset_bound(a.ty).zip(this.bitset_bound(b.ty)).map(|(a, b)| a + b);
+                            let union = Expr::new(Ty::Enc(esid), ExprKind::BitSetOp(SetOp::Union, a, b));
+                            let union = this.card_checked(union, bound);
+                            // (TLC's cup copies into a fresh growing vector: the
+                            // materialization bound applies to the union's size.)
+                            this.within_set_bound(union)
+                        } else {
+                            this.sorted_union_into(&args[0], &args[1], env, st, esid)?
+                        };
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                    })
+                }
+                (H::SetFilter { bound, pred }, Shape::Set { elem, max_card, witness }) => {
+                    this.enum_set_target(sid, elem, *max_card, *witness).and_then(|esid| {
+                        let x = this.extensional_set_expr(e, env, st);
+                        let built = if x.ty == Ty::Enc(esid) {
+                            x
+                        } else {
+                            this.set_filter_into(bound, pred, elem, env, st, esid).map(|m| this.within_set_bound(m))?
+                        };
+                        Some(this.wrap_set_witness(built, sid, tlx_layout::SetWitness::Enumerated, None))
+                    })
+                }
+                (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => this.def_into(e, *d, env, st, sid, mode),
+                (H::Apply { op, args }, _) if !args.is_empty() && !matches!(op, OpRef::Builtin(_)) => {
+                    this.inline_with_mode(*op, args, e.span, env, st, Some(sid), mode)
+                }
+                (H::If { cond, then, els }, _) => {
+                    if let Some(b) = this.const_bool(cond, env) {
+                        return this.expr_into_mode(if b { then } else { els }, env, st, sid, mode);
+                    }
+                    let cond_mark = this.frame.snapshot();
+                    let c = this.bool_expr(cond, env, st);
+                    if this.expr_unwind {
+                        return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
+                    }
+                    if let Some(b) = typed::const_bool_of(&c) {
+                        this.frame.restore(cond_mark);
+                        return this.expr_into_mode(if b { then } else { els }, env, st, sid, mode);
+                    }
+                    let plan = this.share_if_thunks(c, then, els, env, st);
+                    if this.expr_unwind {
+                        return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
+                    }
+                    let t = let_in(plan.then_lets.into_iter().rev(), this.expr_into_mode(then, &plan.then_env, st, sid, mode));
+                    let f = let_in(plan.else_lets.into_iter().rev(), this.expr_into_mode(els, &plan.else_env, st, sid, mode));
+                    Some(let_in(plan.outer_lets.into_iter().rev(), Expr::new(Ty::Enc(sid), ExprKind::If(plan.cond, t, f))))
+                }
+                (H::Except { base, updates }, _) => {
+                    // Build the base in the target encoding, then update it.
+                    let b = this.expr_into(base, env, st, sid);
+                    if this.expr_unwind || b.ty != Ty::Enc(sid) {
+                        None
+                    } else {
+                        let mut cur = b;
+                        let mut ok = true;
+                        for (keys, val) in updates {
+                            match this.except_path(cur.clone(), keys, val, env, st) {
+                                Some(x) => cur = x,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
+                        ok.then_some(cur)
                     }
-                    ok.then_some(cur)
                 }
-            }
-            (H::Case { arms, other }, _) => {
-                let (arms, other) = self.live_case_arms(arms, other.as_ref(), env);
-                let mut acc = match other {
-                    Some(o) => self.expr_into_mode(o, env, st, sid, mode),
-                    None => Expr::new(Ty::Enc(sid), ExprKind::Fail("No CASE arm is true.".into())),
-                };
-                for (g, v) in arms.iter().rev() {
-                    let c = self.bool_expr(g, env, st);
-                    let t = self.expr_into_mode(v, env, st, sid, mode);
-                    acc = Expr::new(Ty::Enc(sid), ExprKind::If(c, t, acc));
-                }
-                Some(acc)
-            }
-            (H::Let { defs, body }, _) => {
-                let let_mode = (mode == expr::SetMode::SetExt).then_some(mode);
-                let (env2, lets) = self.let_temps(defs, body, env, st, let_mode);
-                let out = self.expr_into_mode(body, &env2, st, sid, mode);
-                Some(let_in(lets.into_iter().rev(), out))
-            }
-            (H::Local(l), _) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Thunk(te, tenv)) => Some(self.expr_into_mode(&te, &tenv, st, sid, mode)),
-                _ => None,
-            },
-            // A field of a record literal (e.g. behind an operator call).
-            (H::Field { record, field }, _) => match self.peel_call(record, env) {
-                Some((r, renv)) => match &*r.kind {
-                    H::Record(fs) => {
-                        let es: Vec<&hir::Expr> = fs.iter().map(|(_, e)| e).collect();
-                        let i = fs.iter().position(|(n, _)| **n == **field).filter(|&i| self.others_infallible(&es, i, &renv));
-                        i.map(|i| es[i].clone()).map(|fe| self.expr_into(&fe, &renv, st, sid))
+                (H::Case { arms, other }, _) => {
+                    let (arms, other) = this.lower_live_case_arms(arms, other.as_ref(), env, st);
+                    if this.expr_unwind {
+                        return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
                     }
+                    let mut acc = match other {
+                        Some(o) => this.expr_into_mode(o, env, st, sid, mode),
+                        None => Expr::new(Ty::Enc(sid), ExprKind::Fail("No CASE arm is true.".into())),
+                    };
+                    for (c, v) in arms.into_iter().rev() {
+                        let t = this.expr_into_mode(v, env, st, sid, mode);
+                        acc = Expr::new(Ty::Enc(sid), ExprKind::If(c, t, acc));
+                    }
+                    Some(acc)
+                }
+                (H::Let { defs, body }, _) => {
+                    let let_mode = (mode == expr::SetMode::SetExt).then_some(mode);
+                    let (env2, lets) = this.let_temps(defs, body, env, st, let_mode);
+                    if this.expr_unwind {
+                        return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
+                    }
+                    let out = this.expr_into_mode(body, &env2, st, sid, mode);
+                    Some(let_in(lets.into_iter().rev(), out))
+                }
+                (H::Local(l), _) => match env.lookup(*l, &this.ip.prog) {
+                    Some(LBind::Thunk(te, tenv)) => Some(this.expr_into_mode(&te, &tenv, st, sid, mode)),
                     _ => None,
                 },
-                None => None,
-            },
-            // A (recursive) function definition applied.
-            (H::FnApp { func, args }, _) => self.inline_fn_def_into(func, args, env, st, Some(sid)).map(|x| self.coerce_enc(x, sid)),
-            _ => None,
-        };
-        match built {
-            Some(x) => self.regions_post(e, env, x),
-            None => {
-                let x = self.expr_with_mode(e, env, st, mode);
-                self.coerce_enc(x, sid)
+                // A field of a record literal (e.g. behind an operator call).
+                (H::Field { record, field }, _) => match this.peel_call(record, env) {
+                    Some((r, renv)) => match &*r.kind {
+                        H::Record(fs) => {
+                            let es: Vec<&hir::Expr> = fs.iter().map(|(_, e)| e).collect();
+                            let i = fs.iter().position(|(n, _)| **n == **field).filter(|&i| this.others_infallible(&es, i, &renv));
+                            i.map(|i| es[i].clone()).map(|fe| this.expr_into(&fe, &renv, st, sid))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                },
+                // A (recursive) function definition applied.
+                (H::FnApp { func, args }, _) => this.inline_fn_def_into(func, args, env, st, Some(sid)).map(|x| this.coerce_enc(x, sid)),
+                _ => None,
+            };
+            if this.expr_unwind {
+                return Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()));
             }
-        }
+            match built {
+                Some(x) => this.regions_post(e, env, x),
+                None => {
+                    let x = this.expr_with_mode(e, env, st, mode);
+                    if this.expr_unwind {
+                        Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into()))
+                    } else {
+                        this.coerce_enc(x, sid)
+                    }
+                }
+            }
+        })
     }
 
     /// `x` in the encoding of shape `sid`: constants are encoded at compile
@@ -1473,23 +1501,24 @@ impl Lowerer<'_> {
             return Some(self.coerce_enc(x, sid));
         }
         let (b, benv) = self.peel(e, env)?;
-        if let H::Apply { op, args } = &*b.kind {
-            // A 0-ary definition standing for an operator call (`IncX ==
-            // Inc("x")`): the call is built into the target too.
-            if args.is_empty() || matches!(op, OpRef::Builtin(_)) {
-                return None;
-            }
-            let def = self.ip.redirect_def(d);
-            self.inline_stack.push(def);
-            let x = self.inline_with_mode(*op, args, &benv, st, Some(sid), mode);
-            self.inline_stack.pop();
-            return x;
-        }
         let def = self.ip.redirect_def(d);
-        self.inline_stack.push(def);
-        let x = self.expr_into_mode(&b, &benv, st, sid, mode);
-        self.inline_stack.pop();
-        Some(x)
+        self.with_expr_call_guard(e, env, Some(sid), |this| {
+            if let H::Apply { op, args } = &*b.kind {
+                // A 0-ary definition standing for an operator call (`IncX ==
+                // Inc("x")`): the call is built into the target too.
+                if args.is_empty() || matches!(op, OpRef::Builtin(_)) {
+                    return None;
+                }
+                this.inline_stack.push(def);
+                let x = this.inline_with_mode(*op, args, b.span, &benv, st, Some(sid), mode);
+                this.inline_stack.pop();
+                return x;
+            }
+            this.inline_stack.push(def);
+            let x = this.expr_into_mode(&b, &benv, st, sid, mode);
+            this.inline_stack.pop();
+            Some(x)
+        })
     }
 }
 

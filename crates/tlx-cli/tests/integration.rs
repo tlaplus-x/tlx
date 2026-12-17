@@ -121,6 +121,7 @@ fn all_test_files_registered() {
         "escape",
         "exists_elision",
         "fairness_property_order",
+        "fold_lowering_budget",
         "fpset_full",
         "fresh_alloc_sym",
         "fuzztla_regressions",
