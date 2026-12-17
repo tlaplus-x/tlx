@@ -2,12 +2,13 @@
 //! for `SYMMETRY` refinement on encoded states.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
-use tlx_base::partition::Partition;
+use tlx_base::partition::{ImgBuf, Partition};
 use tlx_layout::pack::{FieldLoc, SlotLayout};
-use tlx_layout::permute::{AtomTable, FactorGroupSpec, FactorPlan};
+use tlx_layout::permute::{AtomTable, FactorGroupSpec, FactorPlan, ProductUnit};
 use tlx_layout::LayoutNode;
-use tlx_value::{ScalarsetLayout, Value};
+use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 // ---------------------------------------------------------------------------
 // Word comparison & item application
@@ -35,6 +36,9 @@ pub(super) struct WorkItem<'a> {
     pub(super) wide_bitset: bool,
     /// Unique non-zero id of the owning `FactorSymmetry` (for `Store` orbit caches).
     pub(super) group_id: u64,
+    /// Optional support-disjoint coset map `h` composed onto `Shape::Ref` /
+    /// `Shape::Dyn` leaves by `SemiFactorSymmetry` without interning into `Store`.
+    pub(super) coset: Option<&'a HashMap<SymAtom, Value>>,
 }
 
 #[inline]
@@ -49,6 +53,215 @@ pub(super) fn cmp_words_mode(mode: WordOrder, plan: &FactorPlan, node: &LayoutNo
         }
         WordOrder::Tlc => node.cmp_tlc_words(a, b).expect("orbit_cmp_safe guarantees total cmp_tlc_words"),
     }
+}
+
+#[inline]
+fn bit_range_mask(lo: u32, hi: u32) -> u64 {
+    if lo >= hi || lo >= 64 {
+        return 0;
+    }
+    let hi_clamped = hi.min(64);
+    let width = hi_clamped - lo;
+    let base = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    base << lo
+}
+
+/// Strictly permutation-invariant raw-word prefix comparison for `WordOrder::Orbit`.
+///
+/// Compares the deterministic prefix of invariant words (`FactorPlan::Copy`,
+/// `FactorPlan::Atom` monotone invariant classes, `FactorPlan::Union` arm tags,
+/// leading invariant units of `FactorPlan::Product` including MSB-first packed
+/// bitfields, and container length words) up to the first moved equivalence
+/// class along the shared union-tag path. Because the stop boundary depends only
+/// on `plan`, invariant union tags, and `AtomTable::inv_class_moved[cls]`,
+/// `cmp_invariant_prefix(plan, a, b).unwrap_or(Ordering::Equal)` is a total
+/// preorder invariant under every `p in prod_g Sym(K_g)`, and
+/// `Some(Less | Greater)` guarantees `p(a) < p(b)` (resp. `>`) in raw word order
+/// for every `p in prod_g Sym(K_g)`.
+pub(super) fn cmp_invariant_prefix(plan: &FactorPlan, a: &[u64], b: &[u64]) -> Option<Ordering> {
+    match plan {
+        FactorPlan::Copy(w) => Some(a[..*w].cmp(&b[..*w])),
+        FactorPlan::Atom(table) => {
+            let ca = table.inv_class[a[0] as usize];
+            let cb = table.inv_class[b[0] as usize];
+            if ca != cb {
+                Some(ca.cmp(&cb))
+            } else if table.inv_class_moved[ca as usize] {
+                None
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        FactorPlan::Union { arms, .. } => {
+            let ord = a[0].cmp(&b[0]);
+            if ord != Ordering::Equal {
+                return Some(ord);
+            }
+            let arm = &arms[a[0] as usize];
+            if let FactorPlan::Copy(0) = arm {
+                return Some(Ordering::Equal);
+            }
+            let aw = arm.words();
+            cmp_invariant_prefix(arm, &a[1..1 + aw], &b[1..1 + aw])
+        }
+        FactorPlan::Product { fields, units, .. } => {
+            for unit in units.iter() {
+                match unit {
+                    ProductUnit::Copy { offset, len } => {
+                        let ord = a[*offset..*offset + *len].cmp(&b[*offset..*offset + *len]);
+                        if ord != Ordering::Equal {
+                            return Some(ord);
+                        }
+                    }
+                    ProductUnit::Word { field_idx, offset } => {
+                        let fplan = &fields[*field_idx].1;
+                        let fw = fplan.words();
+                        match cmp_invariant_prefix(fplan, &a[*offset..*offset + fw], &b[*offset..*offset + fw]) {
+                            Some(Ordering::Equal) => {}
+                            other => return other,
+                        }
+                    }
+                    ProductUnit::PackedAtoms { word, fixed_mask, atoms } => {
+                        let (wa, wb) = (a[*word], b[*word]);
+                        let mut prev_lo = 64u32;
+                        for (pos, table) in atoms.iter() {
+                            let hi = u32::from(pos.shift) + u32::from(pos.bits);
+                            let upper = *fixed_mask & bit_range_mask(hi, prev_lo);
+                            if upper != 0 {
+                                let ord = (wa & upper).cmp(&(wb & upper));
+                                if ord != Ordering::Equal {
+                                    return Some(ord);
+                                }
+                            }
+                            let mask = pos.mask();
+                            let va = (wa >> pos.shift) & mask;
+                            let vb = (wb >> pos.shift) & mask;
+                            if let Some((lo, len, _)) = table.direct_range {
+                                let ma = va.wrapping_sub(lo) < len as u64;
+                                let mb = vb.wrapping_sub(lo) < len as u64;
+                                if ma && mb {
+                                    return None;
+                                }
+                                let ca = if ma { lo } else { va };
+                                let cb = if mb { lo } else { vb };
+                                if ca != cb {
+                                    return Some(ca.cmp(&cb));
+                                }
+                            } else {
+                                let ca = table.inv_class[va as usize];
+                                let cb = table.inv_class[vb as usize];
+                                if ca != cb {
+                                    return Some(ca.cmp(&cb));
+                                }
+                                if table.inv_class_moved[ca as usize] {
+                                    return None;
+                                }
+                            }
+                            prev_lo = u32::from(pos.shift);
+                        }
+                        let lower = *fixed_mask & bit_range_mask(0, prev_lo);
+                        if lower != 0 {
+                            let ord = (wa & lower).cmp(&(wb & lower));
+                            if ord != Ordering::Equal {
+                                return Some(ord);
+                            }
+                        }
+                    }
+                    ProductUnit::Packed { word, fixed_mask, fields: packed } => {
+                        let (wa, wb) = (a[*word], b[*word]);
+                        let mut prev_lo = 64u32;
+                        for &(pos, field_idx) in packed.iter() {
+                            let hi = u32::from(pos.shift) + u32::from(pos.bits);
+                            let upper = *fixed_mask & bit_range_mask(hi, prev_lo);
+                            if upper != 0 {
+                                let ord = (wa & upper).cmp(&(wb & upper));
+                                if ord != Ordering::Equal {
+                                    return Some(ord);
+                                }
+                            }
+                            let mask = pos.mask();
+                            let va = (wa >> pos.shift) & mask;
+                            let vb = (wb >> pos.shift) & mask;
+                            match &fields[field_idx].1 {
+                                FactorPlan::Atom(table) => {
+                                    let ca = table.inv_class[va as usize];
+                                    let cb = table.inv_class[vb as usize];
+                                    if ca != cb {
+                                        return Some(ca.cmp(&cb));
+                                    }
+                                    if table.inv_class_moved[ca as usize] {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                            prev_lo = u32::from(pos.shift);
+                        }
+                        let lower = *fixed_mask & bit_range_mask(0, prev_lo);
+                        if lower != 0 {
+                            let ord = (wa & lower).cmp(&(wb & lower));
+                            if ord != Ordering::Equal {
+                                return Some(ord);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Ordering::Equal)
+        }
+        FactorPlan::Seq { words, .. }
+        | FactorPlan::SeqBits { words, .. }
+        | FactorPlan::Sorted { words, .. }
+        | FactorPlan::SortedMap { words, .. } => {
+            let ord = a[0].cmp(&b[0]);
+            if ord != Ordering::Equal {
+                Some(ord)
+            } else if a[0] == 0 {
+                Some(a[..*words].cmp(&b[..*words]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Select the `cmp_invariant_prefix`-minimal equivalence class among non-empty
+/// `block_keys` using `payload_canon` (`rw` words per key), writing survivors
+/// into `out` (stack-inline for `<= INLINE_KEYS`, spilling to heap only for
+/// wider groups) and returning the winning slice (`out[0]` is a representative).
+#[inline]
+pub(super) fn min_invariant_prefix_keys<'a>(
+    range: &FactorPlan,
+    rw: usize,
+    payload_canon: &[u64],
+    block_keys: &[u16],
+    out: &'a mut ImgBuf,
+) -> &'a [u16] {
+    debug_assert!(!block_keys.is_empty());
+    out.resize(block_keys.len());
+    let buf = out.as_mut_slice();
+    let mut min_k = block_keys[0];
+    buf[0] = min_k;
+    let mut min_len = 1usize;
+    for &k in &block_keys[1..] {
+        let (o1, o2) = (k as usize * rw, min_k as usize * rw);
+        let (s1, s2) = (&payload_canon[o1..o1 + rw], &payload_canon[o2..o2 + rw]);
+        let ord = if s1 == s2 { Ordering::Equal } else { cmp_invariant_prefix(range, s1, s2).unwrap_or(Ordering::Equal) };
+        match ord {
+            Ordering::Less => {
+                min_k = k;
+                buf[0] = k;
+                min_len = 1;
+            }
+            Ordering::Equal => {
+                buf[min_len] = k;
+                min_len += 1;
+            }
+            Ordering::Greater => {}
+        }
+    }
+    &out.as_slice()[..min_len]
 }
 
 fn cmp_orbit_wide(plan: &FactorPlan, a: &[u64], b: &[u64]) -> Ordering {
@@ -181,7 +394,7 @@ pub(super) fn apply_item(mode: WordOrder, fg: &FactorGroupSpec, img: &[u16], ite
     match mode {
         WordOrder::Orbit => {
             // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { item.plan.apply_orbit_unchecked(fg, img, item.raw, dst) };
+            unsafe { item.plan.apply_orbit_with_coset_unchecked(fg, img, item.coset, item.raw, dst) };
             if item.node.has_dynamic_witness() {
                 item.node.canonicalize_orbit_words(dst);
             }
@@ -306,21 +519,36 @@ fn for_each_moved_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &[u64], f:
                 }
             }
         }
-        FactorPlan::Product { fields, .. } => {
-            for (loc, fp) in fields.iter() {
-                if fp.is_identity() {
-                    continue;
-                }
-                match *loc {
-                    FieldLoc::Words(o) => for_each_moved_words(fg, fp, &raw[o..o + fp.words()], f),
-                    FieldLoc::Bits(pos) => {
-                        if let FactorPlan::Atom(t) = fp {
-                            if let Some((g, k)) = t.code_to_key[pos.extract(raw) as usize] {
+        FactorPlan::Product { fields, units, .. } => {
+            for unit in units.iter() {
+                match unit {
+                    ProductUnit::Copy { .. } => {}
+                    ProductUnit::Word { field_idx, offset } => {
+                        let fp = &fields[*field_idx].1;
+                        for_each_moved_words(fg, fp, &raw[*offset..*offset + fp.words()], f);
+                    }
+                    ProductUnit::PackedAtoms { word, atoms, .. } => {
+                        let sw = raw[*word];
+                        for (pos, table) in atoms.iter() {
+                            let code = (sw >> pos.shift) & pos.mask();
+                            if let Some((g, k)) = table.lookup_code(code) {
                                 f(g as usize, k as usize);
                             }
-                        } else {
-                            let w = [pos.extract(raw)];
-                            for_each_moved_words(fg, fp, &w, f);
+                        }
+                    }
+                    ProductUnit::Packed { word, fields: packed, .. } => {
+                        let sw = raw[*word];
+                        for &(pos, field_idx) in packed.iter() {
+                            let fp = &fields[field_idx].1;
+                            let code = (sw >> pos.shift) & pos.mask();
+                            if let FactorPlan::Atom(t) = fp {
+                                if let Some((g, k)) = t.lookup_code(code) {
+                                    f(g as usize, k as usize);
+                                }
+                            } else {
+                                let w = [code];
+                                for_each_moved_words(fg, fp, &w, f);
+                            }
                         }
                     }
                 }
@@ -462,6 +690,68 @@ pub(super) fn has_unpinned_words(fg: &FactorGroupSpec, plan: &FactorPlan, raw: &
                     .factor_masks_1w
                     .iter()
                     .any(|&(g, mask)| bitset_atom_factor_has_unpinned_1w(fg, table, word, part, g as usize, mask));
+        }
+        FactorPlan::Union { arms, .. } => {
+            let arm = &arms[raw[0] as usize];
+            return !arm.is_identity() && has_unpinned_words(fg, arm, &raw[1..1 + arm.words()], part);
+        }
+        FactorPlan::Product { fields, units, .. } => {
+            for unit in units.iter() {
+                match unit {
+                    ProductUnit::Copy { .. } => {}
+                    ProductUnit::Word { field_idx, offset } => {
+                        let fp = &fields[*field_idx].1;
+                        if has_unpinned_words(fg, fp, &raw[*offset..*offset + fp.words()], part) {
+                            return true;
+                        }
+                    }
+                    ProductUnit::PackedAtoms { word, atoms, .. } => {
+                        let sw = raw[*word];
+                        for (pos, table) in atoms.iter() {
+                            let code = (sw >> pos.shift) & pos.mask();
+                            if let Some((g, k)) = table.lookup_code(code) {
+                                if !part.is_pinned(fg, g as usize, k as usize) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    ProductUnit::Packed { word, fields: packed, .. } => {
+                        let sw = raw[*word];
+                        for &(pos, field_idx) in packed.iter() {
+                            let fp = &fields[field_idx].1;
+                            let code = (sw >> pos.shift) & pos.mask();
+                            if let FactorPlan::Atom(t) = fp {
+                                if let Some((g, k)) = t.lookup_code(code) {
+                                    if !part.is_pinned(fg, g as usize, k as usize) {
+                                        return true;
+                                    }
+                                }
+                            } else if has_unpinned_words(fg, fp, &[code], part) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        FactorPlan::Sorted { elem, elem_words, .. } | FactorPlan::Seq { elem, elem_words, .. } => {
+            let len = raw[0] as usize;
+            if len == 0 || elem.is_identity() {
+                return false;
+            }
+            let ew = *elem_words;
+            for i in 0..len {
+                let o = 1 + i * ew;
+                if has_unpinned_words(fg, elem, &raw[o..o + ew], part) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        FactorPlan::SeqBits { .. } | FactorPlan::SortedMap { .. } if raw[0] == 0 => {
+            return false;
         }
         _ => {}
     }

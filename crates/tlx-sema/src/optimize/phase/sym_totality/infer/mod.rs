@@ -440,7 +440,7 @@ impl<'a> TotalityChecker<'a> {
             CfgValue::Int(n) => i32::try_from(*n).map_or(Shape::Top, |k| Shape::Int(Some((k, k)))),
             CfgValue::Str(s) => self.str_atom_shape(s),
             CfgValue::ModelValue(m) => self.model_atom_shape(m),
-            CfgValue::Tuple(es) => Shape::Tuple(es.iter().map(|x| self.cfg_value_shape(x)).collect()),
+            CfgValue::Tuple(es) => Shape::tuple(es.iter().map(|x| self.cfg_value_shape(x)).collect()),
             CfgValue::Set(es) => {
                 if let Some(gi) = self.exact_int_group_cfg_set(es) {
                     return Shape::Set {
@@ -650,19 +650,19 @@ impl<'a> TotalityChecker<'a> {
         let mv_type = MvType::of_name(m);
         for (gi, g) in self.groups.iter().enumerate() {
             if g.kind == SymGroupKind::Model && g.key_set.contains(m) {
-                return Shape::Model { groups: 1u16 << gi, mv_type, unmoved: Some(BTreeSet::new()) };
+                return Shape::Model { groups: 1u16 << gi, mv_type, unmoved: Some(Shape::empty_str_set()) };
             }
         }
-        Shape::Model { groups: 0, mv_type, unmoved: Some(BTreeSet::from([Arc::from(m)])) }
+        Shape::Model { groups: 0, mv_type, unmoved: Some(Arc::new(BTreeSet::from([Arc::from(m)]))) }
     }
 
     pub(super) fn str_atom_shape(&self, s: &str) -> Shape {
         for (gi, g) in self.groups.iter().enumerate() {
             if g.kind == SymGroupKind::Str && g.key_set.contains(s) {
-                return Shape::Str { groups: 1u16 << gi, unmoved: Some(BTreeSet::new()) };
+                return Shape::Str { groups: 1u16 << gi, unmoved: Some(Shape::empty_str_set()) };
             }
         }
-        Shape::Str { groups: 0, unmoved: Some(BTreeSet::from([Arc::from(s)])) }
+        Shape::Str { groups: 0, unmoved: Some(Arc::new(BTreeSet::from([Arc::from(s)]))) }
     }
     /// True if `lhs` could resolve to an assignment target via `Enumerator::target`
     /// (`Let`, `Apply` other than pure normalized recursive value operators in

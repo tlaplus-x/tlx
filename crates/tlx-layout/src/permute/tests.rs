@@ -675,3 +675,85 @@ fn non_injective_map_rejected_for_fcn_and_dense_map() {
     assert!(PermPlan::compile(&s_map, &collapse).is_none(), "non-injective domain map must not compile dense Shape::Map");
     assert!(PermPlan::compile(&s_atom, &collapse).is_some(), "atom collapse still compiles for explicit fallback");
 }
+
+#[test]
+fn packed_atoms_nested_record_split_fixed_slots_and_direct_range() {
+    use tlx_value::{Sym, SymAtom};
+
+    // Atom universe with fixed atoms both below and above a contiguous moved
+    // factor `{h1, h2, h3}` so `AtomTable::direct_range` triggers alongside
+    // fixed atoms, plus a disjoint non-contiguous factor `{n1, n2}` for `PermPlan`.
+    let mut u = vec![mv("a_fix"), mv("h1"), mv("h2"), mv("h3"), mv("n1"), mv("n2"), mv("z_fix")];
+    u.sort();
+    let s_atom = Shape::Atom(u.clone().into());
+
+    // Inner packed record (fits in < 16 bits) nested inside an outer packed
+    // record so `FlatOp::PackedAtoms` exercises `flatten_into_bitpos` as well.
+    let (ka, kb, kc, kd) = (Sym::new("pa_a"), Sym::new("pa_b"), Sym::new("pa_c"), Sym::new("pa_d"));
+    let mut inner_fs = vec![(ka, s_atom.clone()), (kb, Shape::Int { lo: 0, hi: 3 })];
+    inner_fs.sort_by_key(|f| f.0);
+    let inner_rec = Shape::Record(inner_fs.into());
+    let mut outer_fs = vec![(kc, inner_rec), (kd, s_atom.clone())];
+    outer_fs.sort_by_key(|f| f.0);
+    let outer_rec = Shape::Record(outer_fs.into());
+
+    // Union with an empty `Copy(0)` arm and the packed record arm, inside a
+    // fixed-domain 2-node function `Fcn({n1, n2} -> Union)`.
+    let s_union = Shape::Union(vec![Shape::Never, outer_rec].into());
+    let mut node_dom = vec![mv("n1"), mv("n2")];
+    node_dom.sort();
+    let s_fcn =
+        Shape::Fcn { dom: node_dom.clone().into(), range: Box::new(s_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+
+    let n1 = mv("n1");
+    let n2 = mv("n2");
+    let swap_n: AtomPerm = Arc::new({
+        let (n1, n2) = (n1.clone(), n2.clone());
+        move |v| {
+            if v == &n1 {
+                n2.clone()
+            } else if v == &n2 {
+                n1.clone()
+            } else {
+                v.clone()
+            }
+        }
+    });
+    let plan = PermPlan::compile(&s_fcn, &swap_n).expect("compile PermPlan");
+    let rw = crate::layout::words(&Shape::Union(vec![Shape::Never, Shape::Atom(u.clone().into())].into()));
+    let lay = crate::Layout::new(vec![s_fcn.clone()]);
+    let slot_rw = lay.words / 2;
+    assert_eq!(slot_rw, rw);
+    let splits = plan.split_fixed_slots(2, slot_rw).expect("split_fixed_slots on 2-slot Fcn");
+    assert_eq!(splits.len(), 2);
+    assert_eq!(splits[0].0, slot_rw);
+    assert_eq!(splits[1].0, 0);
+
+    let mk_rec = |a: &str, b: i64, d: &str| Value::record(vec![(kc, Value::record(vec![(ka, mv(a)), (kb, Value::Int(b))])), (kd, mv(d))]);
+    let val = Value::fcn_rcd_from_pairs(vec![(n1.clone(), mk_rec("n1", 2, "h2")), (n2.clone(), mk_rec("a_fix", 1, "n2"))]).unwrap();
+    let mut src = vec![0u64; lay.words];
+    lay.encode_state(std::slice::from_ref(&val), &mut src).unwrap();
+
+    // Verify whole-plan `PermPlan::apply` matches split-slot application and value-level permute.
+    let mut dst_whole = vec![0u64; lay.words];
+    plan.apply(&src, &mut dst_whole);
+    let mut dst_split = vec![0u64; lay.words];
+    for (t, (src_off, sp)) in splits.iter().enumerate() {
+        sp.apply(&src[*src_off..*src_off + slot_rw], &mut dst_split[t * slot_rw..(t + 1) * slot_rw]);
+    }
+    assert_eq!(dst_split, dst_whole);
+    let want_n = tlx_value::ops::permute(&val, &|a| Some(swap_n(&a.to_value()))).unwrap();
+    assert_eq!(lay.decode_state(&dst_whole), vec![want_n]);
+
+    // Verify `FactorPlan` (`AtomTable::direct_range` + `ProductUnit::PackedAtoms`)
+    // matches value-level permutation on every permutation of `{h1, h2, h3}`.
+    let h_keys: Vec<SymAtom> = ["h1", "h2", "h3"].into_iter().map(|s| SymAtom::from_value(&mv(s)).unwrap()).collect();
+    let fg = FactorGroupSpec::new(&[&h_keys]);
+    let fplan = FactorPlan::compile(&s_fcn, &fg).expect("compile FactorPlan");
+    for img in [[0u16, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut fdst = vec![0u64; lay.words];
+        fplan.apply(&fg, &img, &src, &mut fdst);
+        let want_f = tlx_value::ops::permute(&val, &|a| fg.map_atom(a, &img).cloned()).unwrap();
+        assert_eq!(lay.decode_state(&fdst), vec![want_f]);
+    }
+}

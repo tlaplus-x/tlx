@@ -224,7 +224,7 @@ impl<'a> TotalityChecker<'a> {
                     parts.push(e);
                     card = card.and_then(|a| a.checked_mul(c)).filter(|&v| v <= MAX_I32_U32);
                 }
-                let elem = Shape::Tuple(parts);
+                let elem = Shape::tuple(parts);
                 let card = card.or_else(|| shape_universe_size(&elem, self.groups)).filter(|&v| v <= MAX_I32_U32)?;
                 Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(card) })
             }
@@ -285,7 +285,7 @@ impl<'a> TotalityChecker<'a> {
                 let ex = self.check_expr(x, allow_prime, in_prime, env, steps)?;
                 match self.check_expr(s, allow_prime, in_prime, env, steps)? {
                     Shape::Tuple(mut ts) => {
-                        ts.push(ex);
+                        std::sync::Arc::make_mut(&mut ts).push(ex);
                         Some(Shape::Tuple(ts))
                     }
                     Shape::Seq { elem, min_len, max_len: Some(hi) } if hi < MAX_I32_U32 => {
@@ -310,7 +310,7 @@ impl<'a> TotalityChecker<'a> {
                 let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
                 match (sa, sb) {
                     (Shape::Tuple(mut ta), Shape::Tuple(tb)) => {
-                        ta.extend(tb);
+                        std::sync::Arc::make_mut(&mut ta).extend(tb.iter().cloned());
                         Some(Shape::Tuple(ta))
                     }
                     (a, b) => {
@@ -335,7 +335,7 @@ impl<'a> TotalityChecker<'a> {
                 _ => None,
             },
             (B::Tail, [s]) => match self.check_expr(s, allow_prime, in_prime, env, steps)? {
-                Shape::Tuple(ts) if !ts.is_empty() => Some(Shape::Tuple(ts[1..].to_vec())),
+                Shape::Tuple(ts) if !ts.is_empty() => Some(Shape::tuple(ts[1..].to_vec())),
                 Shape::Tuple(_) if env.partial_key_free => Some(Shape::Bottom),
                 Shape::Seq { elem, min_len, max_len } if min_len >= 1 || env.partial_key_free => {
                     Some(Shape::Seq { elem, min_len: min_len.saturating_sub(1), max_len: max_len.map(|m| m.saturating_sub(1)) })
@@ -366,7 +366,7 @@ impl<'a> TotalityChecker<'a> {
                 let vs = self.check_expr(v, allow_prime, in_prime, env, steps)?;
                 if let ExprKind::Str(s) = &*k.kind {
                     if !self.all_keys.contains_str(s) {
-                        return Some(Shape::Record(std::collections::BTreeMap::from([(s.clone(), vs)])));
+                        return Some(Shape::record(std::collections::BTreeMap::from([(s.clone(), vs)])));
                     }
                 }
                 let exact_dom = match &*k.kind {
@@ -384,11 +384,11 @@ impl<'a> TotalityChecker<'a> {
                 let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
                 if let (Shape::Record(ma), Shape::Record(mb)) = (&sa, &sb) {
                     if ma.len() + mb.len() <= 64 {
-                        let mut merged = mb.clone();
-                        for (k, v) in ma {
+                        let mut merged = (**mb).clone();
+                        for (k, v) in ma.iter() {
                             merged.insert(k.clone(), v.clone());
                         }
-                        return Some(Shape::Record(merged));
+                        return Some(Shape::record(merged));
                     }
                 }
                 let (da, ra, ca) = fn_dom_range(&sa)?;

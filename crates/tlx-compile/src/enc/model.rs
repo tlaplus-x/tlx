@@ -539,7 +539,9 @@ impl EncModel {
                 Fingerprint::Symmetry { engine, check_tlc_errors: false, .. }
                     if sem.is_none() && (base.constraint_exprs().is_empty() || !base.needs_representative_order()) =>
                 {
-                    engine.small_table().is_some() || matches!(engine, symmetry::SymmetryEngine::Factorized(_))
+                    engine.small_table().is_some()
+                        || matches!(engine, symmetry::SymmetryEngine::Factorized(_))
+                        || matches!(engine, symmetry::SymmetryEngine::SemiFactorized(semi) if semi.can_dedup())
                 }
                 Fingerprint::View(View::Projected(p))
                     if !has_store
@@ -549,7 +551,7 @@ impl EncModel {
                 {
                     match &p.orbit {
                         None => true,
-                        Some(orb) => orb.engine.small_table().is_some() || matches!(orb.engine, symmetry::SymmetryEngine::Factorized(_)),
+                        Some(orb) => orb.can_dedup(),
                     }
                 }
                 _ => false,
@@ -710,10 +712,13 @@ impl EncModel {
                 }
             }
             exec::DedupMode::FactorSym(_) => "factor_sym_fp_fn",
+            exec::DedupMode::SemiFactorSym(_) => "semi_factor_sym_fp_fn",
             exec::DedupMode::ProjectedView(_) => "projected_view_fp_fn",
             exec::DedupMode::ProjectedOrbit(orb) => {
                 if orb.engine.small_table().is_some() {
                     "projected_small_orbit_fp_fn"
+                } else if matches!(orb.engine, symmetry::SymmetryEngine::SemiFactorized(_)) {
+                    "projected_semi_factor_sym_fp_fn"
                 } else {
                     "projected_factor_sym_fp_fn"
                 }

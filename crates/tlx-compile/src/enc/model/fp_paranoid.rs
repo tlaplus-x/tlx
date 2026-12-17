@@ -8,7 +8,10 @@ use tlx_native::fp_words;
 use tlx_runtime::{Model, ModelError};
 use tlx_value::{ScalarsetLayout, Value};
 
-use super::symmetry::{apply_factor_img, apply_var_perm_in, orbit_fp_factorized, FactorSymmetry, SymmetryEngine, SymmetryPlans};
+use super::symmetry::{
+    apply_coset_words, apply_factor_img, apply_var_perm_in, orbit_fp_factorized, orbit_fp_semi_factorized, FactorSymmetry,
+    SemiFactorSymmetry, SymmetryEngine, SymmetryPlans,
+};
 use super::view::{CompiledView, ProjectedOrbit, ProjectedView, ViewEncoded};
 use super::{EState, EncModel, SemFp};
 use crate::paranoid::{mismatch, state_list};
@@ -175,7 +178,9 @@ impl EncModel {
             slot_vars: None,
             label: "SYMMETRY (factorized)",
         };
-        self.check_factor_generators_in(&target, fsym, &vals, words, check_orbit);
+        self.check_factor_generators_in(&target, fsym, &vals, words, check_orbit, |buf| {
+            orbit_fp_factorized(fsym, target.layout, buf, target.sem)
+        });
     }
 
     fn check_factor_generators_in(
@@ -185,7 +190,8 @@ impl EncModel {
         full_vals: &[Value],
         words: &[u64],
         check_orbit: Option<u64>,
-    ) {
+        orbit_fp: impl Fn(&[u64]) -> u64,
+    ) -> bool {
         let has_store = target.has_store();
         let mut gen_img = fsym.fg.identity_img();
         let mut buf = Vec::with_capacity(words.len());
@@ -196,7 +202,7 @@ impl EncModel {
                 gen_img[off + k + 1] = k as u16;
                 apply_factor_img(fsym, target.layout, &gen_img, words, &mut buf);
                 if has_store && tlx_layout::store::peek_full_hit() {
-                    return;
+                    return false;
                 }
                 // SAFETY: valid words for `target.layout`, with published Dyn handles.
                 let got = unsafe { target.layout.decode_state_unchecked(&buf) };
@@ -211,7 +217,7 @@ impl EncModel {
                     ));
                 }
                 if let Some(expected_fp) = check_orbit {
-                    let gen_fp = orbit_fp_factorized(fsym, target.layout, &buf, target.sem);
+                    let gen_fp = orbit_fp(&buf);
                     if gen_fp != expected_fp {
                         mismatch(format_args!(
                             "{}: orbit_fp not invariant under generator swap ({}, {}) on\n{}\noriginal fp: {expected_fp:#018x}\nswapped fp:  {gen_fp:#018x}",
@@ -224,6 +230,67 @@ impl EncModel {
                 }
                 gen_img[off + k] = k as u16;
                 gen_img[off + k + 1] = (k + 1) as u16;
+            }
+        }
+        true
+    }
+
+    /// Paranoid: verify every adjacent transposition of `semi.factor` AND every
+    /// non-identity coset in `semi.cosets` decodes identically to value-level
+    /// `permute_var_value` and preserves `orbit_fp_semi_factorized`.
+    pub(super) fn check_semi_factor_generators(&self, semi: &SemiFactorSymmetry, words: &[u64], check_orbit: Option<u64>) {
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let vals = unsafe { self.layout.decode_state_unchecked(words) };
+        let target = OrbitCheckTarget {
+            layout: &self.layout,
+            sem: self.sem.as_ref(),
+            var_layouts: self.base.scalarset_layouts(),
+            slot_vars: None,
+            label: "SYMMETRY (semi-factorized)",
+        };
+        self.check_semi_factor_generators_in(&target, semi, &vals, words, check_orbit);
+    }
+
+    fn check_semi_factor_generators_in(
+        &self,
+        target: &OrbitCheckTarget<'_>,
+        semi: &SemiFactorSymmetry,
+        full_vals: &[Value],
+        words: &[u64],
+        check_orbit: Option<u64>,
+    ) {
+        if !self.check_factor_generators_in(target, &semi.factor, full_vals, words, check_orbit, |buf| {
+            orbit_fp_semi_factorized(semi, target.layout, buf, target.sem)
+        }) {
+            return;
+        }
+        let has_store = target.has_store();
+        let mut buf = vec![0u64; words.len()];
+        for (plans, m) in semi.cosets.iter().zip(semi.raw_cosets.iter()) {
+            apply_coset_words(target.layout, plans, false, words, &mut buf);
+            if has_store && tlx_layout::store::peek_full_hit() {
+                return;
+            }
+            // SAFETY: valid words for `target.layout`, with published Dyn handles.
+            let got = unsafe { target.layout.decode_state_unchecked(&buf) };
+            let want = target.permute_slots(self, full_vals, &|s| m.get(&s).cloned());
+            if got != want {
+                mismatch(format_args!(
+                    "{}: coset permutation ({m:?}) on\n{}\ndecodes to {got:?}\ninstead of {want:?}",
+                    target.label,
+                    state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
+                ));
+            }
+            if let Some(expected_fp) = check_orbit {
+                let coset_fp = orbit_fp_semi_factorized(semi, target.layout, &buf, target.sem);
+                if coset_fp != expected_fp {
+                    mismatch(format_args!(
+                        "{}: orbit_fp not invariant under coset ({m:?}) on\n{}\noriginal fp: {expected_fp:#018x}\ncoset fp:    {coset_fp:#018x}",
+                        target.label,
+                        state_list(&self.base, std::slice::from_ref(&full_vals.to_vec()))
+                    ));
+                }
             }
         }
     }
@@ -419,11 +486,17 @@ impl EncModel {
             slot_vars: Some(&p.vars),
             label: match &orb.engine {
                 SymmetryEngine::Factorized(_) => "projected orbit (factorized)",
+                SymmetryEngine::SemiFactorized(_) => "projected orbit (semi-factorized)",
                 SymmetryEngine::Explicit(_) => "projected orbit (explicit)",
             },
         };
         match &orb.engine {
-            SymmetryEngine::Factorized(fsym) => self.check_factor_generators_in(&target, fsym, &vals, &proj, Some(expected_fp)),
+            SymmetryEngine::Factorized(fsym) => {
+                self.check_factor_generators_in(&target, fsym, &vals, &proj, Some(expected_fp), |buf| {
+                    orbit_fp_factorized(fsym, target.layout, buf, target.sem)
+                });
+            }
+            SymmetryEngine::SemiFactorized(semi) => self.check_semi_factor_generators_in(&target, semi, &vals, &proj, Some(expected_fp)),
             SymmetryEngine::Explicit(plans) => {
                 self.check_permutations_in(&target, &plans.group, &vals, &proj, Some((plans, &orb.order, expected_fp)))?;
             }

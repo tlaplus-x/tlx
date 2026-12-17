@@ -258,10 +258,11 @@ that application:
    `CHOOSE`, projected uniform/constant-value `CHOOSE`, and commutative-associative recursive
    `CHOOSE` integer set-sum folds). Constant-stabilizing subgroups of the colored constant
    hypergraph — coupled multi-sort mappings and cyclic/dihedral ring automorphisms up to order 720
-   over at most 24 moved atoms — are covered by `SubgroupSymCertificate`. Under `-optimize`,
-   `FreshAllocSymCertificate` additionally certifies orbit-simulation symmetry for injective-memo
-   fresh-slot `CHOOSE` allocators (optionally coupled with `Aut(C)` subgroups) and inductively
-   reconstructible omitting tuple `VIEW`s. A declared `.cfg`
+   over at most 24 moved atoms — are covered by `SubgroupSymCertificate`. `FreshAllocSymCertificate`
+   additionally certifies orbit-simulation symmetry for injective-memo fresh-slot `CHOOSE` allocators
+   (optionally coupled with `Aut(C)` subgroups) and inductively reconstructible omitting tuple
+   `VIEW`s (enabled in default mode for factorized, semi-factorized `|H| <= 16`, and small
+   `|G| <= 16` groups, and unconditionally under `-optimize`). A declared `.cfg`
    `SYMMETRY` that already factors into such groups may be
    enlarged by the same analysis in the default mode, provided one connected certificate
    covers the whole combined product; `-tlc` and `-noautosymmetry` use the declaration verbatim

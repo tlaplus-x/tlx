@@ -2,15 +2,21 @@
 //! atoms) and the factorized refinement loop for `SYMMETRY` on encoded states.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use tlx_base::partition::{fill_identity_img, pack_identity_img_u64, unpack_img_u64, ImgBuf, Partition, INLINE_KEYS};
 use tlx_layout::pack::SlotLayout;
 use tlx_layout::permute::{AtomTable, DomMap, FactorGroupSpec, FactorPlan};
 use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, FactorAtomMap, StoreRef};
 use tlx_layout::{Layout, LayoutNode};
+use tlx_value::{SymAtom, Value};
 
-use super::order::{apply_item, cmp_words_mode, collect_unpinned_words, has_unpinned_in_ring_words, map_scalar_part, WordOrder, WorkItem};
-use super::refine::{filter_complete_imgs_in_place, minimize_across_candidates, refine_item};
+use super::candidates::{filter_complete_imgs_in_place, minimize_across_candidates};
+use super::order::{
+    apply_item, cmp_invariant_prefix, cmp_words_mode, collect_unpinned_words, has_unpinned_in_ring_words, map_scalar_part,
+    min_invariant_prefix_keys, WordOrder, WorkItem,
+};
+use super::refine::refine_item;
 use super::scratch::{CandStorage, FactorScratch, PendingItem, RefineResult};
 use super::FactorSymmetry;
 use crate::enc::model::SemFp;
@@ -502,6 +508,7 @@ fn branch_keyed(
             allow_compact: bool,
             mode: WordOrder,
             group_id: u64,
+            coset: Option<&'a HashMap<SymAtom, Value>>,
         }
         struct WordsBest {
             /// `0` until the first leaf is recorded; incremented on each strict improvement.
@@ -545,13 +552,56 @@ fn branch_keyed(
             scratch: &mut FactorScratch,
         ) {
             let o = k * ctx.rw;
+            let raw_slot = &ctx.payload_raw[o..o + ctx.rw];
+            if let FactorPlan::Union { arms, .. } = ctx.range {
+                let tag = raw_slot[0];
+                if let FactorPlan::Copy(0) = arms[tag as usize] {
+                    let mut min_inline = [0u64; 16];
+                    let mut min_heap = if ctx.rw > 16 { scratch.take_words(ctx.rw) } else { Vec::new() };
+                    let min_w: &mut [u64] = if ctx.rw <= 16 { &mut min_inline[..ctx.rw] } else { &mut min_heap };
+                    min_w[0] = tag;
+                    min_w[1..].fill(0);
+                    let total_w = ctx.dom_slots.len() * ctx.rw;
+                    let mut next_beat = beat_epoch;
+                    let mut pruned = false;
+                    if best.epoch != 0 && beat_epoch != Some(best.epoch) {
+                        let bw = best.slot_words(total_w);
+                        for r in 0..run_len {
+                            let bo = (slot_idx + r) * ctx.rw;
+                            match cmp_words_mode(ctx.mode, ctx.range, ctx.range_node, ctx.range_wide, min_w, &bw[bo..bo + ctx.rw]) {
+                                Ordering::Greater => {
+                                    pruned = true;
+                                    break;
+                                }
+                                Ordering::Less => {
+                                    next_beat = Some(best.epoch);
+                                    break;
+                                }
+                                Ordering::Equal => {}
+                            }
+                        }
+                    }
+                    if !pruned {
+                        for r in 0..run_len {
+                            let dst_o = (slot_idx + r) * ctx.rw;
+                            cur_words[dst_o..dst_o + ctx.rw].copy_from_slice(min_w);
+                        }
+                        scratch.recycle_words(min_heap);
+                        dfs_words(ctx, part, slot_idx + run_len, next_beat, cur_words, best, scratch);
+                    } else {
+                        scratch.recycle_words(min_heap);
+                    }
+                    return;
+                }
+            }
             let item = WorkItem {
                 plan: ctx.range,
                 node: ctx.range_node,
-                raw: &ctx.payload_raw[o..o + ctx.rw],
+                raw: raw_slot,
                 canon: &ctx.payload_canon[o..o + ctx.rw],
                 wide_bitset: ctx.range_wide,
                 group_id: ctx.group_id,
+                coset: ctx.coset,
             };
             let res = refine_item(ctx.fg, part, item, ctx.mode, scratch);
             let mut img = ImgBuf::default();
@@ -651,16 +701,48 @@ fn branch_keyed(
                 return;
             }
 
+            // In `WordOrder::Orbit` on plain non-wide payloads, only keys in the
+            // `cmp_invariant_prefix`-minimal equivalence class of this block can
+            // win at `slot_idx` (and if even that class exceeds `best`, prune
+            // immediately before cloning `part` or refining payloads).
+            let mut cand_buf = ImgBuf::default();
+            let use_prefix = ctx.mode == WordOrder::Orbit && !ctx.range_wide && !ctx.range_node.has_dyn_or_ref();
+            let cand_keys: &[u16] = if use_prefix {
+                let survivors =
+                    min_invariant_prefix_keys(ctx.range, ctx.rw, ctx.payload_canon, &part.dom()[off + lo..off + hi], &mut cand_buf);
+                let min_k = survivors[0];
+                if best.epoch != 0 && beat_epoch != Some(best.epoch) {
+                    let total_w = ctx.dom_slots.len() * ctx.rw;
+                    let bw = &best.slot_words(total_w)[slot_idx * ctx.rw..(slot_idx + 1) * ctx.rw];
+                    let mo = min_k as usize * ctx.rw;
+                    if cmp_invariant_prefix(ctx.range, &ctx.payload_canon[mo..mo + ctx.rw], bw) == Some(Ordering::Greater) {
+                        return;
+                    }
+                }
+                if survivors.len() == 1 {
+                    let mut next = part;
+                    next.pin_to_slot(ctx.fg, ctx.g, min_k as usize, pos);
+                    step_run(ctx, next, slot_idx, 1, min_k as usize, beat_epoch, cur_words, best, scratch);
+                    return;
+                }
+                survivors
+            } else {
+                cand_buf.resize(block_len);
+                cand_buf.as_mut_slice().copy_from_slice(&part.dom()[off + lo..off + hi]);
+                cand_buf.as_slice()
+            };
+            let min_len = cand_keys.len();
+
             let contiguous = pos == lo
-                && slot_idx + block_len <= ctx.dom_slots.len()
-                && ctx.dom_slots[slot_idx..slot_idx + block_len] == part.tgt()[off + lo..off + hi];
+                && slot_idx + min_len <= ctx.dom_slots.len()
+                && ctx.dom_slots[slot_idx..slot_idx + min_len] == part.tgt()[off + lo..off + lo + min_len];
             // Group payloads by exact semantic equality so equal values with
             // distinct encodings (e.g. dynamic function witnesses or distinct
             // `intern_exact` `Dyn` handles) stay in one unpinned class, while
             // avoiding any reliance on 64-bit digest equality for `Dyn`/`Ref`.
             let can_bulk = contiguous
-                && (lo..hi).all(|p| {
-                    let k = part.dom()[off + p] as usize;
+                && cand_keys.iter().all(|&k| {
+                    let k = k as usize;
                     !has_unpinned_in_ring_words(ctx.fg, ctx.range, &ctx.payload_raw[k * ctx.rw..(k + 1) * ctx.rw], &part, ctx.g, off + lo)
                 });
             if can_bulk {
@@ -681,14 +763,12 @@ fn branch_keyed(
                         cmp_words_mode(ctx.mode, ctx.range, ctx.range_node, ctx.range_wide, c1, c2) == Ordering::Equal
                     }
                 };
-                if block_len <= INLINE_KEYS {
-                    let mut dom_keys = [0u16; INLINE_KEYS];
-                    dom_keys[..block_len].copy_from_slice(&part.dom()[off + lo..off + hi]);
+                if min_len <= INLINE_KEYS {
                     let mut class_rep = [0usize; INLINE_KEYS];
                     let mut class_of = [0u8; INLINE_KEYS];
                     let mut num_classes = 0usize;
-                    for idx in 0..block_len {
-                        let k = dom_keys[idx] as usize;
+                    for (idx, &k) in cand_keys.iter().enumerate() {
+                        let k = k as usize;
                         if let Some(c) = (0..num_classes).find(|&c| payload_equiv(k, class_rep[c])) {
                             class_of[idx] = c as u8;
                         } else {
@@ -700,9 +780,9 @@ fn branch_keyed(
                     let mut chosen = [0u16; INLINE_KEYS];
                     for (c, &rep_k) in class_rep.iter().enumerate().take(num_classes) {
                         let mut m = 0usize;
-                        for idx in 0..block_len {
+                        for (idx, &k) in cand_keys.iter().enumerate() {
                             if class_of[idx] as usize == c {
-                                chosen[m] = dom_keys[idx];
+                                chosen[m] = k;
                                 m += 1;
                             }
                         }
@@ -712,8 +792,7 @@ fn branch_keyed(
                     }
                 } else {
                     let mut classes: Vec<(Vec<u16>, usize)> = Vec::new();
-                    for p in lo..hi {
-                        let k = part.dom()[off + p];
+                    for &k in cand_keys {
                         if let Some((keys, _)) = classes.iter_mut().find(|(_, rep_k)| payload_equiv(k as usize, *rep_k)) {
                             keys.push(k);
                         } else {
@@ -729,14 +808,6 @@ fn branch_keyed(
                 return;
             }
 
-            let mut keys_inline = [0u16; INLINE_KEYS];
-            let heap_keys: Vec<u16> = if block_len <= INLINE_KEYS {
-                keys_inline[..block_len].copy_from_slice(&part.dom()[off + lo..off + hi]);
-                Vec::new()
-            } else {
-                part.dom()[off + lo..off + hi].to_vec()
-            };
-            let cand_keys: &[u16] = if block_len <= INLINE_KEYS { &keys_inline[..block_len] } else { &heap_keys };
             let mut tried_classes = 0u16;
             for &k in cand_keys {
                 if let Some(cids) = ctx.class_ids {
@@ -758,7 +829,7 @@ fn branch_keyed(
             rw,
             range,
             range_node,
-            range_wide: range.has_wide_bitset(),
+            range_wide: full_item.wide_bitset && range.has_wide_bitset(),
             payload_raw,
             payload_canon,
             dom_slots,
@@ -766,6 +837,7 @@ fn branch_keyed(
             allow_compact,
             mode,
             group_id,
+            coset: full_item.coset,
         };
         let total_w = dom_slots.len() * rw;
         let mut cur_inline = [0u64; INLINE_RUN_WORDS];
@@ -946,6 +1018,22 @@ pub(super) fn choose_factorized_words(
     mode: WordOrder,
     scratch: &mut FactorScratch,
 ) -> bool {
+    choose_factorized_words_with_coset(fsym, order, layout, raw_words, sem, None, mode, scratch)
+}
+
+/// Like [`choose_factorized_words`], optionally composing a support-disjoint
+/// coset map `coset` onto `Shape::Ref` / `Shape::Dyn` leaves in `WordOrder::Orbit`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_factorized_words_with_coset(
+    fsym: &FactorSymmetry,
+    order: &[usize],
+    layout: &Layout,
+    raw_words: &[u64],
+    sem: Option<&SemFp>,
+    coset: Option<&HashMap<SymAtom, Value>>,
+    mode: WordOrder,
+    scratch: &mut FactorScratch,
+) -> bool {
     let fg = &fsym.fg;
     let mut part = std::mem::take(&mut scratch.part);
     let mut var_canon_buf = std::mem::take(&mut scratch.var_canon_buf);
@@ -974,36 +1062,37 @@ pub(super) fn choose_factorized_words(
         // Canonicalize only variables that actually carry `Dyn`, `Ref` handles,
         // or dynamic witnesses (avoiding copying the whole state into a scratch
         // buffer when an unrelated `Copy` variable triggered `sem`).
-        let canon_slice: &[u64] = if mode == WordOrder::Orbit && fsym.has_dyn && fsym.has_dyn_var[i] {
-            var_canon_buf.resize(raw_slice.len(), 0);
-            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-            unsafe { fsym.plans[i].apply_orbit_unchecked(fg, &fsym.id_img, raw_slice, &mut var_canon_buf) };
-            if node.has_dynamic_witness() {
-                node.canonicalize_orbit_words(&mut var_canon_buf);
-            }
-            &var_canon_buf
-        } else {
-            match sem {
-                Some(s) if !s.var_refs[i].is_empty() || node.has_dynamic_witness() => {
-                    var_canon_buf.clear();
-                    var_canon_buf.extend_from_slice(raw_slice);
-                    if let Some(store) = &s.store {
-                        let refs = &s.state[s.var_refs[i].clone()];
-                        if !refs.is_empty() {
-                            let pin = store.pin();
-                            for &off in refs {
-                                var_canon_buf[off - lo] = pin.digest(var_canon_buf[off - lo]);
+        let canon_slice: &[u64] =
+            if mode == WordOrder::Orbit && ((fsym.has_dyn && fsym.has_dyn_var[i]) || (coset.is_some() && node.has_ref())) {
+                var_canon_buf.resize(raw_slice.len(), 0);
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                unsafe { fsym.plans[i].apply_orbit_with_coset_unchecked(fg, &fsym.id_img, coset, raw_slice, &mut var_canon_buf) };
+                if node.has_dynamic_witness() {
+                    node.canonicalize_orbit_words(&mut var_canon_buf);
+                }
+                &var_canon_buf
+            } else {
+                match sem {
+                    Some(s) if !s.var_refs[i].is_empty() || node.has_dynamic_witness() => {
+                        var_canon_buf.clear();
+                        var_canon_buf.extend_from_slice(raw_slice);
+                        if let Some(store) = &s.store {
+                            let refs = &s.state[s.var_refs[i].clone()];
+                            if !refs.is_empty() {
+                                let pin = store.pin();
+                                for &off in refs {
+                                    var_canon_buf[off - lo] = pin.digest(var_canon_buf[off - lo]);
+                                }
                             }
                         }
+                        if node.has_dynamic_witness() {
+                            node.canonicalize_words(&mut var_canon_buf);
+                        }
+                        &var_canon_buf
                     }
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut var_canon_buf);
-                    }
-                    &var_canon_buf
+                    _ => raw_slice,
                 }
-                _ => raw_slice,
-            }
-        };
+            };
         let item = WorkItem {
             plan: &fsym.plans[i],
             node,
@@ -1011,6 +1100,7 @@ pub(super) fn choose_factorized_words(
             canon: canon_slice,
             wide_bitset: fsym.wide_bitset[i],
             group_id: fsym.id,
+            coset,
         };
         active = match active {
             RefineResult::One(p) => refine_item(fg, p, item, mode, scratch),

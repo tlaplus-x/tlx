@@ -9,6 +9,7 @@
 //! from checked invariants), with explicit post-fixpoint closure verification.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::super::progress::branches::{collect_action_branches, ActionBranch, VarUpdate};
 use super::super::progress::dag::{collect_dag_rhs_lits, extract_finite_lit_domain, narrow_lit_set_from_guards, LitVal};
@@ -309,7 +310,7 @@ fn lit_to_shape(lv: &LitVal) -> Shape {
         LitVal::Int(n) => Shape::Int(Some((*n, *n))),
         LitVal::Str(s) => Shape::str_unmoved(BTreeSet::from([s.clone()])),
         LitVal::Model(m) => {
-            Shape::Model { groups: 0, mv_type: super::super::MvType::of_name(m), unmoved: Some(BTreeSet::from([m.clone()])) }
+            Shape::Model { groups: 0, mv_type: super::super::MvType::of_name(m), unmoved: Some(Arc::new(BTreeSet::from([m.clone()]))) }
         }
     }
 }

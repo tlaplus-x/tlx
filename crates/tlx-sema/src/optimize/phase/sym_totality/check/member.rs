@@ -312,7 +312,7 @@ impl<'a> TotalityChecker<'a> {
                 }
                 // Runtime records iterate `Sym`s in intern order, so any shared field may be
                 // checked before a differing field name is reached.
-                for (name, v_shape) in r {
+                for (name, v_shape) in r.iter() {
                     if let Some(&s_expr) = sorted_fields.get(name.as_ref()) {
                         if !self.check_membership(v_shape, s_expr, allow_prime, in_prime, env, steps) {
                             return false;
@@ -359,7 +359,7 @@ impl<'a> TotalityChecker<'a> {
                 for (name, s) in fs {
                     map.insert(name.clone(), self.check_membership_domain_elem(s, allow_prime, in_prime, env, steps)?);
                 }
-                Some(Shape::Record(map))
+                Some(Shape::record(map))
             }
             ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
                 let a = self.check_membership_domain_elem(&args[0], allow_prime, in_prime, env, steps)?;
@@ -374,7 +374,7 @@ impl<'a> TotalityChecker<'a> {
                 for a in args {
                     parts.push(self.check_membership_domain_elem(a, allow_prime, in_prime, env, steps)?);
                 }
-                Some(Shape::Tuple(parts))
+                Some(Shape::tuple(parts))
             }
             _ => self.check_enumerable_set(set, allow_prime, in_prime, env, steps).map(|(elem, _)| elem),
         }

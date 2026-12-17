@@ -606,6 +606,12 @@ impl InterpModel {
         self.group.symmetry_factors()
     }
 
+    /// Read-only `(non_identity_H_cosets, full_factors)` when `SYMMETRY` is a
+    /// semi-factorized direct product `H x prod_g Sym(K_g)`.
+    pub fn semi_factorized_symmetry(&self) -> Option<(&[std::collections::HashMap<SymAtom, Value>], Vec<&[SymAtom]>)> {
+        self.group.semi_factorized_symmetry()
+    }
+
     /// Whether fingerprints depend on VIEW or SYMMETRY (not just the values).
     /// The SYMMETRY group (without the identity): each element maps the
     /// model values it moves to their images (materialized on demand for
@@ -1118,6 +1124,17 @@ impl InterpModel {
         }
         let order = self.var_order(vals.len());
         self.group.least_factor_perm(vals, order, self.view.is_some()).map_err(|e| self.error(e))
+    }
+
+    /// Winning `(coset_idx, f_img)` in `self.var_order` for a semi-factorized
+    /// `SYMMETRY` group of any order (including `|G| > 720`), or `None` when
+    /// identity is least.
+    pub fn least_semi_factor_perm(&self, vals: &mut StateVals) -> Result<Option<(Option<usize>, Option<Vec<u16>>)>, ModelError> {
+        if self.group.is_empty() {
+            return Ok(None);
+        }
+        let order = self.var_order(vals.len());
+        self.group.least_semi_factor_perm(vals, order, self.view.is_some()).map_err(|e| self.error(e))
     }
 
     /// The TLC-least concrete state in the `SYMMETRY` orbit of `vals` (in

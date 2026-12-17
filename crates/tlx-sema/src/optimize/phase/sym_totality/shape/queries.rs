@@ -20,7 +20,7 @@ pub(in crate::optimize::phase::sym_totality) fn shapes_comparable(a: &Shape, b: 
         (Shape::Model { .. }, _) | (_, Shape::Model { .. }) => false,
         (Shape::Bool, Shape::Bool) | (Shape::Int(_), Shape::Int(_)) | (Shape::Str { .. }, Shape::Str { .. }) => true,
         (Shape::Set { elem: e1, .. }, Shape::Set { elem: e2, .. }) => shapes_comparable(e1, e2),
-        (Shape::Tuple(t1), Shape::Tuple(t2)) => t1.len() != t2.len() || t1.iter().zip(t2).all(|(x, y)| shapes_comparable(x, y)),
+        (Shape::Tuple(t1), Shape::Tuple(t2)) => t1.len() != t2.len() || t1.iter().zip(t2.iter()).all(|(x, y)| shapes_comparable(x, y)),
         (Shape::Seq { elem: e1, .. }, Shape::Seq { elem: e2, .. }) => shapes_comparable(e1, e2),
         (Shape::Seq { elem, .. }, Shape::Tuple(ts)) | (Shape::Tuple(ts), Shape::Seq { elem, .. }) => {
             ts.iter().all(|t| shapes_comparable(elem, t))
@@ -94,7 +94,9 @@ pub(in crate::optimize::phase::sym_totality) fn shape_safe_for_lazy_membership(v
             },
             Shape::Tuple(es) => match val {
                 Shape::Model { mv_type: MvType::Untyped, .. } => true,
-                Shape::Tuple(ts) => ts.len() != es.len() || ts.iter().zip(es).all(|(t, e)| shape_safe_for_lazy_membership(t, e, groups)),
+                Shape::Tuple(ts) => {
+                    ts.len() != es.len() || ts.iter().zip(es.iter()).all(|(t, e)| shape_safe_for_lazy_membership(t, e, groups))
+                }
                 Shape::Seq { elem: ve, .. } => es.iter().all(|e| shape_safe_for_lazy_membership(ve, e, groups)),
                 Shape::Func { dom, range: vr, .. } => is_int_shape(dom) && es.iter().all(|e| shape_safe_for_lazy_membership(vr, e, groups)),
                 _ => false,
@@ -275,7 +277,7 @@ pub(in crate::optimize::phase::sym_totality) fn except_key_provably_absent(conta
                 !shape_contains_top(key)
                     && shape_self_comparable(key)
                     && shape_has_safe_set_cards(key, groups)
-                    && shape_disjoint_from_model_dom(key, *dg, unmoved.as_ref())
+                    && shape_disjoint_from_model_dom(key, *dg, unmoved.as_deref())
             }
             _ => false,
         },
@@ -339,7 +341,9 @@ fn key_inhabits_domain_kind(key: &Shape, dom: &Shape, exact_dom: bool, groups: &
         },
         Shape::Set { finite: false, .. } => false,
         Shape::Tuple(ds) => match key {
-            Shape::Tuple(ks) => ks.len() != ds.len() || ks.iter().zip(ds).all(|(k, d)| key_inhabits_domain_kind(k, d, false, groups)),
+            Shape::Tuple(ks) => {
+                ks.len() != ds.len() || ks.iter().zip(ds.iter()).all(|(k, d)| key_inhabits_domain_kind(k, d, false, groups))
+            }
             _ => false,
         },
         Shape::Seq { elem: de, .. } => match key {
@@ -391,7 +395,7 @@ pub(in crate::optimize::phase::sym_totality) fn set_elem_of_shape_strict(s: &Sha
         Shape::Bottom => Some(Shape::Bottom),
         Shape::Union(us) if !us.is_empty() => {
             let mut acc = Shape::Bottom;
-            for u in us {
+            for u in us.iter() {
                 acc = join_shape(&acc, &set_elem_of_shape_strict(u)?);
             }
             Some(acc)
@@ -448,7 +452,7 @@ pub(in crate::optimize::phase::sym_totality) fn field_of_shape(s: &Shape, field:
         Shape::Record(fs) => fs.get(field).cloned().unwrap_or(Shape::Top),
         Shape::Union(us) => {
             let mut acc = Shape::Bottom;
-            for u in us {
+            for u in us.iter() {
                 acc = join_shape(&acc, &field_of_shape(u, field));
             }
             acc
@@ -513,7 +517,7 @@ pub(in crate::optimize::phase::sym_totality) fn field_of_shape_partial(s: &Shape
         Shape::Union(us) if !us.is_empty() => {
             let mut acc = Shape::Bottom;
             let mut saw_record = false;
-            for u in us {
+            for u in us.iter() {
                 match u {
                     Shape::Record(_) => {
                         saw_record = true;
@@ -535,7 +539,7 @@ pub(in crate::optimize::phase::sym_totality) fn field_of_shape_total(s: &Shape, 
         Shape::Record(fs) => fs.get(field).cloned(),
         Shape::Union(us) if !us.is_empty() => {
             let mut acc = Shape::Bottom;
-            for u in us {
+            for u in us.iter() {
                 acc = join_shape(&acc, &field_of_shape_total(u, field)?);
             }
             Some(acc)
@@ -594,11 +598,11 @@ pub(in crate::optimize::phase::sym_totality) fn seq_elem_bounds(s: &Shape) -> Op
 
 pub(in crate::optimize::phase::sym_totality) fn extract_exact_tuple_arity(s: &Shape, arity: usize) -> Option<Vec<Shape>> {
     match s {
-        Shape::Tuple(ts) if ts.len() == arity => Some(ts.clone()),
+        Shape::Tuple(ts) if ts.len() == arity => Some((**ts).clone()),
         Shape::Bottom => Some(vec![Shape::Bottom; arity]),
         Shape::Union(us) if !us.is_empty() => {
             let mut acc = vec![Shape::Bottom; arity];
-            for u in us {
+            for u in us.iter() {
                 let parts = extract_exact_tuple_arity(u, arity)?;
                 for (a, p) in acc.iter_mut().zip(parts) {
                     *a = join_shape(a, &p);
@@ -622,7 +626,7 @@ pub(in crate::optimize::phase::sym_totality) fn shape_in_exact_domain(key: &Shap
         (Shape::Model { groups: kg, unmoved: Some(ku), .. }, Shape::Model { groups: dg, unmoved: Some(du), .. }) => {
             (kg & !dg) == 0 && ku.is_subset(du)
         }
-        (Shape::Tuple(ks), Shape::Tuple(ds)) if ks.len() == ds.len() => ks.iter().zip(ds).all(|(k, d)| shape_in_exact_domain(k, d)),
+        (Shape::Tuple(ks), Shape::Tuple(ds)) if ks.len() == ds.len() => ks.iter().zip(ds.iter()).all(|(k, d)| shape_in_exact_domain(k, d)),
         (Shape::Record(ks), Shape::Record(ds)) if ks.len() == ds.len() => {
             ks.iter().all(|(name, k)| ds.get(name).is_some_and(|d| shape_in_exact_domain(k, d)))
         }
@@ -667,7 +671,7 @@ pub(in crate::optimize::phase::sym_totality) fn shape_universe_size(s: &Shape, g
         }
         Shape::Tuple(ts) => {
             let mut prod: u32 = 1;
-            for t in ts {
+            for t in ts.iter() {
                 prod = prod.checked_mul(shape_universe_size(t, groups)?).filter(|&v| v <= MAX_I32_U32)?;
             }
             Some(prod)
@@ -685,7 +689,7 @@ pub(in crate::optimize::phase::sym_totality) fn shape_universe_size(s: &Shape, g
         }
         Shape::Union(us) => {
             let mut sum: u32 = 0;
-            for u in us {
+            for u in us.iter() {
                 sum = sum.checked_add(shape_universe_size(u, groups)?).filter(|&v| v <= MAX_I32_U32)?;
             }
             Some(sum)
@@ -735,15 +739,15 @@ pub(in crate::optimize::phase::sym_totality) fn apply_except_shape(base: &Shape,
     let rest = &path[1..];
     match (&path[0], base) {
         (ExceptKey::Field(f), Shape::Record(fs)) => {
-            let mut next = fs.clone();
+            let mut next = (**fs).clone();
             if let Some(old) = next.get(f).cloned() {
                 let updated = apply_except_shape(&old, rest, val);
                 next.insert(f.clone(), updated);
             }
-            Shape::Record(next)
+            Shape::record(next)
         }
         (ExceptKey::Index(ixs), Shape::Record(fs)) if ixs.len() == 1 => {
-            let mut next = fs.clone();
+            let mut next = (**fs).clone();
             if let ExprKind::Str(f) = &*ixs[0].kind {
                 if let Some(old) = next.get(f).cloned() {
                     let updated = apply_except_shape(&old, rest, val);
@@ -751,15 +755,15 @@ pub(in crate::optimize::phase::sym_totality) fn apply_except_shape(base: &Shape,
                 }
             } else {
                 // Dynamic index on record: soundly join updated shape into EVERY field!
-                for (k, old) in fs {
+                for (k, old) in fs.iter() {
                     let updated = apply_except_shape(old, rest, val);
                     next.insert(k.clone(), join_shape(old, &updated));
                 }
             }
-            Shape::Record(next)
+            Shape::record(next)
         }
         (ExceptKey::Index(ixs), Shape::Tuple(ts)) if ixs.len() == 1 => {
-            let mut next = ts.clone();
+            let mut next = (**ts).clone();
             if let ExprKind::Num(n) = &*ixs[0].kind {
                 if let Some(u) = usize::try_from(*n).ok().filter(|&u| (1..=next.len()).contains(&u)) {
                     let i = u - 1;
@@ -771,7 +775,7 @@ pub(in crate::optimize::phase::sym_totality) fn apply_except_shape(base: &Shape,
                     *slot = join_shape(slot, &updated);
                 }
             }
-            Shape::Tuple(next)
+            Shape::tuple(next)
         }
         (ExceptKey::Index(_), Shape::Seq { elem, min_len, max_len }) => {
             let updated = apply_except_shape(elem, rest, val);
@@ -783,7 +787,7 @@ pub(in crate::optimize::phase::sym_totality) fn apply_except_shape(base: &Shape,
         }
         (_, Shape::Union(us)) => {
             let mut acc = Shape::Bottom;
-            for u in us {
+            for u in us.iter() {
                 let s = apply_except_shape(u, path, val);
                 acc = join_shape(&acc, &s);
             }

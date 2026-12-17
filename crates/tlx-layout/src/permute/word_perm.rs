@@ -279,6 +279,14 @@ impl<'a> Stage<'a> {
                         FlatOp::BitPerm { src, dst, map } if src.word == 0 && dst.word == 0 && src.bits == dst.bits => {
                             self.bitperm(base + src.shift, base + dst.shift, src.bits, map.len(), |r| map[r] as usize)?;
                         }
+                        FlatOp::PackedAtoms { src: 0, dst: 0, fixed_mask, atoms } => {
+                            if *fixed_mask != 0 {
+                                self.mv(*fixed_mask << base, 0);
+                            }
+                            for (pos, map) in atoms.iter() {
+                                self.atom(base + pos.shift, base + pos.shift, pos.bits, map)?;
+                            }
+                        }
                         _ => return None,
                     }
                 }

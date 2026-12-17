@@ -55,7 +55,7 @@ pub(in crate::optimize::phase::sym_totality) fn shape_to_scalarset_layout(s: &Sh
         Shape::Record(fs) => {
             let mut map = std::collections::BTreeMap::new();
             let mut any_int_key = false;
-            for (k, v) in fs {
+            for (k, v) in fs.iter() {
                 let l = shape_to_scalarset_layout(v)?;
                 any_int_key |= l.has_int_key();
                 map.insert(k.clone(), l);

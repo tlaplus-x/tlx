@@ -16,10 +16,10 @@ use tlx_runtime::stats::{self, Path, C};
 use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 
 use super::fingerprint::Fingerprint;
-use super::symmetry::{orbit_fp_factorized, FactorSymmetry, SmallOrbitTable, SymmetryEngine};
+use super::symmetry::{orbit_fp_factorized, orbit_fp_semi_factorized, FactorSymmetry, SemiFactorSymmetry, SmallOrbitTable, SymmetryEngine};
 use super::tier::{
-    raw_probe_factor_sym, raw_probe_of, raw_probe_projected_orbit, raw_probe_projected_view, raw_probe_small_orbit, FactorFpCtx,
-    ProjectedViewFpCtx,
+    raw_probe_factor_sym, raw_probe_of, raw_probe_projected_orbit, raw_probe_projected_view, raw_probe_semi_factor_sym,
+    raw_probe_small_orbit, FactorFpCtx, ProjectedViewFpCtx, SemiFactorFpCtx,
 };
 use super::view::{ProjectedOrbit, ProjectedView, View};
 use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, StateBatch, StateWords, TransientFallbackScope, MISS_MSG};
@@ -45,6 +45,10 @@ pub(super) enum DedupMode<'a> {
     /// `factor_sym_fp_cb` `fp_fn` + inline `tlx_probe_contains` + direct
     /// `ProbeCtx` slab writes.
     FactorSym(&'a FactorSymmetry),
+    /// Semi-factorized symmetry `H x prod_g Sym(K_g)` (`|H| <= 16`, plain
+    /// words): direct `semi_factor_sym_fp_cb` `fp_fn` + inline
+    /// `tlx_probe_contains` + direct `ProbeCtx` slab writes.
+    SemiFactorSym(&'a SemiFactorSymmetry),
     /// Plain `ProjectedView` (no `ProjectedOrbit`, no `Ref`/`Dyn`): direct
     /// `projected_view_fp_cb` `fp_fn` + inline `tlx_probe_contains` + direct
     /// `ProbeCtx` slab writes.
@@ -175,10 +179,12 @@ impl EncModel {
             Fingerprint::Symmetry { engine, .. } => {
                 if let Some(tbl) = engine.small_table() {
                     DedupMode::SmallOrbit(tbl)
-                } else if let SymmetryEngine::Factorized(fsym) = engine {
-                    DedupMode::FactorSym(fsym)
                 } else {
-                    DedupMode::None
+                    match engine {
+                        SymmetryEngine::Factorized(fsym) => DedupMode::FactorSym(fsym),
+                        SymmetryEngine::SemiFactorized(semi) => DedupMode::SemiFactorSym(semi),
+                        SymmetryEngine::Explicit(_) => DedupMode::None,
+                    }
                 }
             }
             Fingerprint::View(View::Projected(p)) => match &p.orbit {
@@ -195,6 +201,7 @@ impl EncModel {
             DedupMode::Words => tlx_native::fp_words(w),
             DedupMode::SmallOrbit(tbl) => tbl.orbit_fp(w),
             DedupMode::FactorSym(fsym) => orbit_fp_factorized(fsym, &self.layout, w, None),
+            DedupMode::SemiFactorSym(semi) => orbit_fp_semi_factorized(semi, &self.layout, w, None),
             DedupMode::ProjectedView(p) => p.plain_words_fp(&self.layout, w),
             DedupMode::ProjectedOrbit(orb) => orb.dedup_fp(w),
             DedupMode::None => unreachable!("dedup_fp requires active DedupMode"),
@@ -217,6 +224,10 @@ impl EncModel {
             DedupMode::FactorSym(fsym) => {
                 let ctx = FactorFpCtx { fsym, layout: &self.layout };
                 self.lib_next_dedup(lib, s, i, buf, &raw_probe_factor_sym(view, &ctx))
+            }
+            DedupMode::SemiFactorSym(semi) => {
+                let ctx = SemiFactorFpCtx { semi, layout: &self.layout };
+                self.lib_next_dedup(lib, s, i, buf, &raw_probe_semi_factor_sym(view, &ctx))
             }
             DedupMode::ProjectedView(p) => {
                 let ctx = ProjectedViewFpCtx { view: p, layout: &self.layout };
@@ -243,6 +254,10 @@ impl EncModel {
             DedupMode::FactorSym(fsym) => {
                 let ctx = FactorFpCtx { fsym, layout: &self.layout };
                 self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_factor_sym(view, &ctx))
+            }
+            DedupMode::SemiFactorSym(semi) => {
+                let ctx = SemiFactorFpCtx { semi, layout: &self.layout };
+                self.lib_next_all_dedup(lib, s, prio, buf, &raw_probe_semi_factor_sym(view, &ctx))
             }
             DedupMode::ProjectedView(p) => {
                 let ctx = ProjectedViewFpCtx { view: p, layout: &self.layout };

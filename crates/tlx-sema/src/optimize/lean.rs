@@ -53,12 +53,12 @@ pub fn projection_lean(
             }
             .to_string(),
         ),
-        ("configuration", format!("{cfg:#?}")),
-        ("variables", format!("{:#?}", program.vars)),
-        ("constants", format!("{:#?}", program.consts)),
-        ("beforeHIR", format!("{:#?}", program.defs)),
-        ("afterViewHIR", format!("{view:#?}")),
-        ("structuralOrderPlan", format!("{ordered:#?}")),
+        ("configuration", format!("{cfg:?}")),
+        ("variables", format!("{:?}", program.vars)),
+        ("constants", format!("{:?}", program.consts)),
+        ("beforeHIR", format!("{:?}", program.defs)),
+        ("afterViewHIR", format!("{view:?}")),
+        ("structuralOrderPlan", format!("{ordered:?}")),
         (
             "projectionMechanism",
             if rule == Some("keyed-symmetry") {

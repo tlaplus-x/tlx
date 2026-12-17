@@ -48,6 +48,7 @@ mod recursive_ops;
 mod region_formation;
 mod regions;
 mod repr_native;
+mod semi_factorized_sym;
 mod seq_family;
 mod set_comparison;
 mod set_family;
@@ -109,6 +110,7 @@ fn all_test_files_registered() {
         "region_formation",
         "regions",
         "repr_native",
+        "semi_factorized_sym",
         "seq_family",
         "set_comparison",
         "set_family",

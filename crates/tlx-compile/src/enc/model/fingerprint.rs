@@ -16,7 +16,8 @@ use tlx_runtime::ModelError;
 use tlx_value::{ScalarsetLayout, SymAtom, Value, ValueError};
 
 use super::symmetry::{
-    orbit_fp, orbit_fp_explicit, orbit_fp_explicit_plans, orbit_fp_factorized, RefDigests, SymmetryEngine, SymmetryPlans,
+    orbit_fp, orbit_fp_explicit, orbit_fp_explicit_plans, orbit_fp_factorized, orbit_fp_semi_factorized, RefDigests, SymmetryEngine,
+    SymmetryPlans,
 };
 use super::{EncModel, SemFp, View};
 
@@ -89,6 +90,20 @@ impl EncModel {
                                 tlx_layout::store::clear_full_hit();
                             }
                             self.check_factor_generators(fsym, words, Some(fp));
+                            if has_store {
+                                let _ = tlx_layout::store::take_full_hit();
+                            }
+                        }
+                        Ok(fp)
+                    }
+                    SymmetryEngine::SemiFactorized(semi) => {
+                        let fp = orbit_fp_semi_factorized(semi, &self.layout, words, self.sem.as_ref());
+                        if self.paranoid {
+                            let has_store = self.value_store().is_some();
+                            if has_store {
+                                tlx_layout::store::clear_full_hit();
+                            }
+                            self.check_semi_factor_generators(semi, words, Some(fp));
                             if has_store {
                                 let _ = tlx_layout::store::take_full_hit();
                             }
@@ -228,7 +243,7 @@ impl EncModel {
                     return orbit_fp(engine, order, &self.layout, &key, self.sem.as_ref(), None);
                 }
                 match engine {
-                    SymmetryEngine::Factorized(_) => {
+                    SymmetryEngine::Factorized(_) | SymmetryEngine::SemiFactorized(_) => {
                         let canon = self.base.canonical_total_orbit(&vals, order)?;
                         let canon_vals = canon.as_deref().unwrap_or(&vals);
                         let canon_words = e.codec.encode(canon_vals).map_err(|x| ModelError::new(format!("escape store: {x:?}")))?;

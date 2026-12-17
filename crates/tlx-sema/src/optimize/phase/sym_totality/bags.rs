@@ -22,7 +22,7 @@ pub(super) fn bag_fn_info(s: &Shape) -> Option<(Shape, Shape, Option<u32>)> {
             let mut dom = Shape::Bottom;
             let mut range = Shape::Bottom;
             let mut max_dom: Option<u32> = Some(0);
-            for u in us {
+            for u in us.iter() {
                 let (d, r, c) = bag_fn_info(u)?;
                 dom = join_shape(&dom, &d);
                 range = join_shape(&range, &r);

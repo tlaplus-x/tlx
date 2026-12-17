@@ -3,20 +3,23 @@
 
 use std::cmp::Ordering;
 
-use tlx_base::partition::{unpack_img_u64, ImgBuf, Partition, INLINE_KEYS};
+use tlx_base::partition::{fill_identity_img, ImgBuf, Partition, INLINE_KEYS};
 use tlx_layout::pack::{FieldLoc, SlotLayout};
 use tlx_layout::permute::{AtomTable, DomMap, FactorGroupSpec, FactorPlan};
-use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, FactorAtomMap, StoreRef};
 
 use super::branch::branch_single_word;
-use super::order::{apply_item, cmp_words_mode, has_unpinned_other_factor_words, has_unpinned_words, map_scalar_part, WordOrder, WorkItem};
+use super::candidates::{filter_complete_imgs_in_place, minimize_across_candidates};
+use super::order::{
+    apply_item, cmp_invariant_prefix, cmp_words_mode, has_unpinned_other_factor_words, has_unpinned_words, min_invariant_prefix_keys,
+    WordOrder, WorkItem,
+};
 use super::scratch::{CandStorage, FactorScratch, PendingItem, RefineResult};
 
 // ---------------------------------------------------------------------------
 // Deterministic refinement (Rules 1-3)
 // ---------------------------------------------------------------------------
 
-fn product_children<'a>(fields: &'a [(FieldLoc, FactorPlan)], item: WorkItem<'a>) -> impl Iterator<Item = PendingItem<'a>> {
+pub(super) fn product_children<'a>(fields: &'a [(FieldLoc, FactorPlan)], item: WorkItem<'a>) -> impl Iterator<Item = PendingItem<'a>> {
     fields.iter().enumerate().filter_map(move |(idx, (loc, fp))| {
         if fp.is_identity() {
             return None;
@@ -39,13 +42,14 @@ fn product_children<'a>(fields: &'a [(FieldLoc, FactorPlan)], item: WorkItem<'a>
                     canon: &item.canon[o..o + w],
                     wide_bitset: item.wide_bitset && fp.has_wide_bitset(),
                     group_id: item.group_id,
+                    coset: item.coset,
                 }))
             }
         }
     })
 }
 
-fn seq_children<'a>(elem: &'a FactorPlan, elem_words: usize, item: WorkItem<'a>) -> impl Iterator<Item = PendingItem<'a>> {
+pub(super) fn seq_children<'a>(elem: &'a FactorPlan, elem_words: usize, item: WorkItem<'a>) -> impl Iterator<Item = PendingItem<'a>> {
     let len = item.raw[0] as usize;
     let elem_node = item.node.seq_elem().expect("seq elem node");
     let elem_wide = item.wide_bitset && elem.has_wide_bitset();
@@ -58,12 +62,13 @@ fn seq_children<'a>(elem: &'a FactorPlan, elem_words: usize, item: WorkItem<'a>)
             canon: &item.canon[o..o + elem_words],
             wide_bitset: elem_wide,
             group_id: item.group_id,
+            coset: item.coset,
         })
     })
 }
 
 #[inline]
-fn union_child<'a>(arms: &'a [FactorPlan], item: WorkItem<'a>) -> WorkItem<'a> {
+pub(super) fn union_child<'a>(arms: &'a [FactorPlan], item: WorkItem<'a>) -> WorkItem<'a> {
     let idx = item.raw[0] as usize;
     let arm = &arms[idx];
     let arm_node = item.node.union_arm(idx).expect("union arm node");
@@ -75,6 +80,7 @@ fn union_child<'a>(arms: &'a [FactorPlan], item: WorkItem<'a>) -> WorkItem<'a> {
         canon: &item.canon[1..1 + w],
         wide_bitset: item.wide_bitset && arm.has_wide_bitset(),
         group_id: item.group_id,
+        coset: item.coset,
     }
 }
 
@@ -82,7 +88,7 @@ fn union_child<'a>(arms: &'a [FactorPlan], item: WorkItem<'a>) -> WorkItem<'a> {
 /// [`PendingItem`]s, staying on a single stack `Partition` while deterministic,
 /// filtering packed complete images in place, and transitioning to
 /// `minimize_across_candidates` if any child branches.
-fn advance_ordered_children<'a>(
+pub(super) fn advance_ordered_children<'a>(
     fg: &FactorGroupSpec,
     mut cur: RefineResult,
     children: impl Iterator<Item = PendingItem<'a>>,
@@ -101,7 +107,7 @@ fn advance_ordered_children<'a>(
                 }
                 PendingItem::PackedSub { plan, node, raw_word, group_id } => {
                     let w = [raw_word];
-                    let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
+                    let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id, coset: None };
                     refine_item(fg, p, sub, mode, scratch)
                 }
                 PendingItem::Word(sub) => refine_item(fg, p, sub, mode, scratch),
@@ -133,169 +139,6 @@ fn refine_ordered_children<'a>(
     scratch: &mut FactorScratch,
 ) -> RefineResult {
     advance_ordered_children(fg, RefineResult::One(part), children, mode, scratch)
-}
-
-/// Filter packed complete images `imgs` (`fg.total_keys <= INLINE_KEYS`) in
-/// place to those minimizing `pending`, preserving original candidate order.
-pub(super) fn filter_complete_imgs_in_place(
-    fg: &FactorGroupSpec,
-    imgs: &mut Vec<u64>,
-    pending: PendingItem<'_>,
-    mode: WordOrder,
-    scratch: &mut FactorScratch,
-) {
-    if imgs.len() <= 1 {
-        return;
-    }
-    let filter_atom = |imgs: &mut Vec<u64>, table: &AtomTable, raw_code: u64| {
-        let Some((g, k)) = table.code_to_key[raw_code as usize] else { return };
-        let off = fg.factors[g as usize].offset;
-        let shift = (off + k as usize) * 4;
-        let mut best_code = u64::MAX;
-        let mut write = 0usize;
-        for read in 0..imgs.len() {
-            let packed = imgs[read];
-            let t = ((packed >> shift) & 0xf) as usize;
-            let code = table.key_to_code[off + t];
-            match code.cmp(&best_code) {
-                Ordering::Greater => {}
-                Ordering::Equal => {
-                    imgs[write] = packed;
-                    write += 1;
-                }
-                Ordering::Less => {
-                    best_code = code;
-                    imgs[0] = packed;
-                    write = 1;
-                }
-            }
-        }
-        imgs.truncate(write);
-    };
-    match pending {
-        PendingItem::PackedAtom { table, raw_code } => filter_atom(imgs, table, raw_code),
-        PendingItem::PackedSub { plan, node, raw_word, group_id } => {
-            let w = [raw_word];
-            let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
-            filter_complete_imgs_in_place(fg, imgs, PendingItem::Word(sub), mode, scratch);
-        }
-        PendingItem::Word(item) => {
-            if item.plan.is_identity() {
-                return;
-            }
-            if let FactorPlan::Atom(table) = item.plan {
-                filter_atom(imgs, table, item.raw[0]);
-                return;
-            }
-            if mode == WordOrder::Tlc {
-                if let FactorPlan::Ref(store, _) = item.plan {
-                    let h = item.raw[0];
-                    let pin = store.pin();
-                    let is_moved = |a: tlx_value::SymAtom| fg.lookup(a).is_some();
-                    if !handle_orbit_facts_pin(&pin, item.group_id, h, &is_moved).has_moved {
-                        return;
-                    }
-                    let mut cur_img = ImgBuf::default();
-                    let mut best_img = ImgBuf::default();
-                    let mut write = 0usize;
-                    for read in 0..imgs.len() {
-                        let packed = imgs[read];
-                        unpack_img_u64(packed, fg.total_keys, &mut cur_img);
-                        if write == 0 {
-                            best_img.clone_from(&cur_img);
-                            imgs[0] = packed;
-                            write = 1;
-                        } else {
-                            let ord = cmp_tlc_permuted_pin(
-                                &pin,
-                                h,
-                                &FactorAtomMap::new(fg, cur_img.as_slice()),
-                                h,
-                                &FactorAtomMap::new(fg, best_img.as_slice()),
-                            )
-                            .expect("orbit_cmp_safe_pin guarantees total cmp_tlc");
-                            match ord {
-                                Ordering::Greater => {}
-                                Ordering::Equal => {
-                                    imgs[write] = packed;
-                                    write += 1;
-                                }
-                                Ordering::Less => {
-                                    best_img.clone_from(&cur_img);
-                                    imgs[0] = packed;
-                                    write = 1;
-                                }
-                            }
-                        }
-                    }
-                    imgs.truncate(write);
-                    return;
-                }
-                if item.node.has_ref() {
-                    match item.plan {
-                        FactorPlan::Product { fields, .. } => {
-                            for child in product_children(fields, item) {
-                                filter_complete_imgs_in_place(fg, imgs, child, mode, scratch);
-                                if imgs.len() <= 1 {
-                                    break;
-                                }
-                            }
-                            return;
-                        }
-                        FactorPlan::Union { arms, .. } => {
-                            filter_complete_imgs_in_place(fg, imgs, PendingItem::Word(union_child(arms, item)), mode, scratch);
-                            return;
-                        }
-                        FactorPlan::Seq { elem, elem_words, .. } => {
-                            for child in seq_children(elem, *elem_words, item) {
-                                filter_complete_imgs_in_place(fg, imgs, child, mode, scratch);
-                                if imgs.len() <= 1 {
-                                    break;
-                                }
-                            }
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let w = item.plan.words();
-            let mut cur_img = ImgBuf::default();
-            let mut cur_inline = [0u64; 16];
-            let mut best_inline = [0u64; 16];
-            let mut cur_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
-            let mut best_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
-            let cur_words: &mut [u64] = if w <= 16 { &mut cur_inline[..w] } else { &mut cur_heap };
-            let best_words: &mut [u64] = if w <= 16 { &mut best_inline[..w] } else { &mut best_heap };
-            let mut write = 0usize;
-            for read in 0..imgs.len() {
-                let packed = imgs[read];
-                unpack_img_u64(packed, fg.total_keys, &mut cur_img);
-                apply_item(mode, fg, cur_img.as_slice(), item, cur_words);
-                if write == 0 {
-                    best_words.copy_from_slice(cur_words);
-                    imgs[0] = packed;
-                    write = 1;
-                } else {
-                    match cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, cur_words, best_words) {
-                        Ordering::Greater => {}
-                        Ordering::Equal => {
-                            imgs[write] = packed;
-                            write += 1;
-                        }
-                        Ordering::Less => {
-                            best_words.copy_from_slice(cur_words);
-                            imgs[0] = packed;
-                            write = 1;
-                        }
-                    }
-                }
-            }
-            imgs.truncate(write);
-            scratch.recycle_words(cur_heap);
-            scratch.recycle_words(best_heap);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,7 +383,8 @@ pub(super) fn refine_item(
                 branch_single_word(fg, part, item, mode, scratch)
             }
         }
-        FactorPlan::BitsetRank { .. } | FactorPlan::Sorted { .. } | FactorPlan::Dyn(_) | FactorPlan::Ref(_, _) => {
+        FactorPlan::Sorted { elem, elem_words, .. } => refine_sorted_set(fg, part, elem, *elem_words, item, mode, scratch),
+        FactorPlan::BitsetRank { .. } | FactorPlan::Dyn(_) | FactorPlan::Ref(_, _) => {
             if !has_unpinned_words(fg, item.plan, item.raw, &part) {
                 RefineResult::One(part)
             } else {
@@ -548,6 +392,130 @@ pub(super) fn refine_item(
             }
         }
     }
+}
+
+/// Refine a sorted-array set (`FactorPlan::Sorted`) without brute-force branching
+/// when empty, singleton, or led by elements with strictly unique invariant
+/// prefixes in `WordOrder::Orbit`.
+fn refine_sorted_set(
+    fg: &FactorGroupSpec,
+    part: Partition,
+    elem: &FactorPlan,
+    ew: usize,
+    item: WorkItem<'_>,
+    mode: WordOrder,
+    scratch: &mut FactorScratch,
+) -> RefineResult {
+    let len = item.raw[0] as usize;
+    if len == 0 || !has_unpinned_words(fg, item.plan, item.raw, &part) {
+        return RefineResult::One(part);
+    }
+    let elem_node = item.node.set_elem().expect("set elem node");
+    let elem_wide = item.wide_bitset && elem.has_wide_bitset();
+    let elem_item = |i: usize| -> WorkItem<'_> {
+        let o = 1 + i * ew;
+        WorkItem {
+            plan: elem,
+            node: elem_node,
+            raw: &item.raw[o..o + ew],
+            canon: &item.canon[o..o + ew],
+            wide_bitset: elem_wide,
+            group_id: item.group_id,
+            coset: item.coset,
+        }
+    };
+    if len == 1 {
+        return refine_item(fg, part, elem_item(0), mode, scratch);
+    }
+    if mode == WordOrder::Orbit && !item.wide_bitset && !item.node.has_dyn_or_ref() && len <= 16 {
+        let mut idxs = [0usize; 16];
+        for (i, slot) in idxs[..len].iter_mut().enumerate() {
+            *slot = i;
+        }
+        idxs[..len].sort_unstable_by(|&a, &b| {
+            let (oa, ob) = (1 + a * ew, 1 + b * ew);
+            cmp_invariant_prefix(elem, &item.canon[oa..oa + ew], &item.canon[ob..ob + ew]).unwrap_or(Ordering::Equal)
+        });
+        let mut unique_prefix = 0usize;
+        while unique_prefix < len {
+            if unique_prefix + 1 == len {
+                unique_prefix += 1;
+                break;
+            }
+            let o1 = 1 + idxs[unique_prefix] * ew;
+            let o2 = 1 + idxs[unique_prefix + 1] * ew;
+            if cmp_invariant_prefix(elem, &item.canon[o1..o1 + ew], &item.canon[o2..o2 + ew]) == Some(Ordering::Less) {
+                unique_prefix += 1;
+            } else {
+                break;
+            }
+        }
+        if unique_prefix > 0 {
+            let children = idxs[..unique_prefix].iter().map(|&i| PendingItem::Word(elem_item(i)));
+            let res = refine_ordered_children(fg, part, children, mode, scratch);
+            if unique_prefix == len {
+                return res;
+            }
+            return match res {
+                RefineResult::One(p) => {
+                    if !has_unpinned_words(fg, item.plan, item.raw, &p) {
+                        RefineResult::One(p)
+                    } else {
+                        branch_single_word(fg, p, item, mode, scratch)
+                    }
+                }
+                RefineResult::Complete(mut imgs) => {
+                    filter_complete_imgs_in_place(fg, &mut imgs, PendingItem::Word(item), mode, scratch);
+                    RefineResult::Complete(imgs)
+                }
+                RefineResult::Many(mut parts) => {
+                    let allow_compact = fg.total_keys <= INLINE_KEYS;
+                    let w = item.plan.words();
+                    let mut best_inline = [0u64; 16];
+                    let mut best_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
+                    let mut cand_inline = [0u64; 16];
+                    let mut cand_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
+                    let best_w: &mut [u64] = if w <= 16 { &mut best_inline[..w] } else { &mut best_heap };
+                    let cand_w: &mut [u64] = if w <= 16 { &mut cand_inline[..w] } else { &mut cand_heap };
+                    let mut has_best = false;
+                    let mut best = CandStorage::Empty;
+                    for p in parts.drain(..) {
+                        let sub = if !has_unpinned_words(fg, item.plan, item.raw, &p) {
+                            RefineResult::One(p)
+                        } else {
+                            branch_single_word(fg, p, item, mode, scratch)
+                        };
+                        let mut img = ImgBuf::default();
+                        if !sub.fill_first_img(fg, &mut img) {
+                            sub.recycle(scratch);
+                            continue;
+                        }
+                        apply_item(mode, fg, img.as_slice(), item, cand_w);
+                        let ord = if !has_best {
+                            Ordering::Less
+                        } else {
+                            cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, cand_w, best_w)
+                        };
+                        match ord {
+                            Ordering::Greater => sub.recycle(scratch),
+                            Ordering::Equal => best.extend_with_result(fg, sub, allow_compact, scratch),
+                            Ordering::Less => {
+                                best_w.copy_from_slice(cand_w);
+                                has_best = true;
+                                best.recycle(scratch);
+                                best.extend_with_result(fg, sub, allow_compact, scratch);
+                            }
+                        }
+                    }
+                    scratch.recycle_words(best_heap);
+                    scratch.recycle_words(cand_heap);
+                    scratch.recycle_cands(parts);
+                    best.finish(fg, scratch)
+                }
+            };
+        }
+    }
+    branch_single_word(fg, part, item, mode, scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,6 +575,7 @@ fn refine_fixed_slots(
                     canon: &item.canon[o..o + rw],
                     wide_bitset: range_wide,
                     group_id: item.group_id,
+                    coset: item.coset,
                 })
             });
             refine_ordered_children(fg, part, children, mode, scratch)
@@ -651,6 +620,7 @@ fn refine_fixed_map_slots(
                     canon: &item.canon[o..o + rw],
                     wide_bitset: range_wide,
                     group_id: item.group_id,
+                    coset: item.coset,
                 })
             });
             refine_ordered_children(fg, part, children, mode, scratch)
@@ -722,7 +692,10 @@ fn refine_keyed_slots(
         (0..n).all(|pos| !is_present(dom[off + pos] as usize) || bhi[off + pos] - blo[off + pos] == 1)
     };
 
-    // Check if any present slot payload contains an unpinned atom.
+    // Check if any present slot payload contains an unpinned atom (for `Words`
+    // with `n <= 64`, record a per-slot bitmask so prefix refinement and swap
+    // checks skip already-pinned slots in O(1) without re-walking `FactorPlan`).
+    let mut words_unpinned_mask = u64::MAX;
     let payloads_have_unpinned = match slot {
         SlotLayout::Bits { .. } => match range {
             FactorPlan::Atom(table) => (0..n).any(|k| {
@@ -732,6 +705,16 @@ fn refine_keyed_slots(
             }),
             _ => (0..n).any(|k| is_present(k) && has_unpinned_words(fg, range, &[slot.extract_at(payload_raw, k)], &part)),
         },
+        SlotLayout::Words(rw) if n <= 64 => {
+            let mut mask = 0u64;
+            for k in 0..n {
+                if is_present(k) && has_unpinned_words(fg, range, &payload_raw[k * rw..(k + 1) * rw], &part) {
+                    mask |= 1u64 << k;
+                }
+            }
+            words_unpinned_mask = mask;
+            mask != 0
+        }
         SlotLayout::Words(rw) => (0..n).any(|k| is_present(k) && has_unpinned_words(fg, range, &payload_raw[k * rw..(k + 1) * rw], &part)),
     };
 
@@ -739,9 +722,55 @@ fn refine_keyed_slots(
         if all_dom_pinned {
             return RefineResult::One(part);
         }
+        let range_node = item.node.range_node().expect("range node");
+        // Every moved atom occurring in `payload_raw` is already pinned; if
+        // every pinned key maps to itself (`dom == tgt`), `apply_item` is a
+        // no-op and `payload_canon` can be compared directly.
+        let pinned_is_id = {
+            let dom = part.dom();
+            let tgt = part.tgt();
+            let blo = part.block_lo();
+            let bhi = part.block_hi();
+            (0..fg.total_keys).all(|idx| bhi[idx] - blo[idx] > 1 || dom[idx] == tgt[idx])
+        };
+        if pinned_is_id && !item.node.has_dyn_or_ref() {
+            match slot {
+                SlotLayout::Bits { .. } => {
+                    part.refine_by_cmp(
+                        fg,
+                        g,
+                        is_present,
+                        |k1, k2| {
+                            cmp_words_mode(
+                                mode,
+                                range,
+                                range_node,
+                                false,
+                                &[slot.extract_at(payload_canon, k1 as usize)],
+                                &[slot.extract_at(payload_canon, k2 as usize)],
+                            )
+                        },
+                        &mut scratch.sort,
+                    );
+                }
+                SlotLayout::Words(rw) => {
+                    let range_wide = item.wide_bitset && range.has_wide_bitset();
+                    part.refine_by_cmp(
+                        fg,
+                        g,
+                        is_present,
+                        |k1, k2| {
+                            let (o1, o2) = (k1 as usize * rw, k2 as usize * rw);
+                            cmp_words_mode(mode, range, range_node, range_wide, &payload_canon[o1..o1 + rw], &payload_canon[o2..o2 + rw])
+                        },
+                        &mut scratch.sort,
+                    );
+                }
+            }
+            return RefineResult::One(part);
+        }
         part.fill_img_buf(fg, &mut scratch.img);
         let img = scratch.img.as_slice();
-        let range_node = item.node.range_node().expect("range node");
         if matches!(slot, SlotLayout::Bits { .. })
             && matches!(range, FactorPlan::Atom(_))
             && (mode == WordOrder::Orbit || range_node.is_raw_word_order())
@@ -767,30 +796,40 @@ fn refine_keyed_slots(
             SlotLayout::Words(rw) => (rw, item.wide_bitset && range.has_wide_bitset()),
         };
         scratch.payload_buf.resize(n * rw, 0);
-        for k in 0..n {
-            if is_present(k) {
-                let (o, raw_w);
-                let (raw_sl, canon_sl): (&[u64], &[u64]) = match slot {
-                    SlotLayout::Bits { .. } => {
-                        o = k;
-                        raw_w = [slot.extract_at(payload_raw, k)];
-                        (&raw_w, &raw_w)
+        // Only keys inside multi-element blocks are compared by `refine_by_cmp`.
+        let mut pos_in_g = 0usize;
+        while pos_in_g < n {
+            let hi = part.block_hi()[off + pos_in_g] as usize;
+            if hi - pos_in_g > 1 {
+                for p in pos_in_g..hi {
+                    let k = part.dom()[off + p] as usize;
+                    if is_present(k) {
+                        let (o, raw_w);
+                        let (raw_sl, canon_sl): (&[u64], &[u64]) = match slot {
+                            SlotLayout::Bits { .. } => {
+                                o = k;
+                                raw_w = [slot.extract_at(payload_raw, k)];
+                                (&raw_w, &raw_w)
+                            }
+                            SlotLayout::Words(w) => {
+                                o = k * w;
+                                (&payload_raw[o..o + w], &payload_canon[o..o + w])
+                            }
+                        };
+                        let sub = WorkItem {
+                            plan: range,
+                            node: range_node,
+                            raw: raw_sl,
+                            canon: canon_sl,
+                            wide_bitset: range_wide,
+                            group_id: item.group_id,
+                            coset: item.coset,
+                        };
+                        apply_item(mode, fg, img, sub, &mut scratch.payload_buf[o..o + rw]);
                     }
-                    SlotLayout::Words(w) => {
-                        o = k * w;
-                        (&payload_raw[o..o + w], &payload_canon[o..o + w])
-                    }
-                };
-                let sub = WorkItem {
-                    plan: range,
-                    node: range_node,
-                    raw: raw_sl,
-                    canon: canon_sl,
-                    wide_bitset: range_wide,
-                    group_id: item.group_id,
-                };
-                apply_item(mode, fg, img, sub, &mut scratch.payload_buf[o..o + rw]);
+                }
             }
+            pos_in_g = hi;
         }
         let pbuf = &scratch.payload_buf;
         part.refine_by_cmp(
@@ -804,6 +843,33 @@ fn refine_keyed_slots(
             &mut scratch.sort,
         );
         return RefineResult::One(part);
+    }
+
+    // Permutation-invariant raw-word prefix pre-split (`WordOrder::Orbit` only):
+    // walk target slots in ascending order while all earlier slots contain zero
+    // unpinned atoms, splitting minimal invariant-prefix classes (e.g. `NoBlock`
+    // before `SignedBlock`) without touching any block that an earlier slot's
+    // unpinned atoms could still constrain.
+    let mut all_dom_pinned = all_dom_pinned;
+    if !all_dom_pinned && mode == WordOrder::Orbit && !item.wide_bitset && !item.node.has_dyn_or_ref() {
+        if let SlotLayout::Words(rw) = slot {
+            refine_invariant_prefix_slots(
+                fg,
+                &mut part,
+                g,
+                n,
+                rw,
+                range,
+                payload_raw,
+                payload_canon,
+                &mut words_unpinned_mask,
+                &is_present,
+            );
+            let dom = part.dom();
+            let blo = part.block_lo();
+            let bhi = part.block_hi();
+            all_dom_pinned = (0..n).all(|pos| !is_present(dom[off + pos] as usize) || bhi[off + pos] - blo[off + pos] == 1);
+        }
     }
 
     // If every present domain key is already pinned to a singleton, refine
@@ -871,6 +937,7 @@ fn refine_keyed_slots(
                         canon: &payload_canon[o..o + rw],
                         wide_bitset: range_wide,
                         group_id: item.group_id,
+                        coset: item.coset,
                     })
                 });
                 return refine_ordered_children(fg, part, children, mode, scratch);
@@ -896,15 +963,15 @@ fn refine_keyed_slots(
     // without materializing `|B|!` tied leaves, while still refining any other
     // unpinned factors on a temporary factor-`g`-pinned view if uncoupled.
     if !item.node.has_dyn_or_ref() {
-        let w = item.plan.words();
-        let mut swapped_inline = [0u64; 16];
-        let mut swapped_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
-        let swapped: &mut [u64] = if w <= 16 { &mut swapped_inline[..w] } else { &mut swapped_heap };
-        let g_invariant = part.all_factor_block_swaps(fg, g, |swap_img| {
-            apply_item(mode, fg, swap_img, item, swapped);
-            cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, swapped, item.canon) == Ordering::Equal
-        });
-        scratch.recycle_words(swapped_heap);
+        let g_invariant = if bw_opt.is_none() && !part.factor_has_couples(fg, g) {
+            if let SlotLayout::Words(rw) = slot {
+                fcn_direct_is_block_swap_invariant(fg, &part, g, n, rw, range, item, mode, scratch)
+            } else {
+                whole_item_block_swap_invariant(fg, &part, g, item, mode, scratch)
+            }
+        } else {
+            whole_item_block_swap_invariant(fg, &part, g, item, mode, scratch)
+        };
         if g_invariant {
             if !has_unpinned_other_factor_words(fg, item.plan, item.raw, &part, g) {
                 return RefineResult::One(part);
@@ -1034,278 +1101,241 @@ fn try_couple_keyed_atom_bijection(
     true
 }
 
-/// Allocation-free candidate minimization for a `Shape::Ref` leaf in
-/// `WordOrder::Tlc`: compares candidate permutations on the pinned `Store`
-/// without freezing permuted images or thawing into heap `Value`s.
-fn minimize_ref_candidates_tlc(
+fn whole_item_block_swap_invariant(
     fg: &FactorGroupSpec,
-    mut candidates: Vec<Partition>,
+    part: &Partition,
+    g: usize,
     item: WorkItem<'_>,
-    store: &StoreRef,
+    mode: WordOrder,
     scratch: &mut FactorScratch,
-) -> RefineResult {
-    let h = item.raw[0];
-    let pin = store.pin();
-    let is_moved = |a: tlx_value::SymAtom| fg.lookup(a).is_some();
-    if !handle_orbit_facts_pin(&pin, item.group_id, h, &is_moved).has_moved {
-        return RefineResult::from_cands(candidates, scratch);
+) -> bool {
+    let w = item.plan.words();
+    let mut swapped_inline = [0u64; 16];
+    let mut swapped_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
+    let swapped: &mut [u64] = if w <= 16 { &mut swapped_inline[..w] } else { &mut swapped_heap };
+    let inv = part.all_factor_block_swaps(fg, g, |swap_img| {
+        apply_item(mode, fg, swap_img, item, swapped);
+        cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, swapped, item.canon) == Ordering::Equal
+    });
+    scratch.recycle_words(swapped_heap);
+    inv
+}
+
+/// Slot-localized adjacency transposition check for an uncoupled direct-factor
+/// `Fcn { Words(rw) }`: checks swapped slots `(k1, k2)` first (short-circuiting
+/// on the first mismatch) and skips `Union` `Copy` arms on unchanged slots.
+#[allow(clippy::too_many_arguments)]
+fn fcn_direct_is_block_swap_invariant(
+    fg: &FactorGroupSpec,
+    part: &Partition,
+    g: usize,
+    n: usize,
+    rw: usize,
+    range: &FactorPlan,
+    item: WorkItem<'_>,
+    mode: WordOrder,
+    scratch: &mut FactorScratch,
+) -> bool {
+    let range_node = item.node.range_node().expect("range node");
+    let range_wide = item.wide_bitset && range.has_wide_bitset();
+    let off = fg.factors[g].offset;
+    let dom = part.dom();
+    let bhi = part.block_hi();
+    if mode == WordOrder::Orbit && !range_wide && !item.node.has_dyn_or_ref() {
+        let mut lo = 0usize;
+        while lo < n {
+            let hi = bhi[off + lo] as usize;
+            if hi - lo > 1 {
+                for p in lo..hi - 1 {
+                    let k1 = dom[off + p] as usize;
+                    let k2 = dom[off + p + 1] as usize;
+                    if matches!(
+                        cmp_invariant_prefix(range, &item.canon[k1 * rw..(k1 + 1) * rw], &item.canon[k2 * rw..(k2 + 1) * rw]),
+                        Some(Ordering::Less | Ordering::Greater)
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            lo = hi;
+        }
     }
-    let allow_compact = fg.total_keys <= INLINE_KEYS;
-    let mut best_img: Option<ImgBuf> = None;
-    let mut best = CandStorage::Empty;
-    let mut cur_img = ImgBuf::default();
-    for part in candidates.drain(..) {
-        let refined = if !has_unpinned_words(fg, item.plan, item.raw, &part) {
-            RefineResult::One(part)
-        } else {
-            branch_single_word(fg, part, item, WordOrder::Tlc, scratch)
+    let mut swap_img = ImgBuf::default();
+    swap_img.resize(fg.total_keys);
+    fill_identity_img(fg, swap_img.as_mut_slice());
+    let mut tmp_inline = [0u64; 16];
+    let mut tmp_heap = if rw > 16 { scratch.take_words(rw) } else { Vec::new() };
+    let tmp: &mut [u64] = if rw <= 16 { &mut tmp_inline[..rw] } else { &mut tmp_heap };
+    let slot_matches = |src_slot: usize, tgt_slot: usize, simg: &[u16], buf: &mut [u64]| -> bool {
+        let so = src_slot * rw;
+        let to = tgt_slot * rw;
+        let raw_s = &item.raw[so..so + rw];
+        let canon_t = &item.canon[to..to + rw];
+        if let FactorPlan::Union { arms, .. } = range {
+            if let FactorPlan::Copy(0) = arms[raw_s[0] as usize] {
+                return raw_s[0] == canon_t[0] && canon_t[1..].iter().all(|&w| w == 0);
+            }
+            if let FactorPlan::Copy(_) = arms[raw_s[0] as usize] {
+                return cmp_words_mode(mode, range, range_node, range_wide, &item.canon[so..so + rw], canon_t) == Ordering::Equal;
+            }
+        }
+        let sub = WorkItem {
+            plan: range,
+            node: range_node,
+            raw: raw_s,
+            canon: &item.canon[so..so + rw],
+            wide_bitset: range_wide,
+            group_id: item.group_id,
+            coset: item.coset,
         };
-        if !refined.fill_first_img(fg, &mut cur_img) {
-            refined.recycle(scratch);
+        apply_item(mode, fg, simg, sub, buf);
+        cmp_words_mode(mode, range, range_node, range_wide, buf, canon_t) == Ordering::Equal
+    };
+
+    let mut invariant = true;
+    let mut lo = 0usize;
+    'blocks: while lo < n {
+        let hi = bhi[off + lo] as usize;
+        if hi - lo > 1 {
+            for p in lo..hi - 1 {
+                let k1 = dom[off + p] as usize;
+                let k2 = dom[off + p + 1] as usize;
+                let s = swap_img.as_mut_slice();
+                s[off + k1] = k2 as u16;
+                s[off + k2] = k1 as u16;
+                let ok = slot_matches(k2, k1, swap_img.as_slice(), tmp)
+                    && slot_matches(k1, k2, swap_img.as_slice(), tmp)
+                    && (0..n).all(|j| {
+                        j == k1
+                            || j == k2
+                            || !has_unpinned_words(fg, range, &item.raw[j * rw..(j + 1) * rw], part)
+                            || slot_matches(j, j, swap_img.as_slice(), tmp)
+                    });
+                let s = swap_img.as_mut_slice();
+                s[off + k1] = k1 as u16;
+                s[off + k2] = k2 as u16;
+                if !ok {
+                    invariant = false;
+                    break 'blocks;
+                }
+            }
+        }
+        lo = hi;
+    }
+    scratch.recycle_words(tmp_heap);
+    invariant
+}
+
+/// Sound prefix-only invariant-prefix pre-split on `Fcn`/`Map` word slots in
+/// `WordOrder::Orbit`.
+///
+/// Walks target slots `t = 0..n` in strictly ascending order, maintaining the
+/// invariant that every earlier present slot `< t` contains zero unpinned
+/// atoms (so its permuted payload cannot depend on how slots `>= t` are
+/// mapped). At each multi-element block `B` encountered at its minimum target
+/// slot `t`:
+/// - Finds the `cmp_invariant_prefix`-minimal equivalence class `S \subseteq B`.
+/// - If every key in `S` contains zero unpinned atoms and the first `|S|`
+///   target slots of `B` are contiguous (`t..t + |S|`), bulk-places `S` at
+///   `t..t + |S|` and continues at `t + |S|`.
+/// - Else if `|S| == 1` (`S = {k}`), pins `k` at `t` and continues only if
+///   `k`'s payload has zero unpinned atoms after pinning.
+/// - Otherwise stops immediately so `branch_keyed` resolves coupled unpinned
+///   references in exact slot order.
+#[allow(clippy::too_many_arguments)]
+fn refine_invariant_prefix_slots(
+    fg: &FactorGroupSpec,
+    part: &mut Partition,
+    g: usize,
+    n: usize,
+    rw: usize,
+    range: &FactorPlan,
+    payload_raw: &[u64],
+    payload_canon: &[u64],
+    unpinned_mask: &mut u64,
+    is_present: &impl Fn(usize) -> bool,
+) {
+    let off = fg.factors[g].offset;
+    let mut tgt_to_pos = [0u8; INLINE_KEYS];
+    if n <= INLINE_KEYS {
+        let tgt = part.tgt();
+        for pos in 0..n {
+            tgt_to_pos[tgt[off + pos] as usize] = pos as u8;
+        }
+    }
+    let mut min_buf = ImgBuf::default();
+    let mut part_refined = false;
+    let slot_has_unpinned = |k: usize, part: &Partition, mask: &mut u64, refined: bool| -> bool {
+        if n <= 64 {
+            let bit = 1u64 << k;
+            if *mask & bit == 0 {
+                return false;
+            }
+            if !refined {
+                return true;
+            }
+            if !has_unpinned_words(fg, range, &payload_raw[k * rw..(k + 1) * rw], part) {
+                *mask &= !bit;
+                return false;
+            }
+            true
+        } else {
+            has_unpinned_words(fg, range, &payload_raw[k * rw..(k + 1) * rw], part)
+        }
+    };
+    let mut t = 0usize;
+    while t < n {
+        let pos = if n <= INLINE_KEYS {
+            tgt_to_pos[t] as usize
+        } else {
+            let Some(p) = (0..n).find(|&p| part.tgt()[off + p] == t as u16) else {
+                break;
+            };
+            p
+        };
+        let lo = part.block_lo()[off + pos] as usize;
+        let hi = part.block_hi()[off + pos] as usize;
+        let first_k = part.dom()[off + lo] as usize;
+        if !is_present(first_k) {
+            t += 1;
             continue;
         }
-        match &mut best_img {
-            None => {
-                best_img = Some(cur_img.clone());
-                best.reset_with_result(fg, refined, allow_compact, scratch);
-            }
-            Some(bimg) => {
-                let ord =
-                    cmp_tlc_permuted_pin(&pin, h, &FactorAtomMap::new(fg, cur_img.as_slice()), h, &FactorAtomMap::new(fg, bimg.as_slice()))
-                        .expect("orbit_cmp_safe_pin guarantees total cmp_tlc");
-                match ord {
-                    Ordering::Greater => refined.recycle(scratch),
-                    Ordering::Equal => best.extend_with_result(fg, refined, allow_compact, scratch),
-                    Ordering::Less => {
-                        bimg.clone_from(&cur_img);
-                        best.reset_with_result(fg, refined, allow_compact, scratch);
-                    }
-                }
-            }
-        }
-    }
-    scratch.recycle_cands(candidates);
-    best.finish(fg, scratch)
-}
-
-/// Fast zero-allocation comparison when every candidate partition is already
-/// complete (`is_complete()`): no refinement or branching is needed, and
-/// direct-factor `Fcn` variables compare slot-by-slot so losers are pruned on
-/// the first differing slot without permuting the rest of a wide function.
-fn minimize_complete_candidates(
-    fg: &FactorGroupSpec,
-    mut candidates: Vec<Partition>,
-    item: WorkItem<'_>,
-    mode: WordOrder,
-    scratch: &mut FactorScratch,
-) -> RefineResult {
-    if candidates.len() <= 1 || item.plan.is_identity() {
-        return RefineResult::from_cands(candidates, scratch);
-    }
-    if mode == WordOrder::Tlc {
-        if let FactorPlan::Ref(store, _) = item.plan {
-            return minimize_ref_candidates_tlc(fg, candidates, item, store, scratch);
-        }
-    }
-    if let FactorPlan::Fcn { dom: DomMap::DirectFactor { factor, len }, slot: SlotLayout::Words(rw), range, .. } = item.plan {
-        let g = *factor as usize;
-        let off = fg.factors[g].offset;
-        let n = *len;
-        let rw = *rw;
-        let range_node = item.node.range_node().expect("fcn range node");
-        let range_wide = item.wide_bitset && range.has_wide_bitset();
-        let mut cands = candidates;
-        let mut cur_img = ImgBuf::default();
-        let mut cur_slot = std::mem::take(&mut scratch.cand_cur);
-        let mut best_slot = std::mem::take(&mut scratch.cand_best);
-        cur_slot.resize(rw, 0);
-        best_slot.resize(rw, 0);
-        for target_t in 0..n as u16 {
-            if cands.len() <= 1 {
+        let block_len = hi - lo;
+        if block_len == 1 {
+            if slot_has_unpinned(first_k, part, unpinned_mask, part_refined) {
                 break;
             }
-            let mut next_best = scratch.take_cands();
-            for part in cands.drain(..) {
-                let dom = part.dom();
-                let tgt = part.tgt();
-                let pos = (0..n).find(|&p| tgt[off + p] == target_t).expect("target slot");
-                let k = dom[off + pos] as usize;
-                let o = k * rw;
-                let sub = WorkItem {
-                    plan: range,
-                    node: range_node,
-                    raw: &item.raw[o..o + rw],
-                    canon: &item.canon[o..o + rw],
-                    wide_bitset: range_wide,
-                    group_id: item.group_id,
-                };
-                if range.is_identity() {
-                    cur_slot.copy_from_slice(sub.canon);
-                } else {
-                    part.fill_img_buf(fg, &mut cur_img);
-                    apply_item(mode, fg, cur_img.as_slice(), sub, &mut cur_slot);
-                }
-                if next_best.is_empty() {
-                    best_slot.copy_from_slice(&cur_slot);
-                    next_best.push(part);
-                } else {
-                    match cmp_words_mode(mode, range, range_node, range_wide, &cur_slot, &best_slot) {
-                        Ordering::Greater => {}
-                        Ordering::Equal => next_best.push(part),
-                        Ordering::Less => {
-                            best_slot.copy_from_slice(&cur_slot);
-                            next_best.clear();
-                            next_best.push(part);
-                        }
-                    }
-                }
-            }
-            scratch.recycle_cands(cands);
-            cands = next_best;
+            t += 1;
+            continue;
         }
-        scratch.cand_cur = cur_slot;
-        scratch.cand_best = best_slot;
-        return RefineResult::from_cands(cands, scratch);
-    }
-
-    let w = item.plan.words();
-    let mut cur_img = ImgBuf::default();
-    let mut cur_words = std::mem::take(&mut scratch.cand_cur);
-    let mut best_words = std::mem::take(&mut scratch.cand_best);
-    cur_words.resize(w, 0);
-    best_words.resize(w, 0);
-    let allow_compact = fg.total_keys <= INLINE_KEYS;
-    let mut best = CandStorage::Empty;
-    for part in candidates.drain(..) {
-        part.fill_img_buf(fg, &mut cur_img);
-        apply_item(mode, fg, cur_img.as_slice(), item, &mut cur_words);
-        if best.is_empty() {
-            best_words.copy_from_slice(&cur_words);
-            best.reset_with(fg, part, allow_compact, scratch);
+        debug_assert_eq!(pos, lo, "first encounter of block in ascending target order must be its minimum target");
+        let chosen = min_invariant_prefix_keys(range, rw, payload_canon, &part.dom()[off + lo..off + hi], &mut min_buf);
+        let min_k = chosen[0];
+        let min_len = chosen.len();
+        let all_min_pinned = chosen.iter().all(|&k| !slot_has_unpinned(k as usize, part, unpinned_mask, part_refined));
+        if all_min_pinned {
+            let contiguous = min_len == 1 || part.tgt()[off + lo + min_len - 1] as usize == t + min_len - 1;
+            if !contiguous {
+                break;
+            }
+            if min_len < block_len {
+                if min_len == 1 {
+                    part.pin_to_slot(fg, g, min_k as usize, lo);
+                } else {
+                    part.bulk_place_first(fg, g, lo, chosen);
+                }
+                part_refined = true;
+            }
+            t += min_len;
+        } else if min_len == 1 {
+            part.pin_to_slot(fg, g, min_k as usize, lo);
+            part_refined = true;
+            if slot_has_unpinned(min_k as usize, part, unpinned_mask, true) {
+                break;
+            }
+            t += 1;
         } else {
-            match cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, &cur_words, &best_words) {
-                Ordering::Greater => {}
-                Ordering::Equal => best.push(fg, part, allow_compact, scratch),
-                Ordering::Less => {
-                    best_words.copy_from_slice(&cur_words);
-                    best.reset_with(fg, part, allow_compact, scratch);
-                }
-            }
-        }
-    }
-    scratch.recycle_cands(candidates);
-    scratch.cand_cur = cur_words;
-    scratch.cand_best = best_words;
-    best.finish(fg, scratch)
-}
-
-/// Refine and prune a set of tied candidate partitions on `pending_item`.
-pub(super) fn minimize_across_candidates(
-    fg: &FactorGroupSpec,
-    mut candidates: Vec<Partition>,
-    pending_item: PendingItem<'_>,
-    mode: WordOrder,
-    scratch: &mut FactorScratch,
-) -> RefineResult {
-    let allow_compact = fg.total_keys <= INLINE_KEYS;
-    match pending_item {
-        PendingItem::PackedAtom { table, raw_code } => {
-            let mut best_val = u64::MAX;
-            let mut best = CandStorage::Empty;
-            for mut part in candidates.drain(..) {
-                if let Some((g, k)) = table.code_to_key[raw_code as usize] {
-                    part.pin_smallest(fg, g as usize, k as usize);
-                }
-                let val = map_scalar_part(fg, table, &part, raw_code);
-                match val.cmp(&best_val) {
-                    Ordering::Greater => {}
-                    Ordering::Equal => best.push(fg, part, allow_compact, scratch),
-                    Ordering::Less => {
-                        best_val = val;
-                        best.reset_with(fg, part, allow_compact, scratch);
-                    }
-                }
-            }
-            scratch.recycle_cands(candidates);
-            best.finish(fg, scratch)
-        }
-        PendingItem::PackedSub { plan, node, raw_word, group_id } => {
-            let w = [raw_word];
-            let sub = WorkItem { plan, node, raw: &w, canon: &w, wide_bitset: false, group_id };
-            minimize_across_candidates(fg, candidates, PendingItem::Word(sub), mode, scratch)
-        }
-        PendingItem::Word(item) => {
-            if item.plan.is_identity() {
-                return RefineResult::from_cands(candidates, scratch);
-            }
-            if mode == WordOrder::Tlc {
-                if let FactorPlan::Ref(store, _) = item.plan {
-                    return minimize_ref_candidates_tlc(fg, candidates, item, store, scratch);
-                }
-            }
-            let decompose_for_ref = mode == WordOrder::Tlc && item.node.has_ref();
-            if !decompose_for_ref && candidates.iter().all(Partition::is_complete) {
-                return minimize_complete_candidates(fg, candidates, item, mode, scratch);
-            }
-            // Decompose fixed-order composites field-by-field to prune losers early
-            // (and peel `Ref`-bearing `Record`/`Tuple` down to leaf `FactorPlan::Ref`).
-            match item.plan {
-                FactorPlan::Product { fields, .. } => {
-                    return advance_ordered_children(fg, RefineResult::Many(candidates), product_children(fields, item), mode, scratch);
-                }
-                FactorPlan::Union { arms, .. } => {
-                    return minimize_across_candidates(fg, candidates, PendingItem::Word(union_child(arms, item)), mode, scratch);
-                }
-                FactorPlan::Seq { elem, elem_words, .. } => {
-                    return advance_ordered_children(
-                        fg,
-                        RefineResult::Many(candidates),
-                        seq_children(elem, *elem_words, item),
-                        mode,
-                        scratch,
-                    );
-                }
-                _ => {}
-            }
-            if candidates.iter().all(Partition::is_complete) {
-                return minimize_complete_candidates(fg, candidates, item, mode, scratch);
-            }
-
-            let w = item.plan.words();
-            let mut best = CandStorage::Empty;
-            let mut cur_img = ImgBuf::default();
-            let mut cur_inline = [0u64; 16];
-            let mut best_inline = [0u64; 16];
-            let mut cur_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
-            let mut best_heap = if w > 16 { scratch.take_words(w) } else { Vec::new() };
-            let cur_words: &mut [u64] = if w <= 16 { &mut cur_inline[..w] } else { &mut cur_heap };
-            let best_words: &mut [u64] = if w <= 16 { &mut best_inline[..w] } else { &mut best_heap };
-
-            for part in candidates.drain(..) {
-                let refined = refine_item(fg, part, item, mode, scratch);
-                if !refined.fill_first_img(fg, &mut cur_img) {
-                    refined.recycle(scratch);
-                    continue;
-                }
-                apply_item(mode, fg, cur_img.as_slice(), item, cur_words);
-                if best.is_empty() {
-                    best_words.copy_from_slice(cur_words);
-                    best.reset_with_result(fg, refined, allow_compact, scratch);
-                } else {
-                    match cmp_words_mode(mode, item.plan, item.node, item.wide_bitset, cur_words, best_words) {
-                        Ordering::Greater => refined.recycle(scratch),
-                        Ordering::Equal => best.extend_with_result(fg, refined, allow_compact, scratch),
-                        Ordering::Less => {
-                            best_words.copy_from_slice(cur_words);
-                            best.reset_with_result(fg, refined, allow_compact, scratch);
-                        }
-                    }
-                }
-            }
-            scratch.recycle_cands(candidates);
-            scratch.recycle_words(cur_heap);
-            scratch.recycle_words(best_heap);
-            best.finish(fg, scratch)
+            break;
         }
     }
 }

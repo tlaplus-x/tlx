@@ -32,28 +32,17 @@ fn fresh_alloc_choose_reduces_and_interp_compile_paranoid_agree() {
     assert_eq!(unred.code, 0, "unreduced -tlc failed:\n{}", unred.text());
     let unred_distinct = parse_distinct(&unred.stdout);
 
-    // Default mode (without `-optimize`) must leave OrbitSafety off and record
-    // the `-stats` note rather than regressing zero-copy ProjectedView speed.
-    let def_mode = tlx_testkit::tlx_default!()
-        .args(["check", spec.to_str().unwrap(), "-interp", "-stats"])
-        .dir(&dir)
-        .timeout(Duration::from_secs(60))
-        .run();
-    assert_eq!(def_mode.code, 0, "default-mode -interp failed:\n{}", def_mode.text());
-    assert!(!def_mode.stdout.contains("(symmetry-reduced)"), "default mode must not activate OrbitSafety:\n{}", def_mode.text());
-    assert_eq!(parse_distinct(&def_mode.stdout), unred_distinct, "default mode distinct count must match baseline");
-    assert!(def_mode.stderr.contains("requires -optimize"), "default mode -stats must note -optimize gate:\n{}", def_mode.text());
-
+    // Default mode (without `-optimize`) activates SemiFactorized `Aut(2) x Permutations(Hash)`.
     let proof_interp = dir.join("proofs_interp");
     let interp = tlx_testkit::tlx_default!()
-        .args(["check", spec.to_str().unwrap(), "-interp", "-optimize"])
+        .args(["check", spec.to_str().unwrap(), "-interp"])
         .env("TLX_PROOF_DIR", &proof_interp)
         .env("TLX_SYMMETRY_PARANOID", "10")
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();
-    assert_eq!(interp.code, 0, "reduced -interp failed:\n{}", interp.text());
-    assert!(interp.stdout.contains("(symmetry-reduced)"), "expected symmetry-reduced:\n{}", interp.text());
+    assert_eq!(interp.code, 0, "default-mode reduced -interp failed:\n{}", interp.text());
+    assert!(interp.stdout.contains("(symmetry-reduced)"), "expected symmetry-reduced in default mode:\n{}", interp.text());
     assert!(interp.stdout.contains("Permutations(Hash)"), "expected Permutations(Hash):\n{}", interp.text());
     assert!(
         interp.stdout.contains("Aut(Node, PrivKey, PubKey; order 2)"),
@@ -66,15 +55,25 @@ fn fresh_alloc_choose_reduces_and_interp_compile_paranoid_agree() {
         "expected >= 2x distinct-state reduction on FreshAllocChoose: unreduced={unred_distinct}, reduced={red_distinct}"
     );
 
+    // `-noautosymmetry` keeps the search unreduced.
+    let noauto = tlx_testkit::tlx_default!()
+        .args(["check", spec.to_str().unwrap(), "-interp", "-noautosymmetry"])
+        .dir(&dir)
+        .timeout(Duration::from_secs(60))
+        .run();
+    assert_eq!(noauto.code, 0, "-noautosymmetry -interp failed:\n{}", noauto.text());
+    assert!(!noauto.stdout.contains("(symmetry-reduced)"), "-noautosymmetry must stay unreduced:\n{}", noauto.text());
+    assert_eq!(parse_distinct(&noauto.stdout), unred_distinct, "-noautosymmetry distinct count must match baseline");
+
     let compile = tlx_testkit::tlx_default!()
-        .args(["check", spec.to_str().unwrap(), "-compile", "-optimize"])
+        .args(["check", spec.to_str().unwrap(), "-compile"])
         .env("TLX_PROOF_DIR", dir.join("proofs_compile"))
         .env("TLX_PARANOID", "1")
         .env("TLX_SYMMETRY_PARANOID", "10")
         .dir(&dir)
         .timeout(Duration::from_secs(90))
         .run();
-    assert_eq!(compile.code, 0, "reduced -compile paranoid failed:\n{}", compile.text());
+    assert_eq!(compile.code, 0, "default-mode reduced -compile paranoid failed:\n{}", compile.text());
     assert!(compile.stdout.contains("(symmetry-reduced)"));
     assert_eq!(
         tlx_testkit::cli::counts(&interp.stdout),
@@ -82,6 +81,22 @@ fn fresh_alloc_choose_reduces_and_interp_compile_paranoid_agree() {
         "interp and compile counts must agree:\ninterp:\n{}\ncompile:\n{}",
         interp.text(),
         compile.text()
+    );
+
+    // Also verify `TLX_VALUE_STORE=1` + `TLX_PARANOID=1` in default mode.
+    let compile_vs = tlx_testkit::tlx_default!()
+        .args(["check", spec.to_str().unwrap(), "-compile"])
+        .env("TLX_PROOF_DIR", dir.join("proofs_compile_vs"))
+        .env("TLX_VALUE_STORE", "1")
+        .env("TLX_PARANOID", "1")
+        .dir(&dir)
+        .timeout(Duration::from_secs(90))
+        .run();
+    assert_eq!(compile_vs.code, 0, "default-mode -compile TLX_VALUE_STORE=1 failed:\n{}", compile_vs.text());
+    assert_eq!(
+        tlx_testkit::cli::counts(&interp.stdout),
+        tlx_testkit::cli::counts(&compile_vs.stdout),
+        "TLX_VALUE_STORE=1 counts must agree with interp"
     );
 
     let certs: Vec<_> = std::fs::read_dir(&proof_interp)
@@ -117,7 +132,7 @@ fn fresh_alloc_choose_counterexample_matches_unreduced_across_tiers() {
             .timeout(Duration::from_secs(60))
             .run();
         let red = tlx_testkit::tlx_default!()
-            .args(["check", "FreshAllocChoose.tla", tier, "-optimize"])
+            .args(["check", "FreshAllocChoose.tla", tier])
             .env("TLX_PROOF_DIR", dir.join(format!("proofs_{}", &tier[1..])))
             .dir(&dir)
             .timeout(Duration::from_secs(60))
@@ -146,31 +161,17 @@ fn nano_small_end_to_end_reduces_and_matches_baseline_if_present() {
     assert_eq!(unred.code, 0, "baseline MCNanoSmall -tlc -interp failed:\n{}", unred.text());
     let unred_distinct = parse_distinct(&unred.stdout);
 
-    // Default mode (without `-optimize`) keeps MCNano unreduced and records
-    // the `-optimize` gate note under `-stats`.
-    let def_mode = tlx_testkit::tlx_default!()
-        .args(["check", "-config", cfg.to_str().unwrap(), "-interp", "-stats", spec.to_str().unwrap()])
-        .dir(&dir)
-        .timeout(Duration::from_secs(60))
-        .run();
-    assert_eq!(def_mode.code, 0, "default-mode MCNanoSmall -interp failed:\n{}", def_mode.text());
-    assert!(!def_mode.stdout.contains("(symmetry-reduced)"), "default mode must not activate OrbitSafety:\n{}", def_mode.text());
-    assert_eq!(parse_distinct(&def_mode.stdout), unred_distinct, "default-mode MCNanoSmall must match unreduced distinct count");
-    assert!(
-        def_mode.stderr.contains("requires -optimize"),
-        "default-mode MCNanoSmall -stats must note -optimize gate:\n{}",
-        def_mode.text()
-    );
-
+    // Default mode (without `-optimize`) activates SemiFactorized `Aut(2) x Permutations(Hash)` on MCNanoSmall.
     let proof_dir = dir.join("proofs_nano");
     let red = tlx_testkit::tlx_default!()
-        .args(["check", "-config", cfg.to_str().unwrap(), "-interp", "-optimize", spec.to_str().unwrap()])
+        .args(["check", "-config", cfg.to_str().unwrap(), "-interp", spec.to_str().unwrap()])
         .env("TLX_PROOF_DIR", &proof_dir)
+        .env("TLX_SYMMETRY_PARANOID", "10")
         .dir(&dir)
         .timeout(Duration::from_secs(60))
         .run();
-    assert_eq!(red.code, 0, "reduced MCNanoSmall -interp -optimize failed:\n{}", red.text());
-    assert!(red.stdout.contains("(symmetry-reduced)"), "expected symmetry-reduced:\n{}", red.text());
+    assert_eq!(red.code, 0, "default-mode reduced MCNanoSmall -interp failed:\n{}", red.text());
+    assert!(red.stdout.contains("(symmetry-reduced)"), "expected symmetry-reduced in default mode:\n{}", red.text());
     assert!(red.stdout.contains("Permutations(Hash)"), "expected Permutations(Hash):\n{}", red.text());
     assert!(red.stdout.contains("Aut(PrivateKey, PublicKey, Node; order 2)"), "expected Aut subgroup:\n{}", red.text());
     assert!(red.stdout.contains("No error has been found."));
@@ -179,6 +180,16 @@ fn nano_small_end_to_end_reduces_and_matches_baseline_if_present() {
         red_distinct * 2 < unred_distinct,
         "expected Hash symmetry to reduce strictly beyond Aut(2) on MCNanoSmall: unreduced={unred_distinct}, reduced={red_distinct}"
     );
+    let red_compile = tlx_testkit::tlx_default!()
+        .args(["check", "-config", cfg.to_str().unwrap(), "-compile", spec.to_str().unwrap()])
+        .env("TLX_PROOF_DIR", dir.join("proofs_nano_compile"))
+        .env("TLX_PARANOID", "1")
+        .env("TLX_SYMMETRY_PARANOID", "10")
+        .dir(&dir)
+        .timeout(Duration::from_secs(90))
+        .run();
+    assert_eq!(red_compile.code, 0, "default-mode reduced MCNanoSmall -compile paranoid failed:\n{}", red_compile.text());
+    assert_eq!(parse_distinct(&red_compile.stdout), red_distinct, "MCNanoSmall -compile must match -interp distinct count");
     let certs: Vec<_> = std::fs::read_dir(&proof_dir)
         .unwrap()
         .filter_map(|e| {

@@ -124,9 +124,11 @@ non-`CHOOSE` breaker applies, `autosym::analyze` records the atom-partitioned ca
 every `CHOOSE` in the model choice-irrelevant — covering unique-witness key selections (including
 inductively proved at-most-one active key in a key set or Boolean flag map), projected
 uniform/constant-value selections, and commutative-associative recursive `CHOOSE` integer set-sum
-folds (`chooseFoldAdd`) — or, under `-optimize`, when `FreshAllocSymCertificate` proves orbit
+folds (`chooseFoldAdd`) — or when `FreshAllocSymCertificate` proves orbit
 simulation for an injective-memo fresh-slot allocator `CHOOSE` (optionally coupled with `Aut(C)`
-subgroups and an inductively reconstructible omitting tuple `VIEW`) — while preserving
+subgroups and an inductively reconstructible omitting tuple `VIEW`, enabled in default mode when
+the resulting group is factorized, semi-factorized `H x prod Sym(K_g)` with `|H| <= 16`, or small
+explicit `|G| <= 16`, and unconditionally under `-optimize`) — while preserving
 empty-witness `CHOOSE` errors; uncertified `CHOOSE`
 forms remain rejected at their source span. Effects — `Print`/`PrintT`, `TLCGet`/`TLCSet`,
 `JavaTime`, `Trace`, IO and JSON — do not break the proof by themselves but rule out any
@@ -171,7 +173,7 @@ product by partition refinement without enumerating `|G|` permutations
 per-state permutation cost. Skipped groups are named under `-stats`. In the compiled tier a
 declared or automatic group above 720 elements is still fingerprinted on encoded words:
 factorized groups of any order use word-level canonicalization
-(`crates/tlx-layout/src/permute/factor.rs`, `enc/model/symmetry.rs`), and handle-bearing
+(`crates/tlx-layout/src/permute/factor/mod.rs`, `enc/model/symmetry.rs`), and handle-bearing
 `Shape::Ref` slots are compared directly on `StorePin`; only shapes that cannot be ordered on
 words or permuted from their layout fall back to
 decoding the state and reducing its values in the interpreter. Both paths apply the same certified

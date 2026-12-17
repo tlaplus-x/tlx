@@ -1021,9 +1021,12 @@ fn speculate(
 }
 
 fn atom_orbits(base: &InterpModel) -> AtomOrbits {
-    match base.symmetry_factors() {
-        Some(factors) => AtomOrbits::from_factors(&factors),
-        None => AtomOrbits::from_group(base.symmetry_maps()),
+    if let Some(factors) = base.symmetry_factors() {
+        AtomOrbits::from_factors(&factors)
+    } else if let Some((cosets, factors)) = base.semi_factorized_symmetry() {
+        AtomOrbits::from_semi_factorized(cosets, &factors)
+    } else {
+        AtomOrbits::from_group(base.symmetry_maps())
     }
 }
 

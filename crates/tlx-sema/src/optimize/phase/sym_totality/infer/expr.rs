@@ -55,7 +55,13 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         let sh = self.infer_expr_kind(e, in_prime, vars, env, steps);
-        if self.subgroup_generators.is_some() && shape_contains_top(&sh) {
+        if self.subgroup_generators.is_some()
+            && !matches!(
+                &*e.kind,
+                ExprKind::Var(_) | ExprKind::Local(_) | ExprKind::Bool(_) | ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::CfgLiteral(_)
+            )
+            && shape_contains_top(&sh)
+        {
             if let Some(exact) = self.try_closed_const_shape(e) {
                 return exact;
             }
@@ -98,13 +104,13 @@ impl<'a> TotalityChecker<'a> {
                 None => Shape::Top,
             },
             ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Quant { .. } => Shape::Bool,
-            ExprKind::Tuple(es) => Shape::Tuple(es.iter().map(|x| self.infer_expr(x, in_prime, vars, env, steps)).collect()),
+            ExprKind::Tuple(es) => Shape::tuple(es.iter().map(|x| self.infer_expr(x, in_prime, vars, env, steps)).collect()),
             ExprKind::Record(fs) => {
                 let mut map = BTreeMap::new();
                 for (name, val) in fs {
                     map.insert(name.clone(), self.infer_expr(val, in_prime, vars, env, steps));
                 }
-                Shape::Record(map)
+                Shape::record(map)
             }
             ExprKind::Field { record, field } => {
                 let rs = self.infer_expr(record, in_prime, vars, env, steps);
@@ -174,7 +180,7 @@ impl<'a> TotalityChecker<'a> {
                     map.insert(name.clone(), elem);
                     card = card.and_then(|a| c.and_then(|b| a.checked_mul(b))).filter(|&v| v <= MAX_I32_U32);
                 }
-                Shape::Set { elem: Box::new(Shape::Record(map)), finite, max_card: card }
+                Shape::Set { elem: Box::new(Shape::record(map)), finite, max_card: card }
             }
             ExprKind::Choose { vars: cvars, set, .. } => self.infer_choose(cvars, set.as_ref(), in_prime, vars, env, steps),
             ExprKind::Apply { op: OpRef::Def(id), args } => self.infer_rec_apply(*id, args, in_prime, vars, env, steps),
@@ -286,7 +292,7 @@ impl<'a> TotalityChecker<'a> {
         } else if doms.len() == 1 {
             doms.pop().unwrap()
         } else {
-            Shape::Tuple(doms)
+            Shape::tuple(doms)
         };
         let range = if empty_dom { Shape::Bottom } else { self.infer_expr(body, in_prime, vars, &local_env, steps) };
         if !empty_dom && matches!(range, Shape::Bottom | Shape::Top) {
@@ -347,7 +353,7 @@ impl<'a> TotalityChecker<'a> {
                 let key_shape = if ixs.len() == 1 {
                     self.infer_expr(&ixs[0], in_prime, vars, env, steps)
                 } else {
-                    Shape::Tuple(ixs.iter().map(|ix| self.infer_expr(ix, in_prime, vars, env, steps)).collect())
+                    Shape::tuple(ixs.iter().map(|ix| self.infer_expr(ix, in_prime, vars, env, steps)).collect())
                 };
                 if except_key_provably_absent(&cur, &key_shape, self.groups) {
                     continue;
@@ -674,7 +680,7 @@ impl<'a> TotalityChecker<'a> {
                     parts.push(e);
                     card = card.and_then(|a| c.and_then(|b| a.checked_mul(b))).filter(|&v| v <= MAX_I32_U32);
                 }
-                Shape::Set { elem: Box::new(Shape::Tuple(parts)), finite, max_card: card }
+                Shape::Set { elem: Box::new(Shape::tuple(parts)), finite, max_card: card }
             }
             (B::Seq, [a]) => {
                 let elem = self.infer_set_elem(a, in_prime, vars, env, steps);
@@ -707,7 +713,7 @@ impl<'a> TotalityChecker<'a> {
                 let elem_x = self.infer_expr(x, in_prime, vars, env, steps);
                 match self.infer_expr(s, in_prime, vars, env, steps) {
                     Shape::Tuple(mut ts) => {
-                        ts.push(elem_x);
+                        std::sync::Arc::make_mut(&mut ts).push(elem_x);
                         Shape::Tuple(ts)
                     }
                     Shape::Seq { elem, min_len, max_len } => Shape::Seq {
@@ -723,7 +729,7 @@ impl<'a> TotalityChecker<'a> {
                 let sb = self.infer_expr(b, in_prime, vars, env, steps);
                 match (sa, sb) {
                     (Shape::Tuple(mut ta), Shape::Tuple(tb)) => {
-                        ta.extend(tb);
+                        std::sync::Arc::make_mut(&mut ta).extend(tb.iter().cloned());
                         Shape::Tuple(ta)
                     }
                     (a, b) => match (seq_elem_bounds(&a), seq_elem_bounds(&b)) {
@@ -745,7 +751,7 @@ impl<'a> TotalityChecker<'a> {
             },
             (B::Tail, [s]) => match self.infer_expr(s, in_prime, vars, env, steps) {
                 Shape::Bottom => Shape::Bottom,
-                Shape::Tuple(ts) if !ts.is_empty() => Shape::Tuple(ts[1..].to_vec()),
+                Shape::Tuple(ts) if !ts.is_empty() => Shape::tuple(ts[1..].to_vec()),
                 Shape::Tuple(_) => Shape::Bottom,
                 Shape::Seq { elem, min_len, max_len } => {
                     Shape::Seq { elem, min_len: min_len.saturating_sub(1), max_len: max_len.map(|m| m.saturating_sub(1)) }
@@ -761,7 +767,7 @@ impl<'a> TotalityChecker<'a> {
                 let vs = self.infer_expr(v, in_prime, vars, env, steps);
                 if let ExprKind::Str(s) = &*k.kind {
                     if !self.all_keys.contains_str(s) {
-                        return Shape::Record(BTreeMap::from([(s.clone(), vs)]));
+                        return Shape::record(BTreeMap::from([(s.clone(), vs)]));
                     }
                 }
                 let exact_dom = match &*k.kind {
@@ -776,11 +782,11 @@ impl<'a> TotalityChecker<'a> {
                 let sb = self.infer_expr(b, in_prime, vars, env, steps);
                 if let (Shape::Record(ma), Shape::Record(mb)) = (&sa, &sb) {
                     if ma.len() + mb.len() <= 64 {
-                        let mut merged = mb.clone();
-                        for (k, v) in ma {
+                        let mut merged = (**mb).clone();
+                        for (k, v) in ma.iter() {
                             merged.insert(k.clone(), v.clone());
                         }
-                        return Shape::Record(merged);
+                        return Shape::record(merged);
                     }
                 }
                 match (fn_dom_range(&sa), fn_dom_range(&sb)) {

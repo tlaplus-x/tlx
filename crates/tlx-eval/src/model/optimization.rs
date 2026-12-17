@@ -1024,33 +1024,38 @@ impl InterpModel {
     }
 
     /// Fast fingerprint for projected symmetry when `view` is a pure tuple of
-    /// retained state variables: compares permutations in-place via
-    /// `Group::least_perm` (building only the winning permutation's image) and
-    /// falls back to `projected_orbit` if TLC comparison encounters mixed types.
+    /// retained state variables (including 0-ary variable-group definitions):
+    /// compares permutations in-place over the original variable indices so
+    /// per-variable `ScalarsetLayout`s (`Int` scalarsets) stay aligned, and
+    /// falls back to `least_total_state_perm` if TLC comparison encounters
+    /// mixed types.
     pub(super) fn projected_orbit_fp(&self, view: &Expr, vals: &[Value], level: u32) -> EResult<u64> {
         if self.ordered_projection.is_none() {
-            if let Some(retained) = tuple_var_values(view, vals).filter(|v| !v.is_empty()) {
-                let order: Vec<usize> = (0..retained.len()).collect();
-                if let Ok(opt_p) = self.group.least_perm(&mut super::symmetry::StateVals::Given(&retained), &order) {
-                    let mut fps = Vec::with_capacity(retained.len());
-                    match opt_p {
-                        None => {
-                            for v in &retained {
-                                fps.push(tlx_value::fingerprint::fingerprint(v)?);
-                            }
-                        }
-                        Some(perm) => {
-                            for v in &retained {
-                                let fp = match perm.apply(v)? {
-                                    Some(img) => tlx_value::fingerprint::fingerprint(&img)?,
-                                    None => tlx_value::fingerprint::fingerprint(v)?,
-                                };
-                                fps.push(fp);
-                            }
+            if let Some(vars) = self.tuple_view_vars() {
+                let order: Vec<usize> = vars.iter().map(|v| v.idx()).collect();
+                let opt_p = match self.group.least_perm(&mut super::symmetry::StateVals::Given(vals), &order) {
+                    Ok(p) => p,
+                    Err(_) => self.group.least_total_state_perm(vals, &order)?,
+                };
+                let mut fps = Vec::with_capacity(order.len());
+                match opt_p {
+                    None => {
+                        for &i in &order {
+                            fps.push(tlx_value::fingerprint::fingerprint(&vals[i])?);
                         }
                     }
-                    return super::symmetry::combine_fps(&fps);
+                    Some(perm) => {
+                        for &i in &order {
+                            let v = &vals[i];
+                            let fp = match perm.apply_with_layout(v, self.group.var_layout(i))? {
+                                Some(img) => tlx_value::fingerprint::fingerprint(&img)?,
+                                None => tlx_value::fingerprint::fingerprint(v)?,
+                            };
+                            fps.push(fp);
+                        }
+                    }
                 }
+                return super::symmetry::combine_fps(&fps);
             }
         }
         let projected = self.projected_value(view, vals, level)?;

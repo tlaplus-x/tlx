@@ -168,7 +168,7 @@ pub(super) fn exact_sym_mask_of_shape(s: &Shape) -> Option<GroupMask> {
         Shape::Str { groups, unmoved: Some(u) } if *groups != 0 && u.is_empty() => Some(*groups),
         Shape::Union(ms) if !ms.is_empty() => {
             let mut mask = 0u16;
-            for m in ms {
+            for m in ms.iter() {
                 mask |= exact_sym_mask_of_shape(m)?;
             }
             (mask != 0).then_some(mask)

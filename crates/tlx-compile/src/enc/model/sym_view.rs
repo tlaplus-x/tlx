@@ -10,7 +10,10 @@ use tlx_layout::Shape;
 use tlx_native::fp_words;
 use tlx_runtime::ModelError;
 
-use super::symmetry::{apply_factor_img, choose_least_factor_img, FactorSymmetry, SymmetryEngine, SymmetryPlans};
+use super::symmetry::{
+    apply_coset_words, apply_factor_img, choose_least_factor_img, choose_least_semi_factor_words, FactorSymmetry, SemiFactorSymmetry,
+    SymmetryEngine, SymmetryPlans,
+};
 use super::view::{with_view_out_buf, ProjectedView};
 use super::{EncModel, View};
 use crate::paranoid::mismatch;
@@ -151,6 +154,9 @@ impl EncModel {
             SymmetryEngine::Factorized(_) => {
                 let _ = self.base.least_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
             }
+            SymmetryEngine::SemiFactorized(_) => {
+                let _ = self.base.least_semi_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
+            }
             SymmetryEngine::Explicit(_) => {
                 let _ = self.base.least_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
             }
@@ -170,6 +176,7 @@ impl EncModel {
     ) -> Result<u64, ModelError> {
         match engine {
             SymmetryEngine::Factorized(fsym) => self.sym_view_fp_factorized(fsym, order, v, words, level),
+            SymmetryEngine::SemiFactorized(semi) => self.sym_view_fp_semi_factorized(semi, order, v, words, level),
             SymmetryEngine::Explicit(plans) => self.sym_view_fp_explicit(plans, order, v, words, level),
         }
     }
@@ -410,6 +417,74 @@ impl EncModel {
                 return self.sym_view_fp_values(v, words, level);
             }
             self.view_fp(v, buf, level)
+        })
+    }
+
+    fn sym_view_fp_semi_factorized(
+        &self,
+        semi: &SemiFactorSymmetry,
+        order: &[usize],
+        v: &View,
+        words: &[u64],
+        level: u32,
+    ) -> Result<u64, ModelError> {
+        let has_store = self.value_store().is_some();
+        if has_store && self.store_pressure() {
+            return self.sym_view_fp_values(v, words, level);
+        }
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        if self.paranoid {
+            self.check_semi_factor_generators(semi, words, None);
+            if has_store && tlx_layout::store::take_full_hit() {
+                return self.sym_view_fp_values(v, words, level);
+            }
+        }
+        let word_res = PERM_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let (best_buf, _, _) = &mut *b;
+            let non_id = choose_least_semi_factor_words(semi, order, &self.layout, words, best_buf)?;
+            if self.paranoid {
+                self.check_sym_view_least_state(words, non_id, best_buf);
+            }
+            Some(self.view_fp(v, if non_id { best_buf } else { words }, level))
+        });
+        if let Some(fp) = word_res {
+            return fp;
+        }
+        // Fallback: decode variables lazily and delegate to `InterpModel::least_semi_factor_perm`.
+        // SAFETY: the matching encoder/program produced these words.
+        // Active Dyn handles were published before this call.
+        let decode = |i: usize| unsafe { self.layout.decode_var_unchecked(i, words) };
+        let mut vals = StateVals::decoded(self.layout.vars.len(), &decode);
+        let least = self.base.least_semi_factor_perm(&mut vals).map_err(|e| self.base.count_generated_error(e))?;
+        drop(vals);
+        let Some((coset_opt, f_img_opt)) = least else {
+            return self.view_fp(v, words, level);
+        };
+        PERM_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            let (buf, tmp, _) = &mut *b;
+            let after_h: &[u64] = match coset_opt {
+                Some(ci) => {
+                    tmp.resize(words.len(), 0);
+                    apply_coset_words(&self.layout, &semi.cosets[ci], false, words, tmp);
+                    tmp.as_slice()
+                }
+                None => words,
+            };
+            let winning: &[u64] = match f_img_opt.as_deref() {
+                Some(img) => {
+                    apply_factor_img(&semi.factor, &self.layout, img, after_h, buf);
+                    buf.as_slice()
+                }
+                None => after_h,
+            };
+            if has_store && tlx_layout::store::take_full_hit() {
+                return self.sym_view_fp_values(v, words, level);
+            }
+            self.view_fp(v, winning, level)
         })
     }
 

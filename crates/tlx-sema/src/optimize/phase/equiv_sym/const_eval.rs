@@ -1039,7 +1039,7 @@ pub(in crate::optimize::phase) fn const_val_to_shape(val: &ConstVal, groups: &[G
         ConstVal::Atom(AtomKey::Bool(_)) => Some(Shape::Bool),
         ConstVal::Atom(AtomKey::Str(s)) => Some(Shape::str_unmoved(BTreeSet::from([s.clone()]))),
         ConstVal::Atom(AtomKey::Model(m)) => {
-            Some(Shape::Model { groups: 0, mv_type: MvType::of_name(m), unmoved: Some(BTreeSet::from([m.clone()])) })
+            Some(Shape::Model { groups: 0, mv_type: MvType::of_name(m), unmoved: Some(Arc::new(BTreeSet::from([m.clone()]))) })
         }
         ConstVal::Atom(AtomKey::Decimal(_)) => None,
         ConstVal::Key(gi, _) => {
@@ -1055,15 +1055,19 @@ pub(in crate::optimize::phase) fn const_val_to_shape(val: &ConstVal, groups: &[G
                             Some(_) => MvType::Unknown,
                         });
                     }
-                    Some(Shape::Model { groups: 1u16 << *gi, mv_type: mv_type.unwrap_or(MvType::Unknown), unmoved: Some(BTreeSet::new()) })
+                    Some(Shape::Model {
+                        groups: 1u16 << *gi,
+                        mv_type: mv_type.unwrap_or(MvType::Unknown),
+                        unmoved: Some(Shape::empty_str_set()),
+                    })
                 }
-                SymGroupKind::Str => Some(Shape::Str { groups: 1u16 << *gi, unmoved: Some(BTreeSet::new()) }),
+                SymGroupKind::Str => Some(Shape::Str { groups: 1u16 << *gi, unmoved: Some(Shape::empty_str_set()) }),
                 SymGroupKind::Int => Some(Shape::IntKey { groups: 1u16 << *gi }),
             }
         }
         ConstVal::Seq(xs) => {
             let elems: Vec<Shape> = xs.iter().map(|x| const_val_to_shape(x, groups)).collect::<Option<_>>()?;
-            Some(Shape::Tuple(elems))
+            Some(Shape::tuple(elems))
         }
         ConstVal::Set(xs) => {
             let mut elem = Shape::Bottom;
@@ -1080,7 +1084,7 @@ pub(in crate::optimize::phase) fn const_val_to_shape(val: &ConstVal, groups: &[G
                     let ConstVal::Atom(AtomKey::Str(name)) = k else { return None };
                     fields.insert(name.clone(), const_val_to_shape(v, groups)?);
                 }
-                return Some(Shape::Record(fields));
+                return Some(Shape::record(fields));
             }
             let mut dom = Shape::Bottom;
             let mut range = Shape::Bottom;
@@ -1121,7 +1125,7 @@ fn exact_shape_cardinality(sh: &Shape, groups: &[GroupInfo]) -> Option<usize> {
         }
         Shape::Tuple(ts) => {
             let mut prod = 1usize;
-            for t in ts {
+            for t in ts.iter() {
                 prod = prod.checked_mul(exact_shape_cardinality(t, groups)?)?;
             }
             Some(prod)
@@ -1137,7 +1141,7 @@ fn exact_shape_cardinality(sh: &Shape, groups: &[GroupInfo]) -> Option<usize> {
             if us.iter().enumerate().all(|(i, a)| us[i + 1..].iter().all(|b| super::super::sym_totality::disjoint_shapes(a, b))) =>
         {
             let mut total = 0usize;
-            for u in us {
+            for u in us.iter() {
                 total = total.checked_add(exact_shape_cardinality(u, groups)?)?;
             }
             Some(total)

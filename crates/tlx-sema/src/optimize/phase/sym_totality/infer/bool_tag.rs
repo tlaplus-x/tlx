@@ -39,7 +39,7 @@ pub(super) fn infer_bool_tag_shapes(checker: &TotalityChecker<'_>, init: &Expr, 
         if !rec_fields.values().any(|s| matches!(s, Shape::Union(_) | Shape::Int(None))) {
             continue;
         }
-        for (fname, fshape) in rec_fields {
+        for (fname, fshape) in rec_fields.iter() {
             if matches!(fshape, Shape::Bool) {
                 candidates.push((vi, is_func, fname.clone(), full_rec.clone()));
             }
@@ -469,9 +469,9 @@ fn apply_record_field_update(
 fn update_record_field(rec: &Shape, field: &Arc<str>, val: &Shape) -> Shape {
     match rec {
         Shape::Record(fs) => {
-            let mut next = fs.clone();
+            let mut next = (**fs).clone();
             next.insert(field.clone(), val.clone());
-            Shape::Record(next)
+            Shape::record(next)
         }
         other => other.clone(),
     }
