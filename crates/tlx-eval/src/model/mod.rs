@@ -340,7 +340,7 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             // value already and rejects the spec if it is FALSE
             // (SpecProcessor.processConfigSpec, TLC_CONFIG_SPEC_IS_TRIVIAL).
             for (e, _) in &inits {
-                if let Some((false, cname)) = startup::trivial_bool_conjunct(ip, e, None) {
+                if let Some((false, cname)) = startup::trivial_bool_conjunct(ip, e) {
                     return Err(EvalError::config(
                         ConfigErrorKind::SpecTrivial,
                         format!("The spec is trivially false because {cname} is false."),

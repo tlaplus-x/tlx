@@ -2,9 +2,10 @@
 //! `LocalId`s are unique per binding site, so lookup finds the innermost
 //! binding even under recursion.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use tlx_sema::hir::{Expr, ExprId, LocalId, OpRef};
+use tlx_sema::hir::{DefId, DefKind, Expr, ExprId, ExprKind, LocalId, OpRef};
 use tlx_sema::Program;
 use tlx_value::Value;
 
@@ -264,6 +265,103 @@ impl Binding {
             _ => 0,
         }
     }
+}
+
+/// Options for [`expr_depends_on_local`]: each caller keeps its own treatment
+/// of unresolved definitions and cycle guards.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalDependencyOptions {
+    /// Whether a `DefKind::Pending` definition counts as a dependency.
+    pub pending_matches: bool,
+    /// `true`: remember visited definitions globally for the traversal;
+    /// `false`: only the active recursion path (allowing a definition to be
+    /// re-entered through another binding environment).
+    pub global_def_guard: bool,
+    /// Guard call-by-name local chains against cycles.
+    pub guard_local_cycles: bool,
+}
+
+/// Whether `e` depends on a local accepted by `target`, following call-by-name
+/// bindings through `env` and traversing LET definitions reached by
+/// declaration, application or operator argument.
+pub(crate) fn expr_depends_on_local(
+    prog: &Program,
+    e: &Expr,
+    env: &Env,
+    target: &mut impl FnMut(LocalId) -> bool,
+    options: LocalDependencyOptions,
+) -> bool {
+    struct Query<'a> {
+        prog: &'a Program,
+        target: &'a mut dyn FnMut(LocalId) -> bool,
+        options: LocalDependencyOptions,
+        seen_defs_path: Vec<DefId>,
+        seen_defs_global: HashSet<DefId>,
+        seen_locals: Vec<LocalId>,
+    }
+
+    impl Query<'_> {
+        fn expr(&mut self, e: &Expr, env: &Env) -> bool {
+            match &*e.kind {
+                ExprKind::Local(l) => {
+                    if (self.target)(*l) {
+                        return true;
+                    }
+                    if self.options.guard_local_cycles && self.seen_locals.contains(l) {
+                        return false;
+                    }
+                    let Some((a, aenv)) = env.lookup(*l).and_then(|b| b.by_name(self.prog)) else { return false };
+                    if self.options.guard_local_cycles {
+                        self.seen_locals.push(*l);
+                    }
+                    let found = self.expr(a, aenv);
+                    if self.options.guard_local_cycles {
+                        self.seen_locals.pop();
+                    }
+                    found
+                }
+                ExprKind::Let { defs, body } => defs.iter().any(|&d| self.def(d, env)) || self.expr(body, env),
+                ExprKind::Apply { op: OpRef::Def(d), args } if self.prog.def_is_let(*d) => {
+                    self.def(*d, env) || args.iter().any(|a| self.expr(a, env))
+                }
+                ExprKind::OpArg(OpRef::Def(d)) if self.prog.def_is_let(*d) => self.def(*d, env),
+                _ => {
+                    let mut found = false;
+                    tlx_sema::visit::children(e, &mut |c| {
+                        if !found {
+                            found = self.expr(c, env);
+                        }
+                    });
+                    found
+                }
+            }
+        }
+
+        fn def(&mut self, d: DefId, env: &Env) -> bool {
+            if self.options.global_def_guard {
+                if !self.seen_defs_global.insert(d) {
+                    return false;
+                }
+            } else {
+                if self.seen_defs_path.contains(&d) {
+                    return false;
+                }
+                self.seen_defs_path.push(d);
+            }
+            let found = match &self.prog.defs[d.idx()].kind {
+                DefKind::Op(body) => self.expr(body, env),
+                DefKind::Fn { bounds, body } => bounds.iter().any(|b| self.expr(&b.set, env)) || self.expr(body, env),
+                DefKind::Pending => self.options.pending_matches,
+            };
+            if !self.options.global_def_guard {
+                self.seen_defs_path.pop();
+            }
+            found
+        }
+    }
+
+    let mut q = Query { prog, target, options, seen_defs_path: Vec::new(), seen_defs_global: HashSet::new(), seen_locals: Vec::new() };
+    q.expr(e, env)
 }
 
 /// Classification of an expression for single-frame `ThunkMemo` vs.

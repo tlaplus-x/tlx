@@ -1,9 +1,8 @@
 //! Checks of constant-valued configuration entries, before state generation.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use tlx_sema::hir::{Expr, ExprKind, OpRef, Span};
+use tlx_sema::hir::{Expr, ExprKind, OpRef};
 use tlx_value::Value;
 
 use super::{cfg_true_const, def_ref, spec, InterpModel};
@@ -19,11 +18,10 @@ use crate::{
 /// a boolean `CONSTANT`, or a 0-ary constant-level definition whose startup
 /// evaluation yields a boolean.
 ///
-/// Returns `Some((value, display_name))` using `names` (when provided by
-/// `spec::classify` for unfolded operator parameters) or the written name of
-/// the literal/constant/definition. Compound expressions such as `1 = 2`
+/// Returns `Some((value, display_name))` using the written name of the
+/// literal/constant/definition. Compound expressions such as `1 = 2`
 /// return `None` so they remain checked as state predicates, matching TLC.
-pub(super) fn trivial_bool_conjunct(ip: &Arc<Interp>, e: &Expr, names: Option<&HashMap<Span, Arc<str>>>) -> Option<(bool, String)> {
+pub(super) fn trivial_bool_conjunct(ip: &Arc<Interp>, e: &Expr) -> Option<(bool, String)> {
     match &*e.kind {
         ExprKind::Bool(b) => Some((*b, if *b { "TRUE" } else { "FALSE" }.to_string())),
         ExprKind::Const(c) => match ip.eval(e, &Env::default(), &Ctx::NONE) {
@@ -32,11 +30,7 @@ pub(super) fn trivial_bool_conjunct(ip: &Arc<Interp>, e: &Expr, names: Option<&H
         },
         ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() && spec::tlc_has_value(ip, *d) => {
             match ip.eval(e, &Env::default(), &Ctx::NONE) {
-                Ok(Value::Bool(b)) => {
-                    let name =
-                        names.and_then(|map| map.get(&e.span)).map_or_else(|| ip.prog.defs[d.idx()].name.to_string(), |n| n.to_string());
-                    Some((b, name))
-                }
+                Ok(Value::Bool(b)) => Some((b, ip.prog.defs[d.idx()].name.to_string())),
                 _ => None,
             }
         }
@@ -125,7 +119,7 @@ impl InterpModel {
         };
         let mut left = false;
         for c in conjuncts {
-            match trivial_bool_conjunct(&self.ip, c, None) {
+            match trivial_bool_conjunct(&self.ip, c) {
                 Some((true, _)) => {}
                 Some((false, cname)) => return SpecInit::TriviallyFalse(cname),
                 None => left = true,
@@ -145,7 +139,7 @@ impl InterpModel {
     /// (TLC drops an invariant or a property part that is a trivial boolean
     /// atom valued TRUE, see `spec_init`.)
     pub fn checks_states(&self) -> bool {
-        let checked = |e: &Expr| !matches!(trivial_bool_conjunct(&self.ip, e, None), Some((true, _)));
+        let checked = |e: &Expr| !matches!(trivial_bool_conjunct(&self.ip, e), Some((true, _)));
         !self.ip.prog.vars.is_empty()
             || self.invariants.iter().any(checked)
             || self.init_props.iter().any(|(_, e)| checked(e))

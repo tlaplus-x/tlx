@@ -35,6 +35,10 @@ path = "tests/view_difftrace.rs"
 name = "fold_lowering_budget"
 path = "tests/fold_lowering_budget.rs"
 
+[[test]]
+name = "property_classify"
+path = "tests/property_classify.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true
