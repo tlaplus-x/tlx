@@ -30,10 +30,16 @@ impl Lowerer<'_> {
         Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()))
     }
 
-    /// Fallible `interp`: returns `None` if `capture()` detects a shadowed
-    /// `LocalId` binding conflict across nested environments, or if `e` (or a
-    /// captured deferred expression) reads `@` while `self.at` is active.
+    /// Fallible `interp`: returns `None` if `self.keep_lazy` is active
+    /// (`ExprKind::Interp` evaluates its root with `keep_lazy = false`, so the
+    /// enclosing `FnApp` must fall back as a whole), if `capture()` detects a
+    /// shadowed `LocalId` binding conflict across nested environments, or if
+    /// `e` (or a captured deferred expression) reads `@` while `self.at` is
+    /// active.
     pub(super) fn try_interp(&mut self, e: &hir::Expr, env: &LEnv) -> Option<Expr> {
+        if self.keep_lazy {
+            return None;
+        }
         if self.primed {
             // Inside a primed expression: the interpreter evaluates `e'`.
             let p = hir::Expr::new(H::Builtin { op: B::Prime, args: vec![e.clone()] }, e.span);

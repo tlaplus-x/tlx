@@ -948,7 +948,9 @@ impl Lowerer<'_> {
     }
 
     /// `inline_fn_def`; with `into`, a recursive definition is compiled to
-    /// a function returning that encoding.
+    /// a function returning that encoding. Handles both function definitions
+    /// (`DefKind::Fn`) and direct function constructors (`H::FnConstruct`)
+    /// through the shared binder/domain/body lowering in `inline_fn_level`.
     pub(super) fn inline_fn_def_into(
         &mut self,
         func: &hir::Expr,
@@ -959,32 +961,29 @@ impl Lowerer<'_> {
     ) -> Option<Expr> {
         let app_expr = hir::Expr::new(H::FnApp { func: func.clone(), args: args.to_vec() }, func.span);
         self.with_expr_call_guard(&app_expr, env, into, |this| {
-            let (d, denv) = this.fn_def_of(func, env)?;
-            let DefKind::Fn { bounds, body } = &this.ip.prog.defs[d.idx()].kind else { return None };
-            // The binders (a local or a tuple binder) with their domains.
-            let mut vars: Vec<(BoundVars, hir::Expr)> = Vec::new();
-            for b in bounds {
-                match &b.vars {
-                    BoundVars::Many(vs) => vars.extend(vs.iter().map(|v| (BoundVars::Many(vec![*v]), b.set.clone()))),
-                    BoundVars::Tuple(_) => vars.push((b.vars.clone(), b.set.clone())),
+            let target = this.fn_target_of(func, env)?;
+            let (bounds, body, base_env, def_id) = match &target {
+                FnTarget::Def(d, denv) => {
+                    let DefKind::Fn { bounds, body } = &this.ip.prog.defs[d.idx()].kind else { return None };
+                    (bounds.as_slice(), body, this.def_env(*d, denv), Some(*d))
                 }
-            }
-            // The arguments: one per binder (`f[a, b]`, or `f[<<a, b>>]`).
-            let args: Vec<(hir::Expr, LEnv)> = if args.len() == vars.len() {
-                args.iter().map(|a| (a.clone(), env.clone())).collect()
-            } else if args.len() == 1 && vars.len() > 1 {
-                let (t, tenv) = this.peel(&args[0], env)?;
-                let H::Tuple(es) = &*t.kind else { return None };
-                if es.len() != vars.len() {
-                    return None;
-                }
-                es.iter().map(|a| (a.clone(), tenv.clone())).collect()
-            } else {
-                return None;
+                FnTarget::Construct(bounds, body, cenv) => (bounds.as_slice(), body, cenv.clone(), None),
+            };
+            let (vars, bound_args) = this.match_fn_bounds_and_args(bounds, args, env)?;
+            let Some(d) = def_id else {
+                let out = this.inline_fn_level(None, &vars, body, &bound_args, &base_env, st)?;
+                return Some(match into {
+                    Some(sid) => this.coerce_enc(out, sid),
+                    None => out,
+                });
+            };
+            let denv = match &target {
+                FnTarget::Def(_, denv) => denv,
+                FnTarget::Construct(..) => unreachable!(),
             };
             let calls = tlx_sema::visit::def_calls(&this.ip.prog, body, d);
             if calls > 0 {
-                if let Some(x) = this.recursive_fn_call(d, &vars, body, &args, &denv, calls, into, st) {
+                if let Some(x) = this.recursive_fn_call(d, &vars, body, &bound_args, denv, calls, into, st) {
                     return Some(x);
                 }
                 if this.expr_unwind {
@@ -1000,7 +999,7 @@ impl Lowerer<'_> {
                 return None;
             }
             let limit = this.expr_unroll_limit(d);
-            let const_args = depth < CONST_RECURSION_UNROLL && args.iter().all(|(a, aenv)| this.const_value(a, aenv).is_some());
+            let const_args = depth < CONST_RECURSION_UNROLL && bound_args.iter().all(|(a, aenv)| this.const_value(a, aenv).is_some());
             if depth >= limit && !const_args {
                 // Deeper applications are evaluated by the interpreter,
                 // in the result representation the unrolling assumes.
@@ -1028,7 +1027,7 @@ impl Lowerer<'_> {
                 loop {
                     let mark = this.frame.snapshot();
                     this.fn_result.push((d, ty, false));
-                    let out = this.inline_fn_level(d, &vars, body, &args, &denv, st);
+                    let out = this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, st);
                     let (_, _, used) = this.fn_result.pop().expect("balanced fn_result");
                     if this.expr_unwind {
                         this.frame.restore(mark);
@@ -1052,8 +1051,38 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            this.inline_fn_level(d, &vars, body, &args, &denv, st)
+            this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, st)
         })
+    }
+
+    /// Flatten function binders and match them to application arguments
+    /// (`f[a, b]` or `f[<<a, b>>]`).
+    fn match_fn_bounds_and_args(
+        &self,
+        bounds: &[hir::Bound],
+        args: &[hir::Expr],
+        env: &LEnv,
+    ) -> Option<(Vec<(BoundVars, hir::Expr)>, Vec<(hir::Expr, LEnv)>)> {
+        let mut vars: Vec<(BoundVars, hir::Expr)> = Vec::new();
+        for b in bounds {
+            match &b.vars {
+                BoundVars::Many(vs) => vars.extend(vs.iter().map(|v| (BoundVars::Many(vec![*v]), b.set.clone()))),
+                BoundVars::Tuple(_) => vars.push((b.vars.clone(), b.set.clone())),
+            }
+        }
+        let bound_args: Vec<(hir::Expr, LEnv)> = if args.len() == vars.len() {
+            args.iter().map(|a| (a.clone(), env.clone())).collect()
+        } else if args.len() == 1 && vars.len() > 1 {
+            let (t, tenv) = self.peel(&args[0], env)?;
+            let H::Tuple(es) = &*t.kind else { return None };
+            if es.len() != vars.len() {
+                return None;
+            }
+            es.iter().map(|a| (a.clone(), tenv.clone())).collect()
+        } else {
+            return None;
+        };
+        Some((vars, bound_args))
     }
 
     /// Maximum non-constant unroll depth for recursive definition `d`, scaled
@@ -1102,6 +1131,16 @@ impl Lowerer<'_> {
     /// `func` denotes (through 0-ary definitions and by-name arguments), and
     /// the environment of its use.
     fn fn_def_of(&self, func: &hir::Expr, env: &LEnv) -> Option<(hir::DefId, LEnv)> {
+        match self.fn_target_of(func, env)? {
+            FnTarget::Def(d, denv) => Some((d, denv)),
+            FnTarget::Construct(..) => None,
+        }
+    }
+
+    /// The function definition `f[x \in S] == ...` or function constructor
+    /// `[x \in S |-> body]` that `func` denotes through 0-ary definitions and
+    /// by-name arguments, together with the environment of its use.
+    fn fn_target_of(&self, func: &hir::Expr, env: &LEnv) -> Option<FnTarget> {
         let (mut e, mut env) = (func.clone(), env.clone());
         for _ in 0..16 {
             match &*e.kind {
@@ -1109,13 +1148,14 @@ impl Lowerer<'_> {
                     Some(LBind::Thunk(x, xenv)) => (e, env) = (x, xenv),
                     _ => return None,
                 },
+                H::FnConstruct { bounds, body } => return Some(FnTarget::Construct(bounds.clone(), body.clone(), env)),
                 H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
                     let d = self.ip.redirect_def(*d);
                     if self.ip.has_def_value(d) || self.ip.prog.defs[d.idx()].builtin.is_some() {
                         return None;
                     }
                     match &self.ip.prog.defs[d.idx()].kind {
-                        DefKind::Fn { .. } => return Some((d, env)),
+                        DefKind::Fn { .. } => return Some(FnTarget::Def(d, env)),
                         DefKind::Op(body) if !self.inline_stack.contains(&d) => {
                             let base = self.def_env(d, &env);
                             (e, env) = (body.clone(), base);
@@ -1130,54 +1170,77 @@ impl Lowerer<'_> {
     }
 
     /// One level of `inline_fn_def`: `body` with the binders bound to `args`
-    /// (each in its environment); `env` is the environment of the use of
-    /// the definition.
+    /// (each in its environment); `base_env` is the environment of the
+    /// function's domain and body. Arguments and `body` lower under the
+    /// caller's `self.keep_lazy`, while domain membership checks lower under
+    /// `keep_lazy = true` (matching TLC `OPCODE_fa` + `OPCODE_fc`/`OPCODE_rfs`).
     fn inline_fn_level(
         &mut self,
-        d: hir::DefId,
+        def: Option<hir::DefId>,
         vars: &[(BoundVars, hir::Expr)],
         body: &hir::Expr,
         args: &[(hir::Expr, LEnv)],
-        env: &LEnv,
+        base_env: &LEnv,
         st: &St,
     ) -> Option<Expr> {
-        let mut benv = self.def_env(d, env);
+        let mark = self.frame.snapshot();
+        let mut benv = base_env.clone();
         let mut binds = Vec::new();
         let mut checks = Vec::new();
         for ((vars, set), (arg, aenv)) in vars.iter().zip(args) {
             if let BoundVars::Tuple(ls) = vars {
-                let in_dom = self.bind_tuple_arg(ls, set, arg, aenv, &mut benv, &mut binds, st)?;
+                let Some(in_dom) = self.bind_tuple_arg(ls, set, arg, aenv, &mut benv, &mut binds, st) else {
+                    if !self.expr_unwind {
+                        self.frame.restore(mark);
+                    }
+                    return None;
+                };
                 checks.push(in_dom);
                 continue;
             }
             let v = vars.locals()[0];
             let a = self.expr(arg, aenv, st);
+            if self.expr_unwind {
+                return None;
+            }
             if a.ty == Ty::Val && !matches!(&*a.kind, ExprKind::Const(_)) {
+                self.frame.restore(mark);
                 return None;
             }
             let (a, bind) = self.share(a);
             binds.extend(bind);
             benv = benv.bind(v, LBind::Ir(a));
             let x = hir::Expr::new(H::Local(v), set.span);
-            let in_dom = self.typed_in(&x, set, &benv, st);
+            let in_dom = self.with_keep_lazy(true, |this| this.typed_in(&x, set, &benv, st));
+            if self.expr_unwind {
+                return None;
+            }
             if in_dom.ty != Ty::Bool {
+                self.frame.restore(mark);
                 return None;
             }
             checks.push(in_dom);
         }
-        self.inline_stack.push(d);
+        if let Some(d) = def {
+            self.inline_stack.push(d);
+        }
         let out = self.expr(body, &benv, st);
-        self.inline_stack.pop();
+        if def.is_some() {
+            self.inline_stack.pop();
+        }
+        if self.expr_unwind {
+            return None;
+        }
         let fail = Expr::new(out.ty, ExprKind::Fail("Attempted to apply function to an argument not in its domain.".into()));
         let in_dom = if checks.len() == 1 { checks.pop().unwrap() } else { and(checks) };
         Some(let_in(binds.into_iter().rev(), Expr::new(out.ty, ExprKind::If(in_dom, out, fail))))
     }
 
     /// Bind the tuple binder `ls` (of domain `set`) of a function definition
-    /// to the argument `arg`: a tuple literal binds its lowered components,
-    /// a constant its components, an encoded tuple its slots. Returns the
-    /// domain check (`arg \in set`, after which the argument is known to be
-    /// a tuple of the binder's length).
+    /// or constructor to the argument `arg`: a tuple literal binds its lowered
+    /// components, a constant its components, an encoded tuple its slots.
+    /// Returns the domain check (`arg \in set`, lowered under `keep_lazy = true`,
+    /// after which the argument is known to be a tuple of the binder's length).
     #[allow(clippy::too_many_arguments)]
     fn bind_tuple_arg(
         &mut self,
@@ -1197,7 +1260,7 @@ impl Lowerer<'_> {
                 // The components, then `<<l1, ..., ln>> \in set`.
                 for (l, c) in ls.iter().zip(es) {
                     let x = self.expr(c, &tenv, st);
-                    if x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_)) {
+                    if self.expr_unwind || (x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_))) {
                         return None;
                     }
                     let (x, bind) = self.share(x);
@@ -1206,11 +1269,17 @@ impl Lowerer<'_> {
                 }
                 let span = set.span;
                 let tuple = hir::Expr::new(H::Tuple(ls.iter().map(|l| hir::Expr::new(H::Local(*l), span)).collect()), span);
-                let in_dom = self.typed_in(&tuple, set, benv, st);
+                let in_dom = self.with_keep_lazy(true, |this| this.typed_in(&tuple, set, benv, st));
+                if self.expr_unwind {
+                    return None;
+                }
                 return (in_dom.ty == Ty::Bool).then_some(in_dom);
             }
         }
         let a = self.expr(arg, aenv, st);
+        if self.expr_unwind {
+            return None;
+        }
         let (a, bind) = self.share(a);
         binds.extend(bind);
         let parts: Vec<Expr> = match &*a.kind {
@@ -1227,7 +1296,10 @@ impl Lowerer<'_> {
         for (l, p) in ls.iter().zip(parts) {
             *benv = benv.bind(*l, LBind::Ir(p));
         }
-        let in_dom = self.member_of(a, set, benv, st);
+        let in_dom = self.with_keep_lazy(true, |this| this.member_of(a, set, benv, st));
+        if self.expr_unwind {
+            return None;
+        }
         (in_dom.ty == Ty::Bool).then_some(in_dom)
     }
 
@@ -1246,6 +1318,12 @@ impl Lowerer<'_> {
     pub(super) fn is_product_literal(&self, e: &hir::Expr, env: &LEnv) -> bool {
         self.peel(e, env).is_some_and(|(p, _)| matches!(&*p.kind, H::Record(_) | H::Tuple(_)))
     }
+}
+
+/// Target of an inlinable function application (`fn_target_of`).
+enum FnTarget {
+    Def(hir::DefId, LEnv),
+    Construct(Vec<hir::Bound>, hir::Expr, LEnv),
 }
 
 /// Builtins that are pure functions of their (evaluated) arguments.

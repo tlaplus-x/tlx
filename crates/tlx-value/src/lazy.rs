@@ -113,6 +113,17 @@ pub trait CustomSet: Send + Sync + Debug {
 /// function definition).
 pub trait LazyFcn: Send + Sync + Debug {
     fn apply(&self, arg: &Value) -> crate::Result<Value>;
+    /// Apply this lazy function to `arg` under the caller's `KeepLazy` control
+    /// (TLC's `FcnLambdaValue.apply(arg, control)` invoked by `OPCODE_fa`).
+    ///
+    /// Defaults to strict application (`keep_lazy = false`) via [`Self::apply`];
+    /// evaluator-backed functions (`LambdaFcn`, `RecursiveFcn`) and wrappers
+    /// (`ExceptFcn`) override this to propagate `keep_lazy` into body
+    /// evaluation.
+    fn apply_with_lazy(&self, arg: &Value, keep_lazy: bool) -> crate::Result<Value> {
+        let _ = keep_lazy;
+        self.apply(arg)
+    }
     fn domain(&self) -> crate::Result<Value>;
     /// True for a function over an enumerable domain that is lazy only
     /// because it was constructed where it is applied (TLC's KeepLazy): the

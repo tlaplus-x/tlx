@@ -262,10 +262,38 @@ impl Lowerer<'_> {
         Some(let_in(bind, x))
     }
 
+    /// Lower the receiver `func` of `func[args]` under `keep_lazy = true`.
+    /// Returns `Ok(f)` on success, or `Err(fallback)` if lowering unwound:
+    /// at the outermost non-`keep_lazy` boundary, restores the frame and falls
+    /// back to `ExprKind::Interp` on the full `func[args]` expression (so
+    /// `tlx-eval` evaluates `func` under `keep_lazy = true` and `args`/body
+    /// under the caller's strictness without introducing new IR ops); inside
+    /// an outer `keep_lazy` receiver, propagates the unwind upward.
+    pub(super) fn lower_fn_receiver(&mut self, func: &hir::Expr, args: &[hir::Expr], env: &LEnv, st: &St) -> Result<Expr, Expr> {
+        let was_unwinding = self.expr_unwind;
+        let mark = (!self.keep_lazy && !was_unwinding).then(|| self.frame.snapshot());
+        let f = self.with_keep_lazy(true, |this| this.expr(func, env, st));
+        if !self.expr_unwind {
+            return Ok(f);
+        }
+        if let Some(mark) = mark {
+            self.frame.restore(mark);
+            let app = hir::Expr::new(H::FnApp { func: func.clone(), args: args.to_vec() }, func.span);
+            if let Some(x) = self.try_interp(&app, env) {
+                self.expr_unwind = false;
+                return Err(x);
+            }
+        }
+        Err(f)
+    }
+
     /// `f[arg]`.
     pub(super) fn typed_fn_app(&mut self, func: &hir::Expr, arg: &hir::Expr, env: &LEnv, st: &St) -> Expr {
         if let Some(x) = self.inline_fn_def(func, std::slice::from_ref(arg), env, st) {
             return x;
+        }
+        if self.expr_unwind {
+            return Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()));
         }
         if let Some((c, cenv)) = self.literal_component(func, arg, env) {
             return self.expr(&c, &cenv, st);
@@ -273,12 +301,10 @@ impl Lowerer<'_> {
         if let Some(x) = self.try_const_table_subscript(func, arg, env, st) {
             return x;
         }
-        let prev_lazy = std::mem::replace(&mut self.keep_lazy, true);
-        let f = self.expr(func, env, st);
-        self.keep_lazy = prev_lazy;
-        if self.expr_unwind {
-            return f;
-        }
+        let f = match self.lower_fn_receiver(func, std::slice::from_ref(arg), env, st) {
+            Ok(f) => f,
+            Err(fallback) => return fallback,
+        };
         let f = self.encode_const_fn(f);
         if self.is_ref(f.ty) {
             let k = self.ref_expr(arg, env, st);

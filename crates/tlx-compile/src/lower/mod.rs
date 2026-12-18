@@ -752,6 +752,15 @@ impl<'a> Lowerer<'a> {
         out
     }
 
+    /// Run `f` with `self.keep_lazy` set to `lazy`, restoring the previous
+    /// value on every return path (including `?` / early `None`; `CODE-12`).
+    pub(super) fn with_keep_lazy<T>(&mut self, lazy: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.keep_lazy, lazy);
+        let out = f(self);
+        self.keep_lazy = prev;
+        out
+    }
+
     /// Run `f` with `frame` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
     fn with_stmt_frame<T>(&mut self, frame: RecFrame, f: impl FnOnce(&mut Self) -> LResult<T>) -> LResult<T> {
         self.stmt_stack.push(frame);

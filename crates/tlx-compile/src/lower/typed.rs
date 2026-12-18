@@ -113,13 +113,14 @@ impl Lowerer<'_> {
                 if let Some(x) = self.inline_fn_def(func, args, env, st) {
                     return Some(x);
                 }
-                // f[a, b] = f[<<a, b>>] on a product domain.
-                let prev_lazy = std::mem::replace(&mut self.keep_lazy, true);
-                let f = self.expr(func, env, st);
-                self.keep_lazy = prev_lazy;
                 if self.expr_unwind {
-                    return Some(f);
+                    return Some(Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into())));
                 }
+                // f[a, b] = f[<<a, b>>] on a product domain.
+                let f = match self.lower_fn_receiver(func, args, env, st) {
+                    Ok(f) => f,
+                    Err(fallback) => return Some(fallback),
+                };
                 let f = self.encode_const_fn(f);
                 let comps: Vec<Expr> = args.iter().map(|a| self.expr(a, env, st)).collect();
                 self.apply_product(f, comps)

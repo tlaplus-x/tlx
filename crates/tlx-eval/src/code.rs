@@ -745,6 +745,7 @@ impl Interp {
             updates,
             env,
             Unchanged::Keep,
+            cx.keep_lazy(),
             |(keys, _)| {
                 keys.iter()
                     .map(|k| match k {

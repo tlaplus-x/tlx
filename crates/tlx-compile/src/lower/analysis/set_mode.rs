@@ -283,7 +283,7 @@ impl Lowerer<'_> {
     ) -> (LEnv, Vec<(Temp, Expr)>) {
         let mut env2 = env.clone();
         let mut lets = Vec::new();
-        if self.primed {
+        if self.primed || self.keep_lazy {
             return (env2, lets);
         }
         let mut cacheable = Vec::new();
@@ -318,7 +318,10 @@ impl Lowerer<'_> {
         for (idx, d) in cacheable {
             let hir::DefKind::Op(b) = &self.ip.prog.defs[d.idx()].kind else { continue };
             let b = b.clone();
-            if self.is_const_table_spine(&b, &env2, st) && !self.hir_volatile(&b, &env2, 0) && self.let_def_all_projected(d, defs, body) {
+            if (self.is_const_table_spine(&b, &env2, st) || matches!(&*b.kind, H::FnConstruct { .. }))
+                && !self.hir_volatile(&b, &env2, 0)
+                && self.let_def_all_projected(d, defs, body)
+            {
                 continue;
             }
             let mode = let_modes.as_ref().map_or(SetMode::Exact, |ms| ms[idx]);

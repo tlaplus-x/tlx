@@ -43,6 +43,10 @@ path = "tests/property_classify.rs"
 name = "liveness_const_operand"
 path = "tests/liveness_const_operand.rs"
 
+[[test]]
+name = "lazy_fcn_application"
+path = "tests/lazy_fcn_application.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

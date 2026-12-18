@@ -1185,7 +1185,16 @@ fn walk_strict_expr(
             false
         }
         H::FnApp { func, args } => {
-            if walk_strict_expr(ip, func, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+            // `func` is evaluated under `KeepLazy = true`, so parameters
+            // appearing inside `func` must not be eagerly forced strictly;
+            // only when `func` is trivially total without reading an eligible
+            // parameter may strict analysis continue into `args`.
+            let func_strict_total = match &*func.kind {
+                H::Var(_) => vars_defined,
+                H::Local(l) => !eligible.iter().any(|(p, _)| p == l) && known_ir.contains(l),
+                _ => false,
+            };
+            if func_strict_total {
                 for a in args {
                     if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
                         break;

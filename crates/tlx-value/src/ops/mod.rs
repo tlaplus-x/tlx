@@ -38,7 +38,10 @@ pub use enumerate::{
     for_each_enumerated_seqs, for_each_enumerated_subsets, materialization_error, normalize_enumerated, over_set_bound, size_fact,
     size_if_known, streams_normalized, BoundKind, SeqsVisitor, SizeFact, SubsetBase, SubsetVisitor,
 };
-pub use fcns::{apply, apply_ref, apply_tuple_ref, domain, except, fcn_domain_index, fcn_merge, field, field_ref, select, single_fcn};
+pub use fcns::{
+    apply, apply_ref, apply_tuple_ref, apply_with_lazy, domain, except, fcn_domain_index, fcn_merge, field, field_ref, select,
+    select_with_lazy, single_fcn,
+};
 pub use ksubset::ksubset;
 pub use member::member;
 pub use prepared::{check_enumerable, prepare_enumerated, PreparedEnum};

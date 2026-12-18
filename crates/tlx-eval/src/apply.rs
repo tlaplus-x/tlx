@@ -84,12 +84,12 @@ pub(crate) fn apply_tail<'a>(f: Cow<'a>, arg: &Value, cx: &Ctx) -> EResult<Cow<'
         Cow::Ref(fr) => match ops::apply_ref(fr, arg)? {
             Some(v) => Ok(Cow::Ref(v)),
             None => {
-                let v = ops::apply(fr, arg)?;
+                let v = ops::apply_with_lazy(fr, arg, cx.keep_lazy())?;
                 Ok(Cow::Own(kept_point(fr, v, cx)?))
             }
         },
         Cow::Own(fo) => {
-            let v = ops::apply(&fo, arg)?;
+            let v = ops::apply_with_lazy(&fo, arg, cx.keep_lazy())?;
             Ok(Cow::Own(kept_point(&fo, v, cx)?))
         }
     }

@@ -147,6 +147,12 @@ pub struct Interp {
     pub(crate) input_cache: Arc<InputCache>,
     /// RAII unregistration handle for `input_cache`'s `Shrinker`.
     _input_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
+    /// Shared registry of recomputable [`crate::lazy::LazyMemo`] tables owned
+    /// by this interpreter, registered with `tlx_runtime::cache_mem` so Stage 1
+    /// memory pressure clears both pure strict and `keep_lazy` memo tables.
+    pub(crate) lazy_memos: Arc<crate::lazy::LazyMemoRegistry>,
+    /// RAII unregistration handle for `lazy_memos`'s `Shrinker`.
+    _lazy_memo_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
     /// No definition or constant of the program can write a file or run a
     /// command (`Builtin::mutates_inputs`), so `Builtin::is_read_only_input`
     /// applications are constant-level and are read once per path.
@@ -343,6 +349,9 @@ impl Interp {
         let input_cache = Arc::new(InputCache::default());
         let input_shrinker =
             tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&input_cache) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
+        let lazy_memos = Arc::new(crate::lazy::LazyMemoRegistry::default());
+        let lazy_memo_shrinker =
+            tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&lazy_memos) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
         let mut ip = Interp {
             uid: local::fresh_uid(),
             syms: local::SymTable::new(&prog),
@@ -378,6 +387,8 @@ impl Interp {
             const_lazy_cache: Vec::new(),
             input_cache,
             _input_shrinker: input_shrinker,
+            lazy_memos,
+            _lazy_memo_shrinker: lazy_memo_shrinker,
             inputs_immutable: false,
             closed_bounds: Default::default(),
             constant_defns,

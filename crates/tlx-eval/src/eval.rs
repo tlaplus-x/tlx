@@ -530,6 +530,7 @@ impl Interp {
             updates,
             env,
             Unchanged::Rebuild,
+            cx.keep_lazy(),
             |(keys, _)| {
                 keys.iter()
                     .map(|k| match k {
@@ -546,9 +547,11 @@ impl Interp {
     ///
     /// For a memoized `Binding::Thunk` whose `owner_frame_id` matches
     /// `cx.state_frame_id()` (`owner_frame_id == 0 || owner_frame_id == cx.state_frame_id()`):
-    /// - Mode `0` (`!cx.keep_lazy()`) caches strict outcomes (`Ok(v)` or
-    ///   non-depth `Err(e)`); a `LazyFcn` cached under `keep_lazy = true` is
-    ///   never returned to a strict reader.
+    /// - Mode `0` (`!cx.keep_lazy()`) reuses a concrete non-lazy `Ok(v)`
+    ///   already resolved in mode `1` (matching TLC's `LazyValue` caching),
+    ///   and otherwise caches strict outcomes (`Ok(v)` or non-depth `Err(e)`);
+    ///   a `LazyFcn` / `CustomSet` cached under `keep_lazy = true` is never
+    ///   returned to a strict reader.
     /// - Mode `1` (`cx.keep_lazy()`) returns its own cached outcome, or reuses a
     ///   cached strict `Ok(v)` from mode `0` (a strictly materialized value is
     ///   also valid lazily), while never reusing a strict `Err(e)` from mode
@@ -562,6 +565,21 @@ impl Interp {
             Some(Binding::Val(v)) => Ok(v.clone()),
             Some(Binding::Thunk(t)) => {
                 if let Some(memo) = &t.memo {
+                    if memo.is_active_frame() {
+                        if cx.can_memo_unprimed_env() && cx.state_frame_id() != 0 {
+                            let frame_id = cx.state_frame_id();
+                            let keep_lazy = cx.keep_lazy();
+                            if let Some(cached) = memo.get_active(frame_id, keep_lazy) {
+                                return cached;
+                            }
+                            let res = self.eval(&t.expr, &t.env, cx);
+                            if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                                return res;
+                            }
+                            return memo.store_active(frame_id, keep_lazy, res);
+                        }
+                        return self.eval(&t.expr, &t.env, cx);
+                    }
                     if memo.matches_frame(cx.state_frame_id()) {
                         if let Some(cached) = memo.get(cx.keep_lazy()) {
                             return cached.clone();
@@ -849,8 +867,10 @@ impl Interp {
     /// Validate binder domains, evaluate arguments, check domain membership,
     /// and bind the variables of a lazily applied function `(bounds, fenv)` in
     /// TLC's `Tool.getFcnContext` order:
-    /// 1. Evaluate every `b.set` in `fenv` left-to-right, verifying each is a set.
-    /// 2. Evaluate `args` in caller `env` left-to-right.
+    /// 1. Evaluate every `b.set` in `fenv` left-to-right under `KeepLazy = true`
+    ///    (matching `Tool.getNextStates` / `Tool.enabled` `OPCODE_fa`), verifying
+    ///    each is a set.
+    /// 2. Evaluate `args` in caller `env` left-to-right under caller `cx`.
     /// 3. Check domain membership (`ErrorKind::FunctionDomain` on mismatch).
     /// 4. Bind variables (including tuple-destructuring arity checks).
     pub(crate) fn check_and_bind_fn_args(
@@ -861,9 +881,10 @@ impl Interp {
         env: &Env,
         cx: &Ctx,
     ) -> EResult<Env> {
+        let dom_cx = cx.lazy(true);
         let mut sets = Vec::new();
         for b in bounds {
-            let s = self.eval(&b.set, fenv, cx)?;
+            let s = self.eval(&b.set, fenv, &dom_cx)?;
             if !s.is_set() {
                 return Err(EvalError::at(format!("Attempted to construct a function with non-set domain:\n{s}"), b.set.span));
             }
@@ -1064,12 +1085,27 @@ impl Interp {
                 // their unprimed bindings builds quadratic recursive chains.
                 if let Some(b) = self.try_bind_ho_recursive_arg(a, env, cx, defer_errors, ho_recursive, false) {
                     b
+                } else if matches!(&*a.kind, ExprKind::Num(_) | ExprKind::Decimal(_) | ExprKind::Bool(_) | ExprKind::Str(_)) {
+                    self.bind_by_name(a, env)
+                } else if let Some(b) = match &*a.kind {
+                    ExprKind::Local(id) => env.lookup(*id).filter(|b| {
+                        matches!(b, Binding::Val(_))
+                            || matches!(
+                                b,
+                                Binding::Thunk(t)
+                                    if t.memo.as_ref().is_some_and(|m| m.is_active_frame() || m.matches_frame(cx.state_frame_id()))
+                            )
+                    }),
+                    _ => None,
+                } {
+                    b.clone()
                 } else if cx.can_memo_state_arg() && self.state_argument_in(a, env) {
-                    Binding::Thunk(Arc::new(Thunk {
-                        expr: a.clone(),
-                        env: env.clone(),
-                        memo: Some(crate::env::ThunkMemo::new(cx.state_frame_id())),
-                    }))
+                    let memo = if cx.has_next_state() {
+                        crate::env::ThunkMemo::active_frame()
+                    } else {
+                        crate::env::ThunkMemo::new(cx.state_frame_id())
+                    };
+                    Binding::Thunk(Arc::new(Thunk { expr: a.clone(), env: env.clone(), memo: Some(memo) }))
                 } else {
                     self.bind_by_name(a, env)
                 }
