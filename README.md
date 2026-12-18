@@ -37,9 +37,9 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The current benchmark store shows a **8.01× median speedup and 5.80× median peak-memory
-reduction over TLC at 1 worker** (and **8.07× wall / 4.11× peak RSS at 16 workers**) across **192
-paired corpus configurations** (**167** from
+The current benchmark store shows a **8.01× median speedup and 5.78× median peak-memory
+reduction over TLC at 1 worker** (and **8.13× wall / 4.09× peak RSS at 16 workers**) across **191
+paired corpus configurations** (**166** from
 [tlaplus/Examples](https://github.com/tlaplus/Examples) plus **25** repository-local `bench/*`
 configurations, including 22 reduced `bench/Repr*` fixtures), plus **8.20× / 8.75× at 1 worker**
 and **8.45× / 4.94× at 16 workers** across **26 paired industrial specifications**.
@@ -49,8 +49,8 @@ and **8.45× / 4.94× at 16 workers** across **26 paired industrial specificatio
 Benchmark suites shown above (default-mode `tlx check` runs comparing identical matched model sets
 at `1w` and `16w` from the [full performance report](docs/performance.md)):
 
-- **TLA+ Examples (`1w` / `16w`):** the **192** matched configurations in the `corpus` cohort —
-  **167** upstream [tlaplus/Examples](https://github.com/tlaplus/Examples) specifications plus
+- **TLA+ Examples (`1w` / `16w`):** the **191** matched configurations in the `corpus` cohort —
+  **166** upstream [tlaplus/Examples](https://github.com/tlaplus/Examples) specifications plus
   **25** repository-local `bench/*` configurations (22 reduced `bench/Repr*` fixtures from
   [bench/repr-models.toml](bench/repr-models.toml) and 3 stress/scaling models) — compared over
   the exact same model set at both worker counts.
@@ -66,7 +66,7 @@ baseline on the same input, machine class, and worker count. Configurations wher
 times out or does not complete are excluded from the chart's medians rather than counted as lower
 bounds — including verified `tlx` completions where TLC timed out (such as
 `CarTalkPuzzle/.../Model_3/MC` in 53.32 s vs. TLC 14,400 s, `bench/RaftMongoT4` in 62.58 s vs.
-1,800 s, `KeyValueStore/MCKVSSafetyLarge` in 109.81 s at `16w` vs. 7,200 s, and
+1,800 s, `KeyValueStore/MCKVSSafetyLarge` in 114.74 s at `16w` vs. 7,200 s, and
 `ext/vanlightly-kafka/kraft_kip_853_small` in 42.37 s at `16w` vs. 360 s) as well as large models
 that still time out or hit memory limits in `tlx` today. See the
 [full performance report](docs/performance.md) for per-model evidence and methodology,
