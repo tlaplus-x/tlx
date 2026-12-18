@@ -470,36 +470,7 @@ fn check_bounds(ip: &Arc<Interp>, bounds: &[Bound], body: &Expr, env: &Env, cap_
     ok && res.is_ok()
 }
 
-fn checked_pow_bounded(base: usize, exp: usize, cap: usize) -> Option<usize> {
-    if exp == 0 {
-        return (1 <= cap).then_some(1);
-    }
-    if base <= 1 {
-        return (base <= cap).then_some(base);
-    }
-    let mut acc = 1usize;
-    for _ in 0..exp {
-        acc = acc.checked_mul(base)?;
-        if acc > cap {
-            return None;
-        }
-    }
-    Some(acc)
-}
-
-fn binomial_bounded(n: usize, k: usize, cap: usize) -> Option<usize> {
-    if k > n {
-        return Some(0);
-    }
-    let mut acc: u128 = 1;
-    for i in 1..=k.min(n - k) {
-        acc = acc.saturating_mul((n - k.min(n - k) + i) as u128) / (i as u128);
-        if acc > cap as u128 {
-            return None;
-        }
-    }
-    usize::try_from(acc).ok()
-}
+use tlx_base::math::{binomial_bounded, checked_pow_bounded};
 
 fn interval_bounds(lo: i64, hi: i64) -> Option<Option<(i32, i32, usize)>> {
     if hi < lo {

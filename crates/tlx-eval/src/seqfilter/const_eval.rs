@@ -275,6 +275,9 @@ fn bounded_val_work(v: &Value, cap: usize, depth: usize) -> Option<usize> {
     if depth > MAX_COST_DEPTH || cap == 0 {
         return None;
     }
+    if let Some(total) = v.try_fold_container_budget(cap, 1, |c, rem| bounded_val_work(c, rem, depth + 1))? {
+        return Some(total);
+    }
     match v {
         Value::Bool(_) | Value::Int(_) | Value::ModelValue(_) => Some(1),
         Value::Str(s) => {
@@ -285,52 +288,13 @@ fn bounded_val_work(v: &Value, cap: usize, depth: usize) -> Option<usize> {
             let len = (*hi as i128 - *lo as i128 + 1).max(0);
             (len <= cap as i128).then_some((len as usize).max(1))
         }
-        Value::Set(es) | Value::Tuple(es) => {
-            if es.len() > cap {
-                return None;
-            }
-            let mut total = 1usize;
-            for e in es.iter() {
-                total = total.checked_add(bounded_val_work(e, cap.saturating_sub(total), depth + 1)?)?;
-                if total > cap {
-                    return None;
-                }
-            }
-            Some(total)
-        }
-        Value::Record(fs) => {
-            if fs.len() > cap {
-                return None;
-            }
-            let mut total = 1usize;
-            for (_, val) in fs.iter() {
-                total = total.checked_add(bounded_val_work(val, cap.saturating_sub(total), depth + 1)?)?;
-                if total > cap {
-                    return None;
-                }
-            }
-            Some(total)
-        }
-        Value::Fcn(entries, _) => {
-            if entries.len() > cap {
-                return None;
-            }
-            let mut total = 1usize;
-            for (k, val) in entries.iter() {
-                total = total.checked_add(bounded_val_work(k, cap.saturating_sub(total), depth + 1)?)?;
-                total = total.checked_add(bounded_val_work(val, cap.saturating_sub(total), depth + 1)?)?;
-                if total > cap {
-                    return None;
-                }
-            }
-            Some(total)
-        }
         Value::LazySet(l) => {
             let (n, elem_sz) = bounded_lazy_domain_info(l, cap, depth)?;
             let total = n.checked_mul(elem_sz)?.checked_add(1)?;
             (total <= cap).then_some(total)
         }
         Value::LazyFcn(_) => None,
+        Value::Set(_) | Value::Tuple(_) | Value::Record(_) | Value::Fcn(..) => unreachable!("handled by try_fold_container_budget"),
     }
 }
 

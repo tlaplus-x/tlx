@@ -318,7 +318,7 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
         }
         _ => {}
     }
-    let bounded = bounded && !streams_normalized(s) && !matches!(s, Value::LazySet(l) if matches!(**l, LazySet::Enum(_)));
+    let bounded = bounded && materializes_under_growth_limit(s);
     if !bounded {
         // (The preallocated/streamed traversals report the size overflow; a
         // bounded materialization decides the bound first, below.)
@@ -534,6 +534,15 @@ pub fn normalize_enumerated(s: &Value, elems: Vec<Value>) -> Result<Vec<Value>> 
 /// does not limit them.
 pub fn streams_normalized(s: &Value) -> bool {
     matches!(s, Value::LazySet(l) if matches!(**l, LazySet::Subset(_) | LazySet::KSubset(..)))
+}
+
+/// Whether `enumerate(s)` materializes `s` into a growing vector subject to
+/// [`crate::limits::growth_limit`] (TLC's `ValueVec` growth check).
+/// `Value::Set` and `Value::Interval` are already sized, `SUBSET`/`kSubset`
+/// stream in normalized order (`streams_normalized`), and `LazySet::Enum` is
+/// pre-sized.
+pub fn materializes_under_growth_limit(s: &Value) -> bool {
+    matches!(s, Value::LazySet(l) if !streams_normalized(s) && !matches!(**l, LazySet::Enum(_)))
 }
 
 /// How a quantifier's bound domain must be enumerated. TLC asks for

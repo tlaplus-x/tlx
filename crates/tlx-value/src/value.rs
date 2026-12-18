@@ -295,6 +295,51 @@ impl Value {
         })
     }
 
+    /// Fold a bounded remaining-budget cost over the direct children of a
+    /// materialized container (`Set`, `Tuple`, `Record`, `Fcn`).
+    ///
+    /// Returns `Some(None)` if `self` is not one of those four container
+    /// variants, `Some(Some(total))` on success, or `None` if the budget `cap`
+    /// is exceeded. `overhead` is charged once for the container node (`1` for
+    /// node-counting callers, `0` for leaf-only callers; an empty container
+    /// costs `overhead.max(1)` when `cap >= 1`).
+    pub fn try_fold_container_budget(
+        &self,
+        cap: usize,
+        overhead: usize,
+        mut child: impl FnMut(&Value, usize) -> Option<usize>,
+    ) -> Option<Option<usize>> {
+        match self {
+            Value::Set(es) | Value::Tuple(es) => {
+                if es.is_empty() {
+                    let w = overhead.max(1);
+                    return (w <= cap).then_some(Some(w));
+                }
+                fold_budget_slice(es, cap, overhead, |e, rem| child(e, rem)).map(Some)
+            }
+            Value::Record(fs) => {
+                if fs.is_empty() {
+                    let w = overhead.max(1);
+                    return (w <= cap).then_some(Some(w));
+                }
+                fold_budget_slice(fs, cap, overhead, |(_, v), rem| child(v, rem)).map(Some)
+            }
+            Value::Fcn(ps, _) => {
+                if ps.is_empty() {
+                    let w = overhead.max(1);
+                    return (w <= cap).then_some(Some(w));
+                }
+                fold_budget_slice(ps, cap, overhead, |(k, v), rem| {
+                    let kw = child(k, rem)?;
+                    let vw = child(v, rem.checked_sub(kw)?)?;
+                    kw.checked_add(vw)
+                })
+                .map(Some)
+            }
+            _ => Some(None),
+        }
+    }
+
     /// True if `normalize` would return the value unchanged (no lazy parts).
     pub fn is_normal(&self) -> bool {
         match self {
@@ -643,6 +688,25 @@ pub(crate) fn lazy_fcn_to_value(f: &dyn LazyFcn) -> crate::Result<Value> {
     }
     // (The keys are normalized: sorted and distinct.)
     Ok(if matches!(dom, Value::Interval(..)) { fcn_over_interval(pairs) } else { Value::Fcn(Arc::from(pairs), FcnDom::Enumerated) })
+}
+
+/// Fold a bounded remaining-budget cost over `items`, charging `initial`
+/// upfront and passing each item the remaining budget `cap - total`.
+/// Returns `None` if `items.len() > cap`, `initial > cap`, or any item
+/// exceeds the remaining budget.
+pub fn fold_budget_slice<T>(items: &[T], cap: usize, initial: usize, mut step: impl FnMut(&T, usize) -> Option<usize>) -> Option<usize> {
+    if items.len() > cap || initial > cap {
+        return None;
+    }
+    let mut total = initial;
+    for item in items {
+        let rem = cap.checked_sub(total)?;
+        total = total.checked_add(step(item, rem)?)?;
+        if total > cap {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 // ---------------------------------------------------------------------------

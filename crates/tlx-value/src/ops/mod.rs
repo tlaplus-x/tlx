@@ -35,8 +35,8 @@ use crate::{Sym, SymAtom};
 
 pub use enumerate::{
     bound_kind, enumerate, enumerate_normalized, for_each_constrained_subset, for_each_element, for_each_enumerated,
-    for_each_enumerated_seqs, for_each_enumerated_subsets, materialization_error, normalize_enumerated, over_set_bound, size_fact,
-    size_if_known, streams_normalized, BoundKind, SeqsVisitor, SizeFact, SubsetBase, SubsetVisitor,
+    for_each_enumerated_seqs, for_each_enumerated_subsets, materialization_error, materializes_under_growth_limit, normalize_enumerated,
+    over_set_bound, size_fact, size_if_known, streams_normalized, BoundKind, SeqsVisitor, SizeFact, SubsetBase, SubsetVisitor,
 };
 pub use fcns::{apply, apply_ref, apply_tuple_ref, domain, except, fcn_domain_index, fcn_merge, field, field_ref, select, single_fcn};
 pub use ksubset::ksubset;

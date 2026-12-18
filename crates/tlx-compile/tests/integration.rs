@@ -9,6 +9,7 @@ mod action_let_setmode;
 mod atom_equality;
 mod bags;
 mod composition;
+mod const_product_lowering;
 mod const_proj_and_quant_opt;
 mod const_set_shapes;
 mod dedup_and_reuse;
@@ -70,6 +71,7 @@ fn all_test_files_registered() {
         "atom_equality",
         "bags",
         "composition",
+        "const_product_lowering",
         "const_proj_and_quant_opt",
         "const_set_shapes",
         "dedup_and_reuse",
